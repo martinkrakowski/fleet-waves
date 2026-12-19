@@ -5,10 +5,13 @@ import { describe, expect, it } from 'vitest';
 
 import {
   ORCHESTRATOR_SNAPSHOT_FINDINGS_MAX,
+  ORCHESTRATOR_SNAPSHOT_LABELS_PER_PR_MAX,
   ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX,
   ORCHESTRATOR_SNAPSHOT_RUNS_MAX,
   ORCHESTRATOR_SNAPSHOT_UNITS_MAX,
+  ORCHESTRATOR_STOPPABLE_STATES,
   buildOrchestratorSnapshot,
+  orchestratorRunStuck,
   renderOrchestratorSnapshot,
   snapshotHash,
   type OrchestratorSnapshot,
@@ -62,6 +65,24 @@ function finding(overrides: Record<string, unknown> = {}): Record<string, unknow
   };
 }
 
+function operations(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    haltSinceMinutes: 12,
+    releaseRunning: false,
+    passMinutes: [10, null, 5],
+    capacity: [{ host: 'host-a', lanesInUse: 1, lanesMax: 4, gateSlots: 8 }],
+    gateRuns: 2,
+    queuedStarts: ['lane-a'],
+    approvedWithoutRun: {
+      entries: [{ workOrderId: WORK_ORDER_ID, minutes: 7 }],
+      total: 3,
+    },
+    dayState: 'The operator note for this day',
+    notes: ['port-unwired:ReleaseStorePort', 'fact-unreadable:capacity'],
+    ...overrides,
+  };
+}
+
 function input(overrides: Partial<OrchestratorSnapshotInput> = {}): OrchestratorSnapshotInput {
   return {
     takenAt: '2026-12-18T12:00:00.000Z',
@@ -87,6 +108,10 @@ function built(value: unknown = input()): OrchestratorSnapshot {
     throw new Error(`unexpected refusal: ${result.reason}`);
   }
   return result.snapshot;
+}
+
+function stuck(value: unknown): ReturnType<typeof orchestratorRunStuck> {
+  return orchestratorRunStuck(value, types.isProxy);
 }
 
 describe('orchestrator snapshot', () => {
@@ -147,6 +172,8 @@ describe('orchestrator snapshot', () => {
     expect(result.snapshot.units).toHaveLength(100);
     expect(result.snapshot.findings).toHaveLength(150);
     expect(result.snapshot.truncated).toBe(true);
+    expect(result.snapshot.findingsOmitted).toBe(145);
+    expect(renderOrchestratorSnapshot(result.snapshot)).toContain('findings omitted: 145');
   });
 
   it('keeps ownerHold true, false or null on a run', () => {
@@ -317,5 +344,461 @@ describe('orchestrator snapshot', () => {
     expect(snapshotHash(snapshot, () => {
       throw new Error('failed');
     })).toBeNull();
+  });
+
+  it('carries minutes in state, stage limit, activity, pending intent and stop mode for a run', () => {
+    const snapshot = built(input({
+      runs: [run({
+        tier: 2,
+        attemptCount: 3,
+        minutesInState: 47,
+        minutesSinceActivity: 4,
+        stageLimitMinutes: 90,
+        pendingIntent: { step: 'gate', reconciliation: 'unread' },
+        stopMode: 'graceful',
+        parkReason: 'seat-unavailable',
+        ownerHold: true,
+      })],
+    }));
+
+    expect(snapshot.runs[0]).toMatchObject({
+      tier: 2,
+      attemptCount: 3,
+      minutesInState: 47,
+      minutesSinceActivity: 4,
+      stageLimitMinutes: 90,
+      pendingIntent: { step: 'gate', reconciliation: 'unread' },
+      stopMode: 'graceful',
+    });
+    expect(renderOrchestratorSnapshot(snapshot)).toContain('park-reason=seat-unavailable owner-hold=true');
+  });
+
+  it('reads a missing or malformed run fact as unknown and never as a number', () => {
+    const snapshot = built(input({
+      runs: [
+        run({
+          tier: 3,
+          attemptCount: 1.5,
+          minutesInState: '12',
+          minutesSinceActivity: -1,
+          stageLimitMinutes: 100_001,
+          pendingIntent: { step: 'gate', reconciliation: 'guessed' },
+          stopMode: 'stop',
+        }),
+        run(),
+      ],
+    }));
+
+    expect(snapshot.runs[0]).toMatchObject({
+      tier: null,
+      attemptCount: null,
+      minutesInState: null,
+      minutesSinceActivity: null,
+      stageLimitMinutes: null,
+      pendingIntent: null,
+      stopMode: null,
+    });
+    expect(snapshot.runs[1]).toMatchObject({
+      tier: null,
+      attemptCount: null,
+      minutesInState: null,
+      minutesSinceActivity: null,
+      stageLimitMinutes: null,
+      pendingIntent: null,
+      stopMode: null,
+    });
+    expect(snapshot.dropped).toBe(7);
+    expect(renderOrchestratorSnapshot(snapshot)).toContain('minutes-in-state=unknown');
+  });
+
+  it('renders the operations section with unknown for every null fact and lists unwired ports as typed notes', () => {
+    const snapshot = built(input({ ops: operations() as never }));
+    const rendered = renderOrchestratorSnapshot(snapshot);
+
+    expect(snapshot.ops).toMatchObject({
+      haltSinceMinutes: 12,
+      releaseRunning: false,
+      passMinutes: [10, null, 5],
+      capacity: [{ host: 'host-a', lanesInUse: 1, lanesMax: 4, gateSlots: 8 }],
+      gateRuns: 2,
+      queuedStarts: ['lane-a'],
+      approvedWithoutRun: {
+        entries: [{ workOrderId: WORK_ORDER_ID, minutes: 7 }],
+        total: 3,
+      },
+      dayState: 'The operator note for this day',
+      notes: ['port-unwired:ReleaseStorePort', 'fact-unreadable:capacity'],
+    });
+    expect(rendered).toContain('operations halt-since-minutes: 12');
+    expect(rendered).toContain('operations release-running: false');
+    expect(rendered).toContain('operations notes: port-unwired:ReleaseStorePort,fact-unreadable:capacity');
+
+    const unknown = renderOrchestratorSnapshot(built(input({ ops: {} as never })));
+    expect(unknown).toContain('operations halt-since-minutes: UNKNOWN');
+    expect(unknown).toContain('operations release-running: UNKNOWN');
+    expect(unknown).toContain('operations pass-minutes: UNKNOWN');
+    expect(unknown).toContain('operations capacity: UNKNOWN');
+    expect(unknown).toContain('operations gate-runs: UNKNOWN');
+    expect(unknown).toContain('operations queued-starts: UNKNOWN');
+    expect(unknown).toContain('operations approved-without-run: UNKNOWN');
+    expect(unknown).toContain('operations day-state: UNKNOWN');
+    expect(unknown).toContain('operations notes: UNKNOWN');
+  });
+
+  it('reads a non-integer, negative or oversized minute value as unknown in the stuck helper', () => {
+    expect(stuck({
+      state: 'running',
+      minutesInState: 1.5,
+      stageLimitMinutes: 60,
+      minutesSinceActivity: 1,
+    })).toBe('unknown');
+    expect(stuck({
+      state: 'running',
+      minutesInState: -1,
+      stageLimitMinutes: 60,
+      minutesSinceActivity: 1,
+    })).toBe('unknown');
+    expect(stuck({
+      state: 'running',
+      minutesInState: 100_001,
+      stageLimitMinutes: 60,
+      minutesSinceActivity: 1,
+    })).toBe('unknown');
+    expect(stuck({
+      state: 'running',
+      minutesInState: 61,
+      stageLimitMinutes: 60,
+      minutesSinceActivity: null,
+    })).toBe('unknown');
+  });
+
+  it('refuses a Proxy run before any trap can run', () => {
+    let trapRan = false;
+    const proxied = new Proxy({
+      state: 'running',
+      minutesInState: 61,
+      stageLimitMinutes: 60,
+      minutesSinceActivity: 15,
+    }, {
+      getPrototypeOf: () => {
+        trapRan = true;
+        return Object.prototype;
+      },
+    });
+
+    expect(orchestratorRunStuck(proxied)).toBe('unknown');
+    expect(orchestratorRunStuck(proxied, types.isProxy)).toBe('unknown');
+    expect(trapRan).toBe(false);
+  });
+
+  it('carries title, tier text, a closed why code and the review evidence of a unit and renders a receipt as unverified', () => {
+    const snapshot = built(input({
+      units: [unit({
+        title: 'Add the shared stuck helper',
+        tierText: 'TIER-2',
+        why: 'deps-unmerged',
+        reviewEvidence: 'receipt-unverified',
+        pathsFree: true,
+      })],
+    }));
+
+    expect(snapshot.units[0]).toMatchObject({
+      title: 'Add the shared stuck helper',
+      tierText: 'TIER-2',
+      why: 'deps-unmerged',
+      reviewEvidence: 'receipt-unverified',
+      pathsFree: true,
+    });
+    expect(renderOrchestratorSnapshot(snapshot)).toContain('review receipt present, unverified');
+  });
+
+  it('keeps the ops notes through the allow-list', () => {
+    const snapshot = built(input({
+      ops: operations({ notes: ['port-unwired:ReleaseStorePort'] }) as never,
+    }));
+
+    expect(snapshot.ops?.notes).toEqual(['port-unwired:ReleaseStorePort']);
+    expect(renderOrchestratorSnapshot(snapshot)).toContain('port-unwired:ReleaseStorePort');
+  });
+
+  it('redacts the summary of a finding and the day state block', () => {
+    const secret = `gh${'p_'}${'A'.repeat(30)}`;
+    const snapshot = built(input({
+      findings: [finding({ recordedAtIso: '2026-12-19T10:00:00.000Z', summary: `summary ${secret}` })],
+      ops: operations({ dayState: `day state ${secret}` }) as never,
+    }));
+    const rendered = renderOrchestratorSnapshot(snapshot);
+
+    expect(rendered).not.toContain(secret);
+    expect(JSON.stringify(snapshot)).not.toContain(secret);
+    expect(rendered).toContain('[redacted:github-token]');
+  });
+
+  it('renders at most six findings with the open ones first', () => {
+    const findings = Array.from({ length: 8 }, (_, index) => finding({
+      id: `finding-${index}`,
+      acked: index === 0,
+      recordedAtIso: '2026-12-19T10:00:00.000Z',
+      summary: `summary ${index}`,
+    }));
+    const rendered = renderOrchestratorSnapshot(built(input({ findings })));
+
+    expect(rendered.match(/^finding id=/gm)).toHaveLength(6);
+    expect(rendered.indexOf('finding id=finding-1')).toBeLessThan(rendered.indexOf('finding id=finding-2'));
+    expect(rendered.indexOf('finding id=finding-2')).toBeLessThan(rendered.indexOf('finding id=finding-3'));
+    expect(rendered).not.toContain('finding id=finding-7');
+    expect(rendered).toContain('findings omitted: 2');
+  });
+
+  it('decides well-over, over, over-but-active, within, waiting or unknown with one shared helper', () => {
+    const base = {
+      state: 'running',
+      minutesInState: 61,
+      stageLimitMinutes: 60,
+      minutesSinceActivity: 15,
+    };
+
+    expect(stuck({ ...base, minutesInState: 60 })).toBe('within');
+    expect(stuck({ ...base, minutesSinceActivity: 14 })).toBe('over-but-active');
+    expect(stuck(base)).toBe('over');
+    expect(stuck({ ...base, minutesInState: 90 })).toBe('over');
+    expect(stuck({ ...base, minutesInState: 91 })).toBe('well-over');
+    expect(stuck({ ...base, state: 'watching-ci' })).toBe('waiting');
+    expect(stuck({ ...base, minutesInState: null })).toBe('unknown');
+    expect(stuck({ ...base, stageLimitMinutes: null })).toBe('unknown');
+    expect(stuck({ ...base, minutesSinceActivity: null })).toBe('unknown');
+    const builtRun = built(input({
+      runs: [run({
+        minutesInState: 61,
+        stageLimitMinutes: 60,
+        minutesSinceActivity: 15,
+      })],
+    })).runs[0];
+    expect(builtRun).toBeDefined();
+    expect(orchestratorRunStuck(builtRun)).toBe('over');
+    expect(ORCHESTRATOR_STOPPABLE_STATES).toEqual([
+      'dispatching',
+      'running',
+      'collecting',
+      'gating',
+      'brief-check',
+      'code-review',
+      'fixing',
+    ]);
+  });
+
+  it('prints waiting and never an over flag for a state outside the stoppable list', () => {
+    const rendered = renderOrchestratorSnapshot(built(input({
+      runs: [run({
+        state: 'watching-ci',
+        minutesInState: 10_000,
+        stageLimitMinutes: 60,
+        minutesSinceActivity: 10_000,
+      })],
+    })));
+
+    expect(rendered).toContain('flag=waiting');
+    expect(rendered).not.toContain('WELL-OVER');
+    expect(rendered).not.toContain('flag=OVER');
+
+    let getterRan = false;
+    const waiting = { state: 'watching-ci' };
+    Object.defineProperty(waiting, 'minutesInState', {
+      enumerable: true,
+      get: () => {
+        getterRan = true;
+        return 10_000;
+      },
+    });
+    expect(stuck(waiting)).toBe('waiting');
+    expect(getterRan).toBe(false);
+  });
+
+  it('renders the flag words and the word UNKNOWN the prompt names', () => {
+    const rendered = renderOrchestratorSnapshot(built(input({
+      runs: [
+        run({ minutesInState: 91, stageLimitMinutes: 60, minutesSinceActivity: 15 }),
+        run({ minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: 15 }),
+        run({ minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: 14 }),
+        run({ minutesInState: 60, stageLimitMinutes: 60, minutesSinceActivity: 15 }),
+        run({ state: 'watching-ci', minutesInState: 91, stageLimitMinutes: 60, minutesSinceActivity: 15 }),
+        run({ minutesInState: 61, stageLimitMinutes: 60, minutesSinceActivity: null }),
+        run({ minutesInState: null, stageLimitMinutes: 60, minutesSinceActivity: 1 }),
+      ],
+    })));
+
+    expect(rendered).toContain('flag=WELL-OVER');
+    expect(rendered).toMatch(/flag=OVER(?:\s|$)/);
+    expect(rendered).toContain('flag=OVER-but-active');
+    expect(rendered.split('\n').some((line) => line.endsWith(' flag='))).toBe(true);
+    expect(rendered).toContain('flag=waiting');
+    expect(rendered).toContain('flag=idle-unknown');
+    expect(rendered).toContain('flag=UNKNOWN');
+    expect(rendered).toContain('operations halt-since-minutes: UNKNOWN');
+  });
+
+  it('renders how many items were dropped', () => {
+    const rendered = renderOrchestratorSnapshot(built(input({
+      runs: [null, run({ runId: 'run-short' })],
+      units: [null, unit({ lane: 'not valid!' })],
+    })));
+
+    expect(rendered).toContain('dropped runs: 2');
+    expect(rendered).toContain('dropped units: 2');
+    expect(rendered).toContain('dropped: 4');
+  });
+
+  it('renders absent dropped counters as unknown rather than zero', () => {
+    const snapshot = built();
+    const legacy = { ...snapshot, droppedRuns: undefined, droppedUnits: undefined };
+    const rendered = renderOrchestratorSnapshot(legacy);
+
+    expect(rendered).toContain('dropped runs: unknown');
+    expect(rendered).toContain('dropped units: unknown');
+  });
+
+  it('caps the labels rendered for one pull request', () => {
+    const labels = Array.from({ length: ORCHESTRATOR_SNAPSHOT_LABELS_PER_PR_MAX + 3 }, (_, index) => `label-${index}`);
+    const snapshot = built(input({ openPrs: [pullRequest({ labels })] }));
+
+    expect(snapshot.openPrs[0]?.labels).toHaveLength(ORCHESTRATOR_SNAPSHOT_LABELS_PER_PR_MAX);
+    expect(snapshot.dropped).toBe(3);
+  });
+
+  it('reads a malformed operations field as unknown and counts it without refusing the snapshot', () => {
+    let getterRan = false;
+    const getterOps = operations();
+    Object.defineProperty(getterOps, 'dayState', {
+      enumerable: true,
+      get: () => {
+        getterRan = true;
+        return 'operator note';
+      },
+    });
+    const sparse: unknown[] = [];
+    sparse.length = 1;
+
+    const malformed = built(input({ ops: { haltSinceMinutes: -1 } as never }));
+    expect(malformed.ops?.haltSinceMinutes).toBeNull();
+    expect(malformed.dropped).toBe(1);
+
+    const getter = built(input({ ops: getterOps as never }));
+    expect(getter.ops?.dayState).toBeNull();
+    expect(getter.ops?.haltSinceMinutes).toBe(12);
+    expect(getter.dropped).toBe(1);
+    expect(getterRan).toBe(false);
+
+    const proxy = built(input({ ops: new Proxy(operations(), {}) as never }));
+    expect(proxy.ops).toBeNull();
+    expect(proxy.dropped).toBe(1);
+
+    const list = built(input({ ops: { queuedStarts: sparse } as never }));
+    expect(list.ops?.queuedStarts).toBeNull();
+    expect(list.dropped).toBe(1);
+
+    const primitive = built(input({ ops: 7 as never }));
+    expect(primitive.ops).toBeNull();
+    expect(primitive.dropped).toBe(1);
+
+    const array = built(input({ ops: [] as never }));
+    expect(array.ops).toBeNull();
+    expect(array.dropped).toBe(1);
+
+    const arrayLike = built(input({ ops: { queuedStarts: { 0: 'lane-a', length: 1 } } as never }));
+    expect(arrayLike.ops?.queuedStarts).toBeNull();
+    expect(arrayLike.dropped).toBe(1);
+
+    const oversizedText = built(input({ ops: operations({ dayState: 'x'.repeat(8 * 1024 + 1) }) as never }));
+    expect(oversizedText.ops?.dayState).toBeNull();
+    expect(oversizedText.dropped).toBe(1);
+
+    const polluted = operations();
+    Object.defineProperty(polluted, '__proto__', {
+      enumerable: true,
+      value: {},
+      configurable: true,
+    });
+    const pollution = built(input({ ops: polluted as never }));
+    expect(pollution.ops).toBeNull();
+    expect(pollution.dropped).toBe(1);
+
+    const nestedProxy = built(input({
+      ops: operations({ extra: { nested: new Proxy({}, {}) } }) as never,
+    }));
+    expect(nestedProxy.ops).toBeNull();
+    expect(nestedProxy.dropped).toBe(1);
+  });
+
+  it('keeps Unicode line separators out of one-line fields and the rendered day state', () => {
+    const separator = '\u2028';
+    const snapshot = built(input({
+      findings: [finding({ summary: `before${separator}after` })],
+      units: [unit({ title: `before${separator}after` })],
+      ops: operations({ dayState: `before${separator}after` }) as never,
+    }));
+    const rendered = renderOrchestratorSnapshot(snapshot);
+
+    expect(snapshot.findings[0]?.summary).toBeNull();
+    expect(snapshot.units[0]?.title).toBeNull();
+    expect(snapshot.ops?.dayState).toContain(separator);
+    expect(rendered).not.toContain(separator);
+  });
+
+  it('refuses an enormous caller list before reading any item', () => {
+    const enormous: unknown[] = [];
+    enormous.length = 65_537;
+
+    expect(build(input({ runs: enormous }))).toEqual({
+      ok: false,
+      reason: 'malformed-input',
+    });
+  });
+
+  it('reads a getter or Proxy in one optional fact as unknown without refusing its item', () => {
+    let getterRan = false;
+    const getterRun = run();
+    Object.defineProperty(getterRun, 'minutesInState', {
+      enumerable: true,
+      get: () => {
+        getterRan = true;
+        return 12;
+      },
+    });
+    const proxyUnit = unit({ title: new Proxy({ text: 'unit title' }, {}) });
+    const proxyFinding = finding({ summary: new Proxy({ text: 'finding summary' }, {}) });
+
+    const snapshot = built(input({
+      runs: [getterRun],
+      units: [proxyUnit],
+      findings: [proxyFinding],
+    }));
+
+    expect(getterRan).toBe(false);
+    expect(snapshot.runs[0]?.minutesInState).toBeNull();
+    expect(snapshot.units[0]?.title).toBeNull();
+    expect(snapshot.findings[0]?.summary).toBeNull();
+    expect(snapshot.dropped).toBe(3);
+  });
+
+  it('reads a getter or Proxy operations root as unknown without refusing the snapshot', () => {
+    let getterRan = false;
+    const withGetter = { ...input() };
+    Object.defineProperty(withGetter, 'ops', {
+      enumerable: true,
+      get: () => {
+        getterRan = true;
+        return operations();
+      },
+    });
+    const withProxy = { ...input(), ops: new Proxy(operations(), {}) };
+
+    const getter = built(withGetter);
+    expect(getter.ops).toBeNull();
+    expect(getter.dropped).toBe(1);
+    expect(getterRan).toBe(false);
+
+    const proxy = built(withProxy);
+    expect(proxy.ops).toBeNull();
+    expect(proxy.dropped).toBe(1);
   });
 });
