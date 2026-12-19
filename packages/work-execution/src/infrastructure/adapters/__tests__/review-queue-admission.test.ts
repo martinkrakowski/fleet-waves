@@ -101,6 +101,10 @@ function reservation(attemptId: string): CapacityReservationRecord {
   };
 }
 
+function runIdFor(index: number): string {
+  return 'run-01JB00000000000000000000' + String(index).padStart(2, '0');
+}
+
 interface HarnessOptions {
   readonly reviewSeatCount?: number;
   readonly reviewQueueDepthOverride?: number;
@@ -148,15 +152,21 @@ function makeHarness(options: HarnessOptions = {}) {
       : { reviewQueueDepthOverride: options.reviewQueueDepthOverride }),
   });
 
-  /** One active run holding a reservation, with the journal moved to `state`. */
-  const addRunIn = async (index: number, state: LaneRunStateValue) => {
+  /** One active run moved to `state`; only the leaked-slot shape holds a reservation. */
+  const addRunIn = async (
+    index: number,
+    state: LaneRunStateValue,
+    options: { readonly held?: boolean } = {},
+  ) => {
     const suffix = String(index).padStart(2, '0');
-    const runId = 'run-01JB00000000000000000000' + suffix;
+    const runId = runIdFor(index);
     const attemptId = 'attempt-queued-' + String(index);
     const orderId = 'wo-queued-' + String(index);
     workOrders.set(orderId, workOrder(orderId));
     expect((await runRepo.create(runRecord(runId, [attemptId], orderId))).outcome).toBe('saved');
-    await executionJournal.saveCapacityReservation(reservation(attemptId));
+    if (options.held === true) {
+      await executionJournal.saveCapacityReservation(reservation(attemptId));
+    }
     const appended = await runJournal.append(laneRunConductEntry('01JB00000000000000000000' + suffix, runId, state, NOW));
     expect(appended.outcome).toBe('appended');
   };
@@ -187,8 +197,11 @@ describe('reviewQueueCap', () => {
   it('admits at or below the threshold and defers above it', () => {
     expect(reviewQueueCap(6, 2, undefined)).toBe('admit');
     expect(reviewQueueCap(7, 2, undefined)).toBe('defer');
-    expect(reviewQueueCap(0, 0, undefined)).toBe('admit');
-    expect(reviewQueueCap(1, 0, undefined)).toBe('defer');
+  });
+
+  it('treats zero review seats as uncapped', () => {
+    expect(reviewQueueCap(1, 0, undefined)).toBe('admit');
+    expect(reviewQueueCap(99, 0, undefined)).toBe('admit');
   });
 
   it('prefers the override to seats times 3', () => {
@@ -204,12 +217,17 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
 
     const result = await harness.adapter.reserveFirst(firstStart());
 
-    expect(result.outcome).toBe('no-capacity');
-    expect(result).not.toHaveProperty('reason');
+    expect(result).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: {
+        runIds: Array.from({ length: 7 }, (_value, index) => runIdFor(index + 1)),
+        attemptIds: [],
+      },
+    });
     expect(harness.reserveCalls).toHaveLength(0);
     const held = await harness.executionJournal.listActiveReservations();
     expect(held.some((entry) => entry.attemptId === 'attempt-new-1')).toBe(false);
-    expect(held).toHaveLength(7);
+    expect(held).toHaveLength(0);
     expect(await harness.runRepo.list()).toHaveLength(7);
   });
 
@@ -223,22 +241,65 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
     expect(harness.reserveCalls).toHaveLength(1);
   });
 
-  it('counts only non-parked runs in a review state, and caps nothing without a seat count', async () => {
-    const capped = makeHarness({ reviewSeatCount: 1 });
-    await capped.addRunIn(1, 'brief-check');
-    await capped.addRunIn(2, 'code-review');
-    await capped.addRunIn(3, 'running');
-    await capped.addRunIn(4, 'parked');
-    await capped.addRunIn(5, 'fixing');
-    await capped.addRunIn(6, 'code-review');
-    // Three runs are in review: depth 3 equals the threshold of 3.
-    expect((await capped.adapter.reserveFirst(firstStart())).outcome).toBe('reserved');
+  it('treats zero review seats as uncapped', async () => {
+    const harness = makeHarness({ reviewSeatCount: 0 });
+    await fillReviews(harness, 9);
 
-    const over = makeHarness({ reviewSeatCount: 1 });
-    await fillReviews(over, 4);
-    await over.addRunIn(5, 'parked');
-    expect((await over.adapter.reserveFirst(firstStart())).outcome).toBe('no-capacity');
+    const result = await harness.adapter.reserveFirst(firstStart());
 
+    expect(result.outcome).toBe('reserved');
+    expect(harness.reserveCalls).toHaveLength(1);
+  });
+
+  it('admits with zero review seats even when a numeric override is present', async () => {
+    const harness = makeHarness({ reviewSeatCount: 0, reviewQueueDepthOverride: 0 });
+    await fillReviews(harness, 3);
+
+    const result = await harness.adapter.reserveFirst(firstStart());
+
+    expect(result.outcome).toBe('reserved');
+    expect(harness.reserveCalls).toHaveLength(1);
+  });
+
+  it('counts reservation-less review runs and skips parked runs', async () => {
+    const reservationless = makeHarness({ reviewSeatCount: 1 });
+    await reservationless.addRunIn(1, 'brief-check');
+    await reservationless.addRunIn(2, 'code-review');
+    await reservationless.addRunIn(3, 'gating');
+    await reservationless.addRunIn(4, 'parked');
+    await reservationless.addRunIn(5, 'fixing');
+    await reservationless.addRunIn(6, 'code-review');
+
+    const result = await reservationless.adapter.reserveFirst(firstStart());
+
+    expect(result).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: {
+        runIds: [runIdFor(1), runIdFor(2), runIdFor(3), runIdFor(6)],
+        attemptIds: [],
+      },
+    });
+    expect(reservationless.reserveCalls).toHaveLength(0);
+    expect(await reservationless.executionJournal.listActiveReservations()).toHaveLength(0);
+    expect(await reservationless.runRepo.list()).toHaveLength(6);
+
+    const leaked = makeHarness({ reviewSeatCount: 1 });
+    for (let index = 1; index <= 4; index += 1) {
+      await leaked.addRunIn(index, 'code-review', { held: true });
+    }
+
+    expect(await leaked.adapter.reserveFirst(firstStart())).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: {
+        runIds: [runIdFor(1), runIdFor(2), runIdFor(3), runIdFor(4)],
+        attemptIds: [],
+      },
+    });
+    expect(leaked.reserveCalls).toHaveLength(0);
+    expect(await leaked.executionJournal.listActiveReservations()).toHaveLength(4);
+  });
+
+  it('caps nothing without a seat count', async () => {
     const uncapped = makeHarness();
     await fillReviews(uncapped, 9);
     expect((await uncapped.adapter.reserveFirst(firstStart())).outcome).toBe('reserved');
@@ -299,6 +360,11 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
       nowIso: NOW,
     });
     expect(admitted).toEqual({ outcome: 'admitted' });
+  });
+
+  it('fails closed to defer on invalid input even with zero seats', () => {
+    expect(reviewQueueCap(-1, 0, undefined)).toBe('defer');
+    expect(reviewQueueCap(0, 0, -1)).toBe('defer');
   });
 
   it('fails closed to defer on a non-integer or negative depth', () => {
