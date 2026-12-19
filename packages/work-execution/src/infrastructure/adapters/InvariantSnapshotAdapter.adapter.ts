@@ -137,11 +137,15 @@ const KIB_PER_GIB = 1024 * 1024;
 
 /**
  * Reads how many host gate-slot lock files are currently held. The lock directory and slot count are
- * positional parameters only. The probe never opens a lock file for writing, never takes a slot, reads
- * only `/proc/locks` and lock-file inodes, and writes nothing.
+ * positional parameters only. An absent lock directory answers `held=0` (no slot mechanism to read);
+ * a directory that exists but cannot be searched, an unreadable `/proc/locks`, or a lock file whose
+ * inode cannot be read answers `held=unknown`, never `held=0` — an unreadable slot state is never an
+ * idle host. The probe never opens a lock file for writing, never takes a slot, reads only
+ * `/proc/locks` and lock-file inodes, and writes nothing.
  */
 const GATE_SLOT_SCRIPT = String.raw`dir=$1; n=$2
 if [ ! -d "$dir" ]; then echo 'held=0'; exit 0; fi
+if [ ! -x "$dir" ]; then echo 'held=unknown'; exit 0; fi
 if [ ! -r /proc/locks ]; then echo 'held=unknown'; exit 0; fi
 held=0; i=1
 while [ "$i" -le "$n" ]; do

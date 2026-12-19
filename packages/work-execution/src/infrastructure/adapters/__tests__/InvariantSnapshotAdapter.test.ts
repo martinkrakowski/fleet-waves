@@ -1,7 +1,15 @@
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { InvariantSnapshotAdapter, type InvariantSnapshotAdapterOptions } from '../InvariantSnapshotAdapter.adapter.js';
+import { LocalExecutor } from '../LocalExecutor.adapter.js';
+
+/** A chmod 0000 directory is still searchable by root, so the unsearchable-directory regression test runs as non-root only. */
+const itNonRoot = process.getuid?.() === 0 ? it.skip : it;
 
 const RUN_ID = 'c'.repeat(64);
 const NOW_MS = Date.parse('2026-12-02T12:00:00.000Z');
@@ -194,6 +202,33 @@ describe('InvariantSnapshotAdapter probes', () => {
     });
     expect((await read(adapter)).gatingStalls).toEqual([]);
     expect(gate.calls).toHaveLength(0);
+  });
+
+  itNonRoot('INV1S: a lock directory that exists but cannot be searched is unavailable, never held=0', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'inv1s-lock-dir-'));
+    const lockDir = join(base, 'locks');
+    mkdirSync(lockDir, { mode: 0o700 });
+    // A held slot whose state cannot be read: the lock directory exists but its entries cannot be searched.
+    writeFileSync(join(lockDir, 'fleet-v2-gate-slot.1'), '');
+    chmodSync(lockDir, 0o000);
+    try {
+      // Only the slot probe runs for real (through the production local executor); the listing stays empty.
+      const slots = new LocalExecutor();
+      const gate = new FakeExecutor((argv) => {
+        if (argv[3] === 'fleet-gate-slots') return slots.run(argv, { timeoutMs: 5_000, maxBufferBytes: 64 * 1024 });
+        if (argv[3] === 'fleet-gate-list') return ok('');
+        return null;
+      });
+      const { adapter } = build({
+        hostExecutors: { 'gate-1': gate },
+        readers: { gatingRuns: async () => gating(1) },
+        gateSlotLockDir: lockDir,
+      });
+      expect((await read(adapter)).gatingStalls).toEqual(UNAVAILABLE);
+    } finally {
+      chmodSync(lockDir, 0o700);
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it('is unavailable, never ok, when runs without a gate run id meet an unrelated job on their host', async () => {
