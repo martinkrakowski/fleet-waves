@@ -195,6 +195,7 @@ import {
   AcceptanceReceiptReadAdapter,
   AppendScorecardUseCase,
   CompareScorecardUseCase,
+  ReportSeatPassRatesUseCase,
   LaneScorecardFileAdapter,
   type GateFailingFileAdapter,
   type ListStalledRunsUseCase,
@@ -1257,6 +1258,7 @@ export interface FleetCliRuntime {
     readonly scorecard: LaneScorecardFileAdapter;
     readonly appendScorecard: AppendScorecardUseCase;
     readonly compareScorecard: CompareScorecardUseCase;
+    readonly reportSeatPassRates: ReportSeatPassRatesUseCase;
     /** SH8a: the shadow day-writer behind `cutover shadow record-day`; undefined without a durable state directory. */
     readonly recordShadowDay?: RecordShadowDayUseCase;
     /** AT1: the owner attestation writer behind `cutover shadow attest`; undefined without a durable state directory. */
@@ -2342,6 +2344,11 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     receipts: scorecardReceipts,
     scorecard,
   });
+  const reportSeatPassRates = new ReportSeatPassRatesUseCase({
+    runRepo: scorecardRunRepo,
+    runJournal: scorecardRunJournal,
+    attemptRepo: scorecardAttemptRepo,
+  });
   const compareScorecard = new CompareScorecardUseCase({
     scorecard,
     runRepo: scorecardRunRepo,
@@ -2600,6 +2607,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       scorecard,
       appendScorecard,
       compareScorecard,
+      reportSeatPassRates,
       preparePullRequestFeedbackFix,
       /** AR3c1: the shared process-tree termination adapter and live relaunch apply. */
       processTreeTermination: execution.processTreeTermination,

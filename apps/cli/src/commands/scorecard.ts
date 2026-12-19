@@ -10,6 +10,7 @@ import { CliUsageError, type CommandHandler, type Payload } from './payload.js';
 
 const APPEND_ALLOWED_KEYS: ReadonlySet<string> = new Set(['runId', 'nowIso']);
 const COMPARE_ALLOWED_KEYS: ReadonlySet<string> = new Set(['split', 'from', 'to', 'budgetMs']);
+const SEATS_ALLOWED_KEYS: ReadonlySet<string> = new Set(['minSample']);
 const INTEGER_TEXT = /^-?\d+$/;
 
 function rejectUnknownKeys(payload: Payload, subcommand: string, allowed: ReadonlySet<string>): void {
@@ -71,4 +72,16 @@ const compare: CommandHandler = async (payload, runtime) => {
   });
 };
 
-export const scorecardCommands: Readonly<Record<string, CommandHandler>> = { append, compare };
+/** Pass rates by seat and tier: a report for an operator's decision; nothing changes configuration. */
+const seats: CommandHandler = async (payload, runtime) => {
+  rejectUnknownKeys(payload, 'seats', SEATS_ALLOWED_KEYS);
+  const value = payload['minSample'];
+  if (value !== undefined && !(INTEGER_TEXT.test(String(value)) && Number(value) >= 1)) {
+    throw new CliUsageError('--min-sample requires a positive integer');
+  }
+  return await runtime.execution.reportSeatPassRates.reportSeatPassRates(
+    value === undefined ? {} : { minSample: Number(value) },
+  );
+};
+
+export const scorecardCommands: Readonly<Record<string, CommandHandler>> = { append, compare, seats };
