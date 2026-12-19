@@ -115,7 +115,11 @@ describe('OrchestratorSessionRepositoryAdapter', () => {
       revision: number;
       session: OrchestratorSessionRecord;
     }>;
-    expect(parsed).toEqual([{ revision: 1, session: session() }]);
+    // An observer with no topics is stored without those two keys (an older build reads the row).
+    const storedFields = Object.fromEntries(
+      Object.entries(session()).filter(([key]) => key !== 'role' && key !== 'topics'),
+    );
+    expect(parsed).toEqual([{ revision: 1, session: storedFields }]);
 
     const other = new OrchestratorSessionRepositoryAdapter({ stateDir: tempDir });
     expect(await other.get('orch-example-1')).toEqual({ revision: 1, session: session() });

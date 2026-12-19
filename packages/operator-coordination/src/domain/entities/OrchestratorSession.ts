@@ -19,6 +19,8 @@ import {
   ORCHESTRATOR_CLI_KINDS,
   ORCHESTRATOR_REQUEST_KINDS,
   ORCHESTRATOR_SESSION_MAX_SHADOWS_PER_PROJECT,
+  ORCHESTRATOR_SESSION_OPTIONAL_KEYS,
+  ORCHESTRATOR_SESSION_REQUIRED_KEYS,
   ORCHESTRATOR_SESSION_ROLES,
   ORCHESTRATOR_SESSION_SCOPES,
   ORCHESTRATOR_SESSION_STATUSES,
@@ -47,39 +49,12 @@ const MAX_VALID_DATE_MS = 8.64e15; // ECMAScript maximum valid date value
 const TOKEN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const RECORD_KEYS = new Set<string>([
-  'orchestratorId',
-  'cliKind',
-  'model',
-  'host',
-  'projects',
-  'claims',
-  'scopes',
-  'registeredByTokenId',
-  'startedAtIso',
-  'lastHeartbeatIso',
-  'leaseUntilIso',
-  'lastPolledRequestsAtIso',
-  'status',
-  'role',
-  'topics',
+  ...ORCHESTRATOR_SESSION_REQUIRED_KEYS,
+  ...ORCHESTRATOR_SESSION_OPTIONAL_KEYS,
 ]);
 
 /** The original record fields remain required; only `role` and `topics` may be absent. */
-const REQUIRED_RECORD_KEYS: readonly string[] = [
-  'orchestratorId',
-  'cliKind',
-  'model',
-  'host',
-  'projects',
-  'claims',
-  'scopes',
-  'registeredByTokenId',
-  'startedAtIso',
-  'lastHeartbeatIso',
-  'leaseUntilIso',
-  'lastPolledRequestsAtIso',
-  'status',
-];
+const REQUIRED_RECORD_KEYS: readonly string[] = ORCHESTRATOR_SESSION_REQUIRED_KEYS;
 
 export type OrchestratorSessionResult =
   | { readonly success: true; readonly value: OrchestratorSession }

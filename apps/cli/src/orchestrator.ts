@@ -27,6 +27,8 @@ import {
   ORCHESTRATOR_CLI_KINDS,
   ORCHESTRATOR_REQUEST_KINDS,
   ORCHESTRATOR_REQUEST_TARGET_KEY,
+  ORCHESTRATOR_SESSION_OPTIONAL_KEYS,
+  ORCHESTRATOR_SESSION_REQUIRED_KEYS,
   OrchestratorRequest,
   OrchestratorSession,
   OrchestratorSessionRevisionConflictError,
@@ -104,10 +106,10 @@ const SESSION_ARRAY_CAP = 64;
 const SESSION_STATUS_FLAG_VALUES: readonly string[] = ['active', 'retired'];
 const PENDING_FORMATS: readonly string[] = ['json', 'hook'];
 
-const SESSION_KEYS: readonly string[] = [
-  'orchestratorId', 'cliKind', 'model', 'host', 'projects', 'claims', 'scopes', 'registeredByTokenId',
-  'startedAtIso', 'lastHeartbeatIso', 'leaseUntilIso', 'lastPolledRequestsAtIso', 'status',
-];
+// One list of allowed keys, taken from the domain: the required keys, plus the optional ones
+// (`role`, `topics`) a record carries only when they are set.
+const SESSION_KEYS: readonly string[] = ORCHESTRATOR_SESSION_REQUIRED_KEYS;
+const SESSION_OPTIONAL_KEYS: readonly string[] = ORCHESTRATOR_SESSION_OPTIONAL_KEYS;
 const REQUEST_KEYS: readonly string[] = [
   'requestId', 'revision', 'kind', 'projectId', 'target', 'requestedBy', 'createdAtIso', 'expiresAtIso',
   'updatedAtIso', 'state', 'fence', 'claimCount', 'claim', 'deferredUntilIso', 'reason', 'linked',
@@ -159,13 +161,22 @@ function isRevision(value: unknown): value is number {
  */
 export function snapshotSessionRecord(value: unknown): OrchestratorSessionRecord | null {
   try {
-    const top = plainRecord(value, SESSION_KEYS);
+    const top = plainRecord(value, SESSION_KEYS, SESSION_OPTIONAL_KEYS);
     if (top === null) return null;
     const projects = denseCopy(top.projects, SESSION_ARRAY_CAP);
     const claims = denseCopy(top.claims, SESSION_ARRAY_CAP);
     const scopes = denseCopy(top.scopes, SESSION_ARRAY_CAP);
     if (projects === null || claims === null || scopes === null) return null;
-    const created = OrchestratorSession.create({ ...top, projects, claims, scopes });
+    // `topics` is an array too: copy it through the same bounded reader.
+    const topics = top.topics === undefined ? undefined : denseCopy(top.topics, SESSION_ARRAY_CAP);
+    if (topics === null) return null;
+    const created = OrchestratorSession.create({
+      ...top,
+      projects,
+      claims,
+      scopes,
+      ...(topics === undefined ? {} : { topics }),
+    });
     return created.success ? created.value.toRecord() : null;
   } catch {
     return null;

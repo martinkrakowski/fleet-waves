@@ -87,6 +87,25 @@ function copy(stored: StoredOrchestratorSession): StoredOrchestratorSession {
   };
 }
 
+/**
+ * The row written to `orchestrators.json`. A default role (`observer`) and an empty topic list are
+ * left out, so a row that sets neither stays readable by an older build; the reader stores
+ * `observer` and `[]` for an absent value. A primary, a shadow or a non-empty topic list is
+ * written, and an older build refuses such a row as invalid store data.
+ */
+function toStoredRow(stored: StoredOrchestratorSession): StoredOrchestratorSession {
+  const { session, revision } = copy(stored);
+  const { role, topics, ...rest } = session;
+  return {
+    revision,
+    session: {
+      ...rest,
+      ...(role !== undefined && role !== 'observer' ? { role } : {}),
+      ...(topics !== undefined && topics.length > 0 ? { topics } : {}),
+    },
+  };
+}
+
 function elementWiseEqual(
   left: readonly unknown[],
   right: readonly unknown[],
@@ -659,7 +678,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
             right.session.orchestratorId,
           ),
         )
-        .map(copy);
+        .map(toStoredRow);
       await writeJsonAtomically(target, list);
       try {
         const stat = await fs.stat(target);
@@ -760,7 +779,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
           .sort((left, right) =>
             left.session.orchestratorId.localeCompare(right.session.orchestratorId),
           )
-          .map(copy);
+          .map(toStoredRow);
         await writeJsonAtomically(target, list);
         try {
           const stat = await fs.stat(target);

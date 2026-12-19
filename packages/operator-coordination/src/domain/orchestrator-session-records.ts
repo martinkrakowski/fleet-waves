@@ -32,6 +32,19 @@ export const ORCHESTRATOR_SESSION_TOPICS = [
 ] as const;
 export type OrchestratorSessionTopic = (typeof ORCHESTRATOR_SESSION_TOPICS)[number];
 
+/** The keys every stored session record carries. */
+export const ORCHESTRATOR_SESSION_REQUIRED_KEYS = [
+  'orchestratorId', 'cliKind', 'model', 'host', 'projects', 'claims', 'scopes', 'registeredByTokenId',
+  'startedAtIso', 'lastHeartbeatIso', 'leaseUntilIso', 'lastPolledRequestsAtIso', 'status',
+] as const;
+
+/**
+ * The keys a stored session record may carry or leave out. They are written only when set (a role
+ * other than `observer`, a non-empty topic list), so a record without them reads the same in an
+ * older build. Every reader takes its allowed keys from these two lists.
+ */
+export const ORCHESTRATOR_SESSION_OPTIONAL_KEYS = ['role', 'topics'] as const;
+
 /** Maximum live shadows permitted per project. */
 export const ORCHESTRATOR_SESSION_MAX_SHADOWS_PER_PROJECT = 4;
 
