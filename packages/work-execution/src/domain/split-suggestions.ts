@@ -19,6 +19,8 @@ export type UnsplittableReason =
   | 'partition-rejected'
   /** A declared part id (`<unit>a`, `<unit>b`, `<unit>c`) is already the id of another unit. */
   | 'part-id-collision'
+  /** The bounded search for a partition reached its step limit: nobody has shown that none exists. */
+  | 'split-undecided'
   /** The unit is in flight: a split is never suggested for work that is running. */
   | 'active-unit';
 
@@ -58,6 +60,8 @@ const MAX_UNITS = 512;
 const MAX_PARTS = 3;
 const DEFAULT_MAX_OWNED_FILES = 3;
 const PARK_LOOP_THRESHOLD = 3;
+/** Search steps one unit's partition search may take before it reports `split-undecided`. */
+export const SPLIT_SEARCH_STEP_LIMIT = 20_000;
 
 const SPLIT_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 5,
@@ -80,15 +84,16 @@ interface SplitEnvelope {
   readonly maxOwnedFiles: number;
 }
 
-interface PathGroup {
+export interface PathGroup {
   readonly firstPath: string;
   readonly paths: readonly string[];
 }
 
-interface ChunkedPaths {
-  readonly kind: 'ok';
-  readonly parts: readonly (readonly string[])[];
-}
+/** One packing outcome: the parts, a proof that no partition into three parts exists, or the limit being reached. */
+export type PackResult =
+  | { readonly kind: 'ok'; readonly parts: readonly (readonly string[])[] }
+  | { readonly kind: 'impossible' }
+  | { readonly kind: 'undecided' };
 
 function readEnvelope(value: unknown): SplitEnvelope | null {
   const envelope = readPlainRecordWithOptionalKeys(value, ['units', 'parkCounts', 'limits'], []);
@@ -185,31 +190,101 @@ function groupOwnedPaths(paths: readonly string[]): readonly PathGroup[] {
     .sort((left, right) => compareUnitBytewise(left.firstPath, right.firstPath));
 }
 
-function chunkGroups(groups: readonly PathGroup[], maxOwnedFiles: number): ChunkedPaths | null {
-  for (const group of groups) {
-    if (group.paths.length > maxOwnedFiles) {
-      return null;
+/** The exact search for `groupSizes` (largest first) in `bins` non-empty bins of at most `cap`; null when there is none. */
+function searchBins(
+  sizes: readonly number[],
+  bins: number,
+  cap: number,
+  budget: { remaining: number },
+): number[] | 'budget' | null {
+  const loads = new Array<number>(bins).fill(0);
+  const assignment = new Array<number>(sizes.length).fill(-1);
+  const place = (index: number): 'found' | 'budget' | 'none' => {
+    if (index === sizes.length) {
+      return loads.every((load) => load > 0) ? 'found' : 'none';
     }
+    const tried = new Set<number>();
+    for (let bin = 0; bin < bins; bin += 1) {
+      const size = sizes[index] as number;
+      if (loads[bin] as number + size > cap || tried.has(loads[bin] as number)) {
+        continue;
+      }
+      tried.add(loads[bin] as number);
+      if (budget.remaining <= 0) {
+        return 'budget';
+      }
+      budget.remaining -= 1;
+      loads[bin] = (loads[bin] as number) + size;
+      assignment[index] = bin;
+      const outcome = place(index + 1);
+      if (outcome !== 'none') {
+        return outcome;
+      }
+      loads[bin] = (loads[bin] as number) - size;
+      assignment[index] = -1;
+    }
+    return 'none';
+  };
+  const outcome = place(0);
+  if (outcome === 'found') {
+    return assignment;
   }
+  return outcome === 'budget' ? 'budget' : null;
+}
 
-  const parts: string[][] = [];
-  let current: string[] = [];
-  for (const group of groups) {
-    if (current.length > 0 && current.length + group.paths.length > maxOwnedFiles) {
-      parts.push(current);
-      current = [];
-    }
-    current.push(...group.paths);
-    if (current.length === maxOwnedFiles) {
-      parts.push(current);
-      current = [];
+/**
+ * Packs whole stem groups into at most three parts of at most `maxOwnedFiles` paths each. The groups are taken
+ * largest first (ties by their first path, so the result never depends on input order). The fewest parts win,
+ * then the most even split (the smallest largest part); within one shape the first assignment of the search
+ * wins, which is first-fit decreasing. The search spends at most `stepLimit` steps in all: finding nothing
+ * inside the limit is `undecided`, never `impossible`. Pure and deterministic.
+ */
+export function packStemGroups(
+  groups: readonly PathGroup[],
+  maxOwnedFiles: number,
+  stepLimit: number = SPLIT_SEARCH_STEP_LIMIT,
+): PackResult {
+  const ordered = [...groups].sort(
+    (left, right) => right.paths.length - left.paths.length || compareUnitBytewise(left.firstPath, right.firstPath),
+  );
+  const sizes = ordered.map((group) => group.paths.length);
+  const total = sizes.reduce((sum, size) => sum + size, 0);
+  if (total <= maxOwnedFiles) {
+    return { kind: 'ok', parts: [ordered.flatMap((group) => group.paths)].map((part) => Object.freeze(part)) };
+  }
+  if (total > MAX_PARTS * maxOwnedFiles) {
+    return { kind: 'impossible' };
+  }
+  const budget = { remaining: stepLimit };
+  for (let bins = Math.max(2, Math.ceil(total / maxOwnedFiles)); bins <= MAX_PARTS; bins += 1) {
+    for (let cap = Math.ceil(total / bins); cap <= maxOwnedFiles; cap += 1) {
+      const found = searchBins(sizes, bins, cap, budget);
+      if (found === 'budget') {
+        return { kind: 'undecided' };
+      }
+      if (found !== null) {
+        const parts = Array.from({ length: bins }, () => [] as PathGroup[]);
+        found.forEach((bin, index) => parts[bin]?.push(ordered[index] as PathGroup));
+        const built = parts
+          .map((part) => [...part].sort((left, right) => compareUnitBytewise(left.firstPath, right.firstPath)))
+          .sort((left, right) => compareUnitBytewise(left[0]?.firstPath ?? '', right[0]?.firstPath ?? ''))
+          .map((part) => Object.freeze(part.flatMap((group) => group.paths)));
+        return { kind: 'ok', parts: built };
+      }
     }
   }
-  if (current.length > 0) {
-    parts.push(current);
-  }
+  return { kind: 'impossible' };
+}
 
-  return { kind: 'ok', parts: parts.map((part) => Object.freeze([...part])) };
+/** The unsplittable code of a packing that did not give two or three parts, or null when it did. */
+function packRefusal(packed: PackResult): UnsplittableReason | null {
+  if (packed.kind === 'impossible') {
+    return 'exceeds-sub-lane-cap';
+  }
+  if (packed.kind === 'undecided') {
+    return 'split-undecided';
+  }
+  return packed.parts.length < 2 ? 'fewer-than-two-parts' : null;
 }
 
 function splitReasons(unit: InventoryUnit, parkCount: number, maxOwnedFiles: number): readonly SplitReason[] {
@@ -299,39 +374,18 @@ export function suggestSplits(input: unknown, isProxy: IsProxy): SplitResult {
       }
 
       const groups = groupOwnedPaths(unit.ownedPaths);
-      const chunked = chunkGroups(groups, envelope.maxOwnedFiles);
-      if (chunked === null) {
-        unsplittable.push(
-          Object.freeze({
-            unitId: unit.id,
-            reasons,
-            unsplittable: 'stem-group-too-large' as const,
-          }),
-        );
+      if (groups.some((group) => group.paths.length > envelope.maxOwnedFiles)) {
+        unsplittable.push(Object.freeze({ unitId: unit.id, reasons, unsplittable: 'stem-group-too-large' as const }));
         continue;
       }
-      if (chunked.parts.length < 2) {
-        unsplittable.push(
-          Object.freeze({
-            unitId: unit.id,
-            reasons,
-            unsplittable: 'fewer-than-two-parts' as const,
-          }),
-        );
-        continue;
-      }
-      if (chunked.parts.length > MAX_PARTS) {
-        unsplittable.push(
-          Object.freeze({
-            unitId: unit.id,
-            reasons,
-            unsplittable: 'exceeds-sub-lane-cap' as const,
-          }),
-        );
+      const packed = packStemGroups(groups, envelope.maxOwnedFiles);
+      const refusal = packRefusal(packed);
+      if (packed.kind !== 'ok' || refusal !== null) {
+        unsplittable.push(Object.freeze({ unitId: unit.id, reasons, unsplittable: refusal as NonNullable<typeof refusal> }));
         continue;
       }
 
-      const parts = declaredParts(unit, chunked.parts);
+      const parts = declaredParts(unit, packed.parts);
       if (parts.some((part) => knownUnitIds.has(part.partId))) {
         unsplittable.push(Object.freeze({ unitId: unit.id, reasons, unsplittable: 'part-id-collision' as const }));
         continue;

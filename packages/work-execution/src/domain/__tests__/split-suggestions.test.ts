@@ -2,7 +2,7 @@ import { types } from 'node:util';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { planAutoSplit } from '../fan-out.js';
-import { suggestSplits } from '../split-suggestions.js';
+import { packStemGroups, suggestSplits } from '../split-suggestions.js';
 
 const partitionCheck = vi.hoisted(() => ({ calls: 0, reject: false }));
 
@@ -72,12 +72,12 @@ describe('suggestSplits', () => {
           parts: [
             {
               partId: 'unit1a',
-              ownedPaths: ['src/a.ts', 'src/b.ts', 'src/c.ts'],
+              ownedPaths: ['src/a.ts', 'src/b.ts'],
               landsAfter: [],
             },
             {
               partId: 'unit1b',
-              ownedPaths: ['src/d.ts'],
+              ownedPaths: ['src/c.ts', 'src/d.ts'],
               landsAfter: ['unit1a'],
             },
           ],
@@ -333,6 +333,81 @@ describe('suggestSplits', () => {
       { unitId: 'unit1', reasons: ['too-many-owned-files'], unsplittable: 'active-unit' },
     ]);
     expect(partitionCheck.calls).toBe(1);
+  });
+
+  // A stem group of `size` paths: files sharing one stem, so they always stay in one part.
+  const STEM_FILES = ['ts', 'tsx', 'js', 'mjs', 'test.ts', 'spec.ts', 'cjs', 'test.tsx', 'spec.tsx', 'json'];
+  const stemGroup = (name: string, size: number): string[] =>
+    STEM_FILES.slice(0, size).map((extension) => `src/${name}.${extension}`);
+  const groupsOf = (sizes: readonly number[]): string[] => sizes.flatMap((size, index) => stemGroup(`g${String(index).padStart(2, '0')}`, size));
+
+  it('finds a three-part split that next-fit packing misses (stem groups of 2, 2, 1, 2, 1, 1 with a limit of 3)', () => {
+    const result = suggestSplits(input([unit('unit1', groupsOf([2, 2, 1, 2, 1, 1]))], [], 3), types.isProxy);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.unsplittable).toEqual([]);
+    const [suggestion] = result.suggestions;
+    expect(suggestion?.parts).toHaveLength(3);
+    expect(suggestion?.parts.map((part) => part.ownedPaths.length)).toEqual([3, 3, 3]);
+    expect(partitionCheck.calls).toBe(1);
+  });
+
+  it('finds a split only the exact search reaches, and keeps every stem group whole', () => {
+    // First-fit decreasing strands the last 2-group here; a perfect 10 / 10 / 10 packing exists.
+    const sizes = [6, 6, 2, 3, 4, 2, 2, 3, 2];
+    const result = suggestSplits(input([unit('unit1', groupsOf(sizes))], [], 10), types.isProxy);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.suggestions).toHaveLength(1);
+    const parts = result.suggestions[0]?.parts ?? [];
+    expect(parts.map((part) => part.ownedPaths.length)).toEqual([10, 10, 10].slice(0, parts.length));
+    // No stem group is split across parts.
+    for (const part of parts) {
+      const stems = new Set(part.ownedPaths.map((path) => path.slice(0, 'src/gNN'.length)));
+      for (const stem of stems) {
+        const everywhere = parts.filter((other) => other.ownedPaths.some((path) => path.startsWith(stem)));
+        expect(everywhere).toHaveLength(1);
+      }
+    }
+  });
+
+  it('proves a split impossible and says exceeds-sub-lane-cap only then', () => {
+    // Four stem groups of 2 with a limit of 3: each part holds at most one of them.
+    const result = suggestSplits(input([unit('unit1', groupsOf([2, 2, 2, 2]))], [], 3), types.isProxy);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.suggestions).toEqual([]);
+    expect(result.unsplittable).toEqual([
+      { unitId: 'unit1', reasons: ['too-many-owned-files'], unsplittable: 'exceeds-sub-lane-cap' },
+    ]);
+    expect(partitionCheck.calls).toBe(0);
+  });
+
+  it('prefers the fewest parts, then the most even split', () => {
+    // Six paths in groups of 2, 2, 1, 1 with a limit of 4: two parts of 3 (not 4 and 2, not three parts).
+    const result = suggestSplits(input([unit('unit1', groupsOf([2, 2, 1, 1]))], [], 4), types.isProxy);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const parts = result.suggestions[0]?.parts ?? [];
+    expect(parts.map((part) => part.ownedPaths.length)).toEqual([3, 3]);
+  });
+
+  it('reports split-undecided, never a claim that none exists, when the search step limit is reached', () => {
+    const groups = [6, 6, 2, 3, 4, 2, 2, 3, 2].map((size, index) => {
+      const paths = stemGroup(`g${index}`, size);
+      return { firstPath: paths[0] as string, paths };
+    });
+    expect(packStemGroups(groups, 10, 1)).toEqual({ kind: 'undecided' });
+    expect(packStemGroups(groups, 10).kind).toBe('ok');
+    expect(packStemGroups([{ firstPath: 'a', paths: ['a', 'b'] }, { firstPath: 'c', paths: ['c', 'd'] }, { firstPath: 'e', paths: ['e', 'f'] }, { firstPath: 'g', paths: ['g', 'h'] }], 3, 1_000)).toEqual({ kind: 'impossible' });
+  });
+
+  it('gives the same result for a shuffled input', () => {
+    const paths = groupsOf([2, 2, 1, 2, 1, 1]);
+    const shuffled = [...paths].reverse().sort((left, right) => (left.length * 7 + left.charCodeAt(5)) - (right.length * 7 + right.charCodeAt(5)));
+    const straight = suggestSplits(input([unit('unit1', paths)], [], 3), types.isProxy);
+    const mixed = suggestSplits(input([unit('unit1', shuffled)], [], 3), types.isProxy);
+    expect(mixed).toEqual(straight);
   });
 
   it('refuses a Proxy nested inside a unit without running its traps', () => {
