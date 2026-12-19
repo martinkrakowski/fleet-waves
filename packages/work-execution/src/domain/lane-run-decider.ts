@@ -642,6 +642,13 @@ export interface LaneRunFacts {
     /** U6: the forge's base branch of the open PR; absent reads as unknown (a carry never qualifies on it). */
     readonly baseRef?: string;
     readonly containsLaneHead: boolean;
+    /**
+     * REM-MERGEDRUN: the forge confirmed by a read of this PR, at the run's own branch and base, that it merged.
+     * Only the pass's confirmed-merge read sets it; absent reads as unconfirmed.
+     */
+    readonly mergedConfirmed?: boolean;
+    /** With `mergedConfirmed`: whether the merged PR carries the newest collected head (the nearest attempt with artifacts). */
+    readonly carry?: 'carried' | 'answered-false' | 'unavailable';
   } | null;
   /** The step whose latest result in this round at this head was a refusal (K1b). */
   readonly refusedStep: LaneRunKeyStep | null;
@@ -743,6 +750,34 @@ function laneRunSettledOpenPrDecision(record: LaneRunRecord, facts: LaneRunFacts
     return null;
   }
   return { kind: 'enter', to: 'watching-ci' };
+}
+
+const MERGED_CONFIRMED_STATES: readonly LaneRunStateValue[] = [
+  'dispatching', 'running', 'seat-failed', 'collecting', 'gating', 'brief-check', 'code-review', 'fixing', 'accepting',
+  'opening-pr', 'pushing', 'awaiting-premerge', 'watching-ci', 'merging', 'parked',
+];
+
+/**
+ * REM-MERGEDRUN: whether a confirmed merged PR may decide this run. Not under a halt, not for `ready` or a terminal
+ * state, not while an unread intent of another step is pending (it reconciles first, as under G3f; an unread gate
+ * intent therefore delays the rule until that gate answers), not while a started dispatch is unreconciled (G4j), and
+ * never for a park with an open owner question other than the owner-merge one. Total; never throws.
+ */
+function mergedConfirmedMayDecide(record: LaneRunRecord, facts: LaneRunFacts): boolean {
+  if (facts.halted || facts.pr === null || facts.pr.state !== 'merged' || facts.pr.mergedConfirmed !== true) {
+    return false;
+  }
+  if (!MERGED_CONFIRMED_STATES.includes(facts.state)) {
+    return false;
+  }
+  const pending = facts.pendingIntent;
+  if (pending !== null && pending.reconciliation === 'unread' && pending.step !== 'premerge' && pending.step !== 'merge-enqueue') {
+    return false;
+  }
+  if (facts.attempt !== null && facts.attempt.phase === 'prepared' && facts.attempt.dispatchResult === 'started') {
+    return false;
+  }
+  return !(record.parked !== null && record.parked.reason !== 'owner-merge' && record.parked.questionId !== null);
 }
 
 /**
@@ -1841,6 +1876,22 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     const mergedPr = laneRunMergedPrDecision(record, facts);
     if (mergedPr !== null) {
       return mergedPr;
+    }
+
+    // REM-MERGEDRUN: a PR the forge confirmed merged ends the run in any acting state. A live attempt is stopped
+    // first (the next pass decides again); then a merge carrying the newest collected head ends `merged`, any other
+    // merge parks for a person and an unreadable ancestry waits. A parked run is never parked again.
+    if (mergedConfirmedMayDecide(record, facts) && facts.pr !== null) {
+      const live = facts.attempt !== null && (facts.attempt.phase === 'dispatching' || facts.attempt.phase === 'running' || facts.attempt.phase === 'blocked');
+      if (live && facts.attempt !== null) {
+        return stopAct(facts.attempt, wait('stop-unconfirmed'));
+      }
+      if (facts.pr.carry === 'carried') {
+        return enter('merged');
+      }
+      if (facts.state !== 'parked') {
+        return facts.pr.carry === 'answered-false' ? park('ambiguous', 'merge') : WAIT_FACTS_INCONSISTENT;
+      }
     }
 
     // STOP1: a force stop abandons an unread gate intent in any state, halted or not: the
