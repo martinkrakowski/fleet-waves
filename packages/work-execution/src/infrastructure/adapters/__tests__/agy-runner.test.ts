@@ -1592,3 +1592,94 @@ describe('Hostile input handling', () => {
     );
   });
 });
+describe('Hostile input at every level', () => {
+  /** A Proxy whose every trap counts; none may run. */
+  function countingProxy(target: object, hits: string[]): object {
+    const handler: ProxyHandler<object> = {};
+    for (const trap of ['get', 'has', 'ownKeys', 'getOwnPropertyDescriptor', 'getPrototypeOf'] as const) {
+      (handler as Record<string, unknown>)[trap] = () => {
+        hits.push(trap);
+        return undefined;
+      };
+    }
+    return new Proxy(target, handler);
+  }
+
+  /** Defines an accessor that counts reads. */
+  function withAccessor<T extends object>(target: T, key: string, hits: string[]): T {
+    Object.defineProperty(target, key, {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        hits.push(key);
+        return 'x';
+      },
+    });
+    return target;
+  }
+
+  it('runs no trap or accessor at any level of a start request', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const hits: string[] = [];
+    const base = makeStartRequest();
+    const hostile: unknown[] = [
+      countingProxy({ ...base }, hits),
+      { ...base, requiredCapabilities: countingProxy({ ...requiredCapabilities }, hits) },
+      { ...base, requiredCapabilities: withAccessor({ ...requiredCapabilities }, 'filesystemScope', hits) },
+      { ...base, seatOverride: countingProxy({ model: 'm' }, hits) },
+      { ...base, seatOverride: withAccessor({ reason: 'r' }, 'model', hits) },
+      { ...base, modelAssignment: countingProxy({ model: 'm' }, hits) },
+      { ...base, modelAssignment: withAccessor({ model: 'm' }, 'agent', hits) },
+      withAccessor({ ...base }, 'worktreePath', hits),
+      { ...base, [Symbol('k')]: 1 },
+    ];
+    for (const request of hostile) {
+      const result = await adapter.startSession(request as StartRunnerSessionRequest);
+      expect(result.outcome).toBe('refused');
+    }
+    expect(hits).toEqual([]);
+    expect(spawns).toEqual([]);
+  });
+
+  it('runs no trap or accessor at any level of a session ref', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const hits: string[] = [];
+    const ref = { attemptId: 'att-1', sessionId: 's', worktreePath: '/lanes/att-1', runner: agyRecord() };
+    const make = (extra: object): unknown[] => [
+      countingProxy({ ...ref, ...extra }, hits),
+      { ...ref, ...extra, runner: countingProxy(agyRecord(), hits) },
+      { ...ref, ...extra, runner: withAccessor(agyRecord(), 'kind', hits) },
+      withAccessor({ ...ref, ...extra }, 'worktreePath', hits),
+      { ...ref, ...extra, [Symbol('k')]: 1 },
+    ];
+    for (const session of make({}) as RunnerSessionRef[]) {
+      expect(await adapter.inspectSession(session)).toEqual(expect.objectContaining({ runnerReachable: 'unknown' }));
+      expect(await adapter.inspectWorktreeRun(session as never)).toEqual(expect.objectContaining({ state: 'unknown' }));
+    }
+    for (const request of make({ gracePeriodSeconds: 1 })) {
+      expect(await adapter.stopSession(request as never)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+      expect(await adapter.abortWorktreeRun(request as never)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+    }
+    expect(hits).toEqual([]);
+    expect(spawns).toEqual([]);
+  });
+
+  it('refuses empty segments, control characters and a leading dash in a start or recorded path', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const bad = ['/lanes//att-1', '/lanes/./att-1', '/lanes/att-1/', '/lanes/att\u00071', '/lanes/att\u007f1', '-/lanes/att-1', 'lanes/att-1', ''];
+    for (const worktreePath of bad) {
+      const started = await adapter.startSession(makeStartRequest({ worktreePath }));
+      expect(started.outcome).toBe('refused');
+      const ref = { attemptId: 'att-1', sessionId: 's', worktreePath, runner: agyRecord() };
+      expect(await adapter.inspectSession(ref)).toEqual(expect.objectContaining({ runnerReachable: 'unknown' }));
+      expect(await adapter.inspectWorktreeRun(ref)).toEqual(expect.objectContaining({ state: 'unknown' }));
+    }
+    expect(spawns).toEqual([]);
+  });
+});
