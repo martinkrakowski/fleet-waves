@@ -67,34 +67,26 @@ export interface HostThrottleShadowRow {
   readonly signals: HostThrottleShadowSignals;
 }
 
-/** Which rows to read back. */
+/**
+ * Which rows to read back. A page holds the newest matching rows, newest first, and never splits
+ * the rows of one time: a group of rows with the same time that does not fit whole goes to the next
+ * page. To read on, ask again with `untilIso` set to the answer's `nextUntilIso`: the next page
+ * starts below that time. A row appended later with a time that was already passed belongs to the
+ * page that was passed and is not seen by the next one; rows that rotation has removed between two
+ * pages are gone by the journal's retention.
+ */
 export interface HostThrottleShadowQuery {
   /** Only rows recorded at or after this zoned ISO time. */
   readonly sinceIso?: string;
-  /**
-   * Only rows recorded at or before this zoned ISO time, so a replay can page backwards. With
-   * `skipAtUntil` the newest rows of exactly this time are left out too.
-   */
+  /** Only rows recorded before this zoned ISO time (exclusive). */
   readonly untilIso?: string;
-  /**
-   * How many of the newest rows recorded at exactly `untilIso` were already read: a page cursor that
-   * also orders within one time. Needs `untilIso`.
-   */
-  readonly skipAtUntil?: number;
   /** Only rows of this host. */
   readonly hostName?: string;
   /**
-   * Newest rows kept, 1 to 500; default 100. When more rows match, the answer says `truncated` and
-   * carries `next`: the same query with `untilIso` and `skipAtUntil` set to it reads the next older
-   * page, with no row skipped or repeated even when many rows share one time.
+   * Rows per page, 64 to 500; default 100. The minimum is eight hosts writing one row each per
+   * conductor pass: a group of rows of one time larger than `max` is refused (`group-too-large`).
    */
   readonly max?: number;
-}
-
-/** The cursor of the next older page of a cut list. */
-export interface HostThrottleShadowPageCursor {
-  readonly untilIso: string;
-  readonly skipAtUntil: number;
 }
 
 export type HostThrottleShadowAppendRefusalCode =
@@ -115,6 +107,7 @@ export type HostThrottleShadowReadRefusalCode =
   | 'store-too-large'
   | 'malformed-row'
   | 'unsafe-directory'
+  | 'group-too-large'
   | 'lock-timeout';
 
 export type HostThrottleShadowAppendResult =
@@ -124,11 +117,12 @@ export type HostThrottleShadowAppendResult =
 export type HostThrottleShadowListResult =
   | {
       readonly outcome: 'listed';
+      /** Newest first. */
       readonly rows: readonly HostThrottleShadowRow[];
-      /** True when older matching rows exist that were left out because of `max`. */
+      /** True when older matching rows exist that did not fit on this page. */
       readonly truncated: boolean;
-      /** Present exactly when `truncated`: the cursor of the next older page. */
-      readonly next?: HostThrottleShadowPageCursor;
+      /** Present exactly when `truncated`: the oldest time on this page, the next page's `untilIso`. */
+      readonly nextUntilIso?: string;
     }
   | { readonly outcome: 'unreadable'; readonly reasonCode: HostThrottleShadowReadRefusalCode };
 
@@ -142,6 +136,6 @@ export interface HostThrottleShadowJournalPort {
   append(row: HostThrottleShadowRow): Promise<HostThrottleShadowAppendResult>;
   /** The newest row of one host, for the replay and the status reader. */
   latestForHost(hostName: string): Promise<HostThrottleShadowLatestResult>;
-  /** The newest matching rows, oldest first. */
+  /** One page of the newest matching rows, newest first. */
   list(query: HostThrottleShadowQuery): Promise<HostThrottleShadowListResult>;
 }

@@ -80,7 +80,7 @@ describe('HostThrottleShadowJournalAdapter', () => {
     expect(latest.outcome === 'found' && latest.row.hostName).toBe('lane-a');
     expect(latest.outcome === 'found' && latest.row.signals.psiCpuSome10).toBe(1.5);
     expect(await journal.latestForHost('lane-b')).toEqual({ outcome: 'not-found' });
-    const listed = await journal.list({ max: 10 });
+    const listed = await journal.list({ max: 64 });
     expect(listed.outcome).toBe('listed');
     expect(listed.outcome === 'listed' && listed.rows).toHaveLength(1);
     expect(statSync(file).mode & 0o777).toBe(0o600);
@@ -170,12 +170,12 @@ describe('HostThrottleShadowJournalAdapter', () => {
     const latest = await bounded.latestForHost('lane-a');
     expect(latest.outcome).toBe('found');
     expect(latest.outcome === 'found' && latest.row.recordedAtIso).toBe('2026-12-19T10:00:03.000Z');
-    const listed = await bounded.list({ max: 10 });
+    const listed = await bounded.list({ max: 64 });
     expect(listed.outcome).toBe('listed');
     expect(listed.outcome === 'listed' && listed.rows.map((entry) => entry.recordedAtIso)).toEqual([
-      '2026-12-19T10:00:01.000Z',
-      '2026-12-19T10:00:02.000Z',
       '2026-12-19T10:00:03.000Z',
+      '2026-12-19T10:00:02.000Z',
+      '2026-12-19T10:00:01.000Z',
     ]);
   });
 
@@ -219,7 +219,7 @@ describe('HostThrottleShadowJournalAdapter', () => {
     expect(await journal.append(row())).toEqual({ outcome: 'appended' });
     mkdirSync(join(dir, 'host-throttle'), { recursive: true });
     writeFileSync(file, 'not json\n');
-    expect(await journal.list({ max: 10 })).toEqual({
+    expect(await journal.list({ max: 64 })).toEqual({
       outcome: 'unreadable',
       reasonCode: 'malformed-row',
     });
@@ -238,7 +238,7 @@ describe('HostThrottleShadowJournalAdapter', () => {
     const latest = await journal.latestForHost('lane-a');
     expect(latest.outcome).toBe('found');
     expect(latest.outcome === 'found' && latest.row.hostName).toBe('lane-a');
-    const listed = await journal.list({ max: 10 });
+    const listed = await journal.list({ max: 64 });
     expect(listed.outcome).toBe('listed');
     expect(listed.outcome === 'listed' && listed.rows).toHaveLength(1);
     expect(existsSync(join(dir, 'host-throttle'))).toBe(false);
@@ -252,7 +252,7 @@ describe('HostThrottleShadowJournalAdapter', () => {
     writeFileSync(`${file}.lock`, 'held');
     const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir, lockTimeoutMs: 50 });
     expect(await journal.append(row())).toEqual({ outcome: 'refused', reasonCode: 'lock-timeout' });
-    expect(await journal.list({ max: 10 })).toEqual({
+    expect(await journal.list({ max: 64 })).toEqual({
       outcome: 'unreadable',
       reasonCode: 'lock-timeout',
     });
@@ -273,19 +273,20 @@ describe('HostThrottleShadowJournalAdapter', () => {
     await journal.append(row({ recordedAtIso: '2026-12-19T10:00:00.000Z', hostName: 'lane-a' }));
     await journal.append(row({ recordedAtIso: '2026-12-19T11:00:00.000Z', hostName: 'lane-b' }));
     await journal.append(row({ recordedAtIso: '2026-12-19T12:00:00.000Z', hostName: 'lane-a' }));
-    const forHost = await journal.list({ hostName: 'lane-a', max: 10 });
+    const forHost = await journal.list({ hostName: 'lane-a', max: 64 });
     expect(forHost.outcome === 'listed' && forHost.rows.map((entry) => entry.recordedAtIso)).toEqual([
+      '2026-12-19T12:00:00.000Z',
       '2026-12-19T10:00:00.000Z',
-      '2026-12-19T12:00:00.000Z',
     ]);
-    const since = await journal.list({ sinceIso: '2026-12-19T11:00:00.000Z', max: 10 });
+    const since = await journal.list({ sinceIso: '2026-12-19T11:00:00.000Z', max: 64 });
     expect(since.outcome === 'listed' && since.rows.map((entry) => entry.recordedAtIso)).toEqual([
-      '2026-12-19T11:00:00.000Z',
       '2026-12-19T12:00:00.000Z',
+      '2026-12-19T11:00:00.000Z',
     ]);
-    const newest = await journal.list({ max: 1 });
-    expect(newest.outcome === 'listed' && newest.rows.map((entry) => entry.hostName)).toEqual([
-      'lane-a',
+    const until = await journal.list({ untilIso: '2026-12-19T12:00:00.000Z', max: 64 });
+    expect(until.outcome === 'listed' && until.rows.map((entry) => entry.recordedAtIso)).toEqual([
+      '2026-12-19T11:00:00.000Z',
+      '2026-12-19T10:00:00.000Z',
     ]);
   });
 
@@ -313,7 +314,7 @@ describe('HostThrottleShadowJournalAdapter', () => {
     });
     vi.restoreAllMocks();
     expect(readFileSync(file, 'utf8')).toBe(before);
-    const listed = await journal.list({ max: 10 });
+    const listed = await journal.list({ max: 64 });
     expect(listed.outcome).toBe('listed');
     expect(listed.outcome === 'listed' && listed.rows).toHaveLength(1);
   });
@@ -325,7 +326,7 @@ describe('HostThrottleShadowJournalAdapter', () => {
       outcome: 'refused',
       reasonCode: 'hostile-input',
     });
-    expect(await journal.list({ max: 0 } as never)).toEqual({
+    expect(await journal.list({ max: 63 } as never)).toEqual({
       outcome: 'unreadable',
       reasonCode: 'invalid-input',
     });
@@ -383,8 +384,8 @@ describe('HostThrottleShadowJournalAdapter', () => {
       const listed = await journal.list({ max: 100 });
       expect(listed.outcome).toBe('listed');
       const times = listed.outcome === 'listed' ? listed.rows.map((entry) => entry.recordedAtIso) : [];
-      expect(times[times.length - 1]).toBe(at(30));
-      expect([...times].sort()).toEqual(times);
+      expect(times[0]).toBe(at(30));
+      expect([...times].sort().reverse()).toEqual(times);
     });
 
     it('removes a generation beyond the cap only when a rotation worked, never before', async () => {
@@ -450,7 +451,7 @@ describe('HostThrottleShadowJournalAdapter', () => {
       symlinkSync(elsewhere, join(dir, 'host-throttle'));
       const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
       expect(await journal.append(row())).toEqual({ outcome: 'refused', reasonCode: 'unsafe-directory' });
-      expect(await journal.list({ max: 10 })).toEqual({ outcome: 'unreadable', reasonCode: 'unsafe-directory' });
+      expect(await journal.list({ max: 64 })).toEqual({ outcome: 'unreadable', reasonCode: 'unsafe-directory' });
       expect(await journal.latestForHost('lane-a')).toEqual({
         outcome: 'unreadable',
         reasonCode: 'unsafe-directory',
@@ -471,34 +472,70 @@ describe('HostThrottleShadowJournalAdapter', () => {
 
   it('a read of a journal that was never written creates nothing', async () => {
     const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
-    expect(await journal.list({ max: 10 })).toEqual({ outcome: 'listed', rows: [], truncated: false });
+    expect(await journal.list({ max: 64 })).toEqual({ outcome: 'listed', rows: [], truncated: false });
     expect(await journal.latestForHost('lane-a')).toEqual({ outcome: 'not-found' });
     expect(existsSync(join(dir, 'host-throttle'))).toBe(false);
   });
 
-  it('says when the list is cut and pages backwards with the cursor without losing or repeating a row', async () => {
+  const pageAt = (n: number) => `2026-12-19T10:${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}.000Z`;
+
+  it('pages newest first with nextUntilIso, and a row appended between two pages repeats and loses nothing', async () => {
     const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir });
-    const at = (n: number) => `2026-12-19T10:00:0${n}.000Z`;
-    for (let n = 1; n <= 7; n += 1) {
-      await journal.append(row({ recordedAtIso: at(n) }));
+    for (let n = 1; n <= 70; n += 1) {
+      await journal.append(row({ recordedAtIso: pageAt(n) }));
     }
-    const first = await journal.list({ max: 3 });
+    const first = await journal.list({ max: 64 });
+    expect(first.outcome).toBe('listed');
+    if (first.outcome !== 'listed') {
+      return;
+    }
+    expect(first.rows).toHaveLength(64);
+    expect(first.rows[0].recordedAtIso).toBe(pageAt(70));
+    expect(first.truncated).toBe(true);
+    expect(first.nextUntilIso).toBe(pageAt(7));
+    // Rows appended now with a time that was already passed belong to the passed page.
+    await journal.append(row({ recordedAtIso: pageAt(7) }));
+    await journal.append(row({ recordedAtIso: pageAt(40) }));
+    await journal.append(row({ recordedAtIso: pageAt(3), hostName: 'lane-z' }));
+    const second = await journal.list({ max: 64, untilIso: first.nextUntilIso });
+    expect(second.outcome === 'listed' && second.rows.map((entry) => entry.recordedAtIso)).toEqual(
+      [6, 5, 4, 3, 3, 2, 1].map(pageAt),
+    );
+    expect(second.outcome === 'listed' && second.truncated).toBe(false);
+    expect(second.outcome === 'listed' && second.nextUntilIso).toBeUndefined();
+  });
+
+  it('never splits the rows of one time across two pages', async () => {
+    const journal = new HostThrottleShadowJournalAdapter();
+    await journal.append(row({ recordedAtIso: pageAt(1) }));
+    for (const host of ['a', 'b', 'c', 'd']) {
+      await journal.append(row({ recordedAtIso: pageAt(2), hostName: `lane-${host}` }));
+    }
+    for (let n = 3; n <= 63; n += 1) {
+      await journal.append(row({ recordedAtIso: pageAt(n) }));
+    }
+    // 66 rows: the newest 64 end inside the four rows of time 2, so that group moves whole to the next page.
+    const first = await journal.list({ max: 64 });
+    expect(first.outcome === 'listed' && first.rows).toHaveLength(61);
+    expect(first.outcome === 'listed' && first.rows.some((entry) => entry.recordedAtIso === pageAt(2))).toBe(false);
     expect(first.outcome === 'listed' && first.truncated).toBe(true);
-    expect(first.outcome === 'listed' && first.rows.map((entry) => entry.recordedAtIso)).toEqual([at(5), at(6), at(7)]);
-    const seen: string[] = [];
-    let page = first;
-    while (page.outcome === 'listed') {
-      seen.unshift(...page.rows.map((entry) => entry.recordedAtIso));
-      if (!page.truncated) {
-        break;
-      }
-      expect(page.next).toBeDefined();
-      page = await journal.list({ max: 3, ...page.next });
+    expect(first.outcome === 'listed' && first.nextUntilIso).toBe(pageAt(3));
+    const second = await journal.list({ max: 64, untilIso: pageAt(3) });
+    expect(second.outcome === 'listed' && second.rows.map((entry) => entry.recordedAtIso)).toEqual(
+      [2, 2, 2, 2, 1].map(pageAt),
+    );
+    expect(second.outcome === 'listed' && second.truncated).toBe(false);
+  });
+
+  it('refuses a group of one time larger than the page, and a page smaller than 64', async () => {
+    const journal = new HostThrottleShadowJournalAdapter();
+    for (let n = 0; n < 65; n += 1) {
+      await journal.append(row({ recordedAtIso: pageAt(5), hostName: `lane-${n}` }));
     }
-    expect(seen).toEqual([1, 2, 3, 4, 5, 6, 7].map(at));
-    const exact = await journal.list({ max: 7 });
-    expect(exact.outcome === 'listed' && exact.truncated).toBe(false);
-    expect(exact.outcome === 'listed' && exact.next).toBeUndefined();
+    expect(await journal.list({ max: 64 })).toEqual({ outcome: 'unreadable', reasonCode: 'group-too-large' });
+    expect(await journal.list({ max: 500 })).toMatchObject({ outcome: 'listed', truncated: false });
+    expect(await journal.list({ max: 63 } as never)).toEqual({ outcome: 'unreadable', reasonCode: 'invalid-input' });
+    expect(await journal.list({ max: 1 } as never)).toEqual({ outcome: 'unreadable', reasonCode: 'invalid-input' });
     expect(await journal.list({ untilIso: '2026-12-19T09:00:00' } as never)).toEqual({
       outcome: 'unreadable',
       reasonCode: 'invalid-input',
@@ -507,25 +544,6 @@ describe('HostThrottleShadowJournalAdapter', () => {
       outcome: 'unreadable',
       reasonCode: 'invalid-input',
     });
-  });
-
-  it('pages three rows of one time with a page of two without skipping or repeating one', async () => {
-    const journal = new HostThrottleShadowJournalAdapter();
-    const same = '2026-12-19T10:00:05.000Z';
-    for (const hostName of ['lane-a', 'lane-b', 'lane-c']) {
-      await journal.append(row({ recordedAtIso: same, hostName }));
-    }
-    await journal.append(row({ recordedAtIso: '2026-12-19T10:00:09.000Z', hostName: 'lane-d' }));
-    const seen: string[] = [];
-    let page = await journal.list({ max: 2 });
-    for (let guard = 0; guard < 10 && page.outcome === 'listed'; guard += 1) {
-      seen.unshift(...page.rows.map((entry) => entry.hostName));
-      if (!page.truncated) {
-        break;
-      }
-      page = await journal.list({ max: 2, ...page.next });
-    }
-    expect(seen).toEqual(['lane-a', 'lane-b', 'lane-c', 'lane-d']);
   });
 
   it('refuses a pressure average outside 0 to 100 and a reason code that contradicts the signals', async () => {
@@ -560,7 +578,7 @@ describe('HostThrottleShadowJournalAdapter', () => {
     ]) {
       const journal = new HostThrottleShadowJournalAdapter({ stateDir: dir, ...options });
       expect(await journal.append(row())).toEqual({ outcome: 'refused', reasonCode: 'invalid-input' });
-      expect(await journal.list({ max: 10 })).toEqual({ outcome: 'unreadable', reasonCode: 'invalid-input' });
+      expect(await journal.list({ max: 64 })).toEqual({ outcome: 'unreadable', reasonCode: 'invalid-input' });
       expect(await journal.latestForHost('lane-a')).toEqual({ outcome: 'unreadable', reasonCode: 'invalid-input' });
     }
     expect(existsSync(file)).toBe(false);

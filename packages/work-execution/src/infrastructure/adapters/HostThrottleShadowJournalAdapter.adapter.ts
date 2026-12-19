@@ -39,6 +39,7 @@ import { FileLockTimeoutError, withFileLock } from './file-store.js';
 export const HOST_THROTTLE_SHADOW_MAX_FILE_BYTES = 1_048_576;
 export const HOST_THROTTLE_SHADOW_MAX_GENERATIONS = 5;
 export const HOST_THROTTLE_SHADOW_LIST_DEFAULT_MAX = 100;
+export const HOST_THROTTLE_SHADOW_LIST_MIN = 64;
 export const HOST_THROTTLE_SHADOW_LIST_MAX = 500;
 
 const DIRECTORY_NAME = 'host-throttle';
@@ -83,8 +84,7 @@ const SIGNAL_KEYS: readonly string[] = [
   'gateHeldSlots',
 ];
 const REASON_CODES: readonly string[] = ['ok', 'sample-unavailable', 'facts-unavailable'];
-const QUERY_KEYS: readonly string[] = ['sinceIso', 'untilIso', 'skipAtUntil', 'hostName', 'max'];
-const MAX_SKIP_AT_UNTIL = 1_000_000;
+const QUERY_KEYS: readonly string[] = ['sinceIso', 'untilIso', 'hostName', 'max'];
 const HOST_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const PATH_SHAPE_PATTERN = /[/\\]|\.\./;
 const ROW_LIMITS: PlainDataLimits = {
@@ -280,7 +280,6 @@ function parseRow(value: unknown): HostThrottleShadowRow | null {
 interface ParsedQuery {
   readonly sinceIso: string | undefined;
   readonly untilIso: string | undefined;
-  readonly skipAtUntil: number;
   readonly hostName: string | undefined;
   readonly max: number;
 }
@@ -290,7 +289,7 @@ function parseQuery(value: unknown): ParsedQuery | null {
     return null;
   }
   const max = value.max === undefined ? HOST_THROTTLE_SHADOW_LIST_DEFAULT_MAX : value.max;
-  if (!isCount(max) || max < 1 || max > HOST_THROTTLE_SHADOW_LIST_MAX) {
+  if (!isCount(max) || max < HOST_THROTTLE_SHADOW_LIST_MIN || max > HOST_THROTTLE_SHADOW_LIST_MAX) {
     return null;
   }
   if (value.sinceIso !== undefined && !isZonedIsoDateTime(value.sinceIso)) {
@@ -299,17 +298,12 @@ function parseQuery(value: unknown): ParsedQuery | null {
   if (value.untilIso !== undefined && !isZonedIsoDateTime(value.untilIso)) {
     return null;
   }
-  const skip = value.skipAtUntil === undefined ? 0 : value.skipAtUntil;
-  if (!isCount(skip) || skip > MAX_SKIP_AT_UNTIL || (skip > 0 && value.untilIso === undefined)) {
-    return null;
-  }
   if (value.hostName !== undefined && !isHostName(value.hostName)) {
     return null;
   }
   return {
     sinceIso: value.sinceIso as string | undefined,
     untilIso: value.untilIso as string | undefined,
-    skipAtUntil: skip,
     hostName: value.hostName as string | undefined,
     max,
   };
@@ -355,49 +349,49 @@ function parseJournalText(bytes: Buffer): Parsed {
 }
 
 /**
- * The newest `max` matching rows, oldest first, and whether older matching rows were left out. A cut
- * page carries the cursor of the next older page: the time of its oldest row and how many of the
- * newest rows of that time are already behind it, so rows that share one time are paged one by one
- * and no row is skipped or repeated, whatever the page size.
+ * One page: the newest matching rows, newest first, whole groups of one time only. When more rows
+ * match than fit, the oldest group on the page is left out if rows of its time are cut off (it
+ * moves to the next page whole), and `nextUntilIso` is the oldest time on the page, so the next page
+ * starts below it. A group of one time larger than `max` is refused: it could never be paged.
  */
 function pageOf(rows: readonly HostThrottleShadowRow[], query: ParsedQuery): PageOf {
   const sinceMs = query.sinceIso === undefined ? Number.NEGATIVE_INFINITY : Date.parse(query.sinceIso);
   const untilMs = query.untilIso === undefined ? Number.POSITIVE_INFINITY : Date.parse(query.untilIso);
   const timeOf = (row: HostThrottleShadowRow): number => Date.parse(row.recordedAtIso);
-  const matched = rows.filter(
-    (row) =>
-      (query.hostName === undefined || row.hostName === query.hostName) &&
-      timeOf(row) >= sinceMs &&
-      timeOf(row) <= untilMs,
-  );
-  // The newest rows of exactly `untilIso` that an earlier page already returned.
-  let remaining = matched.length;
-  let skipped = 0;
-  while (skipped < query.skipAtUntil && remaining > 0 && timeOf(matched[remaining - 1]) === untilMs) {
-    remaining -= 1;
-    skipped += 1;
+  const matched = rows
+    .map((row, index) => ({ row, index, ms: timeOf(row) }))
+    .filter(
+      (entry) =>
+        (query.hostName === undefined || entry.row.hostName === query.hostName) &&
+        entry.ms >= sinceMs &&
+        entry.ms < untilMs,
+    )
+    .sort((left, right) => right.ms - left.ms || right.index - left.index);
+  if (matched.length <= query.max) {
+    return { outcome: 'ok', rows: matched.map((entry) => entry.row), truncated: false };
   }
-  const eligible = matched.slice(0, remaining);
-  if (eligible.length <= query.max) {
-    return { rows: eligible, truncated: false };
+  const cutMs = matched[query.max - 1].ms;
+  const cutsGroup = matched[query.max].ms === cutMs;
+  const kept = cutsGroup ? matched.filter((entry) => entry.ms > cutMs) : matched.slice(0, query.max);
+  if (kept.length === 0) {
+    return { outcome: 'group-too-large' };
   }
-  const page = eligible.slice(-query.max);
-  const oldestMs = timeOf(page[0]);
-  const sameTime = (row: HostThrottleShadowRow): boolean => timeOf(row) === oldestMs;
-  const groupSize = matched.filter(sameTime).length;
-  const olderInGroup = eligible.filter(sameTime).length - page.filter(sameTime).length;
   return {
-    rows: page,
+    outcome: 'ok',
+    rows: kept.map((entry) => entry.row),
     truncated: true,
-    next: { untilIso: page[0].recordedAtIso, skipAtUntil: groupSize - olderInGroup },
+    nextUntilIso: kept[kept.length - 1].row.recordedAtIso,
   };
 }
 
-interface PageOf {
-  readonly rows: readonly HostThrottleShadowRow[];
-  readonly truncated: boolean;
-  readonly next?: { readonly untilIso: string; readonly skipAtUntil: number };
-}
+type PageOf =
+  | {
+      readonly outcome: 'ok';
+      readonly rows: readonly HostThrottleShadowRow[];
+      readonly truncated: boolean;
+      readonly nextUntilIso?: string;
+    }
+  | { readonly outcome: 'group-too-large' };
 
 export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJournalPort {
   private readonly target: string | null;
@@ -498,7 +492,16 @@ export class HostThrottleShadowJournalAdapter implements HostThrottleShadowJourn
       if (!loaded.ok) {
         return { outcome: 'unreadable', reasonCode: loaded.reasonCode };
       }
-      return { outcome: 'listed', ...pageOf(loaded.state.rows, checked) };
+      const page = pageOf(loaded.state.rows, checked);
+      if (page.outcome === 'group-too-large') {
+        return { outcome: 'unreadable', reasonCode: 'group-too-large' };
+      }
+      return {
+        outcome: 'listed',
+        rows: page.rows,
+        truncated: page.truncated,
+        ...(page.nextUntilIso === undefined ? {} : { nextUntilIso: page.nextUntilIso }),
+      };
     } catch {
       return { outcome: 'unreadable', reasonCode: 'store-unreadable' };
     }
