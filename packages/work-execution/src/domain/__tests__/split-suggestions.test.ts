@@ -466,6 +466,45 @@ describe('suggestSplits', () => {
     }
   });
 
+  // Stem groups (sizes below) with a limit of 15 that the 20000-step search cannot decide, and a feasible one it
+  // finds a split for but cannot finish improving.
+  const UNDECIDED_SIZES = [2, 2, 2, 2, 2, 4, 2, 2, 2, 2, 4, 4, 2, 4, 4, 5];
+  const LIMITED_SIZES = [2, 2, 3, 3, 2, 2, 2, 4, 3, 4, 3, 5, 3, 5, 2];
+  const sizedGroups = (sizes: readonly number[]) =>
+    sizes.map((size, index) => {
+      const paths = stemGroup(`g${String(index).padStart(2, '0')}`, size);
+      return { firstPath: paths[0] as string, paths };
+    });
+
+  it('caps the caller step limit at the default and reads an unusable one as the default', () => {
+    for (const limit of [Number.POSITIVE_INFINITY, Number.NaN, 0, -1, 1.5, 1e9]) {
+      expect(packStemGroups(sizedGroups(UNDECIDED_SIZES), 15, limit)).toEqual({ kind: 'undecided' });
+    }
+    expect(packStemGroups(sizedGroups(UNDECIDED_SIZES), 15)).toEqual({ kind: 'undecided' });
+  });
+
+  it('reports split-undecided through suggestSplits when the search reaches its step limit before any split', () => {
+    const result = suggestSplits(input([unit('unit1', groupsOf(UNDECIDED_SIZES))], [], 15), types.isProxy);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.suggestions).toEqual([]);
+    expect(result.unsplittable).toEqual([
+      { unitId: 'unit1', reasons: ['too-many-owned-files'], unsplittable: 'split-undecided' },
+    ]);
+    expect(partitionCheck.calls).toBe(0);
+  });
+
+  it('passes searchLimitReached on to the suggestion only when the limit was reached after a split was found', () => {
+    const limited = suggestSplits(input([unit('unit1', groupsOf(LIMITED_SIZES))], [], 15), types.isProxy);
+    expect(limited.ok).toBe(true);
+    if (!limited.ok) return;
+    expect(limited.unsplittable).toEqual([]);
+    expect(limited.suggestions).toHaveLength(1);
+    expect(limited.suggestions[0]?.searchLimitReached).toBe(true);
+    const ordinary = suggestSplits(input([unit('unit1', groupsOf([2, 2, 1, 2, 1, 1]))], [], 3), types.isProxy);
+    expect(ordinary.ok && ordinary.suggestions[0] !== undefined && 'searchLimitReached' in ordinary.suggestions[0]).toBe(false);
+  });
+
   it('refuses a Proxy nested inside a unit without running its traps', () => {
     let trapCalls = 0;
     const nestedPaths = new Proxy(['src/a.ts', 'src/b.ts'], {

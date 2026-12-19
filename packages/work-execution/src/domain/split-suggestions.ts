@@ -282,7 +282,7 @@ function searchBins(
  * largest first (ties by their first path, so the result never depends on input order). The fewest parts win.
  * For that number of parts the split is the most even one, defined as the smallest sorted part-size vector
  * compared as a whole (the largest part first, then the second, then the third); among splits with the same sorted part sizes the first one found in the
- * fixed search order wins, and the result is the same for every order of the input. The search spends at most `stepLimit` steps in all. When the limit is
+ * fixed search order wins, and the result is the same for every order of the input. The search spends at most `stepLimit` steps in all, capped at `SPLIT_SEARCH_STEP_LIMIT`; a `stepLimit` that is not an integer of at least 1 means the default. When the limit is
  * reached before any split was found the result is `undecided`, never `impossible`; when it is reached after a
  * valid split was found, that best split so far is returned with `searchLimitReached: true` (it is valid, but
  * not proved the most even). Pure and deterministic.
@@ -302,7 +302,11 @@ export function packStemGroups(
   if (total > MAX_PARTS * maxOwnedFiles) {
     return { kind: 'impossible' };
   }
-  const budget = { remaining: stepLimit };
+  // The caller may lower the limit, never raise it: a value that is not an integer of at least 1 (NaN, Infinity,
+  // 0, a negative or a fraction) reads as the default.
+  const effectiveLimit =
+    Number.isSafeInteger(stepLimit) && stepLimit >= 1 ? Math.min(stepLimit, SPLIT_SEARCH_STEP_LIMIT) : SPLIT_SEARCH_STEP_LIMIT;
+  const budget = { remaining: effectiveLimit };
   for (let bins = Math.max(2, Math.ceil(total / maxOwnedFiles)); bins <= MAX_PARTS; bins += 1) {
     for (let cap = Math.ceil(total / bins); cap <= maxOwnedFiles; cap += 1) {
       const { best, budgetHit } = searchBins(ordered, bins, cap, budget);
