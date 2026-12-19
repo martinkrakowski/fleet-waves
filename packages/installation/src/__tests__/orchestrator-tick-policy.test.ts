@@ -1,0 +1,329 @@
+import { describe, expect, it } from 'vitest';
+
+import { canonicalConductorJson, conductorRevision } from '../conductor-revision.js';
+import { parseInstallation } from '../parse.js';
+import { DEFAULT_CONDUCTOR_POLICY, resolveConductorPolicy } from '../policy.js';
+
+const TICK_PATH = 'policy.conductor.orchestratorTick';
+
+const validV2 = {
+  schemaVersion: 2,
+  hosts: {
+    'lane-host': {
+      transport: 'local',
+      worktreeRoot: '/srv/fleet/worktrees',
+      roles: ['orchestrator', 'lane-runner'],
+      runner: {
+        kind: 'opencode',
+        port: 46000,
+      },
+    },
+    'agy-host': {
+      transport: 'ssh',
+      sshAlias: 'agy-host',
+      worktreeRoot: '/srv/fleet/agy-worktrees',
+      roles: ['lane-runner'],
+      runner: {
+        kind: 'agy',
+        port: 46001,
+        agyMode: 'edit-only',
+      },
+    },
+    'verifier-host': {
+      transport: 'local',
+      worktreeRoot: '/srv/fleet/verifier-worktrees',
+      roles: ['verifier'],
+    },
+  },
+  tools: ['opencode', 'agy'],
+  seats: [
+    {
+      id: 'seat-a',
+      tool: 'opencode',
+      model: 'example-provider/model-a',
+      roles: ['implementer'],
+      costClass: 'plan-quota',
+    },
+    {
+      id: 'seat-b',
+      tool: 'agy',
+      model: 'example-provider/model-b',
+      roles: ['implementer'],
+      costClass: 'plan-quota',
+    },
+    {
+      id: 'seat-c',
+      tool: 'opencode',
+      model: 'example-provider/model-c',
+      roles: ['implementer'],
+      costClass: 'plan-quota',
+    },
+    {
+      id: 'seat-d',
+      tool: 'agy',
+      model: 'example-provider/model-d',
+      roles: ['implementer'],
+      costClass: 'plan-quota',
+    },
+  ],
+  chains: { implementer: [{ seatId: 'seat-a' }] },
+  policy: { conductor: { enabled: true } },
+  shelf: { provider: 'local' },
+  forge: { mode: 'github', owner: 'example-owner', repo: 'example-repo' },
+};
+
+const defaultTick = {
+  mode: 'off',
+  actEnabled: false,
+  effectiveMode: 'off',
+  everyPasses: 10,
+  chain: [],
+  caps: {
+    dispatch: 4,
+    stop: 3,
+    resume: 3,
+    close: 3,
+    ack: 20,
+    escalate: 3,
+  },
+  timeoutMinutes: 20,
+  keepDays: 7,
+  scratch: {},
+};
+
+function withTick(tick: unknown): unknown {
+  return {
+    ...validV2,
+    policy: {
+      ...validV2.policy,
+      conductor: {
+        enabled: true,
+        orchestratorTick: tick,
+      },
+    },
+  };
+}
+
+function parseErrors(tick: unknown): readonly string[] {
+  const result = parseInstallation(withTick(tick));
+  expect(result.ok).toBe(false);
+  if (result.ok) {
+    throw new Error('the tick fixture must be refused');
+  }
+  return result.errors;
+}
+
+function resolveTick(tick: unknown) {
+  const result = parseInstallation(withTick(tick));
+  expect(result.ok).toBe(true);
+  if (!result.ok) {
+    throw new Error('the tick fixture must parse');
+  }
+  return resolveConductorPolicy(result.installation.policy).orchestratorTick;
+}
+
+describe('policy.conductor.orchestratorTick', () => {
+  it('defaults to mode off with act not enabled', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.orchestratorTick).toEqual(defaultTick);
+    expect(resolveConductorPolicy(undefined).orchestratorTick).toEqual(defaultTick);
+    expect(resolveTick({})).toEqual(defaultTick);
+    expect(resolveTick({ mode: 'off', actEnabled: false })).toEqual(defaultTick);
+  });
+
+  it('resolves act only when mode is act and actEnabled is true', () => {
+    expect(resolveTick({ mode: 'act', chain: ['seat-a'] }).effectiveMode).toBe('shadow');
+    expect(
+      resolveTick({ mode: 'act', actEnabled: true, chain: ['seat-a'] }).effectiveMode,
+    ).toBe('act');
+    expect(resolveTick({ mode: 'shadow', chain: ['seat-a'] }).effectiveMode).toBe('shadow');
+    expect(resolveTick({ mode: 'shadow', actEnabled: true, chain: ['seat-a'] }).effectiveMode).toBe(
+      'shadow',
+    );
+    expect(resolveTick({ mode: 'off', actEnabled: true }).effectiveMode).toBe('off');
+  });
+
+  it('refuses an unknown key, a wrong type and an out-of-range number in the block', () => {
+    expect(parseErrors({ unknown: true })).toEqual([`${TICK_PATH}: unknown key`]);
+    expect(parseErrors({ mode: 'live' })).toEqual([
+      `${TICK_PATH}.mode: must be one of off, shadow, act`,
+    ]);
+    expect(parseErrors({ actEnabled: 'yes' })).toEqual([
+      `${TICK_PATH}.actEnabled: must be a boolean`,
+    ]);
+    expect(parseErrors({ everyPasses: 1.5 })).toEqual([
+      `${TICK_PATH}.everyPasses: must be an integer 1..1000`,
+    ]);
+    expect(parseErrors({ caps: { unknown: 1 } })).toEqual([
+      `${TICK_PATH}.caps: unknown key`,
+    ]);
+    expect(parseErrors({ scratch: { unknown: {} } })).toEqual([
+      `${TICK_PATH}.scratch: unknown key`,
+    ]);
+    expect(
+      parseErrors({ scratch: { opencode: { host: 'lane-host', cloneDir: '/srv/clone', extra: true } } }),
+    ).toEqual([`${TICK_PATH}.scratch.opencode: unknown key`]);
+  });
+
+  it('refuses a chain id that is not an installation seat', () => {
+    expect(parseErrors({ chain: ['missing-seat'] })).toEqual([
+      `${TICK_PATH}.chain: unknown seat id`,
+    ]);
+    expect(parseErrors({ chain: ['seat-a', 'seat-a'] })).toEqual([
+      `${TICK_PATH}.chain: duplicate seat id`,
+    ]);
+    expect(parseErrors({ mode: 'shadow' })).toEqual([
+      `${TICK_PATH}.chain: must not be empty unless mode is off`,
+    ]);
+    expect(parseErrors({ chain: ['seat-a', 'seat-b', 'seat-c', 'seat-d', 'seat-a'] })).toEqual([
+      `${TICK_PATH}.chain: must contain at most 4 seat ids`,
+    ]);
+  });
+
+  it('refuses caps above their per-tick upper bounds', () => {
+    const cases = [
+      ['dispatch', 5],
+      ['stop', 4],
+      ['resume', 4],
+      ['close', 4],
+      ['ack', 21],
+      ['escalate', 4],
+    ] as const;
+    for (const [name, value] of cases) {
+      expect(parseErrors({ caps: { [name]: value } })).toEqual([
+        `${TICK_PATH}.caps.${name}: must be an integer 0..${value - 1}`,
+      ]);
+    }
+    expect(parseErrors({ caps: { dispatch: -1 } })).toEqual([
+      `${TICK_PATH}.caps.dispatch: must be an integer 0..4`,
+    ]);
+    expect(parseErrors({ caps: { dispatch: 1.5 } })).toEqual([
+      `${TICK_PATH}.caps.dispatch: must be an integer 0..4`,
+    ]);
+  });
+
+  it('refuses a scratch entry whose host is not a lane-runner host of that runner kind or whose clone path is unusable', () => {
+    const hostError = `${TICK_PATH}.scratch.opencode.host: must name a lane-runner host with runner kind "opencode"`;
+    const cloneError = `${TICK_PATH}.scratch.opencode.cloneDir: must be an absolute normalised path (not /) with no empty, "." or ".." segment and at most 512 characters`;
+    expect(parseErrors({ scratch: { opencode: { host: 'missing-host', cloneDir: '/srv/clone' } } })).toEqual([
+      hostError,
+    ]);
+    expect(parseErrors({ scratch: { opencode: { host: 'verifier-host', cloneDir: '/srv/clone' } } })).toEqual([
+      hostError,
+    ]);
+    expect(parseErrors({ scratch: { agy: { host: 'lane-host', cloneDir: '/srv/clone' } } })).toEqual([
+      `${TICK_PATH}.scratch.agy.host: must name a lane-runner host with runner kind "agy"`,
+    ]);
+    expect(parseErrors({ scratch: { opencode: { host: 'lane-host', cloneDir: 'relative/clone' } } })).toEqual([
+      cloneError,
+    ]);
+    expect(parseErrors({ scratch: { opencode: { host: 'lane-host', cloneDir: '/' } } })).toEqual([
+      cloneError,
+    ]);
+    expect(parseErrors({ scratch: { opencode: { host: 'lane-host', cloneDir: '/srv/../clone' } } })).toEqual([
+      cloneError,
+    ]);
+    expect(parseErrors({ scratch: { opencode: { host: 'lane-host', cloneDir: '/srv//clone' } } })).toEqual([
+      cloneError,
+    ]);
+    expect(parseErrors({ scratch: { opencode: { host: 'lane-host', cloneDir: '/srv/./clone' } } })).toEqual([
+      cloneError,
+    ]);
+    expect(
+      parseErrors({ scratch: { opencode: { host: 'lane-host', cloneDir: `/${'a'.repeat(512)}` } } }),
+    ).toEqual([cloneError]);
+  });
+
+  it('leaves the conductor revision unchanged when the block is absent', () => {
+    const base = resolveConductorPolicy({ conductor: { enabled: true } });
+    const absent = resolveConductorPolicy(undefined);
+    expect(canonicalConductorJson(base)).not.toContain('orchestratorTick');
+    expect(conductorRevision(absent)).not.toBe(conductorRevision(base));
+    expect(
+      conductorRevision(
+        resolveConductorPolicy({ conductor: { enabled: true, orchestratorTick: {} } } as never),
+      ),
+    ).toBe(conductorRevision(base));
+    expect(
+      conductorRevision(
+        resolveConductorPolicy({
+          conductor: { enabled: true, orchestratorTick: { mode: 'shadow', chain: ['seat-a'] } },
+        } as never),
+      ),
+    ).not.toBe(conductorRevision(base));
+  });
+
+  it('checks every numeric bound below, at and above its limit', () => {
+    for (const everyPasses of [1, 1000]) {
+      expect(resolveTick({ everyPasses }).everyPasses).toBe(everyPasses);
+    }
+    expect(parseErrors({ everyPasses: 0 })).toEqual([
+      `${TICK_PATH}.everyPasses: must be an integer 1..1000`,
+    ]);
+    expect(parseErrors({ everyPasses: 1001 })).toEqual([
+      `${TICK_PATH}.everyPasses: must be an integer 1..1000`,
+    ]);
+
+    for (const timeoutMinutes of [1, 30]) {
+      expect(resolveTick({ timeoutMinutes }).timeoutMinutes).toBe(timeoutMinutes);
+    }
+    expect(parseErrors({ timeoutMinutes: 0 })).toEqual([
+      `${TICK_PATH}.timeoutMinutes: must be an integer 1..30`,
+    ]);
+    expect(parseErrors({ timeoutMinutes: 31 })).toEqual([
+      `${TICK_PATH}.timeoutMinutes: must be an integer 1..30`,
+    ]);
+
+    for (const keepDays of [1, 30]) {
+      expect(resolveTick({ keepDays }).keepDays).toBe(keepDays);
+    }
+    expect(parseErrors({ keepDays: 0 })).toEqual([
+      `${TICK_PATH}.keepDays: must be an integer 1..30`,
+    ]);
+    expect(parseErrors({ keepDays: 31 })).toEqual([
+      `${TICK_PATH}.keepDays: must be an integer 1..30`,
+    ]);
+
+    const maxPath = `/${'a'.repeat(511)}`;
+    expect(
+      resolveTick({ scratch: { opencode: { host: 'lane-host', cloneDir: maxPath } } }).scratch.opencode
+        ?.cloneDir,
+    ).toBe(maxPath);
+  });
+
+  it('resolves valid scratch entries and no entries for an absent scratch block', () => {
+    expect(resolveTick({}).scratch).toEqual({});
+    const scratch = {
+      opencode: { host: 'lane-host', cloneDir: '/srv/fleet/checkouts/opencode' },
+      agy: { host: 'agy-host', cloneDir: '/srv/fleet/checkouts/agy' },
+    };
+    expect(resolveTick({ scratch }).scratch).toEqual(scratch);
+  });
+
+  it('refuses a getter or Proxy block without running the getter', () => {
+    let getterRan = false;
+    const conductor = {
+      enabled: true,
+      get orchestratorTick(): unknown {
+        getterRan = true;
+        return {};
+      },
+    };
+    const result = parseInstallation({
+      ...validV2,
+      policy: { conductor },
+    });
+    expect(result.ok).toBe(false);
+    expect(getterRan).toBe(false);
+
+    const proxy = new Proxy(
+      {},
+      {
+        ownKeys() {
+          throw new Error('hostile proxy');
+        },
+      },
+    );
+    expect(() => parseInstallation(withTick(proxy))).not.toThrow();
+    expect(parseInstallation(withTick(proxy)).ok).toBe(false);
+  });
+});
