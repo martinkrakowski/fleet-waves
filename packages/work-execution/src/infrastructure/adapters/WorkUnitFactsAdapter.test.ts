@@ -615,6 +615,13 @@ describe('WorkUnitFactsAdapter', () => {
       types.isProxy,
     );
     expect(stale.ok).toBe(true);
+    if (!stale.ok) {
+      throw new Error('expected findings');
+    }
+    // The detector names both units the evidence marks as merged while their briefs still wait.
+    expect(stale.findings.map((finding) => [finding.unitId, finding.code])).toEqual(
+      expect.arrayContaining([['unit-alpha', 'already-merged'], ['unit-beta', 'already-merged']]),
+    );
     expect(planned.plan.held).toEqual(['unit-delta']);
     expect(planned.plan.waves.map((wave) => wave.unitIds)).toEqual([['unit-alpha', 'unit-gamma'], ['unit-beta']]);
   });
@@ -760,9 +767,9 @@ describe('WorkUnitFactsAdapter', () => {
         };
         const reader = new WorkUnitFactsAdapter(options);
         const facts = factsOf(await reader.readFacts());
-        expect(facts.units).toHaveLength(500);
-        expect(facts.briefs).toHaveLength(600);
-        expect(reader.lastReadReport()).toMatchObject({ briefs: 600, units: 500, mergedUnitsLeftOut: 100 });
+        expect(facts.units).toHaveLength(512);
+        expect(facts.briefs).toHaveLength(500);
+        expect(reader.lastReadReport()).toMatchObject({ briefs: 600, units: 512, mergedUnitsLeftOut: 88, unitsNotLinted: 12, mergedEvidenceHistoryLimit: 1000 });
         const fewer = new WorkUnitFactsAdapter({ ...options, laneRuns: { list: async () => runs.slice(0, 50).map((run) => runRecord(run)) } });
         expect(await fewer.readFacts()).toEqual(refusal());
       } finally {
@@ -781,18 +788,81 @@ describe('WorkUnitFactsAdapter', () => {
       expect(await adapter({ laneRuns: { list: async () => [runRecord({ tier: 7 as never })] } }).readFacts()).toEqual(refusal());
     });
 
-    it('uses the brief lint size cap by default, and reports an unknown previous capacity instead of reading every host as added', async () => {
-      await writeBrief(briefsDirectory, 'alpha', {
-        id: 'unit-alpha', tier: 1, ownedPaths: ['packages/a', 'packages/b'],
-      });
+    it('uses the brief lint size cap by default and carries the previous capacity it was given, never the current one', async () => {
+      await writeBrief(briefsDirectory, 'alpha', { id: 'unit-alpha', tier: 1, ownedPaths: ['packages/a', 'packages/b'] });
       const reader = adapter({
-        previousCapacity: undefined,
+        previousCapacity: { hosts: [{ name: 'host-a', eligible: true, maxLanes: 1 }] },
         hosts: { readHosts: async () => [{ name: 'host-a', eligible: true, maxLanes: 2 }] },
       });
       const facts = factsOf(await reader.readFacts());
       expect(facts.limits).toEqual({ maxOwnedFiles: BRIEF_LINT_MAX_OWNED_FILES });
-      expect(facts.previousCapacity).toEqual(facts.currentCapacity);
-      expect(reader.lastReadReport()?.previousCapacity).toBe('unknown');
+      expect(facts.previousCapacity).toEqual({ hosts: [{ name: 'host-a', eligible: true, maxLanes: 1 }] });
+      expect(facts.currentCapacity).not.toEqual(facts.previousCapacity);
+    });
+
+    it('counts the lanes of every active run against the capacity, whether or not its brief was read', async () => {
+      await writeBrief(briefsDirectory, 'alpha', { id: 'unit-alpha', tier: 1, ownedPaths: ['packages/alpha'] });
+      const reader = adapter({
+        laneRuns: {
+          list: async () => [
+            runRecord({ runId: RUN_ID, workOrderId: 'unit-alpha' }),
+            runRecord({ runId: OTHER_RUN_ID, workOrderId: 'wo-fleet-v2-ghost-1218u' }),
+            runRecord({ runId: THIRD_RUN_ID, workOrderId: 'wo-fleet-v2-ghost-1218v' }),
+          ],
+        },
+        hosts: { readHosts: async () => [{ name: 'host-a', eligible: true, maxLanes: 5 }] },
+        runHosts: async () => new Map([[RUN_ID, 'host-a'], [OTHER_RUN_ID, 'host-a']]),
+      });
+      const facts = factsOf(await reader.readFacts());
+      expect(facts.freeSlots).toBe(2);
+      expect(reader.lastReadReport()).toMatchObject({ skippedRuns: [{ reason: 'no-brief', count: 2 }], activeRunsOnUnknownHost: 1 });
+    });
+
+    it('treats briefs whose ids differ only by case as duplicates, both left out and counted', async () => {
+      await writeBrief(briefsDirectory, 'upper', { id: 'WUO6', tier: 1, ownedPaths: ['packages/a'] });
+      await writeBrief(briefsDirectory, 'lower', { id: 'wuo6', tier: 1, ownedPaths: ['packages/b'] });
+      await writeBrief(briefsDirectory, 'other', { id: 'OTHER', tier: 1, ownedPaths: ['packages/c'] });
+      const reader = adapter({ laneRuns: { list: async () => [runRecord({ workOrderId: 'wo-fleet-v2-wuo6-1218u' })] } });
+      const facts = factsOf(await reader.readFacts());
+      expect(facts.units.map((unit) => unit.id)).toEqual(['OTHER']);
+      expect(reader.lastReadReport()?.skippedBriefs).toEqual([{ reason: 'duplicate-id', count: 2 }]);
+      expect(reader.lastReadReport()?.skippedRuns).toEqual([{ reason: 'no-brief', count: 1 }]);
+    });
+    it('never drops a merged unit another unit depends on, drops old merged leaves first, and lints only planable units in id order', async () => {
+      const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-work-unit-deps-'));
+      try {
+        for (let index = 0; index < 520; index += 1) {
+          const dependsOn = index === 519 ? ['u0'] : [];
+          await writeBrief(directory, `u${index}`, { id: `u${index}`, tier: 1, ownedPaths: [`packages/u${index}`], dependsOn });
+        }
+        const runs = Array.from({ length: 10 }, (_v, index) => ({
+          runId: `run-01ARZ3NDEKTSV4RRFFQ69G${String(index).padStart(4, '0')}`,
+          workOrderId: `u${index}`,
+        }));
+        const reader = new WorkUnitFactsAdapter({
+          briefsDirectory: directory,
+          repositoryDirectory: directory,
+          repository: 'fleet-v2',
+          laneRuns: { list: async () => runs.map((run) => runRecord(run)) },
+          runJournal: { listForRun: async (runId: string) => [journalConduct(runId, '01ARZ3NDEKTSV4RRFFQ69G5FAV', 'merged')] },
+          hosts: { readHosts: async () => [] },
+          previousCapacity: { hosts: [] },
+          commandExecutor: { run: async () => ({ exitCode: 0, signal: null, stdout: '', stderr: '' }) },
+        });
+        const facts = factsOf(await reader.readFacts());
+        const ids = facts.units.map((unit) => unit.id);
+        expect(ids).toContain('u0');
+        expect(ids).not.toContain('u1');
+        expect(ids).toContain('u9');
+        expect(ids).toHaveLength(512);
+        expect(reader.lastReadReport()).toMatchObject({ mergedUnitsLeftOut: 8, unitsNotLinted: 2 });
+        const lintedIds = facts.briefs.map((brief) => brief.unitId);
+        expect(lintedIds).not.toContain('u0');
+        expect(lintedIds).toEqual([...lintedIds].sort());
+        expect(facts.knownUnitIds[0]).toBe('u0');
+      } finally {
+        await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
+      }
     });
   });
 });

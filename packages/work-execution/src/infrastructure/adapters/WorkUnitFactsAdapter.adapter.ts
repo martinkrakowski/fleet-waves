@@ -25,7 +25,7 @@ import {
   type LaneRunJournalEntryRecord,
 } from '../../domain/lane-run-journal.js';
 import type { UnitStatus, UnitVenue } from '../../domain/unit-inventory.js';
-import { BRIEF_LINT_MAX_OWNED_FILES } from '../../domain/unit-brief-lint.js';
+import { BRIEF_LINT_MAX_BRIEFS, BRIEF_LINT_MAX_OWNED_FILES } from '../../domain/unit-brief-lint.js';
 import { UNIT_INVENTORY_MAX_UNITS } from '../../domain/unit-inventory.js';
 import { WAVE_PLANNER_MAX_SLOTS } from '../../domain/wave-planner.js';
 import {
@@ -45,6 +45,8 @@ const MAX_PATH_LENGTH = 512;
 const MAX_TITLE_LENGTH = 512;
 const GIT_LOG_TIMEOUT_MS = 10_000;
 const GIT_LOG_MAX_BUFFER_BYTES = 1024 * 1024;
+
+const MERGED_EVIDENCE_HISTORY_SUBJECTS = 1000;
 
 const GIT_LOG_ARGV = [
   'git',
@@ -105,11 +107,13 @@ export interface WorkUnitFactsAdapterOptions {
   /** The installation's current hosts. */
   readonly hosts: WorkUnitFactsHostSource;
   /**
-   * The capacity carried by the previous plan-latest snapshot, when one exists. Absent: the capacity before is
-   * unknown, the facts carry the current capacity as the previous one (so no host reads as added) and
-   * `lastReadReport` says so. Reading the snapshot is the use case's job (WUO6).
+   * The capacity the previous plan assumed, read by the caller from its plan-latest snapshot. Required: this
+   * adapter has no way to know it and never stands the current capacity in for it. A caller with no snapshot
+   * passes `{ hosts: [] }` knowingly (every host then reads as added); the port has no "unknown" form, so the
+   * unit that owns the port and the plan use case (WUO6p/WUO6) should make it optional and skip the capacity
+   * comparison when there is no snapshot.
    */
-  readonly previousCapacity?: WorkUnitFactsCapacity;
+  readonly previousCapacity: WorkUnitFactsCapacity;
   /**
    * The host each run holds a lane on (the run's latest attempt's host), by run id; a run absent from the answer
    * holds a lane on a host this read cannot name. Absent: no run's host is known.
@@ -631,12 +635,16 @@ export interface WorkUnitFactsReadReport {
   readonly units: number;
   /** Units left out of `units` because their run merged (the inventory holds at most 512). */
   readonly mergedUnitsLeftOut: number;
+  /** Units not linted: only a unit that can still be planned (briefed) is, so merged, active and parked ones are not. */
+  readonly unitsNotLinted: number;
+  /** Unit ids beyond the lint's 512 per list that were not listed as known or merged. */
+  readonly idsNotListed: number;
+  /** The merged evidence covers only this many of the newest first-parent subjects of `origin/main`. */
+  readonly mergedEvidenceHistoryLimit: number;
   /** Runs left out because their work order names no brief, by fixed reason. */
   readonly skippedRuns: readonly { readonly reason: 'no-brief'; readonly count: number }[];
   /** Merge subjects that name no unit (train batches): the evidence source has a known gap there. */
   readonly mergeSubjectsWithoutUnit: number;
-  /** `unknown`: no previous capacity was given, so the current one stands in for it. */
-  readonly previousCapacity: 'given' | 'unknown';
   /** Active runs whose host is not known; each is subtracted from the free slots as a whole. */
   readonly activeRunsOnUnknownHost: number;
 }
@@ -661,24 +669,25 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
       const allRuns = await this.readRuns();
       const runs = allRuns.filter((run) => unitOfWorkOrder(resolver, run.record.workOrderId) !== null);
       const currentCapacity = readCapacity(await this.options.hosts.readHosts());
-      const previousGiven = this.options.previousCapacity !== undefined;
-      const previousCapacity = previousGiven ? readCapacity(this.options.previousCapacity?.hosts) : currentCapacity;
+      const previousCapacity = readCapacity(this.options.previousCapacity.hosts);
       const runUnits = new Map<string, string>();
       for (const run of runs) {
         runUnits.set(run.record.runId, unitOfWorkOrder(resolver, run.record.workOrderId) ?? '');
       }
       const tally: EvidenceTally = { mergeSubjectsWithoutUnit: 0 };
       const mergedEvidence = await this.readMergedEvidence(resolver, runUnits, tally);
-      const runHosts = await this.readRunHosts(runs);
-      const assembled = this.assembleFacts(briefs, runs, resolver, currentCapacity, previousCapacity, mergedEvidence, runHosts);
+      const runHosts = await this.readRunHosts(allRuns);
+      const assembled = this.assembleFacts(briefs, runs, allRuns, resolver, currentCapacity, previousCapacity, mergedEvidence, runHosts);
       this.report = {
         briefs: briefs.length,
         skippedBriefs: [...skippedBriefs.entries()].sort(([l], [r]) => l.localeCompare(r)).map(([reason, count]) => ({ reason, count })),
         units: assembled.facts.units.length,
         mergedUnitsLeftOut: assembled.mergedUnitsLeftOut,
+        unitsNotLinted: assembled.unitsNotLinted,
+        idsNotListed: assembled.idsNotListed,
+        mergedEvidenceHistoryLimit: MERGED_EVIDENCE_HISTORY_SUBJECTS,
         skippedRuns: allRuns.length === runs.length ? [] : [{ reason: 'no-brief', count: allRuns.length - runs.length }],
         mergeSubjectsWithoutUnit: tally.mergeSubjectsWithoutUnit,
-        previousCapacity: previousGiven ? 'given' : 'unknown',
         activeRunsOnUnknownHost: assembled.activeRunsOnUnknownHost,
       };
       return { ok: true, facts: assembled.facts };
@@ -715,11 +724,11 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
         skipped.set(brief, (skipped.get(brief) ?? 0) + 1);
         continue;
       }
-      unitIds.set(brief.unitId, (unitIds.get(brief.unitId) ?? 0) + 1);
+      unitIds.set(brief.unitId.toLowerCase(), (unitIds.get(brief.unitId.toLowerCase()) ?? 0) + 1);
       briefs.push(brief);
     }
-    // Two briefs of one unit id cannot say which is the unit: both are left out, visibly, never one at random.
-    const unique = briefs.filter((brief) => unitIds.get(brief.unitId) === 1);
+    // Two briefs of one unit id (compared without case, as the resolver does) cannot say which is the unit: both are left out, visibly, never one at random.
+    const unique = briefs.filter((brief) => unitIds.get(brief.unitId.toLowerCase()) === 1);
     if (unique.length !== briefs.length) {
       skipped.set('duplicate-id', briefs.length - unique.length);
     }
@@ -849,6 +858,7 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
   private assembleFacts(
     briefs: readonly ParsedBrief[],
     runs: readonly ReadRun[],
+    allRuns: readonly ReadRun[],
     resolver: UnitResolver,
     currentCapacity: WorkUnitFactsCapacity,
     previousCapacity: WorkUnitFactsCapacity,
@@ -857,6 +867,8 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
   ): {
     readonly facts: WorkUnitFacts;
     readonly mergedUnitsLeftOut: number;
+    readonly unitsNotLinted: number;
+    readonly idsNotListed: number;
     readonly activeRunsOnUnknownHost: number;
   } {
     const statuses = new Map<string, RunStatus>();
@@ -885,31 +897,36 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
       status: unitStatusOf(statuses.get(brief.unitId)),
       briefFile: brief.briefFile,
     }));
-    // The inventory holds at most 512 units: only when the directory is larger, units whose run merged leave it.
-    const units =
-      allUnits.length > UNIT_INVENTORY_MAX_UNITS ? allUnits.filter((unit) => unit.status !== 'merged') : allUnits;
+    const units = trimmedUnits(allUnits);
     if (units.length > UNIT_INVENTORY_MAX_UNITS) {
       throw readError();
     }
-    const briefFacts: WorkUnitFactsBrief[] = briefs.map((brief) => ({
-      unitId: brief.unitId,
-      venue: brief.venue,
-      tier: brief.tier,
-      acceptanceTitles: brief.acceptanceTitles,
-      ownedPaths: brief.ownedPaths,
-      dependsOn: brief.dependsOn,
-    }));
-    const mergedUnitIds: string[] = [];
-    const mergedUnitIdSet = new Set<string>();
-    const knownUnitIds = new Set(briefs.map((brief) => brief.unitId));
-    for (const evidence of mergedEvidence) {
-      knownUnitIds.add(evidence.unitId);
-      if (!mergedUnitIdSet.has(evidence.unitId)) {
-        mergedUnitIdSet.add(evidence.unitId);
-        mergedUnitIds.push(evidence.unitId);
-      }
-    }
-    const slots = freeSlotsOf(currentCapacity, runs, runHosts);
+    // The brief lint takes at most 512 briefs: only a unit that can still be planned (briefed) is linted, in id order.
+    const lintable = units
+      .filter((unit) => unit.status === 'briefed')
+      .sort((left, right) => compareIds(left.id, right.id));
+    const lintedIds = new Set(lintable.map((unit) => unit.id));
+    const briefFacts: WorkUnitFactsBrief[] = briefs
+      .filter((brief) => lintedIds.has(brief.unitId))
+      .sort((left, right) => compareIds(left.unitId, right.unitId))
+      .map((brief) => ({
+        unitId: brief.unitId,
+        venue: brief.venue,
+        tier: brief.tier,
+        acceptanceTitles: brief.acceptanceTitles,
+        ownedPaths: brief.ownedPaths,
+        dependsOn: brief.dependsOn,
+      }));
+    const mergedIds = [...new Set(mergedEvidence.map((evidence) => evidence.unitId))];
+    // The lint takes at most 512 ids of each list: what the linted briefs depend on comes first.
+    const needed = [...new Set(briefFacts.flatMap((brief) => brief.dependsOn))];
+    const priority = (first: readonly string[], rest: readonly string[]): readonly string[] => [...new Set([...first, ...rest])];
+    const knownAll = priority(needed, [...units.map((unit) => unit.id), ...briefs.map((brief) => brief.unitId), ...mergedIds]);
+    const mergedAll = priority(needed.filter((id) => mergedIds.includes(id)), mergedIds);
+    const knownUnitIds = knownAll.slice(0, BRIEF_LINT_MAX_BRIEFS);
+    const mergedUnitIds = mergedAll.slice(0, BRIEF_LINT_MAX_BRIEFS);
+    // Capacity is taken by every active run, whether or not its brief was read: skipping concerns units only.
+    const slots = freeSlotsOf(currentCapacity, allRuns, runHosts);
     return {
       facts: {
         units,
@@ -918,7 +935,7 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
         mergedEvidence,
         splits: [],
         briefs: briefFacts,
-        knownUnitIds: [...knownUnitIds],
+        knownUnitIds,
         mergedUnitIds,
         generatedCompanions: readGeneratedCompanions(this.options.generatedCompanions ?? []),
         limits: readLimits(this.options.limits ?? { maxOwnedFiles: BRIEF_LINT_MAX_OWNED_FILES }),
@@ -927,12 +944,55 @@ export class WorkUnitFactsAdapter implements WorkUnitFactsPort {
         history: [...historyById.values()].sort((left, right) => left.unitId.localeCompare(right.unitId)),
       },
       mergedUnitsLeftOut: allUnits.length - units.length,
+      unitsNotLinted: units.length - lintable.length,
+      idsNotListed: knownAll.length - knownUnitIds.length + (mergedAll.length - mergedUnitIds.length),
       activeRunsOnUnknownHost: slots.unknownHost,
     };
   }
 }
 
+/**
+ * The units the inventory takes (at most 512). Over the bound, merged units that no remaining unit depends on are
+ * dropped, in id order (the directory carries no age), repeating as dropping one frees its own dependencies; a unit
+ * another one depends on is never dropped. What is still over the bound is returned whole for the caller to refuse.
+ */
+function trimmedUnits(units: readonly WorkUnitFactsUnit[]): readonly WorkUnitFactsUnit[] {
+  const kept = new Map(units.map((unit) => [unit.id, unit]));
+  const dependents = new Map<string, number>();
+  for (const unit of units) {
+    for (const dependency of unit.dependsOn) {
+      dependents.set(dependency, (dependents.get(dependency) ?? 0) + 1);
+    }
+  }
+  const leaves = units
+    .filter((unit) => unit.status === 'merged' && (dependents.get(unit.id) ?? 0) === 0)
+    .map((unit) => unit.id)
+    .sort();
+  while (kept.size > UNIT_INVENTORY_MAX_UNITS && leaves.length > 0) {
+    const id = leaves.shift() as string;
+    const dropped = kept.get(id);
+    kept.delete(id);
+    for (const dependency of dropped?.dependsOn ?? []) {
+      const left = (dependents.get(dependency) ?? 1) - 1;
+      dependents.set(dependency, left);
+      const freed = kept.get(dependency);
+      if (left === 0 && freed !== undefined && freed.status === 'merged') {
+        leaves.push(dependency);
+        leaves.sort();
+      }
+    }
+  }
+  return units.filter((unit) => kept.has(unit.id));
+}
+
 /** The history of a unit after one more of its runs: parks and no-op fixes add up. */
+function compareIds(left: string, right: string): number {
+  if (left === right) {
+    return 0;
+  }
+  return left < right ? -1 : 1;
+}
+
 function historyWith(
   existing: WorkUnitFactsHistory | undefined,
   unitId: string,
