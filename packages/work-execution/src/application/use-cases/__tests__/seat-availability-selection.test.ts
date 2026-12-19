@@ -34,6 +34,23 @@ describe('offeredSteps', () => {
     expect(ids([{ seatId: 'a', priority: 5 }, { seatId: 'b' }])).toEqual(['b', 'a']);
   });
 
+  it.each(['0', '2020-01-01', '2020-02-30T00:00:00Z'])(
+    'keeps an inactive step inactive when until is malformed (%s)',
+    (until) => {
+      expect(ids([{ seatId: 'a', state: 'inactive', until }, { seatId: 'b' }])).toEqual(['b']);
+    },
+  );
+
+  it('draws evenly when same-priority weights exceed 32 bits', () => {
+    const steps = [
+      { seatId: 'a', priority: 0, weight: 3_000_000_000 },
+      { seatId: 'b', priority: 0, weight: 3_000_000_000 },
+    ];
+    const led = seeds.slice(0, 200).filter((seed) => ids(steps, seed)[0] === 'a').length;
+    expect(led).toBeGreaterThan(70);
+    expect(led).toBeLessThan(130);
+  });
+
   it('shares equal priorities by weight, the same way every time for one run', () => {
     const steps = [{ seatId: 'a', priority: 0, weight: 3 }, { seatId: 'b', priority: 0 }];
     for (const seed of seeds.slice(0, 20)) {
