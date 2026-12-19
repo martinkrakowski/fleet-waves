@@ -194,12 +194,6 @@ export function parseAttemptStateRecord(raw: unknown): AttemptRecord | undefined
   return parsed.status === 'ok' ? parsed.record : undefined;
 }
 
-/**
- * The last parsed `attempts.json` per file, keyed by the exact bytes it was parsed from. Every read
- * still reads the whole file; only the full-file parse and validation are skipped, and only when the
- * bytes are identical, so another writer's change can never be missed. The map is shared and never
- * handed out or mutated: callers get copies. At most a few files are kept.
- */
 /** A file's identity: device, inode, size and the nanosecond change and modification times. */
 interface FileIdentity {
   readonly dev: bigint;
@@ -210,10 +204,12 @@ interface FileIdentity {
 }
 
 /**
- * A file untouched for this long when it was read can be told apart from a later rewrite by its identity alone:
- * every writer replaces the file by rename, which gives it a new inode and a modification time after this read. A file changed
- * more recently is never trusted by identity (the timestamp granularity could hide a second rewrite), so it is
- * read and compared byte for byte instead.
+ * A file whose modification and change times were both older than this when it was read is "settled": a read
+ * that finds the same identity (device, inode, size, both times to the nanosecond) may use the cached parse
+ * without reading the file. Every writer replaces the file by rename, which gives it a new inode and times after
+ * this read. A file changed more recently is never trusted by identity (timestamp granularity could hide a second
+ * rewrite); it is read and compared byte for byte instead. A read under the write lock never takes the identity
+ * shortcut: it always reads the file and compares bytes, because a save rewrites the whole file from what it read.
  */
 const SETTLED_AFTER_MS = 2_000;
 
@@ -236,6 +232,10 @@ interface ParsedSnapshot {
   /** Each record's JSON text, made on first use, so a copy is one small parse. */
   readonly texts: Map<string, string>;
 }
+/**
+ * The last parsed `attempts.json` per file, keyed by the exact bytes it was parsed from. The map is shared and never
+ * handed out or mutated: callers get copies. At most a few files are kept.
+ */
 const PARSED_SNAPSHOTS = new Map<string, ParsedSnapshot>();
 const PARSED_SNAPSHOT_LIMIT = 4;
 
@@ -318,7 +318,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       } catch {
         before = null;
       }
-      const records = new Map((await this.readRecordsFromDisk(target)).records);
+      const records = new Map((await this.readRecordsFromDisk(target, 'exact')).records);
       const existing = records.get(record.id);
       if (existing !== undefined) {
         guardExisting(existing);
@@ -384,7 +384,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     );
   }
 
-  private async readRecordsFromDisk(target: string): Promise<ParsedSnapshot> {
+  /** `exact`: always read the file and compare its bytes (the read under the write lock). */
+  private async readRecordsFromDisk(target: string, mode: 'cached' | 'exact' = 'cached'): Promise<ParsedSnapshot> {
     const map = new Map<string, AttemptRecord>();
     const finishRead = noteStateRead('attempts');
     try {
@@ -395,9 +396,9 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
         const statAtMs = Date.now();
         const stat = await fs.stat(target, { bigint: true });
         identity = { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs };
-        settled = statAtMs - Number(stat.mtimeNs / 1_000_000n) > SETTLED_AFTER_MS;
+        settled = statAtMs - Number((stat.mtimeNs > stat.ctimeNs ? stat.mtimeNs : stat.ctimeNs) / 1_000_000n) > SETTLED_AFTER_MS;
         const trusted = PARSED_SNAPSHOTS.get(target);
-        if (trusted?.settled === true && trusted.identity !== undefined && sameIdentity(trusted.identity, identity)) {
+        if (mode === 'cached' && trusted?.settled === true && trusted.identity !== undefined && sameIdentity(trusted.identity, identity)) {
           return trusted;
         }
         buffer = await fs.readFile(target);
