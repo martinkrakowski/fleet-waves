@@ -441,8 +441,9 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
           throw error;
         }
       }
-      const hash = noWrite ? null : digestOf(buffer);
-      if (hash !== null && this.diskCache?.hash === hash) {
+      // Identical bytes parse identically in every mode, so a read-only or peek read reuses the parse too.
+      const hash = digestOf(buffer);
+      if (this.diskCache?.hash === hash) {
         return new Map(this.diskCache.records);
       }
       const inspection = inspectVersionedRecordListBytes(buffer, parseVersionedLaneRunStateRecord);
@@ -458,9 +459,7 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
       for (const item of inspection.records) {
         records.set(item.runId, item);
       }
-      if (hash !== null) {
-        this.diskCache = { hash, records: new Map(records) };
-      }
+      this.diskCache = { hash, records: new Map(records) };
       return records;
     } finally {
       finishRead();
