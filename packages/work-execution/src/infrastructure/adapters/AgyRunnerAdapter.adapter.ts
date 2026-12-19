@@ -223,12 +223,19 @@ function readPlainRequest<T>(value: unknown, softKey?: string): T | null {
   }
 }
 
-/** True for an absolute, normalised path: no empty, dot or dot-dot segment, no control character. */
+const AGY_PATH_MAX_LENGTH = 4096;
+
+/** True for an absolute, normalised path: bounded, no empty, dot, dot-dot or dash-leading segment, no control character. */
 export function isSafeAgyWorktreePath(value: unknown): value is string {
-  if (typeof value !== 'string' || !value.startsWith('/') || value.includes('..')) return false;
+  if (typeof value !== 'string' || value.length > AGY_PATH_MAX_LENGTH || !value.startsWith('/')) {
+    return false;
+  }
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/.test(value)) return false;
-  return value.split('/').slice(1).every((segment) => segment !== '' && segment !== '.');
+  return value
+    .split('/')
+    .slice(1)
+    .every((segment) => segment !== '' && segment !== '.' && segment !== '..' && !segment.startsWith('-'));
 }
 
 function agyModelRefusal(model: string): string {

@@ -1546,52 +1546,53 @@ describe('Hostile input handling', () => {
 
   it('treats a Proxy or getter session ref as no agy lane in inspect, stop, status and abort', async () => {
     const lane = await makeFakeLane();
-    const adapter = makeAdapter(lane);
-
-    // inspectSession with Proxy session ref
-    const proxyRef = new Proxy(agyRecord(), {
-      get: () => 'trap',
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    let reads = 0;
+    const base = { attemptId: 'att-1', sessionId: 'conv-1', gracePeriodSeconds: 10, runner: agyRecord() };
+    // Without the guard each of these is an agy lane in a good worktree and would reach the executor.
+    const getterRef = { ...base };
+    Object.defineProperty(getterRef, 'worktreePath', {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        return '/lanes/att-1';
+      },
     });
-    expect(await adapter.inspectSession(proxyRef as unknown as RunnerSessionRef)).toEqual(
-      expect.objectContaining({ runnerReachable: 'unknown' }),
-    );
+    const proxyRef = new Proxy({ ...base, worktreePath: '/lanes/att-1' }, {});
 
-    expect(
-      await adapter.stopSession({
-        attemptId: 'att-1',
-        sessionId: 'conv-1',
-        gracePeriodSeconds: 10,
-        worktreePath: '/lanes/att-1',
-        runner: proxyRef,
-      }),
-    ).toEqual(
-      expect.objectContaining({ outcome: 'refused' }),
-    );
+    for (const ref of [getterRef, proxyRef]) {
+      expect(await adapter.inspectSession(ref as unknown as RunnerSessionRef)).toEqual(
+        expect.objectContaining({ runnerReachable: 'unknown' }),
+      );
+      expect(await adapter.stopSession(ref as never)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+      expect(await adapter.inspectWorktreeRun(ref as never)).toEqual(expect.objectContaining({ state: 'unknown' }));
+      expect(await adapter.abortWorktreeRun(ref as never)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+    }
+    expect(reads).toBe(0);
+    expect(spawns).toEqual([]);
+  });
 
-    // inspectWorktreeRun with Proxy ref
-    expect(
-      await adapter.inspectWorktreeRun({
-        attemptId: 'att-1',
-        worktreePath: '/lanes/att-1',
-        runner: proxyRef,
-      }),
-    ).toEqual(
-      expect.objectContaining({ state: 'unknown' }),
-    );
-
-    // abortWorktreeRun with Proxy ref
-    expect(
-      await adapter.abortWorktreeRun({
-        attemptId: 'att-1',
-        worktreePath: '/lanes/att-1',
-        runner: proxyRef,
-        gracePeriodSeconds: 10,
-      }),
-    ).toEqual(
-      expect.objectContaining({ outcome: 'refused' }),
-    );
+  it('never passes a relative, dot-segment, control-character or dash-leading worktree path to agy-run', async () => {
+    const lane = await makeFakeLane();
+    const { port, spawns } = zeroSpawnExecutor();
+    const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
+    const bad = ['lanes/att-1', '/lanes/../att-1', '/lanes/./att-1', '/lanes//att-1', '/lanes/att\n1', '/lanes/-att', '-/lanes/att', `/${'a'.repeat(5000)}`];
+    for (const worktreePath of bad) {
+      const ref = { attemptId: 'att-1', sessionId: 's', worktreePath, runner: agyRecord(), gracePeriodSeconds: 1 };
+      expect((await adapter.startSession(makeStartRequest({ worktreePath }))).outcome).toBe('refused');
+      expect(await adapter.inspectSession(ref)).toEqual(expect.objectContaining({ runnerReachable: 'unknown' }));
+      expect(await adapter.stopSession(ref)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+      expect(await adapter.inspectWorktreeRun(ref)).toEqual(expect.objectContaining({ state: 'unknown' }));
+      expect(await adapter.abortWorktreeRun(ref)).toEqual(expect.objectContaining({ outcome: 'refused' }));
+    }
+    expect(spawns).toEqual([]);
+    // A harmless name that merely contains two dots is still a good path.
+    await adapter.startSession(makeStartRequest({ worktreePath: '/lanes/a..b' }));
+    expect(spawns.length).toBe(1);
   });
 });
+
 describe('Hostile input at every level', () => {
   /** A Proxy whose every trap counts; none may run. */
   function countingProxy(target: object, hits: string[]): object {
