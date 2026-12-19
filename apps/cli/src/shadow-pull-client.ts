@@ -332,6 +332,18 @@ function clampTimeout(value: unknown): number {
   return Math.max(1, Math.min(Math.trunc(value), SHADOW_PULL_CALL_TIMEOUT_MS, MAX_TIMEOUT_MS));
 }
 
+/** Release a response whose body is not read. Never throws and never waits. */
+function discardBody(response: Response): void {
+  try {
+    const stream = response.body;
+    if (stream !== null && stream !== undefined && typeof stream.cancel === 'function') {
+      stream.cancel().catch(() => undefined);
+    }
+  } catch {
+    // An unreadable response has nothing to release.
+  }
+}
+
 /**
  * Read a response body as JSON through one bounded reader, for every call. The stream is read with a running byte
  * count and cancelled at `MAX_RESPONSE_BYTES`, whatever a Content-Length header declares (or omits); a body that
@@ -726,6 +738,8 @@ export class ShadowPullClient implements ShadowJobProducerPort {
         return { ok: false, reason: 'request-failed' };
       }
       if (!Number.isInteger(status) || status < 200 || status > 299) {
+        // A refusal body is never read; its stream is released so the connection is not held open.
+        discardBody(response);
         return { ok: false, reason: 'request-failed', status };
       }
       let decoded: Awaited<ReturnType<typeof decodeJson>>;

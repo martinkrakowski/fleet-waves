@@ -20,7 +20,10 @@ import {
   type RunnerRegistry,
 } from './runner-jobs.js';
 import { resetLeaseStore, type LeaseStore } from './runner-leases.js';
+import { ShadowLedgerFileAdapter } from '@fleet/work-execution';
+
 import { ShadowPullClient, type ShadowPullFetch } from '../../../../cli/src/shadow-pull-client.js';
+import { ShadowPullObserver } from '../../../../cli/src/shadow-pull-observer.js';
 
 const TOKEN = 'B'.repeat(40);
 const registry: RunnerRegistry = {
@@ -141,5 +144,65 @@ describe('ShadowPullClient against the real runner-job handlers', () => {
       fileMode: async () => 0o600,
     });
     expect(await c.submit(pending())).toEqual({ outcome: 'unknown', reason: 'submit-unconfirmed' });
+  });
+  it('the real submit route is not idempotent (a second submit of one job id is a 409), so an observer whose answer was lost asks first and records the job once', async () => {
+    // The real handler: a second submit of the same job id is refused as a duplicate.
+    const body = {
+      repository: 'owner/repository', worktree: '/tmp/fleet-shadow-worktree', briefRef: 'brief.md', attemptId: 'attempt-1',
+      jobId: 'attempt-1.s1', leaseId: 'attempt-1.s1.l1', epoch: 1, seat: { model: 'model-1', agent: 'opencode' },
+      timeoutSeconds: 60, baseCommit: 'a'.repeat(40),
+    };
+    expect(handleSubmitRunnerJob(body, { store, registry }).status).toBe(202);
+    expect(handleSubmitRunnerJob(body, { store, registry }).status).toBe(409);
+    store = resetLeaseStore();
+
+    const stateDir = join(dir, 'state');
+    const ledger = new ShadowLedgerFileAdapter({ stateDir });
+    const appended = await ledger.appendPending({
+      attemptId: 'attempt-1', runId: 'run-1', runnerId: 'runner-1', baseCommit: 'a'.repeat(40), sshSessionId: 'session-1',
+      at: new Date().toISOString(), repository: 'owner/repository', worktree: '/tmp/fleet-shadow-worktree',
+      briefRef: 'brief.md', seat: { agent: 'opencode', model: 'model-1', variant: null }, timeoutSeconds: 60,
+    });
+    expect(appended.ok).toBe(true);
+
+    // Pass 1: the server accepts the submit, but its answer never arrives within the observer's budget.
+    let postCalls = 0;
+    const lost: ShadowPullFetch = async (input, init) => {
+      const url = new URL(String(input));
+      if ((init?.method ?? 'GET') === 'POST' && url.pathname === '/v1/runner-jobs') {
+        postCalls += 1;
+        handleSubmitRunnerJob(JSON.parse(String(init?.body)), { store, registry });
+        return await new Promise<Response>(() => undefined);
+      }
+      return routeAnswer(handleGetRunnerJobStatus(decodeURIComponent(url.pathname.split('/').pop() ?? ''), { store, registry }));
+    };
+    const observe = (fetchImpl: ShadowPullFetch, totalTimeoutMs: number) => {
+      const api = new ShadowPullClient({
+        baseUrl: 'https://api.example.test', operateTokenFile: tokenFile(), readTokenFile: tokenFile(),
+        registryPath: join(dir, 'registry.json'), fetchImpl, fileMode: async () => 0o600, timeoutMs: totalTimeoutMs,
+      });
+      return new ShadowPullObserver({ ledger, producer: api, admission: { check: async () => ({ outcome: 'admitted', reasonCode: null }) }, totalTimeoutMs }).observe();
+    };
+    expect((await observe(lost, 100)).outcome).toBe('capped');
+    expect(postCalls).toBe(1);
+    expect(store.outcomeOf('attempt-1.s1').state).toBe('pending');
+
+    // Pass 2: the job id is asked about first; the held job is recorded once and never submitted again.
+    const second = await observe(
+      async (input, init) => {
+        const url = new URL(String(input));
+        if ((init?.method ?? 'GET') === 'POST') {
+          postCalls += 1;
+          return routeAnswer(handleSubmitRunnerJob(JSON.parse(String(init?.body)), { store, registry }));
+        }
+        return routeAnswer(handleGetRunnerJobStatus(decodeURIComponent(url.pathname.split('/').pop() ?? ''), { store, registry }));
+      },
+      1_500,
+    );
+    expect(postCalls).toBe(1);
+    expect(second.errors).toEqual([]);
+    const entries = await ledger.readEntries();
+    expect(entries.ok && entries.entries.filter((entry) => entry.kind === 'shadow-submitted')).toHaveLength(1);
+    expect(entries.ok && entries.entries.filter((entry) => entry.kind === 'shadow-result')).toHaveLength(0);
   });
 });

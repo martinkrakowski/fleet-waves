@@ -341,6 +341,14 @@ export class ShadowPullObserver {
     signal: AbortSignal,
   ): Promise<boolean | null> {
     if (this.expired(state, signal)) return null;
+    // The real submit route is NOT idempotent: a second submit of a known job id answers 409. A submit whose answer
+    // was lost (the server accepted it after this pass's budget ended) left no row, so the job id is asked for first:
+    // a job the server already holds is recorded as submitted once and never submitted again; only an id the server
+    // does not know (404) is submitted; any other answer leaves the entry pending for the next pass.
+    const known = await this.knownToServer(entry, state, signal);
+    if (known === 'unreadable') return null;
+    if (known === 'known') return await this.recordSubmitted(entry, state);
+    if (this.expired(state, signal)) return null;
     let answer: ShadowJobSubmitResult;
     try {
       answer = await this.producer.submit(entry, this.callOptions(signal));
@@ -358,18 +366,7 @@ export class ShadowPullObserver {
         await this.appendResult(entry.jobId, 'unknown', 'submit-job-mismatch', state);
         return null;
       }
-      const appended = await this.ledger.appendSubmitted({
-        jobId: entry.jobId,
-        leaseId: entry.leaseId,
-        epoch: entry.epoch,
-        at: this.timestamp(),
-      });
-      if (!appended.ok) {
-        state.errors.push({ code: appended.reason, jobId: entry.jobId });
-        return null;
-      }
-      state.submitted += 1;
-      return true;
+      return await this.recordSubmitted(entry, state);
     }
     if (outcome.present && outcome.value === 'unknown') {
       await this.appendResult(entry.jobId, 'unknown', 'submit-unconfirmed', state);
@@ -388,6 +385,48 @@ export class ShadowPullObserver {
     state.errors.push({ code: 'submit-malformed', jobId: entry.jobId });
     await this.appendResult(entry.jobId, 'unknown', 'submit-malformed', state);
     return null;
+  }
+
+  /** Append the submitted row of a job the server holds; null when the row cannot be written. */
+  private async recordSubmitted(entry: ShadowPendingEntry, state: ObserverState): Promise<boolean | null> {
+    const appended = await this.ledger.appendSubmitted({
+      jobId: entry.jobId,
+      leaseId: entry.leaseId,
+      epoch: entry.epoch,
+      at: this.timestamp(),
+    });
+    if (!appended.ok) {
+      state.errors.push({ code: appended.reason, jobId: entry.jobId });
+      return null;
+    }
+    state.submitted += 1;
+    return true;
+  }
+
+  /**
+   * Whether the server already holds this job id: `known` for any readable job state, `absent` for a 404 (or when
+   * the producer cannot ask), `unreadable` for anything else, which leaves the entry pending.
+   */
+  private async knownToServer(
+    entry: ShadowPendingEntry,
+    state: ObserverState,
+    signal: AbortSignal,
+  ): Promise<'known' | 'absent' | 'unreadable'> {
+    if (this.producer.status === undefined) return 'absent';
+    let answer: ShadowPullStatusResult;
+    try {
+      answer = await this.producer.status(entry.jobId, this.callOptions(signal));
+    } catch {
+      state.errors.push({ code: 'submit-precheck-failed', jobId: entry.jobId });
+      return 'unreadable';
+    }
+    if (this.expired(state, signal)) return 'unreadable';
+    const ok = ownData(answer, 'ok');
+    if (ok.present && ok.value === true) return 'known';
+    const reason = ownData(answer, 'reason');
+    if (ok.present && ok.value === false && reason.present && reason.value === 'not-found') return 'absent';
+    state.errors.push({ code: 'submit-precheck-failed', jobId: entry.jobId });
+    return 'unreadable';
   }
 
   private async observeSubmitted(

@@ -129,6 +129,8 @@ interface ProducerOptions {
   readonly status?: ShadowPullStatusResult;
   readonly cancel?: ShadowPullCancelResult;
   readonly cancelMethod?: boolean;
+  /** The server already holds every job id asked for, whatever the ledger says. */
+  readonly knownToServer?: boolean;
 }
 
 interface MockProducer extends ShadowPullObserverProducer {
@@ -136,6 +138,9 @@ interface MockProducer extends ShadowPullObserverProducer {
   readonly status: Mock<NonNullable<ShadowPullObserverProducer['status']>>;
   readonly cancel?: Mock<NonNullable<ShadowPullObserverProducer['cancel']>>;
 }
+
+/** The ledger of the observer under test: the fake server knows exactly the jobs the ledger holds as submitted. */
+let serverLedger: MemoryLedger | undefined;
 
 function producer(options: ProducerOptions = {}): MockProducer {
   const submit = vi.fn<ShadowPullObserverProducer['submit']>(
@@ -145,9 +150,11 @@ function producer(options: ProducerOptions = {}): MockProducer {
         jobId: job.jobId,
       })),
   );
-  const status = vi.fn<NonNullable<ShadowPullObserverProducer['status']>>(
-    async () => options.status ?? { ok: true, state: 'pending', outcome: 'pending' },
-  );
+  const status = vi.fn<NonNullable<ShadowPullObserverProducer['status']>>(async (jobId) => {
+    const held = serverLedger?.entries.some((entry) => entry.kind === 'shadow-submitted' && entry.jobId === jobId) === true;
+    if (!held && options.knownToServer !== true) return { ok: false, reason: 'not-found' };
+    return options.status ?? { ok: true, state: 'pending', outcome: 'pending' };
+  });
   const cancel = vi.fn<NonNullable<ShadowPullObserverProducer['cancel']>>(
     async () => options.cancel ?? { ok: true, outcome: 'cancelled' },
   );
@@ -168,6 +175,7 @@ function observer(
   admission: ShadowAdmissionPort = { check: async () => admitted() },
   totalTimeoutMs?: number,
 ): ShadowPullObserver {
+  serverLedger = ledger instanceof MemoryLedger ? ledger : undefined;
   return new ShadowPullObserver({
     ledger,
     producer: client,
@@ -380,6 +388,61 @@ describe('ShadowPullObserver', () => {
     expect(ledger.entries.filter((item) => item.kind === 'shadow-result')).toEqual([
       expect.objectContaining({ jobId: 'attempt-1.s1', state: 'completed' }),
     ]);
+  });
+
+  it('asks the server for a pending job id before submitting: a held job is recorded once, never submitted again', async () => {
+    const entry = pending(1);
+    const ledger = new MemoryLedger([entry]);
+    const held = producer({ knownToServer: true });
+
+    const report = await observer(ledger, held).observe();
+
+    expect(held.status).toHaveBeenCalledWith('attempt-1.s1', expect.anything());
+    expect(held.submit).not.toHaveBeenCalled();
+    expect(ledger.entries.filter((item) => item.kind === 'shadow-submitted')).toHaveLength(1);
+    expect(ledger.entries.filter((item) => item.kind === 'shadow-result')).toHaveLength(0);
+    expect(report.submitted).toBe(1);
+  });
+
+  it('submits only a job id the server answers 404 for', async () => {
+    const ledger = new MemoryLedger([pending(1)]);
+    const unknown = producer();
+
+    await observer(ledger, unknown).observe();
+
+    expect(unknown.submit).toHaveBeenCalledTimes(1);
+    expect(ledger.entries.filter((item) => item.kind === 'shadow-submitted')).toHaveLength(1);
+  });
+
+  it.each([
+    [{ ok: false, reason: 'request-failed' }],
+    [{ ok: false, reason: 'unauthorized' }],
+    [{ ok: false, reason: 'timeout' }],
+    [{ ok: false, reason: 'malformed-response' }],
+    [null],
+  ] as const)('leaves a pending entry for the next pass when the job id cannot be asked about (%j)', async (answer) => {
+    const ledger = new MemoryLedger([pending(1)]);
+    const client = producer();
+    client.status.mockImplementation(async () => answer as unknown as ShadowPullStatusResult);
+
+    const report = await observer(ledger, client).observe();
+
+    expect(client.submit).not.toHaveBeenCalled();
+    expect(ledger.entries.filter((item) => item.kind !== 'shadow-pending')).toHaveLength(0);
+    expect(report.errors).toEqual([{ code: 'submit-precheck-failed', jobId: 'attempt-1.s1' }]);
+  });
+
+  it('leaves a pending entry for the next pass when asking about the job id throws', async () => {
+    const ledger = new MemoryLedger([pending(1)]);
+    const client = producer();
+    client.status.mockImplementation(async () => {
+      throw new Error('network down');
+    });
+
+    await observer(ledger, client).observe();
+
+    expect(client.submit).not.toHaveBeenCalled();
+    expect(ledger.entries.filter((item) => item.kind !== 'shadow-pending')).toHaveLength(0);
   });
 
   it('observer processes at most 8 pending entries per pass', async () => {

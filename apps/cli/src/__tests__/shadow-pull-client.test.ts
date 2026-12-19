@@ -412,6 +412,31 @@ describe('ShadowPullClient', () => {
       }
     });
 
+    it.each([400, 404, 409, 500, 503])('releases the body of a %i answer it does not read, for every call', async (status) => {
+      const calls: readonly ((api: ShadowPullClient) => Promise<unknown>)[] = [
+        (api) => api.submit(pending()),
+        (api) => api.status('attempt-1.s1'),
+        (api) => api.cancel('attempt-1.s1'),
+        (api) => api.runners(),
+      ];
+      for (const call of calls) {
+        let cancelled = false;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"error":"x"}'));
+          },
+          pull: () => new Promise<void>(() => undefined),
+          cancel() {
+            cancelled = true;
+          },
+        });
+        const api = client({ fetchImpl: async () => new Response(body, { status }) });
+        await call(api);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(cancelled).toBe(true);
+      }
+    });
+
     it('the same bound serves submit and status', async () => {
       const huge = new TextEncoder().encode('z'.repeat(limit + 1));
       const api = client({ fetchImpl: async () => new Response(streamOf([huge]), { status: 200 }) });
