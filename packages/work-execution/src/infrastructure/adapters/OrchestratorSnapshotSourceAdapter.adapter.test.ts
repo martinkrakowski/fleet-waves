@@ -510,6 +510,39 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     }
   });
 
+  it("marks the run source unavailable when the run list exceeds its bound", async () => {
+    const records = Array.from({ length: 4097 }, (_, index) =>
+      runRecord({
+        runId: `run-${index}`,
+        attemptIds: [`attempt-${index}`],
+      }),
+    );
+    const adapter = new OrchestratorSnapshotSourceAdapter({
+      ...harness().options,
+      runRepo: { list: vi.fn(async () => records) },
+      executionJournal: {
+        listActiveReservations: vi.fn(async () => [
+          {
+            id: "reservation-4096",
+            attemptId: "attempt-4096",
+            hostId: "host-1",
+            slotIndex: 0,
+            held: true,
+            seatTool: null,
+            reservedAtIso: "2026-12-18T11:00:00.000Z",
+            releasedAtIso: null,
+          },
+        ]),
+      },
+    });
+
+    const input = await adapter.read();
+
+    expect(input.sourcesUnavailable).toEqual(["runs"]);
+    expect(input.runs).toEqual([]);
+    expect(input.crashedStarts).toBe(0);
+  });
+
   it("marks a finding acked when the tick journal holds an applied ack for it", async () => {
     const adapter = new OrchestratorSnapshotSourceAdapter({
       ...harness().options,

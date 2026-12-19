@@ -371,16 +371,15 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       if (!Array.isArray(records)) {
         throw new Error("invalid lane-run list");
       }
-      const boundedRecords = records.slice(0, MAX_RUNS);
-      const states = await this.readRunStates(boundedRecords);
-      const runs = boundedRecords.map((record) =>
+      if (records.length > MAX_RUNS) {
+        throw new Error("lane-run list too large");
+      }
+      const states = await this.readRunStates(records);
+      const runs = records.map((record) =>
         mapRun(record, states.get(record.runId) ?? "unknown"),
       );
       const halt = await this.readHalt();
-      const crashedStarts = await this.readCrashedStarts(
-        boundedRecords,
-        takenAt,
-      );
+      const crashedStarts = await this.readCrashedStarts(records, takenAt);
       return { runs, halt, crashedStarts };
     } catch {
       unavailable.push("runs");
