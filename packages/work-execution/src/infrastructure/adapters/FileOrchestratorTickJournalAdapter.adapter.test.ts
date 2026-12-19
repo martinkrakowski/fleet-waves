@@ -188,6 +188,35 @@ describe('FileOrchestratorTickJournalAdapter', () => {
     expect(await adapter.list({ limit: 10 })).toEqual([later, record]);
   });
 
+  it('skips a complete record left without its newline and counts it', async () => {
+    const stateDir = await tempDirectory();
+    const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });
+    const record = tick();
+    expect(await adapter.append(record)).toEqual({ ok: true });
+
+    const dayFile = join(stateDir, JOURNAL_DIRECTORY, DAY_FILE);
+    const torn = tick({
+      tickId: tickId('B'),
+      startedAt: '2026-12-18T11:00:00.000Z',
+    });
+    await appendFile(dayFile, JSON.stringify(torn), 'utf8');
+
+    const tornRead = await adapter.listWithDiagnostics({ limit: 10 });
+    expect(tornRead.records).toEqual([record]);
+    expect(tornRead.skippedMalformedLines).toBe(1);
+    expect(await adapter.get(torn.tickId)).toBeNull();
+
+    const later = tick({
+      tickId: tickId('C'),
+      startedAt: '2026-12-18T12:00:00.000Z',
+    });
+    expect(await adapter.append(later)).toEqual({ ok: true });
+    const recovered = await adapter.listWithDiagnostics({ limit: 10 });
+    expect(recovered.records).toEqual([later, record]);
+    expect(recovered.skippedMalformedLines).toBe(1);
+    expect(await adapter.get(torn.tickId)).toBeNull();
+  });
+
   it('skips an overlong malformed line without buffering the whole line', async () => {
     const stateDir = await tempDirectory();
     const adapter = new FileOrchestratorTickJournalAdapter({ stateDir });

@@ -8,9 +8,11 @@
  * A record is copied and validated before any filesystem work. The copy is
  * bounded, has a closed key set and is checked against the shared secret-shape
  * registry. Appends use one O_APPEND write of the complete line, so an
- * interrupted write can leave only a torn final line. Reads skip malformed
- * lines and count them; unreadable storage is reported as unreadable rather
- * than as an empty journal.
+ * interrupted write can leave only a torn final line. A torn line is a line the
+ * writer never terminated: its bytes are never read back as a record, whether
+ * or not they happen to be complete JSON. Reads skip malformed lines and count
+ * them; unreadable storage is reported as unreadable rather than as an empty
+ * journal.
  */
 
 import { constants as fsConstants, existsSync, promises as fs } from 'node:fs';
@@ -43,6 +45,13 @@ export const ORCHESTRATOR_TICK_MEMORY_MAX_BYTES = 16_777_216;
 
 const TICK_ID_PATTERN = /^tick-[0-9A-Z]{26}$/;
 const DAY_FILE_PATTERN = /^ticks-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+const LINE_FEED = 0x0a;
+/**
+ * Closes a torn tail so that its bytes can never be read back as a record.
+ * The byte is not valid JSON, so a torn line stays malformed even after a
+ * later append terminates it.
+ */
+const TORN_TAIL_INVALIDATOR = '!';
 const MILLISECONDS_PER_DAY = 86_400_000;
 const MIN_JOURNAL_YEAR = 1_000;
 const MAX_JOURNAL_YEAR = 9_999;
@@ -680,14 +689,22 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     }
   }
 
-  /** Terminates a prior torn line without rewriting it; the new record remains one line. */
+  /**
+   * Closes a prior torn tail without rewriting it; the new record remains one
+   * line. The closing byte is not valid JSON, so the torn bytes stay an
+   * unreadable line once a later append terminates them: a torn record never
+   * comes back as a record.
+   */
   private async linePrefix(handle: FileHandle, size: number): Promise<string> {
     if (size === 0) {
       return '';
     }
     const finalByte = Buffer.alloc(1);
     const read = await handle.read(finalByte, 0, 1, size - 1);
-    return read.bytesRead === 1 && finalByte[0] === 0x0a ? '' : '\n';
+    if (read.bytesRead === 1 && finalByte[0] === LINE_FEED) {
+      return '';
+    }
+    return `${TORN_TAIL_INVALIDATOR}\n`;
   }
 
   private async openPrivateDirectory(): Promise<FileHandle> {
@@ -790,7 +807,12 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
     }
   }
 
-  /** Yields complete lines while discarding an overlong line without retaining it. */
+  /**
+   * Yields complete lines while discarding an overlong line without retaining
+   * it. A final line the writer never terminated is a torn append: it is
+   * yielded as `null`, so it is skipped and counted and never parsed as a
+   * record even when its bytes are complete JSON.
+   */
   private async *boundedLines(stream: Readable): AsyncGenerator<Buffer | null> {
     const chunks: Buffer[] = [];
     let length = 0;
@@ -799,7 +821,7 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
       const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as Uint8Array);
       let cursor = 0;
       while (cursor < chunk.length) {
-        const newline = chunk.indexOf(0x0a, cursor);
+        const newline = chunk.indexOf(LINE_FEED, cursor);
         const end = newline === -1 ? chunk.length : newline;
         const segment = chunk.subarray(cursor, end);
         if (!overflow) {
@@ -823,10 +845,8 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
         cursor = newline + 1;
       }
     }
-    if (overflow) {
+    if (overflow || length > 0) {
       yield null;
-    } else if (length > 0) {
-      yield Buffer.concat(chunks, length);
     }
   }
 
