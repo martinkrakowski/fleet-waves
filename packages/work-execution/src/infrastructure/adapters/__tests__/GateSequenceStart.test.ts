@@ -510,6 +510,34 @@ describe('GateSequence start', () => {
     expect(out.trim()).toMatch(/^NOTRUNNING \d+ \d+$/);
   }, 40_000);
 
+  it('compares the plan before it answers ended, and compares it byte for byte', async () => {
+    const commands = [command(0, 'true'), command(1, 'true')];
+    const dir = supervisorDir();
+    mkdirSync(dir, { recursive: true });
+    const old = Math.floor(Date.now() / 1000) - 60;
+    writeFileSync(join(dir, 'meta'), `${String(old)} ${String(old + 600)} ${RUN_ID}\n`);
+    writeFileSync(join(dir, 'ended'), `done ${String(old + 30)} 2\n`);
+    const plan = `2 ${head} ${RUN_ID} ${worktree}`;
+    // An ended marker beside a missing plan, a different plan, or a plan that differs by a newline is not this
+    // request's ended sequence.
+    expect(await jobs.startSequence(request(commands)), 'missing plan').toEqual({ ok: false, reason: 'sequence-not-running' });
+    for (const [label, content] of [
+      ['another head', `2 ${'ab'.repeat(20)} ${RUN_ID} ${worktree}\n`],
+      ['extra newline', `${plan}\n\n`],
+      ['no newline', plan],
+      ['trailing space', `${plan} \n`],
+    ] as const) {
+      writeFileSync(join(dir, 'plan'), content);
+      expect(await jobs.startSequence(request(commands)), label).toEqual({ ok: false, reason: 'sequence-not-running' });
+    }
+    // The exact plan gives the ended answer.
+    writeFileSync(join(dir, 'plan'), `${plan}\n`);
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-ended' });
+    // A meta with a fourth field is not this run's meta.
+    writeFileSync(join(dir, 'meta'), `${String(old)} ${String(old + 600)} ${RUN_ID} extra\n`);
+    expect(await jobs.startSequence(request(commands))).toEqual({ ok: false, reason: 'sequence-exists-other-run' });
+  }, 30_000);
+
   it('answers ended on a repeated start of a sequence that already ended', async () => {
     const commands = [command(0, 'exit 3'), command(1, 'true')];
     expect((await jobs.startSequence(request(commands))).ok).toBe(true);
