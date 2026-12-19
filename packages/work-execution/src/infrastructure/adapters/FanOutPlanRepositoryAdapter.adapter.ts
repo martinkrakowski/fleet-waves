@@ -24,15 +24,8 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import {
-  constants as fsConstants,
-  lstatSync,
-  mkdirSync,
-  promises as fs,
-  realpathSync,
-  statSync,
-} from 'node:fs';
-import { join } from 'node:path';
+import { constants as fsConstants, promises as fs } from 'node:fs';
+import { basename, join } from 'node:path';
 import { types } from 'node:util';
 
 import {
@@ -47,10 +40,12 @@ import type {
 import { readFanOutPlanRecord } from '../../domain/fan-out-plan.js';
 import type { FanOutPlanRecord } from '../../domain/fan-out-plan.js';
 import { containsSecretShape } from '@fleet/shared';
+import { FileLockTimeoutError, withFileLock } from './file-store.js';
 import type { IsProxy } from '@fleet/shared';
 
 const PLANS_DIR = 'fan-out-plans';
 const LOCK_FILE = '.store.lock';
+const DIR_FLAGS = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;
 const PLAN_ID_MAX_BYTES = 128;
 const WORK_ORDER_ID_MAX_BYTES = 256;
@@ -69,6 +64,7 @@ export interface FanOutPlanRepositoryAdapterOptions {
 type Refusal =
   | 'invalid-plan'
   | 'plan-conflict'
+  | 'work-order-conflict'
   | 'store-full'
   | 'store-busy'
   | 'store-unavailable';
@@ -81,9 +77,10 @@ function refused(reason: Refusal): FanOutPlanSaveDecision {
 }
 
 /** A data property of `value` without running a getter or a Proxy trap. */
-function own(value: unknown, key: string): unknown {
+function own(value: unknown, key: string, isProxy: IsProxy = types.isProxy): unknown {
   try {
     if (typeof value !== 'object' || value === null) return undefined;
+    if (isProxy(value)) return undefined;
     return Object.getOwnPropertyDescriptor(value, key)?.value;
   } catch {
     return undefined;
@@ -134,8 +131,10 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
 
   private readonly memory = new Map<string, FanOutPlanRecord>();
   private memoryTail: Promise<unknown> = Promise.resolve();
-  /** The resolved `fan-out-plans` directory; `null` when memory-only or unusable. */
-  private readonly plansDir: string | null;
+  /** The configured state directory; `null` when memory-only or unusable. Nothing is created until a save. */
+  private readonly stateDir: string | null;
+  /** The device and inode of the state directory, pinned at first use. */
+  private root: { readonly dev: number; readonly ino: number } | null = null;
   private readonly lockTimeoutMs: number;
   private readonly isProxy: IsProxy;
 
@@ -150,36 +149,11 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
         : DEFAULT_LOCK_TIMEOUT_MS;
     if (typeof stateDir !== 'string') {
       this.mode = 'memory';
-      this.plansDir = null;
+      this.stateDir = null;
       return;
     }
     this.mode = 'file';
-    this.plansDir = FanOutPlanRepositoryAdapter.resolvePlansDir(stateDir);
-  }
-
-  /**
-   * Resolve the state directory once and prepare `fan-out-plans` under it.
-   * `null` when the directory is unusable: blank, a non-directory, or a
-   * symlinked `fan-out-plans` entry. Never writes outside the configured dir.
-   */
-  private static resolvePlansDir(stateDir: string): string | null {
-    try {
-      if (stateDir.trim().length === 0 || stateDir.includes('\0')) return null;
-      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-      const physical = realpathSync(stateDir);
-      if (!statSync(physical).isDirectory()) return null;
-      const plansPath = join(physical, PLANS_DIR);
-      try {
-        mkdirSync(plansPath, { mode: 0o700 });
-      } catch (error) {
-        if (errorCode(error) !== 'EEXIST') return null;
-      }
-      const entry = lstatSync(plansPath);
-      if (!entry.isDirectory() || entry.isSymbolicLink()) return null;
-      return plansPath;
-    } catch {
-      return null;
-    }
+    this.stateDir = stateDir.trim().length === 0 || stateDir.includes('\0') ? null : stateDir;
   }
 
   async savePlan(plan: unknown): Promise<FanOutPlanSaveDecision> {
@@ -198,6 +172,9 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
             : refused('plan-conflict');
         }
         if ((await this.countPlans(dir)) >= FAN_OUT_PLAN_MAX_COUNT) return refused('store-full');
+        const taken = await this.workOrderTaken(dir, record);
+        if (taken === 'unreadable') return refused('store-unavailable');
+        if (taken) return refused('work-order-conflict');
         await this.writeOne(dir, key, record, body);
         return { outcome: 'saved' as const };
       });
@@ -216,7 +193,10 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
         const record = this.memory.get(key);
         return record === undefined ? { status: 'not-found' } : { status: 'ok', record };
       }
-      return await this.withPlansDir(async (dir) => this.readAsFind(await this.readRecordFile(join(dir, `${key}.json`))));
+      const read = await this.withPlansDir(false, async (dir) =>
+        this.readAsFind(await this.readRecordFile(join(dir, `${key}.json`))),
+      );
+      return read === 'absent' ? { status: 'not-found' } : read;
     } catch (error) {
       return this.readRefusalFor(error);
     }
@@ -228,7 +208,8 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
         return { status: 'refused', reason: 'invalid-request' };
       }
       if (this.mode === 'memory') return this.scanMemory(workOrderId as string);
-      return await this.withPlansDir(async (dir) => this.scanFiles(dir, workOrderId as string));
+      const scanned = await this.withPlansDir(false, async (dir) => this.scanFiles(dir, workOrderId as string));
+      return scanned === 'absent' ? { status: 'not-found' } : scanned;
     } catch (error) {
       return this.readRefusalFor(error);
     }
@@ -245,80 +226,109 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
     return { status: 'unreadable', reason: 'store-unavailable' };
   }
 
-  /** Run `run` serialised: on the memory tail in memory mode, under the store lock on disk. */
+  /** Run `run` serialised: on the memory tail in memory mode, under the shared file-store lock on disk. */
   private async exclusive<T>(run: (dir: string | null) => Promise<T>): Promise<T> {
     if (this.mode === 'memory') {
       const result = this.memoryTail.then(() => run(null));
       this.memoryTail = result.catch(() => undefined);
       return result;
     }
-    return this.withPlansDir(async (dir) =>
-      this.withStoreLock(join(dir, LOCK_FILE), this.lockTimeoutMs, async () => {
-        await this.removeOrphanTemps(dir);
-        return run(dir);
-      }),
-    );
-  }
-
-  /** Open the `fan-out-plans` directory without following a link and run `use` against its path. */
-  private async withPlansDir<T>(use: (dir: string) => Promise<T>): Promise<T> {
-    if (this.plansDir === null) throw new StoreUnavailableError();
-    const stat = await fs.lstat(this.plansDir).catch(() => null);
-    if (stat === null || !stat.isDirectory() || stat.isSymbolicLink()) {
-      throw new StoreUnavailableError();
+    try {
+      const done = await this.withPlansDir(true, async (dir) =>
+        withFileLock(
+          join(dir, LOCK_FILE),
+          async () => {
+            await this.removeOrphanTemps(dir);
+            return run(dir);
+          },
+          { timeoutMs: this.lockTimeoutMs },
+        ),
+      );
+      if (done === 'absent') throw new StoreUnavailableError();
+      return done;
+    } catch (error) {
+      if (error instanceof FileLockTimeoutError) throw new StoreBusyError();
+      throw error;
     }
-    return use(this.plansDir);
   }
 
   /**
-   * The exclusive store lock: an owner-only file created with O_EXCL and
-   * O_NOFOLLOW whose content is never read, so a planted link or device is
-   * never followed. A lock left by a crashed holder fails closed as
-   * `store-busy`; the file is removed only while it is still the one this call
-   * made.
+   * Open the state directory (checked against the device and inode pinned at
+   * first use) and `fan-out-plans` under it, neither through a link, and run
+   * `use` against a path anchored to the open handle, so swapping either
+   * directory afterwards cannot redirect an operation. `absent` when a
+   * directory does not exist and `create` is false. Unusable stores throw.
    */
-  private async withStoreLock<T>(lockPath: string, waitCapMs: number, work: () => Promise<T>): Promise<T> {
-    const deadline = Date.now() + waitCapMs;
-    let lockHandle: fs.FileHandle | null = null;
-    while (lockHandle === null) {
-      lockHandle = await FanOutPlanRepositoryAdapter.openLockFile(lockPath);
-      if (lockHandle === null) {
-        if (Date.now() >= deadline) throw new StoreBusyError();
-        await new Promise((wake) => setTimeout(wake, 20));
-      }
-    }
+  private async withPlansDir<T>(create: boolean, use: (dir: string) => Promise<T>): Promise<T | 'absent'> {
+    if (this.stateDir === null || process.platform !== 'linux') throw new StoreUnavailableError();
+    const rootHandle = await this.openRoot(this.stateDir, create);
+    if (rootHandle === 'absent') return 'absent';
+    let plansHandle: fs.FileHandle | 'absent' | undefined;
     try {
-      const held = await lockHandle.stat();
-      try {
-        return await work();
-      } finally {
-        await FanOutPlanRepositoryAdapter.releaseLockFile(lockPath, held);
-      }
-    } finally {
-      await lockHandle.close().catch(() => undefined);
-    }
-  }
-
-  /** Open the lock file exclusively; `null` on contention, a refusal on any other failure. */
-  private static async openLockFile(lockPath: string): Promise<fs.FileHandle | null> {
-    try {
-      return await fs.open(
-        lockPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW,
-        0o600,
+      plansHandle = await FanOutPlanRepositoryAdapter.openPlans(
+        join(`/proc/self/fd/${rootHandle.fd}`, PLANS_DIR),
+        create,
+        rootHandle,
       );
-    } catch (cause) {
-      if (errorCode(cause) !== 'EEXIST') throw new StoreUnavailableError();
-      return null;
+      if (plansHandle === 'absent') return 'absent';
+      return await use(`/proc/self/fd/${plansHandle.fd}`);
+    } finally {
+      if (plansHandle !== undefined && plansHandle !== 'absent') await plansHandle.close().catch(() => undefined);
+      await rootHandle.close().catch(() => undefined);
     }
   }
 
-  /** Remove the lock only while it still names the file this call acquired. */
-  private static async releaseLockFile(lockPath: string, held: { ino: number; dev: number }): Promise<void> {
-    const present = await fs.stat(lockPath).catch(() => null);
-    if (present !== null && present.ino === held.ino && present.dev === held.dev) {
-      await fs.unlink(lockPath).catch(() => undefined);
+  /** Open the state directory without following a link and check it is the one pinned at first use. */
+  private async openRoot(stateDir: string, create: boolean): Promise<fs.FileHandle | 'absent'> {
+    let handle: fs.FileHandle;
+    try {
+      if (create) await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
+      handle = await fs.open(await fs.realpath(stateDir), DIR_FLAGS);
+    } catch (error) {
+      if (!create && errorCode(error) === 'ENOENT') return 'absent';
+      throw new StoreUnavailableError();
     }
+    const stat = await handle.stat().catch(() => null);
+    const pinned = this.root;
+    if (stat === null || !stat.isDirectory() || (pinned !== null && (stat.dev !== pinned.dev || stat.ino !== pinned.ino))) {
+      await handle.close().catch(() => undefined);
+      throw new StoreUnavailableError();
+    }
+    this.root ??= { dev: stat.dev, ino: stat.ino };
+    return handle;
+  }
+
+  /** Open (creating when asked) `fan-out-plans` without following a link; the new entry is made durable first. */
+  private static async openPlans(
+    named: string,
+    create: boolean,
+    rootHandle: fs.FileHandle,
+  ): Promise<fs.FileHandle | 'absent'> {
+    let handle: fs.FileHandle;
+    try {
+      handle = await fs.open(named, DIR_FLAGS);
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw new StoreUnavailableError();
+      if (!create) return 'absent';
+      try {
+        await fs.mkdir(named, { mode: 0o700 });
+      } catch (mkdirError) {
+        if (errorCode(mkdirError) !== 'EEXIST') throw new StoreUnavailableError();
+      }
+      await rootHandle.sync().catch(() => {
+        throw new StoreUnavailableError();
+      });
+      try {
+        handle = await fs.open(named, DIR_FLAGS);
+      } catch {
+        throw new StoreUnavailableError();
+      }
+    }
+    if (!(await handle.stat().catch(() => null))?.isDirectory()) {
+      await handle.close().catch(() => undefined);
+      throw new StoreUnavailableError();
+    }
+    return handle;
   }
 
   // ---------- memory ----------
@@ -352,6 +362,23 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
     if (read === 'not-found') return { status: 'not-found' };
     if ('ok' in read) return { status: 'unreadable', reason: read.reason };
     return { status: 'ok', record: read };
+  }
+
+  /** True when a stored plan other than this one already names one of this plan's work orders. */
+  private async workOrderTaken(dir: string | null, record: FanOutPlanRecord): Promise<boolean | 'unreadable'> {
+    const ids = new Set(record.parts.map((part) => part.workOrderId));
+    const names = dir === null ? [] : (await fs.readdir(dir)).filter((name) => name.endsWith('.json'));
+    if (names.length > FAN_OUT_PLAN_MAX_COUNT) return 'unreadable';
+    const stored: FanOutPlanRecord[] = dir === null ? [...this.memory.values()] : [];
+    for (const name of names) {
+      const read = await this.readRecordFile(join(dir as string, name));
+      if (read === 'not-found') continue;
+      if ('ok' in read) return 'unreadable';
+      stored.push(read);
+    }
+    return stored.some(
+      (other) => other.planId !== record.planId && other.parts.some((part) => ids.has(part.workOrderId)),
+    );
   }
 
   private async countPlans(dir: string | null): Promise<number> {
@@ -401,7 +428,7 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
       const { bytesRead } = await file.read(chunk, 0, chunk.length, 0);
       if (bytesRead > FAN_OUT_PLAN_MAX_BYTES) return { ok: false, reason: 'record-too-large' };
       const text = new TextDecoder('utf-8', { fatal: true }).decode(chunk.subarray(0, bytesRead));
-      return FanOutPlanRepositoryAdapter.parsePlanFile(text);
+      return this.parsePlanFile(text, basename(filePath, '.json'));
     } catch {
       return { ok: false, reason: 'store-unavailable' };
     } finally {
@@ -427,11 +454,14 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
     return { file };
   }
 
-  /** Decode the bytes of one plan file; a domain refusal is reported, `not-valid-json` otherwise. */
-  private static parsePlanFile(text: string): FileRead {
+  /** Decode the bytes of one plan file; the plan id inside must hash to the file's own name. */
+  private parsePlanFile(text: string, expectedKey: string): FileRead {
     try {
-      const decoded = readFanOutPlanRecord(JSON.parse(text), undefined, types.isProxy);
-      return decoded.ok ? decoded.record : { ok: false, reason: decoded.reason };
+      const decoded = readFanOutPlanRecord(JSON.parse(text), undefined, this.isProxy);
+      if (!decoded.ok) return { ok: false, reason: decoded.reason };
+      return sha256Hex(decoded.record.planId) === expectedKey
+        ? decoded.record
+        : { ok: false, reason: 'plan-id-mismatch' };
     } catch {
       return { ok: false, reason: 'not-valid-json' };
     }

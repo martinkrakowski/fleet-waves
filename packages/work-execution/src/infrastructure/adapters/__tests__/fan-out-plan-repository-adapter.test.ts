@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -49,7 +50,7 @@ function planWithWorkOrder(planId: string, workOrderId: string): FanOutPlanRecor
     planId,
     parts: [
       { partId: 'q-a', workOrderId, landsAfter: [] },
-      { partId: 'q-b', workOrderId: 'wo-zz', landsAfter: [] },
+      { partId: 'q-b', workOrderId: `${workOrderId}-z`, landsAfter: [] },
     ],
   });
 }
@@ -148,13 +149,19 @@ describe.each([['memory'], ['file']] as const)('FanOutPlanRepositoryAdapter (%s)
     }
   });
 
-  it('a work-order id in two plans reads as ambiguous, never the first match', async () => {
+  it('refuses, under the lock, a save naming a work order a stored plan already names', async () => {
     await adapter.savePlan(recordOf());
-    await adapter.savePlan(planWithWorkOrder('plan-002', 'wo-b'));
-    expect(await adapter.findPlanByWorkOrderId('wo-b')).toEqual({
-      status: 'unreadable',
-      reason: 'ambiguous-work-order',
+    expect(await adapter.savePlan(planWithWorkOrder('plan-002', 'wo-b'))).toEqual({
+      outcome: 'refused',
+      reason: 'work-order-conflict',
     });
+    expect(await adapter.findPlanById('plan-002')).toEqual({ status: 'not-found' });
+    expect(await adapter.findPlanByWorkOrderId('wo-b')).toEqual(
+      expect.objectContaining({ status: 'ok', record: recordOf() }),
+    );
+    // A save of the identical plan is still already-saved, and a disjoint plan still saves.
+    expect(await adapter.savePlan(recordOf())).toEqual({ outcome: 'already-saved' });
+    expect(await adapter.savePlan(planWithWorkOrder('plan-003', 'wo-fresh'))).toEqual({ outcome: 'saved' });
   });
 
   it('never throws on a hostile input object', async () => {
@@ -167,13 +174,14 @@ describe.each([['memory'], ['file']] as const)('FanOutPlanRepositoryAdapter (%s)
 
   it('refuses a save when the store is full', async () => {
     if (mode === 'file') {
+      await adapter.savePlan(planWithWorkOrder('fill-seed', 'wo-fill-seed'));
       const dir = path.join(stateDir, 'fan-out-plans');
-      for (let i = 0; i < FAN_OUT_PLAN_MAX_COUNT; i += 1) {
+      for (let i = 1; i < FAN_OUT_PLAN_MAX_COUNT; i += 1) {
         await fs.writeFile(path.join(dir, `filler-${i}.json`), '{}');
       }
     } else {
       for (let i = 0; i < FAN_OUT_PLAN_MAX_COUNT; i += 1) {
-        await adapter.savePlan(recordOf({ planId: `fill-${i}` }));
+        await adapter.savePlan(planWithWorkOrder(`fill-${i}`, `wo-fill-${i}`));
       }
     }
     expect(await adapter.savePlan(recordOf({ planId: 'plan-over' }))).toEqual({
@@ -233,7 +241,7 @@ describe('FanOutPlanRepositoryAdapter (file store)', () => {
   it('a lookup scan that meets an unreadable file reports unreadable instead of not-found', async () => {
     // a work-order id in two plans is ambiguous, never the first match
     await adapter.savePlan(recordOf());
-    await adapter.savePlan(planWithWorkOrder('plan-002', 'wo-b'));
+    await fs.writeFile(planFile(stateDir, 'plan-002'), JSON.stringify(planWithWorkOrder('plan-002', 'wo-b')));
     expect(await adapter.findPlanByWorkOrderId('wo-b')).toEqual({
       status: 'unreadable',
       reason: 'ambiguous-work-order',
@@ -247,6 +255,7 @@ describe('FanOutPlanRepositoryAdapter (file store)', () => {
   });
 
   it('a scan past the record cap reports unreadable, never a partial not-found', async () => {
+    await seed();
     const dir = path.join(stateDir, 'fan-out-plans');
     for (let i = 0; i <= FAN_OUT_PLAN_MAX_COUNT; i += 1) {
       await fs.writeFile(path.join(dir, `filler-${i}.json`), '{}');
@@ -272,11 +281,60 @@ describe('FanOutPlanRepositoryAdapter (file store)', () => {
     const lock = path.join(stateDir, 'fan-out-plans', '.store.lock');
     await fs.writeFile(lock, 'other-holder');
     const impatient = new FanOutPlanRepositoryAdapter({ stateDir, lockTimeoutMs: 100 });
-    expect(await impatient.savePlan(recordOf({ planId: 'plan-002' }))).toEqual({ outcome: 'refused', reason: 'store-busy' });
+    expect(await impatient.savePlan(planWithWorkOrder('plan-002', 'wo-p2'))).toEqual({ outcome: 'refused', reason: 'store-busy' });
     expect(await impatient.findPlanById('plan-001')).toEqual(expect.objectContaining({ status: 'ok' }));
     await fs.rm(lock);
-    expect(await impatient.savePlan(recordOf({ planId: 'plan-002' }))).toEqual({ outcome: 'saved' });
+    expect(await impatient.savePlan(planWithWorkOrder('plan-002', 'wo-p2'))).toEqual({ outcome: 'saved' });
     expect(await impatient.findPlanById('plan-002')).toEqual(expect.objectContaining({ status: 'ok' }));
+  });
+
+  it('takes over the lock of a dead holder, and never one that is malformed or live', async () => {
+    await seed();
+    const lock = path.join(stateDir, 'fan-out-plans', '.store.lock');
+    const dead = spawnSync(process.execPath, ['-e', '0']).pid;
+    const bootId = (await fs.readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
+    const host = os.hostname().replace(/[^A-Za-z0-9.]/g, '_').slice(0, 64) || 'host';
+    const token = (pid: number): string =>
+      JSON.stringify({ pid, nonce: 'n', time: Date.now() - 60_000, host, bootId });
+    const patient = new FanOutPlanRepositoryAdapter({ stateDir, lockTimeoutMs: 400 });
+    await fs.writeFile(lock, token(process.pid));
+    expect(await patient.savePlan(planWithWorkOrder('plan-002', 'wo-live'))).toEqual({
+      outcome: 'refused',
+      reason: 'store-busy',
+    });
+    await fs.writeFile(lock, token(dead));
+    expect(await patient.savePlan(planWithWorkOrder('plan-002', 'wo-live'))).toEqual({
+      outcome: 'saved',
+    });
+  });
+
+  it('answers unreadable for a record file copied under another plan id', async () => {
+    const file = await seed();
+    await fs.copyFile(file, planFile(stateDir, 'plan-other'));
+    expect(await adapter.findPlanById('plan-other')).toEqual({ status: 'unreadable', reason: 'plan-id-mismatch' });
+    expect(await adapter.findPlanById('plan-001')).toEqual(expect.objectContaining({ status: 'ok' }));
+    expect(await adapter.findPlanByWorkOrderId('wo-a')).toEqual({ status: 'unreadable', reason: 'plan-id-mismatch' });
+  });
+
+  it('creates nothing at construction and refuses a state directory swapped after first use', async () => {
+    const root = path.join(stateDir, 'root');
+    const fresh = new FanOutPlanRepositoryAdapter({ stateDir: root });
+    await expect(fs.stat(root)).rejects.toThrow();
+    expect(await fresh.findPlanById('plan-001')).toEqual({ status: 'not-found' });
+    await expect(fs.stat(root)).rejects.toThrow();
+    expect(await fresh.savePlan(recordOf())).toEqual({ outcome: 'saved' });
+    expect((await fs.stat(path.join(root, 'fan-out-plans'))).mode & 0o777).toBe(0o700);
+
+    // Replace the pinned directory by another one at the same path: nothing is read or written through it.
+    const moved = path.join(stateDir, 'moved');
+    await fs.rename(root, moved);
+    await fs.mkdir(path.join(root, 'fan-out-plans'), { recursive: true });
+    expect(await fresh.savePlan(planWithWorkOrder('plan-002', 'wo-z'))).toEqual({
+      outcome: 'refused',
+      reason: 'store-unavailable',
+    });
+    expect(await fresh.findPlanById('plan-001')).toEqual({ status: 'unreadable', reason: 'store-unavailable' });
+    expect(await fs.readdir(path.join(root, 'fan-out-plans'))).toEqual([]);
   });
 
   it('keeps the old record bytes and removes a crash-left temp file on the next write', async () => {
