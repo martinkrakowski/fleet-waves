@@ -1108,16 +1108,22 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         haltSinceMinutes: null,
         releaseRunning: null,
         passMinutes: null,
-        capacity: null,
+        capacity: [
+          {
+            gateSlots: 8,
+            host: "host-a",
+            lanesInUse: 0,
+            lanesMax: 4,
+          },
+        ],
         gateRuns: 0,
         queuedStarts: null,
         approvedWithoutRun: null,
         dayState: null,
         notes: [
+          "port-unwired:passTrace",
+          "port-unwired:workOrderRepo",
           "port-unwired:release",
-          "port-unwired:passes",
-          "port-unwired:capacity",
-          "port-unwired:orders",
         ],
       },
     });
