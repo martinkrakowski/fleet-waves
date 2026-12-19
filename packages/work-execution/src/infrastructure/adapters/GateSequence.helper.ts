@@ -379,22 +379,53 @@ export function isValidSequenceStart(request: SequenceStartRequest): boolean {
   if (count < 2 || count > SEQUENCE_MAX_COMMANDS) {
     return false;
   }
-  return request.commands.every(
-    (command, index) =>
-      typeof command === 'object' &&
-      command !== null &&
-      typeof command.ref === 'string' &&
-      typeof command.key === 'string' &&
-      JOB_REF.test(command.ref) &&
-      command.ref === request.keyHash + '-c' + String(index) &&
-      Number.isInteger(command.timeoutSeconds) &&
-      command.timeoutSeconds >= 1 &&
-      command.timeoutSeconds <= SEQUENCE_MAX_LIMIT_SECONDS &&
-      /^[0-9a-f]{64}$/.test(command.key) &&
-      Array.isArray(command.argv) &&
-      command.argv.length >= 1 &&
-      command.argv.every(validArgvEntry),
-  );
+  // Walk by index: every slot must be an own data property (a hole or an accessor is refused), then check the entry.
+  for (let index = 0; index < count; index += 1) {
+    const slot = Object.getOwnPropertyDescriptor(request.commands, String(index));
+    if (slot === undefined || !('value' in slot)) {
+      return false;
+    }
+    if (!validCommand(slot.value, request.keyHash, index)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validCommand(command: unknown, keyHash: string, index: number): boolean {
+  if (typeof command !== 'object' || command === null) {
+    return false;
+  }
+  const own = (name: string): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(command, name);
+    return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
+  };
+  const ref = own('ref');
+  const timeoutSeconds = own('timeoutSeconds');
+  const key = own('key');
+  const argv = own('argv');
+  if (
+    typeof ref !== 'string' ||
+    typeof key !== 'string' ||
+    typeof timeoutSeconds !== 'number' ||
+    !Array.isArray(argv) ||
+    !JOB_REF.test(ref) ||
+    ref !== keyHash + '-c' + String(index) ||
+    !Number.isInteger(timeoutSeconds) ||
+    timeoutSeconds < 1 ||
+    timeoutSeconds > SEQUENCE_MAX_LIMIT_SECONDS ||
+    !/^[0-9a-f]{64}$/.test(key) ||
+    argv.length < 1
+  ) {
+    return false;
+  }
+  for (let position = 0; position < argv.length; position += 1) {
+    const entry = Object.getOwnPropertyDescriptor(argv, String(position));
+    if (entry === undefined || !('value' in entry) || !validArgvEntry(entry.value)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** The argv and stdin of one sequence start. Only called with a request `isValidSequenceStart` accepted. */
