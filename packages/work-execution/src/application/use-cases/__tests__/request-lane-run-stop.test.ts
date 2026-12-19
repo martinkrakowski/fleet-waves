@@ -139,6 +139,27 @@ describe('RequestLaneRunStopUseCase', () => {
     expect(entries.map((entry) => entry.key)).toEqual([`${RUN_A}/stop@web`]);
   });
 
+  it('a stop by the orchestrator is accepted by the stop use case and an unknown via is still refused', async () => {
+    const entries: LaneRunJournalEntryRecord[] = [];
+    const accepted = await useCase([runRecord()], entries).requestLaneRunStop(
+      validRequest({ via: 'orchestrator' }) as never,
+    );
+    expect(accepted).toEqual({
+      outcome: 'stop-recorded',
+      runId: RUN_A,
+      mode: 'graceful',
+      key: `${RUN_A}/stop@orchestrator`,
+    });
+    expect(entries.map((entry) => entry.key)).toEqual([`${RUN_A}/stop@orchestrator`]);
+
+    const unknownEntries: LaneRunJournalEntryRecord[] = [];
+    const refused = await useCase([runRecord()], unknownEntries).requestLaneRunStop(
+      validRequest({ via: 'fax' }) as never,
+    );
+    expect(refused).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(unknownEntries).toEqual([]);
+  });
+
   it('is idempotent across repeated graceful and forced stop requests and escalates graceful to forced once', async () => {
     const entries: LaneRunJournalEntryRecord[] = [];
     const stop = useCase([runRecord()], entries);
