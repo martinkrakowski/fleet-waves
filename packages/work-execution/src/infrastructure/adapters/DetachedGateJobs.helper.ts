@@ -92,6 +92,17 @@ if [ -z "$root" ]; then
 fi
 dir=$root/$id
 now=$(date +%s)
+# One function opens a job directory and one reads a marker; every read below goes through them, so no read can
+# forget the checks: a job directory is a real directory (never a link) under an own name pattern, and a marker is a
+# real file (never a link, never a FIFO or device) of at most 4096 bytes.
+job_ok() { printf %s "$1" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,6}|install)$' && [ -d "$root/$1" ] && [ ! -L "$root/$1" ]; }
+marker() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  _ms=$(wc -c < "$1" 2>/dev/null) || return 1
+  [ "$_ms" -le 4096 ] 2>/dev/null || return 1
+  cat "$1" 2>/dev/null
+}
+odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -129,51 +140,66 @@ if [ "$mode" = start ]; then
   mrun=
   if [ -n "$runid" ]; then
     n=0; while [ ! -f "$dir/meta" ] && [ "$n" -lt 10 ]; do sleep 0.2; n=$((n + 1)); done
-    if [ -f "$dir/meta" ]; then read mstart mdead mrun < "$dir/meta"; fi
+    mm=$(marker "$dir/meta") && { set -f; set -- $mm; mrun=$3; set +f; }
   fi
   [ -n "$runid" ] && [ "$mrun" = "$runid" ] || { echo "EXISTS"; exit 0; }
 fi
-reg() { [ -f "$1" ] && [ ! -L "$1" ]; }
+if [ -L "$dir" ]; then echo "ERROR"; exit 0; fi
 if [ ! -d "$dir" ]; then
   # A command of a gate sequence has no directory until its supervisor reaches it (read only; the supervisor
-  # directory is the reserved role c900 of the same key hash). Symlinks and non-regular files are refused.
+  # directory is the reserved role c900 of the same key hash).
   hash=$(printf %s "$id" | cut -c1-24)
   idx=$(printf %s "$id" | sed -n 's/^[0-9a-f]\{24\}-c\([0-9]\{1,3\}\)$/\1/p')
   sup=$root/$hash-c900
-  if [ -n "$idx" ] && [ -d "$sup" ]; then
-    [ ! -L "$sup" ] && reg "$sup/meta" && reg "$sup/plan" || { echo "ERROR"; exit 0; }
+  if [ -L "$sup" ]; then echo "ERROR"; exit 0; fi
+  if [ -n "$idx" ] && job_ok "$hash-c900"; then
     for mf in pid ended stop; do
-      if [ -L "$sup/$mf" ] || { [ -e "$sup/$mf" ] && [ ! -f "$sup/$mf" ]; }; then echo "ERROR"; exit 0; fi
+      if odd "$sup/$mf"; then echo "ERROR"; exit 0; fi
     done
-    if ! { read sstart sdead _srun < "$sup/meta" 2>/dev/null; } || ! { read sn _swt < "$sup/plan" 2>/dev/null; }; then echo "ERROR"; exit 0; fi
+    sm=$(marker "$sup/meta") || { echo "ERROR"; exit 0; }
+    sp=$(marker "$sup/plan") || { echo "ERROR"; exit 0; }
+    set -f; set -- $sm; sstart=$1; sdead=$2; set -- $sp; sn=$1; set +f
     case "$sstart$sdead$sn$idx" in ''|*[!0-9]*) echo "ERROR"; exit 0;; esac
     [ -n "$sstart" ] && [ -n "$sdead" ] && [ -n "$sn" ] || { echo "ERROR"; exit 0; }
     [ "$sn" -le 20 ] && [ "$idx" -lt "$sn" ] || { echo "ERROR"; exit 0; }
     if [ -f "$sup/ended" ] || [ -e "$sup/stop" ]; then ans="NOTRUN $sstart $sdead"
     else
       salive=0; spid=
-      if [ -f "$sup/pid" ]; then spid=$(cat "$sup/pid" 2>/dev/null); fi
+      if [ -f "$sup/pid" ]; then spid=$(marker "$sup/pid") || spid=; fi
       if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null && [ -r "/proc/$spid/cmdline" ] && tr "\000" "\n" < "/proc/$spid/cmdline" | grep -qxF -- "$sup"; then salive=1; fi
       if [ -z "$spid" ] && [ "$now" -lt $((sstart + 10)) ]; then salive=1; fi
       if [ "$salive" -eq 1 ]; then ans="QUEUED $sstart $sdead"; else ans="NOTRUN $sstart $sdead"; fi
     fi
     # The command may have started while the supervisor was read: read its own directory then.
-    [ ! -d "$dir" ] && { echo "$ans"; exit 0; }
+    [ ! -e "$dir" ] && [ ! -L "$dir" ] && { echo "$ans"; exit 0; }
+    if [ -L "$dir" ]; then echo "ERROR"; exit 0; fi
   else
     echo "LOST"; exit 0
   fi
 fi
-if ! { [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] && read start deadline _run < "$dir/meta"; }; then echo "ERROR"; exit 0; fi
-pid=; if [ -f "$dir/pid" ] && [ ! -L "$dir/pid" ]; then pid=$(cat "$dir/pid" 2>/dev/null); fi
+for mf in pid exit timed-out; do
+  if odd "$dir/$mf"; then echo "ERROR"; exit 0; fi
+done
+mm=$(marker "$dir/meta") || { echo "ERROR"; exit 0; }
+set -f; set -- $mm; start=$1; deadline=$2; set +f
+pid=; if [ -f "$dir/pid" ]; then pid=$(marker "$dir/pid") || pid=; fi
 if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi
-if [ -f "$dir/exit" ]; then read code ended mac < "$dir/exit"; echo "FINISHED $start $deadline $code $ended $mac"; exit 0; fi
+if [ -f "$dir/exit" ]; then
+  xx=$(marker "$dir/exit") || { echo "ERROR"; exit 0; }
+  set -f; set -- $xx; code=$1; ended=$2; mac=$3; set +f
+  echo "FINISHED $start $deadline $code $ended $mac"; exit 0
+fi
 if [ "$now" -ge "$deadline" ]; then
   if alive; then kill -s KILL -- "-$pid" 2>/dev/null; fi
   : > "$dir/timed-out"
   echo "TIMEOUT $start $deadline"; exit 0
 fi
 if [ -n "$pid" ] && ! alive; then
-  if [ -f "$dir/exit" ]; then read code ended mac < "$dir/exit"; echo "FINISHED $start $deadline $code $ended $mac"; exit 0; fi
+  if [ -f "$dir/exit" ]; then
+    xx=$(marker "$dir/exit") || { echo "ERROR"; exit 0; }
+    set -f; set -- $xx; code=$1; ended=$2; mac=$3; set +f
+    echo "FINISHED $start $deadline $code $ended $mac"; exit 0
+  fi
   echo "DIED $start $deadline"; exit 0
 fi
 echo "RUNNING $start $deadline"`;
@@ -231,6 +257,17 @@ if [ -z "$root" ]; then
 fi
 [ -d "$root" ] || exit 0
 now=$(date +%s)
+# One function opens a job directory and one reads a marker; every read below goes through them, so no read can
+# forget the checks: a job directory is a real directory (never a link) under an own name pattern, and a marker is a
+# real file (never a link, never a FIFO or device) of at most 4096 bytes.
+job_ok() { printf %s "$1" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,6}|install)$' && [ -d "$root/$1" ] && [ ! -L "$root/$1" ]; }
+marker() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  _ms=$(wc -c < "$1" 2>/dev/null) || return 1
+  [ "$_ms" -le 4096 ] 2>/dev/null || return 1
+  cat "$1" 2>/dev/null
+}
+odd() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; }
 alive() {
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
@@ -243,49 +280,46 @@ for dir in "$root"/$prefix-*/; do
   [ -d "$dir" ] || continue
   if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
   id=$(basename -- "$dir")
+  job_ok "$id" || continue
   dir=$root/$id
-  if [ -L "$dir" ]; then continue; fi
-  if ! { [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] && read start deadline _meta < "$dir/meta" 2>/dev/null; }; then
-    echo "J $id DIED 0 0"; n=$((n + 1)); continue
-  fi
+  if odd "$dir/pid" || odd "$dir/exit" || odd "$dir/timed-out"; then echo "J $id DIED 0 0"; n=$((n + 1)); continue; fi
+  mm=$(marker "$dir/meta") || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
+  set -f; set -- $mm; start=$1; deadline=$2; set +f
   case "$start$deadline" in ''|*[!0-9]*) echo "J $id DIED 0 0"; n=$((n + 1)); continue;; esac
-  if [ -f "$dir/exit" ] && read code ended mac < "$dir/exit" 2>/dev/null; then
+  if [ -f "$dir/exit" ] && xx=$(marker "$dir/exit"); then
+    set -f; set -- $xx; code=$1; ended=$2; mac=$3; set +f
     echo "J $id FINISHED $start $deadline $code $ended $mac"
   elif [ -f "$dir/timed-out" ] || [ "$now" -ge "$deadline" ]; then
     echo "J $id TIMEDOUT $start $deadline"
   else
-    pid=; if [ -f "$dir/pid" ] && [ ! -L "$dir/pid" ]; then pid=$(cat "$dir/pid" 2>/dev/null); fi
+    pid=; if [ -f "$dir/pid" ]; then pid=$(marker "$dir/pid") || pid=; fi
     if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
   fi
   n=$((n + 1))
   case $id in
     *-c900)
-      # The supervisor of a gate sequence: report every command that has no directory yet (read only). Symlinks and
-      # non-regular files are refused; the same 10 s grace for a pid file that is not written yet as the per-job read.
-      if [ ! -L "$dir" ] && [ -f "$dir/meta" ] && [ ! -L "$dir/meta" ] && [ -f "$dir/plan" ] && [ ! -L "$dir/plan" ] &&
-         ! [ -L "$dir/pid" ] && ! [ -L "$dir/ended" ] && ! [ -L "$dir/stop" ] &&
-         { [ ! -e "$dir/pid" ] || [ -f "$dir/pid" ]; } && { [ ! -e "$dir/ended" ] || [ -f "$dir/ended" ]; } &&
-         { [ ! -e "$dir/stop" ] || [ -f "$dir/stop" ]; } &&
-         { read sstart sdead _srun < "$dir/meta" 2>/dev/null; } && { read sn _swt < "$dir/plan" 2>/dev/null; }; then
-        case "$sstart$sdead$sn" in ''|*[!0-9]*) ;; *)
-          if [ "$sn" -le 20 ]; then
-            pid=; if [ -f "$dir/pid" ] && [ ! -L "$dir/pid" ]; then pid=$(cat "$dir/pid" 2>/dev/null); fi
-            if [ -f "$dir/ended" ] && [ ! -L "$dir/ended" ] || [ -e "$dir/stop" ]; then sword=NOTRUN
-            elif alive; then sword=QUEUED
-            elif [ -z "$pid" ] && [ "$now" -lt $((sstart + 10)) ]; then sword=QUEUED
-            else sword=NOTRUN; fi
-            sh=$(printf %s "$id" | cut -c1-24)
-            si=0
-            while [ "$si" -lt "$sn" ]; do
-              if [ ! -d "$root/$sh-c$si" ]; then
-                if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
-                echo "J $sh-c$si $sword $sstart $sdead"; n=$((n + 1))
-              fi
-              si=$((si + 1))
-            done
-          fi;;
-        esac
-      fi;;
+      # The supervisor of a gate sequence: report every command that has no directory yet (read only). A linked or
+      # oddly typed marker means nothing is reported (the caller then reads each command and gets unknown); the same
+      # 10 s grace for a pid file that is not written yet as the per-job read.
+      if odd "$dir/pid" || odd "$dir/ended" || odd "$dir/stop"; then continue; fi
+      sm=$(marker "$dir/meta") && sp=$(marker "$dir/plan") || continue
+      set -f; set -- $sm; sstart=$1; sdead=$2; set -- $sp; sn=$1; set +f
+      case "$sstart$sdead$sn" in ''|*[!0-9]*) continue;; esac
+      [ "$sn" -le 20 ] || continue
+      pid=; if [ -f "$dir/pid" ]; then pid=$(marker "$dir/pid") || pid=; fi
+      if [ -f "$dir/ended" ] || [ -e "$dir/stop" ]; then sword=NOTRUN
+      elif alive; then sword=QUEUED
+      elif [ -z "$pid" ] && [ "$now" -lt $((sstart + 10)) ]; then sword=QUEUED
+      else sword=NOTRUN; fi
+      sh=$(printf %s "$id" | cut -c1-24)
+      si=0
+      while [ "$si" -lt "$sn" ]; do
+        if [ ! -e "$root/$sh-c$si" ] && [ ! -L "$root/$sh-c$si" ]; then
+          if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
+          echo "J $sh-c$si $sword $sstart $sdead"; n=$((n + 1))
+        fi
+        si=$((si + 1))
+      done;;
   esac
 done
 done
