@@ -39,6 +39,7 @@ function digitsToSafeInteger(text: string): PressureValue<number> {
   return Number.isSafeInteger(value) ? value : UNKNOWN;
 }
 
+/** The ten-second average (`avg10=`) of one `some` or `full` line. */
 function psiAverage(text: string, kind: 'some' | 'full'): PressureValue<number> {
   const match = new RegExp(`^${kind}\\s+avg10=(\\d{1,3}(?:\\.\\d{1,6})?)(?:\\s|$)`, 'm').exec(text);
   if (match === null) {
@@ -48,9 +49,39 @@ function psiAverage(text: string, kind: 'some' | 'full'): PressureValue<number> 
   return Number.isFinite(value) && value >= 0 && value <= 100 ? value : UNKNOWN;
 }
 
-/** `some avg10=` and `full avg10=` of one `/proc/pressure/*` file. */
+/**
+ * The five-minute average (`avg300=`) of one `some` or `full` line. The
+ * field follows the ten-second and the one-minute averages, so the search
+ * stays inside the line it belongs to; a line without it (an older kernel
+ * format) has no five-minute average and reads `'unknown'`. The value is
+ * read exactly like the ten-second one: at most three digits and six
+ * decimals, finite, between 0 and 100.
+ */
+function psiFiveMinuteAverage(text: string, kind: 'some' | 'full'): PressureValue<number> {
+  const match = new RegExp(
+    `^${kind}[^\\S\\n]+.*?avg300=(\\d{1,3}(?:\\.\\d{1,6})?)(?:[^\\S\\n]|$)`,
+    'm',
+  ).exec(text);
+  if (match === null) {
+    return UNKNOWN;
+  }
+  const value = Number(match[1]);
+  return Number.isFinite(value) && value >= 0 && value <= 100 ? value : UNKNOWN;
+}
+
+/**
+ * `some` and `full` averages of one `/proc/pressure/*` file: the ten-second
+ * one and the five-minute one. A caller value that is not text is unknown
+ * for every field, never a crash.
+ */
 export function parsePsiSection(text: string): PsiSignalReading {
-  return { someAvg10: psiAverage(text, 'some'), fullAvg10: psiAverage(text, 'full') };
+  const source = typeof text === 'string' ? text : '';
+  return {
+    someAvg10: psiAverage(source, 'some'),
+    fullAvg10: psiAverage(source, 'full'),
+    someAvg300: psiFiveMinuteAverage(source, 'some'),
+    fullAvg300: psiFiveMinuteAverage(source, 'full'),
+  };
 }
 
 /** `MemAvailable: <n> kB` of `/proc/meminfo`, in bytes. */

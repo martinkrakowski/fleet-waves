@@ -49,13 +49,59 @@ const FULL_OUTPUT = [
 
 describe('parsePsiSection', () => {
   it('reads some and full avg10 from a pressure file', () => {
-    expect(parsePsiSection(PSI)).toEqual({ someAvg10: 12.5, fullAvg10: 4.25 });
+    expect(parsePsiSection(PSI)).toMatchObject({ someAvg10: 12.5, fullAvg10: 4.25 });
+  });
+
+  it('reads the five-minute average of the some and full lines', () => {
+    expect(parsePsiSection(PSI)).toEqual({
+      someAvg10: 12.5,
+      fullAvg10: 4.25,
+      someAvg300: 1,
+      fullAvg300: 0.5,
+    });
+  });
+
+  it('reads an out-of-range or malformed five-minute value as unknown', () => {
+    for (const text of [
+      'some avg10=1.00 avg60=0.00 avg300=101.00 total=0',
+      'some avg10=1.00 avg60=0.00 avg300=1000.00 total=0',
+      'some avg10=1.00 avg60=0.00 avg300=1.1234567 total=0',
+      'some avg10=1.00 avg60=0.00 avg300=-1.00 total=0',
+      'some avg10=1.00 avg60=0.00 avg300=abc total=0',
+      'some avg10=1.00 avg60=0.00 avg300= total=0',
+    ]) {
+      const reading = parsePsiSection(text);
+      expect(reading.someAvg300).toBe('unknown');
+      // A five-minute value that could not be read never touches the ten-second one.
+      expect(reading.someAvg10).toBe(1);
+    }
+    expect(parsePsiSection('full avg10=1.00 avg60=0.00 avg300=100.5 total=0').fullAvg300).toBe('unknown');
+  });
+
+  it('reads a line without a five-minute field as unknown and keeps the ten-second value', () => {
+    expect(parsePsiSection('some avg10=12.50 avg60=3.00 total=123456')).toEqual({
+      someAvg10: 12.5,
+      fullAvg10: 'unknown',
+      someAvg300: 'unknown',
+      fullAvg300: 'unknown',
+    });
+  });
+
+  it('reads a caller value that is not text as unknown for every field', () => {
+    expect(parsePsiSection(Symbol('psi') as unknown as string)).toEqual({
+      someAvg10: 'unknown',
+      fullAvg10: 'unknown',
+      someAvg300: 'unknown',
+      fullAvg300: 'unknown',
+    });
   });
 
   it('reports a missing full line as unknown for that field only', () => {
     expect(parsePsiSection('some avg10=3.00 avg60=0 avg300=0 total=0')).toEqual({
       someAvg10: 3,
       fullAvg10: 'unknown',
+      someAvg300: 0,
+      fullAvg300: 'unknown',
     });
   });
 
@@ -77,6 +123,8 @@ describe('parsePsiSection', () => {
     expect(parsePsiSection('some avg10=0.00 avg60=0\nfull avg10=100.00 avg60=0')).toEqual({
       someAvg10: 0,
       fullAvg10: 100,
+      someAvg300: 'unknown',
+      fullAvg300: 'unknown',
     });
   });
 });
@@ -176,9 +224,9 @@ describe('parseHostPressureOutput', () => {
     const reading = parseHostPressureOutput(FULL_OUTPUT, ['/mnt/pool', '/']);
     expect(reading).toEqual({
       psi: {
-        cpu: { someAvg10: 1, fullAvg10: 'unknown' },
-        memory: { someAvg10: 12.5, fullAvg10: 4.25 },
-        io: { someAvg10: 7, fullAvg10: 2 },
+        cpu: { someAvg10: 1, fullAvg10: 'unknown', someAvg300: 0, fullAvg300: 'unknown' },
+        memory: { someAvg10: 12.5, fullAvg10: 4.25, someAvg300: 1, fullAvg300: 0.5 },
+        io: { someAvg10: 7, fullAvg10: 2, someAvg300: 0, fullAvg300: 0 },
       },
       memAvailableBytes: 2048 * 1024,
       freeBytesByPath: { '/mnt/pool': 600000000, '/': 300 },
@@ -187,13 +235,37 @@ describe('parseHostPressureOutput', () => {
     });
   });
 
+  it('keeps the ten-second values and every other parsed field unchanged', () => {
+    const tenSeconds = {
+      cpu: { someAvg10: 1, fullAvg10: 'unknown' },
+      memory: { someAvg10: 12.5, fullAvg10: 4.25 },
+      io: { someAvg10: 7, fullAvg10: 2 },
+    };
+    const withFiveMinute = parseHostPressureOutput(FULL_OUTPUT, ['/mnt/pool', '/']);
+    const withoutFiveMinute = parseHostPressureOutput(
+      FULL_OUTPUT.replace(/ avg300=\S+/g, ''),
+      ['/mnt/pool', '/'],
+    );
+    expect(withFiveMinute.psi).toMatchObject(tenSeconds);
+    expect(withoutFiveMinute.psi).toMatchObject(tenSeconds);
+    expect(withFiveMinute.memAvailableBytes).toBe(withoutFiveMinute.memAvailableBytes);
+    expect(withFiveMinute.freeBytesByPath).toEqual(withoutFiveMinute.freeBytesByPath);
+    expect(withFiveMinute.btrfsCommitStats).toEqual(withoutFiveMinute.btrfsCommitStats);
+    expect(withFiveMinute.gateSlot).toEqual(withoutFiveMinute.gateSlot);
+  });
+
   it('returns unknown for missing or unreadable sections without poisoning other fields', () => {
     const partial = FULL_OUTPUT.replace(/===PSI_IO===[\s\S]*?(?====MEMINFO===)/, '').replace(
       /===GATE_SLOT===[\s\S]*$/,
       '===GATE_SLOT===\n',
     );
     const reading = parseHostPressureOutput(partial, ['/mnt/pool', '/']);
-    expect(reading.psi.io).toEqual({ someAvg10: 'unknown', fullAvg10: 'unknown' });
+    expect(reading.psi.io).toEqual({
+      someAvg10: 'unknown',
+      fullAvg10: 'unknown',
+      someAvg300: 'unknown',
+      fullAvg300: 'unknown',
+    });
     expect(reading.gateSlot).toEqual({ heldSlots: 'unknown', queueDepth: 'unknown', oldestWaitSeconds: 'unknown' });
     expect(reading.psi.memory.someAvg10).toBe(12.5);
     expect(reading.memAvailableBytes).toBe(2048 * 1024);
