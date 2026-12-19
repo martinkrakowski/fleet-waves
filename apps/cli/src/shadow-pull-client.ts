@@ -157,7 +157,7 @@ export function readShadowPullToken(filePath: unknown): string | null {
   if (typeof filePath !== 'string' || filePath.length === 0 || !filePath.startsWith('/')) return null;
   let descriptor: number | null = null;
   try {
-    descriptor = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    descriptor = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = fstatSync(descriptor);
     if (!stats.isFile() || (stats.mode & 0o777) !== 0o600) return null;
     const content = readFileSync(descriptor, 'utf8');

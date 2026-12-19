@@ -91,6 +91,7 @@ const TERMINAL_RESULT_STATES: ReadonlySet<ShadowJobState> = new Set([
   'refused',
   'lost',
   'timeout',
+  'unknown',
 ]);
 
 const RETRYABLE_CANCEL_REASONS: ReadonlySet<string> = new Set([
