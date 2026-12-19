@@ -31,23 +31,39 @@ import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/sh
  * The shell functions every script that reads a job directory or a marker goes through: one opens a job directory,
  * one reads a marker, and two test for a marker's presence. Shared by every script that reads job state.
  */
+const HEX24 = '[0-9a-f]'.repeat(24);
+/** The case patterns of a job directory name: 24 hex characters, then `-install` or `-c` and one to six digits. */
+const JOB_NAME_PATTERNS = [`${HEX24}-install`, ...[1, 2, 3, 4, 5, 6].map((count) => `${HEX24}-c${'[0-9]'.repeat(count)}`)].join('|');
+
 export const JOB_READ_FUNCTIONS = String.raw`# One function opens a job directory and one reads a marker; every read below goes through them, so no read can
 # forget the checks: a job directory is a real directory (never a link) under an own name pattern, and a marker is a
 # real file (never a link, never a FIFO or device) of at most 4096 bytes.
-job_ok() { printf %s "$1" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,6}|install)$' && [ -d "$root/$1" ] && [ ! -L "$root/$1" ]; }
+job_ok() { case $1 in ${JOB_NAME_PATTERNS}) ;; *) return 1;; esac; [ -d "$root/$1" ] && [ ! -L "$root/$1" ]; }
 # rjob_ok NAME: job_ok for the scripts that read a job as an ordinary job: a directory that holds anything called plan
 # (a file, a link or a FIFO) belongs to a sequence and is never read this way; only the supervisor's own name is exempt.
 rjob_ok() { job_ok "$1" || return 1; case $1 in *-c900) return 0;; esac; [ ! -e "$root/$1/plan" ] && [ ! -L "$root/$1/plan" ]; }
-marker() {
+# readm FILE: reads a marker with the shell's own read, no process started: a real file (never a link, never a FIFO or
+# device) of at most 4096 bytes that is exactly one line with exactly one newline at its end; the line is left in MV.
+# A caller that has listed the oversized files of its directories once (OVS set, OVL the list, one path per line)
+# gets the size check from that list; any other caller measures the file.
+readm() {
+  MV=
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
-  _ms=$(wc -c < "$1" 2>/dev/null) || return 1
-  [ "$_ms" -le 4096 ] 2>/dev/null || return 1
-  _mc=$(cat "$1" 2>/dev/null) || return 1
-  # Exactly one line with exactly one newline at its end: the substitution above strips trailing newlines, so the
-  # byte count of the file is compared with the content and one newline.
-  [ "$(printf '%s\n' "$_mc" | wc -c)" = "$_ms" ] && [ "$(printf %s "$_mc" | wc -l)" -eq 0 ] || return 1
-  printf '%s\n' "$_mc"
+  if [ -n "$OVS" ]; then
+    case "
+$OVL
+" in *"
+$1
+"*) return 1;; esac
+  else
+    _ms=$(wc -c < "$1" 2>/dev/null) || return 1
+    [ "$_ms" -le 4096 ] 2>/dev/null || return 1
+  fi
+  { IFS= read -r _mv1 && { IFS= read -r _mv2; _mr=$?; [ "$_mr" -ne 0 ] && [ -z "$_mv2" ]; }; } < "$1" 2>/dev/null || return 1
+  MV=$_mv1
 }
+# marker FILE: the same read, the line printed (for a caller that substitutes the output).
+marker() { readm "$1" && printf '%s\n' "$MV"; }
 # start_ok START NOW: a stored start time is a number that is not in the future (2 s of clock difference allowed). A
 # start in the future never counts as running and never as a grace.
 start_ok() { case $1$2 in ''|*[!0-9]*) return 1;; esac; [ "$1" -le $(($2 + 2)) ]; }
@@ -124,6 +140,9 @@ plan_read() {
 export const CLEANED_NAMES: readonly string[] = [
   'CMDPID',
   'METAFAIL',
+  'MV',
+  'OVL',
+  'OVS',
   'PH',
   'PN',
   'PR',
@@ -144,7 +163,10 @@ export const CLEANED_NAMES: readonly string[] = [
   '_k',
   '_key',
   '_mc',
+  '_mr',
   '_ms',
+  '_mv1',
+  '_mv2',
   '_mw',
   '_mz',
   '_n',

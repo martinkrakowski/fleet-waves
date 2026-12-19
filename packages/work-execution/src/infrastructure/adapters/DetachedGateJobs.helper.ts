@@ -236,13 +236,14 @@ done`;
  * the caller falls through to the per-job `poll` instead of trusting an unverified `RUNNING`.
  */
 /** The remote batched status script; exported so a test can check its text. */
-export const STATUS_SCRIPT = CLEAN_VARIABLES + String.raw`root=$1; shift
+export const STATUS_SCRIPT =
+  CLEAN_VARIABLES +
+  String.raw`root=$1; shift
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
 fi
 [ -d "$root" ] || exit 0
-now=$(date +%s)
 ${JOB_READ_FUNCTIONS}
 alive() {
   [ -n "$pid" ] || return 1
@@ -252,12 +253,14 @@ alive() {
 }
 n=0
 for prefix in "$@"; do
+# The oversized files of the directories of this prefix are listed once; if that listing fails, every file is measured.
+OVS=; OVL=
+if OVL=$(find "$root"/$prefix-* -maxdepth 1 -type f -size +4096c 2>/dev/null); then OVS=1; else OVL=; fi
 for dir in "$root"/$prefix-*/; do
   if [ "$n" -ge 1024 ]; then echo "J 0 0 0 0"; exit 0; fi
-  id=$(basename -- "$dir")
+  id=@{dir%/}; id=@{id##*/}
   rjob_ok "$id" || continue
   dir=$root/$id
-  now=$(date +%s)
   case $id in
     *-c900)
       # The supervisor of a gate sequence is never read as an ordinary job: no row of its own, only the rows of the
@@ -278,24 +281,28 @@ for dir in "$root"/$prefix-*/; do
       continue;;
   esac
   if odd "$dir/pid" || odd "$dir/exit" || odd "$dir/timed-out"; then echo "J $id DIED 0 0"; n=$((n + 1)); continue; fi
-  mm=$(marker "$dir/meta") || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
-  set -f; set -- $mm; start=$1; deadline=$2; set +f
+  readm "$dir/meta" || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
+  set -f; set -- $MV; start=$1; deadline=$2; set +f
   case "$start$deadline" in ''|*[!0-9]*) echo "J $id DIED 0 0"; n=$((n + 1)); continue;; esac
   if has "$dir/exit"; then
-    xx=$(marker "$dir/exit") || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
-    set -f; set -- $xx; code=$1; ended=$2; mac=$3; set +f
+    readm "$dir/exit" || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }
+    set -f; set -- $MV; code=$1; ended=$2; mac=$3; set +f
     echo "J $id FINISHED $start $deadline $code $ended $mac"
-  elif has "$dir/timed-out" || [ "$now" -ge "$deadline" ]; then
+  elif has "$dir/timed-out"; then
     echo "J $id TIMEDOUT $start $deadline"
   else
-    pid=; if has "$dir/pid"; then pid=$(marker "$dir/pid") || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }; fi
-    if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
+    now=$(date +%s)
+    if [ "$now" -ge "$deadline" ]; then echo "J $id TIMEDOUT $start $deadline"
+    else
+      pid=; if has "$dir/pid"; then readm "$dir/pid" || { echo "J $id DIED 0 0"; n=$((n + 1)); continue; }; pid=$MV; fi
+      if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
+    fi
   fi
   n=$((n + 1))
 done
 done
 echo "END $n"
-`;
+`.replaceAll('@{', '${');
 
 /**
  * The remote sweep script. Arguments: state root (empty: default), retention seconds, removal bound, dry run
