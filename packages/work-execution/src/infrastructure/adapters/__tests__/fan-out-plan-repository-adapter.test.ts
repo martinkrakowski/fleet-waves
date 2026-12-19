@@ -362,6 +362,49 @@ describe('FanOutPlanRepositoryAdapter (file store)', () => {
     expect(await swapping.findPlanById('plan-002')).toEqual({ status: 'not-found' });
   });
 
+  async function swapPlansDir(): Promise<void> {
+    const plans = path.join(stateDir, 'fan-out-plans');
+    await fs.rename(plans, path.join(stateDir, 'plans-moved'));
+    await fs.mkdir(plans);
+  }
+
+  it('refuses when the plans directory is replaced during the removal of an orphan temp file', async () => {
+    const file = await seed();
+    const orphan = file.replace(/\.json$/, '') + '.99999-deadbeef0123.tmp';
+    await fs.writeFile(orphan, '{"half":');
+    let swapped = false;
+    const swapping = new FanOutPlanRepositoryAdapter({
+      stateDir,
+      beforeRemove: async () => {
+        if (swapped) return;
+        swapped = true;
+        await swapPlansDir();
+      },
+    });
+    expect(await swapping.savePlan(planWithWorkOrder('plan-002', 'wo-p2'))).toEqual({
+      outcome: 'refused',
+      reason: 'store-unavailable',
+    });
+    expect(swapped).toBe(true);
+    // The orphan was not removed through the replaced directory's name or handle.
+    await expect(fs.stat(path.join(stateDir, 'plans-moved', path.basename(orphan)))).resolves.toBeDefined();
+  });
+
+  it('refuses a read whose plans directory was replaced after its last read', async () => {
+    await seed();
+    let swapped = false;
+    const swapping = new FanOutPlanRepositoryAdapter({
+      stateDir,
+      afterUse: async () => {
+        if (swapped) return;
+        swapped = true;
+        await swapPlansDir();
+      },
+    });
+    expect(await swapping.findPlanById('plan-001')).toEqual({ status: 'unreadable', reason: 'store-unavailable' });
+    expect(swapped).toBe(true);
+  });
+
   it('works through a linked state directory but refuses a linked fan-out-plans', async () => {
     const real = path.join(stateDir, 'real-state');
     const link = path.join(stateDir, 'linked-state');

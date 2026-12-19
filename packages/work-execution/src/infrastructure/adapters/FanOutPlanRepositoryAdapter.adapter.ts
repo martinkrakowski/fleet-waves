@@ -61,6 +61,10 @@ export interface FanOutPlanRepositoryAdapterOptions {
   readonly isProxy?: IsProxy;
   /** Test hook: awaited inside a write just before the directory identity is re-checked and the rename runs. */
   readonly beforeRename?: () => Promise<void> | void;
+  /** Test hook: awaited just before the identity re-check that precedes the removal of an orphan temp file. */
+  readonly beforeRemove?: () => Promise<void> | void;
+  /** Test hook: awaited after an operation's last read or write, just before its final identity re-check. */
+  readonly afterUse?: () => Promise<void> | void;
 }
 
 type Refusal =
@@ -140,6 +144,8 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
   private readonly lockTimeoutMs: number;
   private readonly isProxy: IsProxy;
   private readonly beforeRename: (() => Promise<void> | void) | null;
+  private readonly beforeRemove: (() => Promise<void> | void) | null;
+  private readonly afterUse: (() => Promise<void> | void) | null;
   /** Per open plans directory (keyed by its anchored path): re-check that the named path still is the open handle. */
   private readonly verifiers = new Map<string, () => Promise<void>>();
 
@@ -149,6 +155,10 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
     const injected = own(options, 'isProxy');
     const hook = own(options, 'beforeRename');
     this.beforeRename = typeof hook === 'function' ? (hook as () => Promise<void> | void) : null;
+    const removeHook = own(options, 'beforeRemove');
+    this.beforeRemove = typeof removeHook === 'function' ? (removeHook as () => Promise<void> | void) : null;
+    const useHook = own(options, 'afterUse');
+    this.afterUse = typeof useHook === 'function' ? (useHook as () => Promise<void> | void) : null;
     this.isProxy = typeof injected === 'function' ? (injected as IsProxy) : types.isProxy;
     this.lockTimeoutMs =
       typeof lockMs === 'number' && Number.isFinite(lockMs) && lockMs > 0
@@ -287,6 +297,7 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
       });
       try {
         const result = await use(anchored);
+        await this.afterUse?.();
         // After the last read or write of this operation the name must still be the directory it used.
         // Between two operations a replaced directory is accepted: the owner may restore a copy.
         await this.verifyDir(anchored);
@@ -538,12 +549,14 @@ export class FanOutPlanRepositoryAdapter implements FanOutPlanRepositoryPort {
     try {
       for (const name of await fs.readdir(dir)) {
         if (ORPHAN_TEMP_PATTERN.test(name)) {
+          await this.beforeRemove?.();
           await this.verifyDir(dir);
           await fs.rm(join(dir, name), { force: true });
         }
       }
-    } catch {
-      // best effort; an orphan never reads as a record
+    } catch (error) {
+      // a replaced directory is never ignored; any other failure is best effort, an orphan never reads as a record
+      if (error instanceof StoreUnavailableError) throw error;
     }
   }
 }
