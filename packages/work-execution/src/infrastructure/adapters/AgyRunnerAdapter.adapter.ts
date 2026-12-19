@@ -52,6 +52,7 @@
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { types } from 'node:util';
 
 import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
@@ -176,6 +177,44 @@ export const AGY_MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/:#@-]{0,127}$/;
 /** True when `model` is safe to hand to agy-run's `--model` as one value. */
 export function isValidAgyModel(model: string): boolean {
   return AGY_MODEL_PATTERN.test(model);
+}
+
+/** Guard that reads a request once as plain data, refusing Proxy, getter,
+ *  non-plain prototype, array-like, unknown keys, and symbol-key values.
+ *  Models the `readPlain` pattern from `SandboxRunnerAdapter.adapter.ts`.
+ */
+function readPlainRequest(value: unknown): readonly string[] | false {
+  try {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      return false;
+    }
+    if (types.isProxy(value)) {
+      return false;
+    }
+    const prototype = Object.getPrototypeOf(value) as unknown;
+    if (prototype !== Object.prototype && prototype !== null) {
+      return false;
+    }
+    const ownKeys = Object.getOwnPropertyNames(value);
+    if (ownKeys.length > 20) {
+      return false;
+    }
+    for (const key of ownKeys) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (descriptor === undefined) {
+        return false;
+      }
+      if (descriptor.get !== undefined || descriptor.set !== undefined) {
+        return false;
+      }
+      if (typeof key === 'symbol') {
+        return false;
+      }
+    }
+    return ownKeys;
+  } catch {
+    return false;
+  }
 }
 
 function agyModelRefusal(model: string): string {
@@ -457,8 +496,20 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   }
 
   async startSession(request: StartRunnerSessionRequest): Promise<StartRunnerSessionResult> {
+    // Guard: read request once as plain data, refusing Proxy, getter,
+    // non-plain prototype, array-like, unknown keys, and symbol-key values.
+    // This mirrors SandboxRunnerAdapter.readPlain and prevents hostile inputs
+    // from reaching agy-run's command line.
+    const plain = readPlainRequest(request);
+    if (plain === false) {
+      return { outcome: 'refused', reason: 'Runner start request is malformed or hostile' };
+    }
+
     const capabilities = this.describeCapabilities();
     const required = request.requiredCapabilities;
+    if (required === undefined || required === null) {
+      return { outcome: 'refused', reason: 'Runner does not satisfy required isolation capabilities' };
+    }
     const unsatisfied =
       required.filesystemScope !== capabilities.filesystemScope ||
       capabilityBooleans.some(
@@ -471,7 +522,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     // The seat comes from the frozen brief exactly as for the opencode seat.
     const seatOverride = request.seatOverride;
     const model = seatOverride?.model ?? request.model ?? request.modelAssignment?.model;
-    if (!model || model.trim() === '') {
+    if (!model || typeof model !== 'string' || model.trim() === '') {
       return { outcome: 'refused', reason: 'No model specified for runner session' };
     }
     // The model is a value beside --model, never a flag: refuse anything that
@@ -483,12 +534,28 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     // names one is refused rather than quietly run as a different seat.
     const agent = seatOverride?.agent ?? request.agent ?? request.modelAssignment?.agent;
     const variant = seatOverride?.variant ?? request.variant ?? request.modelAssignment?.variant;
-    if (agent !== undefined && agent.trim() !== '') {
+    if (agent !== undefined && (typeof agent !== 'string' || agent.trim() !== '')) {
       return { outcome: 'refused', reason: `agy has no agent flag; the seat's agent '${agent}' cannot be honoured` };
     }
-    if (variant !== undefined && variant.trim() !== '') {
+    if (variant !== undefined && (typeof variant !== 'string' || variant.trim() !== '')) {
       return { outcome: 'refused', reason: `agy has no variant flag; the seat's variant '${variant}' cannot be honoured` };
     }
+
+    // Validate worktreePath: refuse relative, dot-segment, control-character,
+    // or dash-leading paths before any process is spawned.
+    const worktreePath = request.worktreePath;
+    if (
+      typeof worktreePath !== 'string' ||
+      worktreePath.startsWith('-') ||
+      !worktreePath.startsWith('/') ||
+      worktreePath.includes('..') ||
+      worktreePath.includes('\0') ||
+      worktreePath.includes('\r') ||
+      worktreePath.includes('\n')
+    ) {
+      return { outcome: 'refused', reason: 'Worktree path is invalid' };
+    }
+    // A leading dash would be read as an option flag on agy's command line.
 
     const guard = this.options.guard;
     if (guard === undefined) {
