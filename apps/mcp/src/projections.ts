@@ -257,6 +257,209 @@ export interface WorkOrderProjection {
   readonly updatedAtIso: string | null;
 }
 
+/**
+ * The fan-out cost a work order carries (FANOUT-15). `null` means the
+ * work order has no fan-out budget: absent, off or invalid is off.
+ */
+export interface FanOutCostProjection {
+  readonly mode: "best-of-n";
+  readonly n: number;
+  readonly budgetUsd: number;
+  readonly costLine: string;
+}
+
+/** The usage summary of a work order's attempts, with its fan-out cost line. */
+export interface UsageSumProjection {
+  readonly attempts: number;
+  readonly measured: number;
+  readonly notMeasured: number;
+  readonly measuredUsd: number | null;
+  readonly fanOut: FanOutCostProjection | null;
+  readonly costLine: string | null;
+}
+
+/** The most attempt entries one usage sum reads; a longer list is refused whole. */
+export const MAX_PROJECTION_ATTEMPTS = 1_000;
+
+/** The fan-out multipliers a cost line may name. */
+const FAN_OUT_N_MIN = 2;
+const FAN_OUT_N_MAX = 3;
+
+/**
+ * Read one own property of a record without walking the prototype chain and
+ * without letting a throwing getter or a Proxy trap escape: a value that
+ * cannot be read is simply absent.
+ */
+function safeOwnProp(record: Record<string, unknown>, key: string): unknown {
+  try {
+    if (!Object.hasOwn(record, key)) {
+      return undefined;
+    }
+    return record[key];
+  } catch {
+    return undefined;
+  }
+}
+
+/** A record or nothing: an array, a primitive or null is no record at all. */
+function safeAsRecord(value: unknown): Record<string, unknown> | null {
+  try {
+    // `Array.isArray` throws on a revoked Proxy, so it sits inside the guard:
+    // a value that cannot be interrogated is no record, never an exception.
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return value as Record<string, unknown>;
+}
+
+/**
+ * Project the fan-out budget of a record: `"<N> first passes, cap $<budget>"`.
+ * A budget that is absent, off, unreadable or out of range has no cost at
+ * all, so the caller keeps the plain summary.
+ */
+export function projectFanOutCost(value: unknown): FanOutCostProjection | null {
+  const record = safeAsRecord(value);
+  if (record === null) {
+    return null;
+  }
+  const mode = safeOwnProp(record, "fanOut");
+  const n = safeOwnProp(record, "fanOutN");
+  const budgetUsd = safeOwnProp(record, "fanOutBudgetUsd");
+  if (mode !== "best-of-n" || typeof n !== "number" || !Number.isInteger(n)) {
+    return null;
+  }
+  if (n < FAN_OUT_N_MIN || n > FAN_OUT_N_MAX) {
+    return null;
+  }
+  if (
+    typeof budgetUsd !== "number" ||
+    !Number.isFinite(budgetUsd) ||
+    budgetUsd <= 0
+  ) {
+    return null;
+  }
+  return {
+    mode: "best-of-n",
+    n,
+    budgetUsd,
+    costLine: `${n} first passes, cap $${budgetUsd.toFixed(2)}`,
+  };
+}
+
+/**
+ * Project the usage sum of a work order's attempts. An attempt is measured
+ * only when its recorded usage names a measured source and carries a finite
+ * non-negative cost: a free seat's `$0.00` is measured, an unreadable cost
+ * is not measured and is never counted as zero. The cost line appears only
+ * for a fan-out budget.
+ */
+export function projectUsageSum(
+  attempts: unknown,
+  fanOut?: unknown,
+): UsageSumProjection {
+  const projectedFanOut = projectFanOutCost(fanOut);
+  let list: unknown[] | null = null;
+  let count = 0;
+  let unexamined = 0;
+  try {
+    // `Array.isArray` throws on a revoked Proxy, so it sits inside the guard:
+    // a list that cannot be interrogated is refused whole, never an exception.
+    if (Array.isArray(attempts)) {
+      const length = attempts.length;
+      list = attempts;
+      count = Math.min(length, MAX_PROJECTION_ATTEMPTS);
+      // Entries beyond the bound are not read, but they are counted as
+      // attempts that were not measured, never dropped from the totals.
+      unexamined = length - count;
+    }
+  } catch {
+    list = null;
+    count = 0;
+    unexamined = 0;
+  }
+  let attemptsCount = unexamined;
+  let measured = 0;
+  let notMeasured = unexamined;
+  let sumUsd = 0;
+  if (list !== null) {
+    for (let i = 0; i < count; i += 1) {
+      attemptsCount += 1;
+      let present = false;
+      try {
+        present = i in list;
+      } catch {
+        present = false;
+      }
+      if (!present) {
+        // A hole is an attempt that was never measured.
+        notMeasured += 1;
+        continue;
+      }
+      let entry: Record<string, unknown> | null = null;
+      try {
+        entry = safeAsRecord(list[i]);
+      } catch {
+        entry = null;
+      }
+      if (entry === null) {
+        notMeasured += 1;
+        continue;
+      }
+      const usage = safeAsRecord(safeOwnProp(entry, "usage"));
+      if (usage === null) {
+        notMeasured += 1;
+        continue;
+      }
+      const source = asString(safeOwnProp(usage, "source"));
+      const costUsd = safeOwnProp(usage, "costUsd");
+      if (source !== "opencode-db" && source !== "opencode-api") {
+        notMeasured += 1;
+        continue;
+      }
+      if (
+        typeof costUsd !== "number" ||
+        !Number.isFinite(costUsd) ||
+        costUsd < 0
+      ) {
+        notMeasured += 1;
+        continue;
+      }
+      // A cost that would make the running total non-finite is not added:
+      // the item counts as not measured and the previous total is kept.
+      if (!Number.isFinite(sumUsd + costUsd)) {
+        notMeasured += 1;
+        continue;
+      }
+      measured += 1;
+      sumUsd += costUsd;
+    }
+  }
+  const measuredUsd = measured > 0 ? sumUsd : null;
+  let costLine: string | null = null;
+  if (projectedFanOut !== null) {
+    if (attemptsCount === 0) {
+      costLine = `${projectedFanOut.costLine} · no attempts recorded`;
+    } else if (measured === 0) {
+      const label = attemptsCount === 1 ? "attempt" : "attempts";
+      costLine = `${projectedFanOut.costLine} · not measured on any of ${attemptsCount} ${label}`;
+    } else {
+      const tail = notMeasured > 0 ? ` · ${notMeasured} not measured` : "";
+      costLine = `${projectedFanOut.costLine} · $${sumUsd.toFixed(2)} measured over ${measured} of ${attemptsCount} attempts${tail}`;
+    }
+  }
+  return {
+    attempts: attemptsCount,
+    measured,
+    notMeasured,
+    measuredUsd,
+    fanOut: projectedFanOut,
+    costLine,
+  };
+}
+
 export interface ActiveReservationProjection {
   readonly id: string | null;
   readonly attemptId: string | null;
@@ -272,6 +475,7 @@ export type WorkOrderResultProjection =
       readonly workOrder: WorkOrderProjection | null;
       readonly attempts: AttemptProjection[];
       readonly activeReservations: ActiveReservationProjection[];
+      readonly usageSummary?: UsageSumProjection;
     }
   | { readonly outcome: string; readonly workOrderId: string | null };
 
@@ -289,8 +493,8 @@ export function projectWorkOrder(result: unknown): WorkOrderResultProjection {
   const reservations = Array.isArray(record.activeReservations)
     ? record.activeReservations
     : [];
-  return {
-    outcome: "found",
+  const found = {
+    outcome: "found" as const,
     workOrder: workOrder
       ? {
           id: asString(workOrder.id),
@@ -327,6 +531,12 @@ export function projectWorkOrder(result: unknown): WorkOrderResultProjection {
       ];
     }),
   };
+  // The usage summary appears only for a fan-out budget; without one the
+  // projection keeps exactly the keys it always had.
+  if (projectFanOutCost(record) === null) {
+    return found;
+  }
+  return { ...found, usageSummary: projectUsageSum(attempts, record) };
 }
 
 export type AttemptResultProjection =
