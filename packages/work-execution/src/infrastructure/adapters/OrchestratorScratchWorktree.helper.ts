@@ -38,7 +38,7 @@ export type PrepareFailureReason =
   | 'create-failed'
   | 'refresh-failed'
   | 'not-a-worktree'
-  | 'marker-missing';
+  | 'scratch-marker-missing';
 
 /** Result of one scratch preparation attempt. */
 export type PrepareResult =
@@ -188,6 +188,12 @@ function isInsideDirectory(directory: string, candidate: string): boolean {
   return candidate.startsWith(`${directory}/`);
 }
 
+/** Whether the path is not a symbolic link (an absent path is not one). */
+async function pathIsNotLink(executor: CommandExecutorPort, path: string): Promise<boolean> {
+  const notLink = await runCommand(executor, ['test', '!', '-L', path], { timeoutMs: PROBE_TIMEOUT_MS });
+  return succeeded(notLink);
+}
+
 /**
  * Locate the ownership marker and prove that it is inside this worktree's own
  * Git directory, never in the common directory or another worktree.
@@ -253,7 +259,8 @@ async function prepareFreshScratch(
     return { ok: false, reason: 'create-failed' };
   }
   const markerPath = await markerPathFor(executor, paths.scratchDir);
-  if (markerPath === null) {
+  // `tee` follows a link: a link at the marker path is never written through.
+  if (markerPath === null || !(await pathIsNotLink(executor, markerPath))) {
     await removeCreatedWorktree(executor, paths);
     return { ok: false, reason: 'create-failed' };
   }
@@ -275,7 +282,7 @@ async function prepareFreshScratch(
 async function proveScratchOwnership(
   executor: CommandExecutorPort,
   paths: ScratchPaths,
-): Promise<'owned' | 'refused' | { readonly unmarked: string }> {
+): Promise<'owned' | 'refused' | 'unmarked'> {
   const notLink = await runCommand(executor, ['test', '!', '-L', paths.scratchDir], {
     timeoutMs: PROBE_TIMEOUT_MS,
   });
@@ -319,11 +326,14 @@ async function proveScratchOwnership(
   if (markerPath === null) {
     return 'refused';
   }
+  if (!(await pathIsNotLink(executor, markerPath))) {
+    return 'refused';
+  }
   const markerPresent = await runCommand(executor, ['test', '-f', markerPath], {
     timeoutMs: PROBE_TIMEOUT_MS,
   });
   if (!succeeded(markerPresent)) {
-    return { unmarked: markerPath };
+    return 'unmarked';
   }
   const marker = await runCommand(executor, ['cat', markerPath], { timeoutMs: PROBE_TIMEOUT_MS });
   return succeeded(marker) && marker.stdout === markerContent(paths.seatId) ? 'owned' : 'refused';
@@ -357,47 +367,6 @@ async function refreshScratch(
   return { ok: true, path: paths.scratchDir };
 }
 
-/**
- * A crash between `worktree add` and the marker write leaves a worktree that is this clone's, at this exact path,
- * detached, with no marker. When all of that is proven and the tree is clean and its HEAD is already on the public
- * line, the marker is written (nothing is removed or reset); anything short of that is `marker-missing`.
- */
-async function healMissingMarker(
-  executor: CommandExecutorPort,
-  paths: ScratchPaths,
-  markerPath: string,
-): Promise<boolean> {
-  const listed = await runCommand(
-    executor,
-    pinnedLocalGitArgv(paths.cloneDir, ['worktree', 'list', '--porcelain']),
-    { timeoutMs: GIT_TIMEOUT_MS },
-  );
-  if (!succeeded(listed) || !listed.stdout.split('\n').includes(`worktree ${paths.scratchDir}`)) {
-    return false;
-  }
-  const status = await runCommand(
-    executor,
-    pinnedLocalGitArgv(paths.scratchDir, ['status', '--porcelain', '--untracked-files=all']),
-    { timeoutMs: GIT_TIMEOUT_MS },
-  );
-  if (!succeeded(status) || status.stdout.trim() !== '') {
-    return false;
-  }
-  const onPublicLine = await runCommand(
-    executor,
-    pinnedLocalGitArgv(paths.scratchDir, ['merge-base', '--is-ancestor', 'HEAD', 'origin/main']),
-    { timeoutMs: GIT_TIMEOUT_MS },
-  );
-  if (!succeeded(onPublicLine)) {
-    return false;
-  }
-  const write = await runCommand(executor, ['tee', markerPath], {
-    input: markerContent(paths.seatId),
-    timeoutMs: WRITE_TIMEOUT_MS,
-  });
-  return succeeded(write);
-}
-
 async function prepareExistingScratch(
   executor: CommandExecutorPort,
   paths: ScratchPaths,
@@ -407,8 +376,10 @@ async function prepareExistingScratch(
   if (proof === 'refused') {
     return { ok: false, reason: 'not-a-worktree' };
   }
-  if (proof !== 'owned' && !(await healMissingMarker(executor, paths, proof.unmarked))) {
-    return { ok: false, reason: 'marker-missing' };
+  if (proof !== 'owned') {
+    // A worktree of this clone at this path, detached, without its marker (a crash between `worktree add` and the
+    // marker write, or a hand-made one): nothing is written, cleaned or removed here. A person decides.
+    return { ok: false, reason: 'scratch-marker-missing' };
   }
   return refreshScratch(executor, paths, commit);
 }

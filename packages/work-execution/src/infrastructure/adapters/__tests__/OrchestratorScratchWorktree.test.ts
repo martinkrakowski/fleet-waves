@@ -89,6 +89,7 @@ function freshScript(overrides: {
     completed(),
     completed(`${MARKER_PATH}\n`),
     completed(`${GIT_DIR}\n`),
+    completed(),
     overrides.markerWrite ?? completed(),
     overrides.checkIgnore ?? completed(),
     ...(overrides.remove === undefined ? [] : [overrides.remove]),
@@ -110,6 +111,7 @@ function refreshScript(): ScriptedResult[] {
     completed(`${MARKER_PATH}\n`),
     completed(`${GIT_DIR}\n`),
     completed(),
+    completed(),
     completed(MARKER),
     completed(),
     completed(),
@@ -126,6 +128,7 @@ function ownershipProofScript(): ScriptedResult[] {
     failed(),                                   // symbolic-ref -q HEAD (exits 1 = detached)
     completed(`${MARKER_PATH}\n`),              // rev-parse --git-path
     completed(`${GIT_DIR}\n`),                  // rev-parse --git-dir
+    completed(),
     completed(),                                // test -f markerPath
     completed(MARKER),                          // cat markerPath
   ];
@@ -283,12 +286,13 @@ describe('OrchestratorScratchWorktree', () => {
       pinnedLocalGitArgv(CLONE_DIR, ['worktree', 'add', '--detach', SCRATCH_DIR, COMMIT]),
       pinnedLocalGitArgv(SCRATCH_DIR, ['rev-parse', '--git-path', 'orchestrator-scratch']),
       pinnedLocalGitArgv(SCRATCH_DIR, ['rev-parse', '--git-dir']),
+      ['test', '!', '-L', MARKER_PATH],
       ['tee', MARKER_PATH],
       pinnedLocalGitArgv(SCRATCH_DIR, ['check-ignore', '-q', '.lane/brief.md']),
     ]);
     const add = executor.calls[11];
     expect(add?.argv).not.toContain('--force');
-    const marker = executor.calls[14];
+    const marker = executor.calls[15];
     expect(marker?.input).toBe(MARKER);
     expect(marker?.argv).not.toContain(MARKER);
   });
@@ -348,9 +352,10 @@ describe('OrchestratorScratchWorktree', () => {
       failed(),
       completed(`${MARKER_PATH}\n`),
       completed(`${GIT_DIR}\n`),
+      completed(),
       failed(),
     ]);
-    expect(await create(noMarker).prepare()).toEqual({ ok: false, reason: 'marker-missing' });
+    expect(await create(noMarker).prepare()).toEqual({ ok: false, reason: 'scratch-marker-missing' });
 
     const symbolic = new FakeExecutor([
       ...rootScript(),
@@ -367,8 +372,34 @@ describe('OrchestratorScratchWorktree', () => {
     expect(await create(symbolic).prepare()).toEqual({ ok: false, reason: 'not-a-worktree' });
   });
 
-  function unmarkedScript(): ScriptedResult[] {
-    return [
+  it('answers scratch-marker-missing for a worktree without its marker and writes, cleans and removes nothing', async () => {
+    const executor = new FakeExecutor([
+      ...rootScript(),
+      ...trustedCloneScript(),
+      completed(),
+      completed(`${COMMIT}\n`),
+      completed(),
+      completed(),
+      completed(`${SCRATCH_DIR}\n`),
+      completed(`${CLONE_DIR}/.git\n`),
+      completed(`${CLONE_DIR}/.git\n`),
+      failed(),
+      completed(`${MARKER_PATH}\n`),
+      completed(`${GIT_DIR}\n`),
+      completed(),
+      failed(),
+    ]);
+
+    expect(await create(executor).prepare()).toEqual({ ok: false, reason: 'scratch-marker-missing' });
+    const last = executor.calls.length;
+    expect(executor.calls.some((call) => call.argv[0] === 'tee')).toBe(false);
+    expect(executor.calls.some((call) => ['checkout', 'clean', 'remove', '--force'].some((word) => call.argv.includes(word)))).toBe(false);
+    expect(executor.calls[last - 1]?.argv).toEqual(['test', '-f', MARKER_PATH]);
+  });
+
+  it('never reads or writes through a link at the marker path', async () => {
+    // Existing worktree: a link at the marker path is refused before the marker is looked at.
+    const existing = new FakeExecutor([
       ...rootScript(),
       ...trustedCloneScript(),
       completed(),
@@ -382,43 +413,29 @@ describe('OrchestratorScratchWorktree', () => {
       completed(`${MARKER_PATH}\n`),
       completed(`${GIT_DIR}\n`),
       failed(),
-    ];
-  }
+    ]);
+    expect(await create(existing).prepare()).toEqual({ ok: false, reason: 'not-a-worktree' });
+    expect(existing.calls.some((call) => call.argv[0] === 'cat' || call.argv[0] === 'tee')).toBe(false);
 
-  const LISTED = `worktree ${CLONE_DIR}\nHEAD ${COMMIT}\nbranch refs/heads/main\n\nworktree ${SCRATCH_DIR}\nHEAD ${COMMIT}\ndetached\n`;
-
-  it('heals a worktree left without its marker by a crash, writing the marker and removing nothing', async () => {
-    const executor = new FakeExecutor([
-      ...unmarkedScript(),
-      completed(LISTED),
+    // New worktree: a link at the marker path is never written through; only the worktree this call made is removed.
+    const created = new FakeExecutor([
+      ...rootScript(),
+      ...trustedCloneScript(),
       completed(),
+      completed(`${COMMIT}\n`),
+      failed(),
       completed(),
-      completed(),
-      completed(),
-      completed(),
+      completed(`${MARKER_PATH}\n`),
+      completed(`${GIT_DIR}\n`),
+      failed(),
       completed(),
     ]);
-
-    expect(await create(executor).prepare()).toEqual({ ok: true, path: SCRATCH_DIR });
-
-    const tee = executor.calls.find((call) => call.argv[0] === 'tee');
-    expect(tee?.argv).toEqual(['tee', MARKER_PATH]);
-    expect(tee?.input).toBe(MARKER);
-    expect(executor.calls.some((call) => call.argv.includes('remove'))).toBe(false);
-  });
-
-  it('names marker-missing and writes nothing when the unmarked worktree cannot be proven this one', async () => {
-    const cases: Array<readonly ScriptedResult[]> = [
-      [completed(`worktree ${CLONE_DIR}\nHEAD ${COMMIT}\n`)],
-      [completed(LISTED), completed(' M tracked-file\n')],
-      [completed(LISTED), completed(''), failed()],
-    ];
-    for (const rest of cases) {
-      const executor = new FakeExecutor([...unmarkedScript(), ...rest]);
-      expect(await create(executor).prepare()).toEqual({ ok: false, reason: 'marker-missing' });
-      expect(executor.calls.some((call) => call.argv[0] === 'tee')).toBe(false);
-      expect(executor.calls.some((call) => call.argv.includes('--force'))).toBe(false);
-    }
+    expect(await create(created).prepare()).toEqual({ ok: false, reason: 'create-failed' });
+    expect(created.calls.some((call) => call.argv[0] === 'tee')).toBe(false);
+    expect(created.calls.some((call) => call.argv.includes('--force'))).toBe(false);
+    expect(created.calls[created.calls.length - 1]?.argv).toEqual(
+      pinnedLocalGitArgv(CLONE_DIR, ['worktree', 'remove', SCRATCH_DIR]),
+    );
   });
 
   it('allows no write after a later prepare fails, even though an earlier one succeeded', async () => {
