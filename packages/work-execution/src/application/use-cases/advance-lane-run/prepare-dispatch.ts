@@ -21,6 +21,7 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import { parseStopReason, MODEL_REFUSAL_CLASSES } from '../../../domain/value-objects/StopReason.vo.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import type { AdvanceStepContext, AdvanceStepRefusal, GatheredLaneRunFacts } from './step-context.js';
+import { SeatBarUnreadableError } from '../free-seat-eligibility.js';
 import { appendConduct, appendRunIntent, appendRunResult, ceilingPark, performPark, recordProviderRefusal, refusedResult, saveOrRefuse } from './step-context.js';
 import { manifestExpectedArtifacts, manifestPositiveInteger, manifestTimeLimitSeconds, classifyCollectManifestRead, frozenManifestUnreadableRetryOf, FROZEN_MANIFEST_UNREADABLE_DETAIL } from './frozen-manifest.js';
 import { performFixPrepare } from './review-fix.js';
@@ -1515,9 +1516,17 @@ export async function dirtyHandoverRequested(
 
 /** The seats the next-seat walk of this failed turn may not pick. */
 async function nextSeatBar(ctx: AdvanceStepContext, latest: AttemptRecord, record: LaneRunRecord): Promise<readonly string[]> {
-  return ctx.deps.freeSeatBar === undefined
-    ? []
-    : ctx.deps.freeSeatBar(record.workOrderId, latest.seatSelection?.role === 'fix' ? 'fix' : 'implementer');
+  const role = latest.seatSelection?.role === 'fix' ? 'fix' : 'implementer';
+  try {
+    return ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId, role);
+  } catch (error) {
+    if (!(error instanceof SeatBarUnreadableError)) {
+      throw error;
+    }
+    // The refusal still has to be recorded: with the bar unknown, no next seat is given.
+    const plan = SeatPlan.create(latest.seatPlan).value;
+    return plan?.getSeats(role === 'fix' ? 'fix' : 'first-pass').map((seat) => seat.id) ?? [];
+  }
 }
 
 /** The refusals that say the seat itself cannot run; the others concern the worktree, the work order or the run. */

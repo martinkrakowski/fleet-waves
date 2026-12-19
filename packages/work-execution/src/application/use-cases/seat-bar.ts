@@ -9,7 +9,7 @@ import { isSeatInactive } from '../../domain/seat-availability.js';
 import { MODEL_REFUSAL_CLASSES } from '../../domain/value-objects/StopReason.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
-import type { FreeSeatBarResolver, SeatBarRole } from './free-seat-eligibility.js';
+import { SeatBarUnreadableError, type FreeSeatBarResolver, type SeatBarRole } from './free-seat-eligibility.js';
 
 export interface TurnedOffSeats {
   readonly chain: readonly string[];
@@ -71,7 +71,7 @@ export function seatBarResolver(deps: {
     const { chain, off, unreadable } = turnedOffSeatsOf(deps.seatCatalog, role, nowIso);
     if (unreadable) {
       // A frozen plan may name a seat that was turned off: with no way to tell, no seat is given.
-      throw new Error('seat-catalogue-unreadable');
+      throw new SeatBarUnreadableError();
     }
     const barred = [...new Set([...free, ...off])];
     if ((deps.restMinutes ?? 0) <= 0) {
@@ -90,7 +90,8 @@ export function seatBarResolver(deps: {
         }).keys(),
       ];
     } catch {
-      return barred;
+      // A seat refused a moment ago could be given again: with resting asked for, give none.
+      throw new SeatBarUnreadableError();
     }
     // Resting never empties a role: with no other seat left, the resting one is tried again.
     return chain.every((id) => barred.includes(id) || resting.includes(id)) ? barred : [...new Set([...barred, ...resting])];

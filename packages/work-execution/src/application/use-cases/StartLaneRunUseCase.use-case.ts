@@ -41,6 +41,7 @@ import {
   seatMatchesAssignment,
   seatSelectionRecord,
 } from '../../domain/seat-selection.js';
+import { SeatBarUnreadableError } from './free-seat-eligibility.js';
 import type { FreeSeatBarResolver, SeatBarRole } from './free-seat-eligibility.js';
 import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
@@ -812,8 +813,16 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         return { ok: false, result: { outcome: 'refused', reason: 'no-active-seat' } };
       }
     }
-    const ineligibleSeatIds =
-      deps.freeSeatBar === undefined ? [] : await deps.freeSeatBar(request.brief.workOrderId, 'implementer');
+    let ineligibleSeatIds: readonly string[];
+    try {
+      ineligibleSeatIds =
+        deps.freeSeatBar === undefined ? [] : await deps.freeSeatBar(request.brief.workOrderId, 'implementer');
+    } catch (error) {
+      if (!(error instanceof SeatBarUnreadableError)) {
+        throw error;
+      }
+      return { ok: false, result: { outcome: 'refused', reason: 'no-seat-plan' } };
+    }
     const eligibleSeats = firstPassSeats.filter((candidate) => !ineligibleSeatIds.includes(candidate.id));
     if (freeSeatBarRefuses(firstPassSeats, eligibleSeats, ineligibleSeatIds, recordedIndex)) {
       return { ok: false, result: { outcome: 'refused', reason: 'free-seats-not-allowed-for-project' } };

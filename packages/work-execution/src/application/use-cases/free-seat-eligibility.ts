@@ -40,6 +40,13 @@ export async function freeSeatsBarredFor(input: {
 }
 
 /** Resolves the free seat ids a work order's project may not use (CB17); never throws. */
+/** Which seats may be given is not known (an unreadable catalogue or attempt store): the caller gives none. */
+export class SeatBarUnreadableError extends Error {
+  constructor() {
+    super('seat-bar-unreadable');
+  }
+}
+
 export type SeatBarRole = 'implementer' | 'fix' | 'reviewer';
 
 /** The seats a run may not be given; with a `role`, also those the composed bar holds back for that role. */

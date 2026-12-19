@@ -33,7 +33,8 @@ const CATALOG_STRING_BOUND = 1024;
 const str: PlainFieldSchema = { kind: 'string', maxLength: CATALOG_STRING_BOUND };
 const optionalStr: PlainFieldSchema = { kind: 'string', maxLength: CATALOG_STRING_BOUND, optional: true };
 
-const optionalInteger: PlainFieldSchema = { kind: 'integer', optional: true };
+const optionalPriority: PlainFieldSchema = { kind: 'integer', min: 0, optional: true };
+const optionalWeight: PlainFieldSchema = { kind: 'integer', min: 1, optional: true };
 
 const SEAT_SCHEMA: PlainRecordSchema = {
   state: { kind: 'literal', values: ['active', 'inactive'], optional: true },
@@ -53,8 +54,8 @@ const STEP_SCHEMA: PlainRecordSchema = {
   state: { kind: 'literal', values: ['active', 'inactive', 'trial'], optional: true },
   reason: optionalStr,
   until: optionalStr,
-  priority: optionalInteger,
-  weight: optionalInteger,
+  priority: optionalPriority,
+  weight: optionalWeight,
   triggers: { kind: 'array', items: str, maxLength: SEAT_CATALOG_TRIGGER_BOUND, optional: true },
 };
 
