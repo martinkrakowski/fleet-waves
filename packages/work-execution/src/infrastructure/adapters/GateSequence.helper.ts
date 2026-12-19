@@ -465,7 +465,7 @@ stop_hash() { _hh=$1; _i=0
 `;
 
 /** The stop script: state root (empty: default), then the 24-hex key hash. Prints `STOP <killed> <mismatch> <left>`. */
-export const SEQUENCE_STOP_SCRIPT = JOB_READ_FUNCTIONS + SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; hash=$2
+export const SEQUENCE_STOP_SCRIPT = CLEAN_VARIABLES + JOB_READ_FUNCTIONS + SEQUENCE_STOP_FUNCTIONS + String.raw`root=$1; hash=$2
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
   root=$base/fleet-v2/gate-jobs
