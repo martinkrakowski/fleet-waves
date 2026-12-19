@@ -1882,7 +1882,8 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     // REM-MERGEDRUN: a PR the forge confirmed merged ends the run in any acting state. A live attempt is stopped
     // first (the next pass decides again); then a merge carrying the newest collected head ends `merged`, any other
     // merge parks for a person and an unreadable ancestry waits. A parked run is never parked again.
-    if (mergedConfirmedMayDecide(record, facts) && facts.pr !== null) {
+    // A parked run is touched only by a merge that carries its head: any other merge neither stops its attempt nor parks it again.
+    if (mergedConfirmedMayDecide(record, facts) && facts.pr !== null && (facts.state !== 'parked' || facts.pr.carry === 'carried')) {
       const live = facts.attempt !== null && (facts.attempt.phase === 'dispatching' || facts.attempt.phase === 'running' || facts.attempt.phase === 'blocked');
       if (live && facts.attempt !== null) {
         // Out of stop attempts: park visibly, as the force path does; a parked run cannot park again, so it waits.

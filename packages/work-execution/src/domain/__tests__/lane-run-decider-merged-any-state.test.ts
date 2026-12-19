@@ -100,6 +100,19 @@ describe('a confirmed merged pull request in any acting state', () => {
     }
   });
 
+  it('touches a parked run with a live attempt only when the merge carries its head', () => {
+    const rec = record({ parked: { reason: 'step-refused', qualifier: 'gate', parkedFrom: 'gating', questionId: null }, parkCount: 1 });
+    const live = attemptFact({ phase: 'running' });
+    const run = (carry: Carry): LaneRunDecision => nextLaneRunAction(rec, facts('parked', { attempt: live, pr: mergedPr(carry) }), NOW);
+    const untouched = nextLaneRunAction(rec, facts('parked', { attempt: live, pr: null }), NOW);
+    expect(run('answered-false')).toEqual(untouched);
+    expect(run('unavailable')).toEqual(untouched);
+    expect(run('carried')).toMatchObject({ kind: 'act', step: 'stop' });
+    // An acting run keeps the order: stop first, then park on the next pass.
+    expect(decide('fixing', { attempt: live, pr: mergedPr('answered-false') })).toMatchObject({ kind: 'act', step: 'stop' });
+    expect(decide('fixing', { pr: mergedPr('answered-false') })).toMatchObject({ kind: 'park', qualifier: 'merge' });
+  });
+
   it('keeps stopping through the last allowed stop attempt and parks visibly on the next', () => {
     for (const state of ['fixing', 'gating'] as const) {
       const last = decide(state, { attempt: attemptFact({ phase: 'running', stopsIssued: LANE_RUN_MAX_RETRY }) });
