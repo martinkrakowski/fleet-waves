@@ -7,7 +7,6 @@
  * its own ownership marker.
  */
 
-import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 import type {
   CommandExecutorPort,
@@ -203,6 +202,10 @@ export function boundedReadArgv(path: string): readonly string[] {
   return ['dd', `if=${path}`, 'iflag=nofollow', 'bs=4096', 'count=1', 'status=none'];
 }
 
+export function fillCreatedFileArgv(path: string): readonly string[] {
+  return ['dd', `of=${path}`, 'conv=nocreat,notrunc,fsync', 'oflag=nofollow', 'status=none'];
+}
+
 export function replaceFileArgv(temporary: string, target: string): readonly string[] {
   return ['mv', '-T', '--', temporary, target];
 }
@@ -281,7 +284,10 @@ async function prepareFreshScratch(
     input: markerContent(paths.seatId),
     timeoutMs: WRITE_TIMEOUT_MS,
   });
-  if (!succeeded(write)) {
+  const private600 = succeeded(write)
+    ? await runCommand(executor, ['chmod', '600', '--', markerPath], { timeoutMs: PROBE_TIMEOUT_MS })
+    : null;
+  if (!succeeded(write) || !succeeded(private600)) {
     await removeCreatedWorktree(executor, paths);
     return { ok: false, reason: 'create-failed' };
   }
@@ -343,6 +349,11 @@ async function proveScratchOwnership(
   // worktree; anything else (a link, a directory, an unreadable file) is refused.
   const marker = await runCommand(executor, [...boundedReadArgv(markerPath)], { timeoutMs: PROBE_TIMEOUT_MS });
   if (!succeeded(marker)) {
+    // `test -e` follows a link, so a dangling link would read as absent: a link is asked about first and refused.
+    const link = await runCommand(executor, ['test', '-L', markerPath], { timeoutMs: PROBE_TIMEOUT_MS });
+    if (link === null || link.exitCode !== 1 || link.error !== undefined) {
+      return 'refused';
+    }
     const absent = await runCommand(executor, ['test', '!', '-e', markerPath], { timeoutMs: PROBE_TIMEOUT_MS });
     return succeeded(absent) ? 'unmarked' : 'refused';
   }
@@ -457,6 +468,65 @@ async function prepareScratch(
   return prepareFreshScratch(options.executor, paths, commit);
 }
 
+/** Exported for the tests: the part of a lane-file write that needs no repository. */
+export async function writePrivateFile(
+  executor: CommandExecutorPort,
+  laneDir: string,
+  fileName: string,
+  text: string,
+): Promise<void> {
+  const target = `${laneDir}/${fileName}`;
+  const mkdir = await runCommand(executor, ['mkdir', '-p', '-m', '700', laneDir], {
+    timeoutMs: WRITE_TIMEOUT_MS,
+  });
+  if (!succeeded(mkdir)) {
+    throw new Error('scratch-write');
+  }
+  const laneLink = await runCommand(executor, ['test', '-L', laneDir], { timeoutMs: PROBE_TIMEOUT_MS });
+  if (laneLink === null || laneLink.exitCode !== 1 || laneLink.error !== undefined) {
+    throw new Error('scratch-write');
+  }
+  const laneDirectory = await runCommand(executor, ['test', '-d', laneDir], { timeoutMs: PROBE_TIMEOUT_MS });
+  const owned = succeeded(laneDirectory)
+    ? await runCommand(executor, ['test', '-O', laneDir], { timeoutMs: PROBE_TIMEOUT_MS })
+    : null;
+  if (!succeeded(laneDirectory) || !succeeded(owned)) {
+    throw new Error('scratch-write');
+  }
+  // `mkdir -p -m` leaves an existing directory as it was: only our own real directory is made private.
+  const chmod = await runCommand(executor, ['chmod', '700', '--', laneDir], { timeoutMs: PROBE_TIMEOUT_MS });
+  if (!succeeded(chmod)) {
+    throw new Error('scratch-write');
+  }
+  // The file is private by itself, whatever the directory's mode: `mktemp` creates it exclusively with mode 0600
+  // (it never follows a link), the content is written into that file only (`nocreat`, `nofollow`), and the rename
+  // replaces a link at the target name instead of following it.
+  const created = await runCommand(executor, ['mktemp', `--tmpdir=${laneDir}`, `${fileName}.tmp-XXXXXXXXXX`], {
+    timeoutMs: WRITE_TIMEOUT_MS,
+  });
+  const temporary = succeeded(created) ? created.stdout.trim() : '';
+  if (
+    temporary === '' ||
+    !temporary.startsWith(`${laneDir}/`) ||
+    temporary.slice(laneDir.length + 1).includes('/') ||
+    temporary.includes('\n')
+  ) {
+    throw new Error('scratch-write');
+  }
+  const write = await runCommand(executor, [...fillCreatedFileArgv(temporary)], {
+    input: text,
+    timeoutMs: WRITE_TIMEOUT_MS,
+  });
+  const move = succeeded(write)
+    ? await runCommand(executor, [...replaceFileArgv(temporary, target)], { timeoutMs: WRITE_TIMEOUT_MS })
+    : null;
+  if (!succeeded(write) || !succeeded(move)) {
+    // Only the temporary file this call made is removed.
+    await runCommand(executor, ['rm', '-f', '--', temporary], { timeoutMs: WRITE_TIMEOUT_MS });
+    throw new Error('scratch-write');
+  }
+}
+
 /** Write one fixed lane file, confined to the prepared scratch directory. */
 async function writeLaneFile(
   executor: CommandExecutorPort,
@@ -479,37 +549,7 @@ async function writeLaneFile(
   if ((await proveScratchOwnership(executor, paths)) !== 'owned') {
     throw new Error('scratch-write');
   }
-  const laneDir = `${paths.scratchDir}/.lane`;
-  const target = `${laneDir}/${fileName}`;
-  const temporary = `${target}.tmp-${randomBytes(8).toString('hex')}`;
-  const mkdir = await runCommand(executor, ['mkdir', '-p', '-m', '700', laneDir], {
-    timeoutMs: WRITE_TIMEOUT_MS,
-  });
-  if (!succeeded(mkdir)) {
-    throw new Error('scratch-write');
-  }
-  const laneLink = await runCommand(executor, ['test', '-L', laneDir], { timeoutMs: PROBE_TIMEOUT_MS });
-  if (laneLink === null || laneLink.exitCode !== 1 || laneLink.error !== undefined) {
-    throw new Error('scratch-write');
-  }
-  const laneDirectory = await runCommand(executor, ['test', '-d', laneDir], { timeoutMs: PROBE_TIMEOUT_MS });
-  if (!succeeded(laneDirectory)) {
-    throw new Error('scratch-write');
-  }
-  // A fresh temporary name, created only if nothing exists there and never through a link, then renamed over the
-  // target (which replaces a link at the target name instead of following it).
-  const write = await runCommand(executor, [...exclusiveWriteArgv(temporary)], {
-    input: text,
-    timeoutMs: WRITE_TIMEOUT_MS,
-  });
-  if (!succeeded(write)) {
-    throw new Error('scratch-write');
-  }
-  const move = await runCommand(executor, [...replaceFileArgv(temporary, target)], { timeoutMs: WRITE_TIMEOUT_MS });
-  if (!succeeded(move)) {
-    await runCommand(executor, ['rm', '-f', '--', temporary], { timeoutMs: WRITE_TIMEOUT_MS });
-    throw new Error('scratch-write');
-  }
+  await writePrivateFile(executor, `${paths.scratchDir}/.lane`, fileName, text);
 }
 
 /** Create the remote-safe scratch helper for one orchestrator tick seat. */

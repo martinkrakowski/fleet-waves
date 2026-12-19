@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -17,6 +17,7 @@ import {
   createOrchestratorScratchWorktree,
   exclusiveWriteArgv,
   replaceFileArgv,
+  writePrivateFile,
 } from '../OrchestratorScratchWorktree.helper.js';
 
 const CLONE_DIR = '/srv/project/repo';
@@ -98,6 +99,7 @@ function freshScript(overrides: {
     completed(`${MARKER_PATH}\n`),
     completed(`${GIT_DIR}\n`),
     overrides.markerWrite ?? completed(),
+    ...(overrides.markerWrite === undefined ? [completed()] : []), // chmod 600 of the marker
     overrides.checkIgnore ?? completed(),
     ...(overrides.remove === undefined ? [] : [overrides.remove]),
   ];
@@ -290,6 +292,7 @@ describe('OrchestratorScratchWorktree', () => {
       pinnedLocalGitArgv(SCRATCH_DIR, ['rev-parse', '--git-path', 'orchestrator-scratch']),
       pinnedLocalGitArgv(SCRATCH_DIR, ['rev-parse', '--git-dir']),
       [...exclusiveWriteArgv(MARKER_PATH)],
+      ['chmod', '600', '--', MARKER_PATH],
       pinnedLocalGitArgv(SCRATCH_DIR, ['check-ignore', '-q', '.lane/brief.md']),
     ]);
     const add = executor.calls[11];
@@ -355,6 +358,7 @@ describe('OrchestratorScratchWorktree', () => {
       completed(`${MARKER_PATH}\n`),
       completed(`${GIT_DIR}\n`),
       failed(),
+      failed(),
       completed(),
     ]);
     expect(await create(noMarker).prepare()).toEqual({ ok: false, reason: 'scratch-marker-missing' });
@@ -389,6 +393,7 @@ describe('OrchestratorScratchWorktree', () => {
       completed(`${MARKER_PATH}\n`),
       completed(`${GIT_DIR}\n`),
       failed(),
+      failed(),
       completed(),
     ]);
 
@@ -415,9 +420,10 @@ describe('OrchestratorScratchWorktree', () => {
       completed(`${MARKER_PATH}\n`),
       completed(`${GIT_DIR}\n`),
       failed(),
-      failed(),
+      completed(),
     ]);
     expect(await create(existing).prepare()).toEqual({ ok: false, reason: 'not-a-worktree' });
+    expect(existing.calls[existing.calls.length - 1]?.argv).toEqual(['test', '-L', MARKER_PATH]);
     expect(existing.calls.some((call) => call.argv[0] === 'dd' && call.argv[1]?.startsWith('of='))).toBe(false);
 
     // New worktree: a link at the marker path is never written through; only the worktree this call made is removed.
@@ -522,14 +528,20 @@ describe('OrchestratorScratchWorktree', () => {
       completed(),                  // mkdir
       failed(),                     // test -L laneDir
       completed(),                  // test -d laneDir
-      completed(),                  // dd of=tmp conv=excl
+      completed(),                  // test -O laneDir
+      completed(),                  // chmod 700 laneDir
+      completed(`${SCRATCH_DIR}/.lane/snapshot.md.tmp-ABCDEFGHIJ\n`), // mktemp
+      completed(),                  // dd into the created file
       completed(),                  // mv -T
       // writeBrief:
       ...ownershipProofScript(),    // ownership proof passes
       completed(),                  // mkdir
       failed(),                     // test -L laneDir
       completed(),                  // test -d laneDir
-      completed(),                  // dd of=tmp conv=excl
+      completed(),                  // test -O laneDir
+      completed(),                  // chmod 700 laneDir
+      completed(`${SCRATCH_DIR}/.lane/brief.md.tmp-ABCDEFGHIJ\n`), // mktemp
+      completed(),                  // dd into the created file
       completed(),                  // mv -T
     ]);
     const helper = create(writer);
@@ -537,8 +549,8 @@ describe('OrchestratorScratchWorktree', () => {
     await helper.writeSnapshot(SCRATCH_DIR, 'snapshot bytes');
     await helper.writeBrief(SCRATCH_DIR, 'brief bytes');
 
-    const snapshotTee = writer.calls.find((call) => call.argv[0] === 'dd' && /\/snapshot\.md\.tmp-[0-9a-f]{16}$/.test(call.argv[1] ?? ''));
-    const briefTee = writer.calls.find((call) => call.argv[0] === 'dd' && /\/brief\.md\.tmp-[0-9a-f]{16}$/.test(call.argv[1] ?? ''));
+    const snapshotTee = writer.calls.find((call) => call.argv[0] === 'dd' && call.argv[1]?.startsWith('of=') && /\/snapshot\.md\.tmp-[A-Za-z0-9]{10}$/.test(call.argv[1] ?? ''));
+    const briefTee = writer.calls.find((call) => call.argv[0] === 'dd' && call.argv[1]?.startsWith('of=') && /\/brief\.md\.tmp-[A-Za-z0-9]{10}$/.test(call.argv[1] ?? ''));
     expect(snapshotTee?.input).toBe('snapshot bytes');
     expect(briefTee?.input).toBe('brief bytes');
     expect(writer.calls.some((call) => call.argv.some((arg) => arg.includes('snapshot bytes') || arg.includes('brief bytes')))).toBe(false);
@@ -740,6 +752,61 @@ describe.skipIf(process.platform !== 'linux')('OrchestratorScratchWorktree one-c
       expect(run(exclusiveWriteArgv(second), 'x').status).toBe(0);
       expect(run(replaceFileArgv(second, directory)).status).not.toBe(0);
       expect(lstatSync(directory).isDirectory()).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  function realExecutor(): CommandExecutorPort {
+    return {
+      run: async (argv, options) => {
+        const result = spawnSync(argv[0] as string, argv.slice(1), { input: options?.input, encoding: 'utf8' });
+        return { exitCode: result.status, signal: null, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+      },
+    };
+  }
+
+  it('ends a lane file at mode 600 when the directory already exists at 755 under umask 022', async () => {
+    const dir = sandbox();
+    const previous = process.umask(0o022);
+    try {
+      const laneDir = join(dir, '.lane');
+      mkdirSync(laneDir);
+      chmodSync(laneDir, 0o755);
+
+      await writePrivateFile(realExecutor(), laneDir, 'snapshot.md', 'private bytes');
+
+      expect(lstatSync(join(laneDir, 'snapshot.md')).mode & 0o777).toBe(0o600);
+      expect(lstatSync(laneDir).mode & 0o777).toBe(0o700);
+      expect(readFileSync(join(laneDir, 'snapshot.md'), 'utf8')).toBe('private bytes');
+      // A second write replaces the file, again private, and leaves no temporary file behind.
+      await writePrivateFile(realExecutor(), laneDir, 'snapshot.md', 'second');
+      expect(readFileSync(join(laneDir, 'snapshot.md'), 'utf8')).toBe('second');
+      expect(lstatSync(join(laneDir, 'snapshot.md')).mode & 0o777).toBe(0o600);
+      expect(spawnSync('ls', ['-A', laneDir], { encoding: 'utf8' }).stdout.trim()).toBe('snapshot.md');
+    } finally {
+      process.umask(previous);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a lane directory that is a link and replaces a link at the target name', async () => {
+    const dir = sandbox();
+    try {
+      const real = join(dir, 'real');
+      mkdirSync(real);
+      const linkedDir = join(dir, '.lane');
+      symlinkSync(real, linkedDir);
+      await expect(writePrivateFile(realExecutor(), linkedDir, 'snapshot.md', 'x')).rejects.toThrow('scratch-write');
+      expect(existsSync(join(real, 'snapshot.md'))).toBe(false);
+
+      const laneDir = join(dir, 'lane');
+      mkdirSync(laneDir);
+      const outside = join(dir, 'outside');
+      writeFileSync(outside, 'keep');
+      symlinkSync(outside, join(laneDir, 'brief.md'));
+      await writePrivateFile(realExecutor(), laneDir, 'brief.md', 'fresh');
+      expect(lstatSync(join(laneDir, 'brief.md')).isSymbolicLink()).toBe(false);
+      expect(readFileSync(outside, 'utf8')).toBe('keep');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
