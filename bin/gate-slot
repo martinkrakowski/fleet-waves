@@ -52,8 +52,15 @@ metrics=${FLEET_V2_GATE_METRICS_FILE:-}
 started=0
 [ -n "$metrics" ] && started=$(date +%s)
 
-# record <outcome> <slot-or-null> <command>: best effort, silent, never fatal.
+# record <outcome> <slot-or-null> <command>: runs detached, so a slow or stalled write never holds
+# up the command or the exit; the child closes the slot descriptor and the caller's streams.
 record() {
+  [ -n "$metrics" ] || return 0
+  write_record "$@" 9>&- </dev/null >/dev/null 2>&1 &
+  return 0
+}
+
+write_record() {
   [ -n "$metrics" ] || return 0
   [ -L "$metrics" ] && return 0
   if [ -e "$metrics" ] && [ ! -f "$metrics" ]; then return 0; fi
