@@ -176,13 +176,24 @@ describe('GateSequence read states', () => {
 
   it('reads only a whole plan line: a count alone, a short head or a missing worktree is unknown', async () => {
     handWritten({ plan: '2\n', pid: '999999\n' });
-    for (const plan of ['2\n', `2 ${'ab'.repeat(20)} ${RUN}\n`, `2 nothex ${RUN} /wt\n`, `0 ${PLAN_TAIL}\n`, `2 ${PLAN_TAIL}\n\n2 x\n`, '']) {
+    for (const plan of ['2\n', `2 ${'ab'.repeat(20)} ${RUN}\n`, `2 nothex ${RUN} /wt\n`, `0 ${PLAN_TAIL}\n`, `2 ${'ab'.repeat(21)} ${'c3'.repeat(32)} /wt\n`, `2 ${'ab'.repeat(20)} ${'c3'.repeat(31)} /wt\n`, `2 ${'ab'.repeat(20)} ${'c3'.repeat(32)} wt\n`, `2 ${PLAN_TAIL}\n\n2 x\n`, '']) {
       writeFileSync(join(sdir(), 'plan'), plan);
       expect((await jobs.poll(readRequest(ref(1)))).state, JSON.stringify(plan)).toBe('unreachable');
     }
     writeFileSync(join(sdir(), 'plan'), `2 ${PLAN_TAIL}\n`);
     rmSync(join(sdir(), 'pid'));
     expect((await jobs.poll(readRequest(ref(1)))).state).toBe('queued');
+  });
+
+  it('reads a command index only in its canonical form: c00 and c01 are not index 0 and 1', async () => {
+    handWritten({ pid: `${String(process.pid)}\n` });
+    writeFileSync(join(sdir(), 'pid'), '999999\n');
+    expect((await jobs.poll(readRequest(ref(1)))).state).toBe('notrun');
+    for (const odd of ['c00', 'c01', 'c001']) {
+      const state = (await jobs.poll(readRequest(`${HASH}-${odd}`))).state;
+      expect(state, odd).not.toBe('notrun');
+      expect(state, odd).not.toBe('queued');
+    }
   });
 
   it('refuses a symlink, a FIFO and a count above the cap instead of reading them', async () => {

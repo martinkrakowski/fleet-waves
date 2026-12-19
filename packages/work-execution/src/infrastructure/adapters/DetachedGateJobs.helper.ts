@@ -140,7 +140,7 @@ if ! job_ok "$id"; then
   # A command of a gate sequence has no directory until its supervisor reaches it (read only; the supervisor
   # directory is the reserved role c900 of the same key hash).
   hash=$(printf %s "$id" | cut -c1-24)
-  idx=$(printf %s "$id" | sed -n 's/^[0-9a-f]\{24\}-c\([0-9]\{1,3\}\)$/\1/p')
+  idx=$(printf %s "$id" | sed -n 's/^[0-9a-f]\{24\}-c\(0\|[1-9][0-9]\{0,2\}\)$/\1/p')
   sup=$root/$hash-c900
   if [ -L "$sup" ]; then echo "ERROR"; exit 0; fi
   if [ -n "$idx" ] && job_ok "$hash-c900"; then

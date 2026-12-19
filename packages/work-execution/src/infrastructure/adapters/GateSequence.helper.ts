@@ -56,8 +56,9 @@ plan_read() {
   [ "$#" -ge 4 ] || return 1
   case $1 in ''|*[!0-9]*) return 1;; esac
   [ "$1" -ge 1 ] && [ "$1" -le 20 ] || return 1
-  case $2 in ''|*[!0-9a-f]*) return 1;; esac
-  [ "$(printf %s "$2" | wc -c)" -ge 40 ] || return 1
+  printf %s "$2" | grep -Eq '^[0-9a-f]{40}$' || return 1
+  printf %s "$3" | grep -Eq '^[0-9a-f]{64}$' || return 1
+  case $4 in /*) ;; *) return 1;; esac
   PN=$1
 }
 `;
@@ -67,8 +68,82 @@ plan_read() {
  * our own names is unset before it is assigned (an assignment keeps an inherited export attribute; unset removes it),
  * so nothing a key is later stored in can reach a command's environment.
  */
-export const CLEAN_VARIABLES = String.raw`unset key k kk _key _k _pp
-_u=0; while [ "$_u" -lt 21 ]; do eval "unset k$_u"; _u=$((_u + 1)); done; unset _u
+export const CLEANED_NAMES: readonly string[] = [
+  'CMDPID',
+  'METAFAIL',
+  'PN',
+  'SUM',
+  'WT',
+  '_argc',
+  '_c',
+  '_cnt',
+  '_dir',
+  '_dl',
+  '_i',
+  '_k',
+  '_key',
+  '_ms',
+  '_mw',
+  '_mz',
+  '_n',
+  '_pp',
+  '_ref',
+  '_s',
+  '_secs',
+  '_v',
+  'argc',
+  'base',
+  'bs',
+  'count',
+  'cur',
+  'd',
+  'deadline',
+  'dirs',
+  'dl',
+  'ended',
+  'git',
+  'head',
+  'i',
+  'id',
+  'j',
+  'k',
+  'key',
+  'kk',
+  'mac',
+  'mcount',
+  'mdead',
+  'mf',
+  'mm',
+  'mrun',
+  'mstart',
+  'n',
+  'now',
+  'pf',
+  'pfile',
+  'ps',
+  'py',
+  'py3',
+  'rc',
+  'ref',
+  'root',
+  'runid',
+  'sdir',
+  'secs',
+  'seq',
+  'sp',
+  'st',
+  'sup',
+  'tail',
+  'tmo',
+  'want',
+  'worktree',
+  'wrapper',
+];
+
+/** The unset line of every script: all names above, then the numbered key names. */
+export const CLEAN_VARIABLES =
+  `unset ${CLEANED_NAMES.join(' ')}\n` +
+  String.raw`_v=0; while [ "$_v" -lt 21 ]; do eval "unset k$_v"; _v=$((_v + 1)); done; unset _v
 `;
 
 /** The reserved job role of the supervisor; the existing job-reference patterns match it. */

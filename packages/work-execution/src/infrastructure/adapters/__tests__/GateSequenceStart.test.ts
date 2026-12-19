@@ -12,6 +12,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { DetachedGateJobs, gateResultMacValid } from '../DetachedGateJobs.helper.js';
 import {
+  CLEANED_NAMES,
+  SEQUENCE_START_SCRIPT,
+  SEQUENCE_SUPERVISOR_SCRIPT,
+  SEQUENCE_WRAPPER_SCRIPT,
   sequenceStartArgs,
   sequenceSupervisorRef,
   type SequenceCommand,
@@ -173,7 +177,7 @@ describe('GateSequence start', () => {
   }, 20_000);
 
   it('starts from a clean set of variables: an inherited variable of our own names never reaches a command', async () => {
-    const names = ['key', 'k', 'kk', '_key', ...Array.from({ length: 21 }, (_, i) => `k${String(i)}`)];
+    const names = [...CLEANED_NAMES, ...Array.from({ length: 21 }, (_, i) => `k${String(i)}`)];
     const placeholder = 'PLACEHOLDER-' + hex();
     const seen = join(base, 'env');
     const commands = [command(0, `tr '\\000' '\\n' < /proc/$$/environ > "${seen}"`), command(1, 'true')];
@@ -197,6 +201,33 @@ describe('GateSequence start', () => {
     }
     expect(text.includes(commands[0]?.key ?? 'x')).toBe(false);
   }, 30_000);
+
+  it('lists every variable name the scripts assign in the clean set, so a new one cannot be forgotten', () => {
+    const assigned = new Set<string>();
+    for (const script of [SEQUENCE_WRAPPER_SCRIPT, SEQUENCE_SUPERVISOR_SCRIPT, SEQUENCE_START_SCRIPT]) {
+      for (const line of script.split('\n')) {
+        if (line.trimStart().startsWith('#')) {
+          continue;
+        }
+        for (const match of line.matchAll(/(?:^|[\s;&|({"])([A-Za-z_][A-Za-z0-9_]*)=(?!=)/g)) {
+          assigned.add(match[1] ?? '');
+        }
+        for (const match of line.matchAll(/\bread\s+(?:-r\s+)?([A-Za-z_]\w*)/g)) {
+          assigned.add(match[1] ?? '');
+        }
+        for (const match of line.matchAll(/\bfor\s+(\w+)\s+in\b/g)) {
+          assigned.add(match[1] ?? '');
+        }
+      }
+    }
+    // IFS is not read from the environment by the shell; every other assigned name must be unset first.
+    assigned.delete('IFS');
+    const missing = [...assigned].filter((name) => !CLEANED_NAMES.includes(name)).sort();
+    expect(missing).toEqual([]);
+    for (const name of [SEQUENCE_WRAPPER_SCRIPT, SEQUENCE_SUPERVISOR_SCRIPT, SEQUENCE_START_SCRIPT]) {
+      expect(name.startsWith(`unset ${CLEANED_NAMES.join(' ')}\n`)).toBe(true);
+    }
+  });
 
   it('keeps every key off argv, the environment, the files, the process listing and every descriptor a command can read', async () => {
     const seen = join(base, 'seen');
