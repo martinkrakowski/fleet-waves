@@ -351,9 +351,9 @@ export { MAX_OPEN_PULL_REQUEST_REVIEW_FACTS, MAX_PULL_REQUEST_DIFF_BYTES };
 export const OPEN_PULL_REQUEST_REVIEW_FACTS_JSON_FIELDS =
   'number,headRefOid,baseRefName,labels,statusCheckRollup,isDraft,isCrossRepository';
 
-/** The compact projection retained from the forge answer. */
+/** The compact projection retained from the forge answer; a missing or malformed rollup stays visible to the parser. */
 export const OPEN_PULL_REQUEST_REVIEW_FACTS_JQ =
-  'map({number: .number, headRefOid: .headRefOid, baseRefName: .baseRefName, labels: [.labels[] | {name: .name}], statusCheckRollup: [.statusCheckRollup[]? | if .__typename == "CheckRun" then {__typename: .__typename, name: .name, status: .status, conclusion: .conclusion} else {__typename: .__typename, context: .context, state: .state} end], isDraft: .isDraft, isCrossRepository: .isCrossRepository})';
+  'map(. as $pullRequest | {number: $pullRequest.number, headRefOid: $pullRequest.headRefOid, baseRefName: $pullRequest.baseRefName, labels: [$pullRequest.labels[] | {name: .name}], isDraft: $pullRequest.isDraft, isCrossRepository: $pullRequest.isCrossRepository} + (if ($pullRequest | has("statusCheckRollup")) then {statusCheckRollup: ($pullRequest.statusCheckRollup | if type == "array" then [.[] | if .__typename == "CheckRun" then {__typename: .__typename, name: .name, status: .status, conclusion: .conclusion} else {__typename: .__typename, context: .context, state: .state} end] else . end)} else {} end))';
 
 /** GitHub's labels and check-context connections are each read in pages of 100. */
 export const MAX_REVIEW_FACT_PAGE_ITEMS = 100;

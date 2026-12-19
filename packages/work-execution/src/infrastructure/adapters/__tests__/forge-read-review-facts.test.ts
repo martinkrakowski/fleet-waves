@@ -10,6 +10,8 @@ import {
   MAX_OPEN_PULL_REQUEST_REVIEW_FACTS,
   MAX_PULL_REQUEST_DIFF_BYTES,
   MAX_REVIEW_FACT_PAGE_ITEMS,
+  OPEN_PULL_REQUEST_REVIEW_FACTS_JQ,
+  parseOpenPullRequestReviewFacts,
   type ForgeReadAdapterOptions,
 } from '../ForgeReadAdapter.adapter.js';
 
@@ -92,6 +94,25 @@ describe('ForgeReadAdapter review facts and diff', () => {
     expect(calls[0]?.[jsonIndex + 1]).toContain('statusCheckRollup');
     expect(calls[0]).toContain('--jq');
     expect(calls[0]?.join(' ')).not.toMatch(/-X|--method|--input|--create|--edit|--delete|--merge/);
+  });
+
+  it('keeps an unreadable check rollup visible to the parser', () => {
+    expect(OPEN_PULL_REQUEST_REVIEW_FACTS_JQ).not.toContain('.statusCheckRollup[]?');
+    expect(OPEN_PULL_REQUEST_REVIEW_FACTS_JQ).toContain('has("statusCheckRollup")');
+    expect(OPEN_PULL_REQUEST_REVIEW_FACTS_JQ).toContain('if type == "array"');
+
+    const missing = reviewFact();
+    delete missing.statusCheckRollup;
+    expect(parseOpenPullRequestReviewFacts(JSON.stringify([missing]))).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-review-facts',
+    });
+    expect(
+      parseOpenPullRequestReviewFacts(JSON.stringify([reviewFact({ statusCheckRollup: { malformed: true } })])),
+    ).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-review-facts',
+    });
   });
 
   it('answers unavailable instead of a shorter list', async () => {
