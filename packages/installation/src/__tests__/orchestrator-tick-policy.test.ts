@@ -181,21 +181,23 @@ describe('policy.conductor.orchestratorTick', () => {
 
   it('refuses caps above their per-tick upper bounds', () => {
     const cases = [
-      ['dispatch', 5],
-      ['stop', 4],
-      ['resume', 4],
-      ['close', 4],
-      ['ack', 21],
-      ['escalate', 4],
+      ['dispatch', 4],
+      ['stop', 3],
+      ['resume', 3],
+      ['close', 3],
+      ['ack', 20],
+      ['escalate', 3],
     ] as const;
-    for (const [name, value] of cases) {
-      expect(parseErrors({ caps: { [name]: value } })).toEqual([
-        `${TICK_PATH}.caps.${name}: must be an integer 0..${value - 1}`,
+    for (const [name, maximum] of cases) {
+      expect(resolveTick({ caps: { [name]: 0 } }).caps[name]).toBe(0);
+      expect(resolveTick({ caps: { [name]: maximum } }).caps[name]).toBe(maximum);
+      expect(parseErrors({ caps: { [name]: -1 } })).toEqual([
+        `${TICK_PATH}.caps.${name}: must be an integer 0..${maximum}`,
+      ]);
+      expect(parseErrors({ caps: { [name]: maximum + 1 } })).toEqual([
+        `${TICK_PATH}.caps.${name}: must be an integer 0..${maximum}`,
       ]);
     }
-    expect(parseErrors({ caps: { dispatch: -1 } })).toEqual([
-      `${TICK_PATH}.caps.dispatch: must be an integer 0..4`,
-    ]);
     expect(parseErrors({ caps: { dispatch: 1.5 } })).toEqual([
       `${TICK_PATH}.caps.dispatch: must be an integer 0..4`,
     ]);
