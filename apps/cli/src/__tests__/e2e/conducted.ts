@@ -828,6 +828,12 @@ function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[], reviewOutages: 
   let reviewOutageIndex = 0;
   const reviewSpawn = async (file: string, args: readonly string[]) => {
     calls.push({ file, args });
+    // RV4: the transport probes the seat with `ocm-run --wait --dir` before it
+    // dispatches a review. Real ocm-run exits 0 when nothing runs there; the
+    // probe is not a review, so it consumes no verdict and, Q5a, no outage.
+    if (args[0] === '--wait') {
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
     // Q5a: short-circuit on review outage after the --wait probe so the probe
     // never consumes an outage.
     if (reviewOutageIndex < reviewOutages.length) {
@@ -843,12 +849,6 @@ function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[], reviewOutages: 
       if (outage === 'malformed') {
         return { exitCode: 0, stdout: 'truncated', stderr: '' };
       }
-    }
-    // RV4: the transport probes the seat with `ocm-run --wait --dir` before it
-    // dispatches a review. Real ocm-run exits 0 when nothing runs there; the
-    // probe is not a review, so it consumes no verdict.
-    if (args[0] === '--wait') {
-      return { exitCode: 0, stdout: '', stderr: '' };
     }
     const verdict = verdicts[index] ?? 'PASS';
     index += 1;

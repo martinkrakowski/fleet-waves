@@ -9,6 +9,8 @@ import { startConductedFixture, type ConductedFixture } from './conducted.js';
 
 const DRIVE_BUDGET_MS = 90000;
 const PASS_PAUSE_MS = 500;
+/** A pass over ssh plus the 500 ms pause can exceed Vitest's 5000 ms default. */
+const TEST_TIMEOUT_MS = 120000;
 
 /** Drive passes until the run parks or the budget is exhausted. */
 async function driveUntilParked(
@@ -74,7 +76,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage (Q5a)', () 
     );
     expect(hasPassOrMerge).toBe(false);
     expect(run!.parkCount).toBeGreaterThan(0);
-  });
+  }, TEST_TIMEOUT_MS);
 
   /**
    * @title a forge 429 or 5xx outage never journals a pass and the run waits or parks with a named reason
@@ -101,7 +103,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage (Q5a)', () 
     const run = await current.runtime.conductor.laneRunRepository.get(current.runId);
     expect(run).not.toBeNull();
     expect(run!.parkCount).toBeGreaterThan(0);
-  });
+  }, TEST_TIMEOUT_MS);
 
   /**
    * @title a malformed forge answer is read as unknown and never as a pass
@@ -127,7 +129,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage (Q5a)', () 
     const run = await current.runtime.conductor.laneRunRepository.get(current.runId);
     expect(run).not.toBeNull();
     expect(run!.parkCount).toBeGreaterThan(0);
-  });
+  }, TEST_TIMEOUT_MS);
 
   /**
    * @title a review transport outage of every kind is an unread verdict, retried at most once on the same seat, never review-passed
@@ -152,7 +154,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage (Q5a)', () 
     const run = await current.runtime.conductor.laneRunRepository.get(current.runId);
     expect(run).not.toBeNull();
     expect(run!.parkCount).toBeGreaterThan(0);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('a review http-429 or http-5xx outage is an unread verdict, retried at most once, never review-passed', async () => {
     const current = await startConductedFixture({
@@ -170,7 +172,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage (Q5a)', () 
     const run = await current.runtime.conductor.laneRunRepository.get(current.runId);
     expect(run).not.toBeNull();
     expect(run!.parkCount).toBeGreaterThan(0);
-  });
+  }, TEST_TIMEOUT_MS);
 
   it('a review malformed outage is an unread verdict, retried at most once, never review-passed', async () => {
     const current = await startConductedFixture({
@@ -188,5 +190,5 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage (Q5a)', () 
     const run = await current.runtime.conductor.laneRunRepository.get(current.runId);
     expect(run).not.toBeNull();
     expect(run!.parkCount).toBeGreaterThan(0);
-  });
+  }, TEST_TIMEOUT_MS);
 });
