@@ -28,7 +28,11 @@
  * authorization, request bodies nor response bodies appear in errors.
  */
 
-import type { ChoiceQuestion, ScoreQuestion } from "@fleet/shared";
+import type {
+  ChoiceQuestion,
+  DecisionValidation,
+  ScoreQuestion,
+} from "@fleet/shared";
 import {
   postJevDecision,
   validateChoiceAnswer,
@@ -44,6 +48,7 @@ import type { KnowledgeTriageFlag } from "../../domain/knowledge-records.js";
 import type { DecisionReceiptJournalPort } from "../../application/ports/out/DecisionReceiptJournalPort.out-port.js";
 import { CLAIM_TRIAGE_CONSUMER } from "../../application/ports/out/DecisionReceiptJournalPort.out-port.js";
 import { buildTriageBatches, triageContextRef } from "./claim-triage-state.js";
+import type { TriageBatch } from "./claim-triage-state.js";
 import { readKeyFile } from "./JevRankingAdviceAdapter.adapter.js";
 
 /** Choice criteria ids exactly as the owner-recorded K0 fixture pins them. */
@@ -101,6 +106,41 @@ export interface JevClaimTriageAdapterDependencies {
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+/** The reason an attempt answers `unknown`. */
+type TriageFailureReason =
+  | "budget"
+  | "not-configured"
+  | "timeout"
+  | "transport"
+  | "shape"
+  | "low-confidence";
+
+/** One batch's validated answers and the receipt facts they carry. */
+type TriageValidation = {
+  flags: Array<[string, KnowledgeTriageFlag]>;
+  scores: Array<[string, number]>;
+  model: string;
+  requestId: string;
+  costUsd: number | undefined;
+  minConfidenceObserved: number | undefined;
+  questionKindsAsked: ReadonlyArray<"choice" | "score">;
+  bodyUnusable: boolean;
+};
+
+/**
+ * One candidate's two answers: refused (and whether the refusal was a shape
+ * failure) or usable, with the confidence, the flag and the reuse score it
+ * carries.
+ */
+type CandidateValidation =
+  | { ok: false; isShape: boolean }
+  | {
+      ok: true;
+      confidence: number;
+      flag?: KnowledgeTriageFlag;
+      score?: number;
+    };
 
 export class JevClaimTriageAdapter implements ClaimTriagePort {
   private readonly model: string;
@@ -162,24 +202,10 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
   private async triageAttemptInner(
     query: TriageAttemptQuery,
   ): Promise<ClaimTriageAdvice> {
-    // A non-finite threshold is a configuration error, never a low-confidence
-    // answer: the kernel's gate would accept everything, so it is refused
-    // before any state is built and before any key is read or fetch is made.
-    if (!Number.isFinite(this.minConfidence)) {
-      return { status: "unknown", reason: "not-configured" };
-    }
-    if (
-      !query ||
-      typeof query !== "object" ||
-      typeof query.attemptId !== "string"
-    ) {
-      return { status: "unknown", reason: "not-configured" };
-    }
-    // A disabled project's candidate claims never leave the host: the gate
-    // mirrors JevRankingAdviceAdapter's, answers the same unknown reason and
-    // comes before any reservation, key read or fetch (no budget is reserved
-    // and nothing is sent).
-    if (this.disabledProjects.includes(query.projectId)) {
+    // The gates come first: a non-finite threshold, an unusable query or a
+    // disabled project is refused before any state is built and before any
+    // key is read or fetch is made.
+    if (this.isAttemptGated(query)) {
       return { status: "unknown", reason: "not-configured" };
     }
 
@@ -198,19 +224,67 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
       return { status: "advised", contextRef, flags: {}, scores: {} };
     }
 
+    const { flags, scores, firstFailure } = await this.runBatches(
+      contextRef,
+      batches.batches,
+    );
+    if (Object.keys(flags).length === 0 && Object.keys(scores).length === 0) {
+      return {
+        status: "unknown",
+        ...(firstFailure !== null
+          ? { reason: firstFailure.reason }
+          : { reason: "shape" as const }),
+        contextRef,
+      };
+    }
+    return { status: "advised", contextRef, flags, scores };
+  }
+
+  /**
+   * The attempt's gates, in the order they are answered. A non-finite
+   * threshold is a configuration error, never a low-confidence answer: the
+   * kernel's gate would accept everything, so it is refused before any state
+   * is built and before any key is read or fetch is made. An unusable query
+   * is refused the same way. A disabled project's candidate claims never
+   * leave the host: that gate mirrors JevRankingAdviceAdapter's, answers the
+   * same unknown reason and comes before any reservation, key read or fetch
+   * (no budget is reserved and nothing is sent).
+   */
+  private isAttemptGated(query: TriageAttemptQuery): boolean {
+    if (!Number.isFinite(this.minConfidence)) {
+      return true;
+    }
+    if (
+      !query ||
+      typeof query !== "object" ||
+      typeof query.attemptId !== "string"
+    ) {
+      return true;
+    }
+    if (this.disabledProjects.includes(query.projectId)) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * The attempt's batches, one after the other: reserve, ask, settle. A
+   * refused reservation or a failed batch stops the loop, and the first
+   * failure's reason is the attempt's reason.
+   */
+  private async runBatches(
+    contextRef: string,
+    batches: readonly TriageBatch[],
+  ): Promise<{
+    flags: Record<string, KnowledgeTriageFlag>;
+    scores: Record<string, number>;
+    firstFailure: { reason: TriageFailureReason } | null;
+  }> {
     const flags: Record<string, KnowledgeTriageFlag> = {};
     const scores: Record<string, number> = {};
-    let firstFailure: {
-      reason:
-        | "budget"
-        | "not-configured"
-        | "timeout"
-        | "transport"
-        | "shape"
-        | "low-confidence";
-    } | null = null;
+    let firstFailure: { reason: TriageFailureReason } | null = null;
 
-    for (const batch of batches.batches) {
+    for (const batch of batches) {
       const reserved = await this.reserveBatch(batch.stateSha256);
       if (!reserved.ok) {
         // The batch is never sent; its candidates get no flag. A budget
@@ -223,27 +297,18 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
         contextRef,
         batch,
       );
-      if (outcome.advice) {
-        Object.assign(flags, outcome.advice.flags);
-        Object.assign(scores, outcome.advice.scores);
-      } else {
+      if (!outcome.advice) {
         firstFailure ??= { reason: outcome.reason };
         if (outcome.stopBatches) {
           break;
         }
+        continue;
       }
+      Object.assign(flags, outcome.advice.flags);
+      Object.assign(scores, outcome.advice.scores);
     }
 
-    if (Object.keys(flags).length === 0 && Object.keys(scores).length === 0) {
-      return {
-        status: "unknown",
-        ...(firstFailure !== null
-          ? { reason: firstFailure.reason }
-          : { reason: "shape" as const }),
-        contextRef,
-      };
-    }
-    return { status: "advised", contextRef, flags, scores };
+    return { flags, scores, firstFailure };
   }
 
   /** Reserve this batch's budget; a refusal or a throwing journal refuses it. */
@@ -286,12 +351,7 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
   private async callBatch(
     reservationId: string,
     contextRef: string,
-    batch: {
-      readonly stateJson: string;
-      readonly stateSha256: string;
-      readonly keys: readonly string[];
-      readonly idsByKey: Readonly<Record<string, string>>;
-    },
+    batch: TriageBatch,
   ): Promise<
     | {
         advice: {
@@ -316,39 +376,91 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
     // records a negative latency.
     const latencyMs = Math.max(0, Date.now() - startedAt);
 
-    // The batch asked both questions; the receipt records that even when
-    // the transport failed, so the month-to-date spend stays honest.
-    const questionKinds: ReadonlyArray<"choice" | "score"> = [
-      "choice",
-      "score",
-    ];
-
     if (!read.ok) {
       // The reservation still counts: a failed call is paid for, so it is
       // settled as estimated with the transport reason — a reservation is
       // never left pending.
-      try {
-        await this.journal.settle(reservationId, {
-          consumer: CLAIM_TRIAGE_CONSUMER,
-          contextRef,
-          provider: this.provider,
-          model: this.model,
-          costUsd: undefined,
-          questionKinds,
-          latencyMs,
-          lexicalOrder: [],
-          decidedOrder: [],
-          unknownReason: read.reason,
-        });
-      } catch {
-        // The settlement cannot be recorded; the reservation still counts.
-      }
+      await this.settleFailedRequest(
+        reservationId,
+        contextRef,
+        latencyMs,
+        read.reason,
+      );
       return { advice: null, reason: read.reason, stopBatches: true };
     }
 
     const validated = this.validateBatch(read.parsed, batch.keys);
     const hadAdvice = validated.flags.length > 0 || validated.scores.length > 0;
+    const settled = await this.settleValidatedBatch(
+      reservationId,
+      contextRef,
+      latencyMs,
+      validated,
+      hadAdvice,
+    );
+    if (!settled) {
+      // The answer is not used when the settlement cannot be recorded; the
+      // reservation still counts, so a paid call stays visible to the budget.
+      return { advice: null, reason: "not-configured", stopBatches: false };
+    }
 
+    if (!hadAdvice) {
+      // Per-candidate refusals end here: this batch simply advises nothing.
+      return {
+        advice: null,
+        reason: validated.bodyUnusable ? "shape" : "low-confidence",
+        stopBatches: false,
+      };
+    }
+    // Map the batch's question keys back to the candidate ids they stand
+    // for; a key the batch did not declare is dropped, never guessed.
+    const flagsById = mapByCandidateId(validated.flags, batch.idsByKey);
+    const scoresById = mapByCandidateId(validated.scores, batch.idsByKey);
+    return { advice: { flags: flagsById, scores: scoresById } };
+  }
+
+  /**
+   * Settle a failed call as estimated: the batch asked both questions, so the
+   * receipt records that even when the transport failed — the month-to-date
+   * spend stays honest and a reservation is never left pending. A settlement
+   * that cannot be recorded is swallowed; the reservation still counts.
+   */
+  private async settleFailedRequest(
+    reservationId: string,
+    contextRef: string,
+    latencyMs: number,
+    reason: "not-configured" | "timeout" | "transport" | "shape",
+  ): Promise<void> {
+    try {
+      await this.journal.settle(reservationId, {
+        consumer: CLAIM_TRIAGE_CONSUMER,
+        contextRef,
+        provider: this.provider,
+        model: this.model,
+        costUsd: undefined,
+        questionKinds: ["choice", "score"],
+        latencyMs,
+        lexicalOrder: [],
+        decidedOrder: [],
+        unknownReason: reason,
+      });
+    } catch {
+      // The settlement cannot be recorded; the reservation still counts.
+    }
+  }
+
+  /**
+   * Settle a validated call: the receipt is bound to the paid call even when
+   * the answers advise nothing. Answers false when the settlement cannot be
+   * recorded — the answer is then not used and the reservation still counts.
+   */
+  private async settleValidatedBatch(
+    reservationId: string,
+    contextRef: string,
+    latencyMs: number,
+    validated: TriageValidation,
+    hadAdvice: boolean,
+  ): Promise<boolean> {
     try {
       await this.journal.settle(reservationId, {
         consumer: CLAIM_TRIAGE_CONSUMER,
@@ -376,37 +488,10 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
                 : "low-confidence",
             }),
       });
+      return true;
     } catch {
-      // The answer is not used when the settlement cannot be recorded; the
-      // reservation still counts, so a paid call stays visible to the budget.
-      return { advice: null, reason: "not-configured", stopBatches: false };
+      return false;
     }
-
-    if (!hadAdvice) {
-      // Per-candidate refusals end here: this batch simply advises nothing.
-      return {
-        advice: null,
-        reason: validated.bodyUnusable ? "shape" : "low-confidence",
-        stopBatches: false,
-      };
-    }
-    // Map the batch's question keys back to the candidate ids they stand
-    // for; a key the batch did not declare is dropped, never guessed.
-    const flagsById: Record<string, KnowledgeTriageFlag> = {};
-    for (const [key, flag] of validated.flags) {
-      const id = batch.idsByKey[key];
-      if (id !== undefined) {
-        flagsById[id] = flag;
-      }
-    }
-    const scoresById: Record<string, number> = {};
-    for (const [key, score] of validated.scores) {
-      const id = batch.idsByKey[key];
-      if (id !== undefined) {
-        scoresById[id] = score;
-      }
-    }
-    return { advice: { flags: flagsById, scores: scoresById } };
   }
 
   /**
@@ -456,32 +541,12 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
   private validateBatch(
     parsed: unknown,
     keys: readonly string[],
-  ): {
-    flags: Array<[string, KnowledgeTriageFlag]>;
-    scores: Array<[string, number]>;
-    model: string;
-    requestId: string;
-    costUsd: number | undefined;
-    minConfidenceObserved: number | undefined;
-    questionKindsAsked: ReadonlyArray<"choice" | "score">;
-    bodyUnusable: boolean;
-  } {
+  ): TriageValidation {
     if (!isPlainObject(parsed)) {
       return emptyValidation(["choice", "score"], true);
     }
     // The receipt is bound to the paid call even when validation fails.
-    const model = isValidIdOrModel(parsed.model) ? parsed.model : "";
-    const requestId =
-      parsed.id !== undefined && isValidIdOrModel(parsed.id)
-        ? String(parsed.id)
-        : "";
-    const usage = isPlainObject(parsed.usage) ? parsed.usage : {};
-    // Absent or non-finite cost stays undefined, never 0: the journal would
-    // otherwise record a real paid cost of zero.
-    const costUsd =
-      typeof usage.cost === "number" && Number.isFinite(usage.cost)
-        ? usage.cost
-        : undefined;
+    const { model, requestId, costUsd } = extractBatchMetadata(parsed);
 
     const answers = parsed.answers;
     if (!isPlainObject(answers)) {
@@ -496,58 +561,21 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
     let shapeFailure = false;
 
     for (const key of keys) {
-      const classQuestion: ChoiceQuestion = {
-        kind: "choice",
-        instructions: `Classify candidate claim ${key}.`,
-        options: TRIAGE_CLASS_OPTIONS,
-      };
-      // Shape first, gate second, per candidate: the kernel's validator
-      // applies the consumer threshold itself, and one refused answer
-      // silences only its own candidate — no flag, no score.
-      const classAnswer = validateChoiceAnswer(
-        answers[key],
-        classQuestion,
-        this.minConfidence,
-      );
+      const candidate = this.validateCandidateKey(key, answers);
       sawChoice = true;
-      const reuseQuestion: ScoreQuestion = {
-        kind: "score",
-        instructions: `How reusable is candidate ${key} beyond this attempt?`,
-        levels: TRIAGE_REUSE_LEVELS,
-      };
-      const reuseAnswer = validateScoreAnswer(
-        answers[`${key}-reuse`],
-        reuseQuestion,
-        this.minConfidence,
-      );
       sawScore = true;
-      if (!classAnswer.ok || !reuseAnswer.ok) {
-        if (
-          (classAnswer.ok === false && classAnswer.reason === "shape") ||
-          (reuseAnswer.ok === false && reuseAnswer.reason === "shape")
-        ) {
+      if (!candidate.ok) {
+        if (candidate.isShape) {
           shapeFailure = true;
         }
         continue;
       }
-      confidence = Math.min(
-        confidence,
-        classAnswer.confidence,
-        reuseAnswer.confidence,
-      );
-      // `lesson` and `status_noise` attach nothing by design; the chosen
-      // class `policy_proposal`/`instruction` is the kernel's own answer, so
-      // the threshold it gated is the consumer's.
-      const chosenClass = classAnswer.choice;
-      if (chosenClass !== undefined) {
-        const flag = FLAG_BY_CLASS[chosenClass];
-        if (flag !== undefined) {
-          flags.push([key, flag]);
-        }
+      confidence = Math.min(confidence, candidate.confidence);
+      if (candidate.flag !== undefined) {
+        flags.push([key, candidate.flag]);
       }
-      const reuseScore = reuseAnswer.value;
-      if (reuseScore !== undefined) {
-        scores.push([key, reuseScore]);
+      if (candidate.score !== undefined) {
+        scores.push([key, candidate.score]);
       }
     }
 
@@ -562,28 +590,134 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
       requestId,
       costUsd,
       minConfidenceObserved: observed,
-      questionKindsAsked: [
-        ...(sawChoice ? (["choice"] as const) : []),
-        ...(sawScore ? (["score"] as const) : []),
-      ],
+      questionKindsAsked: askedQuestionKinds(sawChoice, sawScore),
       bodyUnusable: shapeFailure,
     };
   }
+
+  /**
+   * One candidate's two answers. Shape first, gate second, per candidate: the
+   * kernel's validator applies the consumer threshold itself, and one refused
+   * answer silences only its own candidate — no flag, no score.
+   */
+  private validateCandidateKey(
+    key: string,
+    answers: Record<string, unknown>,
+  ): CandidateValidation {
+    const classQuestion: ChoiceQuestion = {
+      kind: "choice",
+      instructions: `Classify candidate claim ${key}.`,
+      options: TRIAGE_CLASS_OPTIONS,
+    };
+    const classAnswer = validateChoiceAnswer(
+      answers[key],
+      classQuestion,
+      this.minConfidence,
+    );
+    const reuseQuestion: ScoreQuestion = {
+      kind: "score",
+      instructions: `How reusable is candidate ${key} beyond this attempt?`,
+      levels: TRIAGE_REUSE_LEVELS,
+    };
+    const reuseAnswer = validateScoreAnswer(
+      answers[`${key}-reuse`],
+      reuseQuestion,
+      this.minConfidence,
+    );
+    if (!classAnswer.ok || !reuseAnswer.ok) {
+      return {
+        ok: false,
+        isShape: isShapeValidationFailure(classAnswer, reuseAnswer),
+      };
+    }
+    // `lesson` and `status_noise` attach nothing by design; the chosen class
+    // `policy_proposal`/`instruction` is the kernel's own answer, so the
+    // threshold it gated is the consumer's.
+    const chosenClass = classAnswer.choice;
+    const flag =
+      chosenClass === undefined ? undefined : FLAG_BY_CLASS[chosenClass];
+    const score = reuseAnswer.value;
+    return {
+      ok: true,
+      confidence: Math.min(classAnswer.confidence, reuseAnswer.confidence),
+      ...(flag === undefined ? {} : { flag }),
+      ...(score === undefined ? {} : { score }),
+    };
+  }
+}
+
+/**
+ * The receipt facts of one batch's answer body: the model that answered, the
+ * request id and the reported cost. An absent or non-finite cost stays
+ * undefined, never 0: the journal would otherwise record a real paid cost of
+ * zero.
+ */
+function extractBatchMetadata(parsed: Record<string, unknown>): {
+  model: string;
+  requestId: string;
+  costUsd: number | undefined;
+} {
+  const model = isValidIdOrModel(parsed.model) ? parsed.model : "";
+  const requestId =
+    parsed.id !== undefined && isValidIdOrModel(parsed.id)
+      ? String(parsed.id)
+      : "";
+  const usage = isPlainObject(parsed.usage) ? parsed.usage : {};
+  const costUsd =
+    typeof usage.cost === "number" && Number.isFinite(usage.cost)
+      ? usage.cost
+      : undefined;
+  return { model, requestId, costUsd };
+}
+
+/**
+ * Whether a refused answer was refused for its shape rather than for the
+ * confidence gate: a shape refusal is the body's fault, a gated answer is the
+ * consumer's threshold doing its work.
+ */
+function isShapeValidationFailure(
+  classAnswer: DecisionValidation,
+  reuseAnswer: DecisionValidation,
+): boolean {
+  return (
+    (classAnswer.ok === false && classAnswer.reason === "shape") ||
+    (reuseAnswer.ok === false && reuseAnswer.reason === "shape")
+  );
+}
+
+/** The question kinds a batch's answers actually asked. */
+function askedQuestionKinds(
+  sawChoice: boolean,
+  sawScore: boolean,
+): ReadonlyArray<"choice" | "score"> {
+  return [
+    ...(sawChoice ? (["choice"] as const) : []),
+    ...(sawScore ? (["score"] as const) : []),
+  ];
+}
+
+/**
+ * Map a batch's question keys back to the candidate ids they stand for; a key
+ * the batch did not declare is dropped, never guessed.
+ */
+function mapByCandidateId<T>(
+  entries: ReadonlyArray<readonly [string, T]>,
+  idsByKey: Readonly<Record<string, string>>,
+): Record<string, T> {
+  const byId: Record<string, T> = {};
+  for (const [key, value] of entries) {
+    const id = idsByKey[key];
+    if (id !== undefined) {
+      byId[id] = value;
+    }
+  }
+  return byId;
 }
 
 function emptyValidation(
   questionKindsAsked: ReadonlyArray<"choice" | "score">,
   bodyUnusable: boolean,
-): {
-  flags: Array<[string, KnowledgeTriageFlag]>;
-  scores: Array<[string, number]>;
-  model: string;
-  requestId: string;
-  costUsd: number | undefined;
-  minConfidenceObserved: number | undefined;
-  questionKindsAsked: ReadonlyArray<"choice" | "score">;
-  bodyUnusable: boolean;
-} {
+): TriageValidation {
   return {
     flags: [],
     scores: [],
