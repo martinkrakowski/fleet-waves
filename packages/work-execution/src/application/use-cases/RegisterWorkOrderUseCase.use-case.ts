@@ -52,6 +52,7 @@ import {
   readDenseUnknownArray,
   screenBriefRequestRef,
   screenRepoRelativePath,
+  validateHeldWorkOrderRecord,
 } from '../../domain/held-work-order.js';
 import type {
   HeldSupersession,
@@ -316,19 +317,18 @@ function recordRefusalAnswer(
   return { outcome: 'refused', reason };
 }
 
-/** The supersession keys of the held records a pass read; entries that are not plain held records are skipped. */
-function heldKeysOf(records: readonly unknown[]): readonly HeldSupersessionKey[] {
+/**
+ * The supersession keys of the held records a pass read. Only records that pass the strict held-record validation and carry a request
+ * count: a malformed record, or a legacy one without a request, must never keep a valid record held.
+ */
+function heldKeysOf(records: readonly unknown[], isProxy: IsProxy | undefined): readonly HeldSupersessionKey[] {
   const keys: HeldSupersessionKey[] = [];
   for (const element of records) {
-    if (!isPlainRecordObject(element)) {
+    const record = validateHeldWorkOrderRecord(element, isProxy);
+    if (record === null || record.stage !== 'held' || record.request === undefined) {
       continue;
     }
-    const record = element as unknown as HeldWorkOrderRecord;
-    const request = record.request as { readonly projectId?: unknown; readonly laneId?: unknown } | null | undefined;
-    if (record.stage !== 'held' || request === null || request === undefined || typeof request !== 'object') {
-      continue;
-    }
-    keys.push({ workOrderId: record.workOrderId, heldAtIso: record.heldAtIso, projectId: request.projectId, laneId: request.laneId });
+    keys.push({ workOrderId: record.workOrderId, heldAtIso: record.heldAtIso, projectId: record.request.projectId, laneId: record.request.laneId });
   }
   return keys;
 }
@@ -988,7 +988,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       const reheld: string[] = [];
       const superseded: string[] = [];
       this.releaseOrderLists = new Map();
-      this.releaseHeldKeys = heldKeysOf(records);
+      this.releaseHeldKeys = heldKeysOf(records, deps.isProxy);
       for (const element of records) {
         try {
           const outcome = await this.releaseOneHeldRecord(element, nowIso, gate, heldRepo, clock);

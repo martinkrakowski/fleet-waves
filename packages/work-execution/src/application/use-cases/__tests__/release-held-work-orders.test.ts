@@ -434,11 +434,11 @@ describe('releaseHeldWorkOrders', () => {
       7,
       'text',
       [],
-      { ...real, workOrderId: 'wo-a-bad', request: { ...real.request, ownedPaths: 'nope' } },
-      { ...real, workOrderId: 'wo-a-bad2', request: null },
+      { ...real, workOrderId: 'wo-bad', request: { ...real.request, ownedPaths: 'nope' } },
+      { ...real, workOrderId: 'wo-bad2', request: null },
     ];
-    // The malformed lookalike of the same lane and instant sorts before wo-b, so it is the superseded one.
-    expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: ['wo-b'], reheld: [], superseded: ['wo-a-bad'] });
+    // The malformed lookalike (same lane, same instant, later id) never keeps the valid record held.
+    expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: ['wo-b'], reheld: [] });
     expect(await heldRecord(state)).toBeNull();
   });
 

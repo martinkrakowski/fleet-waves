@@ -46,7 +46,7 @@ function stored(id: string, overrides: Partial<WorkOrderRecord> = {}): WorkOrder
   };
 }
 
-async function setup(options: { readonly reverseStore?: boolean } = {}) {
+async function setup(options: { readonly reverseStore?: boolean; readonly blockerLane?: string; readonly extraHeld?: () => unknown[] } = {}) {
   const workOrderRepo = new WorkOrderRepositoryAdapter();
   const inner = new HeldWorkOrderRepositoryAdapter();
   const failures = { list: false };
@@ -58,7 +58,8 @@ async function setup(options: { readonly reverseStore?: boolean } = {}) {
     listHeldWorkOrders: async () => {
       const result = await inner.listHeldWorkOrders();
       if (result.outcome !== 'ok') return result;
-      const records = options.reverseStore === true ? [...result.records].reverse() : result.records;
+      const all = [...result.records, ...(options.extraHeld?.() ?? [])] as typeof result.records;
+      const records = options.reverseStore === true ? [...all].reverse() : all;
       listed.splice(0, listed.length, ...records.map((r) => r.workOrderId));
       return { ...result, records };
     },
@@ -86,11 +87,11 @@ async function setup(options: { readonly reverseStore?: boolean } = {}) {
     },
   });
   // wo-a blocks wo-b (same paths); wo-b is held at HELD_AT, then wo-a ends.
-  await workOrderRepo.saveWorkOrder(stored('wo-a', { state: 'approved', ownedPaths: ['packages/a/src'], laneId: 'lane-other' }));
+  await workOrderRepo.saveWorkOrder(stored('wo-a', { state: 'approved', ownedPaths: ['packages/a/src'], laneId: options.blockerLane ?? 'lane-other' }));
   expect(await useCase.registerWorkOrder(request())).toMatchObject({ outcome: 'refused', held: true });
-  const end = async (state: WorkOrderRecord['state'] = 'merged') => {
+  const end = async (state: WorkOrderRecord['state'] = 'merged', updatedAtIso: string = BEFORE) => {
     const current = (await workOrderRepo.findWorkOrderById('wo-a'))!;
-    await workOrderRepo.saveWorkOrder({ ...current, state, revision: current.revision + 1 });
+    await workOrderRepo.saveWorkOrder({ ...current, state, updatedAtIso, revision: current.revision + 1 });
   };
   return { useCase, workOrderRepo, inner, entries, failures, calls, listed, end };
 }
@@ -131,6 +132,24 @@ describe('releaseHeldWorkOrders: a lane that has moved on', () => {
       expect(await s.workOrderRepo.findWorkOrderById('wo-b')).toBeNull();
       expect(await heldStill(s.inner)).toBe(true);
     }
+  });
+
+  it('keeps a record held, as intended, when the blocker on its OWN lane merged after the hold: the lane\'s work merged, so the request is superseded', async () => {
+    const s = await setup({ blockerLane: 'lane-1' });
+    await s.end('merged', AFTER);
+    expect(await s.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: [], reheld: [], superseded: ['wo-b'] });
+    expect(await s.workOrderRepo.findWorkOrderById('wo-b')).toBeNull();
+    expect(await heldStill(s.inner)).toBe(true);
+  });
+
+  it('never lets a malformed held record of the same lane and a later time keep a valid one held', async () => {
+    let real: Record<string, unknown> | null = null;
+    const s = await setup({
+      extraHeld: () => (real === null ? [] : [{ ...real, workOrderId: 'wo-zbad', heldAtIso: AFTER, requestDigest: 'not-a-digest' }, { ...real, workOrderId: 'wo-zbad2', heldAtIso: AFTER, request: { ...(real.request as object), ownedPaths: 'nope' } }]),
+    });
+    real = (await s.inner.findByWorkOrderId('wo-b') as unknown as { record: Record<string, unknown> }).record;
+    await s.end();
+    expect(await s.useCase.releaseHeldWorkOrders(NOW)).toMatchObject({ released: ['wo-b'] });
   });
 
   it('is not moved by an order merged before the hold, an equal time, or another lane', async () => {
