@@ -143,7 +143,8 @@ const OPERATION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 function routeEnvelopeResult(body: unknown): { readonly result: unknown } | null {
   if (!isRecord(body)) return null;
   try {
-    if (Object.keys(body).sort().join(',') !== 'code,operationId,result') return null;
+    const keys = Object.keys(body);
+    if (keys.length !== 3 || !['code', 'operationId', 'result'].every((key) => keys.includes(key))) return null;
   } catch {
     return null;
   }
