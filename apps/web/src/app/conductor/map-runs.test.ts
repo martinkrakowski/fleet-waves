@@ -202,6 +202,22 @@ describe("parseRunsBoardEnvelope", () => {
     expect(parseRunDetailEnvelope(detailEnvelopeWithRun(parkedCard))).not.toBeNull();
   });
 
+  it("the web run map accepts the diff-too-large park reason", () => {
+    const parkedCard = {
+      ...CARD,
+      parked: {
+        reason: "diff-too-large",
+        qualifier: null,
+        parkedFrom: "collecting",
+        questionId: null,
+        findingCount: null,
+        class: "other",
+      },
+    };
+    expect(parseRunsBoardEnvelope(boardEnvelope([parkedCard]))?.kind).toBe("listed");
+    expect(parseRunDetailEnvelope(detailEnvelopeWithRun(parkedCard))).not.toBeNull();
+  });
+
   it("accepts the second-review-unavailable and base-refresh park reasons", () => {
     for (const reason of ["second-review-unavailable", "base-refresh-needed", "base-refresh-conflict"]) {
       const parkedCard = {
