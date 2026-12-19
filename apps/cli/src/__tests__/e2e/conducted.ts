@@ -117,6 +117,68 @@ export interface ConductedFixtureOptions {
    * owner's merge.
    */
   readonly autoMerge?: boolean;
+  /**
+   * Scripted one-shot forge outages: each entry answers one forge read of the
+   * run (the registration reads of the open pull requests are never counted),
+   * in order; every later read answers normally. See {@link OutageKind}.
+   */
+  readonly forgeOutages?: readonly OutageKind[];
+  /** The one kind of the run's own forge reads the forge outages answer; any of them when absent. */
+  readonly forgeOutageRead?: RunForgeRead;
+  /**
+   * Scripted one-shot review transport outages: each entry answers one review
+   * dispatch (the `--wait` probe is never counted), in order; every later
+   * review answers with its verdict. See {@link OutageKind}.
+   */
+  readonly reviewOutages?: readonly OutageKind[];
+}
+
+/**
+ * One scripted outage: on a forge read `timeout` is a rejected call (the subprocess runner
+ * rejects when its child is killed at the deadline), `http-429` and
+ * `http-5xx` are a non-zero exit with the status on stderr, `malformed` is
+ * exit 0 with a truncated JSON body.
+ */
+export type OutageKind = 'timeout' | 'http-429' | 'http-5xx' | 'malformed';
+
+/** The run's journal at one moment: its result reason codes so far and whether it handed off to the merge queue. */
+export interface JournalNow {
+  readonly codes: readonly string[];
+  readonly handedOff: boolean;
+}
+
+/** The run's own forge reads an outage can be aimed at. */
+export type RunForgeRead = 'view' | 'checks' | 'status' | 'threads';
+
+/** Which of the run's own forge reads this is, or null (a registration or pass-level read). */
+export function runForgeReadOf(args: readonly string[]): RunForgeRead | null {
+  if (args[0] === 'pr') {
+    if (args[1] === 'view') {
+      return args.includes('files,changedFiles') ? null : 'view';
+    }
+    return args[1] === 'checks' ? 'checks' : null;
+  }
+  if (args[0] === 'api' && typeof args[1] === 'string') {
+    if (args[1].includes('/commits/')) {
+      return 'status';
+    }
+    return args[1] === 'graphql' && args.join(' ').includes('reviewThreads') ? 'threads' : null;
+  }
+  return null;
+}
+
+/** The answer of one scripted forge outage; `timeout` rejects with a fixed message. */
+function outageAnswer(kind: OutageKind): { exitCode: number; stdout: string; stderr: string } {
+  switch (kind) {
+    case 'timeout':
+      throw new Error('scripted outage: timeout');
+    case 'http-429':
+      return { exitCode: 1, stdout: '', stderr: 'gh: HTTP 429: rate limit exceeded' };
+    case 'http-5xx':
+      return { exitCode: 1, stdout: '', stderr: 'gh: HTTP 503: service unavailable' };
+    case 'malformed':
+      return { exitCode: 0, stdout: '{"number":7,"state":"OP', stderr: '' };
+  }
 }
 
 export interface CliRunResult {
@@ -211,6 +273,22 @@ export interface ConductedFixture extends E2eFixture {
    * the production forge read port.
    */
   readonly setOpenPullRequests: (pullRequests: Readonly<Record<number, readonly string[]>>) => void;
+  /**
+   * The argument lists of every forge read the conductor's forge ports made so
+   * far (the `gh` stub on PATH records its own calls separately), and the
+   * count of review dispatches, the `--wait` probe excluded.
+   */
+  readonly forgeReadCalls: () => readonly (readonly string[])[];
+  /**
+   * For each forge read, parallel to `forgeReadCalls`: the run's journal at the moment the read arrived
+   * (the reason codes so far and whether the merge hand-off was journalled), or null for a read that is
+   * not the run's own. It orders the failed read, the re-read, the success and the hand-off.
+   */
+  readonly forgeReadJournals: () => ReadonlyArray<JournalNow | null>;
+  readonly reviewDispatchCount: () => number;
+  /** How many scripted forge and review outages have been answered so far. */
+  readonly forgeOutagesServed: () => number;
+  readonly reviewOutagesServed: () => number;
   /** PT1ca: run one CLI command (e.g. `work-order held`) over the current runtime. */
   readonly runCommand: (argv: readonly string[]) => Promise<CliRunResult>;
   /**
@@ -652,14 +730,41 @@ function makeForgeGhRunner(
      * the overlap check is never skipped.
      */
     readonly openPullRequests?: Map<number, readonly string[]>;
+    /** Scripted one-shot outages for the forge reads after registration. */
+    readonly forgeOutages?: readonly OutageKind[];
+    /** The one kind of the run's own reads the outages answer; any of them when absent. */
+    readonly forgeOutageRead?: RunForgeRead;
+    /** The run's journal as it is when a read of its own arrives, recorded beside that read. */
+    readonly journalNow?: () => Promise<JournalNow>;
   } = {},
 ) {
   const calls: string[][] = [];
+  const callJournals: Array<JournalNow | null> = [];
   const openPullRequests = options.openPullRequests ?? new Map<number, readonly string[]>();
   const flipToOpen = options.prViewOpenAfterCreate === true && options.prCreateMarkerFile !== undefined;
   let postCreateReads = 0;
+  let forgeOutageIndex = 0;
+  const forgeOutages = options.forgeOutages ?? [];
+  const outageRead = options.forgeOutageRead;
   const forgeGhRunner = async (args: readonly string[]) => {
+    // The slot of this call is reserved in both lists before any await, so concurrent reads keep
+    // their call and their journal at one index.
+    const slot = calls.length;
     calls.push([...args]);
+    callJournals.push(null);
+    if (runForgeReadOf(args) !== null && options.journalNow !== undefined) {
+      callJournals[slot] = await options.journalNow();
+    }
+    // A scripted outage answers one of the run's own forge reads in order: the
+    // pull request view and checks, the commit status and the review-thread
+    // read. The registration reads of the open pull requests and the
+    // pass-level scans are never counted.
+    const runRead = runForgeReadOf(args);
+    if (runRead !== null && (outageRead === undefined || outageRead === runRead) && forgeOutageIndex < forgeOutages.length) {
+      const outage = forgeOutages[forgeOutageIndex] as OutageKind;
+      forgeOutageIndex += 1;
+      return outageAnswer(outage);
+    }
     // PT1ca: the open-PR list read (`gh api --paginate .../pulls?state=open&base=... --jq ...`),
     // one jq-shaped JSON object per line, as the adapter parses it.
     if (
@@ -749,7 +854,23 @@ function makeForgeGhRunner(
     }
     return { exitCode: 0, stdout: '[]', stderr: '' };
   };
-  return { calls, forgeGhRunner };
+  return { calls, callJournals, forgeGhRunner, outagesServed: () => forgeOutageIndex };
+}
+
+/**
+ * The answer of one scripted review transport outage: a `timeout` is the spawn
+ * result of a child that ran out of its wall-clock budget.
+ */
+function reviewOutageAnswer(kind: OutageKind): {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+} {
+  if (kind === 'timeout') {
+    return { exitCode: null, stdout: '', stderr: '', timedOut: true };
+  }
+  return outageAnswer(kind);
 }
 
 /** The fake review transport: exit 0, one step_start event, then the verdict text part. */
@@ -784,16 +905,22 @@ export function reviewPassTextFor(args: readonly string[]): string {
   return '```json\n' + JSON.stringify({ verdict: 'PASS', findings }) + '\n```';
 }
 
-function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[]) {
+function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[], reviewOutages: readonly OutageKind[] = []) {
   const calls: Array<{ file: string; args: readonly string[] }> = [];
   let index = 0;
+  let reviewOutageIndex = 0;
   const reviewSpawn = async (file: string, args: readonly string[]) => {
     calls.push({ file, args });
     // RV4: the transport probes the seat with `ocm-run --wait --dir` before it
     // dispatches a review. Real ocm-run exits 0 when nothing runs there; the
-    // probe is not a review, so it consumes no verdict.
+    // probe is not a review, so it consumes no verdict and no scripted outage.
     if (args[0] === '--wait') {
       return { exitCode: 0, stdout: '', stderr: '' };
+    }
+    if (reviewOutageIndex < reviewOutages.length) {
+      const outage = reviewOutages[reviewOutageIndex] as OutageKind;
+      reviewOutageIndex += 1;
+      return reviewOutageAnswer(outage);
     }
     const verdict = verdicts[index] ?? 'PASS';
     index += 1;
@@ -807,7 +934,7 @@ function makeReviewSpawn(verdicts: readonly ('PASS' | 'FAIL')[]) {
       stderr: '',
     };
   };
-  return { calls, reviewSpawn };
+  return { calls, reviewSpawn, outagesServed: () => reviewOutageIndex };
 }
 
 /**
@@ -1046,8 +1173,11 @@ export async function startConductedFixture(
       ...(options?.ciChecksPending === true ? { ciChecksPending: true } : {}),
       prMergedMarkerFile: prMergedMarker,
       openPullRequests,
+      forgeOutages: options?.forgeOutages,
+      forgeOutageRead: options?.forgeOutageRead,
+      journalNow: async () => journalNowOf(),
     });
-    const review = makeReviewSpawn(options?.reviewVerdicts ?? []);
+    const review = makeReviewSpawn(options?.reviewVerdicts ?? [], options?.reviewOutages);
     // The owner's capability grant is signed with an ephemeral key the runtime pins.
     const capabilityOwnerKey = ephemeralOwnerKey();
     const buildRuntime = (installationForRuntime: FleetInstallationV2): FleetCliRuntime => {
@@ -1078,6 +1208,17 @@ export async function startConductedFixture(
     // `runtime` stays readable as the CURRENT runtime: scenario 3 swaps it
     // through rebuildRuntime() without touching the returned fixture shape.
     let currentRuntime: FleetCliRuntime = runtime;
+    const journalNowOf = async (): Promise<JournalNow> => {
+      const entries = await currentRuntime.conductor.laneRunJournal.listForRun(runId);
+      return {
+        codes: entries
+          .filter((entry) => entry.kind === 'result' && entry.reasonCode !== null)
+          .map((entry) => entry.reasonCode as string),
+        handedOff: entries.some(
+          (entry) => entry.kind === 'intent' && entry.key !== null && entry.key.includes('/merge-enqueue@'),
+        ),
+      };
+    };
 
     // --- project profile + work order ------------------------------------
     const CAPABILITIES = {
@@ -1473,6 +1614,11 @@ export async function startConductedFixture(
       makeFixPlacementFail,
       markPullRequestMerged,
       setOpenPullRequests,
+      forgeReadCalls: () => gh.calls.map((call) => [...call]),
+      forgeReadJournals: () => [...gh.callJournals],
+      reviewDispatchCount: () => review.calls.filter((call) => call.args[0] !== '--wait').length,
+      forgeOutagesServed: () => gh.outagesServed(),
+      reviewOutagesServed: () => review.outagesServed(),
       runCommand,
       settleQueueEntry,
       rebuildRuntime,

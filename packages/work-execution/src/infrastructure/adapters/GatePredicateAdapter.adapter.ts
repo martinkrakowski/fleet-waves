@@ -28,6 +28,7 @@ import type {
   GatePredicateVerdict,
   EvaluateGatePredicatesRequest,
   EvaluateGatePredicatesResult,
+  GateRelayTarget,
 } from '../../application/ports/out/GatePredicatePort.out-port.js';
 import type {
   CommandExecutorPort,
@@ -43,7 +44,7 @@ export interface GateSlotConfiguration {
   /** The host-wide slot budget; equal to the hand-run gate's `FLEET_V2_GATE_SLOTS`. */
   readonly slots: number;
 }
-import { LaneDiffCheckAdapter } from './LaneDiffCheckAdapter.adapter.js';
+import { hardenedGitArgv, LaneDiffCheckAdapter } from './LaneDiffCheckAdapter.adapter.js';
 import { inCurrentPhase, inGatePollSource } from './PassPhaseRecorder.adapter.js';
 import type {
   LaneDiffCheckPort,
@@ -99,6 +100,17 @@ import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type Detac
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
+/**
+ * The operator-configured roots a relay gate may use. These values come from
+ * installation configuration, never from the gate request. The adapter refuses
+ * a relay target outside them and checks the relay host's path components for
+ * links before any write or removal.
+ */
+export interface GateRelayTrustedRoots {
+  readonly bareRoots: readonly string[];
+  readonly worktreeRoots: readonly string[];
+}
+
 export interface GatePredicateAdapterOptions {
   /** The composition root passes ExecutorForHost.executorForRecordedHost. */
   readonly executorForRecordedHost: (runner: AttemptRunnerRecord | null) => ExecutorForRecordedHostResult;
@@ -120,6 +132,8 @@ export interface GatePredicateAdapterOptions {
   readonly maxOutputBytes?: number;
   /** KS2 receipt reuse; absent means every command runs, exactly as before. */
   readonly receiptReuse?: GateReceiptReuseWiring;
+  /** Operator-configured roots that authorize relay gate paths; absent refuses every relay. */
+  readonly trustedRelayRoots?: GateRelayTrustedRoots;
   /**
    * ASYNC-GATE: a request carrying a `jobKey` runs its commands (and the
    * dependency install) as detached host jobs and answers `pending` while
@@ -377,6 +391,306 @@ function ownDataProperty(
 function stringField(container: object, key: string): string | undefined {
   const field = ownDataProperty(container, key);
   return field.present && typeof field.value === 'string' ? field.value : undefined;
+}
+
+const LONE_SURROGATE_PATTERN =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const FORBIDDEN_RUNNER_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const RELAY_PATH_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
+const MAX_RELAY_PATH_LENGTH = 512;
+
+/** A plain object with no Proxy: only Object.prototype or a null prototype is accepted. */
+function isPlainDataObject(value: unknown): value is object {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    types.isProxy(value)
+  ) {
+    return false;
+  }
+  try {
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether an object owns one of the prototype-polluting names, enumerable or not. */
+function hasForbiddenOwnKey(value: object): boolean {
+  try {
+    return Reflect.ownKeys(value).some(
+      (key) => typeof key === "string" && FORBIDDEN_RUNNER_KEYS.has(key),
+    );
+  } catch {
+    return true;
+  }
+}
+
+/** Whether any own property is an accessor. Descriptors are read; accessors are never invoked. */
+function hasOwnAccessor(value: object): boolean {
+  try {
+    for (const key of Reflect.ownKeys(value)) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (
+        descriptor === undefined ||
+        descriptor.get !== undefined ||
+        descriptor.set !== undefined
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+interface SafeRunnerSnapshot {
+  readonly record: AttemptRunnerRecord | null;
+  readonly kind: AttemptRunnerRecord["kind"] | undefined;
+  readonly hasHost: boolean;
+}
+
+/**
+ * One runner record read from untrusted input. Only own data properties are
+ * accepted, every field is snapshotted to a primitive, and no accessor or
+ * Proxy trap is ever invoked.
+ */
+function readRunnerSnapshot(value: unknown): SafeRunnerSnapshot | null {
+  if (
+    !isPlainDataObject(value) ||
+    hasForbiddenOwnKey(value) ||
+    hasOwnAccessor(value)
+  ) {
+    return null;
+  }
+  const kindField = ownDataProperty(value, "kind");
+  const kind = kindField.present ? kindField.value : undefined;
+  if (kind !== undefined && kind !== "opencode" && kind !== "agy") {
+    return null;
+  }
+  const hostField = ownDataProperty(value, "host");
+  const host = hostField.present ? hostField.value : null;
+  if (
+    host !== null &&
+    (typeof host !== "string" || LONE_SURROGATE_PATTERN.test(host))
+  ) {
+    return null;
+  }
+  const hostNameField = ownDataProperty(value, "hostName");
+  const hostName = hostNameField.present ? hostNameField.value : null;
+  if (
+    hostName !== null &&
+    hostName !== undefined &&
+    (typeof hostName !== "string" ||
+      hostName.length === 0 ||
+      LONE_SURROGATE_PATTERN.test(hostName))
+  ) {
+    return null;
+  }
+  const remotePortField = ownDataProperty(value, "remotePort");
+  const remotePort = remotePortField.present ? remotePortField.value : null;
+  if (
+    remotePort !== null &&
+    (typeof remotePort !== "number" || !Number.isSafeInteger(remotePort))
+  ) {
+    return null;
+  }
+  const textFields: Record<string, string | null> = {};
+  for (const key of ["agent", "model", "variant"] as const) {
+    const field = ownDataProperty(value, key);
+    const text = field.present ? field.value : null;
+    if (
+      text !== null &&
+      (typeof text !== "string" || LONE_SURROGATE_PATTERN.test(text))
+    ) {
+      return null;
+    }
+    textFields[key] = text;
+  }
+  const useFreeSeatsField = ownDataProperty(value, "useFreeSeats");
+  const useFreeSeats = useFreeSeatsField.present
+    ? useFreeSeatsField.value
+    : undefined;
+  if (useFreeSeats !== undefined && typeof useFreeSeats !== "boolean") {
+    return null;
+  }
+  const normalizedHostName = hostName === undefined ? null : hostName;
+  const record: AttemptRunnerRecord = {
+    kind: kind ?? "opencode",
+    remotePort,
+    host,
+    hostName: normalizedHostName,
+    agent: textFields.agent ?? null,
+    model: textFields.model ?? null,
+    variant: textFields.variant ?? null,
+    ...(useFreeSeats === undefined ? {} : { useFreeSeats }),
+  };
+  return {
+    record,
+    kind,
+    hasHost:
+      (typeof host === "string" && host.length > 0) ||
+      (typeof normalizedHostName === "string" && normalizedHostName.length > 0),
+  };
+}
+
+/** The request's runner, read safely. A missing or null runner keeps the legacy host. */
+function readRunnerKindSafe(request: object): SafeRunnerSnapshot | null {
+  let ownsRunner: boolean;
+  try {
+    ownsRunner = Object.hasOwn(request, "runner");
+  } catch {
+    return null;
+  }
+  if (!ownsRunner) {
+    return { record: null, kind: undefined, hasHost: false };
+  }
+  const field = ownDataProperty(request, "runner");
+  if (!field.present) {
+    return null;
+  }
+  if (field.value === null || field.value === undefined) {
+    return { record: null, kind: undefined, hasHost: false };
+  }
+  return readRunnerSnapshot(field.value);
+}
+
+type RelayField =
+  | { readonly state: "absent" }
+  | { readonly state: "malformed" }
+  | { readonly state: "present"; readonly value: unknown };
+
+/** The request's relay field. An own accessor is malformed, never absent. */
+function readRelayField(request: object): RelayField {
+  let ownsRelay: boolean;
+  try {
+    ownsRelay = Object.hasOwn(request, "relay");
+  } catch {
+    return { state: "malformed" };
+  }
+  if (!ownsRelay) {
+    return { state: "absent" };
+  }
+  const field = ownDataProperty(request, "relay");
+  if (!field.present) {
+    return { state: "malformed" };
+  }
+  if (field.value === undefined) {
+    return { state: "absent" };
+  }
+  return { state: "present", value: field.value };
+}
+
+/** One relay target, read without invoking an accessor or a Proxy trap. */
+function readRelayTarget(value: unknown): GateRelayTarget | null {
+  if (
+    !isPlainDataObject(value) ||
+    hasForbiddenOwnKey(value) ||
+    hasOwnAccessor(value)
+  ) {
+    return null;
+  }
+  const barePathField = ownDataProperty(value, "barePath");
+  const worktreeRootField = ownDataProperty(value, "worktreeRoot");
+  const runnerField = ownDataProperty(value, "runner");
+  if (
+    !barePathField.present ||
+    !worktreeRootField.present ||
+    !runnerField.present ||
+    typeof barePathField.value !== "string" ||
+    typeof worktreeRootField.value !== "string"
+  ) {
+    return null;
+  }
+  const barePath = barePathField.value;
+  const worktreeRoot = worktreeRootField.value;
+  if (
+    !isSafeRelayPath(barePath) ||
+    !isSafeRelayPath(worktreeRoot) ||
+    barePath === worktreeRoot ||
+    barePath.startsWith(worktreeRoot + "/") ||
+    worktreeRoot.startsWith(barePath + "/")
+  ) {
+    return null;
+  }
+  const runner = readRunnerSnapshot(runnerField.value);
+  if (
+    runner === null ||
+    runner.kind !== "opencode" ||
+    !runner.hasHost ||
+    runner.record === null
+  ) {
+    return null;
+  }
+  return { runner: runner.record, barePath, worktreeRoot };
+}
+
+/** An absolute relay path whose every segment is a plain, non-parent directory name. */
+function isSafeRelayPath(value: string): boolean {
+  if (
+    value.length < 2 ||
+    value.length > MAX_RELAY_PATH_LENGTH ||
+    !value.startsWith("/") ||
+    value.endsWith("/") ||
+    value.includes("//") ||
+    value.includes("\0")
+  ) {
+    return false;
+  }
+  return value
+    .slice(1)
+    .split("/")
+    .every(
+      (segment) =>
+        RELAY_PATH_SEGMENT_PATTERN.test(segment) &&
+        segment !== "." &&
+        segment !== "..",
+    );
+}
+
+function isPathWithinRoot(path: string, root: string): boolean {
+  return path === root || path.startsWith(root + "/");
+}
+
+/** Whether the operator's configured roots authorize both relay paths. */
+function relayTargetIsTrusted(
+  relay: GateRelayTarget,
+  roots: GateRelayTrustedRoots | undefined,
+): boolean {
+  if (roots === undefined) {
+    return false;
+  }
+  const bareRoot = roots.bareRoots.some(
+    (root) => isSafeRelayPath(root) && isPathWithinRoot(relay.barePath, root),
+  );
+  const worktreeRoot = roots.worktreeRoots.some(
+    (root) =>
+      isSafeRelayPath(root) && isPathWithinRoot(relay.worktreeRoot, root),
+  );
+  return bareRoot && worktreeRoot;
+}
+
+/** Every absolute prefix of a safe relay path, from the first component to the path itself. */
+function relayPathPrefixes(path: string): readonly string[] {
+  const segments = path.slice(1).split("/");
+  return segments.map(
+    (_, index) => "/" + segments.slice(0, index + 1).join("/"),
+  );
+}
+
+/** Whether Git's worktree listing registers the exact path as detached. */
+function porcelainHasDetachedWorktree(output: string, path: string): boolean {
+  return output.split(/\n{2,}/).some((stanza) => {
+    const lines = stanza.split("\n");
+    return lines.includes("worktree " + path) && lines.includes("detached");
+  });
 }
 
 /** The most allowed path prefixes a gate request may carry. */
@@ -1190,6 +1504,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly maxConcurrentPredicates: number | undefined;
   private readonly maxOutputBytes: number;
   private readonly receiptReuse: GateReceiptReuseWiring | undefined;
+  /** The operator-authorized roots; a relay outside them is refused. */
+  private readonly trustedRelayRoots: GateRelayTrustedRoots | undefined;
   private readonly detachedGateJobs: boolean;
   private readonly detachedGateJobOptions: DetachedGateJobsOptions;
   private readonly gateSettleMs: number;
@@ -1220,6 +1536,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         ? Math.min(options.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES)
         : DEFAULT_MAX_OUTPUT_BYTES;
     this.receiptReuse = options.receiptReuse;
+    this.trustedRelayRoots = options.trustedRelayRoots;
     this.detachedGateJobs = options.detachedGateJobs === true;
     this.detachedGateJobOptions = options.detachedGateJobOptions ?? {};
     const settle = options.gateSettleMs === undefined ? DEFAULT_GATE_SETTLE_MS : options.gateSettleMs;
@@ -1267,8 +1584,308 @@ export class GatePredicateAdapter implements GatePredicatePort {
   /** H52: passing commit and diff results by (worktree, head, base, path policy); reused only mid-gate, never for a verdict. */
   private readonly predicateCache = new Map<string, { commit: GatePredicateResult; diff: GatePredicateResult }>();
 
+  /** The invalid-commit result of a relay gate: no host command is needed to decide it. */
+  private invalidRelayCommitResults(
+    request: EvaluateGatePredicatesRequest,
+  ): EvaluateGatePredicatesResult {
+    const commit: GatePredicateResult = {
+      name: "commit",
+      kind: "commit",
+      verdict: "fail",
+      exitCode: null,
+      durationMs: 0,
+      detail: "invalid base or candidate commit",
+    };
+    const diff = skipped("diff-check", "diff-check", "commit");
+    const commands = request.spec.commands.map((command, index) =>
+      skipped(commandName(command, index), "command", "commit"),
+    );
+    return { outcome: "evaluated", results: [commit, diff, ...commands] };
+  }
+
+  /** The request without its relay field, aimed at the relay's detached worktree. */
+  private effectiveRelayRequest(
+    request: EvaluateGatePredicatesRequest,
+    relay: GateRelayTarget,
+    worktreePath: string,
+  ): EvaluateGatePredicatesRequest {
+    return {
+      attemptId: request.attemptId,
+      worktreePath,
+      runner: relay.runner,
+      baseCommit: request.baseCommit,
+      candidateHeadSha: request.candidateHeadSha,
+      allowedPathPrefixes: request.allowedPathPrefixes,
+      ...(request.ownedPaths !== undefined
+        ? { ownedPaths: request.ownedPaths }
+        : {}),
+      ...(request.expectedArtifacts !== undefined
+        ? { expectedArtifacts: request.expectedArtifacts }
+        : {}),
+      spec: request.spec,
+      ...(request.jobKey !== undefined ? { jobKey: request.jobKey } : {}),
+      ...(request.knownJobs !== undefined
+        ? { knownJobs: request.knownJobs }
+        : {}),
+      ...(request.recordJob !== undefined
+        ? { recordJob: request.recordJob }
+        : {}),
+    };
+  }
+
+  /** Whether every component of the relay paths is a real path component, not a link. */
+  private async relayPathsHaveNoLinks(
+    executor: CommandExecutorPort,
+    relay: GateRelayTarget,
+  ): Promise<boolean> {
+    for (const path of [relay.barePath, relay.worktreeRoot]) {
+      for (const prefix of relayPathPrefixes(path)) {
+        const probe = await executor.run(["test", "-L", prefix], {
+          timeoutMs: GIT_TIMEOUT_MS,
+        });
+        if (gitFailed(probe) || probe.exitCode === null || probe.exitCode > 1) {
+          return false;
+        }
+        if (probe.exitCode === 0) {
+          return false;
+        }
+      }
+    }
+    const root = await executor.run(["test", "-d", relay.worktreeRoot], {
+      timeoutMs: GIT_TIMEOUT_MS,
+    });
+    return !gitFailed(root) && root.exitCode === 0;
+  }
+
+  /** Whether an exact path belongs to the relay's private detached-worktree namespace. */
+  private isOwnedRelayWorktreePath(
+    relay: GateRelayTarget,
+    path: string,
+  ): boolean {
+    const prefix = relay.worktreeRoot + "/pf-gate-";
+    if (!path.startsWith(prefix)) {
+      return false;
+    }
+    const suffix = path.slice(prefix.length);
+    return /^[0-9a-f]{24}$/.test(suffix);
+  }
+
+  /**
+   * Removes a worktree this evaluation created. A failed Git removal leaves
+   * the path untouched: no rm fallback may remove a directory whose ownership
+   * was not established.
+   */
+  private async reapDetachedWorktree(
+    executor: CommandExecutorPort,
+    relay: GateRelayTarget,
+    worktreePath: string,
+  ): Promise<boolean> {
+    if (!this.isOwnedRelayWorktreePath(relay, worktreePath)) {
+      return false;
+    }
+    for (const prefix of relayPathPrefixes(worktreePath)) {
+      const probe = await executor.run(["test", "-L", prefix], {
+        timeoutMs: GIT_TIMEOUT_MS,
+      });
+      if (
+        gitFailed(probe) ||
+        probe.exitCode === null ||
+        probe.exitCode > 1 ||
+        probe.exitCode === 0
+      ) {
+        return false;
+      }
+    }
+    try {
+      const removed = await executor.run(
+        hardenedGitArgv(relay.barePath, [
+          "worktree",
+          "remove",
+          "--force",
+          worktreePath,
+        ]),
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      return !gitFailed(removed) && removed.exitCode === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Evaluate an agy gate on the relay host, using one owned detached worktree. */
+  private async evaluateRelay(
+    request: EvaluateGatePredicatesRequest,
+    relay: GateRelayTarget,
+  ): Promise<EvaluateGatePredicatesResult> {
+    if (
+      !COMMIT_PATTERN.test(request.baseCommit) ||
+      !COMMIT_PATTERN.test(request.candidateHeadSha)
+    ) {
+      return this.invalidRelayCommitResults(request);
+    }
+    if (!relayTargetIsTrusted(relay, this.trustedRelayRoots)) {
+      return { outcome: "unavailable", reason: "relay target is not trusted" };
+    }
+    const resolved = this.executorForRecordedHost(relay.runner);
+    if (!resolved.ok) {
+      return { outcome: "unavailable", reason: boundedDetail(resolved.reason) };
+    }
+    const executor = resolved.executor;
+    if (!(await this.relayPathsHaveNoLinks(executor, relay))) {
+      return { outcome: "unavailable", reason: "relay target is not trusted" };
+    }
+
+    const keySuffix = createHash("sha256")
+      .update(
+        request.attemptId +
+          "\0" +
+          request.candidateHeadSha +
+          "\0" +
+          String((request as { jobKey?: unknown }).jobKey ?? ""),
+      )
+      .digest("hex")
+      .slice(0, 24);
+    const detachedWorktreePath = `${relay.worktreeRoot}/pf-gate-${keySuffix}`;
+    const effectiveRequest = this.effectiveRelayRequest(
+      request,
+      relay,
+      detachedWorktreePath,
+    );
+
+    const commitPresent = await executor.run(
+      hardenedGitArgv(relay.barePath, [
+        "cat-file",
+        "-e",
+        `${request.candidateHeadSha}^{commit}`,
+      ]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (gitFailed(commitPresent) || commitPresent.exitCode !== 0) {
+      return {
+        outcome: "unavailable",
+        reason: "relayed commit is not present in the bare relay",
+      };
+    }
+
+    const probe = await executor.run(["test", "-e", detachedWorktreePath], {
+      timeoutMs: GIT_TIMEOUT_MS,
+    });
+    if (
+      gitFailed(probe) ||
+      probe.exitCode === null ||
+      (probe.exitCode !== 0 && probe.exitCode !== 1)
+    ) {
+      return {
+        outcome: "unavailable",
+        reason: "relay worktree probe did not complete",
+      };
+    }
+
+    let ownsWorktree = false;
+    if (probe.exitCode === 0) {
+      const listed = await executor.run(
+        hardenedGitArgv(relay.barePath, ["worktree", "list", "--porcelain"]),
+        { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: 1024 * 1024 },
+      );
+      if (
+        gitFailed(listed) ||
+        listed.exitCode !== 0 ||
+        !porcelainHasDetachedWorktree(listed.stdout, detachedWorktreePath)
+      ) {
+        return {
+          outcome: "unavailable",
+          reason: "relay gate worktree path conflict",
+        };
+      }
+      const head = await executor.run(
+        hardenedGitArgv(detachedWorktreePath, [
+          "rev-parse",
+          "--verify",
+          "--quiet",
+          "HEAD",
+        ]),
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      if (
+        gitFailed(head) ||
+        head.exitCode !== 0 ||
+        head.stdout.trim() !== request.candidateHeadSha
+      ) {
+        return {
+          outcome: "unavailable",
+          reason: "relay gate worktree path conflict",
+        };
+      }
+      const branch = await executor.run(
+        hardenedGitArgv(detachedWorktreePath, [
+          "symbolic-ref",
+          "--quiet",
+          "HEAD",
+        ]),
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      if (gitFailed(branch) || branch.exitCode !== 1) {
+        return {
+          outcome: "unavailable",
+          reason: "relay gate worktree path conflict",
+        };
+      }
+      ownsWorktree = true;
+    } else {
+      const added = await executor.run(
+        hardenedGitArgv(relay.barePath, [
+          "worktree",
+          "add",
+          "--detach",
+          detachedWorktreePath,
+          request.candidateHeadSha,
+        ]),
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      if (gitFailed(added) || added.exitCode !== 0) {
+        // A failed add never establishes ownership of the destination. It is
+        // left untouched, including when another process won the path race.
+        return {
+          outcome: "unavailable",
+          reason: "could not create relay gate worktree",
+        };
+      }
+      ownsWorktree = true;
+    }
+
+    let result: EvaluateGatePredicatesResult | undefined;
+    let keepForPending = false;
+    let removalFailed = false;
+    try {
+      result = await this.evaluateGuarded(effectiveRequest, resolved);
+      keepForPending = result.outcome === "pending";
+    } finally {
+      if (ownsWorktree && !keepForPending) {
+        removalFailed = !(await this.reapDetachedWorktree(
+          executor,
+          relay,
+          detachedWorktreePath,
+        ));
+      }
+    }
+    if (result === undefined) {
+      return {
+        outcome: "unavailable",
+        reason: "gate predicate evaluation did not complete",
+      };
+    }
+    if (removalFailed) {
+      return {
+        outcome: "unavailable",
+        reason: "could not remove relay gate worktree",
+      };
+    }
+    return result;
+  }
+
   private async evaluateGuarded(
     untrustedRequest: unknown,
+    preResolved?: Extract<ExecutorForRecordedHostResult, { readonly ok: true }>,
   ): Promise<EvaluateGatePredicatesResult> {
     const lists = usableRequestLists(untrustedRequest);
     if (lists === null) {
@@ -1278,14 +1895,26 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // trust beyond that (a `Proxy` lying consistently in every trap is an
     // accepted residual).
     const request = untrustedRequest as EvaluateGatePredicatesRequest;
-    // The host name is journalled percent-encoded with the job record, which throws on a lone
-    // surrogate; refuse it before any job starts, so no job is left that can never be tracked.
-    if (this.detachedGateJobs && /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
-      String(request.runner?.host ?? '') + String(request.runner?.hostName ?? ''),
-    )) {
-      return { outcome: 'unavailable', reason: 'gate host name is not well-formed text' };
+    const requestRunner = readRunnerKindSafe(request);
+    if (requestRunner === null) {
+      return { outcome: 'unavailable', reason: 'gate predicate request is malformed' };
     }
-    const resolved = this.executorForRecordedHost(request.runner);
+    const relayField = readRelayField(request);
+    if (relayField.state === 'malformed') {
+      return { outcome: 'unavailable', reason: 'gate predicate request is malformed' };
+    }
+    if (relayField.state === 'present') {
+      const relay = readRelayTarget(relayField.value);
+      if (relay === null) {
+        return { outcome: 'unavailable', reason: 'gate predicate request is malformed' };
+      }
+      return await this.evaluateRelay(request, relay);
+    }
+    if (requestRunner.kind === 'agy') {
+      return { outcome: 'unavailable', reason: 'agy gate requires a relay target' };
+    }
+    const resolved =
+      preResolved ?? this.executorForRecordedHost(requestRunner.record);
     if (!resolved.ok) {
       return { outcome: 'unavailable', reason: boundedDetail(resolved.reason) };
     }
