@@ -8,7 +8,7 @@ import type {
   CommandRunOptions,
   CommandRunResult,
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { StartRunnerSessionRequest, RunnerSessionRef, WorktreeRunRef } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
+import type { StartRunnerSessionRequest, RunnerSessionRef } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import {
   AGY_MODEL_PATTERN,
@@ -1336,7 +1336,6 @@ describe('Hostile input handling', () => {
     const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: lane.bin });
 
     // Non-string model (number)
-    // @ts-ignore - testing non-string model rejection
     expect(
       await adapter.startSession({
         attemptId: 'att-1',
@@ -1362,7 +1361,6 @@ describe('Hostile input handling', () => {
     expect(spawns).toEqual([]);
 
     // Non-string model (object)
-    // @ts-ignore - testing non-string model rejection
     expect(
       await adapter.startSession({
         attemptId: 'att-1',
@@ -1388,7 +1386,6 @@ describe('Hostile input handling', () => {
     expect(spawns).toEqual([]);
 
     // Non-string agent
-    // @ts-ignore - testing non-string agent rejection
     expect(
       await adapter.startSession({
         attemptId: 'att-1',
@@ -1415,7 +1412,6 @@ describe('Hostile input handling', () => {
     expect(spawns).toEqual([]);
 
     // Non-string variant
-    // @ts-ignore - testing non-string variant rejection
     expect(
       await adapter.startSession({
         attemptId: 'att-1',
@@ -1556,12 +1552,10 @@ describe('Hostile input handling', () => {
     const proxyRef = new Proxy(agyRecord(), {
       get: () => 'trap',
     });
-    // @ts-ignore - Proxy ref handled at runtime
     expect(await adapter.inspectSession(proxyRef as unknown as RunnerSessionRef)).toEqual(
       expect.objectContaining({ runnerReachable: 'unknown' }),
     );
 
-    // @ts-ignore - Proxy ref handled at runtime
     expect(
       await adapter.stopSession({
         attemptId: 'att-1',
@@ -1580,7 +1574,6 @@ describe('Hostile input handling', () => {
         attemptId: 'att-1',
         worktreePath: '/lanes/att-1',
         runner: proxyRef,
-        // @ts-ignore - Proxy ref handled at runtime
       }),
     ).toEqual(
       expect.objectContaining({ state: 'unknown' }),
@@ -1593,7 +1586,6 @@ describe('Hostile input handling', () => {
         worktreePath: '/lanes/att-1',
         runner: proxyRef,
         gracePeriodSeconds: 10,
-        // @ts-ignore - Proxy ref handled at runtime
       }),
     ).toEqual(
       expect.objectContaining({ outcome: 'refused' }),
