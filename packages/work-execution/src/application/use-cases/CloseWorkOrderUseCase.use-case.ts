@@ -1538,7 +1538,20 @@ function laneTokenMatches(workOrder: WorkOrderRecord, headRef: string): boolean 
 }
 
 function isOwnedPath(workOrder: WorkOrderRecord, path: string): boolean {
-  return workOrder.ownedPaths.some((owned) => path === owned || path.startsWith(`${owned}/`));
+  if (hasPathTraversal(path)) return false;
+  return workOrder.ownedPaths.some(
+    (owned) => !hasPathTraversal(owned) && (path === owned || path.startsWith(`${owned}/`)),
+  );
+}
+
+function hasPathTraversal(segment: string): boolean {
+  return (
+    segment === '..' ||
+    segment.startsWith('../') ||
+    segment.endsWith('/..') ||
+    segment.includes('/../') ||
+    segment.includes('\\')
+  );
 }
 
 /** The changed paths outside the owned paths: names only, unique, at most twenty. */
