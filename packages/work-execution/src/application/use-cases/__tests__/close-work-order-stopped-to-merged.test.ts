@@ -552,15 +552,15 @@ describe('close a stopped prerequisite as merged', () => {
     expect(await verdictOf.admissionVerdict(DEPENDENT_ID, new Set())).toMatchObject({ blocked: false });
   });
 
-  it('refuses the transition without the trusted detector, saving nothing', async () => {
-    // The proof reads the stored state and the forge answers; without the
-    // trusted detector a hostile answer could fabricate either, so the
-    // transition refuses.
+  it('refuses a close without the trusted detector, saving nothing', async () => {
+    // Without the trusted detector the caller's request cannot be decoded, so
+    // the close refuses `invalid-request` before any transition read; the
+    // stored state stays stopped and nothing is saved.
     const harness = buildHarness({ omitDetector: true });
 
     const result = await harness.close();
 
-    expect(reasonOf(result)).toBe('pr-unverifiable');
+    expect(reasonOf(result)).toBe('invalid-request');
     expect(harness.records.get(WORK_ORDER_ID)?.state).toBe('stopped');
     expect(harness.saves).toBe(0);
   });

@@ -84,12 +84,14 @@ export interface CloseWorkOrderDependencies {
   /** The ancestry read that proves a commit is carried by the base branch; absent, the stopped-to-merged transition refuses. */
   readonly forgeAncestry?: Pick<ForgeAncestryPort, 'containsCommit'>;
   /**
-   * The trusted Proxy detector the plain-data snapshots need. The
-   * stopped-to-merged transition refuses without it: that transition reads the
-   * stored state and the forge answers, and an untrusted detector would let a
+   * The trusted Proxy detector every close decodes through. `execute` and
+   * `closeWorkOrder` refuse `invalid-request` when it is missing: no close may
+   * decode its caller's request with a fallback detector that cannot see a
+   * Proxy. The stopped-to-merged transition reads the stored state and the
+   * forge answers through it too, where an untrusted detector would let a
    * hostile answer fabricate either.
    */
-  readonly isProxy?: IsProxy;
+  readonly isProxy: IsProxy;
   /** Journal reads that tell which pull requests this work order's attempts already carry. */
   readonly attemptJournal?: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>;
   /**
@@ -145,12 +147,6 @@ type DecodedRequest =
   | { readonly ok: false; readonly workOrderId: string };
 
 const RESERVED_OWN_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
-/**
- * The fallback detector for a build that wires no trusted one. It refuses
- * accessors and non-plain values, but it cannot see a Proxy: the
- * stopped-to-merged transition therefore refuses without a trusted detector.
- */
-const DEFAULT_DETECTOR: IsProxy = () => false;
 /** The detail text of an audit entry whose close reopened a stopped order. */
 const PREVIOUS_STATE_STOPPED = 'previous-state-stopped';
 /** The cap on the changed paths listed outside the owned paths. */
@@ -231,7 +227,13 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     if (!this.deps) {
       throw new Error('Not implemented: CloseWorkOrderUseCase');
     }
-    const decoded = decodeCloseRequest(input, this.deps.isProxy ?? DEFAULT_DETECTOR);
+    if (typeof this.deps.isProxy !== 'function') {
+      // Fails closed, always: a close without the trusted Proxy detector
+      // refuses `invalid-request` before decoding the caller's request,
+      // because a fallback detector cannot see a Proxy.
+      return { outcome: 'refused', workOrderId: '', reason: 'invalid-request' };
+    }
+    const decoded = decodeCloseRequest(input, this.deps.isProxy);
     if (!decoded.ok) {
       return { outcome: 'refused', workOrderId: decoded.workOrderId, reason: 'invalid-request' };
     }
@@ -242,7 +244,13 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     if (!this.deps) {
       throw new Error('Not implemented: CloseWorkOrderUseCase');
     }
-    const decoded = decodeCloseRequest(request, this.deps.isProxy ?? DEFAULT_DETECTOR);
+    if (typeof this.deps.isProxy !== 'function') {
+      // Fails closed, always: a close without the trusted Proxy detector
+      // refuses `invalid-request` before decoding the caller's request,
+      // because a fallback detector cannot see a Proxy.
+      return { outcome: 'refused', workOrderId: '', reason: 'invalid-request' };
+    }
+    const decoded = decodeCloseRequest(request, this.deps.isProxy);
     if (!decoded.ok) {
       return { outcome: 'refused', workOrderId: decoded.workOrderId, reason: 'invalid-request' };
     }
@@ -425,7 +433,7 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     if (repository === null || deps.forgeRead === undefined) {
       return { refusal: 'pr-unverifiable' };
     }
-    const isProxy = deps.isProxy ?? DEFAULT_DETECTOR;
+    const isProxy = deps.isProxy;
     const pr = await readSnapshot(deps.forgeRead, repository, reference.number, isProxy);
     if (typeof pr === 'string') {
       return { refusal: pr };
@@ -568,7 +576,7 @@ async function loadClosableWorkOrder(deps: CloseWorkOrderDependencies, workOrder
   if (raw === null) {
     return { refusal: { outcome: 'not-found', workOrderId } };
   }
-  const snapshot = snapshotPlainData(raw, deps.isProxy ?? DEFAULT_DETECTOR, WORK_ORDER_LIMITS);
+  const snapshot = snapshotPlainData(raw, deps.isProxy, WORK_ORDER_LIMITS);
   if (!snapshot.ok) {
     return { refusal: { outcome: 'refused', workOrderId, reason: 'pr-unverifiable' } };
   }
@@ -650,7 +658,7 @@ async function readSafeAttempts(deps: CloseWorkOrderDependencies, workOrderId: s
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy ?? DEFAULT_DETECTOR, STORE_LIST_LIMITS);
+  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
   if (values === null) {
     return null;
   }
@@ -676,7 +684,7 @@ async function readSafeRuns(deps: CloseWorkOrderDependencies): Promise<readonly 
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy ?? DEFAULT_DETECTOR, STORE_LIST_LIMITS);
+  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
   if (values === null) {
     return null;
   }
@@ -715,7 +723,7 @@ async function readSafeReservations(deps: CloseWorkOrderDependencies): Promise<r
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy ?? DEFAULT_DETECTOR, STORE_LIST_LIMITS);
+  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
   if (values === null) {
     return null;
   }
@@ -784,7 +792,7 @@ async function readSafeRunStates(deps: CloseWorkOrderDependencies, runs: readonl
   } catch {
     return null;
   }
-  const detector = deps.isProxy ?? DEFAULT_DETECTOR;
+  const detector = deps.isProxy;
   try {
     if (typeof raw !== 'object' || raw === null || detector(raw) || !(raw instanceof Map)) {
       return null;
@@ -1315,7 +1323,7 @@ async function readOtherPullRequestClaims(deps: CloseWorkOrderDependencies): Pro
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy ?? DEFAULT_DETECTOR, STORE_LIST_LIMITS);
+  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
   if (values === null) {
     return null;
   }
@@ -1363,7 +1371,7 @@ async function readBoundPullRequestNumbers(deps: CloseWorkOrderDependencies,
     } catch {
       return null;
     }
-    const entries = snapshotList(raw, deps.isProxy ?? DEFAULT_DETECTOR, JOURNAL_LIST_LIMITS);
+    const entries = snapshotList(raw, deps.isProxy, JOURNAL_LIST_LIMITS);
     if (entries === null) {
       return null;
     }
@@ -1477,7 +1485,7 @@ async function stoppedBindingProof(deps: CloseWorkOrderDependencies,
   if (!laneTokenMatches(workOrder, pr.headRef)) {
     return { refusal: 'pr-not-bound', extraFiles: [] };
   }
-  const files = await readChangedFiles(deps.forgeRead as ForgeReader, repository, reference.number, deps.isProxy ?? DEFAULT_DETECTOR);
+  const files = await readChangedFiles(deps.forgeRead as ForgeReader, repository, reference.number, deps.isProxy);
   if (files === null) {
     return { refusal: 'pr-unverifiable', extraFiles: [] };
   }
@@ -1585,7 +1593,7 @@ async function readBaseBranchHead(deps: CloseWorkOrderDependencies,
   } catch {
     return null;
   }
-  const snapshot = snapshotPlainData(raw, deps.isProxy ?? DEFAULT_DETECTOR, SMALL_ANSWER_LIMITS);
+  const snapshot = snapshotPlainData(raw, deps.isProxy, SMALL_ANSWER_LIMITS);
   if (!snapshot.ok || !isPlainSnapshotRecord(snapshot.value) || snapshot.value.outcome !== 'found') {
     return null;
   }
@@ -1622,7 +1630,7 @@ async function carryOf(deps: CloseWorkOrderDependencies,
     } catch {
       continue;
     }
-    const snapshot = snapshotPlainData(raw, deps.isProxy ?? DEFAULT_DETECTOR, SMALL_ANSWER_LIMITS);
+    const snapshot = snapshotPlainData(raw, deps.isProxy, SMALL_ANSWER_LIMITS);
     if (!snapshot.ok || !isPlainSnapshotRecord(snapshot.value) || snapshot.value.outcome !== 'answered') {
       continue;
     }

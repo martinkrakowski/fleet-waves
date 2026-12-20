@@ -3,6 +3,8 @@
  * carried to merge. Each refusal saves nothing; forge reads, the save and the
  * parked-run stops all run inside the driver-lease guard.
  */
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import { WorkOrder } from '../../../domain/entities/WorkOrder.js';
@@ -99,6 +101,7 @@ function build(options: Options = {}) {
     executionJournal: { async listActiveReservations() { return (options.reservations ?? []) as never; } },
     attemptJournal: { async listJournalEntriesForAttempt() { return []; } },
     now: () => NOW,
+    isProxy: types.isProxy,
     forgeRead: {
       async readPullRequest() {
         calls.push('forge');

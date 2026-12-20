@@ -948,6 +948,7 @@ describe('ForgeReadAdapter.readPullRequestBody', () => {
     const result = await adapter.readPullRequestBody({ pullRequestNumber: 42 });
 
     expect(result).toEqual({ outcome: 'found', body });
+    expect(calls).toHaveLength(1);
     expect(calls).toEqual([['pr', 'view', '42', '-R', 'acme/fleet', '--json', 'body']]);
   });
 
