@@ -29,11 +29,14 @@ import type {
   CommitContextUnavailableReason,
   PullRequestCiCost,
   PullRequestCiCostUnavailableReason,
+  PullRequestBodyUnavailableReason,
   PullRequestChangedFilesUnknownReason,
   PullRequestRef,
   PullRequestSnapshot,
   ReadCommitContextRequest,
   ReadCommitContextResult,
+  ReadPullRequestBodyRequest,
+  ReadPullRequestBodyResult,
   ReadPullRequestChangedFilesRequest,
   ReadPullRequestChangedFilesResult,
   ReadPullRequestCiCostRequest,
@@ -1345,6 +1348,89 @@ export function parsePullRequestChangedFiles(stdout: string): ReadPullRequestCha
   return { outcome: 'found', files: [...paths].sort(compareCodeUnits) };
 }
 
+// --- PREREQ-1: read-only pull-request body ----------------------------------
+
+/** Stdout above one mebibyte is not parsed; the body read is unavailable. */
+export const MAX_PULL_REQUEST_BODY_STDOUT_BYTES = 1_048_576;
+
+/** A body above this many UTF-8 bytes is unreadable, never truncated. */
+export const MAX_PULL_REQUEST_BODY_BYTES = 262_144;
+
+/** The request keys one body read accepts; anything else is refused. */
+const BODY_REQUEST_KEYS: readonly string[] = ['pullRequestNumber', 'repository', 'timeoutMs'];
+
+function unavailableBody(reason: PullRequestBodyUnavailableReason): ReadPullRequestBodyResult {
+  return { outcome: 'unavailable', reason };
+}
+
+/**
+ * Pure parse of one `gh pr view --json body` stdout: a plain record whose
+ * `body` is a string of at most `MAX_PULL_REQUEST_BODY_BYTES` UTF-8 bytes.
+ * An unreadable record, an absent or non-string body and an oversized body
+ * are unavailable, never an empty body: a pull request without a body and a
+ * pull request whose body could not be read are different answers.
+ */
+export function parsePullRequestBody(stdout: string): ReadPullRequestBodyResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return unavailableBody('unreadable-body');
+  }
+  const record = snapshotPlainDataRecord(parsed);
+  const body: unknown = record === null ? undefined : record.body;
+  if (typeof body !== 'string') {
+    return unavailableBody('unreadable-body');
+  }
+  if (Buffer.byteLength(body, 'utf8') > MAX_PULL_REQUEST_BODY_BYTES) {
+    return unavailableBody('body-too-large');
+  }
+  return { outcome: 'found', body };
+}
+
+/**
+ * The screened request of one body read: the pull request number and the
+ * timeout cap. A malformed, hostile or unknown-key request is refused
+ * before the forge is called.
+ */
+function screenBodyRequest(request: unknown):
+  | {
+    readonly ok: true;
+    readonly pullRequestNumber: number;
+    readonly timeoutMs: number | undefined;
+    /** The repository as the screened copy holds it, still unchecked. */
+    readonly repository: unknown;
+  }
+  | { readonly ok: false; readonly reason: PullRequestBodyUnavailableReason } {
+  const record = snapshotPlainDataRecord(request);
+  if (record === null) {
+    return { ok: false, reason: 'invalid-request' };
+  }
+  if (Object.keys(record).some((key) => !BODY_REQUEST_KEYS.includes(key))) {
+    return { ok: false, reason: 'invalid-request' };
+  }
+  const pullRequestNumber = record.pullRequestNumber;
+  if (
+    typeof pullRequestNumber !== 'number' ||
+    !Number.isSafeInteger(pullRequestNumber) ||
+    pullRequestNumber < 1 ||
+    pullRequestNumber > MAX_PULL_REQUEST_NUMBER
+  ) {
+    return { ok: false, reason: 'invalid-request' };
+  }
+  const timeoutMs = record.timeoutMs;
+  if (timeoutMs === undefined) {
+    return { ok: true, pullRequestNumber, timeoutMs: undefined, repository: record.repository };
+  }
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs)) {
+    return { ok: false, reason: 'invalid-request' };
+  }
+  if (timeoutMs <= 0) {
+    return { ok: false, reason: 'body-timed-out' };
+  }
+  return { ok: true, pullRequestNumber, timeoutMs, repository: record.repository };
+}
+
 // The port's declared bound on one merged-PR listing, re-exported here so callers
 // importing the adapter see the same value the port validates against.
 export { MAX_MERGED_PULL_REQUESTS } from '../../application/ports/out/ForgeReadPort.out-port.js';
@@ -1739,6 +1825,74 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       };
     }
     return parsePullRequestView(gh.stdout, ref);
+  }
+
+  /**
+   * The read-only pull-request body read (PREREQ-1): one
+   * `gh pr view <n> --json body` per call through the injected runner. The
+   * answer is bounded and the body is read as plain text; an unreadable,
+   * oversized or absent body is unavailable, never an empty body, and the
+   * body text is never echoed.
+   */
+  async readPullRequestBody(request: ReadPullRequestBodyRequest): Promise<ReadPullRequestBodyResult> {
+    const screened = screenBodyRequest(request);
+    if (!screened.ok) {
+      return unavailableBody(screened.reason);
+    }
+    if (this.runGh === undefined) {
+      return unavailableBody('forge-not-configured');
+    }
+    const repository = this.resolveBodyRepository(screened.repository);
+    if (!repository.ok) {
+      return unavailableBody(repository.reason);
+    }
+    const raced = await this.runGhWithinDeadline(
+      [
+        'pr',
+        'view',
+        String(screened.pullRequestNumber),
+        '-R',
+        `${repository.owner}/${repository.repo}`,
+        '--json',
+        'body',
+      ],
+      screened.timeoutMs,
+    );
+    if (raced.kind === 'timed-out') {
+      return unavailableBody('body-timed-out');
+    }
+    if (raced.kind === 'failed' || raced.gh.exitCode !== 0) {
+      return unavailableBody('body-failed');
+    }
+    const stdout: unknown = raced.gh.stdout;
+    if (typeof stdout !== 'string') {
+      return unavailableBody('unreadable-body');
+    }
+    if (Buffer.byteLength(stdout, 'utf8') > MAX_PULL_REQUEST_BODY_STDOUT_BYTES) {
+      return unavailableBody('body-too-large');
+    }
+    return parsePullRequestBody(stdout);
+  }
+
+  /**
+   * The repository one body read names: the request's own, else the
+   * adapter's. An unreadable request repository is invalid; an adapter
+   * without one is not configured.
+   */
+  private resolveBodyRepository(requested: unknown):
+    | { readonly ok: true; readonly owner: string; readonly repo: string }
+    | { readonly ok: false; readonly reason: PullRequestBodyUnavailableReason } {
+    if (requested !== undefined) {
+      const record = readExactPlainRecord(requested, ['owner', 'repo']);
+      if (record === null || !isValidRepository(record)) {
+        return { ok: false, reason: 'invalid-repository' };
+      }
+      return { ok: true, owner: record.owner, repo: record.repo };
+    }
+    if (this.owner === undefined || this.repo === undefined) {
+      return { ok: false, reason: 'forge-not-configured' };
+    }
+    return { ok: true, owner: this.owner, repo: this.repo };
   }
 
   async listOpenPullRequestsByBase(request: ListOpenPullRequestsByBaseRequest): Promise<ListOpenPullRequestsByBaseResult> {

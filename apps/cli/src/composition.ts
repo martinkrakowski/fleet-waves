@@ -1927,6 +1927,10 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     // `leaseGuard` here, so it refuses `needs-lease-wiring`: that close runs through
     // `fleet-v2 conductor close-work-order`, which wraps it in the driver-lease guard.
     attemptJournal: executionJournal,
+    // PREREQ-1: the stopped-to-merged transition reads the stored state and the
+    // forge answers, so it needs the trusted Proxy detector. Without it the
+    // transition refuses `pr-unverifiable` and the operator path cannot complete.
+    isProxy: types.isProxy,
     ...(forgeMode === 'github' ? { forgeRead } : {}),
   });
 
