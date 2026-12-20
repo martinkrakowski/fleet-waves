@@ -182,6 +182,63 @@ describe('orchestrator redaction', () => {
     }
   });
 
+  it('redacts a ghp_ token whose body contains an underscore with no surviving tail', () => {
+    const prefix = ['gh', 'p_'].join('');
+    const body = `${'A'.repeat(16)}_extra`;
+    const token = `${prefix}${body}`;
+    const result = redactOrchestratorText(`x ${token} y`, 4096);
+
+    expect(result.text).not.toContain(prefix);
+    expect(result.text).not.toContain('A');
+    expect(result.text).not.toContain('_extra');
+    expect(result.text).toBe('x [redacted:github-token] y');
+    expect(result.redactions).toBe(1);
+    expect(result.truncated).toBe(false);
+
+    // A shorter body (16 exact) without underscore still redacts.
+    const short = `${prefix}${'B'.repeat(16)}`;
+    const shortResult = redactOrchestratorText(`x ${short} y`, 4096);
+    expect(shortResult.text).toBe('x [redacted:github-token] y');
+    expect(shortResult.redactions).toBe(1);
+  });
+
+  it('redacts space-separated assignment names containing a credential word', () => {
+    const secret = ['opaque', 'value'].join('-');
+    for (const [name, operator, value] of [
+      [['my', 'secret'].join(' '), '=', secret],
+      [['api', 'key'].join(' '), '=', secret],
+      [['private', 'key'].join(' '), ': ', secret],
+    ] as const) {
+      const text = `${name}${operator}${value}`;
+      const result = redactOrchestratorText(text, 4096);
+
+      expect(result.text, `${name}${operator}`).not.toContain(value);
+      expect(result.redactions, `${name}${operator}`).toBeGreaterThan(0);
+    }
+
+    // Quoted JSON key with space.
+    const jsonResult = redactOrchestratorText(
+      `{"${['api', 'key'].join(' ')}": "${secret}", "next": 1}`,
+      4096,
+    );
+    expect(jsonResult.text).not.toContain(secret);
+    expect(jsonResult.text).toContain('[redacted]');
+    expect(jsonResult.redactions).toBeGreaterThan(0);
+
+    // Non-secret assignments with spaces are left alone.
+    for (const nonSecret of ['status=ok', 'note=hello']) {
+      const nsResult = redactOrchestratorText(nonSecret, 4096);
+      expect(nsResult.text).toBe(nonSecret);
+      expect(nsResult.redactions).toBe(0);
+    }
+
+    // Sentence preceding an assignment: only space-joined words up to the
+    // structural delimiter are part of the name; non-credential words stay.
+    const sentence = redactOrchestratorText('this is a note value=ok', 4096);
+    expect(sentence.text).toBe('this is a note value=ok');
+    expect(sentence.redactions).toBe(0);
+  });
+
   it('redacts secret environment assignments for every sensitive name', () => {
     for (const name of ['TOKEN', 'SECRET', 'PASSWORD', 'KEY']) {
       const value = `SERVICE_${name}=${'opaque-value'}`;
@@ -629,10 +686,11 @@ describe('orchestrator redaction review corrections', () => {
     expect(result.text).toContain('[redacted:home-path]: done');
   });
 
-  it('does not take the words before an assignment into its name', () => {
+  it('includes space-separated preceding words in assignment names when they form a credential match', () => {
     const result = redactOrchestratorText(`run export SERVICE_${'TOKEN'}=opaque-value now`, 4096);
-    expect(result.text).toContain('run export ');
     expect(result.text).not.toContain('opaque-value');
+    expect(result.text).not.toContain('run export ');
+    expect(result.redactions).toBeGreaterThan(0);
     const prose = redactOrchestratorText(`the old api key: opaque-value stays hidden`, 4096);
     expect(prose.text).not.toContain('opaque-value');
     expect(prose.text).toContain('the old api ');

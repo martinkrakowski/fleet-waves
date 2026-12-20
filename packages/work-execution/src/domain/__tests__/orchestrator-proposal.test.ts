@@ -184,6 +184,13 @@ describe('parseOrchestratorProposals', () => {
     expect(parse(proposalLine(keyed({}, { watch_next: 'a\u202Eb' })))).toEqual(refused('malformed-item'));
   });
 
+  it('refuses an enormous watch_next as too-long before any regex scan or character loop', () => {
+    // An enormous string must hit the O(1) length check before allocating or scanning.
+    const huge = 'x'.repeat(MAX_ORCHESTRATOR_PROPOSAL_INPUT_LENGTH / 2);
+    const result = parse(proposalLine(keyed({}, { watch_next: huge })));
+    expect(result).toEqual(refused('too-long'));
+  });
+
   it('parser refuses a malformed id, an over-long reason and too many items', () => {
     const one = (kindKey: string, item: Record<string, unknown>): unknown => proposalLine(keyed({ [kindKey]: [item] }));
     expect(parse(one('dispatch', { lane: 'not a lane!', reason: 'bad lane' }) as string)).toEqual(

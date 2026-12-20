@@ -121,7 +121,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
     undefined,
     { runMode: 'after-gap', overlongShape: /^Bearer[ \t]{65}$/i },
   ),
-  frozenRule('github-token', /(?<![A-Za-z])gh[pousr]_[A-Za-z0-9]{16,512}/, /[A-Za-z0-9]/),
+  frozenRule('github-token', /(?<![A-Za-z])gh[pousr]_[A-Za-z0-9_]{16,512}/, /[A-Za-z0-9_]/),
   frozenRule('github-fine-grained-token', /(?<![A-Za-z])github_pat_[A-Za-z0-9_]{16,1024}/, /[A-Za-z0-9_]/),
   frozenRule('gitlab-token', /(?<![A-Za-z])glpat-[A-Za-z0-9_-]{16,512}/, /[A-Za-z0-9_-]/),
   frozenRule('aws-access-key', /(?<![A-Za-z])AKIA[0-9A-Z]{16}/, /[0-9A-Z]/),
@@ -229,7 +229,7 @@ function isAssignmentWhitespace(character: string): boolean {
 
 /** Whether a character may occur in an environment-variable or field name. */
 function isAssignmentNameCharacter(character: string): boolean {
-  return /[A-Za-z0-9_.-]/.test(character);
+  return /[A-Za-z0-9_. -]/.test(character);
 }
 
 /**

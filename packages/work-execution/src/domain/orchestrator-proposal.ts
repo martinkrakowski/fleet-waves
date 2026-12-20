@@ -401,10 +401,14 @@ function checkWatchNext(value: unknown): Success<string | null> | Refusal {
   if (value === undefined) {
     return { ok: true, value: null };
   }
+  if (typeof value !== 'string' || value.length === 0) {
+    return refuse('malformed-item');
+  }
+  if (value.length > MAX_ORCHESTRATOR_WATCH_NEXT_LENGTH) {
+    return refuse('too-long');
+  }
   if (
-    typeof value !== 'string'
-    || value.length === 0
-    || WATCH_LINE_SEPARATOR.test(value)
+    WATCH_LINE_SEPARATOR.test(value)
     || containsHiddenWatchCharacter(value)
   ) {
     return refuse('malformed-item');
