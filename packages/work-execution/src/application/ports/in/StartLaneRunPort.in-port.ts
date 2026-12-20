@@ -81,6 +81,7 @@ export type StartLaneRunRefusal =
   | 'no-acceptance-spec'
   | 'pr-notes-missing'
   | 'no-first-pass-seat'
+  | 'no-active-seat'
   /** CB17: every first-pass seat is a free seat and the project's profile does not allow free seats. */
   | 'free-seats-not-allowed-for-project'
   | 'run-exists'

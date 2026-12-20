@@ -141,7 +141,7 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
     if (!current.success || current.value === undefined) {
       return refused('no-seat-plan');
     }
-    const installation = this.readInstallationPlan();
+    const installation = this.readInstallationPlan(record.workOrderId, request.nowIso);
     if (!('plan' in installation)) {
       return refused(installation.reason);
     }
@@ -193,12 +193,12 @@ export class RefreshLaneRunSeatPlanUseCase implements RefreshLaneRunSeatPlanPort
     return attempts;
   }
 
-  private readInstallationPlan(): { readonly plan: SeatPlanProps } | { readonly reason: 'installation-unreadable' | 'installation-plan-unavailable' } {
+  private readInstallationPlan(workOrderId: string, nowIso: string): { readonly plan: SeatPlanProps } | { readonly reason: 'installation-unreadable' | 'installation-plan-unavailable' } {
     const read = this.deps.seatCatalog.readSeatCatalog();
     if (read.outcome !== 'ok') {
       return { reason: 'installation-unreadable' };
     }
-    const built = seatPlanFromCatalog(read.catalog);
+    const built = seatPlanFromCatalog(read.catalog, { nowIso, seed: workOrderId });
     return 'plan' in built ? { plan: built.plan } : { reason: 'installation-plan-unavailable' };
   }
 

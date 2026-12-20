@@ -1,3 +1,4 @@
+import { SeatBarUnreadableError } from '../free-seat-eligibility.js';
 /**
  * Unit tests for K7-5b: `StartLaneRunUseCase` (reserve → worktree → brief →
  * attempt → run, in the owner's order) and its crash-and-refusal table. A
@@ -166,6 +167,7 @@ interface HarnessOptions {
   readonly firstPassRotation?: StartLaneRunDependencies['firstPassRotation'];
   /** CB17: the free seat ids the project may not use. */
   readonly freeSeatBar?: StartLaneRunDependencies['freeSeatBar'];
+  readonly turnedOffSeats?: StartLaneRunDependencies['turnedOffSeats'];
   readonly seatCatalog?: StartLaneRunDependencies['seatCatalog'];
   /** CB33: a persisted capacity journal in this state directory. */
   readonly stateDir?: string;
@@ -361,6 +363,7 @@ function makeHarness(options: HarnessOptions = {}) {
     isProxy: types.isProxy,
     ...(options.firstPassRotation === undefined ? {} : { firstPassRotation: options.firstPassRotation }),
     ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
+    ...(options.turnedOffSeats === undefined ? {} : { turnedOffSeats: options.turnedOffSeats }),
     ...(options.seatCatalog === undefined ? {} : { seatCatalog: options.seatCatalog }),
   });
 
@@ -2881,6 +2884,39 @@ describe('free seats and the first pass (CB17)', () => {
       requestFixture({ tier: 2, brief: briefFixture({ seatPlan: allFreePlan }) }),
     );
     expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
+    expect(harness.briefCalls).toHaveLength(0);
+  });
+
+  it('a role with every seat turned off starts nothing, under its own reason', async () => {
+    const harness = makeHarness({
+      turnedOffSeats: (role) => (role === 'reviewer' ? { chain: ['r'], off: ['r'] } : { chain: [], off: [] }),
+    });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }),
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'no-active-seat' });
+    expect(harness.briefCalls).toHaveLength(0);
+  });
+
+  it('starts nothing while the seat catalogue cannot be read', async () => {
+    const harness = makeHarness({ turnedOffSeats: () => ({ chain: [], off: [], unreadable: true }) });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }),
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+    expect(harness.briefCalls).toHaveLength(0);
+  });
+
+  it('starts nothing when the seat bar cannot be read', async () => {
+    const harness = makeHarness({
+      freeSeatBar: async () => {
+        throw new SeatBarUnreadableError();
+      },
+    });
+    const result = await harness.useCase.startLaneRun(
+      requestFixture({ tier: 2, brief: briefFixture({ seatPlan: freePlan }) }),
+    );
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
     expect(harness.briefCalls).toHaveLength(0);
   });
 

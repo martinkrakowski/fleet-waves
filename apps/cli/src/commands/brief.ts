@@ -531,11 +531,11 @@ function buildModelAssignment(
   };
 }
 
-function readSeatPlan(read: ArgumentReader, rt: FleetCliRuntime): SeatPlanValue {
+function readSeatPlan(read: ArgumentReader, rt: FleetCliRuntime, workOrderId: string): SeatPlanValue {
   // The plan is read through the guarded helper, but only from a fresh plain
   // payload built from single reads: the raw payload object never reaches it.
   const plan = briefSeatPlan(
-    { seatPlan: read.json('seatPlan'), seatPlanFromInstallation: read.safe('seatPlanFromInstallation') },
+    { seatPlan: read.json('seatPlan'), seatPlanFromInstallation: read.safe('seatPlanFromInstallation'), workOrderId },
     rt,
   );
   return plan === undefined ? undefined : copyUntrusted(plan);
@@ -592,7 +592,7 @@ async function authorBriefCommand(p: Payload, rt: FleetCliRuntime): Promise<unkn
   const contextDecisions = readContextDecisions(read);
   const allowedPathPrefixes = jsonStrArr({ allowedPathPrefixes: read.json('allowedPathPrefixes') }, 'allowedPathPrefixes', 'brief author');
   const acceptanceSpec = jsonObj({ acceptanceSpec: read.json('acceptanceSpec') }, 'acceptanceSpec', 'brief author');
-  const seatPlan = readSeatPlan(read, rt);
+  const seatPlan = readSeatPlan(read, rt, scalars.workOrderId);
   const modelAssignment = buildModelAssignment(scalars, read, seat, seatPlan, rt);
   const authorVariant = read.opt('authorVariant');
   const authorAgent = read.opt('authorAgent');

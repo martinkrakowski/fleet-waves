@@ -312,7 +312,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       if (unhealthy.includes(wanted)) {
         return { outcome: 'refused', reason: 'No fix seat available: the escalation seat is unhealthy' };
       }
-      if (this.deps?.freeSeatBar !== undefined && (await this.deps.freeSeatBar(request.workOrderId)).includes(wanted)) {
+      if (this.deps?.freeSeatBar !== undefined && (await this.deps.freeSeatBar(request.workOrderId, 'fix')).includes(wanted)) {
         return { outcome: 'refused', reason: 'No fix seat available: ' + FREE_SEATS_NOT_ALLOWED_REASON };
       }
       seatFields = {
@@ -350,7 +350,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
         unhealthySeatIds: unhealthy,
         ...(noOpSeatIndexes !== undefined && noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
         ...(this.deps?.freeSeatBar !== undefined
-          ? { ineligibleSeatIds: await this.deps.freeSeatBar(request.workOrderId) }
+          ? { ineligibleSeatIds: await this.deps.freeSeatBar(request.workOrderId, 'fix') }
           : {}),
       });
       if (!selection.ok) {
