@@ -1200,6 +1200,16 @@ export interface FleetCliRuntime {
     readonly commitSeatSelection: CommitSeatSelectionUseCase;
     /** CB17: the free seat ids a work order's project may not use (its profile's `allowFreeSeats`). */
     readonly freeSeatBar: FreeSeatBarResolver;
+    /** A role's chain and the seats of it turned off at `nowIso`. */
+    readonly turnedOffSeats: (
+      role: 'implementer' | 'fix' | 'reviewer',
+      nowIso: string,
+    ) => {
+      readonly chain: readonly string[];
+      readonly off: readonly string[];
+      readonly reasons?: readonly string[];
+      readonly unreadable?: true;
+    };
     /** CB17: the installation's seat catalogue, for the start's request-plan check. */
     readonly seatCatalog: Pick<SeatCatalogPort, 'readSeatCatalog'>;
     /** CO17c: one brief-author seat session per brief; the CLI never dispatches. */

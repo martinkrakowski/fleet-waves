@@ -87,15 +87,16 @@ describe('policy.seats (SR2)', () => {
       rotate: [],
       cooldownMinutes: 60,
       observationCooldownMinutes: 0,
+      restRefusedSeats: false,
     });
     expect(resolveSeatsPolicy(undefined)).toEqual(DEFAULT_SEATS_POLICY);
   });
 
   it('defaults fill only absent fields', () => {
     const cases: ReadonlyArray<{ block: object; expected: object }> = [
-      { block: { cooldownMinutes: 15 }, expected: { rotate: [], cooldownMinutes: 15, observationCooldownMinutes: 0 } },
-      { block: { rotate: ['review'] }, expected: { rotate: ['review'], cooldownMinutes: 60, observationCooldownMinutes: 0 } },
-      { block: { observationCooldownMinutes: 30 }, expected: { rotate: [], cooldownMinutes: 60, observationCooldownMinutes: 30 } },
+      { block: { cooldownMinutes: 15 }, expected: { rotate: [], cooldownMinutes: 15, observationCooldownMinutes: 0, restRefusedSeats: false } },
+      { block: { rotate: ['review'] }, expected: { rotate: ['review'], cooldownMinutes: 60, observationCooldownMinutes: 0, restRefusedSeats: false } },
+      { block: { observationCooldownMinutes: 30 }, expected: { rotate: [], cooldownMinutes: 60, observationCooldownMinutes: 30, restRefusedSeats: false } },
     ];
     for (const { block, expected } of cases) {
       const resolved = resolveSeatsPolicy({ seats: block });
@@ -226,6 +227,7 @@ describe('policy.seats (SR2)', () => {
         rotate: ['first-pass', 'fix', 'review', 'pre-merge'],
         cooldownMinutes: 30,
         observationCooldownMinutes: 10,
+        restRefusedSeats: false,
       });
       writeFileSync(file, JSON.stringify(valid), 'utf8');
       const loaded = loadInstallation({ file, env: {} });
@@ -235,6 +237,7 @@ describe('policy.seats (SR2)', () => {
           rotate: ['first-pass', 'fix', 'review', 'pre-merge'],
           cooldownMinutes: 30,
           observationCooldownMinutes: 10,
+          restRefusedSeats: false,
         });
       }
       const invalid = withSeats({ rotate: ['unknown-role'] });
