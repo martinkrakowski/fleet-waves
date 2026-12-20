@@ -3,6 +3,8 @@
  * carried to merge. Each refusal saves nothing; forge reads, the save and the
  * parked-run stops all run inside the driver-lease guard.
  */
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import { WorkOrder } from '../../../domain/entities/WorkOrder.js';
@@ -99,6 +101,7 @@ function build(options: Options = {}) {
     executionJournal: { async listActiveReservations() { return (options.reservations ?? []) as never; } },
     attemptJournal: { async listJournalEntriesForAttempt() { return []; } },
     now: () => NOW,
+    isProxy: types.isProxy,
     forgeRead: {
       async readPullRequest() {
         calls.push('forge');
@@ -203,6 +206,48 @@ describe('close merged against a pull request reference', () => {
     expect(refusal(await h.closeIt())).toBe(reason);
     expect(h.calls).not.toContain('save');
     expect(h.records.get(WO)!.state).toBe('approved');
+  });
+
+  describe('path traversal rejection', () => {
+    it('refuses a changed file that traverses up from an owned root via /../', async () => {
+      const h = build({ files: { outcome: 'found', files: ['packages/example/../secrets.txt'] } as const });
+      expect(refusal(await h.closeIt())).toBe('pr-not-bound');
+    });
+
+    it('refuses a changed file that ends with /..', async () => {
+      const h = build({ files: { outcome: 'found', files: ['packages/example/..'] } as const });
+      expect(refusal(await h.closeIt())).toBe('pr-not-bound');
+    });
+
+    it('refuses a changed file that starts with ../', async () => {
+      const h = build({ files: { outcome: 'found', files: ['../packages/example/a.ts'] } as const });
+      expect(refusal(await h.closeIt())).toBe('pr-not-bound');
+    });
+
+    it('refuses a changed file that is exactly ..', async () => {
+      const h = build({ files: { outcome: 'found', files: ['..'] } as const });
+      expect(refusal(await h.closeIt())).toBe('pr-not-bound');
+    });
+
+    it('refuses a changed file containing a backslash', async () => {
+      const h = build({ files: { outcome: 'found', files: ['packages/example\\a.ts'] } as const });
+      expect(refusal(await h.closeIt())).toBe('pr-not-bound');
+    });
+
+    it('accepts a valid owned path at the root', async () => {
+      const h = build({ files: { outcome: 'found', files: ['packages/example/a.ts'] } as const });
+      expect((await h.closeIt()).outcome).toBe('closed');
+    });
+
+    it('accepts a valid owned path in a subdirectory', async () => {
+      const h = build({ files: { outcome: 'found', files: ['packages/example/sub/b.ts'] } as const });
+      expect((await h.closeIt()).outcome).toBe('closed');
+    });
+
+    it('accepts a filename containing double dots that are not a traversal', async () => {
+      const h = build({ files: { outcome: 'found', files: ['packages/example/a..b.ts'] } as const });
+      expect((await h.closeIt()).outcome).toBe('closed');
+    });
   });
 
   it('accepts a run that carries the pull request number, without reading changed files', async () => {
