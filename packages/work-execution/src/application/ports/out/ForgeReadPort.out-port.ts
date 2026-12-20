@@ -221,6 +221,34 @@ export type ReadPullRequestChangedFilesResult =
       readonly reason: PullRequestChangedFilesUnknownReason;
     };
 
+// --- PREREQ-1: read-only pull-request body -----------------------------------
+
+export interface ReadPullRequestBodyRequest {
+  readonly pullRequestNumber: number;
+  readonly repository?: ForgeRepositoryRef;
+  /** Optional per-read timeout cap (ms), as for `ReadPullRequestRequest`. */
+  readonly timeoutMs?: number;
+}
+
+/** Fixed reason codes only: never a path, a stderr line or an error message. */
+export type PullRequestBodyUnavailableReason =
+  | 'forge-not-configured'
+  | 'invalid-request'
+  | 'invalid-repository'
+  | 'body-timed-out'
+  | 'body-failed'
+  | 'body-too-large'
+  | 'unreadable-body';
+
+/**
+ * An unreadable, oversized or absent body is `unavailable`, never an empty
+ * body: a pull request without a body and a pull request whose body could not
+ * be read are different answers.
+ */
+export type ReadPullRequestBodyResult =
+  | { readonly outcome: 'found'; readonly body: string }
+  | { readonly outcome: 'unavailable'; readonly reason: PullRequestBodyUnavailableReason };
+
 // --- Base-branch CI state -----------------------------------------------------
 
 /** The folded CI state of one base branch's head commit. */
@@ -370,6 +398,13 @@ export interface ForgeReadPort {
   readBaseBranchCiState?(request: ReadBaseBranchCiStateRequest): Promise<ReadBaseBranchCiStateResult>;
   /** Read one pull request's state; mutates nothing. */
   readPullRequest(request: ReadPullRequestRequest): Promise<ReadPullRequestResult>;
+  /**
+   * Read one pull request's body text; mutates nothing. An unreadable,
+   * oversized or absent body is `unavailable`, never an empty body. Optional
+   * so a port without it refuses instead of pretending the body carries no
+   * line.
+   */
+  readPullRequestBody?(request: ReadPullRequestBodyRequest): Promise<ReadPullRequestBodyResult>;
   /**
    * List the repository's merged pull requests (number, head branch, screened
    * title and merge time) for the backfill matcher, fully paginated up to

@@ -4,6 +4,8 @@
  * (`workOrderHoldFacts`). Fail closed: every refusal saves nothing.
  */
 
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import type {
@@ -227,6 +229,7 @@ function harness(options: {
     runJournal,
     executionJournal,
     now: () => NOW,
+    isProxy: types.isProxy,
   });
   return { workOrderRepo, attemptRepo, runRepo, runJournal, executionJournal, useCase };
 }
@@ -498,6 +501,45 @@ describe('CloseWorkOrderUseCase', () => {
     });
   });
 
+  describe('proxy-detector enforcement', () => {
+    it('refuses a Proxy-wrapped request as invalid-request with the trusted detector wired', async () => {
+      const h = harness();
+      const proxy = new Proxy({ workOrderId: WORK_ORDER_ID, state: 'stopped', nowIso: NOW }, {});
+      const before = structuredClone(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)!);
+
+      await expect(h.useCase.execute(proxy)).resolves.toEqual({
+        outcome: 'refused',
+        workOrderId: '',
+        reason: 'invalid-request',
+      });
+
+      expect(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)).toEqual(before);
+    });
+
+    it('refuses execute and closeWorkOrder without the trusted detector as invalid-request instead of accepting a Proxy', async () => {
+      const bare = new CloseWorkOrderUseCase({
+        workOrderRepo: makeWorkOrderRepo([makeWorkOrder()]),
+        attemptRepo: makeAttemptRepo(),
+        runRepo: makeRunRepo(),
+        runJournal: makeRunJournal(new Map()),
+        executionJournal: makeExecutionJournal(),
+        now: () => NOW,
+      } as unknown as CloseWorkOrderDependencies);
+      const proxy = new Proxy({ workOrderId: WORK_ORDER_ID, state: 'stopped', nowIso: NOW }, {});
+
+      await expect(bare.execute(proxy)).resolves.toEqual({
+        outcome: 'refused',
+        workOrderId: '',
+        reason: 'invalid-request',
+      });
+      await expect(bare.closeWorkOrder(proxy as never)).resolves.toEqual({
+        outcome: 'refused',
+        workOrderId: '',
+        reason: 'invalid-request',
+      });
+    });
+  });
+
   describe('save failures', () => {
     it('answers stale-revision when a concurrent writer bumps the revision first', async () => {
       const h = harness();
@@ -574,6 +616,7 @@ describe('CloseWorkOrderUseCase', () => {
         runJournal: h.runJournal,
         executionJournal: h.executionJournal,
         now: () => NOW,
+        isProxy: types.isProxy,
         forgeRead: externalForge(),
         attemptJournal: { listJournalEntriesForAttempt: async () => [] },
         ...(recordCloseAudit === undefined ? {} : { recordCloseAudit }),
@@ -638,6 +681,7 @@ describe('CloseWorkOrderUseCase', () => {
         runJournal: h.runJournal,
         executionJournal: h.executionJournal,
         now: () => NOW,
+        isProxy: types.isProxy,
         leaseGuard: async (work) => ({ refused: false as const, result: await work() }),
       });
       const before = structuredClone(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)!);
@@ -670,6 +714,7 @@ describe('CloseWorkOrderUseCase', () => {
         runJournal,
         executionJournal,
         now: () => NOW,
+        isProxy: types.isProxy,
       });
       const closed = await closeUseCase.execute({
         workOrderId: WORK_ORDER_ID,
