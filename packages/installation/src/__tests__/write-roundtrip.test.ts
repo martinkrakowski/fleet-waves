@@ -293,7 +293,7 @@ const fullV2File = {
       projectAliases: { 'example-project': 'alias-one' },
       salt: '9f3a6c1e7b24d85a0c4e91f7623bd8a5e1c07f3a9d6b48250e7c1a93f4d6b82c',
     },
-    seats: { rotate: ['fix', 'review'], cooldownMinutes: 30, observationCooldownMinutes: 10 },
+    seats: { rotate: ['fix', 'review'], cooldownMinutes: 30, observationCooldownMinutes: 10, restRefusedSeats: true, },
     sentinel: {
       invariants: {
         gatingStallMinutes: 20,

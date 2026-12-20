@@ -33,7 +33,13 @@ const CATALOG_STRING_BOUND = 1024;
 const str: PlainFieldSchema = { kind: 'string', maxLength: CATALOG_STRING_BOUND };
 const optionalStr: PlainFieldSchema = { kind: 'string', maxLength: CATALOG_STRING_BOUND, optional: true };
 
+const optionalPriority: PlainFieldSchema = { kind: 'integer', min: 0, optional: true };
+const optionalWeight: PlainFieldSchema = { kind: 'integer', min: 1, optional: true };
+
 const SEAT_SCHEMA: PlainRecordSchema = {
+  state: { kind: 'literal', values: ['active', 'inactive'], optional: true },
+  reason: optionalStr,
+  until: optionalStr,
   id: str,
   tool: str,
   model: str,
@@ -45,6 +51,11 @@ const SEAT_SCHEMA: PlainRecordSchema = {
 
 const STEP_SCHEMA: PlainRecordSchema = {
   seatId: str,
+  state: { kind: 'literal', values: ['active', 'inactive', 'trial'], optional: true },
+  reason: optionalStr,
+  until: optionalStr,
+  priority: optionalPriority,
+  weight: optionalWeight,
   triggers: { kind: 'array', items: str, maxLength: SEAT_CATALOG_TRIGGER_BOUND, optional: true },
 };
 
@@ -76,6 +87,13 @@ function stepAccepted(step: Record<string, unknown>): boolean {
     && ((step['triggers'] as readonly unknown[] | undefined) ?? []).every(isDeclaredCatalogTrigger);
 }
 
+/** The declared availability fields of one snapshotted seat or step. */
+function availabilityCopy(record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    ['state', 'until', 'priority', 'weight', 'reason'].flatMap((key) => (record[key] === undefined ? [] : [[key, record[key]]])),
+  );
+}
+
 /** The seats copied from the snapshot, or null when one is not accepted. */
 function copiedSeats(snapshot: Record<string, unknown>): SeatCatalog['seats'] | undefined | null {
   const raw = snapshot['seats'] as readonly Record<string, unknown>[] | undefined;
@@ -94,6 +112,7 @@ function copiedSeats(snapshot: Record<string, unknown>): SeatCatalog['seats'] | 
     ...(seat['agent'] !== undefined ? { agent: seat['agent'] as string } : {}),
     ...(seat['health'] !== undefined ? { health: seat['health'] as 'healthy' | 'unhealthy' } : {}),
     ...(seat['costClass'] !== undefined ? { costClass: seat['costClass'] as string } : {}),
+    ...availabilityCopy(seat),
   }));
 }
 
@@ -115,6 +134,7 @@ function copiedChains(snapshot: Record<string, unknown>): SeatCatalog['chains'] 
     // The triggers are copied too, so the returned step never aliases the source.
     chains[role] = rawSteps.map((step) => ({
       seatId: step['seatId'],
+      ...availabilityCopy(step),
       ...(step['triggers'] !== undefined ? { triggers: [...(step['triggers'] as readonly unknown[])] } : {}),
     }));
   }
@@ -161,6 +181,6 @@ export class SeatCatalogAdapter implements SeatCatalogPort {
     if (read.outcome === 'unknown') {
       return { reason: read.reason };
     }
-    return seatPlanFromCatalog(read.catalog);
+    return seatPlanFromCatalog(read.catalog, { nowIso: new Date().toISOString() });
   }
 }
