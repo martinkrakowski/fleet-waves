@@ -115,6 +115,7 @@ export * from "./RunInvariantChecksUseCase.use-case.js";
 export * from "./RunMergePassUseCase.use-case.js";
 export * from "./RunOrchestratorTickUseCase.use-case.js";
 export * from "./SaveLaneEditsUseCase.use-case.js";
+export * from "./seat-bar.js";
 export * from "./shadow-day/index.js";
 export * from "./shadow-merge-skip.js";
 export * from "./shell-test-runner-opt-in.js";

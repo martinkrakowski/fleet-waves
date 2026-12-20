@@ -964,219 +964,240 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
   };
 }
 
-// Inputs are not raw stored objects: `record` is the repository parser's plain copy and `facts` are built by
-// `gatherFacts` through descriptor-only reads (RVU1 boundary test pins the parser side).
-export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, nowIso: string): LaneRunDecision {
-  try {
-    const now = Date.parse(nowIso);
-    if (typeof nowIso !== 'string' || Number.isNaN(now)) {
+/**
+ * The decision rules the global guards and the state switch share. They read
+ * the run's record, its facts and the parsed clock, and nothing else; every
+ * rule is pure and total.
+ */
+function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: number) {
+  const wait = (reason: LaneRunWaitReason): LaneRunDecision => ({ kind: 'wait', reason });
+  const park = (reason: LaneRunParkReason, qualifier: string | null): LaneRunDecision =>
+    ({ kind: 'park', reason, qualifier, parkedFrom: facts.state });
+  const enter = (to: LaneRunStateValue): LaneRunDecision => ({ kind: 'enter', to });
+
+  const act = (input: {
+    step: LaneRunKeyStep;
+    round: number;
+    seatIndex: number;
+    head12: string | null;
+    retry: number | null;
+    attemptOrdinal: number | null;
+  }): LaneRunDecision => {
+    if (LANE_RUN_KEY_HEAD_RULE[input.step] === 'required' && input.head12 === null) {
       return WAIT_FACTS_INCONSISTENT;
     }
-
-    const wait = (reason: LaneRunWaitReason): LaneRunDecision => ({ kind: 'wait', reason });
-    const park = (reason: LaneRunParkReason, qualifier: string | null): LaneRunDecision =>
-      ({ kind: 'park', reason, qualifier, parkedFrom: facts.state });
-    const enter = (to: LaneRunStateValue): LaneRunDecision => ({ kind: 'enter', to });
-
-    const act = (input: {
-      step: LaneRunKeyStep;
-      round: number;
-      seatIndex: number;
-      head12: string | null;
-      retry: number | null;
-      attemptOrdinal: number | null;
-    }): LaneRunDecision => {
-      if (LANE_RUN_KEY_HEAD_RULE[input.step] === 'required' && input.head12 === null) {
-        return WAIT_FACTS_INCONSISTENT;
-      }
-      const built = buildLaneRunStepKey({
-        runId: record.runId,
-        round: input.round,
-        step: input.step,
-        seatIndex: input.seatIndex,
-        attemptOrdinal: input.attemptOrdinal,
-        head12: input.head12,
-        retry: input.retry,
-      });
-      if (!built.ok) {
-        return WAIT_FACTS_INCONSISTENT;
-      }
-      return {
-        kind: 'act',
-        step: input.step,
-        key: built.key,
-        round: input.round,
-        seatIndex: input.seatIndex,
-        head12: input.head12,
-        retry: input.retry,
-      };
+    const built = buildLaneRunStepKey({
+      runId: record.runId,
+      round: input.round,
+      step: input.step,
+      seatIndex: input.seatIndex,
+      attemptOrdinal: input.attemptOrdinal,
+      head12: input.head12,
+      retry: input.retry,
+    });
+    if (!built.ok) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    return {
+      kind: 'act',
+      step: input.step,
+      key: built.key,
+      round: input.round,
+      seatIndex: input.seatIndex,
+      head12: input.head12,
+      retry: input.retry,
     };
+  };
 
-    const prepareAct = (round: number, seatIndex: number): LaneRunDecision =>
-      act({
-        step: 'prepare',
-        round,
-        seatIndex,
-        head12: null,
-        retry: null,
-        attemptOrdinal: record.attemptIds.length + 1,
-      });
+  const prepareAct = (round: number, seatIndex: number): LaneRunDecision =>
+    act({
+      step: 'prepare',
+      round,
+      seatIndex,
+      head12: null,
+      retry: null,
+      attemptOrdinal: record.attemptIds.length + 1,
+    });
 
-    const dispatchAct = (attempt: LaneRunAttemptFact): LaneRunDecision =>
-      act({
-        step: 'dispatch',
-        round: attempt.round,
-        seatIndex: attempt.seatIndex,
-        head12: null,
-        retry: null,
-        attemptOrdinal: record.attemptIds.indexOf(attempt.attemptId) + 1,
-      });
+  const dispatchAct = (attempt: LaneRunAttemptFact): LaneRunDecision =>
+    act({
+      step: 'dispatch',
+      round: attempt.round,
+      seatIndex: attempt.seatIndex,
+      head12: null,
+      retry: null,
+      attemptOrdinal: record.attemptIds.indexOf(attempt.attemptId) + 1,
+    });
 
-    /**
-     * KF-1: a crash between the journalled dispatch result (`completed`
-     * `dispatch-started`, or a reconcile's `reconciled`) and the `dispatching`
-     * conduct leaves the run `ready`, `seat-failed` or `fixing` with a started,
-     * still-live attempt. The lost conduct is repaired (`enter dispatching`),
-     * never a second attempt prepared and never the dispatch re-sent. An
-     * `ended` or `collected` attempt is not live, and `cancelled` is the
-     * dispatching rules' own transition, so none of them repairs.
-     */
-    const lostDispatchConduct = (attempt: LaneRunAttemptFact, round: number): boolean =>
-      attempt.dispatchResult === 'started' &&
-      attempt.round === round &&
-      (attempt.phase === 'dispatching' || attempt.phase === 'running' || attempt.phase === 'blocked');
+  /**
+   * KF-1: a crash between the journalled dispatch result (`completed`
+   * `dispatch-started`, or a reconcile's `reconciled`) and the `dispatching`
+   * conduct leaves the run `ready`, `seat-failed` or `fixing` with a started,
+   * still-live attempt. The lost conduct is repaired (`enter dispatching`),
+   * never a second attempt prepared and never the dispatch re-sent. An
+   * `ended` or `collected` attempt is not live, and `cancelled` is the
+   * dispatching rules' own transition, so none of them repairs.
+   */
+  const lostDispatchConduct = (attempt: LaneRunAttemptFact, round: number): boolean =>
+    attempt.dispatchResult === 'started' &&
+    attempt.round === round &&
+    (attempt.phase === 'dispatching' || attempt.phase === 'running' || attempt.phase === 'blocked');
 
-    const dispatchOrPrepare = (
-      round: number,
-      attempt: LaneRunAttemptFact | null,
-      seat: LaneRunSeatFact,
-    ): LaneRunDecision => {
-      if (attempt !== null && lostDispatchConduct(attempt, round)) {
-        return enter('dispatching');
-      }
-      if (attempt !== null && attempt.phase === 'prepared' && attempt.round === round) {
-        // A prepared attempt whose dispatch was refused (or whose intent was
-        // reconciled as never started) goes straight to the dispatch act: that
-        // act only cancels the attempt, and waiting on admission would never
-        // let a refusal of `no-reservation` recover.
-        if (attempt.dispatchResult === 'not-started') {
-          return dispatchAct(attempt);
-        }
-        if (facts.admission !== 'admitted') {
-          return wait('admission');
-        }
+  const dispatchOrPrepare = (
+    round: number,
+    attempt: LaneRunAttemptFact | null,
+    seat: LaneRunSeatFact,
+  ): LaneRunDecision => {
+    if (attempt !== null && lostDispatchConduct(attempt, round)) {
+      return enter('dispatching');
+    }
+    if (attempt !== null && attempt.phase === 'prepared' && attempt.round === round) {
+      // A prepared attempt whose dispatch was refused (or whose intent was
+      // reconciled as never started) goes straight to the dispatch act: that
+      // act only cancels the attempt, and waiting on admission would never
+      // let a refusal of `no-reservation` recover.
+      if (attempt.dispatchResult === 'not-started') {
         return dispatchAct(attempt);
       }
-      if (!seat.ok) {
-        return park(seatsExhaustedReason(round, seat), null);
+      if (facts.admission !== 'admitted') {
+        return wait('admission');
       }
-      return prepareAct(round, seat.seatIndex);
-    };
+      return dispatchAct(attempt);
+    }
+    if (!seat.ok) {
+      return park(seatsExhaustedReason(round, seat), null);
+    }
+    return prepareAct(round, seat.seatIndex);
+  };
 
-    // CB42: no seat left in a fix round parks `fix-seats-exhausted` unless the block is transient
-    // (policy bar or missing family comparator); the first pass keeps its own reason.
-    // An escalation seat that is barred or unconfigured parks the resumable `escalation-seat-unavailable`.
-    const seatsExhaustedReason = (
-      round: number,
-      seat: LaneRunSeatFact,
-    ): 'seat-plan-exhausted' | 'fix-seats-exhausted' | 'escalation-seat-unavailable' =>
-      !seat.ok && seat.escalation === true && facts.state === 'fixing'
-        ? 'escalation-seat-unavailable'
-        : (round >= 1 || facts.state === 'fixing') && (seat.ok || seat.transient !== true)
-          ? 'fix-seats-exhausted'
-          : 'seat-plan-exhausted';
+  // CB42: no seat left in a fix round parks `fix-seats-exhausted` unless the block is transient
+  // (policy bar or missing family comparator); the first pass keeps its own reason.
+  // An escalation seat that is barred or unconfigured parks the resumable `escalation-seat-unavailable`.
+  const seatsExhaustedReason = (
+    round: number,
+    seat: LaneRunSeatFact,
+  ): 'seat-plan-exhausted' | 'fix-seats-exhausted' | 'escalation-seat-unavailable' =>
+    !seat.ok && seat.escalation === true && facts.state === 'fixing'
+      ? 'escalation-seat-unavailable'
+      : (round >= 1 || facts.state === 'fixing') && (seat.ok || seat.transient !== true)
+        ? 'fix-seats-exhausted'
+        : 'seat-plan-exhausted';
 
-    const stopAct = (attempt: LaneRunAttemptFact, onExhausted: LaneRunDecision): LaneRunDecision => {
-      if (attempt.stopsIssued > LANE_RUN_MAX_RETRY) {
-        return onExhausted;
-      }
-      const retry = attempt.stopsIssued === 0 ? null : attempt.stopsIssued;
-      return act({
-        step: 'stop',
-        round: attempt.round,
-        seatIndex: attempt.seatIndex,
-        head12: null,
-        retry,
-        attemptOrdinal: null,
-      });
-    };
+  const stopAct = (attempt: LaneRunAttemptFact, onExhausted: LaneRunDecision): LaneRunDecision => {
+    if (attempt.stopsIssued > LANE_RUN_MAX_RETRY) {
+      return onExhausted;
+    }
+    const retry = attempt.stopsIssued === 0 ? null : attempt.stopsIssued;
+    return act({
+      step: 'stop',
+      round: attempt.round,
+      seatIndex: attempt.seatIndex,
+      head12: null,
+      retry,
+      attemptOrdinal: null,
+    });
+  };
 
-    const afterFailure = (round: number, cause: LaneRunFailureCause): LaneRunDecision => {
-      const outcome = afterLaneRunFailure(round, cause);
-      if (outcome.kind === 'enter') {
-        return enter(outcome.to);
-      }
-      return park(outcome.reason, null);
-    };
+  const afterFailure = (round: number, cause: LaneRunFailureCause): LaneRunDecision => {
+    const outcome = afterLaneRunFailure(round, cause);
+    if (outcome.kind === 'enter') {
+      return enter(outcome.to);
+    }
+    return park(outcome.reason, null);
+  };
 
-    const reviewSeatUnavailableDecision = (): LaneRunDecision => {
-      const passes = facts.reviewSeatUnavailablePasses;
-      if (passes === undefined) {
-        return park('review-seat-unavailable', null);
-      }
-      if (typeof passes !== 'number' || !Number.isSafeInteger(passes) || passes < 0) {
+  const reviewSeatUnavailableDecision = (): LaneRunDecision => {
+    const passes = facts.reviewSeatUnavailablePasses;
+    if (passes === undefined) {
+      return park('review-seat-unavailable', null);
+    }
+    if (typeof passes !== 'number' || !Number.isSafeInteger(passes) || passes < 0) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    if (passes >= REVIEW_SEAT_UNAVAILABLE_MAX_PASSES) {
+      return park('review-seat-unavailable', null);
+    }
+    return wait('review-seat-unavailable');
+  };
+
+  /**
+   * The request side of a review kind: none, pending, no-receipt and unknown
+   * verdicts. `passed` and `failed` are the caller's, because what follows a
+   * verdict differs per kind. `pendingReason` is the wait a review in flight reads.
+   */
+  const requestRules = (
+    kind: 'brief-check' | 'code-review' | 'pre-merge',
+    review: LaneRunReviewFact,
+    pendingReason: 'review-pending' | 'premerge-pending',
+  ): LaneRunDecision | null => {
+    // AB-TP4B: an outstanding review-transport retry for this step at this
+    // head holds the re-request behind its backoff and its window. Malformed
+    // retry state is facts-inconsistent (fail closed); the window parks
+    // `review-seat-unavailable` only once the busy window has elapsed (CB43), and
+    // before `nextRetryAtIso` the re-request waits. A decided verdict
+    // (`passed`/`failed`) falls through to the caller's own rules.
+    const retryState = ownProp(record, 'reviewTransportRetry');
+    if (retryState !== undefined && retryState !== null) {
+      if (!isPlainRecordObject(retryState)) {
         return WAIT_FACTS_INCONSISTENT;
       }
-      if (passes >= REVIEW_SEAT_UNAVAILABLE_MAX_PASSES) {
-        return park('review-seat-unavailable', null);
-      }
-      return wait('review-seat-unavailable');
-    };
-
-    /**
-     * The request side of a review kind: none, pending, no-receipt and unknown
-     * verdicts. `passed` and `failed` are the caller's, because what follows a
-     * verdict differs per kind. `pendingReason` is the wait a review in flight reads.
-     */
-    const requestRules = (
-      kind: 'brief-check' | 'code-review' | 'pre-merge',
-      review: LaneRunReviewFact,
-      pendingReason: 'review-pending' | 'premerge-pending',
-    ): LaneRunDecision | null => {
-      // AB-TP4B: an outstanding review-transport retry for this step at this
-      // head holds the re-request behind its backoff and its window. Malformed
-      // retry state is facts-inconsistent (fail closed); the window parks
-      // `review-seat-unavailable` only once the busy window has elapsed (CB43), and
-      // before `nextRetryAtIso` the re-request waits. A decided verdict
-      // (`passed`/`failed`) falls through to the caller's own rules.
-      const retryState = ownProp(record, 'reviewTransportRetry');
-      if (retryState !== undefined && retryState !== null) {
-        if (!isPlainRecordObject(retryState)) {
+      const retryStep = ownProp(retryState, 'step');
+      const retryHead12 = ownProp(retryState, 'head12');
+      const retryCount = ownProp(retryState, 'count');
+      const nextRetryAtIso = ownProp(retryState, 'nextRetryAtIso');
+      if (retryStep === kind && retryHead12 === facts.head12) {
+        if (
+          typeof retryCount !== 'number' ||
+          !Number.isSafeInteger(retryCount) ||
+          retryCount < 0 ||
+          typeof nextRetryAtIso !== 'string' ||
+          Number.isNaN(Date.parse(nextRetryAtIso))
+        ) {
           return WAIT_FACTS_INCONSISTENT;
         }
-        const retryStep = ownProp(retryState, 'step');
-        const retryHead12 = ownProp(retryState, 'head12');
-        const retryCount = ownProp(retryState, 'count');
-        const nextRetryAtIso = ownProp(retryState, 'nextRetryAtIso');
-        if (retryStep === kind && retryHead12 === facts.head12) {
-          if (
-            typeof retryCount !== 'number' ||
-            !Number.isSafeInteger(retryCount) ||
-            retryCount < 0 ||
-            typeof nextRetryAtIso !== 'string' ||
-            Number.isNaN(Date.parse(nextRetryAtIso))
-          ) {
+        if (review.verdict !== 'passed' && review.verdict !== 'failed') {
+          // CB43: the park is the window, never a count.
+          const firstBusy = ownProp(retryState, 'firstBusyAtIso');
+          if (firstBusy !== undefined && (typeof firstBusy !== 'string' || Number.isNaN(Date.parse(firstBusy)))) {
             return WAIT_FACTS_INCONSISTENT;
           }
-          if (review.verdict !== 'passed' && review.verdict !== 'failed') {
-            // CB43: the park is the window, never a count.
-            const firstBusy = ownProp(retryState, 'firstBusyAtIso');
-            if (firstBusy !== undefined && (typeof firstBusy !== 'string' || Number.isNaN(Date.parse(firstBusy)))) {
-              return WAIT_FACTS_INCONSISTENT;
-            }
-            if (reviewBusyWindowElapsed(firstBusy, now, facts.reviewBusyWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT)) {
-              return park('review-seat-unavailable', null);
-            }
-            if ((review.verdict === 'none' || review.verdict === 'no-receipt' || review.verdict === 'unknown') && now < Date.parse(nextRetryAtIso)) {
-              return wait('review-seat-unavailable');
-            }
+          if (reviewBusyWindowElapsed(firstBusy, now, facts.reviewBusyWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT)) {
+            return park('review-seat-unavailable', null);
+          }
+          if ((review.verdict === 'none' || review.verdict === 'no-receipt' || review.verdict === 'unknown') && now < Date.parse(nextRetryAtIso)) {
+            return wait('review-seat-unavailable');
           }
         }
       }
-      if (review.verdict === 'none') {
-        if (!facts.reviewSeat.ok) {
-          return reviewSeatUnavailableDecision();
-        }
+    }
+    if (review.verdict === 'none') {
+      if (!facts.reviewSeat.ok) {
+        return reviewSeatUnavailableDecision();
+      }
+      return act({
+        step: kind,
+        round: record.round,
+        seatIndex: facts.reviewSeat.seatIndex,
+        head12: facts.head12,
+        retry: null,
+        attemptOrdinal: null,
+      });
+    }
+    if (review.verdict === 'pending') {
+      return wait(pendingReason);
+    }
+    if (review.verdict === 'no-receipt') {
+      if (review.retries === 0 && review.seatIndex !== null && review.seatNone !== true) {
+        return act({
+          step: kind,
+          round: record.round,
+          seatIndex: review.seatIndex,
+          head12: facts.head12,
+          retry: 1,
+          attemptOrdinal: null,
+        });
+      }
+      if (facts.reviewSeat.ok && facts.reviewSeat.seatIndex !== review.seatIndex) {
         return act({
           step: kind,
           round: record.round,
@@ -1186,726 +1207,759 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
           attemptOrdinal: null,
         });
       }
-      if (review.verdict === 'pending') {
-        return wait(pendingReason);
-      }
-      if (review.verdict === 'no-receipt') {
-        if (review.retries === 0 && review.seatIndex !== null && review.seatNone !== true) {
-          return act({
-            step: kind,
-            round: record.round,
-            seatIndex: review.seatIndex,
-            head12: facts.head12,
-            retry: 1,
-            attemptOrdinal: null,
-          });
-        }
-        if (facts.reviewSeat.ok && facts.reviewSeat.seatIndex !== review.seatIndex) {
-          return act({
-            step: kind,
-            round: record.round,
-            seatIndex: facts.reviewSeat.seatIndex,
-            head12: facts.head12,
-            retry: null,
-            attemptOrdinal: null,
-          });
-        }
-        return reviewSeatUnavailableDecision();
-      }
-      if (review.verdict === 'unknown') {
-        // A review whose verdict the conductor could not read is not a verdict on
-        // the code: it gets one fresh review on the same seat at the same head,
-        // then parks. A refused or unavailable review never reaches this branch:
-        // its journalled `refused` result makes G8 park the run `step-refused`
-        // first, which is right for a deterministic refusal. A retry never counts
-        // as a pass. RM2: the seat that gave a SECOND unparseable verdict at this
-        // head (and is recorded as exhausted) hands the next review to the next
-        // seat in the plan; a seat's own first unparseable verdict is retried on
-        // that seat, and when no other seat remains the run parks.
-        if (review.seatIndex !== null && (review.latestSeatIntents ?? review.retries + 1) === 1) {
-          return act({
-            step: kind,
-            round: record.round,
-            seatIndex: review.seatIndex,
-            head12: facts.head12,
-            retry: 1,
-            attemptOrdinal: null,
-          });
-        }
-        const exhausted = review.exhaustedSeatIndexes;
-        if (
-          review.seatIndex !== null &&
-          exhausted?.includes(review.seatIndex) === true &&
-          facts.reviewSeat.ok &&
-          facts.reviewSeat.seatIndex !== review.seatIndex &&
-          !exhausted.includes(facts.reviewSeat.seatIndex)
-        ) {
-          return act({
-            step: kind,
-            round: record.round,
-            seatIndex: facts.reviewSeat.seatIndex,
-            head12: facts.head12,
-            retry: null,
-            attemptOrdinal: null,
-          });
-        }
-        return park('ambiguous', kind);
-      }
-      return null;
-    };
-
-    const reviewRules = (kind: 'brief-check' | 'code-review'): LaneRunDecision => {
-      const review = kind === 'brief-check' ? facts.briefCheck : facts.codeReview;
-      const requested = requestRules(kind, review, 'review-pending');
-      if (requested !== null) {
-        return requested;
-      }
-      if (review.verdict === 'passed') {
-        return kind === 'brief-check' ? enter('code-review') : enter('accepting');
-      }
-      return afterFailure(record.round, kind);
-    };
-
-    const dispatchingRules = (): LaneRunDecision => {
-      const attempt = facts.attempt;
-      if (attempt === null) {
-        return WAIT_FACTS_INCONSISTENT;
-      }
-      if (attempt.phase === 'running') {
-        return enter('running');
-      }
-      if (attempt.phase === 'cancelled') {
-        return enter('seat-failed');
-      }
-      if (attempt.phase === 'ended' || attempt.phase === 'collected') {
-        return SEAT_TRIGGER_CLASSES.includes(attempt.stopReason)
-          ? enter('seat-failed')
-          : enter('running');
-      }
-      if (attempt.phase === 'blocked') {
-        return park('ambiguous', 'dispatch');
-      }
-      return wait('dispatch-pending');
-    };
-
-    const runningRules = (): LaneRunDecision => {
-      const attempt = facts.attempt;
-      if (attempt === null) {
-        return WAIT_FACTS_INCONSISTENT;
-      }
-      if (attempt.phase === 'ended' || attempt.phase === 'collected') {
-        return SEAT_TRIGGER_CLASSES.includes(attempt.stopReason)
-          ? enter('seat-failed')
-          : enter('collecting');
-      }
-      if (attempt.phase === 'cancelled') {
-        return enter('seat-failed');
-      }
-      if (attempt.phase === 'blocked') {
-        return park('ambiguous', 'dispatch');
-      }
-      // CB42: a fix seat that recorded no commit by the cap is ended now, and the round falls
-      // through to the next fix seat exactly as a timed-out seat does.
-      if (attempt.phase === 'running' && attempt.fixNoProgress === true) {
-        return stopAct(attempt, park('ambiguous', 'stop'));
-      }
-      if (attempt.phase === 'running' && attempt.deadlineIso !== null) {
-        const deadline = Date.parse(attempt.deadlineIso);
-        if (!Number.isNaN(deadline) && now >= deadline) {
-          return stopAct(attempt, park('ambiguous', 'stop'));
-        }
-      }
-      return wait('lane-running');
-    };
-
-    const seatFailedRules = (): LaneRunDecision => {
-      if (facts.costCeilingReached) {
-        return park('cost-ceiling', null);
-      }
-      const attempt = facts.attempt;
-      if (
-        attempt !== null &&
-        attempt.round === record.round &&
-        (attempt.phase === 'prepared' || lostDispatchConduct(attempt, record.round))
-      ) {
-        return dispatchOrPrepare(record.round, attempt, facts.implementerSeat);
-      }
-      if (!facts.implementerSeat.ok) {
-        return park(seatsExhaustedReason(record.round, facts.implementerSeat), null);
-      }
-      return prepareAct(record.round, facts.implementerSeat.seatIndex);
-    };
-
-    const collectingRules = (): LaneRunDecision => {
-      const attempt = facts.attempt;
-      if (attempt === null) {
-        return WAIT_FACTS_INCONSISTENT;
-      }
-      if (attempt.collection === null) {
+      return reviewSeatUnavailableDecision();
+    }
+    if (review.verdict === 'unknown') {
+      // A review whose verdict the conductor could not read is not a verdict on
+      // the code: it gets one fresh review on the same seat at the same head,
+      // then parks. A refused or unavailable review never reaches this branch:
+      // its journalled `refused` result makes G8 park the run `step-refused`
+      // first, which is right for a deterministic refusal. A retry never counts
+      // as a pass. RM2: the seat that gave a SECOND unparseable verdict at this
+      // head (and is recorded as exhausted) hands the next review to the next
+      // seat in the plan; a seat's own first unparseable verdict is retried on
+      // that seat, and when no other seat remains the run parks.
+      if (review.seatIndex !== null && (review.latestSeatIntents ?? review.retries + 1) === 1) {
         return act({
-          step: 'collect',
-          round: attempt.round,
-          seatIndex: attempt.seatIndex,
-          head12: null,
-          retry: null,
-          attemptOrdinal: record.attemptIds.indexOf(attempt.attemptId) + 1,
+          step: kind,
+          round: record.round,
+          seatIndex: review.seatIndex,
+          head12: facts.head12,
+          retry: 1,
+          attemptOrdinal: null,
         });
       }
-      if (attempt.collection.commits === 0) {
-        return enter('seat-failed');
+      const exhausted = review.exhaustedSeatIndexes;
+      if (
+        review.seatIndex !== null &&
+        exhausted?.includes(review.seatIndex) === true &&
+        facts.reviewSeat.ok &&
+        facts.reviewSeat.seatIndex !== review.seatIndex &&
+        !exhausted.includes(facts.reviewSeat.seatIndex)
+      ) {
+        return act({
+          step: kind,
+          round: record.round,
+          seatIndex: facts.reviewSeat.seatIndex,
+          head12: facts.head12,
+          retry: null,
+          attemptOrdinal: null,
+        });
       }
-      if (attempt.collection.headUnchanged) {
-        // GD1: an unsealed collection still parks first even on an unchanged
-        // head — the manifest verdict is about the artifacts, not the head.
-        if (attempt.collection.manifest === 'missing' || attempt.collection.manifest === 'mismatch') {
-          return park('artifacts-unsealed', null);
-        }
-        // GD1: a clean fix round that the gate itself drove (the fixing conduct
-        // immediately followed a gating failure) and that has not already been
-        // re-gated in this round gets exactly one more gate at the same head:
-        // the fix made no commits, so the only progress to verify is the gate
-        // itself. Anything else stays today's fix-no-progress park.
-        const reGateAllowed =
-          attempt.round >= 1 &&
-          facts.fixRoundGateDriven === true &&
-          facts.worktreeCleanForReGate === true &&
-          (facts.gateLatestRound === undefined || facts.gateLatestRound === null || facts.gateLatestRound < attempt.round);
-        if (reGateAllowed) {
-          return enter('gating');
-        }
-        // CB30: a fix round that changed nothing at a head whose gate is green is
-        // not no progress when the review that drove it may have been stale or
-        // false (the finding was already fixed at this head). The head gets one
-        // fresh review of the failing kind; a second no-op at the same head, or a
-        // fresh review that fails again, still takes the fix-no-progress park.
-        const fresh = facts.freshReview;
-        if (facts.gate === 'passed' && fresh !== undefined && !fresh.used && attempt.round >= 1) {
-          const review = fresh.kind === 'brief-check' ? facts.briefCheck : facts.codeReview;
-          if (!fresh.issued) {
-            if (fresh.failedCount === 1 && facts.reviewSeat.ok) {
-              return act({
-                step: fresh.kind,
-                round: attempt.round,
-                seatIndex: facts.reviewSeat.seatIndex,
-                head12: facts.head12,
-                retry: null,
-                attemptOrdinal: null,
-              });
-            }
-          } else {
-            const requested = requestRules(fresh.kind, review, 'review-pending');
-            if (requested !== null) {
-              return requested;
-            }
-            if (review.verdict === 'passed') {
-              return enter('gating');
-            }
-            if (review.verdict === 'failed') {
-              return afterFailure(record.round, fresh.kind);
-            }
-          }
-        }
-        return park('fix-no-progress', null);
+      return park('ambiguous', kind);
+    }
+    return null;
+  };
+
+  const reviewRules = (kind: 'brief-check' | 'code-review'): LaneRunDecision => {
+    const review = kind === 'brief-check' ? facts.briefCheck : facts.codeReview;
+    const requested = requestRules(kind, review, 'review-pending');
+    if (requested !== null) {
+      return requested;
+    }
+    if (review.verdict === 'passed') {
+      return kind === 'brief-check' ? enter('code-review') : enter('accepting');
+    }
+    return afterFailure(record.round, kind);
+  };
+
+  const dispatchingRules = (): LaneRunDecision => {
+    const attempt = facts.attempt;
+    if (attempt === null) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    if (attempt.phase === 'running') {
+      return enter('running');
+    }
+    if (attempt.phase === 'cancelled') {
+      return enter('seat-failed');
+    }
+    if (attempt.phase === 'ended' || attempt.phase === 'collected') {
+      return SEAT_TRIGGER_CLASSES.includes(attempt.stopReason)
+        ? enter('seat-failed')
+        : enter('running');
+    }
+    if (attempt.phase === 'blocked') {
+      return park('ambiguous', 'dispatch');
+    }
+    return wait('dispatch-pending');
+  };
+
+  const runningRules = (): LaneRunDecision => {
+    const attempt = facts.attempt;
+    if (attempt === null) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    if (attempt.phase === 'ended' || attempt.phase === 'collected') {
+      return SEAT_TRIGGER_CLASSES.includes(attempt.stopReason)
+        ? enter('seat-failed')
+        : enter('collecting');
+    }
+    if (attempt.phase === 'cancelled') {
+      return enter('seat-failed');
+    }
+    if (attempt.phase === 'blocked') {
+      return park('ambiguous', 'dispatch');
+    }
+    // CB42: a fix seat that recorded no commit by the cap is ended now, and the round falls
+    // through to the next fix seat exactly as a timed-out seat does.
+    if (attempt.phase === 'running' && attempt.fixNoProgress === true) {
+      return stopAct(attempt, park('ambiguous', 'stop'));
+    }
+    if (attempt.phase === 'running' && attempt.deadlineIso !== null) {
+      const deadline = Date.parse(attempt.deadlineIso);
+      if (!Number.isNaN(deadline) && now >= deadline) {
+        return stopAct(attempt, park('ambiguous', 'stop'));
       }
+    }
+    return wait('lane-running');
+  };
+
+  const seatFailedRules = (): LaneRunDecision => {
+    if (facts.costCeilingReached) {
+      return park('cost-ceiling', null);
+    }
+    const attempt = facts.attempt;
+    if (
+      attempt !== null &&
+      attempt.round === record.round &&
+      (attempt.phase === 'prepared' || lostDispatchConduct(attempt, record.round))
+    ) {
+      return dispatchOrPrepare(record.round, attempt, facts.implementerSeat);
+    }
+    if (!facts.implementerSeat.ok) {
+      return park(seatsExhaustedReason(record.round, facts.implementerSeat), null);
+    }
+    return prepareAct(record.round, facts.implementerSeat.seatIndex);
+  };
+
+  const collectingRules = (): LaneRunDecision => {
+    const attempt = facts.attempt;
+    if (attempt === null) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    if (attempt.collection === null) {
+      return act({
+        step: 'collect',
+        round: attempt.round,
+        seatIndex: attempt.seatIndex,
+        head12: null,
+        retry: null,
+        attemptOrdinal: record.attemptIds.indexOf(attempt.attemptId) + 1,
+      });
+    }
+    if (attempt.collection.commits === 0) {
+      return enter('seat-failed');
+    }
+    if (attempt.collection.headUnchanged) {
+      // GD1: an unsealed collection still parks first even on an unchanged
+      // head — the manifest verdict is about the artifacts, not the head.
       if (attempt.collection.manifest === 'missing' || attempt.collection.manifest === 'mismatch') {
         return park('artifacts-unsealed', null);
       }
-      return enter('gating');
-    };
-
-    /**
-     * GAR1: a review at the current head has a conclusive `failed` verdict, so the
-     * head's gate can no longer change the run's outcome and is not worth waiting
-     * for. This holds at every round; afterFailure chooses the fix round or park.
-     */
-    const reviewFailedAtHead = (): boolean =>
-      facts.briefCheck.verdict === 'failed' || facts.codeReview.verdict === 'failed';
-
-    const gatingRules = (): LaneRunDecision => {
-      // GAR1: the gate of a head whose review already failed is abandoned or never
-      // retried: a gate that is pending, unknown (including one abandoned for this reason)
-      // or congested goes straight to the fix round. A decided gate keeps its own rules.
-      if (
-        reviewFailedAtHead() &&
-        (facts.gate === 'pending' || facts.gate === 'unknown' || facts.gate === 'congested')
-      ) {
-        return afterFailure(record.round, 'brief-check');
+      // GD1: a clean fix round that the gate itself drove (the fixing conduct
+      // immediately followed a gating failure) and that has not already been
+      // re-gated in this round gets exactly one more gate at the same head:
+      // the fix made no commits, so the only progress to verify is the gate
+      // itself. Anything else stays today's fix-no-progress park.
+      const reGateAllowed =
+        attempt.round >= 1 &&
+        facts.fixRoundGateDriven === true &&
+        facts.worktreeCleanForReGate === true &&
+        (facts.gateLatestRound === undefined || facts.gateLatestRound === null || facts.gateLatestRound < attempt.round);
+      if (reGateAllowed) {
+        return enter('gating');
       }
-      // GD1: a fresh gate acts when there is no gate intent at the head at all,
-      // or when the latest gate intent at the head belongs to an earlier round
-      // (a re-gate of a clean gate-driven fix round runs this round's own run 0;
-      // gateLatestRound bounds the re-gate to at most once per round).
-      if (facts.gate === 'none' || (facts.gateLatestRound !== undefined && facts.gateLatestRound !== null && facts.gateLatestRound < (facts.attempt?.round ?? -1))) {
-        const attempt = facts.attempt;
-        if (attempt === null) {
-          return WAIT_FACTS_INCONSISTENT;
-        }
-        return act({
-          step: 'gate',
-          round: attempt.round,
-          seatIndex: attempt.seatIndex,
-          head12: facts.head12,
-          retry: null,
-          attemptOrdinal: null,
-        });
-      }
-      if (facts.gate === 'pending') {
-        return wait('gate-pending');
-      }
-      // T6 (KF-30c2): a congested gate waits out the backoff, then re-runs
-      // the gate under a retry key (same round, seat and head as the attempt),
-      // bounded by GATE_CONGESTION_MAX_RETRIES; past the bound it parks
-      // `ambiguous` at the gate.
-      if (facts.gate === 'congested') {
-        const congestion = facts.gateCongestion;
-        // Malformed congestion facts fail closed to the inconsistent-facts
-        // wait: an unparseable time or a retry that is not a non-negative
-        // safe integer can neither bound the backoff nor the retries.
-        if (
-          congestion === null ||
-          Number.isNaN(Date.parse(congestion.atIso)) ||
-          !Number.isSafeInteger(congestion.retry) ||
-          congestion.retry < 0
-        ) {
-          return WAIT_FACTS_INCONSISTENT;
-        }
-        if (now < Date.parse(congestion.atIso) + GATE_CONGESTION_BACKOFF_MS) {
-          return wait('gate-congested');
-        }
-        if (congestion.retry + 1 <= GATE_CONGESTION_MAX_RETRIES) {
-          const attempt = facts.attempt;
-          if (attempt === null) {
-            return WAIT_FACTS_INCONSISTENT;
-          }
-          return act({
-            step: 'gate',
-            round: attempt.round,
-            seatIndex: attempt.seatIndex,
-            head12: facts.head12,
-            retry: congestion.retry + 1,
-            attemptOrdinal: null,
-          });
-        }
-        return park('ambiguous', 'gate');
-      }
-      if (facts.gate === 'unknown') {
-        // GU1: an unknown gate (a read that returned neither pass nor fail) gets
-        // one fresh automatic read of the same head under a retry key. An
-        // operator-abandoned run is capped at LANE_RUN_MAX_RETRY instead, so a
-        // resume can grant one more key the same way. Past the bound it parks
-        // `ambiguous` at the gate.
-        const gateUnknown = facts.gateUnknown ?? null;
-        // Malformed unknown facts fail closed to the inconsistent-facts wait: a
-        // retry that is not a non-negative safe integer can neither bound the
-        // retries nor decide the cap.
-        if (gateUnknown === null || !Number.isSafeInteger(gateUnknown.retry) || gateUnknown.retry < 0) {
-          return WAIT_FACTS_INCONSISTENT;
-        }
-        // GC2: a refused gate run is neither an unknown read nor a retry budget
-        // spend; it parks (resumable, visible) rather than waiting forever.
-        if (gateUnknown.refused === true) {
-          return park('ambiguous', 'gate');
-        }
-        const next = gateUnknown.retry + 1;
-        const cap = gateUnknown.operatorAbandoned ? LANE_RUN_MAX_RETRY : GATE_UNKNOWN_MAX_RETRIES;
-        if (next <= cap) {
-          const attempt = facts.attempt;
-          if (attempt === null) {
-            return WAIT_FACTS_INCONSISTENT;
-          }
-          return act({
-            step: 'gate',
-            round: attempt.round,
-            seatIndex: attempt.seatIndex,
-            head12: facts.head12,
-            retry: next,
-            attemptOrdinal: null,
-          });
-        }
-        return park('ambiguous', 'gate');
-      }
-      if (facts.gate === 'passed') {
-        return enter('brief-check');
-      }
-      // GD1: a failed gate gets exactly one retry while it is the round's only
-      // failure — a failure that arrived after congestion retries still
-      // receives its own first retry, but a second `gate-failed` at the same
-      // `(round, head12)` (or a retry past LANE_RUN_MAX_RETRY) is terminal and
-      // takes the failure path. Malformed facts fall through, never guess.
-      const gateFailed = facts.gateFailed ?? null;
-      if (
-        gateFailed !== null &&
-        Number.isSafeInteger(gateFailed.retry) &&
-        gateFailed.retry >= 0 &&
-        gateFailed.failedCount === 1 &&
-        facts.attempt !== null &&
-        gateFailed.retry + 1 <= LANE_RUN_MAX_RETRY
-      ) {
-        return act({
-          step: 'gate',
-          round: facts.attempt.round,
-          seatIndex: facts.attempt.seatIndex,
-          head12: facts.head12,
-          retry: gateFailed.retry + 1,
-          attemptOrdinal: null,
-        });
-      }
-      return afterFailure(record.round, 'gate');
-    };
-
-    const fixingRules = (): LaneRunDecision => {
-      const attempt = facts.attempt;
-      // The round is raised before dispatch (performDispatch), so an attempt placed at record.round that never ran
-      // (prepared, cancelled, or started with its conduct lost) is still this round's attempt. A cancelled attempt
-      // counts only with a journalled dispatch intent (`not-started`): a burned attempt ordinal with no record at
-      // all also reads `cancelled` at record.round, and that run must still park (KF-17).
-      const raisedUnrun =
-        attempt !== null &&
-        record.round >= 1 &&
-        attempt.round === record.round &&
-        (attempt.phase === 'prepared' ||
-          (attempt.phase === 'cancelled' && attempt.dispatchResult !== 'none') ||
-          lostDispatchConduct(attempt, record.round));
-      const fixRound = raisedUnrun
-        ? record.round
-        : facts.seatEscalated === true || facts.ciFixRound === true
-          ? LANE_RUN_MAX_ROUND
-          : record.round + 1;
-      if (fixRound > 2) {
-        return park('blocker-after-round-2', null);
-      }
-      if (facts.costCeilingReached) {
-        return park('cost-ceiling', null);
-      }
-      if (
-        attempt !== null &&
-        attempt.round === fixRound &&
-        (attempt.phase === 'prepared' || lostDispatchConduct(attempt, fixRound))
-      ) {
-        return dispatchOrPrepare(fixRound, attempt, facts.implementerSeat);
-      }
-      if (attempt === null) {
-        return WAIT_FACTS_INCONSISTENT;
-      }
-      // A normalized collect refusal leaves its attempt `ended`, with the worktree already cleaned and read clean.
-      const normalizedRefusalEnded =
-        attempt.round === record.round &&
-        attempt.phase === 'ended' &&
-        facts.collectRefusalNormalized === true;
-      if (attempt.phase !== 'collected' && attempt.phase !== 'cancelled' && !normalizedRefusalEnded) {
-        // An escalation fix attempt that ended without a collected result has no seat left to try.
-        if (facts.seatEscalated === true && attempt.phase === 'ended') {
-          return park('fix-seats-exhausted', null);
-        }
-        return wait('prior-not-ended');
-      }
-      return dispatchOrPrepare(fixRound, attempt, facts.implementerSeat);
-    };
-
-    const acceptingRules = (): LaneRunDecision => {
-      if (facts.acceptance === 'none') {
-        const attempt = facts.attempt;
-        if (attempt === null) {
-          return WAIT_FACTS_INCONSISTENT;
-        }
-        return act({
-          step: 'accept',
-          round: attempt.round,
-          seatIndex: attempt.seatIndex,
-          head12: facts.head12,
-          retry: null,
-          attemptOrdinal: null,
-        });
-      }
-      // SLOWGATE: the slow gate phase may owe one more run of its failed commands (or a retry after an
-      // infrastructure answer) before the head is rejected or parked; the fact is set only when it does.
-      const retryAccept = (ordinal: unknown): LaneRunDecision | null => {
-        const attempt = facts.attempt;
-        if (attempt === null || typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > LANE_RUN_MAX_RETRY) {
-          return null;
-        }
-        return act({
-          step: 'accept',
-          round: attempt.round,
-          seatIndex: attempt.seatIndex,
-          head12: facts.head12,
-          retry: ordinal,
-          attemptOrdinal: null,
-        });
-      };
-      const unknownRetry = (): LaneRunDecision | null => retryAccept(facts.acceptUnknownRetry);
-      const slowRetry = (): LaneRunDecision | null => {
-        const ordinal = facts.slowGateRetry;
-        const attempt = facts.attempt;
-        if (attempt === null || typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > LANE_RUN_MAX_RETRY) {
-          return null;
-        }
-        return act({
-          step: 'accept',
-          round: attempt.round,
-          seatIndex: attempt.seatIndex,
-          head12: facts.head12,
-          retry: ordinal,
-          attemptOrdinal: null,
-        });
-      };
-      if (facts.acceptance === 'unknown') {
-        return unknownRetry() ?? park('ambiguous', 'accept');
-      }
-      if (facts.acceptance === 'rejected') {
-        // AR1: a review-blocked acceptance rejection is terminal at this head;
-        // the run goes to a fix round instead of retrying the accept act.
-        if (facts.acceptanceRejection === 'review-findings') {
-          const outcome = afterLaneRunFailure(record.round, 'code-review');
-          if (outcome.kind === 'enter') {
-            return enter(outcome.to);
-          }
-        }
-        // GATEPHASE: the slow half of a two-phase gate failed after the reviews passed. It is a gate failure
-        // at this head, so it takes the gate's own failure path: a fix round, or the park the gate would take.
-        if (facts.acceptanceRejection === 'slow-gate') {
-          return slowRetry() ?? afterFailure(record.round, 'gate');
-        }
-        // SLOWGATE: the slow phase gave no verdict (infrastructure): another run while the bound allows, then the
-        // run parks as before; it is never a fix round, since nothing failed.
-        if (facts.acceptanceRejection === 'slow-gate-infra') {
-          return slowRetry() ?? park('ambiguous', 'accept');
-        }
-        // CB21: a clean large diff needs a second review on another reviewer
-        // seat. A review landed (or the run was resumed) since the rejection:
-        // assess the head again under a retry key. Otherwise request the review
-        // from the next eligible reviewer seat, and park only when none exists.
-        if (facts.acceptanceRejection === 'second-review-required') {
-          const reassess = facts.secondReviewReassess;
-          if (typeof reassess === 'number' && Number.isInteger(reassess) && reassess >= 1 && reassess <= LANE_RUN_MAX_RETRY) {
-            const attempt = facts.attempt;
-            if (attempt === null) {
-              return WAIT_FACTS_INCONSISTENT;
-            }
+      // CB30: a fix round that changed nothing at a head whose gate is green is
+      // not no progress when the review that drove it may have been stale or
+      // false (the finding was already fixed at this head). The head gets one
+      // fresh review of the failing kind; a second no-op at the same head, or a
+      // fresh review that fails again, still takes the fix-no-progress park.
+      const fresh = facts.freshReview;
+      if (facts.gate === 'passed' && fresh !== undefined && !fresh.used && attempt.round >= 1) {
+        const review = fresh.kind === 'brief-check' ? facts.briefCheck : facts.codeReview;
+        if (!fresh.issued) {
+          if (fresh.failedCount === 1 && facts.reviewSeat.ok) {
             return act({
-              step: 'accept',
+              step: fresh.kind,
               round: attempt.round,
-              seatIndex: attempt.seatIndex,
+              seatIndex: facts.reviewSeat.seatIndex,
               head12: facts.head12,
-              retry: reassess,
+              retry: null,
               attemptOrdinal: null,
             });
           }
-          const second = facts.secondReviewSeat;
-          if (second !== undefined && second.ok) {
-            return act({
-              step: 'code-review',
-              round: record.round,
-              seatIndex: second.seatIndex,
-              head12: facts.head12,
-              retry: second.retry ?? null,
-              attemptOrdinal: null,
-            });
+        } else {
+          const requested = requestRules(fresh.kind, review, 'review-pending');
+          if (requested !== null) {
+            return requested;
           }
-          return park('second-review-unavailable', null);
-        }
-        return park('acceptance-rejected', null);
-      }
-      return enter(afterLaneRunAcceptance(record.tier, record.prNumber, 'merging'));
-    };
-
-    const awaitingPremergeRules = (): LaneRunDecision => {
-      if (facts.preMerge === 'none') {
-        // PMR1: no receipt yet. The request is issued here, the way the
-        // code-review is: a request in flight waits; a dropped one (no receipt
-        // after a reconcile) is re-requested under the review retry rules,
-        // never waited on forever. A journal verdict without a readable receipt
-        // is not a pass and not a fail: it waits for the receipt read.
-        const review: LaneRunReviewFact = facts.preMergeReview ?? {
-          verdict: 'none', seatIndex: null, retries: 0,
-        };
-        const requested = requestRules('pre-merge', review, 'premerge-pending');
-        return requested ?? wait('premerge-pending');
-      }
-      if (facts.preMerge === 'unknown') {
-        // RVU1: an unreadable receipt with a review fact present is re-requested
-        // once in a fresh session under the review retry rules before it parks.
-        if (facts.preMergeReview !== undefined) {
-          const retried = requestRules('pre-merge', facts.preMergeReview, 'premerge-pending');
-          if (retried !== null) {
-            return retried;
+          if (review.verdict === 'passed') {
+            return enter('gating');
+          }
+          if (review.verdict === 'failed') {
+            return afterFailure(record.round, fresh.kind);
           }
         }
-        return park('ambiguous', 'pre-merge');
       }
-      if (facts.preMerge === 'passed') {
-        return enter(afterLaneRunPreMergePass(record.prNumber));
-      }
-      return afterFailure(record.round, 'pre-merge');
-    };
+      return park('fix-no-progress', null);
+    }
+    if (attempt.collection.manifest === 'missing' || attempt.collection.manifest === 'mismatch') {
+      return park('artifacts-unsealed', null);
+    }
+    return enter('gating');
+  };
 
-    const openingPrRules = (): LaneRunDecision => {
-      if (record.prNumber !== null) {
-        return enter('watching-ci');
-      }
+  /**
+   * GAR1: a review at the current head has a conclusive `failed` verdict, so the
+   * head's gate can no longer change the run's outcome and is not worth waiting
+   * for. This holds at every round; afterFailure chooses the fix round or park.
+   */
+  const reviewFailedAtHead = (): boolean =>
+    facts.briefCheck.verdict === 'failed' || facts.codeReview.verdict === 'failed';
+
+  const gatingRules = (): LaneRunDecision => {
+    // GAR1: the gate of a head whose review already failed is abandoned or never
+    // retried: a gate that is pending, unknown (including one abandoned for this reason)
+    // or congested goes straight to the fix round. A decided gate keeps its own rules.
+    if (
+      reviewFailedAtHead() &&
+      (facts.gate === 'pending' || facts.gate === 'unknown' || facts.gate === 'congested')
+    ) {
+      return afterFailure(record.round, 'brief-check');
+    }
+    // GD1: a fresh gate acts when there is no gate intent at the head at all,
+    // or when the latest gate intent at the head belongs to an earlier round
+    // (a re-gate of a clean gate-driven fix round runs this round's own run 0;
+    // gateLatestRound bounds the re-gate to at most once per round).
+    if (facts.gate === 'none' || (facts.gateLatestRound !== undefined && facts.gateLatestRound !== null && facts.gateLatestRound < (facts.attempt?.round ?? -1))) {
       const attempt = facts.attempt;
       if (attempt === null) {
         return WAIT_FACTS_INCONSISTENT;
       }
       return act({
-        step: 'open-pr',
+        step: 'gate',
         round: attempt.round,
         seatIndex: attempt.seatIndex,
         head12: facts.head12,
         retry: null,
         attemptOrdinal: null,
       });
-    };
-
-    const pushingRules = (): LaneRunDecision => {
-      if (facts.pr === null) {
+    }
+    if (facts.gate === 'pending') {
+      return wait('gate-pending');
+    }
+    // T6 (KF-30c2): a congested gate waits out the backoff, then re-runs
+    // the gate under a retry key (same round, seat and head as the attempt),
+    // bounded by GATE_CONGESTION_MAX_RETRIES; past the bound it parks
+    // `ambiguous` at the gate.
+    if (facts.gate === 'congested') {
+      const congestion = facts.gateCongestion;
+      // Malformed congestion facts fail closed to the inconsistent-facts
+      // wait: an unparseable time or a retry that is not a non-negative
+      // safe integer can neither bound the backoff nor the retries.
+      if (
+        congestion === null ||
+        Number.isNaN(Date.parse(congestion.atIso)) ||
+        !Number.isSafeInteger(congestion.retry) ||
+        congestion.retry < 0
+      ) {
         return WAIT_FACTS_INCONSISTENT;
       }
-      if (facts.pr.head12 === facts.head12) {
-        return enter('watching-ci');
+      if (now < Date.parse(congestion.atIso) + GATE_CONGESTION_BACKOFF_MS) {
+        return wait('gate-congested');
       }
+      if (congestion.retry + 1 <= GATE_CONGESTION_MAX_RETRIES) {
+        const attempt = facts.attempt;
+        if (attempt === null) {
+          return WAIT_FACTS_INCONSISTENT;
+        }
+        return act({
+          step: 'gate',
+          round: attempt.round,
+          seatIndex: attempt.seatIndex,
+          head12: facts.head12,
+          retry: congestion.retry + 1,
+          attemptOrdinal: null,
+        });
+      }
+      return park('ambiguous', 'gate');
+    }
+    if (facts.gate === 'unknown') {
+      // GU1: an unknown gate (a read that returned neither pass nor fail) gets
+      // one fresh automatic read of the same head under a retry key. An
+      // operator-abandoned run is capped at LANE_RUN_MAX_RETRY instead, so a
+      // resume can grant one more key the same way. Past the bound it parks
+      // `ambiguous` at the gate.
+      const gateUnknown = facts.gateUnknown ?? null;
+      // Malformed unknown facts fail closed to the inconsistent-facts wait: a
+      // retry that is not a non-negative safe integer can neither bound the
+      // retries nor decide the cap.
+      if (gateUnknown === null || !Number.isSafeInteger(gateUnknown.retry) || gateUnknown.retry < 0) {
+        return WAIT_FACTS_INCONSISTENT;
+      }
+      // GC2: a refused gate run is neither an unknown read nor a retry budget
+      // spend; it parks (resumable, visible) rather than waiting forever.
+      if (gateUnknown.refused === true) {
+        return park('ambiguous', 'gate');
+      }
+      const next = gateUnknown.retry + 1;
+      const cap = gateUnknown.operatorAbandoned ? LANE_RUN_MAX_RETRY : GATE_UNKNOWN_MAX_RETRIES;
+      if (next <= cap) {
+        const attempt = facts.attempt;
+        if (attempt === null) {
+          return WAIT_FACTS_INCONSISTENT;
+        }
+        return act({
+          step: 'gate',
+          round: attempt.round,
+          seatIndex: attempt.seatIndex,
+          head12: facts.head12,
+          retry: next,
+          attemptOrdinal: null,
+        });
+      }
+      return park('ambiguous', 'gate');
+    }
+    if (facts.gate === 'passed') {
+      return enter('brief-check');
+    }
+    // GD1: a failed gate gets exactly one retry while it is the round's only
+    // failure — a failure that arrived after congestion retries still
+    // receives its own first retry, but a second `gate-failed` at the same
+    // `(round, head12)` (or a retry past LANE_RUN_MAX_RETRY) is terminal and
+    // takes the failure path. Malformed facts fall through, never guess.
+    const gateFailed = facts.gateFailed ?? null;
+    if (
+      gateFailed !== null &&
+      Number.isSafeInteger(gateFailed.retry) &&
+      gateFailed.retry >= 0 &&
+      gateFailed.failedCount === 1 &&
+      facts.attempt !== null &&
+      gateFailed.retry + 1 <= LANE_RUN_MAX_RETRY
+    ) {
+      return act({
+        step: 'gate',
+        round: facts.attempt.round,
+        seatIndex: facts.attempt.seatIndex,
+        head12: facts.head12,
+        retry: gateFailed.retry + 1,
+        attemptOrdinal: null,
+      });
+    }
+    return afterFailure(record.round, 'gate');
+  };
+
+  const fixingRules = (): LaneRunDecision => {
+    const attempt = facts.attempt;
+    // The round is raised before dispatch (performDispatch), so an attempt placed at record.round that never ran
+    // (prepared, cancelled, or started with its conduct lost) is still this round's attempt. A cancelled attempt
+    // counts only with a journalled dispatch intent (`not-started`): a burned attempt ordinal with no record at
+    // all also reads `cancelled` at record.round, and that run must still park (KF-17).
+    const raisedUnrun =
+      attempt !== null &&
+      record.round >= 1 &&
+      attempt.round === record.round &&
+      (attempt.phase === 'prepared' ||
+        (attempt.phase === 'cancelled' && attempt.dispatchResult !== 'none') ||
+        lostDispatchConduct(attempt, record.round));
+    const fixRound = raisedUnrun
+      ? record.round
+      : facts.seatEscalated === true || facts.ciFixRound === true
+        ? LANE_RUN_MAX_ROUND
+        : record.round + 1;
+    if (fixRound > 2) {
+      return park('blocker-after-round-2', null);
+    }
+    if (facts.costCeilingReached) {
+      return park('cost-ceiling', null);
+    }
+    if (
+      attempt !== null &&
+      attempt.round === fixRound &&
+      (attempt.phase === 'prepared' || lostDispatchConduct(attempt, fixRound))
+    ) {
+      return dispatchOrPrepare(fixRound, attempt, facts.implementerSeat);
+    }
+    if (attempt === null) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    // A normalized collect refusal leaves its attempt `ended`, with the worktree already cleaned and read clean.
+    const normalizedRefusalEnded =
+      attempt.round === record.round &&
+      attempt.phase === 'ended' &&
+      facts.collectRefusalNormalized === true;
+    if (attempt.phase !== 'collected' && attempt.phase !== 'cancelled' && !normalizedRefusalEnded) {
+      // An escalation fix attempt that ended without a collected result has no seat left to try.
+      if (facts.seatEscalated === true && attempt.phase === 'ended') {
+        return park('fix-seats-exhausted', null);
+      }
+      return wait('prior-not-ended');
+    }
+    return dispatchOrPrepare(fixRound, attempt, facts.implementerSeat);
+  };
+
+  const acceptingRules = (): LaneRunDecision => {
+    if (facts.acceptance === 'none') {
       const attempt = facts.attempt;
       if (attempt === null) {
         return WAIT_FACTS_INCONSISTENT;
       }
       return act({
-        step: 'push',
+        step: 'accept',
         round: attempt.round,
         seatIndex: attempt.seatIndex,
         head12: facts.head12,
-        retry: facts.pushRetry ?? null,
+        retry: null,
         attemptOrdinal: null,
       });
-    };
-
-    const watchingCiRules = (): LaneRunDecision => {
-      // GB4: the CI failure is already journalled under the `ci` key (a
-      // crash between the result and the transition): resume only the
-      // transition, never the key.
-      if (facts.ciFailureRecorded === true) {
-        return enter('fixing');
-      }
-      if (facts.ci === 'pending') {
-        return wait('ci-pending');
-      }
-      if (facts.ci === 'unknown') {
-        // CB16: this read is the next one; park only after enough reads AND enough elapsed time.
-        if (ciUnreadableExhausted(record, facts.head12, now)) {
-          return park('ci-unreadable', null);
-        }
-        return wait('ci-unknown');
-      }
-      if (facts.ci === 'passed') {
-        return enter('merging');
-      }
-      const outcome = afterLaneRunFailure(record.round, 'ci');
-      // CB41: a quality-only CI failure after the review rounds are spent gets its own bounded CI-fix round
-      // before the park; the `ci` result below is recorded at the last round and sends the run to `fixing`.
-      if (outcome.kind === 'park' && facts.ciFixAvailable !== true) {
-        return park(outcome.reason, null);
-      }
+    }
+    // SLOWGATE: the slow gate phase may owe one more run of its failed commands (or a retry after an
+    // infrastructure answer) before the head is rejected or parked; the fact is set only when it does.
+    const retryAccept = (ordinal: unknown): LaneRunDecision | null => {
       const attempt = facts.attempt;
-      if (attempt === null) {
-        return WAIT_FACTS_INCONSISTENT;
-      }
-      return act({ step: 'ci', round: record.round, seatIndex: attempt.seatIndex, head12: facts.head12, retry: null, attemptOrdinal: null });
-    };
-
-    /**
-     * PMR1: the pre-merge request from `merging`. Only Tier 2 with no receipt at
-     * the head, and only where the conductor can review at all. A request in
-     * flight waits, a dropped one retries under the review rules, and an
-     * exhausted request path PARKS (no free seat, a terminal no-receipt, an
-     * unread verdict): a seat is structural and never frees on its own. Null
-     * (post the hold as before) for a journal pass/fail whose receipt is not
-     * readable yet: never a pass.
-     */
-    const mergingPreMergeRequest = (): LaneRunDecision | null => {
-      if (
-        record.tier !== 2 ||
-        (facts.preMerge !== 'none' &&
-          !(facts.preMerge === 'unknown' && facts.preMergeReview !== undefined)) ||
-        facts.premergePost === 'refused' ||
-        facts.preMergeReviewWired === false
-      ) {
+      if (attempt === null || typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > LANE_RUN_MAX_RETRY) {
         return null;
       }
-      const review: LaneRunReviewFact = facts.preMergeReview ?? { verdict: 'none', seatIndex: null, retries: 0 };
-      return requestRules('pre-merge', review, 'premerge-pending');
-    };
-
-    const mergingRules = (): LaneRunDecision => {
-      if (facts.pr === null) {
-        return WAIT_FACTS_INCONSISTENT;
-      }
-      if (facts.pr.state === 'merged' && mergedPrCarriesLaneHead(facts.pr, facts.head12)) {
-        return enter('merged');
-      }
-      if (facts.pr.state === 'merged' || facts.pr.state === 'closed') {
-        return park('ambiguous', 'merge');
-      }
-      if (facts.merge.oneWayDoor) {
-        return park('one-way-door', null);
-      }
-      // PMR1: a Tier 2 run reaches `merging` (D20) with no pre-merge receipt. The
-      // independent review is requested here, BEFORE the pending `premerge` post
-      // (whose unread intent would otherwise hold every later advance in the
-      // reconcile). A Tier 2 run that can review but has no free seat parks.
-      const preMergeRequest = mergingPreMergeRequest();
-      if (preMergeRequest !== null) {
-        return preMergeRequest;
-      }
-      // KS7a-2 (D20): the `premerge` post is the merge hold, read before the
-      // policy-grant park and the merge tail; null falls through to them.
-      const premerge = laneRunPremergeDecision(record, facts);
-      if (premerge !== null) {
-        return premerge;
-      }
-      if (!facts.merge.policyGrant) {
-        return park('owner-merge', null);
-      }
-      // KS7b: the merge is the daemon queue's. A drop maps back to the run
-      // here; an unknown queue state is read as a wait by the reconcile and
-      // never as a merge (only a merged PR enters `merged`).
-      switch (facts.mergeEnqueue) {
-        case 'merged':
-          // The queue merged the head but the forge read does not say so yet.
-          return WAIT_FACTS_INCONSISTENT;
-        case 'dropped-fixable':
-          // CB25: a drop for failed checks with the head's CI read failed is the CI failure: no rounds
-          // left parks `ci-failed-no-rounds`, the clear reason.
-          // With the review rounds spent the CI failure is judged in `watching-ci`, where a quality-only
-          // failure may still take its bounded CI-fix round (CB41) and anything else parks as before.
-          if (facts.ci === 'failed' && record.round >= LANE_RUN_MAX_ROUND) {
-            return enter('watching-ci');
-          }
-          return afterFailure(record.round, facts.ci === 'failed' ? 'ci' : 'merge-queue');
-        case 'held':
-          return park('owner-merge', null);
-        case 'stuck':
-          return park('step-refused', 'merge-enqueue');
-        default:
-          break;
-      }
-      const attempt = facts.attempt;
-      if (attempt === null || facts.head12 === null) {
-        return WAIT_FACTS_INCONSISTENT;
-      }
-      const enqueueKey = laneRunMergeEnqueueKey(record.runId, record.round, facts.head12);
-      if (!enqueueKey.ok) {
-        return WAIT_FACTS_INCONSISTENT;
-      }
-      return {
-        kind: 'act',
-        step: 'merge-enqueue',
-        key: enqueueKey.key,
-        round: record.round,
+      return act({
+        step: 'accept',
+        round: attempt.round,
         seatIndex: attempt.seatIndex,
         head12: facts.head12,
-        retry: null,
-      };
+        retry: ordinal,
+        attemptOrdinal: null,
+      });
     };
+    const unknownRetry = (): LaneRunDecision | null => retryAccept(facts.acceptUnknownRetry);
+    const slowRetry = (): LaneRunDecision | null => {
+      const ordinal = facts.slowGateRetry;
+      const attempt = facts.attempt;
+      if (attempt === null || typeof ordinal !== 'number' || !Number.isSafeInteger(ordinal) || ordinal < 1 || ordinal > LANE_RUN_MAX_RETRY) {
+        return null;
+      }
+      return act({
+        step: 'accept',
+        round: attempt.round,
+        seatIndex: attempt.seatIndex,
+        head12: facts.head12,
+        retry: ordinal,
+        attemptOrdinal: null,
+      });
+    };
+    if (facts.acceptance === 'unknown') {
+      return unknownRetry() ?? park('ambiguous', 'accept');
+    }
+    if (facts.acceptance === 'rejected') {
+      // AR1: a review-blocked acceptance rejection is terminal at this head;
+      // the run goes to a fix round instead of retrying the accept act.
+      if (facts.acceptanceRejection === 'review-findings') {
+        const outcome = afterLaneRunFailure(record.round, 'code-review');
+        if (outcome.kind === 'enter') {
+          return enter(outcome.to);
+        }
+      }
+      // GATEPHASE: the slow half of a two-phase gate failed after the reviews passed. It is a gate failure
+      // at this head, so it takes the gate's own failure path: a fix round, or the park the gate would take.
+      if (facts.acceptanceRejection === 'slow-gate') {
+        return slowRetry() ?? afterFailure(record.round, 'gate');
+      }
+      // SLOWGATE: the slow phase gave no verdict (infrastructure): another run while the bound allows, then the
+      // run parks as before; it is never a fix round, since nothing failed.
+      if (facts.acceptanceRejection === 'slow-gate-infra') {
+        return slowRetry() ?? park('ambiguous', 'accept');
+      }
+      // CB21: a clean large diff needs a second review on another reviewer
+      // seat. A review landed (or the run was resumed) since the rejection:
+      // assess the head again under a retry key. Otherwise request the review
+      // from the next eligible reviewer seat, and park only when none exists.
+      if (facts.acceptanceRejection === 'second-review-required') {
+        const reassess = facts.secondReviewReassess;
+        if (typeof reassess === 'number' && Number.isInteger(reassess) && reassess >= 1 && reassess <= LANE_RUN_MAX_RETRY) {
+          const attempt = facts.attempt;
+          if (attempt === null) {
+            return WAIT_FACTS_INCONSISTENT;
+          }
+          return act({
+            step: 'accept',
+            round: attempt.round,
+            seatIndex: attempt.seatIndex,
+            head12: facts.head12,
+            retry: reassess,
+            attemptOrdinal: null,
+          });
+        }
+        const second = facts.secondReviewSeat;
+        if (second !== undefined && second.ok) {
+          return act({
+            step: 'code-review',
+            round: record.round,
+            seatIndex: second.seatIndex,
+            head12: facts.head12,
+            retry: second.retry ?? null,
+            attemptOrdinal: null,
+          });
+        }
+        return park('second-review-unavailable', null);
+      }
+      return park('acceptance-rejected', null);
+    }
+    return enter(afterLaneRunAcceptance(record.tier, record.prNumber, 'merging'));
+  };
 
+  const awaitingPremergeRules = (): LaneRunDecision => {
+    if (facts.preMerge === 'none') {
+      // PMR1: no receipt yet. The request is issued here, the way the
+      // code-review is: a request in flight waits; a dropped one (no receipt
+      // after a reconcile) is re-requested under the review retry rules,
+      // never waited on forever. A journal verdict without a readable receipt
+      // is not a pass and not a fail: it waits for the receipt read.
+      const review: LaneRunReviewFact = facts.preMergeReview ?? {
+        verdict: 'none', seatIndex: null, retries: 0,
+      };
+      const requested = requestRules('pre-merge', review, 'premerge-pending');
+      return requested ?? wait('premerge-pending');
+    }
+    if (facts.preMerge === 'unknown') {
+      // RVU1: an unreadable receipt with a review fact present is re-requested
+      // once in a fresh session under the review retry rules before it parks.
+      if (facts.preMergeReview !== undefined) {
+        const retried = requestRules('pre-merge', facts.preMergeReview, 'premerge-pending');
+        if (retried !== null) {
+          return retried;
+        }
+      }
+      return park('ambiguous', 'pre-merge');
+    }
+    if (facts.preMerge === 'passed') {
+      return enter(afterLaneRunPreMergePass(record.prNumber));
+    }
+    return afterFailure(record.round, 'pre-merge');
+  };
+
+  const openingPrRules = (): LaneRunDecision => {
+    if (record.prNumber !== null) {
+      return enter('watching-ci');
+    }
+    const attempt = facts.attempt;
+    if (attempt === null) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    return act({
+      step: 'open-pr',
+      round: attempt.round,
+      seatIndex: attempt.seatIndex,
+      head12: facts.head12,
+      retry: null,
+      attemptOrdinal: null,
+    });
+  };
+
+  const pushingRules = (): LaneRunDecision => {
+    if (facts.pr === null) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    if (facts.pr.head12 === facts.head12) {
+      return enter('watching-ci');
+    }
+    const attempt = facts.attempt;
+    if (attempt === null) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    return act({
+      step: 'push',
+      round: attempt.round,
+      seatIndex: attempt.seatIndex,
+      head12: facts.head12,
+      retry: facts.pushRetry ?? null,
+      attemptOrdinal: null,
+    });
+  };
+
+  const watchingCiRules = (): LaneRunDecision => {
+    // GB4: the CI failure is already journalled under the `ci` key (a
+    // crash between the result and the transition): resume only the
+    // transition, never the key.
+    if (facts.ciFailureRecorded === true) {
+      return enter('fixing');
+    }
+    if (facts.ci === 'pending') {
+      return wait('ci-pending');
+    }
+    if (facts.ci === 'unknown') {
+      // CB16: this read is the next one; park only after enough reads AND enough elapsed time.
+      if (ciUnreadableExhausted(record, facts.head12, now)) {
+        return park('ci-unreadable', null);
+      }
+      return wait('ci-unknown');
+    }
+    if (facts.ci === 'passed') {
+      return enter('merging');
+    }
+    const outcome = afterLaneRunFailure(record.round, 'ci');
+    // CB41: a quality-only CI failure after the review rounds are spent gets its own bounded CI-fix round
+    // before the park; the `ci` result below is recorded at the last round and sends the run to `fixing`.
+    if (outcome.kind === 'park' && facts.ciFixAvailable !== true) {
+      return park(outcome.reason, null);
+    }
+    const attempt = facts.attempt;
+    if (attempt === null) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    return act({ step: 'ci', round: record.round, seatIndex: attempt.seatIndex, head12: facts.head12, retry: null, attemptOrdinal: null });
+  };
+
+  /**
+   * PMR1: the pre-merge request from `merging`. Only Tier 2 with no receipt at
+   * the head, and only where the conductor can review at all. A request in
+   * flight waits, a dropped one retries under the review rules, and an
+   * exhausted request path PARKS (no free seat, a terminal no-receipt, an
+   * unread verdict): a seat is structural and never frees on its own. Null
+   * (post the hold as before) for a journal pass/fail whose receipt is not
+   * readable yet: never a pass.
+   */
+  const mergingPreMergeRequest = (): LaneRunDecision | null => {
+    if (
+      record.tier !== 2 ||
+      (facts.preMerge !== 'none' &&
+        !(facts.preMerge === 'unknown' && facts.preMergeReview !== undefined)) ||
+      facts.premergePost === 'refused' ||
+      facts.preMergeReviewWired === false
+    ) {
+      return null;
+    }
+    const review: LaneRunReviewFact = facts.preMergeReview ?? { verdict: 'none', seatIndex: null, retries: 0 };
+    return requestRules('pre-merge', review, 'premerge-pending');
+  };
+
+  const mergingRules = (): LaneRunDecision => {
+    if (facts.pr === null) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    if (facts.pr.state === 'merged' && mergedPrCarriesLaneHead(facts.pr, facts.head12)) {
+      return enter('merged');
+    }
+    if (facts.pr.state === 'merged' || facts.pr.state === 'closed') {
+      return park('ambiguous', 'merge');
+    }
+    if (facts.merge.oneWayDoor) {
+      return park('one-way-door', null);
+    }
+    // PMR1: a Tier 2 run reaches `merging` (D20) with no pre-merge receipt. The
+    // independent review is requested here, BEFORE the pending `premerge` post
+    // (whose unread intent would otherwise hold every later advance in the
+    // reconcile). A Tier 2 run that can review but has no free seat parks.
+    const preMergeRequest = mergingPreMergeRequest();
+    if (preMergeRequest !== null) {
+      return preMergeRequest;
+    }
+    // KS7a-2 (D20): the `premerge` post is the merge hold, read before the
+    // policy-grant park and the merge tail; null falls through to them.
+    const premerge = laneRunPremergeDecision(record, facts);
+    if (premerge !== null) {
+      return premerge;
+    }
+    if (!facts.merge.policyGrant) {
+      return park('owner-merge', null);
+    }
+    // KS7b: the merge is the daemon queue's. A drop maps back to the run
+    // here; an unknown queue state is read as a wait by the reconcile and
+    // never as a merge (only a merged PR enters `merged`).
+    switch (facts.mergeEnqueue) {
+      case 'merged':
+        // The queue merged the head but the forge read does not say so yet.
+        return WAIT_FACTS_INCONSISTENT;
+      case 'dropped-fixable':
+        // CB25: a drop for failed checks with the head's CI read failed is the CI failure: no rounds
+        // left parks `ci-failed-no-rounds`, the clear reason.
+        // With the review rounds spent the CI failure is judged in `watching-ci`, where a quality-only
+        // failure may still take its bounded CI-fix round (CB41) and anything else parks as before.
+        if (facts.ci === 'failed' && record.round >= LANE_RUN_MAX_ROUND) {
+          return enter('watching-ci');
+        }
+        return afterFailure(record.round, facts.ci === 'failed' ? 'ci' : 'merge-queue');
+      case 'held':
+        return park('owner-merge', null);
+      case 'stuck':
+        return park('step-refused', 'merge-enqueue');
+      default:
+        break;
+    }
+    const attempt = facts.attempt;
+    if (attempt === null || facts.head12 === null) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    const enqueueKey = laneRunMergeEnqueueKey(record.runId, record.round, facts.head12);
+    if (!enqueueKey.ok) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    return {
+      kind: 'act',
+      step: 'merge-enqueue',
+      key: enqueueKey.key,
+      round: record.round,
+      seatIndex: attempt.seatIndex,
+      head12: facts.head12,
+      retry: null,
+    };
+  };
+
+  return {
+    wait,
+    park,
+    enter,
+    act,
+    stopAct,
+    afterFailure,
+    reviewFailedAtHead,
+    mergingPreMergeRequest,
+    dispatchOrPrepare,
+    dispatchingRules,
+    runningRules,
+    seatFailedRules,
+    collectingRules,
+    gatingRules,
+    reviewRules,
+    fixingRules,
+    acceptingRules,
+    awaitingPremergeRules,
+    openingPrRules,
+    pushingRules,
+    watchingCiRules,
+    mergingRules,
+  };
+}
+
+/**
+ * The global guards of a lane run (G1 to PF2): the rules that hold in every
+ * state, before the state rules run. They answer one decision, or null when no
+ * guard holds and the state rules decide. Every branch is the one
+ * `nextLaneRunAction` runs today, unchanged, and every refusal is the plain
+ * `facts-inconsistent` wait. Never throws.
+ */
+export function evaluateGlobalLaneRunGuards(
+  record: LaneRunRecord,
+  facts: LaneRunFacts,
+  nowIso: string,
+): LaneRunDecision | null {
+  try {
+    const now = Date.parse(nowIso);
+    if (typeof nowIso !== 'string' || Number.isNaN(now)) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    const {
+      wait,
+      park,
+      enter,
+      act,
+      stopAct,
+      afterFailure,
+      reviewFailedAtHead,
+      mergingPreMergeRequest,
+      dispatchingRules,
+      runningRules,
+      collectingRules,
+      gatingRules,
+    } = laneRunDeciderRules(record, facts, now);
     // G1: terminal states.
     if (facts.state === 'merged' || facts.state === 'stopped') {
       return { kind: 'done' };
@@ -2369,6 +2423,41 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
       return park('no-worktree', null);
     }
 
+    return null;
+  } catch {
+    return WAIT_FACTS_INCONSISTENT;
+  }
+}
+
+// Inputs are not raw stored objects: `record` is the repository parser's plain copy and `facts` are built by
+// `gatherFacts` through descriptor-only reads (RVU1 boundary test pins the parser side).
+export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, nowIso: string): LaneRunDecision {
+  try {
+    const guarded = evaluateGlobalLaneRunGuards(record, facts, nowIso);
+    if (guarded !== null) {
+      return guarded;
+    }
+    const now = Date.parse(nowIso);
+    if (typeof nowIso !== 'string' || Number.isNaN(now)) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    const {
+      park,
+      dispatchOrPrepare,
+      dispatchingRules,
+      runningRules,
+      seatFailedRules,
+      collectingRules,
+      gatingRules,
+      reviewRules,
+      fixingRules,
+      acceptingRules,
+      awaitingPremergeRules,
+      openingPrRules,
+      pushingRules,
+      watchingCiRules,
+      mergingRules,
+    } = laneRunDeciderRules(record, facts, now);
     switch (facts.state) {
       case 'ready':
         if (facts.costCeilingReached) {

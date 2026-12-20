@@ -28,6 +28,8 @@ import {
   CutoverJournalAdapter,
   DispatchAttemptUseCase,
   freeSeatBarResolver,
+  seatBarResolver,
+  turnedOffSeatsOf,
   ExecuteAuthorizedForgeActionUseCase,
   ExplainAttemptUseCase,
   EnqueueMergeUseCase,
@@ -742,11 +744,21 @@ export function composeExecution(input: ComposeExecutionInput) {
   const commitSeatObservationRepository = new SeatObservationRepositoryAdapter({ stateDir });
   // CB17: free seats see public repositories only; one resolver serves every implementer seat path.
   const seatCatalogForFreeSeats = new SeatCatalogAdapter(installationModel);
-  const freeSeatBar = freeSeatBarResolver({
-    workOrderRepo: workOrderRepository,
-    profileRead,
+  // The free-seat bar, plus the seats turned off and (when the installation asks) the seats resting.
+  const conductedSeats = resolveSeatsPolicy(installationModel?.policy);
+  const freeSeatBar = seatBarResolver({
+    freeSeatBar: freeSeatBarResolver({
+      workOrderRepo: workOrderRepository,
+      profileRead,
+      seatCatalog: seatCatalogForFreeSeats,
+    }),
     seatCatalog: seatCatalogForFreeSeats,
+    attempts: attemptRepository,
+    restMinutes: conductedSeats.restRefusedSeats === true ? conductedSeats.cooldownMinutes : 0,
+    nowIso: () => new Date().toISOString(),
   });
+  const turnedOffSeats = (role: 'implementer' | 'fix' | 'reviewer', nowIso: string) =>
+    turnedOffSeatsOf(seatCatalogForFreeSeats, role, nowIso);
   const commitSeatSelection = new CommitSeatSelectionUseCase({
     profileRead,
     seatTicketRepo: seatTicketRepository,
@@ -783,6 +795,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     /** C4: the command executor of a named lane-runner host; the runner preflight's CLI check runs through it. */
     executorForHostName,
     freeSeatBar,
+    turnedOffSeats,
     seatCatalog: seatCatalogForFreeSeats,
     lanePlanRepository,
     declarationRepository,

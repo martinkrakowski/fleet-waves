@@ -396,7 +396,12 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     }
   }
 
-  const review = reviewFactsOf(ctx, record, state, entries, head12, attemptRecords);
+  const freeSeatBar = ctx.deps.freeSeatBar === undefined
+    ? []
+    : await ctx.deps.freeSeatBar(record.workOrderId, record.round > 0 || state === 'fixing' ? 'fix' : 'implementer');
+  // Turned-off review seats only: a seat that is merely unreachable is the review's own backoff to handle.
+  const turnedOffReviewSeats = ctx.deps.turnedOffSeats?.('reviewer', new Date().toISOString()).off ?? [];
+  const review = reviewFactsOf(ctx, record, state, entries, head12, attemptRecords, turnedOffReviewSeats);
 
   // GD1: the gate facts a re-gate of a clean gate-driven fix round reads.
   const gateLatestRound = laneRunGateLatestRound(entries, record.runId, head12);
@@ -426,7 +431,6 @@ export async function gatherFacts(ctx: AdvanceStepContext,
       ? await worktreeCleanOf(ctx, latest)
       : false;
 
-  const freeSeatBar = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId);
 
   const facts: LaneRunFacts = {
     state,
@@ -487,7 +491,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     prepareRefusedAtFixRound: prepareRefusedAtFixRoundOf(entries, record),
     merge: acceptance.merge,
   };
-  return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar };
+  return { facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar, turnedOffReviewSeats };
 }
 
 /** CB49: the push retry ordinal, read only in `pushing` (see `laneRunPushRetry`); absent otherwise. */
@@ -639,7 +643,7 @@ export function refreshGatheredJournalFacts(
   const state = gathered.facts.state;
   const head12 = gathered.facts.head12;
   const stopFacts = laneRunJournalStopFacts(entries, record.runId);
-  const review = reviewFactsOf(ctx, record, state, entries, head12, gathered.attemptRecords);
+  const review = reviewFactsOf(ctx, record, state, entries, head12, gathered.attemptRecords, gathered.turnedOffReviewSeats);
   const attempt: LaneRunAttemptFact | null =
     gathered.facts.attempt !== null && gathered.latestAttempt !== null
       ? {

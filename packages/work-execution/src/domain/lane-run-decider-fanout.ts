@@ -1,8 +1,14 @@
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
-import type { LaneRunAttemptPhase, LaneRunDecision } from './lane-run-decider.js';
-import { LANE_RUN_MAX_ROUND } from './lane-run-records.js';
-import { isCalendarDateTime } from './plain-record-reads.js';
+import {
+  evaluateGlobalLaneRunGuards,
+  nextLaneRunAction,
+  type LaneRunAttemptPhase,
+  type LaneRunDecision,
+  type LaneRunFacts,
+} from './lane-run-decider.js';
+import { LANE_RUN_MAX_ROUND, type LaneRunRecord } from './lane-run-records.js';
+import { isCalendarDateTime, snapshotPlainDataRecord } from './plain-record-reads.js';
 
 /** A best-of-n fan-out can contain at most this many candidates. */
 export const FANOUT_DECIDER_MAX_CANDIDATES = 3;
@@ -587,4 +593,321 @@ function waitWithoutEnd(candidates: readonly ParsedCandidate[]): FanOutProgressR
     return fanOutWait('passed-head-missing');
   }
   return wait('facts-inconsistent');
+}
+
+/**
+ * The facts a best-of-n run carries on top of the lane-run facts. The fan-out
+ * candidates and the collected pairs are the facts layer's (FANOUT-11) to
+ * build; this unit only reads them.
+ */
+export interface LaneRunFanOutFacts extends LaneRunFacts {
+  /**
+   * One entry per candidate seat, with exactly the keys of
+   * `FanOutCandidateFact`. Absent reads as no candidate at all.
+   */
+  readonly fanOutCandidates?: readonly FanOutCandidateFact[];
+  /**
+   * The `<attemptId>@<head12>` pairs already collected, from the journal's
+   * collect results. Absent reads as empty.
+   */
+  readonly fanOutCollected?: readonly string[];
+}
+
+/**
+ * The reason a fan-out refusal carries. The decision itself carries no
+ * detail: this names the refusal for the facts layer and the trace.
+ */
+export type FanOutInconsistencyDetail = 'invalid-input' | 'hostile-input' | 'unknown-key';
+
+/** The states the fan-out progress owns; every other state follows the decider. */
+const FANOUT_RUN_STATES: readonly FanOutRunState[] = ['ready', 'dispatching', 'running', 'collecting', 'gating'];
+
+/**
+ * The fan-out fields this unit reads. The record carries the mode, the
+ * candidate count, the budget and the winner; the facts carry the candidates
+ * and the collected pairs.
+ */
+const FANOUT_KNOWN_FIELDS: readonly string[] = [
+  'fanOut',
+  'fanOutN',
+  'fanOutBudgetUsd',
+  'fanOutWinnerAttemptId',
+  'fanOutCandidates',
+  'fanOutCollected',
+];
+
+interface FanOutActionOutcome {
+  readonly decision: LaneRunFanOutDecision;
+  readonly detail: FanOutInconsistencyDetail | null;
+}
+
+/** The one refusal every fan-out refusal answers: the plain inconsistent-facts wait. */
+function fanOutRefusal(detail: FanOutInconsistencyDetail): FanOutActionOutcome {
+  return { decision: { kind: 'wait', reason: 'facts-inconsistent' }, detail };
+}
+
+/** A decision the fan-out path answers without a refusal. */
+function fanOutAnswer(decision: LaneRunFanOutDecision): FanOutActionOutcome {
+  return { decision, detail: null };
+}
+
+/**
+ * A fan-out field this unit does not know is a stray root key of the module's
+ * input, which the module answers `unknown-key`: the run waits
+ * `facts-inconsistent` with that detail instead of running with a field whose
+ * meaning nobody declared.
+ */
+function hasStrayFanOutField(snapshot: SnapshotRecord): boolean {
+  return Object.keys(snapshot).some((key) => key.startsWith('fanOut') && !FANOUT_KNOWN_FIELDS.includes(key));
+}
+
+/** The plain-data value of a snapshot field: an absent value reads as null. */
+function snapshotValue(snapshot: SnapshotRecord, key: string): unknown {
+  const value = snapshot[key];
+  return value === undefined ? null : value;
+}
+
+/** The keys of `FanOutCandidateFact`: what one candidate of the module's input holds. */
+const FANOUT_CANDIDATE_KEYS: readonly (keyof FanOutCandidateFact)[] = [
+  'attemptId',
+  'round',
+  'seatIndex',
+  'phase',
+  'dispatchResult',
+  'head12',
+  'gate',
+  'gatePassedAtIso',
+  'gateTerminalFailed',
+  'cancellationCleanup',
+];
+
+/**
+ * One candidate reduced to the declared keys it holds. A value the module refuses as a whole (not a record, or with
+ * a polluting key) is passed as it is, and an absent key stays absent, so the module's refusals are unchanged.
+ */
+function declaredCandidate(candidate: unknown): unknown {
+  if (!isSnapshotRecord(candidate) || hasPollutingKey(candidate)) {
+    return candidate;
+  }
+  return Object.fromEntries(
+    FANOUT_CANDIDATE_KEYS.filter((key) => Object.hasOwn(candidate, key)).map((key) => [key, candidate[key]]),
+  );
+}
+
+function declaredCandidates(value: unknown): unknown {
+  return Array.isArray(value) ? value.map(declaredCandidate) : value;
+}
+
+/**
+ * The module's input for the run, built from exactly the names the module
+ * declares: no other root key is passed, so a stray one can never reach the
+ * module as a silent extra.
+ */
+function fanOutModuleInput(
+  record: SnapshotRecord,
+  facts: SnapshotRecord,
+  state: FanOutRunState,
+): Record<string, unknown> {
+  const input: Record<string, unknown> = {
+    state,
+    tier: snapshotValue(record, 'tier'),
+    round: snapshotValue(record, 'round'),
+    costCeilingReached: snapshotValue(facts, 'costCeilingReached'),
+    fanOut: 'best-of-n',
+    fanOutN: snapshotValue(record, 'fanOutN'),
+    fanOutWinnerAttemptId: snapshotValue(record, 'fanOutWinnerAttemptId'),
+    fanOutCandidates: declaredCandidates(snapshotValue(facts, 'fanOutCandidates')),
+  };
+  if (Object.hasOwn(record, 'fanOutBudgetUsd')) {
+    input['fanOutBudgetUsd'] = snapshotValue(record, 'fanOutBudgetUsd');
+  }
+  return input;
+}
+
+/**
+ * The plain wait the module would give for this state when no progress is
+ * left: a pending gate first, then a live lane, then a started dispatch.
+ */
+function fanOutPlainWait(candidates: readonly FanOutCandidateFact[]): LaneRunDecision {
+  if (candidates.some((candidate) => candidate.gate === 'pending')) {
+    return { kind: 'wait', reason: 'gate-pending' };
+  }
+  if (candidates.some((candidate) => candidate.phase === 'running')) {
+    return { kind: 'wait', reason: 'lane-running' };
+  }
+  if (candidates.some((candidate) => candidate.phase === 'dispatching')) {
+    return { kind: 'wait', reason: 'dispatch-pending' };
+  }
+  return { kind: 'wait', reason: 'facts-inconsistent' };
+}
+
+/**
+ * The decision of a best-of-n run, and the detail of its refusal.
+ *
+ * The record and the facts are read once each through
+ * `snapshotPlainDataRecord`, so a getter never runs and a Proxy is refused
+ * before it is touched: every field the mapping uses comes from the
+ * snapshots, never from the originals. The decider and the global guards are
+ * called with the originals.
+ *
+ * Cost: two bounded snapshots of the record and the facts, one module call
+ * (at most `maxNodes` 512 visited nodes) and O(candidates) list work.
+ */
+function fanOutActionOutcome(
+  record: LaneRunRecord,
+  facts: LaneRunFanOutFacts,
+  nowIso: string,
+  isProxy: IsProxy,
+): FanOutActionOutcome {
+  try {
+    if (typeof isProxy !== 'function') {
+      return fanOutRefusal('hostile-input');
+    }
+    const detector = isProxy;
+    // The detector answers first: without it no value can be proven not to be
+    // a Proxy, and a detector that throws is a detector failure.
+    let recordIsPlain: boolean;
+    let factsIsPlain: boolean;
+    try {
+      recordIsPlain = detector(record) === false;
+      factsIsPlain = detector(facts) === false;
+    } catch {
+      return fanOutRefusal('hostile-input');
+    }
+    if (!recordIsPlain || !factsIsPlain) {
+      return fanOutRefusal('hostile-input');
+    }
+    const recordSnapshot = snapshotPlainDataRecord(record);
+    const factsSnapshot = snapshotPlainDataRecord(facts);
+    if (recordSnapshot === null || factsSnapshot === null) {
+      return fanOutRefusal('hostile-input');
+    }
+    if (hasPollutingKey(recordSnapshot) || hasPollutingKey(factsSnapshot)) {
+      return fanOutRefusal('hostile-input');
+    }
+    if (hasStrayFanOutField(recordSnapshot) || hasStrayFanOutField(factsSnapshot)) {
+      return fanOutRefusal('unknown-key');
+    }
+
+    const mode = recordSnapshot['fanOut'];
+    if (mode === undefined || mode === 'off') {
+      // No fan-out was requested: the run is the decider's run, unchanged.
+      return fanOutAnswer(nextLaneRunAction(record, facts, nowIso));
+    }
+    if (mode !== 'best-of-n') {
+      return fanOutRefusal('invalid-input');
+    }
+    if (recordSnapshot['tier'] !== 1 || recordSnapshot['round'] !== 0) {
+      return fanOutRefusal('invalid-input');
+    }
+
+    // The global guards hold in every state: a halt, a stop, an unread intent
+    // or a park decides before any progress.
+    const guarded = evaluateGlobalLaneRunGuards(record, facts, nowIso);
+    if (guarded !== null) {
+      return fanOutAnswer(guarded);
+    }
+
+    const state = factsSnapshot['state'];
+    if (!isOneOf(state, FANOUT_RUN_STATES)) {
+      // Review, acceptance, pull request, CI and merge follow today's decider.
+      return fanOutAnswer(nextLaneRunAction(record, facts, nowIso));
+    }
+
+    const collected = readCollectedPairs(factsSnapshot);
+    if (collected === null) {
+      return fanOutRefusal('invalid-input');
+    }
+
+    const result = decideFanOutProgress(fanOutModuleInput(recordSnapshot, factsSnapshot, state), detector);
+    if (!result.ok) {
+      return fanOutRefusal(result.reason);
+    }
+    const decision = result.decision;
+    if (decision.kind !== 'fan-out-progress') {
+      return fanOutAnswer(decision);
+    }
+
+    const candidates = readCandidates(factsSnapshot);
+    // Each attempt is collected once per attempt and head: a collected pair
+    // the journal already holds leaves the list.
+    const collectAttemptIds = decision.collectAttemptIds.filter((attemptId) => {
+      const candidate = candidates.find((entry) => entry.attemptId === attemptId);
+      if (candidate === undefined || candidate.head12 === null) {
+        return true;
+      }
+      return !collected.has(`${candidate.attemptId}@${candidate.head12}`);
+    });
+    const filtered: FanOutProgressDecision = { ...decision, collectAttemptIds };
+    if (
+      filtered.dispatchAttemptIds.length === 0 &&
+      filtered.collectAttemptIds.length === 0 &&
+      filtered.gateAttemptIds.length === 0 &&
+      filtered.cancelAttemptIds.length === 0 &&
+      filtered.winnerAttemptId === null &&
+      filtered.waitReason === undefined
+    ) {
+      return fanOutAnswer(fanOutPlainWait(candidates));
+    }
+    return fanOutAnswer(filtered);
+  } catch {
+    return fanOutRefusal('hostile-input');
+  }
+}
+
+/** The collected pairs of the facts: a list of strings, or null when malformed. */
+function readCollectedPairs(facts: SnapshotRecord): Set<string> | null {
+  const value = facts['fanOutCollected'];
+  if (value === undefined) {
+    return new Set<string>();
+  }
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const pairs = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== 'string') {
+      return null;
+    }
+    pairs.add(entry);
+  }
+  return pairs;
+}
+
+/** The candidates of the facts, read after the module accepted them. */
+function readCandidates(facts: SnapshotRecord): readonly FanOutCandidateFact[] {
+  const value = facts['fanOutCandidates'];
+  return Array.isArray(value) ? (value as readonly FanOutCandidateFact[]) : [];
+}
+
+/**
+ * The next action of a best-of-n run.
+ *
+ * A run without a fan-out (`fanOut` absent or `off`) is the decider's run and
+ * gets the decider's exact answer. A best-of-n run is decided by the global
+ * guards first and by `decideFanOutProgress` after them; every other state
+ * follows today's decider. Every refusal is the plain `facts-inconsistent`
+ * wait: never a throw, never a single-lane fallback.
+ */
+export function nextLaneRunFanOutAction(
+  record: LaneRunRecord,
+  facts: LaneRunFanOutFacts,
+  nowIso: string,
+  isProxy: IsProxy,
+): LaneRunFanOutDecision {
+  return fanOutActionOutcome(record, facts, nowIso, isProxy).decision;
+}
+
+/**
+ * The detail of the refusal a best-of-n run would answer, or null when the
+ * run is not refused. It names the refusal for the facts layer and the trace;
+ * the decision itself carries no detail.
+ */
+export function fanOutInconsistencyDetailOf(
+  record: LaneRunRecord,
+  facts: LaneRunFanOutFacts,
+  nowIso: string,
+  isProxy: IsProxy,
+): FanOutInconsistencyDetail | null {
+  return fanOutActionOutcome(record, facts, nowIso, isProxy).detail;
 }

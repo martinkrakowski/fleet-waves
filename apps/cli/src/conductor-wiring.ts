@@ -49,6 +49,7 @@ import {
   type StartLaneRunPort,
   type WorkOrderRepositoryAdapter,
   parkCausesOf,
+  isSeatInactive,
 } from '@fleet/work-execution';
 
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
@@ -300,6 +301,44 @@ function carryWiringOf(
 }
 
 /**
+ * One `seat-role-inactive` attention item per role whose every chain seat is turned off, keyed by project,
+ * role and kind so a repeat pass refreshes it. Advisory: a failed raise never fails the pass.
+ */
+export async function raiseRolesWithoutSeat(deps: {
+  readonly turnedOffSeats: FleetCliRuntime['execution']['turnedOffSeats'];
+  readonly recordAttentionItem: (body: unknown, actor: string) => Promise<unknown>;
+  readonly attentionProjectId: () => Promise<string | null>;
+  readonly nowIso: string;
+}): Promise<void> {
+  for (const role of ['implementer', 'fix', 'reviewer'] as const) {
+    const { chain, off, reasons } = deps.turnedOffSeats(role, deps.nowIso);
+    if (chain.length === 0 || !chain.every((id) => off.includes(id))) {
+      continue;
+    }
+    try {
+      const projectId = await deps.attentionProjectId();
+      if (projectId === null) {
+        return;
+      }
+      await deps.recordAttentionItem(
+        {
+          projectId,
+          kind: 'seat-role-inactive',
+          subject: { kind: 'project', ref: projectId },
+          workOrderId: null,
+          summary:
+            `No active seat for the ${role} role; new lanes wait until one is turned on.` +
+            (reasons === undefined ? '' : ` Reasons: ${[...new Set(reasons)].join(', ').slice(0, 500)}`),
+        },
+        'fleet-v2-conductor',
+      );
+    } catch {
+      // The start refusal stands without the notice.
+    }
+  }
+}
+
+/**
  * R7b2b: the park-escalation wiring: `policy.conductor.escalationSeat` and the primary
  * reviewer's model. Both are omitted when the key is absent or blank; the seat is also
  * omitted when it names no installation seat or a seat with a blank model (never
@@ -314,7 +353,14 @@ export function escalationWiringOf(installation?: FleetInstallation): {
     return {};
   }
   const seats = installation?.seats ?? [];
-  const escalation = seats.find((seat) => seat.id === configured.trim());
+  // A turned-off escalation seat is skipped: a park simply does not escalate.
+  const nowIso = new Date().toISOString();
+  const escalation = seats.find(
+    (seat) =>
+      seat.id === configured.trim() &&
+      !isSeatInactive(seat, nowIso) &&
+      !(installation?.chains?.fix ?? []).some((step) => step.seatId === seat.id && isSeatInactive(step, nowIso)),
+  );
   const reviewerSeatId = installation?.chains?.reviewer?.[0]?.seatId;
   const chainModel = seats.find((seat) => seat.id === reviewerSeatId)?.model?.trim() ?? '';
   const v1Model = installation?.reviewer?.model?.trim() ?? '';
@@ -365,6 +411,13 @@ export function buildLiveConductorDriver(
   // C4: the zero-slot preflight of every (host, runner) pair; a failing pair is quarantined (that pair only).
   const tunnelUp = (hostName: string): boolean =>
     isTunnelHostUp(hostName, tunnelManagedHosts, runtime.runnerTunnel.upHosts?.bind(runtime.runnerTunnel));
+  const attentionProjectId = async (): Promise<string | null> => {
+    const profiles = (await runtime.coordination.projectProfileRepository.listProfiles()).filter(
+      (profile) => profile.status === 'active',
+    );
+    const platform = profiles.find((profile) => isPlatformRepository(profile.repository));
+    return (platform ?? profiles[0])?.projectId ?? null;
+  };
   const preflightPairs = new PreflightRunnerPairsUseCase({
     preflight: new RunnerPreflightAdapter({
       hosts: () => candidateHosts ?? [],
@@ -377,13 +430,7 @@ export function buildLiveConductorDriver(
     }),
     executionJournal: execution.executionJournal,
     recordAttentionItem: conductor.recordAttentionItem,
-    attentionProjectId: async () => {
-      const profiles = (await runtime.coordination.projectProfileRepository.listProfiles()).filter(
-        (profile) => profile.status === 'active',
-      );
-      const platform = profiles.find((profile) => isPlatformRepository(profile.repository));
-      return (platform ?? profiles[0])?.projectId ?? null;
-    },
+    attentionProjectId,
   });
   const admission = new LaneRunAdmissionAdapter({
     reserve: execution.reserveExecutionCapacity,
@@ -459,6 +506,7 @@ export function buildLiveConductorDriver(
     workOrderRelease: execution.workOrderRepository,
     prepareFixAttempt: execution.prepareFixAttempt,
     freeSeatBar: execution.freeSeatBar,
+    turnedOffSeats: execution.turnedOffSeats,
     prepareBrief: execution.prepareBriefPackage,
     // K6-8: the conductor's acceptance, PR, push, merge and park ports.
     acceptanceAssessment: execution.acceptanceAssessment,
@@ -507,6 +555,7 @@ export function buildLiveConductorDriver(
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
     freeSeatBar: execution.freeSeatBar,
+    turnedOffSeats: execution.turnedOffSeats,
     seatCatalog: execution.seatCatalog,
     // Tier 1 starts rotate the first-pass seat when `policy.seats.rotate` names it; Tier 2 never does.
     firstPassRotation: {
@@ -568,7 +617,16 @@ export function buildLiveConductorDriver(
       // HLD1b3: held work orders whose blocker has ended are released once per pass.
       releaseHeldWorkOrders: (nowIso) => heldRelease.releaseHeldWorkOrders(nowIso),
       // C4: the per-pair preflight runs once at the start of each non-halted pass.
-      preflightRunnerPairs: (nowIso) => preflightPairs.preflightRunnerPairs(nowIso),
+      // Once per pass, before the preflight: a role with no active seat raises its one attention item.
+      preflightRunnerPairs: async (nowIso) => {
+        await raiseRolesWithoutSeat({
+          turnedOffSeats: execution.turnedOffSeats,
+          recordAttentionItem: conductor.recordAttentionItem,
+          attentionProjectId,
+          nowIso,
+        });
+        return preflightPairs.preflightRunnerPairs(nowIso);
+      },
       // C2: approved work orders with no run after the TTL are released once per pass.
       expireApprovedWorkOrders: async (nowIso) => {
         // The TTL never counts halted time: it runs from the last halt change at the earliest.

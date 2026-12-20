@@ -96,6 +96,7 @@ function reviewSeatOf(
   entries: readonly LaneRunJournalEntryRecord[],
   attemptRecords: readonly (AttemptRecord | null)[],
   head12: string | null = null,
+  turnedOffSeatIds: readonly string[] = [],
 ): LaneRunSeatFact {
   const plan = latestSeatPlanOf(attemptRecords);
   if (plan === null) {
@@ -110,6 +111,7 @@ function reviewSeatOf(
     attemptRecords,
     head12,
     sameFamily: ctx.deps.sameModelFamily,
+    turnedOffSeatIds,
   });
 }
 
@@ -144,6 +146,7 @@ export function reviewFactsOf(
   entries: readonly LaneRunJournalEntryRecord[],
   head12: string | null,
   attemptRecords: readonly (AttemptRecord | null)[],
+  turnedOffSeatIds: readonly string[] = [],
 ): ReviewFacts {
   const briefCheck = withSeatUsage(laneRunReviewFact(entries, record.runId, 'brief-check', head12), entries, record.runId, 'brief-check', head12);
   const codeReview = withSeatUsage(laneRunReviewFact(entries, record.runId, 'code-review', head12), entries, record.runId, 'code-review', head12);
@@ -151,15 +154,15 @@ export function reviewFactsOf(
   const freshReview = state === 'collecting' ? laneRunFreshReviewFact(entries, record.runId, head12) : null;
   const reviewSeat: LaneRunSeatFact =
     state === 'brief-check' || state === 'code-review'
-      ? reviewSeatOf(ctx, record, state, entries, attemptRecords, head12)
+      ? reviewSeatOf(ctx, record, state, entries, attemptRecords, head12, turnedOffSeatIds)
       : freshReview !== null
-        ? reviewSeatOf(ctx, record, freshReview.kind, entries, attemptRecords, head12)
+        ? reviewSeatOf(ctx, record, freshReview.kind, entries, attemptRecords, head12, turnedOffSeatIds)
       : state === 'awaiting-premerge' || state === 'merging'
-        ? reviewSeatOf(ctx, record, 'pre-merge', entries, attemptRecords, head12)
+        ? reviewSeatOf(ctx, record, 'pre-merge', entries, attemptRecords, head12, turnedOffSeatIds)
         : { ok: false };
   const secondReviewSeat: LaneRunSeatFact =
     state === 'accepting'
-      ? secondReviewSeatOf(ctx, record, entries, attemptRecords, head12)
+      ? secondReviewSeatOf(ctx, record, entries, attemptRecords, head12, turnedOffSeatIds)
       : { ok: false };
   return {
     reviewSeat, secondReviewSeat, briefCheck, codeReview, preMergeReview,
@@ -193,6 +196,7 @@ function secondReviewSeatOf(
   entries: readonly LaneRunJournalEntryRecord[],
   attemptRecords: readonly (AttemptRecord | null)[],
   head12: string | null,
+  turnedOffSeatIds: readonly string[] = [],
 ): LaneRunSeatFact {
   const plan = latestSeatPlanOf(attemptRecords);
   const sameFamily = ctx.deps.sameModelFamily;
@@ -226,6 +230,11 @@ function secondReviewSeatOf(
     const used = seats[parsed.seatIndex];
     if (used !== undefined) {
       usedModels.push(used.model);
+    }
+  }
+  for (const [index, seat] of seats.entries()) {
+    if (turnedOffSeatIds.includes(seat.id)) {
+      excluded.add(index);
     }
   }
   const implementerModels = implementerModelsOfRecords(attemptRecords);
@@ -1224,8 +1233,8 @@ async function reviewFallsThroughTo(
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
     const isSecondReview = gathered.facts.state === 'accepting' && decision.step === 'code-review';
     const seat = isSecondReview
-      ? secondReviewSeatOf(ctx, record, entries, gathered.attemptRecords, head12)
-      : reviewSeatOf(ctx, record, decision.step, entries, gathered.attemptRecords, head12);
+      ? secondReviewSeatOf(ctx, record, entries, gathered.attemptRecords, head12, gathered.turnedOffReviewSeats)
+      : reviewSeatOf(ctx, record, decision.step, entries, gathered.attemptRecords, head12, gathered.turnedOffReviewSeats);
     return seat.ok && seat.seatIndex !== decision.seatIndex;
   } catch {
     return false;
@@ -1268,7 +1277,7 @@ async function startReviewInFlight(
   }
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
-    const seat = reviewSeatOf(ctx, record, kind, entries, gathered.attemptRecords);
+    const seat = reviewSeatOf(ctx, record, kind, entries, gathered.attemptRecords, null, gathered.turnedOffReviewSeats);
     if (!seat.ok) {
       return;
     }

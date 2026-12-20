@@ -12,8 +12,10 @@ import {
   WATCH_MAX_BATCH_LINES,
   WATCH_MAX_LINE_CHARS,
   WATCH_MAX_LINES,
+  WATCH_MAX_REASON_CHARS,
   appendRetainedWatchLines,
   formatPlainWatchText,
+  isBoundedWatchReason,
   parseWatchEnvelope,
 } from "./map-watch";
 
@@ -170,6 +172,41 @@ describe("parseWatchEnvelope", () => {
     // An unknown outcome inside an `OK` code is refused too.
     expect(
       parseWatchEnvelope({ code: "OK", result: { outcome: "listed", exitCode: 0 } }),
+    ).toBeNull();
+  });
+
+  it("refuses a reason or reasonCode over the length cap", () => {
+    const overlong = "x".repeat(WATCH_MAX_REASON_CHARS + 1);
+
+    expect(WATCH_MAX_REASON_CHARS).toBe(128);
+    expect(isBoundedWatchReason(overlong)).toBe(false);
+    expect(isBoundedWatchReason("x".repeat(WATCH_MAX_REASON_CHARS))).toBe(true);
+    expect(
+      parseWatchEnvelope({
+        code: "UNAVAILABLE",
+        result: { outcome: "unavailable", exitCode: 1, reason: overlong },
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({
+        code: "INVALID_REQUEST",
+        result: { outcome: "refused", exitCode: 1, reasonCode: overlong },
+      }),
+    ).toBeNull();
+  });
+
+  it("refuses a reason or reasonCode that the api route does not emit", () => {
+    expect(
+      parseWatchEnvelope({
+        code: "UNAVAILABLE",
+        result: { outcome: "unavailable", exitCode: 1, reason: "unknown-reason" },
+      }),
+    ).toBeNull();
+    expect(
+      parseWatchEnvelope({
+        code: "INVALID_REQUEST",
+        result: { outcome: "refused", exitCode: 1, reasonCode: "unknown-code" },
+      }),
     ).toBeNull();
   });
 

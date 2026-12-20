@@ -21,6 +21,7 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import { parseStopReason, MODEL_REFUSAL_CLASSES } from '../../../domain/value-objects/StopReason.vo.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import type { AdvanceStepContext, AdvanceStepRefusal, GatheredLaneRunFacts } from './step-context.js';
+import { SeatBarUnreadableError } from '../free-seat-eligibility.js';
 import { appendConduct, appendRunIntent, appendRunResult, ceilingPark, performPark, recordProviderRefusal, refusedResult, saveOrRefuse } from './step-context.js';
 import { manifestExpectedArtifacts, manifestPositiveInteger, manifestTimeLimitSeconds, classifyCollectManifestRead, frozenManifestUnreadableRetryOf, FROZEN_MANIFEST_UNREADABLE_DETAIL } from './frozen-manifest.js';
 import { performFixPrepare } from './review-fix.js';
@@ -962,6 +963,20 @@ async function dispatchPastEndpointGate(
   // failure's one move (the next seat, or that no seat is allowed) is
   // recorded on THIS key's final result, so replay of the spent key cannot
   // select or record a second move.
+  // A seat whose tool cannot run here never reaches the runner, so it is refused without a stop reason:
+  // hand the run to the next seat, the same way a runner refusal does, rather than parking.
+  const rolled = reasonCode === 'dispatch-refused'
+    ? await rollOverRefusedSeat(ctx, record, latest, request, dispatched.reason)
+    : null;
+  if (rolled !== null) {
+    const rolledRefusal = await appendRunResult(ctx, request, decision.key, 'refused', 'runner-refused', rolled);
+    if (rolledRefusal !== null) {
+      return refusedResult(rolledRefusal);
+    }
+    return handoverOrRecovery(
+      ctx, record, latest, request, { detail: rolled, reasonCode: 'runner-refused' }, decision, facts.state,
+    );
+  }
   const advanceDetail = await refusedAdvanceDetailOf(ctx, latest, stored, reasonCode, record, decision.round);
   const resultRefusal = await appendRunResult(
     ctx, request, decision.key, 'refused', reasonCode,
@@ -1499,6 +1514,60 @@ export async function dirtyHandoverRequested(
     (latest.kind === 'fix' && lastStopLeftTimedOutSeat(entries, record.runId));
 }
 
+/** The seats the next-seat walk of this failed turn may not pick. */
+async function nextSeatBar(ctx: AdvanceStepContext, latest: AttemptRecord, record: LaneRunRecord): Promise<readonly string[]> {
+  const role = latest.seatSelection?.role === 'fix' ? 'fix' : 'implementer';
+  try {
+    return ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId, role);
+  } catch (error) {
+    if (!(error instanceof SeatBarUnreadableError)) {
+      throw error;
+    }
+    // The refusal still has to be recorded: with the bar unknown, no next seat is given.
+    const plan = SeatPlan.create(latest.seatPlan).value;
+    return plan?.getSeats(role === 'fix' ? 'fix' : 'first-pass').map((seat) => seat.id) ?? [];
+  }
+}
+
+/** The refusals that say the seat itself cannot run; the others concern the worktree, the work order or the run. */
+const SEAT_CANNOT_RUN_DETAILS: ReadonlySet<string> = new Set(['runner-unavailable', 'capabilities-missing']);
+
+/**
+ * The seat-advance token of a start refused because the seat cannot run, after the prepared attempt is
+ * cancelled; null (the run parks as before) when the refusal is of another kind, no other seat is allowed,
+ * or the cancel does not land.
+ */
+async function rollOverRefusedSeat(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  request: AdvanceLaneRunRequest,
+  reason: string,
+): Promise<string | null> {
+  if (!SEAT_CANNOT_RUN_DETAILS.has(dispatchRefusalDetail(reason))) {
+    return null;
+  }
+  const tried = latest.seatSelection?.role === 'fix' ? await triedFixSeatsOf(ctx, record, latest) : [];
+  const detail = seatAdvanceDetail(ctx, latest, 'runner-unavailable', await nextSeatBar(ctx, latest, record), tried);
+  if (detail === null || detail.endsWith('-none') || !(await handOverDirtyWorktree(ctx, latest, request))) {
+    return null;
+  }
+  return detail;
+}
+
+/** The fix seats the run's current round has already tried. */
+async function triedFixSeatsOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+): Promise<readonly number[]> {
+  const entries = await ctx.deps.runJournal.listForRun(record.runId);
+  const attempts = await Promise.all(
+    record.attemptIds.map((id) => (id === latest.id ? Promise.resolve(latest) : ctx.deps.attemptRepo.findAttemptById(id))),
+  );
+  return fixRoundSpentOf(attempts, entries, record.runId, record.round).triedSeatIndexes;
+}
+
 /**
  * KF-16, G11a: a runner refusal is the provider-outcome boundary — the
  * failure's one move (the next seat, or that no seat is allowed) is recorded
@@ -1514,7 +1583,7 @@ async function refusedAdvanceDetailOf(
   round: number,
 ): Promise<string | null> {
   if (reasonCode === 'runner-refused') {
-    const freeSeatBar = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId);
+    const freeSeatBar = await nextSeatBar(ctx, latest, record);
     // CB53: a fix round tries each seat at most once; the walk skips every seat the round already tried.
     let tried: readonly number[] = [];
     if (latest.seatSelection?.role === 'fix') {

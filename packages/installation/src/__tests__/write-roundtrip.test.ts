@@ -192,6 +192,9 @@ const fullV2File = {
       roles: ['implementer', 'reviewer'],
       costClass: 'plan-quota',
       health: 'healthy',
+      state: 'inactive',
+      reason: 'example',
+      until: '2000-01-01T00:00:00Z',
       reviewApiModel: 'example-provider/example-api-model',
     },
     {
@@ -203,7 +206,17 @@ const fullV2File = {
     },
   ],
   chains: {
-    implementer: [{ seatId: 'implementer', triggers: ['quota'] }],
+    implementer: [
+      {
+        seatId: 'implementer',
+        triggers: ['quota'],
+        state: 'inactive',
+        priority: 1,
+        weight: 2,
+        reason: 'example',
+        until: '2000-01-01T00:00:00Z',
+      },
+    ],
     fix: [{ seatId: 'implementer', triggers: ['429'] }, { seatId: 'escalation' }],
     reviewer: [{ seatId: 'implementer', triggers: ['timeout'] }],
     'high-risk-reviewer': [{ seatId: 'implementer', triggers: ['402'] }],
@@ -280,7 +293,7 @@ const fullV2File = {
       projectAliases: { 'example-project': 'alias-one' },
       salt: '9f3a6c1e7b24d85a0c4e91f7623bd8a5e1c07f3a9d6b48250e7c1a93f4d6b82c',
     },
-    seats: { rotate: ['fix', 'review'], cooldownMinutes: 30, observationCooldownMinutes: 10 },
+    seats: { rotate: ['fix', 'review'], cooldownMinutes: 30, observationCooldownMinutes: 10, restRefusedSeats: true, },
     sentinel: {
       invariants: {
         gatingStallMinutes: 20,

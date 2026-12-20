@@ -186,6 +186,7 @@ import {
 export { POLICY_KEYS };
 import { readTelemetryPolicyBlock } from './telemetry-policy.js';
 import { readSeatsPolicyBlock } from './seats-policy.js';
+import { isInactiveAt, readSeatAvailability } from './seat-availability.js';
 import { readOrderingPolicyBlock } from './ordering-policy.js';
 
 export type ParseResult =
@@ -2464,6 +2465,7 @@ function parseV2Seats(
         errors,
       );
     }
+    const availability = readSeatAvailability(entry, seatPath, errors, false);
     const reviewApiModel = parseSeatReviewApiModel(entry, seatPath, errors);
     if (id !== undefined) {
       if (seenIds.has(id)) {
@@ -2490,6 +2492,7 @@ function parseV2Seats(
       roles,
       costClass,
       ...(health !== undefined ? { health } : {}),
+      ...(availability as Pick<SeatSection, 'state' | 'reason' | 'until'>),
       ...(reviewApiModel !== undefined ? { reviewApiModel } : {}),
     });
   }
@@ -2555,12 +2558,14 @@ function parseChainSteps(
         triggers = list;
       }
     }
+    const availability = readSeatAvailability(step, stepPath, errors, true);
     if (seatId === undefined) {
       continue;
     }
     steps.push({
       seatId,
       ...(triggers !== undefined ? { triggers } : {}),
+      ...availability,
     });
   }
   return steps;
@@ -3135,6 +3140,10 @@ function checkEscalationSeat(
   const seat = (seats ?? []).find((candidate) => candidate.id === escalationSeat);
   if (seat === undefined) {
     errors.push('policy.conductor.escalationSeat: unknown-escalation-seat');
+    return;
+  }
+  // A seat turned off is skipped wherever it is named, so nothing about it can make the file invalid.
+  if (isInactiveAt(seat.state, seat.until, Date.now())) {
     return;
   }
   // The conductor escalates only to a fix seat of the run's plan, which is built from `chains.fix`.
