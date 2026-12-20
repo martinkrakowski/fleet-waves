@@ -1,3 +1,4 @@
+import { SeatBarUnreadableError } from '../free-seat-eligibility.js';
 /**
  * Unit tests for K4-5: the conductor acts `prepare` (the round-0 seat pivot),
  * `dispatch` (through `DispatchAttemptPort`, with the pivot's conductor seat
@@ -807,6 +808,49 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
     expect(entries).toContainEqual(
       expect.objectContaining({ kind: 'result', outcome: 'refused', reasonCode: 'dispatch-refused' }),
     );
+  });
+
+  it('dispatches nothing and parks nothing while the seat catalogue cannot be read', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    await admit(harness, 'attempt-example-1');
+    Object.assign(harness.deps, { turnedOffSeats: () => ({ off: [], unreadable: true }) });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    expect(harness.dispatchRequests).toHaveLength(0);
+  });
+
+  it('waits, neither dispatching nor parking, when the seat bar cannot be read', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    await admit(harness, 'attempt-example-1');
+    Object.assign(harness.deps, {
+      freeSeatBar: async () => {
+        throw new SeatBarUnreadableError();
+      },
+    });
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    expect(harness.dispatchRequests).toHaveLength(0);
+  });
+
+  it.each(['runner-not-available', 'Runner capabilities do not satisfy required isolation'])(
+    'a seat that cannot run (%s) hands the run to the next seat instead of parking',
+    async (reason) => {
+      const harness = await makeHarness(runRecord(), [attemptFixture()]);
+      harness.setDispatchAnswer(async () => ({ outcome: 'refused', reason }));
+      await admit(harness, 'attempt-example-1');
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', result: 'refused', reasonCode: 'runner-refused' });
+      expect((await harness.attemptRepo.findAttemptById('attempt-example-1'))?.state).toBe('cancelled');
+      expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'seat-failed' });
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', key: prepareKey(0, 1, 2), reasonCode: 'prepared' });
+      const pivotId = (await harness.runRepo.get(RUN_ID))?.attemptIds[1] as string;
+      expect((await harness.attemptRepo.findAttemptById(pivotId))?.seatSelection?.seatId).toBe('fp-2');
+    },
+  );
+
+  it('a seat that cannot run parks as before when no other seat is allowed', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture({ seatPlan: SEAT_PLAN_ONE })]);
+    harness.setDispatchAnswer(async () => ({ outcome: 'refused', reason: 'runner-not-available' }));
+    await admit(harness, 'attempt-example-1');
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
+    expect((await harness.attemptRepo.findAttemptById('attempt-example-1'))?.state).toBe('intent-recorded');
   });
 
   it.each(['provider-billing', 'provider-auth', 'rate-limit'])(

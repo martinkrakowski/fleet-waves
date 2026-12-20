@@ -74,6 +74,7 @@ import {
   CollectAttemptArtifactsUseCase,
   DispatchAttemptUseCase,
   freeSeatBarResolver,
+  seatBarResolver,
   ExecuteAuthorizedForgeActionUseCase,
   InspectAttemptUseCase,
   InspectWorkOrderUseCase,
@@ -691,7 +692,12 @@ export function createConfiguredWorkComposition(
       attemptRepo,
       runRepo: laneRunRepo,
       runJournal: laneRunJournal,
-      freeSeatBar: freeSeatBarResolver({ workOrderRepo, profileRead, seatCatalog }),
+      freeSeatBar: seatBarResolver({
+        freeSeatBar: freeSeatBarResolver({ workOrderRepo, profileRead, seatCatalog }),
+        seatCatalog,
+        attempts: attemptRepo,
+        nowIso: () => new Date().toISOString(),
+      }),
     }),
     attemptRepo,
   );

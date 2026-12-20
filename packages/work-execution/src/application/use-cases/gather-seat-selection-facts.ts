@@ -515,6 +515,8 @@ export function laneReviewSeatOf(input: {
   readonly attemptRecords: readonly (AttemptRecord | null)[];
   readonly head12: string | null;
   readonly sameFamily?: SameModelFamily;
+  /** Review seats turned off now: never selected, and a pin on one yields. */
+  readonly turnedOffSeatIds?: readonly string[];
 }): LaneRunSeatFact {
   if (input.kind === 'pre-merge') {
     return lanePreMergeSeatOf(input);
@@ -532,6 +534,9 @@ export function laneReviewSeatOf(input: {
   const spent = new Set(
     laneRunReviewSeatUsage(journal, input.runId, input.kind, input.head12).exhaustedSeatIndexes,
   );
+  for (const index of seatIndexesOf(input.plan, input.turnedOffSeatIds)) {
+    spent.add(index);
+  }
   // PF7: a seat that was UNAVAILABLE (transport, busy, timeout) at this head is
   // skipped the same way, so the review falls through to the next chain entry.
   // A review outcome never reaches this set. When every eligible seat is
@@ -585,6 +590,11 @@ function reviewSeatChoice(
   return selected.ok ? { ok: true, seatIndex: selected.seatIndex } : { ok: false };
 }
 
+/** The indexes of the plan's review seats named in `seatIds`. */
+function seatIndexesOf(plan: SeatPlan, seatIds: readonly string[] = []): number[] {
+  return plan.getSeats('review').flatMap((seat, index) => (seatIds.includes(seat.id) ? [index] : []));
+}
+
 /**
  * PMR1: the independent pre-merge reviewer seat (K5). It fails closed where
  * the other kinds do not: an attempt with no known implementer model, or an
@@ -604,6 +614,7 @@ function lanePreMergeSeatOf(input: {
   readonly attemptRecords: readonly (AttemptRecord | null)[];
   readonly head12: string | null;
   readonly sameFamily?: SameModelFamily;
+  readonly turnedOffSeatIds?: readonly string[];
 }): LaneRunSeatFact {
   const sameFamily = input.sameFamily;
   if (sameFamily === undefined) {
@@ -629,6 +640,10 @@ function lanePreMergeSeatOf(input: {
   const availability = laneRunReviewSeatAvailability(journal, input.runId, 'pre-merge', input.head12);
   const unavailable = new Set(availability.excludedSeatIndexes);
   const seatNone = new Set(availability.seatNoneSeatIndexes);
+  for (const index of seatIndexesOf(input.plan, input.turnedOffSeatIds)) {
+    unavailable.add(index);
+    seatNone.add(index);
+  }
   if (pinned !== null && !seatNone.has(pinned)) {
     const seat = seats[pinned];
     const models = strictImplementerModelsOf(attempts);

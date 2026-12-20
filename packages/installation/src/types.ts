@@ -683,6 +683,11 @@ export interface SeatsPolicy {
   readonly rotate?: readonly SeatRotationRole[];
   readonly cooldownMinutes?: number;
   readonly observationCooldownMinutes?: number;
+  /**
+   * `true`: conducted runs also rest a seat that refused a start or hit a limit for `cooldownMinutes`,
+   * unless that would leave a role with no seat. Absent or false: conducted runs do not rest seats.
+   */
+  readonly restRefusedSeats?: boolean;
 }
 
 /** The effective seat policy: every field present (`resolveSeatsPolicy`). */
@@ -690,6 +695,7 @@ export interface ResolvedSeatsPolicy {
   readonly rotate: readonly SeatRotationRole[];
   readonly cooldownMinutes: number;
   readonly observationCooldownMinutes: number;
+  readonly restRefusedSeats: boolean;
 }
 
 /**

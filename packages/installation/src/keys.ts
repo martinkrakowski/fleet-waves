@@ -564,6 +564,7 @@ export const SEATS_POLICY_KEYS: readonly string[] = freezeKeys<SeatsPolicy>()([
   'rotate',
   'cooldownMinutes',
   'observationCooldownMinutes',
+  'restRefusedSeats',
 ]);
 
 export const SENTINEL_POLICY_KEYS: readonly string[] = freezeKeys<SentinelPolicy>()(['invariants']);
