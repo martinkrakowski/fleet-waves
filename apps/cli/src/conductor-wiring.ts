@@ -50,6 +50,9 @@ import {
   type WorkOrderRepositoryAdapter,
   parkCausesOf,
   isSeatInactive,
+  proxyCreditTransport,
+  readInvariantCredit,
+  creditFloorUnusableCount,
 } from '@fleet/work-execution';
 
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
@@ -59,6 +62,55 @@ import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-
 import { types } from 'node:util';
 import { newUlid } from './ulid.js';
 import type { FleetCliRuntime } from './composition.js';
+
+const CREDIT_FLOOR_MAX_USD = 10_000;
+
+type ConductorCreditFloor = NonNullable<
+  ConstructorParameters<typeof RunConductorPassUseCase>[0]['creditFloor']
+>;
+type CreditFloorOption = Pick<ConductorCreditFloor, 'minUsd' | 'readCredit' | 'configError'>;
+
+/** The configured dollar floor, or null when the value is not a plain amount above 0 and at most 10,000. */
+export function parseCreditFloorUsd(raw: string): number | null {
+  const minUsd = /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : Number.NaN;
+  return minUsd > 0 && minUsd <= CREDIT_FLOOR_MAX_USD ? minUsd : null;
+}
+
+/** True for an HTTP(S) proxy URL without user information, a query or a fragment. */
+function isSafeCreditProxyUrl(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl);
+    return (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      !/[?#]/.test(baseUrl)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The optional pass credit floor of the operator environment. An absent or empty floor leaves the check
+ * off; an invalid floor, or a missing or unsafe proxy URL, is a configuration error and fails closed.
+ * The returned option never exposes the proxy URL.
+ */
+export function buildCreditFloorOption(
+  settings: Readonly<Record<string, string | undefined>> = process.env,
+): CreditFloorOption | undefined {
+  const raw = settings['FLEET_CREDIT_FLOOR_USD'];
+  if (raw === undefined || raw === '') {
+    return undefined;
+  }
+  const minUsd = parseCreditFloorUsd(raw);
+  const baseUrl = settings['FLEET_REVIEW_API_BASE_URL']?.trim() ?? '';
+  if (minUsd === null || !isSafeCreditProxyUrl(baseUrl)) {
+    return { minUsd: minUsd ?? Number.NaN, readCredit: async () => ({ unavailable: true }), configError: true };
+  }
+  const transport = proxyCreditTransport(baseUrl);
+  return { minUsd, readCredit: (timeoutMs) => readInvariantCredit(transport, timeoutMs) };
+}
 
 /**
  * The lane-runner hosts of a v2 installation, as the reserve's candidates
@@ -205,6 +257,8 @@ function buildConductorDriver(parts: {
   readonly expireApprovedWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['expireApprovedWorkOrders'];
   /** C4: the per-(host, runner) preflight run at the start of each non-halted pass; absent in the dry-run driver. */
   readonly preflightRunnerPairs?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['preflightRunnerPairs'];
+  /** SPEND-1B: the optional real-credit floor; absent in the dry-run driver. */
+  readonly creditFloor?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['creditFloor'];
 }): ConductorDriver {
   const pass = new RunConductorPassUseCase({
     driverLease: parts.driverLease,
@@ -231,6 +285,7 @@ function buildConductorDriver(parts: {
     ...(parts.releaseHeldWorkOrders === undefined ? {} : { releaseHeldWorkOrders: parts.releaseHeldWorkOrders }),
     ...(parts.expireApprovedWorkOrders === undefined ? {} : { expireApprovedWorkOrders: parts.expireApprovedWorkOrders }),
     ...(parts.preflightRunnerPairs === undefined ? {} : { preflightRunnerPairs: parts.preflightRunnerPairs }),
+    ...(parts.creditFloor === undefined ? {} : { creditFloor: parts.creditFloor }),
     // B2: one automatic resume per run for an old eligible park, live driver only (the
     // dry-run driver wires no stall port and resumes nothing).
     ...(parts.stall?.stallAfterMinutes === undefined
@@ -586,6 +641,7 @@ export function buildLiveConductorDriver(
     isProxy: types.isProxy,
     recordHeldRelease: createHeldReleaseRecorder(execution.executionJournal),
   });
+  const creditFloor = buildCreditFloorOption();
   return {
     ...buildConductorDriver({
       driverLease: conductor.driverLease,
@@ -627,6 +683,18 @@ export function buildLiveConductorDriver(
         });
         return preflightPairs.preflightRunnerPairs(nowIso);
       },
+      // SPEND-1B: the live pass checks the real credit floor before admitting any run.
+      ...(creditFloor === undefined
+        ? {}
+        : {
+            creditFloor: {
+              ...creditFloor,
+              unusableReadings: creditFloorUnusableCount(options.stateDir),
+              setHalt: conductor.halt,
+              recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
+              attentionProjectId,
+            },
+          }),
       // C2: approved work orders with no run after the TTL are released once per pass.
       expireApprovedWorkOrders: async (nowIso) => {
         // The TTL never counts halted time: it runs from the last halt change at the earliest.

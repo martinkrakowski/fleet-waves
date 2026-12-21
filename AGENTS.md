@@ -108,6 +108,15 @@ runner environment allowlist to smuggle a setting through.
 
 - `policy.conductor.maxSeatParks` (installation config, integer 1 to 20, default 3) — after this many `review-seat-unavailable` or `second-review-unavailable` parks of one run (counted per reason from the journal), the park carries a `seat-park-cap-*` label and the conductor pass never auto-resumes it; only an operator resume continues it. Owner OK 2026-12-18.
 
+- `FLEET_CREDIT_FLOOR_USD` — set on the operator host to a plain dollar amount above 0 and at most 10000 to give the
+  live conductor a credit floor. Off by default (absent or empty). Each pass that is not already halted then reads the
+  provider balance through the key proxy named by `FLEET_REVIEW_API_BASE_URL`, which must be set for and reachable from
+  the driver process. A balance below the floor, an overdrawn one included, halts the conductor at once, as does an
+  invalid floor or proxy URL, and only an operator lifts that halt (`conductor halt --lift`). The first two
+  unusable readings in a row let their pass run; from the third each such pass admits nothing, until a usable reading
+  resets the count. The count is kept in `<state dir>/credit-floor-unusable.json`, so a driver restart does not reset
+  it. Owner OK 2026-12-21.
+
 - `FLEET_GATE_PHASES` — set to `1` on the operator host to split a conducted run's gate: fast commands (build, typecheck, lint, architecture lint, sync check, and any unclassified command) run beside review, slow ones (tests, shell tests, e2e, duplication) run at acceptance after both reviews pass, keyed to the exact head. Off by default; off leaves the single gate unchanged, and a run gated in phases while it was on fails closed at acceptance if it has been turned off. Owner OK 2026-12-18.
 
 - `FLEET_GC_GRACE_HOURS` (default 72; a set but empty or invalid value turns the rule off) and `FLEET_GC_BUNDLE_DIR` (an
