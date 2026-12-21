@@ -680,7 +680,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     const reserved = await this.acquireOrReuseReservation(
       request,
       seat.value.modelAssignment.seatTool,
-      start.projectScope,
+      start,
     );
     if (!reserved.ok) {
       return reserved.result;
@@ -702,6 +702,20 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     return await this.persistRun(request, start, reserved.value.reservation);
   }
 
+  /** The only read of a saved attempt in this use case: one that fails is the typed refusal, never a throw or "none". */
+  private async readAttempt(
+    attemptId: string,
+  ): Promise<
+    | { readonly ok: true; readonly value: AttemptRecord | null }
+    | { readonly ok: false; readonly result: { readonly outcome: 'refused'; readonly reason: 'attempt-unreadable' } }
+  > {
+    try {
+      return { ok: true, value: await this.deps!.attemptRepo.findAttemptById(attemptId) };
+    } catch {
+      return { ok: false, result: { outcome: 'refused', reason: 'attempt-unreadable' } };
+    }
+  }
+
   /** Step 0: the request, the halt marker, the run store, the work order, the profile and the brief inputs. */
   private async validateStartPreconditions(
     request: StartLaneRunRequest,
@@ -714,14 +728,14 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (!workOrder.ok) {
       return workOrder;
     }
-    // One snapshot of the saved attempt settles the plan and the seat. A read that fails is never taken
+    // One snapshot of the saved attempt serves the whole start: the plan, the seat, the host and the save,
+    // whose revision check refuses a record that changed since. A read that fails is never taken
     // for "none saved": the start refuses, nothing is written, and the same ids may be retried.
-    let attempt: AttemptRecord | null;
-    try {
-      attempt = await this.deps!.attemptRepo.findAttemptById(request.attemptId);
-    } catch {
-      return { ok: false, result: { outcome: 'refused', reason: 'attempt-unreadable' } };
+    const read = await this.readAttempt(request.attemptId);
+    if (!read.ok) {
+      return read;
     }
+    const attempt = read.value;
     // An attempt that is no longer prepared is never re-reserved (K7-5b fix
     // round 2): a retry with the ids of a spent attempt (not
     // `intent-recorded`, or naming another work order) reports
@@ -1062,9 +1076,9 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   private async acquireOrReuseReservation(
     request: StartLaneRunRequest,
     seatTool: 'opencode' | 'agy',
-    projectScope: ProjectHostScope,
+    start: ValidatedStart,
   ): Promise<Proceed<ReservedStart>> {
-    const reserved = await this.reserveForStart(request, seatTool, projectScope);
+    const reserved = await this.reserveForStart(request, seatTool, start);
     if (!reserved.ok) {
       return reserved;
     }
@@ -1252,6 +1266,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   ): Promise<StartLaneRunResult | null> {
     const attemptSave = await this.saveFirstAttempt(
       request,
+      start.attempt,
       prepared.baseCommit,
       start.planValue,
       prepared.seatIndex,
@@ -1402,7 +1417,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (run !== null) {
       return { outcome: 'refused', reason: 'run-exists' };
     }
-    const attempt = await deps.attemptRepo.findAttemptById(request.attemptId);
+    const read = await this.readAttempt(request.attemptId);
+    if (!read.ok) {
+      return read.result;
+    }
+    const attempt = read.value;
     if (attempt !== null) {
       if (attempt.state !== 'intent-recorded') {
         // Even a spent attempt's held reservation is released (K7-5b fix
@@ -1445,7 +1464,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     request: StartLaneRunRequest,
     run: LaneRunRecord,
   ): Promise<StartLaneRunResult> {
-    const attempt = await this.deps!.attemptRepo.findAttemptById(request.attemptId);
+    const read = await this.readAttempt(request.attemptId);
+    if (!read.ok) {
+      return read.result;
+    }
+    const attempt = read.value;
     const held = await this.heldReservationFor(request.attemptId);
     const hostName = attempt?.runner?.hostName ?? held?.hostName ?? '';
     const worktreePath = attempt?.worktreePath ?? held?.worktreePath ?? '';
@@ -1573,11 +1596,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   private async reserveForStart(
     request: StartLaneRunRequest,
     seatTool: 'opencode' | 'agy',
-    projectScope: ProjectHostScope,
+    { attempt, projectScope }: ValidatedStart,
   ): Promise<{ readonly ok: true; readonly host: StartReservedHost } | { readonly ok: false; readonly result: StartLaneRunResult }> {
     // A saved first attempt is bound to its host's worktree: before ANY reserve, on every retry,
     // a saved attempt whose host is not eligible refuses without reserving.
-    const savedHost = await this.savedAttemptHost(request);
+    const savedHost = savedAttemptHostOf(attempt);
     const savedRefusal = await this.refuseIfSavedHostIneligible(request, savedHost, projectScope);
     if (savedRefusal !== null) {
       return { ok: false, result: savedRefusal };
@@ -1586,7 +1609,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (!refreshed.ok) {
       return refreshed;
     }
-    const settled = await this.settleHeldReservation(request, refreshed.held, savedHost === null ? seatTool : null, projectScope);
+    const settled = await this.settleHeldReservation(request, refreshed.held, savedHost === null ? seatTool : null, projectScope, attempt !== null);
     if (!settled.ok) {
       return settled;
     }
@@ -1620,6 +1643,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     held: Awaited<ReturnType<StartLaneRunUseCase['heldReservationFor']>>,
     seatTool: 'opencode' | 'agy' | null,
     projectScope: ProjectHostScope,
+    hasSavedAttempt: boolean,
   ): Promise<
     | { readonly ok: true; readonly held: Awaited<ReturnType<StartLaneRunUseCase['heldReservationFor']>> }
     | { readonly ok: false; readonly result: StartLaneRunResult }
@@ -1627,7 +1651,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (held === null || !hasHeldHost(held)) {
       return { ok: true, held };
     }
-    const stale = await this.releaseIfStale(request, held, projectScope);
+    const stale = await this.releaseIfStale(request, held, projectScope, hasSavedAttempt);
     if (stale !== 'serves' && stale !== 'reserve-afresh') {
       return { ok: false, result: stale };
     }
@@ -1773,13 +1797,6 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     };
   }
 
-  /** The host a saved first attempt for this start is bound to, or null when none or none recorded. */
-  private async savedAttemptHost(request: StartLaneRunRequest): Promise<string | null> {
-    const saved = await this.deps!.attemptRepo.findAttemptById(request.attemptId);
-    const hostName = saved?.runner?.hostName;
-    return typeof hostName === 'string' && hostName.trim() !== '' ? hostName : null;
-  }
-
   /** CB33: a saved attempt on an ineligible host refuses `no-project-host`, releasing any held slot, reserving none. */
   private async refuseIfSavedHostIneligible(
     request: StartLaneRunRequest,
@@ -1809,6 +1826,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     request: StartLaneRunRequest,
     held: { readonly hostName?: string | null; readonly slotIndex: number },
     projectScope: ProjectHostScope,
+    hasSavedAttempt: boolean,
   ): Promise<'serves' | 'reserve-afresh' | StartLaneRunResult> {
     const deps = this.deps!;
     const heldServes = deps.capacity.hostServesProject(held.hostName ?? '', projectScope, held.slotIndex);
@@ -1816,7 +1834,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       return 'serves';
     }
     await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
-    if ((await deps.attemptRepo.findAttemptById(request.attemptId)) !== null) {
+    if (hasSavedAttempt) {
       return { outcome: 'refused', reason: 'no-project-host', detail: heldServes.detail };
     }
     return 'reserve-afresh';
@@ -1833,6 +1851,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
    */
   private async saveFirstAttempt(
     request: StartLaneRunRequest,
+    existing: AttemptRecord | null,
     baseCommit: string,
     plan: SeatPlan,
     seatIndex: number,
@@ -1841,12 +1860,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     briefPackagePath: string,
     recordedHost: AttemptRunnerRecord,
   ): Promise<StartLaneRunResult | null> {
-    const deps = this.deps!;
     const selectedSeat = plan.getSeats('first-pass')[seatIndex];
     if (selectedSeat === undefined) {
       return await this.recordIncomplete(request, 'attempt', 'attempt-differs');
     }
-    const existing = await deps.attemptRepo.findAttemptById(request.attemptId);
     if (existing !== null) {
       return await this.reconcileExistingAttempt(
         request,
@@ -1902,20 +1919,8 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (!sameIdentity) {
       return await this.recordIncomplete(request, 'attempt', 'attempt-differs');
     }
-    if (existing.briefDigest === briefDigest && existing.briefPackagePath === briefPackagePath) {
-      // Same digest and path: nothing to rewrite unless the record has no
-      // runner yet, in which case the recorded host is stamped (KF-10).
-      if (existing.runner != null) {
-        return null;
-      }
-      const stamped: AttemptRecord = {
-        ...existing,
-        revision: (existing.revision ?? 0) + 1,
-        runner: recordedHost,
-        updatedAtIso: request.nowIso,
-      };
-      return await this.saveAttemptRecord(request, stamped);
-    }
+    // Saved even when nothing differs: the revision check is what proves the record is still the one read
+    // before the worktree and the brief were prepared.
     const updated: AttemptRecord = {
       ...existing,
       revision: (existing.revision ?? 0) + 1,
@@ -1949,6 +1954,12 @@ interface StartReservedHost {
   readonly transport: 'local' | 'ssh';
   readonly sshAlias: string | null;
   readonly port: number | null;
+}
+
+/** The host a saved first attempt is bound to, or null when none or none recorded. */
+function savedAttemptHostOf(attempt: AttemptRecord | null): string | null {
+  const hostName = attempt?.runner?.hostName;
+  return typeof hostName === 'string' && hostName.trim() !== '' ? hostName : null;
 }
 
 /** Whether a held reservation names its host, kind and worktree. */

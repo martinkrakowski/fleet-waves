@@ -111,7 +111,7 @@ export type AbandonStartResult =
       readonly capacity: 'released' | 'none-held' | 'held';
       readonly attemptCancelled: boolean;
     }
-  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'run-exists' | 'attempt-not-prepared' };
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'run-exists' | 'attempt-not-prepared' | 'attempt-unreadable' };
 
 export interface StartLaneRunPort {
   startLaneRun(request: StartLaneRunRequest): Promise<StartLaneRunResult>;

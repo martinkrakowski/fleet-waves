@@ -3262,6 +3262,36 @@ describe('the conductor draws the seat plan from the installation (SEATDRAW-1)',
     expect(await harness.useCase.startLaneRun(next)).toMatchObject({ outcome: 'started', attemptId: 'attempt-example-2' });
   });
 
+  it('a retry reads the saved attempt once, and a record changed meanwhile is never started', async () => {
+    const steady = await stoppedAfterAttempt(noPlanBrief('wo-one-read'));
+    const find = vi.spyOn(steady.harness.attemptRepoStore, 'findAttemptById');
+    expect(await steady.harness.useCase.startLaneRun(steady.request)).toMatchObject({ outcome: 'started' });
+    expect(find).toHaveBeenCalledTimes(1);
+
+    const { harness, request, saved } = await stoppedAfterAttempt(noPlanBrief('wo-changed'));
+    const read = harness.attemptRepoStore.findAttemptById.bind(harness.attemptRepoStore);
+    vi.spyOn(harness.attemptRepoStore, 'findAttemptById').mockImplementationOnce(async (id) => {
+      const snapshot = await read(id);
+      await harness.attemptRepoStore.saveAttempt({ ...saved, revision: (saved.revision ?? 0) + 1, state: 'cancelled' });
+      return snapshot;
+    });
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'incomplete', step: 'attempt', reason: 'attempt-save-failed' });
+    expect(await harness.runRepoStore.get(RUN_ID)).toBeNull();
+  });
+
+  it('an unreadable attempt is the typed refusal after completion and on abandon too, with nothing released', async () => {
+    const { harness, request } = await stoppedAfterAttempt(noPlanBrief('wo-unreadable-2'));
+    const { runId, attemptId } = request;
+    const fail = () => vi.spyOn(harness.attemptRepoStore, 'findAttemptById').mockRejectedValueOnce(new Error('example read failure'));
+    const refused = { outcome: 'refused', reason: 'attempt-unreadable' };
+    fail();
+    expect(await harness.useCase.abandonStart({ runId, attemptId, nowIso: LATER })).toEqual(refused);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'started' });
+    fail();
+    expect(await harness.useCase.startLaneRun(request)).toEqual(refused);
+  });
+
   it('reads neither the saved attempt nor the catalogue while halted', async () => {
     const readSeatCatalog = vi.fn(weighted.readSeatCatalog);
     const halt = { read: async () => { throw new Error('example halt read failure'); } } as unknown as ConductorHaltPort;
