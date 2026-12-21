@@ -9,6 +9,7 @@
 
 import type { LaneRunRecord } from './lane-run-records.js';
 import { resolveLaneRunBaseBranch } from './base-branch.js';
+import { parseLegacyTrainQueue } from './legacy-train-queue.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 
 export const MERGE_TRAIN_TITLE_CODE = ' [train]';
@@ -49,9 +50,10 @@ export function isMergeTrainPartnerState(run: LaneRunRecord, state: LaneRunState
   return PARTNER_STATES.has(state) || (state === 'parked' && run.parked !== null && PARTNER_PARKS.has(run.parked.reason));
 }
 
-/** Whether the shell train's queue file (`<pr> <head> <base>` lines) holds a pull request for main. */
+/** Whether the shell train's queue file holds a pull request for main; an unusable file holds none. */
 export function mergeTrainQueueHasPartner(lines: readonly string[]): boolean {
-  return lines.some((line) => /^[1-9][0-9]* [0-9a-f]{40}(?: main)?$/.test(line.trim()));
+  const parsed = parseLegacyTrainQueue(lines.join('\n'));
+  return parsed.ok && parsed.lines.some((line) => line.ok && line.entry.base === TRAIN_BASE);
 }
 
 export function withMergeTrainCode(title: string): string {
