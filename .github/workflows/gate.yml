@@ -144,8 +144,8 @@ jobs:
           key: turbo-tests-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('yarn.lock') }}-${{ github.sha }}
           restore-keys: |
             turbo-tests-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('yarn.lock') }}-
-      - name: yarn install --immutable
-        run: yarn install --immutable
+      - name: yarn install --immutable --mode=skip-build
+        run: yarn install --immutable --mode=skip-build
       # The workspace's own build too: some of its tests read its dist, and one skips without it.
       - name: build the workspace and its dependencies
         run: yarn build --filter=@fleet/${{ matrix.group }}
@@ -312,7 +312,7 @@ jobs:
             result=${pair#*=}
             echo "$job: $result"
             if [ "$result" = "skipped" ] && [ "$DOCS_ONLY" = "true" ] && [ "$CHANGES" = "success" ]; then
-              case "$job" in build-test|tests|shell|e2e) echo "  skipped: documents-only change"; continue ;; esac
+              case "$job" in build-test|tests|shell|e2e) echo "  skipped: documents-only change"; continue ;; *) ;; esac
             fi
             if [ "$result" != "success" ]; then
               status=1

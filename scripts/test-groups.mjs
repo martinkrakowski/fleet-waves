@@ -26,40 +26,57 @@ export const GROUPS = {
 const NODE_TESTS = "scripts/__tests__/";
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 
-/**
- * The problems with a split; empty when it is exact. `all` and each value of `groups` list the
- * test tasks as `{ package, directory }`; `files` are tracked paths; `workflow` is gate.yml's text.
- */
-export function splitProblems({ all, groups, files, workflow }) {
-  const problems = [];
-  if (all.length === 0) problems.push("turbo reports no test task at all");
-  const known = new Set(all.map((task) => task.package));
+// Bytewise order, the same on every host and locale.
+const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const sorted = (names) => [...names].sort(byCodeUnit).join(", ");
+
+function groupProblems(all, groups) {
+  const problems = all.length === 0 ? ["turbo reports no test task at all"] : [];
   const owners = new Map(all.map((task) => [task.package, []]));
   for (const [group, tasks] of Object.entries(groups)) {
     if (tasks.length === 0) problems.push(`group ${group} runs no test task`);
     for (const task of tasks) {
-      if (known.has(task.package)) owners.get(task.package).push(group);
+      const owning = owners.get(task.package);
+      if (owning) owning.push(group);
       else problems.push(`group ${group} runs ${task.package}, which yarn test does not`);
     }
   }
   for (const [name, owning] of owners) {
     if (owning.length !== 1) problems.push(`${name} is in ${owning.length} groups (${owning.join(", ") || "none"})`);
   }
-  for (const file of files) {
-    if (TEST_FILE.test(file) && !file.startsWith(NODE_TESTS) && !all.some((task) => file.startsWith(`${task.directory}/`))) {
-      problems.push(`${file} is in no tested workspace`);
-    }
-  }
-  // gate.yml: `rest` is a plain step, the others are the entries of the one `group: [...]` matrix.
-  const code = workflow.replace(/^\s*#.*$/gm, "");
-  const direct = [...code.matchAll(/test-groups\.mjs run ([\w-]+)/g)].map((match) => match[1]);
-  const matrixSteps = [...code.matchAll(/test-groups\.mjs run \$\{\{ matrix\.group \}\}/g)].length;
-  const matrices = [...code.matchAll(/^\s*group: \[([^\]]*)\]/gm)].map((match) => match[1].split(",").map((entry) => entry.trim()));
-  if (matrixSteps !== 1 || matrices.length !== 1) problems.push("gate.yml must have one test group matrix and one step that runs it");
-  const run = [...direct, ...matrices.flat()].sort();
-  const wanted = Object.keys(groups).sort();
-  if (run.join() !== wanted.join()) problems.push(`gate.yml runs the groups [${run}], expected [${wanted}]`);
   return problems;
+}
+
+function fileProblems(all, files) {
+  const tested = (file) => file.startsWith(NODE_TESTS) || all.some((task) => file.startsWith(`${task.directory}/`));
+  return files.filter((file) => TEST_FILE.test(file) && !tested(file)).map((file) => `${file} is in no tested workspace`);
+}
+
+// `rest` is a plain step; the other groups are the entries of the one `group: [...]` matrix.
+function workflowProblems(groups, workflow) {
+  const lines = workflow.split("\n").map((line) => line.trim());
+  const command = "run: node scripts/test-groups.mjs run ";
+  const steps = lines.filter((line) => line.startsWith(command)).map((line) => line.slice(command.length));
+  const direct = steps.filter((step) => step !== "${{ matrix.group }}");
+  const matrices = lines
+    .filter((line) => line.startsWith("group: [") && line.endsWith("]"))
+    .map((line) => line.slice("group: [".length, -1).split(",").map((entry) => entry.trim()));
+  const problems = [];
+  if (steps.length - direct.length !== 1 || matrices.length !== 1) {
+    problems.push("gate.yml must have one test group matrix and one step that runs it");
+  }
+  const run = sorted([...direct, ...matrices.flat()]);
+  const wanted = sorted(Object.keys(groups));
+  if (run !== wanted) problems.push(`gate.yml runs the groups [${run}], expected [${wanted}]`);
+  return problems;
+}
+
+/**
+ * The problems with a split; empty when it is exact. `all` and each value of `groups` list the
+ * test tasks as `{ package, directory }`; `files` are tracked paths; `workflow` is gate.yml's text.
+ */
+export function splitProblems({ all, groups, files, workflow }) {
+  return [...groupProblems(all, groups), ...fileProblems(all, files), ...workflowProblems(groups, workflow)];
 }
 
 function testTasks(filters) {

@@ -17,7 +17,7 @@ const exact = () => ({
 });
 
 test("an exact split with the real workflow has no problem", () => {
-  assert.deepEqual(Object.keys(exact().groups).sort(), Object.keys(GROUPS).sort());
+  assert.deepEqual(new Set(Object.keys(exact().groups)), new Set(Object.keys(GROUPS)));
   assert.deepEqual(splitProblems(exact()), []);
 });
 
@@ -28,9 +28,9 @@ const broken = {
   "a group running an unknown workspace": [(s) => s.groups.cli.push(task("z")), /z, which yarn test does not/],
   "no test task at all": [(s) => (s.all = []), /no test task at all/],
   "a test file outside every workspace": [(s) => s.files.push("lib/x.test.ts"), /lib\/x\.test\.ts is in no tested workspace/],
-  "a group missing from the matrix": [(s) => (s.workflow = s.workflow.replace("[work-execution, cli]", "[cli]")), /runs the groups \[cli,rest\]/],
+  "a group missing from the matrix": [(s) => (s.workflow = s.workflow.replace("[work-execution, cli]", "[cli]")), /runs the groups \[cli, rest\]/],
   "a group twice in the matrix": [(s) => (s.workflow = s.workflow.replace("[work-execution, cli]", "[work-execution, cli, cli]")), /runs the groups/],
-  "the rest step commented out": [(s) => (s.workflow = s.workflow.replace("run: node scripts/test-groups.mjs run rest", "# run: node scripts/test-groups.mjs run rest").replace("# run:", "\n        # run:")), /runs the groups \[cli,work-execution\]/],
+  "the rest step commented out": [(s) => (s.workflow = s.workflow.replace("run: node scripts/test-groups.mjs run rest", "# run: node scripts/test-groups.mjs run rest")), /runs the groups \[cli, work-execution\]/],
   "the matrix step gone": [(s) => (s.workflow = s.workflow.replace("test-groups.mjs run ${{ matrix.group }}", "true")), /one step that runs it/],
 };
 for (const [name, [breakIt, expected]] of Object.entries(broken)) {
