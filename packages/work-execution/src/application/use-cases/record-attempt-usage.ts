@@ -34,15 +34,16 @@ export interface AttemptUsageRecordingDeps {
   readonly isProxy?: IsProxy;
 }
 
-/** The unavailable usage record stored when the usage read itself throws. */
+/** The unavailable usage record stored when a read throws or answers for another session. */
 function unavailableUsage(
-  attempt: AttemptRecord,
+  sessionId: string | null,
   nowIso: string,
+  reason: string,
 ): AttemptUsageRecord {
   return {
     source: 'unavailable',
     readAtIso: nowIso,
-    sessionId: attempt.sessionId,
+    sessionId,
     steps: null,
     wallSeconds: null,
     runnerMinutes: null,
@@ -54,7 +55,7 @@ function unavailableUsage(
     costUsd: null,
     model: null,
     agent: null,
-    reason: 'usage read failed',
+    reason,
   };
 }
 
@@ -66,6 +67,32 @@ function measuredUsageOf(attempt: AttemptRecord): AttemptUsageRecord | null {
     usage.sessionId === attempt.sessionId
     ? usage
     : null;
+}
+
+/** The journal text of usage that names another session than its attempt's. */
+const OTHER_SESSION = 'usage names another session, not recorded';
+
+/** The read as session `sessionId` may use it: usage that names another session is no answer for this one. */
+export function ownSessionRead(
+  read: ReadUsageResult,
+  sessionId: string | null,
+): ReadUsageResult {
+  return read.usage.sessionId === sessionId
+    ? read
+    : {
+        outcome: 'unavailable',
+        usage: unavailableUsage(sessionId, read.usage.readAtIso, OTHER_SESSION),
+      };
+}
+
+/** The journal text when a read named another session, else `undefined`. */
+export function usageSessionGap(
+  read: ReadUsageResult | undefined,
+  sessionId: string | null,
+): string | undefined {
+  return read === undefined || read.usage.sessionId === sessionId
+    ? undefined
+    : OTHER_SESSION;
 }
 
 /**
@@ -83,14 +110,15 @@ export function attemptUsageToSave(
   if (record.sessionId !== sessionId) {
     return record.usage ?? null;
   }
+  const own = ownSessionRead(read, sessionId);
   const measured = measuredUsageOf(record);
   if (measured === null) {
-    return read.usage;
+    return own.usage;
   }
   const isLater =
-    read.outcome === 'read' &&
-    Date.parse(read.usage.readAtIso) > Date.parse(measured.readAtIso);
-  return isLater ? read.usage : measured;
+    own.outcome === 'read' &&
+    Date.parse(own.usage.readAtIso) > Date.parse(measured.readAtIso);
+  return isLater ? own.usage : measured;
 }
 
 /**
@@ -108,7 +136,7 @@ export async function readAttemptUsageBestEffort(
   try {
     return await usage.readUsage({ attempt });
   } catch {
-    return { outcome: 'unavailable', usage: unavailableUsage(attempt, nowIso) };
+    return { outcome: 'unavailable', usage: unavailableUsage(attempt.sessionId, nowIso, 'usage read failed') };
   }
 }
 
@@ -160,12 +188,17 @@ async function appendSpendLedgerBestEffort(
 /**
  * Append the usage log and spend ledger rows of one attempt record. Returns
  * the journal text of a spend-ledger gap, or `undefined` when there is none.
+ * A record holding another session's usage gets no row.
  */
 export async function appendAttemptUsageRowsBestEffort(
   attempt: AttemptRecord,
   nowIso: string,
   deps: AttemptUsageRecordingDeps,
 ): Promise<string | undefined> {
+  const usage = attempt.usage ?? null;
+  if (usage !== null && usage.sessionId !== attempt.sessionId) {
+    return OTHER_SESSION;
+  }
   await appendUsageLogBestEffort(attempt, nowIso, deps.usageLog);
   return appendSpendLedgerBestEffort(attempt, nowIso, deps);
 }
@@ -224,7 +257,8 @@ async function saveAttemptUsage(
  * rows of the record as saved. Only when the store took no save, so that no
  * saved record holds the usage, are the rows built from the read itself: the
  * spend is then counted once and the gap named. An attempt that moved to
- * another session gets no rows here; they belong to that session. Never throws. Returns the attempt as recorded, and the journal text of
+ * another session gets no rows here; they belong to that session.
+ * Never throws. Returns the attempt as recorded, and the journal text of
  * whatever could not be recorded.
  */
 export async function recordAttemptUsageBestEffort({
@@ -265,7 +299,8 @@ export async function recordAttemptUsageBestEffort({
     ? await appendAttemptUsageRowsBestEffort(record, nowIso, deps)
     : undefined;
   const saveGap = isSaved ? undefined : 'usage not saved on the attempt record';
-  const gaps = [rowGap, saveGap].filter((gap) => gap !== undefined);
+  const sessionGap = usageSessionGap(read, attempt.sessionId);
+  const gaps = [rowGap, sessionGap, saveGap].filter((gap) => gap !== undefined);
   return {
     attempt: isSaved ? saved : attempt,
     gap: gaps.length > 0 ? gaps.join('; ') : undefined,

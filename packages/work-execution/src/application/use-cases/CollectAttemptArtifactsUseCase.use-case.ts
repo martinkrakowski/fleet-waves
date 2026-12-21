@@ -35,6 +35,7 @@ import {
   attemptUsageToSave,
   readAttemptUsageBestEffort,
   recordAttemptUsageBestEffort,
+  usageSessionGap,
 } from './record-attempt-usage.js';
 import { terminateAttemptProcessTree } from './StopAttemptUseCase.use-case.js';
 
@@ -294,7 +295,8 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     // changes or fails collection. A spend-ledger gap is never dropped
     // silently: the collect journal entry names it so a later cap check cannot
     // read an apparently valid but understated month without anyone knowing.
-    const gap = await appendAttemptUsageRowsBestEffort(savedAttempt, nowIso, this.deps);
+    const rowGap = await appendAttemptUsageRowsBestEffort(savedAttempt, nowIso, this.deps);
+    const gaps = [...new Set([rowGap, usageSessionGap(usageResult, attempt.sessionId)])].filter((gap) => gap !== undefined);
     const usageDetail = usageDetailOf(usageResult === undefined ? undefined : savedAttempt.usage, outcome);
     await appendJournalEntry(this.deps.journal, {
       attemptId: attempt.id,
@@ -304,7 +306,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       recordedAtIso: nowIso,
       status: 'completed',
       sessionId: request.completionReceipt.sessionId,
-      detail: usageDetail + (gap !== undefined ? `; ${gap}` : ''),
+      detail: [usageDetail, ...gaps].join('; '),
     });
     return { outcome: 'collected', artifacts };
   }

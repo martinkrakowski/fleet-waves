@@ -1023,6 +1023,32 @@ describe('usage after a revision conflict', () => {
     expect(result.spendRow?.costUsd ?? 0.5).toBe(0.5);
   });
 
+  it.each(PATHS)('a %s never records usage that names another session, and journals it', async (path) => {
+    const foreign: ReadUsageResult = { outcome: 'read', usage: { ...dearer(LATER), sessionId: 'session-2' } };
+    const kept = await race(path, { usage: meteredUsage() }, foreign);
+    expect(kept.stored.usage).toEqual(meteredUsage());
+    expect(kept.spendRow?.costUsd).toBe(0.02);
+    expect(kept.detail).toContain('usage names another session, not recorded');
+    const none = await race(path, {}, foreign);
+    expect(none.stored.usage).toMatchObject({ source: 'unavailable', sessionId: 'session-1', costUsd: null });
+    expect(none.spendRow).toBeUndefined();
+    expect(none.detail).toContain('usage names another session, not recorded');
+  });
+
+  it('writes no row from stored usage of another session', async () => {
+    const usageLog = new UsageLogFake();
+    const spendLedger = new SpendLedgerFake();
+    const stored = attempt({ state: 'cancelled', usage: meteredUsage({ sessionId: 'session-0' }) });
+    const result = await recordAttemptUsageBestEffort({
+      attempt: stored,
+      nowIso: NOW_ISO,
+      attemptRepo: attemptRepo(stored),
+      deps: { usageLog, spendLedger, isProxy: types.isProxy },
+    });
+    expect(result.gap).toBe('usage names another session, not recorded');
+    expect([usageLog.rows, spendLedger.rows]).toEqual([[], []]);
+  });
+
   it('keeps trying while other writers move the record, then names the gap', async () => {
     for (const [conflicts, saves] of [[2, true], [3, false]] as const) {
       const base = attemptRepo(attempt({ state: 'cancelled' }));
