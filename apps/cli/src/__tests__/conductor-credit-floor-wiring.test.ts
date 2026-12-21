@@ -86,6 +86,15 @@ describe('conductor credit-floor configuration', () => {
     expect(option).toMatchObject({ configError: true });
   });
 
+  it.each(['?version=1', '#part', '?', '#'])('fails closed when the key-proxy URL carries %s', (suffix) => {
+    const option = buildCreditFloorOption({
+      FLEET_CREDIT_FLOOR_USD: '10',
+      FLEET_REVIEW_API_BASE_URL: `https://credit-proxy.example.invalid/base${suffix}`,
+    });
+
+    expect(option).toMatchObject({ configError: true });
+  });
+
   it('keeps the proxy URL and its secret path out of the attention output', async () => {
     vi.stubEnv('FLEET_CREDIT_FLOOR_USD', '10');
     vi.stubEnv('FLEET_REVIEW_API_BASE_URL', BASE_URL);

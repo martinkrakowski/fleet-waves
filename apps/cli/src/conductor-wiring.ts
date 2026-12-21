@@ -76,14 +76,15 @@ export function parseCreditFloorUsd(raw: string): number | null {
   return minUsd > 0 && minUsd <= CREDIT_FLOOR_MAX_USD ? minUsd : null;
 }
 
-/** True for an HTTP(S) proxy URL without embedded credentials. */
+/** True for an HTTP(S) proxy URL without user information, a query or a fragment. */
 function isSafeCreditProxyUrl(baseUrl: string): boolean {
   try {
     const parsed = new URL(baseUrl);
     return (
       (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
       parsed.username === '' &&
-      parsed.password === ''
+      parsed.password === '' &&
+      !/[?#]/.test(baseUrl)
     );
   } catch {
     return false;
