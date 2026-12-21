@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
-import type { PrepareFixAttemptResult } from '../../ports/in/PrepareFixAttemptPort.in-port.js';
 import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
 import type { PrepareFixAttemptDependencies } from '../PrepareFixAttemptUseCase.use-case.js';
 
@@ -182,40 +181,142 @@ describe('PrepareFixAttemptUseCase unit-wide fix cap', () => {
     expect(attemptRepo.saveCalls()).toBe(0);
   });
 
-  it('serializes concurrent preparations across two use-case instances so only one passes the fix cap', async () => {
+  it('allows a third fix attempt when the unit holds two across two work orders', async () => {
     const current = workOrder();
-    const rerun = workOrder({ id: 'work-order-2', revision: 1 });
+    const rerun = workOrder({ id: 'work-order-2' });
     const attemptRepo = makeAttemptRepo([
-      attempt({ seatPlan: SEAT_PLAN }),
-      attempt({ id: 'attempt-initial-2', workOrderId: rerun.id, seatPlan: SEAT_PLAN }),
+      attempt(),
       fixAttempt('fix-1', WORK_ORDER_ID, { fixNumber: 1 }),
       fixAttempt('fix-2', rerun.id, { fixNumber: 1 }),
     ]);
-    const workOrderRepo = {
-      async findWorkOrderById(id: string) {
-        return id === WORK_ORDER_ID ? current : id === rerun.id ? rerun : null;
-      },
-      async listWorkOrdersByProject() {
-        return [current, rerun];
+    const workOrderRepo = makeWorkOrderRepo({ current, listed: [current, rerun] });
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
+
+    const result = await useCase.prepareFixAttempt(request());
+
+    expect(result.outcome).toBe('prepared');
+    expect(attemptRepo.saveCalls()).toBe(1);
+  });
+
+  it.each([
+    [2, 'prepared', undefined],
+    [3, 'refused', 'unit-fix-cap-reached'],
+  ])('reads a project of 3000 work orders: %i unit fixes gives %s', async (fixes, outcome, reason) => {
+    const current = workOrder();
+    const others = Array.from({ length: 2_999 }, (_, index) =>
+      workOrder({ id: `other-${index}`, laneId: `other-lane-${index}` }),
+    );
+    const attemptRepo = makeAttemptRepo([
+      attempt(),
+      ...Array.from({ length: fixes }, (_, index) => fixAttempt(`fix-${index}`, WORK_ORDER_ID)),
+    ]);
+    const workOrderRepo = makeWorkOrderRepo({ current, listed: [...others, current] });
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
+
+    const result = await useCase.prepareFixAttempt(request());
+
+    expect(result.outcome).toBe(outcome);
+    expect('reason' in result ? result.reason : undefined).toBe(reason);
+  });
+
+  it('refuses a unit of more than 512 work orders without reading the attempts of the other work orders', async () => {
+    const listed = Array.from({ length: 513 }, (_, index) => workOrder({ id: `work-order-${index + 1}` }));
+    const attemptRepo = makeAttemptRepo([attempt()]);
+    const listedIds: string[] = [];
+    const counted = {
+      ...attemptRepo,
+      async listAttemptsByWorkOrder(id: string) {
+        listedIds.push(id);
+        return attemptRepo.listAttemptsByWorkOrder(id);
       },
     };
-    const useCaseA = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
-    const useCaseB = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
+    const workOrderRepo = makeWorkOrderRepo({ current: listed[0], listed });
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo: counted, workOrderRepo, isProxy: types.isProxy });
 
-    const results = await Promise.all([
-      useCaseA.prepareFixAttempt(request({ fixAttemptId: 'attempt-fix-1' })),
-      useCaseB.prepareFixAttempt(
-        request({ fixAttemptId: 'attempt-fix-2', workOrderId: rerun.id, priorAttemptId: 'attempt-initial-2' }),
-      ),
+    const result = await useCase.prepareFixAttempt(request());
+
+    expect(result).toEqual({ outcome: 'refused', reason: 'unit-fix-cap-unreadable' });
+    // The sibling check reads the current work order once.
+    expect(listedIds).toEqual([WORK_ORDER_ID]);
+  });
+
+  it('counts the current work order when the project list omits it', async () => {
+    const attemptRepo = makeAttemptRepo([
+      attempt(),
+      ...[1, 2, 3].map((n) => fixAttempt(`fix-${n}`, WORK_ORDER_ID, { fixNumber: n })),
     ]);
-    const refusals = results.filter(
-      (result): result is Extract<PrepareFixAttemptResult, { outcome: 'refused' }> => result.outcome === 'refused',
-    );
+    const workOrderRepo = makeWorkOrderRepo({ current: workOrder(), listed: [] });
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
 
-    expect(results.map((result) => result.outcome).sort()).toEqual(['prepared', 'refused']);
-    expect(refusals).toHaveLength(1);
-    expect(refusals[0]?.reason).toBe('unit-fix-cap-reached');
-    expect(attemptRepo.saveCalls()).toBe(1);
+    const result = await useCase.prepareFixAttempt(request());
+
+    expect(result).toEqual({ outcome: 'refused', reason: 'unit-fix-cap-reached' });
+  });
+
+  it('counts a work order whose record carries a field this version does not know', async () => {
+    const current = { ...workOrder(), addedLater: 'value' };
+    const attemptRepo = makeAttemptRepo([attempt()]);
+    const workOrderRepo = makeWorkOrderRepo({ current, listed: [current] });
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
+
+    const result = await useCase.prepareFixAttempt(request());
+
+    expect(result.outcome).toBe('prepared');
+  });
+
+  it('fails closed with unit-fix-cap-unreadable when the store answers a different work order', async () => {
+    const attemptRepo = makeAttemptRepo([attempt()]);
+    const workOrderRepo = makeWorkOrderRepo({ current: workOrder({ id: 'work-order-2' }), listed: [] });
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
+
+    const result = await useCase.prepareFixAttempt(request());
+
+    expect(result).toEqual({ outcome: 'refused', reason: 'unit-fix-cap-unreadable' });
+    expect(attemptRepo.saveCalls()).toBe(0);
+  });
+
+  it.each([
+    ['null', null],
+    ['a number', 7],
+    ['a record without a lane', { id: 'work-order-2', projectId: PROJECT_ID }],
+  ])('fails closed with unit-fix-cap-unreadable when the project list holds %s', async (_label, entry) => {
+    const current = workOrder();
+    const attemptRepo = makeAttemptRepo([attempt()]);
+    const workOrderRepo = makeWorkOrderRepo({ current, listed: [current, entry] });
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
+
+    const result = await useCase.prepareFixAttempt(request());
+
+    expect(result).toEqual({ outcome: 'refused', reason: 'unit-fix-cap-unreadable' });
+    expect(attemptRepo.saveCalls()).toBe(0);
+  });
+
+  it('fails closed with unit-fix-cap-unreadable for a stored attempt of an unknown kind', async () => {
+    const current = workOrder();
+    const unknown = attempt({ id: 'attempt-other', kind: 'other' as AttemptRecord['kind'] });
+    const attemptRepo = makeAttemptRepo([attempt(), unknown]);
+    const workOrderRepo = makeWorkOrderRepo({ current, listed: [current] });
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
+
+    const result = await useCase.prepareFixAttempt(request());
+
+    expect(result).toEqual({ outcome: 'refused', reason: 'unit-fix-cap-unreadable' });
+    expect(attemptRepo.saveCalls()).toBe(0);
+  });
+
+  it('answers a repeated request for a saved fix attempt as existing when the unit is at its cap', async () => {
+    const current = workOrder();
+    const attemptRepo = makeAttemptRepo([
+      attempt(),
+      ...['fix-1', 'fix-2', 'attempt-fix-1'].map((id) => fixAttempt(id, WORK_ORDER_ID)),
+    ]);
+    const workOrderRepo = makeWorkOrderRepo({ current, listed: [current] });
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
+
+    const result = await useCase.prepareFixAttempt(request());
+
+    expect(result).toEqual({ outcome: 'refused', reason: 'Fix attempt id already exists: attempt-fix-1' });
+    expect(attemptRepo.saveCalls()).toBe(0);
   });
 
   it('refuses a prior escalation attempt on the same seat across work orders', async () => {
@@ -266,6 +367,19 @@ describe('PrepareFixAttemptUseCase unit-wide fix cap', () => {
     const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
 
     const result = await useCase.prepareFixAttempt(request({ escalationSeatId: ESCALATION_SEAT_ID }));
+
+    expect(result).toEqual({ outcome: 'refused', reason: 'unit-fix-cap-unreadable' });
+    expect(attemptRepo.saveCalls()).toBe(0);
+  });
+
+  it.each([['a blank', ' '], ['a non-string', 7]])('refuses a historical fix with %s seat id as unit-fix-cap-unreadable', async (_label, seatId) => {
+    const current = workOrder();
+    const historicalFix = fixAttempt('fix-1', current.id, { seatId: seatId as string });
+    const attemptRepo = makeAttemptRepo([attempt(), historicalFix]);
+    const workOrderRepo = makeWorkOrderRepo({ current, listed: [current] });
+    const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
+
+    const result = await useCase.prepareFixAttempt(request());
 
     expect(result).toEqual({ outcome: 'refused', reason: 'unit-fix-cap-unreadable' });
     expect(attemptRepo.saveCalls()).toBe(0);
@@ -398,7 +512,7 @@ describe('PrepareFixAttemptUseCase unit-wide fix cap', () => {
 
   it('fails closed with unit-fix-cap-unreadable for an incomplete work-order record', async () => {
     const attemptRepo = makeAttemptRepo([attempt()]);
-    const malformed = { id: WORK_ORDER_ID, projectId: PROJECT_ID, laneId: LANE_ID };
+    const malformed = { id: WORK_ORDER_ID, projectId: PROJECT_ID };
     const workOrderRepo = makeWorkOrderRepo({ current: malformed, listed: [malformed] });
     const useCase = new PrepareFixAttemptUseCase({ attemptRepo, workOrderRepo, isProxy: types.isProxy });
 

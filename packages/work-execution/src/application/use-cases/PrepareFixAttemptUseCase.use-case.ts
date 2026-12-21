@@ -10,8 +10,7 @@
  * refuses.
  */
 
-import type { AttemptRecord, WorkOrderRecord } from '../../domain/execution-records.js';
-import { WorkOrder } from '../../domain/entities/WorkOrder.js';
+import type { AttemptRecord } from '../../domain/execution-records.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
 import { FREE_SEATS_NOT_ALLOWED_REASON, historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
@@ -32,15 +31,10 @@ import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-por
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
-import { readBoundedDenseArray, readPlainRecordWithOptionalKeys } from '../../domain/plain-record-reads.js';
+import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
-import {
-  evaluateUnitFixCap,
-  type UnitFixCapDecision,
-  type UnitFixCapInput,
-  type UnitFixCapWorkOrder,
-} from '../../domain/unit-fix-cap.js';
+import { evaluateUnitFixCap, type UnitFixCapAttempt, type UnitFixCapWorkOrder } from '../../domain/unit-fix-cap.js';
 import { call as callWithDeadline, recreateReleasedWorktree } from './resume-recreate-worktree.js';
 import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
 
@@ -248,319 +242,119 @@ function isNonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-interface UnitWorkOrderFact {
+/** Work orders one unit may hold; more than this refuses before any attempt list is read. */
+const UNIT_WORK_ORDER_LIMIT = 512;
+
+/** Bounds for whole store lists: a project holds thousands of work orders, so the unit bound does not apply here. */
+const STORE_LIST_LIMITS = Object.freeze({ maxArrayLength: 100_000, maxNodes: 5_000_000, maxStringLength: 1_000_000 });
+
+/** A store answer that is not what its port promises; the caller answers `unit-fix-cap-unreadable`. */
+class UnreadableUnitError extends Error {}
+
+function readStoreRecord(raw: unknown): Readonly<Record<string, unknown>> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new UnreadableUnitError();
+  }
+  return raw as Record<string, unknown>;
+}
+
+function readStoreList(raw: unknown, isProxy: IsProxy): readonly Readonly<Record<string, unknown>>[] {
+  const snapshot = snapshotPlainData(raw, isProxy, STORE_LIST_LIMITS);
+  if (!snapshot.ok || !Array.isArray(snapshot.value)) {
+    throw new UnreadableUnitError();
+  }
+  return snapshot.value.map(readStoreRecord);
+}
+
+/** The three identity fields the cap reads; the store owns the rest of the record's validation. */
+function readUnitIdentity(record: Readonly<Record<string, unknown>>): {
   readonly id: string;
   readonly projectId: string;
   readonly laneId: string;
+} {
+  const { id, projectId, laneId } = record;
+  if (!isNonEmpty(id) || !isNonEmpty(projectId) || !isNonEmpty(laneId)) {
+    throw new UnreadableUnitError();
+  }
+  return { id, projectId, laneId };
 }
 
-interface UnitAttemptFact {
-  readonly kind: 'initial' | 'fix';
-  readonly seatId: string | null;
+/**
+ * A stored fix attempt must name its seat: counted as seatless, it would let a later request for the
+ * same escalation seat pass the unit escalation cap.
+ */
+function readUnitAttempt(record: Readonly<Record<string, unknown>>): UnitFixCapAttempt {
+  if (record.kind === 'initial') {
+    return { kind: 'initial' };
+  }
+  const seatId = record.kind === 'fix' ? readStoreRecord(record.seatSelection).seatId : undefined;
+  if (!isNonEmpty(seatId)) {
+    throw new UnreadableUnitError();
+  }
+  return { kind: 'fix', seatSelection: { seatId } };
 }
 
-interface UnitCapDependencies {
-  readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById' | 'listWorkOrdersByProject'>;
-  readonly attemptRepo: AttemptRepositoryPort;
-  readonly maxFixAttemptsPerUnit?: number;
-  readonly maxEscalationAttemptsPerUnit?: number;
-  readonly isProxy: IsProxy;
-}
-
-type UnitCapEvaluation =
-  | { readonly ok: true; readonly decision: UnitFixCapDecision }
-  | { readonly ok: false };
-
-const UNIT_WORK_ORDER_LIMIT = 512;
-const UNIT_ATTEMPT_LIMIT = 256;
-
-const WORK_ORDER_REQUIRED_KEYS: readonly string[] = [
-  'id',
-  'projectId',
-  'taskId',
-  'laneId',
-  'repository',
-  'baseCommit',
-  'ownedPaths',
-  'policyRevision',
-  'prerequisiteWorkOrderIds',
-  'state',
-  'revision',
-  'createdAtIso',
-  'updatedAtIso',
-];
-
-const WORK_ORDER_OPTIONAL_KEYS: readonly string[] = [
-  'taskId',
-  'repository',
-  'baseCommit',
-  'ownedPaths',
-  'policyRevision',
-  'risk',
-  'prerequisiteWorkOrderIds',
-  'state',
-  'revision',
-  'createdAtIso',
-  'updatedAtIso',
-  'planRef',
-  'supersedesWorkOrderId',
-  'baseBranch',
-  'pullRequestTitle',
-  'expiredAtIso',
-  'mergeEvidence',
-];
-
-const SEAT_SELECTION_OPTIONAL_KEYS: readonly string[] = [
-  'role',
-  'seatIndex',
-  'model',
-  'tool',
-  'variant',
-  'agent',
-  'ticket',
-  'availableCount',
-];
-
-const WORK_ORDER_SNAPSHOT_LIMITS = Object.freeze({
-  maxDepth: 8,
-  maxKeys: 64,
-  maxArrayLength: 10_000,
-  maxNodes: 100_000,
-});
-
-const ATTEMPT_SNAPSHOT_LIMITS = Object.freeze({
-  maxDepth: 12,
-  maxKeys: 64,
-  maxArrayLength: 10_000,
-  maxNodes: 500_000,
-});
-
-const REPOSITORY_LIST_SNAPSHOT_LIMITS = Object.freeze({
-  maxDepth: 12,
-  maxKeys: 64,
-  maxArrayLength: UNIT_WORK_ORDER_LIMIT,
-  maxNodes: 600_000,
-});
-
-function readBoundedSnapshotArray(
-  raw: unknown,
-  isProxy: IsProxy,
-  cap: number,
-): readonly unknown[] | null {
-  const snapshot = snapshotPlainData(raw, isProxy, REPOSITORY_LIST_SNAPSHOT_LIMITS);
-  if (!snapshot.ok) {
-    return null;
-  }
-  const bounded = readBoundedDenseArray(snapshot.value, cap);
-  return bounded === null ? null : bounded.array;
-}
-
-function isValidUnitWorkOrder(record: Readonly<Record<string, unknown>>): boolean {
-  const stringFields = [
-    record.id,
-    record.projectId,
-    record.taskId,
-    record.laneId,
-    record.repository,
-    record.baseCommit,
-    record.policyRevision,
-    record.createdAtIso,
-    record.updatedAtIso,
-  ];
-  if (!stringFields.every(isNonEmpty)) {
-    return false;
-  }
-  if (
-    !Array.isArray(record.ownedPaths) ||
-    record.ownedPaths.length === 0 ||
-    !record.ownedPaths.every(isNonEmpty)
-  ) {
-    return false;
-  }
-  if (!Array.isArray(record.prerequisiteWorkOrderIds) || !record.prerequisiteWorkOrderIds.every(isNonEmpty)) {
-    return false;
-  }
-  if (!Number.isSafeInteger(record.revision) || (record.revision as number) < 0) {
-    return false;
-  }
-  try {
-    WorkOrder.fromRecord(record as unknown as WorkOrderRecord);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function readUnitWorkOrder(raw: unknown, isProxy: IsProxy): UnitWorkOrderFact | null {
-  try {
-    const snapshot = snapshotPlainData(raw, isProxy, WORK_ORDER_SNAPSHOT_LIMITS);
-    if (!snapshot.ok) {
-      return null;
-    }
-    const record = readPlainRecordWithOptionalKeys(
-      snapshot.value,
-      WORK_ORDER_REQUIRED_KEYS,
-      WORK_ORDER_OPTIONAL_KEYS,
-    );
-    if (record === null || !isValidUnitWorkOrder(record)) {
-      return null;
-    }
-    return {
-      id: record.id as string,
-      projectId: record.projectId as string,
-      laneId: record.laneId as string,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function readUnitAttempt(raw: unknown, isProxy: IsProxy): UnitAttemptFact | null {
-  try {
-    const snapshot = snapshotPlainData(raw, isProxy, ATTEMPT_SNAPSHOT_LIMITS);
-    if (!snapshot.ok) {
-      return null;
-    }
-    const record = snapshot.value as Record<string, unknown>;
-    const kind = record.kind;
-    if (kind !== 'initial' && kind !== 'fix') {
-      return null;
-    }
-    if (kind === 'initial') {
-      return { kind, seatId: null };
-    }
-    const rawSelection = record.seatSelection;
-    // A historical fix attempt must carry a readable seat selection: accepting a
-    // missing or null one would count it as seatless and let a later request for
-    // the same escalation seat slip past the unit escalation cap.
-    if (rawSelection === undefined || rawSelection === null) {
-      return null;
-    }
-    const selection = readPlainRecordWithOptionalKeys(
-      rawSelection,
-      ['seatId'],
-      SEAT_SELECTION_OPTIONAL_KEYS,
-    );
-    if (selection === null || !isNonEmpty(selection.seatId)) {
-      return null;
-    }
-    return { kind, seatId: selection.seatId };
-  } catch {
-    return null;
-  }
-}
-
-async function readUnitAttemptList(
-  attemptRepo: AttemptRepositoryPort,
+/** Every work order sharing the current one's project and lane, with its attempts; null when the current one is absent. */
+async function readUnit(
+  deps: PrepareFixAttemptUnitCapDependencies,
   workOrderId: string,
-  isProxy: IsProxy,
-): Promise<readonly UnitAttemptFact[] | null> {
-  let listed: unknown;
-  try {
-    listed = await attemptRepo.listAttemptsByWorkOrder(workOrderId);
-  } catch {
-    return null;
-  }
-  const values = readBoundedSnapshotArray(listed, isProxy, UNIT_ATTEMPT_LIMIT);
-  if (values === null) {
-    return null;
-  }
-  const attempts: UnitAttemptFact[] = [];
-  for (const value of values) {
-    const attempt = readUnitAttempt(value, isProxy);
-    if (attempt === null) {
-      return null;
-    }
-    attempts.push(attempt);
-  }
-  return attempts;
-}
-
-async function readUnitWorkOrders(
-  deps: UnitCapDependencies,
-  current: UnitWorkOrderFact,
-): Promise<readonly UnitWorkOrderFact[] | null> {
-  let listed: unknown;
-  try {
-    listed = await deps.workOrderRepo.listWorkOrdersByProject(current.projectId);
-  } catch {
-    return null;
-  }
-  const values = readBoundedSnapshotArray(listed, deps.isProxy, UNIT_WORK_ORDER_LIMIT);
-  if (values === null) {
-    return null;
-  }
-  const byId = new Map<string, UnitWorkOrderFact>([[current.id, current]]);
-  for (const value of values) {
-    const workOrder = readUnitWorkOrder(value, deps.isProxy);
-    if (workOrder === null) {
-      return null;
-    }
-    const existing = byId.get(workOrder.id);
-    if (existing !== undefined) {
-      if (existing.projectId !== workOrder.projectId || existing.laneId !== workOrder.laneId) {
-        return null;
-      }
-      continue;
-    }
-    byId.set(workOrder.id, workOrder);
-  }
-  const unit = [...byId.values()].filter(
-    (workOrder) => workOrder.projectId === current.projectId && workOrder.laneId === current.laneId,
-  );
-  return unit.length <= UNIT_WORK_ORDER_LIMIT ? unit : null;
-}
-
-async function readUnitWorkOrderAttempts(
-  deps: UnitCapDependencies,
-  workOrders: readonly UnitWorkOrderFact[],
 ): Promise<readonly UnitFixCapWorkOrder[] | null> {
-  const attemptsByWorkOrder: UnitFixCapWorkOrder[] = [];
-  for (const workOrder of workOrders) {
-    const attempts = await readUnitAttemptList(
-      deps.attemptRepo,
-      workOrder.id,
-      deps.isProxy,
-    );
-    if (attempts === null) {
-      return null;
-    }
-    attemptsByWorkOrder.push({
-      workOrderId: workOrder.id,
-      attempts: attempts.map((attempt) =>
-        attempt.seatId === null
-          ? { kind: attempt.kind }
-          : { kind: attempt.kind, seatSelection: { seatId: attempt.seatId } },
-      ),
-    });
+  const found: unknown = await deps.workOrderRepo.findWorkOrderById(workOrderId);
+  if (found === null) {
+    return null;
   }
-  return attemptsByWorkOrder;
+  const current = readStoreList([found], deps.isProxy).map(readUnitIdentity)[0]!;
+  if (current.id !== workOrderId) {
+    throw new UnreadableUnitError();
+  }
+  const listed = readStoreList(await deps.workOrderRepo.listWorkOrdersByProject(current.projectId), deps.isProxy);
+  const ids = new Set([current.id]);
+  for (const order of listed.map(readUnitIdentity)) {
+    if (order.projectId === current.projectId && order.laneId === current.laneId) {
+      ids.add(order.id);
+    }
+  }
+  if (ids.size > UNIT_WORK_ORDER_LIMIT) {
+    throw new UnreadableUnitError();
+  }
+  const unit: UnitFixCapWorkOrder[] = [];
+  for (const id of ids) {
+    const attempts = readStoreList(await deps.attemptRepo.listAttemptsByWorkOrder(id), deps.isProxy);
+    unit.push({ workOrderId: id, attempts: attempts.map(readUnitAttempt) });
+  }
+  return unit;
 }
 
-async function evaluateUnitCap(
-  deps: UnitCapDependencies,
-  current: UnitWorkOrderFact,
-  escalationSeatId: string | undefined,
-): Promise<UnitCapEvaluation> {
-  const workOrders = await readUnitWorkOrders(deps, current);
+/**
+ * The unit-cap refusal, or null when the unit may take another fix attempt. Any read failure or malformed
+ * record refuses. The count and the later save are not one transaction: like the sibling check below, this
+ * relies on the single conductor writer, and admission holds back a second run whose owned paths overlap.
+ */
+async function unitFixCapRefusal(
+  deps: PrepareFixAttemptUnitCapDependencies,
+  request: PrepareFixAttemptRequest,
+): Promise<string | null> {
+  let workOrders: readonly UnitFixCapWorkOrder[] | null;
+  try {
+    workOrders = await readUnit(deps, request.workOrderId);
+  } catch {
+    return 'unit-fix-cap-unreadable';
+  }
   if (workOrders === null) {
-    return { ok: false };
+    return 'unit-fix-cap-no-work-order';
   }
-  const workOrderAttempts = await readUnitWorkOrderAttempts(deps, workOrders);
-  if (workOrderAttempts === null) {
-    return { ok: false };
-  }
-  const input: UnitFixCapInput = {
-    workOrders: workOrderAttempts,
-    ...(deps.maxFixAttemptsPerUnit !== undefined
-      ? { maxFixAttemptsPerUnit: deps.maxFixAttemptsPerUnit }
-      : {}),
-    ...(deps.maxEscalationAttemptsPerUnit !== undefined
-      ? { maxEscalationAttemptsPerUnit: deps.maxEscalationAttemptsPerUnit }
-      : {}),
-    ...(escalationSeatId !== undefined ? { escalationSeatId } : {}),
-  };
-  return { ok: true, decision: evaluateUnitFixCap(input, deps.isProxy) };
+  const { maxFixAttemptsPerUnit, maxEscalationAttemptsPerUnit } = deps;
+  const decision = evaluateUnitFixCap(
+    {
+      workOrders,
+      ...(maxFixAttemptsPerUnit === undefined ? {} : { maxFixAttemptsPerUnit }),
+      ...(maxEscalationAttemptsPerUnit === undefined ? {} : { maxEscalationAttemptsPerUnit }),
+      // A blank or non-string seat is refused by the seat selection itself.
+      ...(isNonEmpty(request.escalationSeatId) ? { escalationSeatId: request.escalationSeatId.trim() } : {}),
+    },
+    deps.isProxy,
+  );
+  return decision.allowed ? null : decision.reason;
 }
 
 /** Oldest first; ties keep repository order. */
@@ -568,96 +362,10 @@ function byCreatedAt(left: AttemptRecord, right: AttemptRecord): number {
   return left.createdAtIso.localeCompare(right.createdAtIso);
 }
 
-// Cross-process atomicity is guaranteed by the conductor's single-writer lock (conductor.lock / driver lease) because the application layer has no lock port, so any future multi-writer deployment must enforce the cap inside the repository adapter transaction.
-const PREPARATION_CHAINS = new WeakMap<object, Promise<unknown>>();
-
-/** WeakMap keys must be objects or functions; other values get no shared chain. */
-function preparationKey(attemptRepo: unknown): object | null {
-  if (attemptRepo === null) {
-    return null;
-  }
-  const kind = typeof attemptRepo;
-  return kind === 'object' || kind === 'function' ? (attemptRepo as object) : null;
-}
-
 export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
   constructor(private readonly deps?: PrepareFixAttemptDependencies) {}
 
-  /** The unit-cap refusal, or null when the cap is not wired or the unit may continue. */
-  private async unitFixCapRefusal(request: PrepareFixAttemptRequest): Promise<PrepareFixAttemptResult | null> {
-    const deps = this.deps;
-    const workOrderRepo = deps?.workOrderRepo;
-    if (deps === undefined || workOrderRepo === undefined) {
-      return null;
-    }
-    const isProxy = deps.isProxy;
-    if (typeof isProxy !== 'function') {
-      return { outcome: 'refused', reason: 'unit-fix-cap-unreadable' };
-    }
-    let found: unknown;
-    try {
-      found = await workOrderRepo.findWorkOrderById(request.workOrderId);
-    } catch {
-      return { outcome: 'refused', reason: 'unit-fix-cap-unreadable' };
-    }
-    if (found === null) {
-      return { outcome: 'refused', reason: 'unit-fix-cap-no-work-order' };
-    }
-    const current = readUnitWorkOrder(found, isProxy);
-    if (current === null || current.id !== request.workOrderId) {
-      return { outcome: 'refused', reason: 'unit-fix-cap-unreadable' };
-    }
-    const escalationSeatId = isNonEmpty(request.escalationSeatId)
-      ? request.escalationSeatId.trim()
-      : undefined;
-    const evaluation = await evaluateUnitCap(
-      {
-        workOrderRepo,
-        attemptRepo: deps.attemptRepo,
-        ...(deps.maxFixAttemptsPerUnit !== undefined
-          ? { maxFixAttemptsPerUnit: deps.maxFixAttemptsPerUnit }
-          : {}),
-        ...(deps.maxEscalationAttemptsPerUnit !== undefined
-          ? { maxEscalationAttemptsPerUnit: deps.maxEscalationAttemptsPerUnit }
-          : {}),
-        isProxy,
-      },
-      current,
-      escalationSeatId,
-    );
-    if (!evaluation.ok) {
-      return { outcome: 'refused', reason: 'unit-fix-cap-unreadable' };
-    }
-    if (!evaluation.decision.allowed) {
-      return { outcome: 'refused', reason: evaluation.decision.reason };
-    }
-    return null;
-  }
-
   async prepareFixAttempt(request: PrepareFixAttemptRequest): Promise<PrepareFixAttemptResult> {
-    // CAP-1A: with the unit-cap store wired, concurrent preparations sharing an attempt
-    // repository run one at a time — the second reads the first's saved attempt and is
-    // refused instead of both passing the cap. The chain is keyed by the repository so
-    // separate use-case instances serialize too; the legacy path is unchanged.
-    if (this.deps?.workOrderRepo === undefined) {
-      return this.prepareRequest(request);
-    }
-    const key = preparationKey(this.deps.attemptRepo);
-    if (key === null) {
-      return this.prepareRequest(request);
-    }
-    const previous = PREPARATION_CHAINS.get(key) ?? Promise.resolve();
-    const prepared = previous.then(() => this.prepareRequest(request));
-    // The chain itself never rejects: a failed preparation is reported to its
-    // own caller only.
-    PREPARATION_CHAINS.set(key, prepared.then(
-      () => undefined,
-      () => undefined,
-    ));
-    return prepared;
-  }
-
-  private async prepareRequest(request: PrepareFixAttemptRequest): Promise<PrepareFixAttemptResult> {
     if (!this.deps) {
       throw new Error('Not implemented: PrepareFixAttemptUseCase');
     }
@@ -684,11 +392,6 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     }
     if (hasBriefDigest && (!isNonEmpty(request.briefDigest) || !isNonEmpty(request.briefPackagePath))) {
       return { outcome: 'refused', reason: 'briefDigest and briefPackagePath must be non-empty strings' };
-    }
-
-    const unitCapRefusal = await this.unitFixCapRefusal(request);
-    if (unitCapRefusal !== null) {
-      return unitCapRefusal;
     }
 
     const check = await checkFixPriorSettled(
@@ -721,6 +424,14 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     const existingFix = await this.deps.attemptRepo.findAttemptById(request.fixAttemptId);
     if (existingFix) {
       return { outcome: 'refused', reason: `Fix attempt id already exists: ${request.fixAttemptId}` };
+    }
+
+    // After the existing-id check: a repeated request for a saved attempt is answered as existing, not as capped.
+    if (this.deps.workOrderRepo !== undefined) {
+      const capRefusal = await unitFixCapRefusal(this.deps, request);
+      if (capRefusal !== null) {
+        return { outcome: 'refused', reason: capRefusal };
+      }
     }
 
     // S1: a prior attempt with a seat plan hands the next fix seat to this
