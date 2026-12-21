@@ -158,7 +158,7 @@ describe('findings reported again as [unresolved]', () => {
     expect(result.followUps).toHaveLength(0);
   });
 
-  it.each(['[unresolved] p-9 x', '[unresolved] __proto__ x', '[unresolved]', 'see [unresolved] p-1'])(
+  it.each(['[unresolved] p-9 x', '[unresolved] __proto__ x', '[unresolved]', 'unresolved since p-1'])(
     'the summary %s names no prior id, so an untouched file is still a follow-up',
     (summary) => {
       const result = partitionReReview({ ...base, findings: [f('major', summary, 'src/other.ts')] });
@@ -203,6 +203,16 @@ describe('findings reported again as [unresolved]', () => {
     ['p-1', '     [unresolved] p-1 still open'],
     ['a.b/c', '[unresolved] (a.b/c), still open'],
     ['p-1', '[unresolved] p-1'],
+    ['p-1', '**[unresolved] p-1**'],
+    ['p-1', '_[Unresolved]_ **p-1** still open'],
+    ['p-1', '`[unresolved] p-1`'],
+    ['p-1', '> [unresolved] p-1'],
+    ['p-1', '- [unresolved] p-1'],
+    ['p-1', '1. ~~x~~ [unresolved] P-1'],
+    ['p-1', 'see [unresolved] p-1'],
+    ['p-1', 'p-1: **UNRESOLVED**'],
+    ['p-1', '[resolved] p-1 [unresolved] p-1'],
+    ['#!', '[unresolved] #!'],
   ])('prior id %s stays open and blocks when %j contradicts its resolved verdict', (id, summary) => {
     const prior = [{ findingId: id, filePath: 'src/a.ts' }];
     const cleared = f('nit', '[resolved] ' + id, 'src/a.ts');
@@ -214,18 +224,18 @@ describe('findings reported again as [unresolved]', () => {
     expect(major.unresolvedPriorIds).toEqual([id]);
   });
 
-  it('two ids that differ only by punctuation are told apart, and doubt leaves both open', () => {
+  it('two ids that differ only by punctuation are told apart by a resolved verdict, and an unresolved one keeps both open', () => {
     const prior = ['p-1', 'p-1.'].map((findingId) => ({ findingId, filePath: 'src/a.ts' }));
     const both = [f('nit', '[resolved] p-1', 'src/a.ts'), f('nit', '[resolved] p-1. fixed', 'src/a.ts')];
     const open = (extra: string[]) =>
       partitionReReview({ ...base, prior, findings: [...both, ...extra.map((summary) => f('nit', summary, 'src/a.ts'))] }).unresolvedPriorIds;
     expect(partitionReReview({ ...base, prior, findings: both.slice(1) }).unresolvedPriorIds).toEqual(['p-1']);
     expect(open([])).toEqual([]);
-    expect(open(['[unresolved] p-1 x'])).toEqual(['p-1']);
+    expect(open(['[unresolved] p-1 x'])).toEqual(['p-1', 'p-1.']);
     expect(open(['[unresolved] p-1. x'])).toEqual(['p-1', 'p-1.']);
   });
 
-  it.each(['[resolved] p-1: fixed', '[resolved] p-1.', '[resolved] `p-1`', '[resolved]p-1', '[resolved] p-10', '[resolved]', '[resolved] '])(
+  it.each(['[resolved] p-1: fixed', '[resolved] p-1.', '[resolved] `p-1`', '[resolved]p-1', '[resolved] p-10', '[resolved]', '[resolved] ', '**[resolved] p-1**', '- [resolved] p-1', '[resolved] P-1'])(
     '%j is no exact verdict, so p-1 stays open',
     (summary) => {
       expect(partitionReReview({ ...base, findings: [f('nit', summary, 'src/a.ts')] }).unresolvedPriorIds).toEqual(['p-1']);

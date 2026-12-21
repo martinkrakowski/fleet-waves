@@ -9,8 +9,9 @@
  * - every prior finding id WITHOUT an explicit resolved verdict is unresolved,
  *   and an `[unresolved] <findingId>` finding overrides a resolved verdict on it.
  *   A resolved verdict names the id exactly, followed by whitespace or the end; an
- *   unresolved one counts in any spelling that holds the id, so doubt leaves it open;
- * - a returned blocking finding that starts `[unresolved] <prior id>` is that
+ *   id next to the word "unresolved" anywhere in a summary stays open, whatever the
+ *   punctuation, formatting or case, so doubt leaves it open;
+ * - a returned blocking finding that so names a prior id as unresolved is that
  *   prior finding, so it blocks whatever file it cites;
  * - a returned blocking finding is in scope (blocking) when it is a blocker,
  *   has no file, names a file of any prior finding, or names a file the fix
@@ -18,65 +19,43 @@
  * - only a `major` outside every prior file and every fix-diff file is a
  *   follow-up: kept with its severity, never failing the verdict.
  *
- * Pure: no I/O. Summaries are untrusted data; only the verdict prefix is read.
+ * Pure: no I/O. Summaries are untrusted data; only the verdict words and ids are read.
  */
 
 import { normalisedRepoPathOf } from './review-finding-scope.js';
 
-const VERDICT_TAG = /^(\s*)\[(resolved|unresolved)\](\s*)/i;
-/** A character that continues an id, so the text around it names another one. */
-const ID_CHARACTER = /[A-Za-z0-9_-]/;
+const RESOLVED_TAG = /^\s{0,3}\[resolved\]\s+/i;
 
-/** The known prior ids one summary's leading verdict tag speaks of. */
-interface VerdictTag {
-  readonly resolved: boolean;
-  /** Ids the tag names exactly: the known id itself, then whitespace or the end. */
-  readonly exact: readonly string[];
-  /** Ids its first word contains in any other spelling (`<id>:`, a quoted id): never enough to clear one. */
-  readonly loose: readonly string[];
+/** The known prior ids a summary resolves in the strict form: the tag, the id as listed, then whitespace or the end. */
+function resolvedIdsIn(summary: unknown, knownIds: Iterable<string>): readonly string[] {
+  const match = typeof summary === 'string' ? RESOLVED_TAG.exec(summary) : null;
+  if (match === null) {
+    return [];
+  }
+  const rest = match.input.slice(match[0].length);
+  return [...knownIds].filter(
+    (id) => id !== '' && rest.startsWith(id) && /^(?:\s|$)/.test(rest.slice(id.length, id.length + 1)),
+  );
 }
 
-/** Whether `word` holds `id` as a whole, not as a part of a longer id. */
-function containsWholeId(word: string, id: string): boolean {
-  for (let at = word.indexOf(id); at !== -1; at = word.indexOf(id, at + 1)) {
-    if (!ID_CHARACTER.test(word.charAt(at - 1)) && !ID_CHARACTER.test(word.charAt(at + id.length))) {
-      return true;
-    }
-  }
-  return false;
+/** The words of a text, lower case and space-separated, everything but letters and digits dropped. */
+function wordsOf(text: string): string {
+  return ` ${text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((word) => word !== '').join(' ')} `;
 }
 
 /**
- * Read a summary's verdict tag against the known prior ids, the same way for both tags. The ids are matched as
- * listed, never edited: an id may itself end in punctuation. Null when the summary starts with no tag.
+ * The known prior ids that stand next to the word "unresolved" anywhere in a summary, whatever marks or case
+ * surround them. An id without a letter or digit cannot be told apart, so any "unresolved" keeps it open.
  */
-function verdictTagOf(finding: ReReviewScopedFinding, knownIds: Iterable<string>): VerdictTag | null {
-  const match = typeof finding.summary === 'string' ? VERDICT_TAG.exec(finding.summary) : null;
-  if (match === null) {
-    return null;
+function reopenedIdsIn(summary: unknown, knownIds: Iterable<string>): readonly string[] {
+  const words = typeof summary === 'string' ? wordsOf(summary) : '';
+  if (!words.includes(' unresolved ')) {
+    return [];
   }
-  const rest = finding.summary!.slice(match[0].length);
-  const isTagExact = match[1]!.length <= 3 && match[3]!.length > 0;
-  const word = /^\S*/.exec(rest)![0];
-  const exact: string[] = [];
-  const loose: string[] = [];
-  for (const id of knownIds) {
-    if (id === '') {
-      continue;
-    }
-    if (isTagExact && rest.startsWith(id) && /^(?:\s|$)/.test(rest.slice(id.length, id.length + 1))) {
-      exact.push(id);
-    } else if (containsWholeId(word, id)) {
-      loose.push(id);
-    }
-  }
-  return { resolved: match[2]!.toLowerCase() === 'resolved', exact, loose };
-}
-
-/** The known prior ids an `[unresolved]` summary reports as still open, in any spelling. */
-function reopenedIdsOf(finding: ReReviewScopedFinding, knownIds: Iterable<string>): readonly string[] {
-  const tag = verdictTagOf(finding, knownIds);
-  return tag === null || tag.resolved ? [] : [...tag.exact, ...tag.loose];
+  return [...knownIds].filter((id) => {
+    const idWords = wordsOf(id).trim();
+    return idWords === '' || words.includes(` unresolved ${idWords} `) || words.includes(` ${idWords} unresolved `);
+  });
 }
 
 export interface ReReviewScopedFinding {
@@ -134,15 +113,15 @@ export function resolvedPriorIdsOf(
     if (finding.severity !== 'minor' && finding.severity !== 'nit') {
       continue;
     }
-    const tag = verdictTagOf(finding, priorFile.keys());
+    const named = resolvedIdsIn(finding.summary, priorFile.keys());
     // A tag that could name two known ids clears neither.
-    if (tag === null || !tag.resolved || tag.exact.length !== 1) {
+    if (named.length !== 1) {
       continue;
     }
     // A verdict clears a prior id only when it cites the same (normalised) file.
     // Path-less (raw null, undefined or empty) matches path-less only; an unresolvable
     // non-empty path on either side never clears; otherwise the normalised files must be equal.
-    const id = tag.exact[0]!;
+    const id = named[0]!;
     const expected = pathKeyOf(priorFile.get(id), worktreePath);
     const cited = pathKeyOf(finding.filePath, worktreePath);
     if (expected === UNRESOLVABLE || cited === UNRESOLVABLE || expected !== cited) {
@@ -152,7 +131,7 @@ export function resolvedPriorIdsOf(
   }
   // Contradictory verdicts on one id leave it open.
   for (const finding of findings) {
-    for (const id of reopenedIdsOf(finding, priorFile.keys())) {
+    for (const id of reopenedIdsIn(finding.summary, priorFile.keys())) {
       ids.delete(id);
     }
   }
@@ -199,7 +178,7 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
       continue;
     }
     const file = typeof finding.filePath === 'string' ? findingPathOf(finding.filePath, worktreePath) : null;
-    const repeatsPrior = reopenedIdsOf(finding, priorIds).length > 0;
+    const repeatsPrior = reopenedIdsIn(finding.summary, priorIds).length > 0;
     // An unrecognised spelling yields null: in scope, so it blocks.
     if (finding.severity === 'major' && !repeatsPrior && file !== null && tracked !== null && tracked.has(file) && !protectedFiles.has(file)) {
       followUps.push(finding);
