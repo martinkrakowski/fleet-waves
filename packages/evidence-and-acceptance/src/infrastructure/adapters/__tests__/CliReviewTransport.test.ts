@@ -24,8 +24,8 @@ import {
 import {
   DEFAULT_REVIEW_TIMEOUT_MS,
   MAX_TRANSPORT_STDERR_BYTES,
-  REVIEW_CHECKLIST,
-  REVIEW_KNOWN_FALSE_POSITIVES,
+  reviewChecklist,
+  reviewKnownFalsePositives,
   REVIEW_REPLY_CONTRACT,
   ReviewTransportError,
   UNSUPPORTED_REVIEW_KIND_REASON,
@@ -897,7 +897,7 @@ describe('CliReviewTransport', () => {
       expect(prompt).toContain(`<<<UNTRUSTED nonce=${NONCE} label="brief">>>`);
       expect(prompt).toContain('1. Add the review seat.');
       expect(prompt).toContain('every work-order item of the brief');
-      expect(prompt).not.toContain(REVIEW_CHECKLIST);
+      expect(prompt).not.toContain(reviewChecklist(false));
       // diff block (2 occurrences) + brief block (2 occurrences)
       expect(prompt.split(NONCE).length - 1).toBe(4);
     });
@@ -938,7 +938,7 @@ describe('CliReviewTransport', () => {
         await transport({ ...BASE_REQUEST, kind });
         const prompt = capturedPrompts[0];
         expect(prompt).toContain(`Independent read-only ${kind} review`);
-        expect(prompt).toContain(REVIEW_CHECKLIST);
+        expect(prompt).toContain(reviewChecklist(false));
         expect(prompt).not.toContain('label="brief"');
       }
     });
@@ -1343,7 +1343,7 @@ describe('CliReviewTransport', () => {
         `Independent read-only brief-check review for attempt "${BASE_REQUEST.attemptId}" at candidate head "${BASE_REQUEST.candidateHeadSha}".`,
         'You have no access to the repository. The complete change under review is embedded below as a unified diff. Do not try to read, edit, create or run anything.',
         UNTRUSTED_INPUT_RULE,
-        REVIEW_KNOWN_FALSE_POSITIVES,
+        reviewKnownFalsePositives(true),
         `Diff:\n<<<UNTRUSTED nonce=${NONCE} label="diff">>>\n${DIFF}\n<<<END UNTRUSTED nonce=${NONCE}>>>`,
         `${BRIEF_INPUT_RULE}\n\nBrief:\n<<<UNTRUSTED nonce=${NONCE} label="brief">>>\n${BRIEF}\n<<<END UNTRUSTED nonce=${NONCE}>>>\n\n` +
           'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.',
