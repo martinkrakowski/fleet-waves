@@ -1,8 +1,10 @@
 // Which stored review receipt is "the latest": the one the evidence store
 // recorded last (its position in the assessment's `reviewReceipts`), never the
 // one with the greatest `completedAtIso`. Covers ReviewRequestAdapter (attempt
-// and chain paths) and AcceptanceReceiptReadAdapter (the order it lists). All
-// fakes are object literals.
+// and chain paths) and AcceptanceReceiptReadAdapter (the order it lists). The
+// brief-verify path of the same port keeps the greatest `completedAtIso`; the
+// port contract states that difference per subject. All fakes are object
+// literals.
 
 import { describe, expect, it } from 'vitest';
 
