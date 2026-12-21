@@ -20,7 +20,12 @@ bad() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 finish() {
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
-  for p in $(cat "$T/pids" "$T/fakepids" 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
+  # Only a pid that still belongs to this test run: a recorded pid may have ended and been reused.
+  for p in $(cat "$T/pids" "$T/fakepids" 2>/dev/null); do
+    case "$(ps -o args= -p "$p" 2>/dev/null)" in
+      *"$T"* | *ocm-run.test*) kill -9 "$p" 2>/dev/null ;;
+    esac
+  done
   rm -rf "$T"
 }
 trap finish EXIT
@@ -73,6 +78,34 @@ class H(http.server.BaseHTTPRequestHandler):
                     open(sq, "w").write(str(n - 1))
                 else:
                     os.remove(sq); return self.send(500, "boom", "text/plain")
+            # SEATHLTH-1 switches. "wait-event": a read waits (at most 2 s) until the fake client has
+            # written its provider error line ("event-written"), so the launcher sees the line at its
+            # first look. "hide-n": that many reads, after the line, answer an empty list. "broken-after-
+            # interrupt": once an interrupt was posted, every read is a 500.
+            if os.path.exists(os.path.join(T, "wait-event")):
+                import time
+                for _ in range(40):
+                    if os.path.exists(os.path.join(T, "event-written")): break
+                    time.sleep(0.05)
+            hn = os.path.join(T, "hide-n")
+            if os.path.exists(hn) and os.path.exists(os.path.join(T, "event-written")):
+                try: n = int(open(hn).read().strip())
+                except Exception: n = 0
+                if n > 0:
+                    open(hn, "w").write(str(n - 1)); return self.send(200, '{"data":{}}')
+            if os.path.exists(os.path.join(T, "broken-after-interrupt")) and os.path.getsize(os.path.join(T, "interrupts")) > 0:
+                return self.send(500, "boom", "text/plain")
+            # "second-read-busy" / "second-read-broken": counted from the first interrupt, the second
+            # read lists every created session as running / answers 500.
+            if os.path.getsize(os.path.join(T, "interrupts")) > 0 and (os.path.exists(os.path.join(T, "second-read-busy")) or os.path.exists(os.path.join(T, "second-read-broken"))):
+                cf = os.path.join(T, "post-reads")
+                n = (int(open(cf).read().strip()) if os.path.exists(cf) else 0) + 1
+                open(cf, "w").write(str(n))
+                if n == 2 and os.path.exists(os.path.join(T, "second-read-broken")): return self.send(500, "boom", "text/plain")
+                if n >= 2 and os.path.exists(os.path.join(T, "second-read-busy")):
+                    for name in os.listdir(os.path.join(T, "sessions")):
+                        fp = os.path.join(T, "sessions", name); where = open(fp).read().split("\n")[1]
+                        open(fp, "w").write("busy\n" + where + "\n")
             if os.path.exists(os.path.join(T, "broken-once")):
                 os.remove(os.path.join(T, "broken-once")); return self.send(500, "boom", "text/plain")
             if os.path.exists(os.path.join(T, "broken-json")): return self.send(400, '{"error": "bad request"}')
@@ -151,7 +184,17 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, '{"data":{"id":"%s","location":{"directory":"%s"}}}' % (sid, loc))
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "session" and parts[3] == "interrupt":
             open(os.path.join(T, "interrupts"), "a").write(parts[2] + "\n")
-            try: os.remove(os.path.join(T, "sessions", parts[2]))
+            # "interrupt-mode": revive = answer 200 but the session starts anyway; fail-busy = answer
+            # 500 and the session is running; fail = answer 500 and nothing changes; default: stopped.
+            mf = os.path.join(T, "interrupt-mode")
+            mode = open(mf).read().strip() if os.path.exists(mf) else ""
+            sf = os.path.join(T, "sessions", parts[2])
+            if mode in ("revive", "fail-busy") and os.path.exists(sf):
+                where = open(sf).read().split("\n")[1]
+                open(sf, "w").write("busy\n" + where + "\n")
+            if mode in ("fail", "fail-busy"): return self.send(500, "boom", "text/plain")
+            if mode == "revive": return self.send(200, '{"interrupted":true}')
+            try: os.remove(sf)
             except OSError: pass
             return self.send(200, '{"interrupted":true}')
         if len(parts) == 3 and parts[0] == "session" and parts[2] == "abort":
@@ -200,6 +243,31 @@ if [ -n "$sid" ]; then
 fi
 [ -n "$d" ] || d="$(pwd)"
 echo "$d" > "$T/client-dir"
+# FAKE_ERROR: the client reports a provider error as one stdout line (the launcher's detached log),
+# before the session lists, and then waits to be stopped. FAKE_ERROR_SID names another session in the
+# line; FAKE_ERROR_BUSY=1 also makes the session run on the server (hidden or not from the poll).
+if [ -n "${FAKE_ERROR:-}" ] && [ "$FAKE_ERROR" != none ]; then
+  esid=${FAKE_ERROR_SID:-$id}
+  case "$FAKE_ERROR" in
+    billing402) body='"status":402,"message":"Payment required"' ;;
+    billing400) body='"status":400,"message":"Your credit balance is too low to access the API"' ;;
+    billing400-plain) body='"status":400,"message":"bad request"' ;;
+    auth401) body='"status":401,"message":"Unauthorized"' ;;
+    auth403) body='"status":403,"message":"Forbidden"' ;;
+    rate429) body='"status":429,"message":"Too many requests"' ;;
+    other500) body='"status":500,"message":"server error"' ;;
+    *) body='"status":402,"message":"x"' ;;
+  esac
+  if [ "$FAKE_ERROR" = leading-text ]; then
+    printf 'note: {"type":"error","sessionID":"%s","error":{"data":{"status":402}}}\n' "$esid"
+  else
+    printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"name":"APIError","data":{%s}}}\n' "$esid" "$body"
+  fi
+  : > "$T/event-written"
+  [ -z "${FAKE_ERROR_BUSY:-}" ] || printf 'busy\n%s\n' "$d" > "$T/sessions/$id"
+  trap 'exit 143' TERM
+  while :; do sleep 0.1; done
+fi
 # The readiness handshake: the server created this session as "created" (POST); the
 # client's start is exactly the moment it flips the session to "busy", which makes it
 # visible in /api/session/active. FAKE_START_TICKS delays this flip.
@@ -358,7 +426,7 @@ kill_fake_clients() {
     fake_alive "$p" && kill -9 "$p" 2>/dev/null
   done
 }
-clear_all() { kill_fake_clients; rm -rf "$T/proc"; rm -f "$T/sessions"/* "$T/usage"/* "$T/usage-broken" "$T/broken" "$T/broken-once" "$T/active-seq" "$T/broken-json" "$T/locked-once" "$T/seq" "$T/html-shell" "$T/v2-bad-info" "$T/v2-unknown-shape" "$T/v2-session-fail" "$T/auth-required" "$T/lsof-pid" "$T/ps-cmd" "$T/ps-cmd"-* "$T/client-dir" "$T/racepid" "$T/slow-create" "$T/locked-hang"; : > "$T/aborts"; : > "$T/interrupts"; : > "$T/args.log"; : > "$T/http.log"; : > "$T/ssh.log"; : > "$T/curl.args.log"; : > "$T/curl.stdin"; }
+clear_all() { kill_fake_clients; rm -rf "$T/proc"; rm -f "$T/sessions"/* "$T/usage"/* "$T/usage-broken" "$T/broken" "$T/broken-once" "$T/active-seq" "$T/broken-json" "$T/locked-once" "$T/seq" "$T/html-shell" "$T/v2-bad-info" "$T/v2-unknown-shape" "$T/v2-session-fail" "$T/auth-required" "$T/lsof-pid" "$T/ps-cmd" "$T/ps-cmd"-* "$T/client-dir" "$T/racepid" "$T/slow-create" "$T/locked-hang" "$T/wait-event" "$T/event-written" "$T/hide-n" "$T/interrupt-mode" "$T/broken-after-interrupt" "$T/second-read-busy" "$T/second-read-broken" "$T/post-reads" "$T/forged.log" "$T/tmp"/*; : > "$T/aborts"; : > "$T/interrupts"; : > "$T/args.log"; : > "$T/http.log"; : > "$T/ssh.log"; : > "$T/curl.args.log"; : > "$T/curl.stdin"; }
 
 # --- 0. the guards
 check "guard: the server on the test port is the fake" '[ "$(curl -s -m 3 http://127.0.0.1:$P/__who)" = fake-opencode-server ]'
@@ -1035,6 +1103,92 @@ clear_all; busy ses_http9 "$D"
 out=$(run OCM_ALLOW_BUSY=1 -- --detach --dir "$D" -s ses_http9 "p" 2>&1); rc=$?
 check "D5: an active caller -s id is refused with exit 75 under OCM_ALLOW_BUSY=1" '[ "$rc" = 75 ] && echo "$out" | grep -q "already running; --detach needs an idle session"'
 check "D5: the refused active id launched no client and was not interrupted" '[ ! -s "$T/args.log" ] && ! grep -q ses_http9 "$T/interrupts" && [ -e "$T/sessions/ses_http9" ]'
+
+# --- 8b. SEATHLTH-1: a structured provider error of THIS session, before it lists, ends --detach at once.
+# The fake client writes the error line to the detached log (its stdout) and waits; "wait-event" makes the
+# poll's first read come after that line. Rules: exit 76 and the single line "start-refused: <code>" only
+# when the last status read succeeds and does not list the session; a listed session is "started" (exit 0);
+# an unreadable status is exit 1 with no such line; the caller's own -s id is never aborted.
+mkdir -p "$T/tmp"
+refuse_setup() { clear_all; mkdir -p "$T/tmp"; : > "$T/wait-event"; }
+refuse_run() { # env... -- args : runs --detach with a short budget, output in $T/out and $T/err
+  run TMPDIR="$T/tmp" OCM_START_MAX=6 "$@" > "$T/out" 2> "$T/err"; rc=$?
+}
+only_line() { [ "$(wc -l < "$T/out" | tr -d ' ')" = 1 ] && [ "$(cat "$T/out")" = "$1" ]; }
+
+refuse_setup
+refuse_run FAKE_ERROR=billing402 -- --detach --dir "$D" "p"
+check "a billing error event before the session lists exits 76 with the single stdout line start-refused: provider-billing" '[ "$rc" = 76 ] && only_line "start-refused: provider-billing"'
+check "the refusal never prints the provider message, cleans up (the created id is aborted) and leaves no session" '! grep -qi "payment" "$T/out" "$T/err" && grep -q "^ses_http1$" "$T/interrupts" && [ ! -e "$T/sessions/ses_http1" ]'
+refuse_setup
+refuse_run FAKE_ERROR=billing400 -- --detach --dir "$D" "p"
+check "a billing phrase with status 400 is provider-billing" '[ "$rc" = 76 ] && only_line "start-refused: provider-billing" && ! grep -qi "credit" "$T/out"'
+refuse_setup
+refuse_run FAKE_ERROR=auth401 -- --detach --dir "$D" "p"
+check "an auth error event exits 76 with start-refused: provider-auth" '[ "$rc" = 76 ] && only_line "start-refused: provider-auth"'
+refuse_setup
+refuse_run FAKE_ERROR=auth403 -- --detach --dir "$D" "p"
+check "a 403 error event is provider-auth too" '[ "$rc" = 76 ] && only_line "start-refused: provider-auth"'
+refuse_setup
+refuse_run FAKE_ERROR=rate429 -- --detach --dir "$D" "p"
+check "a rate-limit event exits 76 with start-refused: rate-limit" '[ "$rc" = 76 ] && only_line "start-refused: rate-limit"'
+
+# Another session's error line, an id that only begins like ours, and a status/phrase that is not a known
+# refusal: nothing ends the wait early; the budget decides, exactly as before (exit 1, nothing printed).
+refuse_setup
+refuse_run FAKE_ERROR=billing402 FAKE_ERROR_SID=ses_other OCM_START_MAX=3 -- --detach --dir "$D" "p"
+check "an error line of another session id never counts" '[ "$rc" = 1 ] && ! grep -q "start-refused" "$T/out" "$T/err" && grep -q "did not appear within 3 s" "$T/err"'
+refuse_setup
+refuse_run FAKE_ERROR=billing402 FAKE_ERROR_SID=ses_http10 OCM_START_MAX=3 -- --detach --dir "$D" "p"
+check "an error line of an id that only begins like this one never counts" '[ "$rc" = 1 ] && ! grep -q "start-refused" "$T/out" "$T/err"'
+for kind in billing400-plain other500; do
+  refuse_setup
+  refuse_run FAKE_ERROR=$kind OCM_START_MAX=3 -- --detach --dir "$D" "p"
+  check "a $kind event matches no fixed code: the existing budget decides (exit 1, no start-refused)" '[ "$rc" = 1 ] && ! grep -q "start-refused" "$T/out" "$T/err" && grep -q "did not appear within 3 s" "$T/err"'
+done
+
+# Forged or unrelated text never counts: a matching line in other files, and a matching event that does
+# not begin the line.
+refuse_setup
+printf '{"type":"error","sessionID":"ses_http1","error":{"data":{"status":402}}}\n' > "$T/forged.log"
+printf '{"type":"error","sessionID":"ses_http1","error":{"data":{"status":402}}}\n' > "$T/tmp/ocm-run.ses_http1.forged"
+refuse_run FAKE_ERROR=leading-text OCM_START_MAX=3 -- --detach --dir "$D" "p"
+check "a forged line in an unrelated file or in stderr never counts" '[ "$rc" = 1 ] && ! grep -q "start-refused" "$T/out" "$T/err" && grep -q "did not appear within 3 s" "$T/err"'
+
+# Unchanged: no error event, the session lists as before.
+refuse_setup
+run TMPDIR="$T/tmp" FAKE_TICKS=30 -- --detach --dir "$D" "p" > "$T/out" 2> "$T/err"; rc=$?
+check "no error event keeps the existing poll and budget unchanged" '[ "$rc" = 0 ] && only_line "session started: ses_http1 (detached)" && [ ! -s "$T/interrupts" ]'
+
+# The worst fault would be a session that HAS started and is reported refused (two lanes in one
+# worktree): every way the last read can disagree with the log.
+for mode in fail-busy revive fail; do
+  refuse_setup; printf '1' > "$T/hide-n"; printf '%s' "$mode" > "$T/interrupt-mode"
+  refuse_run FAKE_ERROR=billing402 FAKE_ERROR_BUSY=1 -- --detach --dir "$D" "p"
+  check "a session still listed after the cleanup is reported started, never refused (abort mode: $mode)" '[ "$rc" = 0 ] && only_line "session started: ses_http1 (detached)" && ! grep -q "start-refused" "$T/out" "$T/err"'
+done
+refuse_setup; : > "$T/second-read-busy"; printf 'fail' > "$T/interrupt-mode"
+refuse_run FAKE_ERROR=billing402 -- --detach --dir "$D" "p"
+check "a session that appears only in the second status read is reported started, never refused" '[ "$rc" = 0 ] && only_line "session started: ses_http1 (detached)" && ! grep -q "start-refused" "$T/out" "$T/err"'
+refuse_setup; : > "$T/second-read-broken"; printf 'fail' > "$T/interrupt-mode"
+refuse_run FAKE_ERROR=billing402 -- --detach --dir "$D" "p"
+check "an unreadable second status read is exit 1 with no start-refused line" '[ "$rc" = 1 ] && [ ! -s "$T/out" ] && ! grep -q "start-refused" "$T/err" && grep -q "could not read the session status" "$T/err"'
+refuse_setup; : > "$T/broken-after-interrupt"
+refuse_run FAKE_ERROR=billing402 -- --detach --dir "$D" "p"
+check "an unreadable status after the cleanup is exit 1 with no start-refused line" '[ "$rc" = 1 ] && [ ! -s "$T/out" ] && ! grep -q "start-refused" "$T/err" && grep -q "could not read the session status" "$T/err"'
+# The caller's own -s id: never aborted; refused only when it does not list, started when it does.
+refuse_setup; printf 'idle\n%s\n' "$D" > "$T/sessions/ses_http9"
+refuse_run FAKE_ERROR=billing402 OCM_START_MAX=3 -- --detach --dir "$D" -s ses_http9 "p"
+check "an own -s id with a billing error never gives 76 or start-refused: exit 1 as before, and it is never aborted" '[ "$rc" = 1 ] && [ ! -s "$T/out" ] && ! grep -q "start-refused" "$T/err" && [ ! -s "$T/interrupts" ] && [ -e "$T/sessions/ses_http9" ]'
+refuse_setup; printf 'idle\n%s\n' "$D" > "$T/sessions/ses_http9"; printf '1' > "$T/hide-n"
+refuse_run FAKE_ERROR=billing402 FAKE_ERROR_BUSY=1 -- --detach --dir "$D" -s ses_http9 "p"
+check "an own -s id that lists after the error is reported started, never refused, and is never aborted" '[ "$rc" = 0 ] && only_line "session started: ses_http9 (detached)" && [ ! -s "$T/interrupts" ]'
+
+# The pin names this launcher.
+sum=$( (command -v sha256sum >/dev/null 2>&1 && sha256sum "$here/bin/ocm-run" || shasum -a 256 "$here/bin/ocm-run") | cut -c1-64 )
+read -r want pinjunk < "$here/scripts/ocm-run-hash.txt"
+check "the pin file matches the changed launcher" '[ -n "$want" ] && [ "$sum" = "$want" ]'
+clear_all
 
 # --- 9. KF-15: --usage <id> prints the session body and its message list, one JSON line each
 clear_all; touch "$T/v2"; : > "$T/http.log"

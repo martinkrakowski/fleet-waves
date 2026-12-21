@@ -191,8 +191,9 @@ export interface ReviewRequestPort {
   /** §3.5: a receipt with the request id counts. Read-only. */
   findReviewReceipt(request: FindReviewReceiptRequest): Promise<FindReviewReceiptResult>;
   /**
-   * D3: the latest receipt of exactly `kind` at `candidateHeadSha` (by
-   * `completedAtIso`; a receipt without a kind never matches). Read-only.
+   * D3: the latest receipt of exactly `kind` at `candidateHeadSha`: the last
+   * one the evidence store recorded, never the one with the greatest
+   * `completedAtIso` (a receipt without a kind never matches). Read-only.
    */
   findLatestReceiptOfKind(request: FindLatestReceiptOfKindRequest): Promise<FindLatestReceiptOfKindResult>;
   /**
