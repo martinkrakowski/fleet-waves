@@ -103,7 +103,12 @@ class SpendLedgerFake {
   readonly rows: SpendLedgerRow[] = [];
   constructor(
     private readonly mode:
-      'append' | 'duplicate' | 'refuse' | 'throw' = 'append',
+      | 'append'
+      | 'duplicate'
+      | 'refuse'
+      | 'throw'
+      | 'unknown'
+      | 'missing' = 'append',
   ) {}
 
   async append(row: SpendLedgerRow) {
@@ -119,6 +124,12 @@ class SpendLedgerFake {
         reason: 'store-unreadable' as const,
       };
     }
+    if (this.mode === 'unknown') {
+      return { outcome: 'unknown' as never };
+    }
+    if (this.mode === 'missing') {
+      return {} as never;
+    }
     this.rows.push(row);
     return { outcome: 'appended' as const };
   }
@@ -127,6 +138,8 @@ class SpendLedgerFake {
 const SPEND_LEDGER_GAPS = {
   refuse: 'append refused: store-unreadable',
   throw: 'append failed',
+  unknown: 'append failed',
+  missing: 'append failed',
 } as const;
 
 function usagePort(result: () => Promise<ReadUsageResult>) {
@@ -354,6 +367,26 @@ describe('recordAttemptUsageBestEffort', () => {
     expect(thrownResult.spendLedgerGap).toBe('append failed');
   });
 
+  it.each(['unknown', 'missing'] as const)(
+    'reports a %s spend append result as a gap without throwing',
+    async (mode) => {
+      const result = await recordAttemptUsageBestEffort({
+        attempt: attempt(),
+        nowIso: NOW_ISO,
+        deps: {
+          usage: usagePort(async () => ({
+            outcome: 'read',
+            usage: meteredUsage(),
+          })).port,
+          spendLedger: new SpendLedgerFake(mode),
+          isProxy: types.isProxy,
+        },
+      });
+
+      expect(result.spendLedgerGap).toBe('append failed');
+    },
+  );
+
   it('skips the spend row when the Proxy detector is missing', async () => {
     const usageLog = new UsageLogFake();
     const spendLedger = new SpendLedgerFake();
@@ -436,6 +469,8 @@ describe('terminal attempt usage recording', () => {
     }
     expect(result.attempt.state).toBe('cancelled');
     expect(result.attempt.outcome).toBe('stopped');
+    expect(result.attempt.usage).toEqual(meteredUsage());
+    expect(repo.attempts.get('attempt-1')?.usage).toEqual(meteredUsage());
     expect(usageLog.rows).toHaveLength(1);
     expect(usageLog.rows[0]).toMatchObject({
       attemptId: 'attempt-1',
@@ -448,7 +483,7 @@ describe('terminal attempt usage recording', () => {
     });
   });
 
-  it.each(['refuse', 'throw'] as const)(
+  it.each(['refuse', 'throw', 'unknown', 'missing'] as const)(
     'journals a %s spend-ledger gap for a stopped attempt without changing its outcome',
     async (mode) => {
       const repo = attemptRepo(attempt({ state: 'running' }));
@@ -523,7 +558,7 @@ describe('terminal attempt usage recording', () => {
     });
   });
 
-  it.each(['refuse', 'throw'] as const)(
+  it.each(['refuse', 'throw', 'unknown', 'missing'] as const)(
     'journals a %s spend-ledger gap for a collection-refused attempt without changing its outcome',
     async (mode) => {
       const repo = attemptRepo(attempt());

@@ -126,7 +126,9 @@ async function appendUsageLogBestEffort(
 
 /**
  * Append one spend ledger row and name any gap. A duplicate means the attempt
- * was already recorded, so it is not a gap.
+ * was already recorded, so it is not a gap. Only the two declared successful
+ * outcomes count as success; a malformed or unexpected adapter answer is a
+ * gap because the row's persistence was not established.
  */
 async function appendSpendLedgerBestEffort(
   attempt: AttemptRecord,
@@ -145,10 +147,21 @@ async function appendSpendLedgerBestEffort(
     if (row === null) {
       return undefined;
     }
-    const result = await spendLedger.append(row);
-    return result.outcome === 'refused'
-      ? `append refused: ${result.reason}`
-      : undefined;
+    const result: unknown = await spendLedger.append(row);
+    if (typeof result !== 'object' || result === null) {
+      return 'append failed';
+    }
+    const answer = result as {
+      readonly outcome?: unknown;
+      readonly reason?: unknown;
+    };
+    if (answer.outcome === 'appended' || answer.outcome === 'duplicate') {
+      return undefined;
+    }
+    if (answer.outcome === 'refused' && typeof answer.reason === 'string') {
+      return `append refused: ${answer.reason}`;
+    }
+    return 'append failed';
   } catch {
     return 'append failed';
   }
