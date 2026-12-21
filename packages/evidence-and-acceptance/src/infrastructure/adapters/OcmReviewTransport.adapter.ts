@@ -804,19 +804,35 @@ export const REVIEW_REPLY_CONTRACT: string =
   '- Do not emit free-text VERDICT: or FINDING: lines: the outcome is read only from the validated ```json block.';
 
 /**
- * Failure-mode checklist every conductor review prompt carries (§3.3). The
- * CLI transport reuses it, so both transports ask the same items.
+ * What a review whose prompt carries no brief is told about the brief. It is
+ * the only trusted text of such a prompt that may name the brief at all.
  */
-export const REVIEW_CHECKLIST: string = [
-  'Check every item below and report each item that fails as a finding:',
-  '(a) the change does what the brief asks, nothing more (scope drift);',
-  '(b) claimed checks really pass, or are not claimed;',
-  '(c) imports, APIs and files that do not exist;',
-  '(d) state cleared on every exit path;',
-  '(e) permissive defaults and fail-open branches;',
-  '(f) the architecture rules: the domain is pure, ports live in application, I/O lives in infrastructure;',
-  '(g) each finding names a concrete failure scenario.',
-].join('\n');
+export const BRIEF_NOT_JUDGED_NOTE: string =
+  'This review carries no brief. Whether the change does what its brief asks, or more than it asks, is judged by the separate brief-check review: ' +
+  'do not report that here. This excuses no real defect in the change: report one as usual.';
+
+/**
+ * Failure-mode checklist of the review kinds that judge the change itself
+ * (§3.3). Only a prompt that carries the brief asks about the brief; without
+ * it the reviewer gets `BRIEF_NOT_JUDGED_NOTE` and is held to the claims it can see.
+ */
+export function reviewChecklist(carriesBrief: boolean): string {
+  const items = [
+    ...(carriesBrief ? ['the change does what the brief asks, nothing more (scope drift);'] : []),
+    'claimed checks really pass, or are not claimed' +
+      (carriesBrief ? ';' : ' (judge the claims you can see; a claim you were not shown is not a finding);'),
+    'imports, APIs and files that do not exist;',
+    'state cleared on every exit path;',
+    'permissive defaults and fail-open branches;',
+    'the architecture rules: the domain is pure, ports live in application, I/O lives in infrastructure;',
+    'each finding names a concrete failure scenario.',
+  ];
+  return [
+    ...(carriesBrief ? [] : [BRIEF_NOT_JUDGED_NOTE]),
+    'Check every item below and report each item that fails as a finding:',
+    ...items.map((item, index) => `(${'abcdefg'.charAt(index)}) ${item}`),
+  ].join('\n');
+}
 
 /** The question a brief-check review answers. */
 export const BRIEF_CHECK_QUESTION =
@@ -837,15 +853,20 @@ export const BRIEF_VERIFY_CHECKLIST: string = [
 /**
  * Known false positives every conductor review prompt (a request with `kind`)
  * carries (RVP1). Trusted, constant text: never interpolated from a request,
- * never placed inside an untrusted block. The CLI and api transports import
- * this one constant, so the three transports cannot drift.
+ * never placed inside an untrusted block. The CLI and api transports call this
+ * one function, so the three transports cannot drift. Without a brief the
+ * reviewer cannot know who owns the generated barrel, so that rule does not ask.
  */
-export const REVIEW_KNOWN_FALSE_POSITIVES: string = [
-  'Known false positive (a fixed reviewer rule, not part of the change under review):',
-  'In JavaScript, `$` without the `m` flag matches only at the very end of the input. It does not match before a final newline: /^a$/.test("a\\n") is false. (Python and PCRE differ; with the `m` flag `$` does match before a newline.)',
-  'So never report that an exact end-anchored literal pattern, such as /^a$/ or /^foo$/, accepts a trailing newline merely for lacking the `m` flag: that one claim is false. Do report a pattern whose own quantifier or character class consumes the newline before `$`, such as /^[^/]+$/.test("name\\n") or /^[\\s\\S]+$/.test("a\\n") (both true without `m`): state the exact input string and the flags that prove it.',
-  'A generated barrel (`src/domain/index.ts`) outside the owned files of the brief is wired by the orchestrator: never report a missing re-export there. Report an edit to it only if the brief did not own it.',
-].join('\n');
+export function reviewKnownFalsePositives(carriesBrief: boolean): string {
+  return [
+    'Known false positive (a fixed reviewer rule, not part of the change under review):',
+    'In JavaScript, `$` without the `m` flag matches only at the very end of the input. It does not match before a final newline: /^a$/.test("a\\n") is false. (Python and PCRE differ; with the `m` flag `$` does match before a newline.)',
+    'So never report that an exact end-anchored literal pattern, such as /^a$/ or /^foo$/, accepts a trailing newline merely for lacking the `m` flag: that one claim is false. Do report a pattern whose own quantifier or character class consumes the newline before `$`, such as /^[^/]+$/.test("name\\n") or /^[\\s\\S]+$/.test("a\\n") (both true without `m`): state the exact input string and the flags that prove it.',
+    carriesBrief
+      ? 'A generated barrel (`src/domain/index.ts`) outside the owned files of the brief is wired by the orchestrator: never report a missing re-export there. Report an edit to it only if the brief did not own it.'
+      : 'A generated barrel (`src/domain/index.ts`) may be wired by the orchestrator: never report a missing re-export there, nor the mere fact that the change edits it. Do report a defect inside such an edit.',
+  ].join('\n');
+}
 
 /** The fixed reason a kind with no prompt plan is refused; it never carries the kind value. */
 export const UNSUPPORTED_REVIEW_KIND_REASON = 'unsupported review kind';
@@ -866,7 +887,11 @@ export const BRIEF_VERIFY_HEAD_BASE_MISMATCH_REASON =
 export const BRIEF_VERIFY_BASE_UNKNOWN_REASON =
   'a pre-dispatch brief verification requires a known base commit';
 
-/** What one review kind's prompt needs: the brief, the base..head diff, and its instruction text. */
+/**
+ * What one review kind's prompt needs: the brief, the base..head diff, and its
+ * instruction text. `brief` also selects the wording of the checklist and of the
+ * known false positives, so no prompt asks about a brief it does not carry.
+ */
 export interface KindPromptPlan {
   readonly brief: boolean;
   readonly diff: boolean;
@@ -880,12 +905,17 @@ export interface KindPromptPlan {
   readonly instructions: string;
 }
 
+/** The plan of a kind that judges the change itself: its checklist follows its brief flag. */
+function changeReviewPlan(brief: boolean): KindPromptPlan {
+  return { brief, diff: true, headIsBase: false, instructions: reviewChecklist(brief) };
+}
+
 // `Record<ReviewKind, ...>`: adding a kind to REVIEW_KINDS fails the build here until it gets its own plan.
 const KIND_PROMPT_PLANS: Readonly<Record<ReviewKind, KindPromptPlan>> = {
   'brief-check': { brief: true, diff: true, headIsBase: false, instructions: BRIEF_CHECK_QUESTION },
   'brief-verify': { brief: true, diff: false, headIsBase: true, instructions: BRIEF_VERIFY_CHECKLIST },
-  'code-review': { brief: false, diff: true, headIsBase: false, instructions: REVIEW_CHECKLIST },
-  'pre-merge': { brief: false, diff: true, headIsBase: false, instructions: REVIEW_CHECKLIST },
+  'code-review': changeReviewPlan(false),
+  'pre-merge': changeReviewPlan(false),
 };
 
 /** The plan of a kind, or `null` for anything that is not one of the four kinds (own keys only). */
@@ -979,7 +1009,7 @@ function buildManualReviewPrompt(request: RunIndependentReviewRequest, nonce: st
 }
 
 /** The brief block of a kind that carries the brief; a missing or blank brief is refused. */
-function briefInstructions(request: RunIndependentReviewRequest, nonce: string, instructions: string): string {
+export function briefInstructions(request: RunIndependentReviewRequest, nonce: string, instructions: string): string {
   if (typeof request.briefText !== 'string' || request.briefText.trim() === '') {
     throw new ReviewTransportError(`a ${request.kind} review requires the brief text`, 'transport-failed');
   }
@@ -1007,7 +1037,7 @@ function buildKindReviewPrompt(
     `Independent read-only ${request.kind} review for attempt "${request.attemptId}" at candidate head "${request.candidateHeadSha}".`,
     'This review session is strictly read-only. Do not edit, create, delete, or modify any files.',
     UNTRUSTED_INPUT_RULE,
-    REVIEW_KNOWN_FALSE_POSITIVES,
+    reviewKnownFalsePositives(plan.brief),
   ];
 
   if (typeof request.diffSummary === 'string' && request.diffSummary.trim() !== '') {
