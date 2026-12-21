@@ -20,11 +20,14 @@ import { IndependentReviewAdapter } from '../IndependentReviewAdapter.adapter.js
 import {
   ALLOWED_PART_TYPES,
   BRIEF_CHECK_QUESTION,
+  BRIEF_NOT_JUDGED_NOTE,
   BRIEF_VERIFY_BASE_UNKNOWN_REASON,
   BRIEF_VERIFY_CHECKLIST,
   BRIEF_VERIFY_HEAD_BASE_MISMATCH_REASON,
   buildReviewerEnv,
   buildReviewPrompt,
+  reviewChecklist,
+  reviewKnownFalsePositives,
   createOcmReviewTransport,
   DEFAULT_REVIEW_TIMEOUT_MS,
   extractTextPart,
@@ -46,8 +49,6 @@ import {
   parseReviewReplyStrict,
   unreadableMetadata,
   READ_ONLY_REVIEW_SHELL_COMMANDS,
-  REVIEW_CHECKLIST,
-  REVIEW_KNOWN_FALSE_POSITIVES,
   REVIEW_REPLY_CONTRACT,
   ReviewTransportError,
   UNSUPPORTED_REVIEW_KIND_REASON,
@@ -1789,7 +1790,7 @@ describe('OcmReviewTransport', () => {
       expect(prompt).toContain(`<<<UNTRUSTED nonce=${nonce} label="brief">>>`);
       expect(prompt).toContain('1. Add the review seat.');
       expect(prompt).toContain('every work-order item of the brief');
-      expect(prompt).not.toContain(REVIEW_CHECKLIST);
+      expect(prompt).not.toContain(reviewChecklist(false));
       expect(prompt).toContain(REVIEW_REPLY_CONTRACT);
     });
 
@@ -1831,17 +1832,30 @@ describe('OcmReviewTransport', () => {
       for (const kind of ['code-review', 'pre-merge'] as const) {
         const prompt = buildReviewPrompt({ ...baseRequest, kind }, nonce);
         expect(prompt).toContain(`Independent read-only ${kind} review`);
-        expect(prompt).toContain(REVIEW_CHECKLIST);
+        expect(prompt).toContain(reviewChecklist(false));
         expect(prompt).not.toContain('label="brief"');
       }
 
-      expect(REVIEW_CHECKLIST).toContain('(a) the change does what the brief asks, nothing more (scope drift)');
-      expect(REVIEW_CHECKLIST).toContain('(b) claimed checks really pass, or are not claimed');
-      expect(REVIEW_CHECKLIST).toContain('(c) imports, APIs and files that do not exist');
-      expect(REVIEW_CHECKLIST).toContain('(d) state cleared on every exit path');
-      expect(REVIEW_CHECKLIST).toContain('(e) permissive defaults and fail-open branches');
-      expect(REVIEW_CHECKLIST).toContain('(f) the architecture rules');
-      expect(REVIEW_CHECKLIST).toContain('(g) each finding names a concrete failure scenario');
+      const shared = [
+        'imports, APIs and files that do not exist;',
+        'state cleared on every exit path;',
+        'permissive defaults and fail-open branches;',
+        'the architecture rules: the domain is pure, ports live in application, I/O lives in infrastructure;',
+        'each finding names a concrete failure scenario.',
+      ];
+      const header = 'Check every item below and report each item that fails as a finding:';
+      expect(reviewChecklist(true).split('\n')).toEqual([
+        header,
+        '(a) the change does what the brief asks, nothing more (scope drift);',
+        '(b) claimed checks really pass, or are not claimed;',
+        ...shared.map((item, index) => `(${'cdefg'[index]}) ${item}`),
+      ]);
+      expect(reviewChecklist(false).split('\n')).toEqual([
+        BRIEF_NOT_JUDGED_NOTE,
+        header,
+        '(a) claimed checks really pass, or are not claimed (judge the claims you can see; a claim you were not shown is not a finding);',
+        ...shared.map((item, index) => `(${'bcdef'[index]}) ${item}`),
+      ]);
     });
 
     it('strict parse table: PASS with a major finding is fail', () => {
@@ -2638,8 +2652,8 @@ describe('OcmReviewTransport', () => {
       expect(REVIEW_KINDS.map((kind) => [kind, kindPromptPlanOf(kind)])).toEqual([
         ['brief-check', { brief: true, diff: true, headIsBase: false, instructions: BRIEF_CHECK_QUESTION }],
         ['brief-verify', { brief: true, diff: false, headIsBase: true, instructions: BRIEF_VERIFY_CHECKLIST }],
-        ['code-review', { brief: false, diff: true, headIsBase: false, instructions: REVIEW_CHECKLIST }],
-        ['pre-merge', { brief: false, diff: true, headIsBase: false, instructions: REVIEW_CHECKLIST }],
+        ['code-review', { brief: false, diff: true, headIsBase: false, instructions: reviewChecklist(false) }],
+        ['pre-merge', { brief: false, diff: true, headIsBase: false, instructions: reviewChecklist(false) }],
       ]);
     });
 
@@ -2677,7 +2691,7 @@ describe('OcmReviewTransport', () => {
         `Independent read-only brief-verify review for attempt "${baseRequest.attemptId}" at candidate head "${baseRequest.candidateHeadSha}".\n\n` +
         `This review session is strictly read-only. Do not edit, create, delete, or modify any files.\n\n` +
         `${UNTRUSTED_INPUT_RULE}\n\n` +
-        `${REVIEW_KNOWN_FALSE_POSITIVES}\n\n` +
+        `${reviewKnownFalsePositives(true)}\n\n` +
         `Diff summary:\n` +
         `<<<UNTRUSTED nonce=${nonce} label="diff summary">>>\n` +
         `Added verification checks\n` +
@@ -2688,7 +2702,7 @@ describe('OcmReviewTransport', () => {
         `<<<END UNTRUSTED nonce=${nonce}>>>\n\n` +
         `${BRIEF_VERIFY_CHECKLIST}`;
       expect(prompt).toBe(`${expected}\n\n${KIND_PROMPT_TOOLS_ONLY}\n${REVIEW_REPLY_CONTRACT}`);
-      expect(prompt).not.toContain(REVIEW_CHECKLIST);
+      expect(prompt).not.toContain(reviewChecklist(false));
       expect(prompt).not.toContain(BRIEF_CHECK_QUESTION);
     });
 
@@ -2705,7 +2719,7 @@ describe('OcmReviewTransport', () => {
         `Independent read-only brief-check review for attempt "${baseRequest.attemptId}" at candidate head "${baseRequest.candidateHeadSha}".\n\n` +
         `This review session is strictly read-only. Do not edit, create, delete, or modify any files.\n\n` +
         `${UNTRUSTED_INPUT_RULE}\n\n` +
-        `${REVIEW_KNOWN_FALSE_POSITIVES}\n\n` +
+        `${reviewKnownFalsePositives(true)}\n\n` +
         `Diff summary:\n` +
         `<<<UNTRUSTED nonce=${nonce} label="diff summary">>>\n` +
         `Added verification checks\n` +
@@ -2718,10 +2732,10 @@ describe('OcmReviewTransport', () => {
       expect(prompt).toBe(`${expected}\n\n${KIND_PROMPT_TOOLS_ONLY}\n${REVIEW_REPLY_CONTRACT}`);
     });
 
-    it('code-review and pre-merge prompts carry REVIEW_CHECKLIST and neither brief instruction', () => {
+    it('code-review and pre-merge prompts carry the checklist and neither brief instruction', () => {
       for (const kind of ['code-review', 'pre-merge'] as const) {
         const prompt = buildReviewPrompt({ ...baseRequest, kind }, nonce);
-        expect(prompt).toContain(REVIEW_CHECKLIST);
+        expect(prompt).toContain(reviewChecklist(false));
         expect(prompt).not.toContain(BRIEF_VERIFY_CHECKLIST);
         expect(prompt).not.toContain(BRIEF_CHECK_QUESTION);
         expect(prompt).not.toContain('label="brief"');
