@@ -11,8 +11,20 @@ import {
   type UnitFixCapWorkOrder,
 } from '../unit-fix-cap.js';
 
+const ACTIVATED_AT = '2026-12-21T00:00:00.000Z';
+
 function attempt(kind: UnitFixCapAttempt['kind'], seatId?: string): UnitFixCapAttempt {
-  return seatId === undefined ? { kind } : { kind, seatSelection: { seatId } };
+  const base = { kind, createdAtIso: '2026-12-21T08:00:00.000Z', cancelled: false, committed: true };
+  return seatId === undefined ? base : { ...base, seatSelection: { seatId } };
+}
+
+function cancelledFix(overrides: Partial<UnitFixCapAttempt> = {}): UnitFixCapAttempt {
+  return { ...attempt('fix'), cancelled: true, committed: false, ...overrides };
+}
+
+function fixCountOf(attempts: readonly UnitFixCapAttempt[], overrides: Partial<UnitFixCapInput> = {}): number | string {
+  const result = evaluateUnitFixCap(input([workOrder('wo-1', attempts)], overrides), types.isProxy);
+  return 'fixAttemptCount' in result ? result.fixAttemptCount : result.reason;
 }
 
 function workOrder(workOrderId: string, attempts: readonly UnitFixCapAttempt[]): UnitFixCapWorkOrder {
@@ -23,7 +35,7 @@ function input(
   workOrders: readonly UnitFixCapWorkOrder[],
   overrides: Partial<UnitFixCapInput> = {},
 ): UnitFixCapInput {
-  return { workOrders, ...overrides };
+  return { workOrders, activatedAtIso: ACTIVATED_AT, ...overrides };
 }
 
 const INVALID = { allowed: false, reason: 'invalid-cap-input' } as const;
@@ -197,30 +209,30 @@ describe('evaluateUnitFixCap', () => {
   });
 
   it('refuses a non-iterable work-orders value', () => {
-    expect(evaluateUnitFixCap({ workOrders: undefined } as never, types.isProxy)).toEqual(INVALID);
+    expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: undefined } as never, types.isProxy)).toEqual(INVALID);
     expect(
-      evaluateUnitFixCap({ workOrders: 42 } as never, types.isProxy),
+      evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: 42 } as never, types.isProxy),
     ).toEqual(INVALID);
   });
 
   it('refuses an array-like work-orders value', () => {
     const arrayLike = { 0: workOrder('wo-1', []), length: 1 };
 
-    expect(evaluateUnitFixCap({ workOrders: arrayLike } as never, types.isProxy)).toEqual(INVALID);
+    expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: arrayLike } as never, types.isProxy)).toEqual(INVALID);
   });
 
   it('refuses a sparse work-orders array', () => {
     const sparse: UnitFixCapWorkOrder[] = [];
     sparse.length = 1;
 
-    expect(evaluateUnitFixCap({ workOrders: sparse }, types.isProxy)).toEqual(INVALID);
+    expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: sparse }, types.isProxy)).toEqual(INVALID);
   });
 
   it('refuses a sparse attempts array', () => {
     const attempts: UnitFixCapAttempt[] = [];
     attempts.length = 1;
 
-    expect(evaluateUnitFixCap({ workOrders: [workOrder('wo-1', attempts)] }, types.isProxy)).toEqual(INVALID);
+    expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: [workOrder('wo-1', attempts)] }, types.isProxy)).toEqual(INVALID);
   });
 
   it('refuses a work-orders array whose length exceeds the bound', () => {
@@ -228,8 +240,8 @@ describe('evaluateUnitFixCap', () => {
     const enormous = new Array<UnitFixCapWorkOrder>(1);
     Object.defineProperty(enormous, 'length', { value: 2 ** 32 - 1 });
 
-    expect(evaluateUnitFixCap({ workOrders: excessive }, types.isProxy)).toEqual(INVALID);
-    expect(evaluateUnitFixCap({ workOrders: enormous }, types.isProxy)).toEqual(INVALID);
+    expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: excessive }, types.isProxy)).toEqual(INVALID);
+    expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: enormous }, types.isProxy)).toEqual(INVALID);
   });
 
   it('refuses an attempts array whose length exceeds the per-work-order bound', () => {
@@ -238,10 +250,10 @@ describe('evaluateUnitFixCap', () => {
     Object.defineProperty(enormous, 'length', { value: 2 ** 32 - 1 });
 
     expect(
-      evaluateUnitFixCap({ workOrders: [workOrder('wo-1', excessive)] }, types.isProxy),
+      evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: [workOrder('wo-1', excessive)] }, types.isProxy),
     ).toEqual(INVALID);
     expect(
-      evaluateUnitFixCap({ workOrders: [workOrder('wo-1', enormous)] }, types.isProxy),
+      evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: [workOrder('wo-1', enormous)] }, types.isProxy),
     ).toEqual(INVALID);
   });
 
@@ -283,7 +295,7 @@ describe('evaluateUnitFixCap', () => {
 
   it('refuses getter-backed input without invoking the getter', () => {
     let reads = 0;
-    const getter = Object.defineProperty({ workOrders: [] }, 'extra', {
+    const getter = Object.defineProperty({ activatedAtIso: ACTIVATED_AT, workOrders: [] }, 'extra', {
       enumerable: true,
       get(): boolean {
         reads += 1;
@@ -297,6 +309,7 @@ describe('evaluateUnitFixCap', () => {
 
   it('refuses a non-plain root object', () => {
     class WorkOrders {
+      readonly activatedAtIso = ACTIVATED_AT;
       readonly workOrders: readonly UnitFixCapWorkOrder[] = [];
     }
 
@@ -306,7 +319,7 @@ describe('evaluateUnitFixCap', () => {
   it.each(['__proto__', 'constructor', 'prototype'])(
     'refuses the prototype-polluting key %s on the root input',
     (key) => {
-      const polluted = Object.defineProperty({ workOrders: [] }, key, {
+      const polluted = Object.defineProperty({ activatedAtIso: ACTIVATED_AT, workOrders: [] }, key, {
         enumerable: true,
         configurable: true,
         value: true,
@@ -336,20 +349,20 @@ describe('evaluateUnitFixCap', () => {
         value: true,
       });
 
-      expect(evaluateUnitFixCap({ workOrders: [polluted] } as never, types.isProxy)).toEqual(INVALID);
+      expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: [polluted] } as never, types.isProxy)).toEqual(INVALID);
     },
   );
 
   it('refuses an extra work-order key', () => {
     const extra = { ...workOrder('wo-1', []), extra: true };
 
-    expect(evaluateUnitFixCap({ workOrders: [extra] } as never, types.isProxy)).toEqual(INVALID);
+    expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: [extra] } as never, types.isProxy)).toEqual(INVALID);
   });
 
   it('refuses an extra attempt key', () => {
     const extra = { ...attempt('fix'), extra: true };
 
-    expect(evaluateUnitFixCap({ workOrders: [workOrder('wo-1', [extra])] } as never, types.isProxy)).toEqual(INVALID);
+    expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: [workOrder('wo-1', [extra])] } as never, types.isProxy)).toEqual(INVALID);
   });
 
   it.each(['__proto__', 'constructor', 'prototype'])(
@@ -361,17 +374,17 @@ describe('evaluateUnitFixCap', () => {
         value: true,
       });
 
-      expect(evaluateUnitFixCap({ workOrders: [workOrder('wo-1', [polluted])] } as never, types.isProxy)).toEqual(INVALID);
+      expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: [workOrder('wo-1', [polluted])] } as never, types.isProxy)).toEqual(INVALID);
     },
   );
 
   it('refuses an extra seat-selection key', () => {
     const extra = {
-      kind: 'fix' as const,
+      ...attempt('fix'),
       seatSelection: { seatId: 'escalation-seat', extra: true },
     };
 
-    expect(evaluateUnitFixCap({ workOrders: [workOrder('wo-1', [extra])] } as never, types.isProxy)).toEqual(INVALID);
+    expect(evaluateUnitFixCap({ activatedAtIso: ACTIVATED_AT, workOrders: [workOrder('wo-1', [extra])] } as never, types.isProxy)).toEqual(INVALID);
   });
 
   it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, '3', null])(
@@ -391,4 +404,87 @@ describe('evaluateUnitFixCap', () => {
       ).toEqual(INVALID);
     },
   );
+
+  it('counts only fix attempts created at or after the activation time, comparing instants across zones', () => {
+    const at = (createdAtIso: string) => ({ ...attempt('fix', 'escalation-seat'), createdAtIso });
+    const attempts = [
+      at('2026-12-20T23:59:59.999Z'),
+      at('2026-12-21T01:00:00.000+02:00'),
+      at('2026-12-21T00:00:00.000Z'),
+      at('2026-12-20T20:00:00.000-05:00'),
+    ];
+
+    expect(evaluateUnitFixCap(
+      input([workOrder('wo-1', attempts)], { escalationSeatId: 'escalation-seat', maxEscalationAttemptsPerUnit: 9 }),
+      types.isProxy,
+    )).toEqual({ allowed: true, fixAttemptCount: 2, escalationAttemptCount: 2 });
+  });
+
+  it.each([
+    ['null', null],
+    ['empty', ''],
+    ['a number', 1],
+    ['without a zone', '2026-12-21T00:00:00.000'],
+    ['a date only', '2026-12-21'],
+    ['not in the calendar', '2026-02-30T00:00:00.000Z'],
+  ])('refuses an activation time that is %s', (_label, activatedAtIso) => {
+    expect(fixCountOf([], { activatedAtIso: activatedAtIso as never })).toBe('invalid-cap-input');
+  });
+
+  it('refuses a missing activation time', () => {
+    expect(evaluateUnitFixCap({ workOrders: [] }, types.isProxy)).toEqual(INVALID);
+  });
+
+  it.each([
+    ['createdAtIso', 'yesterday'],
+    ['cancelled', 'yes'],
+    ['committed', undefined],
+    ['stopReason', 7],
+    ['stopResultCode', {}],
+  ])('refuses an attempt with a malformed %s', (key, value) => {
+    expect(fixCountOf([{ ...attempt('fix'), [key]: value }])).toBe('invalid-cap-input');
+  });
+
+  it.each(['payment', 'rate-limited', 'runner-refused', 'runner-unavailable'])(
+    'does not count a cancelled attempt whose stop reason is %s',
+    (stopReason) => {
+      expect(fixCountOf([cancelledFix({ stopReason })])).toBe(0);
+    },
+  );
+
+  it.each(['stop-force', 'stop-force-slot-held', 'capacity-released', 'capacity-none-held', 'capacity-held'])(
+    'does not count a cancelled attempt whose run stop result is %s',
+    (stopResultCode) => {
+      expect(fixCountOf([cancelledFix({ stopResultCode })])).toBe(0);
+    },
+  );
+
+  it.each([
+    ['the time limit or no progress', { stopResultCode: 'stop-timeout' }],
+    ['an unconfirmed stop', { stopResultCode: 'stop-unconfirmed' }],
+    ['no commit', { stopReason: 'no-commit' }],
+    ['a start that timed out', { stopReason: 'timeout' }],
+    ['an unknown stop reason', { stopReason: 'unknown' }],
+    ['a code this version does not know', { stopReason: 'later-code', stopResultCode: 'later-code' }],
+    ['null codes', { stopReason: null, stopResultCode: null }],
+    ['no codes', {}],
+  ])('counts a cancelled attempt with %s', (_label, codes) => {
+    expect(fixCountOf([cancelledFix(codes)])).toBe(1);
+  });
+
+  it('counts an attempt that left a commit, or was not cancelled, whatever its codes', () => {
+    const codes = { stopReason: 'runner-unavailable', stopResultCode: 'stop-force' };
+
+    expect(fixCountOf([cancelledFix({ ...codes, committed: true })])).toBe(1);
+    expect(fixCountOf([cancelledFix({ ...codes, cancelled: false })])).toBe(1);
+  });
+
+  it('does not count an excused attempt toward the escalation cap', () => {
+    const excused = cancelledFix({ stopReason: 'payment', seatSelection: { seatId: 'escalation-seat' } });
+
+    expect(evaluateUnitFixCap(
+      input([workOrder('wo-1', [excused])], { escalationSeatId: 'escalation-seat' }),
+      types.isProxy,
+    )).toEqual({ allowed: true, fixAttemptCount: 0, escalationAttemptCount: 0 });
+  });
 });
