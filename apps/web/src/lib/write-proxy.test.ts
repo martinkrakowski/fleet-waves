@@ -165,6 +165,70 @@ function mintingFetch(options: MintingFetchOptions = {}): {
   return { fetchImpl, calls, authorizations };
 }
 
+/** Mirrors the module-private MAX_JSON_BODY_BYTES. */
+const MAX_WEB_JSON_BYTES = 65_536;
+
+interface TrackedStream {
+  readonly stream: ReadableStream<Uint8Array>;
+  readonly cancelled: () => boolean;
+  readonly served: () => number;
+}
+
+function trackedStream(
+  chunks: readonly Uint8Array[],
+  options?: { readonly cancelError?: Error },
+): TrackedStream {
+  let index = 0;
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        const chunk = chunks[index];
+        if (chunk === undefined) {
+          controller.close();
+          return;
+        }
+        index += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+        if (options?.cancelError !== undefined) {
+          throw options.cancelError;
+        }
+      },
+    },
+    // No prefetch: `served` then counts exactly the chunks a reader asked for.
+    { highWaterMark: 0 },
+  );
+  return { stream, cancelled: () => cancelled, served: () => index };
+}
+
+function streamResponse(
+  stream: ReadableStream<Uint8Array>,
+  status = 200,
+  headers: Record<string, string> = {},
+): Response {
+  return new Response(stream, {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function fakeResponse(properties: Record<string, unknown>): Response {
+  return properties as unknown as Response;
+}
+
+/** One valid JSON object string of exactly `totalBytes` UTF-8 bytes. */
+function paddedJson(fields: Record<string, unknown>, totalBytes: number): string {
+  const empty = JSON.stringify({ ...fields, pad: "" });
+  const padding = totalBytes - empty.length;
+  if (padding < 0) {
+    throw new Error("base payload already exceeds the requested size");
+  }
+  return JSON.stringify({ ...fields, pad: "a".repeat(padding) });
+}
+
 describe("verifySameOriginRequest", () => {
   it("requires an Origin on every method other than GET", () => {
     const headers = { host: "localhost:3000", "sec-fetch-site": "same-origin" };
@@ -469,6 +533,106 @@ describe("readBoundedJsonBody", () => {
       body: nest(3, '{"__proto__":1}'),
     });
     expect((await readBoundedJsonBody(shallowProto)).ok).toBe(false);
+  });
+
+  it("cancels the request body when returning 413 from Content-Length", async () => {
+    const tracked = trackedStream([new TextEncoder().encode(JSON.stringify({ n: 1 }))]);
+    const request = new Request(`${WEB_ORIGIN}/x`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": "70000" },
+      body: tracked.stream,
+      duplex: "half",
+    } as RequestInit);
+    expect(await readBoundedJsonBody(request)).toEqual({
+      ok: false,
+      status: 413,
+      error: "Payload Too Large: the request body exceeds the allowed size",
+    });
+    expect(tracked.cancelled()).toBe(true);
+    expect(tracked.served()).toBe(0);
+
+    const rejecting = trackedStream([new Uint8Array(4)], {
+      cancelError: new Error("cancel rejected"),
+    });
+    const rejectingRequest = new Request(`${WEB_ORIGIN}/x`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": "70000" },
+      body: rejecting.stream,
+      duplex: "half",
+    } as RequestInit);
+    expect(await readBoundedJsonBody(rejectingRequest)).toEqual({
+      ok: false,
+      status: 413,
+      error: "Payload Too Large: the request body exceeds the allowed size",
+    });
+    expect(rejecting.cancelled()).toBe(true);
+
+    const enormous = trackedStream([new Uint8Array(2)]);
+    const enormousRequest = new Request(`${WEB_ORIGIN}/x`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": "1e30" },
+      body: enormous.stream,
+      duplex: "half",
+    } as RequestInit);
+    expect(await readBoundedJsonBody(enormousRequest)).toEqual({
+      ok: false,
+      status: 413,
+      error: "Payload Too Large: the request body exceeds the allowed size",
+    });
+    expect(enormous.cancelled()).toBe(true);
+    expect(enormous.served()).toBe(0);
+  });
+
+  it("ignores missing or invalid Content-Length and enforces the streaming byte bound", async () => {
+    const text = JSON.stringify({ n: 1 });
+    for (const contentLength of [undefined, "", "abc", "-1", "Infinity", "NaN"]) {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (contentLength !== undefined) {
+        headers["content-length"] = contentLength;
+      }
+      const request = new Request(`${WEB_ORIGIN}/x`, { method: "POST", headers, body: text });
+      expect(await readBoundedJsonBody(request)).toEqual({ ok: true, body: { n: 1 } });
+    }
+
+    for (const contentLength of ["", "abc", "-1", "Infinity"]) {
+      const tracked = trackedStream([new Uint8Array(30)]);
+      const request = new Request(`${WEB_ORIGIN}/x`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": contentLength },
+        body: tracked.stream,
+        duplex: "half",
+      } as RequestInit);
+      expect(await readBoundedJsonBody(request, 10)).toEqual({
+        ok: false,
+        status: 413,
+        error: "Payload Too Large: the request body exceeds the allowed size",
+      });
+      expect(tracked.cancelled()).toBe(true);
+    }
+  });
+
+  it("accepts a body at the exact byte limit and rejects limit + 1", async () => {
+    const filler = "a".repeat(MAX_WEB_JSON_BYTES - '{"text":""}'.length);
+    const exact = new Request(`${WEB_ORIGIN}/x`, {
+      method: "POST",
+      body: `{"text":"${filler}"}`,
+    });
+    expect(await readBoundedJsonBody(exact)).toEqual({ ok: true, body: { text: filler } });
+
+    const tracked = trackedStream([
+      new TextEncoder().encode(`{"text":"${filler}a"}`),
+    ]);
+    const over = new Request(`${WEB_ORIGIN}/x`, {
+      method: "POST",
+      body: tracked.stream,
+      duplex: "half",
+    } as RequestInit);
+    expect(await readBoundedJsonBody(over)).toEqual({
+      ok: false,
+      status: 413,
+      error: "Payload Too Large: the request body exceeds the allowed size",
+    });
+    expect(tracked.cancelled()).toBe(true);
   });
 });
 
@@ -1115,6 +1279,428 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(result).toEqual({ status: 422, body: { error: "nope" } });
+  });
+});
+
+describe("bounded upstream JSON reads", () => {
+  function loginWith(
+    response: Response,
+    store = new WebSessionStore(),
+  ): ReturnType<typeof exchangeLoginCode> {
+    const { fetchImpl } = makeFetch(() => response);
+    return exchangeLoginCode({ body: { code: "login-code-1" }, apiBaseUrl: API_BASE, fetchImpl, store });
+  }
+
+  interface WriteHarness {
+    readonly store: WebSessionStore;
+    readonly webSessionId: string;
+    write(upstream: Response): ReturnType<typeof proxyWriteOperation>;
+  }
+
+  async function writeHarness(): Promise<WriteHarness> {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    let upstreamResponse: Response = jsonResponse(200, {});
+    const { fetchImpl } = makeFetch((url) => {
+      if (url.endsWith("/sessions/exchange")) {
+        return jsonResponse(200, { token: "bearer-token-1" });
+      }
+      return upstreamResponse;
+    });
+    return {
+      store,
+      webSessionId,
+      write(upstream: Response) {
+        upstreamResponse = upstream;
+        return proxyWriteOperation({
+          request: writeRequest(webSessionId, {
+            operationId: "append-evidence",
+            params: { attemptId: "a1" },
+          }),
+          body: { operationId: "append-evidence", params: { attemptId: "a1" } },
+          apiBaseUrl: API_BASE,
+          fetchImpl,
+          store,
+          registry: TEST_REGISTRY,
+        });
+      },
+    };
+  }
+
+  async function writeThroughExchange(exchange: Response): Promise<{
+    result: Awaited<ReturnType<typeof proxyWriteOperation>>;
+    upstreamCalls: number;
+  }> {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    let upstreamCalls = 0;
+    const { fetchImpl } = makeFetch((url) => {
+      if (url.endsWith("/sessions/exchange")) {
+        return exchange;
+      }
+      upstreamCalls += 1;
+      return jsonResponse(200, { done: true });
+    });
+    const result = await proxyWriteOperation({
+      request: writeRequest(webSessionId, {
+        operationId: "append-evidence",
+        params: { attemptId: "a1" },
+      }),
+      body: { operationId: "append-evidence", params: { attemptId: "a1" } },
+      apiBaseUrl: API_BASE,
+      fetchImpl,
+      store,
+      registry: TEST_REGISTRY,
+    });
+    return { result, upstreamCalls };
+  }
+
+  it("bounds login response JSON to MAX_JSON_BODY_BYTES and cancels oversized streams", async () => {
+    const exact = paddedJson(
+      { sessionId: "api-session-1", secret: "api-secret-1", scopes: SESSION_SCOPES, actor: "owner" },
+      MAX_WEB_JSON_BYTES,
+    );
+    expect(exact.length).toBe(MAX_WEB_JSON_BYTES);
+    const store = new WebSessionStore();
+    const accepted = await loginWith(textResponse(200, exact), store);
+    expect(accepted.status).toBe(200);
+    expect(store.size).toBe(1);
+
+    for (const primitive of ["null", "[]", "123", '"str"', "true"]) {
+      expect(await loginWith(textResponse(200, primitive))).toEqual({
+        status: 502,
+        body: { error: "the api boundary web login answer was unreadable" },
+      });
+    }
+
+    const byLength = trackedStream([
+      new TextEncoder().encode(
+        JSON.stringify({ sessionId: "s", secret: "k", scopes: ["read"], actor: "owner" }),
+      ),
+    ]);
+    expect(
+      await loginWith(
+        streamResponse(byLength.stream, 200, { "content-length": String(MAX_WEB_JSON_BYTES + 1) }),
+      ),
+    ).toEqual({
+      status: 502,
+      body: { error: "the api boundary web login answer exceeded the allowed size" },
+    });
+    expect(byLength.cancelled()).toBe(true);
+    expect(byLength.served()).toBe(0);
+
+    const marker = "LOGIN-OVERSIZE-MARKER";
+    const first = new TextEncoder().encode(`{"sessionId":"${marker}","pad":"`);
+    const byStream = trackedStream([first, new Uint8Array(MAX_WEB_JSON_BYTES - first.length + 1)]);
+    const oversized = await loginWith(streamResponse(byStream.stream));
+    expect(oversized).toEqual({
+      status: 502,
+      body: { error: "the api boundary web login answer exceeded the allowed size" },
+    });
+    expect(byStream.cancelled()).toBe(true);
+    expect(byStream.served()).toBe(2);
+    expect(JSON.stringify(oversized)).not.toContain(marker);
+  });
+
+  it("bounds token exchange response JSON to MAX_JSON_BODY_BYTES and cancels oversized streams", async () => {
+    const exact = paddedJson({ token: "bearer-token-1" }, MAX_WEB_JSON_BYTES);
+    expect(exact.length).toBe(MAX_WEB_JSON_BYTES);
+    const accepted = await writeThroughExchange(textResponse(200, exact));
+    expect(accepted.result).toEqual({ status: 200, body: { done: true } });
+    expect(accepted.upstreamCalls).toBe(1);
+
+    const byLength = trackedStream([new TextEncoder().encode(JSON.stringify({ token: "t" }))]);
+    const tooLong = await writeThroughExchange(
+      streamResponse(byLength.stream, 200, { "content-length": String(MAX_WEB_JSON_BYTES + 1) }),
+    );
+    expect(tooLong.result).toEqual({
+      status: 502,
+      body: { error: "the api boundary token exchange answer exceeded the allowed size" },
+    });
+    expect(tooLong.upstreamCalls).toBe(0);
+    expect(byLength.cancelled()).toBe(true);
+    expect(byLength.served()).toBe(0);
+
+    const marker = "EXCHANGE-OVERSIZE-MARKER";
+    const first = new TextEncoder().encode(`{"token":"${marker}","pad":"`);
+    const byStream = trackedStream([first, new Uint8Array(MAX_WEB_JSON_BYTES - first.length + 1)]);
+    const oversized = await writeThroughExchange(streamResponse(byStream.stream));
+    expect(oversized.result).toEqual({
+      status: 502,
+      body: { error: "the api boundary token exchange answer exceeded the allowed size" },
+    });
+    expect(oversized.upstreamCalls).toBe(0);
+    expect(byStream.cancelled()).toBe(true);
+    expect(byStream.served()).toBe(2);
+    expect(JSON.stringify(oversized.result)).not.toContain(marker);
+
+    const malformed = await writeThroughExchange(textResponse(200, "not json"));
+    expect(malformed.result).toEqual({
+      status: 502,
+      body: { error: "the api boundary token exchange answer was unreadable" },
+    });
+    expect(malformed.upstreamCalls).toBe(0);
+    const unsafe = await writeThroughExchange(textResponse(200, '{"token":"t","__proto__":{"x":1}}'));
+    expect(unsafe.result).toEqual({
+      status: 502,
+      body: { error: "the api boundary token exchange answer was unreadable" },
+    });
+  });
+
+  it("bounds upstream write response JSON to MAX_JSON_BODY_BYTES and cancels oversized streams", async () => {
+    const harness = await writeHarness();
+    const exact = paddedJson({ done: true }, MAX_WEB_JSON_BYTES);
+    const accepted = await harness.write(textResponse(200, exact));
+    expect(accepted.status).toBe(200);
+    expect((accepted.body as { done?: unknown }).done).toBe(true);
+
+    const byLength = trackedStream([new TextEncoder().encode(JSON.stringify({ done: true }))]);
+    expect(
+      await harness.write(
+        streamResponse(byLength.stream, 202, { "content-length": String(MAX_WEB_JSON_BYTES + 1) }),
+      ),
+    ).toEqual({ status: 502, body: { error: "the api boundary answer exceeded the allowed size" } });
+    expect(byLength.cancelled()).toBe(true);
+    expect(byLength.served()).toBe(0);
+
+    const enormous = trackedStream([new TextEncoder().encode("{}")]);
+    expect(
+      await harness.write(
+        streamResponse(enormous.stream, 200, { "content-length": "999999999999" }),
+      ),
+    ).toEqual({ status: 502, body: { error: "the api boundary answer exceeded the allowed size" } });
+    expect(enormous.cancelled()).toBe(true);
+    expect(enormous.served()).toBe(0);
+
+    const marker = "UPSTREAM-OVERSIZE-MARKER";
+    const first = new TextEncoder().encode(`{"error":"${marker}","pad":"`);
+    const byStream = trackedStream([first, new Uint8Array(MAX_WEB_JSON_BYTES - first.length + 1)]);
+    const oversized = await harness.write(streamResponse(byStream.stream, 422));
+    expect(oversized).toEqual({
+      status: 502,
+      body: { error: "the api boundary answer exceeded the allowed size" },
+    });
+    expect(byStream.cancelled()).toBe(true);
+    expect(byStream.served()).toBe(2);
+    expect(JSON.stringify(oversized)).not.toContain(marker);
+
+    for (const contentLength of ["", "abc", "-1", "Infinity"]) {
+      const tracked = trackedStream([new Uint8Array(MAX_WEB_JSON_BYTES), new Uint8Array(1)]);
+      expect(
+        await harness.write(streamResponse(tracked.stream, 200, { "content-length": contentLength })),
+      ).toEqual({ status: 502, body: { error: "the api boundary answer exceeded the allowed size" } });
+      expect(tracked.cancelled()).toBe(true);
+      expect(tracked.served()).toBe(2);
+    }
+  });
+
+  it("maps malformed, invalid UTF-8, prototype-polluting, and hostile streaming upstream responses without leaking raw payloads", async () => {
+    const harness = await writeHarness();
+    const unreadable = { status: 200, body: { error: "the api boundary answer was unreadable" } };
+
+    expect(await harness.write(textResponse(200, "RAW-MALFORMED-MARKER not json"))).toEqual(unreadable);
+    expect(await harness.write(new Response(new Uint8Array([0xc3, 0x28]), { status: 200 }))).toEqual(
+      unreadable,
+    );
+    expect(
+      await harness.write(
+        textResponse(200, '{"__proto__":{"admin":true},"marker":"RAW-PROTO-MARKER"}'),
+      ),
+    ).toEqual(unreadable);
+    expect(await harness.write(textResponse(200, '{"constructor":1}'))).toEqual(unreadable);
+    expect(await harness.write(textResponse(200, '{"prototype":1}'))).toEqual(unreadable);
+
+    let depth8 = "1";
+    for (let level = 0; level < 8; level += 1) {
+      depth8 = `{"a":${depth8}}`;
+    }
+    expect((await harness.write(textResponse(200, depth8))).status).toBe(200);
+    let depth9 = "1";
+    for (let level = 0; level < 9; level += 1) {
+      depth9 = `{"a":${depth9}}`;
+    }
+    expect(await harness.write(textResponse(200, depth9))).toEqual(unreadable);
+
+    expect(await harness.write(new Response(null, { status: 200 }))).toEqual(unreadable);
+    expect(await harness.write(fakeResponse({ status: 200 }))).toEqual(unreadable);
+    expect(await harness.write(fakeResponse({ status: 200, headers: null, body: null }))).toEqual(
+      unreadable,
+    );
+
+    expect(
+      await harness.write(
+        fakeResponse({
+          status: 200,
+          headers: {
+            get(): string {
+              throw new Error("RAW-HOSTILE-HEADERS");
+            },
+          },
+        }),
+      ),
+    ).toEqual(unreadable);
+
+    expect(
+      await harness.write(
+        fakeResponse({
+          status: 200,
+          headers: new Headers(),
+          get body(): ReadableStream<Uint8Array> {
+            throw new Error("RAW-HOSTILE-BODY");
+          },
+        }),
+      ),
+    ).toEqual(unreadable);
+
+    expect(
+      await harness.write(
+        fakeResponse({
+          status: 200,
+          headers: new Headers(),
+          body: {
+            getReader(): never {
+              throw new Error("RAW-HOSTILE-GETREADER");
+            },
+          },
+        }),
+      ),
+    ).toEqual(unreadable);
+
+    let cancels = 0;
+    const readThrows = fakeResponse({
+      status: 200,
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read(): Promise<never> {
+            throw new Error("RAW-HOSTILE-READ");
+          },
+          cancel(): Promise<void> {
+            cancels += 1;
+            return Promise.resolve();
+          },
+        }),
+      },
+    });
+    expect(await harness.write(readThrows)).toEqual(unreadable);
+    expect(cancels).toBe(1);
+
+    expect(
+      await harness.write(
+        fakeResponse({
+          status: 200,
+          headers: new Headers(),
+          body: {
+            getReader: () => ({
+              read(): Promise<never> {
+                throw new Error("RAW-HOSTILE-READ");
+              },
+              cancel(): Promise<void> {
+                return Promise.reject(new Error("RAW-HOSTILE-CANCEL"));
+              },
+            }),
+          },
+        }),
+      ),
+    ).toEqual(unreadable);
+
+    const invalidChunks: unknown[] = [
+      { byteLength: 1, 0: 0x41 },
+      new (class extends Uint8Array {})([0x41]),
+      new ArrayBuffer(1),
+      new DataView(new ArrayBuffer(1)),
+      "text",
+      null,
+    ];
+    for (const chunk of invalidChunks) {
+      let chunkCancels = 0;
+      const response = fakeResponse({
+        status: 200,
+        headers: new Headers(),
+        body: {
+          getReader: () => ({
+            read: () => Promise.resolve({ done: false, value: chunk }),
+            cancel: () => {
+              chunkCancels += 1;
+              return Promise.resolve();
+            },
+          }),
+        },
+      });
+      expect(await harness.write(response)).toEqual(unreadable);
+      expect(chunkCancels).toBe(1);
+    }
+
+    const hostileResults = [
+      {
+        get done(): boolean {
+          throw new Error("RAW-HOSTILE-DONE");
+        },
+        value: undefined,
+      },
+      {
+        done: false,
+        get value(): unknown {
+          throw new Error("RAW-HOSTILE-VALUE");
+        },
+      },
+    ];
+    for (const result of hostileResults) {
+      let getterCancels = 0;
+      const response = fakeResponse({
+        status: 200,
+        headers: new Headers(),
+        body: {
+          getReader: () => ({
+            read: () => Promise.resolve(result),
+            cancel: () => {
+              getterCancels += 1;
+              return Promise.resolve();
+            },
+          }),
+        },
+      });
+      expect(await harness.write(response)).toEqual(unreadable);
+      expect(getterCancels).toBe(1);
+    }
+
+    const proxyResponse = new Proxy(
+      {
+        status: 200,
+        headers: new Headers(),
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.close();
+          },
+        }),
+      },
+      {
+        get(target, key, receiver) {
+          if (key === "headers") {
+            throw new Error("RAW-HOSTILE-PROXY");
+          }
+          return Reflect.get(target, key, receiver) as unknown;
+        },
+      },
+    ) as unknown as Response;
+    expect(await harness.write(proxyResponse)).toEqual(unreadable);
+
+    expect(
+      await loginWith(
+        fakeResponse({
+          status: 200,
+          ok: true,
+          headers: {
+            get(): string {
+              throw new Error("RAW-HOSTILE-LOGIN");
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      status: 502,
+      body: { error: "the api boundary web login answer was unreadable" },
+    });
   });
 });
 

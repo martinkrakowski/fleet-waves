@@ -285,6 +285,13 @@ export async function readBoundedJsonBody(
   if (contentLength !== null) {
     const parsedLength = Number(contentLength);
     if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      // An over-limit header refuses the request before the body is read;
+      // cancel the unconsumed stream so it is not left open.
+      try {
+        await request.body?.cancel?.();
+      } catch {
+        // The refusal does not depend on the cancel succeeding.
+      }
       return { ok: false, status: 413, error: "Payload Too Large: the request body exceeds the allowed size" };
     }
   }
@@ -355,6 +362,219 @@ export async function readBoundedJsonBody(
     };
   }
   return { ok: true, body: parsed as Record<string, unknown> };
+}
+
+export type BoundedUpstreamJson =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly reason: "too-large" | "unreadable" };
+
+const TYPED_ARRAY_BYTE_LENGTH_GETTER = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  "byteLength",
+)?.get;
+
+/**
+ * The intrinsic byte length of a chunk that is exactly a `Uint8Array`, or null
+ * for every other value (a subclass instance, a plain object, an `ArrayBuffer`,
+ * a `DataView`, a proxy ...). The prototype check rejects fakes and the
+ * intrinsic `%TypedArray%.prototype.byteLength` getter rejects objects without
+ * the internal typed-array slot, so an own or subclass `byteLength` property is
+ * never trusted.
+ */
+function intrinsicChunkByteLength(value: unknown): number | null {
+  if (typeof value !== "object" || value === null || TYPED_ARRAY_BYTE_LENGTH_GETTER === undefined) {
+    return null;
+  }
+  try {
+    if (Object.getPrototypeOf(value) !== Uint8Array.prototype) {
+      return null;
+    }
+    const length: unknown = TYPED_ARRAY_BYTE_LENGTH_GETTER.call(value);
+    return typeof length === "number" && Number.isInteger(length) && length >= 0 ? length : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Copy a validated chunk's bytes through its intrinsic indices. */
+function copyValidatedChunk(value: unknown, length: number): Uint8Array | null {
+  try {
+    const copy = new Uint8Array(length);
+    Uint8Array.prototype.set.call(copy, value as ArrayLike<number>);
+    return copy;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read an upstream JSON answer under the same hard byte bound as the request
+ * body. The helper is total: every access to the response, its headers, its
+ * stream and its chunks is guarded, so a hostile getter, proxy, stream or chunk
+ * maps to `unreadable` instead of throwing, and no raw payload text ever
+ * escapes. An acquired reader is cancelled best-effort whenever reading stops
+ * early, and the parsed value must have a safe object structure.
+ */
+async function readBoundedUpstreamJson(
+  response: Response,
+  maxBytes: number = MAX_JSON_BODY_BYTES,
+): Promise<BoundedUpstreamJson> {
+  let contentLength: string | null = null;
+  try {
+    const headers: unknown = (response as { readonly headers?: unknown }).headers;
+    if (headers !== null && typeof headers === "object") {
+      const get: unknown = (headers as { readonly get?: unknown }).get;
+      if (typeof get === "function") {
+        const raw: unknown = get.call(headers, "content-length");
+        contentLength = typeof raw === "string" ? raw : null;
+      }
+    }
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+
+  let body: unknown;
+  try {
+    body = (response as { readonly body?: unknown }).body;
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+
+  const cancelBody = async (): Promise<void> => {
+    try {
+      const cancel: unknown =
+        body === null || body === undefined
+          ? undefined
+          : (body as { readonly cancel?: unknown }).cancel;
+      if (typeof cancel === "function") {
+        await cancel.call(body);
+      }
+    } catch {
+      // The refusal does not depend on the cancel succeeding.
+    }
+  };
+
+  if (body === null || body === undefined) {
+    return { ok: false, reason: "unreadable" };
+  }
+
+  if (contentLength !== null) {
+    const parsedLength = Number(contentLength);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      await cancelBody();
+      return { ok: false, reason: "too-large" };
+    }
+  }
+
+  let reader: unknown;
+  try {
+    const getReader: unknown = (body as { readonly getReader?: unknown }).getReader;
+    if (typeof getReader !== "function") {
+      return { ok: false, reason: "unreadable" };
+    }
+    reader = getReader.call(body);
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+
+  const cancelReader = async (): Promise<void> => {
+    try {
+      const cancel: unknown =
+        reader === null || reader === undefined
+          ? undefined
+          : (reader as { readonly cancel?: unknown }).cancel;
+      if (typeof cancel === "function") {
+        await cancel.call(reader);
+      }
+    } catch {
+      // The refusal does not depend on the cancel succeeding.
+    }
+  };
+
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  for (;;) {
+    let readResult: unknown;
+    try {
+      const read: unknown =
+        reader === null || reader === undefined
+          ? undefined
+          : (reader as { readonly read?: unknown }).read;
+      if (typeof read !== "function") {
+        await cancelReader();
+        return { ok: false, reason: "unreadable" };
+      }
+      readResult = await read.call(reader);
+    } catch {
+      await cancelReader();
+      return { ok: false, reason: "unreadable" };
+    }
+
+    let done: unknown;
+    let value: unknown;
+    try {
+      if (readResult === null || typeof readResult !== "object") {
+        await cancelReader();
+        return { ok: false, reason: "unreadable" };
+      }
+      done = (readResult as { readonly done?: unknown }).done;
+      value = (readResult as { readonly value?: unknown }).value;
+    } catch {
+      await cancelReader();
+      return { ok: false, reason: "unreadable" };
+    }
+
+    if (done === true) {
+      break;
+    }
+    if (done !== false) {
+      await cancelReader();
+      return { ok: false, reason: "unreadable" };
+    }
+
+    const length = intrinsicChunkByteLength(value);
+    if (length === null) {
+      await cancelReader();
+      return { ok: false, reason: "unreadable" };
+    }
+    totalBytes += length;
+    if (totalBytes > maxBytes) {
+      await cancelReader();
+      return { ok: false, reason: "too-large" };
+    }
+    const copy = copyValidatedChunk(value, length);
+    if (copy === null) {
+      await cancelReader();
+      return { ok: false, reason: "unreadable" };
+    }
+    chunks.push(copy);
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(merged);
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  }
+
+  if (!hasSafeJsonStructure(parsed, 1)) {
+    return { ok: false, reason: "unreadable" };
+  }
+  return { ok: true, value: parsed };
 }
 
 export interface ProxyResult {
@@ -450,12 +670,19 @@ async function loginIntoReservedSlot(
     return { status: 502, body: { error: "the api boundary refused the web login" } };
   }
 
-  let parsed: unknown;
-  try {
-    parsed = await response.json();
-  } catch {
-    return { status: 502, body: { error: "the api boundary web login answer was unreadable" } };
+  const read = await readBoundedUpstreamJson(response);
+  if (!read.ok) {
+    return {
+      status: 502,
+      body: {
+        error:
+          read.reason === "too-large"
+            ? "the api boundary web login answer exceeded the allowed size"
+            : "the api boundary web login answer was unreadable",
+      },
+    };
   }
+  const parsed = read.value;
   if (!isWebLoginSuccessBody(parsed)) {
     return { status: 502, body: { error: "the api boundary web login answer was unreadable" } };
   }
@@ -532,12 +759,18 @@ async function performMint(
     return { ok: false, status: 502, error: "the api boundary refused the token exchange" };
   }
 
-  let parsed: unknown;
-  try {
-    parsed = await response.json();
-  } catch {
-    return { ok: false, status: 502, error: "the api boundary token exchange answer was unreadable" };
+  const read = await readBoundedUpstreamJson(response);
+  if (!read.ok) {
+    return {
+      ok: false,
+      status: 502,
+      error:
+        read.reason === "too-large"
+          ? "the api boundary token exchange answer exceeded the allowed size"
+          : "the api boundary token exchange answer was unreadable",
+    };
   }
+  const parsed = read.value;
   if (!isExchangeTokenSuccessBody(parsed)) {
     return { ok: false, status: 502, error: "the api boundary token exchange answer was unreadable" };
   }
@@ -708,11 +941,17 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
     };
   }
 
-  let upstreamBody: unknown;
-  try {
-    upstreamBody = await upstream.json();
-  } catch {
-    upstreamBody = { error: "the api boundary answer was unreadable" };
+  const read = await readBoundedUpstreamJson(upstream);
+  if (!read.ok) {
+    return {
+      status: read.reason === "too-large" ? 502 : upstream.status,
+      body: {
+        error:
+          read.reason === "too-large"
+            ? "the api boundary answer exceeded the allowed size"
+            : "the api boundary answer was unreadable",
+      },
+    };
   }
-  return { status: upstream.status, body: upstreamBody };
+  return { status: upstream.status, body: read.value };
 }
