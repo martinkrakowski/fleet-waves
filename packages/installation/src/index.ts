@@ -9,6 +9,7 @@ export * from './load.js';
 export * from './policy.js';
 export * from './telemetry-policy.js';
 export * from './seats-policy.js';
+export * from './seat-availability.js';
 export * from './auto-merge-revision.js';
 export * from './runner-defaults.js';
 export * from './conductor-revision.js';

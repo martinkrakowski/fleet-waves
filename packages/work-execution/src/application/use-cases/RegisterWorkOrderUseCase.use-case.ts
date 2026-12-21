@@ -6,6 +6,14 @@
  * prerequisites are rejected explicitly and authorize nothing. The risk label
  * is recorded at registration (absent = high) and is never changed afterwards.
  *
+ * Brief size (BRIEFSIZE-1): a registration owns at most
+ * `DEFAULT_MAX_OWNED_FILES_PER_BRIEF` normalized owned paths. More than that is
+ * refused `owned-paths-exceed-cap` before anything is written, unless the
+ * request carries an explicit split waiver; a waiver that cannot be read is
+ * refused `invalid-request` with the field `splitWaiver`, and its value is
+ * never echoed. The waiver is kept with a held registration, so a held
+ * oversized brief replays with it.
+ *
  * Overlap admission (PT1ca): owned paths that overlap an active work order or
  * an open pull request on the base branch (not bound to this work order) are
  * refused, naming only the blocker id and the code of the first overlapping
@@ -50,6 +58,7 @@ import {
   parsePullRequestTitle,
   pureSha256Hex,
   readDenseUnknownArray,
+  readSplitWaiver,
   screenBriefRequestRef,
   screenRepoRelativePath,
   validateHeldWorkOrderRecord,
@@ -67,6 +76,7 @@ import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/pla
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type {
   HeldWorkOrderIdSuggestion,
+  RegisterWorkOrderInvalidField,
   RegisterWorkOrderPort,
   RegisterWorkOrderRequest,
   RegisterWorkOrderResult,
@@ -220,6 +230,7 @@ const REQUEST_KEYS: readonly string[] = [
   'briefRequestRef',
   'intentId',
   'pullRequestTitle',
+  'splitWaiver',
 ];
 
 const REQUIRED_STRING_FIELDS = [
@@ -235,6 +246,38 @@ const REQUIRED_STRING_FIELDS = [
 const INVALID_REQUEST: RegisterWorkOrderResult = { outcome: 'refused', reason: 'invalid-request' };
 const OVERLAP_UNKNOWN: RegisterWorkOrderResult = { outcome: 'refused', reason: 'overlap-unknown' };
 const STORE_UNAVAILABLE: RegisterWorkOrderResult = { outcome: 'refused', reason: 'store-unavailable' };
+const OWNED_PATHS_EXCEED_CAP: RegisterWorkOrderResult = {
+  outcome: 'refused',
+  reason: 'owned-paths-exceed-cap',
+};
+
+/**
+ * The owned-file cap of one brief: a work order owns at most this many
+ * normalized owned paths. More than that needs an explicit split waiver.
+ */
+export const DEFAULT_MAX_OWNED_FILES_PER_BRIEF = 6;
+
+/**
+ * The owned-path cap: a registration that owns more files than the cap is
+ * refused `owned-paths-exceed-cap` unless it carries a split waiver. The
+ * waiver itself is read (and refused as `invalid-request`) before this runs,
+ * so `waiver` here is either absent or an accepted reason. `undefined` when
+ * the registration may proceed.
+ */
+function enforceOwnedPathCap(
+  paths: readonly string[],
+  waiver: string | undefined,
+): RegisterWorkOrderResult | undefined {
+  if (waiver !== undefined) {
+    return undefined;
+  }
+  return paths.length > DEFAULT_MAX_OWNED_FILES_PER_BRIEF ? OWNED_PATHS_EXCEED_CAP : undefined;
+}
+
+/** An invalid request refusal names its first failing field, never the value or its cause. */
+function invalidRequest(field: RegisterWorkOrderInvalidField): RegisterWorkOrderResult {
+  return { outcome: 'refused', reason: 'invalid-request', field };
+}
 
 function isNonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
@@ -405,45 +448,58 @@ function isCleanIdToken(value: unknown): boolean {
   return trimmed === '' || (trimmed.length <= MAX_ID_LENGTH && ID_TOKEN_PATTERN.test(trimmed) && !containsAnySecretPattern(trimmed));
 }
 
+type RegisterRequestRead =
+  | { readonly ok: true; readonly request: RegisterWorkOrderRequest }
+  | { readonly ok: false; readonly field: RegisterWorkOrderInvalidField };
+
 /**
- * The request as a plain copy, or `null` when it cannot be trusted: not a
- * plain object, an unknown key, a getter, a wrong-typed, over-long or
+ * The request as a plain copy, or the first field that made it untrustworthy:
+ * not a plain object, an unknown key, a getter, a wrong-typed, over-long or
  * secret-shaped field, a sparse or over-long array, or an unscreened brief
  * reference or intent id. Empty strings and absent fields pass through: the
  * required-field rejections below keep deciding those. Never throws.
  */
-function readRegisterRequest(request: unknown): RegisterWorkOrderRequest | null {
-  const snapshot = snapshotPlainDataRecord(request);
+function readRegisterRequest(request: unknown): RegisterRequestRead {
+  const snapshot = safeSnapshotPlainDataRecord(request);
   if (snapshot === null || Object.keys(snapshot).some((key) => !REQUEST_KEYS.includes(key))) {
-    return null;
+    return { ok: false, field: 'request' };
   }
   for (const field of REQUIRED_STRING_FIELDS) {
     const maxLength = field === 'repository' ? MAX_REPOSITORY_LENGTH : MAX_ID_LENGTH;
     if (!isCleanOptionalString(snapshot[field], maxLength)) {
-      return null;
+      return { ok: false, field };
     }
   }
-  if (!isCleanIdToken(snapshot.workOrderId) || !isCleanIdToken(snapshot.projectId)) {
-    return null;
+  if (!isCleanIdToken(snapshot.workOrderId)) {
+    return { ok: false, field: 'workOrderId' };
   }
-  if (!isCleanIdToken(snapshot.supersedesWorkOrderId) && typeof snapshot.supersedesWorkOrderId === 'string') {
-    return null;
+  if (!isCleanIdToken(snapshot.projectId)) {
+    return { ok: false, field: 'projectId' };
+  }
+  if (
+    !isCleanIdToken(snapshot.supersedesWorkOrderId) &&
+    typeof snapshot.supersedesWorkOrderId === 'string'
+  ) {
+    return { ok: false, field: 'supersedesWorkOrderId' };
   }
   if (!isCleanOptionalString(snapshot.nowIso, MAX_TIMESTAMP_LENGTH)) {
-    return null;
+    return { ok: false, field: 'nowIso' };
   }
   // The plan link is decided by `resolvePlanLink`, which is total over any value; only a string is screened here.
   for (const field of ['planId', 'planLaneId', 'planProjectId'] as const) {
     const value = snapshot[field];
     if (typeof value === 'string' && (value.length > MAX_ID_LENGTH || containsAnySecretPattern(value))) {
-      return null;
+      return { ok: false, field };
     }
   }
-  if (typeof snapshot.supersedesWorkOrderId === 'string' && snapshot.supersedesWorkOrderId.length > MAX_ID_LENGTH) {
-    return null;
+  if (
+    typeof snapshot.supersedesWorkOrderId === 'string' &&
+    snapshot.supersedesWorkOrderId.length > MAX_ID_LENGTH
+  ) {
+    return { ok: false, field: 'supersedesWorkOrderId' };
   }
   if (snapshot.briefRequestRef !== undefined && screenBriefRequestRef(snapshot.briefRequestRef) === null) {
-    return null;
+    return { ok: false, field: 'briefRequestRef' };
   }
   if (
     snapshot.intentId !== undefined &&
@@ -451,13 +507,13 @@ function readRegisterRequest(request: unknown): RegisterWorkOrderRequest | null 
       !HOLD_INTENT_ID_PATTERN.test(snapshot.intentId) ||
       containsAnySecretPattern(snapshot.intentId))
   ) {
-    return null;
+    return { ok: false, field: 'intentId' };
   }
   let ownedPaths: readonly unknown[] | undefined;
   if (snapshot.ownedPaths !== undefined) {
     const read = readDenseUnknownArray(snapshot.ownedPaths, MAX_OWNED_PATHS);
     if (read === null || read.some((entry) => typeof entry !== 'string')) {
-      return null;
+      return { ok: false, field: 'ownedPaths' };
     }
     ownedPaths = read;
   }
@@ -465,18 +521,21 @@ function readRegisterRequest(request: unknown): RegisterWorkOrderRequest | null 
   if (snapshot.prerequisiteWorkOrderIds !== undefined) {
     const read = readDenseUnknownArray(snapshot.prerequisiteWorkOrderIds, MAX_PREREQUISITE_WORK_ORDER_IDS);
     if (read === null || !read.every((entry) => isCleanIdToken(entry) && typeof entry === 'string')) {
-      return null;
+      return { ok: false, field: 'prerequisiteWorkOrderIds' };
     }
     prerequisites = read;
   }
   if (snapshot.depends !== undefined && typeof snapshot.depends !== 'string') {
-    return null;
+    return { ok: false, field: 'depends' };
   }
   return {
-    ...snapshot,
-    ...(ownedPaths !== undefined ? { ownedPaths } : {}),
-    ...(prerequisites !== undefined ? { prerequisiteWorkOrderIds: prerequisites } : {}),
-  } as unknown as RegisterWorkOrderRequest;
+    ok: true,
+    request: {
+      ...snapshot,
+      ...(ownedPaths !== undefined ? { ownedPaths } : {}),
+      ...(prerequisites !== undefined ? { prerequisiteWorkOrderIds: prerequisites } : {}),
+    } as unknown as RegisterWorkOrderRequest,
+  };
 }
 
 type BlockerRef =
@@ -585,10 +644,11 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     }
     const deps = this.deps;
 
-    const request = readRegisterRequest(rawRequest);
-    if (request === null) {
-      return INVALID_REQUEST;
+    const read = readRegisterRequest(rawRequest);
+    if (!read.ok) {
+      return invalidRequest(read.field);
     }
+    const request = read.request;
 
     // An optional pull-request title is decided before the missing-field check
     // and before any repository, profile, forge or held-store call: a present
@@ -630,20 +690,40 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     if (request.ownedPaths.some((path) => !isNonEmpty(path))) {
       return { outcome: 'rejected', reason: 'Work order owned paths must be non-empty strings' };
     }
+    // A secret-shaped owned path gets the same reason and the same field as any other invalid
+    // path: the answer names `ownedPaths` and never says why or what the value was.
+    for (const path of request.ownedPaths) {
+      if (containsAnySecretPattern(path.trim())) {
+        return invalidRequest('ownedPaths');
+      }
+    }
     const normalizedOwnedPaths: string[] = [];
     for (const path of request.ownedPaths) {
       const screened = screenRepoRelativePath(path);
       if (screened === null) {
-        return INVALID_REQUEST;
+        return invalidRequest('ownedPaths');
       }
       normalizedOwnedPaths.push(screened);
+    }
+
+    // BRIEFSIZE-1: a brief owns at most `DEFAULT_MAX_OWNED_FILES_PER_BRIEF`
+    // files. More than that is refused before any store is written, unless
+    // the request carries an explicit split waiver; a waiver that cannot be
+    // read is refused as an invalid request and never echoed.
+    const waiverRead = readSplitWaiver(request.splitWaiver);
+    if (!waiverRead.ok) {
+      return invalidRequest('splitWaiver');
+    }
+    const capRefusal = enforceOwnedPathCap(normalizedOwnedPaths, waiverRead.waiver);
+    if (capRefusal !== undefined) {
+      return capRefusal;
     }
 
     // Plan A5: an absent label is high risk; any other value is refused, never guessed.
     const risk =
       request.risk === undefined ? DEFAULT_WORK_ORDER_RISK : parseWorkOrderRisk(request.risk);
     if (risk === undefined) {
-      return INVALID_REQUEST;
+      return invalidRequest('risk');
     }
 
     // CB1: the base branch is decided before any store access; an unparsable
@@ -786,7 +866,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       ...new Set([...(request.prerequisiteWorkOrderIds ?? []), ...dependsResolution.prerequisiteWorkOrderIds]),
     ];
     if (prerequisites.length > MAX_PREREQUISITE_WORK_ORDER_IDS) {
-      return { outcome: 'refused', reason: 'invalid-request' };
+      return invalidRequest('prerequisiteWorkOrderIds');
     }
     const digestFn = deps.computeDigest ?? pureSha256Hex;
     const briefRequestRef = request.briefRequestRef ?? null;
@@ -806,6 +886,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         ? { supersedesWorkOrderId: request.supersedesWorkOrderId.trim() }
         : {}),
       ...(pullRequestTitle !== undefined ? { pullRequestTitle } : {}),
+      ...(waiverRead.waiver !== undefined ? { splitWaiver: waiverRead.waiver } : {}),
     };
     const requestDigest = computeRegisterWorkOrderRequestDigest(
       request.workOrderId,
@@ -1228,6 +1309,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         ? { supersedesWorkOrderId: snapshot.supersedesWorkOrderId }
         : {}),
       ...(snapshot.pullRequestTitle !== undefined ? { pullRequestTitle: snapshot.pullRequestTitle } : {}),
+      ...(snapshot.splitWaiver !== undefined ? { splitWaiver: snapshot.splitWaiver } : {}),
     };
   }
 

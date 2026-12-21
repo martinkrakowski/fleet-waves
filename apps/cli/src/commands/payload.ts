@@ -521,7 +521,12 @@ export function briefSeatPlan(p: Payload, rt: FleetCliRuntime): SeatPlanProps | 
   if (model === undefined) {
     throw new CliUsageError("'--seatPlanFromInstallation' needs a v2 installation");
   }
-  const built = seatPlanFromCatalog(model);
+  const workOrderId = p['workOrderId'];
+  const built = seatPlanFromCatalog(model, {
+    nowIso: new Date().toISOString(),
+    // The work order is the draw's seed, so preparing its brief again draws the same seats.
+    ...(typeof workOrderId === 'string' && workOrderId !== '' ? { seed: workOrderId } : {}),
+  });
   if ('reason' in built) {
     throw new CliUsageError(built.reason);
   }

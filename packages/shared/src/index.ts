@@ -57,6 +57,8 @@ export type {
 
 export { isValidHostName } from './host-name.js';
 
+export { parseIsoInstantMs } from './iso-instant.js';
+
 export { SEAT_BILLINGS, billingOf } from './billing.js';
 export type { SeatBilling } from './billing.js';
 

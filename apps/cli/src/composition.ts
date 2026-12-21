@@ -1200,6 +1200,16 @@ export interface FleetCliRuntime {
     readonly commitSeatSelection: CommitSeatSelectionUseCase;
     /** CB17: the free seat ids a work order's project may not use (its profile's `allowFreeSeats`). */
     readonly freeSeatBar: FreeSeatBarResolver;
+    /** A role's chain and the seats of it turned off at `nowIso`. */
+    readonly turnedOffSeats: (
+      role: 'implementer' | 'fix' | 'reviewer',
+      nowIso: string,
+    ) => {
+      readonly chain: readonly string[];
+      readonly off: readonly string[];
+      readonly reasons?: readonly string[];
+      readonly unreadable?: true;
+    };
     /** CB17: the installation's seat catalogue, for the start's request-plan check. */
     readonly seatCatalog: Pick<SeatCatalogPort, 'readSeatCatalog'>;
     /** CO17c: one brief-author seat session per brief; the CLI never dispatches. */
@@ -1917,6 +1927,10 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     // `leaseGuard` here, so it refuses `needs-lease-wiring`: that close runs through
     // `fleet-v2 conductor close-work-order`, which wraps it in the driver-lease guard.
     attemptJournal: executionJournal,
+    // PREREQ-1: the stopped-to-merged transition reads the stored state and the
+    // forge answers, so it needs the trusted Proxy detector. Without it the
+    // transition refuses `pr-unverifiable` and the operator path cannot complete.
+    isProxy: types.isProxy,
     ...(forgeMode === 'github' ? { forgeRead } : {}),
   });
 

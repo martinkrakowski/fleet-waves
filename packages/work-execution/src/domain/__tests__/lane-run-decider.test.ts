@@ -15,12 +15,14 @@ import {
   REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS,
   classifyGateCommandInfrastructureFailure,
   laneRunAttemptPhaseOf,
+  evaluateGlobalLaneRunGuards,
   nextLaneRunAction,
   reviewTransportBusyBackoffMs,
   decideConductorReviewOutcome,
   sanitizeJournalDetail,
 } from '../lane-run-decider.js';
 import { laneRunFreshReviewFact } from '../lane-run-review-facts.js';
+import { nextLaneRunFanOutAction } from '../lane-run-decider-fanout.js';
 import { buildLaneRunStepKey } from '../lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type {
@@ -35,6 +37,9 @@ import type { LaneRunStateValue } from '../value-objects/LaneRunState.vo.js';
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
 const HEAD = '0123456789ab';
+
+/** The trusted Proxy detector the domain code takes as an injected argument. */
+const proxyDetector = (value: unknown): boolean => types.isProxy(value);
 
 const BASE_RECORD = {
   version: 1,
@@ -3851,6 +3856,295 @@ describe('G3f (R4c): a merged PR carrying the lane head ends the run from any wa
       pr: { state: 'merged', head12: HEAD, containsLaneHead: false },
     });
     expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'parked' });
+  });
+});
+
+describe('the global guard table', () => {
+  interface GuardRow {
+    /** The labelled guard branch the row exercises. */
+    readonly branch: string;
+    readonly rec: LaneRunRecord;
+    readonly facts: LaneRunFacts;
+    readonly expected: LaneRunDecision;
+  }
+
+  const OPEN_PR_PARK = { reason: 'ambiguous', qualifier: 'open-pr', parkedFrom: 'opening-pr', questionId: null };
+  const GATE_KEY = `${RUN_ID}/r0/gate/0@${HEAD}`;
+
+  // One row per labelled guard branch, each built from `baseFacts` and each
+  // with the decision written out by hand: the expectations never come from
+  // the code under test.
+  const guardRows: readonly GuardRow[] = [
+    {
+      branch: 'G1: a terminal state ends the run',
+      rec: record({}),
+      facts: baseFacts({ state: 'merged' }),
+      expected: { kind: 'done' },
+    },
+    {
+      branch: 'G2: the projected state and the record park disagree',
+      rec: record({}),
+      facts: baseFacts({ state: 'parked' }),
+      expected: { kind: 'wait', reason: 'facts-inconsistent' },
+    },
+    {
+      branch: 'G3f: a merged PR carrying the lane head ends the run',
+      rec: record({ parked: PARKED_BLOCKER, parkCount: 1 }),
+      facts: baseFacts({
+        state: 'parked',
+        head12: HEAD,
+        acceptedHead12: HEAD,
+        pr: { state: 'merged', head12: HEAD, containsLaneHead: true },
+      }),
+      expected: { kind: 'enter', to: 'merged' },
+    },
+    {
+      branch: 'STOP1: a force stop abandons an unread gate intent',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'gating',
+        stopMode: 'force',
+        head12: HEAD,
+        attempt: attemptFact(),
+        pendingIntent: { key: GATE_KEY, step: 'gate', reconciliation: 'unread' },
+      }),
+      expected: { kind: 'abandon-gate', key: GATE_KEY },
+    },
+    {
+      branch: 'G3a: an unread intent reconciles first',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'running',
+        attempt: attemptFact(),
+        pendingIntent: { key: GATE_KEY, step: 'gate', reconciliation: 'unread' },
+      }),
+      expected: { kind: 'reconcile', step: 'gate', key: GATE_KEY },
+    },
+    {
+      branch: 'G3b0: a settled open-pr park leaves by itself',
+      rec: record({ parked: OPEN_PR_PARK, parkCount: 1, prNumber: 7 }),
+      facts: baseFacts({
+        state: 'parked',
+        head12: HEAD,
+        acceptedHead12: HEAD,
+        pr: { state: 'open', head12: HEAD, containsLaneHead: true },
+      }),
+      expected: { kind: 'enter', to: 'watching-ci' },
+    },
+    {
+      branch: 'G3b: an ambiguous intent waits while parked',
+      rec: record({ parked: PARKED_BLOCKER, parkCount: 1 }),
+      facts: baseFacts({
+        state: 'parked',
+        pendingIntent: { key: GATE_KEY, step: 'gate', reconciliation: 'ambiguous' },
+      }),
+      expected: { kind: 'wait', reason: 'parked' },
+    },
+    {
+      branch: 'G3c: an ambiguous intent parks with its step as qualifier',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'running',
+        attempt: attemptFact(),
+        pendingIntent: { key: `${RUN_ID}/r0/collect/0/a1`, step: 'collect', reconciliation: 'ambiguous' },
+      }),
+      expected: { kind: 'park', reason: 'ambiguous', qualifier: 'collect', parkedFrom: 'running' },
+    },
+    {
+      branch: 'G3c (GU1): an ambiguous gate intent gets one fresh read under a retry key',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'gating',
+        head12: HEAD,
+        attempt: attemptFact(),
+        pendingIntent: { key: GATE_KEY, step: 'gate', reconciliation: 'ambiguous' },
+      }),
+      expected: {
+        kind: 'act',
+        step: 'gate',
+        key: `${RUN_ID}/r0/gate/0@${HEAD}/retry1`,
+        round: 0,
+        seatIndex: 0,
+        head12: HEAD,
+        retry: 1,
+      },
+    },
+    {
+      branch: 'G3d: a landed merge ends merged, never stopped',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'merging',
+        stopMode: 'graceful',
+        head12: HEAD,
+        acceptedHead12: HEAD,
+        pr: { state: 'merged', head12: 'ffffffffffff', containsLaneHead: false },
+        attempt: attemptFact(),
+      }),
+      expected: { kind: 'park', reason: 'ambiguous', qualifier: 'merge', parkedFrom: 'merging' },
+    },
+    {
+      branch: 'G4a: a force stop with nothing to stop ends the run',
+      rec: record({}),
+      facts: baseFacts({ state: 'running', stopMode: 'force', attempt: null }),
+      expected: { kind: 'enter', to: 'stopped' },
+    },
+    {
+      branch: 'G4b: a halted parked run with a stop waits',
+      rec: record({ parked: PARKED_HALTED, parkCount: 1 }),
+      facts: baseFacts({ state: 'parked', halted: true, stopMode: 'force', attempt: attemptFact() }),
+      expected: { kind: 'wait', reason: 'parked' },
+    },
+    {
+      branch: 'G4c: a halted run with a stop parks halted',
+      rec: record({}),
+      facts: baseFacts({ state: 'running', halted: true, stopMode: 'graceful', attempt: attemptFact() }),
+      expected: { kind: 'park', reason: 'halted', qualifier: null, parkedFrom: 'running' },
+    },
+    {
+      branch: 'G4d: a force stop stops a live attempt',
+      rec: record({}),
+      facts: baseFacts({ state: 'running', stopMode: 'force', attempt: attemptFact() }),
+      expected: {
+        kind: 'act',
+        step: 'stop',
+        key: `${RUN_ID}/r0/stop/0`,
+        round: 0,
+        seatIndex: 0,
+        head12: null,
+        retry: null,
+      },
+    },
+    {
+      branch: 'G4e: a never-dispatched prepared attempt is cancelled under its stop key',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'running',
+        stopMode: 'force',
+        attempt: attemptFact({ phase: 'prepared', dispatchResult: 'none' }),
+      }),
+      expected: {
+        kind: 'cancel',
+        key: `${RUN_ID}/r0/stop/0`,
+        attemptId: 'attempt-example-1',
+        round: 0,
+        seatIndex: 0,
+        retry: null,
+      },
+    },
+    {
+      branch: 'G4f / G4g: a graceful stop parks a started prepared attempt as an ambiguous dispatch',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'running',
+        stopMode: 'graceful',
+        attempt: attemptFact({ phase: 'prepared' }),
+      }),
+      expected: { kind: 'park', reason: 'ambiguous', qualifier: 'dispatch', parkedFrom: 'running' },
+    },
+    {
+      branch: 'G4h: a halted park lifts by itself',
+      rec: record({ parked: PARKED_HALTED, parkCount: 1 }),
+      facts: baseFacts({ state: 'parked', halted: false, stopMode: 'force', attempt: attemptFact() }),
+      expected: { kind: 'enter', to: 'running' },
+    },
+    {
+      branch: 'G4i (GD3): a graceful stop drains the live attempt',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'fixing',
+        stopMode: 'graceful',
+        attempt: attemptFact(),
+        stopRequestedAtIso: '2026-10-27T09:16:00.000Z',
+      }),
+      expected: { kind: 'wait', reason: 'stop-draining' },
+    },
+    {
+      branch: 'G5: a parked run waits',
+      rec: record({ parked: PARKED_BLOCKER, parkCount: 1 }),
+      facts: baseFacts({ state: 'parked' }),
+      expected: { kind: 'wait', reason: 'parked' },
+    },
+    {
+      branch: 'G6: the halt allows no external action',
+      rec: record({}),
+      facts: baseFacts({ state: 'running', halted: true, attempt: attemptFact() }),
+      expected: { kind: 'wait', reason: 'halted' },
+    },
+    {
+      branch: 'G7: a head change re-enters gating',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'merging',
+        head12: HEAD,
+        acceptedHead12: 'aaaaaaaaaaaa',
+        pr: { state: 'open', head12: HEAD, containsLaneHead: true },
+        attempt: attemptFact(),
+      }),
+      expected: { kind: 'enter', to: 'gating' },
+    },
+    {
+      branch: 'G7b: a head-change state with a missing head is inconsistent',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'pushing',
+        head12: HEAD,
+        acceptedHead12: null,
+        pr: { state: 'open', head12: HEAD, containsLaneHead: true },
+      }),
+      expected: { kind: 'wait', reason: 'facts-inconsistent' },
+    },
+    {
+      branch: 'G8: a refused state step parks step-refused',
+      rec: record({}),
+      facts: baseFacts({
+        state: 'gating',
+        gate: 'none',
+        head12: HEAD,
+        attempt: attemptFact(),
+        refusedStep: 'gate',
+      }),
+      expected: { kind: 'park', reason: 'step-refused', qualifier: 'gate', parkedFrom: 'gating' },
+    },
+    {
+      branch: 'G8b: a refused prepare parks step-refused',
+      rec: record({}),
+      facts: baseFacts({ state: 'ready', attempt: attemptFact(), refusedStep: 'prepare' }),
+      expected: { kind: 'park', reason: 'step-refused', qualifier: 'prepare', parkedFrom: 'ready' },
+    },
+    {
+      branch: 'PF2: a phantom run parks instead of sitting in its state',
+      rec: record({}),
+      facts: baseFacts({ state: 'running', attempt: attemptFact(), worktreePhantom: true }),
+      expected: { kind: 'park', reason: 'no-worktree', qualifier: null, parkedFrom: 'running' },
+    },
+  ];
+
+  it('evaluateGlobalLaneRunGuards preserves the expected decision for every labelled G1-G8/PF2 branch', () => {
+    expect(guardRows.length).toBeGreaterThan(0);
+    for (const row of guardRows) {
+      // The extracted guards answer the same decision the whole decider answers.
+      expect(evaluateGlobalLaneRunGuards(row.rec, row.facts, NOW), row.branch).toEqual(row.expected);
+      assertDecision(row.facts, row.rec, decide(row.rec, row.facts), row.expected);
+    }
+  });
+});
+
+describe('the fan-out entry point', () => {
+  it('absent or off fanOut delegates identically to nextLaneRunAction', () => {
+    const cases: readonly { readonly rec: LaneRunRecord; readonly given: LaneRunFacts }[] = [
+      { rec: record({}), given: baseFacts() },
+      { rec: record({ fanOut: 'off' }), given: baseFacts() },
+      { rec: record({ fanOut: 'off' }), given: baseFacts({ state: 'running', attempt: attemptFact() }) },
+    ];
+    for (const { rec, given } of cases) {
+      expect(nextLaneRunFanOutAction(rec, given, NOW, proxyDetector)).toEqual(nextLaneRunAction(rec, given, NOW));
+    }
+    // The delegation is the decider's answer, not one constant.
+    expect(nextLaneRunFanOutAction(record({}), baseFacts(), NOW, proxyDetector)).toMatchObject({ kind: 'act', step: 'prepare' });
+    expect(nextLaneRunFanOutAction(record({ fanOut: 'off' }), baseFacts({ state: 'running', attempt: attemptFact() }), NOW, proxyDetector)).toEqual({
+      kind: 'wait',
+      reason: 'lane-running',
+    });
   });
 });
 

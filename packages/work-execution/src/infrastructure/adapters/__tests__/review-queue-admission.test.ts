@@ -101,6 +101,10 @@ function reservation(attemptId: string): CapacityReservationRecord {
   };
 }
 
+function runIdFor(index: number): string {
+  return 'run-01JB00000000000000000000' + String(index).padStart(2, '0');
+}
+
 interface HarnessOptions {
   readonly reviewSeatCount?: number;
   readonly reviewQueueDepthOverride?: number;
@@ -148,15 +152,21 @@ function makeHarness(options: HarnessOptions = {}) {
       : { reviewQueueDepthOverride: options.reviewQueueDepthOverride }),
   });
 
-  /** One active run holding a reservation, with the journal moved to `state`. */
-  const addRunIn = async (index: number, state: LaneRunStateValue) => {
+  /** One active run moved to `state`; only the leaked-slot shape holds a reservation. */
+  const addRunIn = async (
+    index: number,
+    state: LaneRunStateValue,
+    options: { readonly held?: boolean } = {},
+  ) => {
     const suffix = String(index).padStart(2, '0');
-    const runId = 'run-01JB00000000000000000000' + suffix;
+    const runId = runIdFor(index);
     const attemptId = 'attempt-queued-' + String(index);
     const orderId = 'wo-queued-' + String(index);
     workOrders.set(orderId, workOrder(orderId));
     expect((await runRepo.create(runRecord(runId, [attemptId], orderId))).outcome).toBe('saved');
-    await executionJournal.saveCapacityReservation(reservation(attemptId));
+    if (options.held === true) {
+      await executionJournal.saveCapacityReservation(reservation(attemptId));
+    }
     const appended = await runJournal.append(laneRunConductEntry('01JB00000000000000000000' + suffix, runId, state, NOW));
     expect(appended.outcome).toBe('appended');
   };
@@ -166,10 +176,10 @@ function makeHarness(options: HarnessOptions = {}) {
 
 type Harness = ReturnType<typeof makeHarness>;
 
-function firstStart() {
+function firstStart(attemptId = 'attempt-new-1', workOrderId = 'wo-new') {
   return {
-    attemptId: 'attempt-new-1',
-    workOrderId: 'wo-new',
+    attemptId,
+    workOrderId,
     seatTool: 'opencode' as const,
     project: SCOPE,
     nowIso: NOW,
@@ -187,8 +197,11 @@ describe('reviewQueueCap', () => {
   it('admits at or below the threshold and defers above it', () => {
     expect(reviewQueueCap(6, 2, undefined)).toBe('admit');
     expect(reviewQueueCap(7, 2, undefined)).toBe('defer');
-    expect(reviewQueueCap(0, 0, undefined)).toBe('admit');
-    expect(reviewQueueCap(1, 0, undefined)).toBe('defer');
+  });
+
+  it('treats zero review seats as uncapped', () => {
+    expect(reviewQueueCap(1, 0, undefined)).toBe('admit');
+    expect(reviewQueueCap(99, 0, undefined)).toBe('admit');
   });
 
   it('prefers the override to seats times 3', () => {
@@ -204,12 +217,17 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
 
     const result = await harness.adapter.reserveFirst(firstStart());
 
-    expect(result.outcome).toBe('no-capacity');
-    expect(result).not.toHaveProperty('reason');
+    expect(result).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: {
+        runIds: Array.from({ length: 7 }, (_value, index) => runIdFor(index + 1)),
+        attemptIds: [],
+      },
+    });
     expect(harness.reserveCalls).toHaveLength(0);
     const held = await harness.executionJournal.listActiveReservations();
     expect(held.some((entry) => entry.attemptId === 'attempt-new-1')).toBe(false);
-    expect(held).toHaveLength(7);
+    expect(held).toHaveLength(0);
     expect(await harness.runRepo.list()).toHaveLength(7);
   });
 
@@ -223,22 +241,65 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
     expect(harness.reserveCalls).toHaveLength(1);
   });
 
-  it('counts only non-parked runs in a review state, and caps nothing without a seat count', async () => {
-    const capped = makeHarness({ reviewSeatCount: 1 });
-    await capped.addRunIn(1, 'brief-check');
-    await capped.addRunIn(2, 'code-review');
-    await capped.addRunIn(3, 'running');
-    await capped.addRunIn(4, 'parked');
-    await capped.addRunIn(5, 'fixing');
-    await capped.addRunIn(6, 'code-review');
-    // Three runs are in review: depth 3 equals the threshold of 3.
-    expect((await capped.adapter.reserveFirst(firstStart())).outcome).toBe('reserved');
+  it('treats zero review seats as uncapped', async () => {
+    const harness = makeHarness({ reviewSeatCount: 0 });
+    await fillReviews(harness, 9);
 
-    const over = makeHarness({ reviewSeatCount: 1 });
-    await fillReviews(over, 4);
-    await over.addRunIn(5, 'parked');
-    expect((await over.adapter.reserveFirst(firstStart())).outcome).toBe('no-capacity');
+    const result = await harness.adapter.reserveFirst(firstStart());
 
+    expect(result.outcome).toBe('reserved');
+    expect(harness.reserveCalls).toHaveLength(1);
+  });
+
+  it('admits with zero review seats even when a numeric override is present', async () => {
+    const harness = makeHarness({ reviewSeatCount: 0, reviewQueueDepthOverride: 0 });
+    await fillReviews(harness, 3);
+
+    const result = await harness.adapter.reserveFirst(firstStart());
+
+    expect(result.outcome).toBe('reserved');
+    expect(harness.reserveCalls).toHaveLength(1);
+  });
+
+  it('counts reservation-less review runs and skips parked runs', async () => {
+    const reservationless = makeHarness({ reviewSeatCount: 1 });
+    await reservationless.addRunIn(1, 'brief-check');
+    await reservationless.addRunIn(2, 'code-review');
+    await reservationless.addRunIn(3, 'gating');
+    await reservationless.addRunIn(4, 'parked');
+    await reservationless.addRunIn(5, 'fixing');
+    await reservationless.addRunIn(6, 'code-review');
+
+    const result = await reservationless.adapter.reserveFirst(firstStart());
+
+    expect(result).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: {
+        runIds: [runIdFor(1), runIdFor(2), runIdFor(3), runIdFor(6)],
+        attemptIds: [],
+      },
+    });
+    expect(reservationless.reserveCalls).toHaveLength(0);
+    expect(await reservationless.executionJournal.listActiveReservations()).toHaveLength(0);
+    expect(await reservationless.runRepo.list()).toHaveLength(6);
+
+    const leaked = makeHarness({ reviewSeatCount: 1 });
+    for (let index = 1; index <= 4; index += 1) {
+      await leaked.addRunIn(index, 'code-review', { held: true });
+    }
+
+    expect(await leaked.adapter.reserveFirst(firstStart())).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: {
+        runIds: [runIdFor(1), runIdFor(2), runIdFor(3), runIdFor(4)],
+        attemptIds: [],
+      },
+    });
+    expect(leaked.reserveCalls).toHaveLength(0);
+    expect(await leaked.executionJournal.listActiveReservations()).toHaveLength(4);
+  });
+
+  it('caps nothing without a seat count', async () => {
     const uncapped = makeHarness();
     await fillReviews(uncapped, 9);
     expect((await uncapped.adapter.reserveFirst(firstStart())).outcome).toBe('reserved');
@@ -301,6 +362,11 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
     expect(admitted).toEqual({ outcome: 'admitted' });
   });
 
+  it('fails closed to defer on invalid input even with zero seats', () => {
+    expect(reviewQueueCap(-1, 0, undefined)).toBe('defer');
+    expect(reviewQueueCap(0, 0, -1)).toBe('defer');
+  });
+
   it('fails closed to defer on a non-integer or negative depth', () => {
     expect(reviewQueueCap(-1, 2, undefined)).toBe('defer');
     expect(reviewQueueCap(1.5, 2, undefined)).toBe('defer');
@@ -312,12 +378,78 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
     expect(reviewQueueCap(0, 2, 0.5)).toBe('defer');
   });
 
-  it('leaves a busy first review seat to the existing fall-through at the head', async () => {
-    const harness = makeHarness({ reviewSeatCount: 2 });
-    await fillReviews(harness, 6);
-    expect((await harness.adapter.reserveFirst(firstStart())).outcome).toBe('reserved');
+  it('reserves when the review queue depth equals the threshold with mixed states and defers one above it', async () => {
+    const harness = makeHarness({ reviewSeatCount: 1 });
+    await harness.addRunIn(1, 'gating');
+    await harness.addRunIn(2, 'brief-check');
+    await harness.addRunIn(3, 'code-review');
+    await harness.addRunIn(4, 'parked');
+    await harness.addRunIn(5, 'fixing');
+    expect(
+      (
+        await harness.runRepo.create(
+          runRecord(runIdFor(0), ['attempt-new-1'], 'wo-new'),
+        )
+      ).outcome,
+    ).toBe('saved');
 
-    const runId = 'run-01JB0000000000000000000000';
+    const admitted = await harness.adapter.reserveFirst(firstStart());
+
+    expect(admitted.outcome).toBe('reserved');
+    expect(harness.reserveCalls).toHaveLength(1);
+
+    await harness.addRunIn(6, 'code-review');
+    harness.workOrders.set('wo-next', workOrder('wo-next'));
+
+    const deferred = await harness.adapter.reserveFirst(firstStart('attempt-new-2', 'wo-next'));
+
+    expect(deferred).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: {
+        runIds: [runIdFor(1), runIdFor(2), runIdFor(3), runIdFor(6)],
+        attemptIds: [],
+      },
+    });
+    expect(harness.reserveCalls).toHaveLength(1);
+  });
+
+  it('leaves a busy first review seat to the existing fall-through at the head', async () => {
+    const seatPlan = {
+      version: 1 as const,
+      'first-pass': [{ id: 'fp-1', model: 'model-example-1', tool: 'opencode' }],
+      fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+      review: [
+        { id: 'rev-1', model: 'review-model-1', tool: 'opencode' },
+        { id: 'rev-2', model: 'review-model-2', tool: 'opencode' },
+      ],
+    };
+    const harness = makeHarness({ reviewSeatCount: seatPlan.review.length });
+    await fillReviews(harness, 6);
+
+    const runId = 'run-01JB0000000000000000000010';
+    const implementer = {
+      id: 'attempt-new-1',
+      seatPlan,
+      seatSelection: {
+        role: 'first-pass',
+        seatIndex: 0,
+        seatId: 'fp-1',
+        model: 'model-example-1',
+        tool: 'opencode',
+        variant: null,
+        agent: null,
+      },
+    } as unknown as AttemptRecord;
+    harness.attempts.set(implementer.id, implementer);
+    expect(
+      (await harness.runRepo.create(runRecord(runId, [implementer.id], 'wo-new'))).outcome,
+    ).toBe('saved');
+
+    const admitted = await harness.adapter.reserveFirst(firstStart());
+
+    expect(admitted.outcome).toBe('reserved');
+    expect(harness.reserveCalls).toHaveLength(1);
+
     const head12 = 'a'.repeat(12);
     const built = buildLaneRunStepKey({
       runId,
@@ -331,36 +463,61 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
     if (!built.ok) {
       throw new Error('fixture must build a review key');
     }
-    const entries = [
-      laneRunIntentEntry('01JB0000000000000000000010', runId, built.key, null, NOW),
-      laneRunResultEntry('01JB0000000000000000000011', runId, built.key, 'completed', 'seat-busy', NOW, 'seat-busy'),
-    ];
-    const seatPlan = {
-      version: 1 as const,
-      'first-pass': [{ id: 'fp-1', model: 'model-example-1', tool: 'opencode' }],
-      fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
-      review: [
-        { id: 'rev-1', model: 'review-model-1', tool: 'opencode' },
-        { id: 'rev-2', model: 'review-model-2', tool: 'opencode' },
+    expect(
+      (
+        await harness.runJournal.append(
+          laneRunConductEntry('01JB0000000000000000000010', runId, 'brief-check', NOW),
+        )
+      ).outcome,
+    ).toBe('appended');
+    expect(
+      (
+        await harness.runJournal.append(
+          laneRunIntentEntry('01JB0000000000000000000011', runId, built.key, null, NOW),
+        )
+      ).outcome,
+    ).toBe('appended');
+    expect(
+      (
+        await harness.runJournal.append(
+          laneRunResultEntry(
+            '01JB0000000000000000000012',
+            runId,
+            built.key,
+            'completed',
+            'seat-busy',
+            NOW,
+            'seat-busy',
+          ),
+        )
+      ).outcome,
+    ).toBe('appended');
+
+    harness.workOrders.set('wo-next', workOrder('wo-next'));
+    const deferred = await harness.adapter.reserveFirst(firstStart('attempt-new-2', 'wo-next'));
+
+    expect(deferred.outcome).toBe('no-capacity');
+    if (deferred.outcome !== 'no-capacity') {
+      throw new Error('the review queue above its threshold must defer');
+    }
+    expect(deferred.blockedBy).toEqual({
+      runIds: [
+        ...Array.from({ length: 6 }, (_value, index) => runIdFor(index + 1)),
+        runId,
       ],
-    };
-    const implementer = {
-      id: 'attempt-impl-1',
-      seatPlan,
-      seatSelection: {
-        role: 'first-pass',
-        seatIndex: 0,
-        seatId: 'fp-1',
-        model: 'model-example-1',
-        tool: 'opencode',
-        variant: null,
-        agent: null,
-      },
-    } as unknown as AttemptRecord;
-    const plan = latestSeatPlanOf([implementer]);
+      attemptIds: [],
+    });
+    expect(harness.reserveCalls).toHaveLength(1);
+
+    const storedAttempt = harness.attempts.get(implementer.id);
+    if (storedAttempt === undefined) {
+      throw new Error('fixture must retain the admitted attempt');
+    }
+    const plan = latestSeatPlanOf([storedAttempt]);
     if (plan === null) {
       throw new Error('fixture must carry a valid seat plan');
     }
+    const entries = await harness.runJournal.listForRun(runId);
 
     expect(
       laneReviewSeatOf({
@@ -369,7 +526,7 @@ describe('LaneRunAdmissionAdapter review queue cap (F4)', () => {
         entries,
         runId,
         round: 0,
-        attemptRecords: [implementer],
+        attemptRecords: [storedAttempt],
         head12,
         sameFamily: (left, right) => left === right,
       }),

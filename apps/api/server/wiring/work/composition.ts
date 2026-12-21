@@ -1,3 +1,4 @@
+import { join, resolve } from "node:path";
 import { types } from "node:util";
 import {
   AcceptanceAssessmentAdapter,
@@ -11,6 +12,7 @@ import {
   ExecutionJournalAdapter,
   ExecutionObservationAdapter,
   LanePlanRepositoryAdapter,
+  LaneStreamTailAdapter,
   MergeRecordRepositoryAdapter,
   ExecutionRunnerAdapter,
   ForgeActionAdapter,
@@ -48,6 +50,7 @@ import {
   type ExecutionObservationDelegate,
   type ExecutionRunnerHost,
   type ForgeActionDelegate,
+  type LaneStreamTailPort,
   type ChangeSignalPort,
   type OwnerDecisionDelegate,
   type AttemptOwnerDecisionDelegate,
@@ -71,6 +74,7 @@ import {
   CollectAttemptArtifactsUseCase,
   DispatchAttemptUseCase,
   freeSeatBarResolver,
+  seatBarResolver,
   ExecuteAuthorizedForgeActionUseCase,
   InspectAttemptUseCase,
   InspectWorkOrderUseCase,
@@ -95,6 +99,7 @@ import {
   RequestLaneRunStopUseCase,
   ReserveExecutionCapacityUseCase,
   StopAttemptUseCase,
+  WatchLaneRunUseCase,
   resolveImplementerSeat,
   flagAuditGap,
   withStopAuthorityEvents,
@@ -139,6 +144,8 @@ export interface WorkComposition {
   listLaneRuns: ListLaneRunsUseCase;
   // GET /v1/runs*: the read-only board, detail and keyed journal reads (A-R)
   laneRunReads: LaneRunBoardReads;
+  // GET /v1/runs/:id/watch: the bounded, redacted lane-output stream read
+  watchLaneRun: Pick<WatchLaneRunUseCase, "watchLaneRun" | "execute">;
   // GET /v1/runs/passes: the recorded conductor pass traces (VZ6)
   listConductorPasses: ListConductorPassesUseCase;
   listAttemptJournal: ListAttemptJournalUseCase;
@@ -207,6 +214,8 @@ export interface WorkComposition {
 
 export interface WorkCompositionOptions {
   readonly stateDir?: string;
+  /** Root directory holding the append-only lane watch streams. */
+  readonly watchLogRootDir?: string;
   /** Emitter for post-save change signals; the API runtime wires the change feed. */
   readonly changeSignal?: ChangeSignalPort;
   readonly installation?: FleetInstallation;
@@ -376,6 +385,7 @@ function unconfiguredWorkComposition(): WorkComposition {
     listAttempts: new ListAttemptsUseCase(),
     listLaneRuns: new ListLaneRunsUseCase(),
     laneRunReads: new LaneRunBoardReads(),
+    watchLaneRun: new WatchLaneRunUseCase(),
     listConductorPasses: new ListConductorPassesUseCase(),
     listAttemptJournal: new ListAttemptJournalUseCase(),
     probeProject: new ProbeProjectUseCase(),
@@ -458,6 +468,19 @@ export function createConfiguredWorkComposition(
   // A durable halt or stop write exists only when the runtime was given a
   // real state directory; in-memory state is disposable by definition.
   const hasDurableStateDir = typeof stateDir === "string" && stateDir.trim().length > 0;
+  const configuredWatchRoot = options?.watchLogRootDir;
+  const watchRoot =
+    configuredWatchRoot !== undefined && configuredWatchRoot.trim().length > 0
+      ? configuredWatchRoot
+      : hasDurableStateDir
+        ? join(stateDir as string, "watch-logs")
+        : undefined;
+  const streamTail: LaneStreamTailPort =
+    watchRoot === undefined
+      ? {
+          tailLaneStream: async () => ({ outcome: "unavailable", reason: "unreadable" }),
+        }
+      : new LaneStreamTailAdapter({ rootDir: resolve(watchRoot) });
 
   const {
     worktreeSshHost,
@@ -669,7 +692,12 @@ export function createConfiguredWorkComposition(
       attemptRepo,
       runRepo: laneRunRepo,
       runJournal: laneRunJournal,
-      freeSeatBar: freeSeatBarResolver({ workOrderRepo, profileRead, seatCatalog }),
+      freeSeatBar: seatBarResolver({
+        freeSeatBar: freeSeatBarResolver({ workOrderRepo, profileRead, seatCatalog }),
+        seatCatalog,
+        attempts: attemptRepo,
+        nowIso: () => new Date().toISOString(),
+      }),
     }),
     attemptRepo,
   );
@@ -763,6 +791,7 @@ export function createConfiguredWorkComposition(
       workOrderRepo: readOnlyWorkOrderRepo,
       passTrace: conductorPassTrace,
     }),
+    watchLaneRun: new WatchLaneRunUseCase({ streamTail, isProxy: types.isProxy }),
     listConductorPasses: new ListConductorPassesUseCase({ passTrace: conductorPassTrace }),
     listAttemptJournal: new ListAttemptJournalUseCase({ attemptRepo, journal }),
     readOwnerTodo: new ReadOwnerTodoUseCase({

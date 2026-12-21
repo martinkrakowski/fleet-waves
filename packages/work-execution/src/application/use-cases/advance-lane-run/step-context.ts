@@ -75,6 +75,8 @@ export interface GatheredLaneRunFacts {
   readonly attemptRecords: readonly (AttemptRecord | null)[];
   /** CB17: the free seat ids this run's project may not use, read once with the facts. */
   readonly freeSeatBar?: readonly string[];
+  /** The review seats the installation has turned off (or that rest), read once with the facts. */
+  readonly turnedOffReviewSeats?: readonly string[];
 }
 
 export async function performEnter(ctx: AdvanceStepContext,
@@ -570,7 +572,7 @@ async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, record: Lan
     return 'escalation-seat-unconfigured';
   }
   try {
-    const barred = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId);
+    const barred = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId, 'fix');
     if (barred.includes(configured)) {
       return 'escalation-seat-free-barred';
     }

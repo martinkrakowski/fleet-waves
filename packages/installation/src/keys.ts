@@ -269,6 +269,9 @@ export const V2_SEAT_KEYS: readonly string[] = freezeKeys<SeatSection>()([
   'roles',
   'costClass',
   'health',
+  'state',
+  'reason',
+  'until',
   'reviewApiModel',
 ]);
 
@@ -282,6 +285,11 @@ export const CHAIN_KEYS = freezeKeys<ChainsSection>()([
 export const CHAIN_STEP_KEYS: readonly string[] = freezeKeys<ChainStep>()([
   'seatId',
   'triggers',
+  'state',
+  'priority',
+  'weight',
+  'reason',
+  'until',
 ]);
 
 export const LOCAL_SHELF_KEYS: readonly string[] = freezeKeys<LocalShelfSection>()(['provider']);
@@ -556,6 +564,7 @@ export const SEATS_POLICY_KEYS: readonly string[] = freezeKeys<SeatsPolicy>()([
   'rotate',
   'cooldownMinutes',
   'observationCooldownMinutes',
+  'restRefusedSeats',
 ]);
 
 export const SENTINEL_POLICY_KEYS: readonly string[] = freezeKeys<SentinelPolicy>()(['invariants']);
