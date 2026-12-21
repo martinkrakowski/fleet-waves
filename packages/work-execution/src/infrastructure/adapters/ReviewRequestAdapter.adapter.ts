@@ -828,20 +828,25 @@ type LatestBriefPick =
   | { readonly outcome: 'unreadable' };
 
 /**
- * The last recorded receipt. An empty list is not-found; an undefined slot is
- * unreadable. Never reads `completedAtIso` and never throws.
+ * The receipt with the greatest completion instant. Ties keep the later one
+ * (`>=`, the same order as the chain path). An empty list is not-found; an
+ * undefined slot is unreadable. Throws when `completedAtMs` throws; the caller
+ * maps that to unreadable.
  */
 function pickLatestBriefReceipt(receipts: readonly ReviewReceiptRecord[]): LatestBriefPick {
-  let chosen: ReviewReceiptRecord | undefined;
-  for (let index = 0; index < receipts.length; index += 1) {
+  const latest = receipts[0];
+  if (latest === undefined) {
+    return { outcome: 'not-found' };
+  }
+  let chosen = latest;
+  for (let index = 1; index < receipts.length; index += 1) {
     const candidate = receipts[index];
     if (candidate === undefined) {
-      return index === 0 ? { outcome: 'not-found' } : { outcome: 'unreadable' };
+      return { outcome: 'unreadable' };
     }
-    chosen = candidate;
-  }
-  if (chosen === undefined) {
-    return { outcome: 'not-found' };
+    if (completedAtMs(candidate) >= completedAtMs(chosen)) {
+      chosen = candidate;
+    }
   }
   return { outcome: 'latest', receipt: chosen };
 }
@@ -1208,6 +1213,12 @@ function mapRejection(
     default:
       return { outcome: 'refused', reason: 'unclassified', detail: null };
   }
+}
+
+/** A receipt's completion instant; an unparseable timestamp sorts before every parseable one. */
+function completedAtMs(receipt: ReviewReceiptRecord): number {
+  const ms = Date.parse(receipt.completedAtIso);
+  return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
 }
 
 type AssessmentRead =
@@ -1859,8 +1870,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
   /**
    * The latest brief-verify receipt of this brief. Any other shape on that
    * list is a mismatch. The scan, the subject match and the selection live in
-   * helpers so this method stays within the complexity limit. The selection is
-   * by recording order. Never throws.
+   * helpers so this method stays within the complexity limit. Never throws.
    */
   private async findLatestBriefReceiptOfKind(
     request: FindLatestReceiptOfKindRequest,
