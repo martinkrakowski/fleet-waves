@@ -95,6 +95,14 @@ describe('parkCausesOf', () => {
     expect(parkCausesOf(orphan, RUN, 2, isProxy).causes).toEqual([]);
   });
 
+  it.each(['unit-fix-cap-reached', 'unit-escalation-cap-reached'])('names a fix refused with %s', (detail) => {
+    const entries = [...result(stepKey(2, 'prepare'), 'refused', 'prepare-refused', detail), parked()];
+
+    expect(parkCausesOf(entries, RUN, 2, isProxy).causes).toEqual([
+      { step: 'prepare', reasonCode: 'prepare-refused', detail, resumeHelps: false },
+    ]);
+  });
+
   it('keeps the three newest causes and maps an unknown code to other', () => {
     const entries = [
       ...result(stepKey(1, 'collect', 1), 'refused', 'collect-refused'),
