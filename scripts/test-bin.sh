@@ -18,15 +18,42 @@
 #   sh scripts/test-bin.sh --shard <i>/<n> --list
 #                                           print that shard's files, run nothing
 #
+# FLEET_TEST_BIN_JOBS=<1..16> (default 1: one after the other, exactly as above) runs up to
+# that many files at once on this host, with or without --shard:
+#   - the longest file starts first, by the same recorded times; the files in ALONE_TESTS
+#     below run one at a time after all the others have ended;
+#   - every selected file is run, also after a failure. A file without a recorded result (its
+#     worker died, the disk was full) is a failure, never a pass;
+#   - a line is printed as each file ends; the whole output of each file follows at the end,
+#     never interleaved, the failures last;
+#   - the exit code is that of the first failing file in the order the serial run uses, or 1
+#     when a result is missing;
+#   - on INT, TERM or HUP it stops the processes it started, found by ancestry and never by
+#     name, and exits 130, 143 or 129.
+#
 # The runner script pin checks run in every shard (they take milliseconds), so no
 # shard passes with a broken pin. A shard that selects no file exits 1, so a
 # matrix wider than the test list fails loudly. A usage error exits 2.
 set -eu
 
+# Files that must not overlap any other file when FLEET_TEST_BIN_JOBS is above 1: one
+# `<path> <reason>` per line. A new test belongs here when it writes inside the checkout,
+# uses a fixed port, path or lock, or asserts on short wall-clock times.
+ALONE_TESTS='
+tests/gate-slot.test.sh asserts on 1 to 5 second waits, which a busy host stretches
+tests/s1-replay.test.sh builds packages/*/dist in this checkout when it is missing, and other tests read it
+tests/e2e-ssh-fixture.test.sh starts sshd on a random port in the range ocm-run.test.sh needs to stay free
+'
+
 usage() {
-  echo "usage: sh scripts/test-bin.sh [--shard <i>/<n> [--list]]" >&2
+  echo "usage: [FLEET_TEST_BIN_JOBS=<1..16>] sh scripts/test-bin.sh [--shard <i>/<n> [--list]]" >&2
   exit 2
 }
+
+jobs=${FLEET_TEST_BIN_JOBS:-1}
+case $jobs in [1-9] | 1[0-6]) ;; *) usage ;; esac
+# A test that runs this script itself must not inherit the setting.
+unset FLEET_TEST_BIN_JOBS
 
 shard_i=1
 shard_n=1
@@ -131,8 +158,10 @@ fi
 # --- lowest shard number; an unknown file falls back to 60 seconds.
 timings_file=${FLEET_TEST_BIN_TIMINGS:-$root/scripts/test-bin-timings.txt}
 
-assign_shards() {
-  printf '%s\n' "$files" | awk -v timings="$timings_file" -v n="$shard_n" -v i_shard="$shard_i" '
+# Reads file names on stdin. $1 = shard: print the files of shard $shard_i in input order.
+# $1 = longest: print every file, longest first.
+plan() {
+  awk -v mode="$1" -v timings="$timings_file" -v n="$shard_n" -v i_shard="$shard_i" '
     BEGIN {
       while ((getline line < timings) > 0) {
         sub(/\r$/, "", line)
@@ -159,6 +188,10 @@ assign_shards() {
           }
         }
       }
+      if (mode == "longest") {
+        for (k = 1; k <= fc; k++) print files[order[k]]
+        exit
+      }
       for (k = 1; k <= fc; k++) {
         idx = order[k]
         best = 1
@@ -174,7 +207,7 @@ assign_shards() {
 selected=""
 index=0
 if [ "$sharded" = 1 ]; then
-  selected=$(assign_shards)
+  selected=$(printf '%s\n' "$files" | plan shard)
 else
   selected=$files
 fi
@@ -193,7 +226,156 @@ if [ "$list_only" = 1 ]; then
   exit 0
 fi
 
-count=0
+# --- parallel run (FLEET_TEST_BIN_JOBS above 1)
+
+# A worker takes the next unclaimed file until none is left. mkdir is the atomic claim.
+worker() {
+  for t in "$@"; do
+    name=${t##*/}
+    mkdir "$work/$name.claim" 2>/dev/null || continue
+    began=$(date +%s)
+    status=0
+    sh "$t" > "$work/$name.out" 2>&1 < /dev/null || status=$?
+    printf '%s\n' "$status" > "$work/$name.status"
+    echo "test-bin: exit $status after $(($(date +%s) - began)) s: $t"
+  done
+}
+
+# run_pool <workers> <file>...: returns when every worker has ended. How a worker ended does
+# not matter here: only a recorded status counts.
+run_pool() {
+  width=$1
+  shift
+  [ "$#" -gt 0 ] || return 0
+  while [ "$width" -gt 0 ]; do
+    worker "$@" &
+    workers="$workers $!"
+    width=$((width - 1))
+  done
+  for pid in $workers; do
+    wait "$pid" || :
+  done
+  workers=''
+}
+
+# Prints `pid:pgid` for every live worker of this shell and all their descendants.
+family() {
+  ps -A -o pid= -o ppid= -o pgid= -o stat= | awk -v self="$$" -v roots="$workers ${!:-}" '
+    BEGIN { split(roots, r, " "); for (k in r) root[r[k]] = 1 }
+    $4 !~ /^Z/ { parent[$1] = $2; group[$1] = $3 }
+    END {
+      for (p in parent) if ((p in root) && parent[p] == self) mine[p] = 1
+      do {
+        grew = 0
+        for (p in parent) if (!(p in mine) && (parent[p] in mine)) { mine[p] = 1; grew = 1 }
+      } while (grew)
+      for (p in mine) print p ":" group[p]
+    }
+  '
+}
+
+# Freezes the workers and their descendants until no new one appears, so none can start a
+# process unseen, then ends them: TERM, up to 5 seconds, KILL for what is left. A process id
+# is signalled again only while it still has the process group it had when frozen.
+stop_family() {
+  frozen=' '
+  while :; do
+    fresh=''
+    for entry in $(family); do
+      case $frozen in *" $entry "*) continue ;; *) ;; esac
+      fresh=1
+      kill -STOP "${entry%%:*}" 2>/dev/null || :
+      frozen="$frozen$entry "
+    done
+    [ -n "$fresh" ] || break
+  done
+  for entry in $frozen; do kill -TERM "${entry%%:*}" 2>/dev/null || :; done
+  for entry in $frozen; do kill -CONT "${entry%%:*}" 2>/dev/null || :; done
+  tries=0
+  while :; do
+    left=$(ps -A -o pid= -o pgid= -o stat= | awk -v frozen="$frozen" '
+      BEGIN { split(frozen, f, " "); for (k in f) was[f[k]] = 1 }
+      $3 !~ /^Z/ && (($1 ":" $2) in was) { print $1 }
+    ')
+    [ -n "$left" ] || return 0
+    [ "$tries" -lt 50 ] || break
+    tries=$((tries + 1))
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  for pid in $left; do kill -KILL "$pid" 2>/dev/null || :; done
+}
+
+interrupted() {
+  trap '' INT TERM HUP
+  echo "test-bin: stopped by a signal; ending the tests still running" >&2
+  stop_family
+  exit "$1"
+}
+
+run_parallel() {
+  if ! command -v ps >/dev/null 2>&1; then
+    echo "test-bin: FLEET_TEST_BIN_JOBS above 1 needs ps" >&2
+    exit 2
+  fi
+  workers=''
+  work=$(mktemp -d "${TMPDIR:-/tmp}/test-bin.XXXXXX") || exit 1
+  trap 'rm -rf "$work"' EXIT
+  trap 'interrupted 130' INT
+  trap 'interrupted 143' TERM
+  trap 'interrupted 129' HUP
+
+  together=''
+  alone=''
+  for t in $(printf '%s\n' "$selected" | plan longest); do
+    case $ALONE_TESTS in
+      *"
+$t "*) alone="$alone $t" ;;
+      *) together="$together $t" ;;
+    esac
+  done
+  # Unquoted on purpose: the names hold no blanks (checked above).
+  run_pool "$jobs" $together
+  run_pool 1 $alone
+
+  count=0
+  code=0
+  failed=''
+  for t in $selected; do
+    status=$(cat "$work/${t##*/}.status" 2>/dev/null) || status=''
+    case $status in
+      0)
+        count=$((count + 1))
+        echo "== $t"
+        cat "$work/${t##*/}.out"
+        continue
+        ;;
+      '' | *[!0-9]*) status=1 ;;
+      *) ;;
+    esac
+    failed="$failed $t"
+    [ "$code" -ne 0 ] || code=$status
+  done
+  for t in $failed; do
+    echo "== $t"
+    cat "$work/${t##*/}.out" 2>/dev/null || :
+    if [ -s "$work/${t##*/}.status" ]; then
+      echo "test-bin: FAILED $t (exit $(cat "$work/${t##*/}.status"))"
+    else
+      echo "test-bin: FAILED $t (no result was recorded)"
+    fi
+  done
+  if [ "$code" -ne 0 ]; then
+    echo "test-bin: $count test file(s) passed; failed:$failed" >&2
+    exit "$code"
+  fi
+}
+
+if [ "$jobs" -gt 1 ]; then
+  run_parallel
+  selected=''
+else
+  count=0
+fi
 for t in $selected; do
   echo "== $t"
   status=0
