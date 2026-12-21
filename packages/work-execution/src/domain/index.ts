@@ -128,6 +128,7 @@ export * from "./relaunch-step-ledger.js";
 export * from "./release-due.js";
 export * from "./review-citation.js";
 export * from "./review-finding-scope.js";
+export * from "./review-parts.js";
 export * from "./review-queue-cap.js";
 export * from "./review-transport-screen.js";
 export * from "./reviewer-health.js";
