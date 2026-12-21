@@ -96,7 +96,11 @@ async function appendJournalEntry(
 export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPort {
   constructor(private readonly deps?: CollectAttemptArtifactsDependencies) {}
 
-  /** Record the usage of an attempt whose collection was refused. */
+  /**
+   * Record the usage of an attempt whose collection was refused and attach it
+   * to the stored attempt record. The metadata-only save is best effort: a
+   * failed read, save, or append never changes the collection refusal.
+   */
   private async recordRefusedAttemptUsage(
     attempt: AttemptRecord,
     nowIso: string,
@@ -104,17 +108,52 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     if (!attempt.sessionId) {
       return undefined;
     }
-    const recording = await recordAttemptUsageBestEffort({
-      attempt,
-      nowIso,
-      deps: {
-        usage: this.deps?.usage,
-        usageLog: this.deps?.usageLog,
-        spendLedger: this.deps?.spendLedger,
-        isProxy: this.deps?.isProxy,
-      },
-    });
+    let recording: Awaited<ReturnType<typeof recordAttemptUsageBestEffort>>;
+    try {
+      recording = await recordAttemptUsageBestEffort({
+        attempt,
+        nowIso,
+        deps: {
+          usage: this.deps?.usage,
+          usageLog: this.deps?.usageLog,
+          spendLedger: this.deps?.spendLedger,
+          isProxy: this.deps?.isProxy,
+        },
+      });
+    } catch {
+      return undefined;
+    }
+    if (recording.usageResult !== undefined) {
+      await this.saveRefusedAttemptUsage(
+        attempt,
+        recording.usageResult.usage,
+        nowIso,
+      );
+    }
     return recording.spendLedgerGap;
+  }
+
+  /**
+   * Save the measured usage on a refused attempt as a metadata-only revision.
+   * A concurrent writer that already advanced the record is not overwritten;
+   * the original refusal stands either way.
+   */
+  private async saveRefusedAttemptUsage(
+    attempt: AttemptRecord,
+    usage: NonNullable<AttemptRecord['usage']>,
+    nowIso: string,
+  ): Promise<void> {
+    const recorded: AttemptRecord = {
+      ...attempt,
+      revision: nextAttemptRevision(attempt),
+      usage,
+      updatedAtIso: nowIso,
+    };
+    try {
+      await this.deps!.attemptRepo.saveAttempt(recorded);
+    } catch {
+      // A failed metadata save never changes the collection refusal.
+    }
   }
 
   /** Journal a spend-ledger gap found while collection was refused. */

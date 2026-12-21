@@ -546,6 +546,8 @@ describe('terminal attempt usage recording', () => {
       outcome: 'refused',
       reason: 'worktree detached unexpectedly',
     });
+    expect(repo.attempts.get('attempt-1')?.usage).toEqual(meteredUsage());
+    expect(repo.attempts.get('attempt-1')?.state).toBe('ended');
     expect(usageLog.rows).toHaveLength(1);
     expect(usageLog.rows[0]).toMatchObject({
       attemptId: 'attempt-1',
@@ -556,6 +558,40 @@ describe('terminal attempt usage recording', () => {
       attemptId: 'attempt-1',
       model: 'openai/gpt-6-luna',
     });
+  });
+
+  it('persists usage on a refused attempt even when the metadata save throws', async () => {
+    const seed = attempt();
+    const repo = {
+      ...attemptRepo(seed),
+      async saveAttempt() {
+        throw new Error('save failed');
+      },
+    };
+    const usageLog = new UsageLogFake();
+    const spendLedger = new SpendLedgerFake();
+    const usage = usagePort(async () => ({
+      outcome: 'read',
+      usage: meteredUsage(),
+    }));
+    const useCase = new CollectAttemptArtifactsUseCase({
+      attemptRepo: repo,
+      journal: journal(),
+      artifactPort: refusingArtifactPort(),
+      usage: usage.port,
+      usageLog,
+      spendLedger,
+      isProxy: types.isProxy,
+    });
+
+    const result = await useCase.collectAttemptArtifacts(collectRequest());
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'worktree detached unexpectedly',
+    });
+    expect(usageLog.rows).toHaveLength(1);
+    expect(spendLedger.rows).toHaveLength(1);
   });
 
   it.each(['refuse', 'throw', 'unknown', 'missing'] as const)(
@@ -643,6 +679,8 @@ describe('terminal attempt usage recording', () => {
       outcome: 'refused',
       reason: 'Artifact manifest not sealed: manifest seal failed',
     });
+    expect(repo.attempts.get('attempt-1')?.usage).toEqual(meteredUsage());
+    expect(repo.attempts.get('attempt-1')?.state).toBe('ended');
     expect(usageLog.rows).toHaveLength(1);
     expect(spendLedger.rows).toHaveLength(1);
   });
