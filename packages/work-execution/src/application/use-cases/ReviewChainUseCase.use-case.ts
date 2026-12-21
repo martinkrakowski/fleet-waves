@@ -411,24 +411,20 @@ export type ChainLinkAggregate =
 const MISSING = Object.freeze({ ok: false, reason: 'link-receipt-missing' } as const);
 const UNKNOWN_VERDICT = Object.freeze({ ok: false, reason: 'verdict-unknown' } as const);
 
-function instantMs(value: unknown): number {
-  const ms = typeof value === 'string' ? Date.parse(value) : Number.NaN;
-  return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
-}
-
 function isCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-/** The link's latest `pre-merge` receipt candidate, or undefined when it has none. */
+/**
+ * The link's latest `pre-merge` receipt candidate, or undefined when it has
+ * none. Latest is the last one listed: the receipt port lists receipts in the
+ * order the store recorded them, and `completedAtIso` is never read to choose.
+ */
 function latestPreMerge(receipts: readonly unknown[]): ChainLinkReceiptCandidate | undefined {
   let latest: ChainLinkReceiptCandidate | undefined;
   for (let at = 0; at < receipts.length; at += 1) {
     const candidate = Object.getOwnPropertyDescriptor(receipts, String(at))?.value as ChainLinkReceiptCandidate | undefined;
-    if (own(candidate, 'kind') !== 'pre-merge') {
-      continue;
-    }
-    if (latest === undefined || instantMs(own(candidate, 'completedAtIso')) >= instantMs(own(latest, 'completedAtIso'))) {
+    if (own(candidate, 'kind') === 'pre-merge') {
       latest = candidate;
     }
   }
