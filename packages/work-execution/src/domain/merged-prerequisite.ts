@@ -29,6 +29,7 @@ import {
   type PlainDataLimits,
 } from '@fleet/shared';
 
+import { WORK_ORDER_RISKS } from './execution-records.js';
 import { WORK_ORDER_STATES, type WorkOrderStateValue } from './value-objects/WorkOrderState.vo.js';
 
 /** The list bound: more than this many pull requests is `over-bound`. */
@@ -50,9 +51,8 @@ const INVALID_INPUT: MergedPrerequisiteResult = Object.freeze({ outcome: 'refuse
 const OVER_BOUND: MergedPrerequisiteResult = Object.freeze({ outcome: 'refused', reason: 'over-bound' });
 
 /**
- * The work-order snapshot accepts the full record shape but spends its node budget on the
- * `id`/`state` fields this decision reads. A hostile or oversized structure is refused before
- * any field is used.
+ * The work-order snapshot accepts the full record shape and the validator checks every required
+ * and optional field. A hostile or oversized structure is refused before any field is used.
  */
 const ORDER_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 8,
@@ -80,8 +80,21 @@ const BASE_BRANCH_LIMITS: PlainDataLimits = Object.freeze({
 });
 
 const FACT_KEYS: readonly string[] = Object.freeze(['number', 'merged', 'baseBranch', 'body']);
+const PLAN_REF_KEYS: readonly string[] = Object.freeze(['projectId', 'planId', 'laneId']);
+const MERGE_EVIDENCE_KEYS: readonly string[] = Object.freeze([
+  'pullRequestNumber',
+  'mergeCommitSha',
+  'repository',
+  'source',
+]);
 const POLLUTING_KEYS: readonly string[] = Object.freeze(['__proto__', 'constructor', 'prototype']);
 const WORK_ORDER_STATE_SET: ReadonlySet<string> = new Set(WORK_ORDER_STATES);
+const WORK_ORDER_RISK_SET: ReadonlySet<string> = new Set(WORK_ORDER_RISKS);
+const MERGE_EVIDENCE_SOURCE_SET: ReadonlySet<string> = new Set([
+  'operator-pr-reference',
+  'operator-external-binding',
+]);
+const MERGE_COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 const REQUIRED_ORDER_KEYS: readonly string[] = Object.freeze([
   'id',
   'projectId',
@@ -105,6 +118,12 @@ const OPTIONAL_ORDER_KEYS: readonly string[] = Object.freeze([
   'pullRequestTitle',
   'expiredAtIso',
   'mergeEvidence',
+]);
+const OPTIONAL_STRING_ORDER_KEYS: readonly string[] = Object.freeze([
+  'supersedesWorkOrderId',
+  'baseBranch',
+  'pullRequestTitle',
+  'expiredAtIso',
 ]);
 const ORDER_KEY_SET: ReadonlySet<string> = new Set([...REQUIRED_ORDER_KEYS, ...OPTIONAL_ORDER_KEYS]);
 
@@ -141,6 +160,53 @@ function isStringList(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
+function isValidPlanRef(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, PLAN_REF_KEYS)) {
+    return false;
+  }
+  return (
+    isNonEmptyString(value['projectId']) &&
+    isNonEmptyString(value['planId']) &&
+    isNonEmptyString(value['laneId'])
+  );
+}
+
+function isValidMergeEvidence(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, MERGE_EVIDENCE_KEYS)) {
+    return false;
+  }
+  const pullRequestNumber = value['pullRequestNumber'];
+  const source = value['source'];
+  return (
+    typeof pullRequestNumber === 'number' &&
+    Number.isSafeInteger(pullRequestNumber) &&
+    pullRequestNumber > 0 &&
+    typeof value['mergeCommitSha'] === 'string' &&
+    MERGE_COMMIT_SHA_PATTERN.test(value['mergeCommitSha']) &&
+    isNonEmptyString(value['repository']) &&
+    typeof source === 'string' &&
+    MERGE_EVIDENCE_SOURCE_SET.has(source)
+  );
+}
+
+function hasValidOptionalOrderFields(value: Readonly<Record<string, unknown>>): boolean {
+  if (Object.hasOwn(value, 'risk')) {
+    const risk = value['risk'];
+    if (typeof risk !== 'string' || !WORK_ORDER_RISK_SET.has(risk)) {
+      return false;
+    }
+  }
+  if (Object.hasOwn(value, 'planRef') && !isValidPlanRef(value['planRef'])) {
+    return false;
+  }
+  if (Object.hasOwn(value, 'mergeEvidence') && !isValidMergeEvidence(value['mergeEvidence'])) {
+    return false;
+  }
+  return OPTIONAL_STRING_ORDER_KEYS.every(
+    (key) => !Object.hasOwn(value, key) || isNonEmptyString(value[key]),
+  );
+}
+
 function hasRequiredOrderKeys(value: Readonly<Record<string, unknown>>): boolean {
   const own = Object.keys(value);
   return (
@@ -150,6 +216,9 @@ function hasRequiredOrderKeys(value: Readonly<Record<string, unknown>>): boolean
 }
 
 function hasValidOrderFields(value: Readonly<Record<string, unknown>>): boolean {
+  if (!hasValidOptionalOrderFields(value)) {
+    return false;
+  }
   if (
     !isNonEmptyString(value['id']) ||
     !isNonEmptyString(value['projectId']) ||

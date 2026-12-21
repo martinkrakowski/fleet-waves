@@ -12,6 +12,33 @@ import {
 const isProxy = types.isProxy;
 const ORDER_ID = 'wo-1221a';
 const BASE_BRANCH = 'main';
+const MALFORMED_OPTIONAL_STRING_FIELDS: readonly (readonly [string, Record<string, unknown>])[] = [
+  ['supersedesWorkOrderId', { supersedesWorkOrderId: 7 }],
+  ['baseBranch', { baseBranch: 7 }],
+  ['pullRequestTitle', { pullRequestTitle: 7 }],
+  ['expiredAtIso', { expiredAtIso: 7 }],
+];
+const MALFORMED_OPTIONAL_PLAN_REFS: readonly (readonly [string, Record<string, unknown>])[] = [
+  ['non-record plan reference', { planRef: 7 }],
+  [
+    'plan reference with a malformed field',
+    { planRef: { projectId: 'fleet-v2', planId: 7, laneId: 'lane-strand-2' } },
+  ],
+];
+const MALFORMED_OPTIONAL_MERGE_EVIDENCE: readonly (readonly [string, Record<string, unknown>])[] = [
+  ['non-record merge evidence', { mergeEvidence: 7 }],
+  [
+    'merge evidence with a malformed source',
+    {
+      mergeEvidence: {
+        pullRequestNumber: 7,
+        mergeCommitSha: 'a'.repeat(40),
+        repository: 'fleet-v2',
+        source: 'other',
+      },
+    },
+  ],
+];
 
 function workOrder(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -161,6 +188,52 @@ describe('decideMergedPrerequisite', () => {
 
   it('refuses a work order whose required field has the wrong type', () => {
     expectRefused(decide(workOrder({ prerequisiteWorkOrderIds: 'wo-1' }), [pullRequest()]), 'invalid-input');
+  });
+
+  it('refuses a malformed optional risk even when a merged pull request matches', () => {
+    expectRefused(decide(workOrder({ risk: 7 }), [pullRequest()]), 'invalid-input');
+  });
+
+  it.each(MALFORMED_OPTIONAL_STRING_FIELDS)(
+    'refuses a malformed optional %s field even when a merged pull request matches',
+    (_field, overrides) => {
+      expectRefused(decide(workOrder(overrides), [pullRequest()]), 'invalid-input');
+    },
+  );
+
+  it.each(MALFORMED_OPTIONAL_PLAN_REFS)(
+    'refuses a malformed optional %s even when a merged pull request matches',
+    (_field, overrides) => {
+      expectRefused(decide(workOrder(overrides), [pullRequest()]), 'invalid-input');
+    },
+  );
+
+  it.each(MALFORMED_OPTIONAL_MERGE_EVIDENCE)(
+    'refuses a malformed optional %s even when a merged pull request matches',
+    (_field, overrides) => {
+      expectRefused(decide(workOrder(overrides), [pullRequest()]), 'invalid-input');
+    },
+  );
+
+  it('accepts valid optional work order fields', () => {
+    const order = workOrder({
+      risk: 'standard',
+      planRef: { projectId: 'fleet-v2', planId: 'plan-1', laneId: 'lane-strand-2' },
+      supersedesWorkOrderId: 'wo-previous',
+      baseBranch: BASE_BRANCH,
+      pullRequestTitle: 'Implement the prerequisite',
+      expiredAtIso: '2026-12-02T00:00:00Z',
+      mergeEvidence: {
+        pullRequestNumber: 7,
+        mergeCommitSha: 'a'.repeat(40),
+        repository: 'fleet-v2',
+        source: 'operator-pr-reference',
+      },
+    });
+    expect(decide(order, [pullRequest()])).toEqual({
+      outcome: 'satisfied',
+      pullRequestNumber: 7,
+    });
   });
 
   it('refuses an array hole in the pull request list', () => {
