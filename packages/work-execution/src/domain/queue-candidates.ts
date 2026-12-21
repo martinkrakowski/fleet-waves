@@ -149,7 +149,24 @@ function isValidId(value: unknown): value is string {
   );
 }
 
-/** A repo-relative path: no empty, `.` or `..` segment, no backslash or control character. */
+/**
+ * The literal tree root of an owned path, matching the conflict graph: one
+ * trailing `/`, `/**` or `/*` is stripped (the root then owns its whole
+ * subtree). Any other glob character, a double slash, or an empty root is not
+ * accepted (null), never guessed.
+ */
+function canonicalPath(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > MAX_STRING) {
+    return null;
+  }
+  const root = value.replace(/\/(?:\*\*|\*)?$/u, "");
+  if (/[*?[\]{}!]/u.test(root) || !isValidPath(root)) {
+    return null;
+  }
+  return root;
+}
+
+/** A path as written: no empty, `.` or `..` segment, no backslash or control character. */
 function isValidPath(value: unknown): value is string {
   if (typeof value !== "string" || value.length === 0) {
     return false;
@@ -171,7 +188,8 @@ function isValidPath(value: unknown): value is string {
 function readList(
   value: unknown,
   max: number,
-  valid: (item: unknown) => boolean,
+  canon: (item: unknown) => string | null,
+  allowDuplicates = false,
 ): string[] | null {
   if (!Array.isArray(value) || value.length > max) {
     return null;
@@ -179,13 +197,24 @@ function readList(
   const items: string[] = [];
   const seen = new Set<string>();
   for (const item of value) {
-    if (!valid(item) || seen.has(item as string)) {
+    const key = canon(item);
+    if (key === null) {
       return null;
     }
-    seen.add(item as string);
-    items.push(item as string);
+    if (seen.has(key)) {
+      if (allowDuplicates) {
+        continue;
+      }
+      return null;
+    }
+    seen.add(key);
+    items.push(key);
   }
   return items;
+}
+
+function idOf(item: unknown): string | null {
+  return isValidId(item) ? item : null;
 }
 
 function readUnit(value: unknown): Unit | null {
@@ -195,12 +224,12 @@ function readUnit(value: unknown): Unit | null {
   const dependsOn = readList(
     value.dependsOn,
     QUEUE_MAX_DEPENDENCIES_PER_UNIT,
-    isValidId,
+    idOf,
   );
   const ownedPaths = readList(
     value.ownedPaths,
     QUEUE_MAX_PATHS_PER_UNIT,
-    isValidPath,
+    canonicalPath,
   );
   const holdReason = value.holdReason;
   const holdOk =
@@ -213,6 +242,7 @@ function readUnit(value: unknown): Unit | null {
     !isValidId(value.id) ||
     dependsOn === null ||
     ownedPaths === null ||
+    ownedPaths.length === 0 ||
     typeof value.hasHold !== "boolean" ||
     !holdOk ||
     !(tier === 0 || tier === 1 || tier === 2) ||
@@ -304,8 +334,8 @@ function compareUnits(left: Unit, right: Unit): number {
 }
 
 function readSettings(input: Record<string, unknown>): Settings | null {
-  const merged = readList(input.mergedUnitIds, QUEUE_MAX_ID_SET, isValidId);
-  const live = readList(input.liveUnitIds, QUEUE_MAX_ID_SET, isValidId);
+  const merged = readList(input.mergedUnitIds, QUEUE_MAX_ID_SET, idOf);
+  const live = readList(input.liveUnitIds, QUEUE_MAX_ID_SET, idOf);
   const { tier2Running, tier2Limit, maxCount, maxSizeEstimate } = input;
   if (
     merged === null ||
@@ -344,11 +374,10 @@ function fallbackId(item: unknown, index: number): string {
 function parseCandidates(raw: readonly unknown[]): Parsed {
   const read = raw.map((item) => readUnit(item));
   const counts = new Map<string, number>();
-  for (const unit of read) {
-    if (unit !== null) {
-      counts.set(unit.id, (counts.get(unit.id) ?? 0) + 1);
-    }
-  }
+  raw.forEach((item, index) => {
+    const id = fallbackId(item, index);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  });
   const dependedOn = new Set<string>();
   for (const unit of read) {
     for (const dependency of unit?.dependsOn ?? []) {
@@ -358,10 +387,11 @@ function parseCandidates(raw: readonly unknown[]): Parsed {
   const units: Unit[] = [];
   const malformed: QueueRefusal[] = [];
   read.forEach((unit, index) => {
-    if (unit === null || (counts.get(unit.id) ?? 0) > 1) {
+    const id = fallbackId(raw[index], index);
+    if (unit === null || (counts.get(id) ?? 0) > 1) {
       malformed.push(
         Object.freeze({
-          id: unit === null ? fallbackId(raw[index], index) : unit.id,
+          id,
           reason: "malformed",
           holdReason: null,
         }),
@@ -374,7 +404,7 @@ function parseCandidates(raw: readonly unknown[]): Parsed {
 }
 
 function readRunningPaths(value: unknown): PathClaims | null {
-  const paths = readList(value, QUEUE_MAX_RUNNING_PATHS, isValidPath);
+  const paths = readList(value, QUEUE_MAX_RUNNING_PATHS, canonicalPath, true);
   if (paths === null) {
     return null;
   }

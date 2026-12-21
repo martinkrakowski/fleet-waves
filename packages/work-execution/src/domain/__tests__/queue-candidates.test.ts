@@ -353,3 +353,60 @@ describe("evaluateQueueCandidates hostile input", () => {
     expect(result.ok).toBe(false);
   });
 });
+
+describe("evaluateQueueCandidates path and id contract", () => {
+  it("treats a trailing slash and a trailing glob as the same subtree root", () => {
+    const variants = ["a/b", "a/b/", "a/b/**", "a/b/*"];
+    for (const running of variants) {
+      for (const owned of variants) {
+        expect(
+          reasons(
+            input([cand("x", { ownedPaths: [owned] })], { runningPaths: [running] }),
+          ),
+        ).toEqual({ x: "path-overlap" });
+      }
+    }
+    expect(
+      reasons(
+        input([cand("x", { ownedPaths: ["packages/a/file.ts"] })], {
+          runningPaths: ["packages/a/**"],
+        }),
+      ),
+    ).toEqual({ x: "path-overlap" });
+    expect(
+      run(input([cand("x", { ownedPaths: ["a/bc/"] })], { runningPaths: ["a/b/**"] })),
+    ).toMatchObject({ selected: ["x"] });
+  });
+
+  it("refuses any other glob-like or slash-malformed path as malformed", () => {
+    for (const bad of ["a/*/b", "a/b*", "**", "*", "/", "a//b", "a/{b,c}", "a/b?", "a/[b]", "!a", "a/b/**/", "/a"]) {
+      expect(reasons(input([cand("x", { ownedPaths: [bad] })]))).toEqual({
+        x: "malformed",
+      });
+      expect(run(input([cand("x")], { runningPaths: [bad] }))).toEqual({
+        ok: false,
+        reason: "invalid-input",
+      });
+    }
+  });
+
+  it("refuses a candidate with no owned paths", () => {
+    const list = [cand("a", { ownedPaths: [] }), cand("b", { ownedPaths: [] })];
+    expect(reasons(input(list))).toEqual({ a: "malformed", b: "malformed" });
+  });
+
+  it("refuses every occurrence of a duplicate id, even malformed ones, in input order", () => {
+    const list = [cand("d"), cand("d", { tier: 9 }), cand("e"), cand("d")];
+    const result = run(input(list));
+    expect(result).toMatchObject({
+      selected: ["e"],
+      refused: [
+        { id: "d", reason: "malformed" },
+        { id: "d", reason: "malformed" },
+        { id: "d", reason: "malformed" },
+      ],
+    });
+    expect(run(input(list))).toEqual(result);
+  });
+});
+
