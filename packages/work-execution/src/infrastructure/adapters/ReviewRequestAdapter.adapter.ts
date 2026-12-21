@@ -1858,12 +1858,9 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (!ofKind.every((receipt) => isChainReceiptOf(receipt, chain))) {
       return { outcome: 'unavailable', reason: 'receipt-mismatch' };
     }
-    let latest = ofKind[0];
-    for (const candidate of ofKind.slice(1)) {
-      if (completedAtMs(candidate) >= completedAtMs(latest)) {
-        latest = candidate;
-      }
-    }
+    // Latest is the last one recorded: the store appends, and a receipt's own
+    // `completedAtIso` is never read to choose a verdict.
+    const latest = ofKind[ofKind.length - 1];
     const latestSummary = receiptOfKindSummaryOf(latest, 'pre-merge', latest.requestId ?? null);
     return latestSummary === null
       ? { outcome: 'unavailable', reason: 'receipt-mismatch' }
@@ -1941,14 +1938,9 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (candidates.length === 0) {
       return { outcome: 'not-found' };
     }
-    const [first, ...rest] = candidates;
-    let latest = first;
-    for (const candidate of rest) {
-      // Instants, not strings: precision or offset differences must not reorder receipts.
-      if (completedAtMs(candidate) >= completedAtMs(latest)) {
-        latest = candidate;
-      }
-    }
+    // Latest is the last one recorded: the store appends, and a receipt's own
+    // `completedAtIso` is never read to choose a verdict.
+    const latest = candidates[candidates.length - 1];
     // A latest receipt about another subject is never this attempt's verdict
     // and never yields to an earlier one: the answer is unknown, not a pass.
     if (!isAttemptReceiptAbout(latest, read.assessment)) {
