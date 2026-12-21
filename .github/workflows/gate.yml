@@ -251,8 +251,9 @@ jobs:
         run: cd apps/cli && FLEET_E2E_SSH=1 ../../node_modules/.bin/vitest run src/__tests__/e2e/
         env:
           CI: 'true'
-          # The scenarios mostly wait, so more files than cores can run at once.
-          FLEET_V2_TEST_WORKERS: '6'
+          # The scenarios mostly wait, so more files than cores can run at once: one worker for each
+          # of the eight long files, or a long one starts only when another has ended.
+          FLEET_V2_TEST_WORKERS: '8'
 
   # Q8b: dependency audit, report-only (production-quality plan §4.8: report first, gate later). It is not in
   # `gate`'s needs, so a finding never blocks a PR; the findings are written to the job summary.
