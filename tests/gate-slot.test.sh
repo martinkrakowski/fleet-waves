@@ -118,7 +118,7 @@ holder=''
 M=$T/metrics.jsonl
 run sh "$SCRIPT" true >/dev/null 2>&1
 [ ! -e "$M" ] && ok 'writes nothing when the metrics file is not set' || bad 'writes nothing when the metrics file is not set'
-run env FLEET_V2_GATE_METRICS_FILE="$M" sh "$SCRIPT" sh -c 'exit 3' secret-argument >/dev/null 2>&1
+run env FLEET_V2_GATE_SLOTS= FLEET_V2_GATE_METRICS_FILE="$M" sh "$SCRIPT" sh -c 'exit 3' secret-argument >/dev/null 2>&1
 rc=$?
 sleep 1
 if [ $rc -eq 3 ] && [ "$(wc -l < "$M")" -eq 1 ] && grep -q '"outcome":"acquired","waitedSeconds":[0-9]*,"slot":[1-9],"slots":8,' "$M"; then

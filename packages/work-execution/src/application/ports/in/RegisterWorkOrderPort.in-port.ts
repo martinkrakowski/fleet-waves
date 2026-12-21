@@ -3,6 +3,9 @@
  * RegisterWorkOrderPort: record an approved bounded work unit, base commit,
  * owned paths, policy revision, risk label and prerequisite work; reject
  * invalid or conflicting ownership. Recording is registration, not dispatch.
+ * A brief owns at most a fixed number of files: more owned paths than the cap
+ * are refused `owned-paths-exceed-cap` unless the request carries an explicit
+ * split waiver.
  */
 
 import type { WorkOrderRecord, WorkOrderRisk } from '../../../domain/execution-records.js';
@@ -44,6 +47,16 @@ export interface RegisterWorkOrderRequest {
    * `invalid-pull-request-title`.
    */
   readonly pullRequestTitle?: string;
+  /**
+   * Optional split waiver given at registration (`--split-waiver`): the
+   * explicit reason why a brief owning more than the owned-file cap was not
+   * split. Absent means no waiver; a present value must be a non-empty,
+   * control-character-free, non-secret string of at most 512 code units, or
+   * registration is refused `invalid-request` with field `splitWaiver`. A
+   * registration above the cap without a valid waiver is refused
+   * `owned-paths-exceed-cap`.
+   */
+  readonly splitWaiver?: string;
   /** Optional plan link (`--plan`/`--lane`, CLI in WB7a). The stored planRef's
    *  projectId is always the work order's own projectId; `planProjectId`, when
    *  the caller supplies it, must equal it or registration is rejected
@@ -89,7 +102,8 @@ export type RegisterWorkOrderInvalidField =
   | 'planLaneId'
   | 'planProjectId'
   | 'briefRequestRef'
-  | 'intentId';
+  | 'intentId'
+  | 'splitWaiver';
 
 /**
  * A registration that overlaps an active work order or an open pull request is
@@ -136,6 +150,7 @@ export type RegisterWorkOrderResult =
         | 'dependency-unresolvable'
         | 'ambiguous-dependency'
         | 'invalid-pull-request-title'
+        | 'owned-paths-exceed-cap'
         | 'intent-digest-mismatch'
         | 'store-unavailable'
         | 'malformed-profile'
