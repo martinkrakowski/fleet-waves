@@ -53,6 +53,11 @@ export function containsAnySecretPattern(value: string): boolean {
 export const PULL_REQUEST_TITLE_MAX_LENGTH = 256;
 
 /**
+ * The longest split waiver reason, in UTF-16 code units.
+ */
+export const SPLIT_WAIVER_MAX_LENGTH = 512;
+
+/**
  * Parse an optional pull-request title given at registration. Accepts only a
  * string of 1..256 UTF-16 code units that equals its own `trim()`, is free of
  * control characters and fails no secret shape. Returns the typed refusal and
@@ -78,6 +83,48 @@ export function parsePullRequestTitle(
     return { ok: false, reason: 'invalid-pull-request-title' };
   }
   return { ok: true, title: value };
+}
+
+/**
+ * The outcome of reading an optional split waiver: absent (`waiver` absent),
+ * accepted (the trimmed reason), or refused (a present but unusable value).
+ * A refusal never names the value.
+ */
+export type SplitWaiverRead =
+  | { readonly ok: true; readonly waiver: string | undefined }
+  | { readonly ok: false };
+
+/**
+ * Read an optional split waiver given at registration: the explicit reason why
+ * a brief owning more files than the cap was not split. An absent value is
+ * read as "no waiver". A present value must be a string of 1..512 UTF-16 code
+ * units that is not empty after trimming, is free of control characters and
+ * fails no secret shape; the trimmed reason is the one that is kept. The
+ * refusal is typed and never throws; the over-long refusal is decided by
+ * `length` alone, before the secret scan, so an over-long input is not
+ * scanned.
+ */
+export function readSplitWaiver(value: unknown): SplitWaiverRead {
+  if (value === undefined) {
+    return { ok: true, waiver: undefined };
+  }
+  if (typeof value !== 'string') {
+    return { ok: false };
+  }
+  if (value.length < 1 || value.length > SPLIT_WAIVER_MAX_LENGTH) {
+    return { ok: false };
+  }
+  const waiver = value.trim();
+  if (waiver.length < 1) {
+    return { ok: false };
+  }
+  if (CONTROL_CHARACTER.test(value)) {
+    return { ok: false };
+  }
+  if (containsAnySecretPattern(value)) {
+    return { ok: false };
+  }
+  return { ok: true, waiver };
 }
 
 export type ConductedOpenPullRequestTitleResult =
@@ -401,6 +448,12 @@ export interface HeldWorkOrderRequestSnapshot {
   readonly supersedesWorkOrderId?: string;
   /** Optional pull-request title given at registration; absent when none was given. */
   readonly pullRequestTitle?: string;
+  /**
+   * Optional split waiver given at registration: the explicit reason why a
+   * brief owning more files than the cap was not split. Absent when no waiver
+   * was given.
+   */
+  readonly splitWaiver?: string;
 }
 
 export interface HeldWorkOrderRecord {
@@ -420,7 +473,9 @@ export interface HeldWorkOrderRecord {
 /**
  * The canonical SHA-256 of the whole registration request: a deterministic JSON
  * array, with neither the timestamp nor the intent id in it, so the same request
- * registered again later has exactly the same digest.
+ * registered again later has exactly the same digest. The version tag names the
+ * shape of the request, so two requests that differ only by an optional field
+ * (a pull-request title, a split waiver) never share a digest.
  */
 export function computeRegisterWorkOrderRequestDigest(
   workOrderId: string,
@@ -429,16 +484,16 @@ export function computeRegisterWorkOrderRequestDigest(
   digestFn: DigestFn = pureSha256Hex,
 ): string {
   const planRef = request.planRef;
-  let versionTag = 'register-work-order-request/v1';
-  const appendedTitle: string[] = [];
-  if (request.pullRequestTitle !== undefined) {
-    const parsedTitle = parsePullRequestTitle(request.pullRequestTitle);
-    if (parsedTitle.ok) {
-      versionTag = 'register-work-order-request/v2';
-      appendedTitle.push(parsedTitle.title);
-    } else {
-      versionTag = 'register-work-order-request/invalid-title';
-    }
+  const title =
+    request.pullRequestTitle === undefined ? undefined : parsePullRequestTitle(request.pullRequestTitle);
+  const waiver = readSplitWaiver(request.splitWaiver);
+  const versionTag = requestDigestVersionTag(title, waiver);
+  const appended: string[] = [];
+  if (title !== undefined && title.ok) {
+    appended.push(title.title);
+  }
+  if (waiver.ok && waiver.waiver !== undefined) {
+    appended.push(waiver.waiver);
   }
   const canonical = JSON.stringify([
     versionTag,
@@ -456,9 +511,40 @@ export function computeRegisterWorkOrderRequestDigest(
     planRef === undefined ? null : [planRef.planId, planRef.laneId, planRef.projectId],
     request.supersedesWorkOrderId ?? null,
     briefRequestRef ?? null,
-    ...appendedTitle,
+    ...appended,
   ]);
   return digestFn(canonical);
+}
+
+/** The parsed pull-request title of a request snapshot, when it carries one. */
+type RequestTitleParse = ReturnType<typeof parsePullRequestTitle>;
+
+/**
+ * The version tag of a registration request digest. `v1` is a request without
+ * a title and without a waiver, `v2` adds a title, `v3` adds a waiver, `v4`
+ * adds both; an unusable title or waiver has its own tag, so a refused value
+ * never shares a digest with an accepted one.
+ */
+function requestDigestVersionTag(
+  title: RequestTitleParse | undefined,
+  waiver: SplitWaiverRead,
+): string {
+  if (title !== undefined && !title.ok) {
+    return 'register-work-order-request/invalid-title';
+  }
+  if (!waiver.ok) {
+    return 'register-work-order-request/invalid-waiver';
+  }
+  if (title !== undefined && waiver.waiver !== undefined) {
+    return 'register-work-order-request/v4';
+  }
+  if (waiver.waiver !== undefined) {
+    return 'register-work-order-request/v3';
+  }
+  if (title !== undefined) {
+    return 'register-work-order-request/v2';
+  }
+  return 'register-work-order-request/v1';
 }
 
 const RECORD_KEYS = [
@@ -486,7 +572,7 @@ const REQUEST_REQUIRED_KEYS = [
   'baseBranch',
   'prerequisiteWorkOrderIds',
 ] as const;
-const REQUEST_OPTIONAL_KEYS = ['planRef', 'supersedesWorkOrderId', 'pullRequestTitle'] as const;
+const REQUEST_OPTIONAL_KEYS = ['planRef', 'supersedesWorkOrderId', 'pullRequestTitle', 'splitWaiver'] as const;
 const PLAN_REF_KEYS = ['projectId', 'planId', 'laneId'] as const;
 
 function isBoundedPlainString(value: unknown, maxLength: number): value is string {
@@ -605,6 +691,7 @@ function validateHeldWorkOrderRequestSnapshot(value: unknown): HeldWorkOrderRequ
     planRef,
     supersedesWorkOrderId,
     pullRequestTitle,
+    splitWaiver,
   } = request;
   if (
     !isBoundedPlainString(projectId, MAX_HELD_ID_LENGTH) ||
@@ -656,6 +743,10 @@ function validateHeldWorkOrderRequestSnapshot(value: unknown): HeldWorkOrderRequ
     }
     title = parsedTitle.title;
   }
+  const waiverRead = readSplitWaiver(splitWaiver);
+  if (!waiverRead.ok) {
+    return null;
+  }
   return {
     projectId,
     taskId,
@@ -670,6 +761,7 @@ function validateHeldWorkOrderRequestSnapshot(value: unknown): HeldWorkOrderRequ
     ...(plan === undefined ? {} : { planRef: plan }),
     ...(supersedes === undefined ? {} : { supersedesWorkOrderId: supersedes }),
     ...(title === undefined ? {} : { pullRequestTitle: title }),
+    ...(waiverRead.waiver === undefined ? {} : { splitWaiver: waiverRead.waiver }),
   };
 }
 
