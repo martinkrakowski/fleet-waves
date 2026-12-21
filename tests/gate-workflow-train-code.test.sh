@@ -122,3 +122,4 @@ unset CURRENT
 check 'a run that never completes fails visibly'     "$(start 'a [train]' 'a' '7 1 in_progress' true)" '1:'
 
 [ "$fails" = 0 ] && echo 'all gate workflow train code tests passed' || { echo "$fails failure(s)"; exit 1; }
+# Throwaway comment for a live workflow test; never merged.
