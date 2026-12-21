@@ -1,6 +1,7 @@
 import { types } from "node:util";
 import { describe, expect, it } from "vitest";
 
+import { laneRunOwnedPathsOverlap } from "../lane-run-packages.js";
 import { evaluateQueueCandidates } from "../queue-candidates.js";
 
 interface Cand {
@@ -379,7 +380,7 @@ describe("evaluateQueueCandidates path and id contract", () => {
   });
 
   it("refuses any other glob-like or slash-malformed path as malformed", () => {
-    for (const bad of ["a/*/b", "a/b*", "**", "*", "/", "a//b", "a/{b,c}", "a/b?", "a/[b]", "!a", "a/b/**/", "/a"]) {
+    for (const bad of ["a/*/b", "a/b*", "**", "*", "/", "a//b", "a/{b,c}", "a/b?", "!a", "a/b//**", "a/**/**", "/a", " a/b", "a/b ", "a/b\u00a0", "a /b", "a/b /**", "a/b/** ", "a\\b", "a\tb", "a/./b", "a/.."]) {
       expect(reasons(input([cand("x", { ownedPaths: [bad] })]))).toEqual({
         x: "malformed",
       });
@@ -387,6 +388,60 @@ describe("evaluateQueueCandidates path and id contract", () => {
         ok: false,
         reason: "invalid-input",
       });
+    }
+  });
+
+  it("refuses a padded path that names an ancestor of a running path, on either side", () => {
+    const padded = ["packages/a/src ", " packages/a/src", "packages/a/src\n"];
+    for (const path of padded) {
+      const owned = cand("x", { ownedPaths: [path] });
+      expect(reasons(input([owned], { runningPaths: ["packages/a/src/file.ts"] }))).toEqual({ x: "malformed" });
+      const inner = cand("x", { ownedPaths: ["packages/a/src/file.ts"] });
+      expect(run(input([inner], { runningPaths: [path] }))).toEqual({ ok: false, reason: "invalid-input" });
+    }
+  });
+
+  it("gives the admission predicate's answer for every pair of awkward paths, against running and selected units", () => {
+    const paths = [
+      "a", "a/", "a//", "a/*", "a/**", "a/**/", "a/*/", "a/b", "a/b/**/", "a/b//", "a/bc", "a/b/c.ts", "a/b.ts", "ab", "A/b",
+      "packages", "packages/work-execution", "packages/work-execution/src/**", "packages/work-execution/src/domain/index.ts",
+      "packages/work-execution/src/domain/index.ts/", "packages/work-execution/src/domain", "packages/unknown/src/index.ts",
+      "yarn.lock", "yarn.lock/", "yarn.lock/x", ".architecture", ".architecture/manifest.yaml", ".architecture/manifest.yaml/**",
+      "a-b/c", "a b/c", "a/[id]/x.ts", "a/[id]/**", "constructor/x", "__proto__",
+    ];
+    const sets = [
+      ...paths.map((path) => [path]),
+      ["yarn.lock", "yarn.lock/"],
+      ["yarn.lock", "z.ts"],
+      ["packages/work-execution/src/domain/index.ts", "z.ts"],
+      ["packages/work-execution/src/domain/index.ts", "yarn.lock"],
+      ["a/b", "a/b/**"],
+      ["a/b/c.ts", "packages/work-execution/src/domain/index.ts"],
+    ];
+    let overlaps = 0;
+    for (const left of sets) {
+      for (const right of sets) {
+        const expected = laneRunOwnedPathsOverlap(
+          { repository: "r", ownedPaths: right },
+          { repository: "r", ownedPaths: left },
+        );
+        overlaps += expected ? 1 : 0;
+        const label = JSON.stringify([left, right]);
+        const running = run(input([cand("x", { ownedPaths: right })], { runningPaths: left }));
+        expect(running, label).toMatchObject({ ok: true, selected: expected ? [] : ["x"] });
+        const chosen = run(input([cand("p", { ownedPaths: left }), cand("q", { ownedPaths: right })]));
+        expect(chosen, label).toMatchObject({ ok: true, selected: expected ? ["p"] : ["p", "q"] });
+      }
+    }
+    expect(overlaps).toBeGreaterThan(sets.length);
+    expect(overlaps).toBeLessThan(sets.length * sets.length);
+  });
+
+  it("finds an overlap among many claims whatever order they were made in", () => {
+    const running = ["yarn.lock", "packages/work-execution/src/domain/index.ts", "packages/work-execution/src/domain/x.ts", "yarn.lock/"];
+    for (const runningPaths of [running, [...running].reverse()]) {
+      const list = [cand("d", { ownedPaths: ["packages/work-execution/src/domain"] }), cand("y", { ownedPaths: ["yarn.lock"] })];
+      expect(reasons(input(list, { runningPaths }))).toEqual({ d: "path-overlap", y: "path-overlap" });
     }
   });
 

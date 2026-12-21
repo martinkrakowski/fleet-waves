@@ -11,9 +11,10 @@
  * Selection order: a unit that another candidate depends on goes first, then
  * lower tier before higher, then by id. A dependency counts as met only when
  * it is in the merged set; a merely selected dependency does not unblock its
- * dependents. Paths overlap when equal or when one is a directory ancestor of
- * the other. Already-selected candidates claim their paths, so the first
- * selected wins. The Tier 2 limit counts running plus already-selected runs.
+ * dependents. Whether two paths overlap is decided only by the admission
+ * predicate `laneRunOwnedPathsOverlap`, so a unit selected here is not turned
+ * away there for its paths. Already-selected candidates claim their paths, so
+ * the first selected wins. The Tier 2 limit counts running plus already-selected runs.
  *
  * Hostile input is snapshotted once with `snapshotPlainData` before it is
  * read. The accepted input has at most 1000 candidates, 64 paths and 32
@@ -21,11 +22,18 @@
  * throws; a bad input returns a typed refusal of the whole call.
  *
  * Cost: O(C log C) for the single sort, plus one pass over candidates. Each
- * path check costs O(depth) set lookups (depth <= 128 by the 256 character
- * path limit), so the total is O((C*64 + 2000) * 128) lookups at most.
+ * path check costs O(depth) map lookups (depth <= 128 by the 256 character
+ * path limit) and one predicate call over the at most 2 * depth + 1 claims
+ * they find, so the total is O((C*64 + 2000) * 128) at most.
  */
 import { snapshotPlainData } from "@fleet/shared";
 import type { IsProxy, PlainDataLimits } from "@fleet/shared";
+import {
+  isSharedAppendPath,
+  isSyncGeneratedBarrelPath,
+  laneRunOwnedPathsOverlap,
+  ownedRootOf,
+} from "./lane-run-packages.js";
 
 /** Largest accepted candidate list. */
 export const QUEUE_MAX_CANDIDATES = 1000;
@@ -150,39 +158,39 @@ function isValidId(value: unknown): value is string {
 }
 
 /**
- * The literal tree root of an owned path, matching the conflict graph: one
- * trailing `/`, `/**` or `/*` is stripped (the root then owns its whole
- * subtree). Any other glob character, a double slash, or an empty root is not
- * accepted (null), never guessed.
+ * An owned path this evaluator can decide on, as written, else null. Its root
+ * is the one the admission predicate uses (`ownedRootOf`: trailing slashes and
+ * one trailing glob segment stripped). Refused rather than guessed: a padded
+ * path or segment, any glob outside a trailing whole segment (the predicate
+ * would read `a/b*` as `a/b`), a `?`, brace or `!` pattern, an empty, `.` or `..` segment, a backslash or a
+ * control character. Square brackets are literal: route files are named so.
  */
-function canonicalPath(value: unknown): string | null {
+function readOwnedPath(value: unknown): string | null {
   if (typeof value !== "string" || value.length > MAX_STRING) {
     return null;
   }
-  const root = value.replace(/\/(?:\*\*|\*)?$/u, "");
-  if (/[*?[\]{}!]/u.test(root) || !isValidPath(root)) {
+  const root = ownedRootOf(value);
+  if (root === null || !value.startsWith(root) || /[*?{}!\\]/u.test(root)) {
     return null;
   }
-  return root;
+  const suffix = value.slice(root.length);
+  if ((suffix !== "" && !suffix.startsWith("/")) || hasControlCharacter(root)) {
+    return null;
+  }
+  const clean = root
+    .split("/")
+    .every((part) => part !== "" && part !== "." && part !== ".." && part.trim() === part);
+  return clean && value.trim() === value ? value : null;
 }
 
-/** A path as written: no empty, `.` or `..` segment, no backslash or control character. */
-function isValidPath(value: unknown): value is string {
-  if (typeof value !== "string" || value.length === 0) {
-    return false;
-  }
-  if (value.length > MAX_STRING || value.includes("\\")) {
-    return false;
-  }
+function hasControlCharacter(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
     if (code < 0x20 || code === 0x7f) {
-      return false;
+      return true;
     }
   }
-  return value
-    .split("/")
-    .every((part) => part !== "" && part !== "." && part !== "..");
+  return false;
 }
 
 function readList(
@@ -229,7 +237,8 @@ function readUnit(value: unknown): Unit | null {
   const ownedPaths = readList(
     value.ownedPaths,
     QUEUE_MAX_PATHS_PER_UNIT,
-    canonicalPath,
+    readOwnedPath,
+    true,
   );
   const holdReason = value.holdReason;
   const holdOk =
@@ -263,34 +272,51 @@ function readUnit(value: unknown): Unit | null {
   };
 }
 
-/** Claimed paths: exact claims plus every proper ancestor of a claim. */
+/**
+ * The claimed paths, indexed by root so that one check hands the predicate only
+ * the claims near a path. The index never decides an overlap. A sync-generated
+ * barrel holds nothing exclusive in the predicate, so it is not kept.
+ */
 class PathClaims {
-  private readonly exact = new Set<string>();
-  private readonly ancestors = new Set<string>();
+  /** Per root, at most one shared append claim and one other claim: the only distinction the predicate draws. */
+  private readonly byRoot = new Map<string, string[]>();
+  /** Per proper ancestor of a claimed root, one claim below it. */
+  private readonly below = new Map<string, string>();
 
   overlaps(path: string): boolean {
-    if (this.ancestors.has(path)) {
-      return true;
+    const near: string[] = [];
+    let root = ownedRootOf(path) ?? "";
+    const descendant = this.below.get(root);
+    if (descendant !== undefined) {
+      near.push(descendant);
     }
-    let end = path.length;
-    while (end > 0) {
-      if (this.exact.has(path.slice(0, end))) {
-        return true;
-      }
-      end = path.lastIndexOf("/", end - 1);
-      if (end < 0) {
-        break;
-      }
+    while (root !== "") {
+      near.push(...(this.byRoot.get(root) ?? []));
+      root = root.slice(0, Math.max(root.lastIndexOf("/"), 0));
     }
-    return false;
+    return (
+      near.length > 0 &&
+      laneRunOwnedPathsOverlap(
+        { repository: "", ownedPaths: [path] },
+        { repository: "", ownedPaths: near },
+      )
+    );
   }
 
   claim(path: string): void {
-    this.exact.add(path);
-    let end = path.lastIndexOf("/");
-    while (end > 0) {
-      this.ancestors.add(path.slice(0, end));
-      end = path.lastIndexOf("/", end - 1);
+    const root = ownedRootOf(path);
+    if (root === null || isSyncGeneratedBarrelPath(path)) {
+      return;
+    }
+    const held = this.byRoot.get(root) ?? [];
+    if (!held.some((other) => isSharedAppendPath(other) === isSharedAppendPath(path))) {
+      this.byRoot.set(root, [...held, path]);
+    }
+    // An ancestor already listed has all of its own ancestors listed too.
+    let ancestor = root.slice(0, Math.max(root.lastIndexOf("/"), 0));
+    while (ancestor !== "" && !this.below.has(ancestor)) {
+      this.below.set(ancestor, path);
+      ancestor = ancestor.slice(0, Math.max(ancestor.lastIndexOf("/"), 0));
     }
   }
 }
@@ -404,7 +430,7 @@ function parseCandidates(raw: readonly unknown[]): Parsed {
 }
 
 function readRunningPaths(value: unknown): PathClaims | null {
-  const paths = readList(value, QUEUE_MAX_RUNNING_PATHS, canonicalPath, true);
+  const paths = readList(value, QUEUE_MAX_RUNNING_PATHS, readOwnedPath, true);
   if (paths === null) {
     return null;
   }
