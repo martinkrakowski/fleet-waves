@@ -1,0 +1,394 @@
+import { types } from 'node:util';
+
+import { describe, expect, it } from 'vitest';
+
+import {
+  DEFAULT_MAX_ESCALATION_ATTEMPTS_PER_UNIT,
+  DEFAULT_MAX_FIX_ATTEMPTS_PER_UNIT,
+  evaluateUnitFixCap,
+  type UnitFixCapAttempt,
+  type UnitFixCapInput,
+  type UnitFixCapWorkOrder,
+} from '../unit-fix-cap.js';
+
+function attempt(kind: UnitFixCapAttempt['kind'], seatId?: string): UnitFixCapAttempt {
+  return seatId === undefined ? { kind } : { kind, seatSelection: { seatId } };
+}
+
+function workOrder(workOrderId: string, attempts: readonly UnitFixCapAttempt[]): UnitFixCapWorkOrder {
+  return { workOrderId, attempts };
+}
+
+function input(
+  workOrders: readonly UnitFixCapWorkOrder[],
+  overrides: Partial<UnitFixCapInput> = {},
+): UnitFixCapInput {
+  return { workOrders, ...overrides };
+}
+
+const INVALID = { allowed: false, reason: 'invalid-cap-input' } as const;
+
+describe('evaluateUnitFixCap', () => {
+  it('uses the default limits of three fix attempts and one escalation attempt', () => {
+    expect(DEFAULT_MAX_FIX_ATTEMPTS_PER_UNIT).toBe(3);
+    expect(DEFAULT_MAX_ESCALATION_ATTEMPTS_PER_UNIT).toBe(1);
+  });
+
+  it('allows two fix attempts and refuses a third at the default fix cap', () => {
+    const two = [attempt('fix'), attempt('fix')];
+    const three = [...two, attempt('fix')];
+
+    expect(evaluateUnitFixCap(input([workOrder('wo-1', two)]), types.isProxy)).toEqual({
+      allowed: true,
+      fixAttemptCount: 2,
+      escalationAttemptCount: 0,
+    });
+    expect(evaluateUnitFixCap(input([workOrder('wo-1', three)]), types.isProxy)).toEqual({
+      allowed: false,
+      reason: 'unit-fix-cap-reached',
+      fixAttemptCount: 3,
+      escalationAttemptCount: 0,
+    });
+  });
+
+  it('allows no prior escalation attempt and refuses the first matching escalation attempt', () => {
+    const none = [attempt('fix', 'other-seat')];
+    const one = [attempt('fix', 'other-seat'), attempt('fix', 'escalation-seat')];
+
+    expect(
+      evaluateUnitFixCap(input([workOrder('wo-1', none)], { escalationSeatId: 'escalation-seat' }), types.isProxy),
+    ).toEqual({
+      allowed: true,
+      fixAttemptCount: 1,
+      escalationAttemptCount: 0,
+    });
+    expect(
+      evaluateUnitFixCap(input([workOrder('wo-1', one)], { escalationSeatId: 'escalation-seat' }), types.isProxy),
+    ).toEqual({
+      allowed: false,
+      reason: 'unit-escalation-cap-reached',
+      fixAttemptCount: 2,
+      escalationAttemptCount: 1,
+    });
+  });
+
+  it('counts fix attempts across work orders supplied for the same unit', () => {
+    const result = evaluateUnitFixCap(
+      input([
+        workOrder('wo-1', [attempt('fix'), attempt('fix')]),
+        workOrder('wo-2', [attempt('fix')]),
+      ]),
+      types.isProxy,
+    );
+
+    expect(result).toEqual({
+      allowed: false,
+      reason: 'unit-fix-cap-reached',
+      fixAttemptCount: 3,
+      escalationAttemptCount: 0,
+    });
+  });
+
+  it('refuses duplicate work-order identities instead of counting their attempts twice', () => {
+    const result = evaluateUnitFixCap(
+      input([
+        workOrder('wo-1', [attempt('fix')]),
+        workOrder('wo-1', [attempt('fix')]),
+      ]),
+      types.isProxy,
+    );
+
+    expect(result).toEqual(INVALID);
+  });
+
+  it('counts a matching escalation attempt across work orders supplied for the same unit', () => {
+    const result = evaluateUnitFixCap(
+      input(
+        [
+          workOrder('wo-1', [attempt('fix', 'escalation-seat')]),
+          workOrder('wo-2', [attempt('fix', 'other-seat')]),
+        ],
+        { escalationSeatId: 'escalation-seat' },
+      ),
+      types.isProxy,
+    );
+
+    expect(result).toEqual({
+      allowed: false,
+      reason: 'unit-escalation-cap-reached',
+      fixAttemptCount: 2,
+      escalationAttemptCount: 1,
+    });
+  });
+
+  it('excludes initial attempts from the fix and escalation counts', () => {
+    const result = evaluateUnitFixCap(
+      input(
+        [workOrder('wo-1', [attempt('initial', 'escalation-seat'), attempt('initial')])],
+        { escalationSeatId: 'escalation-seat' },
+      ),
+      types.isProxy,
+    );
+
+    expect(result).toEqual({
+      allowed: true,
+      fixAttemptCount: 0,
+      escalationAttemptCount: 0,
+    });
+  });
+
+  it('honours custom fix and escalation limits', () => {
+    const attempts = [attempt('fix', 'escalation-seat'), attempt('fix', 'escalation-seat')];
+
+    expect(
+      evaluateUnitFixCap(
+        input([workOrder('wo-1', attempts)], {
+          maxFixAttemptsPerUnit: 3,
+          maxEscalationAttemptsPerUnit: 3,
+          escalationSeatId: 'escalation-seat',
+        }),
+        types.isProxy,
+      ),
+    ).toEqual({
+      allowed: true,
+      fixAttemptCount: 2,
+      escalationAttemptCount: 2,
+    });
+    expect(
+      evaluateUnitFixCap(
+        input([workOrder('wo-1', attempts)], {
+          maxFixAttemptsPerUnit: 3,
+          maxEscalationAttemptsPerUnit: 2,
+          escalationSeatId: 'escalation-seat',
+        }),
+        types.isProxy,
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: 'unit-escalation-cap-reached',
+      fixAttemptCount: 2,
+      escalationAttemptCount: 2,
+    });
+    expect(
+      evaluateUnitFixCap(
+        input([workOrder('wo-1', attempts)], {
+          maxFixAttemptsPerUnit: 2,
+          maxEscalationAttemptsPerUnit: 3,
+          escalationSeatId: 'escalation-seat',
+        }),
+        types.isProxy,
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: 'unit-fix-cap-reached',
+      fixAttemptCount: 2,
+      escalationAttemptCount: 2,
+    });
+  });
+
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+    ['a number', 7],
+    ['a string', 'work-orders'],
+    ['a boolean', true],
+  ])('refuses %s as the root input', (_label, value) => {
+    expect(evaluateUnitFixCap(value, types.isProxy)).toEqual(INVALID);
+  });
+
+  it('refuses a non-iterable work-orders value', () => {
+    expect(evaluateUnitFixCap({ workOrders: undefined } as never, types.isProxy)).toEqual(INVALID);
+    expect(
+      evaluateUnitFixCap({ workOrders: 42 } as never, types.isProxy),
+    ).toEqual(INVALID);
+  });
+
+  it('refuses an array-like work-orders value', () => {
+    const arrayLike = { 0: workOrder('wo-1', []), length: 1 };
+
+    expect(evaluateUnitFixCap({ workOrders: arrayLike } as never, types.isProxy)).toEqual(INVALID);
+  });
+
+  it('refuses a sparse work-orders array', () => {
+    const sparse: UnitFixCapWorkOrder[] = [];
+    sparse.length = 1;
+
+    expect(evaluateUnitFixCap({ workOrders: sparse }, types.isProxy)).toEqual(INVALID);
+  });
+
+  it('refuses a sparse attempts array', () => {
+    const attempts: UnitFixCapAttempt[] = [];
+    attempts.length = 1;
+
+    expect(evaluateUnitFixCap({ workOrders: [workOrder('wo-1', attempts)] }, types.isProxy)).toEqual(INVALID);
+  });
+
+  it('refuses a work-orders array whose length exceeds the bound', () => {
+    const excessive = new Array<UnitFixCapWorkOrder>(513);
+    const enormous = new Array<UnitFixCapWorkOrder>(1);
+    Object.defineProperty(enormous, 'length', { value: 2 ** 32 - 1 });
+
+    expect(evaluateUnitFixCap({ workOrders: excessive }, types.isProxy)).toEqual(INVALID);
+    expect(evaluateUnitFixCap({ workOrders: enormous }, types.isProxy)).toEqual(INVALID);
+  });
+
+  it('refuses an attempts array whose length exceeds the per-work-order bound', () => {
+    const excessive = new Array<UnitFixCapAttempt>(257);
+    const enormous = new Array<UnitFixCapAttempt>(1);
+    Object.defineProperty(enormous, 'length', { value: 2 ** 32 - 1 });
+
+    expect(
+      evaluateUnitFixCap({ workOrders: [workOrder('wo-1', excessive)] }, types.isProxy),
+    ).toEqual(INVALID);
+    expect(
+      evaluateUnitFixCap({ workOrders: [workOrder('wo-1', enormous)] }, types.isProxy),
+    ).toEqual(INVALID);
+  });
+
+  it('refuses a Proxy input without invoking a trap', () => {
+    let traps = 0;
+    const proxy = new Proxy(input([workOrder('wo-1', [])]), {
+      getPrototypeOf(): object {
+        traps += 1;
+        return Object.prototype;
+      },
+    });
+
+    expect(evaluateUnitFixCap(proxy, types.isProxy)).toEqual(INVALID);
+    expect(traps).toBe(0);
+  });
+
+  it('refuses a Proxy input without a trusted detector and without invoking a trap', () => {
+    let traps = 0;
+    const proxy = new Proxy(input([workOrder('wo-1', [])]), {
+      getPrototypeOf(): object {
+        traps += 1;
+        return Object.prototype;
+      },
+    });
+    const evaluateWithoutDetector = evaluateUnitFixCap as (
+      rawInput: unknown,
+    ) => ReturnType<typeof evaluateUnitFixCap>;
+
+    expect(evaluateWithoutDetector(proxy)).toEqual(INVALID);
+    expect(traps).toBe(0);
+  });
+
+  it('refuses a revoked Proxy whose reflection would throw', () => {
+    const revoked = Proxy.revocable(input([workOrder('wo-1', [])]), {});
+    revoked.revoke();
+
+    expect(evaluateUnitFixCap(revoked.proxy, types.isProxy)).toEqual(INVALID);
+  });
+
+  it('refuses getter-backed input without invoking the getter', () => {
+    let reads = 0;
+    const getter = Object.defineProperty({ workOrders: [] }, 'extra', {
+      enumerable: true,
+      get(): boolean {
+        reads += 1;
+        throw new Error('getter must not run');
+      },
+    });
+
+    expect(evaluateUnitFixCap(getter, types.isProxy)).toEqual(INVALID);
+    expect(reads).toBe(0);
+  });
+
+  it('refuses a non-plain root object', () => {
+    class WorkOrders {
+      readonly workOrders: readonly UnitFixCapWorkOrder[] = [];
+    }
+
+    expect(evaluateUnitFixCap(new WorkOrders(), types.isProxy)).toEqual(INVALID);
+  });
+
+  it.each(['__proto__', 'constructor', 'prototype'])(
+    'refuses the prototype-polluting key %s on the root input',
+    (key) => {
+      const polluted = Object.defineProperty({ workOrders: [] }, key, {
+        enumerable: true,
+        configurable: true,
+        value: true,
+      });
+
+      expect(evaluateUnitFixCap(polluted, types.isProxy)).toEqual(INVALID);
+    },
+  );
+
+  it('refuses a symbol key on the root input', () => {
+    const symbol = Symbol('extra');
+    const withSymbol = { ...input([]), [symbol]: true };
+
+    expect(evaluateUnitFixCap(withSymbol, types.isProxy)).toEqual(INVALID);
+  });
+
+  it('refuses an extra root key', () => {
+    expect(evaluateUnitFixCap({ ...input([]), extra: true } as never, types.isProxy)).toEqual(INVALID);
+  });
+
+  it.each(['__proto__', 'constructor', 'prototype'])(
+    'refuses the prototype-polluting key %s on a work-order record',
+    (key) => {
+      const polluted = Object.defineProperty(workOrder('wo-1', []), key, {
+        enumerable: true,
+        configurable: true,
+        value: true,
+      });
+
+      expect(evaluateUnitFixCap({ workOrders: [polluted] } as never, types.isProxy)).toEqual(INVALID);
+    },
+  );
+
+  it('refuses an extra work-order key', () => {
+    const extra = { ...workOrder('wo-1', []), extra: true };
+
+    expect(evaluateUnitFixCap({ workOrders: [extra] } as never, types.isProxy)).toEqual(INVALID);
+  });
+
+  it('refuses an extra attempt key', () => {
+    const extra = { ...attempt('fix'), extra: true };
+
+    expect(evaluateUnitFixCap({ workOrders: [workOrder('wo-1', [extra])] } as never, types.isProxy)).toEqual(INVALID);
+  });
+
+  it.each(['__proto__', 'constructor', 'prototype'])(
+    'refuses the prototype-polluting key %s on an attempt record',
+    (key) => {
+      const polluted = Object.defineProperty(attempt('fix'), key, {
+        enumerable: true,
+        configurable: true,
+        value: true,
+      });
+
+      expect(evaluateUnitFixCap({ workOrders: [workOrder('wo-1', [polluted])] } as never, types.isProxy)).toEqual(INVALID);
+    },
+  );
+
+  it('refuses an extra seat-selection key', () => {
+    const extra = {
+      kind: 'fix' as const,
+      seatSelection: { seatId: 'escalation-seat', extra: true },
+    };
+
+    expect(evaluateUnitFixCap({ workOrders: [workOrder('wo-1', [extra])] } as never, types.isProxy)).toEqual(INVALID);
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, '3', null])(
+    'refuses the invalid fix cap %s',
+    (value) => {
+      expect(
+        evaluateUnitFixCap(input([], { maxFixAttemptsPerUnit: value as never }), types.isProxy),
+      ).toEqual(INVALID);
+    },
+  );
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, '1', null])(
+    'refuses the invalid escalation cap %s',
+    (value) => {
+      expect(
+        evaluateUnitFixCap(input([], { maxEscalationAttemptsPerUnit: value as never }), types.isProxy),
+      ).toEqual(INVALID);
+    },
+  );
+});
