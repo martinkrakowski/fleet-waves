@@ -2,8 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createFleetCliRuntime } from '../composition.js';
-import { composeCreditFloor, parseCreditFloorUsd } from '../composition/credit.js';
-import { buildLiveConductorDriver } from '../conductor-wiring.js';
+import { buildCreditFloorOption, buildLiveConductorDriver, parseCreditFloorUsd } from '../conductor-wiring.js';
 
 const NOW = '2026-12-20T10:00:00.000Z';
 const BASE_URL = 'https://credit-proxy.example.invalid/private-secret-canary';
@@ -15,7 +14,6 @@ interface AttentionBody {
 }
 
 interface MutableCreditFloor {
-  readonly minUsd: number;
   attentionProjectId?: () => Promise<string | null>;
   recordAttentionItem?: (body: AttentionBody, actor: string) => Promise<unknown>;
 }
@@ -31,8 +29,8 @@ afterEach(() => {
 
 describe('conductor credit-floor configuration', () => {
   it('leaves the check off when the floor is absent or empty', () => {
-    expect(composeCreditFloor({})).toBeUndefined();
-    expect(composeCreditFloor({ FLEET_CREDIT_FLOOR_USD: '' })).toBeUndefined();
+    expect(buildCreditFloorOption({})).toBeUndefined();
+    expect(buildCreditFloorOption({ FLEET_CREDIT_FLOOR_USD: '' })).toBeUndefined();
     expect(parseCreditFloorUsd(undefined)).toEqual({ state: 'absent' });
     expect(parseCreditFloorUsd('')).toEqual({ state: 'absent' });
   });
@@ -43,7 +41,7 @@ describe('conductor credit-floor configuration', () => {
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const option = composeCreditFloor({
+    const option = buildCreditFloorOption({
       FLEET_CREDIT_FLOOR_USD: '10',
       FLEET_REVIEW_API_BASE_URL: BASE_URL,
     });
@@ -61,7 +59,7 @@ describe('conductor credit-floor configuration', () => {
   it.each(['not-a-number', '-1', '0', '10000.01', 'NaN', 'Infinity'])(
     'fails closed for an invalid floor %s',
     (floor) => {
-      const option = composeCreditFloor({
+      const option = buildCreditFloorOption({
         FLEET_CREDIT_FLOOR_USD: floor,
         FLEET_REVIEW_API_BASE_URL: BASE_URL,
       });
@@ -72,13 +70,13 @@ describe('conductor credit-floor configuration', () => {
   );
 
   it('fails closed when a valid floor has no key-proxy URL', () => {
-    const option = composeCreditFloor({ FLEET_CREDIT_FLOOR_USD: '10' });
+    const option = buildCreditFloorOption({ FLEET_CREDIT_FLOOR_USD: '10' });
 
     expect(option).toMatchObject({ minUsd: 10, configError: true });
   });
 
   it('fails closed when the key-proxy URL contains credentials', () => {
-    const option = composeCreditFloor({
+    const option = buildCreditFloorOption({
       FLEET_CREDIT_FLOOR_USD: '10',
       FLEET_REVIEW_API_BASE_URL: ['https://operator:', 'secret', '@credit-proxy.example.invalid'].join(''),
     });

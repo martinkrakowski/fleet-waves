@@ -41,7 +41,6 @@ import { composeEvidence } from './composition/evidence.js';
 import { composeExecutionHosts } from './composition/work-execution-hosts.js';
 import { composeExecution } from './composition/work-execution.js';
 import { composeConductor, resolveGraceReapConfig } from './composition/conductor.js';
-import { composeCreditFloor, type CreditFloorOption } from './composition/credit.js';
 import { composeDaemon, type ComposedDaemon } from './composition/daemon.js';
 import { newUlid } from './ulid.js';
 import { composeTelemetry, type TelemetryConfiguredState, type TelemetryPolicyView } from './composition/telemetry.js';
@@ -1296,12 +1295,6 @@ export interface FleetCliRuntime {
     readonly stallAttention: StallAttentionAdapter;
     /** C2: raises the approved work-order expiry's keyed attention item. */
     readonly recordAttentionItem: (body: unknown, actor: string) => Promise<unknown>;
-    /**
-     * SPEND-1B: the optional real-credit floor the live pass checks before it
-     * admits any run. Absent, the pass is unchanged; the balance is read
-     * through the infrastructure adapter the composition root composed.
-     */
-    readonly creditFloor?: CreditFloorOption;
     /** H21: flags and labels the open `fleet/run-*` pull requests no live run conducts; absent without a GitHub forge. */
     readonly orphanPullRequests?: ReconcileOrphanPullRequestsUseCaseType;
     /** PT1a: the failing gate file a verification receipt recorded, read to class a gate park. */
@@ -1816,13 +1809,8 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   });
 
   const reviewApiSettings = resolveApiReviewSettings(options?.env ?? process.env);
-  // SPEND-1B: the optional real-credit floor, resolved from the operator
-  // environment and read through the infrastructure adapter. Absent, the
-  // conductor pass is exactly as it was.
-  const creditFloor = composeCreditFloor(options?.env ?? process.env);
   const { conductor } = composeConductor({
     stateDir,
-    creditFloor,
     graceReap: resolveGraceReapConfig(options?.env ?? process.env, options?.installation),
     laneRunRepository,
     laneRunJournal,
