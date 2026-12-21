@@ -1,53 +1,24 @@
-// What the outage e2e files share: the fixture bookkeeping, the pass driver and the forge outage
-// scenario. The scenarios are spread over conducted-outage-*.e2e.test.ts because vitest runs files,
+// What the outage e2e files share: the pass driver and the forge outage scenario. The scenarios are spread over conducted-outage-*.e2e.test.ts because vitest runs files,
 // not tests, in parallel, and each scenario mostly waits for the run's own spacing.
 
 import { promises as fs } from 'node:fs';
 
-import { afterEach, expect } from 'vitest';
+import { expect } from 'vitest';
 
 import {
   runForgeReadOf,
-  startConductedFixture,
   type ConductedFixture,
   type JournalNow,
   type OutageKind,
   type RunForgeRead,
 } from './conducted.js';
+import { startFixture } from './live-fixtures.js';
 
 export const TEST_TIMEOUT_MS = 150000;
 const PASS_BUDGET = 14;
 const PASS_PAUSE_MS = 750;
 /** The driving loop's own wall-clock budget inside the scenario bound. */
 const DRIVE_BUDGET_MS = 120000;
-
-const liveFixtures = new Set<ConductedFixture>();
-
-/** Stop every fixture a test started; each outage test file calls this once at its top level. */
-export function stopFixturesAfterEach(): void {
-  afterEach(async () => {
-    // LIFO, each stop isolated so one failure never skips another fixture's cleanup.
-    const current = [...liveFixtures].reverse();
-    liveFixtures.clear();
-    const failures: unknown[] = [];
-    for (const instance of current) {
-      try {
-        await instance.stop();
-      } catch (error) {
-        failures.push(error);
-      }
-    }
-    if (failures.length > 0) {
-      throw failures[0];
-    }
-  });
-}
-
-export async function startFixture(options: Parameters<typeof startConductedFixture>[0]): Promise<ConductedFixture> {
-  const current = await startConductedFixture(options);
-  liveFixtures.add(current);
-  return current;
-}
 
 function journalOf(current: ConductedFixture) {
   return current.runtime.conductor.laneRunJournal.listForRun(current.runId);

@@ -10,7 +10,8 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { bareCodes, drivePasses, lastOf, startFixture, stopFixturesAfterEach, TEST_TIMEOUT_MS, type PassObservation } from './outage.js';
+import { startFixture, stopFixturesAfterEach } from './live-fixtures.js';
+import { bareCodes, drivePasses, lastOf, TEST_TIMEOUT_MS, type PassObservation } from './outage.js';
 
 /** Passes driven after a review seat reported busy, to see the run keep waiting. */
 const PASSES_AFTER_WAIT = 3;

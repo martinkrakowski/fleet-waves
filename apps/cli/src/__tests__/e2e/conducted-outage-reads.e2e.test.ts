@@ -10,7 +10,8 @@
 
 import { describe, it } from 'vitest';
 
-import { forgeOutageRun, stopFixturesAfterEach, TEST_TIMEOUT_MS } from './outage.js';
+import { stopFixturesAfterEach } from './live-fixtures.js';
+import { forgeOutageRun, TEST_TIMEOUT_MS } from './outage.js';
 
 stopFixturesAfterEach();
 
