@@ -10,7 +10,7 @@ const PRIOR = [{ findingId: 'p-1', filePath: 'src/a.ts' }];
 
 describe('resolvedPriorIdsOf', () => {
   it('reads only minor and nit verdict lines', () => {
-    const ids = resolvedPriorIdsOf([f('nit', '[resolved] p-1 fixed', 'src/a.ts'), f('major', '[resolved] p-2', 'src/a.ts')]);
+    const ids = resolvedPriorIdsOf([f('nit', '[resolved] p-1 fixed', 'src/a.ts'), f('major', '[resolved] p-2', 'src/a.ts')], [...PRIOR, { findingId: 'p-2', filePath: 'src/a.ts' }]);
     expect([...ids]).toEqual(['p-1']);
   });
 });
@@ -190,5 +190,56 @@ describe('findings reported again as [unresolved]', () => {
     const open = partitionReReview({ ...base, prior, findings: [f('blocker', '[unresolved] p-1 x', 'src/a.ts')] });
     expect(open.blocking).toHaveLength(1);
     expect(open.unresolvedPriorIds).toEqual(['p-1', 'q-1']);
+  });
+
+  it.each([
+    ['p-1.', '[unresolved] p-1. still open'],
+    ['p-1.', '[UNRESOLVED] p-1.'],
+    ['p-1:;', '[unresolved] p-1:;\nstill open'],
+    ['p-1', '[unresolved] p-1. still open'],
+    ['p-1', '[unresolved] p-1:still open'],
+    ['p-1', '[unresolved] `p-1` still open'],
+    ['p-1', '[unresolved]p-1 still open'],
+    ['p-1', '     [unresolved] p-1 still open'],
+    ['a.b/c', '[unresolved] (a.b/c), still open'],
+    ['p-1', '[unresolved] p-1'],
+  ])('prior id %s stays open and blocks when %j contradicts its resolved verdict', (id, summary) => {
+    const prior = [{ findingId: id, filePath: 'src/a.ts' }];
+    const cleared = f('nit', '[resolved] ' + id, 'src/a.ts');
+    expect(partitionReReview({ ...base, prior, findings: [cleared] }).unresolvedPriorIds).toEqual([]);
+    const nit = partitionReReview({ ...base, prior, findings: [cleared, f('nit', summary, 'src/a.ts')] });
+    expect(nit.unresolvedPriorIds).toEqual([id]);
+    const major = partitionReReview({ ...base, prior, findings: [f('major', summary, 'src/other.ts'), cleared] });
+    expect(major.blocking).toHaveLength(1);
+    expect(major.unresolvedPriorIds).toEqual([id]);
+  });
+
+  it('two ids that differ only by punctuation are told apart, and doubt leaves both open', () => {
+    const prior = ['p-1', 'p-1.'].map((findingId) => ({ findingId, filePath: 'src/a.ts' }));
+    const both = [f('nit', '[resolved] p-1', 'src/a.ts'), f('nit', '[resolved] p-1. fixed', 'src/a.ts')];
+    const open = (extra: string[]) =>
+      partitionReReview({ ...base, prior, findings: [...both, ...extra.map((summary) => f('nit', summary, 'src/a.ts'))] }).unresolvedPriorIds;
+    expect(partitionReReview({ ...base, prior, findings: both.slice(1) }).unresolvedPriorIds).toEqual(['p-1']);
+    expect(open([])).toEqual([]);
+    expect(open(['[unresolved] p-1 x'])).toEqual(['p-1']);
+    expect(open(['[unresolved] p-1. x'])).toEqual(['p-1', 'p-1.']);
+  });
+
+  it.each(['[resolved] p-1: fixed', '[resolved] p-1.', '[resolved] `p-1`', '[resolved]p-1', '[resolved] p-10', '[resolved]', '[resolved] '])(
+    '%j is no exact verdict, so p-1 stays open',
+    (summary) => {
+      expect(partitionReReview({ ...base, findings: [f('nit', summary, 'src/a.ts')] }).unresolvedPriorIds).toEqual(['p-1']);
+    },
+  );
+
+  it('a verdict that could name two known ids clears neither, and reopens both', () => {
+    const prior = ['p-1', 'p-1 b'].map((findingId) => ({ findingId, filePath: 'src/a.ts' }));
+    const run = (findings: ReturnType<typeof f>[]) => partitionReReview({ ...base, prior, findings }).unresolvedPriorIds;
+    expect(run([f('nit', '[resolved] p-1 b', 'src/a.ts')])).toEqual(['p-1', 'p-1 b']);
+  });
+
+  it('an unresolved verdict on a longer id does not reopen the shorter one', () => {
+    const findings = [f('nit', '[resolved] p-1', 'src/a.ts'), f('nit', '[unresolved] p-10 x', 'src/a.ts'), f('nit', '[unresolved] up-1 x', 'src/a.ts')];
+    expect(partitionReReview({ ...base, findings }).unresolvedPriorIds).toEqual([]);
   });
 });
