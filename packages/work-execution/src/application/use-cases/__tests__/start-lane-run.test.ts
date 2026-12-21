@@ -3149,6 +3149,29 @@ describe('the conductor draws the seat plan from the installation (SEATDRAW-1)',
     }
   });
 
+  it('a retry after a catalogue change keeps the seat the first start drew and its stored plan', async () => {
+    let current: StartLaneRunDependencies['seatCatalog'] = weighted;
+    const live = { readSeatCatalog: () => current!.readSeatCatalog() };
+    const harness = makeHarness({ seatCatalog: live, workOrder: storedWorkOrder({ id: 'wo-retry' }) });
+    harness.failNextRunCreate();
+    const request = requestFixture({ brief: noPlanBrief('wo-retry') });
+    await harness.useCase.startLaneRun(request);
+    const firstModel = harness.briefCalls[0]?.modelAssignment.model;
+    const firstPlan = harness.briefCalls[0]?.seatPlan;
+    expect(firstModel).toBeDefined();
+    // The installation now offers only the other seat; a redraw would pick it.
+    const other = firstModel === 'glm-5.1' ? 'minimax-m3.1-flash' : 'glm-5.1';
+    current = catalogOf({
+      seats: [seat('seat-x', other), seat('seat-rev-c', 'deepseek-v4')],
+      chains: { implementer: [{ seatId: 'seat-x' }], reviewer: [{ seatId: 'seat-rev-c' }] },
+    });
+    const retried = await harness.useCase.startLaneRun(request);
+    expect(JSON.stringify(retried)).toContain('started');
+    const last = harness.briefCalls[harness.briefCalls.length - 1];
+    expect(last?.modelAssignment.model).toBe(firstModel);
+    expect(last?.seatPlan).toEqual(firstPlan);
+  });
+
   it('keeps the family rule on the drawn plan: a reviewer sharing the implementer family is refused', async () => {
     const shared = catalogOf({
       seats: [seat('seat-a', 'minimax-m3.1-flash'), seat('seat-rev-a', 'minimax-m3-pro')],

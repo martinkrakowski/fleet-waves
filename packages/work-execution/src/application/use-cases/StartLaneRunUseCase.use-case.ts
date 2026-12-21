@@ -55,7 +55,7 @@ import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunStat
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { AttemptStateValue } from '../../domain/value-objects/AttemptState.vo.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
-import type { SeatPlanSeat } from '../../domain/value-objects/SeatPlan.vo.js';
+import type { SeatPlanProps, SeatPlanSeat } from '../../domain/value-objects/SeatPlan.vo.js';
 import { WorkOrderState } from '../../domain/value-objects/WorkOrderState.vo.js';
 import type { AttemptRecord, AttemptRunnerRecord, CapacityReservationRecord, WorkOrderRecord } from '../../domain/execution-records.js';
 import type {
@@ -367,6 +367,7 @@ function withDrawnSeatPlan(
   request: StartLaneRunRequest,
   seatCatalog: StartLaneRunDependencies['seatCatalog'],
   isProxy: (value: unknown) => boolean,
+  stored: SeatPlanProps | null,
 ): StartLaneRunRequest {
   const brief: unknown = request.brief;
   if (seatCatalog === undefined || typeof brief !== 'object' || brief === null || Array.isArray(brief)) {
@@ -381,15 +382,20 @@ function withDrawnSeatPlan(
     return request;
   }
   try {
-    const read = seatCatalog.readSeatCatalog();
-    if (read.outcome !== 'ok') {
-      return request;
+    // A saved attempt's frozen plan wins: the draw is made once per run, never again on a retry or resume.
+    let plan = stored;
+    if (plan === null) {
+      const read = seatCatalog.readSeatCatalog();
+      if (read.outcome !== 'ok') {
+        return request;
+      }
+      const built = seatPlanFromCatalog(read.catalog, { nowIso: request.nowIso, seed: workOrderId });
+      if (!('plan' in built)) {
+        return request;
+      }
+      plan = built.plan;
     }
-    const built = seatPlanFromCatalog(read.catalog, { nowIso: request.nowIso, seed: workOrderId });
-    if (!('plan' in built)) {
-      return request;
-    }
-    const drawn = { ...request, brief: { ...request.brief, seatPlan: built.plan } };
+    const drawn = { ...request, brief: { ...request.brief, seatPlan: plan } };
     DRAWN_REQUESTS.add(drawn);
     return drawn;
   } catch {
@@ -626,7 +632,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (this.deps === undefined) {
       throw new Error('Not implemented: StartLaneRunUseCase');
     }
-    const request = withDrawnSeatPlan(requested, this.deps.seatCatalog, this.deps.isProxy);
+    const request = withDrawnSeatPlan(requested, this.deps.seatCatalog, this.deps.isProxy, await this.storedPlanOf(requested));
 
     // Step 0: checks, no write.
     const validated = await this.validateStartPreconditions(request);
@@ -669,6 +675,24 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
 
     // Step 5: the run; Step 6: started.
     return await this.persistRun(request, start, reserved.value.reservation);
+  }
+
+  /** The seat plan the run's saved attempt froze, when there is one; never a throw. */
+  private async storedPlanOf(request: StartLaneRunRequest): Promise<SeatPlanProps | null> {
+    try {
+      const attemptId: unknown = request.attemptId;
+      if (typeof attemptId !== 'string' || !ATTEMPT_ID_PATTERN.test(attemptId)) {
+        return null;
+      }
+      const attempt = await this.deps!.attemptRepo.findAttemptById(attemptId);
+      const frozen = attempt?.seatPlan;
+      if (frozen === null || frozen === undefined || !SeatPlan.create(frozen).success) {
+        return null;
+      }
+      return frozen;
+    } catch {
+      return null;
+    }
   }
 
   /** Step 0: the request, the halt marker, the run store, the work order, the profile and the brief inputs. */
