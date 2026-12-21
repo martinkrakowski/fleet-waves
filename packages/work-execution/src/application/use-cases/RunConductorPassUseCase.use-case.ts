@@ -214,19 +214,13 @@ export interface RunConductorPassDependencies {
 }
 
 type CreditFloorDependencies = NonNullable<RunConductorPassDependencies['creditFloor']>;
-type CreditFloorAttentionKind =
-  | 'credit-floor-config-invalid'
-  | 'credit-floor-halted'
-  | 'credit-floor-unreadable';
+type CreditFloorAttentionKind = Parameters<NonNullable<CreditFloorDependencies['recordAttentionItem']>>[0]['kind'];
 
-/** The dollar balance in a credit reading, or null when no usable balance was returned. */
-function creditUsdOf(reading: unknown): number | null {
+/** The floor's balance in dollars, or null when it could not be read as a finite, non-negative amount. */
+async function readCreditUsd(floor: CreditFloorDependencies): Promise<number | null> {
   try {
-    if (typeof reading !== 'object' || reading === null || !('usd' in reading)) {
-      return null;
-    }
-    const usd = (reading as { readonly usd?: unknown }).usd;
-    return typeof usd === 'number' ? usd : null;
+    const reading = await floor.readCredit(floor.timeoutMs ?? 5000);
+    return 'usd' in reading && Number.isFinite(reading.usd) && reading.usd >= 0 ? reading.usd : null;
   } catch {
     return null;
   }
@@ -288,7 +282,7 @@ interface AdvanceRunContext {
   readonly passNowIso: string;
   /** PF2: the runs the phantom guard decided to park this pass. */
   readonly phantomRunIds: ReadonlySet<string>;
-  /** SPEND-1B: the credit reading could not be trusted, so this pass admits no action. */
+  /** SPEND-1B: the credit floor blocked this pass, so it admits no action even if the marker reads clear. */
   readonly creditHaltedForPass: boolean;
   /**
    * KF-34b: the pass's one latched stop. A worker sets it on a driver-lease
@@ -337,8 +331,10 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   /**
    * SPEND-1B: apply the optional real-credit floor once at pass start.
    * Returns true when the pass must admit no action. A below-floor or invalid
-   * floor also latches the conductor halt marker; an unreadable balance blocks
-   * only this pass and never changes the marker.
+   * floor also latches the conductor halt marker, which only an operator lifts;
+   * an unreadable balance blocks only this pass and never changes the marker.
+   * Never called while a halt is in force, and setting the marker over a halt
+   * recorded meanwhile leaves that record as it is.
    */
   private async applyCreditFloor(passNowIso: string): Promise<boolean> {
     const floor = this.deps.creditFloor;
@@ -355,32 +351,26 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       await this.recordCreditFloorAttention(
         floor,
         'credit-floor-config-invalid',
-        'Conductor credit-floor configuration is invalid; dispatch is halted.',
+        'Conductor credit-floor configuration is invalid; dispatch is halted. Correct it, restart the driver, then lift it with: conductor halt --lift',
       );
       return true;
     }
 
-    let reading: unknown;
-    try {
-      reading = await floor.readCredit(floor.timeoutMs ?? 5000);
-    } catch {
-      reading = { unavailable: true };
+    const usd = await readCreditUsd(floor);
+    if (usd === null) {
+      await this.recordCreditFloorAttention(
+        floor,
+        'credit-floor-unreadable',
+        'Provider credit balance could not be read as a usable amount; conductor dispatch is halted for this pass and the next pass reads it again.',
+      );
+      return true;
     }
-    const usd = creditUsdOf(reading);
-    if (usd !== null && Number.isFinite(usd) && usd >= 0 && usd < floor.minUsd) {
+    if (usd < floor.minUsd) {
       await floor.setHalt.set({ halted: true, nowIso: passNowIso });
       await this.recordCreditFloorAttention(
         floor,
         'credit-floor-halted',
-        `Provider credit balance $${usd.toFixed(2)} is below the configured floor $${floor.minUsd.toFixed(2)}; conductor dispatch is halted.`,
-      );
-      return true;
-    }
-    if (usd === null || !Number.isFinite(usd) || usd < 0) {
-      await this.recordCreditFloorAttention(
-        floor,
-        'credit-floor-unreadable',
-        'Provider credit balance could not be read; conductor dispatch is halted for this pass.',
+        `Provider credit balance $${usd.toFixed(2)} is below the configured floor $${floor.minUsd.toFixed(2)}; conductor dispatch is halted. After a top-up, lift it with: conductor halt --lift`,
       );
       return true;
     }
@@ -696,15 +686,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     // reads as not halted, everything else fails closed.
     const conductorHalted = isConductorHalted(await this.deps.halt.read());
     const killallHalted = await isKillallHalted(this.deps.killallHalt, this.proxyDetector());
-    let halted = conductorHalted || killallHalted;
-    let creditHaltedForPass = false;
-    if (!halted && this.deps.creditFloor !== undefined) {
-      const creditBlocked = await this.applyCreditFloor(passNowIso);
-      if (creditBlocked) {
-        halted = true;
-        creditHaltedForPass = true;
-      }
-    }
+    const markerHalted = conductorHalted || killallHalted;
+    const creditHaltedForPass = !markerHalted && (await this.applyCreditFloor(passNowIso));
+    const halted = markerHalted || creditHaltedForPass;
 
     const runs = await this.deps.runRepo.list();
     // One grouped journal read for the whole pass (EX-3a): the filtering reads

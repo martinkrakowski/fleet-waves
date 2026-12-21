@@ -50,6 +50,7 @@ import {
   type WorkOrderRepositoryAdapter,
   parkCausesOf,
   isSeatInactive,
+  proxyCreditTransport,
   readInvariantCredit,
 } from '@fleet/work-execution';
 
@@ -59,7 +60,6 @@ import { createDryRunFakes } from './conductor-dry-run.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
 import { newUlid } from './ulid.js';
-import { proxyCreditTransport } from './sentinel.js';
 import type { FleetCliRuntime } from './composition.js';
 
 const CREDIT_FLOOR_MAX_USD = 10_000;
@@ -69,24 +69,10 @@ type ConductorCreditFloor = NonNullable<
 >;
 type CreditFloorOption = Pick<ConductorCreditFloor, 'minUsd' | 'readCredit' | 'configError'>;
 
-export type CreditFloorParseResult =
-  | { readonly state: 'absent' }
-  | { readonly state: 'invalid' }
-  | { readonly state: 'valid'; readonly minUsd: number };
-
-/** Parse the configured dollar floor. Absent or empty leaves the check off; every other invalid value fails closed. */
-export function parseCreditFloorUsd(raw: string | undefined): CreditFloorParseResult {
-  if (raw === undefined || raw === '') {
-    return { state: 'absent' };
-  }
-  if (!/^\d+(?:\.\d+)?$/.test(raw)) {
-    return { state: 'invalid' };
-  }
-  const minUsd = Number(raw);
-  if (!Number.isFinite(minUsd) || minUsd <= 0 || minUsd > CREDIT_FLOOR_MAX_USD) {
-    return { state: 'invalid' };
-  }
-  return { state: 'valid', minUsd };
+/** The configured dollar floor, or null when the value is not a plain amount above 0 and at most 10,000. */
+export function parseCreditFloorUsd(raw: string): number | null {
+  const minUsd = /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : Number.NaN;
+  return minUsd > 0 && minUsd <= CREDIT_FLOOR_MAX_USD ? minUsd : null;
 }
 
 /** True for an HTTP(S) proxy URL without embedded credentials. */
@@ -104,38 +90,24 @@ function isSafeCreditProxyUrl(baseUrl: string): boolean {
 }
 
 /**
- * Build the optional pass credit floor from the operator environment.
- * The returned option never exposes the proxy URL; an invalid floor or a
- * missing or unsafe proxy URL is an explicit configuration error and fails closed.
+ * The optional pass credit floor of the operator environment. An absent or empty floor leaves the check
+ * off; an invalid floor, or a missing or unsafe proxy URL, is a configuration error and fails closed.
+ * The returned option never exposes the proxy URL.
  */
 export function buildCreditFloorOption(
   settings: Readonly<Record<string, string | undefined>> = process.env,
 ): CreditFloorOption | undefined {
-  const parsed = parseCreditFloorUsd(settings['FLEET_CREDIT_FLOOR_USD']);
-  if (parsed.state === 'absent') {
+  const raw = settings['FLEET_CREDIT_FLOOR_USD'];
+  if (raw === undefined || raw === '') {
     return undefined;
   }
-  if (parsed.state === 'invalid') {
-    return {
-      minUsd: Number.NaN,
-      readCredit: async () => ({ unavailable: true }),
-      configError: true,
-    };
-  }
-  const rawBaseUrl = settings['FLEET_REVIEW_API_BASE_URL'];
-  const baseUrl = typeof rawBaseUrl === 'string' ? rawBaseUrl.trim() : '';
-  if (baseUrl === '' || !isSafeCreditProxyUrl(baseUrl)) {
-    return {
-      minUsd: parsed.minUsd,
-      readCredit: async () => ({ unavailable: true }),
-      configError: true,
-    };
+  const minUsd = parseCreditFloorUsd(raw);
+  const baseUrl = settings['FLEET_REVIEW_API_BASE_URL']?.trim() ?? '';
+  if (minUsd === null || !isSafeCreditProxyUrl(baseUrl)) {
+    return { minUsd: minUsd ?? Number.NaN, readCredit: async () => ({ unavailable: true }), configError: true };
   }
   const transport = proxyCreditTransport(baseUrl);
-  return {
-    minUsd: parsed.minUsd,
-    readCredit: (timeoutMs) => readInvariantCredit(transport, timeoutMs),
-  };
+  return { minUsd, readCredit: (timeoutMs) => readInvariantCredit(transport, timeoutMs) };
 }
 
 /**

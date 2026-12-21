@@ -502,4 +502,94 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     expect(await fx.halt.read()).toMatchObject({ state: 'halted' });
     expect(attention[0]).toMatchObject({ kind: 'credit-floor-config-invalid' });
   });
+
+  it('leaves an operator halt as it is and reads no balance', async () => {
+    const fx = stores();
+    await fx.halt.set({ halted: true, nowIso: '2026-12-20T09:00:00.000Z' });
+    const before = await fx.halt.read();
+    let reads = 0;
+    const result = await runWithRun(fx, new ScriptedAdvance(), {
+      minUsd: 10,
+      readCredit: async () => {
+        reads += 1;
+        return { usd: 5 };
+      },
+      setHalt: fx.halt,
+    });
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(reads).toBe(0);
+    expect(await fx.halt.read()).toEqual(before);
+  });
+
+  it.each([5, 20])('keeps the record of an operator halt set during the read (balance %s)', async (usd) => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    const operatorHaltIso = '2026-12-20T09:59:59.000Z';
+
+    const result = await runWithRun(fx, advance, {
+      minUsd: 10,
+      readCredit: async () => {
+        await fx.halt.set({ halted: true, nowIso: operatorHaltIso });
+        return { usd };
+      },
+      setHalt: fx.halt,
+    });
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(await fx.halt.read()).toMatchObject({ state: 'halted', record: { changedAtIso: operatorHaltIso } });
+    expect(advance.requests.every((request) => request.halted)).toBe(true);
+  });
+
+  it('halts once, stays halted after a top-up until lifted, and halts again if lifted while still low', async () => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    await expect(fx.repo.create(runRecord())).resolves.toMatchObject({ outcome: 'saved' });
+    let usd = 5;
+    let reads = 0;
+    const kinds: string[] = [];
+    const conductor = pass(fx, advance, {
+      minUsd: 10,
+      readCredit: async () => {
+        reads += 1;
+        return { usd };
+      },
+      setHalt: fx.halt,
+      recordAttentionItem: async (body) => {
+        kinds.push(body.kind);
+      },
+      attentionProjectId: async () => 'project-credit-floor',
+    });
+    const run = () => conductor.runPass({ holderId: HOLDER, nowIso: NOW });
+    const lift = () => fx.halt.set({ halted: false, nowIso: NOW });
+
+    await expect(run()).resolves.toMatchObject({ halted: true });
+    await expect(run()).resolves.toMatchObject({ halted: true });
+    expect({ reads, kinds }).toEqual({ reads: 1, kinds: ['credit-floor-halted'] });
+
+    await lift();
+    await expect(run()).resolves.toMatchObject({ halted: true });
+    expect(await fx.halt.read()).toMatchObject({ state: 'halted' });
+
+    usd = 50;
+    await expect(run()).resolves.toMatchObject({ halted: true });
+    await lift();
+    await expect(run()).resolves.toMatchObject({ halted: false });
+    expect(advance.requests.at(-1)?.halted).toBe(false);
+  });
+
+  it('resumes by itself on the first pass that can read the balance again', async () => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    await expect(fx.repo.create(runRecord())).resolves.toMatchObject({ outcome: 'saved' });
+    const readings = [{ unavailable: true as const }, { usd: 10 }];
+    const conductor = pass(fx, advance, {
+      minUsd: 10,
+      readCredit: async () => readings.shift() ?? { unavailable: true },
+      setHalt: fx.halt,
+    });
+
+    await expect(conductor.runPass({ holderId: HOLDER, nowIso: NOW })).resolves.toMatchObject({ halted: true });
+    await expect(conductor.runPass({ holderId: HOLDER, nowIso: NOW })).resolves.toMatchObject({ halted: false });
+  });
 });
