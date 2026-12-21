@@ -36,6 +36,7 @@ import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import type { SeatHistoryEntry } from '../../domain/seat-selection.js';
 import {
   FREE_SEATS_NOT_ALLOWED_REASON,
+  seatPlanFromCatalog,
   seatPlanNamesCatalogueSeats,
   selectSeat,
   seatMatchesAssignment,
@@ -352,6 +353,50 @@ function ownDataField(source: object, key: string, isProxy: (value: unknown) => 
   }
 }
 
+/** Requests whose plan the conductor drew: their model assignment is built from the chosen seat, not the brief. */
+const DRAWN_REQUESTS = new WeakSet<object>();
+
+/**
+ * SEATDRAW-1: a brief that carries no seat plan (the marker is the absent `seatPlan` field) gets the
+ * installation's plan, drawn exactly as brief prepare draws it: `seatPlanFromCatalog`, seeded by the work
+ * order id, at the request's instant. A brief that carries a plan, an unwired catalogue, an unreadable or
+ * unusable one, or a malformed request returns the request unchanged, so the existing typed refusal
+ * (`no-seat-plan` or the shape refusal) follows and no seat is ever invented.
+ */
+function withDrawnSeatPlan(
+  request: StartLaneRunRequest,
+  seatCatalog: StartLaneRunDependencies['seatCatalog'],
+  isProxy: (value: unknown) => boolean,
+): StartLaneRunRequest {
+  const brief: unknown = request.brief;
+  if (seatCatalog === undefined || typeof brief !== 'object' || brief === null || Array.isArray(brief)) {
+    return request;
+  }
+  const workOrderId = ownDataField(brief, 'workOrderId', isProxy);
+  const hasPlanField = ownDataField(brief, 'seatPlan', isProxy) !== undefined;
+  if (hasPlanField || typeof workOrderId !== 'string' || workOrderId.trim().length === 0) {
+    return request;
+  }
+  if (typeof request.nowIso !== 'string' || !isCalendarDateTime(request.nowIso)) {
+    return request;
+  }
+  try {
+    const read = seatCatalog.readSeatCatalog();
+    if (read.outcome !== 'ok') {
+      return request;
+    }
+    const built = seatPlanFromCatalog(read.catalog, { nowIso: request.nowIso, seed: workOrderId });
+    if (!('plan' in built)) {
+      return request;
+    }
+    const drawn = { ...request, brief: { ...request.brief, seatPlan: built.plan } };
+    DRAWN_REQUESTS.add(drawn);
+    return drawn;
+  } catch {
+    return request;
+  }
+}
+
 /**
  * The closed refusal code of a `no-capacity` answer: the capacity port's own `dependency-pending`, or
  * `path-overlap` when `blockedBy` carries at least one overlap entry; anything else names no reason.
@@ -577,10 +622,11 @@ function buildStartBrief(
 export class StartLaneRunUseCase implements StartLaneRunPort {
   constructor(private readonly deps?: StartLaneRunDependencies) {}
 
-  async startLaneRun(request: StartLaneRunRequest): Promise<StartLaneRunResult> {
+  async startLaneRun(requested: StartLaneRunRequest): Promise<StartLaneRunResult> {
     if (this.deps === undefined) {
       throw new Error('Not implemented: StartLaneRunUseCase');
     }
+    const request = withDrawnSeatPlan(requested, this.deps.seatCatalog, this.deps.isProxy);
 
     // Step 0: checks, no write.
     const validated = await this.validateStartPreconditions(request);
@@ -852,7 +898,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // write. A rotated or recorded seat has no caller assignment to compare:
     // its assignment is built from that seat alone.
     const modelAssignment =
-      rotated || recordedIndex !== undefined || seatMoved
+      rotated || recordedIndex !== undefined || seatMoved || DRAWN_REQUESTS.has(request)
         ? assignmentOfSeat(request, reserveSeat)
         : request.brief.modelAssignment;
     if (

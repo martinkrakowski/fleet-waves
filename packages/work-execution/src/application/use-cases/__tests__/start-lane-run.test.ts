@@ -3058,3 +3058,105 @@ describe('free seats and the first pass (CB17)', () => {
     expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
   });
 });
+
+describe('the conductor draws the seat plan from the installation (SEATDRAW-1)', () => {
+  const seat = (id: string, model: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    tool: 'opencode',
+    model,
+    costClass: 'paid',
+    ...extra,
+  });
+  const catalogOf = (catalog: unknown) => ({
+    readSeatCatalog: () => ({ outcome: 'ok' as const, catalog: catalog as never }),
+  });
+  const weighted = catalogOf({
+    seats: [seat('seat-a', 'minimax-m3.1-flash'), seat('seat-b', 'glm-5.1'), seat('seat-rev-c', 'deepseek-v4')],
+    chains: {
+      implementer: [
+        { seatId: 'seat-a', weight: 3, priority: 0 },
+        { seatId: 'seat-b', weight: 1, priority: 0 },
+      ],
+      reviewer: [{ seatId: 'seat-rev-c' }],
+    },
+  });
+  const noPlanBrief = (workOrderId: string) => briefFixture({ workOrderId, seatPlan: undefined });
+
+  async function drawnFirstSeat(
+    seatCatalog: StartLaneRunDependencies['seatCatalog'],
+    workOrderId: string,
+    tier: 1 | 2 = 2,
+  ) {
+    const harness = makeHarness({ seatCatalog, workOrder: storedWorkOrder({ id: workOrderId }) });
+    const result = await harness.useCase.startLaneRun(requestFixture({ tier, brief: noPlanBrief(workOrderId) }));
+    return { harness, result, model: harness.briefCalls[0]?.modelAssignment.model };
+  }
+
+  it('honours the weights over many seeds', async () => {
+    let seatA = 0;
+    const total = 300;
+    for (let index = 0; index < total; index += 1) {
+      const drawn = await drawnFirstSeat(weighted, 'wo-draw-' + String(index));
+      expect(JSON.stringify(drawn.result)).toContain('started');
+      seatA += drawn.model === 'minimax-m3.1-flash' ? 1 : 0;
+    }
+    expect(seatA / total).toBeGreaterThan(0.65);
+    expect(seatA / total).toBeLessThan(0.85);
+  }, 120_000);
+
+  it('draws the same seat for the same work order, and freezes the drawn plan in the brief', async () => {
+    const first = await drawnFirstSeat(weighted, 'wo-same-seed');
+    const second = await drawnFirstSeat(weighted, 'wo-same-seed');
+    expect(second.model).toBe(first.model);
+    expect(first.harness.briefCalls[0]?.seatPlan?.['first-pass']).toHaveLength(2);
+  });
+
+  it('never draws an inactive seat', async () => {
+    const offA = catalogOf({
+      seats: [seat('seat-a', 'minimax-m3.1-flash', { state: 'inactive' }), seat('seat-b', 'glm-5.1'), seat('seat-rev-c', 'deepseek-v4')],
+      chains: { implementer: [{ seatId: 'seat-a' }, { seatId: 'seat-b' }], reviewer: [{ seatId: 'seat-rev-c' }] },
+    });
+    for (let index = 0; index < 40; index += 1) {
+      expect((await drawnFirstSeat(offA, 'wo-off-' + String(index))).model).toBe('glm-5.1');
+    }
+  });
+
+  it('pins a Tier 2 start to the first drawn seat of the plan', async () => {
+    const drawn = await drawnFirstSeat(weighted, 'wo-pin', 2);
+    const plan = drawn.harness.briefCalls[0]?.seatPlan;
+    expect(drawn.model).toBe(plan?.['first-pass'][0]?.model);
+  });
+
+  it('leaves a brief that carries its own plan exactly as it was', async () => {
+    const own = catalogOf({
+      seats: [seat('fp-1', 'model-example-1'), seat('fx-1', 'model-example-1'), seat('seat-b', 'glm-5.1')],
+      chains: { implementer: [{ seatId: 'seat-b' }] },
+    });
+    const harness = makeHarness({ seatCatalog: own });
+    const result = await harness.useCase.startLaneRun(requestFixture({ brief: briefFixture({ modelAssignment: { ...briefFixture().modelAssignment, variant: 'default' } }) }));
+    expect(result.outcome).toBe('started');
+    expect(harness.briefCalls[0]?.seatPlan).toEqual(SEAT_PLAN);
+  });
+
+  it('refuses with the typed no-seat-plan refusal when the installation has no usable seat, never a throw', async () => {
+    const none = catalogOf({ seats: [seat('seat-a', 'minimax-m3.1-flash', { state: 'inactive' })], chains: { implementer: [{ seatId: 'seat-a' }] } });
+    const throwing = { readSeatCatalog: () => { throw new Error('boom'); } };
+    const unknown = { readSeatCatalog: () => ({ outcome: 'unknown' as const, reason: 'x' }) };
+    for (const catalog of [none, throwing, unknown, catalogOf('not an object')]) {
+      const drawn = await drawnFirstSeat(catalog, 'wo-none');
+      expect(drawn.result).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+      expect(drawn.harness.capacityCalls).toHaveLength(0);
+    }
+  });
+
+  it('keeps the family rule on the drawn plan: a reviewer sharing the implementer family is refused', async () => {
+    const shared = catalogOf({
+      seats: [seat('seat-a', 'minimax-m3.1-flash'), seat('seat-rev-a', 'minimax-m3-pro')],
+      chains: { implementer: [{ seatId: 'seat-a' }], reviewer: [{ seatId: 'seat-rev-a' }] },
+    });
+    const drawn = await drawnFirstSeat(shared, 'wo-family');
+    expect(drawn.result).toMatchObject({ outcome: 'incomplete', step: 'brief' });
+    expect(JSON.stringify(drawn.result)).toContain('shares a model family');
+    expect(drawn.harness.worktreeCalls).toHaveLength(0);
+  });
+});
