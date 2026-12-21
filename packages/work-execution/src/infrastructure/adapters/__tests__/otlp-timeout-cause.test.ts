@@ -200,6 +200,38 @@ describe('the OTLP send path: why a batch times out (OTEL-TIMEOUT-1)', () => {
     expect(adapter.takeCounters()).toEqual({ queueDrops: 0, errorKinds: { timeout: 1 } });
   });
 
+  it('returns an interrupted split’s earlier 4xx results to pending and still sends the next batch', async () => {
+    // A multi-span 400 is split into single-span requests. The two explicit
+    // 4xx results from that split are provisional until a later 2xx confirms
+    // the receiver. A request timeout interrupts the split, so those results
+    // return to `pending`; it does not strand the next independent batch.
+    let calls = 0;
+    const post: OtlpPost = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { kind: 'http', status: 400, retryAfterSeconds: null, rejectedSpans: null };
+      }
+      if (calls === 2 || calls === 3) {
+        return { kind: 'http', status: 400, retryAfterSeconds: null, rejectedSpans: null };
+      }
+      if (calls === 4) {
+        return { kind: 'timeout' };
+      }
+      return { kind: 'http', status: 200, retryAfterSeconds: null, rejectedSpans: 0 };
+    };
+    const adapter = new OtlpHttpRunTelemetryAdapter({
+      post,
+      route: ROUTE,
+      resource: RESOURCE,
+      maxBatchSpans: 3,
+    });
+    const result = await adapter.send([makeSpan(), makeSpan(), makeSpan(), makeSpan()], null);
+    expect(dispositionsOf(result)).toEqual(['pending', 'pending', 'pending', 'exported@collector']);
+    expect(result.errorKind).toBe('timeout');
+    expect(calls).toBe(5);
+    expect(adapter.takeCounters()).toEqual({ queueDrops: 0, errorKinds: { timeout: 1 } });
+  });
+
   it('stops the call on a deadline or stop-signal timeout, posts nothing more and leaves the backlog pending', async () => {
     // A timeout that follows an expired call deadline or an aborted stop signal
     // is a call-ending cause, not a request timeout: the batch loop must not
