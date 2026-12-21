@@ -893,3 +893,159 @@ describe('terminal attempt usage recording', () => {
     expect(spendLedger.rows).toHaveLength(0);
   });
 });
+
+describe('usage after a revision conflict', () => {
+  const EARLIER = '2026-12-20T09:59:00.000Z';
+  const LATER = '2026-12-20T10:01:00.000Z';
+  const dearer = (readAtIso = NOW_ISO) =>
+    meteredUsage({ costUsd: 0.5, tokensInput: 9000, model: 'openai/gpt-6-sol', readAtIso });
+  const unavailable: ReadUsageResult = {
+    outcome: 'unavailable',
+    usage: meteredUsage({
+      source: 'unavailable',
+      costUsd: null,
+      tokensInput: null,
+      model: null,
+      readAtIso: LATER,
+      reason: 'server away',
+    }),
+  };
+
+  function collectingPort(): AttemptArtifactPort {
+    const sealing = sealRefusingArtifactPort();
+    return {
+      collectCompletedAttemptArtifacts: (request) =>
+        sealing.collectCompletedAttemptArtifacts(request),
+    } as AttemptArtifactPort;
+  }
+
+  /** A path that records usage while another writer saves `fresh` during the usage read. */
+  async function race(
+    path: 'stop' | 'refused collection' | 'collection',
+    fresh: Partial<AttemptRecord>,
+    read: ReadUsageResult,
+  ) {
+    const repo = revisionCheckingRepo(
+      attempt({ state: path === 'stop' ? 'running' : 'ended' }),
+    );
+    const usageLog = new UsageLogFake();
+    const spendLedger = new SpendLedgerFake();
+    const actionJournal = journal();
+    const deps = {
+      attemptRepo: repo,
+      journal: actionJournal,
+      usage: usagePort(async () => {
+        const stored = repo.attempts.get('attempt-1')!;
+        repo.attempts.set('attempt-1', {
+          ...stored,
+          ...fresh,
+          revision: (stored.revision ?? 0) + 1,
+        });
+        return read;
+      }).port,
+      usageLog,
+      spendLedger,
+      isProxy: types.isProxy,
+    };
+    if (path === 'stop') {
+      await new StopAttemptUseCase({ ...deps, runner: terminatingRunner() }).stopAttempt({
+        attemptId: 'attempt-1',
+        nowIso: NOW_ISO,
+      });
+    } else {
+      await new CollectAttemptArtifactsUseCase({
+        ...deps,
+        artifactPort: path === 'collection' ? collectingPort() : refusingArtifactPort(),
+      }).collectAttemptArtifacts(collectRequest());
+    }
+    return {
+      stored: repo.attempts.get('attempt-1')!,
+      usageRow: usageLog.rows[0],
+      spendRow: spendLedger.rows[0],
+      rows: [usageLog.rows.length, spendLedger.rows.length],
+      detail: actionJournal.entries.at(-1)?.detail,
+    };
+  }
+
+  const PATHS = ['stop', 'refused collection', 'collection'] as const;
+
+  it.each(PATHS)('a %s keeps the fresh measurement when its own read is unavailable', async (path) => {
+    const result = await race(path, { usage: dearer() }, unavailable);
+    expect(result.stored.usage).toEqual(dearer());
+    expect(result.rows).toEqual([1, 1]);
+    expect(result.usageRow).toMatchObject({ costUsd: 0.5, source: 'opencode-db' });
+    expect(result.spendRow).toMatchObject({ costUsd: 0.5, tokensInput: 9000, model: 'openai/gpt-6-sol' });
+    expect(result.detail ?? '').not.toContain('unavailable');
+  });
+
+  it.each(
+    PATHS.flatMap((path) => [
+      { path, freshAt: LATER, costUsd: 0.5 },
+      { path, freshAt: EARLIER, costUsd: 0.02 },
+    ]),
+  )('a $path writes its rows from the saved record, which holds the later measurement (fresh at $freshAt)', async ({ path, freshAt, costUsd }) => {
+    const result = await race(path, { usage: dearer(freshAt) }, { outcome: 'read', usage: meteredUsage() });
+    expect(result.stored.usage?.costUsd).toBe(costUsd);
+    expect(result.rows).toEqual([1, 1]);
+    expect(result.usageRow?.costUsd).toBe(costUsd);
+    expect(result.spendRow?.costUsd).toBe(costUsd);
+  });
+
+  it.each(PATHS)('a %s leaves a record of another session without usage when it had none', async (path) => {
+    const result = await race(path, { sessionId: 'session-2' }, { outcome: 'read', usage: meteredUsage() });
+    expect(result.stored.usage ?? null).toBeNull();
+    expect(result.spendRow).toBeUndefined();
+  });
+
+  it('a collection without a conflict keeps the measurement it started from when its read is unavailable', async () => {
+    const repo = revisionCheckingRepo(attempt({ usage: dearer() }));
+    const spendLedger = new SpendLedgerFake();
+    const actionJournal = journal();
+    const result = await new CollectAttemptArtifactsUseCase({
+      attemptRepo: repo,
+      journal: actionJournal,
+      artifactPort: collectingPort(),
+      usage: usagePort(async () => unavailable).port,
+      spendLedger,
+      isProxy: types.isProxy,
+    }).collectAttemptArtifacts(collectRequest());
+    expect(result.outcome).toBe('collected');
+    expect(repo.attempts.get('attempt-1')?.usage).toEqual(dearer());
+    expect(spendLedger.rows[0]).toMatchObject({ costUsd: 0.5 });
+    expect(actionJournal.entries.at(-1)?.detail).toBe('usage read');
+  });
+
+  it.each(PATHS)('a %s writes no usage of its session onto a record of another session', async (path) => {
+    const foreign = dearer();
+    const usage = { ...foreign, sessionId: 'session-2' };
+    const result = await race(path, { sessionId: 'session-2', usage }, { outcome: 'read', usage: meteredUsage() });
+    expect(result.stored.usage).toEqual(usage);
+    expect(result.spendRow?.costUsd ?? 0.5).toBe(0.5);
+  });
+
+  it('keeps trying while other writers move the record, then names the gap', async () => {
+    for (const [conflicts, saves] of [[2, true], [3, false]] as const) {
+      const base = attemptRepo(attempt({ state: 'cancelled' }));
+      let left: number = conflicts;
+      const spendLedger = new SpendLedgerFake();
+      const result = await recordAttemptUsageBestEffort({
+        attempt: attempt({ state: 'cancelled' }),
+        nowIso: NOW_ISO,
+        attemptRepo: {
+          ...base,
+          async saveAttempt(record) {
+            if (left > 0) {
+              left -= 1;
+              throw new AttemptRevisionConflictError(record.id, 1, 1);
+            }
+            await base.saveAttempt(record);
+          },
+        },
+        deps: { usage: measuringUsage(), spendLedger, isProxy: types.isProxy },
+      });
+      expect(result.gap).toBe(saves ? undefined : 'usage not saved on the attempt record');
+      // No saved record holds the usage in the second case: the spend is still counted once.
+      expect(spendLedger.rows).toHaveLength(1);
+    }
+  });
+});

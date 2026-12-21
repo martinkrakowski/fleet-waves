@@ -69,9 +69,33 @@ function measuredUsageOf(attempt: AttemptRecord): AttemptUsageRecord | null {
 }
 
 /**
+ * The usage a record of session `sessionId` is saved with after `read`. Every
+ * writer of usage asks this about the record it is about to build on, so a
+ * measurement of the same session is replaced only by a later measurement,
+ * never by a missing one, and a record that moved to another session keeps
+ * what it holds.
+ */
+export function attemptUsageToSave(
+  record: AttemptRecord,
+  sessionId: string | null,
+  read: ReadUsageResult,
+): AttemptUsageRecord | null {
+  if (record.sessionId !== sessionId) {
+    return record.usage ?? null;
+  }
+  const measured = measuredUsageOf(record);
+  if (measured === null) {
+    return read.usage;
+  }
+  const isLater =
+    read.outcome === 'read' &&
+    Date.parse(read.usage.readAtIso) > Date.parse(measured.readAtIso);
+  return isLater ? read.usage : measured;
+}
+
+/**
  * Read the attempt's usage without ever throwing; `undefined` when no usage
- * port is wired. A failed read never replaces a measurement the record already
- * holds for the same session.
+ * port is wired. The caller saves what `attemptUsageToSave` makes of it.
  */
 export async function readAttemptUsageBestEffort(
   attempt: AttemptRecord,
@@ -81,16 +105,11 @@ export async function readAttemptUsageBestEffort(
   if (!usage) {
     return undefined;
   }
-  let result: ReadUsageResult;
   try {
-    result = await usage.readUsage({ attempt });
+    return await usage.readUsage({ attempt });
   } catch {
-    result = { outcome: 'unavailable', usage: unavailableUsage(attempt, nowIso) };
+    return { outcome: 'unavailable', usage: unavailableUsage(attempt, nowIso) };
   }
-  const measured = measuredUsageOf(attempt);
-  return result.outcome === 'unavailable' && measured !== null
-    ? { outcome: 'read', usage: measured }
-    : result;
 }
 
 /** Append one lane usage row. A refusal or throw is deliberately silent. */
@@ -151,49 +170,61 @@ export async function appendAttemptUsageRowsBestEffort(
   return appendSpendLedgerBestEffort(attempt, nowIso, deps);
 }
 
+/** How often one save meets a newer revision before it is given up. */
+const MAX_SAVE_TRIES = 3;
+
 /**
- * Save usage as a metadata-only revision. After a revision conflict the fresh
- * record is re-read once and the usage rebuilt on it, unless it belongs to
- * another session or already holds a measurement. `null` when nothing holds it.
+ * Save usage as a metadata-only revision and return the record as the store
+ * holds it. After a revision conflict the fresh record is re-read and
+ * `attemptUsageToSave` decides on it again; a fresh record that already holds
+ * the usage to keep is returned as it is. `moved` when the attempt is gone or
+ * belongs to another session, `failed` when the store did not take the save.
  */
 async function saveAttemptUsage(
   attempt: AttemptRecord,
-  usage: AttemptUsageRecord,
+  read: ReadUsageResult,
   nowIso: string,
   attemptRepo: AttemptRepositoryPort,
-): Promise<AttemptRecord | null> {
-  const save = async (base: AttemptRecord): Promise<AttemptRecord> => {
-    const recorded: AttemptRecord = {
-      ...base,
-      revision: nextAttemptRevision(base),
-      usage,
-      updatedAtIso: nowIso,
-    };
-    await attemptRepo.saveAttempt(recorded);
-    return recorded;
-  };
+): Promise<AttemptRecord | 'moved' | 'failed'> {
+  let base: AttemptRecord | null = attempt;
   try {
-    return await save(attempt);
-  } catch (error) {
-    if (!(error instanceof AttemptRevisionConflictError)) {
-      return null;
+    for (let tries = 0; tries < MAX_SAVE_TRIES; tries += 1) {
+      if (base?.sessionId !== attempt.sessionId) {
+        return 'moved';
+      }
+      const usage = attemptUsageToSave(base, attempt.sessionId, read);
+      if (tries > 0 && usage === base.usage) {
+        return base;
+      }
+      const recorded: AttemptRecord = {
+        ...base,
+        revision: nextAttemptRevision(base),
+        usage,
+        updatedAtIso: nowIso,
+      };
+      try {
+        await attemptRepo.saveAttempt(recorded);
+        return recorded;
+      } catch (error) {
+        if (!(error instanceof AttemptRevisionConflictError)) {
+          return 'failed';
+        }
+      }
+      base = await attemptRepo.findAttemptById(attempt.id);
     }
-  }
-  try {
-    const fresh = await attemptRepo.findAttemptById(attempt.id);
-    if (fresh?.sessionId !== attempt.sessionId) {
-      return null;
-    }
-    return measuredUsageOf(fresh) === null ? await save(fresh) : fresh;
   } catch {
-    return null;
+    return 'failed';
   }
+  return 'failed';
 }
 
 /**
  * Read one stopped or collection-refused attempt's usage, save it on the
- * attempt record (the per-lane cost ceiling sums those records) and append its
- * rows. Never throws. Returns the attempt as recorded, and the journal text of
+ * attempt record (the per-lane cost ceiling sums those records) and append the
+ * rows of the record as saved. Only when the store took no save, so that no
+ * saved record holds the usage, are the rows built from the read itself: the
+ * spend is then counted once and the gap named. An attempt that moved to
+ * another session gets no rows here; they belong to that session. Never throws. Returns the attempt as recorded, and the journal text of
  * whatever could not be recorded.
  */
 export async function recordAttemptUsageBestEffort({
@@ -220,22 +251,23 @@ export async function recordAttemptUsageBestEffort({
       gap: await appendAttemptUsageRowsBestEffort(attempt, nowIso, deps),
     };
   }
-  const saved = await saveAttemptUsage(attempt, read.usage, nowIso, attemptRepo);
-  const saveGap =
-    saved === null ? 'usage not saved on the attempt record' : undefined;
+  const saved = await saveAttemptUsage(attempt, read, nowIso, attemptRepo);
+  const isSaved = typeof saved !== 'string';
+  const record = isSaved
+    ? saved
+    : { ...attempt, usage: attemptUsageToSave(attempt, attempt.sessionId, read) };
   // An ended attempt can still be collected later. Its one row per attempt is
   // left for that collection when nothing was measured now.
-  const rowGap =
-    attempt.state === 'ended' && read.outcome === 'unavailable'
-      ? undefined
-      : await appendAttemptUsageRowsBestEffort(
-          { ...attempt, usage: read.usage },
-          nowIso,
-          deps,
-        );
+  const hasRow =
+    saved !== 'moved' &&
+    (record.state !== 'ended' || measuredUsageOf(record) !== null);
+  const rowGap = hasRow
+    ? await appendAttemptUsageRowsBestEffort(record, nowIso, deps)
+    : undefined;
+  const saveGap = isSaved ? undefined : 'usage not saved on the attempt record';
   const gaps = [rowGap, saveGap].filter((gap) => gap !== undefined);
   return {
-    attempt: saved ?? attempt,
+    attempt: isSaved ? saved : attempt,
     gap: gaps.length > 0 ? gaps.join('; ') : undefined,
   };
 }

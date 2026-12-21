@@ -26,12 +26,13 @@ import type { BriefKnowledgePort } from '../ports/out/BriefKnowledgePort.out-por
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
 import type { ProcessTreeTerminationPort } from '../ports/out/ProcessTreeTerminationPort.out-port.js';
-import type { ReadUsageResult, UsagePort } from '../ports/out/UsagePort.out-port.js';
+import type { UsagePort } from '../ports/out/UsagePort.out-port.js';
 import type { LaneUsageLogPort } from '../ports/out/LaneUsageLogPort.out-port.js';
 import type { SpendLedgerPort } from '../ports/out/SpendLedgerPort.out-port.js';
 import type { IsProxy } from '@fleet/shared';
 import {
   appendAttemptUsageRowsBestEffort,
+  attemptUsageToSave,
   readAttemptUsageBestEffort,
   recordAttemptUsageBestEffort,
 } from './record-attempt-usage.js';
@@ -237,7 +238,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       outcome,
       stopReason,
       artifacts,
-      ...(usageResult !== undefined ? { usage: usageResult.usage } : {}),
+      ...(usageResult !== undefined ? { usage: attemptUsageToSave(attempt, attempt.sessionId, usageResult) } : {}),
       updatedAtIso: nowIso,
     };
     // OG14: the attempt record the store accepted; the usage log row is
@@ -268,7 +269,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
           outcome,
           stopReason: keptStopReason(fresh.stopReason, collectedStopReason),
           artifacts,
-          ...(usageResult !== undefined ? { usage: usageResult.usage } : {}),
+          ...(usageResult !== undefined ? { usage: attemptUsageToSave(fresh, attempt.sessionId, usageResult) } : {}),
           updatedAtIso: nowIso,
         };
         await this.deps.attemptRepo.saveAttempt(rebuilt);
@@ -294,7 +295,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     // silently: the collect journal entry names it so a later cap check cannot
     // read an apparently valid but understated month without anyone knowing.
     const gap = await appendAttemptUsageRowsBestEffort(savedAttempt, nowIso, this.deps);
-    const usageDetail = usageDetailOf(usageResult, outcome);
+    const usageDetail = usageDetailOf(usageResult === undefined ? undefined : savedAttempt.usage, outcome);
     await appendJournalEntry(this.deps.journal, {
       attemptId: attempt.id,
       workOrderId: attempt.workOrderId,
@@ -328,16 +329,13 @@ function keptStopReason(recorded: StopReasonValue | null | undefined, computed: 
   return recorded !== undefined && recorded !== null && recorded !== 'none' ? recorded : computed;
 }
 
-/** The collect journal's neutral description of the usage read. */
+/** The collect journal's neutral description of the usage the saved record holds; `undefined` when none was read. */
 function usageDetailOf(
-  usageResult: ReadUsageResult | undefined,
+  usage: AttemptRecord['usage'],
   outcome: AttemptOutcomeValue,
 ): string {
-  if (usageResult === undefined) {
+  if (usage === undefined || usage === null) {
     return `Artifacts collected with outcome ${outcome}`;
   }
-  if (usageResult.outcome === 'read') {
-    return 'usage read';
-  }
-  return `usage unavailable: ${usageResult.usage.reason}`;
+  return usage.source === 'unavailable' ? `usage unavailable: ${usage.reason}` : 'usage read';
 }

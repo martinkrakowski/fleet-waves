@@ -1,6 +1,6 @@
 /** The `attempt` command group of the CLI driver; its entries moved verbatim from the command table. */
 
-import { AttemptRevisionConflictError, findLiveRunForAttempt, historyEntryOf, nextAttemptRevision, SeatPlan, selectReviewSeat, selectSeat, unhealthySeatIdsFromCatalog } from '@fleet/work-execution';
+import { AttemptRevisionConflictError, attemptUsageToSave, findLiveRunForAttempt, historyEntryOf, nextAttemptRevision, SeatPlan, selectReviewSeat, selectSeat, unhealthySeatIdsFromCatalog } from '@fleet/work-execution';
 import { isSameModelFamily, underlyingModelFamily as evidenceFamily } from '@fleet/evidence-and-acceptance';
 import { join } from 'node:path';
 import type { AttemptRecord, AttemptSeatOverrideRecord, CommandCompletionReceipt } from '@fleet/work-execution';
@@ -140,7 +140,8 @@ export const attemptCommands: Readonly<Record<string, CommandHandler>> = {
         const measured = await rt.execution.opencodeUsage.readUsage({ attempt: base });
         await rt.execution.attemptRepository.saveAttempt({
           ...base,
-          usage: measured.usage,
+          // A failed read never replaces a measurement the record already holds.
+          usage: attemptUsageToSave(base, base.sessionId, measured),
           updatedAtIso: new Date().toISOString(),
           revision: nextAttemptRevision(base),
         });
