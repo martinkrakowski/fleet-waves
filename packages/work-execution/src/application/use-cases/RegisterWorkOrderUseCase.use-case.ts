@@ -6,6 +6,14 @@
  * prerequisites are rejected explicitly and authorize nothing. The risk label
  * is recorded at registration (absent = high) and is never changed afterwards.
  *
+ * Brief size (BRIEFSIZE-1): a registration owns at most
+ * `DEFAULT_MAX_OWNED_FILES_PER_BRIEF` normalized owned paths. More than that is
+ * refused `owned-paths-exceed-cap` before anything is written, unless the
+ * request carries an explicit split waiver; a waiver that cannot be read is
+ * refused `invalid-request` with the field `splitWaiver`, and its value is
+ * never echoed. The waiver is kept with a held registration, so a held
+ * oversized brief replays with it.
+ *
  * Overlap admission (PT1ca): owned paths that overlap an active work order or
  * an open pull request on the base branch (not bound to this work order) are
  * refused, naming only the blocker id and the code of the first overlapping
@@ -50,6 +58,7 @@ import {
   parsePullRequestTitle,
   pureSha256Hex,
   readDenseUnknownArray,
+  readSplitWaiver,
   screenBriefRequestRef,
   screenRepoRelativePath,
   validateHeldWorkOrderRecord,
@@ -221,6 +230,7 @@ const REQUEST_KEYS: readonly string[] = [
   'briefRequestRef',
   'intentId',
   'pullRequestTitle',
+  'splitWaiver',
 ];
 
 const REQUIRED_STRING_FIELDS = [
@@ -236,6 +246,33 @@ const REQUIRED_STRING_FIELDS = [
 const INVALID_REQUEST: RegisterWorkOrderResult = { outcome: 'refused', reason: 'invalid-request' };
 const OVERLAP_UNKNOWN: RegisterWorkOrderResult = { outcome: 'refused', reason: 'overlap-unknown' };
 const STORE_UNAVAILABLE: RegisterWorkOrderResult = { outcome: 'refused', reason: 'store-unavailable' };
+const OWNED_PATHS_EXCEED_CAP: RegisterWorkOrderResult = {
+  outcome: 'refused',
+  reason: 'owned-paths-exceed-cap',
+};
+
+/**
+ * The owned-file cap of one brief: a work order owns at most this many
+ * normalized owned paths. More than that needs an explicit split waiver.
+ */
+export const DEFAULT_MAX_OWNED_FILES_PER_BRIEF = 6;
+
+/**
+ * The owned-path cap: a registration that owns more files than the cap is
+ * refused `owned-paths-exceed-cap` unless it carries a split waiver. The
+ * waiver itself is read (and refused as `invalid-request`) before this runs,
+ * so `waiver` here is either absent or an accepted reason. `undefined` when
+ * the registration may proceed.
+ */
+function enforceOwnedPathCap(
+  paths: readonly string[],
+  waiver: string | undefined,
+): RegisterWorkOrderResult | undefined {
+  if (waiver !== undefined) {
+    return undefined;
+  }
+  return paths.length > DEFAULT_MAX_OWNED_FILES_PER_BRIEF ? OWNED_PATHS_EXCEED_CAP : undefined;
+}
 
 /** An invalid request refusal names its first failing field, never the value or its cause. */
 function invalidRequest(field: RegisterWorkOrderInvalidField): RegisterWorkOrderResult {
@@ -669,6 +706,19 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       normalizedOwnedPaths.push(screened);
     }
 
+    // BRIEFSIZE-1: a brief owns at most `DEFAULT_MAX_OWNED_FILES_PER_BRIEF`
+    // files. More than that is refused before any store is written, unless
+    // the request carries an explicit split waiver; a waiver that cannot be
+    // read is refused as an invalid request and never echoed.
+    const waiverRead = readSplitWaiver(request.splitWaiver);
+    if (!waiverRead.ok) {
+      return invalidRequest('splitWaiver');
+    }
+    const capRefusal = enforceOwnedPathCap(normalizedOwnedPaths, waiverRead.waiver);
+    if (capRefusal !== undefined) {
+      return capRefusal;
+    }
+
     // Plan A5: an absent label is high risk; any other value is refused, never guessed.
     const risk =
       request.risk === undefined ? DEFAULT_WORK_ORDER_RISK : parseWorkOrderRisk(request.risk);
@@ -836,6 +886,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         ? { supersedesWorkOrderId: request.supersedesWorkOrderId.trim() }
         : {}),
       ...(pullRequestTitle !== undefined ? { pullRequestTitle } : {}),
+      ...(waiverRead.waiver !== undefined ? { splitWaiver: waiverRead.waiver } : {}),
     };
     const requestDigest = computeRegisterWorkOrderRequestDigest(
       request.workOrderId,
@@ -1258,6 +1309,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
         ? { supersedesWorkOrderId: snapshot.supersedesWorkOrderId }
         : {}),
       ...(snapshot.pullRequestTitle !== undefined ? { pullRequestTitle: snapshot.pullRequestTitle } : {}),
+      ...(snapshot.splitWaiver !== undefined ? { splitWaiver: snapshot.splitWaiver } : {}),
     };
   }
 
