@@ -124,7 +124,7 @@ class H(http.server.BaseHTTPRequestHandler):
             # opencode 2.x's paging rules (read from a 2.0.28 server): limit 1 to 200, default 50; newest
             # first by default; a cursor with an order is a 400; the cursor does not carry the type;
             # next is set on every page with messages, and only an empty page has none.
-            # "$T/usage/page-<n>": what the n-th page read does instead (fail, slow, no-cursor);
+            # "$T/usage/page-<n>": what the n-th page read does instead (fail, slow, no-cursor, chunked, dropped);
             # "$T/usage/endless": every cursor answers the first page again.
             pf = os.path.join(T, "usage", u.path.split("/")[-2] + ".paged")
             if os.path.exists(pf):
@@ -137,6 +137,16 @@ class H(http.server.BaseHTTPRequestHandler):
                 do = open(sw).read().strip() if os.path.exists(sw) else ""
                 if do == "fail": return self.send(500, "boom", "text/plain")
                 if do == "slow": time.sleep(4)
+                if do in ("chunked", "dropped"):  # no declared length: 200 MB ("chunks-sent" counts the MB taken), or 1 MB and a lost connection
+                    self.protocol_version = "HTTP/1.1"; self.close_connection = True
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+                    if do == "dropped": self.wfile.write(b"f4240\r\n" + b"x" * 1000000 + b"\r\n"); return None
+                    sent = 0
+                    try:
+                        for sent in range(200): self.wfile.write(b"f4240\r\n" + b"x" * 1000000 + b"\r\n")
+                        self.wfile.write(b"0\r\n\r\n")
+                    except OSError: pass
+                    open(os.path.join(T, "usage", "chunks-sent"), "w").write(str(sent)); return None
                 lim = int(q.get("limit", "50"))
                 if not 1 <= lim <= 200 or ("cursor" in q and "order" in q): return self.send(400, '{"_tag":"InvalidRequestError"}')
                 rows = json.load(open(pf))
@@ -1272,6 +1282,11 @@ paged 388; echo slow > "$T/usage/page-1"; echo slow > "$T/usage/page-2"; out=$(r
 check "--all-messages: two pages of 4 s each: the second is cut at 6 s in all, open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ]'
 paged 0; python3 -c 'import json; print(json.dumps([{"id":"a1","type":"assistant","text":"x"*34000000}]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
 check "--all-messages: a page over 32 MiB is not printed" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 1 ] && grep -q "could not read page 1" "$T/err"'
+paged 388; echo chunked > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/usage/chunks-sent" ] && break; sleep 0.3; done
+check "--all-messages: a chunked page of undeclared length is stopped while it downloads, and the list stays open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err" && [ "$(cat "$T/usage/chunks-sent")" -lt 100 ]'
+paged 388; echo dropped > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page whose connection is lost half way is not printed, and the list stays open" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 2 ] && grep -q "could not read page 2" "$T/err"'
 rm -f "$T/usage"/*.paged "$T/usage"/page-* "$T/usage/endless"; : > "$T/http.log"
 out=$(run -- --all-messages --dir "$D" 2>"$T/err"); rc=$?
 check "--all-messages without --usage is a usage error (2) before any request" '[ "$rc" = 2 ] && [ ! -s "$T/http.log" ]'

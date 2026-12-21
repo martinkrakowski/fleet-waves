@@ -566,8 +566,19 @@ if [ "$mode" = usage ]; then
   # Exit 1 is reserved for "no such session"; every other failure of this mode is 3.
   uf=$(mktemp "${TMPDIR:-/tmp}/ocm-run.XXXXXX") || { echo "ocm-run: --usage could not create a temp file under ${TMPDIR:-/tmp}" >&2; exit 3; }
   ocm_ucode=000
-  ocm_usage_fetch() { # $1: path under /api/session/<id>, $2: seconds (8), $3: most bytes; the body lands in $uf; 0 on a 200 JSON answer
-    ocm_umeta=$(ocm_curl -s -m "${2:-8}" ${3:+--max-filesize "$3"} -o "$uf" -w '%{http_code}:%{content_type}' "$url/api/session/$usage_id$1") || { ocm_ucode=000; return 1; }
+  ocm_usage_fetch() { # $1: path under /api/session/<id>; the body lands in $uf; 0 on a 200 JSON answer
+    ocm_umeta=$(ocm_curl -s -m 8 -o "$uf" -w '%{http_code}:%{content_type}' "$url/api/session/$usage_id$1") || { ocm_ucode=000; return 1; }
+    ocm_usage_ok
+  }
+  # The same for one page, in $2 seconds and at most $3 bytes. head stops the write at one byte over
+  # the bound whatever length the server declares; a transfer that did not end by itself is ":cut".
+  ocm_usage_page() {
+    ocm_umeta=$({ { ocm_curl -s -m "$2" -w '%{stderr}%{http_code}:%{content_type}' "$url/api/session/$usage_id$1" || printf ':cut' >&2; } | head -c "$(($3 + 1))" > "$uf"; } 2>&1)
+    case "$ocm_umeta" in *:cut) ocm_ucode=000; return 1 ;; esac
+    [ "$(wc -c < "$uf")" -le "$3" ] || { ocm_ucode=000; return 1; }
+    ocm_usage_ok
+  }
+  ocm_usage_ok() { # reads $ocm_umeta
     ocm_ucode=${ocm_umeta%%:*}
     ocm_uct=$(printf '%s' "${ocm_umeta#*:}" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
     case "$ocm_ucode:$ocm_uct" in 200:application/json*) return 0 ;; *) return 1 ;; esac
@@ -610,9 +621,8 @@ if [ "$mode" = usage ]; then
       break
     fi
     ocm_usize=0
-    if ocm_usage_fetch "$ocm_upath" "$ocm_uleft" "$ocm_ubytes"; then ocm_usize=$(($(wc -c < "$uf"))); fi
-    # curl before 8.4 does not stop a body of undeclared length at --max-filesize: check it here too.
-    if [ "$ocm_usize" -eq 0 ] || [ "$ocm_usize" -gt "$ocm_ubytes" ]; then
+    if ocm_usage_page "$ocm_upath" "$ocm_uleft" "$ocm_ubytes"; then ocm_usize=$(($(wc -c < "$uf"))); fi
+    if [ "$ocm_usize" -eq 0 ]; then
       echo "ocm-run: --all-messages could not read page $((ocm_upages + 1)) (HTTP $ocm_ucode); the list is incomplete" >&2
       break
     fi

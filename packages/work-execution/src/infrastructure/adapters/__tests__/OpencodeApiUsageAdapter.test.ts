@@ -106,10 +106,18 @@ const SESSION_BODY = JSON.stringify({
   },
 });
 
-/** One page line of `count` assistant messages; `newest` is merged into the first, newest one. */
+const OTHER_TYPES = ['idle', 'user', 'synthetic', 'agent-switched', 'model-switched'];
+
+/**
+ * One page line of `count` assistant messages; `newest` is merged into the first, newest one. A page
+ * with messages also holds one entry of every other type, which no count may include.
+ */
 function page(count: number, newest: Record<string, unknown> = {}): string {
   return JSON.stringify({
-    data: Array.from({ length: count }, (_, i) => ({ type: 'assistant', finish: 'tool-calls', ...(i === 0 ? newest : {}) })),
+    data: [
+      ...(count === 0 ? [] : OTHER_TYPES.map((type) => ({ type }))),
+      ...Array.from({ length: count }, (_, i) => ({ type: 'assistant', finish: 'tool-calls', ...(i === 0 ? newest : {}) })),
+    ],
   });
 }
 
