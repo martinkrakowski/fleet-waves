@@ -117,6 +117,25 @@ describe('parsePrepareArgv (VC07r)', () => {
     expect(lengthReads).toBe(1);
   });
 
+  it('refuses a proxy whose length is NaN with a length-bound error', () => {
+    // Cost: O(1) — the integer check rejects the malformed cached length before
+    // the loop or any element descriptor read, and never reads length again.
+    let lengthReads = 0;
+    const invalidLength = new Proxy(['yarn'], {
+      get: (target, key) => {
+        if (key === 'length') {
+          lengthReads += 1;
+          return Number.NaN;
+        }
+        return Reflect.get(target, key);
+      },
+    });
+    const { result, errors } = parseWithoutThrowing(invalidLength);
+    expect(result).toBeUndefined();
+    expect(errors).toEqual([`${PATH}: must hold 1 to 32 entries`]);
+    expect(lengthReads).toBe(1);
+  });
+
   it('refuses empty arrays and 33-entry arrays before reading any element', () => {
     // Cost: O(1) — the length bound is checked before any element or getter is
     // touched, so 33 throwing getters cost the same as an empty array.

@@ -4251,7 +4251,9 @@ export function parsePrepareArgv(
     return undefined;
   }
   const maxArgs = MERGE_POLICY_BOUNDS.prepareMaxArgs;
-  if (length < 1 || length > maxArgs) {
+  // A Proxy may report NaN or a fractional length; reject it before the range
+  // comparisons, where NaN would pass both bounds and skip the element scan.
+  if (!Number.isInteger(length) || length < 1 || length > maxArgs) {
     errors.push(`${path}: must hold 1 to ${maxArgs} entries`);
     return undefined;
   }
