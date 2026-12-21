@@ -3042,6 +3042,22 @@ function readConductorEscalationSeat(
   return value;
 }
 
+/** The optional unit fix cap activation time: a zoned ISO time; a malformed value is refused, never read as absent. */
+function readConductorUnitFixCapActivatedAtIso(
+  record: JsonObject,
+  errors: string[],
+): string | undefined {
+  if (!Object.hasOwn(record, 'unitFixCapActivatedAtIso')) {
+    return undefined;
+  }
+  const value = record.unitFixCapActivatedAtIso;
+  if (typeof value !== 'string' || !isIsoTimestamp(value)) {
+    errors.push('policy.conductor.unitFixCapActivatedAtIso: must be a zoned ISO time');
+    return undefined;
+  }
+  return value;
+}
+
 /** The optional escalation triage switch: exactly `off` or `on`. */
 function readConductorEscalationTriage(
   record: JsonObject,
@@ -3864,6 +3880,7 @@ function parseConductorPolicy(
     CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
     errors,
   );
+  const unitFixCapActivatedAtIso = readConductorUnitFixCapActivatedAtIso(value, errors);
   const waitAttentionHours = readConductorMinutes(
     value,
     'waitAttentionHours',
@@ -3890,6 +3907,7 @@ function parseConductorPolicy(
     ...(autoLandClasses !== undefined ? { autoLandClasses } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
+    ...(unitFixCapActivatedAtIso !== undefined ? { unitFixCapActivatedAtIso } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
