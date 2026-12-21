@@ -25,7 +25,7 @@ env:
 # which passes only when every job it needs succeeded. Renaming or dropping it blocks every PR.
 jobs:
   # Documents-only pull requests (owner decision 2026-12-10): when every changed path of a pull
-  # request is a Markdown file, build-test, shell and e2e are skipped and `gate` accepts the skip.
+  # request is a Markdown file, build-test, tests, shell and e2e are skipped and `gate` accepts the skip.
   # sync always runs, because AGENTS.md and some documents are generated. Pushes to main, merge
   # groups and manual runs always run everything. Markdown read by a test or by the agent rules
   # (AGENTS.md, CLAUDE.md, the permission-hook runbook) never counts as documents-only.
@@ -96,6 +96,8 @@ jobs:
         run: node scripts/check-turbo-env.mjs
       - name: hostile-input ratchet (no new hand-rolled reflection or JSON.parse in domain/application)
         run: node scripts/check-hostile-input-ratchet.mjs
+      - name: test groups (every test task runs in exactly one job)
+        run: node --test scripts/__tests__/test-groups.test.mjs && node scripts/test-groups.mjs check
       - name: yarn build
         run: yarn build
       - name: yarn typecheck
@@ -104,8 +106,51 @@ jobs:
         run: yarn lint
       - name: yarn lint:arch
         run: yarn lint:arch
-      - name: yarn test
-        run: yarn test
+      # The two slowest workspaces run in the `tests` job.
+      - name: yarn test (every other workspace)
+        run: node scripts/test-groups.mjs run rest
+
+  # The rest of `yarn test`: one machine for each of the two slowest workspaces, which otherwise
+  # compete for the same cores (scripts/test-groups.mjs holds the split and checks it).
+  tests:
+    needs: [changes]
+    if: ${{ needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [work-execution, cli]
+    name: tests (${{ matrix.group }})
+    env:
+      # As in build-test.
+      OCM_IT_REQUIRE: "1"
+      TURBO_FORCE: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: corepack enable (cache lookup)
+        run: corepack enable
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: yarn
+      - name: corepack enable
+        run: corepack enable
+      # Its own small cache: only this workspace, its dependencies' builds and its test log.
+      - name: turbo cache
+        uses: actions/cache@v4
+        with:
+          path: .turbo/cache
+          key: turbo-tests-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('yarn.lock') }}-${{ github.sha }}
+          restore-keys: |
+            turbo-tests-${{ matrix.group }}-${{ runner.os }}-${{ hashFiles('yarn.lock') }}-
+      - name: yarn install --immutable
+        run: yarn install --immutable
+      # The workspace's own build too: some of its tests read its dist, and one skips without it.
+      - name: build the workspace and its dependencies
+        run: yarn build --filter=@fleet/${{ matrix.group }}
+      - name: yarn test (${{ matrix.group }})
+        run: node scripts/test-groups.mjs run ${{ matrix.group }}
 
   sync:
     runs-on: ubuntu-24.04
@@ -168,6 +213,8 @@ jobs:
     if: ${{ needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      TURBO_FORCE: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
       - name: corepack enable (cache lookup)
@@ -180,8 +227,16 @@ jobs:
         run: corepack enable
       - name: yarn install --immutable --mode=skip-build
         run: yarn install --immutable --mode=skip-build
-      - name: yarn build
-        run: yarn build
+      # Read only: build-test saves this cache. The builds below are the two these tests start.
+      - name: turbo cache (restore)
+        uses: actions/cache/restore@v4
+        with:
+          path: .turbo/cache
+          key: turbo-${{ runner.os }}-${{ hashFiles('yarn.lock') }}-${{ github.sha }}
+          restore-keys: |
+            turbo-${{ runner.os }}-${{ hashFiles('yarn.lock') }}-
+      - name: build the CLI and the host agent
+        run: yarn build --filter=@fleet/cli --filter=@fleet/hostd
       # The fixture starts sshd as the runner user on 127.0.0.1 and needs nc for its readiness check.
       - name: sshd and nc for the fixture
         run: |
@@ -196,6 +251,8 @@ jobs:
         run: cd apps/cli && FLEET_E2E_SSH=1 ../../node_modules/.bin/vitest run src/__tests__/e2e/
         env:
           CI: 'true'
+          # The scenarios mostly wait, so more files than cores can run at once.
+          FLEET_V2_TEST_WORKERS: '6'
 
   # Q8b: dependency audit, report-only (production-quality plan §4.8: report first, gate later). It is not in
   # `gate`'s needs, so a finding never blocks a PR; the findings are written to the job summary.
@@ -232,15 +289,16 @@ jobs:
   gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    needs: [changes, build-test, sync, shell, e2e]
+    needs: [changes, build-test, tests, sync, shell, e2e]
     # Runs whatever the needed jobs did, and fails unless every one succeeded: a failed,
     # cancelled or skipped job (or matrix shard) is never a pass. The one exception: on a
-    # documents-only pull request, build-test, shell and e2e may be skipped (see `changes`).
+    # documents-only pull request, build-test, tests, shell and e2e may be skipped (see `changes`).
     if: ${{ always() }}
     steps:
       - name: every needed job succeeded
         env:
           BUILD_TEST: ${{ needs.build-test.result }}
+          TESTS: ${{ needs.tests.result }}
           SYNC: ${{ needs.sync.result }}
           SHELL_SHARDS: ${{ needs.shell.result }}
           E2E: ${{ needs.e2e.result }}
@@ -248,12 +306,12 @@ jobs:
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
         run: |
           status=0
-          for pair in "changes=$CHANGES" "build-test=$BUILD_TEST" "sync=$SYNC" "shell=$SHELL_SHARDS" "e2e=$E2E"; do
+          for pair in "changes=$CHANGES" "build-test=$BUILD_TEST" "tests=$TESTS" "sync=$SYNC" "shell=$SHELL_SHARDS" "e2e=$E2E"; do
             job=${pair%%=*}
             result=${pair#*=}
             echo "$job: $result"
             if [ "$result" = "skipped" ] && [ "$DOCS_ONLY" = "true" ] && [ "$CHANGES" = "success" ]; then
-              case "$job" in build-test|shell|e2e) echo "  skipped: documents-only change"; continue ;; esac
+              case "$job" in build-test|tests|shell|e2e) echo "  skipped: documents-only change"; continue ;; esac
             fi
             if [ "$result" != "success" ]; then
               status=1
