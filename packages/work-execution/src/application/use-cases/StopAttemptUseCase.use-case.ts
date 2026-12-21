@@ -22,6 +22,11 @@ import type {
   TerminateWorktreeProcessesResult,
 } from '../ports/out/ProcessTreeTerminationPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
+import type { UsagePort } from '../ports/out/UsagePort.out-port.js';
+import type { LaneUsageLogPort } from '../ports/out/LaneUsageLogPort.out-port.js';
+import type { SpendLedgerPort } from '../ports/out/SpendLedgerPort.out-port.js';
+import type { IsProxy } from '@fleet/shared';
+import { recordAttemptUsageBestEffort } from './record-attempt-usage.js';
 
 export interface StopAttemptDependencies {
   readonly attemptRepo: AttemptRepositoryPort;
@@ -39,6 +44,17 @@ export interface StopAttemptDependencies {
    * recorded or subprocess runs. Without it the behaviour is unchanged.
    */
   readonly runnerForAttempt?: RunnerForAttemptPort;
+  /**
+   * Optional usage recording ports. When wired, a stopped session's usage is
+   * read and its lane usage and spend ledger rows are appended on a
+   * best-effort basis. A read or append failure never changes the stop
+   * outcome.
+   */
+  readonly usage?: UsagePort;
+  readonly usageLog?: Partial<Pick<LaneUsageLogPort, 'append'>>;
+  readonly spendLedger?: Partial<Pick<SpendLedgerPort, 'append'>>;
+  /** The trusted Proxy detector; without it the spend ledger row is skipped. */
+  readonly isProxy?: IsProxy;
 }
 
 type JournalEntryDraft = Omit<ActionJournalEntryRecord, 'id'>;
@@ -147,6 +163,32 @@ function isSessionLessRefused(record: AttemptRecord): boolean {
 
 export class StopAttemptUseCase implements StopAttemptPort {
   constructor(private readonly deps?: StopAttemptDependencies) {}
+
+  /** Record usage after a session-backed attempt was saved as stopped. */
+  private async recordStoppedAttemptUsage(
+    attempt: AttemptRecord,
+    nowIso: string,
+  ): Promise<string | undefined> {
+    if (!attempt.sessionId || attempt.state !== 'cancelled' || attempt.outcome !== 'stopped') {
+      return undefined;
+    }
+    try {
+      const recording = await recordAttemptUsageBestEffort({
+        attempt,
+        nowIso,
+        deps: {
+          usage: this.deps?.usage,
+          usageLog: this.deps?.usageLog,
+          spendLedger: this.deps?.spendLedger,
+          isProxy: this.deps?.isProxy,
+        },
+      });
+      return recording.spendLedgerGap;
+    } catch {
+      // Usage recording never changes the stop outcome.
+      return undefined;
+    }
+  }
 
   async stopAttempt(request: StopAttemptRequest): Promise<StopAttemptResult> {
     if (!this.deps) {
@@ -335,6 +377,7 @@ export class StopAttemptUseCase implements StopAttemptPort {
         stopResult.receipt,
         nowIso,
       );
+      const spendLedgerGap = await this.recordStoppedAttemptUsage(cancelled, nowIso);
       // Capacity release and the completion entry run after a terminated
       // stop whether the save went in on the first try, went in on the
       // rebuilt record, or was skipped as already terminal. The one exception:
@@ -363,7 +406,9 @@ export class StopAttemptUseCase implements StopAttemptPort {
         recordedAtIso: nowIso,
         status: 'completed',
         sessionId: attempt.sessionId,
-        detail: 'Session terminated and termination receipt recorded',
+        detail:
+          'Session terminated and termination receipt recorded' +
+          (spendLedgerGap !== undefined ? `; spend ledger gap: ${spendLedgerGap}` : ''),
       });
       return {
         outcome: 'terminated',

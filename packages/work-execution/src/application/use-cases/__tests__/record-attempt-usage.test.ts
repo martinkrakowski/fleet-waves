@@ -1,0 +1,643 @@
+import { describe, expect, it } from 'vitest';
+import { types } from 'node:util';
+
+import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
+import { StopAttemptUseCase } from '../StopAttemptUseCase.use-case.js';
+import { recordAttemptUsageBestEffort } from '../record-attempt-usage.js';
+import type {
+  ActionJournalEntryRecord,
+  AttemptRecord,
+  AttemptUsageRecord,
+  CommandCompletionReceipt,
+} from '../../../domain/execution-records.js';
+import type { LaneUsageLogRow } from '../../../domain/lane-usage-log.js';
+import type { SpendLedgerRow } from '../../../domain/spend-ledger.js';
+import type { CollectAttemptArtifactsRequest } from '../../ports/in/CollectAttemptArtifactsPort.in-port.js';
+import type { AttemptArtifactPort } from '../../ports/out/AttemptArtifactPort.out-port.js';
+import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
+import type { ExecutionJournalPort } from '../../ports/out/ExecutionJournalPort.out-port.js';
+import type { ExecutionRunnerPort } from '../../ports/out/ExecutionRunnerPort.out-port.js';
+import type {
+  ReadUsageResult,
+  UsagePort,
+} from '../../ports/out/UsagePort.out-port.js';
+
+const NOW_ISO = '2026-12-20T10:00:00.000Z';
+
+function attempt(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
+  return {
+    id: 'attempt-1',
+    workOrderId: 'wo-1',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: '/lanes/run-1/attempt-1',
+    baseCommit: 'abc123',
+    state: 'ended',
+    outcome: null,
+    briefDigest: 'digest-1',
+    briefPackagePath: '.lane/brief.md',
+    sessionId: 'session-1',
+    completionReceipt: null,
+    artifacts: null,
+    runner: {
+      kind: 'opencode',
+      remotePort: 4097,
+      host: null,
+      hostName: null,
+      agent: null,
+      model: null,
+      variant: null,
+    },
+    createdAtIso: '2026-12-20T08:00:00.000Z',
+    updatedAtIso: '2026-12-20T08:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function meteredUsage(
+  overrides: Partial<AttemptUsageRecord> = {},
+): AttemptUsageRecord {
+  return {
+    source: 'opencode-db',
+    readAtIso: NOW_ISO,
+    sessionId: 'session-1',
+    steps: 12,
+    wallSeconds: 120,
+    runnerMinutes: 2,
+    tokensInput: 500,
+    tokensOutput: 100,
+    tokensReasoning: 25,
+    tokensCacheRead: 50,
+    tokensCacheWrite: 5,
+    costUsd: 0.02,
+    model: 'openai/gpt-6-luna',
+    agent: 'implementer',
+    reason: null,
+    ...overrides,
+  };
+}
+
+class UsageLogFake {
+  readonly rows: LaneUsageLogRow[] = [];
+  constructor(
+    private readonly mode: 'append' | 'refuse' | 'throw' = 'append',
+  ) {}
+
+  async append(row: LaneUsageLogRow) {
+    if (this.mode === 'throw') {
+      throw new Error('usage log failed');
+    }
+    if (this.mode === 'refuse') {
+      return {
+        outcome: 'refused' as const,
+        reason: 'store-unreadable' as const,
+      };
+    }
+    this.rows.push(row);
+    return { outcome: 'appended' as const };
+  }
+}
+
+class SpendLedgerFake {
+  readonly rows: SpendLedgerRow[] = [];
+  constructor(
+    private readonly mode:
+      'append' | 'duplicate' | 'refuse' | 'throw' = 'append',
+  ) {}
+
+  async append(row: SpendLedgerRow) {
+    if (this.mode === 'throw') {
+      throw new Error('spend ledger failed');
+    }
+    if (this.mode === 'duplicate') {
+      return { outcome: 'duplicate' as const };
+    }
+    if (this.mode === 'refuse') {
+      return {
+        outcome: 'refused' as const,
+        reason: 'store-unreadable' as const,
+      };
+    }
+    this.rows.push(row);
+    return { outcome: 'appended' as const };
+  }
+}
+
+const SPEND_LEDGER_GAPS = {
+  refuse: 'append refused: store-unreadable',
+  throw: 'append failed',
+} as const;
+
+function usagePort(result: () => Promise<ReadUsageResult>) {
+  const calls: AttemptRecord[] = [];
+  const port: UsagePort = {
+    async readUsage(request) {
+      calls.push(request.attempt);
+      return result();
+    },
+  };
+  return { calls, port };
+}
+
+function attemptRepo(
+  seed: AttemptRecord,
+): AttemptRepositoryPort & { attempts: Map<string, AttemptRecord> } {
+  const attempts = new Map([[seed.id, seed]]);
+  return {
+    attempts,
+    async saveAttempt(record) {
+      attempts.set(record.id, record);
+    },
+    async findAttemptById(attemptId) {
+      return attempts.get(attemptId) ?? null;
+    },
+    async listAttemptsByWorkOrder(workOrderId) {
+      return [...attempts.values()].filter(
+        (value) => value.workOrderId === workOrderId,
+      );
+    },
+    async listAllAttempts() {
+      return [...attempts.values()];
+    },
+  };
+}
+
+function journal(): ExecutionJournalPort & {
+  entries: ActionJournalEntryRecord[];
+} {
+  const entries: ActionJournalEntryRecord[] = [];
+  return {
+    entries,
+    async listJournalEntriesForAttempt() {
+      return entries;
+    },
+    async appendJournalEntry(entry: ActionJournalEntryRecord) {
+      entries.push(entry);
+    },
+    async releaseCapacityReservation() {
+      return false;
+    },
+  } as unknown as ExecutionJournalPort & {
+    entries: ActionJournalEntryRecord[];
+  };
+}
+
+function throwingJournal(
+  throwOn: 'read' | 'append',
+): ExecutionJournalPort & { entries: ActionJournalEntryRecord[] } {
+  const entries: ActionJournalEntryRecord[] = [];
+  return {
+    entries,
+    async listJournalEntriesForAttempt() {
+      if (throwOn === 'read') {
+        throw new Error('journal read failed');
+      }
+      return entries;
+    },
+    async appendJournalEntry(entry: ActionJournalEntryRecord) {
+      if (throwOn === 'append') {
+        throw new Error('journal append failed');
+      }
+      entries.push(entry);
+    },
+    async releaseCapacityReservation() {
+      return false;
+    },
+  } as unknown as ExecutionJournalPort & {
+    entries: ActionJournalEntryRecord[];
+  };
+}
+
+function refusingArtifactPort(): AttemptArtifactPort {
+  return {
+    async collectCompletedAttemptArtifacts() {
+      return {
+        outcome: 'refused' as const,
+        reason: 'worktree detached unexpectedly',
+      };
+    },
+  } as unknown as AttemptArtifactPort;
+}
+
+function sealRefusingArtifactPort(): AttemptArtifactPort {
+  return {
+    async collectCompletedAttemptArtifacts() {
+      return {
+        outcome: 'collected' as const,
+        artifacts: {
+          headCommit: 'head1',
+          commitsSinceBase: ['commit-1'],
+          collectedArtifactPaths: [],
+          notes: 'missing' as const,
+        },
+      };
+    },
+    async sealArtifactManifest() {
+      return { outcome: 'refused' as const, reason: 'manifest seal failed' };
+    },
+  } as unknown as AttemptArtifactPort;
+}
+
+function receipt(): CommandCompletionReceipt {
+  return {
+    attemptId: 'attempt-1',
+    sessionId: 'session-1',
+    endedAtIso: NOW_ISO,
+    authoritative: true,
+    exitStatus: 0,
+    stoppedByRequest: true,
+  };
+}
+
+function collectRequest(): CollectAttemptArtifactsRequest {
+  return {
+    attemptId: 'attempt-1',
+    workOrderId: 'wo-1',
+    expectedArtifacts: [],
+    completionReceipt: receipt(),
+  };
+}
+
+describe('recordAttemptUsageBestEffort', () => {
+  it('attaches read usage and records both usage and spend rows', async () => {
+    const usageLog = new UsageLogFake();
+    const spendLedger = new SpendLedgerFake();
+    const usage = usagePort(async () => ({
+      outcome: 'read',
+      usage: meteredUsage(),
+    }));
+
+    const result = await recordAttemptUsageBestEffort({
+      attempt: attempt(),
+      nowIso: NOW_ISO,
+      deps: {
+        usage: usage.port,
+        usageLog,
+        spendLedger,
+        isProxy: types.isProxy,
+      },
+    });
+
+    expect(result.usageResult?.outcome).toBe('read');
+    expect(result.usageResult?.usage).toEqual(meteredUsage());
+    expect(result.spendLedgerGap).toBeUndefined();
+    expect(usage.calls).toHaveLength(1);
+    expect(usageLog.rows).toHaveLength(1);
+    expect(usageLog.rows[0]).toMatchObject({
+      attemptId: 'attempt-1',
+      source: 'opencode-db',
+      model: 'openai/gpt-6-luna',
+      tokensInput: 500,
+      costUsd: 0.02,
+    });
+    expect(spendLedger.rows).toHaveLength(1);
+    expect(spendLedger.rows[0]).toMatchObject({
+      attemptId: 'attempt-1',
+      model: 'openai/gpt-6-luna',
+      tokensInput: 500,
+      costUsd: 0.02,
+    });
+  });
+
+  it('treats a duplicate spend row as already recorded', async () => {
+    const spendLedger = new SpendLedgerFake('duplicate');
+
+    const result = await recordAttemptUsageBestEffort({
+      attempt: attempt(),
+      nowIso: NOW_ISO,
+      deps: {
+        usage: usagePort(async () => ({
+          outcome: 'read',
+          usage: meteredUsage(),
+        })).port,
+        spendLedger,
+        isProxy: types.isProxy,
+      },
+    });
+
+    expect(result.spendLedgerGap).toBeUndefined();
+    expect(spendLedger.rows).toHaveLength(0);
+  });
+
+  it('reports a refused spend append and a thrown spend append without throwing', async () => {
+    const refused = new SpendLedgerFake('refuse');
+    const refusedResult = await recordAttemptUsageBestEffort({
+      attempt: attempt(),
+      nowIso: NOW_ISO,
+      deps: {
+        usage: usagePort(async () => ({
+          outcome: 'read',
+          usage: meteredUsage(),
+        })).port,
+        spendLedger: refused,
+        isProxy: types.isProxy,
+      },
+    });
+    expect(refusedResult.spendLedgerGap).toBe(
+      'append refused: store-unreadable',
+    );
+
+    const thrown = new SpendLedgerFake('throw');
+    const thrownResult = await recordAttemptUsageBestEffort({
+      attempt: attempt(),
+      nowIso: NOW_ISO,
+      deps: {
+        usage: usagePort(async () => ({
+          outcome: 'read',
+          usage: meteredUsage(),
+        })).port,
+        spendLedger: thrown,
+        isProxy: types.isProxy,
+      },
+    });
+    expect(thrownResult.spendLedgerGap).toBe('append failed');
+  });
+
+  it('skips the spend row when the Proxy detector is missing', async () => {
+    const usageLog = new UsageLogFake();
+    const spendLedger = new SpendLedgerFake();
+
+    const result = await recordAttemptUsageBestEffort({
+      attempt: attempt(),
+      nowIso: NOW_ISO,
+      deps: {
+        usage: usagePort(async () => ({
+          outcome: 'read',
+          usage: meteredUsage(),
+        })).port,
+        usageLog,
+        spendLedger,
+      },
+    });
+
+    expect(result.spendLedgerGap).toBeUndefined();
+    expect(usageLog.rows).toHaveLength(1);
+    expect(spendLedger.rows).toHaveLength(0);
+  });
+
+  it('falls back to unavailable usage when the read throws', async () => {
+    const usageLog = new UsageLogFake();
+
+    const result = await recordAttemptUsageBestEffort({
+      attempt: attempt(),
+      nowIso: NOW_ISO,
+      deps: {
+        usage: usagePort(async () => {
+          throw new Error('usage read failed');
+        }).port,
+        usageLog,
+      },
+    });
+
+    expect(result.usageResult).toMatchObject({
+      outcome: 'unavailable',
+      usage: { source: 'unavailable', reason: 'usage read failed' },
+    });
+    expect(usageLog.rows[0]).toMatchObject({
+      source: 'unavailable',
+      model: null,
+    });
+  });
+});
+
+describe('terminal attempt usage recording', () => {
+  it('records both rows for a stopped attempt without changing its outcome', async () => {
+    const repo = attemptRepo(attempt({ state: 'running' }));
+    const usageLog = new UsageLogFake();
+    const spendLedger = new SpendLedgerFake();
+    const usage = usagePort(async () => ({
+      outcome: 'read',
+      usage: meteredUsage(),
+    }));
+    const runner = {
+      async stopSession() {
+        return { outcome: 'terminated' as const, receipt: receipt() };
+      },
+    } as unknown as ExecutionRunnerPort;
+    const useCase = new StopAttemptUseCase({
+      attemptRepo: repo,
+      journal: journal(),
+      runner,
+      usage: usage.port,
+      usageLog,
+      spendLedger,
+      isProxy: types.isProxy,
+    });
+
+    const result = await useCase.stopAttempt({
+      attemptId: 'attempt-1',
+      nowIso: NOW_ISO,
+    });
+
+    expect(result.outcome).toBe('terminated');
+    if (result.outcome !== 'terminated') {
+      throw new Error('expected a terminated stop');
+    }
+    expect(result.attempt.state).toBe('cancelled');
+    expect(result.attempt.outcome).toBe('stopped');
+    expect(usageLog.rows).toHaveLength(1);
+    expect(usageLog.rows[0]).toMatchObject({
+      attemptId: 'attempt-1',
+      outcome: 'stopped',
+    });
+    expect(spendLedger.rows).toHaveLength(1);
+    expect(spendLedger.rows[0]).toMatchObject({
+      attemptId: 'attempt-1',
+      model: 'openai/gpt-6-luna',
+    });
+  });
+
+  it.each(['refuse', 'throw'] as const)(
+    'journals a %s spend-ledger gap for a stopped attempt without changing its outcome',
+    async (mode) => {
+      const repo = attemptRepo(attempt({ state: 'running' }));
+      const actionJournal = journal();
+      const usage = usagePort(async () => ({
+        outcome: 'read',
+        usage: meteredUsage(),
+      }));
+      const runner = {
+        async stopSession() {
+          return { outcome: 'terminated' as const, receipt: receipt() };
+        },
+      } as unknown as ExecutionRunnerPort;
+      const useCase = new StopAttemptUseCase({
+        attemptRepo: repo,
+        journal: actionJournal,
+        runner,
+        usage: usage.port,
+        usageLog: new UsageLogFake(),
+        spendLedger: new SpendLedgerFake(mode),
+        isProxy: types.isProxy,
+      });
+
+      const result = await useCase.stopAttempt({
+        attemptId: 'attempt-1',
+        nowIso: NOW_ISO,
+      });
+
+      expect(result.outcome).toBe('terminated');
+      const completed = actionJournal.entries.find(
+        (entry) => entry.action === 'stop' && entry.status === 'completed',
+      );
+      expect(completed?.detail).toContain(
+        `spend ledger gap: ${SPEND_LEDGER_GAPS[mode]}`,
+      );
+    },
+  );
+
+  it('records both rows for a collection-refused attempt without changing its outcome', async () => {
+    const repo = attemptRepo(attempt());
+    const usageLog = new UsageLogFake();
+    const spendLedger = new SpendLedgerFake();
+    const usage = usagePort(async () => ({
+      outcome: 'read',
+      usage: meteredUsage(),
+    }));
+    const useCase = new CollectAttemptArtifactsUseCase({
+      attemptRepo: repo,
+      journal: journal(),
+      artifactPort: refusingArtifactPort(),
+      usage: usage.port,
+      usageLog,
+      spendLedger,
+      isProxy: types.isProxy,
+    });
+
+    const result = await useCase.collectAttemptArtifacts(collectRequest());
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'worktree detached unexpectedly',
+    });
+    expect(usageLog.rows).toHaveLength(1);
+    expect(usageLog.rows[0]).toMatchObject({
+      attemptId: 'attempt-1',
+      source: 'opencode-db',
+    });
+    expect(spendLedger.rows).toHaveLength(1);
+    expect(spendLedger.rows[0]).toMatchObject({
+      attemptId: 'attempt-1',
+      model: 'openai/gpt-6-luna',
+    });
+  });
+
+  it.each(['refuse', 'throw'] as const)(
+    'journals a %s spend-ledger gap for a collection-refused attempt without changing its outcome',
+    async (mode) => {
+      const repo = attemptRepo(attempt());
+      const actionJournal = journal();
+      const usage = usagePort(async () => ({
+        outcome: 'read',
+        usage: meteredUsage(),
+      }));
+      const useCase = new CollectAttemptArtifactsUseCase({
+        attemptRepo: repo,
+        journal: actionJournal,
+        artifactPort: refusingArtifactPort(),
+        usage: usage.port,
+        usageLog: new UsageLogFake(),
+        spendLedger: new SpendLedgerFake(mode),
+        isProxy: types.isProxy,
+      });
+
+      const result = await useCase.collectAttemptArtifacts(collectRequest());
+
+      expect(result).toEqual({
+        outcome: 'refused',
+        reason: 'worktree detached unexpectedly',
+      });
+      const refused = actionJournal.entries.find(
+        (entry) => entry.action === 'collect' && entry.status === 'refused',
+      );
+      expect(refused?.detail).toContain(
+        `spend ledger gap: ${SPEND_LEDGER_GAPS[mode]}`,
+      );
+    },
+  );
+
+  it.each(['read', 'append'] as const)(
+    'returns the original refusal when the gap journal %s throws',
+    async (throwOn) => {
+      const repo = attemptRepo(attempt());
+      const usage = usagePort(async () => ({
+        outcome: 'read',
+        usage: meteredUsage(),
+      }));
+      const useCase = new CollectAttemptArtifactsUseCase({
+        attemptRepo: repo,
+        journal: throwingJournal(throwOn),
+        artifactPort: refusingArtifactPort(),
+        usage: usage.port,
+        usageLog: new UsageLogFake(),
+        spendLedger: new SpendLedgerFake('refuse'),
+        isProxy: types.isProxy,
+      });
+
+      await expect(
+        useCase.collectAttemptArtifacts(collectRequest()),
+      ).resolves.toEqual({
+        outcome: 'refused',
+        reason: 'worktree detached unexpectedly',
+      });
+    },
+  );
+
+  it('records both rows when the artifact manifest seal refuses collection', async () => {
+    const repo = attemptRepo(attempt());
+    const usageLog = new UsageLogFake();
+    const spendLedger = new SpendLedgerFake();
+    const usage = usagePort(async () => ({
+      outcome: 'read',
+      usage: meteredUsage(),
+    }));
+    const useCase = new CollectAttemptArtifactsUseCase({
+      attemptRepo: repo,
+      journal: journal(),
+      artifactPort: sealRefusingArtifactPort(),
+      usage: usage.port,
+      usageLog,
+      spendLedger,
+      isProxy: types.isProxy,
+    });
+
+    const result = await useCase.collectAttemptArtifacts(collectRequest());
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'Artifact manifest not sealed: manifest seal failed',
+    });
+    expect(usageLog.rows).toHaveLength(1);
+    expect(spendLedger.rows).toHaveLength(1);
+  });
+
+  it('skips a session-less collection refusal cleanly', async () => {
+    const repo = attemptRepo(attempt({ sessionId: null }));
+    const usageLog = new UsageLogFake();
+    const spendLedger = new SpendLedgerFake();
+    const usage = usagePort(async () => ({
+      outcome: 'read',
+      usage: meteredUsage(),
+    }));
+    const useCase = new CollectAttemptArtifactsUseCase({
+      attemptRepo: repo,
+      journal: journal(),
+      artifactPort: refusingArtifactPort(),
+      usage: usage.port,
+      usageLog,
+      spendLedger,
+      isProxy: types.isProxy,
+    });
+
+    const result = await useCase.collectAttemptArtifacts(collectRequest());
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'worktree detached unexpectedly',
+    });
+    expect(usage.calls).toHaveLength(0);
+    expect(usageLog.rows).toHaveLength(0);
+    expect(spendLedger.rows).toHaveLength(0);
+  });
+});
