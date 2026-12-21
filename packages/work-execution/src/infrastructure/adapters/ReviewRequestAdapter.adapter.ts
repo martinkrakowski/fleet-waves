@@ -828,29 +828,20 @@ type LatestBriefPick =
   | { readonly outcome: 'unreadable' };
 
 /**
- * The receipt with the greatest completion instant. Ties keep the later one
- * (`>=`). An empty list is not-found; an undefined slot is unreadable. Throws
- * when `completedAtMs` throws; the caller maps that to unreadable.
- *
- * This brief-verify path keeps that rule of its own: the attempt and the
- * chain path read the last recorded receipt instead, and the port contract
- * states the difference per subject. A forward-dated receipt can still
- * outlive a later one here.
+ * The last recorded receipt. An empty list is not-found; an undefined slot is
+ * unreadable. Never reads `completedAtIso` and never throws.
  */
 function pickLatestBriefReceipt(receipts: readonly ReviewReceiptRecord[]): LatestBriefPick {
-  const latest = receipts[0];
-  if (latest === undefined) {
-    return { outcome: 'not-found' };
-  }
-  let chosen = latest;
-  for (let index = 1; index < receipts.length; index += 1) {
+  let chosen: ReviewReceiptRecord | undefined;
+  for (let index = 0; index < receipts.length; index += 1) {
     const candidate = receipts[index];
     if (candidate === undefined) {
-      return { outcome: 'unreadable' };
+      return index === 0 ? { outcome: 'not-found' } : { outcome: 'unreadable' };
     }
-    if (completedAtMs(candidate) >= completedAtMs(chosen)) {
-      chosen = candidate;
-    }
+    chosen = candidate;
+  }
+  if (chosen === undefined) {
+    return { outcome: 'not-found' };
   }
   return { outcome: 'latest', receipt: chosen };
 }
@@ -1217,12 +1208,6 @@ function mapRejection(
     default:
       return { outcome: 'refused', reason: 'unclassified', detail: null };
   }
-}
-
-/** A receipt's completion instant; an unparseable timestamp sorts before every parseable one. */
-function completedAtMs(receipt: ReviewReceiptRecord): number {
-  const ms = Date.parse(receipt.completedAtIso);
-  return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
 }
 
 type AssessmentRead =
@@ -1862,8 +1847,8 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (!ofKind.every((receipt) => isChainReceiptOf(receipt, chain))) {
       return { outcome: 'unavailable', reason: 'receipt-mismatch' };
     }
-    // On this path the latest is the last one recorded: the store appends, and
-    // a receipt's own `completedAtIso` is never read to choose a verdict.
+    // Latest is the last one recorded: the store appends, and a receipt's own
+    // `completedAtIso` is never read to choose a verdict.
     const latest = ofKind[ofKind.length - 1];
     const latestSummary = receiptOfKindSummaryOf(latest, 'pre-merge', latest.requestId ?? null);
     return latestSummary === null
@@ -1875,7 +1860,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
    * The latest brief-verify receipt of this brief. Any other shape on that
    * list is a mismatch. The scan, the subject match and the selection live in
    * helpers so this method stays within the complexity limit. The selection is
-   * by completion instant, not by recording order. Never throws.
+   * by recording order. Never throws.
    */
   private async findLatestBriefReceiptOfKind(
     request: FindLatestReceiptOfKindRequest,
@@ -1943,8 +1928,8 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (candidates.length === 0) {
       return { outcome: 'not-found' };
     }
-    // On this path the latest is the last one recorded: the store appends, and
-    // a receipt's own `completedAtIso` is never read to choose a verdict.
+    // Latest is the last one recorded: the store appends, and a receipt's own
+    // `completedAtIso` is never read to choose a verdict.
     const latest = candidates[candidates.length - 1];
     // A latest receipt about another subject is never this attempt's verdict
     // and never yields to an earlier one: the answer is unknown, not a pass.

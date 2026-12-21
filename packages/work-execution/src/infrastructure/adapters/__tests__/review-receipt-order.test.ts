@@ -1,14 +1,13 @@
 // Which stored review receipt is "the latest": the one the evidence store
 // recorded last (its position in the assessment's `reviewReceipts`), never the
-// one with the greatest `completedAtIso`. Covers ReviewRequestAdapter (attempt
-// and chain paths) and AcceptanceReceiptReadAdapter (the order it lists). The
-// brief-verify path of the same port keeps the greatest `completedAtIso`; the
-// port contract states that difference per subject. All fakes are object
-// literals.
+// one with the greatest `completedAtIso`. Covers ReviewRequestAdapter (attempt,
+// chain and brief-verify paths) and AcceptanceReceiptReadAdapter (the order it
+// lists). All fakes are object literals.
 
 import { describe, expect, it } from 'vitest';
 
 import {
+  attemptIdForBrief,
   attemptIdForChain,
   type EvidenceAssessmentRecord,
   type ReviewReceiptRecord,
@@ -22,6 +21,8 @@ const PROJECT = 'proj-1';
 const ATTEMPT = 'att-1';
 const CHAIN = 'example-chain';
 const CHAIN_ATTEMPT = attemptIdForChain(PROJECT, CHAIN);
+const BRIEF_DIGEST = 'a'.repeat(64);
+const BRIEF_ATTEMPT = attemptIdForBrief(PROJECT, BRIEF_DIGEST);
 const NOW = '2026-11-10T12:00:00.000Z';
 const HOUR_AGO = '2026-11-10T11:00:00.000Z';
 const FORWARD_DATED = '2099-01-01T00:00:00.000Z';
@@ -55,6 +56,18 @@ function storedForChain(id: string, result: 'pass' | 'fail', completedAtIso: unk
   });
 }
 
+/** The same receipt as the brief-verify review of the brief at HEAD. */
+function storedForBrief(id: string, result: 'pass' | 'fail', completedAtIso: unknown): ReviewReceiptRecord {
+  return stored(id, result, completedAtIso, {
+    attemptId: BRIEF_ATTEMPT,
+    kind: 'brief-verify',
+    subject: {
+      kind: 'brief', projectId: PROJECT, attemptId: null, chainName: null, integrationHeadSha: null,
+      briefPackageDigest: BRIEF_DIGEST, baseCommit: HEAD,
+    },
+  });
+}
+
 function holding(attemptId: string, reviewReceipts: unknown, verificationReceipts: unknown = []): EvidenceAssessmentRecord {
   return {
     id: 'assessment-' + attemptId, projectId: PROJECT, attemptId, candidateHeadSha: HEAD, policyRevision: 'policy-1',
@@ -75,6 +88,12 @@ const latestOfChain = (reviewReceipts: unknown) =>
   reviewAdapterOver(holding(CHAIN_ATTEMPT, reviewReceipts)).findLatestReceiptOfKind({
     attemptId: CHAIN_ATTEMPT, candidateHeadSha: HEAD, kind: 'pre-merge',
     subject: { kind: 'chain', projectId: PROJECT, chainName: CHAIN, integrationHeadSha: HEAD },
+  });
+
+const latestOfBrief = (reviewReceipts: unknown) =>
+  reviewAdapterOver(holding(BRIEF_ATTEMPT, reviewReceipts)).findLatestReceiptOfKind({
+    attemptId: BRIEF_ATTEMPT, candidateHeadSha: HEAD, kind: 'brief-verify',
+    subject: { kind: 'brief', projectId: PROJECT, briefPackageDigest: BRIEF_DIGEST, baseCommit: HEAD },
   });
 
 /** `[receiptId, verdict]` of a found answer, else the whole answer. */
@@ -257,6 +276,34 @@ describe('ReviewRequestAdapter.findLatestReceiptOfKind: latest is the last recor
     const counter = countingTimestampReads(receipts);
 
     expect(chosen(await latestOfChain(receipts))).toEqual(['rr-fail', 'failed']);
+    expect(counter.reads).toBe(0);
+  });
+});
+
+describe('ReviewRequestAdapter.findLatestReceiptOfKind: latest is the last recorded (brief-verify path)', () => {
+  it('reads failed when a forward-dated pass is followed by a fail', async () => {
+    const answer = await latestOfBrief([storedForBrief('rr-stale-pass', 'pass', FORWARD_DATED), storedForBrief('rr-real-fail', 'fail', NOW)]);
+
+    expect(chosen(answer)).toEqual(['rr-real-fail', 'failed']);
+  });
+
+  it('reads passed when a forward-dated fail is followed by a pass', async () => {
+    const answer = await latestOfBrief([storedForBrief('rr-stale-fail', 'fail', FORWARD_DATED), storedForBrief('rr-real-pass', 'pass', NOW)]);
+
+    expect(chosen(answer)).toEqual(['rr-real-pass', 'passed']);
+  });
+
+  it('reads failed when a fail with an unparseable completion time is recorded after a pass', async () => {
+    const answer = await latestOfBrief([storedForBrief('rr-pass', 'pass', NOW), storedForBrief('rr-odd-fail', 'fail', 'not-a-time')]);
+
+    expect(chosen(answer)).toEqual(['rr-odd-fail', 'failed']);
+  });
+
+  it('never reads completedAtIso: a getter in its place is not run', async () => {
+    const receipts = [storedForBrief('rr-pass', 'pass', NOW), storedForBrief('rr-fail', 'fail', NOW)];
+    const counter = countingTimestampReads(receipts);
+
+    expect(chosen(await latestOfBrief(receipts))).toEqual(['rr-fail', 'failed']);
     expect(counter.reads).toBe(0);
   });
 });

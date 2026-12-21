@@ -666,7 +666,7 @@ describe('ReviewRequestAdapter brief receipt lookup', () => {
 });
 
 describe('ReviewRequestAdapter latest brief receipt', () => {
-  it('returns the later brief-verify receipt by instant, whether it is listed first or last', async () => {
+  it('returns the brief-verify receipt listed last, regardless of completion instant', async () => {
     const older = briefReceipt({
       id: 'rr-old',
       requestId: 'brief-verify:old:0123456789ab',
@@ -687,7 +687,24 @@ describe('ReviewRequestAdapter latest brief receipt', () => {
     const firstResult = await new ReviewRequestAdapter({
       inspectAcceptanceEvidence: newerFirst.inspectAcceptanceEvidence,
     }).findLatestReceiptOfKind(briefLatest());
-    expect(firstResult).toMatchObject({ outcome: 'found', receipt: { receiptId: 'rr-new' } });
+    expect(firstResult).toMatchObject({ outcome: 'found', receipt: { receiptId: 'rr-old' } });
+  });
+
+  it('reads failed when a forward-dated pass precedes a later fail', async () => {
+    const forwardDated = briefReceipt({
+      id: 'rr-forward',
+      requestId: 'brief-verify:forward:0123456789ab',
+      completedAtIso: '2099-01-01T00:00:00.000Z',
+    });
+    const laterFail = briefReceipt({
+      id: 'rr-fail',
+      requestId: 'brief-verify:fail:0123456789ab',
+      result: 'fail',
+      completedAtIso: '2026-10-01T00:00:00.000Z',
+    });
+    const { inspectAcceptanceEvidence } = inspecting([forwardDated, laterFail]);
+    const result = await new ReviewRequestAdapter({ inspectAcceptanceEvidence }).findLatestReceiptOfKind(briefLatest());
+    expect(result).toMatchObject({ outcome: 'found', receipt: { receiptId: 'rr-fail', verdict: 'failed' } });
   });
 
   it('lets the later listed brief receipt win when the instants are equal', async () => {
