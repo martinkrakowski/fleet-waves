@@ -171,6 +171,35 @@ describe('the OTLP send path: why a batch times out (OTEL-TIMEOUT-1)', () => {
     expect(adapter.takeCounters()).toEqual({ queueDrops: 0, errorKinds: { timeout: 1 } });
   });
 
+  it('keeps a confirmed single-span rejection rejected across a request timeout and a later accepted batch', async () => {
+    // A single-span 400 is a confirmed rejection of that span. A following
+    // request timeout ends only the timed-out request; it must not reopen the
+    // rejected span as `pending`, and an accepted batch after the timeout must
+    // not cause the rejection to be retried without `--retry-rejected`.
+    let calls = 0;
+    const post: OtlpPost = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { kind: 'http', status: 400, retryAfterSeconds: null, rejectedSpans: null };
+      }
+      if (calls === 2) {
+        return { kind: 'timeout' };
+      }
+      return { kind: 'http', status: 200, retryAfterSeconds: null, rejectedSpans: 0 };
+    };
+    const adapter = new OtlpHttpRunTelemetryAdapter({
+      post,
+      route: ROUTE,
+      resource: RESOURCE,
+      maxBatchSpans: 1,
+    });
+    const result = await adapter.send([makeSpan(), makeSpan(), makeSpan()], null);
+    expect(dispositionsOf(result)).toEqual(['rejected:http-4xx', 'pending', 'exported@collector']);
+    expect(result.errorKind).toBe('timeout');
+    expect(calls).toBe(3);
+    expect(adapter.takeCounters()).toEqual({ queueDrops: 0, errorKinds: { timeout: 1 } });
+  });
+
   it('stops the call on a deadline or stop-signal timeout, posts nothing more and leaves the backlog pending', async () => {
     // A timeout that follows an expired call deadline or an aborted stop signal
     // is a call-ending cause, not a request timeout: the batch loop must not

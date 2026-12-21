@@ -322,9 +322,10 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
       // (plan §3.5): nothing is attributable to this batch, so its spans stay
       // `pending` and the error kind is recorded — but the next batch is a
       // separate request and is still posted, so one slow batch cannot strand
-      // a backlog. Only the misconfiguration breaker, or a call-ending cause,
-      // stops a call.
-      this.#revertBreakerPending(call);
+      // a backlog. Confirmed single-span 4xx rejections stay rejected (and in
+      // the breaker's count) until an accepted 2xx resets the breaker or a
+      // call-ending outcome reverts them; a timeout is neither. Only the
+      // misconfiguration breaker, or a call-ending cause, stops a call.
       this.#pendingAll(call, batchBase, batch, encodedIndices);
       call.errorKind = call.errorKind ?? 'timeout';
       return false;
