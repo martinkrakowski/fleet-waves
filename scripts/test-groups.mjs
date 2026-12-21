@@ -22,8 +22,9 @@ export const GROUPS = {
   rest: Object.values(ALONE).map((name) => `--filter=!${name}`),
   ...Object.fromEntries(Object.entries(ALONE).map(([group, name]) => [group, [`--filter=${name}`]])),
 };
-// Tests run by node itself, not by vitest, so `yarn test` never covered them.
-const NODE_TESTS = "scripts/__tests__/";
+// Tests run by node itself, not by vitest: gate.yml runs every one of them with this command.
+const NODE_TESTS = /^scripts\/__tests__\/[^/]+\.test\.mjs$/;
+const NODE_TESTS_COMMAND = "run: node --test scripts/__tests__/*.test.mjs && ";
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 
 // Bytewise order, the same on every host and locale.
@@ -48,7 +49,7 @@ function groupProblems(all, groups) {
 }
 
 function fileProblems(all, files) {
-  const tested = (file) => file.startsWith(NODE_TESTS) || all.some((task) => file.startsWith(`${task.directory}/`));
+  const tested = (file) => NODE_TESTS.test(file) || all.some((task) => file.startsWith(`${task.directory}/`));
   return files.filter((file) => TEST_FILE.test(file) && !tested(file)).map((file) => `${file} is in no tested workspace`);
 }
 
@@ -64,6 +65,9 @@ function workflowProblems(groups, workflow) {
   const problems = [];
   if (steps.length - direct.length !== 1 || matrices.length !== 1) {
     problems.push("gate.yml must have one test group matrix and one step that runs it");
+  }
+  if (lines.filter((line) => line.startsWith(NODE_TESTS_COMMAND)).length !== 1) {
+    problems.push("gate.yml must run every scripts/__tests__/*.test.mjs in one step");
   }
   const run = sorted([...direct, ...matrices.flat()]);
   const wanted = sorted(Object.keys(groups));
@@ -96,7 +100,7 @@ function main([command, group, ...extra]) {
     const problems = splitProblems({
       all,
       groups: Object.fromEntries(Object.entries(GROUPS).map(([name, filters]) => [name, testTasks(filters)])),
-      files: execFileSync("git", ["ls-files"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 }).split("\n"),
+      files: execFileSync("/usr/bin/git", ["ls-files"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 }).split("\n"),
       workflow: readFileSync(path.join(root, ".github/workflows/gate.yml"), "utf8"),
     });
     for (const problem of problems) console.error(`test-groups: ${problem}`);

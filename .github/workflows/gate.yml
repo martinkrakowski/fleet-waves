@@ -97,7 +97,7 @@ jobs:
       - name: hostile-input ratchet (no new hand-rolled reflection or JSON.parse in domain/application)
         run: node scripts/check-hostile-input-ratchet.mjs
       - name: test groups (every test task runs in exactly one job)
-        run: node --test scripts/__tests__/test-groups.test.mjs && node scripts/test-groups.mjs check
+        run: node --test scripts/__tests__/*.test.mjs && node scripts/test-groups.mjs check
       - name: yarn build
         run: yarn build
       - name: yarn typecheck

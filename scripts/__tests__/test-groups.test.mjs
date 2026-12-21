@@ -31,6 +31,8 @@ const broken = {
   "a group missing from the matrix": [(s) => (s.workflow = s.workflow.replace("[work-execution, cli]", "[cli]")), /runs the groups \[cli, rest\]/],
   "a group twice in the matrix": [(s) => (s.workflow = s.workflow.replace("[work-execution, cli]", "[work-execution, cli, cli]")), /runs the groups/],
   "the rest step commented out": [(s) => (s.workflow = s.workflow.replace("run: node scripts/test-groups.mjs run rest", "# run: node scripts/test-groups.mjs run rest")), /runs the groups \[cli, work-execution\]/],
+  "a script test the node step would not match": [(s) => s.files.push("scripts/__tests__/x.test.js"), /x\.test\.js is in no tested workspace/],
+  "the node step naming one file": [(s) => (s.workflow = s.workflow.replace("__tests__/*.test.mjs", "__tests__/test-groups.test.mjs")), /must run every scripts/],
   "the matrix step gone": [(s) => (s.workflow = s.workflow.replace("test-groups.mjs run ${{ matrix.group }}", "true")), /one step that runs it/],
 };
 for (const [name, [breakIt, expected]] of Object.entries(broken)) {
