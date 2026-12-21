@@ -76,7 +76,7 @@ export function laneRunPackagesOverlap(
 /** The literal tree root an owned path names: a trailing glob segment (`/**`, `/*`, `*`)
  *  and any trailing `/` are stripped; blank and `..` entries and a stripped-empty
  *  result yield null. Pure; never throws. */
-function ownedRootOf(ownedPath: string): string | null {
+export function ownedRootOf(ownedPath: string): string | null {
   if (typeof ownedPath !== 'string') {
     return null;
   }

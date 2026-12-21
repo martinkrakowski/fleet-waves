@@ -118,6 +118,7 @@ export * from "./plan-backlog.js";
 export * from "./premerge-carry.js";
 export * from "./project-host-scope.js";
 export * from "./pull-request-tier-label.js";
+export * from "./queue-candidates.js";
 export * from "./re-review-scope.js";
 export * from "./reaper-findings.js";
 export * from "./receipt-carry.js";
