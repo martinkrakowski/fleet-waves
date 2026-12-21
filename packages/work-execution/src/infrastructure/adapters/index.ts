@@ -152,6 +152,7 @@ export * from "./ProcessTreeTerminationAdapter.adapter.js";
 export * from "./ProjectProbeAdapter.adapter.js";
 export * from "./ProjectProbeRecordAdapter.adapter.js";
 export * from "./ProjectProfileReadAdapter.adapter.js";
+export * from "./ProxyCreditProbeAdapter.adapter.js";
 export * from "./PullRequestFindingsReadAdapter.adapter.js";
 export * from "./PullRequestOrphanMarkAdapter.adapter.js";
 export * from "./ReaperFindingRepositoryAdapter.adapter.js";

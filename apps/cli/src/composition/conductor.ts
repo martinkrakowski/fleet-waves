@@ -89,6 +89,7 @@ import {
 } from '@fleet/evidence-and-acceptance';
 
 import type { FleetCliRuntime } from '../composition.js';
+import type { CreditFloorOption } from './credit.js';
 import type { FleetInstallation, LoadResult } from '@fleet/installation';
 import type {
   AskOwnerQuestionRequest,
@@ -97,6 +98,12 @@ import type {
 
 export interface ComposeConductorInput {
   readonly stateDir?: string;
+  /**
+   * SPEND-1B: the optional real-credit floor the live pass checks before it
+   * admits any run. Resolved by the composition root from the operator
+   * environment; absent, the pass is unchanged.
+   */
+  readonly creditFloor?: CreditFloorOption;
   /** CDR1c: the lane-run stores the composition shares; built here from `stateDir` when omitted. */
   readonly laneRunRepository?: LaneRunRepositoryAdapter;
   readonly laneRunJournal?: LaneRunJournalAdapter;
@@ -505,6 +512,9 @@ export function composeConductor(input: ComposeConductorInput) {
     }),
     // C2: the approved work-order expiry raises its keyed attention item through the same store.
     recordAttentionItem: (body: unknown, actor: string) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
+    // SPEND-1B: the optional real-credit floor the live pass reads before it
+    // admits any run; absent, the pass never reads a balance.
+    ...(input.creditFloor === undefined ? {} : { creditFloor: input.creditFloor }),
     // PT1a (SN2): the pass raises, refreshes and clears one `stall:<runId>` item per stalled run.
     stallAttention: new StallAttentionAdapter({
       recordAttentionItem: (body, actor) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
