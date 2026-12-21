@@ -50,6 +50,14 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
       if (Object.hasOwn(p, 'intentId') && (typeof p.intentId !== 'string' || p.intentId.trim() === '')) {
         throw new CliUsageError('work-order register --intent-id needs an intent id');
       }
+      // A given --split-waiver must carry a reason; a bad string (over-long,
+      // secret-shaped or padded) is the use case's refusal, not a usage error.
+      if (
+        Object.hasOwn(p, 'splitWaiver') &&
+        (typeof p.splitWaiver !== 'string' || p.splitWaiver.trim() === '')
+      ) {
+        throw new CliUsageError('work-order register --split-waiver needs a reason');
+      }
       const pullRequestTitle =
         Object.hasOwn(p, 'pullRequestTitle') && typeof p.pullRequestTitle === 'string'
           ? p.pullRequestTitle
@@ -74,6 +82,7 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
         briefRequestRef: optStr(p, 'briefRequestRef'),
         intentId: optStr(p, 'intentId'),
         pullRequestTitle,
+        splitWaiver: optStr(p, 'splitWaiver'),
         nowIso: optStr(p, 'nowIso'),
       });
     },
@@ -145,6 +154,14 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
       if (Object.hasOwn(p, 'baseCommit') && (typeof p.baseCommit !== 'string' || !/^[0-9a-f]{40}$/.test(p.baseCommit))) {
         throw new CliUsageError('work-order rerun --base-commit needs a full commit sha (40 hex characters)');
       }
+      // A given --split-waiver must carry a reason: a rerun of an oversized brief needs the
+      // waiver again, because the waiver is not kept on the work order record.
+      if (
+        Object.hasOwn(p, 'splitWaiver') &&
+        (typeof p.splitWaiver !== 'string' || p.splitWaiver.trim() === '')
+      ) {
+        throw new CliUsageError('work-order rerun --split-waiver needs a reason');
+      }
       const from = str(p, 'from');
       const newId = str(p, 'workOrderId');
       if (p.yes !== true) {
@@ -206,6 +223,7 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
         prerequisiteWorkOrderIds: [],
         supersedesWorkOrderId: from,
         ...(typeof source.pullRequestTitle === 'string' ? { pullRequestTitle: source.pullRequestTitle } : {}),
+        splitWaiver: optStr(p, 'splitWaiver'),
         nowIso: optStr(p, 'nowIso'),
       });
     },
