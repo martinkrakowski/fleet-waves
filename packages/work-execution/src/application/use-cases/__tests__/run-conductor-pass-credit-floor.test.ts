@@ -1,0 +1,505 @@
+// SPEND-1B: the conductor pass admits no action when the real credit balance is below its configured floor.
+import { describe, expect, it } from 'vitest';
+
+import { LaneRun } from '../../../domain/entities/LaneRun.js';
+import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
+import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
+import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
+import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
+import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
+import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import type {
+  AdvanceLaneRunPort,
+  AdvanceLaneRunRequest,
+  AdvanceLaneRunResult,
+} from '../../ports/in/AdvanceLaneRunPort.in-port.js';
+import type { DispatchAttemptRequest } from '../../ports/in/DispatchAttemptPort.in-port.js';
+import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
+import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { RunConductorPassUseCase } from '../RunConductorPassUseCase.use-case.js';
+import type { RunConductorPassDependencies } from '../RunConductorPassUseCase.use-case.js';
+
+const NOW = '2026-12-20T10:00:00.000Z';
+const HOLDER = 'driver-credit-floor';
+const RUN_ID = 'run-01JB0000000000000000000000';
+
+const BASE_RECORD = {
+  version: 1,
+  runId: RUN_ID,
+  workOrderId: 'wo-example-1',
+  tier: 2,
+  seatPlanRef: 'a'.repeat(64),
+  cursors: { 'first-pass': 0, fix: null, review: null },
+  round: 0,
+  attemptIds: ['attempt-example-1'],
+  prNumber: null,
+  parked: null,
+  parkCount: 0,
+  lease: null,
+  revision: 1,
+  runPolicyRevision: 'policy-credit-floor',
+  schemaVersion: 1,
+};
+
+const WORKTREE = '/tmp/opencode/wo-example-1/wt-example-1';
+const COMMIT = 'a'.repeat(40);
+const BRIEF_PROSE = '# Task\n\nExample lane brief.\n';
+const FROZEN_MANIFEST_JSON = JSON.stringify({
+  stepLimit: 100,
+  timeLimitSeconds: 2700,
+  expectedArtifacts: [],
+});
+const BRIEF_DIGEST = simpleDeterministicHexDigest(`${BRIEF_PROSE}\n${FROZEN_MANIFEST_JSON}`);
+const CONDUCTED_RUNNER: AttemptRunnerRecord = {
+  kind: 'opencode',
+  remotePort: 4166,
+  host: 'lane-alias-example',
+  hostName: 'lane-host-example',
+  agent: null,
+  model: null,
+  variant: null,
+};
+const SEAT_PLAN = {
+  version: 1 as const,
+  'first-pass': [
+    { id: 'fp-1', model: 'model-example-1', tool: 'opencode' },
+    { id: 'fp-2', model: 'model-example-2', tool: 'opencode' },
+  ],
+  fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+  review: [],
+};
+const SEAT_SELECTION = {
+  role: 'first-pass' as const,
+  seatIndex: 0,
+  seatId: 'fp-1',
+  model: 'model-example-1',
+  tool: 'opencode',
+  variant: null,
+  agent: null,
+};
+
+type CreditFloor = NonNullable<RunConductorPassDependencies['creditFloor']>;
+type CreditAttentionBody = Parameters<NonNullable<CreditFloor['recordAttentionItem']>>[0];
+
+interface Stores {
+  readonly repo: LaneRunRepositoryAdapter;
+  readonly journal: LaneRunJournalAdapter;
+  readonly driverLease: ConductorDriverLeaseAdapter;
+  readonly halt: ConductorHaltAdapter;
+}
+
+class ScriptedAdvance implements AdvanceLaneRunPort {
+  readonly requests: AdvanceLaneRunRequest[] = [];
+
+  async advanceLaneRun(request: AdvanceLaneRunRequest): Promise<AdvanceLaneRunResult> {
+    this.requests.push(request);
+    return { outcome: 'waiting', reason: 'admission' };
+  }
+}
+
+function stores(): Stores {
+  return {
+    repo: new LaneRunRepositoryAdapter(),
+    journal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
+    driverLease: new ConductorDriverLeaseAdapter(),
+    halt: new ConductorHaltAdapter(),
+  };
+}
+
+function attemptFixture(id: string): AttemptRecord {
+  return {
+    id,
+    workOrderId: 'wo-example-1',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: WORKTREE,
+    baseCommit: COMMIT,
+    state: 'intent-recorded',
+    outcome: null,
+    briefDigest: BRIEF_DIGEST,
+    briefPackagePath: '.lane/brief-package',
+    sessionId: null,
+    completionReceipt: null,
+    artifacts: null,
+    runner: CONDUCTED_RUNNER,
+    seatPlan: SEAT_PLAN,
+    seatSelection: SEAT_SELECTION,
+    stopReason: 'none',
+    createdAtIso: NOW,
+    updatedAtIso: NOW,
+  };
+}
+
+function ulidFactory(): () => string {
+  let next = 3;
+  return () => {
+    const id = `01JB00000000000000000000${String(next).padStart(2, '0')}`;
+    next += 1;
+    return id;
+  };
+}
+
+interface RealDispatchHarness {
+  readonly fx: Stores;
+  readonly advance: AdvanceLaneRunUseCase;
+  readonly dispatchRequests: DispatchAttemptRequest[];
+}
+
+async function realDispatchHarness(): Promise<RealDispatchHarness> {
+  const fx = stores();
+  const attemptRepo = new AttemptRepositoryAdapter();
+  const executionJournal = new ExecutionJournalAdapter();
+  const dispatchRequests: DispatchAttemptRequest[] = [];
+  const newUlid = ulidFactory();
+  await expect(fx.repo.create(runRecord())).resolves.toMatchObject({ outcome: 'saved' });
+  await attemptRepo.saveAttempt(attemptFixture('attempt-example-1'));
+  await executionJournal.saveCapacityReservation({
+    id: newUlid(),
+    attemptId: 'attempt-example-1',
+    hostId: 'host-example-1',
+    slotIndex: 0,
+    held: true,
+    seatTool: 'opencode',
+    reservedAtIso: NOW,
+    releasedAtIso: null,
+  });
+  const deps: AdvanceLaneRunDependencies = {
+    runRepo: fx.repo,
+    runJournal: fx.journal,
+    attemptRepo,
+    executionJournal,
+    artifactPort: {
+      readBriefManifest: async () => FROZEN_MANIFEST_JSON,
+      readBriefFile: async () => BRIEF_PROSE,
+      verifyArtifactManifest: async () => ({ outcome: 'missing' }),
+    },
+    reconcileAttempt: {
+      reconcileAttempt: async () => ({ outcome: 'refused', reason: 'not-found' }),
+    },
+    admission: { admit: async () => ({ outcome: 'admitted' }) },
+    newUlid,
+    dispatchAttempt: {
+      dispatchAttempt: async (request) => {
+        dispatchRequests.push(request);
+        return {
+          outcome: 'started',
+          attempt: attemptFixture(request.attemptId),
+          sessionId: 'session-credit-floor',
+        };
+      },
+    },
+    cancelPreparedAttempt: {
+      cancelPreparedAttempt: async () => ({
+        outcome: 'cancelled',
+        attempt: attemptFixture('attempt-cancelled'),
+        capacity: 'released',
+      }),
+    },
+  };
+  return { fx, advance: new AdvanceLaneRunUseCase(deps), dispatchRequests };
+}
+
+function runRecord(): LaneRunRecord {
+  const created = LaneRun.create(BASE_RECORD);
+  expect(created.success).toBe(true);
+  if (!created.success) {
+    throw new Error('fixture must be a valid LaneRun record');
+  }
+  return created.value.toRecord();
+}
+
+function pass(
+  fx: Stores,
+  advance: AdvanceLaneRunPort,
+  creditFloor?: CreditFloor,
+): RunConductorPassUseCase {
+  return new RunConductorPassUseCase({
+    isProxy: () => false,
+    driverLease: fx.driverLease,
+    runRepo: fx.repo,
+    runJournal: fx.journal,
+    halt: fx.halt,
+    resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+    advance,
+    now: () => NOW,
+    ...(creditFloor === undefined ? {} : { creditFloor }),
+  });
+}
+
+async function runWithRun(
+  fx: Stores,
+  advance: ScriptedAdvance,
+  creditFloor?: CreditFloor,
+): Promise<Awaited<ReturnType<RunConductorPassUseCase['runPass']>>> {
+  await expect(fx.repo.create(runRecord())).resolves.toMatchObject({ outcome: 'saved' });
+  return pass(fx, advance, creditFloor).runPass({ holderId: HOLDER, nowIso: NOW });
+}
+
+describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
+  it('leaves the pass unchanged when no floor is configured', async () => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+
+    const result = await runWithRun(fx, advance);
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: false });
+    expect(advance.requests).toHaveLength(1);
+    expect(advance.requests[0]?.halted).toBe(false);
+    expect(await fx.halt.read()).toMatchObject({ state: 'clear' });
+  });
+
+  it('runs normally when the measured balance is above the floor', async () => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    const creditFloor: CreditFloor = {
+      minUsd: 10,
+      readCredit: async () => ({ usd: 20 }),
+      setHalt: fx.halt,
+    };
+
+    const result = await runWithRun(fx, advance, creditFloor);
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: false });
+    expect(advance.requests).toHaveLength(1);
+    expect(advance.requests[0]?.halted).toBe(false);
+    expect(await fx.halt.read()).toMatchObject({ state: 'clear' });
+  });
+
+  it('halts and admits no dispatch when the measured balance is below the floor', async () => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    const attention: CreditAttentionBody[] = [];
+    const creditFloor: CreditFloor = {
+      minUsd: 10,
+      readCredit: async () => ({ usd: 5 }),
+      setHalt: fx.halt,
+      recordAttentionItem: async (body) => {
+        attention.push(body);
+      },
+      attentionProjectId: async () => 'project-credit-floor',
+    };
+
+    const result = await runWithRun(fx, advance, creditFloor);
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(await fx.halt.read()).toMatchObject({ state: 'halted' });
+    expect(advance.requests.length).toBeGreaterThan(0);
+    expect(advance.requests.every((request) => request.halted)).toBe(true);
+    expect(attention).toHaveLength(1);
+    expect(attention[0]).toMatchObject({
+      projectId: 'project-credit-floor',
+      kind: 'credit-floor-halted',
+      subject: { kind: 'project', ref: 'project-credit-floor' },
+      workOrderId: null,
+    });
+    expect(attention[0]?.summary).toContain('$5.00');
+    expect(attention[0]?.summary).toContain('$10.00');
+  });
+
+  it('does not reach the real dispatch boundary below the floor', async () => {
+    const harness = await realDispatchHarness();
+    const creditFloor: CreditFloor = {
+      minUsd: 10,
+      readCredit: async () => ({ usd: 5 }),
+      setHalt: harness.fx.halt,
+    };
+
+    const result = await pass(harness.fx, harness.advance, creditFloor).runPass({
+      holderId: HOLDER,
+      nowIso: NOW,
+    });
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(harness.dispatchRequests).toEqual([]);
+  });
+
+  it('does not reach the real dispatch boundary when the balance is unreadable', async () => {
+    const harness = await realDispatchHarness();
+    const creditFloor: CreditFloor = {
+      minUsd: 10,
+      readCredit: async () => ({ unavailable: true }),
+      setHalt: harness.fx.halt,
+    };
+
+    const result = await pass(harness.fx, harness.advance, creditFloor).runPass({
+      holderId: HOLDER,
+      nowIso: NOW,
+    });
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(harness.dispatchRequests).toEqual([]);
+    expect(await harness.fx.halt.read()).toMatchObject({ state: 'clear' });
+  });
+
+  it('reaches the real dispatch boundary above the floor', async () => {
+    const harness = await realDispatchHarness();
+    const creditFloor: CreditFloor = {
+      minUsd: 10,
+      readCredit: async () => ({ usd: 20 }),
+      setHalt: harness.fx.halt,
+    };
+
+    const result = await pass(harness.fx, harness.advance, creditFloor).runPass({
+      holderId: HOLDER,
+      nowIso: NOW,
+    });
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: false });
+    expect(harness.dispatchRequests.map((request) => request.attemptId)).toEqual([
+      'attempt-example-1',
+    ]);
+  });
+
+  it('blocks this pass without changing the halt marker when the balance is unavailable', async () => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    const attention: CreditAttentionBody[] = [];
+    const creditFloor: CreditFloor = {
+      minUsd: 10,
+      readCredit: async () => ({ unavailable: true }),
+      setHalt: fx.halt,
+      recordAttentionItem: async (body) => {
+        attention.push(body);
+      },
+      attentionProjectId: async () => 'project-credit-floor',
+    };
+
+    const result = await runWithRun(fx, advance, creditFloor);
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(await fx.halt.read()).toMatchObject({ state: 'clear' });
+    expect(advance.requests.length).toBeGreaterThan(0);
+    expect(advance.requests.every((request) => request.halted)).toBe(true);
+    expect(attention).toEqual([
+      expect.objectContaining({ kind: 'credit-floor-unreadable', workOrderId: null }),
+    ]);
+  });
+
+  it.each([-1, Number.NaN, Number.POSITIVE_INFINITY])(
+    'treats an invalid balance %s as unreadable and blocks this pass',
+    async (usd) => {
+      const fx = stores();
+      const advance = new ScriptedAdvance();
+      const attention: CreditAttentionBody[] = [];
+      const creditFloor: CreditFloor = {
+        minUsd: 10,
+        readCredit: async () => ({ usd }),
+        setHalt: fx.halt,
+        recordAttentionItem: async (body) => {
+          attention.push(body);
+        },
+        attentionProjectId: async () => 'project-credit-floor',
+      };
+
+      const result = await runWithRun(fx, advance, creditFloor);
+
+      expect(result).toMatchObject({ outcome: 'completed', halted: true });
+      expect(await fx.halt.read()).toMatchObject({ state: 'clear' });
+      expect(advance.requests.every((request) => request.halted)).toBe(true);
+      expect(attention[0]).toMatchObject({ kind: 'credit-floor-unreadable' });
+    },
+  );
+
+  it('treats a throwing balance probe as unreadable and blocks this pass', async () => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    const attention: CreditAttentionBody[] = [];
+    const creditFloor: CreditFloor = {
+      minUsd: 10,
+      readCredit: async () => {
+        throw new Error('probe failed');
+      },
+      setHalt: fx.halt,
+      recordAttentionItem: async (body) => {
+        attention.push(body);
+      },
+      attentionProjectId: async () => 'project-credit-floor',
+    };
+
+    const result = await runWithRun(fx, advance, creditFloor);
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(await fx.halt.read()).toMatchObject({ state: 'clear' });
+    expect(advance.requests.every((request) => request.halted)).toBe(true);
+    expect(attention[0]).toMatchObject({ kind: 'credit-floor-unreadable' });
+  });
+
+  it('never fails the pass when the attention notice fails', async () => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    const creditFloor: CreditFloor = {
+      minUsd: 10,
+      readCredit: async () => ({ usd: 5 }),
+      setHalt: fx.halt,
+      recordAttentionItem: async () => {
+        throw new Error('notice failed');
+      },
+      attentionProjectId: async () => 'project-credit-floor',
+    };
+
+    await expect(runWithRun(fx, advance, creditFloor)).resolves.toMatchObject({
+      outcome: 'completed',
+      halted: true,
+    });
+    expect(await fx.halt.read()).toMatchObject({ state: 'halted' });
+  });
+
+  it('fails closed without probing when the floor configuration is invalid', async () => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    const attention: CreditAttentionBody[] = [];
+    let reads = 0;
+    const creditFloor: CreditFloor = {
+      minUsd: 10,
+      readCredit: async () => {
+        reads += 1;
+        return { usd: 100 };
+      },
+      setHalt: fx.halt,
+      configError: true,
+      recordAttentionItem: async (body) => {
+        attention.push(body);
+      },
+      attentionProjectId: async () => 'project-credit-floor',
+    };
+
+    const result = await runWithRun(fx, advance, creditFloor);
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(reads).toBe(0);
+    expect(await fx.halt.read()).toMatchObject({ state: 'halted' });
+    expect(advance.requests.every((request) => request.halted)).toBe(true);
+    expect(attention[0]).toMatchObject({ kind: 'credit-floor-config-invalid' });
+    expect(attention[0]?.summary).not.toContain('10');
+  });
+
+  it('fails closed without probing when the configured floor is not positive', async () => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    const attention: CreditAttentionBody[] = [];
+    let reads = 0;
+    const creditFloor: CreditFloor = {
+      minUsd: 0,
+      readCredit: async () => {
+        reads += 1;
+        return { usd: 100 };
+      },
+      setHalt: fx.halt,
+      recordAttentionItem: async (body) => {
+        attention.push(body);
+      },
+      attentionProjectId: async () => 'project-credit-floor',
+    };
+
+    const result = await runWithRun(fx, advance, creditFloor);
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(reads).toBe(0);
+    expect(await fx.halt.read()).toMatchObject({ state: 'halted' });
+    expect(attention[0]).toMatchObject({ kind: 'credit-floor-config-invalid' });
+  });
+});

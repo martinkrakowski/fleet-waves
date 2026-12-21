@@ -170,7 +170,7 @@ function envValue(env: Readonly<Record<string, string | undefined>>, key: string
 }
 
 /** The provider credit in dollars through the key proxy; the key is added by the proxy, never read here. */
-function proxyCreditTransport(baseUrl: string): (timeoutMs: number) => Promise<unknown> {
+export function proxyCreditTransport(baseUrl: string): (timeoutMs: number) => Promise<unknown> {
   return async (timeoutMs) => {
     const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/credits`, {
       method: 'GET',
