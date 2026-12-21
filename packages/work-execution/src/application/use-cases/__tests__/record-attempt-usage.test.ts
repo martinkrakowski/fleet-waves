@@ -14,7 +14,10 @@ import type { LaneUsageLogRow } from '../../../domain/lane-usage-log.js';
 import type { SpendLedgerRow } from '../../../domain/spend-ledger.js';
 import type { CollectAttemptArtifactsRequest } from '../../ports/in/CollectAttemptArtifactsPort.in-port.js';
 import type { AttemptArtifactPort } from '../../ports/out/AttemptArtifactPort.out-port.js';
-import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
+import {
+  AttemptRevisionConflictError,
+  type AttemptRepositoryPort,
+} from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../../ports/out/ExecutionJournalPort.out-port.js';
 import type { ExecutionRunnerPort } from '../../ports/out/ExecutionRunnerPort.out-port.js';
 import type {
@@ -106,9 +109,7 @@ class SpendLedgerFake {
       | 'append'
       | 'duplicate'
       | 'refuse'
-      | 'throw'
-      | 'unknown'
-      | 'missing' = 'append',
+      | 'throw' = 'append',
   ) {}
 
   async append(row: SpendLedgerRow) {
@@ -124,11 +125,8 @@ class SpendLedgerFake {
         reason: 'store-unreadable' as const,
       };
     }
-    if (this.mode === 'unknown') {
-      return { outcome: 'unknown' as never };
-    }
-    if (this.mode === 'missing') {
-      return {} as never;
+    if (this.rows.some((stored) => stored.attemptId === row.attemptId)) {
+      return { outcome: 'duplicate' as const };
     }
     this.rows.push(row);
     return { outcome: 'appended' as const };
@@ -138,8 +136,6 @@ class SpendLedgerFake {
 const SPEND_LEDGER_GAPS = {
   refuse: 'append refused: store-unreadable',
   throw: 'append failed',
-  unknown: 'append failed',
-  missing: 'append failed',
 } as const;
 
 function usagePort(result: () => Promise<ReadUsageResult>) {
@@ -174,6 +170,36 @@ function attemptRepo(
       return [...attempts.values()];
     },
   };
+}
+
+/** A repository that refuses a write not built on the stored revision. */
+function revisionCheckingRepo(seed: AttemptRecord) {
+  const repo = attemptRepo(seed);
+  return {
+    ...repo,
+    async saveAttempt(record: AttemptRecord) {
+      const expected = (repo.attempts.get(record.id)?.revision ?? 0) + 1;
+      if (record.revision !== expected) {
+        throw new AttemptRevisionConflictError(
+          record.id,
+          expected - 1,
+          record.revision ?? 0,
+        );
+      }
+      repo.attempts.set(record.id, record);
+    },
+  };
+}
+
+function measuringUsage(): UsagePort {
+  return usagePort(async () => ({ outcome: 'read', usage: meteredUsage() }))
+    .port;
+}
+
+function throwingUsage(): UsagePort {
+  return usagePort(async () => {
+    throw new Error('usage read failed');
+  }).port;
 }
 
 function journal(): ExecutionJournalPort & {
@@ -263,6 +289,14 @@ function receipt(): CommandCompletionReceipt {
   };
 }
 
+function terminatingRunner(): ExecutionRunnerPort {
+  return {
+    async stopSession() {
+      return { outcome: 'terminated' as const, receipt: receipt() };
+    },
+  } as unknown as ExecutionRunnerPort;
+}
+
 function collectRequest(): CollectAttemptArtifactsRequest {
   return {
     attemptId: 'attempt-1',
@@ -284,6 +318,7 @@ describe('recordAttemptUsageBestEffort', () => {
     const result = await recordAttemptUsageBestEffort({
       attempt: attempt(),
       nowIso: NOW_ISO,
+      attemptRepo: attemptRepo(attempt()),
       deps: {
         usage: usage.port,
         usageLog,
@@ -292,9 +327,8 @@ describe('recordAttemptUsageBestEffort', () => {
       },
     });
 
-    expect(result.usageResult?.outcome).toBe('read');
-    expect(result.usageResult?.usage).toEqual(meteredUsage());
-    expect(result.spendLedgerGap).toBeUndefined();
+    expect(result.attempt.usage).toEqual(meteredUsage());
+    expect(result.gap).toBeUndefined();
     expect(usage.calls).toHaveLength(1);
     expect(usageLog.rows).toHaveLength(1);
     expect(usageLog.rows[0]).toMatchObject({
@@ -319,6 +353,7 @@ describe('recordAttemptUsageBestEffort', () => {
     const result = await recordAttemptUsageBestEffort({
       attempt: attempt(),
       nowIso: NOW_ISO,
+      attemptRepo: attemptRepo(attempt()),
       deps: {
         usage: usagePort(async () => ({
           outcome: 'read',
@@ -329,7 +364,7 @@ describe('recordAttemptUsageBestEffort', () => {
       },
     });
 
-    expect(result.spendLedgerGap).toBeUndefined();
+    expect(result.gap).toBeUndefined();
     expect(spendLedger.rows).toHaveLength(0);
   });
 
@@ -338,6 +373,7 @@ describe('recordAttemptUsageBestEffort', () => {
     const refusedResult = await recordAttemptUsageBestEffort({
       attempt: attempt(),
       nowIso: NOW_ISO,
+      attemptRepo: attemptRepo(attempt()),
       deps: {
         usage: usagePort(async () => ({
           outcome: 'read',
@@ -347,14 +383,15 @@ describe('recordAttemptUsageBestEffort', () => {
         isProxy: types.isProxy,
       },
     });
-    expect(refusedResult.spendLedgerGap).toBe(
-      'append refused: store-unreadable',
+    expect(refusedResult.gap).toBe(
+      'spend ledger gap: append refused: store-unreadable',
     );
 
     const thrown = new SpendLedgerFake('throw');
     const thrownResult = await recordAttemptUsageBestEffort({
       attempt: attempt(),
       nowIso: NOW_ISO,
+      attemptRepo: attemptRepo(attempt()),
       deps: {
         usage: usagePort(async () => ({
           outcome: 'read',
@@ -364,28 +401,8 @@ describe('recordAttemptUsageBestEffort', () => {
         isProxy: types.isProxy,
       },
     });
-    expect(thrownResult.spendLedgerGap).toBe('append failed');
+    expect(thrownResult.gap).toBe('spend ledger gap: append failed');
   });
-
-  it.each(['unknown', 'missing'] as const)(
-    'reports a %s spend append result as a gap without throwing',
-    async (mode) => {
-      const result = await recordAttemptUsageBestEffort({
-        attempt: attempt(),
-        nowIso: NOW_ISO,
-        deps: {
-          usage: usagePort(async () => ({
-            outcome: 'read',
-            usage: meteredUsage(),
-          })).port,
-          spendLedger: new SpendLedgerFake(mode),
-          isProxy: types.isProxy,
-        },
-      });
-
-      expect(result.spendLedgerGap).toBe('append failed');
-    },
-  );
 
   it('skips the spend row when the Proxy detector is missing', async () => {
     const usageLog = new UsageLogFake();
@@ -394,6 +411,7 @@ describe('recordAttemptUsageBestEffort', () => {
     const result = await recordAttemptUsageBestEffort({
       attempt: attempt(),
       nowIso: NOW_ISO,
+      attemptRepo: attemptRepo(attempt()),
       deps: {
         usage: usagePort(async () => ({
           outcome: 'read',
@@ -404,33 +422,107 @@ describe('recordAttemptUsageBestEffort', () => {
       },
     });
 
-    expect(result.spendLedgerGap).toBeUndefined();
+    expect(result.gap).toBeUndefined();
     expect(usageLog.rows).toHaveLength(1);
     expect(spendLedger.rows).toHaveLength(0);
   });
 
   it('falls back to unavailable usage when the read throws', async () => {
     const usageLog = new UsageLogFake();
+    const cancelled = attempt({ state: 'cancelled', outcome: 'stopped' });
 
     const result = await recordAttemptUsageBestEffort({
-      attempt: attempt(),
+      attempt: cancelled,
       nowIso: NOW_ISO,
-      deps: {
-        usage: usagePort(async () => {
-          throw new Error('usage read failed');
-        }).port,
-        usageLog,
-      },
+      attemptRepo: attemptRepo(cancelled),
+      deps: { usage: throwingUsage(), usageLog },
     });
 
-    expect(result.usageResult).toMatchObject({
-      outcome: 'unavailable',
-      usage: { source: 'unavailable', reason: 'usage read failed' },
+    expect(result.attempt.usage).toMatchObject({
+      source: 'unavailable',
+      reason: 'usage read failed',
     });
     expect(usageLog.rows[0]).toMatchObject({
       source: 'unavailable',
       model: null,
     });
+  });
+
+  it('leaves the row of an ended attempt to a later collection when nothing was measured', async () => {
+    const usageLog = new UsageLogFake();
+
+    const result = await recordAttemptUsageBestEffort({
+      attempt: attempt(),
+      nowIso: NOW_ISO,
+      attemptRepo: attemptRepo(attempt()),
+      deps: { usage: throwingUsage(), usageLog },
+    });
+
+    expect(result.attempt.usage?.source).toBe('unavailable');
+    expect(usageLog.rows).toHaveLength(0);
+  });
+
+  it('keeps the measured usage when a later read fails', async () => {
+    const measured = attempt({ usage: meteredUsage() });
+    const repo = attemptRepo(measured);
+    const spendLedger = new SpendLedgerFake();
+
+    await recordAttemptUsageBestEffort({
+      attempt: measured,
+      nowIso: NOW_ISO,
+      attemptRepo: repo,
+      deps: { usage: throwingUsage(), spendLedger, isProxy: types.isProxy },
+    });
+
+    expect(repo.attempts.get('attempt-1')?.usage).toEqual(meteredUsage());
+    expect(spendLedger.rows[0]).toMatchObject({ costUsd: 0.02 });
+  });
+
+  it('does not keep usage measured for another session', async () => {
+    const other = attempt({ usage: meteredUsage({ sessionId: 'session-0' }) });
+
+    const result = await recordAttemptUsageBestEffort({
+      attempt: other,
+      nowIso: NOW_ISO,
+      attemptRepo: attemptRepo(other),
+      deps: { usage: throwingUsage() },
+    });
+
+    expect(result.attempt.usage?.source).toBe('unavailable');
+  });
+
+  it('rebuilds the usage on the fresh record after a revision conflict', async () => {
+    const fresh = attempt({ revision: 4, stopReason: 'length' });
+    const repo = revisionCheckingRepo(fresh);
+
+    const result = await recordAttemptUsageBestEffort({
+      attempt: attempt({ revision: 3 }),
+      nowIso: NOW_ISO,
+      attemptRepo: repo,
+      deps: { usage: measuringUsage() },
+    });
+
+    expect(result.gap).toBeUndefined();
+    expect(repo.attempts.get('attempt-1')).toMatchObject({
+      revision: 5,
+      stopReason: 'length',
+      usage: meteredUsage(),
+    });
+  });
+
+  it('never writes the usage onto a record that moved to another session', async () => {
+    const fresh = attempt({ revision: 4, sessionId: 'session-2' });
+    const repo = revisionCheckingRepo(fresh);
+
+    const result = await recordAttemptUsageBestEffort({
+      attempt: attempt({ revision: 3 }),
+      nowIso: NOW_ISO,
+      attemptRepo: repo,
+      deps: { usage: measuringUsage() },
+    });
+
+    expect(result.gap).toBe('usage not saved on the attempt record');
+    expect(repo.attempts.get('attempt-1')).toEqual(fresh);
   });
 });
 
@@ -443,15 +535,10 @@ describe('terminal attempt usage recording', () => {
       outcome: 'read',
       usage: meteredUsage(),
     }));
-    const runner = {
-      async stopSession() {
-        return { outcome: 'terminated' as const, receipt: receipt() };
-      },
-    } as unknown as ExecutionRunnerPort;
     const useCase = new StopAttemptUseCase({
       attemptRepo: repo,
       journal: journal(),
-      runner,
+      runner: terminatingRunner(),
       usage: usage.port,
       usageLog,
       spendLedger,
@@ -483,7 +570,7 @@ describe('terminal attempt usage recording', () => {
     });
   });
 
-  it.each(['refuse', 'throw', 'unknown', 'missing'] as const)(
+  it.each(['refuse', 'throw'] as const)(
     'journals a %s spend-ledger gap for a stopped attempt without changing its outcome',
     async (mode) => {
       const repo = attemptRepo(attempt({ state: 'running' }));
@@ -492,15 +579,10 @@ describe('terminal attempt usage recording', () => {
         outcome: 'read',
         usage: meteredUsage(),
       }));
-      const runner = {
-        async stopSession() {
-          return { outcome: 'terminated' as const, receipt: receipt() };
-        },
-      } as unknown as ExecutionRunnerPort;
       const useCase = new StopAttemptUseCase({
         attemptRepo: repo,
         journal: actionJournal,
-        runner,
+        runner: terminatingRunner(),
         usage: usage.port,
         usageLog: new UsageLogFake(),
         spendLedger: new SpendLedgerFake(mode),
@@ -521,6 +603,99 @@ describe('terminal attempt usage recording', () => {
       );
     },
   );
+
+  it('journals the gap when a stopped attempt cannot be saved with its usage', async () => {
+    const base = attemptRepo(attempt({ state: 'running' }));
+    const repo = {
+      ...base,
+      async saveAttempt(record: AttemptRecord) {
+        if (record.usage) {
+          throw new Error('save failed');
+        }
+        await base.saveAttempt(record);
+      },
+    };
+    const actionJournal = journal();
+    const spendLedger = new SpendLedgerFake();
+    const useCase = new StopAttemptUseCase({
+      attemptRepo: repo,
+      journal: actionJournal,
+      runner: terminatingRunner(),
+      usage: measuringUsage(),
+      spendLedger,
+      isProxy: types.isProxy,
+    });
+
+    const result = await useCase.stopAttempt({
+      attemptId: 'attempt-1',
+      nowIso: NOW_ISO,
+    });
+
+    expect(result.outcome).toBe('terminated');
+    expect(spendLedger.rows).toHaveLength(1);
+    expect(actionJournal.entries.at(-1)?.detail).toBe(
+      'Session terminated and termination receipt recorded; usage not saved on the attempt record',
+    );
+  });
+
+  it('releases capacity and ends the process tree before the usage read of a stop', async () => {
+    const order: string[] = [];
+    const useCase = new StopAttemptUseCase({
+      attemptRepo: attemptRepo(attempt({ state: 'running' })),
+      journal: {
+        ...journal(),
+        async releaseCapacityReservation() {
+          order.push('release');
+          return true;
+        },
+      },
+      runner: terminatingRunner(),
+      processTreeTermination: {
+        async terminateWorktreeProcesses() {
+          order.push('process tree');
+          return { outcome: 'terminated' as const, killed: 0 };
+        },
+      },
+      usage: usagePort(async () => {
+        order.push('usage');
+        return { outcome: 'read', usage: meteredUsage() };
+      }).port,
+    });
+
+    await useCase.stopAttempt({ attemptId: 'attempt-1', nowIso: NOW_ISO });
+
+    expect(order).toEqual(['release', 'process tree', 'usage']);
+  });
+
+  it('keeps one spend row when a refused collection is retried and succeeds', async () => {
+    const repo = attemptRepo(attempt());
+    const spendLedger = new SpendLedgerFake();
+    const actionJournal = journal();
+    const deps = {
+      attemptRepo: repo,
+      journal: actionJournal,
+      usage: measuringUsage(),
+      spendLedger,
+      isProxy: types.isProxy,
+    };
+    await new CollectAttemptArtifactsUseCase({
+      ...deps,
+      artifactPort: sealRefusingArtifactPort(),
+    }).collectAttemptArtifacts(collectRequest());
+    const sealing = sealRefusingArtifactPort();
+    const retried = await new CollectAttemptArtifactsUseCase({
+      ...deps,
+      artifactPort: {
+        collectCompletedAttemptArtifacts: (request) =>
+          sealing.collectCompletedAttemptArtifacts(request),
+      } as AttemptArtifactPort,
+    }).collectAttemptArtifacts(collectRequest());
+
+    expect(retried.outcome).toBe('collected');
+    expect(repo.attempts.get('attempt-1')?.state).toBe('collected');
+    expect(spendLedger.rows).toHaveLength(1);
+    expect(actionJournal.entries.at(-1)?.detail).toBe('usage read');
+  });
 
   it('records both rows for a collection-refused attempt without changing its outcome', async () => {
     const repo = attemptRepo(attempt());
@@ -560,7 +735,7 @@ describe('terminal attempt usage recording', () => {
     });
   });
 
-  it('persists usage on a refused attempt even when the metadata save throws', async () => {
+  it('records both rows and journals the gap when a refused attempt cannot be saved', async () => {
     const seed = attempt();
     const repo = {
       ...attemptRepo(seed),
@@ -568,6 +743,7 @@ describe('terminal attempt usage recording', () => {
         throw new Error('save failed');
       },
     };
+    const actionJournal = journal();
     const usageLog = new UsageLogFake();
     const spendLedger = new SpendLedgerFake();
     const usage = usagePort(async () => ({
@@ -576,7 +752,7 @@ describe('terminal attempt usage recording', () => {
     }));
     const useCase = new CollectAttemptArtifactsUseCase({
       attemptRepo: repo,
-      journal: journal(),
+      journal: actionJournal,
       artifactPort: refusingArtifactPort(),
       usage: usage.port,
       usageLog,
@@ -592,9 +768,12 @@ describe('terminal attempt usage recording', () => {
     });
     expect(usageLog.rows).toHaveLength(1);
     expect(spendLedger.rows).toHaveLength(1);
+    expect(actionJournal.entries.map((entry) => entry.detail)).toEqual([
+      'usage not saved on the attempt record',
+    ]);
   });
 
-  it.each(['refuse', 'throw', 'unknown', 'missing'] as const)(
+  it.each(['refuse', 'throw'] as const)(
     'journals a %s spend-ledger gap for a collection-refused attempt without changing its outcome',
     async (mode) => {
       const repo = attemptRepo(attempt());

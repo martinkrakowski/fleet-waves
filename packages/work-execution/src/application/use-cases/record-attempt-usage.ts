@@ -1,11 +1,9 @@
 /**
- * Best-effort usage recording for one terminal attempt.
+ * Best-effort usage recording for one attempt whose session is over.
  *
- * The helper reads the attempt's usage when a usage port is wired, attaches it
- * to the attempt facts used by the row builders, and appends the lane usage
- * and spend ledger rows. Every external operation is guarded: a read or append
- * failure is evidence for the caller, never a failure of the stop or collect
- * operation that asked for the recording.
+ * Every external operation is guarded: a failed read, save or append is named
+ * for the caller's journal entry and never fails the stop or collect operation
+ * that asked for the recording.
  */
 
 import type { IsProxy } from '@fleet/shared';
@@ -16,6 +14,11 @@ import type {
 } from '../../domain/execution-records.js';
 import { buildLaneUsageLogRow } from '../../domain/lane-usage-log.js';
 import { buildSpendLedgerRow } from '../../domain/spend-ledger.js';
+import {
+  AttemptRevisionConflictError,
+  nextAttemptRevision,
+  type AttemptRepositoryPort,
+} from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { LaneUsageLogPort } from '../ports/out/LaneUsageLogPort.out-port.js';
 import type { SpendLedgerPort } from '../ports/out/SpendLedgerPort.out-port.js';
 import type {
@@ -31,21 +34,10 @@ export interface AttemptUsageRecordingDeps {
   readonly isProxy?: IsProxy;
 }
 
-/** The usage read and the spend-ledger gap found while recording an attempt. */
-export interface AttemptUsageRecordingResult {
-  readonly usageResult: ReadUsageResult | undefined;
-  readonly spendLedgerGap: string | undefined;
-}
-
-/**
- * The unavailable usage record stored when the usage read itself fails. The
- * port contract already returns `unavailable` for business failures; this is
- * the defensive fallback for a throwing or malformed read.
- */
+/** The unavailable usage record stored when the usage read itself throws. */
 function unavailableUsage(
   attempt: AttemptRecord,
   nowIso: string,
-  reason: string,
 ): AttemptUsageRecord {
   return {
     source: 'unavailable',
@@ -62,28 +54,26 @@ function unavailableUsage(
     costUsd: null,
     model: null,
     agent: null,
-    reason,
+    reason: 'usage read failed',
   };
 }
 
-/** Whether a port answer has the usage result shape this helper can record. */
-function isReadUsageResult(value: unknown): value is ReadUsageResult {
-  if (typeof value !== 'object' || value === null) {
-    return false;
-  }
-  const candidate = value as {
-    readonly outcome?: unknown;
-    readonly usage?: unknown;
-  };
-  return (
-    (candidate.outcome === 'read' || candidate.outcome === 'unavailable') &&
-    typeof candidate.usage === 'object' &&
-    candidate.usage !== null
-  );
+/** The usage already measured for the attempt's own session, if any. */
+function measuredUsageOf(attempt: AttemptRecord): AttemptUsageRecord | null {
+  const usage = attempt.usage ?? null;
+  return usage !== null &&
+    usage.source !== 'unavailable' &&
+    usage.sessionId === attempt.sessionId
+    ? usage
+    : null;
 }
 
-/** Read usage without ever throwing. A missing port leaves usage unmeasured. */
-async function readUsageBestEffort(
+/**
+ * Read the attempt's usage without ever throwing; `undefined` when no usage
+ * port is wired. A failed read never replaces a measurement the record already
+ * holds for the same session.
+ */
+export async function readAttemptUsageBestEffort(
   attempt: AttemptRecord,
   nowIso: string,
   usage: UsagePort | undefined,
@@ -91,18 +81,16 @@ async function readUsageBestEffort(
   if (!usage) {
     return undefined;
   }
+  let result: ReadUsageResult;
   try {
-    const result = await usage.readUsage({ attempt });
-    if (isReadUsageResult(result)) {
-      return result;
-    }
+    result = await usage.readUsage({ attempt });
   } catch {
-    // The unavailable fallback below records the failed read.
+    result = { outcome: 'unavailable', usage: unavailableUsage(attempt, nowIso) };
   }
-  return {
-    outcome: 'unavailable',
-    usage: unavailableUsage(attempt, nowIso, 'usage read failed'),
-  };
+  const measured = measuredUsageOf(attempt);
+  return result.outcome === 'unavailable' && measured !== null
+    ? { outcome: 'read', usage: measured }
+    : result;
 }
 
 /** Append one lane usage row. A refusal or throw is deliberately silent. */
@@ -124,17 +112,11 @@ async function appendUsageLogBestEffort(
   }
 }
 
-/**
- * Append one spend ledger row and name any gap. A duplicate means the attempt
- * was already recorded, so it is not a gap. Only the two declared successful
- * outcomes count as success; a malformed or unexpected adapter answer is a
- * gap because the row's persistence was not established.
- */
+/** Append one spend ledger row and name any gap; a duplicate is not a gap. */
 async function appendSpendLedgerBestEffort(
   attempt: AttemptRecord,
   nowIso: string,
-  spendLedger: AttemptUsageRecordingDeps['spendLedger'],
-  isProxy: IsProxy | undefined,
+  { spendLedger, isProxy }: AttemptUsageRecordingDeps,
 ): Promise<string | undefined> {
   if (
     typeof spendLedger?.append !== 'function' ||
@@ -147,58 +129,113 @@ async function appendSpendLedgerBestEffort(
     if (row === null) {
       return undefined;
     }
-    const result: unknown = await spendLedger.append(row);
-    if (typeof result !== 'object' || result === null) {
-      return 'append failed';
-    }
-    const answer = result as {
-      readonly outcome?: unknown;
-      readonly reason?: unknown;
-    };
-    if (answer.outcome === 'appended' || answer.outcome === 'duplicate') {
-      return undefined;
-    }
-    if (answer.outcome === 'refused' && typeof answer.reason === 'string') {
-      return `append refused: ${answer.reason}`;
-    }
-    return 'append failed';
+    const result = await spendLedger.append(row);
+    return result.outcome === 'refused'
+      ? `spend ledger gap: append refused: ${result.reason}`
+      : undefined;
   } catch {
-    return 'append failed';
+    return 'spend ledger gap: append failed';
   }
 }
 
 /**
- * Read and record one attempt's usage on a best-effort basis.
- *
- * The returned usage result lets the caller attach the same measurement to the
- * attempt it saves. The returned spend-ledger gap is undefined when the row
- * was appended, already present as a duplicate, not buildable, or not wired.
+ * Append the usage log and spend ledger rows of one attempt record. Returns
+ * the journal text of a spend-ledger gap, or `undefined` when there is none.
+ */
+export async function appendAttemptUsageRowsBestEffort(
+  attempt: AttemptRecord,
+  nowIso: string,
+  deps: AttemptUsageRecordingDeps,
+): Promise<string | undefined> {
+  await appendUsageLogBestEffort(attempt, nowIso, deps.usageLog);
+  return appendSpendLedgerBestEffort(attempt, nowIso, deps);
+}
+
+/**
+ * Save usage as a metadata-only revision. After a revision conflict the fresh
+ * record is re-read once and the usage rebuilt on it, unless it belongs to
+ * another session or already holds a measurement. `null` when nothing holds it.
+ */
+async function saveAttemptUsage(
+  attempt: AttemptRecord,
+  usage: AttemptUsageRecord,
+  nowIso: string,
+  attemptRepo: AttemptRepositoryPort,
+): Promise<AttemptRecord | null> {
+  const save = async (base: AttemptRecord): Promise<AttemptRecord> => {
+    const recorded: AttemptRecord = {
+      ...base,
+      revision: nextAttemptRevision(base),
+      usage,
+      updatedAtIso: nowIso,
+    };
+    await attemptRepo.saveAttempt(recorded);
+    return recorded;
+  };
+  try {
+    return await save(attempt);
+  } catch (error) {
+    if (!(error instanceof AttemptRevisionConflictError)) {
+      return null;
+    }
+  }
+  try {
+    const fresh = await attemptRepo.findAttemptById(attempt.id);
+    if (fresh?.sessionId !== attempt.sessionId) {
+      return null;
+    }
+    return measuredUsageOf(fresh) === null ? await save(fresh) : fresh;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read one stopped or collection-refused attempt's usage, save it on the
+ * attempt record (the per-lane cost ceiling sums those records) and append its
+ * rows. Never throws. Returns the attempt as recorded, and the journal text of
+ * whatever could not be recorded.
  */
 export async function recordAttemptUsageBestEffort({
   attempt,
   nowIso,
+  attemptRepo,
   deps,
 }: {
   readonly attempt: AttemptRecord;
   readonly nowIso: string;
+  readonly attemptRepo: AttemptRepositoryPort;
   readonly deps: AttemptUsageRecordingDeps;
-}): Promise<AttemptUsageRecordingResult> {
-  const usageResult = await readUsageBestEffort(attempt, nowIso, deps.usage);
-  let recorded = attempt;
-  try {
-    recorded =
-      usageResult === undefined
-        ? attempt
-        : { ...attempt, usage: usageResult.usage };
-  } catch {
-    return { usageResult, spendLedgerGap: 'append failed' };
+}): Promise<{
+  readonly attempt: AttemptRecord;
+  readonly gap: string | undefined;
+}> {
+  if (!attempt.sessionId) {
+    return { attempt, gap: undefined };
   }
-  await appendUsageLogBestEffort(recorded, nowIso, deps.usageLog);
-  const spendLedgerGap = await appendSpendLedgerBestEffort(
-    recorded,
-    nowIso,
-    deps.spendLedger,
-    deps.isProxy,
-  );
-  return { usageResult, spendLedgerGap };
+  const read = await readAttemptUsageBestEffort(attempt, nowIso, deps.usage);
+  if (read === undefined) {
+    return {
+      attempt,
+      gap: await appendAttemptUsageRowsBestEffort(attempt, nowIso, deps),
+    };
+  }
+  const saved = await saveAttemptUsage(attempt, read.usage, nowIso, attemptRepo);
+  const saveGap =
+    saved === null ? 'usage not saved on the attempt record' : undefined;
+  // An ended attempt can still be collected later. Its one row per attempt is
+  // left for that collection when nothing was measured now.
+  const rowGap =
+    attempt.state === 'ended' && read.outcome === 'unavailable'
+      ? undefined
+      : await appendAttemptUsageRowsBestEffort(
+          { ...attempt, usage: read.usage },
+          nowIso,
+          deps,
+        );
+  const gaps = [rowGap, saveGap].filter((gap) => gap !== undefined);
+  return {
+    attempt: saved ?? attempt,
+    gap: gaps.length > 0 ? gaps.join('; ') : undefined,
+  };
 }

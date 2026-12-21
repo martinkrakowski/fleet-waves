@@ -164,79 +164,6 @@ function isSessionLessRefused(record: AttemptRecord): boolean {
 export class StopAttemptUseCase implements StopAttemptPort {
   constructor(private readonly deps?: StopAttemptDependencies) {}
 
-  /**
-   * Record usage after a session-backed attempt was saved as stopped.
-   *
-   * The measurement is written back to the cancelled attempt as a
-   * metadata-only update so the per-lane cost ceiling sees the same spend as
-   * the usage and ledger rows. That update is best effort: a failed read,
-   * save, or append never changes the stop outcome.
-   */
-  private async recordStoppedAttemptUsage(
-    attempt: AttemptRecord,
-    nowIso: string,
-  ): Promise<{
-    readonly attempt: AttemptRecord;
-    readonly spendLedgerGap: string | undefined;
-  }> {
-    if (!attempt.sessionId || attempt.state !== 'cancelled' || attempt.outcome !== 'stopped') {
-      return { attempt, spendLedgerGap: undefined };
-    }
-    let recording: Awaited<ReturnType<typeof recordAttemptUsageBestEffort>>;
-    try {
-      recording = await recordAttemptUsageBestEffort({
-        attempt,
-        nowIso,
-        deps: {
-          usage: this.deps?.usage,
-          usageLog: this.deps?.usageLog,
-          spendLedger: this.deps?.spendLedger,
-          isProxy: this.deps?.isProxy,
-        },
-      });
-    } catch {
-      // Usage recording never changes the stop outcome.
-      return { attempt, spendLedgerGap: undefined };
-    }
-    let recordedAttempt = attempt;
-    if (recording.usageResult !== undefined) {
-      try {
-        recordedAttempt = await this.saveStoppedAttemptUsage(
-          attempt,
-          recording.usageResult.usage,
-          nowIso,
-        );
-      } catch {
-        // A concurrent metadata write never changes the stop outcome.
-      }
-    }
-    return {
-      attempt: recordedAttempt,
-      spendLedgerGap: recording.spendLedgerGap,
-    };
-  }
-
-  /**
-   * Save the measured usage on the cancelled attempt. This is a metadata-only
-   * revision: the dispatch identity and all lifecycle facts stay unchanged.
-   * A concurrent writer may already have advanced the attempt, in which case
-   * the measurement is not forced over that newer record.
-   */
-  private async saveStoppedAttemptUsage(
-    attempt: AttemptRecord,
-    usage: NonNullable<AttemptRecord['usage']>,
-    nowIso: string,
-  ): Promise<AttemptRecord> {
-    const recorded: AttemptRecord = {
-      ...attempt,
-      revision: nextAttemptRevision(attempt),
-      usage,
-      updatedAtIso: nowIso,
-    };
-    await this.deps!.attemptRepo.saveAttempt(recorded);
-    return recorded;
-  }
-
   async stopAttempt(request: StopAttemptRequest): Promise<StopAttemptResult> {
     if (!this.deps) {
       throw new Error('Not implemented: StopAttemptUseCase');
@@ -424,9 +351,6 @@ export class StopAttemptUseCase implements StopAttemptPort {
         stopResult.receipt,
         nowIso,
       );
-      const usageRecording = await this.recordStoppedAttemptUsage(cancelled, nowIso);
-      const recordedCancelled = usageRecording.attempt;
-      const spendLedgerGap = usageRecording.spendLedgerGap;
       // Capacity release and the completion entry run after a terminated
       // stop whether the save went in on the first try, went in on the
       // rebuilt record, or was skipped as already terminal. The one exception:
@@ -447,6 +371,17 @@ export class StopAttemptUseCase implements StopAttemptPort {
           nowIso,
         );
       }
+      // After the release and the process-tree end, so a slow usage read never
+      // holds either. A record this stop did not cancel is left alone.
+      const { attempt: recorded, gap } =
+        cancelled.state === 'cancelled'
+          ? await recordAttemptUsageBestEffort({
+              attempt: cancelled,
+              nowIso,
+              attemptRepo: deps.attemptRepo,
+              deps,
+            })
+          : { attempt: cancelled, gap: undefined };
       await appendJournalEntry(deps.journal, {
         attemptId: attempt.id,
         workOrderId: attempt.workOrderId,
@@ -457,11 +392,11 @@ export class StopAttemptUseCase implements StopAttemptPort {
         sessionId: attempt.sessionId,
         detail:
           'Session terminated and termination receipt recorded' +
-          (spendLedgerGap !== undefined ? `; spend ledger gap: ${spendLedgerGap}` : ''),
+          (gap !== undefined ? `; ${gap}` : ''),
       });
       return {
         outcome: 'terminated',
-        attempt: recordedCancelled,
+        attempt: recorded,
         receipt: stopResult.receipt,
         capacityReleased,
         ...(reason !== undefined ? { reason } : {}),
