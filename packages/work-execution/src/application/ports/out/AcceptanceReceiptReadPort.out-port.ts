@@ -6,6 +6,11 @@
  * port ONLY as the branded `TelemetryHashInput`; every other record field
  * stays inside the evidence context. Failure is a value: an unreadable store
  * is `unavailable`, never a throw and never a partial result.
+ *
+ * Both lists are in the order the evidence store recorded the receipts (the
+ * assessment's append order) and are never re-sorted: a reader of these lists
+ * that wants the latest receipt takes the last one listed, never the greatest
+ * `completedAtIso`.
  */
 
 import type { TelemetryHashInput } from '../../../domain/run-telemetry-ids.js';
