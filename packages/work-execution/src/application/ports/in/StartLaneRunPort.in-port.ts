@@ -48,7 +48,10 @@ export type StartLaneRunResult =
   | {
       readonly outcome: 'refused';
       readonly reason: StartLaneRunRefusal;
-      /** Set with `no-project-host`: names the project and `hosts.<name>.runner.projects`. */
+      /**
+       * Set with `no-project-host`: names the project and `hosts.<name>.runner.projects`. Set with
+       * `no-seat-plan` when the brief names another plan than the saved attempt froze.
+       */
       readonly detail?: string;
     }
   | {
@@ -91,6 +94,8 @@ export type StartLaneRunRefusal =
   | 'reserve-refused'
   | 'base-branch-missing'
   | 'unsupported-base-branch'
+  /** The saved attempt of these ids could not be read; nothing was written, retry with the same ids. */
+  | 'attempt-unreadable'
   | 'halted';
 
 export interface AbandonStartRequest {
