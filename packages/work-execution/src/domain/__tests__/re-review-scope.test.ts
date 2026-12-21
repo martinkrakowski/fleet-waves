@@ -141,3 +141,54 @@ describe('resolved verdicts with a non-string path', () => {
     expect(resolvedPriorIdsOf([verdict], [{ findingId: 'p-1', filePath: null }]).has('p-1')).toBe(false);
   });
 });
+
+describe('findings reported again as [unresolved]', () => {
+  const base = { prior: PRIOR, fixFiles: ['src/fix.ts'], trackedPaths: TRACKED };
+
+  it.each(['blocker', 'major'] as const)('a still-open %s blocks and its id stays unresolved', (severity) => {
+    const result = partitionReReview({ ...base, findings: [f(severity, '[unresolved] p-1 the check is missing', 'src/a.ts')] });
+    expect(result.blocking).toHaveLength(1);
+    expect(result.followUps).toHaveLength(0);
+    expect(result.unresolvedPriorIds).toEqual(['p-1']);
+  });
+
+  it.each(['[unresolved] p-1 still open', '[unresolved] p-1: still open'])('%s blocks although it cites an untouched file', (summary) => {
+    const result = partitionReReview({ ...base, findings: [f('major', summary, 'src/other.ts')] });
+    expect(result.blocking).toHaveLength(1);
+    expect(result.followUps).toHaveLength(0);
+  });
+
+  it.each(['[unresolved] p-9 x', '[unresolved] __proto__ x', '[unresolved]', 'see [unresolved] p-1'])(
+    'the summary %s names no prior id, so an untouched file is still a follow-up',
+    (summary) => {
+      const result = partitionReReview({ ...base, findings: [f('major', summary, 'src/other.ts')] });
+      expect(result.followUps).toHaveLength(1);
+      expect(result.unresolvedPriorIds).toEqual(['p-1']);
+    },
+  );
+
+  it.each(['minor', 'nit'] as const)('a repeat downgraded to %s neither blocks nor clears the id', (severity) => {
+    const result = partitionReReview({ ...base, findings: [f(severity, '[unresolved] p-1 x', 'src/a.ts')] });
+    expect(result.blocking).toHaveLength(0);
+    expect(result.unresolvedPriorIds).toEqual(['p-1']);
+  });
+
+  it.each([0, 1])('contradictory verdicts on one id leave it open (order %i)', (order) => {
+    const findings = [f('nit', '[resolved] p-1', 'src/a.ts'), f('nit', '[unresolved] p-1 x', 'src/a.ts')];
+    const result = partitionReReview({ ...base, findings: order === 0 ? findings : findings.reverse() });
+    expect(result.unresolvedPriorIds).toEqual(['p-1']);
+  });
+
+  it('a repeat that holds a second id in the open list needs both ids resolved, and never passes on one', () => {
+    const prior = [...PRIOR, { findingId: 'q-1', filePath: 'src/a.ts' }];
+    const first = f('nit', '[resolved] p-1', 'src/a.ts');
+    const second = f('nit', '[resolved] q-1', 'src/a.ts');
+    expect(partitionReReview({ ...base, prior, findings: [first] }).unresolvedPriorIds).toEqual(['q-1']);
+    expect(partitionReReview({ ...base, prior, findings: [second] }).unresolvedPriorIds).toEqual(['p-1']);
+    expect(partitionReReview({ ...base, prior, findings: [first, second] }).unresolvedPriorIds).toEqual([]);
+    // Reported once under the first id: it blocks, so the receipt fails with a finding to act on.
+    const open = partitionReReview({ ...base, prior, findings: [f('blocker', '[unresolved] p-1 x', 'src/a.ts')] });
+    expect(open.blocking).toHaveLength(1);
+    expect(open.unresolvedPriorIds).toEqual(['p-1', 'q-1']);
+  });
+});

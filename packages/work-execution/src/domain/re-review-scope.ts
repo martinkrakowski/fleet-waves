@@ -6,7 +6,10 @@
  * The reviewer answers each previous-round finding with a per-ID verdict: a
  * `minor`/`nit` finding whose summary starts `[resolved] <findingId>`. Then:
  *
- * - every prior finding id WITHOUT an explicit resolved verdict is unresolved;
+ * - every prior finding id WITHOUT an explicit resolved verdict is unresolved,
+ *   and an `[unresolved] <findingId>` finding overrides a resolved verdict on it;
+ * - a returned blocking finding that starts `[unresolved] <prior id>` is that
+ *   prior finding, so it blocks whatever file it cites;
  * - a returned blocking finding is in scope (blocking) when it is a blocker,
  *   has no file, names a file of any prior finding, or names a file the fix
  *   diff touched (the fix files come from git, not from the reviewer);
@@ -19,6 +22,13 @@
 import { normalisedRepoPathOf } from './review-finding-scope.js';
 
 const RESOLVED_PATTERN = /^\s{0,3}\[resolved\]\s+(\S{1,200})/i;
+const UNRESOLVED_PATTERN = /^\s{0,3}\[unresolved\]\s+(\S{1,200})/i;
+
+/** The id an `[unresolved] <id>` summary names (without trailing punctuation), or null. */
+function unresolvedIdOf(finding: ReReviewScopedFinding): string | null {
+  const match = typeof finding.summary === 'string' ? UNRESOLVED_PATTERN.exec(finding.summary) : null;
+  return match === null ? null : match[1]!.replace(/[:;,.]{1,3}$/, '');
+}
 
 export interface ReReviewScopedFinding {
   readonly findingId?: string;
@@ -35,7 +45,7 @@ export interface ReReviewPriorRef {
 export interface ReReviewPartition<T extends ReReviewScopedFinding> {
   /** Blocking-severity findings that still fail the verdict. */
   readonly blocking: readonly T[];
-  /** Majors outside every prior file and fix-diff file: follow-ups, never failing. */
+  /** Majors outside every prior file and fix-diff file that repeat no prior id: follow-ups, never failing. */
   readonly followUps: readonly T[];
   /** Prior finding ids with no explicit resolved verdict. */
   readonly unresolvedPriorIds: readonly string[];
@@ -63,7 +73,7 @@ function pathKeyOf(raw: unknown, worktreePath: string | null): string | null | t
   return normalisedRepoPathOf(raw, worktreePath) ?? UNRESOLVABLE;
 }
 
-/** The prior ids the reviewer explicitly marked resolved (minor/nit findings only). */
+/** The prior ids the reviewer explicitly marked resolved (minor/nit findings only) and nowhere marked unresolved. */
 export function resolvedPriorIdsOf(
   findings: readonly ReReviewScopedFinding[],
   prior: readonly ReReviewPriorRef[] | null = null,
@@ -92,6 +102,13 @@ export function resolvedPriorIdsOf(
       }
     }
     ids.add(id);
+  }
+  // Contradictory verdicts on one id leave it open.
+  for (const finding of findings) {
+    const id = unresolvedIdOf(finding);
+    if (id !== null) {
+      ids.delete(id);
+    }
   }
   return ids;
 }
@@ -128,6 +145,7 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
     }
   }
   const tracked = input.trackedPaths === null ? null : new Set(input.trackedPaths);
+  const priorIds = new Set(input.prior.map((ref) => ref.findingId));
   const blocking: T[] = [];
   const followUps: T[] = [];
   for (const finding of input.findings) {
@@ -135,8 +153,10 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
       continue;
     }
     const file = typeof finding.filePath === 'string' ? findingPathOf(finding.filePath, worktreePath) : null;
+    const repeatedId = unresolvedIdOf(finding);
+    const repeatsPrior = repeatedId !== null && priorIds.has(repeatedId);
     // An unrecognised spelling yields null: in scope, so it blocks.
-    if (finding.severity === 'major' && file !== null && tracked !== null && tracked.has(file) && !protectedFiles.has(file)) {
+    if (finding.severity === 'major' && !repeatsPrior && file !== null && tracked !== null && tracked.has(file) && !protectedFiles.has(file)) {
       followUps.push(finding);
     } else {
       blocking.push(finding);
