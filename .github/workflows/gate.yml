@@ -100,21 +100,6 @@ jobs:
         run: node --test scripts/__tests__/test-groups.test.mjs && node scripts/test-groups.mjs check
       - name: yarn build
         run: yarn build
-      # Throwaway: how long handing the build over as an artifact would take.
-      - name: probe pack
-        run: tar czf /tmp/dist.tgz packages/*/dist apps/*/dist && ls -l /tmp/dist.tgz
-      - uses: actions/upload-artifact@v4
-        with:
-          name: probe-dist
-          path: /tmp/dist.tgz
-          compression-level: 0
-          retention-days: 1
-      - uses: actions/download-artifact@v4
-        with:
-          name: probe-dist
-          path: /tmp/probe
-      - name: probe unpack
-        run: tar xzf /tmp/probe/dist.tgz
       - name: yarn typecheck
         run: yarn typecheck
       - name: yarn lint
