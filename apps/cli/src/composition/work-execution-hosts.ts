@@ -975,7 +975,6 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
         (options?.env ?? process.env).FLEET_GH_CONFIG_PREMERGE?.trim() || undefined,
       mergeGhConfigDir:
         (options?.env ?? process.env).FLEET_GH_CONFIG_MERGE?.trim() || undefined,
-      mergeTrainTitleCode: (options?.env ?? process.env).FLEET_TRAIN_TITLE_CODE === '1',
     },
   );
 
