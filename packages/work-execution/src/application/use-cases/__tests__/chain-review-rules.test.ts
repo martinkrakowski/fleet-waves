@@ -330,12 +330,14 @@ describe('aggregateLinkReceipts', () => {
     expect(Object.isFrozen(aggregated)).toBe(true);
   });
 
-  it('picks the latest pre-merge receipt and ignores receipts of other kinds', () => {
+  it('picks the pre-merge receipt listed last, whatever the completion times, and ignores receipts of other kinds', () => {
     const older = receipt({ result: 'fail', completedAtIso: '2026-11-06T08:00:00.000Z' });
     const newer = receipt({ result: 'pass', completedAtIso: '2026-11-06T09:30:00.000Z' });
     const other = receipt({ kind: 'code-review', result: 'fail', completedAtIso: '2026-11-06T10:00:00.000Z' });
-    const aggregated = aggregateLinkReceipts([link({ receipts: [newer, older, other] })]);
-    expect(aggregated.ok && aggregated.links[0].result).toBe('pass');
+    const olderListedLast = aggregateLinkReceipts([link({ receipts: [newer, older, other] })]);
+    expect(olderListedLast.ok && olderListedLast.links[0].result).toBe('fail');
+    const newerListedLast = aggregateLinkReceipts([link({ receipts: [older, newer, other] })]);
+    expect(newerListedLast.ok && newerListedLast.links[0].result).toBe('pass');
   });
 
   it('a link with no receipt, or only receipts of another kind, is never a pass', () => {
@@ -364,5 +366,59 @@ describe('aggregateLinkReceipts', () => {
     }
     const tooMany = Array.from({ length: CHAIN_REVIEW_MAX_LINKS + 1 }, () => link());
     expect(aggregateLinkReceipts(tooMany).ok).toBe(false);
+  });
+
+  describe('recording order: latest is the last listed', () => {
+    const forwardDated = '2099-01-01T00:00:00.000Z';
+    const backDated = '2001-01-01T00:00:00.000Z';
+
+    it('aggregates to a fail when a forward-dated pass is followed by a fail', () => {
+      const aggregated = aggregateLinkReceipts([
+        link({ receipts: [receipt({ result: 'pass', completedAtIso: forwardDated }), receipt({ result: 'fail', completedAtIso: NOW })] }),
+      ]);
+      expect(aggregated).toMatchObject({ ok: true, links: [{ result: 'fail', completedAtIso: NOW }] });
+    });
+
+    it('aggregates to a pass when a forward-dated fail is followed by a pass', () => {
+      const aggregated = aggregateLinkReceipts([
+        link({ receipts: [receipt({ result: 'fail', completedAtIso: forwardDated }), receipt({ result: 'pass', completedAtIso: NOW })] }),
+      ]);
+      expect(aggregated).toMatchObject({ ok: true, links: [{ result: 'pass', completedAtIso: NOW }] });
+    });
+
+    it('aggregates to a fail when a back-dated fail is recorded after a pass', () => {
+      const aggregated = aggregateLinkReceipts([
+        link({ receipts: [receipt({ result: 'pass', completedAtIso: NOW }), receipt({ result: 'fail', completedAtIso: backDated })] }),
+      ]);
+      expect(aggregated).toMatchObject({ ok: true, links: [{ result: 'fail', completedAtIso: backDated }] });
+    });
+
+    it('follows recording order when the completion times are equal, in both orders', () => {
+      const passThenFail = aggregateLinkReceipts([
+        link({ receipts: [receipt({ result: 'pass', completedAtIso: NOW }), receipt({ result: 'fail', completedAtIso: NOW })] }),
+      ]);
+      const failThenPass = aggregateLinkReceipts([
+        link({ receipts: [receipt({ result: 'fail', completedAtIso: NOW }), receipt({ result: 'pass', completedAtIso: NOW })] }),
+      ]);
+      expect(passThenFail).toMatchObject({ ok: true, links: [{ result: 'fail' }] });
+      expect(failThenPass).toMatchObject({ ok: true, links: [{ result: 'pass' }] });
+    });
+
+    it('aggregates to a fail when a fail with an unparseable completion time is recorded after a pass', () => {
+      const aggregated = aggregateLinkReceipts([
+        link({ receipts: [receipt({ result: 'pass', completedAtIso: NOW }), receipt({ result: 'fail', completedAtIso: 'not-a-time' })] }),
+      ]);
+      expect(aggregated).toMatchObject({ ok: true, links: [{ result: 'fail' }] });
+    });
+
+    it.each([['missing', undefined], ['null', null], ['numeric', 4102444800000]] as const)(
+      'is verdict-unknown, never the earlier pass, when the last receipt has a %s completion time',
+      (_label, value) => {
+        const aggregated = aggregateLinkReceipts([
+          link({ receipts: [receipt({ result: 'pass', completedAtIso: NOW }), receipt({ result: 'pass', completedAtIso: value })] }),
+        ]);
+        expect(aggregated).toEqual({ ok: false, reason: 'verdict-unknown' });
+      },
+    );
   });
 });
