@@ -384,6 +384,11 @@ function drawSeatPlan(
  * Which plan a start uses. A saved attempt's frozen plan is the only plan its retry may use: a brief
  * without a plan takes it, and a brief that names a different one is refused. The installation is drawn
  * from only while no attempt is saved; until then nothing names a plan, and a retry places its brief anew.
+ *
+ * A saved attempt without a plan, or without a seat of that plan, is refused whatever the brief names: the
+ * retry never writes either onto a saved attempt, so brief and record would differ. Every start saves both,
+ * so such a record is not one a start can continue: `abandonStart` releases what it holds, and a start
+ * with new ids replaces it.
  */
 function planStart(
   request: StartLaneRunRequest,
@@ -396,8 +401,15 @@ function planStart(
   });
   const planFromBrief = request.brief.seatPlan !== undefined;
   const frozen = attempt?.seatPlan ?? null;
-  if (frozen !== null && !SeatPlan.create(frozen).success) {
+  if (attempt !== null && frozen === null) {
+    return refused('no-seat-plan', 'the saved attempt has no seat plan; abandon this start and start again with new ids');
+  }
+  const frozenPlan = frozen === null ? undefined : SeatPlan.create(frozen).value;
+  if (frozen !== null && frozenPlan === undefined) {
     return refused('attempt-unreadable');
+  }
+  if (frozenPlan !== undefined && recordedSeatIndexOf(attempt, frozenPlan.getSeats('first-pass')) === undefined) {
+    return refused('no-seat-plan', 'the saved attempt names no seat of its plan; abandon this start and start again with new ids');
   }
   if (planFromBrief) {
     const named = seatPlanOf(request);
@@ -409,8 +421,7 @@ function planStart(
     }
     return { ok: true, value: { request, planFromBrief } };
   }
-  // A saved attempt without a plan is never given one: its record could not follow the draw.
-  const plan = attempt === null ? drawSeatPlan(request, seatCatalog) : frozen;
+  const plan = frozen ?? drawSeatPlan(request, seatCatalog);
   if (plan === null) {
     return refused('no-seat-plan');
   }
@@ -571,7 +582,7 @@ function recordedSeatIndexOf(
     recordedSelection !== null &&
     recordedSelection.role === 'first-pass' &&
     Number.isInteger(recordedSelection.seatIndex) &&
-    firstPassSeats[recordedSelection.seatIndex] !== undefined
+    firstPassSeats[recordedSelection.seatIndex]?.id === recordedSelection.seatId
     ? recordedSelection.seatIndex
     : undefined;
 }

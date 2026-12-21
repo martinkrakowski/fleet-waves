@@ -50,7 +50,8 @@ export type StartLaneRunResult =
       readonly reason: StartLaneRunRefusal;
       /**
        * Set with `no-project-host`: names the project and `hosts.<name>.runner.projects`. Set with
-       * `no-seat-plan` when the brief names another plan than the saved attempt froze.
+       * `no-seat-plan` when the brief names another plan than the saved attempt froze, or that attempt
+       * has no plan or no seat of it (abandon the start, then start with new ids).
        */
       readonly detail?: string;
     }

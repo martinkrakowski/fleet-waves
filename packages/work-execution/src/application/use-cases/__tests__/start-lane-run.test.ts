@@ -3232,16 +3232,34 @@ describe('the conductor draws the seat plan from the installation (SEATDRAW-1)',
     expect(harness.briefCalls.at(-1)?.seatPlan).toEqual(saved.seatPlan);
   });
 
-  it('a saved attempt with no plan, or one that is not a plan, is never given a drawn one', async () => {
-    for (const [seatPlan, reason] of [[null, 'no-seat-plan'], [{ version: 9 }, 'attempt-unreadable']] as const) {
-      const { harness, request, saved, reads } = await stoppedAfterAttempt(noPlanBrief('wo-planless'));
-      vi.spyOn(harness.attemptRepoStore, 'findAttemptById').mockResolvedValue({ ...saved, seatPlan } as unknown as AttemptRecord);
-      const steps = harness.stepLog.length;
-      const before = reads.count;
-      expect(await harness.useCase.startLaneRun(request)).toEqual({ outcome: 'refused', reason });
-      expect(harness.stepLog).toHaveLength(steps);
-      expect(reads.count).toBe(before);
+  const NO_PLAN = 'the saved attempt has no seat plan; abandon this start and start again with new ids';
+  const NO_SEAT = 'the saved attempt names no seat of its plan; abandon this start and start again with new ids';
+  it.each([
+    ['a null plan', { seatPlan: null }, { reason: 'no-seat-plan', detail: NO_PLAN }],
+    ['an absent plan', { seatPlan: undefined }, { reason: 'no-seat-plan', detail: NO_PLAN }],
+    ['a value that is no plan', { seatPlan: { version: 9 } }, { reason: 'attempt-unreadable' }],
+    ['no selection', { seatSelection: null }, { reason: 'no-seat-plan', detail: NO_SEAT }],
+    ['a selection of a seat outside its plan', { seatSelection: { role: 'first-pass', seatIndex: 0, seatId: 'seat-gone', model: 'm', tool: 'opencode', variant: null, agent: null } }, { reason: 'no-seat-plan', detail: NO_SEAT }],
+  ] as const)('a saved attempt with %s is refused with no reserve and no write, with or without a plan in the brief', async (_name, change, refusal) => {
+    const { harness, request, saved, reads } = await stoppedAfterAttempt(noPlanBrief('wo-planless'));
+    vi.spyOn(harness.attemptRepoStore, 'findAttemptById').mockResolvedValue({ ...saved, ...change } as unknown as AttemptRecord);
+    const before = { steps: harness.stepLog.length, reads: reads.count };
+    const named = { ...request, brief: { ...request.brief, seatPlan: saved.seatPlan!, modelAssignment: harness.briefCalls[0]!.modelAssignment } };
+    for (const retry of [request, named]) {
+      expect(await harness.useCase.startLaneRun(retry)).toEqual({ outcome: 'refused', ...refusal });
     }
+    expect(harness.stepLog).toHaveLength(before.steps);
+    expect(reads.count).toBe(before.reads);
+  });
+
+  it('a saved attempt without a plan is replaced by abandoning it and starting with new ids', async () => {
+    const { harness, request, saved } = await stoppedAfterAttempt(noPlanBrief('wo-replace'));
+    await harness.attemptRepoStore.saveAttempt({ ...saved, revision: (saved.revision ?? 0) + 1, seatPlan: null });
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+    const { runId, attemptId } = request;
+    expect(await harness.useCase.abandonStart({ runId, attemptId, nowIso: LATER })).toEqual({ outcome: 'abandoned', capacity: 'released', attemptCancelled: true });
+    const next = { ...request, runId: 'run-01JB0000000000000000000001', attemptId: 'attempt-example-2', nowIso: LATER };
+    expect(await harness.useCase.startLaneRun(next)).toMatchObject({ outcome: 'started', attemptId: 'attempt-example-2' });
   });
 
   it('reads neither the saved attempt nor the catalogue while halted', async () => {
