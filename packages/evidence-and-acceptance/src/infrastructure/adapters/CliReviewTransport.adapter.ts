@@ -23,19 +23,20 @@ import type {
 } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
-import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import {
+  briefInstructions,
   DEFAULT_REVIEW_TIMEOUT_MS,
   MAX_RAW_OUTPUT_LENGTH,
   MAX_TRANSPORT_STDERR_BYTES,
   parseReviewReply,
   parseReviewReplyStrict,
-  REVIEW_KNOWN_FALSE_POSITIVES,
   REVIEW_REPLY_CONTRACT,
   ReviewTransportError,
   requireKindPromptPlan,
+  reviewKnownFalsePositives,
   unreadableMetadata,
 } from './OcmReviewTransport.adapter.js';
 import type { KindPromptPlan } from './OcmReviewTransport.adapter.js';
@@ -290,28 +291,16 @@ export function buildEmbeddedReviewPrompt(
   const plan = cliKindPromptPlan(request.kind);
   const scope =
     'You have no access to the repository. The complete change under review is embedded below as a unified diff. Do not try to read, edit, create or run anything.';
-  const sections: string[] = [header, scope, UNTRUSTED_INPUT_RULE, REVIEW_KNOWN_FALSE_POSITIVES, diffSection];
+  const sections: string[] = [header, scope, UNTRUSTED_INPUT_RULE, reviewKnownFalsePositives(plan.brief), diffSection];
 
   const summarySection = wrappedDiffSummarySection();
   if (summarySection !== null) {
     sections.push(summarySection);
   }
 
-  if (request.kind === 'brief-check') {
-    if (typeof request.briefText === 'string' && request.briefText.trim() !== '') {
-      const wrappedBrief = wrapUntrusted({ label: 'brief', text: request.briefText, nonce });
-      sections.push(
-        `${BRIEF_INPUT_RULE}\n\nBrief:\n${wrappedBrief}\n\n` +
-          'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.',
-      );
-    } else {
-      throw new Error('a brief-check review requires the brief text');
-    }
-  } else {
-    sections.push(plan.instructions);
-    if (request.kind === 'code-review' && request.reReview !== undefined) {
-      sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
-    }
+  sections.push(plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions);
+  if (request.kind === 'code-review' && request.reReview !== undefined) {
+    sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
   }
 
   sections.push(REVIEW_REPLY_CONTRACT);
