@@ -43,9 +43,9 @@ import type { RunnerForAttemptPort } from '../../ports/out/RunnerForAttemptPort.
 import {
   ReapLaneWorktreesDependencies,
   ReapLaneWorktreesUseCase,
+  type ReapLaneWorktreesReport,
   unsealedRemovalRequestDigest,
 } from '../ReapLaneWorktreesUseCase.use-case.js';
-import type { ReapLaneWorktreesResult } from '../../ports/in/ReapLaneWorktreesPort.in-port.js';
 
 const NOW = '2026-10-31T00:00:00.000Z';
 /** A bounded, fixed-vocabulary unknown refusal: `unknown:<code>`, never raw text. */
@@ -450,9 +450,9 @@ function harness(options: {
 function reap(
   h: Harness,
   request: { dryRun: boolean } & Record<string, unknown>,
-): Promise<Extract<ReapLaneWorktreesResult, { outcome: 'reaped' }>> {
+): Promise<Extract<ReapLaneWorktreesReport, { outcome: 'reaped' }>> {
   return h.useCase.reapLaneWorktrees(request as never) as Promise<
-    Extract<ReapLaneWorktreesResult, { outcome: 'reaped' }>
+    Extract<ReapLaneWorktreesReport, { outcome: 'reaped' }>
   >;
 }
 
@@ -643,18 +643,20 @@ describe('idle runs whose attempts ended uncollected or are missing', () => {
     });
   });
 
-  it('refuses a stopped ended run idle 7 days as artifacts not collected when the archive answer is published, and the removal manifest is uncollected', async () => {
+  it('removes a stopped ended run idle 7 days whose head is already published, with no ref and no owner approval', async () => {
     const h = idleSeed();
     h.workspace!.archive = () => ({ outcome: 'published' });
-    (h.workspace as { removeWorktree: unknown }).removeWorktree = async (request: RemoveWorktreeRequest) => {
-      h.workspace!.removeCalls.push(request);
-      return { outcome: 'refused', reason: 'artifacts not collected' };
-    };
     const result = await reap(h, { dryRun: false, ...GC });
-    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'artifacts not collected' }]);
-    expect(result.removed).toEqual([]);
-    expect(h.removeCalls()[0]!.manifest.kind).toBe('uncollected');
+    expect(result.removed).toEqual([{ runId: RUN_1, branchTip: COMMIT }]);
+    expect(h.removeCalls()[0]!.manifest).toMatchObject({ kind: 'force-unsealed', attemptId: 'attempt-1' });
     expect(h.authorization!.calls).toHaveLength(0);
+  });
+
+  it('asks for the uncollected manifest while a published, never-collected stopped run is younger than the wait', async () => {
+    const h = idleSeed({ idleDays: 6, attempts: [ended('attempt-1', 'collected')] });
+    h.workspace!.archive = () => ({ outcome: 'published' });
+    await reap(h, { dryRun: false, ...GC });
+    expect(h.removeCalls().map((call) => call.manifest.kind)).toEqual(['uncollected']);
   });
 
   it('refuses the same terminal uncollected run as artifacts not collected when the request does not carry the gc-only archiveUncollected field', async () => {
@@ -784,14 +786,121 @@ describe('idle runs whose attempts ended uncollected or are missing', () => {
     expect(h.removeCalls()).toHaveLength(0);
   });
 
-  it('skips a stopped run that mixes a collected attempt with an ended one, idle 7 days, as attempt-uncollected', async () => {
-    const h = idleSeed({
-      attemptIds: ['attempt-1', 'attempt-2'],
-      attempts: [ended('attempt-1', 'collected'), ended('attempt-2')],
+  describe('an ended or missing attempt beside a settled one', () => {
+    const HOUR = 3_600_000;
+    const grace = { graceReap: { graceMs: 72 * HOUR, bundleDir: '/pool/worktree-bundles' } };
+    const mixed = (hours: number, extra: Partial<Parameters<typeof harness>[0]> = {}) => {
+      const h = harness({
+        workOrders: [makeWorkOrder('wo-a', { state: 'stopped' })],
+        attempts: [ended('attempt-1', 'collected'), ended('attempt-2')],
+        runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1', 'attempt-2'] })],
+        listForRun: async () => [
+          laneRunConductEntry(ID(1), RUN_1, 'stopped', new Date(Date.parse(NOW) - hours * HOUR).toISOString()),
+        ],
+        forgeRead: { listOpenPullRequestHeads: async () => ({ outcome: 'listed', pullRequests: [] }) },
+        ...grace,
+        ...extra,
+      });
+      h.workspace!.archive = () => ({ outcome: 'unpublished' });
+      (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async () => {
+        h.workspace!.order.push('bundle');
+        return { outcome: 'bundled', path: '/pool/worktree-bundles/x.bundle' };
+      };
+      return h;
+    };
+
+    it('is skipped as attempt-uncollected inside the grace period', async () => {
+      const h = mixed(71);
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
+      expect(h.removeCalls()).toHaveLength(0);
     });
-    const result = await reap(h, { dryRun: false, ...GC });
-    expect(result.skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
-    expect(h.removeCalls()).toHaveLength(0);
+
+    it('is removed after the grace period, its commits saved first', async () => {
+      const h = mixed(72);
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result.removed.map((entry) => entry.runId)).toEqual([RUN_1]);
+      expect(h.workspace!.order).toEqual(['archive', 'bundle', 'remove']);
+    });
+
+    it('is removed after the grace period when the attempt beside the settled one is missing', async () => {
+      const h = mixed(72, { attempts: [ended('attempt-1', 'cancelled')] });
+      expect((await reap(h, { dryRun: false, ...GC })).removed.map((entry) => entry.runId)).toEqual([RUN_1]);
+    });
+
+    it('waits seven days when the grace-period reap is off', async () => {
+      const off = { graceReap: undefined };
+      expect((await reap(mixed(167, off), { dryRun: false, ...GC })).skipped).toEqual([{ runId: RUN_1, reason: 'attempt-uncollected' }]);
+      const h = mixed(168, off);
+      h.workspace!.archive = () => ({ outcome: 'published' });
+      expect((await reap(h, { dryRun: false, ...GC })).removed.map((entry) => entry.runId)).toEqual([RUN_1]);
+    });
+
+    it.each([
+      [{ tracked: 1, untracked: 0, unmerged: 0 }],
+      [{ tracked: 0, untracked: 1, unmerged: 0 }],
+    ])('keeps a folder with uncollected edits (%j), however old', async (status) => {
+      const h = mixed(5_000, { inspect: () => ({ outcome: 'inspected', facts: cleanFacts({ status }) }) });
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result.refused).toEqual([{ runId: RUN_1, reason: 'dirty' }]);
+      expect(h.workspace!.order).toEqual([]);
+    });
+
+    it('keeps a run with a live attempt or a held slot, however old', async () => {
+      const live = mixed(5_000, {
+        attempts: [ended('attempt-1', 'collected'), ended('attempt-2'), ended('attempt-3', 'running')],
+        runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ['attempt-1', 'attempt-2', 'attempt-3'] })],
+      });
+      expect((await reap(live, { dryRun: false, ...GC })).skipped).toEqual([{ runId: RUN_1, reason: 'attempt-live' }]);
+      const held = mixed(5_000, {
+        reservations: [{ id: 'r1', attemptId: 'attempt-2', hostId: 'h', slotIndex: 0, held: true, seatTool: 'opencode' as const, reservedAtIso: NOW, releasedAtIso: null }],
+      });
+      expect((await reap(held, { dryRun: false, ...GC })).skipped).toEqual([{ runId: RUN_1, reason: 'slot-held' }]);
+      expect([...live.removeCalls(), ...held.removeCalls()]).toEqual([]);
+    });
+  });
+
+  describe('finished runs whose folder is overdue', () => {
+    const listing = (h: Harness, paths: string[], prunable = false) => {
+      (h.workspace as unknown as Record<string, unknown>)['listWorktrees'] = async () => ({
+        outcome: 'listed',
+        // A checkout inside the clone makes the stricter "is it gone" listing unusable, as on the lane hosts.
+        worktrees: ['/srv/fleet/clone', '/srv/fleet/clone/.claude/x', ...paths].map((p) => ({ path: p, head: COMMIT, branch: null, locked: false, prunable: p === paths[0] && prunable })),
+      });
+      return h;
+    };
+    const dirty: InspectFake = () => ({ outcome: 'inspected', facts: cleanFacts({ status: { tracked: 1, untracked: 0, unmerged: 0 } }) });
+
+    it('names a refused, a skipped and a remembered run with its reason', async () => {
+      const refusal = await reap(listing(idleSeed({ inspect: dirty }), [WORKTREE]), { dryRun: false, ...GC });
+      expect(refusal.overdue).toEqual([{ runId: RUN_1, projectId: 'project-a', reason: 'dirty' }]);
+      const skip = await reap(listing(idleSeed({ idleDays: 2 }), [WORKTREE]), { dryRun: true, ...GC });
+      expect(skip.overdue).toEqual([{ runId: RUN_1, projectId: 'project-a', reason: 'attempt-uncollected' }]);
+      const remembered = await reap(listing(idleSeed(), [WORKTREE]), { dryRun: false, ...GC, skipRunIds: [RUN_1] });
+      expect(remembered.overdue).toEqual([{ runId: RUN_1, projectId: 'project-a', reason: 'remembered-refusal' }]);
+      expect(remembered.memoSkipped).toBe(1);
+    });
+
+    it('leaves out a run that ended less than 24 hours ago, is not finished, was removed, or has no folder', async () => {
+      const cases: Harness[] = [
+        listing(idleSeed({ idleDays: 0.99 }), [WORKTREE]),
+        listing(idleSeed({ journal: [{ state: 'parked', days: 30 }] }), [WORKTREE]),
+        listing(idleSeed(), [WORKTREE]),
+        listing(idleSeed({ idleDays: 2 }), ['/srv/fleet/worktrees/other']),
+        listing(idleSeed({ idleDays: 2 }), [WORKTREE], true),
+      ];
+      for (const h of cases) {
+        expect(await reap(h, { dryRun: false, ...GC })).not.toHaveProperty('overdue');
+      }
+    });
+
+    it('counts nothing, and changes nothing else, when the clone cannot be listed', async () => {
+      const h = idleSeed({ inspect: dirty });
+      (h.workspace as unknown as Record<string, unknown>)['listWorktrees'] = async () => { throw new Error('x'); };
+      const result = await reap(h, { dryRun: false, ...GC });
+      expect(result).not.toHaveProperty('overdue');
+      expect(result.refused).toEqual([{ runId: RUN_1, reason: 'dirty' }]);
+    });
   });
 
   it('measures idle from the newest run journal entry, so an old first entry does not make a recently stopped run eligible', async () => {
@@ -1415,7 +1524,7 @@ describe('ReapLaneWorktreesUseCase', () => {
     // Next pass: the store answers and the reap completes cleanly.
     hang = false;
     const second = (await hung.useCase.reapLaneWorktrees({ dryRun: false } as never)) as Extract<
-      ReapLaneWorktreesResult,
+      ReapLaneWorktreesReport,
       { outcome: 'reaped' }
     >;
     expect(second.outcome).toBe('reaped');
@@ -3030,7 +3139,9 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
   it('refuses and removes nothing when the bundle fails, is refused or throws', async () => {
     for (const [answer, code] of [
       [{ outcome: 'unknown', reason: 'x' }, 'bundle-failed'],
-      [{ outcome: 'refused', reason: 'head-mismatch' }, 'bundle-refused'],
+      [{ outcome: 'unknown', reason: 'fatal: /secret/path' }, 'bundle-failed'],
+      [{ outcome: 'unknown', reason: 'not-verified' }, 'bundle-failed:not-verified'],
+      [{ outcome: 'refused', reason: 'head-mismatch' }, 'bundle-refused:head-mismatch'],
       [{ outcome: 'bundled', path: 'relative/escape' }, 'bundle-failed'],
     ] as const) {
       const { h } = build();
@@ -3043,6 +3154,27 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
     (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async () => { throw new Error('x'); };
     expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'bundle-failed' }]);
     expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('names a bundle call that outlasts its budget bundle-failed:timeout and removes nothing', async () => {
+    const { h } = build({ storeCallTimeoutMs: 30 });
+    (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = () => new Promise(() => undefined);
+    expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'bundle-failed:timeout' }]);
+    expect(h.removeCalls()).toHaveLength(0);
+  });
+
+  it('gives the bundle call more time than one ordinary call', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { h } = build();
+      (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = () =>
+        new Promise((resolve) => setTimeout(() => resolve({ outcome: 'bundled', path: '/pool/worktree-bundles/x.bundle' }), 45_000));
+      const pending = reap(h, { dryRun: false, nowIso: at(73) });
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect((await pending).removed.map((entry) => entry.runId)).toEqual([RUN_1]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('still refuses a dirty worktree and never bundles it', async () => {
@@ -3147,13 +3279,13 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
     expect(seen).toEqual([['/srv/fleet/clone', '/srv/fleet/worktrees', '/srv/fleet', '/srv/extra-root']]);
   });
 
-  it('refuses a bundle whose directory could not be made as bundle-failed and removes nothing', async () => {
+  it('refuses a bundle whose directory could not be made as bundle-failed:dir-not-made and removes nothing', async () => {
     const { h } = build();
     (h.workspace as unknown as Record<string, unknown>)['bundleWorktreeHead'] = async () => ({
       outcome: 'unknown',
-      reason: 'the bundle directory could not be made',
+      reason: 'dir-not-made',
     });
-    expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'bundle-failed' }]);
+    expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'bundle-failed:dir-not-made' }]);
     expect(h.removeCalls()).toHaveLength(0);
   });
 
