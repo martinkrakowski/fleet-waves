@@ -23,18 +23,15 @@
  * Pure: no I/O, no port, no clock and no state. Every refusal is the typed answer
  * `ask-operator` / `suggest`; the function never throws and echoes no input value.
  *
- * Hostile input: the injected detector runs before the case's first reflection. The exact
- * two-field case is copied once by the descriptor-based `readExactPlainRecord`, whose single
- * `Reflect.ownKeys` call is the case's only key enumeration; each copied field and the flag
- * are then snapshotted once through `snapshotPlainData` with a depth-zero bound, so only
- * frozen primitive values are read afterwards. Cost: O(own keys) for the case's one
- * enumeration, O(1) for the three primitive snapshots, plus O(1) over the closed list of
- * nine causes. No caller-sized loop exists.
+ * Hostile input: each untrusted input is snapshotted exactly once through the shared
+ * `snapshotPlainData` kernel. The case snapshot is a flat frozen record with at most two
+ * own keys; the flag snapshot admits only a root primitive. Every later read comes from
+ * that frozen copy. Cost: O(own keys) for the case's one bounded snapshot enumeration,
+ * O(1) for the flag snapshot, plus O(1) over the closed list of nine causes. No
+ * caller-sized loop exists.
  */
 
 import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';
-
-import { readExactPlainRecord } from './plain-record-reads.js';
 
 /** The causes a stranded unit may carry. */
 export const STRANDED_CAUSES = [
@@ -67,24 +64,15 @@ export interface StrandedRemedyDecision {
   readonly mode: StrandedRemedyMode;
 }
 
-/** A frozen copy of the two case fields. */
-interface StrandedCaseSnapshot {
-  readonly cause: unknown;
-  readonly requeuedBefore: unknown;
-}
-
-/** The exact fields a stranded case carries; every other own key is refused. */
-const CASE_KEYS: readonly string[] = ['cause', 'requeuedBefore'];
-
 /**
- * The bounds of one copied field: a root primitive only, so an object or array reads as
- * absent without entering a record or array enumeration.
+ * The bounds of one case: a flat frozen record of at most two own keys. Its values may
+ * only be primitives, its cause is bounded to 64 characters, and it may contain no array.
  */
-const VALUE_LIMITS: PlainDataLimits = Object.freeze({
-  maxDepth: 0,
-  maxKeys: 0,
+const CASE_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 1,
+  maxKeys: 2,
   maxArrayLength: 0,
-  maxNodes: 1,
+  maxNodes: 3,
   maxStringLength: 64,
 });
 
@@ -103,36 +91,6 @@ const ASK_OPERATOR: StrandedRemedyDecision = Object.freeze({ remedy: 'ask-operat
 /** Whether a value names one of the closed causes. */
 function isStrandedCause(value: unknown): value is StrandedCause {
   return typeof value === 'string' && (STRANDED_CAUSES as readonly string[]).includes(value);
-}
-
-/**
- * Copy one untrusted case after the detector has run. The exact-record reader performs the
- * case's one key enumeration and reads both values through descriptors, so no getter runs.
- * Each copied value is then snapshotted separately with a depth-zero bound; only the frozen
- * snapshots are read afterwards. Any malformed or hostile shape is null, never an exception.
- */
-function snapshotStrandedCase(
-  strandedCase: unknown,
-  isProxy: IsProxy,
-): StrandedCaseSnapshot | null {
-  try {
-    if (typeof isProxy !== 'function' || isProxy(strandedCase) !== false) {
-      return null;
-    }
-    const record = readExactPlainRecord(strandedCase, CASE_KEYS);
-    if (record === null) {
-      return null;
-    }
-    const frozenRecord = Object.freeze(record);
-    const cause = snapshotPlainData(frozenRecord['cause'], isProxy, VALUE_LIMITS);
-    const requeuedBefore = snapshotPlainData(frozenRecord['requeuedBefore'], isProxy, VALUE_LIMITS);
-    if (!cause.ok || !requeuedBefore.ok) {
-      return null;
-    }
-    return Object.freeze({ cause: cause.value, requeuedBefore: requeuedBefore.value });
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -161,12 +119,6 @@ function remedyOf(cause: StrandedCause, requeuedBefore: boolean): StrandedRemedy
   }
 }
 
-/** Whether the installation allows a remedy to be applied: only exactly `true` does. */
-function applyAllowed(applyEnabled: unknown, isProxy: IsProxy): boolean {
-  const flag = snapshotPlainData(applyEnabled, isProxy, FLAG_LIMITS);
-  return flag.ok && flag.value === true;
-}
-
 /** The mode of a remedy: `apply` only when the remedy may be applied and may be applied now. */
 function modeOf(remedy: StrandedRemedy, apply: boolean): StrandedRemedyMode {
   if (remedy === 'ask-operator') {
@@ -192,15 +144,24 @@ export function chooseStrandedRemedy(
   applyEnabled: unknown,
   isProxy: IsProxy,
 ): StrandedRemedyDecision {
-  const snapshot = snapshotStrandedCase(strandedCase, isProxy);
-  if (snapshot === null) {
+  const caseSnapshot = snapshotPlainData(strandedCase, isProxy, CASE_LIMITS);
+  const flagSnapshot = snapshotPlainData(applyEnabled, isProxy, FLAG_LIMITS);
+  if (!caseSnapshot.ok) {
     return ASK_OPERATOR;
   }
-  const cause = snapshot.cause;
-  const requeuedBefore = snapshot.requeuedBefore;
+  const value = caseSnapshot.value;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return ASK_OPERATOR;
+  }
+  // The snapshot is frozen and bounds the record to two own keys. Reading the two
+  // required fields from that copy handles every extra, missing or malformed key.
+  const record = value as Readonly<Record<string, unknown>>;
+  const cause = record['cause'];
+  const requeuedBefore = record['requeuedBefore'];
   if (!isStrandedCause(cause) || typeof requeuedBefore !== 'boolean') {
     return ASK_OPERATOR;
   }
   const remedy = remedyOf(cause, requeuedBefore);
-  return Object.freeze({ remedy, mode: modeOf(remedy, applyAllowed(applyEnabled, isProxy)) });
+  const apply = flagSnapshot.ok && flagSnapshot.value === true;
+  return Object.freeze({ remedy, mode: modeOf(remedy, apply) });
 }

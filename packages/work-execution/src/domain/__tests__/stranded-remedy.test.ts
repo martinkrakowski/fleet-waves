@@ -3,9 +3,17 @@ import { types } from 'node:util';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import type { IsProxy } from '@fleet/shared';
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
 import { chooseStrandedRemedy } from '../stranded-remedy.js';
+
+vi.mock('@fleet/shared', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@fleet/shared')>();
+  return {
+    ...actual,
+    snapshotPlainData: vi.fn(actual.snapshotPlainData),
+  };
+});
 
 /** The production Proxy detector, as the caller passes it. */
 const isProxy = types.isProxy as unknown as IsProxy;
@@ -212,24 +220,37 @@ describe('chooseStrandedRemedy (STRAND-4)', () => {
     expect(chooseStrandedRemedy(new Case(), true, isProxy)).toEqual(ASK_OPERATOR);
   });
 
-  it('enumerates the case exactly once', () => {
+  it('snapshots the case and flag once each without a later enumeration', () => {
     const strandedCase = { cause: 'no-seat', requeuedBefore: false };
+    const snapshot = vi.mocked(snapshotPlainData);
+    snapshot.mockClear();
     const ownKeys = vi.spyOn(Reflect, 'ownKeys');
-    const hasOwn = vi.spyOn(Object.prototype, 'hasOwnProperty');
+    const objectKeys = vi.spyOn(Object, 'keys');
     try {
       const result = chooseStrandedRemedy(strandedCase, true, isProxy);
-      const caseOwnKeyCalls = ownKeys.mock.calls.filter(([target]) => target === strandedCase).length;
-      const caseForInCalls = hasOwn.mock.contexts.filter((target) => target === strandedCase).length;
 
       expect(result).toEqual({ remedy: 'requeue', mode: 'apply' });
-      expect(caseOwnKeyCalls).toBe(1);
-      // The shared record snapshot uses a `for...in` walk before Reflect.ownKeys.
-      // No such walk may touch this case.
-      expect(caseForInCalls).toBe(0);
+      expect(snapshot).toHaveBeenCalledTimes(2);
+      expect(snapshot.mock.calls[0]?.[0]).toBe(strandedCase);
+      expect(snapshot.mock.calls[1]?.[0]).toBe(true);
+      expect(ownKeys.mock.calls.filter(([target]) => target === strandedCase)).toHaveLength(1);
+      expect(objectKeys).not.toHaveBeenCalled();
     } finally {
       ownKeys.mockRestore();
-      hasOwn.mockRestore();
+      objectKeys.mockRestore();
     }
+  });
+
+  it('snapshots both untrusted inputs when the case is malformed', () => {
+    const strandedCase = { cause: 'no-seat' };
+    const applyEnabled = 'not-a-boolean';
+    const snapshot = vi.mocked(snapshotPlainData);
+    snapshot.mockClear();
+
+    expect(chooseStrandedRemedy(strandedCase, applyEnabled, isProxy)).toEqual(ASK_OPERATOR);
+    expect(snapshot).toHaveBeenCalledTimes(2);
+    expect(snapshot.mock.calls[0]?.[0]).toBe(strandedCase);
+    expect(snapshot.mock.calls[1]?.[0]).toBe(applyEnabled);
   });
 
   it('refuses a detector that is not a function', () => {
