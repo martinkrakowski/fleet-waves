@@ -255,9 +255,10 @@ export class LifecycleOperationRepositoryAdapter implements LifecycleOperationRe
       ) {
         return { outcome: 'refused', reason: 'store-unreadable' };
       }
-      // A contended lock throws FileLockTimeoutError and real I/O failures
-      // propagate: neither may be turned into a write success.
-      throw error;
+      // A contended lock, an exhausted filesystem, and every other storage
+      // failure are one typed refusal. Their native errors may name a path or
+      // transport detail, so none of them crosses this port.
+      return { outcome: 'refused', reason: 'store-unavailable' };
     }
   }
 
@@ -278,14 +279,10 @@ export class LifecycleOperationRepositoryAdapter implements LifecycleOperationRe
     }
     try {
       return await this.readRecordsFromDisk(target);
-    } catch (error: unknown) {
-      if (
-        error instanceof StateFileUnreadableError ||
-        error instanceof StateFileUnreadableReadOnlyError
-      ) {
-        return null;
-      }
-      throw error;
+    } catch {
+      // Native read and quarantine errors may name paths or transport details.
+      // A read that cannot be completed has one typed outcome: `unknown`.
+      return null;
     }
   }
 

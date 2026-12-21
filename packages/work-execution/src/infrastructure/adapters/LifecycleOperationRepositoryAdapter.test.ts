@@ -7,7 +7,7 @@ import {
   MAX_LIFECYCLE_OPERATIONS,
   type LifecycleOperationRecord,
 } from '../../domain/lifecycle-operation.js';
-import { FileLockTimeoutError, STORE_FILE_MAX_BYTES } from './file-store.js';
+import { STORE_FILE_MAX_BYTES } from './file-store.js';
 import {
   LIFECYCLE_OPERATIONS_FILE,
   LifecycleOperationRepositoryAdapter,
@@ -348,6 +348,25 @@ describe('LifecycleOperationRepositoryAdapter (file mode)', () => {
     expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual([updated]);
   });
 
+  it('an atomic write I/O failure refuses create and save without exposing filesystem details', async () => {
+    const noSpace = Object.assign(new Error(`no space at ${file}`), { code: 'ENOSPC' });
+    const renameSpy = vi.spyOn(fs, 'rename').mockRejectedValue(noSpace);
+    try {
+      expect(await adapter.create(makeRecord())).toEqual({
+        outcome: 'refused',
+        reason: 'store-unavailable',
+      });
+      expect(await adapter.save(makeRecord())).toEqual({
+        outcome: 'refused',
+        reason: 'store-unavailable',
+      });
+      expect(renameSpy).toHaveBeenCalledTimes(2);
+      await expect(fs.readFile(file, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      renameSpy.mockRestore();
+    }
+  });
+
   it('unreadable store reads as unknown and refuses writes', async () => {
     const garbage = '{ not json';
     await fs.writeFile(file, garbage, 'utf8');
@@ -383,6 +402,19 @@ describe('LifecycleOperationRepositoryAdapter (file mode)', () => {
   it('duplicate operation ids on disk make the store unreadable', async () => {
     await fs.writeFile(file, JSON.stringify([makeRecord(), makeRecord()]), 'utf8');
     expect(await adapter.list()).toEqual({ status: 'unknown' });
+  });
+
+  it('an I/O read failure makes list and get unknown without exposing filesystem details', async () => {
+    await fs.writeFile(file, JSON.stringify([makeRecord()]), 'utf8');
+    const denied = Object.assign(new Error(`denied ${file}`), { code: 'EACCES' });
+    const openSpy = vi.spyOn(fs, 'open').mockRejectedValue(denied);
+    try {
+      expect(await adapter.list()).toEqual({ status: 'unknown' });
+      expect(await adapter.get(ID_A)).toEqual({ status: 'unknown' });
+      expect(openSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 
   it('refuses an oversized store without reading or quarantining its bytes', async () => {
@@ -430,7 +462,7 @@ describe('LifecycleOperationRepositoryAdapter (file mode)', () => {
     await expect(fs.readdir(path.join(tempDir, 'quarantine'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('lock timeout propagates FileLockTimeoutError', async () => {
+  it('lock timeout refuses with store-unavailable and does not expose the lock path', async () => {
     const lockFile = `${file}.lock`;
     const host = os.hostname().replace(/[^A-Za-z0-9.]/g, '_').slice(0, 64) || 'host';
     let bootId: string;
@@ -446,7 +478,14 @@ describe('LifecycleOperationRepositoryAdapter (file mode)', () => {
       'utf8',
     );
     const contended = new LifecycleOperationRepositoryAdapter({ stateDir: tempDir, lockTimeoutMs: 80 });
-    await expect(contended.create(makeRecord())).rejects.toBeInstanceOf(FileLockTimeoutError);
+    expect(await contended.create(makeRecord())).toEqual({
+      outcome: 'refused',
+      reason: 'store-unavailable',
+    });
+    expect(await contended.save(makeRecord())).toEqual({
+      outcome: 'refused',
+      reason: 'store-unavailable',
+    });
     await expect(fs.readFile(file, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
 

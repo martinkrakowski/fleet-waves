@@ -14,7 +14,11 @@ export type LifecycleOperationWriteResult =
   | { readonly outcome: 'created' | 'saved'; readonly operation: LifecycleOperationRecord }
   | {
       readonly outcome: 'refused';
-      readonly reason: 'invalid-request' | 'store-unreadable' | 'store-budget-exceeded';
+      readonly reason:
+        | 'invalid-request'
+        | 'store-unreadable'
+        | 'store-budget-exceeded'
+        | 'store-unavailable';
     };
 
 export interface LifecycleOperationRepositoryPort {
