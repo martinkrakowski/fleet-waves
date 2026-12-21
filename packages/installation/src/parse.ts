@@ -4236,18 +4236,36 @@ export function parsePrepareArgv(
   if (value === undefined) {
     return undefined;
   }
-  if (!Array.isArray(value)) {
+  // One try/catch covers the whole array/length probe: a throwing or revoked
+  // Proxy fails closed here. `length` is read once and cached so the loop never
+  // triggers a second (possibly throwing) `length` trap.
+  let length: number;
+  try {
+    if (!Array.isArray(value)) {
+      errors.push(`${path}: must be an array`);
+      return undefined;
+    }
+    length = value.length;
+  } catch {
     errors.push(`${path}: must be an array`);
     return undefined;
   }
   const maxArgs = MERGE_POLICY_BOUNDS.prepareMaxArgs;
-  if (value.length < 1 || value.length > maxArgs) {
+  // A Proxy may report NaN or a fractional length; reject it before the range
+  // comparisons, where NaN would pass both bounds and skip the element scan.
+  if (!Number.isInteger(length) || length < 1 || length > maxArgs) {
     errors.push(`${path}: must hold 1 to ${maxArgs} entries`);
     return undefined;
   }
   const out: string[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, index);
+  for (let index = 0; index < length; index += 1) {
+    let descriptor: PropertyDescriptor | undefined;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(value, index);
+    } catch {
+      errors.push(`${path}[${index}]: must be a non-empty string`);
+      continue;
+    }
     const item: unknown = descriptor?.value;
     if (
       descriptor === undefined ||
@@ -4279,7 +4297,7 @@ export function parsePrepareArgv(
     }
     out.push(item);
   }
-  return out.length === value.length ? out : undefined;
+  return out.length === length ? out : undefined;
 }
 
 function buildMergeRepositoryPolicy(
