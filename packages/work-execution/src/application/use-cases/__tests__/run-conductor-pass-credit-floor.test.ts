@@ -8,6 +8,7 @@ import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/Attem
 import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
 import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import { creditFloorUnusableCount } from '../../../infrastructure/adapters/CreditFloorUnusableCount.helper.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import type {
@@ -239,6 +240,12 @@ async function runWithRun(
   return pass(fx, advance, creditFloor).runPass({ holderId: HOLDER, nowIso: NOW });
 }
 
+async function unusableCount(count: number): Promise<CreditFloor['unusableReadings']> {
+  const counter = creditFloorUnusableCount();
+  await counter.write(count);
+  return counter;
+}
+
 describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
   it('leaves the pass unchanged when no floor is configured', async () => {
     const fx = stores();
@@ -258,6 +265,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     const creditFloor: CreditFloor = {
       minUsd: 10,
       readCredit: async () => ({ usd: 20 }),
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: fx.halt,
     };
 
@@ -276,6 +284,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     const creditFloor: CreditFloor = {
       minUsd: 10,
       readCredit: async () => ({ usd: 5 }),
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: fx.halt,
       recordAttentionItem: async (body) => {
         attention.push(body);
@@ -305,6 +314,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     const creditFloor: CreditFloor = {
       minUsd: 10,
       readCredit: async () => ({ usd: 5 }),
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: harness.fx.halt,
     };
 
@@ -317,11 +327,12 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     expect(harness.dispatchRequests).toEqual([]);
   });
 
-  it('does not reach the real dispatch boundary when the balance is unreadable', async () => {
+  it('does not reach the real dispatch boundary on the third unusable reading in a row', async () => {
     const harness = await realDispatchHarness();
     const creditFloor: CreditFloor = {
       minUsd: 10,
       readCredit: async () => ({ unavailable: true }),
+      unusableReadings: await unusableCount(2),
       setHalt: harness.fx.halt,
     };
 
@@ -340,6 +351,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     const creditFloor: CreditFloor = {
       minUsd: 10,
       readCredit: async () => ({ usd: 20 }),
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: harness.fx.halt,
     };
 
@@ -354,13 +366,14 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     ]);
   });
 
-  it('blocks this pass without changing the halt marker when the balance is unavailable', async () => {
+  it('blocks the pass without changing the halt marker on the third unusable reading in a row', async () => {
     const fx = stores();
     const advance = new ScriptedAdvance();
     const attention: CreditAttentionBody[] = [];
     const creditFloor: CreditFloor = {
       minUsd: 10,
       readCredit: async () => ({ unavailable: true }),
+      unusableReadings: await unusableCount(2),
       setHalt: fx.halt,
       recordAttentionItem: async (body) => {
         attention.push(body);
@@ -379,8 +392,8 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     ]);
   });
 
-  it.each([-1, Number.NaN, Number.POSITIVE_INFINITY])(
-    'treats an invalid balance %s as unreadable and blocks this pass',
+  it.each([Number.NaN, Number.POSITIVE_INFINITY])(
+    'treats an invalid balance %s as unusable and blocks the pass on the third in a row',
     async (usd) => {
       const fx = stores();
       const advance = new ScriptedAdvance();
@@ -388,6 +401,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
       const creditFloor: CreditFloor = {
         minUsd: 10,
         readCredit: async () => ({ usd }),
+        unusableReadings: await unusableCount(2),
         setHalt: fx.halt,
         recordAttentionItem: async (body) => {
           attention.push(body);
@@ -404,7 +418,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     },
   );
 
-  it('treats a throwing balance probe as unreadable and blocks this pass', async () => {
+  it('treats a throwing balance probe as unusable and blocks the pass on the third in a row', async () => {
     const fx = stores();
     const advance = new ScriptedAdvance();
     const attention: CreditAttentionBody[] = [];
@@ -413,6 +427,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
       readCredit: async () => {
         throw new Error('probe failed');
       },
+      unusableReadings: await unusableCount(2),
       setHalt: fx.halt,
       recordAttentionItem: async (body) => {
         attention.push(body);
@@ -434,6 +449,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     const creditFloor: CreditFloor = {
       minUsd: 10,
       readCredit: async () => ({ usd: 5 }),
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: fx.halt,
       recordAttentionItem: async () => {
         throw new Error('notice failed');
@@ -459,6 +475,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
         reads += 1;
         return { usd: 100 };
       },
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: fx.halt,
       configError: true,
       recordAttentionItem: async (body) => {
@@ -488,6 +505,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
         reads += 1;
         return { usd: 100 };
       },
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: fx.halt,
       recordAttentionItem: async (body) => {
         attention.push(body);
@@ -514,6 +532,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
         reads += 1;
         return { usd: 5 };
       },
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: fx.halt,
     });
 
@@ -533,6 +552,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
         await fx.halt.set({ halted: true, nowIso: operatorHaltIso });
         return { usd };
       },
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: fx.halt,
     });
 
@@ -554,6 +574,7 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
         reads += 1;
         return { usd };
       },
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: fx.halt,
       recordAttentionItem: async (body) => {
         kinds.push(body.kind);
@@ -578,18 +599,95 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
     expect(advance.requests.at(-1)?.halted).toBe(false);
   });
 
-  it('resumes by itself on the first pass that can read the balance again', async () => {
+  it('halts at once on an overdrawn, negative balance', async () => {
     const fx = stores();
     const advance = new ScriptedAdvance();
-    await expect(fx.repo.create(runRecord())).resolves.toMatchObject({ outcome: 'saved' });
-    const readings = [{ unavailable: true as const }, { usd: 10 }];
-    const conductor = pass(fx, advance, {
+    const attention: CreditAttentionBody[] = [];
+
+    const result = await runWithRun(fx, advance, {
       minUsd: 10,
-      readCredit: async () => readings.shift() ?? { unavailable: true },
+      readCredit: async () => ({ usd: -1 }),
+      unusableReadings: creditFloorUnusableCount(),
       setHalt: fx.halt,
+      recordAttentionItem: async (body) => {
+        attention.push(body);
+      },
+      attentionProjectId: async () => 'project-credit-floor',
     });
 
-    await expect(conductor.runPass({ holderId: HOLDER, nowIso: NOW })).resolves.toMatchObject({ halted: true });
-    await expect(conductor.runPass({ holderId: HOLDER, nowIso: NOW })).resolves.toMatchObject({ halted: false });
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(await fx.halt.read()).toMatchObject({ state: 'halted' });
+    expect(attention).toMatchObject([{ kind: 'credit-floor-halted' }]);
+  });
+
+  /** One conductor process per call of `start`, all over the same stores and the same count. */
+  async function scriptedReadings(
+    unusableReadings: CreditFloor['unusableReadings'],
+    readings: (number | null)[],
+  ): Promise<{ readonly kinds: string[]; readonly start: () => () => Promise<boolean> }> {
+    const fx = stores();
+    await expect(fx.repo.create(runRecord())).resolves.toMatchObject({ outcome: 'saved' });
+    const kinds: string[] = [];
+    const start = () => {
+      const conductor = pass(fx, new ScriptedAdvance(), {
+        minUsd: 10,
+        readCredit: async () => {
+          const usd = readings.shift() ?? null;
+          return usd === null ? { unavailable: true } : { usd };
+        },
+        unusableReadings,
+        setHalt: fx.halt,
+        recordAttentionItem: async (body) => {
+          kinds.push(body.kind);
+        },
+        attentionProjectId: async () => 'project-credit-floor',
+      });
+      return async () => {
+        const result = await conductor.runPass({ holderId: HOLDER, nowIso: NOW });
+        if (result.outcome !== 'completed') {
+          throw new Error('the pass must complete');
+        }
+        return result.halted;
+      };
+    };
+    return { kinds, start };
+  }
+
+  it('lets two unusable readings pass silently, blocks from the third, and resumes on a usable one', async () => {
+    const { kinds, start } = await scriptedReadings(creditFloorUnusableCount(), [null, null, null, null, 10, null, null, null]);
+    const run = start();
+
+    expect([await run(), await run()]).toEqual([false, false]);
+    expect(kinds).toEqual([]);
+    expect([await run(), await run()]).toEqual([true, true]);
+    expect(kinds).toEqual(['credit-floor-unreadable', 'credit-floor-unreadable']);
+    expect([await run(), await run(), await run(), await run()]).toEqual([false, false, false, true]);
+  });
+
+  it('resets the count on a usable reading between unusable ones', async () => {
+    const { kinds, start } = await scriptedReadings(creditFloorUnusableCount(), [null, null, 20, null, null]);
+    const run = start();
+
+    expect([await run(), await run(), await run(), await run(), await run()]).toEqual([false, false, false, false, false]);
+    expect(kinds).toEqual([]);
+  });
+
+  it('continues the count when every pass runs in a new process', async () => {
+    const { start } = await scriptedReadings(creditFloorUnusableCount(), [null, null, null]);
+
+    expect([await start()(), await start()(), await start()()]).toEqual([false, false, true]);
+  });
+
+  it.each(['read', 'write'] as const)('blocks on the first unusable reading when the count fails to %s', async (method) => {
+    const broken = {
+      ...creditFloorUnusableCount(),
+      [method]: async () => {
+        throw new Error('count failed');
+      },
+    };
+    const { start } = await scriptedReadings(broken, [20, null]);
+    const run = start();
+
+    expect([await run(), await run()]).toEqual([false, true]);
   });
 });

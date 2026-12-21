@@ -52,6 +52,7 @@ import {
   isSeatInactive,
   proxyCreditTransport,
   readInvariantCredit,
+  creditFloorUnusableCount,
 } from '@fleet/work-execution';
 
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
@@ -687,6 +688,7 @@ export function buildLiveConductorDriver(
         : {
             creditFloor: {
               ...creditFloor,
+              unusableReadings: creditFloorUnusableCount(options.stateDir),
               setHalt: conductor.halt,
               recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
               attentionProjectId,

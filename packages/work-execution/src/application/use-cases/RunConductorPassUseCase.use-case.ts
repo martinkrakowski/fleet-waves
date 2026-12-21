@@ -74,15 +74,20 @@ export interface RunConductorPassDependencies {
   readonly halt: Pick<ConductorHaltPort, 'read'>;
   /**
    * SPEND-1B: the optional real-credit floor checked once at the start of a
-   * non-halted pass. A reading below the floor halts the conductor; an
-   * unreadable reading blocks this pass only. Invalid configuration fails
-   * closed and never echoes the configured value.
+   * non-halted pass. A reading below the floor halts the conductor. An
+   * unusable reading blocks its pass only from the third in a row. Invalid
+   * configuration fails closed and never echoes the configured value.
    */
   readonly creditFloor?: {
     readonly minUsd: number;
     readonly readCredit: (
       timeoutMs: number,
     ) => Promise<{ readonly usd: number } | { readonly unavailable: true }>;
+    /** The unusable readings in a row; it outlives the process, so a restart does not begin again at 0. */
+    readonly unusableReadings: {
+      readonly read: () => Promise<number>;
+      readonly write: (count: number) => Promise<void>;
+    };
     readonly setHalt: Pick<ConductorHaltPort, 'set'>;
     readonly recordAttentionItem?: (
       body: {
@@ -216,14 +221,34 @@ export interface RunConductorPassDependencies {
 type CreditFloorDependencies = NonNullable<RunConductorPassDependencies['creditFloor']>;
 type CreditFloorAttentionKind = Parameters<NonNullable<CreditFloorDependencies['recordAttentionItem']>>[0]['kind'];
 
-/** The floor's balance in dollars, or null when it could not be read as a finite, non-negative amount. */
+/** SPEND-1B: the unusable reading in a row from which a pass is blocked. */
+const CREDIT_UNUSABLE_LIMIT = 3;
+
+/** The floor's balance in dollars (negative when overdrawn), or null when it is not a finite amount. */
 async function readCreditUsd(floor: CreditFloorDependencies): Promise<number | null> {
   try {
     const reading = await floor.readCredit(floor.timeoutMs ?? 5000);
-    return 'usd' in reading && Number.isFinite(reading.usd) && reading.usd >= 0 ? reading.usd : null;
+    return 'usd' in reading && Number.isFinite(reading.usd) ? reading.usd : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Count this pass's reading; a usable one resets the count. True when it is at least the third unusable
+ * reading in a row. A count that cannot be read or saved counts as reached, so it never hides a broken reading.
+ */
+async function reachedUnusableLimit(floor: CreditFloorDependencies, usable: boolean): Promise<boolean> {
+  const before = await floor.unusableReadings.read().catch(() => null);
+  const count = usable ? 0 : Math.min((before ?? CREDIT_UNUSABLE_LIMIT) + 1, CREDIT_UNUSABLE_LIMIT);
+  if (count !== before) {
+    try {
+      await floor.unusableReadings.write(count);
+    } catch {
+      return !usable;
+    }
+  }
+  return count >= CREDIT_UNUSABLE_LIMIT;
 }
 
 /** B2: most automatic resumes one pass requests. */
@@ -332,7 +357,8 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    * SPEND-1B: apply the optional real-credit floor once at pass start.
    * Returns true when the pass must admit no action. A below-floor or invalid
    * floor also latches the conductor halt marker, which only an operator lifts;
-   * an unreadable balance blocks only this pass and never changes the marker.
+   * the third unusable reading in a row, and each one after it, blocks only its
+   * own pass and never changes the marker; the first two let the pass run.
    * Never called while a halt is in force, and setting the marker over a halt
    * recorded meanwhile leaves that record as it is.
    */
@@ -357,11 +383,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     }
 
     const usd = await readCreditUsd(floor);
+    const unusableLimitReached = await reachedUnusableLimit(floor, usd !== null);
     if (usd === null) {
+      if (!unusableLimitReached) {
+        return false;
+      }
       await this.recordCreditFloorAttention(
         floor,
         'credit-floor-unreadable',
-        'Provider credit balance could not be read as a usable amount; conductor dispatch is halted for this pass and the next pass reads it again.',
+        'Provider credit balance could not be read as a usable amount in at least three passes in a row; each such pass admits nothing, and dispatch resumes by itself on the next usable reading.',
       );
       return true;
     }

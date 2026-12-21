@@ -1,5 +1,9 @@
 // SPEND-1B: the live conductor reads the optional real-credit floor from the operator environment.
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { createFleetCliRuntime } from '../composition.js';
 import { buildCreditFloorOption, buildLiveConductorDriver, parseCreditFloorUsd } from '../conductor-wiring.js';
@@ -126,6 +130,13 @@ describe('conductor credit-floor configuration', () => {
     await expect(option?.readCredit(1000)).resolves.toEqual({ unavailable: true });
   });
 
+  it('reads usage above the credits as a negative balance', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"data":{"total_credits":5,"total_usage":8}}', { status: 200 })));
+    const option = buildCreditFloorOption({ FLEET_CREDIT_FLOOR_USD: '10', FLEET_REVIEW_API_BASE_URL: BASE_URL });
+
+    await expect(option?.readCredit(1000)).resolves.toEqual({ usd: -3 });
+  });
+
   it('gives up on a proxy that never answers at the deadline', async () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => undefined)));
     const option = buildCreditFloorOption({ FLEET_CREDIT_FLOOR_USD: '10', FLEET_REVIEW_API_BASE_URL: BASE_URL });
@@ -133,25 +144,34 @@ describe('conductor credit-floor configuration', () => {
     await expect(option?.readCredit(20)).resolves.toEqual({ unavailable: true });
   });
 
-  it('keeps one stored notice over repeated unreadable passes', async () => {
+  it('keeps one stored notice from the third unusable reading on, across driver restarts', async () => {
     vi.stubEnv('FLEET_CREDIT_FLOOR_USD', '10');
     vi.stubEnv('FLEET_REVIEW_API_BASE_URL', BASE_URL);
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 503 })));
+    const stateDir = mkdtempSync(join(tmpdir(), 'credit-floor-'));
+    onTestFinished(() => rmSync(stateDir, { recursive: true, force: true }));
     const runtime = createFleetCliRuntime();
-    const driver = buildLiveConductorDriver(runtime, { maxActiveRuns: 1 });
-    const creditFloor = (driver.pass as unknown as PassInternals).deps.creditFloor;
-    if (creditFloor === undefined) {
-      throw new Error('the live conductor must wire the configured credit floor');
-    }
-    creditFloor.attentionProjectId = async () => 'project-credit-floor';
     const raises: unknown[] = [];
-    const wired = creditFloor.recordAttentionItem;
-    creditFloor.recordAttentionItem = async (body, actor) => {
-      raises.push(await wired?.(body, actor));
+    // Each pass runs in a newly built driver: only the state directory carries the count.
+    const restartAndRunPass = async (): Promise<unknown> => {
+      const driver = buildLiveConductorDriver(runtime, { maxActiveRuns: 1, stateDir });
+      const creditFloor = (driver.pass as unknown as PassInternals).deps.creditFloor;
+      if (creditFloor === undefined) {
+        throw new Error('the live conductor must wire the configured credit floor');
+      }
+      creditFloor.attentionProjectId = async () => 'project-credit-floor';
+      const wired = creditFloor.recordAttentionItem;
+      creditFloor.recordAttentionItem = async (body, actor) => {
+        raises.push(await wired?.(body, actor));
+      };
+      return driver.pass.runPass({ holderId: 'driver-credit-floor-wiring', nowIso: NOW });
     };
 
-    await driver.pass.runPass({ holderId: 'driver-credit-floor-wiring', nowIso: NOW });
-    await driver.pass.runPass({ holderId: 'driver-credit-floor-wiring', nowIso: NOW });
+    expect(await restartAndRunPass()).toMatchObject({ halted: false });
+    expect(await restartAndRunPass()).toMatchObject({ halted: false });
+    expect(raises).toEqual([]);
+    expect(await restartAndRunPass()).toMatchObject({ halted: true });
+    expect(await restartAndRunPass()).toMatchObject({ halted: true });
 
     expect(raises).toMatchObject([
       { outcome: 'raised', item: { kind: 'credit-floor-unreadable', state: 'open' } },

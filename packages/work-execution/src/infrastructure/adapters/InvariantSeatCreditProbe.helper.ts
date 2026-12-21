@@ -103,7 +103,10 @@ export function proxyCreditTransport(baseUrl: string): InvariantCreditTransport 
 
 export const INVARIANT_CREDIT_MAX_USD = 1_000_000_000;
 
-/** Reads the credit through the transport within the deadline. Never throws; nothing but the number is kept. */
+/**
+ * Reads the credit through the transport within the deadline. Never throws; nothing but the number is kept.
+ * A negative balance is a real reading: the account is overdrawn.
+ */
 export async function readInvariantCredit(
   transport: InvariantCreditTransport | undefined,
   deadlineMs: number,
@@ -116,7 +119,7 @@ export async function readInvariantCredit(
     });
     const work = Promise.resolve(transport(deadlineMs)).catch(() => UNAVAILABLE);
     const answer: unknown = await Promise.race([work, timeout]);
-    if (typeof answer !== 'number' || !Number.isFinite(answer) || answer < 0 || answer > INVARIANT_CREDIT_MAX_USD) {
+    if (typeof answer !== 'number' || !Number.isFinite(answer) || Math.abs(answer) > INVARIANT_CREDIT_MAX_USD) {
       return UNAVAILABLE;
     }
     return { usd: answer };
