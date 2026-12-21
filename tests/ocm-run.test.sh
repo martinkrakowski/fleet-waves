@@ -120,6 +120,34 @@ class H(http.server.BaseHTTPRequestHandler):
                 out.append('"%s":{"type":"%s"}' % (n, kind))
             return self.send(200, '{"data":{' + ",".join(out) + '}}')
         if u.path.startswith("/api/session/ses_") and u.path.endswith("/message") and os.path.exists(os.path.join(T, "v2")):
+            # --usage --all-messages: "$T/usage/<id>.paged" holds the whole list, oldest first, served with
+            # opencode 2.x's paging rules (read from a 2.0.28 server): limit 1 to 200, default 50; newest
+            # first by default; a cursor with an order is a 400; the cursor does not carry the type;
+            # next is set on every page with messages, and only an empty page has none.
+            # "$T/usage/page-<n>": what the n-th page read does instead (fail, slow, no-cursor);
+            # "$T/usage/endless": every cursor answers the first page again.
+            pf = os.path.join(T, "usage", u.path.split("/")[-2] + ".paged")
+            if os.path.exists(pf):
+                import time
+                q = {k: v[0] for k, v in q.items()}
+                nf = os.path.join(T, "usage", "page-reads")
+                n = (int(open(nf).read()) if os.path.exists(nf) else 0) + 1
+                open(nf, "w").write(str(n))
+                sw = os.path.join(T, "usage", "page-%d" % n)
+                do = open(sw).read().strip() if os.path.exists(sw) else ""
+                if do == "fail": return self.send(500, "boom", "text/plain")
+                if do == "slow": time.sleep(4)
+                lim = int(q.get("limit", "50"))
+                if not 1 <= lim <= 200 or ("cursor" in q and "order" in q): return self.send(400, '{"_tag":"InvalidRequestError"}')
+                rows = json.load(open(pf))
+                if q.get("order", "desc") == "desc": rows.reverse()
+                if "cursor" in q and not os.path.exists(os.path.join(T, "usage", "endless")):
+                    rows = rows[[m["id"] for m in rows].index(q["cursor"][4:]) + 1:]
+                rows = [m for m in rows if q.get("type", m["type"]) == m["type"]][:lim]
+                cur = {"previous": "cur_" + rows[0]["id"], "next": "cur_" + rows[-1]["id"]} if rows else {"previous": None, "next": None}
+                body = {"data": rows} if do == "no-cursor" else {"data": rows, "cursor": cur}
+                try: return self.send(200, json.dumps(body, separators=(",", ":")))
+                except BrokenPipeError: return None  # the client stopped at its size bound
             # --usage: "$T/usage/<id>.messages" is the message list; none means 404.
             mf = os.path.join(T, "usage", u.path.split("/")[-2] + ".messages")
             if not os.path.exists(mf): return self.send(404, '{"error":"not found"}')
@@ -1212,6 +1240,41 @@ out=$(run -- --usage 2>"$T/err"); rc=$?
 check "--usage without an id is a usage error (2)" '[ "$rc" = 2 ]'
 out=$(run -- --usage ses_U1 --status --dir "$D" 2>"$T/err"); rc=$?
 check "--usage with another mode is a usage error (2)" '[ "$rc" = 2 ] && [ ! -s "$T/http.log" ]'
+# --all-messages: every page of assistant messages, newest first, closed by an empty page.
+paged() { # $1: assistant messages; a prompt first and an idle last, and a cursor-shaped tool input
+  rm -f "$T/usage"/page-* "$T/usage/endless"; : > "$T/http.log"
+  python3 -c '
+import json, sys
+n = int(sys.argv[1])
+rows = [{"id": "u0", "type": "user"}]
+rows += [{"id": "a%d" % i, "type": "assistant", "finish": "tool-calls", "content": [{"input": {"cursor": {"next": "WRONG"}}}]} for i in range(1, n + 1)]
+if n: rows[-1]["finish"] = "stop"
+json.dump(rows + [{"id": "i0", "type": "idle"}], sys.stdout)' "$1" > "$T/usage/ses_U1.paged"
+}
+tally() { printf '%s\n' "$out" | sed 1d | python3 -c '
+import json, sys
+pages = [json.loads(l)["data"] for l in sys.stdin if l.strip()]
+ids = [m["id"] for p in pages for m in p]
+print(len(pages), len(ids), len(set(ids)), "end" if pages and not pages[-1] else "open", pages[0][0]["finish"] if pages and pages[0] else "-")'; }
+paged 388; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: 388 steps are all printed once, newest first, and closed by an empty page" '[ "$rc" = 0 ] && [ "$(tally)" = "3 388 388 end stop" ] && [ ! -s "$T/err" ] && [ "$(printf "%s\n" "$out" | sed -n 1p)" = "$(tr -d "\n" < "$T/usage/ses_U1")" ]'
+paged 200; out=$(run -- --all-messages --usage ses_U1 2>"$T/err"); rc=$?
+check "--all-messages: exactly one full page still ends with the empty page" '[ "$rc" = 0 ] && [ "$(tally)" = "2 200 200 end stop" ]'
+paged 0; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: no assistant message is one empty page" '[ "$rc" = 0 ] && [ "$(tally)" = "1 0 0 end -" ]'
+paged 388; echo fail > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page that fails leaves the list open and says so, still exit 0" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2 (HTTP 500)" "$T/err"'
+paged 388; echo no-cursor > "$T/usage/page-1"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page with no cursor of its own leaves the list open; message content is never taken for the cursor" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "no next cursor" "$T/err" && [ "$(cat "$T/usage/page-reads")" = 1 ]'
+paged 3; touch "$T/usage/endless"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a list that never ends stops after 12 pages, open" '[ "$rc" = 0 ] && [ "$(cat "$T/usage/page-reads")" = 12 ] && [ "$(tally)" = "12 36 3 open stop" ] && grep -q "stopped at its limit" "$T/err"'
+paged 388; echo slow > "$T/usage/page-1"; echo slow > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: two pages of 4 s each: the second is cut at 6 s in all, open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ]'
+paged 0; python3 -c 'import json; print(json.dumps([{"id":"a1","type":"assistant","text":"x"*34000000}]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page over 32 MiB is not printed" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 1 ] && grep -q "could not read page 1" "$T/err"'
+rm -f "$T/usage"/*.paged "$T/usage"/page-* "$T/usage/endless"; : > "$T/http.log"
+out=$(run -- --all-messages --dir "$D" 2>"$T/err"); rc=$?
+check "--all-messages without --usage is a usage error (2) before any request" '[ "$rc" = 2 ] && [ ! -s "$T/http.log" ]'
 touch "$T/usage-broken"
 out=$(run -- --usage ses_U1 2>"$T/err"); rc=$?
 check "--usage: a server error on the session read is exit 3, nothing printed" '[ "$rc" = 3 ] && [ -z "$out" ] && grep -q "could not read session ses_U1" "$T/err"'
