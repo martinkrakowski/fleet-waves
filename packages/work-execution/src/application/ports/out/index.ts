@@ -81,6 +81,7 @@ export * from "./LandingReviewNoticePort.out-port.js";
 export * from "./LandPullRequestMetaPort.out-port.js";
 export * from "./LandReceiptHeadPort.out-port.js";
 export * from "./LandShadowLandingRowsPort.out-port.js";
+export * from "./LaneArchivePort.out-port.js";
 export * from "./LaneDiffCheckPort.out-port.js";
 export * from "./LaneEditSavePort.out-port.js";
 export * from "./LanePlanRepositoryPort.out-port.js";

@@ -10,6 +10,10 @@
  *   1. the grace elapsed and no attempt or reservation of the run is live;
  *   2. the worktree is on the run branch, unlocked, idle and has no tracked
  *      conflicts; HEAD is archived locally (GCW5's `archiveWorktreeHead`);
+ *      With a lane archive configured, the worktree's full state is archived and
+ *      proven too, right before step 4 touches it; an archive that is refused or
+ *      does not answer keeps the worktree. A worktree with untracked files is
+ *      archived and still kept, because a resume cannot put them back yet;
  *   3. HEAD is pushed to `refs/heads/<run branch>` (never forced) and the
  *      remote head is read back and equals HEAD;
  *   4. the run's parked state and attempts are re-read FIRST; then the CURRENT
@@ -52,6 +56,7 @@ import type {
 import { parkedAtIsoOf } from '../../domain/stall-attention.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
+import type { LaneArchivePort } from '../ports/out/LaneArchivePort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { ParkedWorktreeRemotePort } from '../ports/out/ParkedWorktreeRemotePort.out-port.js';
@@ -80,6 +85,8 @@ export interface ReleaseParkedWorktreesDependencies {
   readonly profileRead?: ProjectProfileReadPort;
   readonly workspace?: ParkReleaseWorkspace;
   readonly remote?: ParkedWorktreeRemotePort;
+  /** Absent: no archive is written and a release behaves as it did without one. */
+  readonly laneArchive?: LaneArchivePort;
   /** The trusted Proxy detector (`util.types.isProxy`), passed in by infrastructure. */
   readonly isProxy: IsProxy;
   readonly now?: () => string;
@@ -495,8 +502,9 @@ export class ReleaseParkedWorktreesUseCase {
     const head = first.facts.head;
     const dirty = first.facts.tracked > 0;
     if (first.facts.untracked > 0 || first.facts.unmerged > 0) {
-      // The preserve port saves tracked edits only: untracked files would be lost.
-      return refuse('patch-failed');
+      // A resume restores tracked edits only, so the worktree stays; its content is archived all the same.
+      const kept = dryRun ? null : await this.archiveLane(context, head);
+      return refuse(kept ?? 'patch-failed');
     }
     if (
       dirty &&
@@ -525,6 +533,10 @@ export class ReleaseParkedWorktreesUseCase {
     // The last point before anything destructive: a stop asked for until now leaves the tree untouched.
     if (this.stopRequested) {
       return refuse('stopped');
+    }
+    const laneArchive = await this.archiveLane(context, head);
+    if (laneArchive !== null) {
+      return refuse(laneArchive);
     }
     let patchPath: string | null = null;
     if (dirty) {
@@ -695,6 +707,35 @@ export class ReleaseParkedWorktreesUseCase {
       return null;
     }
     return outcome === 'refused' || outcome === 'unpublished' ? 'archive-refused' : 'archive-unknown';
+  }
+
+  /** Archive the worktree's full state when an archive is configured; null when it is saved and proven, or there is none. */
+  private async archiveLane(context: RunContext, head: string): Promise<WorktreeReleaseRefusalReason | null> {
+    const { laneArchive } = this.deps;
+    if (laneArchive === undefined) {
+      return null;
+    }
+    const { run, attempt } = context;
+    const raw = await this.call(() =>
+      laneArchive.archiveLane({
+        runId: run.runId,
+        workOrderId: run.workOrderId,
+        attemptId: attempt.id,
+        parkedReason: run.parked?.reason ?? null,
+        repositoryRoot: context.clonePath,
+        worktreeRoot: context.worktreeRoot,
+        worktreePath: attempt.worktreePath,
+        expectedHead: head,
+        briefPath: attempt.briefPackagePath?.startsWith('/') === true ? attempt.briefPackagePath : null,
+        nowIso: context.nowIso,
+        recordedHost: context.recordedHost,
+      }),
+    );
+    const outcome = raw.ok ? this.record(raw.value)?.['outcome'] : undefined;
+    if (outcome === 'archived') {
+      return null;
+    }
+    return outcome === 'refused' ? 'lane-archive-refused' : 'lane-archive-unknown';
   }
 
   /** Push HEAD to the run branch (never forced), then read the remote back and require it to equal HEAD. */

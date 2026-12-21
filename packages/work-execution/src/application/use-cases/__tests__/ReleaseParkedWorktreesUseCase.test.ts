@@ -142,12 +142,14 @@ interface Options {
   withoutRemote?: 'push' | 'read' | 'all';
   withoutWorkspace?: 'archive' | 'preserve' | 'verify' | 'verify-exact' | 'reset';
   timeoutMs?: number;
+  laneArchive?: () => unknown;
 }
 
 function setup(options: Options = {}) {
   const calls: string[] = [];
   const removeRequests: RemoveWorktreeRequest[] = [];
   const pushRequests: unknown[] = [];
+  const archiveRequests: unknown[] = [];
   const journal: ActionJournalEntryRecord[] = [];
   let inspectCount = 0;
   const run = options.run ?? runRecord();
@@ -277,11 +279,22 @@ function setup(options: Options = {}) {
     },
     workspace: workspace as unknown as ParkReleaseWorkspace,
     remote,
+    ...(options.laneArchive === undefined
+      ? {}
+      : {
+          laneArchive: {
+            async archiveLane(request: unknown) {
+              calls.push('lane-archive');
+              archiveRequests.push(request);
+              return options.laneArchive!() as never;
+            },
+          },
+        }),
     isProxy: types.isProxy,
     now: () => NOW,
     ...(options.timeoutMs === undefined ? {} : { storeCallTimeoutMs: options.timeoutMs }),
   };
-  return { useCase: new ReleaseParkedWorktreesUseCase(deps), calls, removeRequests, pushRequests, journal };
+  return { useCase: new ReleaseParkedWorktreesUseCase(deps), calls, removeRequests, pushRequests, archiveRequests, journal };
 }
 
 const REAL = { dryRun: false } as const;
@@ -359,6 +372,54 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     const result = await useCase.releaseParkedWorktrees(REAL);
     expect(result).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'patch-failed' }] });
     expect(calls).toEqual(['inspect']);
+  });
+
+  describe('with a lane archive configured', () => {
+    const archived = () => ({ outcome: 'archived', location: '/a/b', treeId: 'c'.repeat(40), existing: false, secretShaped: false });
+    const status = (tracked: number, untracked: number) => ({ outcome: 'inspected', facts: facts({ status: { tracked, untracked, unmerged: 0 } }) });
+
+    it('archives the full state before anything resets or removes the worktree', async () => {
+      let inspected = 0;
+      const { useCase, calls, archiveRequests } = setup({
+        laneArchive: archived,
+        attempt: attemptRecord({ briefPackagePath: `${WORKTREE}/.lane/brief.md` }),
+        inspect: () => status((inspected += 1) === 1 ? 2 : 0, 0),
+      });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [{ patchPath: PATCH }], refused: [] });
+      expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'lane-archive', 'preserve', 'verify', 'verify-exact', 'reset', 'ls-remote', 'inspect', 'remove', 'journal']);
+      expect(archiveRequests).toEqual([{
+        runId: RUN, workOrderId: WORK_ORDER, attemptId: ATTEMPT, parkedReason: 'seat-plan-exhausted',
+        repositoryRoot: '/srv/fleet/clone', worktreeRoot: '/srv/fleet/worktrees', worktreePath: WORKTREE,
+        expectedHead: HEAD, briefPath: `${WORKTREE}/.lane/brief.md`, nowIso: NOW, recordedHost: HOST,
+      }]);
+    });
+
+    it.each([
+      ['refused', () => ({ outcome: 'refused', reason: 'not-reproducible' }), 'lane-archive-refused'],
+      ['unanswered', () => ({ outcome: 'unknown', step: 'diff' }), 'lane-archive-unknown'],
+      ['unreadable', () => undefined, 'lane-archive-unknown'],
+      ['throwing', () => { throw new Error('boom'); }, 'lane-archive-unknown'],
+    ])('keeps the worktree untouched when the archive is %s', async (_label, laneArchive, reason) => {
+      const { useCase, calls } = setup({ laneArchive, inspect: () => status(1, 0) });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason }] });
+      expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'lane-archive']);
+    });
+
+    it('archives a worktree with untracked files and still keeps it; a failed archive names itself', async () => {
+      const kept = setup({ laneArchive: archived, inspect: () => status(0, 3) });
+      expect(await kept.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'patch-failed' }] });
+      expect(kept.calls).toEqual(['inspect', 'lane-archive']);
+      const failed = setup({ laneArchive: () => ({ outcome: 'unknown', step: 'x' }), inspect: () => status(0, 3) });
+      expect(await failed.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ refused: [{ runId: RUN, reason: 'lane-archive-unknown' }] });
+    });
+
+    it('a dry run writes no archive, whatever the worktree holds', async () => {
+      for (const untracked of [0, 3]) {
+        const { useCase, calls } = setup({ laneArchive: archived, inspect: () => status(0, untracked) });
+        await useCase.releaseParkedWorktrees({ dryRun: true });
+        expect(calls).toEqual(['inspect']);
+      }
+    });
   });
 
   it('keeps the worktree and returns a typed refusal when the push fails, throws or times out', async () => {

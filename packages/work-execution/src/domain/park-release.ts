@@ -46,6 +46,9 @@ export type WorktreeReleaseRefusalReason =
   | 'remote-moved'
   | 'remote-unverified'
   | 'patch-failed'
+  /** The configured lane archive refused, or did not answer: the worktree is still the only copy. */
+  | 'lane-archive-refused'
+  | 'lane-archive-unknown'
   | 'reset-failed'
   | 'state-changed'
   | 'remove-refused'

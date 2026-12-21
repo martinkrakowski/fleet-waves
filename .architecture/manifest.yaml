@@ -583,6 +583,7 @@ bounded_contexts:
             - WorktreeExistencePort
             - WorktreeRecreatePort
             - ParkedWorktreeRemotePort
+            - LaneArchivePort
             - AttemptArtifactPort
             - ForgeActionPort
             - ForgeReadPort
@@ -783,6 +784,7 @@ bounded_contexts:
       WorktreeExistencePort: "Answer, for a batch of recorded worktree paths on their recorded hosts, whether each worktree exists, in one read-only existence round per host; one answer per request in request order, absent only when the host answered and the path is definitely missing under a readable parent, and any failed, short or malformed read is unknown, never present or absent."
       WorktreeRecreatePort: "Recreate a released parked worktree on its recorded host before a resume or fix round conducts on it: read the run branch head, create the worktree on the existing ref at the recorded head, apply the saved patch, install dependencies, and report whether a path stays contained under the worktree root; every command is an argv array, a path that cannot be resolved is a refusal, and an unanswered or malformed read is unknown, never a success."
       ParkedWorktreeRemotePort: "Push one commit to a parked run's own branch on the remote and read that branch back, on the run's recorded host: the push is never forced, never targets a protected, release or default branch, and runs only after the clone's configuration (including push targets) passed the trust check; the readback accepts exactly one line for exactly that ref, a missing branch is a null head, and anything else is unknown, never a success."
+      LaneArchivePort: "Save a parked lane's full worktree state (the diff from the merge base with the default branch, uncommitted and untracked files included, the run's own commits as a bundle, the frozen brief and a digest record) and prove it by rebuilding the tree from the base alone; it never changes the worktree, a ref or an existing archive, the archive stays on the worktree's host, content that matches a secret shape is flagged and never reported, and anything but archived means the worktree is still the only copy."
       AttemptArtifactPort: "Place frozen briefs and templates under verified ignored paths and collect bounded immutable artifacts after lane completion."
       ForgeActionPort: "Perform permitted credential-bearing PR and merge operations through stable action IDs and explicit expected-head checks."
       ForgeReadPort: "Read one pull request's state by number or branch (open, merged or closed; head, base, merge time and merge commit) without mutating anything; a forge that cannot be read or a response that cannot be verified is unavailable, never a guess and never absence; also list the open pull requests against one base branch (number, head and base only, fully paginated), read one merged pull request's CI cost (check runs and billed minutes per workflow), and read the state of one named check context at one exact commit (fully paginated, a code only), where an unreadable or partial answer is unavailable, never an empty list, zero or a missing context."
@@ -1031,6 +1033,7 @@ bounded_contexts:
       - { adapter: WorktreeExistenceAdapter, implements: WorktreeExistencePort, integration: batched-fixed-script-existence-round-per-host }
       - { adapter: WorktreeRecreateAdapter, implements: WorktreeRecreatePort, integration: reviewed-git-worktree-subprocess-argv-no-shell }
       - { adapter: ParkedWorktreeRemoteAdapter, implements: ParkedWorktreeRemotePort, integration: pinned-git-push-and-ls-remote-argv-no-shell }
+      - { adapter: LaneArchiveAdapter, implements: LaneArchivePort, integration: reviewed-git-and-coreutils-argv-host-folder }
       - { adapter: AttemptArtifactAdapter, implements: AttemptArtifactPort, integration: bounded-filesystem-and-approved-remote-artifact-access }
       - { adapter: ForgeActionAdapter, implements: ForgeActionPort, integration: reviewed-github-cli-subprocess }
       - { adapter: ForgeReadAdapter, implements: ForgeReadPort, integration: reviewed-github-cli-subprocess-read-only }
