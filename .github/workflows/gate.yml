@@ -23,17 +23,29 @@ env:
 
 # The ruleset on main requires the check named `gate`. It is the aggregate job at the bottom,
 # which passes only when every job it needs succeeded. Renaming or dropping it blocks every PR.
+#
+# Merge train candidates. The full suites run once, on the commit that goes into main. A lane's pull
+# request opens before anyone knows whether it will land in a batch, so the conductor may open it
+# with the exact title suffix " [train]". Its first run then does only the quick jobs and reports
+# `gate-withheld`. It reports no `gate` at all, so the ruleset holds the pull request: GitHub counts
+# a skipped job as a success, so `gate` must never appear as skipped. The train then either merges
+# it inside a batch, whose own pull request runs everything, or removes the suffix, and
+# gate-train-code.yml re-runs this workflow. Every re-run is a full run and reports `gate`.
+# This workflow does not listen for `edited`: a title or body edit must neither cancel a running
+# full run nor add skipped checks to its head.
 jobs:
   # Documents-only pull requests (owner decision 2026-12-10): when every changed path of a pull
   # request is a Markdown file, build-test, shell and e2e are skipped and `gate` accepts the skip.
   # sync always runs, because AGENTS.md and some documents are generated. Pushes to main, merge
   # groups and manual runs always run everything. Markdown read by a test or by the agent rules
-  # (AGENTS.md, CLAUDE.md, the permission-hook runbook) never counts as documents-only.
+  # (AGENTS.md, CLAUDE.md, the permission-hook runbook) never counts as documents-only. Only a pull
+  # request into main qualifies: check results belong to the head commit, so they must hold for main.
   changes:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      withheld: ${{ steps.classify.outputs.withheld }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,18 +56,33 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          TITLE: ${{ github.event.pull_request.title }}
+          ATTEMPT: ${{ github.run_attempt }}
         run: |
           docs_only=false
-          if [ "$EVENT" = pull_request ]; then
+          withheld=false
+          if [ "$EVENT" = pull_request ] && [ "$BASE_REF" = main ]; then
             if files=$(git diff --name-only "$BASE...$HEAD") && [ -n "$files" ]; then
               if ! printf '%s\n' "$files" | grep -v -E '\.md$' | grep -q . \
                 && ! printf '%s\n' "$files" | grep -q -x -E 'AGENTS\.md|CLAUDE\.md|docs/runbooks/claude-code-permission-hook\.md'; then
                 docs_only=true
               fi
+              # The suffix grants nothing: it only withholds `gate`, so a title anyone can edit is enough. Anything
+              # but the exact suffix on a lane branch of this repository, first attempt, is a full run.
+              if [ "$docs_only" = false ] && [ "$ATTEMPT" = 1 ] && [ "$SAME_REPO" = true ]; then
+                case "$HEAD_REF" in
+                  fleet/run-*) case "$TITLE" in *' [train]') withheld=true ;; esac ;;
+                esac
+              fi
             fi
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "withheld=$withheld" >> "$GITHUB_OUTPUT"
           echo "documents only: $docs_only"
+          echo "gate withheld: $withheld"
 
   build-test:
     needs: [changes]
@@ -105,6 +132,7 @@ jobs:
       - name: yarn lint:arch
         run: yarn lint:arch
       - name: yarn test
+        if: ${{ needs.changes.outputs.withheld != 'true' }}
         run: yarn test
 
   sync:
@@ -130,7 +158,7 @@ jobs:
 
   shell:
     needs: [changes]
-    if: ${{ needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.withheld != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -165,7 +193,7 @@ jobs:
   # everywhere else unless FLEET_E2E_SSH=1 (tests/e2e/ssh-fixture.sh).
   e2e:
     needs: [changes]
-    if: ${{ needs.changes.outputs.docs_only != 'true' }}
+    if: ${{ needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.withheld != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -230,12 +258,16 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   gate:
+    # A withheld run reports as `gate-withheld`, which the ruleset does not know. Anything else, a failed
+    # or unreadable classification included, reports as `gate` and needs every job below to succeed.
+    name: ${{ needs.changes.outputs.withheld == 'true' && 'gate-withheld' || 'gate' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs: [changes, build-test, sync, shell, e2e]
     # Runs whatever the needed jobs did, and fails unless every one succeeded: a failed,
     # cancelled or skipped job (or matrix shard) is never a pass. The one exception: on a
-    # documents-only pull request, build-test, shell and e2e may be skipped (see `changes`).
+    # documents-only pull request, build-test, shell and e2e may be skipped (see `changes`). A
+    # withheld run may skip shell and e2e, because it does not report the required check.
     if: ${{ always() }}
     steps:
       - name: every needed job succeeded
@@ -246,6 +278,7 @@ jobs:
           E2E: ${{ needs.e2e.result }}
           CHANGES: ${{ needs.changes.result }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          WITHHELD: ${{ needs.changes.outputs.withheld }}
         run: |
           status=0
           for pair in "changes=$CHANGES" "build-test=$BUILD_TEST" "sync=$SYNC" "shell=$SHELL_SHARDS" "e2e=$E2E"; do
@@ -254,6 +287,9 @@ jobs:
             echo "$job: $result"
             if [ "$result" = "skipped" ] && [ "$DOCS_ONLY" = "true" ] && [ "$CHANGES" = "success" ]; then
               case "$job" in build-test|shell|e2e) echo "  skipped: documents-only change"; continue ;; esac
+            fi
+            if [ "$result" = "skipped" ] && [ "$WITHHELD" = "true" ] && [ "$CHANGES" = "success" ]; then
+              case "$job" in shell|e2e) echo "  skipped: left to the batch or the full re-run"; continue ;; esac
             fi
             if [ "$result" != "success" ]; then
               status=1

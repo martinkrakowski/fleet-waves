@@ -102,6 +102,27 @@ export interface ForgeActionAdapterConfig {
   readonly premergeGhConfigDir?: string;
   /** The merger identity's config dir; required for `merge-pr` and `update-branch`. */
   readonly mergeGhConfigDir?: string;
+  /** Open a conducted lane's pull request into main as a merge train candidate (`MERGE_TRAIN_TITLE_CODE`). Off when absent. */
+  readonly mergeTrainTitleCode?: boolean;
+}
+
+/**
+ * The exact title suffix `.github/workflows/gate.yml` and the merge train read. It only ever withholds the
+ * required `gate` check until the full suites have run; it is part of the title at creation, so the
+ * `opened` event already carries it.
+ */
+const MERGE_TRAIN_TITLE_CODE = ' [train]';
+const CONDUCTED_BRANCH_PREFIX = 'fleet/run-';
+/** GitHub's own title limit. A title with no room for the suffix goes without it, which means a full run. */
+const FORGE_TITLE_MAX_LENGTH = 256;
+
+function withMergeTrainCode(title: string, branchName: string, baseBranch: string | undefined): string {
+  const eligible =
+    branchName.startsWith(CONDUCTED_BRANCH_PREFIX) &&
+    (baseBranch === undefined || baseBranch === 'main') &&
+    !title.endsWith(MERGE_TRAIN_TITLE_CODE) &&
+    title.length + MERGE_TRAIN_TITLE_CODE.length <= FORGE_TITLE_MAX_LENGTH;
+  return eligible ? title + MERGE_TRAIN_TITLE_CODE : title;
 }
 
 function errorMessage(error: unknown): string {
@@ -656,6 +677,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     }
     const baseArgs = baseBranch === undefined ? [] : ['--base', baseBranch];
     const labelArgs = request.tierLabel === undefined ? [] : ['--label', request.tierLabel];
+    const title = request.title ?? `Fleet work order ${request.workOrderId}`;
     const args = [
       'pr',
       'create',
@@ -664,7 +686,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
       request.branchName,
       ...baseArgs,
       '--title',
-      request.title ?? `Fleet work order ${request.workOrderId}`,
+      this.config?.mergeTrainTitleCode === true ? withMergeTrainCode(title, request.branchName, baseBranch) : title,
       '--body',
       request.body ?? `Attempt ${request.attemptId} (action ${request.actionId}) at head ${request.expectedHeadSha}.`,
       ...labelArgs,
