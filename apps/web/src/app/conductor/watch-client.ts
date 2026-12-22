@@ -672,8 +672,14 @@ export function createWatchController(
   function clear(): void {
     // The client buffer is emptied and the client cursor is reset, so the
     // next read starts at the beginning of the retained log. The server log
-    // is never touched.
+    // is never touched. The generation moves on and the read in flight is
+    // aborted, so a pending answer cannot republish the lines and cursor
+    // that were just cleared.
+    generation += 1;
+    clearScheduledPoll();
+    abortRead();
     publish({ ...initialWatchState(state.runId), paused });
+    scheduleNextPoll();
   }
 
   function setRunId(runId: string): void {

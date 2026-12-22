@@ -401,6 +401,73 @@ describe("watch panel poller", () => {
     ).toBe(false);
   });
 
+  it("clear while a read is in flight drops that read and restarts from the beginning", async () => {
+    const timers = new FakeTimers();
+    const calls: RecordedCall[] = [];
+    const answers: Deferred<WatchResponse>[] = [];
+    const fetchImpl: WatchFetch = (url, init) => {
+      calls.push({ url, signal: init.signal });
+      const answer = answers.shift();
+      if (answer === undefined) {
+        return Promise.reject(new Error("no answer was prepared"));
+      }
+      return answer.promise;
+    };
+    const published: WatchPanelState[] = [];
+    const controller = createWatchController({
+      runId: RUN_ID,
+      configured: true,
+      fetchImpl,
+      setTimer: timers.set,
+      clearTimer: timers.clear,
+      isVisible: () => true,
+      onState: (state) => published.push(state),
+    });
+
+    // The first read answers: the panel holds one line at cursor 1.
+    const first = deferred<WatchResponse>();
+    answers.push(first);
+    controller.start();
+    first.resolve(jsonResponse(200, okBody(["line-1"], 1)));
+    await flush();
+    expect(published[published.length - 1].lines).toEqual(["line-1"]);
+
+    // The second read is in flight when the operator clears the panel.
+    const second = deferred<WatchResponse>();
+    answers.push(second);
+    timers.tick();
+    expect(calls.length).toBe(2);
+    expect(calls[1].url).toBe(`/conductor/watch?runId=${RUN_ID}&cursor=1`);
+
+    const publishedBefore = published.length;
+    controller.clear();
+    expect(calls[1].signal.aborted).toBe(true);
+    expect(timers.scheduled).toBe(1);
+    expect(published.length).toBe(publishedBefore + 1);
+    expect(published[published.length - 1].lines).toEqual([]);
+    expect(published[published.length - 1].cursor).toBeNull();
+
+    // The read in flight answers late: it is dropped, never published over
+    // the cleared state, and the old lines or cursor never come back.
+    second.resolve(jsonResponse(200, okBody(["line-2"], 2)));
+    await flush();
+    expect(published.length).toBe(publishedBefore + 1);
+    expect(published[published.length - 1].lines).toEqual([]);
+    expect(published[published.length - 1].cursor).toBeNull();
+
+    // The next poll restarts from the beginning of the retained log.
+    const third = deferred<WatchResponse>();
+    answers.push(third);
+    timers.tick();
+    expect(calls.length).toBe(3);
+    expect(calls[2].url).toBe(`/conductor/watch?runId=${RUN_ID}`);
+
+    third.resolve(jsonResponse(200, okBody(["line-3"], 1)));
+    await flush();
+    expect(published[published.length - 1].lines).toEqual(["line-3"]);
+    expect(published[published.length - 1].cursor).toBe(1);
+  });
+
   it("pauses while the document is hidden and while paused, and clears its timer and request on unmount", async () => {
     const timers = new FakeTimers();
     let visible = false;
