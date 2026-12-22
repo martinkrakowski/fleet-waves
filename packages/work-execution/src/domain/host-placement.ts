@@ -105,16 +105,19 @@ interface ValidatedInput {
   readonly hosts: readonly ValidatedHost[];
 }
 
+/** Refusal decision returned by a validation helper; never echoes a value. */
+type ValidationFailure = { readonly ok: false; readonly reason: string };
+
+/** A helper's decision: a validated result or a typed refusal. */
+type ValidationResult<T> = { readonly ok: true; readonly value: T } | ValidationFailure;
+
 /**
- * Validate the whole hostile input through descriptor-based readers. Returns
- * the refusal reason on failure, or the validated internal shape. Never
- * invokes a getter or a Proxy `get` trap; any trap throw is caught by the
- * caller and mapped to the typed refusal of the outermost path.
+ * Read and bound the hosts array before any request field is inspected.
+ * Returns `undefined` only when it cannot decide; the caller fails closed.
  */
-function validateHostPlacement(
+function readHostsArray(
   hosts: unknown,
-  request: unknown,
-): { readonly ok: true; readonly value: ValidatedInput } | { readonly ok: false; readonly reason: string } {
+): ValidationResult<NonNullable<ReturnType<typeof readBoundedDenseArray>>> | undefined {
   // O(1) length pre-gate before any key enumeration: a genuine array whose
   // own plain data `length` exceeds the cap (including `>= 2**32 - 1`) is
   // refused as too-many-entries without copying anything. A Proxy throwing
@@ -137,7 +140,13 @@ function validateHostPlacement(
   if (bounded === null) {
     return { ok: false, reason: 'hosts:invalid' };
   }
+  return { ok: true, value: bounded };
+}
 
+/** Snapshot the request through descriptors, without invoking any getter. */
+function readRequestSnapshot(
+  request: unknown,
+): ValidationResult<Record<string, unknown>> | undefined {
   let requestSnapshot: ReturnType<typeof snapshotPlainDataRecord>;
   try {
     requestSnapshot = snapshotPlainDataRecord(request);
@@ -149,6 +158,14 @@ function validateHostPlacement(
     // key: refused without ever invoking the getter.
     return { ok: false, reason: 'request:invalid' };
   }
+  return { ok: true, value: requestSnapshot };
+}
+
+/** Check the request's own keys and allowed shape in the original read order. */
+function checkRequestShape(
+  request: unknown,
+  requestSnapshot: Record<string, unknown>,
+): ValidationFailure | undefined {
   if (!Object.hasOwn(requestSnapshot, 'runId')) {
     return { ok: false, reason: 'request.runId:invalid' };
   }
@@ -162,6 +179,19 @@ function validateHostPlacement(
     // A symbol key or an unknown extra key.
     return { ok: false, reason: 'request:invalid' };
   }
+  return undefined;
+}
+
+/** Validate the request's field values in their original read order. */
+function validateRequestFields(
+  requestSnapshot: Record<string, unknown>,
+):
+  | ValidationResult<{
+      readonly runId: string;
+      readonly preferredHostId: string | null;
+      readonly cursor: string | null;
+    }>
+  | undefined {
   const runId = requestSnapshot.runId;
   if (!isNonEmptyTrimmedString(runId)) {
     return { ok: false, reason: 'request.runId:invalid' };
@@ -170,78 +200,136 @@ function validateHostPlacement(
   if (preferredRaw !== undefined && !isNonEmptyTrimmedString(preferredRaw)) {
     return { ok: false, reason: 'request.preferredHostId:invalid' };
   }
-
   const cursorRaw = requestSnapshot.cursor;
   if (cursorRaw !== undefined && cursorRaw !== null && typeof cursorRaw !== 'string') {
     return { ok: false, reason: 'request.cursor:invalid' };
   }
-
-  const hostIds = new Set<string>();
-  const validatedHosts: ValidatedHost[] = [];
-  for (let index = 0; index < bounded.length; index += 1) {
-    const rawHost = bounded.array[index];
-    let hostSnapshot: ReturnType<typeof snapshotPlainDataRecord>;
-    let hostRecord: ReturnType<typeof readPlainRecordWithOptionalKeys>;
-    try {
-      hostRecord = readPlainRecordWithOptionalKeys(
-        rawHost,
-        ['hostId', 'maxSlots', 'usedSlots', 'schedulable'],
-        ['rank'],
-      );
-      hostSnapshot = snapshotPlainDataRecord(rawHost);
-    } catch {
-      // A revoked or lying Proxy throwing on any reflection read of this
-      // entry is mapped to the per-index refusal.
-      return { ok: false, reason: `hosts[${index}]:invalid-record` };
-    }
-    if (hostRecord === null || hostSnapshot === null) {
-      // A malformed shape or an enumerable getter (never invoked).
-      return { ok: false, reason: `hosts[${index}]:invalid-record` };
-    }
-    const hostId = hostSnapshot.hostId;
-    if (!isNonEmptyTrimmedString(hostId)) {
-      return { ok: false, reason: `hosts[${index}].hostId:invalid` };
-    }
-    if (hostIds.has(hostId)) {
-      return { ok: false, reason: 'hosts.hostId:duplicate' };
-    }
-    hostIds.add(hostId);
-    const rawMaxSlots = hostSnapshot.maxSlots;
-    if (typeof rawMaxSlots !== 'number' || !Number.isSafeInteger(rawMaxSlots) || rawMaxSlots < 0) {
-      return { ok: false, reason: `hosts[${index}].maxSlots:invalid` };
-    }
-    const maxSlots: number = rawMaxSlots;
-    const rawUsedSlots = hostSnapshot.usedSlots;
-    if (typeof rawUsedSlots !== 'number' || !Number.isSafeInteger(rawUsedSlots) || rawUsedSlots < 0) {
-      return { ok: false, reason: `hosts[${index}].usedSlots:invalid` };
-    }
-    const usedSlots: number = rawUsedSlots;
-    if (usedSlots > maxSlots) {
-      return { ok: false, reason: `hosts[${index}].usedSlots:exceeds-maxSlots` };
-    }
-    const schedulable = hostSnapshot.schedulable;
-    if (typeof schedulable !== 'boolean') {
-      return { ok: false, reason: `hosts[${index}].schedulable:invalid` };
-    }
-    const rank = hostSnapshot.rank === undefined ? DEFAULT_HOST_RANK : hostSnapshot.rank;
-    if (typeof rank !== 'number' || !Number.isInteger(rank) || rank < 0 || rank > 1000) {
-      return { ok: false, reason: `hosts[${index}].rank:invalid` };
-    }
-    validatedHosts.push({
-      hostId,
-      maxSlots,
-      usedSlots,
-      schedulable,
-      rank,
-    });
-  }
-
   return {
     ok: true,
     value: {
       runId,
       preferredHostId: preferredRaw === undefined ? null : preferredRaw,
       cursor: typeof cursorRaw === 'string' ? cursorRaw : null,
+    },
+  };
+}
+
+/** Read and validate one host entry in the original field read order. */
+function validateHostEntry(
+  rawHost: unknown,
+  index: number,
+  hostIds: Set<string>,
+): ValidationResult<ValidatedHost> | undefined {
+  let hostSnapshot: ReturnType<typeof snapshotPlainDataRecord>;
+  let hostRecord: ReturnType<typeof readPlainRecordWithOptionalKeys>;
+  try {
+    hostRecord = readPlainRecordWithOptionalKeys(
+      rawHost,
+      ['hostId', 'maxSlots', 'usedSlots', 'schedulable'],
+      ['rank'],
+    );
+    hostSnapshot = snapshotPlainDataRecord(rawHost);
+  } catch {
+    // A revoked or lying Proxy throwing on any reflection read of this
+    // entry is mapped to the per-index refusal.
+    return { ok: false, reason: `hosts[${index}]:invalid-record` };
+  }
+  if (hostRecord === null || hostSnapshot === null) {
+    // A malformed shape or an enumerable getter (never invoked).
+    return { ok: false, reason: `hosts[${index}]:invalid-record` };
+  }
+  const hostId = hostSnapshot.hostId;
+  if (!isNonEmptyTrimmedString(hostId)) {
+    return { ok: false, reason: `hosts[${index}].hostId:invalid` };
+  }
+  if (hostIds.has(hostId)) {
+    return { ok: false, reason: 'hosts.hostId:duplicate' };
+  }
+  hostIds.add(hostId);
+  const rawMaxSlots = hostSnapshot.maxSlots;
+  if (typeof rawMaxSlots !== 'number' || !Number.isSafeInteger(rawMaxSlots) || rawMaxSlots < 0) {
+    return { ok: false, reason: `hosts[${index}].maxSlots:invalid` };
+  }
+  const maxSlots: number = rawMaxSlots;
+  const rawUsedSlots = hostSnapshot.usedSlots;
+  if (typeof rawUsedSlots !== 'number' || !Number.isSafeInteger(rawUsedSlots) || rawUsedSlots < 0) {
+    return { ok: false, reason: `hosts[${index}].usedSlots:invalid` };
+  }
+  const usedSlots: number = rawUsedSlots;
+  if (usedSlots > maxSlots) {
+    return { ok: false, reason: `hosts[${index}].usedSlots:exceeds-maxSlots` };
+  }
+  const schedulable = hostSnapshot.schedulable;
+  if (typeof schedulable !== 'boolean') {
+    return { ok: false, reason: `hosts[${index}].schedulable:invalid` };
+  }
+  const rank = hostSnapshot.rank === undefined ? DEFAULT_HOST_RANK : hostSnapshot.rank;
+  if (typeof rank !== 'number' || !Number.isInteger(rank) || rank < 0 || rank > 1000) {
+    return { ok: false, reason: `hosts[${index}].rank:invalid` };
+  }
+  return { ok: true, value: { hostId, maxSlots, usedSlots, schedulable, rank } };
+}
+
+/**
+ * Validate the whole hostile input through descriptor-based readers. Returns
+ * the refusal reason on failure, or the validated internal shape. Never
+ * invokes a getter or a Proxy `get` trap; any trap throw is caught by the
+ * caller and mapped to the typed refusal of the outermost path.
+ */
+function validateHostPlacement(
+  hosts: unknown,
+  request: unknown,
+): { readonly ok: true; readonly value: ValidatedInput } | { readonly ok: false; readonly reason: string } {
+  const boundedRead = readHostsArray(hosts);
+  if (boundedRead === undefined) {
+    return { ok: false, reason: 'hosts:invalid' };
+  }
+  if (!boundedRead.ok) {
+    return boundedRead;
+  }
+  const bounded = boundedRead.value;
+
+  const snapshotRead = readRequestSnapshot(request);
+  if (snapshotRead === undefined) {
+    return { ok: false, reason: 'request:invalid' };
+  }
+  if (!snapshotRead.ok) {
+    return snapshotRead;
+  }
+  const requestSnapshot = snapshotRead.value;
+
+  const shapeFailure = checkRequestShape(request, requestSnapshot);
+  if (shapeFailure !== undefined) {
+    return shapeFailure;
+  }
+  const fieldsRead = validateRequestFields(requestSnapshot);
+  if (fieldsRead === undefined) {
+    return { ok: false, reason: 'request:invalid' };
+  }
+  if (!fieldsRead.ok) {
+    return fieldsRead;
+  }
+  const { runId, preferredHostId, cursor } = fieldsRead.value;
+
+  const hostIds = new Set<string>();
+  const validatedHosts: ValidatedHost[] = [];
+  for (let index = 0; index < bounded.length; index += 1) {
+    const hostRead = validateHostEntry(bounded.array[index], index, hostIds);
+    if (hostRead === undefined) {
+      return { ok: false, reason: `hosts[${index}]:invalid-record` };
+    }
+    if (!hostRead.ok) {
+      return hostRead;
+    }
+    validatedHosts.push(hostRead.value);
+  }
+
+  return {
+    ok: true,
+    value: {
+      runId,
+      preferredHostId,
+      cursor,
       hosts: validatedHosts,
     },
   };

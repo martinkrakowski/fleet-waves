@@ -1883,11 +1883,36 @@ describe('ManageReleaseUseCase', () => {
     expect(store.calls.filter((call) => call.startsWith('repoint '))).toEqual([]);
   });
 
-  it('refuses driver-lease-live while the conductor driver lease is live', async () => {
-    const { useCase, store, executor } = granted(INSTALL, A, { lease: LIVE_LEASE });
-    expect(await manage(useCase, applyRequest())).toEqual({ outcome: 'refused', reason: 'driver-lease-live' });
-    expect(store.calls).toEqual([]);
-    expect(executor.runs).toEqual([]);
+  it('refuses driver-lease-live for a swap and a rollback while the conductor driver lease is live', async () => {
+    for (const [action, sha] of [['swap', B], ['rollback', null]] as const) {
+      const store = new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C);
+      const made = granted(action === 'swap' ? SWAP : ROLLBACK, B, { lease: LIVE_LEASE, store });
+      expect(await manage(made.useCase, applyRequest({ action, sha, source: null }))).toEqual({
+        outcome: 'refused',
+        reason: 'driver-lease-live',
+      });
+      expect(store.calls).toEqual([]);
+      expect(store.current).toBe(C);
+      // Refused before the grant is even looked up, and before any write.
+      expect(made.authorization.resolves).toEqual([]);
+      expect(made.authorization.consumes).toEqual([]);
+      expect(made.lease.events).toEqual([]);
+    }
+  });
+
+  it('an install runs beside a live driver lease: it builds, repoints nothing, prunes nothing and never touches the lease', async () => {
+    const store = new FakeStore([build('b', 1), build('c', 2), build('d', 3)], C);
+    const { useCase, executor, lease } = granted(INSTALL, A, { lease: LIVE_LEASE, store });
+    expect(await manage(useCase, applyRequest({ keep: 2 }))).toMatchObject({
+      outcome: 'applied',
+      current: C,
+      pruned: [],
+      rebuilt: true,
+    });
+    expect(executor.runs).toHaveLength(4);
+    expect(store.current).toBe(C);
+    expect(store.calls.filter((call) => /^(repoint|prune)/.test(call))).toEqual([]);
+    expect(lease.events).toEqual([]);
     const lapsed = granted(INSTALL, A, { lease: LAPSED_LEASE });
     expect((await manage(lapsed.useCase, applyRequest())).outcome).toBe('applied');
     // Install stages a release and never repoints, so it takes no lease fence
