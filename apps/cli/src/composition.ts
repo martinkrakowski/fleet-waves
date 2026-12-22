@@ -73,6 +73,7 @@ import {
   CommitSeatSelectionUseCase,
   type FreeSeatBarResolver,
   type SeatCatalogPort,
+  DropHeldWorkOrderUseCase,
   ListHeldWorkOrdersUseCase,
   ListStaleWorkOrdersUseCase,
   RecommendUnitSizeUseCase,
@@ -1197,6 +1198,7 @@ export interface FleetCliRuntime {
     readonly recommendUnitSize: RecommendUnitSizeUseCase;
     /** PT1ca: the read-only listing of registrations held by overlap admission. */
     readonly listHeldWorkOrders: ListHeldWorkOrdersUseCase;
+    readonly dropHeldWorkOrder: DropHeldWorkOrderUseCase;
     /** HLD1b3: the held registration store, read by the live conductor's per-pass release. */
     readonly heldWorkOrderRepository: HeldWorkOrderRepositoryAdapter;
     readonly inspectAttempt: InspectAttemptUseCase;
