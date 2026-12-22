@@ -7,10 +7,10 @@ import {
   snapshotPlainArray,
   snapshotPlainRecord,
 } from "../../lib/plain-snapshot";
+import { createRetrySchedule } from "./offline-state";
 
 export const CHANGE_SIGNAL_PATH = "/live/changes";
 export const CHANGE_SIGNAL_DEBOUNCE_MS = 250;
-export const CHANGE_SIGNAL_RETRY_MS = 5_000;
 
 const SIGNAL_KEYS = ["seq", "kind", "id"] as const;
 
@@ -152,7 +152,11 @@ export function useChangeSignals(options?: unknown): void {
 
     let source: EventSource | null = null;
     let refreshTimer: number | null = null;
-    let retryTimer: number | null = null;
+
+    const retrySchedule = createRetrySchedule(
+      (run, delayMs) => window.setTimeout(run, delayMs),
+      (timer) => window.clearTimeout(timer),
+    );
 
     const scheduleRefresh = (delay: number) => {
       if (refreshTimer !== null) {
@@ -191,13 +195,13 @@ export function useChangeSignals(options?: unknown): void {
       };
       next.addEventListener("change", onSignal);
       next.onmessage = onSignal;
+      next.onopen = () => {
+        retrySchedule.opened();
+      };
       next.onerror = () => {
         closeSource();
-        if (document.visibilityState === "visible" && retryTimer === null) {
-          retryTimer = window.setTimeout(() => {
-            retryTimer = null;
-            subscribe();
-          }, CHANGE_SIGNAL_RETRY_MS);
+        if (document.visibilityState === "visible") {
+          retrySchedule.failed(subscribe);
         }
       };
       source = next;
@@ -208,6 +212,7 @@ export function useChangeSignals(options?: unknown): void {
         subscribe();
       } else {
         closeSource();
+        retrySchedule.cancel();
       }
     };
 
@@ -216,9 +221,7 @@ export function useChangeSignals(options?: unknown): void {
 
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-      }
+      retrySchedule.cancel();
       if (refreshTimer !== null) {
         window.clearTimeout(refreshTimer);
       }

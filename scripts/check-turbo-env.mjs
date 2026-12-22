@@ -56,6 +56,7 @@ const RUNTIME_ONLY = new Set([
   // Operator-host switch of the two-phase conducted gate, read once when the conductor is composed
   // (apps/cli/src/composition/work-execution.ts, apps/cli/src/conductor-wiring.ts); a runtime setting, not a build or test input.
   "FLEET_GATE_PHASES",
+  "FLEET_TRAIN_TITLE_CODE",
   // Operator directory of the premerge receipt files `receipt-<pr>` (one directory per repository), read once at the
   // `conductor land adopt` CLI boundary (apps/cli/src/conductor-land.ts); no build or test output depends on it.
   "FLEET_LAND_RECEIPT_DIR",
@@ -190,6 +191,8 @@ const CREDENTIAL = new Set([
   "OPENROUTER_API_KEY",
   "OPENCODE_AUTH_FILE",
   "FLEET_API_TOKEN_FILE",
+  // Path to the credential of a service that names its callers: read once at API start; never a task input.
+  "FLEET_API_SERVICE_TOKEN_FILE",
   // The setup-mode token file: read once by the API bootstrap at runtime and
   // scrubbed from the environment; never passed into a task.
   "FLEET_SETUP_TOKEN_FILE",

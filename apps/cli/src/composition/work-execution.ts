@@ -41,6 +41,7 @@ import {
   GatePredicateAdapter,
   GateReceiptReuseAdapter,
   HeldWorkOrderRepositoryAdapter,
+  DropHeldWorkOrderUseCase,
   ListHeldWorkOrdersUseCase,
   ProcessTreeTerminationAdapter,
   WorktreeExistenceAdapter,
@@ -105,6 +106,7 @@ import {
   type AttemptRepositoryAdapter,
   type AutoMergeSettingsPort,
   type BriefAuthoringAdapter,
+  type CiSuiteResultsAdapter,
   type ExecutionJournalAdapter,
   type ExecutionRunnerAdapter,
   type ExecutionRunnerHost,
@@ -119,7 +121,7 @@ import {
   type ProjectProbeRecordAdapter,
   type RunnerForAttemptAdapter,
   type RunnerSelectorAdapter,
-  type WorkOrderRepositoryAdapter,
+  WorkOrderRepositoryAdapter,
   type WorkspaceAdapter,
   type resolveInstallationForgeMode,
   type resolveRunnerCapabilityProfile,
@@ -295,6 +297,7 @@ export interface ComposeExecutionInput {
   readonly workOrderRepository: WorkOrderRepositoryAdapter;
   readonly attemptRepository: AttemptRepositoryAdapter;
   readonly executionJournal: ExecutionJournalAdapter;
+  readonly ciSuites: CiSuiteResultsAdapter;
   readonly executorForHost: ExecutorForHost;
   readonly workspace: WorkspaceAdapter;
   readonly runner: ExecutionRunnerAdapter;
@@ -338,6 +341,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     workOrderRepository,
     attemptRepository,
     executionJournal,
+    ciSuites,
     executorForHost,
     workspace,
     runner,
@@ -757,6 +761,8 @@ export function composeExecution(input: ComposeExecutionInput) {
     computeDigest: sha256HexDigest,
     // GATEPHASE: two-phase conducted gate, off unless the operator host sets `FLEET_GATE_PHASES=1`.
     gatePhases: process.env['FLEET_GATE_PHASES'] === '1',
+    // Bound whatever `policy.conductor.slowSuites` reads now: a run that started in CI mode finishes in it.
+    ciSuites,
     // GD2: the CLI evidence archive — failed gate output tails are archived
     // and the journal carries only their evidence references.
     evidenceArchive: evidence.evidenceArchive,
@@ -868,6 +874,11 @@ export function composeExecution(input: ComposeExecutionInput) {
   // (in memory without a stateDir) and listed by `work-order held`.
   const heldWorkOrderRepository = new HeldWorkOrderRepositoryAdapter({ stateDir });
   const listHeldWorkOrders = new ListHeldWorkOrdersUseCase({ heldRepo: heldWorkOrderRepository });
+  const dropHeldWorkOrder = new DropHeldWorkOrderUseCase({
+    heldRepo: heldWorkOrderRepository,
+    // Read-only, so an unreadable work order file is refused and never moved aside by this command.
+    workOrderRepo: inMemory ? workOrderRepository : new WorkOrderRepositoryAdapter({ stateDir, readOnly: true }),
+  });
 
   // SR5a: the seat commit for `brief prepare --firstPassSeat auto`. The
   // ticket store and the observation store persist beside the other
@@ -956,6 +967,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     syncPlanDecisions,
     heldWorkOrderRepository,
     listHeldWorkOrders,
+    dropHeldWorkOrder,
     workOrderRepository,
     attemptRepository,
     worktreeExistence,

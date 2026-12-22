@@ -426,6 +426,7 @@ bounded_contexts:
           - VerifyBriefUseCase
           - AppendScorecardUseCase
           - CompareScorecardUseCase
+          - ReportSeatPassRatesUseCase
           - ReportSpendUseCase
           - PreparePullRequestFeedbackFixUseCase
           - SaveLaneEditsUseCase
@@ -527,6 +528,7 @@ bounded_contexts:
             - VerifyBriefPort
             - AppendScorecardPort
             - CompareScorecardPort
+            - ReportSeatPassRatesPort
             - ReportSpendPort
             - PreparePullRequestFeedbackFixPort
             - SaveLaneEditsPort
@@ -912,6 +914,7 @@ bounded_contexts:
       SpendLedgerPort: "Append and read spend ledger rows, one store per UTC month under <stateDir>/telemetry/ as versioned JSONL whose first line is {\"schemaVersion\":1}: an append is atomic under the store's lock, answers duplicate for a repeated attempt id and refuses a month over its row or byte budget; a read of one month returns rows in append order and reports a malformed line by line number, never skipping it; an absent file is known absence and an unreadable or symlinked one is unreadable; no result carries a path, content or an error message."
       SpendBudgetPort: "Decide whether a provider may start a new first-pass seat this UTC month: allowed without reading the ledger when the provider has no configured monthly budget, refused budget-exhausted once metered spend reaches the cap, refused budget-unknown when a budget is configured and the ledger cannot be read; read-only, never throws, never stops running work."
       ReportSpendPort: "Report one UTC month of model spend per provider and per seat from the spend ledger, with each configured provider budget, spent and remaining, read-only; plan-estimate cost is reported apart and never counted as spend."
+      ReportSeatPassRatesPort: "Report gate and code-review pass rates by seat, role and tier over stored conducted runs, read-only, with no rate below a minimum sample size; it writes nothing and changes no configuration."
       CompareScorecardPort: "Compare scorecard rows before and after a split date within an optional from and to range, read-only: per period the counts of runs, first-pass completions, fix rounds, review findings by severity and escaped defects, and the CI cost of each merged pull request read from the forge; a row or CI cost that cannot be read is counted as unknown and named, never as zero; it writes nothing; ids, codes and counts only."
       PreparePullRequestFeedbackFixPort: "Turn one open pull request's review feedback into a fix round: read its unresolved review threads at the exact current head as typed fields, wrap every forge-sourced text as untrusted input, and prepare a fresh fix attempt through PrepareFixAttempt with those numbered findings, keyed pr-feedback/<pullRequest>@<head12>; the fixed head is pushed only through push-to-pr under the run's grant; a moved head, an unreadable forge or no unresolved thread refuses with a reason code; it never resolves a thread; ids and codes only."
       PullRequestFindingsReadPort: "Read, read-only, one pull request's unresolved review threads at one exact head as typed fields only (thread id, path, line, author kind and thread state), with any text returned for the caller to wrap as untrusted, fully paginated; an answer for another head, an unreadable forge or a partial page is unavailable, never an empty list; it never resolves or comments on anything, and no credential crosses the port."

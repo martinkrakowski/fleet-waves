@@ -25,6 +25,7 @@ import runnersRoute from "../../routes/v1/runners.get.js";
 import routeSnapshot from "../__tests__/route-snapshot.json" with { type: "json" };
 import { presentedToken } from "../presented-token.js";
 import { configureFleetApiRuntime, isFleetApiRuntimeConfigured } from "../runtime.js";
+import { setServiceCredential } from "../service-caller.js";
 import { getActiveApiToken, setActiveApiToken } from "../token.js";
 import { configureRunnerJobRecords } from "./runner-job-binding.js";
 import { configureRunnerRegistry } from "./runner-jobs.js";
@@ -104,6 +105,7 @@ describe("runner client tokens", () => {
     configureRunnerRegistry(null);
     configureFleetApiRuntime(null);
     setActiveApiToken(null);
+    setServiceCredential(null);
     vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -206,6 +208,36 @@ describe("runner client tokens", () => {
     expect(await statusOf(read, "GET", "/v1/runners")).toBe(200);
     chmodSync(digests, 0o644);
     expect(await statusOf(read, "GET", "/v1/runners")).toBe(401);
+  });
+
+  it("a client token and the service credential stay apart, whatever the file lists", async () => {
+    const service = newToken();
+    setServiceCredential(service);
+    put(`${bothLines()}service operate ${digestOf(service)}\n`);
+    const caller = { "x-fleet-actor": "ada", "x-fleet-scopes": "read" };
+    const ask = async (token: string, method: string, path: string, headers: Record<string, string>): Promise<number> => {
+      const response = await fetch(`${url}${path}`, {
+        method,
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...headers },
+        ...(method === "GET" ? {} : { body: "{}" }),
+      });
+      return response.status;
+    };
+    // The credential acts for a named caller only, who can read; its line in the file gives it nothing.
+    expect(await ask(service, "GET", "/v1/runners", {})).toBe(401);
+    expect(await ask(service, "POST", "/v1/runner-jobs", {})).toBe(401);
+    expect(await ask(service, "GET", "/v1/runners", caller)).toBe(200);
+    expect(await ask(service, "GET", "/v1/runner-jobs/x", caller)).toBe(404);
+    expect(await ask(service, "POST", "/v1/runner-jobs", caller)).toBe(403);
+    expect(await ask(service, "POST", "/v1/runner-jobs/x/cancel", caller)).toBe(403);
+    // A client token works as before beside a service, and cannot name a caller.
+    expect(await ask(read, "GET", "/v1/runners", {})).toBe(200);
+    expect(await ask(operate, "POST", "/v1/runner-jobs", {})).toBe(400);
+    const named: ReadonlyArray<Record<string, string>> = [caller, { "x-fleet-actor": "ada" }, { "x-fleet-scopes": "read" }];
+    for (const headers of named) {
+      expect(await ask(read, "GET", "/v1/runners", headers)).toBe(401);
+      expect(await ask(operate, "POST", "/v1/runner-jobs", headers)).toBe(401);
+    }
   });
 
   it("the start is refused for an unusable file, naming the setting only", () => {

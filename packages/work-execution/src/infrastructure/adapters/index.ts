@@ -164,6 +164,7 @@ export * from "./ReadyUnitSourceAdapter.adapter.js";
 export * from "./ReaperFindingRepositoryAdapter.adapter.js";
 export * from "./RecordingRunTelemetryAdapter.adapter.js";
 export * from "./RelaunchPlanRepositoryAdapter.adapter.js";
+export * from "./RelayGateLock.helper.js";
 export * from "./ReleaseStoreAdapter.adapter.js";
 export * from "./RepositoryFactsAdapter.adapter.js";
 export * from "./ResolvePhysicalPath.helper.js";

@@ -409,6 +409,9 @@ function scorecardExitCode(result: Record<string, unknown>, outcome: string, sub
   if (subcommand === 'append') {
     return outcome === 'appended' || outcome === 'already-present' ? 0 : 1;
   }
+  if (subcommand === 'seats') {
+    return outcome === 'reported' ? 0 : 1;
+  }
   if (subcommand === 'compare' && outcome === 'compared') {
     const counts = [result.unknownRowCount, unknownPullRequestCount(result.before), unknownPullRequestCount(result.after)];
     return counts.every((count) => count === 0) ? 0 : 1;
@@ -1132,7 +1135,7 @@ sha enables the base-line allowance; any other base value is never a clean
 exit. Run 'fleet-v2 lane diff-check --help'.
 
 Commands:
-  work-order register|inspect|close|stale|rerun
+  work-order register|inspect|close|stale|rerun|held|drop-held
   work-order size --tier 1|2 [--model <id>] [--owned-paths <a,b>] [--changed-lines <n>] [--brief <file>] [--read-tokens <n>]
   doctor [--probe-seats] [--host <name>] [--json]
   hosts list|add|edit|remove|rename|daemon|show
@@ -1168,6 +1171,7 @@ Commands:
   cutover retire --expected-revision <n> --operation-id <id> [--now-iso <iso>] [--deadline-iso <iso>]
   scorecard append --run-id <id> [--now-iso <iso>]
   scorecard compare --split <date|iso> [--from <date|iso>] [--to <date|iso>] [--budget-ms <ms>]
+  scorecard seats [--min-sample <n>]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]

@@ -421,6 +421,12 @@ export interface LaneRunAttemptFact {
    * commit on its worktree. Absent otherwise (an unreadable worktree reads absent, never true).
    */
   readonly fixNoProgress?: true;
+  /**
+   * Only for a cancelled attempt whose own `stop-timeout` recorded the new commit it left on a clean
+   * worktree (`laneRunStoppedHead`), the only one its collection may take. Absent otherwise, and for an
+   * ordinal without a record.
+   */
+  readonly stoppedHead?: string;
   /** Stop intents already journalled for this attempt (the next stop's retry ordinal). */
   readonly stopsIssued: number;
   /**
@@ -1311,7 +1317,8 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
         : enter('collecting');
     }
     if (attempt.phase === 'cancelled') {
-      return enter('seat-failed');
+      // A seat stopped at its limit after it committed its work is collected and gated, not run again.
+      return attempt.stoppedHead !== undefined ? enter('collecting') : enter('seat-failed');
     }
     if (attempt.phase === 'blocked') {
       return park('ambiguous', 'dispatch');
@@ -2066,11 +2073,12 @@ export function evaluateGlobalLaneRunGuards(
 
     // G3a: an unread intent without a result is reconciled first, in any state —
     // except under a halt, where a collect or gate reconcile would re-run its act
-    // body (an edit-only commit, a collect, a gate on the lane host; §3.7): the
+    // body (an edit-only commit, a collect, a gate on the lane host, an accept, which runs or reads
+    // the slow suites and can accept the head; §3.7): the
     // halt rules' decision (G4b/G6) applies instead. Prepare, dispatch, stop and
     // cancel reconciles stay as they are under halt (read-only or record-only).
     if (facts.pendingIntent !== null && facts.pendingIntent.reconciliation === 'unread') {
-      if (facts.halted && (facts.pendingIntent.step === 'collect' || facts.pendingIntent.step === 'gate' || facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue')) {
+      if (facts.halted && (facts.pendingIntent.step === 'collect' || facts.pendingIntent.step === 'gate' || facts.pendingIntent.step === 'accept' || facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue')) {
         if (facts.state === 'parked') {
           return wait('parked');
         }
@@ -2427,6 +2435,10 @@ export function evaluateGlobalLaneRunGuards(
       // normalized fix-round refusal goes to the failure path only on a live clean-worktree read.
       if (facts.collectRefusalNormalized === true && facts.worktreeCleanForCollectRetry === true) {
         return afterFailure(record.round, 'gate');
+      }
+      // A stopped seat whose commit could not be collected is a stopped seat: the next one is prepared.
+      if (facts.attempt?.phase === 'cancelled' && facts.attempt.stoppedHead !== undefined) {
+        return enter('seat-failed');
       }
       return park('step-refused', 'collect');
     }

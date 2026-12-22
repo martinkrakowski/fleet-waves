@@ -107,6 +107,7 @@ These values belong to the operator's installation, never to this repository.
 | `FLEET_FORGE_PUSH_ORIGIN`, `FLEET_PR_TITLE`, `FLEET_PR_BODY`, `FLEET_PR_DELETE_BRANCH` | Forge settings used by `gh` after acceptance. |
 | `FLEET_API_URL`, `NEXT_PUBLIC_FLEET_API_URL` | Base URL of the HTTP API for the MCP server and the web app's client (`api-client.ts`). Pages currently render fixtures. |
 | `FLEET_API_TOKEN_FILE` | File holding the API's bearer token, read by the API, the MCP server and the web client. |
+| `FLEET_API_SERVICE_TOKEN_FILE` | API process only. File (same rules as `FLEET_API_TOKEN_FILE`, another value) holding the credential of a service that signs people in and calls `/v1` for them. Each of its requests names the caller in `x-fleet-actor` and gives `read` in `x-fleet-scopes`; it can change nothing. The answer repeats `x-fleet-actor`. Absent or empty means that there is no such service. A faulty file stops the API from starting, and so does the setting itself in setup mode. |
 | `FLEET_SHADOW_PULL_RUNNERS`, `FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE`, `FLEET_SHADOW_PULL_READ_TOKEN_FILE` | Conductor host only. The registry of pull runners, which switches the shadow pull on, and the canonical absolute paths of the two files (mode 0600) holding its `operate` and `read` tokens. `fleet-v2 runners list` and `doctor` send the same `read` token. |
 | `FLEET_API_ALLOWED_ORIGINS` | Origins the API accepts. |
 | `FLEET_API_ALLOW_REMOTE` | `1` lets the API listen on a non-loopback host. |
