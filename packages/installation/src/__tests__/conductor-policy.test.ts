@@ -864,6 +864,47 @@ describe('policy.conductor.gateSequence', () => {
   });
 });
 
+describe('policy.conductor.detachedReviews', () => {
+  const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
+
+  it('defaults detachedReviews to false', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.detachedReviews).toBe(false);
+    expect(resolveConductorPolicy({ conductor: { enabled: true } } as never).detachedReviews).toBe(false);
+  });
+
+  it('accepts a boolean detachedReviews and round-trips it', () => {
+    for (const detachedReviews of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, detachedReviews }));
+      expect(parsed.policy?.conductor?.detachedReviews).toBe(detachedReviews);
+      expect(resolveConductorPolicy(parsed.policy).detachedReviews).toBe(detachedReviews);
+    }
+  });
+
+  it('refuses a non-boolean detachedReviews like its neighbours', () => {
+    for (const detachedReviews of ['true', 1, null, [], {}]) {
+      const result = parseInstallation(withConductor({ enabled: true, detachedReviews }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual(['policy.conductor.detachedReviews: must be a boolean']);
+      }
+      expect(resolveConductorPolicy({ conductor: { enabled: true, detachedReviews } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+    const accessor = Object.defineProperty({ enabled: true }, 'detachedReviews', { enumerable: true, get: () => true });
+    expect(resolveConductorPolicy({ conductor: accessor } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+
+  it('keeps the conductor revision unchanged when detachedReviews is absent or false', () => {
+    const before = 'ed656a35e15c';
+    expect(revision({})).toBe(before);
+    expect(revision({ detachedReviews: false })).toBe(before);
+  });
+
+  it('changes the conductor revision only when detachedReviews is true', () => {
+    expect(revision({ detachedReviews: true })).not.toBe(revision({}));
+    expect(revision({ detachedReviews: true })).toBe(revision({ detachedReviews: true }));
+  });
+});
+
 describe('policy.conductor escalation policy keys', () => {
   it('defaults escalationTriage off, escalationCostCapUsd null and autoLandClasses empty', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.escalationTriage).toBe('off');
