@@ -82,6 +82,9 @@ export interface LaneCost {
   readonly attemptsNotStarted: number;
   /** Started, but with no cost on record. */
   readonly attemptsWithoutFigure: number;
+  /** Started, but with no complete token count on record. */
+  readonly attemptsWithoutTokens: number;
+  /** What is on record. With attempts missing above it is a lower bound, not the cost. */
   readonly meteredUsd: number | null;
   readonly tokens: TokenCount | null;
   readonly planTokens: TokenCount | null;
@@ -103,15 +106,27 @@ export interface ChangeCostRow extends MergedChange {
   readonly helperJoin: 'exact' | 'weak' | 'none';
 }
 
+/** An average over the changes whose figure is complete. A change with a gap is left out, not counted low. */
+export interface KnownAverage<T> {
+  readonly average: T | null;
+  readonly known: number;
+  /** The changes that should have such a figure. */
+  readonly of: number;
+}
+
+/** USD on record (`null` when there is none) and the attempts that ran without a cost on record. */
+export interface MeteredTotal {
+  readonly usd: number | null;
+  readonly attemptsWithoutFigure: number;
+}
+
 export interface ChangeKindSummary {
   readonly changes: number;
   readonly medianHours: number | null;
-  readonly laneUsdPerChange: number | null;
-  readonly laneAttemptsWithoutFigure: number;
-  readonly laneTokensPerChange: TokenCount | null;
-  /** Over the changes with a joined helper only. */
-  readonly helperTokensPerChange: TokenCount | null;
-  readonly changesWithHelperFigure: number;
+  /** Metered USD and tokens of lanes, over the changes that a lane worked on. */
+  readonly laneUsdPerChange: KnownAverage<number>;
+  readonly laneTokensPerChange: KnownAverage<TokenCount>;
+  readonly helperTokensPerChange: KnownAverage<TokenCount>;
   /** Changes with no figure of any kind. */
   readonly changesWithoutFigure: number;
 }
@@ -122,16 +137,17 @@ export interface ChangeCostPeriod {
   readonly byMaker: Readonly<Record<(typeof CHANGE_MAKERS)[number], ChangeKindSummary>>;
   readonly trainBatches: number;
   /** Metered USD booked in the period, and the part whose unit had not merged by the end of the period. */
-  readonly meteredUsd: number;
-  readonly meteredUsdWithoutMerge: number;
+  readonly meteredUsd: MeteredTotal;
+  readonly meteredUsdWithoutMerge: MeteredTotal;
   readonly laneAttempts: number;
   readonly laneAttemptsNotStarted: number;
   readonly laneAttemptsWithoutFigure: number;
-  readonly helperTokens: TokenCount;
-  readonly helperTokensWithoutMerge: TokenCount;
+  /** `null` when no helper is on record. */
+  readonly helperTokens: TokenCount | null;
+  readonly helperTokensWithoutMerge: TokenCount | null;
   readonly helpers: number;
   readonly helpersWithoutMerge: number;
-  readonly sessionTokens: TokenCount;
+  readonly sessionTokens: TokenCount | null;
 }
 
 export interface ChangeCostReport {
@@ -266,13 +282,13 @@ function sumTokens(items: readonly TokenCount[]): TokenCount | null {
     : items.reduce((total, item) => ({ fresh: total.fresh + item.fresh, cached: total.cached + item.cached }));
 }
 
-const NO_TOKENS: TokenCount = { fresh: 0, cached: 0 };
-
+/** The tokens of a spend row; `null` when any part of the count is missing. */
 function rowTokens(row: SpendLedgerRow): TokenCount | null {
-  const fresh = [row.tokensInput, row.tokensOutput, row.tokensReasoning, row.tokensCacheWrite];
-  return fresh.every((part) => part === null) && row.tokensCacheRead === null
+  const { tokensInput, tokensOutput, tokensReasoning, tokensCacheWrite, tokensCacheRead } = row;
+  return tokensInput === null || tokensOutput === null || tokensReasoning === null
+    || tokensCacheWrite === null || tokensCacheRead === null
     ? null
-    : { fresh: fresh.reduce<number>((total, part) => total + (part ?? 0), 0), cached: row.tokensCacheRead ?? 0 };
+    : { fresh: tokensInput + tokensOutput + tokensReasoning + tokensCacheWrite, cached: tokensCacheRead };
 }
 
 interface Join {
@@ -321,6 +337,10 @@ function laneCostOf(runs: readonly ChangeCostRun[], join: Join): LaneCost | null
     attempts: attemptIds.length,
     attemptsNotStarted: missing.notStarted,
     attemptsWithoutFigure: missing.unknown,
+    attemptsWithoutTokens: attemptIds.filter((id) => {
+      const row = join.spendByAttempt.get(id);
+      return row === undefined ? !join.notStarted.has(id) : rowTokens(row) === null;
+    }).length,
     meteredUsd: usd.length === 0 ? null : usd.reduce((total, one) => total + one, 0),
     tokens: tokensOf(false),
     planTokens: tokensOf(true),
@@ -457,20 +477,29 @@ function rowOf(
 }
 
 function kindSummary(rows: readonly ChangeCostRow[]): ChangeKindSummary {
-  const laneUsd = rows.flatMap((row) => row.lane?.meteredUsd ?? []);
-  const perChange = (tokens: readonly TokenCount[], count: number): TokenCount | null => {
-    const sum = sumTokens(tokens);
-    return sum === null ? null : { fresh: Math.round(sum.fresh / count), cached: Math.round(sum.cached / count) };
+  const withLane = rows.filter((row) => row.maker === 'lane' || row.lane !== null);
+  const usd = withLane.flatMap(({ lane }) => (lane?.attemptsWithoutFigure === 0 ? lane.meteredUsd ?? [] : []));
+  const tokenAverage = (known: readonly TokenCount[], of: number): KnownAverage<TokenCount> => {
+    const sum = sumTokens(known);
+    return {
+      average: sum && { fresh: Math.round(sum.fresh / known.length), cached: Math.round(sum.cached / known.length) },
+      known: known.length,
+      of,
+    };
   };
-  const helped = rows.flatMap((row) => row.helperTokens ?? []);
   return {
     changes: rows.length,
     medianHours: median(rows.map((row) => row.hours)),
-    laneUsdPerChange: laneUsd.length === 0 ? null : laneUsd.reduce((total, one) => total + one, 0) / rows.length,
-    laneAttemptsWithoutFigure: rows.reduce((total, row) => total + (row.lane?.attemptsWithoutFigure ?? 0), 0),
-    laneTokensPerChange: perChange(rows.flatMap((row) => row.lane?.tokens ?? []), rows.length),
-    helperTokensPerChange: perChange(helped, helped.length),
-    changesWithHelperFigure: helped.length,
+    laneUsdPerChange: {
+      average: usd.length === 0 ? null : usd.reduce((total, one) => total + one, 0) / usd.length,
+      known: usd.length,
+      of: withLane.length,
+    },
+    laneTokensPerChange: tokenAverage(
+      withLane.flatMap(({ lane }) => (lane?.attemptsWithoutTokens === 0 ? lane.tokens ?? [] : [])),
+      withLane.length,
+    ),
+    helperTokensPerChange: tokenAverage(rows.flatMap((row) => row.helperTokens ?? []), rows.length),
     changesWithoutFigure: rows.filter((row) =>
       row.helperTokens === null && row.lane?.meteredUsd == null && row.lane?.planTokens == null).length,
   };
@@ -506,17 +535,23 @@ export function buildChangeCostReport(request: ChangeCostReportRequest): ChangeC
 
     const mergedAttempts = new Set([...target.keys()].flatMap(({ run }) => run.attemptIds));
     const booked = request.spend.filter((row) => within(row.recordedAtIso));
-    const usdOf = (list: readonly SpendLedgerRow[]): number =>
-      list.reduce((total, row) => total + (meteredUsdOf(row, join) ?? 0), 0);
     const attemptIds = runs
       .filter(({ run }) => runStartMs(run.runId) >= from && runStartMs(run.runId) < to)
       .flatMap(({ run }) => run.attemptIds);
     const missing = countMissing(attemptIds, join);
+    const totalOf = (counts: (attemptId: string) => boolean): MeteredTotal => {
+      const usd = booked.filter((row) => counts(row.attemptId)).flatMap((row) => meteredUsdOf(row, join) ?? []);
+      // An attempt without a spend row has no booking time, so it counts in the period in which its run started.
+      const ids = [...new Set([...attemptIds, ...booked.map((row) => row.attemptId)])].filter(counts);
+      return {
+        usd: usd.length === 0 ? null : usd.reduce((total, one) => total + one, 0),
+        attemptsWithoutFigure: countMissing(ids, join).unknown,
+      };
+    };
     const active = helpers.filter((usage) => within(usage.endedAtIso));
     const lost = active.filter((usage) => !usage.changes.some((ref) => merged.has(keyOf(ref))));
     const sessions = input.usage.filter((usage) => usage.kind === 'session' && within(usage.endedAtIso));
-    const tokensOf = (list: readonly OutsideUsage[]): TokenCount =>
-      sumTokens(list.map((usage) => usage.tokens)) ?? NO_TOKENS;
+    const tokensOf = (list: readonly OutsideUsage[]): TokenCount | null => sumTokens(list.map((usage) => usage.tokens));
     const ofMaker = (maker: ChangeMaker): ChangeCostRow[] => rows.filter((row) => row.maker === maker);
     return {
       rows,
@@ -529,8 +564,8 @@ export function buildChangeCostReport(request: ChangeCostReportRequest): ChangeC
           hand: kindSummary(ofMaker('hand')),
         },
         trainBatches: ofMaker('train').length,
-        meteredUsd: usdOf(booked),
-        meteredUsdWithoutMerge: usdOf(booked.filter((row) => !mergedAttempts.has(row.attemptId))),
+        meteredUsd: totalOf(() => true),
+        meteredUsdWithoutMerge: totalOf((id) => !mergedAttempts.has(id)),
         laneAttempts: attemptIds.length,
         laneAttemptsNotStarted: missing.notStarted,
         laneAttemptsWithoutFigure: missing.unknown,

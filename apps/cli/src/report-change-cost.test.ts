@@ -86,13 +86,18 @@ describe('report change-cost', () => {
     const { code, out, months } = await run(['--input', inputFile(INPUT)]);
     expect(code).toBe(0);
     const report = JSON.parse(out);
-    expect(report).toMatchObject({ outcome: 'completed', period: { startIso: '2026-12-14T00:00:00.000Z', meteredUsd: 1.5 } });
+    expect(report).toMatchObject({ outcome: 'completed', period: { startIso: '2026-12-14T00:00:00.000Z', meteredUsd: { usd: 1.5, attemptsWithoutFigure: 3 } } });
     expect(report.rows).toHaveLength(2);
     const lines = (report.markdown as string).split('\n');
     expect(lines.slice(2, 7).every((line) => line.startsWith('- '))).toBe(true);
     expect(lines[7]).toBe('');
     expect(lines).toContain('- Not measured: Reviews.');
-    expect(lines.find((line) => line.startsWith('| shop #5'))).toContain('| $1.50 + 3 unknown | 2.00 M + 0.00 M |');
+    // One change by a lane, with gaps: there is no average, and the total is a lower bound.
+    expect(lines[3]).toContain('lane unknown (known for 0 of 1) metered, unknown (known for 0 of 1)');
+    expect(lines[4]).toContain('Spent without a merge: nothing of at least $1.50 (3 attempts without a cost) metered; helper tokens unknown');
+    expect(lines[6]).toContain('average for a lane change unknown (known for 0 of 1), before unknown (known for 0 of 0);');
+    expect(lines).toContain('- Orchestrating sessions, tokens: unknown.');
+    expect(lines.find((line) => line.startsWith('| shop #5'))).toContain('| at least $1.50, 3 unknown | at least 2.00 M + 0.00 M, 3 unknown |');
     expect(lines).toContain('- Lane attempts: 5. 1 ended before a model session was opened; 3 ran without a cost on record.');
     const byHand = lines.find((line) => line.startsWith('| shop #6'));
     expect(byHand).toBe('| shop #6 | 2 | hand | 2026-12-20T12:00:00Z | 36.0 | unknown | unknown | +3 -1 | – | – | – | unknown | – |');

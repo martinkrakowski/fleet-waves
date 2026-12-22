@@ -70,7 +70,9 @@ describe('buildChangeCostReport', () => {
     expect(row).toMatchObject({ maker: 'helper', hours: 96, attempts: 3, reviewRounds: null, helperJoin: 'exact' });
     expect(row?.lane).toMatchObject({ runs: 1, attempts: 2, meteredUsd: 3, attemptsWithoutFigure: 0 });
     // The run that started after the merge bought nothing.
-    expect(report.period).toMatchObject({ meteredUsd: 8, meteredUsdWithoutMerge: 5 });
+    expect(report.period).toMatchObject({
+      meteredUsd: { usd: 8, attemptsWithoutFigure: 0 }, meteredUsdWithoutMerge: { usd: 5, attemptsWithoutFigure: 0 },
+    });
   });
 
   it('counts an earlier failed run towards the lane change of the same unit', () => {
@@ -82,7 +84,7 @@ describe('buildChangeCostReport', () => {
     );
     expect(report.rows[0]).toMatchObject({ maker: 'lane', models: ['model-a'], attempts: 3, reviewRounds: 2, hours: 48 });
     expect(report.rows[0]?.lane?.meteredUsd).toBe(7);
-    expect(report.period.meteredUsdWithoutMerge).toBe(0);
+    expect(report.period.meteredUsdWithoutMerge).toEqual({ usd: null, attemptsWithoutFigure: 0 });
   });
 
   it('keeps a missing figure missing', () => {
@@ -94,8 +96,37 @@ describe('buildChangeCostReport', () => {
     );
     expect(report.rows[0]?.lane).toMatchObject({ meteredUsd: null, attemptsWithoutFigure: 2 });
     expect(report.rows[1]).toMatchObject({ maker: 'hand', attempts: null, lane: null, helperTokens: null, helperJoin: 'none' });
-    expect(report.period.byMaker.hand).toMatchObject({ changes: 1, changesWithoutFigure: 1, helperTokensPerChange: null });
-    expect(report.period).toMatchObject({ laneAttempts: 2, laneAttemptsWithoutFigure: 2 });
+    expect(report.period.byMaker.hand).toMatchObject({ changes: 1, changesWithoutFigure: 1, helperTokensPerChange: { average: null, known: 0, of: 1 } });
+    expect(report.period).toMatchObject({
+      laneAttempts: 2, laneAttemptsWithoutFigure: 2, meteredUsd: { usd: null, attemptsWithoutFigure: 2 },
+      helperTokens: null, helperTokensWithoutMerge: null, sessionTokens: null,
+    });
+  });
+
+  it('averages only over changes whose figure is complete', () => {
+    const lanes = ['a', 'b', 'c'].map((unit, index) =>
+      lane(unit, '2026-12-16T00:00:00Z', [`${unit}1`, `${unit}2`], { prNumber: index + 1 }));
+    const report = build(
+      { changes: lanes.map(({ run }, index) => change(index + 1, run.branchName!, '2026-12-17T00:00:00Z')) },
+      lanes,
+      // The first is complete, the second lacks one attempt, the third lacks a cost and part of a token count.
+      [spend('a1', 6), spend('a2', 4), spend('b1', 1), spend('c1', null, { tokensOutput: null }), spend('c2', 1)],
+    );
+    expect(report.period.byMaker.lane).toMatchObject({
+      laneUsdPerChange: { average: 10, known: 1, of: 3 },
+      laneTokensPerChange: { average: { fresh: 220, cached: 2000 }, known: 1, of: 3 },
+    });
+    expect(report.rows.map((row) => row.lane?.attemptsWithoutTokens)).toEqual([0, 1, 1]);
+    expect(report.period.meteredUsd).toEqual({ usd: 12, attemptsWithoutFigure: 2 });
+  });
+
+  it('names the gaps in the spend that merged nothing', () => {
+    const open = lane('open', '2026-12-16T00:00:00Z', ['a1', 'a2']);
+    // The run started before the period, but its spend without a cost was booked in it.
+    const older = lane('older', '2026-12-13T00:00:00Z', ['b1']);
+    expect(build({}, [open, older], [spend('a1', 3), spend('b1', null)]).period).toMatchObject({
+      meteredUsdWithoutMerge: { usd: 3, attemptsWithoutFigure: 2 },
+    });
   });
 
   it('tells an attempt that never started from one whose cost is unknown', () => {
@@ -118,7 +149,7 @@ describe('buildChangeCostReport', () => {
     expect(report.rows[0]?.lane).toMatchObject({
       meteredUsd: 1, attemptsWithoutFigure: 0, tokens: { fresh: 110, cached: 1000 }, planTokens: { fresh: 110, cached: 1000 },
     });
-    expect(report.period.meteredUsd).toBe(1);
+    expect(report.period.meteredUsd).toEqual({ usd: 1, attemptsWithoutFigure: 0 });
   });
 
   it('splits a helper over its changes and puts the others outside the table', () => {
@@ -128,7 +159,7 @@ describe('buildChangeCostReport', () => {
         { ...helper([], 'none', 9), kind: 'session' }],
     });
     expect(report.period.byMaker.helper).toMatchObject({
-      changes: 2, changesWithHelperFigure: 2, helperTokensPerChange: { fresh: 600, cached: 6000 },
+      changes: 2, helperTokensPerChange: { average: { fresh: 600, cached: 6000 }, known: 2, of: 2 },
     });
     expect(report.rows.map((row) => [row.maker, row.helperTokens?.fresh])).toEqual([['helper', 300], ['helper', 900]]);
     expect(report.period).toMatchObject({

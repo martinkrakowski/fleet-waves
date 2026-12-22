@@ -13,7 +13,8 @@ import type {
   ChangeCostReport,
   ChangeCostRow,
   ChangeCostRun,
-  ChangeKindSummary,
+  KnownAverage,
+  MeteredTotal,
   SpendLedgerRow,
   TokenCount,
 } from '@fleet/work-execution';
@@ -28,26 +29,37 @@ const SPEND_LOOKBACK_MS = 31 * 24 * 60 * 60 * 1000;
 const usd = (value: number): string => `$${value.toFixed(2)}`;
 const millions = (tokens: number): string => `${(tokens / 1e6).toFixed(tokens < 1e7 ? 2 : 0)} M`;
 const hours = (value: number | null): string => (value === null ? 'none' : `${value.toFixed(1)} h`);
-const share = (part: number, whole: number): string =>
-  whole === 0 ? 'nothing recorded' : `${Math.round((100 * part) / whole)}%`;
 const change = (now: number, before: number): string => `${now} (before: ${before})`;
+const percent = (part: number, whole: number): string => `${Math.round((100 * part) / whole)}%`;
+const tokenText = (tokens: TokenCount): string => `${millions(tokens.fresh)} new and ${millions(tokens.cached)} cached tokens`;
 
-const tokenText = (tokens: TokenCount | null): string =>
-  tokens === null ? 'unknown' : `${millions(tokens.fresh)} new and ${millions(tokens.cached)} cached`;
-
-function laneCostText(kind: ChangeKindSummary): string {
-  const missing = kind.laneAttemptsWithoutFigure;
-  const figure = kind.laneUsdPerChange === null
-    ? 'metered cost unknown'
-    : `${usd(kind.laneUsdPerChange)} metered (${tokenText(kind.laneTokensPerChange)} tokens)`;
-  return missing === 0 ? figure : `${figure}, with ${missing} attempts unknown`;
+/** An average, always with how many changes it is known for. */
+function averageText<T>(figure: KnownAverage<T>, text: (value: T) => string): string {
+  const known = `known for ${figure.known} of ${figure.of}`;
+  return figure.average === null ? `unknown (${known})` : `${text(figure.average)} (${known})`;
 }
 
-function helperCostText(kind: ChangeKindSummary): string {
-  const known = `known for ${kind.changesWithHelperFigure} of ${kind.changes}`;
-  return kind.helperTokensPerChange === null
-    ? `helper tokens unknown (${known})`
-    : `${tokenText(kind.helperTokensPerChange)} tokens (${known})`;
+/** A total: a lower bound that names its gaps when there are any. */
+function totalText({ usd: sum, attemptsWithoutFigure: gaps }: MeteredTotal): string {
+  if (gaps === 0) {
+    return sum === null ? 'nothing' : usd(sum);
+  }
+  return sum === null
+    ? `unknown (${gaps} attempts without a cost)`
+    : `at least ${usd(sum)} (${gaps} attempts without a cost)`;
+}
+
+function helperSpendText(period: ChangeCostPeriod): string {
+  const { helperTokens: all, helperTokensWithoutMerge: lost } = period;
+  if (all === null) {
+    return 'helper tokens unknown (no helper on record)';
+  }
+  const { known, of } = period.byMaker.helper.helperTokensPerChange;
+  // A helper that could not be joined looks as if it merged nothing, so with gaps the share is an upper bound.
+  const bound = known < of ? 'at most ' : '';
+  const why = known < of ? `; ${of - known} helper changes have no helper on record` : '';
+  return `${bound}${percent(lost?.fresh ?? 0, Math.max(all.fresh, 1))} of the ${millions(all.fresh)} new helper tokens on record `
+    + `(${period.helpersWithoutMerge} of ${period.helpers} helpers have no known merged change, reviews and studies among them${why})`;
 }
 
 /** The five lines for the owner. */
@@ -56,20 +68,18 @@ export function changeCostLines(report: ChangeCostReport): readonly string[] {
   const { lane, helper, hand } = period.byMaker;
   const total = (one: ChangeCostPeriod): number =>
     one.byMaker.lane.changes + one.byMaker.helper.changes + one.byMaker.hand.changes;
-  const lanePrice = (one: ChangeCostPeriod): string =>
-    one.byMaker.lane.laneUsdPerChange === null ? 'unknown' : usd(one.byMaker.lane.laneUsdPerChange);
+  const lanePrice = (one: ChangeCostPeriod): string => averageText(one.byMaker.lane.laneUsdPerChange, usd);
   return [
     `Merged: ${total(period)} changes. Lanes ${lane.changes}, helpers ${helper.changes}, by hand ${hand.changes}. `
       + `The ${period.trainBatches} train batches only carry these and are not counted.`,
-    `Cost of one merged change: lane ${laneCostText(lane)}; helper ${helperCostText(helper)}`
-      + `${helper.laneUsdPerChange === null ? '' : `, after ${usd(helper.laneUsdPerChange)} of lanes that failed on the same unit`}; `
+    `Average cost of one merged change: lane ${lanePrice(period)} metered, ${averageText(lane.laneTokensPerChange, tokenText)}; `
+      + `helper ${averageText(helper.helperTokensPerChange, tokenText)}`
+      + `${helper.laneUsdPerChange.of === 0 ? '' : `, and before that ${averageText(helper.laneUsdPerChange, usd)} for lanes that failed on the same unit`}; `
       + `by hand ${hand.changesWithoutFigure} of ${hand.changes} have no figure.`,
-    `Spent without a merge: ${share(period.meteredUsdWithoutMerge, period.meteredUsd)} of ${usd(period.meteredUsd)} metered; `
-      + `${share(period.helperTokensWithoutMerge.fresh, period.helperTokens.fresh)} of ${millions(period.helperTokens.fresh)} new helper tokens `
-      + `(${period.helpersWithoutMerge} of ${period.helpers} helpers have no known merged change; reviews and studies are among them).`,
+    `Spent without a merge: ${totalText(period.meteredUsdWithoutMerge)} of ${totalText(period.meteredUsd)} metered; ${helperSpendText(period)}.`,
     `Median time from first start to merge: lanes ${hours(lane.medianHours)}, helpers ${hours(helper.medianHours)}, by hand ${hours(hand.medianHours)}.`,
     `Against the period before: merged ${change(total(period), total(before))}; lanes ${change(lane.changes, before.byMaker.lane.changes)}; `
-      + `a lane change ${lanePrice(period)} (before: ${lanePrice(before)}); `
+      + `average for a lane change ${lanePrice(period)}, before ${lanePrice(before)}; `
       + `median lane time ${hours(lane.medianHours)} (before: ${hours(before.byMaker.lane.medianHours)}).`,
   ];
 }
@@ -88,12 +98,22 @@ function laneUsdCell(row: ChangeCostRow): string {
   if (row.lane.meteredUsd === null) {
     return missing === 0 ? 'nothing ran' : 'unknown';
   }
-  return missing === 0 ? usd(row.lane.meteredUsd) : `${usd(row.lane.meteredUsd)} + ${missing} unknown`;
+  return missing === 0 ? usd(row.lane.meteredUsd) : `at least ${usd(row.lane.meteredUsd)}, ${missing} unknown`;
+}
+
+function laneTokensCell(row: ChangeCostRow): string {
+  if (row.lane === null) {
+    return '–';
+  }
+  const { tokens, planTokens, attemptsWithoutTokens: missing } = row.lane;
+  if (tokens === null) {
+    return missing === 0 ? '–' : planTokens === null ? 'unknown' : `${missing} unknown`;
+  }
+  return missing === 0 ? tokenCell(tokens, '–') : `at least ${tokenCell(tokens, '–')}, ${missing} unknown`;
 }
 
 function tableLine(row: ChangeCostRow): string {
   const ownWork = row.maker === 'helper' || row.maker === 'hand';
-  const laneTokens = row.lane === null ? '–' : tokenCell(row.lane.tokens, 'unknown');
   const cells = [
     `${row.repository.slice(row.repository.indexOf('/') + 1)} #${row.number}`,
     row.tier === null ? 'unknown' : String(row.tier),
@@ -104,7 +124,7 @@ function tableLine(row: ChangeCostRow): string {
     row.reviewRounds === null ? 'unknown' : String(row.reviewRounds),
     `+${row.additions} -${row.deletions}`,
     laneUsdCell(row),
-    laneTokens,
+    laneTokensCell(row),
     row.lane === null ? '–' : tokenCell(row.lane.planTokens, '–'),
     tokenCell(row.helperTokens, ownWork ? 'unknown' : '–'),
     row.helperJoin === 'none' ? '–' : row.helperJoin,
@@ -124,15 +144,16 @@ export function renderChangeCostMarkdown(report: ChangeCostReport): string {
     ...changeCostLines(report).map((line) => `- ${line}`),
     '',
     'Tokens are shown as new + cached. New is input, output and cache writes; cached is cache reads, which cost far less.',
+    'An average leaves out every change with a gap in its figure. A total with gaps says "at least".',
     'Costs of different kinds are never added together. Failed and stopped runs count towards the change that merged the same unit.',
     `Helper join: exact means that the helper opened or pushed the change, weak that it only edited it. A helper with several changes counts in equal parts.`,
     '',
     'Outside the table:',
     '',
-    `- Lane spend on units that had not merged by the end: ${usd(period.meteredUsdWithoutMerge)}.`,
+    `- Lane spend on units that had not merged by the end: ${totalText(period.meteredUsdWithoutMerge)}.`,
     `- Lane attempts: ${period.laneAttempts}. ${period.laneAttemptsNotStarted} ended before a model session was opened; ${period.laneAttemptsWithoutFigure} ran without a cost on record.`,
-    `- Helpers without a known merged change: ${tokenCell(period.helperTokensWithoutMerge, '–')} tokens.`,
-    `- Orchestrating sessions: ${tokenCell(period.sessionTokens, '–')} tokens.`,
+    `- Helpers without a known merged change, tokens: ${tokenCell(period.helperTokensWithoutMerge, period.helpers === 0 ? 'unknown' : 'none')}.`,
+    `- Orchestrating sessions, tokens: ${tokenCell(period.sessionTokens, 'unknown')}.`,
     ...report.notMeasured.map((note) => `- Not measured: ${note}`),
     '',
     `| ${columns.join(' | ')} |`,
