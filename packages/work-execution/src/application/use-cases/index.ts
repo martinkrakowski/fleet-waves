@@ -32,6 +32,7 @@ export * from "./DecideShadowMergeUseCase.use-case.js";
 export * from "./DeclareLaneActivityUseCase.use-case.js";
 export * from "./DiagnoseInvariantFailureUseCase.use-case.js";
 export * from "./DispatchAttemptUseCase.use-case.js";
+export * from "./DropHeldWorkOrderUseCase.use-case.js";
 export * from "./EnqueueMergeUseCase.use-case.js";
 export * from "./ExecuteAuthorizedForgeActionUseCase.use-case.js";
 export * from "./ExpireApprovedWorkOrdersUseCase.use-case.js";

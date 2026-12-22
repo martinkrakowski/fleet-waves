@@ -25,6 +25,7 @@ export * from "./DecideShadowMergePort.in-port.js";
 export * from "./DeclareLaneActivityPort.in-port.js";
 export * from "./DiagnoseInvariantFailurePort.in-port.js";
 export * from "./DispatchAttemptPort.in-port.js";
+export * from "./DropHeldWorkOrderPort.in-port.js";
 export * from "./EnqueueMergePort.in-port.js";
 export * from "./EvaluateAttemptGatePort.in-port.js";
 export * from "./ExecuteAuthorizedForgeActionPort.in-port.js";
