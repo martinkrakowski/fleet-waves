@@ -225,21 +225,31 @@ function refusedAdmission(reasonCode: ShadowAdmissionReasonCode): ShadowAdmissio
 const NOT_QUEUED: ReadonlySet<number | undefined> = new Set([400, 401, 403, 404, 413, 415, 429]);
 const START_OUTCOMES = ['started', 'refused', 'blocked', 'runner-unavailable', 'unknown'] as const;
 
+/** Whether the record has these keys, given in order, and no others. */
+function hasExactly(fields: Fields | null, keys: readonly string[]): fields is Fields {
+  return fields !== null && Object.keys(fields).sort((a, b) => (a < b ? -1 : 1)).join() === keys.join();
+}
+
 /** The captured end of a start job: `{ ok: true, result }` of the dispatch verb, or `{ ok: false, code }`. */
 function endedStart(value: unknown): PullStartRead {
   const payload = fieldsOf(value);
-  if (payload?.ok === false && typeof payload.code === 'string') return { state: 'failed', code: reasonCode(payload.code) };
-  const result = payload?.ok === true ? fieldsOf(payload.result) : null;
-  const outcome = START_OUTCOMES.find((known) => known === result?.outcome);
-  const sessionId = result?.sessionId ?? null;
-  if (outcome === undefined || (sessionId !== null && typeof sessionId !== 'string')) return { state: 'unreadable', reason: 'malformed-response' };
-  return { state: 'ended', outcome, sessionId, reason: result?.reason === null ? null : reasonCode(result?.reason) };
+  if (hasExactly(payload, ['code', 'ok']) && payload.ok === false && typeof payload.code === 'string') return { state: 'failed', code: reasonCode(payload.code) };
+  const result = hasExactly(payload, ['ok', 'result']) && payload.ok === true ? fieldsOf(payload.result) : null;
+  const malformed: PullStartRead = { state: 'unreadable', reason: 'malformed-response' };
+  if (!hasExactly(result, ['outcome', 'reason', 'sessionId'])) return malformed;
+  const { sessionId, reason } = result;
+  const outcome = START_OUTCOMES.find((known) => known === result.outcome);
+  if (outcome === undefined || (sessionId !== null && typeof sessionId !== 'string') || (reason !== null && typeof reason !== 'string')) return malformed;
+  // Only a started lane has a session. An answer that says otherwise says nothing about whether one runs.
+  if ((outcome === 'started') !== (sessionId !== null && sessionId !== '')) return malformed;
+  return { state: 'ended', outcome, sessionId, reason: reason === null ? null : reasonCode(reason) };
 }
 
-/** The client of real starts, or null when its settings are missing. */
+/** The client of real starts, or null when a setting is missing or a token file cannot be used: the lane then starts over ssh. */
 export function createPullStartClient(env: Readonly<Record<string, string | undefined>>): PullStartClientPort | null {
   const config = resolveShadowPullConfig(env);
   if (config === null || config.baseUrl === null) return null;
+  if ([config.operateTokenFile, config.readTokenFile].some((file) => readShadowPullToken(file) === null)) return null;
   return new ShadowPullClient({ ...config, hasUnfinishedJob: async () => false });
 }
 

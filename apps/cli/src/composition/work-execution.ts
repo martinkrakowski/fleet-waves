@@ -4,7 +4,7 @@
  * composition root.
  */
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { types } from 'node:util';
 import { join } from 'node:path';
 
@@ -180,9 +180,13 @@ function shadowPullRunnerOf(registryPath: string, hostName: string): RunnerRegis
   let descriptor: number | undefined;
   try {
     descriptor = openSync(registryPath, constants.O_RDONLY | constants.O_NONBLOCK);
-    const stats = fstatSync(descriptor);
-    if (!stats.isFile() || stats.size > MAX_RUNNER_REGISTRY_BYTES) return undefined;
-    const parsed = parseRunnerRegistry(JSON.parse(readFileSync(descriptor, 'utf8')));
+    if (!fstatSync(descriptor).isFile()) return undefined;
+    // One byte more than allowed is asked for, so a file that is too long is seen without reading the rest of it.
+    const buffer = Buffer.alloc(MAX_RUNNER_REGISTRY_BYTES + 1);
+    let length = 0;
+    for (let read = -1; read !== 0 && length < buffer.length; length += read) read = readSync(descriptor, buffer, length, buffer.length - length, null);
+    if (length > MAX_RUNNER_REGISTRY_BYTES) return undefined;
+    const parsed = parseRunnerRegistry(JSON.parse(buffer.toString('utf8', 0, length)));
     return parsed.ok ? parsed.registry.runners.find((entry) => entry.host === hostName) : undefined;
   } catch {
     return undefined;

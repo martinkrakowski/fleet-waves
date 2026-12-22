@@ -94,6 +94,28 @@ describe('shadow pull runner wiring', () => {
     expect(await entries()).toEqual([]);
   });
 
+  it('everything but the start stays with the ssh runner, in every mode', async () => {
+    const calls: string[] = [];
+    const names = ['describeCapabilities', 'inspectSession', 'stopSession', 'describeRunner', 'inspectWorktreeRun', 'abortWorktreeRun', 'listSessions'] as const;
+    const full = { startSession, ...Object.fromEntries(names.map((name) => [name, () => void calls.push(name)])) } as unknown as ExecutionRunnerPort;
+    const runner = compose({ inner: full }) as unknown as Record<(typeof names)[number], () => unknown>;
+    for (const mode of ['ssh', 'shadow', 'pull']) {
+      registerRunner(mode);
+      calls.length = 0;
+      for (const name of names) await runner[name]();
+      expect(calls, mode).toEqual(names);
+    }
+  });
+
+  it('a registry that is too long is ssh, also when it grew after the runner was composed', async () => {
+    registerRunner('pull');
+    const problems: string[] = [];
+    const runner = compose({ onProblem: (code) => problems.push(code) });
+    writeFileSync(registryPath, readFileSync(registryPath, 'utf8').padEnd(262_145));
+    await expect(runner.startSession(REQUEST)).resolves.toBe(started);
+    expect(problems).toEqual(['pull-registry-unreadable']);
+  });
+
   it('pull without a configured client starts over ssh and says so', async () => {
     registerRunner('pull');
     const problems: string[] = [];
