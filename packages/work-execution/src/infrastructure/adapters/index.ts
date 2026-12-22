@@ -171,6 +171,7 @@ export * from "./RunnerForAttemptAdapter.adapter.js";
 export * from "./RunnerPreflightAdapter.adapter.js";
 export * from "./RunnerSelectorAdapter.adapter.js";
 export * from "./SandboxRunnerAdapter.adapter.js";
+export * from "./ScheduledJobsProbe.helper.js";
 export * from "./seat-store-bytes.js";
 export * from "./SeatCatalogAdapter.adapter.js";
 export * from "./SeatObservationRepositoryAdapter.adapter.js";

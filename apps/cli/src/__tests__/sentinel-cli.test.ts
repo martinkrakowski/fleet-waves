@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DiagnoseInvariantFailureUseCase,
   FindingsLogJsonlAdapter,
@@ -27,7 +27,7 @@ import { SENTINEL_DEADLINE_MS, driverUnitEnv, gateSlotSettings, readJournalFileE
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
-const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17'] as const;
+const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17', 'INV23'] as const;
 
 function results(verdicts: Record<string, 'ok' | 'fail' | 'unknown'> = {}): readonly InvariantResult[] {
   return IDS.map((id) => ({ id, verdict: verdicts[id] ?? 'ok', evidence: [`code=${id}`], observedAt: NOW }));
@@ -1062,7 +1062,7 @@ describe('fleet-v2 sentinel invariants --doctor gate-host census', () => {
     expect(seen[0].results.find((r) => r.id === 'INV16')).toMatchObject({ verdict: 'fail', evidence: ['code=INV16'] });
   });
 
-  it('a pass with every check failing sends all seventeen results, INV17 last, to the doctor request', async () => {
+  it('a pass with every check failing sends each result but INV23, which has its own items, to the doctor request', async () => {
     const seen: DiagnoseInvariantFailureRequest[] = [];
     const every = Object.fromEntries(IDS.map((id) => [id, 'fail'])) as Record<string, 'fail'>;
     const code = await sentinelCommand(['invariants', '--doctor'], capture().io, {
@@ -1073,7 +1073,7 @@ describe('fleet-v2 sentinel invariants --doctor gate-host census', () => {
     });
     expect(code).toBe(1);
     expect(seen).toHaveLength(1);
-    expect(seen[0].results.map((r) => r.id)).toEqual([...IDS]);
+    expect(seen[0].results.map((r) => r.id)).toEqual(IDS.filter((id) => id !== 'INV23'));
     expect(seen[0].results.find((r) => r.id === 'INV17')).toMatchObject({ verdict: 'fail' });
   });
 });
@@ -1312,5 +1312,54 @@ describe('sentinel run journal read with a pending tail (CB4)', () => {
 
   it('an absent journal is empty', async () => {
     expect(await readJournalFileEntries(dirWith(null, null))).toEqual([]);
+  });
+});
+
+describe('sentinel INV23 scheduled jobs', () => {
+  let dir: string;
+  const JOB = { host: 'host-a', unit: 'fleet-none.timer', expected: 'on' };
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sentinel-inv23-'));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const memory = (findings: Record<string, unknown>) => {
+    mkdirSync(join(dir, 'sentinel'), { recursive: true });
+    writeFileSync(join(dir, 'sentinel/scheduled-jobs.json'), JSON.stringify({ version: 1, jobs: {}, findings }));
+  };
+  const items = () => readdirSync(dir).filter((name) => name.includes('attention')).map((name) => readFileSync(join(dir, name), 'utf8')).join('');
+
+  it('without the list, or with an invalid one, the check is unknown', async () => {
+    const list = join(dir, 'list.json');
+    writeFileSync(list, JSON.stringify({ version: 1, hosts: [{ name: 'host-a', reach: 'local' }], jobs: [{ ...JOB, typo: true }] }));
+    for (const env of [{ ...PROBE_ENV }, { ...PROBE_ENV, FLEET_SENTINEL_JOBS_FILE: list }, { ...PROBE_ENV, FLEET_SENTINEL_JOBS_FILE: join(dir, 'none.json') }]) {
+      const c = capture();
+      await sentinelCommand(['invariants', '--json'], c.io, { now: () => NOW, env, stateDir: dir });
+      const parsed = JSON.parse(c.out.join('')) as { results: { id: string; verdict: string }[] };
+      expect(parsed.results.find((r) => r.id === 'INV23')?.verdict).toBe('unknown');
+    }
+  });
+
+  it('records one attention item for each finding, once, and only with --doctor', async () => {
+    const long = '2026-12-02T11:00:00.000Z';
+    memory({
+      'failing host-a/worker@1.timer': { sinceIso: long, raised: false },
+      'not-listed host-a/fleet-x.service': { sinceIso: long, raised: false },
+      'listed-on-but-off host-a/new.timer': { sinceIso: NOW, raised: false },
+    });
+    const pass = async (...flags: string[]) => {
+      const c = capture();
+      await sentinelCommand(['invariants', ...flags], c.io, { now: () => NOW, run: okRun({ INV23: 'fail' }), env: {}, stateDir: dir });
+      return c.out.join('');
+    };
+    expect(await pass()).not.toContain('job-items');
+    expect(items()).toBe('');
+    expect(await pass('--doctor')).toContain('job-items raised=2 failed=0');
+    const recorded = items();
+    expect(recorded).toContain('failing host-a/worker@1.timer');
+    expect(recorded).toContain('not-listed host-a/fleet-x.service');
+    expect(recorded).not.toContain('new.timer');
+    expect(await pass('--doctor')).toContain('job-items raised=0 failed=0');
+    expect(items()).toBe(recorded);
   });
 });
