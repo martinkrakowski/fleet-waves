@@ -50,6 +50,12 @@ export const PARK_CAUSE_REASON_CODES: readonly string[] = [
   'diff-too-large', 'ci-failed',
 ];
 
+/**
+ * The `acceptance-rejected` detail of a head that passed everything except the test suites it takes from CI. It is not
+ * accepted: it goes to its pull request, and the acceptance is asked again there.
+ */
+export const CI_OWED_DETAIL = 'ci-owed';
+
 /** `completed` results that still name a failure; every other `completed` result is a success and is never a cause. */
 const COMPLETED_FAILURE_CODES: readonly string[] = [
   'review-failed', 'gate-failed', 'acceptance-rejected', 'diff-too-large',
@@ -80,8 +86,6 @@ const DETAIL_TOKENS: readonly string[] = [
   'attempt-missing', 'not-ended', 'no-allowed-prefixes', 'brief-changed', 'diff-findings',
   'head-moved', 'detached-head', 'ref-moved', 'outside-allowed-paths', 'merge-state-present',
   'staged-content-findings',
-  // the unit fix cap (`evaluateUnitFixCap`)
-  'unit-fix-cap-reached', 'unit-escalation-cap-reached',
   ...PARK_CAUSE_PROVIDER_CODES,
 ];
 
@@ -199,6 +203,10 @@ function causeOf(step: string, reasonCode: string | null, detail: string | null)
 function isFailureResult(entry: Entry): boolean {
   if (entry.outcome === 'refused' || entry.outcome === 'ambiguous') {
     return true;
+  }
+  // Not a failure: everything but the suites CI runs passed, and the head went on to its pull request.
+  if (entry.reasonCode === 'acceptance-rejected' && entry.detail === CI_OWED_DETAIL) {
+    return false;
   }
   return entry.outcome === 'completed' && entry.reasonCode !== null && COMPLETED_FAILURE_CODES.includes(entry.reasonCode);
 }

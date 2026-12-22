@@ -19,7 +19,7 @@ afterAll(async () => {
 });
 
 const request = (over: Partial<LaneDispatchLaunchRequest> = {}): LaneDispatchLaunchRequest => ({
-  repository: 'org/repo', worktree, briefRef: '.lane/brief.md', attemptId: 'attempt-1', jobId: 'attempt-1.p3', leaseId: 'attempt-1.p3.l1', epoch: 1,
+  repository: 'org/repo', worktree, requestedWorktree: worktree, briefRef: '.lane/brief.md', attemptId: 'attempt-1', jobId: 'attempt-1.p3', leaseId: 'attempt-1.p3.l1', epoch: 1,
   seat: { model: 'provider/model-1', agent: 'lane', variant: 'high' }, timeoutSeconds: 600, baseCommit: 'a'.repeat(40), ...over,
 });
 const STARTED: LaneRunnerExit = { exitCode: 0, stdout: 'note\nsession started: ses_abc123 (detached)\n' };
@@ -66,6 +66,18 @@ describe('lane launcher', () => {
     expect(ports.claimJob).not.toHaveBeenCalled();
   });
 
+  it('refuses a worktree that was requested under another spelling, before recording the job', async () => {
+    const { launcher, ports } = setup();
+    await expect(launcher.launch(request({ requestedWorktree: path.join(dir, 'link') }))).resolves.toEqual(refused('lane-worktree-not-canonical'));
+    expect(ports.claimJob).not.toHaveBeenCalled();
+    await expect(launcher.launch(request({ jobId: 'attempt-1.s1', requestedWorktree: path.join(dir, 'link') }))).resolves.toEqual(refused('shadow-mode-not-launched'));
+  });
+
+  it('accepts every session id the runner script accepts', async () => {
+    const { launcher } = setup({ startRunner: async () => ({ exitCode: 0, stdout: 'session started: ses_a-B_9 (detached)\n' }) });
+    await expect(launcher.launch(request())).resolves.toEqual({ outcome: 'started', sessionId: 'ses_a-B_9', reason: null });
+  });
+
   it('refuses a runner script that is not verified or cannot be read', async () => {
     for (const scriptVerified of [async () => false, async () => Promise.reject(new Error('gone'))]) {
       const { launcher, ports } = setup({ scriptVerified });
@@ -87,12 +99,17 @@ describe('lane launcher', () => {
     expect(ports.startRunner).toHaveBeenCalledTimes(1);
   });
 
-  it('maps how the script ended: only a confirmed no-start is refused or blocked', async () => {
+  it('maps how the script ended: only a confirmed no-start is refused, blocked or unavailable', async () => {
     const cases: ReadonlyArray<readonly [LaneRunnerExit | null, string, string]> = [
       [{ exitCode: 75, stdout: '' }, 'blocked', 'lane-worktree-busy'],
       [{ exitCode: 2, stdout: '' }, 'refused', 'lane-runner-usage'],
       [{ exitCode: 1, stdout: STARTED.stdout }, 'unknown', 'lane-start-unconfirmed'],
+      [{ exitCode: 76, stdout: 'start-refused: provider-billing\n' }, 'runner-unavailable', 'provider-billing'],
+      [{ exitCode: 76, stdout: 'start-refused: provider-auth\n' }, 'runner-unavailable', 'provider-auth'],
+      [{ exitCode: 76, stdout: 'start-refused: rate-limit\n' }, 'runner-unavailable', 'rate-limit'],
       [{ exitCode: 76, stdout: 'start-refused: code' }, 'unknown', 'lane-start-unconfirmed'],
+      [{ exitCode: 76, stdout: 'note\nstart-refused: rate-limit\n' }, 'unknown', 'lane-start-unconfirmed'],
+      [{ exitCode: 1, stdout: 'start-refused: rate-limit\n' }, 'unknown', 'lane-start-unconfirmed'],
       [{ exitCode: null, stdout: '' }, 'unknown', 'lane-start-unconfirmed'],
       [{ exitCode: 0, stdout: 'session started: other (detached)' }, 'unknown', 'lane-start-unconfirmed'],
       [null, 'unknown', 'lane-start-unconfirmed'],

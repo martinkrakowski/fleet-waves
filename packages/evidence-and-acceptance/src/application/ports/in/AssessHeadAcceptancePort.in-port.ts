@@ -22,6 +22,15 @@ export interface AssessHeadAcceptanceRequest {
   readonly nowIso?: string;
 }
 
+/** A receipts-only assessment may leave named required checks to a later one. */
+export interface AssessHeadReceiptsRequest extends AssessHeadAcceptanceRequest {
+  /**
+   * Required checks whose receipt may still be missing. A receipt that exists is judged as always, and a name that
+   * is not a required check of the assessment refuses the request.
+   */
+  readonly deferredChecks?: readonly string[];
+}
+
 export type AssessHeadAcceptanceResult =
   | { readonly outcome: 'accepted'; readonly receiptId: string; readonly candidateHeadSha: string; readonly assessment: EvidenceAssessmentRecord; readonly reviewTally?: ReviewTally; readonly carriedMinors?: readonly ReviewFindingRecord[] }
   | {
@@ -64,5 +73,5 @@ export interface AssessHeadAcceptancePort {
    * exists yet — and never stores `accepted`. Every merge decision uses
    * `assessHeadAcceptance`.
    */
-  assessHeadReceipts(request: AssessHeadAcceptanceRequest): Promise<AssessHeadReceiptsResult>;
+  assessHeadReceipts(request: AssessHeadReceiptsRequest): Promise<AssessHeadReceiptsResult>;
 }

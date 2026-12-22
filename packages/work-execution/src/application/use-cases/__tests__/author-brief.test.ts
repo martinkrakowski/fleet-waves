@@ -51,10 +51,12 @@ interface Harness {
   readonly prepareCalls: PrepareBriefPackageRequest[];
 }
 
+type SessionResult = BriefAuthorSessionResult & { readonly sessionKey?: string };
+
 function harness(options: {
-  pack?: BuildFactPackResult;
-  session?: BriefAuthorSessionResult | 'throw' | 'absent' | readonly (BriefAuthorSessionResult | 'throw')[];
-  prepare?: PrepareBriefPackageResult;
+  pack?: BuildFactPackResult | 'throw';
+  session?: SessionResult | 'throw' | 'absent' | readonly (SessionResult | 'throw')[];
+  prepare?: PrepareBriefPackageResult | 'throw';
 } = {}): Harness {
   const packCalls: unknown[] = [];
   const sessionCalls: BriefAuthorSessionRequest[] = [];
@@ -62,6 +64,9 @@ function harness(options: {
   const factPack: BuildFactPackPort = {
     async buildFactPack(request) {
       packCalls.push(request);
+      if (options.pack === 'throw') {
+        throw new Error('fact pack exploded at /secret/path');
+      }
       return options.pack ?? { outcome: 'built', prompt: 'FACT-PACK-PROMPT', factCount: 1 };
     },
   };
@@ -92,6 +97,9 @@ function harness(options: {
   const prepareBriefPackage = {
     async prepareBriefPackage(request: PrepareBriefPackageRequest) {
       prepareCalls.push(request);
+      if (options.prepare === 'throw') {
+        throw new Error('prepare exploded at /secret/path');
+      }
       return options.prepare ?? {
         outcome: 'prepared',
         prepared: {
@@ -186,6 +194,11 @@ describe('AuthorBriefUseCase', () => {
     await expectInvalid(undefined);
   });
 
+  it('refuses with invalid-request for an array or prototype-polluted request', async () => {
+    await expectInvalid([]);
+    await expectInvalid(Object.create(validRequest()));
+  });
+
   it('refuses with invalid-request for a missing field', async () => {
     for (const field of ['workOrderId', 'laneId', 'prepare', 'factPack', 'seat', 'checkoutPath', 'briefsDir']) {
       await expectInvalid(withRequest((request) => { delete request[field]; }));
@@ -205,11 +218,22 @@ describe('AuthorBriefUseCase', () => {
     await expectInvalid(withRequest((request) => {
       ((request.factPack as Record<string, unknown>).facts as Record<string, unknown>[])[0].label = 5;
     }));
+    await expectInvalid(withRequest((request) => {
+      ((request.factPack as Record<string, unknown>).facts as Record<string, unknown>[])[0].label = '';
+    }));
   });
 
   it('refuses with invalid-request for a sparse facts array', async () => {
     // eslint-disable-next-line no-sparse-arrays
     await expectInvalid(withRequest((request) => { (request.factPack as Record<string, unknown>).facts = [, undefined]; }));
+  });
+
+  it('refuses with invalid-request for a fact array with an inherited element', async () => {
+    const inherited = Object.create({ 0: { kind: 'file-list', label: 'Sources', pathPrefix: 'src' } });
+    inherited.length = 1;
+    await expectInvalid(withRequest((request) => {
+      (request.factPack as Record<string, unknown>).facts = inherited;
+    }));
   });
 
   it('refuses with invalid-request for an unknown fact kind', async () => {
@@ -225,6 +249,30 @@ describe('AuthorBriefUseCase', () => {
     await expectInvalid(withRequest((request) => {
       Object.defineProperty(request.factPack, 'facts', { get() { throw new Error('boom'); }, enumerable: true });
     }));
+    const proxy = new Proxy({}, {
+      getPrototypeOf() {
+        throw new Error('boom');
+      },
+    });
+    await expectInvalid(proxy);
+  });
+
+  it('refuses with invalid-request for an array-like facts object with a lying length', async () => {
+    await expectInvalid(withRequest((request) => {
+      (request.factPack as Record<string, unknown>).facts = {
+        length: 1,
+        0: { kind: 'file-list', label: 'Sources', pathPrefix: 'src' },
+      };
+    }));
+  });
+
+  it('refuses with invalid-request for more than 1024 facts', async () => {
+    await expectInvalid(withRequest((request) => {
+      (request.factPack as Record<string, unknown>).facts = Array.from(
+        { length: 1025 },
+        () => ({ kind: 'file-list', label: 'Sources', pathPrefix: 'src' }),
+      );
+    }));
   });
 
   it('refuses with invalid-request when the prepare ids or base commit disagree', async () => {
@@ -238,6 +286,15 @@ describe('AuthorBriefUseCase', () => {
       pack: { outcome: 'refused', refusal: { reason: 'fact-absent', label: 'Secret Label /x', rule: null } },
     });
     expect(await author(h, validRequest())).toEqual({ outcome: 'refused', reason: 'fact-pack-refused', detail: 'fact-absent' });
+    expect(h.sessionCalls).toHaveLength(0);
+    expect(h.prepareCalls).toHaveLength(0);
+  });
+
+  it('refuses with fact-pack-refused when buildFactPack throws', async () => {
+    const h = harness({ pack: 'throw' });
+    const result = await author(h, validRequest());
+    expect(result).toEqual({ outcome: 'refused', reason: 'fact-pack-refused', detail: 'invalid-request' });
+    expect(JSON.stringify(result)).not.toContain('/secret/path');
     expect(h.sessionCalls).toHaveLength(0);
     expect(h.prepareCalls).toHaveLength(0);
   });
@@ -257,6 +314,25 @@ describe('AuthorBriefUseCase', () => {
     const h = harness({ session: 'absent' });
     expect(await author(h, validRequest())).toEqual({ outcome: 'refused', reason: 'seat-unavailable', detail: 'session-not-supported' });
     expect(h.prepareCalls).toHaveLength(0);
+  });
+
+  it('refuses with seat-unavailable when an answered session carries a mismatched sessionKey, and accepts a matching sessionKey', async () => {
+    const canonical = `brief-author/wo-1/lane-1@${COMMIT.slice(0, 12)}`;
+    const mismatched = harness({
+      session: { outcome: 'answered', answer: answerOf(DISPATCH), sessionKey: 'brief-author/other@wrong' },
+    });
+    expect(await author(mismatched, validRequest())).toEqual({
+      outcome: 'refused', reason: 'seat-unavailable', detail: 'session-failed',
+    });
+    expect(mismatched.prepareCalls).toHaveLength(0);
+
+    const matching = harness({
+      session: { outcome: 'answered', answer: answerOf(DISPATCH), sessionKey: canonical },
+    });
+    expect(await author(matching, validRequest())).toEqual({
+      outcome: 'authored', attemptId: 'attempt-1', briefDigest: 'digest-1', sessionKey: canonical,
+    });
+    expect(matching.prepareCalls).toHaveLength(1);
   });
 
   it('refuses with parse-violation when the answer has no dispatch marker', async () => {
@@ -317,11 +393,34 @@ describe('AuthorBriefUseCase', () => {
     });
   });
 
+  it('refuses with freeze-rejected and null detail when prepareBriefPackage returns an unknown reasonClass', async () => {
+    const h = harness({
+      prepare: {
+        outcome: 'rejected',
+        reason: 'bad /private/path',
+        reasonClass: 'bad /private/path' as unknown as 'acceptance-spec-shell',
+      },
+    });
+    const result = await author(h, validRequest());
+    expect(result).toEqual({ outcome: 'refused', reason: 'freeze-rejected', detail: null });
+    expect(JSON.stringify(result)).not.toContain('/private/path');
+  });
+
+  it('returns unknown with session-outcome-unknown when prepareBriefPackage throws', async () => {
+    const h = harness({ prepare: 'throw' });
+    const result = await author(h, validRequest());
+    expect(result).toEqual({ outcome: 'unknown', reason: 'session-outcome-unknown' });
+    expect(JSON.stringify(result)).not.toContain('/secret/path');
+  });
+
   it('never echoes a path or free text in a refusal', async () => {
     const results = await Promise.all([
       author(harness({ pack: { outcome: 'refused', refusal: { reason: 'secret-shaped', label: '/etc/label', rule: 'rule text' } } }), validRequest()),
       author(harness({ session: { outcome: 'unavailable', reason: 'checkout-unavailable' } }), validRequest()),
       author(harness({ prepare: { outcome: 'rejected', reason: 'bad /private/path' } }), validRequest()),
+      author(harness({ pack: { outcome: 'refused', refusal: { reason: 'bad /private/path' as never, label: null, rule: null } } }), validRequest()),
+      author(harness({ session: { outcome: 'unavailable', reason: 'bad /private/path' as never } }), validRequest()),
+      author(harness({ prepare: { outcome: 'rejected', reason: 'bad /private/path', reasonClass: 'bad /private/path' as unknown as 'acceptance-spec-shell' } }), validRequest()),
       author(harness({ session: { outcome: 'answered', answer: answerOf(DISPATCH.replace('## Tier\nTier 1\n', '')) } }), validRequest()),
       author(harness(), null),
     ]);
@@ -344,6 +443,93 @@ describe('AuthorBriefUseCase', () => {
     expect(h.prepareCalls).toHaveLength(0);
   });
 
+  it('returns unknown with seat-call-failed when the seat returns a non-plain object', async () => {
+    const h = harness({ session: null as unknown as SessionResult });
+    const result = await author(h, validRequest());
+    expect(result).toEqual({ outcome: 'unknown', reason: 'seat-call-failed' });
+    expect(h.prepareCalls).toHaveLength(0);
+  });
+
+  it('returns unknown with seat-call-failed when the seat returns an unknown outcome', async () => {
+    const h = harness({ session: { outcome: 'unknown' } as unknown as SessionResult });
+    const result = await author(h, validRequest());
+    expect(result).toEqual({ outcome: 'unknown', reason: 'seat-call-failed' });
+    expect(h.prepareCalls).toHaveLength(0);
+  });
+
+  it('returns unknown with session-outcome-unknown when the prepare result is malformed', async () => {
+    const malformed = harness({
+      prepare: {
+        outcome: 'prepared',
+        prepared: { attemptId: '', briefDigest: 'digest-1' },
+      } as unknown as PrepareBriefPackageResult,
+    });
+    expect(await author(malformed, validRequest())).toEqual({
+      outcome: 'unknown', reason: 'session-outcome-unknown',
+    });
+  });
+
+  it('refuses with fact-pack-refused and null detail when the fact pack result is malformed', async () => {
+    const malformed = harness({
+      pack: { outcome: 'built', prompt: '', factCount: 0 } as unknown as BuildFactPackResult,
+    });
+    expect(await author(malformed, validRequest())).toEqual({
+      outcome: 'refused', reason: 'fact-pack-refused', detail: null,
+    });
+  });
+
+  it('reads a built fact-pack prompt once and uses the validated value', async () => {
+    let promptReads = 0;
+    const h = harness({
+      pack: {
+        outcome: 'built',
+        get prompt() {
+          promptReads += 1;
+          return promptReads === 1 ? 'VALID-PROMPT' : 'CHANGED-PROMPT';
+        },
+        factCount: 1,
+      },
+    });
+    expect(await author(h, validRequest())).toEqual({
+      outcome: 'authored', attemptId: 'attempt-1', briefDigest: 'digest-1',
+      sessionKey: `brief-author/wo-1/lane-1@${COMMIT.slice(0, 12)}`,
+    });
+    expect(promptReads).toBe(1);
+    expect(h.sessionCalls[0]?.prompt).toBe('VALID-PROMPT');
+  });
+
+  it('does not reject when a built fact-pack prompt would throw on a second read', async () => {
+    let promptReads = 0;
+    const h = harness({
+      pack: {
+        outcome: 'built',
+        get prompt() {
+          promptReads += 1;
+          if (promptReads === 1) {
+            return 'VALID-PROMPT';
+          }
+          throw new Error('second prompt read');
+        },
+        factCount: 1,
+      },
+    });
+    expect(await author(h, validRequest())).toEqual({
+      outcome: 'authored', attemptId: 'attempt-1', briefDigest: 'digest-1',
+      sessionKey: `brief-author/wo-1/lane-1@${COMMIT.slice(0, 12)}`,
+    });
+    expect(promptReads).toBe(1);
+    expect(h.sessionCalls[0]?.prompt).toBe('VALID-PROMPT');
+  });
+
+  it('returns unknown with session-outcome-unknown when the prepare result has an unknown outcome', async () => {
+    const malformed = harness({
+      prepare: { outcome: 'unknown' } as unknown as PrepareBriefPackageResult,
+    });
+    expect(await author(malformed, validRequest())).toEqual({
+      outcome: 'unknown', reason: 'session-outcome-unknown',
+    });
+  });
+
   const NARRATED = `Here is the brief you asked for.\n${answerOf(DISPATCH)}`;
 
   it('retries once when the first answer has text before ===NOTES=== and authors from the retry', async () => {
@@ -352,7 +538,7 @@ describe('AuthorBriefUseCase', () => {
     const canonical = `brief-author/wo-1/lane-1@${COMMIT.slice(0, 12)}`;
     expect(result).toEqual({
       outcome: 'authored', attemptId: 'attempt-1', briefDigest: 'digest-1',
-      sessionKey: `${canonical}/retry`, failedAttempts: ['text-before-notes-marker'],
+      sessionKey: canonical, failedAttempts: ['text-before-notes-marker'],
     });
     expect(h.sessionCalls).toHaveLength(2);
     const [first, second] = h.sessionCalls as [BriefAuthorSessionRequest, BriefAuthorSessionRequest];

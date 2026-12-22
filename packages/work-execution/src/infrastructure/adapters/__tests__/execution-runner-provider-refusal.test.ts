@@ -64,18 +64,19 @@ async function start(detached: string | null | Error) {
 }
 
 describe('ExecutionRunnerAdapter: provider refusal of an aborted start', () => {
-  it('carries a closed billing code, never the provider text', async () => {
+  it('keeps the generic code and does not read the detached log for a billing refusal in it', async () => {
     const { result, asked } = await start(log(400, 'Your credit balance is too low to access the API'));
-    expect(asked).toEqual([sid]);
-    expect(result).toEqual({ outcome: 'runner-unavailable', reason: 'provider-billing' });
+    expect(asked).toEqual([]);
+    expect(result).toEqual({ outcome: 'runner-unavailable', reason: 'step1-nonzero-exit' });
   });
 
   it.each([
-    [401, 'x', 'provider-auth'],
-    [429, 'x', 'rate-limit'],
-  ])('status %i maps to %s', async (status, message, code) => {
-    const { result } = await start(log(status, message));
-    expect(result).toEqual({ outcome: 'runner-unavailable', reason: code });
+    [401, 'x'],
+    [429, 'x'],
+  ])('status %i does not read the detached log', async (status, message) => {
+    const { result, asked } = await start(log(status, message));
+    expect(asked).toEqual([]);
+    expect(result).toEqual({ outcome: 'runner-unavailable', reason: 'step1-nonzero-exit' });
   });
 
   it('status 500 or an error with no status keeps the generic code', async () => {
