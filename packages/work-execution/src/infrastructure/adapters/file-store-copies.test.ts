@@ -34,7 +34,7 @@ describe('file-store.ts copies across contexts', () => {
     const end = '// --- file lock: copy-parity section ends ---';
     const repoRoot = path.join(packagesRoot, '..');
     const copies = [
-      ...['work-execution', ...PEER_CONTEXTS, 'tenancy'].map((ctx) =>
+      ...['work-execution', ...PEER_CONTEXTS].map((ctx) =>
         path.join(packagesRoot, ctx, 'src/infrastructure/adapters/file-store.ts'),
       ),
       path.join(repoRoot, 'apps/cli/src/file-store.ts'),

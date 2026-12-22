@@ -114,8 +114,8 @@ function questionTexts(
       };
     case 'blocker-after-round-2':
       return {
-        title: `Lane run parked: blocker after round 2 (${reason})`,
-        body: `The conductor parked ${coordinates} with reason ${reason}. The run still carries a blocker after its second fix round. Choose resume or stop.`,
+        title: `Lane run parked: no fix round left (${reason})`,
+        body: `The conductor parked ${coordinates} with reason ${reason}. The run used its fix rounds and still has open findings. Cut the unit smaller: start the next brief from the open findings and causes below. Choose resume or stop.`,
       };
     case 'seat-plan-exhausted':
       return {
@@ -362,6 +362,13 @@ function causesBodyBlock(request: LaneRunParkRequest, hasFindings: boolean): str
   return `\n${lead}last refusals:\n` + lines.join('\n');
 }
 
+/** What to do next when a run ended at its fix-round limit; empty for every other reason. */
+function smallerUnitPart(reason: LaneRunParkRequest['reason']): string {
+  return reason === 'blocker-after-round-2' || reason === 'ci-failed-no-rounds'
+    ? '; no fix round left, cut the unit smaller'
+    : '';
+}
+
 /** The attention summary's causes part, placed before the occurrence suffix. */
 function causesSummaryPart(request: LaneRunParkRequest): string {
   const read = causesOfRequest(request);
@@ -556,7 +563,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       kind: PARK_ATTENTION_KIND,
       subject: { kind: 'run', ref: request.runId },
       workOrderId: request.workOrderId,
-      summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${causesSummaryPart(request)}${occurrence}.`,
+      summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${smallerUnitPart(request.reason)}${causesSummaryPart(request)}${occurrence}.`,
     };
     try {
       const answer = await recordAttentionItem(body, PARK_ACTOR);

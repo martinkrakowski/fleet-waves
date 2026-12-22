@@ -4447,10 +4447,11 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
   async function spentRoundsHarness(
     details: HeadCiFailureDetails | null,
     wiring: { readonly ciFixRounds?: number } = {},
+    run: Partial<LaneRunRecord> = { round: 2, attemptIds: ROUND_TWO_ATTEMPTS },
   ): Promise<{ readonly harness: Harness; readonly detailReads: string[] }> {
     const first = collectedAttempt();
     const harness = await makeHarness(
-      runRecord({ round: 2, prNumber: 7, attemptIds: ROUND_TWO_ATTEMPTS }),
+      runRecord({ prNumber: 7, ...run }),
       [first, { ...first, id: 'attempt-example-2' }, { ...first, id: 'attempt-example-3' }],
     );
     const accept = acceptKeyAt(HEAD12_A);
@@ -4468,6 +4469,23 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     Object.assign(harness.deps, { ciFailureDetails: port, ...wiring });
     return { harness, detailReads };
   }
+
+  it('a run started with one fix round gets the CI-fix round after that round', async () => {
+    const { harness } = await spentRoundsHarness(SONAR_ISSUES, {}, {
+      round: 1, fixRoundLimit: 1, attemptIds: ROUND_TWO_ATTEMPTS.slice(0, 2),
+    });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'ci', key: ciKeyAtRound(1), reasonCode: 'ci-failed' });
+    const prepared = await advance(harness);
+    expect(prepared).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    expect((prepared as { key: string }).key).toMatch(/\/r2\/prepare\/\d+\/a3$/);
+  });
+
+  it('a run started with one fix round and no CI-fix round parks at its first CI failure after it', async () => {
+    const { harness } = await spentRoundsHarness(SONAR_ISSUES, { ciFixRounds: 0 }, {
+      round: 1, fixRoundLimit: 1, attemptIds: ROUND_TWO_ATTEMPTS.slice(0, 2),
+    });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ci-failed-no-rounds' });
+  });
 
   it('a quality-only failure with the rounds spent gets one CI-fix round whose brief lists the issues', async () => {
     const { harness } = await spentRoundsHarness(SONAR_ISSUES);
