@@ -19,6 +19,7 @@ import { isOwnedPath } from '../../../domain/park-class.js';
 import { BASE_REFRESH_REASON_CODE, decideBaseRefresh } from '../../../domain/base-refresh.js';
 import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
+import { isPlatformRepository } from '../../../domain/ci-gate-parity.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -557,7 +558,7 @@ async function normalizeRefusedWorktree(
 }
 
 /** `acceptanceChecks` of a frozen manifest: a non-empty array of non-empty strings, else null. */
-function manifestAcceptanceChecks(manifest: Record<string, unknown> | null): readonly string[] | null {
+export function manifestAcceptanceChecks(manifest: Record<string, unknown> | null): readonly string[] | null {
   if (manifest === null) {
     return null;
   }
@@ -584,6 +585,27 @@ function manifestAcceptanceChecks(manifest: Record<string, unknown> | null): rea
  */
 /** The `gate-passed` detail of a gate that covered only its fast phase (GATEPHASE). */
 export const PHASED_GATE_PASS_DETAIL = 'phased';
+
+/** The id a gate intent carries when the run takes its test suites from CI; a gate intent has none otherwise. */
+export const SUITES_IN_CI_ID = 'suites-in-ci';
+
+/**
+ * Whether this run takes its test suites from CI. The run's first gate intent decides for its whole life; before one
+ * exists, the setting does, and only for a work order of this platform's own repository, whose `gate` runs those suites.
+ */
+export async function suitesInCiOf(ctx: AdvanceStepContext, record: LaneRunRecord): Promise<boolean> {
+  for (const entry of await ctx.deps.runJournal.listForRun(record.runId)) {
+    const parsed = entry.kind === 'intent' && entry.key !== null ? parseLaneRunKey(entry.key) : null;
+    if (parsed !== null && parsed.kind === 'step' && parsed.step === 'gate') {
+      return entry.mintedId === SUITES_IN_CI_ID;
+    }
+  }
+  if (ctx.deps.gatePhases !== true || ctx.deps.slowSuitesInCi !== true || ctx.deps.workOrderRepo === undefined) {
+    return false;
+  }
+  const workOrder = await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId);
+  return workOrder !== null && isPlatformRepository(workOrder.repository);
+}
 
 export async function recordGateReceipts(
   ctx: AdvanceStepContext,
@@ -759,7 +781,8 @@ export async function performGate(ctx: AdvanceStepContext,
       }
     }
   }
-  const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
+  const inCi = await suitesInCiOf(ctx, record);
+  const intentRefusal = await appendRunIntent(ctx, request, decision.key, inCi ? SUITES_IN_CI_ID : null);
   if (intentRefusal !== null) {
     return refusedResult(intentRefusal);
   }
@@ -826,6 +849,7 @@ export async function runGateBody(ctx: AdvanceStepContext,
     ...(gateRun === undefined ? {} : { gateRun }),
     // GATEPHASE: the gate before review is the fast phase; the slow phase runs in the accept step.
     ...(ctx.deps.gatePhases === true ? { phase: 'fast' as const } : {}),
+    ...(await suitesInCiOf(ctx, record) ? { slowInCi: true as const } : {}),
     // ASYNC-GATE: the gate's commands run as detached host jobs, so this call
     // answers `pending` instead of holding the pass while they run.
     allowPending: true,
