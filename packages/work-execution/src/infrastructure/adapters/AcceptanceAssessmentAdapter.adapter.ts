@@ -14,6 +14,7 @@ import type {
   AcceptanceAssessmentPort,
   AcceptanceAssessmentRequest,
   AcceptanceAssessmentResult,
+  AcceptanceReceiptsRequest,
   AcceptanceReceiptsResult,
 } from '../../application/ports/out/AcceptanceAssessmentPort.out-port.js';
 
@@ -23,7 +24,7 @@ export interface AcceptanceAssessmentDelegate {
     request: AcceptanceAssessmentRequest,
   ) => Promise<AcceptanceAssessmentResult>;
   readonly assessReceipts?: (
-    request: AcceptanceAssessmentRequest,
+    request: AcceptanceReceiptsRequest,
   ) => Promise<AcceptanceReceiptsResult>;
 }
 
@@ -44,7 +45,7 @@ export class AcceptanceAssessmentAdapter implements AcceptanceAssessmentPort {
   }
 
   async assessHeadReceipts(
-    request: AcceptanceAssessmentRequest,
+    request: AcceptanceReceiptsRequest,
   ): Promise<AcceptanceReceiptsResult> {
     if (!this.delegate?.assessReceipts) {
       throw new Error('Not implemented: AcceptanceAssessmentAdapter.assessHeadReceipts');

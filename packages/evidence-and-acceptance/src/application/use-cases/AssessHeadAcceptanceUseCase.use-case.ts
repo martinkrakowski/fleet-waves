@@ -43,6 +43,7 @@ import type {
   AssessHeadAcceptancePort,
   AssessHeadAcceptanceRequest,
   AssessHeadAcceptanceResult,
+  AssessHeadReceiptsRequest,
   AssessHeadReceiptsResult,
 } from '../ports/in/AssessHeadAcceptancePort.in-port.js';
 
@@ -149,8 +150,11 @@ function ciBlockerKind(ciState: EvidenceResultValue): AcceptanceBlockerKind {
   return 'other';
 }
 
-/** Required checks without a completed, passing receipt for this exact head. */
-function collectCheckBlockers(assessment: EvidenceAssessmentRecord): readonly AcceptanceBlocker[] {
+/** Required checks without a completed, passing receipt for this exact head; a deferred one may have no receipt yet. */
+function collectCheckBlockers(
+  assessment: EvidenceAssessmentRecord,
+  deferred: readonly string[] = [],
+): readonly AcceptanceBlocker[] {
   const blockers: AcceptanceBlocker[] = [];
   for (const check of assessment.requiredChecks) {
     const receipt = assessment.verificationReceipts.find(
@@ -159,6 +163,9 @@ function collectCheckBlockers(assessment: EvidenceAssessmentRecord): readonly Ac
         candidate.candidateHeadSha === assessment.candidateHeadSha,
     );
     if (receipt === undefined) {
+      if (deferred.includes(check)) {
+        continue;
+      }
       blockers.push(acceptanceBlocker('other', `required check '${check}' has no completed verification receipt`));
       continue;
     }
@@ -464,7 +471,7 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
    * conductor's pre-PR step. It never stores `accepted`; every merge decision
    * uses `assessHeadAcceptance`.
    */
-  async assessHeadReceipts(request: AssessHeadAcceptanceRequest): Promise<AssessHeadReceiptsResult> {
+  async assessHeadReceipts(request: AssessHeadReceiptsRequest): Promise<AssessHeadReceiptsResult> {
     return this.run(request, 'receipts') as Promise<AssessHeadReceiptsResult>;
   }
 
@@ -519,9 +526,23 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
       };
     }
 
+    // Only the receipts-only assessment can leave a check for later: a full one ignores no missing receipt.
+    const requestDeferred = readField('deferredChecks');
+    if (
+      requestDeferred !== undefined &&
+      (scope !== 'receipts' || !Array.isArray(requestDeferred) || !requestDeferred.every((check) => typeof check === 'string'))
+    ) {
+      return { outcome: 'rejected', reason: "'deferredChecks' must be a list of check names of a receipts-only assessment" };
+    }
+    const deferredChecks = (requestDeferred ?? []) as readonly string[];
+
     let assessment = await deps.repo.findAssessmentById(requestAssessmentId as string);
     if (assessment === null) {
       return { outcome: 'rejected', reason: 'Assessment not found' };
+    }
+    const { requiredChecks } = assessment;
+    if (deferredChecks.some((check) => !requiredChecks.includes(check))) {
+      return { outcome: 'rejected', reason: "'deferredChecks' names a check the assessment does not require" };
     }
     const nowIso = isNonEmptyTrimmedString(requestNowIso) ? (requestNowIso as string) : new Date().toISOString();
 
@@ -624,7 +645,7 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
 
     const blockers: AcceptanceBlocker[] = [
       ...doorBlockers,
-      ...collectCheckBlockers(assessment),
+      ...collectCheckBlockers(assessment, deferredChecks),
       ...collectReviewBlockers(assessment, await readDiffFactsFor(deps.attemptDiffFacts, assessment)),
       ...collectFindingBlockers(assessment),
     ];
