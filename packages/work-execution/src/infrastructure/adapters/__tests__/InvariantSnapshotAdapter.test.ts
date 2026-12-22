@@ -903,6 +903,20 @@ describe('INV1S2 gate progress fields from the read-only job statuses', () => {
     expect(statusCalls).toHaveLength(1);
     expect(statusCalls[0]?.slice(5)).toEqual([HASH]);
   });
+
+  it.each([
+    ['the clean job is listed first', 0, 1],
+    ['the failed job is listed first', 1, 0],
+  ])('INV1S2: two jobs that started in the same second leave the row plain (%s)', async (_name, first, second) => {
+    const line = (index: number, exit: number) => `J ${HASH}-c${index} FINISHED ${START} ${DEADLINE} ${exit} ${ENDED} ${MAC}\n`;
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gateExecutor(`${line(first, first)}${line(second, second)}END 2\n`) },
+      readers: { gatingRuns: async () => [keyedRun()], passTimes: async () => [] },
+    });
+    const rows = (await read(adapter)).gatingStalls as Record<string, unknown>[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).not.toHaveProperty('newestJobState');
+  });
 });
 
 describe('INV1S gate-slot probe script: a lock counts as held by device and inode', () => {

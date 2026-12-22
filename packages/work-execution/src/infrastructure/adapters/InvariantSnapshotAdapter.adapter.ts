@@ -640,11 +640,19 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
       const read = await gateJobs.readStatuses(keyHashes);
       if (!read.ok) return empty;
       const newestByHash = new Map<string, BatchJobStatus>();
+      const tied = new Set<string>();
       for (const status of read.statuses.values()) {
         const hash = status.jobRef.slice(0, 24);
         const seen = newestByHash.get(hash);
-        if (seen === undefined || status.startSec > seen.startSec) newestByHash.set(hash, status);
+        if (seen === undefined || status.startSec > seen.startSec) {
+          newestByHash.set(hash, status);
+          tied.delete(hash);
+        } else if (status.startSec === seen.startSec) {
+          tied.add(hash);
+        }
       }
+      // Start times are whole seconds: which of two equal ones is newer is not known, so the row stays plain.
+      for (const hash of tied) newestByHash.delete(hash);
       return { newestByHash };
     } catch {
       return empty;
