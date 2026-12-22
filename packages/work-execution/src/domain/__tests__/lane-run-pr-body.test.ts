@@ -71,6 +71,11 @@ describe('renderPrBody', () => {
     expect(result.body).toContain('- code-review round 1: passed');
   });
 
+  it('says that the test suites run in CI when the pull request is opened before them', () => {
+    const result = renderPrBody({ ...baseInput(), gate: 'fast-passed' });
+    expect(result.ok && result.body).toContain("Tier 2; fast gate passed, test suites run in this pull request's CI; rounds 2.");
+  });
+
   it('carries the reviewer model name and counts and severities, never a finding summary', () => {
     const input = baseInput();
     const result = renderPrBody(input);
