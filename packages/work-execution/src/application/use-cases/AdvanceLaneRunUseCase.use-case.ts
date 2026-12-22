@@ -223,6 +223,12 @@ export interface AdvanceLaneRunDependencies {
    * slow phase. Absent or `false`: the gate runs whole and the accept step never asks for a second phase.
    */
   readonly gatePhases?: boolean;
+  /**
+   * With `gatePhases`: a run of this platform's own repository whose first gate starts now takes the test suites from
+   * CI's `gate` on its pull request instead of running them on the lane host. The run's first gate intent records the
+   * choice, so a later change of this value never moves a started run. Absent or `false`: today's order.
+   */
+  readonly slowSuitesInCi?: boolean;
   /** The conductor's review request (K5); absent → `not-wired`. */
   readonly reviewRequest?: ReviewRequestPort;
   /** Open the evidence assessment before a review (K5); absent → `not-wired`. */
