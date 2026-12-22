@@ -93,6 +93,7 @@ export * from "./merge-queue-decider.js";
 export * from "./merge-queue-operations.js";
 export * from "./merge-queue-records.js";
 export * from "./merged-prerequisite.js";
+export * from "./operator-findings.js";
 export * from "./orchestrator-policy.js";
 export * from "./orchestrator-proposal.js";
 export * from "./orchestrator-redaction.js";
