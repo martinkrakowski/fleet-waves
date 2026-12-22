@@ -75,8 +75,11 @@ export class RecommendUnitSizeUseCase implements RecommendUnitSizePort {
     const byModel = new Map<string, UnitSizeSeat>();
     for (const seat of seats) {
       const key = unitSizeModelKey(seat.model);
-      if (!byModel.has(key)) {
+      const known = byModel.get(key);
+      if (known === undefined) {
         byModel.set(key, seat);
+      } else if (known.contextTokens === undefined && seat.contextTokens !== undefined) {
+        byModel.set(key, { ...known, contextTokens: seat.contextTokens });
       }
     }
     return model === undefined ? [...byModel.values()] : [byModel.get(unitSizeModelKey(model)) ?? { model }];
