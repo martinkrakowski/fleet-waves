@@ -59,6 +59,9 @@ function evaluateSetupModeStartup(
   if (env.FLEET_API_TOKEN_FILE?.trim()) {
     return { ok: false, reason: "FLEET_API_TOKEN_FILE must not be present in setup mode" };
   }
+  if (env.FLEET_API_SERVICE_TOKEN_FILE?.trim()) {
+    return { ok: false, reason: "FLEET_API_SERVICE_TOKEN_FILE must not be present in setup mode" };
+  }
   if (
     env.NITRO_HOST?.trim() ||
     env.HOST?.trim() ||

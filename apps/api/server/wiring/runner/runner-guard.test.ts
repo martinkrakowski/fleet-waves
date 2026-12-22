@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import guard from "../../middleware/01.runner-guard.js";
 import security from "../../middleware/security.js";
 import { configureFleetApiRuntime } from "../runtime.js";
+import { setServiceCredential } from "../service-caller.js";
 import { setActiveApiToken } from "../token.js";
 import { createDigestFileCredentialPort } from "./runner-digest-file.js";
 import {
@@ -91,6 +92,7 @@ afterEach(() => {
   resetRunnerAuthRateLimiter();
   configureFleetApiRuntime(null);
   setActiveApiToken(null);
+  setServiceCredential(null);
   configureRunnerCredentialPort(null);
   configureJobTokenVerifierPort(null);
 });
@@ -195,6 +197,20 @@ describe("pull class", () => {
     );
     expect(await call(PULL, bearer(runtimeToken))).toEqual({ status: 401, body: UNAUTH, cache: "no-store" });
     expect((await call(PULL, bearer(runnerToken))).status).toBe(200);
+  });
+
+  it("refuses the service credential on runner routes, even when a port would accept it", async () => {
+    const service = newToken();
+    configureRunnerCredentialPort(fakePort(new Map([[service, { runnerId: "runner-a", hostScope: "host-a" }]])));
+    expect((await call(PULL, bearer(service))).status).toBe(200);
+    setServiceCredential(service);
+    const named = { ...bearer(service), "x-fleet-actor": "ada", "x-fleet-scopes": "read" };
+    expect(await call(PULL, named)).toEqual({ status: 401, body: UNAUTH, cache: "no-store" });
+
+    // The job class refuses it with 403, unlike an unknown token, even when a verifier would accept it.
+    configureRunnerCredentialPort(fakePort(new Map()));
+    configureJobTokenVerifierPort({ verify: () => ({ ok: true }) as never });
+    expect((await call(JOB, bearer(service))).status).toBe(403);
   });
 
   it("treats a throwing or malformed port result as a refusal", async () => {
