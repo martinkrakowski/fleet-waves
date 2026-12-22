@@ -1903,6 +1903,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     phantomRunGraceMinutes: 15,
     fixNoProgressCapMinutes: 25,
     reviewSeatUnavailableWindowMinutes: 120,
+    codeReviewBesideBriefCheck: false,
     premergeMode: 'human-gate',
     escalationTriage: DEFAULT_CONDUCTOR_ESCALATION_TRIAGE,
     escalationCostCapUsd: DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD,
@@ -1970,6 +1971,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_MINUTE_BOUNDS.reviewSeatUnavailableWindowMinutes,
   );
   if (Object.hasOwn(block, 'reviewSeatUnavailableWindowMinutes') && reviewSeatUnavailableWindowMinutes === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const codeReviewBesideBriefCheck = readOwnDataProperty(block, 'codeReviewBesideBriefCheck');
+  if (Object.hasOwn(block, 'codeReviewBesideBriefCheck') && typeof codeReviewBesideBriefCheck !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
   const premergeMode = readResolvedConductorPremergeMode(block);
@@ -2138,6 +2143,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     phantomRunGraceMinutes: phantomRunGraceMinutes ?? 15,
     fixNoProgressCapMinutes: fixNoProgressCapMinutes ?? 25,
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
+    codeReviewBesideBriefCheck: codeReviewBesideBriefCheck === true,
     premergeMode,
     escalationTriage,
     escalationCostCapUsd,
