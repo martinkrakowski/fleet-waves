@@ -16,7 +16,7 @@
  * operator's list of scheduled jobs (INV23). A probe without its configuration is `unknown`, never `ok`.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
@@ -449,9 +449,21 @@ function pendingRunsFrom(snapshot: RunSnapshot | null): PendingRuns | null {
   };
 }
 
+const BACKLOG_MAX_JOURNAL_BYTES = 256 * 1024 * 1024;
+
+/** Refuses a run journal that is not a plain file (a link included) or is too large; an absent one is empty. */
+export async function requirePlainJournal(stateDir: string): Promise<void> {
+  const info = await lstat(join(stateDir, 'run-journal.json')).catch((error: unknown) => {
+    if (ownData(error, 'code') === 'ENOENT') return null;
+    throw error;
+  });
+  if (info !== null && !info.isFile()) throw new Error('run journal file is not a plain file');
+  if (info !== null && info.size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal too large');
+}
+
 /**
  * The newest `recordedAtIso` over every journal entry, whether or not its run is listed. The caller sets that
- * time and nothing orders it, so no entry is skipped; the journal may be of any length.
+ * time and nothing orders it, so no entry is skipped; only the file's size is bounded, never its number of entries.
  */
 function latestJournalIso(entries: unknown): { iso: string | null } | null {
   if (!Array.isArray(entries) || types.isProxy(entries)) return null;
@@ -734,6 +746,7 @@ export function composeSentinelRun(
       return unavailable;
     }
     try {
+      await requirePlainJournal(stateDir);
       const readJournalEntries = (): Promise<unknown> => readJournal(runJournal);
       return (await readActiveRunsBacklog({ loadRuns, readJournalEntries, workOrderRepo, heldOrderRepo })) ?? unavailable;
     } catch {

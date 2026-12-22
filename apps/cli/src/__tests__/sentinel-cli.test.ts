@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
@@ -25,7 +25,7 @@ import {
 } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
-import { SENTINEL_DEADLINE_MS, driverUnitEnv, gateSlotSettings, readActiveRunsBacklog, readPendingRuns, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
+import { SENTINEL_DEADLINE_MS, driverUnitEnv, gateSlotSettings, readActiveRunsBacklog, readPendingRuns, requirePlainJournal, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
@@ -707,6 +707,48 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     expect(existsSync(join(dir, 'run-journal.json.tail'))).toBe(true);
     await seedHeld(dir, 'wo-held-tail');
     expect((await inv14(dir)).evidence).toEqual(['activeRuns=0', 'idleMin=10', 'threshold=60']);
+  });
+
+  it('is unknown when run-journal.json is a link to a readable journal', async () => {
+    const dir = newDir();
+    await seedOrphanJournalEntry(dir, minutesAgo(10));
+    await seedHeld(dir, 'wo-held-link');
+    renameSync(join(dir, 'run-journal.json'), join(dir, 'elsewhere.json'));
+    symlinkSync(join(dir, 'elsewhere.json'), join(dir, 'run-journal.json'));
+    expect(await inv14(dir)).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+  });
+
+  it('refuses a run journal over 256 MB before reading it, and accepts one at the bound or absent', async () => {
+    const dir = newDir();
+    await expect(requirePlainJournal(dir)).resolves.toBeUndefined();
+    writeFileSync(join(dir, 'run-journal.json'), '');
+    truncateSync(join(dir, 'run-journal.json'), 256 * 1024 * 1024);
+    await expect(requirePlainJournal(dir)).resolves.toBeUndefined();
+    truncateSync(join(dir, 'run-journal.json'), 256 * 1024 * 1024 + 1);
+    await expect(requirePlainJournal(dir)).rejects.toThrow('run journal too large');
+  });
+
+  it('is unknown when the pending tail does not extend the snapshot', async () => {
+    const dir = newDir();
+    await seedOrphanJournalEntry(dir, minutesAgo(300));
+    await seedOrphanJournalEntry(dir, minutesAgo(10), { tailAppend: true });
+    await seedHeld(dir, 'wo-held-mismatch');
+    writeFileSync(join(dir, 'run-journal.json'), '[]');
+    expect(await inv14(dir)).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+  });
+
+  it('reads the journal once for INV14, INV15 and INV16', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-one-read', [{ state: 'stopped', at: minutesAgo(10) }]);
+    await seedHeld(dir, 'wo-held-one-read');
+    const listAll = vi.spyOn(LaneRunJournalAdapter.prototype, 'listAll');
+    try {
+      const { all } = await inv14(dir);
+      expect(all.filter((row) => ['INV14', 'INV15', 'INV16'].includes(row.id)).map((row) => row.verdict)).toEqual(['ok', 'ok', 'ok']);
+      expect(listAll).toHaveBeenCalledTimes(1);
+    } finally {
+      listAll.mockRestore();
+    }
   });
 
   it.each([1, 100_000, 100_001])('finds the newest time anywhere in a run journal of %i entries', async (count) => {
