@@ -1,5 +1,5 @@
 /**
- * A seat stopped at its time limit that left its own new commit on a clean worktree is collected and
+ * A seat stopped at its time limit that left a new commit on a clean worktree is collected and
  * gated; every other stopped seat hands the round to the next seat. Every store is in-memory, and the
  * collection runs through the real use case.
  */
@@ -207,7 +207,7 @@ async function setup(
 
 type Setup = Awaited<ReturnType<typeof setup>>;
 
-describe('a stopped seat that left its own new commit', () => {
+describe('a stopped seat that left a new commit', () => {
   it('is collected and gated, and no next seat is prepared', async () => {
     const lane = await setup();
     expect(await lane.advance()).toMatchObject({ outcome: 'acted', step: 'stop', reasonCode: 'stop-timeout' });
@@ -247,12 +247,35 @@ describe('a stopped seat that left its own new commit', () => {
     expect(await lane.advance()).toEqual({ outcome: 'entered', state: 'collecting' });
   });
 
-  it('is collected once when a crash lost the collect result', async () => {
+  const COLLECT_KEY = `${RUN_ID}/r0/collect/0/a1`;
+
+  it('is collected on the retry after a crash between the collect intent and the collection', async () => {
     const lane = await setup();
     await lane.advance();
     await lane.advance();
-    await lane.runJournal.append(laneRunIntentEntry(lane.newUlid(), RUN_ID, `${RUN_ID}/r0/collect/0/a1`, null, LATE));
-    expect(await lane.advance()).toMatchObject({ outcome: 'acted', step: 'collect', reasonCode: 'collected' });
+    await lane.runJournal.append(laneRunIntentEntry(lane.newUlid(), RUN_ID, COLLECT_KEY, null, LATE));
+    expect(await lane.advance()).toMatchObject({ outcome: 'acted', step: 'collect', result: 'completed', reasonCode: 'collected' });
+    expect(await lane.advance()).toEqual({ outcome: 'entered', state: 'gating' });
+  });
+
+  it('is not collected again after a crash between the collection and its result', async () => {
+    const lane = await setup();
+    await lane.advance();
+    await lane.advance();
+    const append = lane.runJournal.append.bind(lane.runJournal);
+    lane.runJournal.append = async (entry, ...rest) => {
+      if (entry.kind === 'result' && entry.key === COLLECT_KEY) {
+        throw new Error('crash');
+      }
+      return append(entry, ...rest);
+    };
+    await expect(lane.advance()).rejects.toThrow('crash');
+    lane.runJournal.append = append;
+    const collected = await lane.attemptRepo.findAttemptById('attempt-1');
+    expect(collected).toMatchObject({ state: 'collected', artifacts: { headCommit: NEW_HEAD } });
+
+    expect(await lane.advance()).toMatchObject({ outcome: 'acted', step: 'collect', result: 'reconciled', reasonCode: 'collected' });
+    expect(await lane.attemptRepo.findAttemptById('attempt-1')).toEqual(collected);
     expect(await lane.advance()).toEqual({ outcome: 'entered', state: 'gating' });
   });
 });

@@ -162,7 +162,8 @@ async function cleanWorktreeHeadOf(ctx: AdvanceStepContext, attempt: AttemptReco
 
 /**
  * The full id of the new commit a stopped attempt left on a clean worktree, else null. The commit must be
- * a strict descendant of the head the attempt started from, without a merge from elsewhere. Only an
+ * a strict descendant of the head the attempt started from, without a merge from elsewhere: the rule by
+ * which the next seat's dispatch adopts such a head, so no other commit is accepted here. Only an
  * opencode seat commits for itself; an agy seat's commits are the conductor's. Every unknown reads null.
  */
 export async function stoppedAttemptAdvancedHead(

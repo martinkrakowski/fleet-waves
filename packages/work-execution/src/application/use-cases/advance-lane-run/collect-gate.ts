@@ -209,7 +209,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode: 'collect-refused' };
   }
   const commitEditOnlyAttempt = ctx.deps.commitEditOnlyAttempt;
-  // A stopped attempt is collected only for a commit of its own on a clean worktree, where this step has
+  // A stopped attempt is collected only for a new commit on a clean worktree, where this step has
   // nothing to commit; `collectStoppedAttempt` reads both again.
   const stopped = latest.state === 'cancelled';
   if (!stopped) {

@@ -272,7 +272,7 @@ export function laneRunNoProgressSeatIndexes(entries: readonly LaneRunJournalEnt
   return [...found].sort((left, right) => left - right);
 }
 
-/** The detail of a `stop-timeout` result whose stopped seat left its own new commit on a clean worktree. */
+/** The detail of a `stop-timeout` result whose stopped seat left a new commit on a clean worktree. */
 export const SEAT_HEAD_ADVANCED_DETAIL = 'head-advanced' as const;
 
 /**

@@ -179,7 +179,7 @@ export async function runStopOutcomeOf(
 
 /**
  * The detail of a `stop-timeout` result, read from the worktree after the stop: `seat-no-progress` for a
- * fix seat ended at the no-progress cap (CB42), `head-advanced` for a seat that left its own new commit on
+ * fix seat ended at the no-progress cap (CB42), `head-advanced` for a seat that left a new commit on
  * a clean worktree, so the run collects it instead of running the next seat, else null. An operator's
  * stop, a confirmed merge and a conductor that cannot collect a stopped attempt never record the second.
  */
