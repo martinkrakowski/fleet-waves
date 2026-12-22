@@ -108,6 +108,20 @@ async function performCollectPass(ctx: AdvanceStepContext,
 }
 
 /**
+ * Record what an ended attempt used when its collection is refused before the
+ * collect port is asked (the port records its own refusals). It runs before the
+ * refusal is journalled: a crash in between repeats this body, and the
+ * recording may be repeated. It never changes the refusal.
+ */
+async function recordRefusedAttemptUsage(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<void> {
+  try {
+    await ctx.deps.collectAttemptArtifacts?.recordEndedAttemptUsage?.(latest.id);
+  } catch {
+    // Best effort: the refusal is already decided.
+  }
+}
+
+/**
  * The collect body after its intent (K4-6): the frozen artifact list is
  * read before any write, the edit-only commit step runs first for an agy
  * attempt, then the collection. Both steps are safe to repeat — the commit
@@ -136,6 +150,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     return { outcome: 'not-wired', step: decision.step };
   }
   if (latest.state !== 'ended' || latest.completionReceipt === null) {
+    await recordRefusedAttemptUsage(ctx, latest);
     const resultRefusal = await appendRunResult(ctx, request, key, 'refused', 'no-completion-receipt');
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
@@ -162,6 +177,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
   if (expectedArtifacts === null) {
     const refusalDetail =
       classified.kind === 'manifest-unreadable' || classified.kind === 'digest-mismatch' ? classified.kind : null;
+    await recordRefusedAttemptUsage(ctx, latest);
     const resultRefusal = await appendRunResult(ctx, request, key, 'refused', 'collect-refused', refusalDetail);
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
@@ -188,6 +204,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
             : committed.reason === 'staged-content-findings'
               ? 'staged-content-findings'
               : 'edit-only-refused';
+      await recordRefusedAttemptUsage(ctx, latest);
       const normalize = reasonCode !== 'edit-only-refused';
       // SN1: the refused result is journaled BEFORE anything is reset or
       // cleaned. If the append fails, the worktree is untouched, so a re-run
@@ -206,6 +223,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
       return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode };
     }
     if (committed.outcome === 'unknown') {
+      await recordRefusedAttemptUsage(ctx, latest);
       const resultRefusal = await appendRunResult(
         ctx,
         request,

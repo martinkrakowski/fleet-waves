@@ -16,7 +16,7 @@
  * ids come from the caller.
  */
 
-import { isConductorHalted, isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { isConductorHalted, isZonedIsoDateTime, type ConductorHaltState } from '../../domain/conductor-halt.js';
 import { laneRunJournalPendingIntent, laneRunJournalState } from '../../domain/lane-run-journal.js';
 import { parkAutoEscalationDue } from '../../domain/park-auto-escalation.js';
 import { seatParkStateOf } from '../../domain/park-label.js';
@@ -71,7 +71,49 @@ export interface RunConductorPassDependencies {
   readonly driverLease: ConductorDriverLeasePort;
   readonly runRepo: Pick<LaneRunRepositoryPort, 'list' | 'acquireLease' | 'renewLease' | 'releaseLease'>;
   readonly runJournal: RunJournalRunReads;
-  readonly halt: Pick<ConductorHaltPort, 'read'>;
+  readonly halt: Pick<ConductorHaltPort, 'read'> & {
+    /** Whether this halt is the credit floor's own; absent reads as no, so every halt stops every action. */
+    readonly isCreditHalt?: (state: ConductorHaltState) => Promise<boolean>;
+  };
+  /**
+   * SPEND-1B: the optional real-credit floor checked once at the start of a
+   * non-halted pass. A reading below the floor halts the conductor. An
+   * unusable reading blocks its pass only from the third in a row. Invalid
+   * configuration fails closed and never echoes the configured value. Under
+   * any of the three, running attempts are still stopped at their limits and
+   * collected (`creditHold`); nothing new is admitted.
+   */
+  readonly creditFloor?: {
+    readonly minUsd: number;
+    readonly readCredit: (
+      timeoutMs: number,
+    ) => Promise<{ readonly usd: number } | { readonly unavailable: true }>;
+    /** The unusable readings in a row; it outlives the process, so a restart does not begin again at 0. */
+    readonly unusableReadings: {
+      readonly read: () => Promise<number>;
+      readonly write: (count: number) => Promise<void>;
+    };
+    readonly setHalt: {
+      readonly haltForCredit: (nowIso: string) => Promise<unknown>;
+      /** Keeps when a pass was last blocked, for the approved-order limit and `conductor start`. */
+      readonly noteCreditBlock: (blocked: boolean, nowIso: string) => Promise<void>;
+    };
+    readonly recordAttentionItem?: (
+      body: {
+        readonly projectId: string;
+        readonly kind: 'credit-floor-config-invalid' | 'credit-floor-halted' | 'credit-floor-unreadable';
+        readonly subject: { readonly kind: 'project'; readonly ref: string };
+        readonly workOrderId: null;
+        readonly summary: string;
+      },
+      actor: string,
+    ) => Promise<unknown>;
+    /** Resolves every open credit-floor notice; called when the balance is good again. */
+    readonly resolveAttentionItems?: () => Promise<void>;
+    readonly attentionProjectId?: () => Promise<string | null>;
+    readonly timeoutMs?: number;
+    readonly configError?: true;
+  };
   /** LCY4: the killall halt marker; absent reads as not killall-halted. */
   readonly killallHalt?: Pick<KillallHaltMarkerPort, 'read'> | null;
   /**
@@ -187,6 +229,39 @@ export interface RunConductorPassDependencies {
   };
 }
 
+type CreditFloorDependencies = NonNullable<RunConductorPassDependencies['creditFloor']>;
+type CreditFloorAttentionKind = Parameters<NonNullable<CreditFloorDependencies['recordAttentionItem']>>[0]['kind'];
+
+/** SPEND-1B: the unusable reading in a row from which a pass is blocked. */
+const CREDIT_UNUSABLE_LIMIT = 3;
+
+/** The floor's balance in dollars (negative when overdrawn), or null when it is not a finite amount. */
+async function readCreditUsd(floor: CreditFloorDependencies): Promise<number | null> {
+  try {
+    const reading = await floor.readCredit(floor.timeoutMs ?? 5000);
+    return 'usd' in reading && Number.isFinite(reading.usd) ? reading.usd : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Count this pass's reading; a usable one resets the count. True when it is at least the third unusable
+ * reading in a row. A count that cannot be read or saved counts as reached, so it never hides a broken reading.
+ */
+async function reachedUnusableLimit(floor: CreditFloorDependencies, usable: boolean): Promise<boolean> {
+  const before = await floor.unusableReadings.read().catch(() => null);
+  const count = usable ? 0 : Math.min((before ?? CREDIT_UNUSABLE_LIMIT) + 1, CREDIT_UNUSABLE_LIMIT);
+  if (count !== before) {
+    try {
+      await floor.unusableReadings.write(count);
+    } catch {
+      return !usable;
+    }
+  }
+  return count >= CREDIT_UNUSABLE_LIMIT;
+}
+
 /** B2: most automatic resumes one pass requests. */
 const AUTO_ESCALATE_MAX_PER_PASS = 10;
 
@@ -243,6 +318,8 @@ interface AdvanceRunContext {
   readonly passNowIso: string;
   /** PF2: the runs the phantom guard decided to park this pass. */
   readonly phantomRunIds: ReadonlySet<string>;
+  /** SPEND-1B: the credit floor blocked this pass, so it admits no action even if the marker reads clear. */
+  readonly creditHaltedForPass: boolean;
   /**
    * KF-34b: the pass's one latched stop. A worker sets it on a driver-lease
    * loss, an invalid clock or its own rejection; once set, no worker starts
@@ -285,6 +362,113 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         return true;
       }
     };
+  }
+
+  /**
+   * SPEND-1B: apply the optional real-credit floor once at pass start.
+   * Returns true when the pass must admit no action. A below-floor or invalid
+   * floor also latches the conductor halt marker, which only an operator lifts;
+   * the third unusable reading in a row, and each one after it, blocks only its
+   * own pass and never changes the marker; the first two let the pass run.
+   * Never called while a halt is in force, and setting the marker over a halt
+   * recorded meanwhile leaves that record as it is.
+   */
+  private async applyCreditFloor(passNowIso: string): Promise<boolean> {
+    const floor = this.deps.creditFloor;
+    if (floor === undefined) {
+      return false;
+    }
+    const invalidFloor =
+      floor.configError === true ||
+      !Number.isFinite(floor.minUsd) ||
+      floor.minUsd <= 0 ||
+      floor.minUsd > 10_000;
+    if (invalidFloor) {
+      await floor.setHalt.haltForCredit(passNowIso);
+      await this.recordCreditFloorAttention(
+        floor,
+        'credit-floor-config-invalid',
+        'Conductor credit-floor configuration is invalid; dispatch is halted. Running lanes are still stopped at their limits and collected. Correct it, restart the driver, then lift it with: conductor halt --lift',
+      );
+      return true;
+    }
+
+    const usd = await readCreditUsd(floor);
+    const unusableLimitReached = await reachedUnusableLimit(floor, usd !== null);
+    if (usd !== null || unusableLimitReached) {
+      // Best effort: a note that cannot be written never changes this pass's decision.
+      await floor.setHalt.noteCreditBlock(usd === null, passNowIso).catch(() => undefined);
+    }
+    if (usd === null) {
+      if (!unusableLimitReached) {
+        return false;
+      }
+      await this.recordCreditFloorAttention(
+        floor,
+        'credit-floor-unreadable',
+        'Provider credit balance could not be read as a usable amount in at least three passes in a row; each such pass admits nothing new, and dispatch resumes by itself on the next usable reading.',
+      );
+      return true;
+    }
+    if (usd < floor.minUsd) {
+      await floor.setHalt.haltForCredit(passNowIso);
+      await this.recordCreditFloorAttention(
+        floor,
+        'credit-floor-halted',
+        `Provider credit balance $${usd.toFixed(2)} is below the configured floor $${floor.minUsd.toFixed(2)}; conductor dispatch is halted; running lanes are still stopped at their limits and collected. After a top-up, lift it with: conductor halt --lift`,
+      );
+      return true;
+    }
+    await this.resolveCreditFloorAttention(floor);
+    return false;
+  }
+
+  /** Whether an open credit-floor notice may exist: unknown after a start, so the first good reading looks once. */
+  private creditNoticeMayBeOpen = true;
+
+  /** The balance is good: resolve the credit-floor notices. A failure is swallowed and the next good reading repeats it. */
+  private async resolveCreditFloorAttention(floor: CreditFloorDependencies): Promise<void> {
+    if (!this.creditNoticeMayBeOpen || floor.resolveAttentionItems === undefined) {
+      return;
+    }
+    try {
+      await floor.resolveAttentionItems();
+      this.creditNoticeMayBeOpen = false;
+    } catch {
+      // The notice is advisory; the pass goes on.
+    }
+  }
+
+  /** Raise one keyed credit-floor notice. The notice is advisory and never fails the pass. */
+  private async recordCreditFloorAttention(
+    floor: CreditFloorDependencies,
+    kind: CreditFloorAttentionKind,
+    summary: string,
+  ): Promise<void> {
+    const record = floor.recordAttentionItem;
+    const projectIdOf = floor.attentionProjectId;
+    if (record === undefined || projectIdOf === undefined) {
+      return;
+    }
+    this.creditNoticeMayBeOpen = true;
+    try {
+      const projectId = await projectIdOf();
+      if (projectId === null) {
+        return;
+      }
+      await record(
+        {
+          projectId,
+          kind,
+          subject: { kind: 'project', ref: projectId },
+          workOrderId: null,
+          summary,
+        },
+        'fleet-v2-conductor',
+      );
+    } catch {
+      // The notice is best-effort; the pass's halt decision still stands.
+    }
   }
 
   /** B2: `<runId>#<parkCount>` already requested by this process, so a refusal is tried once per park. */
@@ -565,7 +749,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     // reads as not halted, everything else fails closed.
     const conductorHalted = isConductorHalted(await this.deps.halt.read());
     const killallHalted = await isKillallHalted(this.deps.killallHalt, this.proxyDetector());
-    const halted = conductorHalted || killallHalted;
+    const markerHalted = conductorHalted || killallHalted;
+    const creditHaltedForPass = !markerHalted && (await this.applyCreditFloor(passNowIso));
+    const halted = markerHalted || creditHaltedForPass;
 
     const runs = await this.deps.runRepo.list();
     // One grouped journal read for the whole pass (EX-3a): the filtering reads
@@ -660,7 +846,16 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     const phantomRunIds = halted
       ? new Set<string>()
       : await this.probePhantomRuns(liveRuns, journalEntriesByRun, passNowIso, attention);
-    const ctx: AdvanceRunContext = { request, halted, startGate, driverKeeper, passNowIso, control, phantomRunIds };
+    const ctx: AdvanceRunContext = {
+      request,
+      halted,
+      startGate,
+      driverKeeper,
+      passNowIso,
+      control,
+      phantomRunIds,
+      creditHaltedForPass,
+    };
 
     // KF-34b: the pass's worker pool. `passConcurrency` workers (default 1, the
     // serial pass) take live runs from one queue in list order; each runs
@@ -1105,6 +1300,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     return { released, releaseFailed };
   }
 
+  /** Whether a halt is the credit floor's; one that cannot be told apart is an ordinary halt. */
+  private async isCreditHalt(state: ConductorHaltState): Promise<boolean> {
+    try {
+      return (await this.deps.halt.isCreditHalt?.(state)) === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** The pass clock, read fresh before each step; production real time, tests a fake. */
   private nowIso(): string {
     return this.deps.now?.() ?? new Date().toISOString();
@@ -1178,15 +1382,19 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         fence: runHeld.lease.fence,
         leaseUntilIso: runHeld.lease.leaseUntilIso,
       };
-      const resumed = await this.deps.resume.applyPendingResume({
-        runId: record.runId,
-        lease: { holderId: lease.holderId, fence: lease.fence },
-        nowIso: runNowIso,
-      });
+      // While the credit floor holds, a requested resume stays pending: the first pass after the hold applies it.
+      const resumed =
+        ctx.creditHaltedForPass || (await this.isCreditHalt(await this.deps.halt.read()))
+          ? null
+          : await this.deps.resume.applyPendingResume({
+              runId: record.runId,
+              lease: { holderId: lease.holderId, fence: lease.fence },
+              nowIso: runNowIso,
+            });
       if (ctx.control.isStopped()) {
         return { report: { runId: record.runId, outcome: 'advanced', steps: [] }, attention: [], stop: null };
       }
-      if (resumed.outcome === 'refused' && resumed.reason === 'save-refused') {
+      if (resumed?.outcome === 'refused' && resumed.reason === 'save-refused') {
         return {
           report: { runId: record.runId, outcome: 'resume-refused', reason: resumed.reason },
           attention: [],
@@ -1246,7 +1454,12 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         // started operations are not cancelled; they finish and their results
         // are reported.
         const stepKillallHalted = await isKillallHalted(this.deps.killallHalt, this.proxyDetector());
-        const haltedNow = isConductorHalted(await this.deps.halt.read()) || stepKillallHalted;
+        const haltState = await this.deps.halt.read();
+        const markerHalted = isConductorHalted(haltState);
+        const haltedNow = markerHalted || stepKillallHalted || ctx.creditHaltedForPass;
+        // Any halt but the credit floor's own stops everything, also when both are in force.
+        const creditHold =
+          haltedNow && !stepKillallHalted && (!markerHalted || (await this.isCreditHalt(haltState)));
         ctx.control.noteHalt(haltedNow);
         ctx.control.noteKillallHalt(stepKillallHalted);
         if (ctx.control.isStopped()) {
@@ -1256,6 +1469,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           runId: record.runId,
           lease: { holderId: lease.holderId, fence: lease.fence },
           halted: haltedNow,
+          ...(creditHold ? { creditHold: true } : {}),
           nowIso: stepNowIso,
           startGate: ctx.startGate,
           ...(ctx.phantomRunIds.has(record.runId) ? { worktreePhantom: true } : {}),

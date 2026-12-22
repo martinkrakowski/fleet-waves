@@ -22,6 +22,11 @@ import type {
   TerminateWorktreeProcessesResult,
 } from '../ports/out/ProcessTreeTerminationPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
+import type { UsagePort } from '../ports/out/UsagePort.out-port.js';
+import type { LaneUsageLogPort } from '../ports/out/LaneUsageLogPort.out-port.js';
+import type { SpendLedgerPort } from '../ports/out/SpendLedgerPort.out-port.js';
+import type { IsProxy } from '@fleet/shared';
+import { recordAttemptUsageBestEffort } from './record-attempt-usage.js';
 
 export interface StopAttemptDependencies {
   readonly attemptRepo: AttemptRepositoryPort;
@@ -39,6 +44,17 @@ export interface StopAttemptDependencies {
    * recorded or subprocess runs. Without it the behaviour is unchanged.
    */
   readonly runnerForAttempt?: RunnerForAttemptPort;
+  /**
+   * Optional usage recording ports. When wired, a stopped session's usage is
+   * read and its lane usage and spend ledger rows are appended on a
+   * best-effort basis. A read or append failure never changes the stop
+   * outcome.
+   */
+  readonly usage?: UsagePort;
+  readonly usageLog?: Partial<Pick<LaneUsageLogPort, 'append'>>;
+  readonly spendLedger?: Partial<Pick<SpendLedgerPort, 'append'>>;
+  /** The trusted Proxy detector; without it the spend ledger row is skipped. */
+  readonly isProxy?: IsProxy;
 }
 
 type JournalEntryDraft = Omit<ActionJournalEntryRecord, 'id'>;
@@ -355,6 +371,17 @@ export class StopAttemptUseCase implements StopAttemptPort {
           nowIso,
         );
       }
+      // After the release and the process-tree end, so a slow usage read never
+      // holds either. A record this stop did not cancel is left alone.
+      const { attempt: recorded, gap } =
+        cancelled.state === 'cancelled'
+          ? await recordAttemptUsageBestEffort({
+              attempt: cancelled,
+              nowIso,
+              attemptRepo: deps.attemptRepo,
+              deps,
+            })
+          : { attempt: cancelled, gap: undefined };
       await appendJournalEntry(deps.journal, {
         attemptId: attempt.id,
         workOrderId: attempt.workOrderId,
@@ -363,11 +390,13 @@ export class StopAttemptUseCase implements StopAttemptPort {
         recordedAtIso: nowIso,
         status: 'completed',
         sessionId: attempt.sessionId,
-        detail: 'Session terminated and termination receipt recorded',
+        detail:
+          'Session terminated and termination receipt recorded' +
+          (gap !== undefined ? `; ${gap}` : ''),
       });
       return {
         outcome: 'terminated',
-        attempt: cancelled,
+        attempt: recorded,
         receipt: stopResult.receipt,
         capacityReleased,
         ...(reason !== undefined ? { reason } : {}),

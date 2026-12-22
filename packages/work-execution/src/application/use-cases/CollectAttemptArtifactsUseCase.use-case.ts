@@ -7,7 +7,7 @@
  * fact, never as success.
  */
 
-import type { ActionJournalEntryRecord, AttemptRecord, AttemptUsageRecord } from '../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord } from '../../domain/execution-records.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import type { AttemptOutcomeValue } from '../../domain/value-objects/AttemptOutcome.vo.js';
 import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
@@ -26,12 +26,17 @@ import type { BriefKnowledgePort } from '../ports/out/BriefKnowledgePort.out-por
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
 import type { ProcessTreeTerminationPort } from '../ports/out/ProcessTreeTerminationPort.out-port.js';
-import type { ReadUsageResult, UsagePort } from '../ports/out/UsagePort.out-port.js';
+import type { UsagePort } from '../ports/out/UsagePort.out-port.js';
 import type { LaneUsageLogPort } from '../ports/out/LaneUsageLogPort.out-port.js';
-import { buildLaneUsageLogRow } from '../../domain/lane-usage-log.js';
-import type { SpendLedgerAppendResult, SpendLedgerPort } from '../ports/out/SpendLedgerPort.out-port.js';
-import { buildSpendLedgerRow } from '../../domain/spend-ledger.js';
+import type { SpendLedgerPort } from '../ports/out/SpendLedgerPort.out-port.js';
 import type { IsProxy } from '@fleet/shared';
+import {
+  appendAttemptUsageRowsBestEffort,
+  attemptUsageToSave,
+  readAttemptUsageBestEffort,
+  recordAttemptUsageBestEffort,
+  usageSessionGap,
+} from './record-attempt-usage.js';
 import { terminateAttemptProcessTree } from './StopAttemptUseCase.use-case.js';
 
 export interface CollectAttemptArtifactsDependencies {
@@ -78,35 +83,6 @@ export interface CollectAttemptArtifactsDependencies {
   readonly isProxy?: IsProxy;
 }
 
-/**
- * The unavailable usage record stored when the usage read itself fails (the
- * port contract already returns `unavailable` for business failures; this is
- * only a defensive fallback so collection never changes because of usage).
- */
-function unavailableUsage(
-  attempt: AttemptRecord,
-  nowIso: string,
-  reason: string,
-): AttemptUsageRecord {
-  return {
-    source: 'unavailable',
-    readAtIso: nowIso,
-    sessionId: attempt.sessionId,
-    steps: null,
-    wallSeconds: null,
-    runnerMinutes: null,
-    tokensInput: null,
-    tokensOutput: null,
-    tokensReasoning: null,
-    tokensCacheRead: null,
-    tokensCacheWrite: null,
-    costUsd: null,
-    model: null,
-    agent: null,
-    reason,
-  };
-}
-
 type JournalEntryDraft = Omit<ActionJournalEntryRecord, 'id'>;
 
 /** Append one journal entry with an identity derived from the attempt's history. */
@@ -126,7 +102,54 @@ async function appendJournalEntry(
 export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPort {
   constructor(private readonly deps?: CollectAttemptArtifactsDependencies) {}
 
+  /**
+   * Record the usage of an ended attempt that is not collected, and journal a
+   * recording gap. Never throws: the refusal it accompanies stands as it is.
+   */
+  async recordEndedAttemptUsage(attemptId: string): Promise<void> {
+    const deps = this.deps;
+    if (!deps) {
+      return;
+    }
+    try {
+      const attempt = await deps.attemptRepo.findAttemptById(attemptId);
+      if (attempt?.state !== 'ended') {
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const { gap } = await recordAttemptUsageBestEffort({
+        attempt,
+        nowIso,
+        attemptRepo: deps.attemptRepo,
+        deps,
+      });
+      if (gap !== undefined) {
+        await appendJournalEntry(deps.journal, {
+          attemptId: attempt.id,
+          workOrderId: attempt.workOrderId,
+          action: 'collect',
+          baseCommit: attempt.baseCommit,
+          recordedAtIso: nowIso,
+          status: 'refused',
+          sessionId: attempt.sessionId,
+          detail: gap,
+        });
+      }
+    } catch {
+      // A throwing store or journal never replaces the original refusal.
+    }
+  }
+
+  /** Collect the attempt; whatever refuses it, an ended attempt's usage is still recorded. */
   async collectAttemptArtifacts(request: CollectAttemptArtifactsRequest): Promise<CollectAttemptArtifactsResult> {
+    const result = await this.collectOrRefuse(request);
+    if (result.outcome === 'refused') {
+      await this.recordEndedAttemptUsage(request.attemptId);
+    }
+    return result;
+  }
+
+  private async collectOrRefuse(request: CollectAttemptArtifactsRequest): Promise<CollectAttemptArtifactsResult> {
     if (!this.deps) {
       throw new Error('Not implemented: CollectAttemptArtifactsUseCase');
     }
@@ -219,17 +242,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     // S3: read the attempt's opencode session usage when a usage port is
     // wired. A usage failure never changes the collection outcome. Both arms
     // carry a usage record; absent `deps.usage` leaves the record untouched.
-    let usageResult: ReadUsageResult | undefined;
-    if (this.deps.usage) {
-      try {
-        usageResult = await this.deps.usage.readUsage({ attempt });
-      } catch {
-        usageResult = {
-          outcome: 'unavailable',
-          usage: unavailableUsage(attempt, nowIso, 'usage read failed'),
-        };
-      }
-    }
+    const usageResult = await readAttemptUsageBestEffort(attempt, nowIso, this.deps.usage);
 
     const collectedAttempt: AttemptRecord = {
       ...attempt,
@@ -238,7 +251,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       outcome,
       stopReason,
       artifacts,
-      ...(usageResult !== undefined ? { usage: usageResult.usage } : {}),
+      ...(usageResult !== undefined ? { usage: attemptUsageToSave(attempt, attempt.sessionId, usageResult) } : {}),
       updatedAtIso: nowIso,
     };
     // OG14: the attempt record the store accepted; the usage log row is
@@ -269,7 +282,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
           outcome,
           stopReason: keptStopReason(fresh.stopReason, collectedStopReason),
           artifacts,
-          ...(usageResult !== undefined ? { usage: usageResult.usage } : {}),
+          ...(usageResult !== undefined ? { usage: attemptUsageToSave(fresh, attempt.sessionId, usageResult) } : {}),
           updatedAtIso: nowIso,
         };
         await this.deps.attemptRepo.saveAttempt(rebuilt);
@@ -288,46 +301,15 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       10,
       nowIso,
     );
-    // OG14: one usage row per collected attempt, after the save and the
-    // capacity/process-tree cleanup. A failing or throwing usage log never
-    // changes or fails collection.
-    if (typeof this.deps.usageLog?.append === 'function') {
-      try {
-        const row = buildLaneUsageLogRow({ attempt: savedAttempt, nowIso });
-        if (row !== null) {
-          await this.deps.usageLog.append(row);
-        }
-      } catch {
-        // A failing usage log never changes the collection outcome.
-      }
-    }
-    // CL2: one spend ledger row per collected attempt, after the save. A
-    // failing or throwing spend ledger never changes or fails collection,
-    // but it is never dropped silently (fix round 2): a refused or failed
-    // append names the gap in the collect journal entry, so a later cap check cannot read an
-    // apparently valid but understated month without anyone knowing.
-    let spendLedgerGap: string | undefined;
-    if (typeof this.deps.spendLedger?.append === 'function' && typeof this.deps.isProxy === 'function') {
-      let appendResult: SpendLedgerAppendResult | null = null;
-      try {
-        const row = buildSpendLedgerRow({ attempt: savedAttempt, nowIso, isProxy: this.deps.isProxy });
-        if (row !== null) {
-          appendResult = await this.deps.spendLedger.append(row);
-        }
-      } catch {
-        appendResult = null;
-        spendLedgerGap = 'append failed';
-      }
-      if (appendResult !== null && appendResult.outcome === 'refused') {
-        spendLedgerGap = `append refused: ${appendResult.reason}`;
-      }
-    }
-    const usageDetail =
-      usageResult === undefined
-        ? `Artifacts collected with outcome ${outcome}`
-        : usageResult.outcome === 'read'
-          ? 'usage read'
-          : `usage unavailable: ${usageResult.usage.reason}`;
+    // OG14 and CL2: one usage row and one spend ledger row per collected
+    // attempt, built from the record the store accepted after the save and
+    // the capacity/process-tree cleanup. A failing or throwing append never
+    // changes or fails collection. A spend-ledger gap is never dropped
+    // silently: the collect journal entry names it so a later cap check cannot
+    // read an apparently valid but understated month without anyone knowing.
+    const rowGap = await appendAttemptUsageRowsBestEffort(savedAttempt, nowIso, this.deps);
+    const gaps = [...new Set([rowGap, usageSessionGap(usageResult, attempt.sessionId)])].filter((gap) => gap !== undefined);
+    const usageDetail = usageDetailOf(usageResult === undefined ? undefined : savedAttempt.usage, outcome);
     await appendJournalEntry(this.deps.journal, {
       attemptId: attempt.id,
       workOrderId: attempt.workOrderId,
@@ -336,8 +318,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       recordedAtIso: nowIso,
       status: 'completed',
       sessionId: request.completionReceipt.sessionId,
-      detail:
-        usageDetail + (spendLedgerGap !== undefined ? `; spend ledger gap: ${spendLedgerGap}` : ''),
+      detail: [usageDetail, ...gaps].join('; '),
     });
     return { outcome: 'collected', artifacts };
   }
@@ -360,4 +341,15 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
 /** A recorded reason other than `none` wins over the one collection computes. */
 function keptStopReason(recorded: StopReasonValue | null | undefined, computed: StopReasonValue): StopReasonValue {
   return recorded !== undefined && recorded !== null && recorded !== 'none' ? recorded : computed;
+}
+
+/** The collect journal's neutral description of the usage the saved record holds; `undefined` when none was read. */
+function usageDetailOf(
+  usage: AttemptRecord['usage'],
+  outcome: AttemptOutcomeValue,
+): string {
+  if (usage === undefined || usage === null) {
+    return `Artifacts collected with outcome ${outcome}`;
+  }
+  return usage.source === 'unavailable' ? `usage unavailable: ${usage.reason}` : 'usage read';
 }

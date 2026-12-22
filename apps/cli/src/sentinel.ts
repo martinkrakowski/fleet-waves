@@ -44,6 +44,7 @@ import {
   RunInvariantChecksUseCase,
   SshExecutor,
   createFetchDoctorGenerate,
+  proxyCreditTransport,
   readInvariantCredit,
   readInvariantRunFacts,
   readInvariantActiveRunWorktrees,
@@ -99,7 +100,6 @@ const DEFAULT_DOCTOR_PROJECT_ID = 'fleet-v2';
 
 const MAX_ARGV = 16;
 const HELP_TOKENS: readonly string[] = ['help', '--help', '-h'];
-const CREDIT_BODY_MAX_BYTES = 64 * 1024;
 const SAFE_CODE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SAFE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_ISO = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,16}(?:Z|[+-][0-9]{2}:[0-9]{2})$/;
@@ -167,26 +167,6 @@ function safeText(value: unknown, pattern: RegExp, fallback: string): string {
 function envValue(env: Readonly<Record<string, string | undefined>>, key: string): string | undefined {
   const value = env[key];
   return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-/** The provider credit in dollars through the key proxy; the key is added by the proxy, never read here. */
-function proxyCreditTransport(baseUrl: string): (timeoutMs: number) => Promise<unknown> {
-  return async (timeoutMs) => {
-    const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/credits`, {
-      method: 'GET',
-      signal: AbortSignal.timeout(timeoutMs),
-      redirect: 'error',
-    });
-    if (!response.ok) return undefined;
-    const declared = Number(response.headers.get('content-length') ?? '0');
-    if (Number.isFinite(declared) && declared > CREDIT_BODY_MAX_BYTES) return undefined;
-    const text = await response.text();
-    if (text.length > CREDIT_BODY_MAX_BYTES) return undefined;
-    const data = (JSON.parse(text) as { data?: { total_credits?: unknown; total_usage?: unknown } }).data;
-    const total = data?.total_credits;
-    const used = data?.total_usage;
-    return typeof total === 'number' && typeof used === 'number' ? total - used : undefined;
-  };
 }
 
 /**

@@ -170,6 +170,7 @@ async function remove(walkStdout: string) {
     'reflog show': { stdout: 'HEAD@{2026-11-05T00:00:00+00:00}\n' },
     'rev-parse --git-path index': { stdout: `${WORKTREE}/.git/index\n` },
     'stat -c %Y': { stdout: QUIET_LINE },
+    'find /proc': { stdout: '' },
     'worktree remove': { exitCode: 0 },
     [WALK_KEY]: { stdout: walkStdout },
   });

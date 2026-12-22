@@ -432,6 +432,7 @@ __metadata:
     "@fleet/installation": "workspace:*"
     "@fleet/onboarding": "workspace:*"
     "@fleet/operator-coordination": "workspace:*"
+    "@fleet/tenancy": "workspace:*"
     "@fleet/tooling": "workspace:*"
     "@fleet/work-execution": "workspace:*"
     "@types/node": "npm:^22.0.0"
@@ -632,7 +633,7 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@fleet/tenancy@workspace:packages/tenancy":
+"@fleet/tenancy@workspace:*, @fleet/tenancy@workspace:packages/tenancy":
   version: 0.0.0-use.local
   resolution: "@fleet/tenancy@workspace:packages/tenancy"
   dependencies:
@@ -711,22 +712,22 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@hexagen-monaco/arch-linter@npm:0.17.4":
-  version: 0.17.4
-  resolution: "@hexagen-monaco/arch-linter@npm:0.17.4"
+"@hexagen-monaco/arch-linter@npm:0.18.0":
+  version: 0.18.0
+  resolution: "@hexagen-monaco/arch-linter@npm:0.18.0"
   dependencies:
     js-yaml: "npm:^4.1.1"
     ts-morph: "npm:^27.0.2"
     zod: "npm:^3.23.8"
   bin:
     hexagen-lint: dist/cli.js
-  checksum: 10c0/c6c43355f3bd5e5fad1a7036aa6cf090e6b307e2a7f0fecc0b0a26c57a8d808bd8f262e8f811d23e61a5a1596d712312884fdabdcb88449df6313aa8e7d0b697
+  checksum: 10c0/70e7c9a266f62441ff919f458fb7d4d6ddbb3e7cbfdffbe73b40eceb94aede767068600642cf30cfcdcd5fa88d3c74bf9e35313cb750e73cf4b935d3839230be
   languageName: node
   linkType: hard
 
-"@hexagen-monaco/sync@npm:0.17.4":
-  version: 0.17.4
-  resolution: "@hexagen-monaco/sync@npm:0.17.4"
+"@hexagen-monaco/sync@npm:0.18.0":
+  version: 0.18.0
+  resolution: "@hexagen-monaco/sync@npm:0.18.0"
   dependencies:
     commander: "npm:^14.0.3"
     js-yaml: "npm:^4.1.1"
@@ -734,7 +735,7 @@ __metadata:
     zod: "npm:^3.23.8"
   bin:
     hexagen: dist/cli.js
-  checksum: 10c0/d2b51fad010e5f94a97be89dd06da688d5df0a9831560508d97256ab7a122c31a30cf707782605d01e973b636a4dd692825ef7909aa93fb8db95b7e6a0251f25
+  checksum: 10c0/5d2b3fb8c094a3f8931c5a5fdb8bacce0aaf633d2e57e6e96615e04324776a08cc993f04bf7031e3ec417021436fb61203ef250a0892b42443cda8b4af7aa871
   languageName: node
   linkType: hard
 
@@ -3887,8 +3888,8 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "fleet@workspace:."
   dependencies:
-    "@hexagen-monaco/arch-linter": "npm:0.17.4"
-    "@hexagen-monaco/sync": "npm:0.17.4"
+    "@hexagen-monaco/arch-linter": "npm:0.18.0"
+    "@hexagen-monaco/sync": "npm:0.18.0"
     "@vitest/coverage-v8": "npm:^4.1.0"
     eslint: "npm:^9.0.0"
     prettier: "npm:^3.0.0"
