@@ -543,6 +543,9 @@ export interface ConductorPolicy {
    * Whether a review runs as a detached job that a later pass accepts from its receipt; default false.
    * Remove the key before rolling back to a build that does not know it: an unknown key in this block
    * resolves the whole block to the default policy, which is off. `release rollback` does not check this.
+   * Turning it on changes the conductor revision. Runs already started keep the revision recorded at their
+   * start; approved, unconsumed conductor grants of the old revision are then cancelled by the operator
+   * (`CancelPolicyGrantsUseCase`), and the next grant is issued under the new one.
    */
   readonly detachedReviews?: boolean;
   readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
