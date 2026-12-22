@@ -60,7 +60,7 @@ import type {
   PrepareBriefPackageResult,
 } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
-import { ORIGINAL_BRIEF_MARKER, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
+import { ORIGINAL_BRIEF_MARKER, originalBriefOf, renderHandoverBrief, SUITES_LEFT_TO_GATE_NOTE } from '../../../domain/lane-run-handover.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type {
   DispatchAttemptRequest,
@@ -1960,6 +1960,65 @@ describe('AdvanceLaneRunUseCase fix-round prepare (K5-5)', () => {
     // Round 1 carries the original prose after the marker.
     expect(prose.indexOf(ORIGINAL_BRIEF_MARKER)).toBeGreaterThan(-1);
     expect(originalBriefOf(prose)).toBe(DEFAULT_PROSE);
+  });
+
+  it('s2) after a slow suite failed, the lane is told the fast commands and the failing test file, and the frozen spec stays whole', async () => {
+    const commands = [['yarn', 'build'], ['yarn', 'lint'], ['yarn', 'test'], ['yarn', 'test:e2e']].map((argv) => ({ argv }));
+    const manifest = JSON.stringify({
+      ...(JSON.parse(FULL_MANIFEST_JSON) as Record<string, unknown>),
+      acceptanceSpec: { commitRequired: true, diffCheck: true, commands },
+    });
+    const harness = await makeHarness(runRecord(), [
+      { ...collectedAttempt(), briefDigest: simpleDeterministicHexDigest(DEFAULT_PROSE + '\n' + manifest) },
+    ]);
+    harness.setManifest(manifest);
+    harness.setChangedPaths(['packages/example/src/changed.test.ts', 'packages/example/src/deleted.test.ts']);
+    (harness.deps.artifactPort as { readTrackedPaths: () => Promise<readonly string[]> }).readTrackedPaths = async () => [
+      'packages/example/src/changed.test.ts',
+      'packages/other/src/broken.test.ts',
+    ];
+    const built = buildLaneRunStepKey({ runId: RUN_ID, round: 0, step: 'accept', seatIndex: 0, attemptOrdinal: null, head12: HEAD12_A, retry: null });
+    if (!built.ok) {
+      throw new Error('fixture accept key must build');
+    }
+    const key = built.key;
+    await appendIntent(harness, key, null, NOW);
+    await appendResult(harness, key, 'completed', 'acceptance-rejected', NOW, 'slow-gate');
+    await conduct(harness, 'fixing', NOW);
+    await harness.executionJournal.appendJournalEntry({
+      id: 'attempt-example-1:accept:' + COMMIT_A + '/g10:4',
+      attemptId: 'attempt-example-1',
+      workOrderId: 'wo-example-1',
+      action: 'accept',
+      baseCommit: COMMIT_A,
+      recordedAtIso: NOW,
+      status: 'completed',
+      sessionId: null,
+      detail: JSON.stringify({
+        predicate: 'command 3: yarn test',
+        kind: 'command',
+        verdict: 'fail',
+        exitCode: 1,
+        durationMs: 10,
+        detail: 'exit code 1',
+        failingFiles: ['packages/other/src/broken.test.ts'],
+      }),
+    });
+
+    expect(await advance(harness)).toMatchObject({ step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+
+    const request = harness.briefRequests[0]!;
+    const proof = request.proseMarkdown!.split('Proof commands (each must exit 0):\n```\n')[1]!.split('\n```')[0]!.split('\n');
+    expect(proof).toEqual([
+      'yarn build',
+      'yarn lint',
+      'yarn --cwd packages/other test src/broken.test.ts',
+      'yarn --cwd packages/example test src/changed.test.ts',
+    ]);
+    expect(request.proseMarkdown).toContain('[gate] command 3: yarn test — fail, exit 1');
+    expect(request.proseMarkdown).toContain(SUITES_LEFT_TO_GATE_NOTE);
+    // The gate reads the frozen spec: every suite is still in it.
+    expect(request.acceptanceSpec).toEqual({ commitRequired: true, diffCheck: true, commands });
   });
 
   it('t) a review failure also carries the proof commands and the original brief', async () => {
