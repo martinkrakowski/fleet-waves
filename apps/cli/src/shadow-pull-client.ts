@@ -234,7 +234,7 @@ function refusedAdmission(reasonCode: ShadowAdmissionReasonCode): ShadowAdmissio
 const NOT_QUEUED: ReadonlySet<number | undefined> = new Set([400, 401, 403, 404, 413, 415, 429]);
 const START_OUTCOMES = ['started', 'refused', 'blocked', 'runner-unavailable', 'unknown'] as const;
 
-/** A session id as the dispatch verb allows it: 1 to 128 characters, none of them a control character. */
+/** A session id as the dispatch verb allows it: 1 to 128 characters, none of them a control character, the last one included (`$` without the `m` flag is the end of the text). */
 // eslint-disable-next-line no-control-regex
 const SESSION_ID_PATTERN = /^[^\u0000-\u001f\u007f]{1,128}$/;
 

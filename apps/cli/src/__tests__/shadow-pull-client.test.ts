@@ -477,7 +477,7 @@ describe('ShadowPullClient', () => {
       const result = { outcome: 'started', sessionId: 'ses_1', reason: null };
       const wrong = [
         null, {}, { ok: false }, { ok: false, code: 7 }, { ok: false, code: 'busy', more: 1 }, { ok: true, result, more: 1 },
-        ...[{ outcome: 'other', sessionId: null }, { more: 1 }, { reason: 7 }, { reason: undefined }, { sessionId: null }, { sessionId: '' }, { sessionId: 7 }, { sessionId: 's'.repeat(129) }, { sessionId: 'ses\n1' }].map((over) => ({ ok: true, result: { ...result, ...over } })),
+        ...[{ outcome: 'other', sessionId: null }, { more: 1 }, { reason: 7 }, { reason: undefined }, { sessionId: null }, { sessionId: '' }, { sessionId: 7 }, { sessionId: 's'.repeat(129) }, { sessionId: 'ses\n1' }, { sessionId: 'ses_1\n' }, { sessionId: 'ses_1\u007f' }].map((over) => ({ ok: true, result: { ...result, ...over } })),
         // An answer that names a session and yet denies the start does not prove that nothing runs.
         ...['refused', 'blocked', 'runner-unavailable', 'unknown'].map((outcome) => ({ ok: true, result: { ...result, outcome } })),
       ];
