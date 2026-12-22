@@ -633,6 +633,12 @@ describe('material signature projection', () => {
     });
     expect(new Set(combos).size).toBe(4);
 
+    // INV19 keeps the state alone: the pending count and the age change every pass.
+    const stalled = computeMaterialSignature(
+      { invariantId: 'INV19', evidence: ['state=failing', 'pending=9', 'lastExportMin=75', 'thresholdMin=60'] },
+      isProxy,
+    );
+    expect(stalled.ok && stalled.projectedTokens).toEqual(['state=failing']);
     // INV9 keeps corrupt records and a nearly full fence-mark file apart; the exact fill is jitter.
     const inv9 = (...evidence: string[]) => {
       const result = computeMaterialSignature({ invariantId: 'INV9', evidence }, isProxy);
