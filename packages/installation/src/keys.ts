@@ -39,6 +39,8 @@ import type {
   FanOutAutoSplitPolicy,
   FanOutBestOfNPolicy,
   FanOutPolicy,
+  UnitSizePolicy,
+  UnitSizeTierPolicy,
   FleetInstallationV1,
   FleetInstallationV2,
   ForbiddenRouteRule,
@@ -398,6 +400,7 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'daemon',
   'ordering',
   'fanOut',
+  'unitSize',
 ]);
 
 export const PROJECT_ORDERING_KEYS: readonly string[] = freezeKeys<ProjectOrderingPolicy>()([
@@ -627,6 +630,10 @@ export const POLICY_DAEMON_KEYS: readonly string[] = freezeKeys<MergeDaemonSecti
   'stallAfterMinutes',
   'autoResumeMax',
 ]);
+
+/** The optional `policy.unitSize` block. */
+export const UNIT_SIZE_KEYS: readonly string[] = freezeKeys<UnitSizePolicy>()(['tier1', 'tier2']);
+export const UNIT_SIZE_TIER_KEYS: readonly string[] = freezeKeys<UnitSizeTierPolicy>()(['maxOwnedFiles', 'maxChangedLines']);
 
 /** The optional `policy.fanOut` block (FANOUT-1). */
 export const FAN_OUT_KEYS: readonly string[] = freezeKeys<FanOutPolicy>()([
