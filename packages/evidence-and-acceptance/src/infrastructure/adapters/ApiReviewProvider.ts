@@ -161,7 +161,9 @@ export function createSdkApiReviewGenerate(options: SdkApiReviewGenerateOptions)
       // error keeps propagating so the transport can classify it.
       if (NoObjectGeneratedError!.isInstance(error)) {
         reportTelemetry(options.onTelemetry, { model: options.model, outcome: 'no-object', wallSeconds: wallSeconds() });
-        return { object: undefined, noObject: true };
+        // The length only: it tells an empty reply from one that was not readable.
+        const noObjectChars = typeof error.text === 'string' ? error.text.length : 0;
+        return { object: undefined, noObject: true, noObjectChars };
       }
       reportTelemetry(options.onTelemetry, { model: options.model, outcome: 'error', wallSeconds: wallSeconds() });
       throw error;
