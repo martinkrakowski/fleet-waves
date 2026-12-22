@@ -123,6 +123,7 @@ import {
   isValidGithubLogin,
   parseMergeRepositoryKey,
   readFanOutBlock,
+  SEAT_CONTEXT_TOKENS_BOUNDS,
   UNIT_SIZE_BOUNDS,
   readSentinelPolicyBlock,
 } from './policy.js';
@@ -2482,6 +2483,7 @@ function parseV2Seats(
     }
     const availability = readSeatAvailability(entry, seatPath, errors, false);
     const reviewApiModel = parseSeatReviewApiModel(entry, seatPath, errors);
+    const contextTokens = readConductorMinutes(entry, 'contextTokens', seatPath, SEAT_CONTEXT_TOKENS_BOUNDS, errors);
     if (id !== undefined) {
       if (seenIds.has(id)) {
         repeated = true;
@@ -2509,6 +2511,7 @@ function parseV2Seats(
       ...(health !== undefined ? { health } : {}),
       ...(availability as Pick<SeatSection, 'state' | 'reason' | 'until'>),
       ...(reviewApiModel !== undefined ? { reviewApiModel } : {}),
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
     });
   }
   if (repeated) {
