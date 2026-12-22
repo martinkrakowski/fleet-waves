@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { STORE_FILE_MAX_BYTES } from '../file-store.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
@@ -9,7 +9,7 @@ import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js
 import { gateJobKey } from '../../../domain/execution-records.js';
 import { latestGateJobKey, readInvariantActiveRunWorktrees, readInvariantRunFacts } from '../InvariantRunParkProbe.helper.js';
 import type { WorktreeExistence } from '../../../domain/phantom-run-guard.js';
-import { INVARIANT_CREDIT_MAX_USD, readInvariantCredit, readInvariantSeatStats } from '../InvariantSeatCreditProbe.helper.js';
+import { INVARIANT_CREDIT_MAX_USD, proxyCreditTransport, readInvariantCredit, readInvariantSeatStats } from '../InvariantSeatCreditProbe.helper.js';
 
 const NOW_MS = Date.parse('2026-12-02T12:00:00.000Z');
 const UNAVAILABLE = { unavailable: true };
@@ -252,6 +252,44 @@ describe('readInvariantSeatStats (INV5 input)', () => {
     expect(await readInvariantSeatStats(repo([]), NOW_MS, 60, 0)).toEqual(UNAVAILABLE);
     expect(await readInvariantSeatStats(repo([]), NOW_MS, 0, 1000)).toEqual(UNAVAILABLE);
     expect(await readInvariantSeatStats(repo([]), Number.NaN, 60, 1000)).toEqual(UNAVAILABLE);
+  });
+});
+
+describe('proxyCreditTransport', () => {
+  const LIMIT = 64 * 1024;
+  const TOTALS = '{"data":{"total_credits":25,"total_usage":5}}';
+  const read = async (body: string, init: ResponseInit = {}, baseUrl = 'https://proxy.example.invalid/v1') => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(body, init));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      return { usd: await proxyCreditTransport(baseUrl)(1000), call: fetchMock.mock.calls[0]! };
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  };
+
+  it('asks the proxy for its credits once, whatever slashes end its URL, without following a redirect', async () => {
+    const { usd, call } = await read(TOTALS, {}, 'https://proxy.example.invalid//v1//');
+    expect(usd).toBe(20);
+    expect(call[0]).toBe('https://proxy.example.invalid//v1/credits');
+    expect(call[1]).toMatchObject({ method: 'GET', redirect: 'error' });
+    expect(call[1].signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it.each([
+    ['an error status with a readable body', TOTALS, { status: 500 }],
+    ['a body without the usage', '{"data":{"total_credits":25}}', {}],
+    ['a body without the credits', '{"data":{"total_usage":5}}', {}],
+    ['a body without data', '{}', {}],
+    ['a declared length over the bound', TOTALS, { headers: { 'content-length': String(LIMIT + 1) } }],
+    ['a body over the bound', TOTALS + ' '.repeat(LIMIT + 1 - TOTALS.length), {}],
+  ])('gives no balance for %s', async (_name, body, init) => {
+    expect((await read(body, init)).usd).toBeUndefined();
+  });
+
+  it('takes a body of exactly the bound', async () => {
+    const body = TOTALS + ' '.repeat(LIMIT - TOTALS.length);
+    expect((await read(body, { headers: { 'content-length': String(LIMIT) } })).usd).toBe(20);
   });
 });
 

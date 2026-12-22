@@ -27,6 +27,7 @@ export * from "./ChainAttentionAdapter.adapter.js";
 export * from "./ChainRepositoryAdapter.adapter.js";
 export * from "./CiFailureDetailsAdapter.adapter.js";
 export * from "./CiStateAdapter.adapter.js";
+export * from "./CiSuiteResultsAdapter.adapter.js";
 export * from "./ConductorDriverLeaseAdapter.adapter.js";
 export * from "./ConductorForgeGrantAdapter.adapter.js";
 export * from "./ConductorHaltAdapter.adapter.js";
