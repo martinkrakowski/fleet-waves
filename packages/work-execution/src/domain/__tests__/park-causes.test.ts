@@ -103,6 +103,11 @@ describe('parkCausesOf', () => {
     ]);
   });
 
+  it('a head that went to its pull request with its suites owed to CI is not a cause', () => {
+    const entries = [...result(stepKey(2, 'accept'), 'completed', 'acceptance-rejected', 'ci-owed'), parked()];
+    expect(parkCausesOf(entries, RUN, 2, isProxy).causes).toEqual([]);
+  });
+
   it('keeps the three newest causes and maps an unknown code to other', () => {
     const entries = [
       ...result(stepKey(1, 'collect', 1), 'refused', 'collect-refused'),

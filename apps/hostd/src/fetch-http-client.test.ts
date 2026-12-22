@@ -114,6 +114,32 @@ describe('createFetchHttpClient', () => {
     expect(message).toBe('response-too-large');
   });
 
+  it.each([
+    ['rejects', () => Promise.reject(new Error(CANARY))],
+    [
+      'throws',
+      () => {
+        throw new Error(CANARY);
+      },
+    ],
+  ])('preserves response-too-large when reader.cancel() %s', async (_name, cancelImpl: () => Promise<unknown>) => {
+    const cancel = vi.fn(cancelImpl);
+    const releaseLock = vi.fn();
+    const reader = { read: async () => ({ done: false, value: bytes(101) }), cancel, releaseLock };
+    const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: { getReader: () => reader } })) });
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      expect(await messageOf(client.request(httpRequest()))).toBe('response-too-large');
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(releaseLock).toHaveBeenCalledTimes(1);
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
   it('a Uint8Array subclass reporting byteLength 0 still trips response-too-large', async () => {
     const body = chunkedBody([new LyingBytes(60), new LyingBytes(60), new LyingBytes(60)]);
     const client = createFetchHttpClient({ fetch: stubFetch(() => ({ status: 200, body: body.stream })) });

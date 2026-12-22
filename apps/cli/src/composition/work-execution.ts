@@ -324,6 +324,7 @@ export function composeExecution(input: ComposeExecutionInput) {
         assessmentId,
         candidateHeadSha: request.candidateHeadSha,
         policyRevision: request.policyRevision,
+        ...(request.deferredChecks === undefined ? {} : { deferredChecks: request.deferredChecks }),
       });
       if (result.outcome === 'receipts-passed') {
         return {
