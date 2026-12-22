@@ -108,9 +108,17 @@ runner environment allowlist to smuggle a setting through.
 
 - `policy.conductor.ciFixRounds` (installation config, 0 to 2, default 1) — extra fix rounds, independent of the review rounds, for a run whose required CI fails only on allowlisted quality checks (every context complete, every non-success one an exact-name or app-slug quality check); any other failure parks as before. Owner OK 2026-12-16.
 
+- `policy.conductor.slowSuites` (installation config, `local` or `ci`, default `local`) — `ci` opens a conducted run's pull request as soon as its reviews and fast gate pass, and takes `yarn test`, `yarn test:bin` and `yarn test:e2e` from that pull request's `gate` at the exact head instead of running them on the lane host. The head is accepted, and its premerge result posted, only after that `gate` succeeds. On a documents-only change CI skips those suites, and they are recorded as not applicable, never as passed. Work orders of this platform's own repository only; a started run keeps the mode of its first gate. The live conductor refuses to start with `ci` when `FLEET_GATE_PHASES` is not `1` or `FLEET_TRAIN_TITLE_CODE` is `1`.
+
 - `policy.conductor.waitAttentionHours` (installation config, 1 to 168, default 24) — hours an approved work order may wait without a run before the conductor raises one keyed attention item for it; the order is not released. Hours before the last halt change never count. Separately, an approved order whose prerequisite is missing, or stopped with no newer work order for the same plan, lane and task, is a dead wait and expires even when the cap is full or there is an overlap, after the approved-order TTL counted from the later of the order's update, the prerequisite's stop and the last halt change. Owner OK 2026-12-18.
 
 - `policy.conductor.maxSeatParks` (installation config, integer 1 to 20, default 3) — after this many `review-seat-unavailable` or `second-review-unavailable` parks of one run (counted per reason from the journal), the park carries a `seat-park-cap-*` label and the conductor pass never auto-resumes it; only an operator resume continues it. Owner OK 2026-12-18.
+
+- `policy.conductor.reviewFixRounds` (installation config, `{ "tier1": 1|2, "tier2": 1|2 }`, default 2 each) — fix rounds a run may take after a failed gate, review or CI, fixed at its start; seat replacements and infrastructure failures do not count. The brief header line `Fix-rounds: 1|2` overrides it for one work order. Owner OK 2026-12-22.
+
+- `policy.unitSize` (installation config, per tier `{ "maxOwnedFiles": 1..15, "maxChangedLines": 50..5000 }`, default 6 and 450) — the size budget of one work unit. It warns and never refuses on its own; the brief header line `Size-budget: files=<n> lines=<n> because <reason>` or `--split-waiver` overrides it. Owner OK 2026-12-22.
+
+- `seats[].contextTokens` (installation config, optional) — the model's context window, used only by `fleet-v2 work-order size`, which prints the size budget and a recommended unit size per model before dispatch. Advice only. Owner OK 2026-12-22.
 
 - `FLEET_CREDIT_FLOOR_USD` — set on the operator host to a plain dollar amount above 0 and at most 10000 to give the
   live conductor a credit floor. Off by default (absent or empty). Each pass that is not already halted then reads the

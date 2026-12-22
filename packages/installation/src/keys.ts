@@ -23,6 +23,7 @@ import type {
   ConductorOrchestratorTickScratch,
   ConductorOrchestratorTickScratchEntry,
   ConductorPolicy,
+  ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
@@ -38,6 +39,9 @@ import type {
   FanOutAutoSplitPolicy,
   FanOutBestOfNPolicy,
   FanOutPolicy,
+  DispatchPolicy,
+  UnitSizePolicy,
+  UnitSizeTierPolicy,
   FleetInstallationV1,
   FleetInstallationV2,
   ForbiddenRouteRule,
@@ -273,6 +277,7 @@ export const V2_SEAT_KEYS: readonly string[] = freezeKeys<SeatSection>()([
   'reason',
   'until',
   'reviewApiModel',
+  'contextTokens',
 ]);
 
 export const CHAIN_KEYS = freezeKeys<ChainsSection>()([
@@ -397,6 +402,8 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'daemon',
   'ordering',
   'fanOut',
+  'unitSize',
+  'dispatch',
 ]);
 
 export const PROJECT_ORDERING_KEYS: readonly string[] = freezeKeys<ProjectOrderingPolicy>()([
@@ -461,6 +468,8 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'escalationCostCapUsd',
   'autoLandClasses',
   'ciFixRounds',
+  'slowSuites',
+  'reviewFixRounds',
   'maxSeatParks',
   'waitAttentionHours',
   'gateSequence',
@@ -498,6 +507,11 @@ export const CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS: readonly string[] =
 
 export const CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS: readonly string[] =
   freezeKeys<ConductorOrchestratorTickScratchEntry>()(['host', 'cloneDir']);
+
+export const CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS: readonly string[] = freezeKeys<ConductorReviewFixRoundsPolicy>()([
+  'tier1',
+  'tier2',
+]);
 
 export const CONDUCTOR_WORK_ORDERS_KEYS: readonly string[] = freezeKeys<ConductorWorkOrdersPolicy>()([
   'approvedTtlMinutes',
@@ -620,6 +634,13 @@ export const POLICY_DAEMON_KEYS: readonly string[] = freezeKeys<MergeDaemonSecti
   'stallAfterMinutes',
   'autoResumeMax',
 ]);
+
+/** The optional `policy.dispatch` block. */
+export const DISPATCH_POLICY_KEYS: readonly string[] = freezeKeys<DispatchPolicy>()(['holdOnRedBase']);
+
+/** The optional `policy.unitSize` block. */
+export const UNIT_SIZE_KEYS: readonly string[] = freezeKeys<UnitSizePolicy>()(['tier1', 'tier2']);
+export const UNIT_SIZE_TIER_KEYS: readonly string[] = freezeKeys<UnitSizeTierPolicy>()(['maxOwnedFiles', 'maxChangedLines']);
 
 /** The optional `policy.fanOut` block (FANOUT-1). */
 export const FAN_OUT_KEYS: readonly string[] = freezeKeys<FanOutPolicy>()([

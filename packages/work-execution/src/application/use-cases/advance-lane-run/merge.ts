@@ -1128,11 +1128,24 @@ async function runAcceptBody(
     // OUTCOME from the port (not a throw) keeps the ambiguous result below.
     return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'acceptance-unknown' };
   }
+  // The suites and the assessment took time. Under a halt that began since, the intent stays open and is
+  // reconciled when the halt ends.
+  if (await haltBegan(request)) {
+    return { outcome: 'waiting', reason: 'halted' };
+  }
   const resultRefusal = await appendRunResult(ctx, request, key, result, reasonCode, detail);
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result, reasonCode, ...(detail !== null ? { detail } : {}) };
+}
+
+async function haltBegan(request: AdvanceLaneRunRequest): Promise<boolean> {
+  try {
+    return (await request.haltedNow?.()) ?? false;
+  } catch {
+    return true;
+  }
 }
 
 /** The acceptance checks of the frozen brief whose commands are suites CI runs; null when the brief cannot be read. */

@@ -2,7 +2,7 @@
 // open pull request and keeps the registration as held; `work-order held` lists
 // it by ids and codes only. Driven through the real runCli, a state directory
 // and a fake gh runner behind the GitHub forge mode.
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
@@ -328,5 +328,58 @@ describe('work-order held (PT1ca)', () => {
     const bareNow = await cli(runtime, ['work-order', 'held', '--now-iso']);
     expect(bareNow.code).toBe(2);
     expect(bareNow.err).toContain('work-order held --now-iso needs an ISO timestamp');
+  });
+});
+
+describe('work-order drop-held', () => {
+  async function twoHeld(): Promise<{ runtime: FleetCliRuntime; stateDir: string; file: string }> {
+    const forge = newForge({ openPullRequests: [42], files: { 42: ['packages/example-a/x.ts', 'packages/example-b/x.ts'] } });
+    const { runtime, stateDir } = makeRuntime(forge);
+    await registerProfile(runtime);
+    expect((await register(runtime, 'wo-drop', 'packages/example-a', ['--now-iso', T0])).code).toBe(1);
+    expect((await register(runtime, 'wo-keep', 'packages/example-b', ['--now-iso', T0])).code).toBe(1);
+    return { runtime, stateDir, file: path.join(stateDir, 'held-work-orders.json') };
+  }
+
+  it('removes exactly the named held record and registers nothing', async () => {
+    const { runtime, file } = await twoHeld();
+    const before = JSON.parse(readFileSync(file, 'utf8')) as { workOrderId: string }[];
+    const dropped = await cli(runtime, ['work-order', 'drop-held', '--work-order-id', 'wo-drop', '--yes']);
+    expect(dropped.code).toBe(0);
+    expect(JSON.parse(dropped.out)).toMatchObject({ outcome: 'dropped', workOrderId: 'wo-drop', blockerKind: 'open-pr', blockerId: '42' });
+    expect(before).toHaveLength(2);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(before.filter((record) => record.workOrderId === 'wo-keep'));
+    expect((await cli(runtime, ['work-order', 'inspect', '--work-order-id', 'wo-drop'])).out).toContain('not-found');
+
+    const again = await cli(runtime, ['work-order', 'drop-held', '--work-order-id', 'wo-drop', '--yes']);
+    expect(again.code).toBe(1);
+    expect(JSON.parse(again.out)).toEqual({ outcome: 'not-found' });
+  });
+
+  it.each([
+    ['no --yes', ['--work-order-id', 'wo-drop'], 'needs --yes'],
+    ['--yes false', ['--work-order-id', 'wo-drop', '--yes', 'false'], 'needs --yes'],
+    ['a bare --work-order-id', ['--work-order-id', '--yes'], 'requires --work-order-id'],
+    ['no --work-order-id', ['--yes'], 'requires --work-order-id'],
+  ])('is a usage error with %s and leaves the file as it is', async (_label, flags, message) => {
+    const { runtime, file } = await twoHeld();
+    const before = readFileSync(file, 'utf8');
+    const result = await cli(runtime, ['work-order', 'drop-held', ...flags]);
+    expect(result.code).toBe(2);
+    expect(result.err).toContain(message);
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it.each(['held-work-orders.json', 'work-orders.json'])('refuses when %s cannot be read and changes no file', async (name) => {
+    const { runtime, stateDir, file } = await twoHeld();
+    writeFileSync(path.join(stateDir, name), '{ not json');
+    const held = readFileSync(file, 'utf8');
+    const entries = readdirSync(stateDir).sort();
+    const result = await cli(runtime, ['work-order', 'drop-held', '--work-order-id', 'wo-drop', '--yes']);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.out)).toEqual({ outcome: 'refused', reason: 'unreadable' });
+    expect(readFileSync(path.join(stateDir, name), 'utf8')).toBe('{ not json');
+    expect(readFileSync(file, 'utf8')).toBe(held);
+    expect(readdirSync(stateDir).sort()).toEqual(entries);
   });
 });
