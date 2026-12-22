@@ -4,9 +4,9 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ShadowLedgerFileAdapter, type ExecutionRunnerPort, type StartRunnerSessionRequest } from '@fleet/work-execution';
+import { ShadowLedgerFileAdapter, type ExecutionRunnerPort, type PullStartClientPort, type StartRunnerSessionRequest } from '@fleet/work-execution';
 
-import { composeShadowPullRunnerForHost, type ShadowPullRunnerWiring } from '../composition/work-execution.js';
+import { composePullRunnerForHost, type PullRunnerWiring } from '../composition/work-execution.js';
 
 const REQUEST = {
   attemptId: 'attempt-1',
@@ -29,13 +29,16 @@ describe('shadow pull runner wiring', () => {
     dir = mkdtempSync(join(tmpdir(), 'fleet-v2-shadow-wiring-'));
     registryPath = join(dir, 'registry.json');
     startSession.mockReset().mockResolvedValue(started);
-    const runner = { runnerId: 'runner-1', host: 'host-1', leaseScope: 'scope-1', credentialFile: '/runner/credential' };
-    writeFileSync(registryPath, JSON.stringify({ schemaVersion: 1, runners: [runner] }), { mode: 0o600 });
+    registerRunner('shadow');
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  function compose(over: Partial<ShadowPullRunnerWiring> = {}): ExecutionRunnerPort {
-    return composeShadowPullRunnerForHost({
+  function registerRunner(dispatchMode: string | undefined): void {
+    const runner = { runnerId: 'runner-1', host: 'host-1', leaseScope: 'scope-1', credentialFile: '/runner/credential', dispatchMode };
+    writeFileSync(registryPath, JSON.stringify({ schemaVersion: 1, runners: [runner] }), { mode: 0o600 });
+  }
+  function compose(over: Partial<PullRunnerWiring> = {}): ExecutionRunnerPort {
+    return composePullRunnerForHost({
       registryPath,
       stateDir: dir,
       hostName: 'host-1',
@@ -45,6 +48,7 @@ describe('shadow pull runner wiring', () => {
         { runId: 'run-1', workOrderId: 'wo-1', attemptIds: ['attempt-0', 'attempt-1'] },
       ],
       findWorkOrder: async (id) => ({ repository: `repository-of-${id}` }),
+      pullClient: () => null,
       ...over,
     });
   }
@@ -56,6 +60,45 @@ describe('shadow pull runner wiring', () => {
   it('flag unset leaves the composed runner identical (reference equality)', () => {
     expect(compose({ registryPath: undefined })).toBe(inner);
     expect(compose({ registryPath: ' ' })).toBe(inner);
+  });
+
+  it('the mode is read at every start, so the way back is the same value', async () => {
+    const problems: string[] = [];
+    const job = { submitted: 0 };
+    const pullClient: PullStartClientPort = {
+      admitStart: async () => ({ admitted: true }),
+      submitStart: async () => {
+        job.submitted += 1;
+        return { outcome: 'submitted' };
+      },
+      readStart: async () => ({ state: 'ended', outcome: 'started', sessionId: 'ses_pull', reason: null }),
+      cancelStart: async () => undefined,
+    };
+    const runner = compose({ pullClient: () => pullClient, onProblem: (code) => problems.push(code) });
+    const start = async (dispatchRevision: number): Promise<unknown> => await runner.startSession({ ...REQUEST, dispatchRevision });
+    for (const mode of [undefined, 'ssh']) {
+      registerRunner(mode);
+      await expect(start(1)).resolves.toBe(started);
+    }
+    expect([await entries(), job.submitted]).toEqual([[], 0]);
+    registerRunner('pull');
+    await expect(start(2)).resolves.toMatchObject({ outcome: 'started', sessionId: 'ses_pull' });
+    expect([startSession.mock.calls.length, job.submitted]).toEqual([2, 1]);
+    // The same dispatch is never started a second time, whichever way.
+    await expect(start(2)).resolves.toEqual({ outcome: 'unknown', reason: 'pull-start-already-recorded' });
+    registerRunner('ssh');
+    await expect(start(3)).resolves.toBe(started);
+    writeFileSync(registryPath, '{');
+    await expect(start(4)).resolves.toBe(started);
+    expect([startSession.mock.calls.length, job.submitted, problems]).toEqual([4, 1, ['pull-registry-unreadable']]);
+    expect(await entries()).toEqual([]);
+  });
+
+  it('pull without a configured client starts over ssh and says so', async () => {
+    registerRunner('pull');
+    const problems: string[] = [];
+    await expect(compose({ onProblem: (code) => problems.push(code) }).startSession(REQUEST)).resolves.toBe(started);
+    expect(problems).toEqual(['pull-client-unavailable']);
   });
 
   it('without a state directory, a host name, an entry for the host or a readable registry the runner is identical', () => {
@@ -91,7 +134,7 @@ describe('shadow pull runner wiring', () => {
   });
 
   it('waits long enough for a slow run store, and no longer than its bound', async () => {
-    const slow = (ms: number): Partial<ShadowPullRunnerWiring> => ({
+    const slow = (ms: number): Partial<PullRunnerWiring> => ({
       listRuns: async () => {
         await new Promise((resolve) => setTimeout(resolve, ms));
         return [{ runId: 'run-1', workOrderId: 'wo-1', attemptIds: ['attempt-1'] }];
@@ -101,7 +144,7 @@ describe('shadow pull runner wiring', () => {
     expect(await entries()).toHaveLength(1);
     const before = performance.now();
     const codes: string[] = [];
-    await expect(compose({ ...slow(10_000), onNotRecorded: (code) => void codes.push(code) }).startSession(REQUEST)).resolves.toBe(started);
+    await expect(compose({ ...slow(10_000), onProblem: (code) => void codes.push(code) }).startSession(REQUEST)).resolves.toBe(started);
     expect(performance.now() - before).toBeLessThan(3_000);
     expect(codes).toEqual(['start-record-timeout']);
     expect(await entries()).toHaveLength(1);

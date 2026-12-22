@@ -439,6 +439,51 @@ describe('ShadowPullClient', () => {
     });
   });
 
+  describe('real starts', () => {
+    const START = {
+      jobId: 'attempt-1.p1', leaseId: 'attempt-1.p1.l1', epoch: 1, attemptId: 'attempt-1', repository: 'org/repo', worktree: '/work/a', briefRef: 'brief.md',
+      baseCommit: 'a'.repeat(40), timeoutSeconds: 60, seat: { model: 'provider/model-1' },
+    };
+    const record = (value: Record<string, unknown>): unknown => envelope({ jobId: START.jobId, ...value });
+
+    it('a submit is refused only when nothing can have been queued', async () => {
+      await expect(answering(record({ status: 'queued' }), 202).submitStart(START)).resolves.toEqual({ outcome: 'submitted' });
+      for (const status of [400, 401, 403, 404, 413, 415, 429]) {
+        await expect(answering({}, status).submitStart(START), String(status)).resolves.toEqual({ outcome: 'refused', reason: `pull-submit-${status}` });
+      }
+      const unconfirmed = { outcome: 'unknown', reason: 'pull-submit-unconfirmed' };
+      for (const status of [408, 409, 500, 501, 502, 503]) await expect(answering({}, status).submitStart(START), String(status)).resolves.toEqual(unconfirmed);
+      await expect(answering(envelope({ jobId: 'other', status: 'queued' }), 202).submitStart(START)).resolves.toEqual(unconfirmed);
+      const failing = client(async () => {
+        throw new Error('reset');
+      });
+      await expect(failing.submitStart(START)).resolves.toEqual(unconfirmed);
+    });
+
+    it('reads how a start ended, and nothing it cannot recognise as an end', async () => {
+      const read = (value: Record<string, unknown>): Promise<unknown> => answering(record(value)).readStart(START.jobId);
+      const complete = (outcome: unknown): Promise<unknown> => read({ state: 'complete', outcome });
+      await expect(read({ state: 'pending' })).resolves.toEqual({ state: 'pending' });
+      await expect(complete({ ok: true, result: { outcome: 'started', sessionId: 'ses_1', reason: null } })).resolves.toEqual({
+        state: 'ended', outcome: 'started', sessionId: 'ses_1', reason: null,
+      });
+      await expect(complete({ ok: false, code: 'busy' })).resolves.toEqual({ state: 'failed', code: 'busy' });
+      const malformed = { state: 'unreadable', reason: 'malformed-response' };
+      for (const outcome of [null, {}, { ok: true, result: { outcome: 'other', sessionId: null, reason: null } }]) await expect(complete(outcome)).resolves.toEqual(malformed);
+      await expect(read({ state: 'too-large' })).resolves.toEqual(malformed);
+      await expect(answering({}, 404).readStart(START.jobId)).resolves.toEqual({ state: 'unreadable', reason: 'not-found' });
+      await expect(answering({}, 401).readStart(START.jobId)).resolves.toMatchObject({ state: 'unreadable' });
+    });
+
+    it('a runner takes a start when it is enrolled and healthy, busy or not', async () => {
+      const listing: ShadowPullFetch = async () => json(envelope([{ runnerId: 'runner-1', ageMs: 10 }]));
+      const busy = client(listing, { hasUnfinishedJob: async () => true });
+      await expect(busy.admitStart('runner-1')).resolves.toEqual({ admitted: true });
+      await expect(busy.admitStart('runner-2')).resolves.toEqual({ admitted: false, reason: 'runner-not-enrolled' });
+      await expect(answering({}, 500).admitStart('runner-1')).resolves.toEqual({ admitted: false, reason: 'unavailable' });
+    });
+  });
+
   describe('admission', () => {
     const listing = (ageMs: number, runnerId = 'runner-1'): ShadowPullFetch => async () => json(envelope([{ runnerId, ageMs }]));
 
