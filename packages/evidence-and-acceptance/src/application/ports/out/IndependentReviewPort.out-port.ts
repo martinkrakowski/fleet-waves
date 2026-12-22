@@ -14,6 +14,7 @@ import type {
   ReviewUnknownReason,
 } from '../../../domain/evidence-records.js';
 import type { ReReviewContext } from '../../../domain/review-rereview.js';
+import type { ReviewReservedScope } from '../../../domain/review-reserved-scope.js';
 
 export interface RunIndependentReviewRequest {
   readonly attemptId: string;
@@ -27,6 +28,8 @@ export interface RunIndependentReviewRequest {
   readonly briefText?: string;
   /** A code-review of a head after a fix round: the previous round's findings and the fix-diff base. */
   readonly reReview?: ReReviewContext;
+  /** Only for a `code-review` or a `pre-merge`: the parts the frozen brief leaves to other units, and the files it owns. */
+  readonly reservedScope?: ReviewReservedScope;
 }
 
 /**
