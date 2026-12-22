@@ -195,6 +195,8 @@ export class TailStream {
   private cursor: string | null = null;
   private blocked = false;
   private reading = false;
+  private terminating = false;
+  private pendingTerminal: string | null = null;
   private state: 'new' | 'open' | 'closed' = 'new';
   private pollTimer: NodeJS.Timeout | null = null;
   private keepAliveTimer: NodeJS.Timeout | null = null;
@@ -255,6 +257,15 @@ export class TailStream {
       openStreams -= 1;
     }
     this.state = 'closed';
+    this.stopTimers();
+    this.queue.length = 0;
+    this.queueBytes = 0;
+    this.gapQueued = false;
+    this.pendingTerminal = null;
+    this.terminating = false;
+  }
+
+  private stopTimers(): void {
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -263,18 +274,18 @@ export class TailStream {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
     }
-    this.queue.length = 0;
-    this.queueBytes = 0;
-    this.gapQueued = false;
   }
 
   private async step(): Promise<void> {
-    if (this.state !== 'open' || this.reading) {
+    if (this.state !== 'open' || this.terminating) {
       return;
     }
     if (!this.isLive()) {
       this.close();
       this.sink.end();
+      return;
+    }
+    if (this.reading) {
       return;
     }
     this.reading = true;
@@ -360,26 +371,31 @@ export class TailStream {
     const bytes = Buffer.byteLength(line, 'utf8');
     const fits = (extraLines: number, extraBytes: number): boolean =>
       this.queue.length + extraLines <= this.maxQueue && this.queueBytes + extraBytes <= this.maxQueueBytes;
-    if (!fits(1, bytes)) {
-      // At most one gap marker is queued at a time, at the front of the queue.
-      const needsGap = !this.gapQueued;
-      const extraLines = needsGap ? 2 : 1;
-      const extraBytes = needsGap ? bytes + OVERFLOW_GAP_BYTES : bytes;
-      while (this.queue.length > 0 && !fits(extraLines, extraBytes)) {
-        this.shiftQueue();
+    if (fits(1, bytes)) {
+      this.appendQueue(line, bytes);
+      this.flush();
+      return;
+    }
+    // At most one gap marker is queued at a time, at the front of the queue.
+    let needsGap = !this.gapQueued;
+    const fitsNeeded = (): boolean =>
+      fits(needsGap ? 2 : 1, bytes + (needsGap ? OVERFLOW_GAP_BYTES : 0));
+    while (this.queue.length > 0 && !fitsNeeded()) {
+      this.shiftQueue();
+      if (!this.gapQueued) {
+        needsGap = true;
       }
+    }
+    if (!fitsNeeded()) {
+      // Even an empty queue cannot hold this line; signal its loss.
       if (needsGap) {
-        if (!fits(extraLines, extraBytes)) {
-          // Even an empty queue cannot hold this line; signal its loss.
-          this.prependQueue(OVERFLOW_GAP_LINE, OVERFLOW_GAP_BYTES);
-          this.flush();
-          return;
-        }
         this.prependQueue(OVERFLOW_GAP_LINE, OVERFLOW_GAP_BYTES);
-      } else if (!fits(1, bytes)) {
-        this.flush();
-        return;
       }
+      this.flush();
+      return;
+    }
+    if (needsGap) {
+      this.prependQueue(OVERFLOW_GAP_LINE, OVERFLOW_GAP_BYTES);
     }
     this.appendQueue(line, bytes);
     this.flush();
@@ -409,31 +425,40 @@ export class TailStream {
   private flush(): void {
     while (this.state === 'open' && !this.blocked) {
       const next = this.queue.shift();
-      if (next === undefined) {
+      if (next !== undefined) {
+        this.queueBytes -= next.bytes;
+        if (next.isGap === true) {
+          this.gapQueued = false;
+        }
+        if (!this.sink.write(next.line)) {
+          this.blocked = true;
+        }
+        continue;
+      }
+      if (this.pendingTerminal === null) {
         return;
       }
-      this.queueBytes -= next.bytes;
-      if (next.isGap === true) {
-        this.gapQueued = false;
-      }
-      if (!this.sink.write(next.line)) {
-        this.blocked = true;
-      }
+      const terminal = this.pendingTerminal;
+      this.pendingTerminal = null;
+      this.sink.write(terminal);
+      this.close();
+      this.sink.end();
+      return;
     }
   }
 
   private terminate(control: 'ended' | 'unavailable', reason: TailStreamReason): void {
-    if (this.state !== 'open') {
+    if (this.state !== 'open' || this.terminating) {
       return;
     }
+    this.terminating = true;
+    this.stopTimers();
+    this.pendingTerminal = controlLine(control, reason);
     this.flush();
-    this.sink.write(controlLine(control, reason));
-    this.close();
-    this.sink.end();
   }
 
   private keepAlive(): void {
-    if (this.state !== 'open' || this.blocked) {
+    if (this.state !== 'open' || this.blocked || this.terminating) {
       return;
     }
     if (!this.sink.write(KEEP_ALIVE_LINE)) {

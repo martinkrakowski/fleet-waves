@@ -468,6 +468,110 @@ describe('TailStream', () => {
     }
   });
 
+  it('ends a stream whose read is pending when it is no longer live', async () => {
+    vi.useFakeTimers();
+    let live = true;
+    let resolveRead: ((result: TailStreamReadResult) => void) | undefined;
+    const fake = fakeSink();
+    const before = openTailStreamCount();
+    const stream = new TailStream({
+      read: () => new Promise<TailStreamReadResult>((resolve) => { resolveRead = resolve; }),
+      after: null,
+      allowedSources: ALLOWED,
+      sink: fake.sink,
+      isLive: () => live,
+    });
+    try {
+      stream.start();
+      live = false;
+      vi.advanceTimersByTime(250);
+      expect(fake.ended).toBe(true);
+      expect(stream.isOpen).toBe(false);
+      expect(openTailStreamCount()).toBe(before);
+      resolveRead?.({ outcome: 'events', events: [event()] });
+      await settle();
+      expect(fake.chunks).toEqual([]);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('keeps a gap when a later overflow evicts the queued gap', async () => {
+    vi.useFakeTimers();
+    let accepting = false;
+    const fake = fakeSink(() => accepting);
+    const batches: number[][] = [[1, 2, 3], [4], [5], [6]];
+    let readCount = 0;
+    const stream = new TailStream({
+      read: async () => {
+        const batch = batches[readCount] ?? [];
+        readCount += 1;
+        return { outcome: 'events', events: batch.map((seq) => event({}, seq)) };
+      },
+      after: null,
+      allowedSources: ALLOWED,
+      sink: fake.sink,
+      maxQueue: 3,
+    });
+    try {
+      stream.start();
+      await settle();
+      for (let i = 0; i < 3; i += 1) {
+        vi.advanceTimersByTime(250);
+        await settle();
+      }
+      accepting = true;
+      stream.drain();
+      const written = lines(fake.chunks);
+      expect(written.map((line) => line.seq ?? line.control)).toEqual([
+        1,
+        'gap',
+        5,
+        6,
+      ]);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('defers a terminal control line while the sink is blocked', async () => {
+    vi.useFakeTimers();
+    let accepting = false;
+    const fake = fakeSink(() => accepting);
+    let reads = 0;
+    const stream = new TailStream({
+      read: async () => {
+        reads += 1;
+        if (reads === 1) {
+          return { outcome: 'events', events: [event({}, 1), event({}, 2)] };
+        }
+        return { outcome: 'ended' };
+      },
+      after: null,
+      allowedSources: ALLOWED,
+      sink: fake.sink,
+    });
+    try {
+      stream.start();
+      await settle();
+      expect(fake.chunks).toHaveLength(1);
+      expect(stream.queuedLines).toBe(1);
+      vi.advanceTimersByTime(250);
+      await settle();
+      expect(fake.chunks).toHaveLength(1);
+      expect(fake.ended).toBe(false);
+      expect(stream.queuedLines).toBe(1);
+      accepting = true;
+      stream.drain();
+      const written = lines(fake.chunks);
+      expect(written.map((line) => line.seq ?? line.control)).toEqual([1, 2, 'ended']);
+      expect(fake.ended).toBe(true);
+      expect(stream.isOpen).toBe(false);
+    } finally {
+      stream.close();
+    }
+  });
+
   it('refuses hostile items at the boundary without running caller code', async () => {
     vi.useFakeTimers();
     let getterRan = false;
