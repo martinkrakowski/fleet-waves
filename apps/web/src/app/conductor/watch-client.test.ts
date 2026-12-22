@@ -232,6 +232,19 @@ describe("watch panel poller", () => {
     expect(badGateway.reason).toBe("the watch endpoint answered 502");
     expect(badGateway.lines).toEqual([]);
 
+    // An error status carrying a well-formed `ok` envelope is still an error:
+    // the HTTP status is authoritative and never becomes a successful stream.
+    const notImplementedWithOk = await read(jsonResponse(501, okBody(["a"], 1)));
+    expect(notImplementedWithOk.status).toBe("not-configured");
+    expect(notImplementedWithOk.lines).toEqual([]);
+    expect(notImplementedWithOk.cursor).toBeNull();
+
+    const badGatewayWithOk = await read(jsonResponse(502, okBody(["a"], 1)));
+    expect(badGatewayWithOk.status).toBe("unavailable");
+    expect(badGatewayWithOk.reason).toBe("the watch endpoint answered 502");
+    expect(badGatewayWithOk.lines).toEqual([]);
+    expect(badGatewayWithOk.cursor).toBeNull();
+
     // A failed transport never echoes the failure text.
     const transport = await pollWatchOnce(initialWatchState(RUN_ID), {
       fetchImpl: () => Promise.reject(new Error("upstream said secret-token-abc")),

@@ -438,6 +438,19 @@ export async function pollWatchOnce(
 
     const outcome = parseWatchEnvelope(body, response.status);
     if (outcome !== null) {
+      if (
+        outcome.outcome === "ok" &&
+        !(response.status >= 200 && response.status < 300)
+      ) {
+        // A well-formed `ok` envelope on an error status contradicts the
+        // transport: the HTTP status is authoritative, so the answer is a
+        // refusal of its own named status, never a successful stream.
+        return {
+          ...state,
+          ...refusalForStatus(response.status),
+          noOutputYet: false,
+        };
+      }
       return applyWatchPollOutcome(state, outcome);
     }
     return { ...state, ...refusalForStatus(response.status), noOutputYet: false };
