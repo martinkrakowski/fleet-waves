@@ -6,6 +6,7 @@ import type { PrepareFixAttemptRequest, PrepareFixAttemptResult } from '../../po
 import type { PrepareBriefPackageResult } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type {
+  FindLatestReceiptOfKindResult,
   FindReviewReceiptResult,
   ReReviewContext,
   ReReviewPriorFinding,
@@ -1628,6 +1629,12 @@ type FixingSource = {
   readonly acceptHead12: string | null;
   readonly source: 'review' | 'gate';
   readonly reasonCode: string;
+  /** The failure is the latest `pre-merge` receipt at the head, whoever recorded it; no journal key names it. */
+  readonly preMerge?: true;
+};
+
+const PRE_MERGE_FIXING_SOURCE: FixingSource = {
+  key: null, acceptHead12: null, source: 'review', reasonCode: 'review-failed', preMerge: true,
 };
 
 /**
@@ -1685,8 +1692,14 @@ function fixingSourceOfEntry(
     // A normalized collect refusal is a gate-shaped source with its bare reason code.
     return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
   }
-  if (parsed.step === 'pre-merge' && entry.reasonCode !== null) {
-    return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
+  if (
+    (parsed.step === 'premerge' && entry.reasonCode === 'premerge-failure') ||
+    (parsed.step === 'pre-merge' && entry.reasonCode !== null)
+  ) {
+    // The merge hold is read from the latest pre-merge receipt, and a receipt recorded from outside
+    // (`evidence record-review`) can fail a head whose own journalled review passed. So the journalled
+    // reason never names the failure here: `preMergeReviewFindings` reads the receipt itself.
+    return { kind: 'source', source: PRE_MERGE_FIXING_SOURCE };
   }
   if (parsed.step === 'accept' && entry.reasonCode === 'acceptance-rejected' && entry.detail === 'slow-gate') {
     // GATEPHASE: the slow half of the gate failed after the reviews passed. The failing commands are
@@ -1713,8 +1726,9 @@ function fixingSourceOfEntry(
  * Why the run is `fixing`: the LATEST final result entry of this run whose
  * key's step sent it there — a `brief-check`/`code-review` result with reason
  * `review-failed` (a review source), a `gate` result with reason `gate-failed`
- * (a gate source), a K6 `pre-merge` failure or the GB4 keyed `ci` failure (a
- * gate-shaped source with its reason code).
+ * (a gate source), the GB4 keyed `ci` failure (a gate-shaped source with its
+ * reason code), or a failed merge hold or K6 `pre-merge` result (a review
+ * source read from the latest pre-merge receipt).
  * AR1/F61 add the review-blocked acceptance rejection: an `accept` result with
  * reason `acceptance-rejected` and detail `review-findings` (AR1), or a null
  * detail (F61, a pre-AR1 rejection classified from the assessment), hands the
@@ -2367,6 +2381,9 @@ async function fixPrepareReviewFindingsStep(
     return { status: 'ok', value: [] };
   }
   const changed = await context.changedPaths();
+  if (context.failure.preMerge === true) {
+    return preMergeReviewFindings(shared, context.prior, changed);
+  }
   if (context.failure.acceptHead12 !== null) {
     return acceptHeadReviewFindings(shared, context.prior, context.entries, context.failure.acceptHead12, changed);
   }
@@ -2374,6 +2391,52 @@ async function fixPrepareReviewFindingsStep(
     return keyedReviewFindings(shared, context.prior, context.entries, context.failure.key, changed);
   }
   return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-failure-source') };
+}
+
+/**
+ * The in-scope blocking findings of the latest pre-merge receipt at the prior's exact head: the receipt
+ * the merge hold failed on, whether the conductor requested it or an operator recorded it. It is read
+ * from the newest same-head attempt that has one. Without a failed receipt there is nothing to hand
+ * over, so the prepare refuses rather than spend a round on a brief that names no finding; only the
+ * escalation round goes on, with the findings its park carried.
+ */
+async function preMergeReviewFindings(
+  shared: FixPrepareWired,
+  prior: ArtifactBearingAttempt,
+  changed: readonly string[] | null,
+): Promise<FixPrepareStepOutcome<readonly HandoverFinding[]>> {
+  const headCommit = prior.artifacts.headCommit;
+  let found: FindLatestReceiptOfKindResult = { outcome: 'not-found' };
+  for (const owner of sameHeadAttemptsOf(prior, shared.gathered.attemptRecords)) {
+    try {
+      found = await shared.ports.reviewRequest.findLatestReceiptOfKind({
+        attemptId: owner.id,
+        candidateHeadSha: headCommit,
+        kind: 'pre-merge',
+      });
+    } catch {
+      found = { outcome: 'unavailable', reason: 'unreadable' };
+    }
+    if (found.outcome !== 'not-found') {
+      // An unreadable answer stops the walk too: an older attempt's receipt must not stand in for it.
+      break;
+    }
+  }
+  if (found.outcome !== 'found' || decideConductorReviewOutcome(found.receipt).outcome !== 'failed') {
+    if (escalationParkFindingsOf(shared).length > 0) {
+      return { status: 'ok', value: [] };
+    }
+    const detail = found.outcome === 'unavailable' ? 'prepare-review-receipt-unavailable' : 'prepare-no-review-findings';
+    return { status: 'refused', result: await shared.refuse('prepare-refused', detail) };
+  }
+  const blocking = found.receipt.findings.filter(
+    (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+  );
+  const inScope = await inScopeFindingsOf(shared.ctx, prior, headCommit, blocking, changed);
+  if (inScope.length === 0) {
+    return { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
+  }
+  return { status: 'ok', value: handoverFindingsOf({ findings: inScope }) };
 }
 
 /**
