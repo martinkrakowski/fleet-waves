@@ -52,7 +52,7 @@ export async function readRunnerJobBody(
   event: H3Event,
 ): Promise<{ readonly body: Record<string, unknown> } | { readonly status: 400 | 413 }> {
   try {
-    return { body: await readObjectBody(event) };
+    return { body: await readObjectBody(event, { keepNowIso: true }) };
   } catch (error) {
     const statusCode = typeof error === "object" && error !== null ? (error as { statusCode?: unknown }).statusCode : undefined;
     return { status: statusCode === 413 ? 413 : 400 };

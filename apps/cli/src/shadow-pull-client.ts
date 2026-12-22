@@ -161,12 +161,21 @@ function submitBody(job: unknown): (Fields & { readonly jobId: string }) | null 
   };
 }
 
-/** The job record in a route's `{ operationId, code: 'OK', result }` answer, only when it is about `jobId`. */
-function jobRecordOf(body: unknown, jobId: string): Fields | null {
+/** Whether the record has these keys, given in order, and no others. */
+function hasExactly(fields: Fields | null, keys: readonly string[]): fields is Fields {
+  return fields !== null && Object.keys(fields).sort((a, b) => (a < b ? -1 : 1)).join() === keys.join();
+}
+
+/** The fields of the answer to a submit or a cancel, and of the answer to a read. */
+const WRITE_KEYS = ['jobId', 'status'] as const;
+const READ_KEYS = ['jobId', 'outcome', 'state'] as const;
+
+/** The job record in a route's `{ operationId, code: 'OK', result }` answer, only when it is about `jobId` and has exactly these fields. */
+function jobRecordOf(body: unknown, jobId: string, keys: readonly string[]): Fields | null {
   const envelope = fieldsOf(body);
   if (envelope === null || envelope.code !== 'OK' || typeof envelope.operationId !== 'string') return null;
   const record = fieldsOf(envelope.result);
-  return record?.jobId === jobId ? record : null;
+  return hasExactly(record, keys) && record.jobId === jobId ? record : null;
 }
 
 function reasonCode(value: unknown): string {
@@ -225,10 +234,9 @@ function refusedAdmission(reasonCode: ShadowAdmissionReasonCode): ShadowAdmissio
 const NOT_QUEUED: ReadonlySet<number | undefined> = new Set([400, 401, 403, 404, 413, 415, 429]);
 const START_OUTCOMES = ['started', 'refused', 'blocked', 'runner-unavailable', 'unknown'] as const;
 
-/** Whether the record has these keys, given in order, and no others. */
-function hasExactly(fields: Fields | null, keys: readonly string[]): fields is Fields {
-  return fields !== null && Object.keys(fields).sort((a, b) => (a < b ? -1 : 1)).join() === keys.join();
-}
+/** A session id as the dispatch verb allows it: 1 to 128 characters, none of them a control character. */
+// eslint-disable-next-line no-control-regex
+const SESSION_ID_PATTERN = /^[^\u0000-\u001f\u007f]{1,128}$/;
 
 /** The captured end of a start job: `{ ok: true, result }` of the dispatch verb, or `{ ok: false, code }`. */
 function endedStart(value: unknown): PullStartRead {
@@ -239,9 +247,10 @@ function endedStart(value: unknown): PullStartRead {
   if (!hasExactly(result, ['outcome', 'reason', 'sessionId'])) return malformed;
   const { sessionId, reason } = result;
   const outcome = START_OUTCOMES.find((known) => known === result.outcome);
-  if (outcome === undefined || (sessionId !== null && typeof sessionId !== 'string') || (reason !== null && typeof reason !== 'string')) return malformed;
+  if (outcome === undefined || (reason !== null && typeof reason !== 'string')) return malformed;
+  if (sessionId !== null && (typeof sessionId !== 'string' || !SESSION_ID_PATTERN.test(sessionId))) return malformed;
   // Only a started lane has a session. An answer that says otherwise says nothing about whether one runs.
-  if ((outcome === 'started') !== (sessionId !== null && sessionId !== '')) return malformed;
+  if ((outcome === 'started') !== (sessionId !== null)) return malformed;
   return { state: 'ended', outcome, sessionId, reason: reason === null ? null : reasonCode(reason) };
 }
 
@@ -262,7 +271,7 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
     if (body === null) return { outcome: 'refused', reason: 'invalid-request' };
     const answer = await this.request('POST', '/v1/runner-jobs', 'operate', options, body);
     if (answer.ok) {
-      return jobRecordOf(answer.body, body.jobId)?.status === 'queued'
+      return jobRecordOf(answer.body, body.jobId, WRITE_KEYS)?.status === 'queued'
         ? { outcome: 'submitted', jobId: body.jobId }
         : { outcome: 'unknown', reason: 'submit-unconfirmed' };
     }
@@ -283,7 +292,7 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
       if (answer.status === 404) return { ok: false, reason: 'not-found' };
       return { ok: false, reason: answer.status === 401 ? 'unauthorized' : answer.reason };
     }
-    const record = jobRecordOf(answer.body, jobId);
+    const record = jobRecordOf(answer.body, jobId, READ_KEYS);
     if (record === null || typeof record.state !== 'string') return { ok: false, reason: 'malformed-response' };
     switch (record.state) {
       case 'pending':
@@ -301,7 +310,7 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
     if (typeof jobId !== 'string' || !JOB_ID_PATTERN.test(jobId)) return { ok: false, reason: 'invalid-input' };
     const answer = await this.request('POST', `/v1/runner-jobs/${encodeURIComponent(jobId)}/cancel`, 'operate', options);
     if (answer.ok) {
-      return jobRecordOf(answer.body, jobId)?.status === 'cancel-queued'
+      return jobRecordOf(answer.body, jobId, WRITE_KEYS)?.status === 'cancel-queued'
         ? { ok: true, outcome: 'cancelled' }
         : { ok: false, reason: 'malformed-response' };
     }
@@ -329,7 +338,7 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
     if (body === null) return { outcome: 'refused', reason: 'pull-invalid-request' };
     const answer = await this.request('POST', '/v1/runner-jobs', 'operate', undefined, body);
     if (answer.ok) {
-      return jobRecordOf(answer.body, body.jobId)?.status === 'queued'
+      return jobRecordOf(answer.body, body.jobId, WRITE_KEYS)?.status === 'queued'
         ? { outcome: 'submitted' }
         : { outcome: 'unknown', reason: 'pull-submit-unconfirmed' };
     }
@@ -342,7 +351,7 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
   async readStart(jobId: string): Promise<PullStartRead> {
     const answer = await this.request('GET', `/v1/runner-jobs/${encodeURIComponent(jobId)}`, 'read', undefined);
     if (!answer.ok) return { state: 'unreadable', reason: answer.status === 404 ? 'not-found' : answer.reason };
-    const record = jobRecordOf(answer.body, jobId);
+    const record = jobRecordOf(answer.body, jobId, READ_KEYS);
     if (record?.state === 'pending') return { state: 'pending' };
     return record?.state === 'complete' ? endedStart(record.outcome) : { state: 'unreadable', reason: 'malformed-response' };
   }

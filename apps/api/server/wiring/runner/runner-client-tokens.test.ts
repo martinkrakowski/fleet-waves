@@ -68,6 +68,7 @@ describe("runner client tokens", () => {
     for (const secret of [token, digestOf(token), dir]) expect(text).not.toContain(secret);
     return { status: response.status, text };
   };
+  const statusWith = async (token: string, path: string, body: unknown): Promise<number> => (await call(token, "POST", path, body)).status;
   const statusOf = async (token: string, method: string, path: string): Promise<number> => (await call(token, method, path)).status;
 
   beforeEach(async () => {
@@ -129,6 +130,15 @@ describe("runner client tokens", () => {
     expect(await client.status("attempt-1.s1")).toMatchObject({ ok: true, state: "pending" });
     expect(await client.runners()).toEqual({ ok: true, runners: [] });
     expect(await client.cancel("attempt-1.s1")).toEqual({ ok: true, outcome: "cancelled" });
+    // The body is closed: a field the job does not have is refused, `nowIso` like any other.
+    const body = {
+      attemptId: "attempt-1", jobId: "attempt-1.s2", leaseId: "attempt-1.s2.l1", epoch: 1, baseCommit: "a".repeat(40), repository: REPOSITORY,
+      worktree: "/worktrees/a", briefRef: ".lane/brief.md", seat: { agent: "lane", model: "provider/model-1" }, timeoutSeconds: 600,
+    };
+    for (const more of [{ nowIso: "2026-12-22T10:00:00.000Z" }, { other: 1 }]) {
+      expect(await statusWith(operate, "/v1/runner-jobs", { ...body, ...more })).toBe(400);
+    }
+    expect(await statusWith(operate, "/v1/runner-jobs", body)).toBe(202);
   });
 
   it("each token reaches exactly its own runner routes and no other route of the API", async () => {
