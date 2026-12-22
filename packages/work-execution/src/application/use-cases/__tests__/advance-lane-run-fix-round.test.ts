@@ -4861,14 +4861,40 @@ describe('AdvanceLaneRunUseCase fix-round prepare from a failed pre-merge receip
     }
   });
 
-  it('a receipt filed under an earlier attempt of the same head is found after a fix attempt that added no commit', async () => {
+  it('after a fix attempt that added no commit, the next brief carries the receipt of the attempt the hold failed on', async () => {
+    const roundOne = renderHandoverBrief({
+      runId: RUN_ID, round: 1, branchName: 'wt', head12: HEAD12_A, source: 'review', findings: [major],
+      gateReasonCodes: [], gatePredicates: [], proofCommands: [['corepack', 'yarn', 'build']], originalBrief: DEFAULT_PROSE,
+    });
+    if (!roundOne.ok) {
+      throw new Error('fixture must render a round-1 handover');
+    }
+    const first = collectedAttempt();
+    const noCommit: AttemptRecord = {
+      ...buildFixAttempt({ fixAttemptId: 'attempt-example-2', workOrderId: 'wo-example-1', priorAttemptId: first.id, numberedFixes: [] }, 0),
+      state: 'collected',
+      briefDigest: simpleDeterministicHexDigest(roundOne.text + '\n' + FULL_MANIFEST_JSON),
+      artifacts: first.artifacts,
+    };
+    const harness = await makeHarness(runRecord({ round: 1, attemptIds: [first.id, noCommit.id] }), [first, noCommit]);
+    harness.setProse(roundOne.text);
+    await seedFailedHold(harness, 'review-passed', (attemptId) => (attemptId === first.id ? recorded([major]) : null));
+    await appendIntent(harness, prepareKey(1, 0, 2), noCommit.id, LATER);
+    await appendResult(harness, prepareKey(1, 0, 2), 'completed', 'prepared', LATER);
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([[MAJOR_FIX]]);
+  });
+
+  it('when the hold failed under the newest attempt, an older attempt\'s receipt never stands in for a missing one', async () => {
     const first = collectedAttempt();
     const second: AttemptRecord = { ...first, id: 'attempt-example-2' };
     const harness = await makeHarness({ ...runRecord(), attemptIds: [first.id, second.id] }, [first, second]);
+    await appendIntent(harness, prepareKey(1, 0, 2), second.id, NOW);
+    await appendResult(harness, prepareKey(1, 0, 2), 'completed', 'prepared', NOW);
     await seedFailedHold(harness, 'review-passed', (attemptId) => (attemptId === first.id ? recorded([major]) : null));
 
-    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
-    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([[MAJOR_FIX]]);
+    await expectRefused(harness, { reasonCode: 'prepare-refused', detail: 'prepare-no-review-findings' });
   });
 
   it('refuses instead of sending a lane with nothing to fix when no failed receipt is found', async () => {

@@ -1652,6 +1652,11 @@ type FixingSourceOfEntryVerdict =
   | { readonly kind: 'stop' }
   | { readonly kind: 'source'; readonly source: FixingSource };
 
+/** A failed merge hold, or any journalled `pre-merge` result: the entries behind `PRE_MERGE_FIXING_SOURCE`. */
+function isPreMergeFixingEntry(step: string, reasonCode: string | null): boolean {
+  return (step === 'premerge' && reasonCode === 'premerge-failure') || (step === 'pre-merge' && reasonCode !== null);
+}
+
 /**
  * One journal entry's contribution to the fix source: a source object when
  * this entry sent the run fixing, `skip` when it is not a candidate, and
@@ -1692,10 +1697,7 @@ function fixingSourceOfEntry(
     // A normalized collect refusal is a gate-shaped source with its bare reason code.
     return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
   }
-  if (
-    (parsed.step === 'premerge' && entry.reasonCode === 'premerge-failure') ||
-    (parsed.step === 'pre-merge' && entry.reasonCode !== null)
-  ) {
+  if (isPreMergeFixingEntry(parsed.step, entry.reasonCode)) {
     // The merge hold is read from the latest pre-merge receipt, and a receipt recorded from outside
     // (`evidence record-review`) can fail a head whose own journalled review passed. So the journalled
     // reason never names the failure here: `preMergeReviewFindings` reads the receipt itself.
@@ -2382,7 +2384,7 @@ async function fixPrepareReviewFindingsStep(
   }
   const changed = await context.changedPaths();
   if (context.failure.preMerge === true) {
-    return preMergeReviewFindings(shared, context.prior, changed);
+    return preMergeReviewFindings(shared, context.prior, context.entries, changed);
   }
   if (context.failure.acceptHead12 !== null) {
     return acceptHeadReviewFindings(shared, context.prior, context.entries, context.failure.acceptHead12, changed);
@@ -2394,20 +2396,48 @@ async function fixPrepareReviewFindingsStep(
 }
 
 /**
+ * The attempt the failed merge hold read its receipt under: the newest same-head attempt that was not
+ * prepared after the failure. A fix attempt that added no commit is newer than the failure it answers and
+ * holds no receipt of it. Null when the failure belongs to another head. Cost: one walk of the journal tail.
+ */
+function preMergeHoldOwnerOf(
+  shared: FixPrepareWired,
+  prior: ArtifactBearingAttempt,
+  entries: readonly LaneRunJournalEntryRecord[],
+): AttemptRecord | null {
+  const preparedLater = new Set<string>();
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    const parsed = parseLaneRunKey(entry.key);
+    if (entry.runId !== shared.record.runId || parsed === null || parsed.kind !== 'step') {
+      continue;
+    }
+    if (entry.kind === 'result' && entry.outcome !== 'ambiguous' && isPreMergeFixingEntry(parsed.step, entry.reasonCode)) {
+      break;
+    }
+    if (entry.kind === 'intent' && parsed.step === 'prepare' && entry.mintedId !== null) {
+      preparedLater.add(entry.mintedId);
+    }
+  }
+  return sameHeadAttemptsOf(prior, shared.gathered.attemptRecords).find((attempt) => !preparedLater.has(attempt.id)) ?? null;
+}
+
+/**
  * The in-scope blocking findings of the latest pre-merge receipt at the prior's exact head: the receipt
- * the merge hold failed on, whether the conductor requested it or an operator recorded it. It is read
- * from the newest same-head attempt that has one. Without a failed receipt there is nothing to hand
- * over, so the prepare refuses rather than spend a round on a brief that names no finding; only the
- * escalation round goes on, with the findings its park carried.
+ * the merge hold failed on, whether the conductor requested it or an operator recorded it. Without a
+ * failed receipt there is nothing to hand over, so the prepare refuses rather than spend a round on a
+ * brief that names no finding; only the escalation round goes on, with the findings its park carried.
  */
 async function preMergeReviewFindings(
   shared: FixPrepareWired,
   prior: ArtifactBearingAttempt,
+  entries: readonly LaneRunJournalEntryRecord[],
   changed: readonly string[] | null,
 ): Promise<FixPrepareStepOutcome<readonly HandoverFinding[]>> {
   const headCommit = prior.artifacts.headCommit;
+  const owner = preMergeHoldOwnerOf(shared, prior, entries);
   let found: FindLatestReceiptOfKindResult = { outcome: 'not-found' };
-  for (const owner of sameHeadAttemptsOf(prior, shared.gathered.attemptRecords)) {
+  if (owner !== null) {
     try {
       found = await shared.ports.reviewRequest.findLatestReceiptOfKind({
         attemptId: owner.id,
@@ -2416,10 +2446,6 @@ async function preMergeReviewFindings(
       });
     } catch {
       found = { outcome: 'unavailable', reason: 'unreadable' };
-    }
-    if (found.outcome !== 'not-found') {
-      // An unreadable answer stops the walk too: an older attempt's receipt must not stand in for it.
-      break;
     }
   }
   if (found.outcome !== 'found' || decideConductorReviewOutcome(found.receipt).outcome !== 'failed') {
