@@ -215,11 +215,11 @@ describe("API setup guard", () => {
       expect(refusal).toContain("FLEET_DEPLOYMENT");
     });
 
-    it("refuses FLEET_API_TOKEN_FILE in setup mode", () => {
+    it.each(["FLEET_API_TOKEN_FILE", "FLEET_API_SERVICE_TOKEN_FILE"])("refuses %s in setup mode", (name) => {
       const tokenFile = writeTokenFile(tempDir);
       const env = baseEnv(tokenFile);
-      env.FLEET_API_TOKEN_FILE = join(tempDir, "api-token");
-      expect(setupModeStartupRefusal(env)).toContain("FLEET_API_TOKEN_FILE");
+      env[name] = join(tempDir, "api-token");
+      expect(setupModeStartupRefusal(env)).toContain(name);
     });
 
     it("refuses a TCP listener and requires a Unix socket", () => {
