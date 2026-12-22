@@ -6,7 +6,7 @@
  * codes only: no token, URL, path or error text ever leaves this module.
  */
 
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { types } from 'node:util';
 
 import { checkRunnerEntry, readRunnerRegistryFile, type DoctorLine, type RunnerDoctorProbes } from '@fleet/onboarding';
@@ -98,6 +98,7 @@ export function resolveShadowPullConfig(env: Readonly<Record<string, string | un
 
 /**
  * The first line of an absolute, regular 0600 file of at most 4096 bytes. The
+ * path must be the canonical one, with no link or `..` in any component. The
  * file is opened without following a link, and its type, mode and content are
  * read from that one descriptor. Every failure is null.
  */
@@ -105,6 +106,7 @@ export function readShadowPullToken(filePath: unknown): string | null {
   if (typeof filePath !== 'string' || !filePath.startsWith('/')) return null;
   let descriptor: number | undefined;
   try {
+    if (realpathSync(filePath) !== filePath) return null;
     descriptor = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = fstatSync(descriptor);
     if (!stats.isFile() || (stats.mode & 0o777) !== 0o600 || stats.size > MAX_TOKEN_FILE_BYTES) return null;
