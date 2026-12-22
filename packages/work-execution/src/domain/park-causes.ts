@@ -86,8 +86,6 @@ const DETAIL_TOKENS: readonly string[] = [
   'attempt-missing', 'not-ended', 'no-allowed-prefixes', 'brief-changed', 'diff-findings',
   'head-moved', 'detached-head', 'ref-moved', 'outside-allowed-paths', 'merge-state-present',
   'staged-content-findings',
-  // the unit fix cap (`evaluateUnitFixCap`)
-  'unit-fix-cap-reached', 'unit-escalation-cap-reached',
   ...PARK_CAUSE_PROVIDER_CODES,
 ];
 

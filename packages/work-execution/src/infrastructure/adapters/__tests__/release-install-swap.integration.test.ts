@@ -7,7 +7,7 @@
  * build steps would (the tree, the marker entry) without running yarn.
  */
 
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -138,11 +138,16 @@ class ScriptedBuildExecutor implements CommandExecutorPort {
   readonly argvs: string[][] = [];
   failStep: readonly string[] | null = null;
   skipBuildOutput = false;
+  /** Awaited inside `yarn build`, so a test can hold a build open. */
+  duringBuild: (() => Promise<void>) | null = null;
   async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
     this.argvs.push([...argv]);
     const failing = this.failStep;
     if (failing !== null && failing.every((word, i) => argv[i] === word)) {
       return { exitCode: 1, signal: null, stdout: '', stderr: 'scripted failure' };
+    }
+    if (argv[0] === 'yarn' && argv[1] === 'build') {
+      await this.duringBuild?.();
     }
     if (argv[0] === 'yarn' && argv[1] === 'build' && options?.cwd !== undefined && !this.skipBuildOutput) {
       const entry = join(options.cwd, 'apps', 'cli', 'dist');
@@ -619,6 +624,119 @@ describe('release install and swap end to end (CO14 follow-up, real grant, real 
     expect(await h.store.list({ root: h.root })).toMatchObject({ outcome: 'read', current: shaA });
     // No build was started for the refused release.
     expect(h.executor.argvs).toHaveLength(installsRan);
+  });
+
+  describe('an install beside a live driver', () => {
+    const shaOld = shaOf('0');
+    const shaC = shaOf('c');
+    const shaD = shaOf('d');
+
+    /** B runs, A is its rollback target, an older build lies beside them, and a driver holds the lease. Returns what must not change. */
+    async function runningDriver(): Promise<() => Promise<unknown>> {
+      await installBuilds(shaOld, shaA, shaB);
+      await seedGrant(releaseGrant('grant-swap-b', 'release:swap', shaB, h.root));
+      expect((await apply('swap', shaB)).outcome).toBe('applied');
+      const existing = await h.lease.read();
+      const held = await h.lease.acquire({
+        holderId: 'driver-1',
+        observedFence: existing?.fence ?? 0,
+        leaseUntilIso: '2026-11-10T10:05:00.000Z',
+        nowIso: NOW,
+      });
+      expect(held.outcome).toBe('ok');
+      return async () => ({
+        current: await readlinkSha(h.root),
+        lease: await h.lease.read(),
+        folders: await Promise.all([shaOld, shaA, shaB].map(async (sha) => {
+          const stat = await lstat(join(h.root, sha));
+          return [stat.ino, stat.mtimeMs, (await readdir(join(h.root, sha), { recursive: true })).sort()];
+        })),
+      });
+    }
+    const staging = async () => (await readdir(h.root)).filter((name) => name.startsWith('.staging-'));
+
+    it('adds the build and changes nothing the driver runs on; the swap to it is still refused', async () => {
+      const untouched = await runningDriver();
+      const before = await untouched();
+      await seedGrant(releaseGrant('grant-install-c', 'release:install', shaC, h.root));
+      await seedGrant(releaseGrant('grant-install-d', 'release:install', shaD, h.root));
+      for (const sha of [shaC, shaD]) {
+        // keep: 2 would let a prune take the oldest build out: an install never prunes.
+        const result = await h.useCase.manageRelease({
+          action: 'install', root: h.root, sha, source: h.root, keep: 2, apply: true, projectId: 'p',
+        });
+        expect(result).toMatchObject({ outcome: 'applied', target: sha, current: shaB, pruned: [], rebuilt: true });
+      }
+      expect(await untouched()).toEqual(before);
+      expect(await h.store.list({ root: h.root })).toMatchObject({ builds: [shaOld, shaA, shaB, shaC, shaD].map((sha) => ({ sha })) });
+      await seedGrant(releaseGrant('grant-swap-c', 'release:swap', shaC, h.root));
+      await seedGrant(releaseGrant('grant-rollback-a', 'release:rollback', shaA, h.root));
+      expect(await apply('swap', shaC)).toEqual({ outcome: 'refused', reason: 'driver-lease-live' });
+      expect(await apply('rollback', null)).toEqual({ outcome: 'refused', reason: 'driver-lease-live' });
+      expect((await h.grants.findRequestByGrantId('grant-swap-c'))?.consumptions).toEqual([]);
+      expect(await untouched()).toEqual(before);
+    });
+
+    it('never writes over a folder that is there: the running build is kept as it is, an unverified folder refuses', async () => {
+      const untouched = await runningDriver();
+      const before = await untouched();
+      const ran = h.executor.argvs.length;
+      // A fresh grant for the running sha: its folder is verified, so nothing is built.
+      const again = { ...releaseGrant('grant-install-b2', 'release:install', shaB, h.root), releaseNonce: 'f'.repeat(32) };
+      await seedGrant({ ...again, id: releaseGrantId('release:install', 'p', shaB, h.root, 'f'.repeat(32)) });
+      expect(await apply('install', shaB)).toMatchObject({ outcome: 'applied', current: shaB, rebuilt: false });
+      await mkdir(join(h.root, shaC));
+      await writeFile(join(h.root, shaC, 'left'), 'x');
+      await seedGrant(releaseGrant('grant-install-c', 'release:install', shaC, h.root));
+      expect((await apply('install', shaC)).outcome).toBe('refused');
+      expect(await readdir(join(h.root, shaC))).toEqual(['left']);
+      expect(h.executor.argvs).toHaveLength(ran);
+      expect(await untouched()).toEqual(before);
+    });
+
+    it('two installs of one sha at once: the second is refused release-in-progress and builds nothing', async () => {
+      const untouched = await runningDriver();
+      const before = await untouched();
+      const ran = h.executor.argvs.length;
+      await seedGrant(releaseGrant('grant-install-c', 'release:install', shaC, h.root));
+      let second: unknown;
+      h.executor.duringBuild = async () => {
+        h.executor.duringBuild = null;
+        second = await apply('install', shaC);
+      };
+      expect((await apply('install', shaC)).outcome).toBe('applied');
+      expect(second).toEqual({ outcome: 'refused', reason: 'release-in-progress' });
+      expect(h.executor.argvs).toHaveLength(ran + 4);
+      expect(await staging()).toEqual([]);
+      expect(await untouched()).toEqual(before);
+    });
+
+    it('two installs of different shas at once both land, each in its own folder', async () => {
+      const untouched = await runningDriver();
+      const before = await untouched();
+      await seedGrant(releaseGrant('grant-install-c', 'release:install', shaC, h.root));
+      await seedGrant(releaseGrant('grant-install-d', 'release:install', shaD, h.root));
+      let inner: { outcome: string } | undefined;
+      h.executor.duringBuild = async () => {
+        h.executor.duringBuild = null;
+        inner = await apply('install', shaD);
+      };
+      expect((await apply('install', shaC)).outcome).toBe('applied');
+      expect(inner?.outcome).toBe('applied');
+      expect(await h.store.list({ root: h.root })).toMatchObject({ current: shaB, builds: [shaOld, shaA, shaB, shaC, shaD].map((sha) => ({ sha })) });
+      expect(await staging()).toEqual([]);
+      expect(await untouched()).toEqual(before);
+    });
+
+    it('a failed build leaves no folder behind and changes nothing the driver runs on', async () => {
+      const untouched = await runningDriver();
+      const before = await untouched();
+      await seedGrant(releaseGrant('grant-install-c', 'release:install', shaC, h.root));
+      h.executor.failStep = ['yarn', 'build'];
+      expect(await apply('install', shaC)).toEqual({ outcome: 'refused', reason: 'build-failed-grant-spent' });
+      expect((await readdir(h.root)).filter((name) => name.includes(shaC))).toEqual([]);
+      expect(await untouched()).toEqual(before);
+    });
   });
 });
 

@@ -533,8 +533,6 @@ export interface ConductorPolicy {
   readonly ciFixRounds?: number;
   /** After this many seat-unavailable parks (review or second review) a run escalates instead of re-parking quietly; 1..20, default 3. */
   readonly maxSeatParks?: number;
-  /** Zoned ISO time from which fix attempts count toward the unit fix cap; absent means the cap is off. */
-  readonly unitFixCapActivatedAtIso?: string;
   /** Hours an approved work order may wait without a run before one attention item is raised (it is not released); 1..168, default 24. */
   readonly waitAttentionHours?: number;
   /** Whether an ordered gate list runs on its host as one sequence, each command still with its own result; default false. */
