@@ -6,7 +6,8 @@
  * or `stopped`, whose every attempt is `cancelled` or `collected`, and none
  * of whose attempts holds a reservation. A terminal run whose every attempt
  * is ended or missing, and whose journal has been idle for seven days, is
- * also a candidate; on conductor gc (`archiveUncollected`) its uncollected
+ * also a candidate, and so is one that has ended or missing attempts beside
+ * settled ones, once the grace period has passed; on conductor gc (`archiveUncollected`) its uncollected
  * worktree is removed without `--force-unsealed`, only after a
  * `refs/archive/` ref was written. Anything else is skipped with a reason
  * and never touched.
@@ -115,6 +116,23 @@ export interface ReapLaneWorktreesDependencies {
   readonly storeCallTimeoutMs?: number;
 }
 
+/** A finished run whose folder is still registered more than `OVERDUE_FOLDER_MS` after the run ended. */
+export interface OverdueWorktreeEntry {
+  readonly runId: string;
+  readonly projectId: string;
+  /** This pass's refusal or skip code, or `remembered-refusal` when the request's `skipRunIds` passed over the run. */
+  readonly reason: string;
+}
+
+/**
+ * The reap's answer plus the finished runs of this pass whose folder is overdue. `overdue` is present only when
+ * there are any. A run whose clone could not be listed is not counted: its folder is not known to exist.
+ */
+export type ReapLaneWorktreesReport = ReapLaneWorktreesResult & { readonly overdue?: readonly OverdueWorktreeEntry[] };
+
+/** A finished run's folder is overdue this long after the run ended (24 hours). */
+export const OVERDUE_FOLDER_MS = 24 * 60 * 60 * 1000;
+
 /** The grace-period reap's configuration. */
 export interface GraceReapConfig {
   /** How long a run must have been terminal before its unpublished HEAD is bundled and removed (default 72 hours). */
@@ -130,6 +148,24 @@ export const DEFAULT_GRACE_REAP_MS = 72 * 60 * 60 * 1000;
 
 /** The default deadline of one outbound call. */
 const DEFAULT_STORE_CALL_TIMEOUT_MS = 15_000;
+
+/** The default deadline of the bundle call: it packs, verifies and moves, so it does not share the budget of one read. */
+const DEFAULT_BUNDLE_CALL_TIMEOUT_MS = 60_000;
+
+/** The fixed codes a bundle answer may carry into a refusal; any other text is dropped. */
+const BUNDLE_REASON_CODES: ReadonlySet<string> = new Set([
+  'invalid-request',
+  'head-mismatch',
+  'no-executor',
+  'git-unanswered',
+  'dir-unresolved',
+  'dir-not-made',
+  'existing-not-verified',
+  'nothing-to-save',
+  'not-created',
+  'not-verified',
+  'not-moved',
+]);
 
 /** The one whole-journal read may legitimately take longer than one per-attempt call. */
 const SWEEP_JOURNAL_READ_TIMEOUT_MS = 120_000;
@@ -337,7 +373,7 @@ function branchForRun(runId: string): string {
 export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
   constructor(private readonly deps?: ReapLaneWorktreesDependencies) {}
 
-  async execute(input: unknown): Promise<ReapLaneWorktreesResult> {
+  async execute(input: unknown): Promise<ReapLaneWorktreesReport> {
     if (!this.deps) {
       throw new Error('Not implemented: ReapLaneWorktreesUseCase');
     }
@@ -360,7 +396,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
     return this.reapLaneWorktrees({ ...snap, dryRun } as unknown as ReapLaneWorktreesRequest);
   }
 
-  async reapLaneWorktrees(request: ReapLaneWorktreesRequest): Promise<ReapLaneWorktreesResult> {
+  async reapLaneWorktrees(request: ReapLaneWorktreesRequest): Promise<ReapLaneWorktreesReport> {
     if (!this.deps) {
       throw new Error('Not implemented: ReapLaneWorktreesUseCase');
     }
@@ -382,7 +418,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
   private async reap(
     deps: ReapLaneWorktreesDependencies,
     request: ReapLaneWorktreesRequest,
-  ): Promise<ReapLaneWorktreesResult> {
+  ): Promise<ReapLaneWorktreesReport> {
     const dryRun = request.dryRun;
     const forceUnsealed = request.forceUnsealed === true;
     const archiveUncollected = request.archiveUncollected === true;
@@ -495,6 +531,8 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
     const skipped: { readonly runId: string; readonly reason: string }[] = [];
     const journalFailed: ReapWorktreeJournalFailureEntry[] = [];
     let memoSkipped = 0;
+    const overdue: OverdueWorktreeEntry[] = [];
+    const presentPathsByClone = new Map<string, ReadonlySet<string> | null>();
 
     const workOrderCache = new Map<string, unknown>();
     const attemptsCache = new Map<string, unknown>();
@@ -513,6 +551,15 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
       const records: unknown = await withBudget(deps.attemptRepo.listAttemptsByWorkOrder(workOrderId), budget);
       attemptsCache.set(workOrderId, records);
       return records;
+    };
+
+    const noteOverdue = async (run: LaneRunRecord, reason: string): Promise<void> => {
+      const projectId = await overdueProjectOf({
+        deps, run, entriesByRun, findWorkOrder, listAttempts, nowMs: Date.parse(nowIso), budget, presentPathsByClone,
+      });
+      if (projectId !== null) {
+        overdue.push({ runId: run.runId, projectId, reason });
+      }
     };
 
     const maxRemovals = request.maxRemovals ?? Number.POSITIVE_INFINITY;
@@ -535,8 +582,11 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
       lastVisitedRunId = run.runId;
       if (skipRunIds.has(run.runId)) {
         memoSkipped += 1;
+        await noteOverdue(run, 'remembered-refusal');
         continue;
       }
+      const refusedBefore = refused.length;
+      const skippedBefore = skipped.length;
       try {
         const evaluation = await evaluateRunCandidate({
           deps,
@@ -552,6 +602,10 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
           mergedImmediate: archiveUncollected && !forceUnsealed,
         });
         if (evaluation.outcome !== 'candidate') {
+          const verdict = refused[refusedBefore] ?? skipped[skippedBefore];
+          if (verdict !== undefined) {
+            await noteOverdue(run, verdict.reason);
+          }
           continue;
         }
         if (sweepIndex === undefined) {
@@ -591,6 +645,10 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
           listedPathsByClone,
           journalIndex: sweepIndex ?? SweepJournalIndex.perAttempt(),
         });
+        const refusal = refused[refusedBefore];
+        if (refusal !== undefined) {
+          await noteOverdue(run, refusal.reason);
+        }
       } catch {
         // No single run may abort the pass or discard what the others reported.
         refused.push({ runId: run.runId, reason: 'unknown:evaluate-threw' });
@@ -604,6 +662,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
     refused.sort(byRunId);
     skipped.sort(byRunId);
     journalFailed.sort(byRunId);
+    overdue.sort(byRunId);
 
     const nextCursor = stoppedEarly ? (lastVisitedRunId ?? request.cursor ?? null) : null;
     // Present only when the scan stopped early; absent means it reached the end of the run list.
@@ -616,9 +675,86 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
       skipped,
       journalFailed,
       ...(memoSkipped > 0 ? { memoSkipped } : {}),
+      ...(overdue.length > 0 ? { overdue } : {}),
       ...(nextCursor !== null ? { nextCursor } : {}),
     };
   }
+}
+
+/**
+ * The project of a finished run whose folder is still registered `OVERDUE_FOLDER_MS` after the run ended, or null
+ * when the run is not finished, not old enough, has no folder, or any of that cannot be read. Read-only, never
+ * throws: it only reports, so it never changes what a pass removes. A path git lists is proof the folder is
+ * registered whatever else the clone holds, so this does not need `readClonePathListing`'s stricter answer.
+ */
+async function overdueProjectOf(params: {
+  readonly deps: ReapLaneWorktreesDependencies;
+  readonly run: LaneRunRecord;
+  readonly entriesByRun: ReadonlyMap<string, unknown>;
+  readonly findWorkOrder: (workOrderId: string) => Promise<unknown>;
+  readonly listAttempts: (workOrderId: string) => Promise<unknown>;
+  readonly nowMs: number;
+  readonly budget: number;
+  readonly presentPathsByClone: Map<string, ReadonlySet<string> | null>;
+}): Promise<string | null> {
+  const { deps, run, nowMs, budget, presentPathsByClone } = params;
+  try {
+    const listWorktrees = deps.workspace?.listWorktrees;
+    if (listWorktrees === undefined || deps.profileRead === undefined) {
+      return null;
+    }
+    // The shared readers report into these sinks; the run's own verdict is already recorded.
+    const quiet: EvaluateRunCandidateParams = {
+      ...params, heldAttemptIds: new Set(), skipped: [], refused: [], mergedImmediate: false,
+    };
+    const journal = readRunJournalState(quiet);
+    if (journal.kind !== 'ok' || !isTerminalRun(journal.state)) {
+      return null;
+    }
+    const endedMs = lastRunActivityMs(journal.entries);
+    if (endedMs === null || !(nowMs - endedMs >= OVERDUE_FOLDER_MS)) {
+      return null;
+    }
+    const attempts = await readRunAttempts(quiet);
+    const latest = attempts.kind === 'ok' ? attempts.runAttempts[attempts.runAttempts.length - 1] : undefined;
+    const recordedHost = latest === undefined ? null : conductedRunnerOf(latest);
+    const workOrder = readValidWorkOrder(await params.findWorkOrder(run.workOrderId), run.workOrderId);
+    if (latest === undefined || recordedHost === null || workOrder === null) {
+      return null;
+    }
+    const clone = await readCloneForHost(quiet, workOrder, recordedHost);
+    if (clone.kind !== 'ok') {
+      return null;
+    }
+    const key = `${clone.clone.path}\0${recordedHost.hostName ?? ''}`;
+    let present = presentPathsByClone.get(key);
+    if (present === undefined) {
+      present = readPresentPaths(
+        await withBudget(listWorktrees.call(deps.workspace, { repositoryRoot: clone.clone.path, recordedHost }), budget).catch(() => null),
+      );
+      presentPathsByClone.set(key, present);
+    }
+    return present !== null && present.has(normalisePathForCompare(latest.worktreePath)) ? workOrder.projectId : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The registered paths whose folder exists, from a `listWorktrees` answer; null when it is not a readable listing. */
+function readPresentPaths(raw: unknown): ReadonlySet<string> | null {
+  const snap = snapshotPlainDataRecord(raw);
+  const dense = snap === null || snap['outcome'] !== 'listed' ? null : readDenseArray(snap['worktrees'], MAX_LISTED_WORKTREES);
+  if (dense === null || dense.kind !== 'ok') {
+    return null;
+  }
+  const present = new Set<string>();
+  for (const item of dense.items) {
+    const entry = snapshotPlainDataRecord(item);
+    if (entry !== null && isSafeAbsolutePath(entry['path']) && entry['prunable'] === false) {
+      present.add(normalisePathForCompare(entry['path']));
+    }
+  }
+  return present;
 }
 
 /** True when `value` is a plain object (never an array, never null). */
@@ -1107,7 +1243,13 @@ function isLiveAttempt(attempt: AttemptRecord): boolean {
  * collected (attempt-missing); an unsettled attempt not yet ended is live;
  * only when every unsettled attempt has ended is the run uncollected.
  * A run whose every attempt is ended or missing (no other state) passes only
- * once its newest journal entry is at least `ENDED_RUN_IDLE_MS` old. A merged
+ * once its newest journal entry is at least `ENDED_RUN_IDLE_MS` old. A run
+ * that also has a settled attempt passes after `mixedIdleMs`: an attempt left
+ * `ended` when the run was stopped never settles, so waiting for it would last
+ * for ever. Passing decides nothing about the folder: one with an uncommitted
+ * or untracked file is still refused `dirty`, a commit the default branch
+ * lacks is still saved first, and a runner that is not idle still refuses, so
+ * an uncollected edit is kept, never dropped. A merged
  * run (`isMerged`, conductor gc only) skips that wait: with no live attempt it
  * goes on at once, its commits archived and its edits saved before removal.
  */
@@ -1117,6 +1259,7 @@ function attemptSkipReason(
   lastActivityMs: number | null,
   nowMs: number,
   isMerged: boolean,
+  mixedIdleMs: number,
 ): 'attempt-missing' | 'attempt-live' | 'attempt-uncollected' | null {
   if (runAttempts.some(isLiveAttempt)) {
     return missingAttempt ? 'attempt-missing' : 'attempt-live';
@@ -1131,11 +1274,16 @@ function attemptSkipReason(
   }
   const anySettled = runAttempts.some((attempt) => attempt.state !== 'ended');
   const unsettledLabel = anyEnded ? 'attempt-uncollected' : 'attempt-missing';
-  if (anySettled) {
-    return unsettledLabel;
-  }
   const idle = lastActivityMs === null || !Number.isFinite(nowMs) ? null : nowMs - lastActivityMs;
-  return idle === null || idle < ENDED_RUN_IDLE_MS ? unsettledLabel : null;
+  return idle === null || idle < (anySettled ? mixedIdleMs : ENDED_RUN_IDLE_MS) ? unsettledLabel : null;
+}
+
+/**
+ * How long a finished run waits before attempts that never settled, or artifacts that were never collected, stop
+ * keeping a folder with nothing unsaved in it: the grace period, or seven days when the grace-period reap is off.
+ */
+function unsettledIdleMs(deps: ReapLaneWorktreesDependencies): number {
+  return deps.graceReap === undefined ? ENDED_RUN_IDLE_MS : (deps.graceReap.graceMs ?? DEFAULT_GRACE_REAP_MS);
 }
 
 /** The project clone for the recorded host, or a skip, refusal or not-configured. */
@@ -1198,6 +1346,7 @@ async function evaluateRunCandidate(
     lastRunActivityMs(journal.entries),
     params.nowMs,
     isMerged,
+    unsettledIdleMs(params.deps),
   );
   if (attemptReason === 'attempt-live' || (attemptReason === 'attempt-missing' && runAttempts.some(isLiveAttempt))) {
     return skipRun(params, run, attemptReason);
@@ -1718,11 +1867,13 @@ function inspectRefusalReason(runId: string, facts: ValidatedRemovalFacts, allow
     facts.head === null ||
     facts.inProgressOperations.length > 0 ||
     facts.lastActivity.unknown ||
-    facts.lastActivity.iso === null
+    facts.lastActivity.iso === null ||
+    facts.processInside === true
   ) {
     return 'busy';
   }
-  return null;
+  // Only a definite "no process inside" goes on.
+  return facts.processInside === false ? null : 'unknown:process-probe';
 }
 
 /** Reads the facts under the caller's hold (an unreadable read is unknown); null when an outcome was reported. */
@@ -1930,18 +2081,20 @@ async function graceReapStep(
         write: !dryRun,
         recordedHost,
       }),
-      budget,
+      deps.storeCallTimeoutMs ?? DEFAULT_BUNDLE_CALL_TIMEOUT_MS,
     );
-  } catch {
-    return refuse('bundle-failed');
+  } catch (error) {
+    return refuse(error instanceof StoreCallTimeoutError ? 'bundle-failed:timeout' : 'bundle-failed');
   }
   const answer = snapshotPlainDataRecord(rawBundle);
   const path = answer?.['path'];
   if (answer?.['outcome'] !== 'bundled' || typeof path !== 'string' || !isSafeAbsolutePath(path)) {
+    const reason = answer?.['reason'];
+    const code = typeof reason === 'string' && BUNDLE_REASON_CODES.has(reason) ? `:${reason}` : '';
     if (answer?.['outcome'] === 'refused') {
-      return refuse(answer['reason'] === 'bundle-dir-unsafe' ? 'bundle-dir-unsafe' : 'bundle-refused');
+      return refuse(reason === 'bundle-dir-unsafe' ? 'bundle-dir-unsafe' : `bundle-refused${code}`);
     }
-    return refuse('bundle-failed');
+    return refuse(`bundle-failed${code}`);
   }
   return `; bundled ${path}`;
 }
@@ -2058,12 +2211,15 @@ async function resolveRemovalManifest(
 ): Promise<RemovalManifestResolution | null> {
   const { latestAttempt, forceUnsealed, archiveUncollected, refused, run } = params;
   if (coords.kind !== 'sealed') {
-    // Owner decision 2026-12-11: conductor gc only, and only once this very run wrote a refs/archive/ ref.
-    // A merged run whose head needed no archive (published or patch-equivalent) has nothing to protect either.
+    // Conductor gc only: the head was archived or bundled in this very pass (owner decision 2026-12-11).
+    // A head that needed no archive (published or patch-equivalent) has nothing to protect either: at once for a
+    // merged run, after the same wait as an unpublished one for a stopped run.
+    const endedLongAgo =
+      params.terminalSinceMs !== null && Date.parse(params.nowIso) - params.terminalSinceMs >= unsettledIdleMs(params.deps);
     if (
       !forceUnsealed &&
       archiveUncollected &&
-      (archiveNote.startsWith('; archived refs/archive/') || archiveNote.startsWith('; bundled /') || (params.isMerged && archiveNote === ''))
+      (archiveNote.startsWith('; archived refs/archive/') || archiveNote.startsWith('; bundled /') || ((params.isMerged || endedLongAgo) && archiveNote === ''))
     ) {
       return { manifest: { kind: 'force-unsealed', attemptId: latestAttempt.id, approvalReference: 'archive-ref' } };
     }
@@ -2190,6 +2346,8 @@ type ValidatedRemovalFacts = {
   readonly status: { readonly tracked: number; readonly untracked: number; readonly unmerged: number };
   readonly locked: boolean;
   readonly inProgressOperations: readonly unknown[];
+  /** Whether a live process has its working directory inside; null when that could not be told or was not answered. */
+  readonly processInside: boolean | null;
   readonly lastActivity: { readonly iso: string | null; readonly unknown: boolean };
 };
 
@@ -2290,6 +2448,7 @@ function readInspectResult(raw: unknown): InspectRead {
         status: { tracked, untracked, unmerged },
         locked,
         inProgressOperations: operations.items,
+        processInside: typeof facts['processInside'] === 'boolean' ? facts['processInside'] : null,
         lastActivity: { iso: iso as string | null, unknown },
       },
     };

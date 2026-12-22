@@ -3058,3 +3058,294 @@ describe('free seats and the first pass (CB17)', () => {
     expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
   });
 });
+
+describe('the conductor draws the seat plan from the installation (SEATDRAW-1)', () => {
+  const seat = (id: string, model: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    tool: 'opencode',
+    model,
+    costClass: 'paid',
+    ...extra,
+  });
+  const catalogOf = (catalog: unknown) => ({
+    readSeatCatalog: () => ({ outcome: 'ok' as const, catalog: catalog as never }),
+  });
+  const weighted = catalogOf({
+    seats: [seat('seat-a', 'minimax-m3.1-flash'), seat('seat-b', 'glm-5.1'), seat('seat-rev-c', 'deepseek-v4')],
+    chains: {
+      implementer: [
+        { seatId: 'seat-a', weight: 3, priority: 0 },
+        { seatId: 'seat-b', weight: 1, priority: 0 },
+      ],
+      reviewer: [{ seatId: 'seat-rev-c' }],
+    },
+  });
+  const noPlanBrief = (workOrderId: string) => briefFixture({ workOrderId, seatPlan: undefined });
+
+  async function drawnFirstSeat(
+    seatCatalog: StartLaneRunDependencies['seatCatalog'],
+    workOrderId: string,
+    tier: 1 | 2 = 2,
+  ) {
+    const harness = makeHarness({ seatCatalog, workOrder: storedWorkOrder({ id: workOrderId }) });
+    const result = await harness.useCase.startLaneRun(requestFixture({ tier, brief: noPlanBrief(workOrderId) }));
+    return { harness, result, model: harness.briefCalls[0]?.modelAssignment.model };
+  }
+
+  it('honours the weights over many seeds', async () => {
+    let seatA = 0;
+    const total = 300;
+    for (let index = 0; index < total; index += 1) {
+      const drawn = await drawnFirstSeat(weighted, 'wo-draw-' + String(index));
+      expect(JSON.stringify(drawn.result)).toContain('started');
+      seatA += drawn.model === 'minimax-m3.1-flash' ? 1 : 0;
+    }
+    expect(seatA / total).toBeGreaterThan(0.65);
+    expect(seatA / total).toBeLessThan(0.85);
+  }, 120_000);
+
+  it('draws the same seat for the same work order, and freezes the drawn plan in the brief', async () => {
+    const first = await drawnFirstSeat(weighted, 'wo-same-seed');
+    const second = await drawnFirstSeat(weighted, 'wo-same-seed');
+    expect(second.model).toBe(first.model);
+    expect(first.harness.briefCalls[0]?.seatPlan?.['first-pass']).toHaveLength(2);
+  });
+
+  it('never draws an inactive seat', async () => {
+    const offA = catalogOf({
+      seats: [seat('seat-a', 'minimax-m3.1-flash', { state: 'inactive' }), seat('seat-b', 'glm-5.1'), seat('seat-rev-c', 'deepseek-v4')],
+      chains: { implementer: [{ seatId: 'seat-a' }, { seatId: 'seat-b' }], reviewer: [{ seatId: 'seat-rev-c' }] },
+    });
+    for (let index = 0; index < 40; index += 1) {
+      expect((await drawnFirstSeat(offA, 'wo-off-' + String(index))).model).toBe('glm-5.1');
+    }
+  });
+
+  it('pins a Tier 2 start to the first drawn seat of the plan', async () => {
+    const drawn = await drawnFirstSeat(weighted, 'wo-pin', 2);
+    const plan = drawn.harness.briefCalls[0]?.seatPlan;
+    expect(drawn.model).toBe(plan?.['first-pass'][0]?.model);
+  });
+
+  it('leaves a brief that carries its own plan exactly as it was', async () => {
+    const own = catalogOf({
+      seats: [seat('fp-1', 'model-example-1'), seat('fx-1', 'model-example-1'), seat('seat-b', 'glm-5.1')],
+      chains: { implementer: [{ seatId: 'seat-b' }] },
+    });
+    const harness = makeHarness({ seatCatalog: own });
+    const result = await harness.useCase.startLaneRun(requestFixture({ brief: briefFixture({ modelAssignment: { ...briefFixture().modelAssignment, variant: 'default' } }) }));
+    expect(result.outcome).toBe('started');
+    expect(harness.briefCalls[0]?.seatPlan).toEqual(SEAT_PLAN);
+  });
+
+  it('refuses with the typed no-seat-plan refusal when the installation has no usable seat, never a throw', async () => {
+    const none = catalogOf({ seats: [seat('seat-a', 'minimax-m3.1-flash', { state: 'inactive' })], chains: { implementer: [{ seatId: 'seat-a' }] } });
+    const throwing = { readSeatCatalog: () => { throw new Error('boom'); } };
+    const unknown = { readSeatCatalog: () => ({ outcome: 'unknown' as const, reason: 'x' }) };
+    for (const catalog of [none, throwing, unknown, catalogOf('not an object')]) {
+      const drawn = await drawnFirstSeat(catalog, 'wo-none');
+      expect(drawn.result).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+      expect(drawn.harness.capacityCalls).toHaveLength(0);
+    }
+  });
+
+  it('a retry after a catalogue change keeps the seat the first start drew and its stored plan', async () => {
+    let current: StartLaneRunDependencies['seatCatalog'] = weighted;
+    const live = { readSeatCatalog: () => current!.readSeatCatalog() };
+    const harness = makeHarness({ seatCatalog: live, workOrder: storedWorkOrder({ id: 'wo-retry' }) });
+    harness.failNextRunCreate();
+    const request = requestFixture({ brief: noPlanBrief('wo-retry') });
+    await harness.useCase.startLaneRun(request);
+    const firstModel = harness.briefCalls[0]?.modelAssignment.model;
+    const firstPlan = harness.briefCalls[0]?.seatPlan;
+    expect(firstModel).toBeDefined();
+    // The installation now offers only the other seat; a redraw would pick it.
+    const other = firstModel === 'glm-5.1' ? 'minimax-m3.1-flash' : 'glm-5.1';
+    current = catalogOf({
+      seats: [seat('seat-x', other), seat('seat-rev-c', 'deepseek-v4')],
+      chains: { implementer: [{ seatId: 'seat-x' }], reviewer: [{ seatId: 'seat-rev-c' }] },
+    });
+    const retried = await harness.useCase.startLaneRun(request);
+    expect(JSON.stringify(retried)).toContain('started');
+    const last = harness.briefCalls[harness.briefCalls.length - 1];
+    expect(last?.modelAssignment.model).toBe(firstModel);
+    expect(last?.seatPlan).toEqual(firstPlan);
+  });
+
+  /** A start that saved its attempt and then stopped before the run record; the harness offers `later` from then on. */
+  async function stoppedAfterAttempt(brief: PrepareBriefPackageRequest, tier: 1 | 2 = 2) {
+    let current: StartLaneRunDependencies['seatCatalog'] = weighted;
+    const reads = { count: 0 };
+    const live = {
+      readSeatCatalog: () => {
+        reads.count += 1;
+        return current!.readSeatCatalog();
+      },
+    };
+    const harness = makeHarness({ seatCatalog: live, workOrder: storedWorkOrder({ id: brief.workOrderId }) });
+    harness.failNextRunCreate();
+    const request = requestFixture({ tier, brief });
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'incomplete', step: 'run' });
+    current = catalogOf({
+      seats: [seat('seat-x', 'qwen-4'), seat('seat-a', 'minimax-m3.1-flash'), seat('seat-rev-c', 'deepseek-v4')],
+      chains: { implementer: [{ seatId: 'seat-x' }], reviewer: [{ seatId: 'seat-rev-c' }] },
+    });
+    const saved = await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID);
+    return { harness, request, saved: saved!, reads };
+  }
+  const planOfOneSeat = (id: string, model: string) => ({
+    version: 1 as const,
+    'first-pass': [{ id, model, tool: 'opencode' }],
+    fix: [{ id, model, tool: 'opencode' }],
+    review: [],
+  });
+
+  it('a retry whose brief names another catalogue-valid plan is refused and leaves the saved attempt alone', async () => {
+    const { harness, request, saved } = await stoppedAfterAttempt(noPlanBrief('wo-other-plan'));
+    const briefs = harness.briefCalls.length;
+    const other = briefFixture({
+      workOrderId: 'wo-other-plan',
+      seatPlan: planOfOneSeat('seat-a', 'minimax-m3.1-flash'),
+      modelAssignment: { ...briefFixture().modelAssignment, model: 'minimax-m3.1-flash' },
+    });
+    expect(await harness.useCase.startLaneRun({ ...request, brief: other })).toEqual({
+      outcome: 'refused',
+      reason: 'no-seat-plan',
+      detail: 'the brief names another seat plan than the saved attempt',
+    });
+    expect(harness.briefCalls).toHaveLength(briefs);
+    expect(await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID)).toEqual(saved);
+    // The saved plan itself, named or not, still continues the start.
+    const named = { ...request, brief: { ...request.brief, seatPlan: saved.seatPlan! } };
+    expect(await harness.useCase.startLaneRun(named)).toMatchObject({ outcome: 'started' });
+  });
+
+  it('a failed read of the saved attempt refuses before any draw or write, and the same ids then continue', async () => {
+    const { harness, request, saved, reads } = await stoppedAfterAttempt(noPlanBrief('wo-unreadable'));
+    const before = { steps: [...harness.stepLog], reads: reads.count };
+    const find = vi.spyOn(harness.attemptRepoStore, 'findAttemptById').mockRejectedValueOnce(new Error('example read failure'));
+    expect(await harness.useCase.startLaneRun(request)).toEqual({ outcome: 'refused', reason: 'attempt-unreadable' });
+    expect(harness.stepLog).toEqual(before.steps);
+    expect(reads.count).toBe(before.reads);
+    find.mockRestore();
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'started' });
+    expect(harness.briefCalls.at(-1)?.seatPlan).toEqual(saved.seatPlan);
+  });
+
+  const NO_PLAN = 'the saved attempt has no seat plan; abandon this start and start again with new ids';
+  const NO_SEAT = 'the saved attempt names no seat of its plan; abandon this start and start again with new ids';
+  it.each([
+    ['a null plan', { seatPlan: null }, { reason: 'no-seat-plan', detail: NO_PLAN }],
+    ['an absent plan', { seatPlan: undefined }, { reason: 'no-seat-plan', detail: NO_PLAN }],
+    ['a value that is no plan', { seatPlan: { version: 9 } }, { reason: 'attempt-unreadable' }],
+    ['no selection', { seatSelection: null }, { reason: 'no-seat-plan', detail: NO_SEAT }],
+    ['a selection of a seat outside its plan', { seatSelection: { role: 'first-pass', seatIndex: 0, seatId: 'seat-gone', model: 'm', tool: 'opencode', variant: null, agent: null } }, { reason: 'no-seat-plan', detail: NO_SEAT }],
+  ] as const)('a saved attempt with %s is refused with no reserve and no write, with or without a plan in the brief', async (_name, change, refusal) => {
+    const { harness, request, saved, reads } = await stoppedAfterAttempt(noPlanBrief('wo-planless'));
+    vi.spyOn(harness.attemptRepoStore, 'findAttemptById').mockResolvedValue({ ...saved, ...change } as unknown as AttemptRecord);
+    const before = { steps: harness.stepLog.length, reads: reads.count };
+    const named = { ...request, brief: { ...request.brief, seatPlan: saved.seatPlan!, modelAssignment: harness.briefCalls[0]!.modelAssignment } };
+    for (const retry of [request, named]) {
+      expect(await harness.useCase.startLaneRun(retry)).toEqual({ outcome: 'refused', ...refusal });
+    }
+    expect(harness.stepLog).toHaveLength(before.steps);
+    expect(reads.count).toBe(before.reads);
+  });
+
+  it('a saved attempt without a plan is replaced by abandoning it and starting with new ids', async () => {
+    const { harness, request, saved } = await stoppedAfterAttempt(noPlanBrief('wo-replace'));
+    await harness.attemptRepoStore.saveAttempt({ ...saved, revision: (saved.revision ?? 0) + 1, seatPlan: null });
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'refused', reason: 'no-seat-plan' });
+    const { runId, attemptId } = request;
+    expect(await harness.useCase.abandonStart({ runId, attemptId, nowIso: LATER })).toEqual({ outcome: 'abandoned', capacity: 'released', attemptCancelled: true });
+    const next = { ...request, runId: 'run-01JB0000000000000000000001', attemptId: 'attempt-example-2', nowIso: LATER };
+    expect(await harness.useCase.startLaneRun(next)).toMatchObject({ outcome: 'started', attemptId: 'attempt-example-2' });
+  });
+
+  it('a retry reads the saved attempt once, and a record changed meanwhile is never started', async () => {
+    const steady = await stoppedAfterAttempt(noPlanBrief('wo-one-read'));
+    const find = vi.spyOn(steady.harness.attemptRepoStore, 'findAttemptById');
+    expect(await steady.harness.useCase.startLaneRun(steady.request)).toMatchObject({ outcome: 'started' });
+    expect(find).toHaveBeenCalledTimes(1);
+
+    const { harness, request, saved } = await stoppedAfterAttempt(noPlanBrief('wo-changed'));
+    const read = harness.attemptRepoStore.findAttemptById.bind(harness.attemptRepoStore);
+    vi.spyOn(harness.attemptRepoStore, 'findAttemptById').mockImplementationOnce(async (id) => {
+      const snapshot = await read(id);
+      await harness.attemptRepoStore.saveAttempt({ ...saved, revision: (saved.revision ?? 0) + 1, state: 'cancelled' });
+      return snapshot;
+    });
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'incomplete', step: 'attempt', reason: 'attempt-save-failed' });
+    expect(await harness.runRepoStore.get(RUN_ID)).toBeNull();
+  });
+
+  it('an unreadable attempt is the typed refusal after completion and on abandon too, with nothing released', async () => {
+    const { harness, request } = await stoppedAfterAttempt(noPlanBrief('wo-unreadable-2'));
+    const { runId, attemptId } = request;
+    const fail = () => vi.spyOn(harness.attemptRepoStore, 'findAttemptById').mockRejectedValueOnce(new Error('example read failure'));
+    const refused = { outcome: 'refused', reason: 'attempt-unreadable' };
+    fail();
+    expect(await harness.useCase.abandonStart({ runId, attemptId, nowIso: LATER })).toEqual(refused);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'started' });
+    fail();
+    expect(await harness.useCase.startLaneRun(request)).toEqual(refused);
+  });
+
+  it('reads neither the saved attempt nor the catalogue while halted', async () => {
+    const readSeatCatalog = vi.fn(weighted.readSeatCatalog);
+    const halt = { read: async () => { throw new Error('example halt read failure'); } } as unknown as ConductorHaltPort;
+    const harness = makeHarness({ halt, seatCatalog: { readSeatCatalog }, workOrder: storedWorkOrder({ id: 'wo-halted' }) });
+    const find = vi.spyOn(harness.attemptRepoStore, 'findAttemptById');
+    expect(await harness.useCase.startLaneRun(requestFixture({ brief: noPlanBrief('wo-halted') }))).toEqual({ outcome: 'refused', reason: 'halted' });
+    expect(find).not.toHaveBeenCalled();
+    expect(readSeatCatalog).not.toHaveBeenCalled();
+  });
+
+  it('a start that stopped before its attempt was saved draws anew, and brief, attempt and reservation agree', async () => {
+    let current: StartLaneRunDependencies['seatCatalog'] = weighted;
+    const harness = makeHarness({ seatCatalog: { readSeatCatalog: () => current!.readSeatCatalog() }, workOrder: storedWorkOrder({ id: 'wo-early' }) });
+    harness.failNextAttemptSave();
+    const request = requestFixture({ brief: noPlanBrief('wo-early') });
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'incomplete', step: 'attempt' });
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(true);
+    // The installation now offers a seat of the other tool: the slot held for the first tool does not fit it.
+    current = catalogOf({
+      seats: [seat('seat-agy', 'qwen-4', { tool: 'agy' }), seat('seat-rev-c', 'deepseek-v4')],
+      chains: { implementer: [{ seatId: 'seat-agy' }], reviewer: [{ seatId: 'seat-rev-c' }] },
+    });
+    harness.setCapacityAnswer({ outcome: 'reserved', hostName: HOST_NAME, hostKind: 'agy', worktreePath: WORKTREE_PATH, transport: 'local', sshAlias: null, port: null });
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'started' });
+    expect(harness.capacityCalls.map((call) => call.seatTool)).toEqual(['opencode', 'agy']);
+    const attempt = await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID);
+    expect(attempt?.seatSelection?.seatId).toBe('seat-agy');
+    expect(attempt?.runner?.kind).toBe('agy');
+    expect(harness.briefCalls.at(-1)?.modelAssignment).toMatchObject({ model: 'qwen-4', seatTool: 'agy' });
+    expect(harness.briefCalls.at(-1)?.seatPlan).toEqual(attempt?.seatPlan);
+    const held = (await harness.executionJournal.listActiveReservations()).filter((entry) => entry.attemptId === ATTEMPT_ID && entry.held);
+    expect(held.map((entry) => entry.hostKind)).toEqual(['agy']);
+  });
+
+  it('a resume of a completed start draws nothing: the same ids answer started and the saved plan stands', async () => {
+    const { harness, request, saved, reads } = await stoppedAfterAttempt(noPlanBrief('wo-resume'));
+    expect(await harness.useCase.startLaneRun(request)).toMatchObject({ outcome: 'started' });
+    const before = { steps: harness.stepLog.length, reads: reads.count };
+    expect(await harness.useCase.startLaneRun({ ...request, nowIso: LATER })).toMatchObject({ outcome: 'started' });
+    expect(harness.stepLog).toHaveLength(before.steps);
+    expect(reads.count).toBe(before.reads);
+    const attempt = await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID);
+    expect(attempt?.seatPlan).toEqual(saved.seatPlan);
+    expect(attempt?.seatSelection).toEqual(saved.seatSelection);
+  });
+
+  it('keeps the family rule on the drawn plan: a reviewer sharing the implementer family is refused', async () => {
+    const shared = catalogOf({
+      seats: [seat('seat-a', 'minimax-m3.1-flash'), seat('seat-rev-a', 'minimax-m3-pro')],
+      chains: { implementer: [{ seatId: 'seat-a' }], reviewer: [{ seatId: 'seat-rev-a' }] },
+    });
+    const drawn = await drawnFirstSeat(shared, 'wo-family');
+    expect(drawn.result).toMatchObject({ outcome: 'incomplete', step: 'brief' });
+    expect(JSON.stringify(drawn.result)).toContain('shares a model family');
+    expect(drawn.harness.worktreeCalls).toHaveLength(0);
+  });
+});

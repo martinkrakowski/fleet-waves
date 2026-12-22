@@ -251,6 +251,7 @@ export function handleSubmitRunnerJob(rawBody: unknown, deps: RunnerJobDeps = {}
         return refuse(400);
       case "duplicate":
       case "stale-epoch":
+      case "cancelled":
         return refuse(409);
       case "queue-full":
         return refuse(429);
