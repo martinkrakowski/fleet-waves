@@ -176,8 +176,7 @@ function readEnvelope(raw: unknown): EnvelopeRead {
   const parksWithoutItem = result.parksWithoutItem;
   if (
     parksWithoutItem !== null &&
-    (typeof parksWithoutItem !== "number" ||
-      !Number.isFinite(parksWithoutItem))
+    !isNonNegativeSafeInteger(parksWithoutItem)
   ) {
     return shapeError();
   }
@@ -187,7 +186,9 @@ function readEnvelope(raw: unknown): EnvelopeRead {
       schemaVersion: 1,
       readAtIso: result.readAtIso,
       sources,
-      complete: result.complete,
+      complete:
+        result.complete &&
+        sources.every((source) => source.status === "read"),
       counts,
       parksWithoutItem,
       entries: entries as readonly OwnerTodoEntry[],

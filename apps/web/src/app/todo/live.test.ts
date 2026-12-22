@@ -587,6 +587,42 @@ describe("loadTodoData", () => {
     }
   });
 
+  it("rejects negative, fractional or unsafe parksWithoutItem values with the error view", async () => {
+    for (const parksWithoutItem of [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+    ]) {
+      const envelope = mutatedEnvelope((_raw, result) => {
+        result.entries = [];
+        result.complete = true;
+        result.parksWithoutItem = parksWithoutItem;
+        result.counts = { total: 0, gating: 0, yours: 0, clearsItself: 0 };
+      });
+      expectError(await loadEnvelope(envelope));
+    }
+  });
+
+  it("returns listed with the unread notice when complete is true but a source is not-read and entries are empty", async () => {
+    for (const parksWithoutItem of [0, null]) {
+      const envelope = mutatedEnvelope((_raw, result, _counts, source) => {
+        result.entries = [];
+        result.complete = true;
+        result.parksWithoutItem = parksWithoutItem;
+        result.counts = { total: 0, gating: 0, yours: 0, clearsItself: 0 };
+        source.status = "not-read";
+      });
+      const data = await loadEnvelope(envelope);
+
+      expect(data.view).toBe("listed");
+      if (data.view !== "listed") return;
+      expect(data.list.complete).toBe(false);
+      expect(todoUnreadSources(data.list)).toEqual(["owner-items"]);
+    }
+  });
+
   it("returns listed when entries are empty and parksWithoutItem is 1", async () => {
     const envelope = mutatedEnvelope((_raw, result) => {
       result.entries = [];
