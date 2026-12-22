@@ -300,6 +300,20 @@ class FakeReceipts {
 }
 
 class FakeDispositions {
+  sending = false;
+
+  async exclusiveSender<T>(send: () => Promise<T>): Promise<{ outcome: 'ran'; value: T } | { outcome: 'busy' }> {
+    if (this.sending) {
+      return { outcome: 'busy' };
+    }
+    this.sending = true;
+    try {
+      return { outcome: 'ran', value: await send() };
+    } finally {
+      this.sending = false;
+    }
+  }
+
   writeCalls = 0;
   /** Scripted results for the next write calls; a throw when unset and `throwMode` says so. */
   writeScript: Array<TelemetryDispositionWriteResult | 'throw'> = [];

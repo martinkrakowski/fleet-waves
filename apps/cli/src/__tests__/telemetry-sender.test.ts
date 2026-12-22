@@ -178,6 +178,14 @@ describe('who sends the spans of a one-pass driver', () => {
     expect(received).toHaveLength(1);
   });
 
+  it('two exports at the same time send every span once, and the second says why it sent nothing', async () => {
+    const results = await Promise.all([exportCli(['--last', '60']), exportCli(['--last', '60'], compose())]);
+    expect(results.map((result) => result.code).sort()).toEqual([0, 1]);
+    const busy = results.find((result) => result.code === 1)!;
+    expect(JSON.parse(busy.out)).toMatchObject({ outcome: 'refused', reason: 'sender-busy' });
+    expect(received).toHaveLength(1);
+  });
+
   it('export --last leaves out a run whose last entry is older than the window', async () => {
     const result = await exportCli(['--last', '29']);
     expect(JSON.parse(result.out)).toMatchObject({ outcome: 'nothing-selected' });

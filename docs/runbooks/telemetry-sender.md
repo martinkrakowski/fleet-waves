@@ -26,8 +26,6 @@ driver's own exporter out; without it nothing changes.
    EnvironmentFile=%h/.config/fleet-v2/installation.env
    EnvironmentFile=%h/.config/fleet-v2/telemetry.env
    ExecStart=/usr/bin/env node CURRENT/apps/cli/dist/bin.js --state-dir STATE telemetry export --last 120 --deadline 120
-   # exit 1 = spans are still pending; the next run sends them
-   SuccessExitStatus=1
    Nice=15
    TimeoutStartSec=300
    ```
@@ -53,5 +51,19 @@ driver's own exporter out; without it nothing changes.
 
 Undo: remove the variable, then `systemctl --user disable --now fleet-v2-telemetry.timer`.
 
-If both senders run for a while nothing breaks: a span that is already final is never sent again, and a sender that finds
-another one finished a span in between sends nothing and tries again on its next run.
+## A failed run
+
+The command prints one JSON line and exits 1, which fails the unit, when spans are still pending, when spans were rejected,
+when telemetry is not configured, or when the export was refused (`reason`). The timer starts the next run all the same.
+`journalctl --user -u fleet-v2-telemetry.service` holds the line.
+
+## Two senders
+
+Only one export sends at a time, whatever starts it: the timer, a command by hand, or the driver's own exporter. Each takes
+`telemetry-dispositions.json.sender` in the state directory from its first read to its last write. One that finds it
+held sends nothing and reports `sender-busy`; it never waits, so it never delays the driver. This can happen between steps 3
+and 4, while the driver still has its exporter; the next run sends the spans. The next sender takes over the file of one that
+died. If `sender-busy` stays while no sender runs, delete that file.
+
+A span is sent twice only when a sender dies, or loses the answer, after the collector took the spans. The span id is the
+same both times, and Phoenix keeps the first and ignores the second.
