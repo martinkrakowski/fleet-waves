@@ -1,10 +1,11 @@
 // Adapter scaffold — implemented for lane KF-15b.
 /**
  * OpencodeApiUsageAdapter implements UsagePort by running the reviewed
- * `ocm-run --usage <session-id>` subprocess, which reaches the opencode
+ * `ocm-run --usage <session-id> --all-messages` subprocess, which reaches the opencode
  * server's HTTP API the way a dispatch reaches it (the dial port, the ssh
  * forward and the auth file `bin/ocm-run` already handles) and prints the
- * session body and the message list as one JSON line each. The adapter maps
+ * session body and then every page of assistant messages, newest first, as one
+ * JSON line each, ending with an empty page when all were read. The adapter maps
  * a clean exit with a parseable first line to `read`; anything else — a
  * non-zero exit, an unparseable line, a subprocess error or a timeout — is
  * `unavailable` with the reason built from the exit code and the first
@@ -122,21 +123,43 @@ function parseSessionLine(stdout: string): Record<string, unknown> | null {
   return null;
 }
 
-/** The count of assistant messages in the second stdout line, when it is readable; null otherwise. */
-function stepsFrom(stdout: string): number | null {
-  const lines = stdout.split('\n').map((line) => line.trim()).filter((line) => line !== '');
-  if (lines.length < 2) {
+/** One message page line's entries; null when the line is not a page. */
+function parsePage(line: string): readonly unknown[] | null {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    return isPlainRecord(parsed) && Array.isArray(parsed.data) ? parsed.data : null;
+  } catch {
     return null;
   }
-  try {
-    const parsed: unknown = JSON.parse(lines[1]);
-    if (isPlainRecord(parsed) && Array.isArray(parsed.data)) {
-      return parsed.data.filter((entry) => isPlainRecord(entry) && entry.type === 'assistant').length;
-    }
-  } catch {
-    // An unparseable line 2 leaves steps null; the read is still a read.
+}
+
+/** An assistant entry's header (flat, or under `info`); null for any other entry. */
+function assistantOf(entry: unknown): Record<string, unknown> | null {
+  if (!isPlainRecord(entry)) return null;
+  const info = isPlainRecord(entry.info) ? entry.info : entry;
+  return info.role === 'assistant' || info.type === 'assistant' || entry.type === 'assistant' ? info : null;
+}
+
+/**
+ * What the message pages (every stdout line after the first) say. `steps` is the count of assistant
+ * messages, and only when the last page is empty: without that marker the walk stopped early, and a
+ * partial count would read as a true one. `last` is the newest assistant message, the first one of
+ * the first page, which no later page can change.
+ */
+function readMessages(stdout: string): { steps: number | null; last: Record<string, unknown> | null } {
+  const lines = stdout.split('\n').map((line) => line.trim()).filter((line) => line !== '').slice(1);
+  let steps = 0;
+  let last: Record<string, unknown> | null = null;
+  let complete = false;
+  for (const [index, line] of lines.entries()) {
+    const page = parsePage(line);
+    if (page === null) return { steps: null, last };
+    const found = page.map(assistantOf).filter((info) => info !== null);
+    if (index === 0) last = found[0] ?? null;
+    steps += found.length;
+    complete = page.length === 0;
   }
-  return null;
+  return { steps: complete ? steps : null, last };
 }
 
 /** The numeric status of an opencode error object (`data.statusCode`, `statusCode` or `status`), 100 to 599, else null. */
@@ -152,43 +175,23 @@ function statusOf(error: Record<string, unknown>): number | null {
 
 /**
  * CB34: why the session ended, as closed vocabularies only. The session body's `error`, else the
- * last assistant message's `error` (flat or under `info`), gives an error class from its NAME and
- * numeric status; the last assistant message's `finish` gives a finish reason. No message text,
+ * last assistant message's `error`, gives an error class from its identifier (`name`, or `type` as
+ * opencode 2.x sends it) and numeric status; the last assistant message's `finish` gives a finish reason. No message text,
  * message part or prompt text is read into the result, so none can be stored.
  */
 function terminalFieldsFrom(
   data: Record<string, unknown>,
-  stdout: string,
+  last: Record<string, unknown> | null,
 ): Partial<Pick<AttemptUsageRecord, 'terminalErrorClass' | 'finishReason' | 'terminalStatusCode'>> {
-  let error: Record<string, unknown> | null = isPlainRecord(data.error) ? data.error : null;
-  let finish: unknown = null;
-  const lines = stdout.split('\n').map((line) => line.trim()).filter((line) => line !== '');
-  if (lines.length >= 2) {
-    try {
-      const parsed: unknown = JSON.parse(lines[1]!);
-      const list = isPlainRecord(parsed) ? parsed.data : parsed;
-      if (Array.isArray(list)) {
-        for (let i = list.length - 1; i >= 0; i -= 1) {
-          const entry: unknown = list[i];
-          if (!isPlainRecord(entry)) continue;
-          const info = isPlainRecord(entry.info) ? entry.info : entry;
-          if (info.role !== 'assistant' && info.type !== 'assistant' && entry.type !== 'assistant') continue;
-          if (error === null && isPlainRecord(info.error)) error = info.error;
-          finish = info.finish;
-          break;
-        }
-      }
-    } catch {
-      // An unreadable message list leaves the fields absent.
-    }
-  }
+  const lastError = isPlainRecord(last?.error) ? last.error : null;
+  const error = isPlainRecord(data.error) ? data.error : lastError;
   const out: { -readonly [K in keyof AttemptUsageRecord]?: AttemptUsageRecord[K] } = {};
   if (error !== null) {
     const status = statusOf(error);
-    out.terminalErrorClass = classifyTerminalError(error.name, status);
+    out.terminalErrorClass = classifyTerminalError(error.name ?? error.type, status);
     if (status !== null) out.terminalStatusCode = status;
   }
-  const reason = classifyFinishReason(finish);
+  const reason = classifyFinishReason(last?.finish);
   if (reason !== null) out.finishReason = reason;
   return out;
 }
@@ -230,7 +233,7 @@ export class OpencodeApiUsageAdapter implements UsagePort {
     try {
       result = await (this.options.run ?? runViaExecFile)(
         this.options.ocmRunBin ?? defaultOcmRunPath(),
-        ['--usage', attempt.sessionId],
+        ['--usage', attempt.sessionId, '--all-messages'],
         env,
         envOptions,
         { timeoutMs: this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS },
@@ -270,6 +273,7 @@ export class OpencodeApiUsageAdapter implements UsagePort {
     attempt: AttemptRecord,
     stdout: string,
   ): AttemptUsageRecord {
+    const messages = readMessages(stdout);
     const time = isPlainRecord(data.time) ? data.time : {};
     const created = numberOrNull(time.created);
     const updated = numberOrNull(time.updated);
@@ -285,7 +289,7 @@ export class OpencodeApiUsageAdapter implements UsagePort {
       source: 'opencode-api',
       readAtIso: this.now().toISOString(),
       sessionId: attempt.sessionId,
-      steps: stepsFrom(stdout),
+      steps: messages.steps,
       wallSeconds,
       runnerMinutes: runnerMinutesOf(wallSeconds),
       tokensInput: numberOrNull(tokens.input),
@@ -297,7 +301,7 @@ export class OpencodeApiUsageAdapter implements UsagePort {
       model: modelOf(data),
       agent: stringOrNull(data.agent),
       reason: null,
-      ...terminalFieldsFrom(data, stdout),
+      ...terminalFieldsFrom(data, messages.last),
     };
   }
 

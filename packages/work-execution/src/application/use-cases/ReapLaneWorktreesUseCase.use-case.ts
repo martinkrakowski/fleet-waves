@@ -111,8 +111,11 @@ export interface ReapLaneWorktreesDependencies {
    * rule is off and such a run keeps being refused `unpublished-work-recent`.
    */
   readonly graceReap?: GraceReapConfig;
-  /** Present: a stopped run's full state is archived and proven before its worktree is removed; absent: as without one. */
-  readonly laneArchive?: LaneArchivePort;
+  /**
+   * Archives and proves a stopped run's full state before its worktree is removed. Null is the installation's explicit
+   * "no lane archive"; left out by mistake, a stopped run's worktree is kept as `not-configured`.
+   */
+  readonly laneArchive: LaneArchivePort | null;
   /** The open-PR check the grace reap requires: absent refuses the grace reap `not-configured`. */
   readonly forgeRead?: Pick<ForgeReadPort, 'listOpenPullRequestHeads'>;
   /** C2': the deadline of one outbound store/journal/workspace call. Default 15 s. */
@@ -154,6 +157,9 @@ const DEFAULT_STORE_CALL_TIMEOUT_MS = 15_000;
 
 /** The default deadline of the bundle call: it packs, verifies and moves, so it does not share the budget of one read. */
 const DEFAULT_BUNDLE_CALL_TIMEOUT_MS = 60_000;
+
+/** The default deadline of one lane archive: many git commands, and a proof of the result. */
+const DEFAULT_LANE_ARCHIVE_CALL_TIMEOUT_MS = 150_000;
 
 /** The fixed codes a bundle answer may carry into a refusal; any other text is dropped. */
 const BUNDLE_REASON_CODES: ReadonlySet<string> = new Set([
@@ -1583,14 +1589,18 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
  */
 async function archiveStoppedLane(params: ReapCandidateWorktreeParams, head: string): Promise<string | null> {
   const { deps, run, latestAttempt, clone, recordedHost, nowIso, refused } = params;
-  if (deps.laneArchive === undefined || params.isMerged) {
+  const { laneArchive } = deps;
+  if (laneArchive === null || params.isMerged) {
     return '';
   }
-  const briefPath = latestAttempt.briefPackagePath;
+  if (typeof laneArchive?.archiveLane !== 'function') {
+    refused.push({ runId: run.runId, reason: 'not-configured' });
+    return null;
+  }
   let raw: unknown;
   try {
     raw = await withBudget(
-      deps.laneArchive.archiveLane({
+      laneArchive.archiveLane({
         runId: run.runId,
         workOrderId: run.workOrderId,
         attemptId: latestAttempt.id,
@@ -1599,11 +1609,11 @@ async function archiveStoppedLane(params: ReapCandidateWorktreeParams, head: str
         worktreeRoot: clone.worktreeRoot,
         worktreePath: latestAttempt.worktreePath,
         expectedHead: head,
-        briefPath: briefPath?.startsWith('/') === true ? briefPath : null,
+        briefPath: latestAttempt.briefPackagePath ?? null,
         nowIso,
         recordedHost,
       }),
-      deps.storeCallTimeoutMs ?? DEFAULT_BUNDLE_CALL_TIMEOUT_MS,
+      deps.storeCallTimeoutMs ?? DEFAULT_LANE_ARCHIVE_CALL_TIMEOUT_MS,
     );
   } catch {
     refused.push({ runId: run.runId, reason: 'lane-archive-unknown' });

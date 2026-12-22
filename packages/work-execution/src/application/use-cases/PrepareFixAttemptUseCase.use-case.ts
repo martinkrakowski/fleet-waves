@@ -25,30 +25,58 @@ import type {
   PrepareFixAttemptRequest,
   PrepareFixAttemptResult,
 } from '../ports/in/PrepareFixAttemptPort.in-port.js';
-import { laneRunAttemptCollectRefusalNormalized } from '../../domain/lane-run-step-facts.js';
+import { laneRunAttemptCollectRefusalNormalized, laneRunAttemptStopResultCode } from '../../domain/lane-run-step-facts.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
-import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import { laneRunJournalState, type LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
-import { snapshotPlainData } from '@fleet/shared';
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
+import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
+import { evaluateUnitFixCap, type UnitFixCapAttempt, type UnitFixCapWorkOrder } from '../../domain/unit-fix-cap.js';
 import { call as callWithDeadline, recreateReleasedWorktree } from './resume-recreate-worktree.js';
 import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
 
-export interface PrepareFixAttemptDependencies {
+interface PrepareFixAttemptSharedDependencies {
   /**
    * CB17: the free seat ids the work order's project may not use; the fix seat selection skips them
    * as it skips an unhealthy seat. Absent: nothing is barred here (the dispatch check still guards).
    */
   readonly freeSeatBar?: FreeSeatBarResolver;
   readonly attemptRepo: AttemptRepositoryPort;
+  /** Maximum fix attempts across all work orders in one project-and-lane unit. */
+  readonly maxFixAttemptsPerUnit?: number;
+  /** Maximum attempts on one escalation seat across all work orders in one project-and-lane unit. */
+  readonly maxEscalationAttemptsPerUnit?: number;
   /** Read-only lane run store; with `runJournal`, lets a normalized collect refusal excuse an `ended` sibling. */
   readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
   readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
   /** GCPARK1b: recreates the run's released worktree before a fix attempt is saved. */
   readonly worktreeRecreate?: ResumeRecreateDependencies;
 }
+
+export interface PrepareFixAttemptWithoutUnitCapDependencies extends PrepareFixAttemptSharedDependencies {
+  /** The unit-cap store is absent, so the legacy path needs no Proxy detector. */
+  readonly workOrderRepo?: undefined;
+  readonly isProxy?: undefined;
+}
+
+export interface PrepareFixAttemptUnitCapDependencies extends PrepareFixAttemptSharedDependencies {
+  /** Read-only work-order store used to enforce unit-wide fix caps. */
+  readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById' | 'listWorkOrdersByProject'>;
+  /** The trusted Proxy detector (`types.isProxy`, bound in infrastructure); required, never defaulted. */
+  readonly isProxy: IsProxy;
+  /** Zoned ISO time the cap was switched on; fix attempts created before it do not count. */
+  readonly unitFixCapActivatedAtIso: string;
+  /** Required with the cap: the run journal tells an operator's stop from a time limit. */
+  readonly runRepo: Pick<LaneRunRepositoryPort, 'list'>;
+  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun'>;
+}
+
+export type PrepareFixAttemptDependencies =
+  | PrepareFixAttemptWithoutUnitCapDependencies
+  | PrepareFixAttemptUnitCapDependencies;
 
 export interface FixPriorLaneRunReads {
   readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
@@ -219,6 +247,181 @@ function isNonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** Work orders one unit may hold; more than this refuses before any attempt list is read. */
+const UNIT_WORK_ORDER_LIMIT = 512;
+
+/** Bounds for whole store lists: a project holds thousands of work orders, so the unit bound does not apply here. */
+const STORE_LIST_LIMITS = Object.freeze({ maxArrayLength: 100_000, maxNodes: 5_000_000, maxStringLength: 1_000_000 });
+
+/** A store answer that is not what its port promises; the caller answers `unit-fix-cap-unreadable`. */
+class UnreadableUnitError extends Error {}
+
+function readStoreRecord(raw: unknown): Readonly<Record<string, unknown>> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new UnreadableUnitError();
+  }
+  return raw as Record<string, unknown>;
+}
+
+function readStoreList(raw: unknown, isProxy: IsProxy): readonly Readonly<Record<string, unknown>>[] {
+  const snapshot = snapshotPlainData(raw, isProxy, STORE_LIST_LIMITS);
+  if (!snapshot.ok || !Array.isArray(snapshot.value)) {
+    throw new UnreadableUnitError();
+  }
+  return snapshot.value.map(readStoreRecord);
+}
+
+/** The three identity fields the cap reads; the store owns the rest of the record's validation. */
+function readUnitIdentity(record: Readonly<Record<string, unknown>>): {
+  readonly id: string;
+  readonly projectId: string;
+  readonly laneId: string;
+} {
+  const { id, projectId, laneId } = record;
+  if (!isNonEmpty(id) || !isNonEmpty(projectId) || !isNonEmpty(laneId)) {
+    throw new UnreadableUnitError();
+  }
+  return { id, projectId, laneId };
+}
+
+/** The seat a stored attempt names; null only without a seat plan, which is also never an escalation. */
+function readUnitSeat(record: Readonly<Record<string, unknown>>): UnitFixCapAttempt['seatSelection'] {
+  const { seatPlan, seatSelection } = record;
+  if (isAbsent(seatPlan) && isAbsent(seatSelection)) {
+    return null;
+  }
+  const { seatId } = readStoreRecord(seatSelection);
+  if (!isNonEmpty(seatId)) {
+    throw new UnreadableUnitError();
+  }
+  return { seatId };
+}
+
+function isAbsent(value: unknown): value is null | undefined {
+  return value === null || value === undefined;
+}
+
+function hasRecordedCommit(record: Readonly<Record<string, unknown>>): boolean {
+  if (record.outcome === 'done') {
+    return true;
+  }
+  const commits = isAbsent(record.artifacts) ? [] : readStoreRecord(record.artifacts).commitsSinceBase;
+  return Array.isArray(commits) && commits.length > 0;
+}
+
+type StopResultReader = (attemptId: unknown) => Promise<string | null>;
+
+/** Reads the last stop a lane run journalled for an attempt; the run list is read at most once. */
+function stopResultReader(deps: PrepareFixAttemptUnitCapDependencies): StopResultReader {
+  let runs: Promise<readonly Readonly<Record<string, unknown>>[]> | undefined;
+  return async (attemptId) => {
+    if (!isNonEmpty(attemptId)) {
+      throw new UnreadableUnitError();
+    }
+    runs ??= deps.runRepo.list().then((listed) => readStoreList(listed, deps.isProxy));
+    const run = (await runs).find(({ attemptIds }) => Array.isArray(attemptIds) && attemptIds.includes(attemptId));
+    if (run === undefined) {
+      return null;
+    }
+    if (!isNonEmpty(run.runId)) {
+      throw new UnreadableUnitError();
+    }
+    const entries = readStoreList(await deps.runJournal.listForRun(run.runId), deps.isProxy);
+    return laneRunAttemptStopResultCode(entries as unknown as readonly LaneRunJournalEntryRecord[], run.runId, attemptId);
+  };
+}
+
+/** Projects one stored attempt for the evaluator, which owns every counting rule and checks the values. */
+async function readUnitAttempt(
+  record: Readonly<Record<string, unknown>>,
+  readStopResult: StopResultReader,
+): Promise<UnitFixCapAttempt> {
+  const { kind } = record;
+  if (kind !== 'initial' && kind !== 'fix') {
+    throw new UnreadableUnitError();
+  }
+  const cancelled = record.state === 'cancelled';
+  const stopReason = (record.stopReason ?? null) as string | null;
+  return {
+    kind,
+    createdAtIso: record.createdAtIso as string,
+    cancelled,
+    committed: hasRecordedCommit(record),
+    seatSelection: kind === 'fix' ? readUnitSeat(record) : null,
+    stopReason,
+    stopResultCode: kind === 'fix' && cancelled && stopReason === null ? await readStopResult(record.id) : null,
+  };
+}
+
+/** Every work order sharing the current one's project and lane, with its attempts; null when the current one is absent. */
+async function readUnit(
+  deps: PrepareFixAttemptUnitCapDependencies,
+  workOrderId: string,
+): Promise<readonly UnitFixCapWorkOrder[] | null> {
+  const found: unknown = await deps.workOrderRepo.findWorkOrderById(workOrderId);
+  if (found === null) {
+    return null;
+  }
+  const current = readStoreList([found], deps.isProxy).map(readUnitIdentity)[0]!;
+  if (current.id !== workOrderId) {
+    throw new UnreadableUnitError();
+  }
+  const listed = readStoreList(await deps.workOrderRepo.listWorkOrdersByProject(current.projectId), deps.isProxy);
+  const ids = new Set([current.id]);
+  for (const order of listed.map(readUnitIdentity)) {
+    if (order.projectId === current.projectId && order.laneId === current.laneId) {
+      ids.add(order.id);
+    }
+  }
+  if (ids.size > UNIT_WORK_ORDER_LIMIT) {
+    throw new UnreadableUnitError();
+  }
+  const readStopResult = stopResultReader(deps);
+  const unit: UnitFixCapWorkOrder[] = [];
+  for (const id of ids) {
+    const attempts = readStoreList(await deps.attemptRepo.listAttemptsByWorkOrder(id), deps.isProxy);
+    const projected: UnitFixCapAttempt[] = [];
+    for (const attempt of attempts) {
+      projected.push(await readUnitAttempt(attempt, readStopResult));
+    }
+    unit.push({ workOrderId: id, attempts: projected });
+  }
+  return unit;
+}
+
+/**
+ * The unit-cap refusal, or null when the unit may take another fix attempt. Any read failure or malformed
+ * record refuses. The count and the later save are not one transaction: like the sibling check below, this
+ * relies on the single conductor writer, and admission holds back a second run whose owned paths overlap.
+ */
+async function unitFixCapRefusal(
+  deps: PrepareFixAttemptUnitCapDependencies,
+  request: PrepareFixAttemptRequest,
+): Promise<string | null> {
+  let workOrders: readonly UnitFixCapWorkOrder[] | null;
+  try {
+    workOrders = await readUnit(deps, request.workOrderId);
+  } catch {
+    return 'unit-fix-cap-unreadable';
+  }
+  if (workOrders === null) {
+    return 'unit-fix-cap-no-work-order';
+  }
+  const { maxFixAttemptsPerUnit, maxEscalationAttemptsPerUnit } = deps;
+  const decision = evaluateUnitFixCap(
+    {
+      workOrders,
+      activatedAtIso: deps.unitFixCapActivatedAtIso,
+      ...(maxFixAttemptsPerUnit === undefined ? {} : { maxFixAttemptsPerUnit }),
+      ...(maxEscalationAttemptsPerUnit === undefined ? {} : { maxEscalationAttemptsPerUnit }),
+      // A blank or non-string seat is refused by the seat selection itself.
+      ...(isNonEmpty(request.escalationSeatId) ? { escalationSeatId: request.escalationSeatId.trim() } : {}),
+    },
+    deps.isProxy,
+  );
+  return decision.allowed ? null : decision.reason;
+}
+
 /** Oldest first; ties keep repository order. */
 function byCreatedAt(left: AttemptRecord, right: AttemptRecord): number {
   return left.createdAtIso.localeCompare(right.createdAtIso);
@@ -286,6 +489,14 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     const existingFix = await this.deps.attemptRepo.findAttemptById(request.fixAttemptId);
     if (existingFix) {
       return { outcome: 'refused', reason: `Fix attempt id already exists: ${request.fixAttemptId}` };
+    }
+
+    // After the existing-id check: a repeated request for a saved attempt is answered as existing, not as capped.
+    if (this.deps.workOrderRepo !== undefined) {
+      const capRefusal = await unitFixCapRefusal(this.deps, request);
+      if (capRefusal !== null) {
+        return { outcome: 'refused', reason: capRefusal };
+      }
     }
 
     // S1: a prior attempt with a seat plan hands the next fix seat to this

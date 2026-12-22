@@ -579,10 +579,10 @@ export function composeConductor(input: ComposeConductorInput) {
       computeDigest: sha256HexDigest,
       forgeRead,
       ...(input.graceReap !== undefined ? { graceReap: input.graceReap } : {}),
-      ...(laneArchive !== undefined ? { laneArchive } : {}),
+      laneArchive,
     }),
     // What the lane archives of every lane host hold, for the hourly result; absent when the archive is off.
-    ...(laneArchive !== undefined
+    ...(laneArchive !== null
       ? {
           laneArchiveUsage: async () => {
             const hosts = Object.entries(installation?.hosts ?? {}).filter(
@@ -602,7 +602,7 @@ export function composeConductor(input: ComposeConductorInput) {
       profileRead,
       workspace,
       executorForRecordedHost,
-      ...(laneArchive !== undefined ? { laneArchive } : {}),
+      laneArchive,
     }),
     // GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans).
     reapOrphanWorktrees: new ReapOrphanWorktreesUseCase({

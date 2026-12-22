@@ -438,7 +438,7 @@ function harness(options: {
       : {}),
     ...(options.graceReap !== undefined ? { graceReap: options.graceReap } : {}),
     ...(options.forgeRead !== undefined ? { forgeRead: options.forgeRead } : {}),
-    ...(options.laneArchive !== undefined ? { laneArchive: options.laneArchive } : {}),
+    laneArchive: 'laneArchive' in options ? options.laneArchive : null,
   } as ReapLaneWorktreesDependencies);
   return {
     useCase,
@@ -3443,6 +3443,20 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
         expect.objectContaining({ runId: RUN_1, attemptId: 'attempt-1', worktreePath: '/tmp/wt-a', expectedHead: COMMIT, parkedReason: null, recordedHost: RECORDED_HOST }),
       ]);
       expect(JSON.stringify(h.journal)).toContain('; lane archived');
+    });
+
+    it('keeps a stopped worktree when it was not told whether to archive', async () => {
+      const { h } = build({ laneArchive: undefined });
+      expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'not-configured' }]);
+      expect(h.removeCalls()).toHaveLength(0);
+    });
+
+    it('passes a relative brief path on as recorded', async () => {
+      const { h, asked } = withArchive(() => archived, 'stopped', {
+        attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: '/tmp/wt-a', artifacts: sealedArtifacts(), briefPackagePath: '.lane/brief.md' })],
+      });
+      await reap(h, { dryRun: false, nowIso: at(73) });
+      expect(asked).toMatchObject([{ briefPath: '.lane/brief.md' }]);
     });
 
     it.each([

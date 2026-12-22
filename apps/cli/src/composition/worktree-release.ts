@@ -48,21 +48,18 @@ export function buildWorktreeRelease(input: WorktreeReleaseInput): ReleaseParked
       executorForRecordedHost: input.executorForRecordedHost,
       profileRead: input.profileRead,
     }),
-    ...(input.laneArchive !== undefined
-      ? {
-          laneArchive: input.laneArchive,
-          savedEdits: new WorktreeRecreateAdapter({ executorForRecordedHost: input.executorForRecordedHost }),
-        }
-      : {}),
+    // Null is the policy's explicit "no lane archive".
+    laneArchive: input.laneArchive,
+    ...(input.laneArchive !== null ? { savedEdits: new WorktreeRecreateAdapter({ executorForRecordedHost: input.executorForRecordedHost }) } : {}),
     isProxy: types.isProxy,
     storeCallTimeoutMs: WORKTREE_RELEASE_CALL_TIMEOUT_MS,
   });
 }
 
-/** The lane archive the policy switches on (`policy.conductor.reaper.archive.lanes`), or undefined when it is off. */
+/** The lane archive the policy switches on (`policy.conductor.reaper.archive.lanes`), or null when it is off. */
 export function buildLaneArchive(
   lanes: { readonly root: string } | undefined,
   options: Omit<ConstructorParameters<typeof LaneArchiveAdapter>[0], 'archiveRoot'>,
-): Required<LaneArchivePort> | undefined {
-  return lanes === undefined ? undefined : new LaneArchiveAdapter({ ...options, archiveRoot: lanes.root });
+): Required<LaneArchivePort> | null {
+  return lanes === undefined ? null : new LaneArchiveAdapter({ ...options, archiveRoot: lanes.root });
 }

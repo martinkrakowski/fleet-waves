@@ -40,7 +40,7 @@ describe('composition builds the parked-worktree release', () => {
       return { release: depsOf(conductor.releaseParkedWorktrees), reap: depsOf(conductor.reapLaneWorktrees), usage: conductor.laneArchiveUsage };
     };
     const off = wired(undefined);
-    expect([off.release['laneArchive'], off.release['savedEdits'], off.reap['laneArchive'], off.usage]).toEqual([undefined, undefined, undefined, undefined]);
+    expect([off.release['laneArchive'], off.release['savedEdits'], off.reap['laneArchive'], off.usage]).toEqual([null, undefined, null, undefined]);
     const root = path.join(os.tmpdir(), 'fleet-cli-no-such-lane-archive');
     const on = wired({ lanes: root });
     expect(on.release['laneArchive']).toBeInstanceOf(LaneArchiveAdapter);
