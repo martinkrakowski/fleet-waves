@@ -71,7 +71,7 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV6: 'Checks driver restarts inside the window; fails when there are too many, usually a crash loop or a duplicate supervisor.',
   INV7: 'Checks the driver lease while runs are active; fails when the lease is absent, or has lapsed longer than expected between passes, usually a dead or duplicated driver.',
   INV8: 'Checks the halt marker; fails when it cannot be read, usually a damaged or permission-broken state file (a deliberate halt is not a failure).',
-  INV9: 'Checks journal integrity; fails when any record is corrupt, usually a truncated write or a manual edit.',
+  INV9: 'Checks journal integrity; fails when any record is corrupt, usually a truncated write or a manual edit, or when the fence-mark file of the run journal is three quarters full, usually too many unfinished runs.',
   INV10: 'Checks that each active run (running, gating, collecting, fixing) has its worktree on its recorded host; fails when one is missing, or never recorded past the grace window, usually a reaped or never-created worktree under a run that is still marked active.',
   INV11: 'Checks conductor pass duration; fails when the median of the recent passes, or any one of them, is over its limit; the evidence names the slowest phase and its remote call count, usually per-call ssh probes or a slow forge.',
   INV12: 'Checks that every configured seat chain still has usable seats; fails when a chain names a seat that does not exist, is marked unhealthy or has no declared tool, and is an error when no seat in the chain is usable, usually a retired seat left in the installation file.',
