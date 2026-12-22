@@ -12,6 +12,7 @@ import * as path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import type { FleetInstallation } from '@fleet/installation';
+import type { ProjectGeneratorStateRecord } from '@fleet/operator-coordination';
 
 import {
   ProbeProjectUseCase,
@@ -127,6 +128,43 @@ const BASE_ADD_FLAGS: readonly string[] = [
   '2',
 ];
 
+/** Register one more project using the same fixture as BASE_ADD_FLAGS. */
+async function addProject(runtime: FleetCliRuntime, projectId: string): Promise<void> {
+  const added = await runProjects(
+    ['add', ...BASE_ADD_FLAGS.map((flag) => (flag === 'alpha' ? projectId : flag)), '--yes'],
+    runtime,
+  );
+  expect(added.code, added.err).toBe(0);
+}
+
+/** Store a generator state through the coordination record port. */
+async function recordGenerator(
+  runtime: FleetCliRuntime,
+  projectId: string,
+  expectedRevision: number,
+  generatorState: ProjectGeneratorStateRecord,
+): Promise<void> {
+  const result = await runtime.coordination.recordProjectProbe.recordProjectProbe({
+    projectId,
+    expectedRevision,
+    receipt: {
+      probedAtIso: '2026-12-22T00:00:00.000Z',
+      probedFrom: 'orch',
+      checks: [],
+      generatorState,
+    },
+  });
+  expect(result.outcome, JSON.stringify(result)).toBe('recorded');
+}
+
+/** The project ids in a text list, in printed order. */
+function listedIds(out: string): string[] {
+  return out
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => line.split('  ')[0]);
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -161,7 +199,9 @@ describe('fleet-v2 projects', () => {
 
     const listed = await runProjects(['list'], runtime);
     expect(listed.code).toBe(0);
-    expect(listed.out).toBe('alpha  active  rev 0  https://example.com/alpha.git  probe none\n');
+    expect(listed.out).toBe(
+      'alpha  active  rev 0  https://example.com/alpha.git  probe none  generator unknown\n',
+    );
   });
 
   it('refuses add with an unknown dispatcher host on a v2 installation (exit 1)', async () => {
@@ -233,7 +273,7 @@ describe('fleet-v2 projects', () => {
 
     const listedAfterFirstEdit = await runProjects(['list'], runtime);
     expect(listedAfterFirstEdit.out).toBe(
-      'alpha  active  rev 1  https://example.com/alpha.git  probe none\n',
+      'alpha  active  rev 1  https://example.com/alpha.git  probe none  generator unknown\n',
     );
 
     const listReplaced = await runProjects(
@@ -348,7 +388,7 @@ describe('fleet-v2 projects', () => {
     const listedRetired = await runProjects(['list', '--status', 'retired'], runtime);
     expect(listedRetired.code).toBe(0);
     expect(listedRetired.out).toBe(
-      'alpha  retired  rev 1  https://example.com/alpha.git  probe none\n',
+      'alpha  retired  rev 1  https://example.com/alpha.git  probe none  generator unknown\n',
     );
 
     const listedActive = await runProjects(['list', '--status', 'active'], runtime);
@@ -420,7 +460,9 @@ describe('fleet-v2 projects', () => {
 
     const listed = await runProjects(['list'], runtime);
     expect(listed.code).toBe(0);
-    expect(listed.out).toBe('alpha  active  rev 1  https://example.com/alpha.git  probe fail\n');
+    expect(listed.out).toBe(
+      'alpha  active  rev 1  https://example.com/alpha.git  probe fail  generator unknown\n',
+    );
 
     const listJson = await runProjects(['list', '--json'], runtime);
     expect(listJson.code).toBe(0);
@@ -585,6 +627,216 @@ describe('fleet-v2 projects', () => {
     expect(blank.err).toContain('projects show requires a project id');
     const trailingHelp = await runProjects(['retire', 'alpha', 'help'], runtime);
     expect(trailingHelp.code).toBe(2);
+  });
+});
+
+describe('fleet-v2 projects generator marker', () => {
+  it('list shows the recorded generator state and version', async () => {
+    const runtime = makeV2Runtime(makeTempDir());
+    await addProject(runtime, 'alpha');
+    await recordGenerator(runtime, 'alpha', 0, {
+      state: 'provisioned-legacy',
+      generatorVersion: '0.14.0',
+      pinnedVersion: '0.16.0',
+    });
+    await addProject(runtime, 'beta');
+    await recordGenerator(runtime, 'beta', 0, {
+      state: 'adopting',
+      generatorVersion: '0.14.0',
+      pinnedVersion: null,
+    });
+    await addProject(runtime, 'gamma');
+    await recordGenerator(runtime, 'gamma', 0, {
+      state: 'provisioned',
+      generatorVersion: null,
+      pinnedVersion: null,
+    });
+    await addProject(runtime, 'delta');
+    await recordGenerator(runtime, 'delta', 0, {
+      state: 'none',
+      generatorVersion: '0.99.0',
+      pinnedVersion: null,
+    });
+
+    const listed = await runProjects(['list'], runtime);
+    expect(listed.code).toBe(0);
+    expect(listed.out).toContain(
+      'alpha  active  rev 1  https://example.com/alpha.git  probe none  generator provisioned-legacy 0.16.0\n',
+    );
+    expect(listed.out).toContain(
+      'beta  active  rev 1  https://example.com/alpha.git  probe none  generator adopting 0.14.0\n',
+    );
+    expect(listed.out).toContain(
+      'gamma  active  rev 1  https://example.com/alpha.git  probe none  generator provisioned unknown-version\n',
+    );
+    expect(listed.out).toContain(
+      'delta  active  rev 1  https://example.com/alpha.git  probe none  generator none\n',
+    );
+  });
+
+  it('list prints generator unknown for a project that was never probed', async () => {
+    const runtime = makeV2Runtime(makeTempDir());
+    await addProject(runtime, 'unprobed');
+    await addProject(runtime, 'no-state');
+    const recorded = await runtime.coordination.recordProjectProbe.recordProjectProbe({
+      projectId: 'no-state',
+      expectedRevision: 0,
+      receipt: {
+        probedAtIso: '2026-12-22T00:00:00.000Z',
+        probedFrom: 'orch',
+        checks: [],
+      },
+    });
+    expect(recorded.outcome).toBe('recorded');
+
+    const listed = await runProjects(['list'], runtime);
+    expect(listed.code).toBe(0);
+    expect(listed.out).toContain(
+      'unprobed  active  rev 0  https://example.com/alpha.git  probe none  generator unknown\n',
+    );
+    expect(listed.out).toContain(
+      'no-state  active  rev 1  https://example.com/alpha.git  probe none  generator unknown\n',
+    );
+  });
+
+  it('--generator-behind keeps older and unknown versions and drops equal, newer and ungoverned ones', async () => {
+    const runtime = makeV2Runtime(makeTempDir());
+    await addProject(runtime, 'alpha');
+    await recordGenerator(runtime, 'alpha', 0, {
+      state: 'provisioned',
+      generatorVersion: '0.16.0',
+      pinnedVersion: null,
+    });
+    await addProject(runtime, 'beta');
+    await recordGenerator(runtime, 'beta', 0, {
+      state: 'provisioned',
+      generatorVersion: '0.17.4',
+      pinnedVersion: null,
+    });
+    await addProject(runtime, 'gamma');
+    await recordGenerator(runtime, 'gamma', 0, {
+      state: 'provisioned',
+      generatorVersion: '0.18.0',
+      pinnedVersion: null,
+    });
+    await addProject(runtime, 'delta');
+    await recordGenerator(runtime, 'delta', 0, {
+      state: 'none',
+      generatorVersion: '0.1.0',
+      pinnedVersion: null,
+    });
+    await addProject(runtime, 'epsilon');
+    await recordGenerator(runtime, 'epsilon', 0, {
+      state: 'provisioned',
+      generatorVersion: null,
+      pinnedVersion: null,
+    });
+    await addProject(runtime, 'zeta');
+
+    const listed = await runProjects(['list', '--generator-behind', '0.17.4'], runtime);
+    expect(listed.code).toBe(0);
+    expect(listedIds(listed.out)).toEqual(['alpha', 'epsilon', 'zeta']);
+
+    const retired = await runProjects(['retire', 'epsilon', '--yes'], runtime);
+    expect(retired.code).toBe(0);
+    const active = await runProjects(
+      ['list', '--status', 'active', '--generator-behind', '0.17.4'],
+      runtime,
+    );
+    expect(active.code).toBe(0);
+    expect(listedIds(active.out)).toEqual(['alpha', 'zeta']);
+    const onlyRetired = await runProjects(
+      ['list', '--status', 'retired', '--generator-behind', '0.17.4'],
+      runtime,
+    );
+    expect(onlyRetired.code).toBe(0);
+    expect(listedIds(onlyRetired.out)).toEqual(['epsilon']);
+  });
+
+  it('--generator-behind compares numbers, not text', async () => {
+    const runtime = makeV2Runtime(makeTempDir());
+    await addProject(runtime, 'older');
+    await recordGenerator(runtime, 'older', 0, {
+      state: 'provisioned',
+      generatorVersion: '0.9.0',
+      pinnedVersion: null,
+    });
+    await addProject(runtime, 'equal');
+    await recordGenerator(runtime, 'equal', 0, {
+      state: 'provisioned',
+      generatorVersion: '0.17.4',
+      pinnedVersion: null,
+    });
+
+    const listed = await runProjects(['list', '--generator-behind', '0.17.4'], runtime);
+    expect(listed.code).toBe(0);
+    expect(listedIds(listed.out)).toEqual(['older']);
+
+    await addProject(runtime, 'huge-older');
+    await recordGenerator(runtime, 'huge-older', 0, {
+      state: 'provisioned',
+      generatorVersion: '123456789012345678901234567889.0.0',
+      pinnedVersion: null,
+    });
+    const huge = await runProjects(
+      ['list', '--generator-behind', '123456789012345678901234567890.0.0'],
+      runtime,
+    );
+    expect(huge.code).toBe(0);
+    expect(listedIds(huge.out)).toContain('huge-older');
+  });
+
+  it('--generator-behind filters the --json document', async () => {
+    const runtime = makeV2Runtime(makeTempDir());
+    await addProject(runtime, 'alpha');
+    await recordGenerator(runtime, 'alpha', 0, {
+      state: 'provisioned',
+      generatorVersion: '0.16.0',
+      pinnedVersion: null,
+    });
+    await addProject(runtime, 'beta');
+    await recordGenerator(runtime, 'beta', 0, {
+      state: 'provisioned',
+      generatorVersion: '0.18.0',
+      pinnedVersion: null,
+    });
+
+    const unfiltered = await runProjects(['list', '--json'], runtime);
+    const all = JSON.parse(unfiltered.out) as { profiles: Array<{ projectId: string }> };
+    expect(all.profiles.map((profile) => profile.projectId)).toEqual(['alpha', 'beta']);
+
+    const filtered = await runProjects(
+      ['list', '--json', '--generator-behind', '0.17.4'],
+      runtime,
+    );
+    expect(filtered.code).toBe(0);
+    const kept = JSON.parse(filtered.out) as {
+      outcome: string;
+      profiles: Array<{ projectId: string; lastProbe: { generatorState?: ProjectGeneratorStateRecord } }>;
+    };
+    expect(kept.outcome).toBe('listed');
+    expect(kept.profiles.map((profile) => profile.projectId)).toEqual(['alpha']);
+    expect(kept.profiles[0]?.lastProbe.generatorState).toEqual({
+      state: 'provisioned',
+      generatorVersion: '0.16.0',
+      pinnedVersion: null,
+    });
+  });
+
+  it('--generator-behind with a malformed version is a usage error', async () => {
+    const runtime = makeV2Runtime(makeTempDir());
+    for (const malformed of ['1.2', '1.2.3.4', 'v1.2.3', '1.2.x', '1.2.3-rc.1', ' 1.2.3 ']) {
+      const result = await runProjects(['list', '--generator-behind', malformed], runtime);
+      expect(result.code, malformed).toBe(2);
+      expect(result.err, malformed).toBe(
+        '--generator-behind requires three dot-separated numbers\n',
+      );
+      expect(result.out, malformed).toBe('');
+    }
+    const missing = await runProjects(['list', '--generator-behind'], runtime);
+    expect(missing.code).toBe(2);
+    expect(missing.err).toBe('--generator-behind requires a value\n');
+    expect(missing.out).toBe('');
   });
 });
 
