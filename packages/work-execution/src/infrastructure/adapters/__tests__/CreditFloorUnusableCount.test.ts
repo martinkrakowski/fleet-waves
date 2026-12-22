@@ -59,6 +59,11 @@ describe('creditFloorUnusableCount', () => {
     await expect(creditFloorUnusableCount(stateDir).read()).rejects.toThrow('cannot be read');
   });
 
+  it('reads a count in a file of exactly the size cap', async () => {
+    writeFileSync(join(stateDir, CREDIT_FLOOR_UNUSABLE_FILE), `[2]${' '.repeat(1021)}`);
+    expect(await creditFloorUnusableCount(stateDir).read()).toBe(2);
+  });
+
   it('refuses a named pipe that holds a valid count, without waiting on it', async () => {
     const target = join(stateDir, CREDIT_FLOOR_UNUSABLE_FILE);
     execFileSync('mkfifo', [target]);
@@ -76,5 +81,9 @@ describe('creditFloorUnusableCount', () => {
     await counter.write(1);
     expect(await counter.read()).toBe(1);
     expect(await creditFloorUnusableCount().read()).toBe(0);
+    const blank = creditFloorUnusableCount('  ');
+    await blank.write(1);
+    expect(await blank.read()).toBe(1);
+    expect(await creditFloorUnusableCount('  ').read()).toBe(0);
   });
 });

@@ -966,6 +966,16 @@ describe('StartLaneRunUseCase', () => {
     expect(harness.briefCalls).toHaveLength(0);
   });
 
+  it('a saved attempt that names no host is still never moved: a stale held slot is released and the start refuses', async () => {
+    const harness = makeHarness();
+    await saveStaleHeldReservation(harness);
+    await harness.attemptRepoStore.saveAttempt({ ...savedAttemptOn('unused', '/tmp/fleet-example/drained/worktree'), runner: null });
+    harness.setHostServesAnswer({ serves: false, detail: 'drained' });
+    expect(await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }))).toEqual({ outcome: 'refused', reason: 'no-project-host', detail: 'drained' });
+    expect(harness.capacityCalls).toHaveLength(0);
+    expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
   it('CB33 test 9: a saved attempt that cannot be re-saved (attempt-differs) releases the slot just taken', async () => {
     const harness = makeHarness();
     await harness.attemptRepoStore.saveAttempt(savedAttemptOn(HOST_NAME, '/tmp/fleet-example/other/worktree'));
@@ -3121,6 +3131,18 @@ describe('the conductor draws the seat plan from the installation (SEATDRAW-1)',
     }
   });
 
+  it.each([
+    ['before', -1000, 'started'],
+    ['after', 1000, 'refused'],
+  ])('judges a seat that is off until a time %s the start at the instant of the start', async (_name, offset, outcome) => {
+    const until = new Date(Date.parse(NOW) + offset).toISOString();
+    const pausedOnly = catalogOf({
+      seats: [seat('seat-a', 'minimax-m3.1-flash', { state: 'inactive', until }), seat('seat-rev-c', 'deepseek-v4')],
+      chains: { implementer: [{ seatId: 'seat-a' }], reviewer: [{ seatId: 'seat-rev-c' }] },
+    });
+    expect((await drawnFirstSeat(pausedOnly, 'wo-until')).result.outcome).toBe(outcome);
+  });
+
   it('pins a Tier 2 start to the first drawn seat of the plan', async () => {
     const drawn = await drawnFirstSeat(weighted, 'wo-pin', 2);
     const plan = drawn.harness.briefCalls[0]?.seatPlan;
@@ -3220,6 +3242,13 @@ describe('the conductor draws the seat plan from the installation (SEATDRAW-1)',
     expect(await harness.useCase.startLaneRun(named)).toMatchObject({ outcome: 'started' });
   });
 
+  it('a retry whose brief carries a value that is no seat plan is refused, never a throw, and leaves the saved attempt alone', async () => {
+    const { harness, request, saved } = await stoppedAfterAttempt(noPlanBrief('wo-bad-plan'));
+    const brief = { ...request.brief, seatPlan: { version: 9 } as never };
+    expect(await harness.useCase.startLaneRun({ ...request, brief })).toEqual({ outcome: 'refused', reason: 'no-seat-plan' });
+    expect(await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID)).toEqual(saved);
+  });
+
   it('a failed read of the saved attempt refuses before any draw or write, and the same ids then continue', async () => {
     const { harness, request, saved, reads } = await stoppedAfterAttempt(noPlanBrief('wo-unreadable'));
     const before = { steps: [...harness.stepLog], reads: reads.count };
@@ -3239,6 +3268,7 @@ describe('the conductor draws the seat plan from the installation (SEATDRAW-1)',
     ['an absent plan', { seatPlan: undefined }, { reason: 'no-seat-plan', detail: NO_PLAN }],
     ['a value that is no plan', { seatPlan: { version: 9 } }, { reason: 'attempt-unreadable' }],
     ['no selection', { seatSelection: null }, { reason: 'no-seat-plan', detail: NO_SEAT }],
+    ['a selection past the end of its plan', { seatSelection: { role: 'first-pass', seatIndex: 99, seatId: 'seat-a', model: 'm', tool: 'opencode', variant: null, agent: null } }, { reason: 'no-seat-plan', detail: NO_SEAT }],
     ['a selection of a seat outside its plan', { seatSelection: { role: 'first-pass', seatIndex: 0, seatId: 'seat-gone', model: 'm', tool: 'opencode', variant: null, agent: null } }, { reason: 'no-seat-plan', detail: NO_SEAT }],
   ] as const)('a saved attempt with %s is refused with no reserve and no write, with or without a plan in the brief', async (_name, change, refusal) => {
     const { harness, request, saved, reads } = await stoppedAfterAttempt(noPlanBrief('wo-planless'));
