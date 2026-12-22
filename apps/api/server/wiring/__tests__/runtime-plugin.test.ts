@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { configureFleetApiRuntime } from "../runtime";
 import { bootstrapFleetApiFromEnv, startFleetApi } from "../../plugins/runtime";
 import { configureTrustedTlsProxies } from "../runner/runner-limits";
+import { matchesServiceCredential, setServiceCredential } from "../service-caller";
 import { getActiveApiToken, setActiveApiToken } from "../token";
 
 describe("API runtime installation bootstrap", () => {
@@ -101,6 +102,7 @@ describe("startFleetApi ordering", () => {
   });
   afterEach(() => {
     configureTrustedTlsProxies(null);
+    setServiceCredential(null);
     setActiveApiToken(null);
     configureFleetApiRuntime(null);
     rmSync(tempDir, { recursive: true, force: true });
@@ -118,5 +120,41 @@ describe("startFleetApi ordering", () => {
     const result = startFleetApi({ ...ok(tempDir, tokenFile), FLEET_RUNNER_TRUSTED_PROXIES: "bad" });
     expect(result).toEqual({ ok: false, reason: "invalid FLEET_RUNNER_TRUSTED_PROXIES" });
     expect(getActiveApiToken()).toBeNull();
+  });
+
+  const SERVICE_TOKEN = "s".repeat(40);
+  const withService = (name: string, content: string, mode = 0o600) => {
+    const file = join(tempDir, name);
+    writeFileSync(file, content);
+    chmodSync(file, mode);
+    return { ...ok(tempDir, tokenFile), FLEET_API_SERVICE_TOKEN_FILE: file };
+  };
+  it("reads the service credential, and has none without the setting", () => {
+    expect(startFleetApi(withService("service", `${SERVICE_TOKEN}\n`))).toEqual({ ok: true });
+    expect(matchesServiceCredential(SERVICE_TOKEN)).toBe(true);
+    for (const setting of [{}, { FLEET_API_SERVICE_TOKEN_FILE: "" }]) {
+      setServiceCredential(SERVICE_TOKEN);
+      expect(startFleetApi({ ...ok(tempDir, tokenFile), ...setting })).toEqual({ ok: true });
+      expect(matchesServiceCredential(SERVICE_TOKEN)).toBe(false);
+      expect(getActiveApiToken()).not.toBeNull();
+    }
+  });
+  it("does not start with a faulty service credential, and says neither path nor value", () => {
+    const shared = `${"t".repeat(40)}\n`;
+    symlinkSync(join(tempDir, "service-ok"), join(tempDir, "service-link"));
+    const cases = {
+      missing: { ...ok(tempDir, tokenFile), FLEET_API_SERVICE_TOKEN_FILE: join(tempDir, "nothing") },
+      blank: { ...ok(tempDir, tokenFile), FLEET_API_SERVICE_TOKEN_FILE: " " },
+      "readable by others": withService("service-mode", SERVICE_TOKEN, 0o640),
+      "too short": withService("service-short", "s".repeat(31)),
+      "wrong characters": withService("service-characters", `${SERVICE_TOKEN}!`),
+      "the shared bearer": withService("service-shared", shared),
+      link: { ...withService("service-ok", SERVICE_TOKEN), FLEET_API_SERVICE_TOKEN_FILE: join(tempDir, "service-link") },
+    };
+    for (const [name, env] of Object.entries(cases)) {
+      expect(startFleetApi(env), name).toEqual({ ok: false, reason: "invalid FLEET_API_SERVICE_TOKEN_FILE" });
+      expect(getActiveApiToken(), name).toBeNull();
+      expect(matchesServiceCredential(SERVICE_TOKEN), name).toBe(false);
+    }
   });
 });
