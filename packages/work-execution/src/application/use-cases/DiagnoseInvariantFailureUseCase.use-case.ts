@@ -348,7 +348,6 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       return { outcome: 'completed', exitCode: 0, ...counters.snapshot() };
     }
     if (!allowed) {
-      counters.advisoryStoreUnavailable = true;
       return { outcome: 'budget-exhausted', exitCode: 1, ...counters.snapshot() };
     }
 
@@ -363,7 +362,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       return refuse('invalid-clock');
     }
     if (loadedCall.kind === 'exhausted') {
-      counters.advisoryStoreUnavailable = true;
+      // The store was never asked, so nothing is known about it.
       return { outcome: 'budget-exhausted', exitCode: 1, ...counters.snapshot() };
     }
     const loaded = loadedCall.kind === 'ok' ? loadedCall.value : null;
@@ -613,7 +612,10 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
         verdict: 'fail',
         materialSignature: signature.signature,
         nowIso,
-        priorFailStreak: trailingFailStreak(pass.validated.verdictHistory[result.id], result.verdict),
+        // A blind check is a failure only after a run of `unknown` verdicts: it has already waited its turn.
+        priorFailStreak: isBlindDrivenEvidence(result.evidence)
+          ? 2
+          : trailingFailStreak(pass.validated.verdictHistory[result.id], result.verdict),
       },
       this.deps.isProxy ?? NO_DETECTOR,
     );
@@ -735,7 +737,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       return preSaved.result;
     }
     if (preSaved.kind !== 'ok') {
-      return this.finish(pass.counters);
+      return this.recordUnsavedAsk(pass, result, bundle);
     }
     pass.finalSaveRequired = true;
 
@@ -825,6 +827,39 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       });
     }
     return null;
+  }
+
+  /**
+   * The ask could not be saved, so the model is not asked. The attention item is raised without a notice (the
+   * next pass tries again and only refreshes it), and then the claim row gets its closing row.
+   */
+  private async recordUnsavedAsk(
+    pass: AdvisoryPass,
+    result: ValidatedResult,
+    bundle: DoctorEvidenceBundle,
+  ): Promise<DiagnoseInvariantFailureResult | null> {
+    const reasonCode = 'advisory-store-unwritable';
+    const stopped = await this.escalateOnly(pass.validated, result, reasonCode, pass.counters, bundle);
+    if (stopped !== null) {
+      return stopped;
+    }
+    const now = this.budget(pass.validated.deadlineIso);
+    if (!now.ok) {
+      return refuse('invalid-clock');
+    }
+    const closed = await this.append(pass.validated, pass.counters, {
+      invariantId: bundle.invariantId,
+      evidenceDigest: bundle.evidenceDigest,
+      recordedAtIso: now.nowIso,
+      category: 'escalated',
+      confidence: 0,
+      action: 'none',
+      summary: `Reason ${reasonCode}.`,
+      escalated: true,
+      reasonCode,
+      ...this.identity(),
+    });
+    return closed.kind === 'stop' ? closed.result : null;
   }
 
   /** Reads recent findings at most once per advisory pass. */

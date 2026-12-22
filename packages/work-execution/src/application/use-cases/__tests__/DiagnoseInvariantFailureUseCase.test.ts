@@ -9,7 +9,7 @@ import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import { computeMaterialSignature } from '../../../domain/advisory-condition.js';
-import { computeEvidenceDigest } from '../../../domain/invariant-doctor.js';
+import { PROBE_UNAVAILABLE_MARKER, computeEvidenceDigest } from '../../../domain/invariant-doctor.js';
 import type { AdvisoryStorePort } from '../../ports/out/AdvisoryStorePort.out-port.js';
 import type { DoctorAttentionBody, DoctorClearAttentionBody } from '../../ports/out/AttentionRecordPort.out-port.js';
 import type { DoctorDiagnosisPortResult } from '../../ports/out/DoctorDiagnosisPort.out-port.js';
@@ -1341,15 +1341,53 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
     expect(saveCalls).toBe(1);
   });
 
-  it('marks the advisory store unavailable when its load budget is exhausted', async () => {
+  it('says nothing about the advisory store when the budget is spent before it is asked', async () => {
     const h = advisoryHarness();
 
     const out = await h.useCase.diagnoseInvariantFailures(
       advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { deadlineIso: '2026-12-02T11:59:00.000Z' }),
     );
 
-    expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, advisoryStoreUnavailable: true });
+    expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, advisoryStoreUnavailable: false });
     expect(h.calls).toEqual([]);
+  });
+
+  it('closes the claim row and raises the item without a notice when the ask cannot be saved', async () => {
+    const store: AdvisoryStorePort = {
+      load: async () => ({ outcome: 'loaded', records: [], revision: 0 }),
+      save: async () => ({ outcome: 'refused', reasonCode: 'read-only' }),
+    };
+    const h = advisoryHarness({ store, notifier: 'ok' });
+
+    const out = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
+    );
+
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, advisoryStoreUnavailable: true, escalated: 1 });
+    expect(h.appended.map((row) => row.reasonCode)).toEqual(['diagnosis-pending', 'advisory-store-unwritable']);
+    expect(h.calls.filter((call) => call === 'append' || call === 'attention')).toEqual(['append', 'attention', 'append']);
+    expect(h.attention).toHaveLength(1);
+    expect(h.notified).toHaveLength(0);
+    expect(h.calls).not.toContain('diagnose');
+  });
+
+  it('opens an advisory at once for a check that is blind, and waits for three failures otherwise', async () => {
+    const unknowns = { verdictHistoryByInvariant: { INV12: ['unknown', 'unknown', 'unknown'] } };
+    const blind = advisoryHarness({ notifier: 'ok' });
+    await blind.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV12', 'fail', [PROBE_UNAVAILABLE_MARKER, 'consecutiveUnknown=6'])], unknowns),
+    );
+    expect(blind.calls).toContain('diagnose');
+    expect(blind.attention).toHaveLength(1);
+
+    const seen = advisoryHarness({ notifier: 'ok' });
+    for (const history of [['fail'], ['fail', 'fail'], ['fail', 'fail', 'fail']]) {
+      expect(seen.calls).not.toContain('diagnose');
+      await seen.useCase.diagnoseInvariantFailures(
+        advisoryRequest([result('INV12', 'fail', ['x=1'])], { verdictHistoryByInvariant: { INV12: history } }),
+      );
+    }
+    expect(seen.calls).toContain('diagnose');
   });
 
   it('takes the existing flow unchanged when no advisoryStore is configured', async () => {
