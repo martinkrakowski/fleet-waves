@@ -386,6 +386,12 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect(snap.parkedRuns).toEqual(parkedAnswer);
   });
 
+  it('forwards the scheduledJobs reader answer, and is unavailable without one', async () => {
+    const answer = { jobs: 1, findings: [] };
+    expect((await read(build({ readers: { scheduledJobs: async () => answer } }).adapter)).scheduledJobs).toEqual(answer);
+    expect((await read(build().adapter)).scheduledJobs).toEqual(UNAVAILABLE);
+  });
+
   it('forwards the defaultBranchCi reader answer under its own key', async () => {
     const answer = { baseBranch: 'main', headSha: '0123456789abcdef0123456789abcdef01234567', state: 'red' };
     const snap = await read(build({ readers: { defaultBranchCi: async () => answer } }).adapter);
@@ -572,7 +578,7 @@ describe('InvariantSnapshotAdapter refusals', () => {
       const snap = await read(adapter, deadline);
       for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
       expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
-      expect(Object.keys(snap)).toHaveLength(18);
+      expect(Object.keys(snap)).toHaveLength(19);
       expect(executor.calls).toHaveLength(0);
     }
   });

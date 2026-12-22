@@ -25,6 +25,7 @@ import {
 import type { FenceRefusal, FenceToken } from '../../domain/fence-token.js';
 import { readFenceToken } from '../../domain/fence-token.js';
 import { readExactPlainRecord, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
+import { isTerminalLaneRunState } from '../../domain/value-objects/LaneRunState.vo.js';
 import type {
   LaneRunJournalAppendResult,
   LaneRunJournalPort,
@@ -39,6 +40,7 @@ import {
   StateFileUnreadableReadOnlyError,
   StateFileUnknownVersionError,
   withFileLock,
+  writeBytesAtomically,
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
@@ -82,7 +84,7 @@ export interface LaneRunJournalAdapterOptions {
    * filesystem whose identity fields are not trustworthy) reads and validates the file every call.
    */
   readonly readCache?: boolean;
-  /** Per-file byte bound of the cached read and of the grown-file re-read; defaults to 64 MiB. */
+  /** Per-file byte bound of the cached read and of the grown-file re-read; defaults to 128 MiB. */
   readonly maxFileBytes?: number;
   /**
    * Tail appends (CB4): append one durable line to `<journal>.tail` instead of rewriting the snapshot.
@@ -166,8 +168,9 @@ const OTHER_STORE_FILE_NAMES = [
  * Local filesystems only.
  */
 const READ_CACHE_MAX_ENTRIES = 4;
-const READ_CACHE_DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
-let readCacheMaxTotalBytes = 96 * 1024 * 1024;
+const READ_CACHE_DEFAULT_MAX_FILE_BYTES = 128 * 1024 * 1024;
+const READ_CACHE_DEFAULT_MAX_TOTAL_BYTES = 192 * 1024 * 1024;
+let readCacheMaxTotalBytes = READ_CACHE_DEFAULT_MAX_TOTAL_BYTES;
 const READ_CACHE_RACY_WINDOW_MS = 100;
 
 interface ReadCacheSnapshot {
@@ -194,7 +197,7 @@ const readCacheInflight = new Map<string, ReadCacheInflight>();
 
 /** Test-only: forget every retained snapshot and shared in-flight read, and restore the default total bound. */
 export function resetRunJournalReadCache(): void {
-  readCacheMaxTotalBytes = 96 * 1024 * 1024;
+  readCacheMaxTotalBytes = READ_CACHE_DEFAULT_MAX_TOTAL_BYTES;
   readCacheSnapshots.clear();
   readCacheInflight.clear();
 }
@@ -259,6 +262,15 @@ async function readUpTo(handle: Awaited<ReturnType<typeof fs.open>>, limit: numb
     }
     chunks.push(chunk.subarray(0, bytesRead));
   }
+}
+
+/**
+ * The snapshot, written as a plain JSON array with one entry per line. The indentation of the other
+ * stores is about a fifth of this file, which every reader parses whole.
+ */
+async function writeSnapshot(target: string, entries: readonly LaneRunJournalEntryRecord[]): Promise<void> {
+  const body = entries.length === 0 ? '[]\n' : `[\n${entries.map((entry) => JSON.stringify(entry)).join(',\n')}\n]\n`;
+  await writeBytesAtomically(target, Buffer.from(body, 'utf8'));
 }
 
 /** A configured file name may not escape the state directory it belongs to. */
@@ -472,13 +484,15 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     // entry recorded under a mark that did not rise.
     // A v1 sidecar migrates to v2 on any accepted append.
     if (mark.version === 1 || token.fence > mark.currentMark) {
-      const next = {
-        version: 2,
-        runs: { ...mark.runs, [runId]: Math.max(token.fence, mark.currentMark) },
-      };
-      // Never write a sidecar the reader would refuse for size (measured as written: pretty-printed).
-      if (Buffer.byteLength(`${JSON.stringify(next, null, 2)}\n`, 'utf8') > FENCE_MARK_MAX_BYTES) {
-        return fenceRefusal('fence-mark-full');
+      const next = nextFenceMarks(mark.runs, runId, Math.max(token.fence, mark.currentMark), entries);
+      // Never write a sidecar the reader would refuse for size. Its own reason, not `stale-fence`: the
+      // token is good, and only runs that are not finished are left holding marks.
+      if (fenceMarkBytes(next) > FENCE_MARK_MAX_BYTES) {
+        return {
+          outcome: 'refused',
+          reason: 'fence-mark-full',
+          detail: `unfinished-run-marks-${Object.keys(next.runs).length}`,
+        };
       }
       await writeJsonAtomically(`${target}.fence.json`, next);
     }
@@ -645,7 +659,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       await appendRunJournalTailLine(target, existing, snapshotView, JSON.stringify(stamped));
     } else {
       try {
-        await writeJsonAtomically(target, [...view.entries, stamped]);
+        await writeSnapshot(target, [...view.entries, stamped]);
         if (view.tail !== null) {
           await removeRunJournalTail(target).catch(() => undefined);
         }
@@ -684,7 +698,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     const entries = known ?? (view as MergedView).entries;
     try {
       if (known !== undefined || view?.tailState === 'applied') {
-        await writeJsonAtomically(target, entries);
+        await writeSnapshot(target, entries);
       }
       await removeRunJournalTail(target);
     } finally {
@@ -881,6 +895,83 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   }
 }
 
+/** The most a run journal's fence sidecar may hold; a larger one is refused, never read. */
+export const FENCE_MARK_MAX_BYTES = 65536;
+
+/**
+ * How full the fence sidecar of the run journal in `stateDir` is. A missing file is empty; anything that is
+ * not a plain file, or cannot be read, throws.
+ */
+export async function readRunJournalFenceUsage(
+  stateDir: string,
+): Promise<{ readonly usedBytes: number; readonly maxBytes: number }> {
+  try {
+    const stat = await fs.lstat(path.join(stateDir, `${DEFAULT_FILE_NAME}.fence.json`));
+    if (!stat.isFile()) {
+      throw new Error('the run journal fence sidecar is not a plain file');
+    }
+    return { usedBytes: stat.size, maxBytes: FENCE_MARK_MAX_BYTES };
+  } catch (error: unknown) {
+    if ((error as { code?: string } | null)?.code === 'ENOENT') {
+      return { usedBytes: 0, maxBytes: FENCE_MARK_MAX_BYTES };
+    }
+    throw error;
+  }
+}
+
+/** Past this size a sidecar write first drops the marks of finished runs. */
+const FENCE_MARK_PRUNE_BYTES = FENCE_MARK_MAX_BYTES / 2;
+
+interface FenceMarks {
+  readonly version: 2;
+  readonly runs: Readonly<Record<string, number>>;
+}
+
+/** The sidecar's size exactly as `writeJsonAtomically` writes it. */
+function fenceMarkBytes(marks: FenceMarks): number {
+  return Buffer.byteLength(`${JSON.stringify(marks, null, 2)}\n`, 'utf8');
+}
+
+/**
+ * The marks to write once `runId` is raised to `fence`. A large sidecar is pruned of the runs whose last
+ * conduct entry, in the journal the caller read under its lock, is a terminal state. Every other run keeps
+ * its mark: live, parked, brought back after a stop, or not in the journal at all. A pruned run is still
+ * guarded by the lease check every fenced append makes, and its next accepted append raises a new mark.
+ */
+function nextFenceMarks(
+  runs: Readonly<Record<string, number>>,
+  runId: string,
+  fence: number,
+  entries: readonly LaneRunJournalEntryRecord[],
+): FenceMarks {
+  const next: FenceMarks = { version: 2, runs: { ...runs, [runId]: fence } };
+  if (fenceMarkBytes(next) <= FENCE_MARK_PRUNE_BYTES) {
+    return next;
+  }
+  const finished = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind !== 'conduct' || entry.runId === null || entry.state === null) {
+      continue;
+    }
+    if (isTerminalLaneRunState(entry.state)) {
+      finished.add(entry.runId);
+    } else {
+      finished.delete(entry.runId);
+    }
+  }
+  const kept = Object.fromEntries(Object.entries(runs).filter(([id]) => !finished.has(id)));
+  return { version: 2, runs: { ...kept, [runId]: fence } };
+}
+
+type FenceMarkRead =
+  | {
+    readonly ok: true;
+    readonly version: 1 | 2;
+    readonly currentMark: number;
+    readonly runs: Readonly<Record<string, number>>;
+  }
+  | { readonly ok: false };
+
 /**
  * FT2: read the run's high-water fence mark from the sidecar next to the
  * journal (`<journal>.fence.json`). ENOENT is a fresh mark of `0`. The sidecar
@@ -894,17 +985,6 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
  * `FENCE_MARK_MAX_BYTES`, so nothing beyond the bound is ever opened into
  * memory.
  */
-const FENCE_MARK_MAX_BYTES = 65536;
-
-type FenceMarkRead =
-  | {
-    readonly ok: true;
-    readonly version: 1 | 2;
-    readonly currentMark: number;
-    readonly runs: Readonly<Record<string, number>>;
-  }
-  | { readonly ok: false };
-
 async function readFenceMarks(target: string, runId: string): Promise<FenceMarkRead> {
   const bounded = await readBoundedStoreBytes(`${target}.fence.json`, FENCE_MARK_MAX_BYTES);
   if (bounded.status === 'missing') {

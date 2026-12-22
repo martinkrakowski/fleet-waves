@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV17 and INV19). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV17, INV19 and INV23). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -35,6 +35,8 @@ export const INVARIANT_IDS = [
   "INV17",
   // INV18 is reserved for the advisory escalation check (docs/planning/2026-12-14_peer-shadow-bus-plan.md).
   "INV19",
+  // INV20 to INV22 are taken by checks that are planned or under review.
+  "INV23",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
 
@@ -157,7 +159,11 @@ export interface InvariantSnapshot {
   readonly haltMarker: InvariantProbe<{
     readonly state: "clear" | "halted" | "unreadable";
   }>;
-  readonly journalIntegrity: InvariantProbe<{ readonly corruptCount: number }>;
+  readonly journalIntegrity: InvariantProbe<{
+    readonly corruptCount: number;
+    /** The run journal's fence-mark file: its size and the most it may hold, in bytes. */
+    readonly fenceMarks?: { readonly usedBytes: number; readonly maxBytes: number };
+  }>;
   /**
    * INV10: the runs in an active state (running, gating, collecting, fixing) with whether each records a
    * worktree and host, and the existence probe's answer for a recorded one. Run ids and codes only.
@@ -227,6 +233,15 @@ export interface InvariantSnapshot {
     readonly pending: number;
     readonly lastExportAtIso: string | null;
   }>;
+  /** INV23: the scheduled jobs against the operator's list; each finding is `<code> <host>/<unit>`. */
+  readonly scheduledJobs: InvariantProbe<{
+    readonly jobs: number;
+    readonly hostsUnread: number;
+    readonly hostsNotChecked: readonly string[];
+    readonly settling: number;
+    readonly findingCount: number;
+    readonly findings: readonly string[];
+  }>;
 }
 
 export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
@@ -259,6 +274,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV16: "parkedRuns",
   INV17: "defaultBranchCi",
   INV19: "telemetryExport",
+  INV23: "scheduledJobs",
 };
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -516,11 +532,29 @@ function inv8(p: unknown): Outcome {
   };
 }
 
+/** INV9 fails from this fill of the fence-mark file on: at the limit no new run can be journaled. */
+const FENCE_MARKS_WARN_PERCENT = 75;
+
 function inv9(p: unknown): Outcome {
   if (!isRec(p)) return MALFORMED;
   const n = own(p, "corruptCount");
   if (!isNonNegInt(n)) return MALFORMED;
-  return { verdict: n > 0 ? "fail" : "ok", evidence: [`corrupt=${n}`] };
+  const marks = own(p, "fenceMarks");
+  if (marks === undefined) return { verdict: n > 0 ? "fail" : "ok", evidence: [`corrupt=${n}`] };
+  if (!isRec(marks)) return MALFORMED;
+  const used = own(marks, "usedBytes");
+  const max = own(marks, "maxBytes");
+  if (!isNonNegInt(used) || !isNonNegInt(max) || max === 0) return MALFORMED;
+  const percent = Math.floor((used * 100) / max);
+  const nearLimit = percent >= FENCE_MARKS_WARN_PERCENT;
+  return {
+    verdict: n > 0 || nearLimit ? "fail" : "ok",
+    evidence: [
+      `corrupt=${n}`,
+      ...(nearLimit ? ["check=fence-marks-near-limit"] : []),
+      `fenceMarksPercent=${percent}`,
+    ],
+  };
 }
 
 function inv10(p: unknown, t: Thresholds, nowIso: string): Outcome {
@@ -882,6 +916,34 @@ function inv19(p: unknown, t: Thresholds, nowMs: number): Outcome {
   };
 }
 
+const SCHEDULED_JOBS_EVIDENCE_FINDINGS = 4;
+
+/** INV23: any settled finding fails; with none, a listed host that was not read, by design or not, is unknown and never ok. */
+function inv23(p: unknown): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const jobs = own(p, "jobs");
+  const hostsUnread = own(p, "hostsUnread");
+  const hostsNotChecked = own(p, "hostsNotChecked");
+  const settling = own(p, "settling");
+  const count = own(p, "findingCount");
+  const findings = own(p, "findings");
+  if (![jobs, hostsUnread, settling, count].every(isNonNegInt) || !Array.isArray(findings) || !Array.isArray(hostsNotChecked)) return MALFORMED;
+  if (!hostsNotChecked.every((entry) => typeof entry === "string")) return MALFORMED;
+  if (!findings.every((entry) => typeof entry === "string") || findings.length > (count as number)) return MALFORMED;
+  if (jobs === 0 || (count !== 0 && findings.length === 0)) return MALFORMED;
+  const verdict = hostsUnread === 0 && hostsNotChecked.length === 0 ? "ok" : "unknown";
+  return {
+    verdict: count === 0 ? verdict : "fail",
+    evidence: [
+      `findings=${String(count)}`,
+      `jobs=${String(jobs)} settling=${String(settling)}`,
+      `hostsUnread=${String(hostsUnread)}`,
+      `hostsNotChecked=${hostsNotChecked.length} ${hostsNotChecked.join(" ")}`.trimEnd(),
+      ...(findings as string[]).slice(0, SCHEDULED_JOBS_EVIDENCE_FINDINGS),
+    ],
+  };
+}
+
 function readThresholds(raw: unknown): Thresholds | null {
   if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
   if (!isRec(raw)) return null;
@@ -1107,6 +1169,9 @@ export function evaluateInvariants(
             break;
           case "INV19":
             outcome = inv19(probe, t, nowMs);
+            break;
+          case "INV23":
+            outcome = inv23(probe);
             break;
         }
       }

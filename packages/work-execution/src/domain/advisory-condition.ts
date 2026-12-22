@@ -376,12 +376,13 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
     }
     return tokens;
   },
-  // `corrupt=<n>`: the count bucket.
+  // `corrupt=<n>`: the count bucket. `check=fence-marks-near-limit`: the token itself; the fill is jitter.
   INV9: (evidence) => {
     const tokens: string[] = [];
     for (const line of evidence) {
       const match = line.match(/^corrupt=(\d+)$/);
       if (match) tokens.push(`corrupt${bucketDigitRun(match[1] ?? '0')}`);
+      else if (line === 'check=fence-marks-near-limit') tokens.push('fence-marks-near-limit');
     }
     return tokens;
   },
@@ -476,6 +477,8 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
   },
   // `state=<state>`: the pending count and the age are jitter.
   INV19: (evidence) => evidence.filter((line) => /^state=[a-z-]+$/.test(line)),
+  // The finding lines `<code> <host>/<unit>`; the counts are jitter.
+  INV23: (evidence) => evidence.filter((line) => /^[a-z-]+ [a-z0-9-]+\//.test(line)),
 });
 
 /**
@@ -519,11 +522,11 @@ export function computeMaterialSignature(input: unknown, isProxy: IsProxy): Mate
   const projectedTokens: readonly string[] = isBlindDrivenEvidence(lines)
     ? ['blind', invariantId]
     : SIGNATURE_PROJECTIONS[invariantId](lines);
-  // INV11 and INV17 tokens carry label digits, not magnitudes, so they are escaped
+  // INV11, INV17 and INV23 tokens carry label digits, not magnitudes, so they are escaped
   // before digesting (see `escapeDigestLabelDigits`); every other invariant keeps the
   // magnitude bucketing of its count tokens.
   const digestTokens =
-    invariantId === 'INV11' || invariantId === 'INV17'
+    invariantId === 'INV11' || invariantId === 'INV17' || invariantId === 'INV23'
       ? escapeDigestLabelDigits(projectedTokens)
       : projectedTokens;
   const signature = computeEvidenceDigest(invariantId, digestTokens);

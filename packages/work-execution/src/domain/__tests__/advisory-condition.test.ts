@@ -593,6 +593,16 @@ describe('material signature projection', () => {
     if (sighted.ok) expect(sighted.signature).not.toBe(blindA.signature);
   });
 
+  it('INV23 is the same condition while its findings are the same, whatever the counts', () => {
+    const sign = (evidence: readonly string[]) => {
+      const answer = computeMaterialSignature({ invariantId: 'INV23', evidence }, isProxy);
+      return answer.ok ? answer.signature : answer.reason;
+    };
+    const finding = 'failing host-a/worker@1.service';
+    expect(sign(['findings=1', 'jobs=3 settling=0', finding])).toBe(sign(['findings=1', 'jobs=9 settling=2', finding]));
+    expect(sign(['findings=1', finding])).not.toBe(sign(['findings=1', 'failing host-a/worker@2.service']));
+  });
+
   it('projects each invariant onto its fixed evidence tokens and never truncates an INV17 branch name at 128 characters', () => {
     // INV2 reads `margin=<n>` with no whitespace, and keeps the sign distinction.
     const marginPositive = computeMaterialSignature({ invariantId: 'INV2', evidence: ['margin=3', 'required=1'] }, isProxy);
@@ -629,6 +639,15 @@ describe('material signature projection', () => {
       isProxy,
     );
     expect(stalled.ok && stalled.projectedTokens).toEqual(['state=failing']);
+    // INV9 keeps corrupt records and a nearly full fence-mark file apart; the exact fill is jitter.
+    const inv9 = (...evidence: string[]) => {
+      const result = computeMaterialSignature({ invariantId: 'INV9', evidence }, isProxy);
+      return result.ok ? result : { projectedTokens: [], signature: '' };
+    };
+    const nearLimit = inv9('corrupt=0', 'check=fence-marks-near-limit', 'fenceMarksPercent=75');
+    expect(nearLimit.projectedTokens).toContain('fence-marks-near-limit');
+    expect(inv9('corrupt=0', 'check=fence-marks-near-limit', 'fenceMarksPercent=92').signature).toBe(nearLimit.signature);
+    expect(inv9('corrupt=1', 'fenceMarksPercent=3').signature).not.toBe(nearLimit.signature);
 
     // INV12 distinguishes an exhausted role (error) from a partly usable one (degraded), sorted.
     const chains = computeMaterialSignature(

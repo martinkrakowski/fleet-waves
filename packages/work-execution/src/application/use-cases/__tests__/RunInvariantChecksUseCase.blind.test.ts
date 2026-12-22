@@ -27,6 +27,7 @@ function snapshot(blindProbe: boolean): Record<string, unknown> {
     parkedRuns: [],
     defaultBranchCi: { baseBranch: 'main', headSha: '0123456789abcdef0123456789abcdef01234567', state: 'green' },
     telemetryExport: { configured: false, pending: 0, lastExportAtIso: null },
+    scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
   };
 }
 
