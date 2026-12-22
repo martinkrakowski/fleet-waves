@@ -9,6 +9,7 @@ import type {
   ReviewFallbackCode,
   ReviewFallbackSource,
   ReviewFindingRecord,
+  ReviewDiagnostics,
   ReviewKind,
   ReviewTransport,
   ReviewUnknownReason,
@@ -75,6 +76,8 @@ export type RunIndependentReviewResult =
       /** CB35: length and sha256 of an unreadable answer; metadata only, never text. */
       readonly unreadableLength?: number;
       readonly unreadableSha256?: string;
+      /** REVCAPTURE-1: bounded numbers, booleans and tokens on why an answer was unusable; never text. */
+      readonly diagnostics?: ReviewDiagnostics;
       /** Which transport produced the review; absent when the transport did not say (for example a cli seat). */
       readonly transport?: ReviewTransport;
       /** Set with `fallbackCode` only on an opencode review reached after an api failure. */
