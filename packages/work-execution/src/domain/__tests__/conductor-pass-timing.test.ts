@@ -818,19 +818,29 @@ describe('state writes, lock waits and per-phase state time', () => {
     expect(read.stateWrites).toEqual(WRITES);
   });
 
-  it('building drops a Proxy, a getter or a sparse list alone, without running the trap or the getter', () => {
+  it('building drops costs that hold a Proxy, a getter or a sparse list, runs neither trap nor getter, and keeps the timing', () => {
     let ran = 0;
-    const proxy = new Proxy([WRITES[0]], { get: () => { ran += 1; return undefined; } });
-    const getter = [{ file: 'attempts', get count(): number { ran += 1; return 1; }, totalMs: 1 }];
-    for (const hostile of [proxy, getter, new Array(1)]) {
-      const timing = conductorPassTimingOf(200, READINGS, undefined, (v) => v === proxy, undefined, {
-        stateWrites: hostile as never,
-        lockWaits: WAITS,
-      });
-      expect(timing).not.toBeNull();
-      expect('stateWrites' in timing!).toBe(false);
-      expect(timing!.lockWaits).toEqual(WAITS);
+    const count = (): undefined => { ran += 1; return undefined; };
+    const listProxy = new Proxy([WRITES[0]], { get: count, ownKeys: () => { ran += 1; return []; } });
+    const costsProxy = new Proxy({ stateWrites: WRITES }, { get: count, ownKeys: () => { ran += 1; return []; } });
+    for (const costs of [
+      costsProxy,
+      { get stateWrites() { return count(); } },
+      { stateWrites: listProxy, lockWaits: WAITS },
+      { stateWrites: [{ file: 'attempts', get count() { return count(); }, totalMs: 1 }], lockWaits: WAITS },
+      { stateWrites: new Array(1), lockWaits: WAITS },
+      null,
+    ]) {
+      const timing = conductorPassTimingOf(200, READINGS, undefined, (v) => v === listProxy || v === costsProxy, undefined, costs as never);
+      expect(timing).toStrictEqual(conductorPassTimingOf(200, READINGS));
     }
     expect(ran).toBe(0);
+  });
+
+  it('building drops a live list with an unknown file alone', () => {
+    const costs = { stateWrites: [{ file: 'sessions', count: 1, totalMs: 1 }], lockWaits: WAITS } as never;
+    expect(conductorPassTimingOf(200, READINGS, undefined, undefined, undefined, costs)).toStrictEqual(
+      conductorPassTimingOf(200, READINGS, undefined, undefined, undefined, { lockWaits: WAITS }),
+    );
   });
 });

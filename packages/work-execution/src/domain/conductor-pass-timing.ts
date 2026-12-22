@@ -51,7 +51,10 @@ export interface ConductorPassPhaseTiming {
   readonly shadowMismatches?: number;
   /** Wall-time summary of those calls; sums per-call wall time (overlapping calls can exceed the phase ms); absent when none recorded. */
   readonly remoteCallMs?: RemoteCallDurationSummary;
-  /** Wall time of whole-file state reads in this phase, summed over concurrent work; absent when none or not recorded. */
+  /**
+   * Wall time of whole-file state reads in this phase, summed over concurrent work; absent when none or not
+   * recorded. Each figure is rounded on its own, so the phases can differ from the per-file totals by a few ms.
+   */
   readonly stateReadMs?: number;
   /** Wall time of state writes in this phase, summed the same way; absent when none or not recorded. */
   readonly stateWriteMs?: number;
@@ -442,13 +445,14 @@ function stateCostListsOf(writes: unknown, waits: unknown, round: boolean): Cond
   };
 }
 
-/** Snapshots each live list on its own, so an unreadable one never costs the other or the timing. */
+/** Snapshots the live costs once, before any member is read; unreadable costs are left out and never cost the timing. */
 function liveStateCostsOf(costs: ConductorStateCosts | undefined, isProxy: IsProxy): ConductorStateCosts {
-  const plain = (value: unknown): unknown => {
-    const snap = value === undefined ? undefined : snapshotPlainData(value, isProxy);
-    return snap?.ok === true ? snap.value : undefined;
-  };
-  return stateCostListsOf(plain(costs?.stateWrites), plain(costs?.lockWaits), true);
+  const snap = snapshotPlainData(costs, isProxy);
+  if (!snap.ok || typeof snap.value !== 'object' || snap.value === null) {
+    return {};
+  }
+  const { stateWrites, lockWaits } = snap.value as Readonly<Record<string, unknown>>;
+  return stateCostListsOf(stateWrites, lockWaits, true);
 }
 
 /** The returned record: the optional lists are omitted when absent or empty. */
