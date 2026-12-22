@@ -114,6 +114,12 @@ runner environment allowlist to smuggle a setting through.
 
 - `policy.conductor.maxSeatParks` (installation config, integer 1 to 20, default 3) — after this many `review-seat-unavailable` or `second-review-unavailable` parks of one run (counted per reason from the journal), the park carries a `seat-park-cap-*` label and the conductor pass never auto-resumes it; only an operator resume continues it. Owner OK 2026-12-18.
 
+- `policy.conductor.reviewFixRounds` (installation config, `{ "tier1": 1|2, "tier2": 1|2 }`, default 2 each) — fix rounds a run may take after a failed gate, review or CI, fixed at its start; seat replacements and infrastructure failures do not count. The brief header line `Fix-rounds: 1|2` overrides it for one work order. Owner OK 2026-12-22.
+
+- `policy.unitSize` (installation config, per tier `{ "maxOwnedFiles": 1..15, "maxChangedLines": 50..5000 }`, default 6 and 450) — the size budget of one work unit. It warns and never refuses on its own; the brief header line `Size-budget: files=<n> lines=<n> because <reason>` or `--split-waiver` overrides it. Owner OK 2026-12-22.
+
+- `seats[].contextTokens` (installation config, optional) — the model's context window, used only by `fleet-v2 work-order size`, which prints the size budget and a recommended unit size per model before dispatch. Advice only. Owner OK 2026-12-22.
+
 - `FLEET_CREDIT_FLOOR_USD` — set on the operator host to a plain dollar amount above 0 and at most 10000 to give the
   live conductor a credit floor. Off by default (absent or empty). Each pass that is not already halted then reads the
   provider balance through the key proxy named by `FLEET_REVIEW_API_BASE_URL`, which must be set for and reachable from

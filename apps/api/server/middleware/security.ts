@@ -22,6 +22,7 @@ import {
   isSessionLogoutPath,
   resolveSessionToken,
 } from "../wiring/session-exchange.js";
+import { acceptServiceCaller, claimsServiceCaller } from "../wiring/service-caller.js";
 import { isWebLoginPath } from "../wiring/web-login.js";
 
 const ALLOWED_UNAUTHENTICATED_PATHS = new Set(["/", "/health"]);
@@ -60,6 +61,13 @@ function authenticationFailure(
   authHeader: string | undefined | null,
   requestPath: string,
 ): { error: string } | undefined {
+  // Decided before the other credentials, so that a named caller never acts as one of them, even if
+  // the shared bearer's file came to hold the same value after the start had compared the two.
+  if (isV1Path(requestPath) && claimsServiceCaller(event)) {
+    return acceptServiceCaller(event)
+      ? undefined
+      : unauthorized(event, "Unauthorized: invalid service caller");
+  }
   if (!authHeader || typeof authHeader !== "string") {
     return unauthorized(event, "Unauthorized: missing Authorization header");
   }
