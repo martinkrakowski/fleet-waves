@@ -103,23 +103,27 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
   constructor(private readonly deps?: CollectAttemptArtifactsDependencies) {}
 
   /**
-   * Refuse collection after the attempt's session ended: its usage is still
-   * recorded, and a recording gap is journalled. Neither changes the refusal.
+   * Record the usage of an ended attempt that is not collected, and journal a
+   * recording gap. Never throws: the refusal it accompanies stands as it is.
    */
-  private async refuseEndedAttempt(
-    attempt: AttemptRecord,
-    reason: string,
-  ): Promise<CollectAttemptArtifactsResult> {
-    const deps = this.deps!;
-    const nowIso = new Date().toISOString();
-    const { gap } = await recordAttemptUsageBestEffort({
-      attempt,
-      nowIso,
-      attemptRepo: deps.attemptRepo,
-      deps,
-    });
-    if (gap !== undefined) {
-      try {
+  async recordEndedAttemptUsage(attemptId: string): Promise<void> {
+    const deps = this.deps;
+    if (!deps) {
+      return;
+    }
+    try {
+      const attempt = await deps.attemptRepo.findAttemptById(attemptId);
+      if (attempt?.state !== 'ended') {
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      const { gap } = await recordAttemptUsageBestEffort({
+        attempt,
+        nowIso,
+        attemptRepo: deps.attemptRepo,
+        deps,
+      });
+      if (gap !== undefined) {
         await appendJournalEntry(deps.journal, {
           attemptId: attempt.id,
           workOrderId: attempt.workOrderId,
@@ -130,14 +134,22 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
           sessionId: attempt.sessionId,
           detail: gap,
         });
-      } catch {
-        // A throwing journal never replaces the original refusal.
       }
+    } catch {
+      // A throwing store or journal never replaces the original refusal.
     }
-    return { outcome: 'refused', reason };
   }
 
+  /** Collect the attempt; whatever refuses it, an ended attempt's usage is still recorded. */
   async collectAttemptArtifacts(request: CollectAttemptArtifactsRequest): Promise<CollectAttemptArtifactsResult> {
+    const result = await this.collectOrRefuse(request);
+    if (result.outcome === 'refused') {
+      await this.recordEndedAttemptUsage(request.attemptId);
+    }
+    return result;
+  }
+
+  private async collectOrRefuse(request: CollectAttemptArtifactsRequest): Promise<CollectAttemptArtifactsResult> {
     if (!this.deps) {
       throw new Error('Not implemented: CollectAttemptArtifactsUseCase');
     }
@@ -194,7 +206,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       recordedHost: attempt.runner ?? null,
     });
     if (collected.outcome === 'refused') {
-      return this.refuseEndedAttempt(attempt, collected.reason);
+      return { outcome: 'refused', reason: collected.reason };
     }
 
     // C1: seal the collected files in an atomically written, content-addressed
@@ -211,7 +223,7 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
         recordedHost: attempt.runner ?? null,
       });
       if (sealed.outcome === 'refused') {
-        return this.refuseEndedAttempt(attempt, 'Artifact manifest not sealed: ' + sealed.reason);
+        return { outcome: 'refused', reason: 'Artifact manifest not sealed: ' + sealed.reason };
       }
       artifacts = {
         ...collected.artifacts,

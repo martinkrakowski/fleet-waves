@@ -864,6 +864,51 @@ describe('terminal attempt usage recording', () => {
     expect(spendLedger.rows).toHaveLength(1);
   });
 
+  it.each([
+    ['an invalid artifact path', { expectedArtifacts: ['../outside'] }, {}],
+    ['a receipt of another session', { completionReceipt: { ...receipt(), sessionId: 'session-9' } }, {}],
+    ['another worktree', { worktreePath: '/lanes/other' }, {}],
+    ['another base commit', { baseCommit: 'fff999' }, {}],
+    ['a changed recorded host', {}, { runnerForAttempt: { runnerForAttempt: () => ({ ok: false, reason: 'host changed' }) } }],
+  ] as const)('records an ended attempt refused for %s once', async (_name, request, extraDeps) => {
+    const repo = attemptRepo(attempt());
+    const spendLedger = new SpendLedgerFake();
+    const usage = usagePort(async () => ({ outcome: 'read', usage: meteredUsage() }));
+    const result = await new CollectAttemptArtifactsUseCase({
+      attemptRepo: repo,
+      journal: journal(),
+      artifactPort: refusingArtifactPort(),
+      usage: usage.port,
+      spendLedger,
+      isProxy: types.isProxy,
+      ...extraDeps,
+    } as never).collectAttemptArtifacts({ ...collectRequest(), ...request });
+
+    expect(result.outcome).toBe('refused');
+    expect(usage.calls).toHaveLength(1);
+    expect(repo.attempts.get('attempt-1')?.usage).toEqual(meteredUsage());
+    expect(spendLedger.rows).toHaveLength(1);
+  });
+
+  it.each(['running', 'collected', 'cancelled'] as const)(
+    'leaves a %s attempt alone when its collection is refused',
+    async (state) => {
+      const seed = attempt({ state });
+      const repo = attemptRepo(seed);
+      const usage = usagePort(async () => ({ outcome: 'read', usage: meteredUsage() }));
+      const result = await new CollectAttemptArtifactsUseCase({
+        attemptRepo: repo,
+        journal: journal(),
+        artifactPort: refusingArtifactPort(),
+        usage: usage.port,
+      }).collectAttemptArtifacts(collectRequest());
+
+      expect(result.outcome).toBe('refused');
+      expect(usage.calls).toEqual([]);
+      expect(repo.attempts.get('attempt-1')).toBe(seed);
+    },
+  );
+
   it('skips a session-less collection refusal cleanly', async () => {
     const repo = attemptRepo(attempt({ sessionId: null }));
     const usageLog = new UsageLogFake();
