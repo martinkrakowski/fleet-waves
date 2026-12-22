@@ -18,6 +18,8 @@ import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
 import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
+import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
+import type { FixProofCommands } from '../../../domain/fix-proof-commands.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
@@ -2137,6 +2139,8 @@ interface FixPrepareContext {
   readonly head: string;
   readonly entries: readonly LaneRunJournalEntryRecord[];
   readonly failure: FixingSource;
+  /** The lane's changed paths at the prior's head, read once per prepare on first use; null when unknown. */
+  readonly changedPaths: () => Promise<readonly string[] | null>;
 }
 
 /** The prior's digest-verified brief read. */
@@ -2243,7 +2247,14 @@ async function fixPreparePriorSourceStep(shared: FixPrepareWired): Promise<FixPr
   if (failure === null) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-failure-source') };
   }
-  return { status: 'ok', value: { round, prior, head, entries, failure } };
+  const { ctx, gathered } = shared;
+  const source = prior;
+  let read: Promise<readonly string[] | null> | null = null;
+  const changedPaths = (): Promise<readonly string[] | null> => {
+    read ??= isArtifactBearing(source) ? changedPathsOf(ctx, gathered, source, source.artifacts.headCommit) : Promise.resolve(null);
+    return read;
+  };
+  return { status: 'ok', value: { round, prior, head, entries, failure, changedPaths } };
 }
 
 /**
@@ -2292,7 +2303,7 @@ async function fixPrepareReviewFindingsStep(
   if (context.failure.source !== 'review' || !isArtifactBearing(context.prior)) {
     return { status: 'ok', value: [] };
   }
-  const changed = await changedPathsOf(shared.ctx, shared.gathered, context.prior, context.prior.artifacts.headCommit);
+  const changed = await context.changedPaths();
   if (context.failure.acceptHead12 !== null) {
     return acceptHeadReviewFindings(shared, context.prior, context.entries, context.failure.acceptHead12, changed);
   }
@@ -2530,11 +2541,19 @@ const MAX_HANDOVER_UNOWNED_FILES = 100;
 /** What the gate's stored results contribute to the handover. */
 interface FixGateFacts {
   readonly predicates: readonly FixGatePredicate[];
+  /** Every failing file the failed commands named, owned or not. */
+  readonly failingFiles: readonly string[];
   readonly unownedFailingFiles: readonly string[];
   readonly diffRefusalPaths: readonly string[];
 }
 
 type NonPassingGatePredicates = ReturnType<typeof nonPassingGatePredicatesOf>;
+
+/** The manifest's owned paths; an absent or malformed list reads as none. */
+function manifestOwnedPathsOf(manifest: Record<string, unknown>): readonly string[] {
+  const declared: unknown = manifest.ownedPaths;
+  return Array.isArray(declared) && declared.every((path): path is string => typeof path === 'string') ? declared : [];
+}
 
 /**
  * The failing files outside the manifest's owned paths. An absent, empty or
@@ -2545,9 +2564,7 @@ function unownedFailingFilesOf(
   predicates: NonPassingGatePredicates,
   manifest: Record<string, unknown>,
 ): readonly string[] {
-  const declared: unknown = manifest.ownedPaths;
-  const ownedPaths =
-    Array.isArray(declared) && declared.every((path): path is string => typeof path === 'string') ? declared : [];
+  const ownedPaths = manifestOwnedPathsOf(manifest);
   const files = new Set<string>();
   for (const predicate of predicates) {
     for (const file of predicate.failingFiles ?? []) {
@@ -2593,7 +2610,7 @@ async function fixPrepareGatePredicatesStep(
   manifest: Record<string, unknown>,
 ): Promise<FixPrepareStepOutcome<FixGateFacts>> {
   if (failure.source !== 'gate' || !isArtifactBearing(prior)) {
-    return { status: 'ok', value: { predicates: [], unownedFailingFiles: [], diffRefusalPaths: [] } };
+    return { status: 'ok', value: { predicates: [], failingFiles: [], unownedFailingFiles: [], diffRefusalPaths: [] } };
   }
   let journalEntries: Parameters<typeof nonPassingGatePredicatesOf>[0];
   try {
@@ -2630,6 +2647,7 @@ async function fixPrepareGatePredicatesStep(
     status: 'ok',
     value: {
       predicates: resolved,
+      failingFiles: nonPassing.flatMap((predicate) => predicate.failingFiles ?? []),
       unownedFailingFiles: unownedFailingFilesOf(nonPassing, manifest),
       diffRefusalPaths: diffRefusalPathsOf(nonPassing, shared.ctx.deps.isProxy),
     },
@@ -2654,7 +2672,7 @@ async function fixPrepareGateReviewFindingsStep(
   if (context.failure.source !== 'gate' || !isArtifactBearing(context.prior)) {
     return { status: 'ok', value: [] };
   }
-  const changed = await changedPathsOf(shared.ctx, shared.gathered, context.prior, context.prior.artifacts.headCommit);
+  const changed = await context.changedPaths();
   for (const candidate of reviewKeysAtHead(context.entries, shared.record.runId, context.head)) {
     const found = await candidateReceiptOf(shared.ctx, context.prior, candidate, shared.gathered.attemptRecords);
     if (found === null) {
@@ -2698,21 +2716,38 @@ async function fixPrepareCiIssuesStep(
 
 /**
  * Step 14: the frozen acceptance spec's argv, trusted only through the
- * value object; an invalid spec refuses the prepare.
+ * value object; an invalid spec refuses the prepare. The fix lane is told the
+ * fast commands and the unit's own test files only (`fixProofCommandsOf`); the
+ * frozen spec, and so the gate, keeps the whole list. When no test of the unit
+ * can be named, the lane is told the whole list too.
  */
 async function fixPrepareProofCommandsStep(
   shared: FixPrepareWired,
+  context: FixPrepareContext,
   manifest: Record<string, unknown>,
-): Promise<FixPrepareStepOutcome<readonly (readonly string[])[]>> {
+  gate: FixGateFacts,
+  findings: readonly HandoverFinding[],
+): Promise<FixPrepareStepOutcome<FixProofCommands>> {
   // The shell-test-runner opt-in is re-resolved from the stored profile of the run's work order, never the manifest.
   const fixWorkOrder = await shared.ctx.deps.workOrderRepo?.findWorkOrderById(shared.record.workOrderId);
-  const spec = AcceptanceSpec.create(manifest.acceptanceSpec, {
-    shellTestRunner: await resolveShellTestRunner(shared.ctx.deps.profileRead, fixWorkOrder?.projectId),
-  });
+  const shellTestRunner = await resolveShellTestRunner(shared.ctx.deps.profileRead, fixWorkOrder?.projectId);
+  const spec = AcceptanceSpec.create(manifest.acceptanceSpec, { shellTestRunner });
   if (!spec.success || spec.value === undefined) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-acceptance-spec-invalid') };
   }
-  return { status: 'ok', value: spec.value.getCommands().map((command) => command.argv) };
+  const head = context.prior.artifacts?.headCommit;
+  return {
+    status: 'ok',
+    value: fixProofCommandsOf({
+      commands: spec.value.getCommands().map((command) => command.argv),
+      failingFiles: gate.failingFiles,
+      findingFiles: findings.flatMap((finding) => (finding.filePath === null ? [] : [finding.filePath])),
+      ownedPaths: manifestOwnedPathsOf(manifest),
+      changedFiles: await context.changedPaths(),
+      trackedFiles: head === undefined ? null : await trackedPathsOf(shared.ctx, context.prior, head),
+      shellTestRunner,
+    }),
+  };
 }
 
 /**
@@ -2744,7 +2779,7 @@ interface FixRenderInput {
   readonly failure: FixingSource;
   readonly findings: readonly HandoverFinding[];
   readonly gate: FixGateFacts;
-  readonly proofCommands: readonly (readonly string[])[];
+  readonly proof: FixProofCommands;
   readonly originalBrief: string;
 }
 
@@ -2799,13 +2834,14 @@ async function fixRenderHandoverStep(
     branchName,
     head12: input.head,
     source: input.failure.source === 'review' ? 'review' : 'gate',
-    findings: relativeWorktreeFindingsOf(input.findings, input.prior.worktreePath),
+    findings: input.findings,
     gateReasonCodes: input.failure.source === 'review' ? [] : [input.failure.reasonCode],
     gatePredicates: input.gate.predicates,
     unownedFailingFiles: input.gate.unownedFailingFiles,
     diffRefusalPaths: input.gate.diffRefusalPaths,
     isProxy: shared.ctx.deps.isProxy,
-    proofCommands: input.proofCommands,
+    proofCommands: input.proof.commands,
+    suitesLeftToGate: input.proof.suitesLeftToGate,
     originalBrief: input.originalBrief,
     ...(handover ? { uncommittedHandover: true } : {}),
   } satisfies RenderHandoverBriefInput);
@@ -3036,7 +3072,11 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     return gateFindings.result;
   }
   const ciIssues = await fixPrepareCiIssuesStep(wired, context);
-  const proof = await fixPrepareProofCommandsStep(wired, verified.value.manifest);
+  const findings = relativeWorktreeFindingsOf(
+    receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value, ...ciIssues]),
+    context.prior.worktreePath,
+  );
+  const proof = await fixPrepareProofCommandsStep(wired, context, verified.value.manifest, gate.value, findings);
   if (proof.status === 'refused') {
     return proof.result;
   }
@@ -3050,9 +3090,9 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     round: context.round,
     head: context.head,
     failure: context.failure,
-    findings: receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value, ...ciIssues]),
+    findings,
     gate: gate.value,
-    proofCommands: proof.value,
+    proof: proof.value,
     originalBrief: original.value,
   });
   if (rendered.status === 'refused') {

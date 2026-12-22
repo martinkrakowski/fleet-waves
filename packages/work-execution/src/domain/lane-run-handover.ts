@@ -70,6 +70,8 @@ export interface RenderHandoverBriefInput {
     readonly outputTail?: string;
   }[];
   readonly proofCommands: readonly (readonly string[])[];
+  /** The full suites were left out of `proofCommands`: the handover says that the gate runs them and the lane must not. */
+  readonly suitesLeftToGate?: boolean;
   readonly originalBrief: string | null;
   /** GB3a: the previous fix seat left uncommitted work; prepend the handover note. */
   readonly uncommittedHandover?: boolean;
@@ -301,6 +303,10 @@ const EDIT_BOUNDARY_RULES: readonly string[] = [
   'A failing test in a file you do not own is not yours: report it in your final message and do not edit it, not even its timeout.',
   'Never edit vitest.config.ts, package.json or another package.',
 ];
+
+/** Said when the full suites were left out of the proof commands; it outranks the original brief's own command list. */
+export const SUITES_LEFT_TO_GATE_NOTE =
+  'The full test suites run at the gate after your commit. Do not run them here, even where the original brief lists them: no test run over the whole repository or a whole package. Run only the test files named above and any test file you add or change in this round, by file name.';
 
 function renderFindingLine(
   finding: HandoverFinding,
@@ -740,6 +746,9 @@ export function renderHandoverBrief(input: RenderHandoverBriefInput): RenderHand
   const closingLinesWithoutBrief: string[] = [];
   if (hasProofCommands) {
     closingLinesWithoutBrief.push('', 'Proof commands (each must exit 0):', '```', ...proofCommandLines, '```');
+  }
+  if (input.suitesLeftToGate === true) {
+    closingLinesWithoutBrief.push('', SUITES_LEFT_TO_GATE_NOTE);
   }
   closingLinesWithoutBrief.push('', closingSentence);
   const fixedHeadBytes = utf8ByteLength(textLines.join('\n'));

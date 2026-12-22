@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -61,6 +62,32 @@ describe.each(['memory', 'file'] as const)('TelemetryDispositionAdapter (%s)', (
     if (isFile) {
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+
+  it('runs one sender at a time: a second is busy at once, writes go on, and the end or a throw lets the next one in', async () => {
+    const other = isFile ? new TelemetryDispositionAdapter({ stateDir: tempDir }) : adapter;
+    const run = await adapter.exclusiveSender(async () => {
+      expect(await other.exclusiveSender(async () => 'second')).toEqual({ outcome: 'busy' });
+      return (await other.write(pendingWrite(TRACE_A, spanId(SPAN_PREFIX_A, 0)))).outcome;
+    });
+    expect(run).toEqual({ outcome: 'ran', value: 'written' });
+    await expect(
+      other.exclusiveSender(async () => {
+        throw new Error('example-send-failure');
+      }),
+    ).rejects.toThrow('example-send-failure');
+    expect(await adapter.exclusiveSender(async () => 'next')).toEqual({ outcome: 'ran', value: 'next' });
+  });
+
+  it.runIf(isFile)('takes over the lock of a sender that died', async () => {
+    const lock = path.join(tempDir, 'telemetry-dispositions.json.sender');
+    let token = '';
+    await adapter.exclusiveSender(async () => {
+      token = await fs.readFile(lock, 'utf8');
+    });
+    // The same holder's token under the id of a process that has ended.
+    await fs.writeFile(lock, JSON.stringify({ ...(JSON.parse(token) as object), pid: spawnSync('true').pid }));
+    expect(await adapter.exclusiveSender(async () => 'after')).toEqual({ outcome: 'ran', value: 'after' });
   });
 
   it('a fresh store reads the empty record', async () => {
