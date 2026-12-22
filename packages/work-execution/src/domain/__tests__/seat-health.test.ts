@@ -411,6 +411,45 @@ describe('evaluateSeatHealth', () => {
     });
   });
 
+  it('accepts minute-precision instants with an explicit timezone', () => {
+    const result = healthOf(
+      healthInput({
+        nowIso: '2026-12-18T12:00Z',
+        refusals: [
+          { key: KEY, code: 'provider-billing', atIso: '2026-12-18T11:50Z' },
+          { key: KEY, code: 'provider-auth', atIso: '2026-12-18T11:40Z' },
+        ],
+      }),
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      unhealthyKeys: [KEY],
+      countsByKey: { [KEY]: 2 },
+      ignored: 0,
+    });
+  });
+
+  it('keeps the window boundary exact below one millisecond', () => {
+    const result = healthOf(
+      healthInput({
+        nowIso: '2026-12-18T12:00:00.000000001Z',
+        refusals: [
+          { key: KEY, code: 'provider-billing', atIso: '2026-12-18T11:30:00.000000001Z' },
+          { key: KEY, code: 'provider-auth', atIso: '2026-12-18T11:30:00.000000001Z' },
+          { key: KEY, code: 'provider-billing', atIso: '2026-12-18T11:30:00.000000000Z' },
+        ],
+      }),
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      unhealthyKeys: [KEY],
+      countsByKey: { [KEY]: 2 },
+      ignored: 1,
+    });
+  });
+
   it('refuses invalid window, threshold, and clock values as invalid-input', () => {
     const refusal = { ok: false, reason: 'invalid-input' };
 

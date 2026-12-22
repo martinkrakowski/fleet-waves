@@ -14,7 +14,11 @@ import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy, PlainDataLimits } from '@fleet/shared';
 
 import { PARK_CAUSE_PROVIDER_CODES } from './park-causes.js';
-import { isCalendarDateTime, readBoundedDenseArray, readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
+import {
+  isCalendarDateTime,
+  readBoundedDenseArray,
+  readPlainRecordWithOptionalKeys,
+} from './plain-record-reads.js';
 
 export const SEAT_HEALTH_THRESHOLD = 2 as const;
 export const SEAT_HEALTH_WINDOW_MINUTES = 30 as const;
@@ -80,10 +84,20 @@ export type SeatCredentialIdsResult =
   | { readonly ok: true; readonly seatIds: readonly string[] }
   | SeatHealthRefusal;
 
+interface ParsedInstant {
+  readonly epochSeconds: number;
+  readonly nanoseconds: number;
+}
+
+interface InstantAge {
+  readonly seconds: number;
+  readonly nanoseconds: number;
+}
+
 interface RefusalFact {
   readonly key: string;
   readonly code: string;
-  readonly atMs: number;
+  readonly at: ParsedInstant;
 }
 
 interface PreparedRefusal {
@@ -92,7 +106,7 @@ interface PreparedRefusal {
 
 interface EvaluationInput {
   readonly refusals: readonly PreparedRefusal[];
-  readonly nowMs: number;
+  readonly now: ParsedInstant;
   readonly windowMinutes: number;
   readonly threshold: number;
 }
@@ -145,14 +159,45 @@ function positiveSafeInteger(value: unknown): value is number {
 }
 
 const ISO_INSTANT_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|[+-]\d{2}:\d{2})$/;
 
-function parseInstant(value: unknown): number | null {
-  if (typeof value !== 'string' || !ISO_INSTANT_PATTERN.test(value) || !isCalendarDateTime(value)) {
+function wholeInstantOf(match: RegExpExecArray): string | null {
+  const second = match[3] ?? '00';
+  const calendarValue = `${match[1]}T${match[2]}:${second}.000${match[5]}`;
+  if (!isCalendarDateTime(calendarValue)) {
     return null;
   }
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? null : parsed;
+  return `${match[1]}T${match[2]}:${second}${match[5]}`;
+}
+
+function fractionNanosecondsOf(fraction: string | undefined): number {
+  if (fraction === undefined) {
+    return 0;
+  }
+  return Number(fraction.padEnd(9, '0'));
+}
+
+/** Parse an explicit-zone ISO instant without losing sub-millisecond precision. */
+function parseInstant(value: unknown): ParsedInstant | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const match = ISO_INSTANT_PATTERN.exec(value);
+  if (match === null) {
+    return null;
+  }
+  const whole = wholeInstantOf(match);
+  if (whole === null) {
+    return null;
+  }
+  const parsed = Date.parse(whole);
+  if (Number.isNaN(parsed)) {
+    return null;
+  }
+  return {
+    epochSeconds: parsed / 1_000,
+    nanoseconds: fractionNanosecondsOf(match[4]),
+  };
 }
 
 function credentialKeyParts(
@@ -283,11 +328,11 @@ function prepareRefusal(value: unknown, isProxy: IsProxy): PreparedRefusal {
   }
   const key = record['key'];
   const code = record['code'];
-  const atMs = parseInstant(record['atIso']);
-  if (!nonEmptyString(key) || !nonEmptyString(code) || atMs === null) {
+  const at = parseInstant(record['atIso']);
+  if (!nonEmptyString(key) || !nonEmptyString(code) || at === null) {
     return { fact: null };
   }
-  return { fact: { key, code, atMs } };
+  return { fact: { key, code, at } };
 }
 
 function readPositiveInteger(
@@ -313,8 +358,8 @@ function readEvaluationInput(value: unknown, isProxy: IsProxy): EvaluationInput 
   }
   const rawRefusals = readRefusalRows(root.value['refusals'], isProxy);
   const nowSnapshot = snapshotOf(root.value['nowIso'], isProxy);
-  const nowMs = nowSnapshot.ok ? parseInstant(nowSnapshot.value) : null;
-  if (rawRefusals === null || nowMs === null) {
+  const now = nowSnapshot.ok ? parseInstant(nowSnapshot.value) : null;
+  if (rawRefusals === null || now === null) {
     return null;
   }
   const refusals = rawRefusals.map((row) => prepareRefusal(row, isProxy));
@@ -333,7 +378,31 @@ function readEvaluationInput(value: unknown, isProxy: IsProxy): EvaluationInput 
   if (windowMinutes === null || threshold === null) {
     return null;
   }
-  return { refusals, nowMs, windowMinutes, threshold };
+  return { refusals, now, windowMinutes, threshold };
+}
+
+function ageBetween(now: ParsedInstant, earlier: ParsedInstant): InstantAge | null {
+  let seconds = now.epochSeconds - earlier.epochSeconds;
+  let nanoseconds = now.nanoseconds - earlier.nanoseconds;
+  if (nanoseconds < 0) {
+    seconds -= 1;
+    nanoseconds += 1_000_000_000;
+  }
+  if (seconds < 0) {
+    return null;
+  }
+  return { seconds, nanoseconds };
+}
+
+function isOutsideWindow(age: InstantAge, windowMinutes: number): boolean {
+  const windowSeconds = windowMinutes * 60;
+  if (!Number.isSafeInteger(windowSeconds)) {
+    return false;
+  }
+  if (age.seconds !== windowSeconds) {
+    return age.seconds > windowSeconds;
+  }
+  return age.nanoseconds > 0;
 }
 
 function countsEvaluation(input: EvaluationInput): {
@@ -343,15 +412,14 @@ function countsEvaluation(input: EvaluationInput): {
 } {
   const counts = new Map<string, number>();
   let ignored = 0;
-  const windowMs = input.windowMinutes * 60_000;
   for (const row of input.refusals) {
     const fact = row.fact;
     if (fact === null || !UNHEALTHY_PROVIDER_CODES.has(fact.code)) {
       ignored += 1;
       continue;
     }
-    const ageMs = input.nowMs - fact.atMs;
-    if (ageMs < 0 || ageMs > windowMs) {
+    const age = ageBetween(input.now, fact.at);
+    if (age === null || isOutsideWindow(age, input.windowMinutes)) {
       ignored += 1;
       continue;
     }
