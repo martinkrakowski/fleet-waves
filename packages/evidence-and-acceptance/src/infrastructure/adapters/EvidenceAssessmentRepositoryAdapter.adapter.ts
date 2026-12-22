@@ -33,6 +33,38 @@ import {
   type KeyedSnapshotIdentity,
 } from './keyed-delta.js';
 
+/**
+ * Where the store reports how long its file work takes. Each member is called when that work starts and
+ * returns the callback that ends it. A callback that throws never changes a read, a save or an error.
+ */
+export interface AssessmentStoreTiming {
+  /** One merged read of the snapshot and its delta. */
+  readonly read: () => () => void;
+  /** One write: the snapshot's atomic replacement or one delta append. */
+  readonly write: () => () => void;
+  /** One wait for the store's lock, up to the moment it is held or the wait failed. */
+  readonly lockWait: () => () => void;
+}
+
+/** Starts one measurement; the returned callback ends it once. Neither ever throws. */
+function startTiming(start: (() => () => void) | undefined): () => void {
+  let finish: (() => void) | undefined;
+  try {
+    finish = start?.();
+  } catch {
+    return () => {};
+  }
+  return () => {
+    const end = finish;
+    finish = undefined;
+    try {
+      end?.();
+    } catch {
+      // Timing never affects the store.
+    }
+  };
+}
+
 export interface EvidenceAssessmentRepositoryOptions {
   /** When set, assessments are also persisted as `assessments.json`. */
   readonly stateDir?: string;
@@ -47,6 +79,8 @@ export interface EvidenceAssessmentRepositoryOptions {
    * on it: a present delta is always read, and a save with appends off folds it back into the snapshot.
    */
   readonly deltaAppend?: boolean;
+  /** Reports how long reads, writes and lock waits take; absent measures nothing. */
+  readonly timing?: AssessmentStoreTiming;
 }
 
 /** The delta cannot take another line and could not be folded; the save is refused and nothing was written. */
@@ -196,9 +230,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       return;
     }
 
-    const lockPath = `${stateFilePath}.lock`;
-
-    await withFileLock(lockPath, async () => {
+    await this.withStoreLock(stateFilePath, async () => {
       const view = await this.readMerged(stateFilePath, 'exact');
       if (view.state === 'consumed') {
         // A compaction landed but its unlink did not: the delta holds nothing the snapshot lacks.
@@ -241,7 +273,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
         }
         return;
       }
-      const sizeAfter = await appendKeyedDeltaLine(stateFilePath, liveDelta, view.identity, line);
+      const sizeAfter = await this.timedWrite(() => appendKeyedDeltaLine(stateFilePath, liveDelta, view.identity, line));
       // Acknowledged. A compaction failure from here on never changes the outcome.
       const pendingRecords = (liveDelta?.records.length ?? 0) + 1;
       if (pendingRecords >= KEYED_DELTA_COMPACT_RECORDS || sizeAfter >= KEYED_DELTA_COMPACT_BYTES) {
@@ -255,6 +287,36 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
         }
       }
     });
+  }
+
+  /** Runs `work` with the store's lock held and reports the wait for it. */
+  private async withStoreLock<T>(
+    target: string,
+    work: () => Promise<T>,
+    options?: { readonly timeoutMs: number },
+  ): Promise<T> {
+    const finishWait = startTiming(this.options.timing?.lockWait);
+    try {
+      return await withFileLock(
+        `${target}.lock`,
+        async () => {
+          finishWait();
+          return work();
+        },
+        options,
+      );
+    } finally {
+      finishWait();
+    }
+  }
+
+  private async timedWrite<T>(write: () => Promise<T>): Promise<T> {
+    const finishWrite = startTiming(this.options.timing?.write);
+    try {
+      return await write();
+    } finally {
+      finishWrite();
+    }
   }
 
   private get deltaAppendEnabled(): boolean {
@@ -277,7 +339,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     let postCommitFailure = false;
     try {
       try {
-        await writeJsonAtomically(target, [...merged.values()]);
+        await this.timedWrite(() => writeJsonAtomically(target, [...merged.values()]));
       } catch (error: unknown) {
         if (!(await this.snapshotReplaced(target, priorIdentity))) {
           throw error;
@@ -319,7 +381,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       return { outcome: 'none', folded: 0 };
     }
     // The answer is taken under the lock: a "no delta" seen outside it could be overtaken by a save.
-    return withFileLock(`${target}.lock`, async () => this.foldIfPending(target));
+    return this.withStoreLock(target, async () => this.foldIfPending(target));
   }
 
   private async foldIfPending(target: string): Promise<{ readonly outcome: 'none' | 'compacted'; readonly folded: number }> {
@@ -355,8 +417,8 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     }
     let entered = false;
     try {
-      return await withFileLock(
-        `${target}.lock`,
+      return await this.withStoreLock(
+        target,
         async () => {
           entered = true;
           try {
@@ -417,6 +479,15 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
    * closed with a refusal that changes nothing.
    */
   private async readMerged(stateFilePath: string, mode: 'cached' | 'exact' = 'cached'): Promise<MergedAssessments> {
+    const finishRead = startTiming(this.options.timing?.read);
+    try {
+      return await this.readMatchingPair(stateFilePath, mode);
+    } finally {
+      finishRead();
+    }
+  }
+
+  private async readMatchingPair(stateFilePath: string, mode: 'cached' | 'exact'): Promise<MergedAssessments> {
     let lastDetail = 'the delta does not match the snapshot';
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const delta = await readKeyedDelta(stateFilePath, parseAssessmentStateRecord);
