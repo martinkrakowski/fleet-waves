@@ -373,6 +373,15 @@ describe('runPullAgent shadow lane.dispatch', () => {
     expect(run.result).toBe('not-registered');
   });
 
+  it('a laneLauncher in the config offers lane.dispatch without the flag', async () => {
+    const withLauncher = path.join(dir, 'launcher.json');
+    const laneLauncher = { runnerScript: path.join(dir, 'runner'), runnerScriptSha256: '0'.repeat(64), remotePort: 4166, allowedModels: ['provider/model-1'] };
+    await writeFile(withLauncher, JSON.stringify({ worktreeRoots: [], laneLauncher }));
+    const run = await runOneJob('lane.dispatch', { env: {}, configPath: withLauncher, registeredRepositories: new Set(['org/repo']) });
+    expect(run.verbs).toEqual([...READ_VERBS, 'lane.dispatch']);
+    expect(run.result).toBe('path-refused');
+  });
+
   it('stdio bin handler map has no lane.dispatch', () => {
     // Set and restore the operator flag without the bracket-literal env read shape that the
     // strict-mode env checker tracks; the flag's declaration belongs to another unit.

@@ -5,7 +5,9 @@ import { createAuditLog, createFileAuditSink, type AuditLog } from './audit-log.
 import { loadConfig, type ConfigLoadResult } from './config.js';
 import { buildHandlers } from './handler-map.js';
 import { createLaneDispatchHandler, type LaneRunnerLauncher } from './handlers/lane-dispatch.js';
+import { createLaneLauncher } from './handlers/lane-launcher.js';
 import { createShadowLaneLauncher } from './handlers/shadow-launcher.js';
+import { createLaneStartPorts } from './lane-start.js';
 import { createFetchHttpClient } from './fetch-http-client.js';
 import { MIN_TRANSPORT_QUEUE, handlerExecutor, runJobLoop } from './job-loop.js';
 import { createProcessGroup, type ProcessGroup } from './process-group.js';
@@ -47,26 +49,37 @@ export interface PullAgentOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Repositories `lane.dispatch` accepts; defaults to the repositories with gate commands in the config. */
   readonly registeredRepositories?: ReadonlySet<string>;
-  /** Used only in shadow mode; defaults to the non-launching shadow launcher. */
+  /** Used only in shadow mode without a `laneLauncher`; defaults to the non-launching shadow launcher. */
   readonly shadowLauncher?: LaneRunnerLauncher;
 }
 
-interface ShadowSetup {
+interface LaneDispatchSetup {
   readonly registeredRepositories: ReadonlySet<string>;
   readonly launcher: LaneRunnerLauncher;
 }
 
-/** Shadow mode is on only for the exact value `1`; a throwing getter or any unusable input leaves it off. */
-function readShadowSetup(options: PullAgentOptions, config: ConfigLoadResult): ShadowSetup | undefined {
+/**
+ * `lane.dispatch` is offered in shadow mode, on only for the exact value `1`, or with a `laneLauncher` in the config,
+ * which starts real lanes for start jobs and answers a shadow job as the shadow launcher does. A throwing getter or
+ * any unusable input leaves it off.
+ */
+function readLaneDispatchSetup(options: PullAgentOptions, config: ConfigLoadResult): LaneDispatchSetup | undefined {
   const flag = 'FLEET_PULL_SHADOW';
   try {
     const env = options.env ?? process.env;
-    if (env[flag] !== '1') return undefined;
+    const laneLauncher = config.ok ? config.config.laneLauncher : undefined;
+    if (env[flag] !== '1' && laneLauncher === undefined) return undefined;
     const declared = options.registeredRepositories;
     const gateCommands = config.ok ? config.config.gateCommands : undefined;
     const registeredRepositories =
       declared ?? (gateCommands === undefined ? new Set<string>() : new Set<string>(gateCommands.keys()));
-    const launcher = options.shadowLauncher ?? createShadowLaneLauncher();
+    const launcher =
+      laneLauncher === undefined
+        ? (options.shadowLauncher ?? createShadowLaneLauncher())
+        : createLaneLauncher({
+            allowedModels: new Set(laneLauncher.allowedModels),
+            ports: createLaneStartPorts({ config: laneLauncher }),
+          });
     if (!(registeredRepositories instanceof Set) || typeof launcher.launch !== 'function') return undefined;
     return { registeredRepositories, launcher };
   } catch {
@@ -125,23 +138,23 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
     audit = createAuditLog(createFileAuditSink(config.config.auditLogPath));
   }
   const handlers = buildHandlers(config);
-  const shadow = readShadowSetup(options, config);
-  const shadowEnabled = shadow !== undefined;
+  const laneDispatch = readLaneDispatchSetup(options, config);
+  const laneDispatchEnabled = laneDispatch !== undefined;
   // The pull agent's own map: `lane.dispatch` is added here and never to `buildHandlers`, so stdio never carries it.
   const pullHandlers = new Map<string, VerbHandler>(handlers);
-  if (shadow !== undefined) {
+  if (laneDispatch !== undefined) {
     pullHandlers.set(
       'lane.dispatch',
       createLaneDispatchHandler({
         config,
-        registeredRepositories: shadow.registeredRepositories,
-        launcher: shadow.launcher,
+        registeredRepositories: laneDispatch.registeredRepositories,
+        launcher: laneDispatch.launcher,
       }),
     );
   }
-  // Read-class verbs run under a lease, plus `lane.dispatch` in shadow mode; the loop refuses the rest, so they are not offered to the server.
+  // Read-class verbs run under a lease, plus `lane.dispatch` when it is on; the loop refuses the rest, so they are not offered to the server.
   const verbs = [...pullHandlers.keys()].filter(
-    (name) => lookupVerb(name)?.verbClass === 'read' || (shadowEnabled && name === 'lane.dispatch'),
+    (name) => lookupVerb(name)?.verbClass === 'read' || (laneDispatchEnabled && name === 'lane.dispatch'),
   );
   const group = options.group ?? createProcessGroup();
   const transport = createPullTransport({
@@ -189,7 +202,7 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
       transport: watched,
       executor: handlerExecutor(new Map([...pullHandlers].filter(([name]) => verbs.includes(name)))),
       registered: new Set(verbs),
-      admittedWriteVerbs: shadowEnabled ? new Set(['lane.dispatch']) : undefined,
+      admittedWriteVerbs: laneDispatchEnabled ? new Set(['lane.dispatch']) : undefined,
       audit,
       group,
       now: Date.now,
