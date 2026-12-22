@@ -474,6 +474,8 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
     }
     return tokens;
   },
+  // The finding lines `<code> <host>/<unit>`; the counts are jitter.
+  INV23: (evidence) => evidence.filter((line) => /^[a-z-]+ [a-z0-9-]+\//.test(line)),
 });
 
 /**
@@ -517,11 +519,11 @@ export function computeMaterialSignature(input: unknown, isProxy: IsProxy): Mate
   const projectedTokens: readonly string[] = isBlindDrivenEvidence(lines)
     ? ['blind', invariantId]
     : SIGNATURE_PROJECTIONS[invariantId](lines);
-  // INV11 and INV17 tokens carry label digits, not magnitudes, so they are escaped
+  // INV11, INV17 and INV23 tokens carry label digits, not magnitudes, so they are escaped
   // before digesting (see `escapeDigestLabelDigits`); every other invariant keeps the
   // magnitude bucketing of its count tokens.
   const digestTokens =
-    invariantId === 'INV11' || invariantId === 'INV17'
+    invariantId === 'INV11' || invariantId === 'INV17' || invariantId === 'INV23'
       ? escapeDigestLabelDigits(projectedTokens)
       : projectedTokens;
   const signature = computeEvidenceDigest(invariantId, digestTokens);
