@@ -163,7 +163,7 @@ All backlog units `DEPENDS HIB4` unless stated otherwise.
 
 - **Capability-bearing port requests (`AdvanceLaneRunPort`):** `AdvanceLaneRunRequest` includes `startGate?: SessionStartGate`, which contains functions. Forcing it through a data codec would fail `unsupported-type`; splitting data from capability changes the port call shape at `apps/cli` and tests.
 - **Cross-repo pin with `hexagen-monaco`:** `HIB4` and all generated-codec backlog units depend on an exact-pinned `hexagen-monaco` H5 release targeting the Section 3.x contract; any API drift between `HIB2` and `hexagen-monaco` H2–H4 stalls generation.
-- **`file-store.ts` behavioural parity:** The four `file-store.ts` copies carry subtle lock-timeout, quarantine, and error-redaction behaviour; `HIB6a`–`HIB6e` must preserve quarantine and lock semantics while swapping JSON parsing to `decoded-json-read.ts`.
+- **`file-store.ts` behavioural parity:** The four `file-store.ts` copies carry subtle lock-timeout, quarantine, and error-redaction behaviour; `HIB6a`–`HIB6c` and `HIB6e` must preserve quarantine and lock semantics while swapping JSON parsing to `decoded-json-read.ts`.
 - **Ratchet churn during active lanes:** If parallel lanes land new domain/application code before `HIB3` orchestrator prep lands, the baseline in `.architecture/invariants/hostile-input-baseline.json` must be refreshed once at merge.
 - **Long migration tail (25 backlog units):** Leaving ESLint in `warn` mode too long risks normalizing warnings; the count ratchet mitigates this by failing CI on any increase.
 
@@ -177,7 +177,7 @@ All backlog units `DEPENDS HIB4` unless stated otherwise.
 4. **Generator release:** `hexagen-monaco` `H5` release, exact-pinned in `fleet-v2`.
 5. **Pilot:** `HIB4` (`AdvanceLaneRunPort`) after `HIB2` and the pinned `hexagen-monaco` `H5` release.
 6. **Migration backlog by bounded context:**
-   - `HIB6a`–`HIB6e` (`file-store.ts` swaps) after `HIB5`.
+   - `HIB6a`–`HIB6c` and `HIB6e` (`file-store.ts` swaps) after `HIB5`.
    - `HIB7a`–`HIB7i` (`work-execution`), `HIB8a`–`HIB8e` (`operator-coordination`), `HIB9` (`brief-knowledge`), `HIB10` (`evidence-and-acceptance`), and `HIB12a`–`HIB12c` (composition roots) after `HIB4`.
 7. **Closing:** `HIB13` (warn-to-error flip) after all migrations, then `HIB14` (delete old reader families and private helpers).
 
@@ -205,4 +205,4 @@ All backlog units `DEPENDS HIB4` unless stated otherwise.
 1. **Capabilities on inbound ports (`AdvanceLaneRunRequest.startGate`):** Should `AdvanceLaneRunPort.advanceLaneRun` take `(request: Validated<AdvanceLaneRunData>, capabilities?: { startGate?: SessionStartGate })` as two parameters, or should `startGate` move into use-case construction/wiring so the port request is 100% pure data?
 2. **Discriminated unions in `CodecSchema`:** Section 3.x defines `object` (`exact: true`), `array`, `string`, `integer`, `number`, `boolean`, `enum`, `literal`, and `nullable`, with no `union`/`oneOf` kind. Are there inbound ports among the 130+ use cases that require tagged unions, or will `optional` fields + `enum` tags suffice?
 3. **Warn-to-error timing (`D-HIB6`):** Should `no-restricted-syntax` flip to `error` per bounded context as each context finishes migrating (using file-glob overrides in `eslint.config.js`), rather than waiting for all 27 backlog units to finish?
-4. **Subprocess and HTTP outbound adapters:** `HIB5` and `HIB6a`–`HIB6e` cover the four `file-store.ts` adapters. Should outbound HTTP/subprocess JSON decoders (e.g., Waves/GitHub/runner JSON responses) be scheduled right after `HIB5` alongside `HIB6`, rather than waiting behind `HIB4`?
+4. **Subprocess and HTTP outbound adapters:** `HIB5` and `HIB6a`–`HIB6c` and `HIB6e` cover the four `file-store.ts` adapters. Should outbound HTTP/subprocess JSON decoders (e.g., Waves/GitHub/runner JSON responses) be scheduled right after `HIB5` alongside `HIB6`, rather than waiting behind `HIB4`?
