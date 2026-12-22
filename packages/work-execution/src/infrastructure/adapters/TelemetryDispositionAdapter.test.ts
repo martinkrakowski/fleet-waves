@@ -79,6 +79,19 @@ describe.each(['memory', 'file'] as const)('TelemetryDispositionAdapter (%s)', (
     expect(await adapter.exclusiveSender(async () => 'next')).toEqual({ outcome: 'ran', value: 'next' });
   });
 
+  it.runIf(isFile)('a read-only store neither writes nor lets a sender start, and creates no file', async () => {
+    const readOnly = new TelemetryDispositionAdapter({ stateDir: tempDir, readOnly: true });
+    let sent = false;
+    await expect(
+      readOnly.exclusiveSender(async () => {
+        sent = true;
+      }),
+    ).rejects.toThrow();
+    await expect(readOnly.write(pendingWrite(TRACE_A, spanId(SPAN_PREFIX_A, 0)))).rejects.toThrow();
+    expect(sent).toBe(false);
+    expect(await fs.readdir(tempDir)).toEqual([]);
+  });
+
   it.runIf(isFile)('takes over the lock of a sender that died', async () => {
     const lock = path.join(tempDir, 'telemetry-dispositions.json.sender');
     let token = '';

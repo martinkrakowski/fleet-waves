@@ -300,4 +300,20 @@ describe('PrepareBriefPackageUseCase Fix-rounds line', () => {
     });
     expect(placeFrozenBrief).not.toHaveBeenCalled();
   });
+
+  it('rejects an authored brief over 64 KiB before its header is read', async () => {
+    const useCase = new PrepareBriefPackageUseCase({
+      briefAuthoring: {
+        authorBrief: async () => ({
+          outcome: 'authored' as const,
+          brief: { proseMarkdown: `Fix-rounds: 5\n${'x'.repeat(64 * 1024)}`, provenance: 'hand-written-file' as const },
+        }),
+      },
+      artifactPort: makeArtifactPort(vi.fn()),
+      commitSeatSelection: { commitSeatSelection: async () => committedSelected() },
+    });
+    expect(await useCase.prepareBriefPackage(autoRequest())).toEqual({
+      outcome: 'rejected', reason: 'proseMarkdown must be at most 64 KiB',
+    });
+  });
 });

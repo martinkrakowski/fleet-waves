@@ -500,7 +500,14 @@ export function composeExecution(input: ComposeExecutionInput) {
         typeof boundAttemptId === 'string'
           ? await attemptRepository.findAttemptById(boundAttemptId)
           : null;
-      if (attempt === null || attempt.artifacts?.headCommit !== request.expectedHeadSha) {
+      // U6: a status carried across a verified base merge is posted at the
+      // pull request head, while the attempt stays at the reviewed head it
+      // names. The grant above is still bound to the posted head.
+      const collectedHeadSha =
+        request.actionKind === 'post-status'
+          ? (request.carriedFromHeadSha ?? request.expectedHeadSha)
+          : request.expectedHeadSha;
+      if (attempt === null || attempt.artifacts?.headCommit !== collectedHeadSha) {
         return {
           outcome: 'refused',
           reason:
@@ -805,6 +812,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     declarationRepository,
     briefReadRepository,
     laneUsageLog,
+    spendLedger,
     linkPullRequest,
     declareLaneActivity,
     recordBriefRead,

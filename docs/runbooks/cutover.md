@@ -57,7 +57,7 @@ In scheduled mode (`--scheduled`, the flag the rendered `fleet-v2-shadow-record-
 The complete arming sequence, in order:
 
 1. **Stop the conductor before the release swap**: inspect active runs with `fleet-v2 conductor status`, halt with `fleet-v2 conductor halt`, and stop any active run with `fleet-v2 conductor stop <runId>`.
-2. **Install and swap the release**:
+2. **Install and swap the release** (the install only adds a new build folder and may run while the driver is live; the swap is refused then, `driver-lease-live`):
    - `fleet-v2 release install --root <path> --sha <40 hex> --source <path> --apply --project <id>`
    - `fleet-v2 release swap --root <path> --sha <40 hex> --apply --project <id>`
 3. **Pre-sign, request, and resolve the standing `merge:import-shadow` grant**:
