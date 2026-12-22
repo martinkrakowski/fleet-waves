@@ -50,7 +50,8 @@ export interface RenderPrBodyInput {
   readonly tier: LaneRunTier;
   readonly runId: string;
   readonly rounds: number;
-  readonly gate: 'passed';
+  /** `fast-passed`: the test suites are taken from this pull request's CI. */
+  readonly gate: 'passed' | 'fast-passed';
   readonly reviews: readonly LaneRunPrBodyReview[];
   readonly frozen: LaneRunPrBodyFrozen;
   /** GB1: the minors carried into the Challenge section; absent or empty renders the body unchanged. */
@@ -201,7 +202,9 @@ function buildProofLines(input: RenderPrBodyInput): string[] {
   return [
     '## Proof',
     '',
-    `Tier ${input.tier}; gate passed; rounds ${input.rounds}.`,
+    input.gate === 'fast-passed'
+      ? `Tier ${input.tier}; fast gate passed, test suites run in this pull request's CI; rounds ${input.rounds}.`
+      : `Tier ${input.tier}; gate passed; rounds ${input.rounds}.`,
     ...input.reviews.map(
       (review) =>
         `- ${review.kind} round ${review.round}: ${review.verdict} (${findingCountsLine(review.findingCounts)}) — ${review.reviewerModel}`,

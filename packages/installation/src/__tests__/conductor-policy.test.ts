@@ -786,6 +786,30 @@ describe('policy.conductor.fixNoProgressCapMinutes (CB42)', () => {
   });
 });
 
+describe('policy.conductor.codeReviewBesideBriefCheck', () => {
+  it('is off by default and changes the conductor revision only when it is on', () => {
+    const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
+    expect(DEFAULT_CONDUCTOR_POLICY.codeReviewBesideBriefCheck).toBe(false);
+    expect(revision({ codeReviewBesideBriefCheck: false })).toBe(revision({}));
+    expect(revision({ codeReviewBesideBriefCheck: true })).not.toBe(revision({}));
+    for (const codeReviewBesideBriefCheck of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, codeReviewBesideBriefCheck }));
+      expect(resolveConductorPolicy(parsed.policy).codeReviewBesideBriefCheck).toBe(codeReviewBesideBriefCheck);
+    }
+  });
+
+  it('refuses anything but a boolean, and resolves a malformed value to the default policy', () => {
+    for (const codeReviewBesideBriefCheck of ['true', 1, null]) {
+      const result = parseInstallation(withConductor({ enabled: true, codeReviewBesideBriefCheck }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual(['policy.conductor.codeReviewBesideBriefCheck: must be a boolean']);
+      }
+      expect(resolveConductorPolicy({ conductor: { enabled: true, codeReviewBesideBriefCheck } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+  });
+});
+
 describe('policy.conductor.ciFixRounds (CB41)', () => {
   it('defaults to 1 and keeps the default conductor revision', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.ciFixRounds).toBe(1);
@@ -813,6 +837,30 @@ describe('policy.conductor.ciFixRounds (CB41)', () => {
       }
     }
     expect(resolveConductorPolicy({ conductor: { enabled: true, ciFixRounds: 3 } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+});
+
+describe('policy.conductor.gateSequence', () => {
+  it('is off by default and changes the conductor revision only when it is on', () => {
+    const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
+    expect(DEFAULT_CONDUCTOR_POLICY.gateSequence).toBe(false);
+    expect(revision({ gateSequence: false })).toBe(revision({}));
+    expect(revision({ gateSequence: true })).not.toBe(revision({}));
+    for (const gateSequence of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, gateSequence }));
+      expect(resolveConductorPolicy(parsed.policy).gateSequence).toBe(gateSequence);
+    }
+  });
+
+  it('refuses anything but a boolean, and resolves a malformed value to the default policy', () => {
+    for (const gateSequence of ['true', 1, null]) {
+      const result = parseInstallation(withConductor({ enabled: true, gateSequence }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual(['policy.conductor.gateSequence: must be a boolean']);
+      }
+      expect(resolveConductorPolicy({ conductor: { enabled: true, gateSequence } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
   });
 });
 

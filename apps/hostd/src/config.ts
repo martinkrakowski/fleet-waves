@@ -208,8 +208,11 @@ async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoad
   const declaredLauncher = record['laneLauncher'];
   const laneLauncher = declaredLauncher === undefined ? undefined : readLaneLauncher(declaredLauncher);
   if (declaredLauncher !== undefined && laneLauncher === undefined) return MALFORMED;
-  // A lane may write anywhere in its worktree, so the script it is started with never lies in one.
-  if (laneLauncher !== undefined && !(await realPathOutsideRoots(laneLauncher.runnerScript, worktreeRoots))) return MALFORMED;
+  // A lane may write anywhere in its worktree, so neither the script it is started with nor the settings file that
+  // script reads ever lies in one.
+  for (const file of [laneLauncher?.runnerScript, laneLauncher?.authFile]) {
+    if (file !== undefined && !(await realPathOutsideRoots(file, worktreeRoots))) return MALFORMED;
+  }
 
   // `gateStateDir` is the only accepted spelling: no environment variable
   // configures hostd (the gate child's allow-listed variables are copied, never read as settings). When omitted the gate jobs live beside the other

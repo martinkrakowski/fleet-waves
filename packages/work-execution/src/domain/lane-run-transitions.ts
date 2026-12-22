@@ -54,7 +54,8 @@ export const LANE_RUN_EXITS = {
   pushing: ['watching-ci', 'gating', 'merged'],
   // R4c: a merged PR carrying the lane head ends the run from `watching-ci`
   // by itself (the decider's G3f) without passing through `merging`.
-  'watching-ci': ['merging', 'fixing', 'gating', 'merged'],
+  // A head released to its pull request before its slow suites ran goes back to `accepting`, which waits for CI.
+  'watching-ci': ['accepting', 'merging', 'fixing', 'gating', 'merged'],
   // KS1 (D20): a Tier 2 pre-merge finding read in `merging` goes to a fix round; (D22, D24): a forge
   // branch update re-runs CI on the new head. The `branch-behind` park stays universal (D6, §3.3).
   merging: ['merged', 'fixing', 'watching-ci', 'gating'],
