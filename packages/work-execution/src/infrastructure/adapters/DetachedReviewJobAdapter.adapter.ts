@@ -9,6 +9,10 @@
  * script; `exit` (kind, reason, detail) only by the job's own process, never with reply text. The request
  * reaches the job on stdin, staged in a 0600 file that is unlinked when the job opens it; argv carries its
  * SHA-256 so the job detects tampering.
+ *
+ * `<root>/slots` bounds how many jobs run at once. `ticket-<request id>` is a reservation, moved into the job
+ * directory when the job starts; `queue-<request id>` is the place of a review that was refused. Both hold
+ * `<seconds> <digest of the seat key> <request id>` and nothing else.
  */
 
 import { createHash } from 'node:crypto';
@@ -18,6 +22,10 @@ import { REVIEW_KINDS } from '@fleet/evidence-and-acceptance';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import {
+  DETACHED_REVIEW_MAX_PER_SEAT,
+  DETACHED_REVIEW_MAX_TOTAL,
+  DETACHED_REVIEW_QUEUE_MAX_AGE_SECONDS,
+  DETACHED_REVIEW_TICKET_SECONDS,
   REVIEW_JOB_DEADLINE_MAX_SECONDS,
   REVIEW_JOB_DEADLINE_MIN_SECONDS,
   REVIEW_JOB_EXIT_DETAIL_PATTERN,
@@ -30,6 +38,8 @@ import {
   type ReviewJobExitReason,
   type ReviewJobPort,
   type ReviewJobRefusal,
+  type ReviewJobReserveRequest,
+  type ReviewJobReserveResult,
   type ReviewJobStartResult,
   type ReviewJobStatusRequest,
   type ReviewJobStatusResult,
@@ -44,19 +54,57 @@ export const REVIEW_JOB_MAX_REQUEST_BYTES = 512 * 1024;
 const KINDS: readonly string[] = REVIEW_KINDS;
 const EXIT_KINDS: readonly string[] = REVIEW_JOB_EXIT_KINDS;
 
+/** Shell functions shared by the scripts below. No dollar-brace sequence: these are template literals. */
+/** `rd FILE` reads one line of at most 4096 bytes into `data`. */
+const READ_LINE = String.raw`rd() { data=$(head -c 4097 -- "$1" 2>/dev/null) || return 1; [ "$(printf %s "$data" | wc -c)" -le 4096 ] || return 1; case $data in *"
+"*) return 1;; esac; }
+`;
+
+/** `trusted DIR`: a real directory of this user, closed to group and other. */
+const TRUSTED_DIR = String.raw`trusted() {
+  if [ -L "$1" ] || [ ! -d "$1" ] || [ ! -O "$1" ] || [ ! -w "$1" ]; then return 1; fi
+  case $(stat -c %a -- "$1" 2>/dev/null) in *[!0-7]*) return 1;; *00) return 0;; *) return 1;; esac
+}
+`;
+
+/** `entry FILE` reads a ticket or queue file into `at`, `seat_of` and `who`. */
+const READ_ENTRY = String.raw`entry() {
+  if [ -L "$1" ] || [ ! -f "$1" ] || [ ! -O "$1" ]; then return 1; fi
+  rd "$1" || return 1
+  read -r at seat_of who more <<EOF
+$data
+EOF
+  case $at in ''|0*|*[!0-9]*|?????????????*) return 1;; esac
+  case $seat_of in ''|*[!0-9a-f]*) return 1;; esac
+  [ -n "$who" ] && [ -z "$more" ]
+}
+`;
+
 /**
- * Start script. Arguments: root, request id, deadline seconds, attempt, head, kind, then the job's argv. The
- * request on stdin is read to its end BEFORE the job is backgrounded (this shell exits once it has answered
- * and an unread request would be cut). Prints `RUNNING|EXISTS <start> <deadline>`, `OTHER`, `NOTOOLS` or
- * `ERROR`. No dollar-brace sequence: it is a template literal.
+ * `pid_state DIR` sets `state` to alive, dead or none (no pid file). A pid is alive only when its
+ * `/proc/<pid>/cmdline` holds the job directory as an argument, so a dead or reused pid never is.
  */
-const START_SCRIPT = String.raw`umask 077
-root=$1; id=$2; secs=$3; attempt=$4; head=$5; kind=$6; shift 6
+const PID_STATE = String.raw`pid_state() {
+  state=none
+  if [ ! -f "$1/pid" ] || [ -L "$1/pid" ]; then return 0; fi
+  state=dead
+  pid=$(head -c 12 -- "$1/pid" 2>/dev/null)
+  case $pid in ''|0*|*[!0-9]*|???????????*) return 0;; esac
+  if kill -0 "$pid" 2>/dev/null && [ -r "/proc/$pid/cmdline" ] && tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$1"; then state=alive; fi
+}
+`;
+
+/**
+ * Start script. Arguments: root, request id, deadline seconds, attempt, head, kind, ticket seconds, then the job's argv. The
+ * request on stdin is read to its end BEFORE the job is backgrounded (this shell exits once it has answered
+ * and an unread request would be cut). A new job moves its ticket into its directory first, so the ticket is
+ * used once. Prints `RUNNING|EXISTS <start> <deadline>`, `OTHER`, `NOTOOLS`, `NOTICKET` or `ERROR`.
+ */
+const START_SCRIPT = READ_LINE + TRUSTED_DIR + READ_ENTRY + String.raw`umask 077
+root=$1; id=$2; secs=$3; attempt=$4; head=$5; kind=$6; tsecs=$7; shift 7
 dir=$root/$id
 now=$(date +%s)
 fail() { cat >/dev/null 2>&1; echo "$1"; exit 0; }
-rd() { data=$(head -c 4097 -- "$1" 2>/dev/null) || return 1; [ "$(printf %s "$data" | wc -c)" -le 4096 ] || return 1; case $data in *"
-"*) return 1;; esac; }
 wrapper='d=$1; secs=$2; tmo=$3; shift 3
 trap '"'"'rm -f -- "$d/request" "$d/request.tmp"'"'"' EXIT
 { echo $$ >"$d/pid.tmp" && mv "$d/pid.tmp" "$d/pid"; } || exit 1
@@ -67,11 +115,11 @@ tmo=
 for t in /usr/bin/timeout /bin/timeout; do [ -x "$t" ] && { tmo=$t; break; }; done
 [ -n "$tmo" ] || fail NOTOOLS
 mkdir -p -- "$root" 2>/dev/null || fail ERROR
-if [ -L "$root" ] || [ ! -d "$root" ] || [ ! -O "$root" ] || [ ! -w "$root" ]; then fail ERROR; fi
-m=$(stat -c %a -- "$root" 2>/dev/null)
-case $m in ''|*[!0-7]*) fail ERROR;; *00) ;; *) fail ERROR;; esac
+trusted "$root" || fail ERROR
 if mkdir -m 700 -- "$dir" 2>/dev/null; then
   trap 'rm -rf -- "$dir"' EXIT INT TERM HUP
+  mv -- "$root/slots/ticket-$id" "$dir/ticket" 2>/dev/null || fail NOTICKET
+  entry "$dir/ticket" && [ "$who" = "$id" ] && [ $((now - at)) -le "$tsecs" ] || fail NOTICKET
   deadline=$((now + secs))
   if ! { printf "%s %s %s %s %s %s\n" "$now" "$deadline" "$id" "$attempt" "$head" "$kind" > "$dir/meta.tmp" && mv "$dir/meta.tmp" "$dir/meta"; }; then
     rm -rf -- "$dir"; fail ERROR
@@ -97,14 +145,11 @@ fail OTHER`;
 
 /**
  * Status script (one snapshot; its only write removes a leftover request file of an ended job). Arguments: root, request id. Prints `NOW <sec>`, then `LOST`,
- * `UNKNOWN`, or `META ...` followed by `EXIT ...` or `PID alive|dead|none`. A pid is alive only when its
- * `/proc/<pid>/cmdline` holds the job directory as an argument, so a dead or reused pid never is.
+ * `UNKNOWN`, or `META ...` followed by `EXIT ...` or `PID alive|dead|none`.
  */
-const STATUS_SCRIPT = String.raw`root=$1; id=$2
+const STATUS_SCRIPT = READ_LINE + PID_STATE + String.raw`root=$1; id=$2
 dir=$root/$id
 now=$(date +%s)
-rd() { data=$(head -c 4097 -- "$1" 2>/dev/null) || return 1; [ "$(printf %s "$data" | wc -c)" -le 4096 ] || return 1; case $data in *"
-"*) return 1;; esac; }
 tidy() { rm -f -- "$dir/request" "$dir/request.tmp"; }
 echo "NOW $now"
 if [ -L "$root" ]; then echo UNKNOWN; exit 0; fi
@@ -127,19 +172,109 @@ EOF
   fi
   exit 0
 fi
-state=none
-if [ -f "$dir/pid" ] && [ ! -L "$dir/pid" ]; then
-  state=dead
-  pid=$(head -c 12 -- "$dir/pid" 2>/dev/null)
-  case $pid in
-    ''|0*|*[!0-9]*|???????????*) ;;
-    *)
-      if kill -0 "$pid" 2>/dev/null && [ -r "/proc/$pid/cmdline" ] && tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; then state=alive; fi
-      ;;
-  esac
-fi
+pid_state "$dir"
 case $deadline in ''|*[!0-9]*) ;; *) if [ "$state" = dead ] || { [ "$state" = none ] && [ "$now" -ge "$deadline" ]; }; then tidy; fi;; esac
 echo "PID $state"`;
+
+/**
+ * Reserve script. Arguments: root, request id, seat digest, total bound, seat bound, ticket seconds, queue
+ * seconds, longest job seconds, start grace seconds. Prints `RESERVED` or `FULL`; every doubt is `FULL`.
+ *
+ * The lock `slots/lock` is held while it is not empty: it holds one directory named after its holder, so it is
+ * taken by renaming a filled directory over it, and a holder that is gone is removed by its own name, which
+ * can never remove the next holder. A slot is held by a live ticket, by a job that is running, and by
+ * anything that cannot be read. Tickets are read before jobs, so one that is being consumed is not missed.
+ *
+ * The free slots then go to the waiting reviews in the order they were first refused, a new one last; a
+ * review whose seat is full is passed over and keeps its place. The caller is granted only its own turn.
+ */
+const RESERVE_SCRIPT = READ_LINE + TRUSTED_DIR + READ_ENTRY + PID_STATE + String.raw`umask 077
+LC_ALL=C; export LC_ALL
+root=$1; id=$2; seat=$3; max=$4; per=$5; tsecs=$6; qsecs=$7; jobsecs=$8; grace=$9
+full() { echo FULL; exit 0; }
+mkdir -p -- "$root" 2>/dev/null
+trusted "$root" || full
+slots=$root/slots
+mkdir -- "$slots" 2>/dev/null
+trusted "$slots" && cd -- "$slots" || full
+now=$(date +%s)
+case $now in ''|*[!0-9]*) full;; esac
+token=$now-$$-$id
+trap 'rmdir -- "lock/$token" ".$token/$token" ".$token" 2>/dev/null' EXIT
+trap 'exit 1' INT TERM HUP
+mkdir -- ".$token" ".$token/$token" 2>/dev/null || full
+n=0
+until mv -fT -- ".$token" lock 2>/dev/null; do
+  for held in lock/*; do
+    since=$(basename -- "$held" | cut -d- -f1)
+    case $since in ''|0*|*[!0-9]*) continue;; esac
+    if [ $(($(date +%s) - since)) -gt "$tsecs" ]; then rmdir -- "$held" 2>/dev/null; fi
+  done
+  n=$((n + 1)); [ "$n" -lt 25 ] || full
+  sleep 0.2
+done
+now=$(date +%s)
+facts=; queued=
+fact() { facts="$facts$1
+"; }
+for f in ticket-*; do
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi
+  if ! entry "$f" || [ "ticket-$who" != "$f" ]; then
+    [ "$f" != "ticket-$id" ] || full
+    fact "A 0 $f -"
+  elif [ $((now - at)) -gt "$tsecs" ]; then rm -f -- "$f"
+  elif [ "$who" != "$id" ]; then fact "A 0 $who $seat_of"; fi
+done
+# Sets held to yes unless the job of directory $1 is known to have ended.
+job_held() {
+  held=yes
+  if [ -L "$1" ] || [ ! -d "$1" ] || [ -L "$1/meta" ] || [ ! -f "$1/meta" ] || ! rd "$1/meta"; then return 0; fi
+  read -r start deadline rest <<EOF
+$data
+EOF
+  case $start in ''|0*|*[!0-9]*|?????????????*) return 0;; esac
+  case $deadline in ''|0*|*[!0-9]*|?????????????*) return 0;; esac
+  if [ -e "$1/exit" ] || [ -L "$1/exit" ]; then
+    if [ -f "$1/exit" ] && [ ! -L "$1/exit" ] && rd "$1/exit"; then held=no; fi
+    return 0
+  fi
+  pid_state "$1"
+  if [ "$state" = none ] && [ "$now" -lt $((start + grace)) ]; then return 0; fi
+  if [ "$state" != alive ] || [ "$now" -ge "$deadline" ]; then held=no; fi
+}
+# No job outlives its deadline, so an older directory cannot hold a slot.
+jobs=$(find "$root" -mindepth 1 -maxdepth 1 -name 'review-*' -mmin -$((jobsecs / 60 + 2)) 2>/dev/null) || full
+while IFS= read -r dir; do
+  [ -n "$dir" ] || continue
+  job_held "$dir"
+  [ "$held" = yes ] || continue
+  if entry "$dir/ticket" && [ "$root/$who" = "$dir" ]; then fact "A 0 $who $seat_of"; else fact "A 0 $(basename -- "$dir" | tr -c 'A-Za-z0-9\n-' _) -"; fi
+done <<EOF
+$jobs
+EOF
+for f in queue-*; do
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi
+  if ! entry "$f" || [ "queue-$who" != "$f" ]; then fact "A 0 $f -"
+  elif [ $((now - at)) -gt "$qsecs" ] || [ -d "$root/$who" ]; then rm -f -- "$f"
+  else
+    fact "B $at $who $seat_of"
+    if [ "$who" = "$id" ]; then queued=yes; fi
+  fi
+done
+[ -n "$queued" ] || fact "C $now $id $seat"
+turn=$(printf %s "$facts" | sort -k1,1 -k2,2n -k3,3 | awk -v id="$id" -v max="$max" -v per="$per" '
+  $1 == "A" { if (!($3 in seen)) { seen[$3] = 1; used++; of[$4]++ } next }
+  used < max && of[$4] < per { used++; of[$4]++; if ($3 == id) print "yes" }')
+[ -d "lock/$token" ] || full
+note() { printf '%s %s %s\n' "$now" "$seat" "$id" > ".$1" && mv -f -- ".$1" "$1"; }
+if [ "$turn" = yes ]; then
+  note "ticket-$id" 2>/dev/null || full
+  if [ -n "$queued" ]; then rm -f -- "queue-$id"; fi
+  echo RESERVED
+  exit 0
+fi
+if [ -z "$queued" ] && [ ! -e "queue-$id" ] && [ ! -L "queue-$id" ]; then note "queue-$id" 2>/dev/null; fi
+full`;
 
 export function formatReviewJobExit(exit: ReviewJobExit): string {
   return `${exit.kind} ${exit.reason ?? '-'} ${exit.detail ?? '-'}\n`;
@@ -240,6 +375,7 @@ function parseStartLine(stdout: string): ReviewJobStartResult {
   const [word, start, deadline] = parts;
   if (word === 'OTHER' && parts.length === 1) return refused('job-dir-exists-other-head');
   if (word === 'NOTOOLS' && parts.length === 1) return refused('no-trusted-timeout');
+  if (word === 'NOTICKET' && parts.length === 1) return refused('no-reservation');
   if ((word === 'RUNNING' || word === 'EXISTS') && parts.length === 3 && SECONDS_PATTERN.test(start ?? '') && SECONDS_PATTERN.test(deadline ?? '')) {
     const startedAtSec = Number(start);
     const deadlineSec = Number(deadline);
@@ -312,6 +448,36 @@ export class DetachedReviewJobAdapter implements ReviewJobPort {
     return safeAbsolutePath(this.options.root) ? `${this.options.root}/${requestId}` : null;
   }
 
+  async reserve(request: ReviewJobReserveRequest): Promise<ReviewJobReserveResult> {
+    try {
+      const { seatKey, requestId } = snapshotPlainDataRecord(request) ?? {};
+      if (this.dirOf(requestId) === null || typeof seatKey !== 'string' || seatKey === '') return { outcome: 'full' };
+      const result = await this.executor.run(
+        [
+          'sh', '-c', RESERVE_SCRIPT, 'fleet-review-job-reserve', this.options.root, requestId as string,
+          createHash('sha256').update(seatKey).digest('hex').slice(0, 16),
+          ...[
+            DETACHED_REVIEW_MAX_TOTAL,
+            DETACHED_REVIEW_MAX_PER_SEAT,
+            DETACHED_REVIEW_TICKET_SECONDS,
+            DETACHED_REVIEW_QUEUE_MAX_AGE_SECONDS,
+            REVIEW_JOB_DEADLINE_MAX_SECONDS,
+            START_GRACE_SECONDS,
+          ].map(String),
+        ],
+        {
+          timeoutMs: this.options.timeoutMs ?? 30_000,
+          maxBufferBytes: 4096,
+          ...(this.options.env === undefined ? {} : { env: this.options.env }),
+        },
+      );
+      const granted = result.exitCode === 0 && result.signal === null && result.error === undefined && result.stdout === 'RESERVED\n';
+      return { outcome: granted ? 'reserved' : 'full' };
+    } catch {
+      return { outcome: 'full' };
+    }
+  }
+
   async start(job: ReviewJob): Promise<ReviewJobStartResult> {
     try {
       const checked = checkedJob(job);
@@ -322,7 +488,7 @@ export class DetachedReviewJobAdapter implements ReviewJobPort {
       const result = await this.executor.run(
         [
           'sh', '-c', START_SCRIPT, 'fleet-review-job-start', this.options.root, requestId, String(deadlineSeconds),
-          attemptId, candidateHeadSha, kind, ...this.options.cliArgv,
+          attemptId, candidateHeadSha, kind, String(DETACHED_REVIEW_TICKET_SECONDS), ...this.options.cliArgv,
           'conductor', 'review-job', 'run', '--job', dir, '--request-id', requestId, '--attempt', attemptId,
           '--head', candidateHeadSha, '--kind', kind,
           '--digest', createHash('sha256').update(checked.input).digest('hex'),
