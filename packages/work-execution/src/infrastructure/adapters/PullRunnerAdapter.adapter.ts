@@ -21,6 +21,8 @@ import type { PullStartJob, PullStartLedgerPort } from '../../application/ports/
 /** How long a start is waited for before its one cancel. */
 export const PULL_START_WAIT_MS = 60_000;
 const POLL_INTERVAL_MS = 1_000;
+/** The longest lane time limit a runner job may carry (`lane.dispatch`); a longer lane starts over ssh. */
+export const PULL_START_MAX_TIME_LIMIT_SECONDS = 86_400;
 
 /** The codes a runner ends a start job with before its launcher is asked to do anything. */
 const NOT_LAUNCHED_CODES: ReadonlySet<string> = new Set([
@@ -117,6 +119,7 @@ export class PullRunnerAdapter implements ExecutionRunnerPort {
   private async prepare(request: StartRunnerSessionRequest): Promise<Prepared> {
     const { dispatchRevision, attemptId, worktreePath } = request;
     if (dispatchRevision === undefined || !Number.isSafeInteger(dispatchRevision) || dispatchRevision < 0) return notReady('pull-no-dispatch-revision');
+    if (request.timeLimitSeconds > PULL_START_MAX_TIME_LIMIT_SECONDS) return notReady('pull-time-limit-too-long');
     const seat = seatOf(request);
     if (seat === undefined) return notReady('pull-no-model');
     const briefRef = briefInside(worktreePath, request.briefPackagePath);

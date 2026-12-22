@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, promises as fs, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ExecutionRunnerPort, StartRunnerSessionRequest } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { PullStartClientPort, PullStartRead } from '../../../application/ports/out/PullStartClientPort.out-port.js';
-import { PULL_START_WAIT_MS, PullRunnerAdapter, type PullRunnerAdapterOptions } from '../PullRunnerAdapter.adapter.js';
+import { PULL_START_MAX_TIME_LIMIT_SECONDS, PULL_START_WAIT_MS, PullRunnerAdapter, type PullRunnerAdapterOptions } from '../PullRunnerAdapter.adapter.js';
 import { PullStartLedgerFileAdapter } from '../PullStartLedgerFileAdapter.adapter.js';
 
 const DESCRIBED = { kind: 'opencode', remotePort: 4166, host: 'box1', hostName: 'box1', agent: null, model: null, variant: null } as const;
@@ -75,6 +75,7 @@ describe('PullRunnerAdapter', () => {
     const withoutRevision = { ...REQUEST, dispatchRevision: undefined };
     const cases: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [
       ['pull-no-dispatch-revision', () => runner().startSession(withoutRevision)],
+      ['pull-time-limit-too-long', () => runner().startSession({ ...REQUEST, timeLimitSeconds: PULL_START_MAX_TIME_LIMIT_SECONDS + 1 })],
       ['pull-no-model', () => runner().startSession({ ...REQUEST, model: ' ' })],
       ['pull-brief-outside-worktree', () => runner().startSession({ ...REQUEST, briefPackagePath: '/worktrees/ab/brief.md' })],
       ['pull-no-repository', () => runner({ repository: async () => null }).startSession(REQUEST)],
@@ -136,6 +137,38 @@ describe('PullRunnerAdapter', () => {
     await runner().startSession({ ...REQUEST, dispatchRevision: 4 });
     expect(client.submitStart).toHaveBeenCalledTimes(2);
     expect(inner.startSession).not.toHaveBeenCalled();
+  });
+
+  it('the longest time limit a runner job may carry is still started through the runner', async () => {
+    await expect(runner().startSession({ ...REQUEST, timeLimitSeconds: PULL_START_MAX_TIME_LIMIT_SECONDS })).resolves.toMatchObject({ sessionId: 'ses_pull' });
+  });
+
+  it('a record another process left on disk is found and left as it is', async () => {
+    mkdirSync(join(dir, 'pull-starts'));
+    writeFileSync(join(dir, 'pull-starts', 'attempt-1.p3.json'), 'theirs');
+    await expect(runner().startSession(REQUEST)).resolves.toEqual({ outcome: 'unknown', reason: 'pull-start-already-recorded' });
+    expect(readFileSync(join(dir, 'pull-starts', 'attempt-1.p3.json'), 'utf8')).toBe('theirs');
+    expect(client.submitStart).not.toHaveBeenCalled();
+    expect(inner.startSession).not.toHaveBeenCalled();
+  });
+
+  it('an intent whose file or directories cannot be flushed is not recorded, and nothing is submitted', async () => {
+    const open = fs.open.bind(fs);
+    const targets = [join(dir, 'pull-starts', 'attempt-1.p0.json'), join(dir, 'pull-starts'), dir];
+    for (const [dispatchRevision, target] of targets.entries()) {
+      const spy = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+        const handle = await open(...args);
+        if (args[0] === target) vi.spyOn(handle, 'sync').mockRejectedValue(new Error('disk'));
+        return handle;
+      });
+      try {
+        await expect(runner().startSession({ ...REQUEST, dispatchRevision }), target).resolves.toBe(SSH);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fallbacks.at(-1)).toBe('pull-intent-not-recorded');
+    }
+    expect(client.submitStart).not.toHaveBeenCalled();
   });
 
   it('stop, inspect and list stay with the ssh runner', async () => {
