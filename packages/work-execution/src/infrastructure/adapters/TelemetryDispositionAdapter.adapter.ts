@@ -26,6 +26,7 @@ import type {
   TelemetryDispositionPort,
   TelemetryDispositionRead,
   TelemetryDispositionWriteResult,
+  TelemetrySenderRun,
 } from '../../application/ports/out/TelemetryDispositionPort.out-port.js';
 import {
   FileLockTimeoutError,
@@ -90,6 +91,7 @@ function currentRecordOf(records: readonly TelemetryDispositionRecord[]): Teleme
 
 export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
   private inMemoryRecord: TelemetryDispositionRecord | null = null;
+  private inMemorySending = false;
 
   constructor(private readonly options: TelemetryDispositionAdapterOptions = {}) {}
 
@@ -115,6 +117,43 @@ export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
       return this.mutateInMemory(request);
     }
     return this.mutateOnDisk(target, request);
+  }
+
+  /**
+   * The sender lock is a file of its own beside the store, so a send in
+   * progress never blocks a write. Its name does not end in `.lock`: the drain
+   * check counts such files as a store in use, and telemetry must not hold up
+   * a drain. A dead sender's file is taken over by the next one.
+   */
+  async exclusiveSender<T>(send: () => Promise<T>): Promise<TelemetrySenderRun<T>> {
+    const target = this.statePath;
+    if (target === null) {
+      if (this.inMemorySending) {
+        return { outcome: 'busy' };
+      }
+      this.inMemorySending = true;
+      try {
+        return { outcome: 'ran', value: await send() };
+      } finally {
+        this.inMemorySending = false;
+      }
+    }
+    let started = false;
+    try {
+      return await withFileLock(
+        `${target}.sender`,
+        async () => {
+          started = true;
+          return { outcome: 'ran' as const, value: await send() };
+        },
+        { timeoutMs: 0 },
+      );
+    } catch (error: unknown) {
+      if (!started && error instanceof FileLockTimeoutError) {
+        return { outcome: 'busy' };
+      }
+      throw error;
+    }
   }
 
   /** Memory mode: one record; the pure merge applies and the result replaces it. */

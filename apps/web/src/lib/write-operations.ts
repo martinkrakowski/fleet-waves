@@ -52,7 +52,7 @@ function findingOperationPath(suffix: string) {
 /**
  * The production registry. `W5a` owns the three attempt actions and `W8b`
  * owns the finding-disposition action; the remaining consumer units (W5b,
- * W7b, Q5-2, TD7, WB13b, KA5) add their own entries later. There is no path
+ * W7b, TD7, WB13b, KA5) add their own entries later. There is no path
  * passthrough: only these ids are forwardable.
  */
 export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Object.freeze({
@@ -125,6 +125,13 @@ export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Ob
     scope: "operate",
     buildPath: (params) =>
       isSafePathParam(params["id"]) ? `/v1/tokens/${params["id"]}/revoke` : null,
+  },
+  answerOwnerQuestion: {
+    id: "answerOwnerQuestion",
+    method: "POST",
+    scope: "message",
+    buildPath: (params) =>
+      isSafePathParam(params["id"]) ? `/v1/questions/${params["id"]}/answers` : null,
   },
 });
 

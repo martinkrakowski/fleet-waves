@@ -229,6 +229,20 @@ class FakeReceipts {
 }
 
 class FakeDispositions {
+  sending = false;
+
+  async exclusiveSender<T>(send: () => Promise<T>): Promise<{ outcome: 'ran'; value: T } | { outcome: 'busy' }> {
+    if (this.sending) {
+      return { outcome: 'busy' };
+    }
+    this.sending = true;
+    try {
+      return { outcome: 'ran', value: await send() };
+    } finally {
+      this.sending = false;
+    }
+  }
+
   writeCalls = 0;
   writeRequests: TelemetryDispositionWriteRequest[] = [];
   /** Scripted results for the next write calls; a throw when scripted so. */
@@ -539,7 +553,8 @@ describe('ExportRunTelemetryUseCase send: killed export (OT2c-2)', () => {
       expect(afterKill.get(span.spanId)).toBe('pending');
     }
 
-    // The second export exports exactly those spans and nothing more.
+    // The second export exports exactly those spans and nothing more. A dead process holds no sender lock.
+    fakes.dispositions.sending = false;
     fakes.telemetry.behavior = 'export';
     const second = asExported(await useCase.execute(makeRequest()));
     expect(second.counts.exported).toBe(2);
@@ -1231,5 +1246,38 @@ describe('ExportRunTelemetryUseCase send: the backlog', () => {
   it.each([0, 2049, 1.5, '5', undefined])('refuses maxSpans %j', async (maxSpans) => {
     const { deps } = makeDeps();
     expect(asRefused(await new ExportRunTelemetryUseCase(deps).execute(backlog(maxSpans as number))).reason).toBe('invalid-request');
+  });
+});
+
+describe('ExportRunTelemetryUseCase send: one sender at a time', () => {
+  it('a second export sends and writes nothing while the first one sends, and a dry run still answers', async () => {
+    const { deps, fakes } = makeDeps();
+    fakes.attemptRepo.withAttempt(makeAttempt(HAND_ATTEMPT_ID));
+    const during: ExportRunTelemetryResult[] = [];
+    const send = fakes.telemetry.send.bind(fakes.telemetry);
+    fakes.telemetry.send = async (spans, deadline) => {
+      if (during.length === 0) {
+        const writes = fakes.dispositions.writeCalls;
+        during.push(await new ExportRunTelemetryUseCase(deps).execute(makeRequest()));
+        expect(fakes.dispositions.writeCalls).toBe(writes);
+        during.push(await new ExportRunTelemetryUseCase(deps).execute(makeRequest({ mode: 'dry-run' })));
+      }
+      return send(spans, deadline);
+    };
+    const first = asExported(await new ExportRunTelemetryUseCase(deps).execute(makeRequest()));
+    expect(first.counts.exported).toBe(2);
+    expect(asRefused(during[0]!)).toMatchObject({ reason: 'sender-busy', counts: zeroCounts() });
+    expect(during[1]!.outcome).toBe('dry-run');
+    expect(fakes.telemetry.sendCalls).toBe(1);
+  });
+
+  it('refuses with store-error when the sender lock cannot be taken at all', async () => {
+    const { deps, fakes } = makeDeps();
+    fakes.attemptRepo.withAttempt(makeAttempt(HAND_ATTEMPT_ID));
+    fakes.dispositions.exclusiveSender = async () => {
+      throw new Error('example-lock-failure');
+    };
+    expect(asRefused(await new ExportRunTelemetryUseCase(deps).execute(makeRequest())).reason).toBe('store-error');
+    expect(fakes.telemetry.sendCalls).toBe(0);
   });
 });

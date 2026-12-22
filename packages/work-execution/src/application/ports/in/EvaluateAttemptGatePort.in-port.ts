@@ -32,6 +32,11 @@ export interface EvaluateAttemptGateRequest {
    * evaluate every command and `slow` has nothing left to run and answers `passed` with no results.
    */
   readonly phase?: GatePhaseRequest;
+  /**
+   * Take the suites CI covers from CI's `gate` at the exact head instead of running them on the lane host;
+   * every other command is then part of the fast phase. The same value must be given for both phases of a head.
+   */
+  readonly slowInCi?: true;
 }
 
 /**

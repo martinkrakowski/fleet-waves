@@ -505,6 +505,19 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
     if (parsed === null) {
       return refused('invalid-request', counts);
     }
+    if (parsed.mode === 'dry-run') {
+      return await this.exportParsed(deps, parsed);
+    }
+    // One sender at a time, from the read that decides what to send to the write that records it.
+    const run = await tryPort(() => deps.dispositions.exclusiveSender(() => this.exportParsed(deps, parsed)));
+    if (!run.ok) {
+      return refused('store-error', counts);
+    }
+    return run.value.outcome === 'busy' ? refused('sender-busy', counts) : run.value.value;
+  }
+
+  private async exportParsed(deps: ExportRunTelemetryDependencies, parsed: ParsedRequest): Promise<ExportRunTelemetryResult> {
+    const counts = zeroCounts();
 
     // Step 4: the salt check first (plan §3.5); nothing is mapped or sent on a refusal.
     const fingerprint = telemetrySaltFingerprint(deps.hmac);

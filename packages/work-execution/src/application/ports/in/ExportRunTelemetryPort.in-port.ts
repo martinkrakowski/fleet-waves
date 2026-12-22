@@ -107,7 +107,7 @@ export type ExportRunTelemetryResult =
     }
   | {
       readonly outcome: 'refused';
-      readonly reason: 'invalid-request' | 'salt-mismatch' | 'store-unreadable' | 'store-error' | 'read-error';
+      readonly reason: 'invalid-request' | 'salt-mismatch' | 'store-unreadable' | 'store-error' | 'read-error' | 'sender-busy';
       readonly counts: ExportRunTelemetryCounts;
       readonly counters: Readonly<Partial<Record<TelemetryCounterKey, number>>>;
     };
