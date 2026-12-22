@@ -1,4 +1,5 @@
 import type { H3Event } from "h3";
+import { resolveServiceCaller } from "./service-caller.js";
 import { resolveSessionToken } from "./session-exchange.js";
 
 /**
@@ -19,14 +20,18 @@ export const SHARED_BEARER_TOKEN_ID = "shared-bearer";
 export type PresentedTokenResolver = (event: H3Event) => PresentedToken;
 
 /**
- * The default resolver: a session-minted token presents its own id, scopes and
- * verified actor; otherwise the shared bearer can do everything, but only
+ * The default resolver: a service presents the caller that it names; a
+ * session-minted token presents its own id, scopes and verified actor; otherwise the shared bearer can do everything, but only
  * `orchestrate` is presented to the orchestrator routes. Session scopes are
  * descriptive and grant nothing; presenting `dispatch` or `verdict` would make
  * registration refuse. T3a replaces this resolver with the token record's own
  * id and scopes, after which `shared-bearer` sessions must re-register.
  */
 const sharedBearerResolver: PresentedTokenResolver = (event) => {
+  const named = resolveServiceCaller(event);
+  if (named) {
+    return named;
+  }
   const session = resolveSessionToken(event);
   if (session) {
     return session;
