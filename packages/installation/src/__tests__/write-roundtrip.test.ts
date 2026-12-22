@@ -242,6 +242,7 @@ const fullV2File = {
       escalationCostCapUsd: 3,
       autoLandClasses: ['tier-1', 'tier-2'],
       ciFixRounds: 1,
+      reviewFixRounds: { tier1: 2, tier2: 1 },
       maxSeatParks: 3,
       waitAttentionHours: 24,
       gateSequence: true,

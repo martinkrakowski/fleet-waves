@@ -652,6 +652,7 @@ export function buildLiveConductorDriver(
     runRepo: conductor.laneRunRepository,
     runJournal: passRunJournal,
     newEntryId: conductor.newUlid,
+    reviewFixRounds: policy.reviewFixRounds,
     cancelPreparedAttempt,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
