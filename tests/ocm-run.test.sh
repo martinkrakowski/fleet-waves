@@ -120,6 +120,47 @@ class H(http.server.BaseHTTPRequestHandler):
                 out.append('"%s":{"type":"%s"}' % (n, kind))
             return self.send(200, '{"data":{' + ",".join(out) + '}}')
         if u.path.startswith("/api/session/ses_") and u.path.endswith("/message") and os.path.exists(os.path.join(T, "v2")):
+            # --usage --all-messages: "$T/usage/<id>.paged" holds the whole list, oldest first, served with
+            # opencode 2.x's paging rules (read from a 2.0.28 server): limit 1 to 200, default 50; newest
+            # first by default; a cursor with an order is a 400; the cursor does not carry the type;
+            # next is set on every page with messages, and only an empty page has none.
+            # "$T/usage/page-<n>": what the n-th page read does instead (fail, html, slow, no-cursor, split, chunked, dropped);
+            # "$T/usage/endless": every cursor answers the first page again.
+            pf = os.path.join(T, "usage", u.path.split("/")[-2] + ".paged")
+            if os.path.exists(pf):
+                import time
+                q = {k: v[0] for k, v in q.items()}
+                nf = os.path.join(T, "usage", "page-reads")
+                n = (int(open(nf).read()) if os.path.exists(nf) else 0) + 1
+                open(nf, "w").write(str(n))
+                sw = os.path.join(T, "usage", "page-%d" % n)
+                do = open(sw).read().strip() if os.path.exists(sw) else ""
+                if do == "fail": return self.send(500, "boom", "text/plain")
+                if do == "html": return self.send(200, "<html></html>", "text/html")
+                if do == "slow": time.sleep(4)
+                if do in ("chunked", "dropped"):  # no declared length: 200 MB ("chunks-sent" counts the MB taken), or 1 MB and a lost connection
+                    self.protocol_version = "HTTP/1.1"; self.close_connection = True
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+                    if do == "dropped": self.wfile.write(b"f4240\r\n" + b"x" * 1000000 + b"\r\n"); return None
+                    sent = 0
+                    try:
+                        for sent in range(200): self.wfile.write(b"f4240\r\n" + b"x" * 1000000 + b"\r\n")
+                        self.wfile.write(b"0\r\n\r\n")
+                    except OSError: pass
+                    open(os.path.join(T, "usage", "chunks-sent"), "w").write(str(sent)); return None
+                lim = int(q.get("limit", "50"))
+                if not 1 <= lim <= 200 or ("cursor" in q and "order" in q): return self.send(400, '{"_tag":"InvalidRequestError"}')
+                rows = json.load(open(pf))
+                if q.get("order", "desc") == "desc": rows.reverse()
+                if "cursor" in q and not os.path.exists(os.path.join(T, "usage", "endless")):
+                    rows = rows[[m["id"] for m in rows].index(q["cursor"][4:]) + 1:]
+                rows = [m for m in rows if q.get("type", m["type"]) == m["type"]][:lim]
+                cur = {"previous": "cur_" + rows[0]["id"], "next": "cur_" + rows[-1]["id"]} if rows else {"previous": None, "next": None}
+                body = {"data": rows} if do == "no-cursor" else {"data": rows, "cursor": cur}
+                text = json.dumps(body, separators=(",", ":"))
+                if do == "split": text = text.replace(',"cursor":{"previous"', ',\r\n"cursor":{"previous"')
+                try: return self.send(200, text)
+                except BrokenPipeError: return None  # the client stopped at its size bound
             # --usage: "$T/usage/<id>.messages" is the message list; none means 404.
             mf = os.path.join(T, "usage", u.path.split("/")[-2] + ".messages")
             if not os.path.exists(mf): return self.send(404, '{"error":"not found"}')
@@ -752,6 +793,20 @@ runbg FAKE_TICKS=300 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
 started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
 kill -HUP "$pid"; wait "$bg"; rc=$?
 check "HUP (a closed terminal or ssh): exit 129 and the session is aborted" '[ "$rc" = 129 ] && grep -q "^$id " "$T/aborts"'
+# A shell starts its background commands with INT ignored, and an ignored signal cannot be trapped:
+# this stand-in for the shell sets INT back to its default first, as a terminal has it.
+cat > "$T/bin/int-sh" <<'PY'
+#!/usr/bin/env python3
+import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.execvp(os.environ["INT_SH"], [os.environ["INT_SH"]] + sys.argv[1:])
+PY
+chmod +x "$T/bin/int-sh"
+clear_all; c0=$(cat "$T/count")
+runbg FAKE_TICKS=300 INT_SH="$RUNSH" RUNSH="$T/bin/int-sh" -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
+started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
+kill -INT "$pid"; wait "$bg"; rc=$?
+check "INT (Ctrl-C): exit 130 and the session is aborted" '[ "$rc" = 130 ] && grep -q "^$id " "$T/aborts" && [ ! -e "$T/sessions/$id" ]'
 clear_all; busy ses_OLD "$D"; c0=$(cat "$T/count")
 runbg FAKE_TICKS=300 OCM_ALLOW_BUSY=1 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
 started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
@@ -1212,6 +1267,56 @@ out=$(run -- --usage 2>"$T/err"); rc=$?
 check "--usage without an id is a usage error (2)" '[ "$rc" = 2 ]'
 out=$(run -- --usage ses_U1 --status --dir "$D" 2>"$T/err"); rc=$?
 check "--usage with another mode is a usage error (2)" '[ "$rc" = 2 ] && [ ! -s "$T/http.log" ]'
+# --all-messages: every page of assistant messages, newest first, closed by an empty page.
+paged() { # $1: assistant messages; a prompt first and an idle last, and a cursor-shaped tool input
+  rm -f "$T/usage"/page-* "$T/usage/endless"; : > "$T/http.log"
+  python3 -c '
+import json, sys
+n = int(sys.argv[1])
+rows = [{"id": "u0", "type": "user"}]
+rows += [{"id": "a%d" % i, "type": "assistant", "finish": "tool-calls", "content": [{"input": {"cursor": {"next": "WRONG"}}}]} for i in range(1, n + 1)]
+if n: rows[-1]["finish"] = "stop"
+json.dump(rows + [{"id": "i0", "type": "idle"}], sys.stdout)' "$1" > "$T/usage/ses_U1.paged"
+}
+tally() { printf '%s\n' "$out" | sed 1d | python3 -c '
+import json, sys
+pages = [json.loads(l)["data"] for l in sys.stdin if l.strip()]
+ids = [m["id"] for p in pages for m in p]
+print(len(pages), len(ids), len(set(ids)), "end" if pages and not pages[-1] else "open", pages[0][0]["finish"] if pages and pages[0] else "-")'; }
+paged 388; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: 388 steps are all printed once, newest first, and closed by an empty page" '[ "$rc" = 0 ] && [ "$(tally)" = "3 388 388 end stop" ] && [ ! -s "$T/err" ] && [ "$(printf "%s\n" "$out" | sed -n 1p)" = "$(tr -d "\n" < "$T/usage/ses_U1")" ]'
+mkdir "$T/usage-tmp"; out=$(run TMPDIR="$T/usage-tmp" -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: no temp file is left behind" '[ "$rc" = 0 ] && [ -z "$(ls -A "$T/usage-tmp")" ]'
+paged 200; out=$(run -- --all-messages --usage ses_U1 2>"$T/err"); rc=$?
+check "--all-messages: exactly one full page still ends with the empty page" '[ "$rc" = 0 ] && [ "$(tally)" = "2 200 200 end stop" ]'
+paged 0; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: no assistant message is one empty page" '[ "$rc" = 0 ] && [ "$(tally)" = "1 0 0 end -" ]'
+paged 388; echo fail > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page that fails leaves the list open and says so, still exit 0" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2 (HTTP 500)" "$T/err"'
+paged 388; echo html > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a 200 that is not JSON is not printed, and the list stays open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err"'
+paged 388; echo split > "$T/usage/page-1"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page sent over several lines is printed as one, and its cursor is still found" '[ "$rc" = 0 ] && [ "$(tally)" = "3 388 388 end stop" ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 4 ]'
+paged 388; echo no-cursor > "$T/usage/page-1"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page with no cursor of its own leaves the list open; message content is never taken for the cursor" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "no next cursor" "$T/err" && [ "$(cat "$T/usage/page-reads")" = 1 ]'
+paged 3; touch "$T/usage/endless"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a list that never ends stops after 12 pages, open" '[ "$rc" = 0 ] && [ "$(cat "$T/usage/page-reads")" = 12 ] && [ "$(tally)" = "12 36 3 open stop" ] && grep -q "stopped at its limit" "$T/err"'
+paged 388; echo slow > "$T/usage/page-1"; echo slow > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: two pages of 4 s each: the second is cut at 6 s in all, open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ]'
+paged 0; python3 -c 'import json; print(json.dumps([{"id":"a1","type":"assistant","text":"x"*34000000}]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page over 32 MiB is not printed" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 1 ] && grep -q "could not read page 1" "$T/err"'
+paged 0; python3 -c 'import json; print(json.dumps([{"id":"a1","type":"assistant","text":"x"*(33554432-len(json.dumps({"data":[{"id":"a1","type":"assistant","text":""}],"cursor":{"previous":"cur_a1","next":"cur_a1"}},separators=(",",":")))+1)}]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page one byte over 32 MiB is not printed, not even cut short" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 1 ] && grep -q "could not read page 1" "$T/err"'
+paged 0; python3 -c 'import json; print(json.dumps([{"id":"a%d"%i,"type":"assistant","finish":"stop","text":"x"*100000} for i in range(400)]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: the 32 MiB are for all pages together: 20 MB is printed, the next 20 MB is not" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err"'
+paged 388; echo chunked > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/usage/chunks-sent" ] && break; sleep 0.3; done
+check "--all-messages: a chunked page of undeclared length is stopped while it downloads, and the list stays open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err" && [ "$(cat "$T/usage/chunks-sent")" -lt 100 ]'
+paged 388; echo dropped > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page whose connection is lost half way is not printed, and the list stays open" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 2 ] && grep -q "could not read page 2" "$T/err"'
+rm -f "$T/usage"/*.paged "$T/usage"/page-* "$T/usage/endless"; : > "$T/http.log"
+out=$(run -- --all-messages --dir "$D" 2>"$T/err"); rc=$?
+check "--all-messages without --usage is a usage error (2) before any request" '[ "$rc" = 2 ] && [ ! -s "$T/http.log" ]'
 touch "$T/usage-broken"
 out=$(run -- --usage ses_U1 2>"$T/err"); rc=$?
 check "--usage: a server error on the session read is exit 3, nothing printed" '[ "$rc" = 3 ] && [ -z "$out" ] && grep -q "could not read session ses_U1" "$T/err"'

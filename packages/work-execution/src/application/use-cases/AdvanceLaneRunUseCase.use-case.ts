@@ -91,7 +91,7 @@ import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../domain/lane-run-decider.js';
-import { nextLaneRunAction } from '../../domain/lane-run-decider.js';
+import { nextLaneRunAction, nextLaneRunActionUnderCreditHold } from '../../domain/lane-run-decider.js';
 import { ciUnreadableExhausted } from '../../domain/lane-run-records.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './advance-lane-run/step-context.js';
 import {
@@ -395,6 +395,10 @@ function requestShapeError(request: AdvanceLaneRunRequest): AdvanceLaneRunRefusa
     if (halted !== undefined && typeof halted !== 'boolean') {
       return 'invalid-request';
     }
+    const creditHold = read('creditHold');
+    if (creditHold !== undefined && typeof creditHold !== 'boolean') {
+      return 'invalid-request';
+    }
     const phantom = read('worktreePhantom');
     if (phantom !== undefined && typeof phantom !== 'boolean') {
       return 'invalid-request';
@@ -533,14 +537,17 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       }
       decisionRecord = fresh;
     }
-    let decision = nextLaneRunAction(decisionRecord, gathered.facts, request.nowIso);
+    const decide = request.halted === true && request.creditHold === true
+      ? nextLaneRunActionUnderCreditHold
+      : nextLaneRunAction;
+    let decision = decide(decisionRecord, gathered.facts, request.nowIso);
     const abandoned = await abandonAmbiguousIntentForStop(this.ctx, decisionRecord, gathered, decision, request);
     if (abandoned.kind === 'refused') {
       return abandoned.result;
     }
     if (abandoned.kind === 'resolved') {
       gathered = abandoned.gathered;
-      decision = nextLaneRunAction(decisionRecord, gathered.facts, request.nowIso);
+      decision = decide(decisionRecord, gathered.facts, request.nowIso);
     }
     return this.performDecision(decisionRecord, gathered, decision, request);
   }
