@@ -358,6 +358,7 @@ export class OwnerQuestion {
       audience,
       isLegacy,
       defaultAnswer,
+      expiresAt,
     );
     const acknowledgement = OwnerQuestion.readAcknowledgement(safeInput.acknowledgement, state, answer);
     const idempotencyKey = readIdempotencyKey(safeInput);
@@ -567,6 +568,7 @@ export class OwnerQuestion {
     audience: OwnerQuestionAudience,
     isLegacy: boolean,
     defaultAnswer: OwnerQuestionRecord['defaultAnswer'],
+    expiresAt: string | null,
   ): OwnerQuestionAnswerRecord | null {
     if (answer === undefined || answer === null) {
       if (state === 'answered' || state === 'rejected') {
@@ -615,7 +617,7 @@ export class OwnerQuestion {
     }
     const actor = validateAnswerActor(safeAnswer.actor, safeAnswer.answeredVia, isLegacy);
     if (safeAnswer.answeredVia === 'default') {
-      OwnerQuestion.assertDefaultAnswerRoute(safeAnswer, defaultAnswer);
+      OwnerQuestion.assertDefaultAnswerRoute(safeAnswer, defaultAnswer, expiresAt);
     }
     // Domain backstop: an agent answers only where the asker opened the door
     // to any audience, and never through a signed owner decision.
@@ -670,7 +672,9 @@ export class OwnerQuestion {
   /**
    * The `default` answer route is closed: it records the record's own applied
    * default answer, with no free text, reason or session, and nothing else.
-   * `validateAnswerActor` already refuses any actor but `default-rule` here.
+   * It can only have fired at expiry, so the question must have an expiry no
+   * later than the recorded answer time. `validateAnswerActor` already refuses
+   * any actor but `default-rule` here.
    */
   private static assertDefaultAnswerRoute(
     answer: {
@@ -679,11 +683,18 @@ export class OwnerQuestion {
       readonly text: unknown;
       readonly reason: unknown;
       readonly sessionId: unknown;
+      readonly answeredAt: string;
     },
     defaultAnswer: OwnerQuestionRecord['defaultAnswer'],
+    expiresAt: string | null,
   ): void {
     if (defaultAnswer === undefined || defaultAnswer.atExpiry !== 'apply') {
       throw new Error('OwnerQuestion answer via default requires a defaultAnswer applied at expiry');
+    }
+    if (expiresAt === null || Date.parse(expiresAt) > Date.parse(answer.answeredAt)) {
+      throw new Error(
+        'OwnerQuestion answer via default requires expiresAt at or before answer answeredAt',
+      );
     }
     if (answer.shape !== 'answer') {
       throw new Error('OwnerQuestion answer via default must have shape answer');

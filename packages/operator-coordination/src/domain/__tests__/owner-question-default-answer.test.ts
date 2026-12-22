@@ -57,6 +57,7 @@ function answeredWithDefault(
 ): OwnerQuestionRecordInput {
   return parkedRecord({
     state: 'answered',
+    expiresAt: '2026-10-16T10:30:00.000Z',
     defaultAnswer: { optionId: 'stop', atExpiry: 'apply' },
     answer: defaultAnswerRecord(),
     ...overrides,
@@ -196,6 +197,27 @@ describe('OwnerQuestion default answer', () => {
     });
     expect(() => OwnerQuestion.fromRecord(defaultRuleElsewhere)).toThrow(
       /default-rule requires answeredVia default/,
+    );
+  });
+
+  it('refuses a default answer that could not have fired at expiry', () => {
+    const noExpiry = answeredWithDefault({ expiresAt: null });
+    expect(() => OwnerQuestion.fromRecord(noExpiry)).toThrow(
+      /via default requires expiresAt at or before answer answeredAt/,
+    );
+
+    const answeredBeforeExpiry = answeredWithDefault({
+      expiresAt: '2026-10-16T11:30:00.000Z',
+    });
+    expect(() => OwnerQuestion.fromRecord(answeredBeforeExpiry)).toThrow(
+      /via default requires expiresAt at or before answer answeredAt/,
+    );
+
+    const answeredAtExpiry = answeredWithDefault({
+      expiresAt: '2026-10-16T11:00:00.000Z',
+    });
+    expect(OwnerQuestion.fromRecord(answeredAtExpiry).toRecord().answer?.answeredVia).toBe(
+      'default',
     );
   });
 
