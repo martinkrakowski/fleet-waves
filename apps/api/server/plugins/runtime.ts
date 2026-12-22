@@ -7,8 +7,7 @@
 import { loadInstallation } from "@fleet/installation";
 
 import { listenHostRefusal } from "../wiring/listen-host";
-import { authenticateRunnerClient } from "../wiring/runner/runner-client-tokens";
-import { configureRunnerFromEnv, RUNNER_CLIENT_DIGEST_FILE_ENV } from "../wiring/runner/runner-operator-config";
+import { configureRunnerFromEnv, refuseListedApiToken } from "../wiring/runner/runner-operator-config";
 import { configureFleetApiRuntime } from "../wiring/runtime";
 import { bootstrapSetupModeFromEnv } from "../wiring/setup-mode";
 import { configureSessionExchange } from "../wiring/session-exchange";
@@ -78,12 +77,13 @@ export function startFleetApi(
     return { ok: false, reason: runner.reason };
   }
   bootstrapFleetApiFromEnv(env);
-  // The shared bearer is never a runner client token: listing it would hide which of the two is in use.
-  if (authenticateRunnerClient(getActiveApiToken() ?? "") !== null) {
+  // The API's own token is neither a runner credential nor a runner client token.
+  const apiToken = getActiveApiToken();
+  const listed = apiToken === null ? runner : refuseListedApiToken(env as Record<string, string | undefined>, apiToken);
+  if (!listed.ok) {
     refuse(env.FLEET_STATE_DIR?.trim());
-    return { ok: false, reason: `invalid ${RUNNER_CLIENT_DIGEST_FILE_ENV}` };
   }
-  return { ok: true };
+  return listed;
 }
 
 export default definePlugin(() => {
