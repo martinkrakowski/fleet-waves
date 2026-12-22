@@ -7,11 +7,11 @@
 import { loadInstallation } from "@fleet/installation";
 
 import { listenHostRefusal } from "../wiring/listen-host";
-import { configureRunnerFromEnv } from "../wiring/runner/runner-operator-config";
+import { configureRunnerFromEnv, refuseListedApiToken } from "../wiring/runner/runner-operator-config";
 import { configureFleetApiRuntime } from "../wiring/runtime";
 import { bootstrapSetupModeFromEnv } from "../wiring/setup-mode";
 import { configureSessionExchange } from "../wiring/session-exchange";
-import { readApiTokenFromFile, setActiveApiToken } from "../wiring/token";
+import { getActiveApiToken, readApiTokenFromFile, setActiveApiToken } from "../wiring/token";
 import { issueWebLoginCode, removeWebLoginCodeFile, resetWebLogin } from "../wiring/web-login";
 
 function refuse(stateDir?: string): false {
@@ -63,7 +63,7 @@ const definePlugin =
 
 /**
  * Normal-mode startup order: the listen-host check, then the runner operator configuration, then the
- * runtime bootstrap. The first refusal wins and later steps do not run.
+ * runtime bootstrap, then the check that needs the active token. The first refusal wins and later steps do not run.
  */
 export function startFleetApi(
   env: NodeJS.ProcessEnv = process.env,
@@ -77,7 +77,13 @@ export function startFleetApi(
     return { ok: false, reason: runner.reason };
   }
   bootstrapFleetApiFromEnv(env);
-  return { ok: true };
+  // The API's own token is neither a runner credential nor a runner client token.
+  const apiToken = getActiveApiToken();
+  const listed = apiToken === null ? runner : refuseListedApiToken(env as Record<string, string | undefined>, apiToken);
+  if (!listed.ok) {
+    refuse(env.FLEET_STATE_DIR?.trim());
+  }
+  return listed;
 }
 
 export default definePlugin(() => {

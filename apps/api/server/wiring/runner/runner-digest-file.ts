@@ -8,7 +8,6 @@ import {
   RUNNER_TOKEN_PATTERN,
   type RunnerAuthResult,
   type RunnerCredentialPort,
-  type RunnerIdentity,
 } from "./runner-credentials.js";
 
 const MAX_FILE_BYTES = 65536;
@@ -140,6 +139,18 @@ export function readRunnerDigestFile(filePath: unknown): RunnerDigestFileResult 
   }
 }
 
+/** The record a token belongs to, or null. Compares against every record, never stopping at a match. */
+export function matchDigestRecord(records: readonly RunnerDigestRecord[], token: string): RunnerDigestRecord | null {
+  const presented = createHash("sha256").update(token, "utf8").digest();
+  let matched: RunnerDigestRecord | null = null;
+  for (const record of records) {
+    if (timingSafeEqual(presented, record.digest) && matched === null) {
+      matched = record;
+    }
+  }
+  return matched;
+}
+
 /** Credential port over a digest file. Re-reads the file on every call; nothing is cached. */
 export function createDigestFileCredentialPort(filePath: string): RunnerCredentialPort {
   const path: unknown = typeof filePath === "string" ? filePath : null;
@@ -154,17 +165,10 @@ export function createDigestFileCredentialPort(filePath: string): RunnerCredenti
           // A broken, oversized, unreadable or wrong-mode file is a server fault, never a verdict on the token.
           return { ok: false, reason: "unavailable" };
         }
-        const presented = createHash("sha256").update(token, "utf8").digest();
-        let matched: RunnerIdentity | null = null;
-        // Compare against every record, never stopping at a match.
-        for (const record of file.records) {
-          if (timingSafeEqual(presented, record.digest) && matched === null) {
-            matched = { runnerId: record.runnerId, hostScope: record.hostScope };
-          }
-        }
+        const matched = matchDigestRecord(file.records, token);
         return matched === null
           ? { ok: false, reason: "unknown" }
-          : { ok: true, identity: matched };
+          : { ok: true, identity: { runnerId: matched.runnerId, hostScope: matched.hostScope } };
       } catch {
         return { ok: false, reason: "unavailable" };
       }

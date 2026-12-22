@@ -1,4 +1,5 @@
 import type { H3Event } from "h3";
+import { requestRunnerClient } from "./runner/runner-client-tokens.js";
 import { resolveSessionToken } from "./session-exchange.js";
 
 /**
@@ -20,7 +21,7 @@ export type PresentedTokenResolver = (event: H3Event) => PresentedToken;
 
 /**
  * The default resolver: a session-minted token presents its own id, scopes and
- * verified actor; otherwise the shared bearer can do everything, but only
+ * verified actor, and a runner client token its own id and one scope; otherwise the shared bearer can do everything, but only
  * `orchestrate` is presented to the orchestrator routes. Session scopes are
  * descriptive and grant nothing; presenting `dispatch` or `verdict` would make
  * registration refuse. T3a replaces this resolver with the token record's own
@@ -30,6 +31,10 @@ const sharedBearerResolver: PresentedTokenResolver = (event) => {
   const session = resolveSessionToken(event);
   if (session) {
     return session;
+  }
+  const client = requestRunnerClient(event);
+  if (client) {
+    return client;
   }
   return { tokenId: SHARED_BEARER_TOKEN_ID, scopes: ["orchestrate"] };
 };

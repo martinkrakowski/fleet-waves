@@ -174,6 +174,8 @@ const RUNTIME_ONLY = new Set([
 const CREDENTIAL = new Set([
   // Path to the runner digest file (hashes of runner credentials): read once by the API startup plugin; never a task input.
   "FLEET_RUNNER_DIGEST_FILE",
+  // Path to the runner client digest file (hashes of lasting tokens): read by the API process only; never a task input.
+  "FLEET_RUNNER_CLIENT_DIGEST_FILE",
   // Path to the ntfy publish token for the Lane Doctor (apps/cli/src/sentinel.ts); never a task input.
   "FLEET_DOCTOR_NTFY_TOKEN_FILE",
   "AWS_SECRET_ACCESS_KEY",
