@@ -219,6 +219,7 @@ export const SUCCESS_OUTCOMES: ReadonlySet<string> = new Set([
   'reported',
   'registered',
   'listed',
+  'sized',
   'found',
   'closed',
   'prepared',
