@@ -633,6 +633,16 @@ describe('material signature projection', () => {
     });
     expect(new Set(combos).size).toBe(4);
 
+    // INV9 keeps corrupt records and a nearly full fence-mark file apart; the exact fill is jitter.
+    const inv9 = (...evidence: string[]) => {
+      const result = computeMaterialSignature({ invariantId: 'INV9', evidence }, isProxy);
+      return result.ok ? result : { projectedTokens: [], signature: '' };
+    };
+    const nearLimit = inv9('corrupt=0', 'check=fence-marks-near-limit', 'fenceMarksPercent=75');
+    expect(nearLimit.projectedTokens).toContain('fence-marks-near-limit');
+    expect(inv9('corrupt=0', 'check=fence-marks-near-limit', 'fenceMarksPercent=92').signature).toBe(nearLimit.signature);
+    expect(inv9('corrupt=1', 'fenceMarksPercent=3').signature).not.toBe(nearLimit.signature);
+
     // INV12 distinguishes an exhausted role (error) from a partly usable one (degraded), sorted.
     const chains = computeMaterialSignature(
       { invariantId: 'INV12', evidence: ['review usable=1/3 seat-a:no-provider', 'plan usable=0/3 error seat-b:unhealthy'] },

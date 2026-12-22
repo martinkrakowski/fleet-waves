@@ -376,12 +376,13 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
     }
     return tokens;
   },
-  // `corrupt=<n>`: the count bucket.
+  // `corrupt=<n>`: the count bucket. `check=fence-marks-near-limit`: the token itself; the fill is jitter.
   INV9: (evidence) => {
     const tokens: string[] = [];
     for (const line of evidence) {
       const match = line.match(/^corrupt=(\d+)$/);
       if (match) tokens.push(`corrupt${bucketDigitRun(match[1] ?? '0')}`);
+      else if (line === 'check=fence-marks-near-limit') tokens.push('fence-marks-near-limit');
     }
     return tokens;
   },
