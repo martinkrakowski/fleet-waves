@@ -27,8 +27,8 @@
  * one. The prepare notes D7 are K6's and are not placed here.
  */
 
-import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
-import type { LaneRunRecord } from '../../domain/lane-run-records.js';
+import { LANE_RUN_ID_PATTERN, LANE_RUN_MAX_ROUND, parseLaneRunFixRoundLimit } from '../../domain/lane-run-records.js';
+import type { LaneRunFixRoundLimit, LaneRunRecord, LaneRunTier } from '../../domain/lane-run-records.js';
 import { DEFAULT_BASE_BRANCH, parseBaseBranch } from '../../domain/base-branch.js';
 import type { BaseBranchValue } from '../../domain/base-branch.js';
 import { isConductorHalted } from '../../domain/conductor-halt.js';
@@ -115,6 +115,8 @@ export interface StartLaneRunDependencies {
   /** `append` and `newEntryId` let a start that gave up on a closed work order mark its run stopped; absent, the start is recorded incomplete instead. */
   readonly runJournal: Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'> & Partial<Pick<LaneRunJournalPort, 'append'>>;
   readonly newEntryId?: () => string;
+  /** `policy.conductor.reviewFixRounds`; absent keeps `LANE_RUN_MAX_ROUND` for both tiers. */
+  readonly reviewFixRounds?: { readonly tier1: number; readonly tier2: number };
   readonly cancelPreparedAttempt: CancelPreparedAttemptPort;
   readonly computeDigest: (content: string) => string;
   /**
@@ -513,6 +515,22 @@ interface PreparedStart {
   readonly seatIndex: number;
   readonly briefDigest: string;
   readonly briefPackagePath: string;
+  /** The brief's own `Fix-rounds:` line, when it has one. */
+  readonly fixRoundLimit: LaneRunFixRoundLimit | undefined;
+}
+
+/**
+ * The run's fix-round limit, fixed at its start: the brief's own line first, else the installation's setting for
+ * the tier. Recorded only when it is below `LANE_RUN_MAX_ROUND`, so a run at the default stays as it always was.
+ */
+function loweredFixRoundLimit(
+  tier: LaneRunTier,
+  fromBrief: LaneRunFixRoundLimit | undefined,
+  setting: StartLaneRunDependencies['reviewFixRounds'],
+): { readonly fixRoundLimit?: LaneRunFixRoundLimit } {
+  const configured = tier === 1 ? setting?.tier1 : setting?.tier2;
+  const limit = parseLaneRunFixRoundLimit(fromBrief ?? configured) ?? LANE_RUN_MAX_ROUND;
+  return limit < LANE_RUN_MAX_ROUND ? { fixRoundLimit: limit } : {};
 }
 
 function noSeatRefusal(freeBarred: boolean): StartLaneRunResult {
@@ -699,7 +717,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
 
     // Step 5: the run; Step 6: started.
-    return await this.persistRun(request, start, reserved.value.reservation);
+    return await this.persistRun(request, start, prepared.value, reserved.value.reservation);
   }
 
   /** The only read of a saved attempt in this use case: one that fails is the typed refusal, never a throw or "none". */
@@ -1141,6 +1159,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         seatIndex: lane.value.seatIndex,
         briefDigest: briefResult.prepared.briefDigest,
         briefPackagePath: briefResult.prepared.prosePath,
+        fixRoundLimit: briefResult.prepared.fixRoundLimit,
       },
     };
   }
@@ -1290,6 +1309,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   private async persistRun(
     request: StartLaneRunRequest,
     start: ValidatedStart,
+    prepared: PreparedStart,
     reservation: { hostName: string; worktreePath: string },
   ): Promise<StartLaneRunResult> {
     const deps = this.deps!;
@@ -1312,6 +1332,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         runPolicyRevision: request.runPolicyRevision,
         branchName: branchForRun(request.runId),
         baseBranch: start.baseBranch,
+        ...loweredFixRoundLimit(request.tier, prepared.fixRoundLimit, deps.reviewFixRounds),
       });
     } catch {
       created = { outcome: 'refused', reason: 'run-exists' };

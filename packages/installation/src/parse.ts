@@ -27,6 +27,7 @@ import type {
   ConductorOrchestratorTickScratchEntry,
   ConductorOrchestratorTickTool,
   ConductorPolicy,
+  ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
   ConductorReaperArchivePolicy,
@@ -43,6 +44,8 @@ import type {
   DecisionsSectionV2,
   FallbackSeat,
   FanOutPolicy,
+  UnitSizePolicy,
+  UnitSizeTierPolicy,
   FleetInstallation,
   FleetInstallationV2,
   ForgeSection,
@@ -95,6 +98,7 @@ import type {
 import {
   BOARD_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
+  CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS,
@@ -118,6 +122,7 @@ import {
   isValidGithubLogin,
   parseMergeRepositoryKey,
   readFanOutBlock,
+  UNIT_SIZE_BOUNDS,
   readSentinelPolicyBlock,
 } from './policy.js';
 import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
@@ -139,7 +144,10 @@ import {
   CONDUCTOR_ORCHESTRATOR_TICK_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS,
+  CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
   CONDUCTOR_WORK_ORDERS_KEYS,
+  UNIT_SIZE_KEYS,
+  UNIT_SIZE_TIER_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
@@ -2713,6 +2721,7 @@ function parseV2Policy(
     }
   }
   const fanOut = parseFanOutPolicy(section, errors);
+  const unitSize = parseUnitSizePolicy(section, errors);
   return {
     ...(forbiddenRoutes !== undefined ? { forbiddenRoutes } : {}),
     ...(providerBudgets !== undefined ? { providerBudgets } : {}),
@@ -2730,6 +2739,7 @@ function parseV2Policy(
     ...(daemon !== undefined ? { daemon } : {}),
     ...(ordering !== undefined ? { ordering } : {}),
     ...(fanOut !== undefined ? { fanOut } : {}),
+    ...(unitSize !== undefined ? { unitSize } : {}),
   };
 }
 
@@ -2981,6 +2991,41 @@ function readConductorBoolean(
     return undefined;
   }
   return value;
+}
+
+/** The optional `policy.unitSize` block: a budget per tier, every field optional. */
+function parseUnitSizePolicy(section: JsonObject, errors: string[]): UnitSizePolicy | undefined {
+  if (!Object.hasOwn(section, 'unitSize')) {
+    return undefined;
+  }
+  const value = section.unitSize;
+  if (!isJsonObject(value)) {
+    errors.push('policy.unitSize: must be an object');
+    return undefined;
+  }
+  collectUnknownKeys(value, UNIT_SIZE_KEYS, 'policy.unitSize', errors);
+  const tier1 = parseUnitSizeTier(value, 'tier1', errors);
+  const tier2 = parseUnitSizeTier(value, 'tier2', errors);
+  return { ...(tier1 === undefined ? {} : { tier1 }), ...(tier2 === undefined ? {} : { tier2 }) };
+}
+
+function parseUnitSizeTier(unitSize: JsonObject, tier: 'tier1' | 'tier2', errors: string[]): UnitSizeTierPolicy | undefined {
+  if (!Object.hasOwn(unitSize, tier)) {
+    return undefined;
+  }
+  const path = `policy.unitSize.${tier}`;
+  const value = unitSize[tier];
+  if (!isJsonObject(value)) {
+    errors.push(`${path}: must be an object`);
+    return undefined;
+  }
+  collectUnknownKeys(value, UNIT_SIZE_TIER_KEYS, path, errors);
+  const maxOwnedFiles = readConductorMinutes(value, 'maxOwnedFiles', path, UNIT_SIZE_BOUNDS.maxOwnedFiles, errors);
+  const maxChangedLines = readConductorMinutes(value, 'maxChangedLines', path, UNIT_SIZE_BOUNDS.maxChangedLines, errors);
+  return {
+    ...(maxOwnedFiles === undefined ? {} : { maxOwnedFiles }),
+    ...(maxChangedLines === undefined ? {} : { maxChangedLines }),
+  };
 }
 
 function readConductorMinutes(
@@ -3883,8 +3928,12 @@ function parseConductorPolicy(
   const gateSequence = Object.hasOwn(value, 'gateSequence')
     ? readRequiredBoolean(value, 'gateSequence', 'policy.conductor.gateSequence', errors)
     : undefined;
+  const detachedReviews = Object.hasOwn(value, 'detachedReviews')
+    ? readRequiredBoolean(value, 'detachedReviews', 'policy.conductor.detachedReviews', errors)
+    : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
+  const reviewFixRounds = parseConductorReviewFixRounds(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
@@ -3905,10 +3954,28 @@ function parseConductorPolicy(
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
     ...(gateSequence !== undefined ? { gateSequence } : {}),
+    ...(detachedReviews !== undefined ? { detachedReviews } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
+    ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
   };
+}
+
+function parseConductorReviewFixRounds(conductor: JsonObject, errors: string[]): ConductorReviewFixRoundsPolicy | undefined {
+  if (!Object.hasOwn(conductor, 'reviewFixRounds')) {
+    return undefined;
+  }
+  const path = 'policy.conductor.reviewFixRounds';
+  const value = conductor.reviewFixRounds;
+  if (!isJsonObject(value)) {
+    errors.push(`${path}: must be an object`);
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS, path, errors);
+  const tier1 = readConductorMinutes(value, 'tier1', path, CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS, errors);
+  const tier2 = readConductorMinutes(value, 'tier2', path, CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS, errors);
+  return { ...(tier1 === undefined ? {} : { tier1 }), ...(tier2 === undefined ? {} : { tier2 }) };
 }
 
 function parseConductorWorkOrders(conductor: JsonObject, errors: string[]): ConductorWorkOrdersPolicy | undefined {

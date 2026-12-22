@@ -533,16 +533,41 @@ export interface ConductorPolicy {
    * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
    */
   readonly ciFixRounds?: number;
+  /** Fix rounds a run may take after a failed gate, review or CI, by tier; a line in the brief overrides it for one work order. */
+  readonly reviewFixRounds?: ConductorReviewFixRoundsPolicy;
   /** After this many seat-unavailable parks (review or second review) a run escalates instead of re-parking quietly; 1..20, default 3. */
   readonly maxSeatParks?: number;
   /** Hours an approved work order may wait without a run before one attention item is raised (it is not released); 1..168, default 24. */
   readonly waitAttentionHours?: number;
   /** Whether an ordered gate list runs on its host as one sequence, each command still with its own result; default false. */
   readonly gateSequence?: boolean;
+  /**
+   * Whether a review runs as a detached job that a later pass accepts from its receipt; default false.
+   * Remove the key before rolling back to a build that does not know it: an unknown key in this block
+   * resolves the whole block to the default policy, which is off. `release rollback` does not check this.
+   * Turning it on changes the conductor revision. Runs already started keep the revision recorded at their
+   * start; approved, unconsumed conductor grants of the old revision are then cancelled by the operator
+   * (`CancelPolicyGrantsUseCase`), and the next grant is issued under the new one.
+   */
+  readonly detachedReviews?: boolean;
   readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
   readonly workOrders?: ConductorWorkOrdersPolicy;
+}
+
+/** The v2 `policy.conductor.reviewFixRounds` block as written; absent fields default. */
+export interface ConductorReviewFixRoundsPolicy {
+  /** 1 or 2, default 2. */
+  readonly tier1?: number;
+  /** 1 or 2, default 2. */
+  readonly tier2?: number;
+}
+
+/** The effective `policy.conductor.reviewFixRounds` block: every field present. */
+export interface ResolvedConductorReviewFixRoundsPolicy {
+  readonly tier1: number;
+  readonly tier2: number;
 }
 
 /** The v2 `policy.conductor.workOrders` block as written (C2); absent fields default. */
@@ -667,12 +692,16 @@ export interface ResolvedConductorPolicy {
   readonly autoLandClasses: readonly ('tier-1' | 'tier-2')[];
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
+  /** Fix rounds by tier (1..2 each, default 2). */
+  readonly reviewFixRounds: ResolvedConductorReviewFixRoundsPolicy;
   /** The seat-unavailable park cap (1..20, default 3). */
   readonly maxSeatParks: number;
   /** Hours before a waiting approved work order raises an attention item (1..168, default 24). */
   readonly waitAttentionHours: number;
   /** Whether an ordered gate list runs on its host as one sequence (default false). */
   readonly gateSequence: boolean;
+  /** Whether a review runs as a detached job that a later pass accepts from its receipt (default false). */
+  readonly detachedReviews: boolean;
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
@@ -1031,6 +1060,22 @@ export interface PolicySection {
   readonly ordering?: OrderingPolicySection;
   /** Absent means off (`DEFAULT_FAN_OUT_POLICY`); read it through `resolveFanOutPolicy`. */
   readonly fanOut?: FanOutPolicy;
+  /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
+  readonly unitSize?: UnitSizePolicy;
+}
+
+/** One tier's work unit size budget as written. */
+export interface UnitSizeTierPolicy {
+  /** Owned files, 1 to 15. */
+  readonly maxOwnedFiles?: number;
+  /** Changed lines, added and removed, 50 to 5000. */
+  readonly maxChangedLines?: number;
+}
+
+/** The optional `policy.unitSize` block as written. */
+export interface UnitSizePolicy {
+  readonly tier1?: UnitSizeTierPolicy;
+  readonly tier2?: UnitSizeTierPolicy;
 }
 
 /** The `policy.fanOut.bestOfN` block as written; absent fields resolve to the defaults. */
