@@ -5,7 +5,7 @@
  * no other code may use this connection directly.
  */
 
-import { closeSync, lstatSync, openSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, openSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { basename, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -46,6 +46,8 @@ const MAX_BUSY_TIMEOUT_MS = 10_000;
 const RETRY_PAUSE_MS = 20;
 const MAX_VERSION_LENGTH = 32;
 const MINIMUM_VERSION = [3, 51, 3];
+const OPEN_NOFOLLOW_FLAGS =
+  fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
 
 /** Extended SQLite codes are masked to their primary code before lookup. */
 const REASON_BY_SQLITE_CODE = new Map<number, StateDatabaseReason>([
@@ -170,20 +172,62 @@ function createExclusive(filePath: string): void {
   }
 }
 
-function checkPath(filePath: string, create: boolean): void {
-  if (create) createExclusive(filePath);
+function inspectHandle(fd: number, filePath: string): void {
   let stats;
   try {
-    stats = lstatSync(filePath);
-  } catch (error) {
-    throw refuse(hasErrno(error, 'ENOENT') ? 'file-missing' : 'file-unreadable', filePath);
+    stats = fstatSync(fd);
+  } catch {
+    throw refuse('file-unreadable', filePath);
   }
   if (!stats.isFile()) throw refuse('file-not-regular', filePath);
   if ((stats.mode & 0o7777) !== REQUIRED_MODE) throw refuse('file-permissions', filePath);
 }
 
-function openConnection(sqlite: NodeSqlite, filePath: string, timeoutMs: number): DatabaseSync {
-  const url = pathToFileURL(filePath);
+function openNoFollow(filePath: string): number {
+  try {
+    return openSync(filePath, OPEN_NOFOLLOW_FLAGS);
+  } catch (error) {
+    if (hasErrno(error, 'ENOENT')) throw refuse('file-missing', filePath);
+    if (hasErrno(error, 'ELOOP') || hasErrno(error, 'EISDIR') || hasErrno(error, 'ENXIO')) {
+      throw refuse('file-not-regular', filePath);
+    }
+    throw refuse('file-unreadable', filePath);
+  }
+}
+
+/** Opens the path once without following a link and returns the descriptor it checked. */
+function openCheckedFile(filePath: string, create: boolean): number {
+  if (create) createExclusive(filePath);
+  const fd = openNoFollow(filePath);
+  try {
+    inspectHandle(fd, filePath);
+    return fd;
+  } catch (error) {
+    closeFdQuietly(fd);
+    throw error;
+  }
+}
+
+function closeFdQuietly(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // The descriptor was already checked; a failed close changes no refusal.
+  }
+}
+
+function anchoredPath(fd: number): string {
+  const directory = process.platform === 'linux' ? '/proc/self/fd' : '/dev/fd';
+  return `${directory}/${fd}`;
+}
+
+function openConnection(
+  sqlite: NodeSqlite,
+  filePath: string,
+  timeoutMs: number,
+  fd: number,
+): DatabaseSync {
+  const url = pathToFileURL(anchoredPath(fd));
   url.search = 'mode=rw';
   try {
     return new sqlite.DatabaseSync(url, { timeout: timeoutMs });
@@ -252,11 +296,18 @@ export function openStateConnection(
   if (sqlite === null) throw refuse('sqlite-missing', filePath);
   checkVersion(sqlite, deps?.readVersion ?? readSqliteVersion, filePath);
 
-  checkPath(filePath, create);
+  const fd = openCheckedFile(filePath, create);
 
-  let connection: DatabaseSync | undefined;
+  let connection: DatabaseSync;
   try {
-    connection = openConnection(sqlite, filePath, timeoutMs);
+    connection = openConnection(sqlite, filePath, timeoutMs, fd);
+  } catch (error) {
+    closeFdQuietly(fd);
+    throw error;
+  }
+  closeFdQuietly(fd);
+
+  try {
     checkSchemaVersion(connection, filePath);
     configureJournal(connection, filePath, timeoutMs);
     return connection;

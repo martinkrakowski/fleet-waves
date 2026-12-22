@@ -363,7 +363,7 @@ connection.close();
     const url = baseline.opens[0].arg as URL;
     expect(url.protocol).toBe('file:');
     expect(url.search).toBe('?mode=rw');
-    expect(url.pathname).toBe(pathToFileURL(filePath).pathname);
+    expect(url.pathname).toMatch(/^\/(?:proc\/self|dev)\/fd\/\d+$/);
     expect(baseline.opens[0].options).toEqual({ timeout: 123 });
     expect(baseline.executed).toEqual(['PRAGMA synchronous = FULL']);
     expect(baseline.closeCount()).toBe(0);
