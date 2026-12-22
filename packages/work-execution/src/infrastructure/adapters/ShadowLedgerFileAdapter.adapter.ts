@@ -421,13 +421,18 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
   }
 
   async readEntries(): Promise<ShadowLedgerEntriesResult> {
-    // Reading leaves a state directory without a ledger as it is.
+    let found: boolean;
     try {
+      // Reading leaves a state directory without a ledger as it is.
       if (!(await pathExists(this.dirPath))) return { ok: true, entries: [] };
+      found = await pathExists(this.ledgerPath);
     } catch {
       return { ok: false, reason: 'ledger-unreadable' };
     }
-    const outcome = await this.underLock(() => this.loadLocked());
+    // A ledger that is gone once the lock is held was removed during the read; it is not an empty one.
+    const outcome = await this.underLock(async () =>
+      found && !(await pathExists(this.ledgerPath)) ? refused('ledger-unreadable') : this.loadLocked(),
+    );
     if (outcome.ok) return { ok: true, entries: outcome.value };
     if (outcome.reason === 'ledger-malformed') {
       return { ok: false, reason: 'ledger-malformed', line: outcome.line ?? 0 };
