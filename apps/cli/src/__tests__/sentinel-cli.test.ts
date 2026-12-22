@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
@@ -23,7 +23,7 @@ import {
 } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
-import { SENTINEL_DEADLINE_MS, driverUnitEnv, gateSlotSettings, readJournalFileEntries, readPendingRuns, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
+import { SENTINEL_DEADLINE_MS, driverUnitEnv, gateSlotSettings, readActiveRunsBacklog, readPendingRuns, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
@@ -650,9 +650,9 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     expect(r.evidence[0]).toBe('refusal:no-run-journal-timestamp');
   });
 
-  async function seedOrphanJournalEntry(dir: string, at: string): Promise<void> {
+  async function seedOrphanJournalEntry(dir: string, at: string, options: { tailAppend?: boolean } = {}): Promise<void> {
     entrySeq += 1;
-    const appended = await new LaneRunJournalAdapter({ stateDir: dir }).append({
+    const appended = await new LaneRunJournalAdapter({ stateDir: dir, ...options }).append({
       version: 1,
       entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
       kind: 'conduct',
@@ -696,6 +696,35 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     const r = await inv14(dir);
     expect(r.verdict).toBe('ok');
     expect(r.evidence).toEqual(['activeRuns=0', 'idleMin=10', 'threshold=60']);
+  });
+
+  it('counts an entry that is still in the pending tail of the run journal', async () => {
+    const dir = newDir();
+    await seedOrphanJournalEntry(dir, minutesAgo(300));
+    await seedOrphanJournalEntry(dir, minutesAgo(10), { tailAppend: true });
+    expect(existsSync(join(dir, 'run-journal.json.tail'))).toBe(true);
+    await seedHeld(dir, 'wo-held-tail');
+    expect((await inv14(dir)).evidence).toEqual(['activeRuns=0', 'idleMin=10', 'threshold=60']);
+  });
+
+  it.each([1, 99_999, 100_000, 100_001, 1_000_000])('finds the newest entry of a run journal of %i entries', async (count) => {
+    const read = (entries: readonly unknown[]) =>
+      readActiveRunsBacklog({
+        loadRuns: async () => ({ listing: { runIds: [], runInfo: [], orderIdsWithRun: new Set() }, journals: new Map() }),
+        readJournalEntries: async () => entries,
+        workOrderRepo: { listWorkOrdersByProject: async () => [] },
+        heldOrderRepo: { listHeldWorkOrders: async () => ({ outcome: 'ok', records: [] }) },
+      });
+    // Last in the file, or up to 1,000 entries back when a writer had to wait for the journal lock.
+    for (const newestAt of [count - 1, Math.max(0, count - 1_000)]) {
+      const entries: unknown[] = new Array(count).fill({ recordedAtIso: minutesAgo(300) });
+      entries[newestAt] = { recordedAtIso: minutesAgo(10) };
+      expect(await read(entries)).toMatchObject({ lastActiveRunAtIso: minutesAgo(10) });
+    }
+    // A malformed entry among them still makes the reading unavailable.
+    const malformed: unknown[] = new Array(count).fill({ recordedAtIso: minutesAgo(300) });
+    malformed[count - 1] = { recordedAtIso: 'yesterday' };
+    expect(await read(malformed)).toBeNull();
   });
 
   it('is unknown with refusal:probe-unavailable when run-journal.json cannot be read as a file, with zero runs and a held backlog', async () => {
@@ -1254,63 +1283,5 @@ describe('sentinel INV17 default-branch required CI', () => {
     expect(again.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 0, debounced: 1 } });
     expect(attention).toHaveLength(1);
     expect(notices).toHaveLength(1);
-  });
-});
-
-describe('sentinel run journal read with a pending tail (CB4)', () => {
-  const dirs: string[] = [];
-  afterEach(() => {
-    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-  });
-  const e = (n: number): { entryId: string } => ({ entryId: `E${String(n).padStart(4, '0')}` });
-  const header = (baseCount: number): string =>
-    `${JSON.stringify({ tailVersion: 1, baseCount, baseLastEntryId: baseCount === 0 ? null : e(baseCount).entryId })}\n`;
-  const lines = (...entries: readonly { entryId: string }[]): string => entries.map((x) => `${JSON.stringify(x)}\n`).join('');
-  function dirWith(snapshot: readonly unknown[] | null, tail: string | null): string {
-    const dir = mkdtempSync(join(tmpdir(), 'sentinel-tail-'));
-    dirs.push(dir);
-    if (snapshot !== null) writeFileSync(join(dir, 'run-journal.json'), JSON.stringify(snapshot));
-    if (tail !== null) writeFileSync(join(dir, 'run-journal.json.tail'), tail);
-    return dir;
-  }
-
-  it('appends the tail to the snapshot it extends', async () => {
-    const dir = dirWith([e(1), e(2)], header(2) + lines(e(3), e(4)));
-    expect(await readJournalFileEntries(dir)).toEqual([e(1), e(2), e(3), e(4)]);
-  });
-
-  it('treats a tail the snapshot already holds as folded, once', async () => {
-    const dir = dirWith([e(1), e(2), e(3), e(4)], header(2) + lines(e(3), e(4)));
-    expect(await readJournalFileEntries(dir)).toEqual([e(1), e(2), e(3), e(4)]);
-  });
-
-  it('refuses a snapshot an older writer extended with other entries, dropping nothing silently', async () => {
-    const dir = dirWith([e(1), e(2), e(9)], header(2) + lines(e(3), e(4)));
-    await expect(readJournalFileEntries(dir)).rejects.toThrow(/does not match/);
-  });
-
-  it('refuses a snapshot whose base entry is not the tail base', async () => {
-    const dir = dirWith([e(1), e(7)], header(2) + lines(e(3)));
-    await expect(readJournalFileEntries(dir)).rejects.toThrow(/does not match/);
-  });
-
-  it('ignores one torn trailing line', async () => {
-    const dir = dirWith([e(1)], header(1) + lines(e(2)) + '{"entryId":"E00');
-    expect(await readJournalFileEntries(dir)).toEqual([e(1), e(2)]);
-  });
-
-  it('refuses a symlinked snapshot or tail with a fixed reason', async () => {
-    const dir = dirWith([e(1)], null);
-    writeFileSync(join(dir, 'elsewhere'), header(1) + lines(e(2)));
-    symlinkSync(join(dir, 'elsewhere'), join(dir, 'run-journal.json.tail'));
-    await expect(readJournalFileEntries(dir)).rejects.toThrow('run journal file is not a plain file');
-    const other = dirWith(null, null);
-    writeFileSync(join(other, 'real.json'), '[]');
-    symlinkSync(join(other, 'real.json'), join(other, 'run-journal.json'));
-    await expect(readJournalFileEntries(other)).rejects.toThrow('run journal file is not a plain file');
-  });
-
-  it('an absent journal is empty', async () => {
-    expect(await readJournalFileEntries(dirWith(null, null))).toEqual([]);
   });
 });
