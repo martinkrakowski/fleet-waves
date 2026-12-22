@@ -174,9 +174,9 @@ export function canEnterLaneRunState(
   return (LANE_RUN_EXITS[state] as readonly string[]).includes(to);
 }
 
-/** A fix round is left while round < 2 (plan §3.2 "Rounds"). */
-export function laneRunRoundsLeft(round: number): boolean {
-  return round < 2;
+/** A fix round is left while the round is below the run's limit (plan §3.2 "Rounds"). */
+export function laneRunRoundsLeft(round: number, limit: number = LANE_RUN_MAX_ROUND): boolean {
+  return round < limit;
 }
 
 /** The implementer role due: `fix` in the fixing state or after round 0, else `first-pass`. */
@@ -194,12 +194,16 @@ export type LaneRunFailureOutcome =
 
 /**
  * A failed gate, a review with blockers or majors, a failed pre-merge pass or failed CI (D5).
- * Rounds left → fixing with nextRound = round + 1 (a failed first gate uses round 1). After round 2 →
- * park: `ci-failed-no-rounds` for `ci`, `blocker-after-round-2` otherwise. A round outside 0..2 parks
+ * Rounds left under the run's `limit` → fixing with nextRound = round + 1 (a failed first gate uses round 1).
+ * None left → park: `ci-failed-no-rounds` for `ci`, `blocker-after-round-2` otherwise. A round outside 0..2 parks
  * (fail closed) with the same reasons.
  */
-export function afterLaneRunFailure(round: number, cause: LaneRunFailureCause): LaneRunFailureOutcome {
-  if (round === 0 || round === 1) {
+export function afterLaneRunFailure(
+  round: number,
+  cause: LaneRunFailureCause,
+  limit: number = LANE_RUN_MAX_ROUND,
+): LaneRunFailureOutcome {
+  if ((round === 0 || round === 1) && laneRunRoundsLeft(round, limit)) {
     return { kind: 'enter', to: 'fixing', nextRound: round + 1 };
   }
   return {
@@ -251,7 +255,7 @@ export type LaneRunMergeHold =
   | { readonly kind: 'released'; readonly status: 'success' }
   /** Tier 2 without a receipt yet: post `pending`; the run waits `premerge-pending`. */
   | { readonly kind: 'wait'; readonly status: 'pending' }
-  /** Tier 2 findings: post `failure`; `outcome` is `afterLaneRunFailure(round, 'pre-merge')` (a fix round, or the park after round 2). */
+  /** Tier 2 findings: post `failure`; `outcome` is `afterLaneRunFailure(round, 'pre-merge', limit)` (a fix round, or the park after the last one). */
   | { readonly kind: 'fail'; readonly status: 'failure'; readonly outcome: LaneRunFailureOutcome }
   /** An unreadable receipt: post nothing; park `ambiguous` at `pre-merge`. */
   | { readonly kind: 'park'; readonly status: null; readonly reason: 'ambiguous'; readonly qualifier: 'pre-merge' };
@@ -261,7 +265,12 @@ export type LaneRunMergeHold =
  * the `awaiting-premerge` rule of the decider as data, for KS7 to wire. Total: Tier 1 is released; Tier 2 follows its receipt; a tier outside LANE_RUN_TIERS or, for Tier 2, an
  * unknown receipt string parks (fail closed; `LaneRun.create` refuses such a tier, so the guard is for the rule's own totality).
  */
-export function laneRunMergeHold(tier: LaneRunTier, preMerge: LaneRunPreMergeReceipt, round: number): LaneRunMergeHold {
+export function laneRunMergeHold(
+  tier: LaneRunTier,
+  preMerge: LaneRunPreMergeReceipt,
+  round: number,
+  limit: number = LANE_RUN_MAX_ROUND,
+): LaneRunMergeHold {
   if (tier !== 1 && tier !== 2) {
     return { kind: 'park', status: null, reason: 'ambiguous', qualifier: 'pre-merge' };
   }
@@ -272,7 +281,7 @@ export function laneRunMergeHold(tier: LaneRunTier, preMerge: LaneRunPreMergeRec
     return { kind: 'wait', status: 'pending' };
   }
   if (preMerge === 'failed') {
-    return { kind: 'fail', status: 'failure', outcome: afterLaneRunFailure(round, 'pre-merge') };
+    return { kind: 'fail', status: 'failure', outcome: afterLaneRunFailure(round, 'pre-merge', limit) };
   }
   return { kind: 'park', status: null, reason: 'ambiguous', qualifier: 'pre-merge' };
 }

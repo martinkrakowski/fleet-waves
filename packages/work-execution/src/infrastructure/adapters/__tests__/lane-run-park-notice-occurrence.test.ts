@@ -89,7 +89,7 @@ describe('LaneRunParkNoticeAdapter park causes', () => {
     await adapter.recordParkAttention({ ...BLOCKER, causes: [CAUSE], causesState: 'listed' });
     await adapter.askParkQuestion({ ...BLOCKER, causes: [CAUSE], causesState: 'listed' });
     expect(attention[0]!['summary']).toBe(
-      'The conductor parked run-42 with reason blocker-after-round-2; causes: collect/edit-only-diff-findings, resume does not help (park 2).',
+      'The conductor parked run-42 with reason blocker-after-round-2; no fix round left, cut the unit smaller; causes: collect/edit-only-diff-findings, resume does not help (park 2).',
     );
     expect(String(questions[0]!['body'])).toContain(
       '\nno review findings; last refusals:\n- cause: collect/edit-only-diff-findings, resume does not help',
@@ -124,7 +124,7 @@ describe('LaneRunParkNoticeAdapter park causes', () => {
     // A request whose causes are not a list reads as no causes.
     const none = adapterOf();
     await none.adapter.recordParkAttention({ ...BLOCKER, causes: 'collect/refused' as never, causesState: 'listed' });
-    expect(none.attention[0]!['summary']).toBe('The conductor parked run-42 with reason blocker-after-round-2; causes: could not be read (park 2).');
+    expect(none.attention[0]!['summary']).toBe('The conductor parked run-42 with reason blocker-after-round-2; no fix round left, cut the unit smaller; causes: could not be read (park 2).');
     // A stated state outside the closed set also reads unreadable, never none.
     const odd = adapterOf();
     await odd.adapter.recordParkAttention({ ...BLOCKER, causesState: 'fine' as never });

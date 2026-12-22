@@ -37,6 +37,7 @@ import {
   FAN_OUT_MIN_N,
   isSafeLaneBranchName,
   parseLaneRunFanOutMode,
+  parseLaneRunFixRoundLimit,
   parseLaneRunProvenance,
 } from '../lane-run-records.js';
 import type {
@@ -48,6 +49,7 @@ import type {
   LaneRunRecord,
   LaneRunCiUnreadableRecord,
   LaneRunFanOutMode,
+  LaneRunFixRoundLimit,
   LaneRunReviewRetryRecord,
   LaneRunReviewRetryStep,
   LaneRunSeatEscalationRecord,
@@ -91,13 +93,14 @@ const REQUIRED_RECORD_KEYS: readonly string[] = [
 
 /**
  * The keys a record may omit: `branchName` (KF-5a), `baseBranch` (CB1), `provenance`
- * (CO28, D-R8) and `schemaVersion` (Q5a, D6). One optional-key read keeps every stored record
+ * (CO28, D-R8), `fixRoundLimit` and `schemaVersion` (Q5a, D6). One optional-key read keeps every stored record
  * readable without a version bump; anything else is an unknown key.
  */
 const OPTIONAL_RECORD_KEYS: readonly string[] = [
   'branchName',
   'baseBranch',
   'provenance',
+  'fixRoundLimit',
   'schemaVersion',
   'reviewTransportRetry',
   'seatEscalation',
@@ -292,6 +295,7 @@ export class LaneRun {
       ...(this.record.branchName === undefined ? {} : { branchName: this.record.branchName }),
       ...(this.record.baseBranch === undefined ? {} : { baseBranch: this.record.baseBranch }),
       ...(this.record.provenance === undefined ? {} : { provenance: this.record.provenance }),
+      ...(this.record.fixRoundLimit === undefined ? {} : { fixRoundLimit: this.record.fixRoundLimit }),
       ...(this.record.fanOut === undefined ? {} : { fanOut: this.record.fanOut }),
       ...(this.record.fanOutN === undefined ? {} : { fanOutN: this.record.fanOutN }),
       ...(this.record.fanOutBudgetUsd === undefined
@@ -556,6 +560,20 @@ function readOptionalProvenance(recordInput: Record<string, unknown>): {
   return { ok: true, provenance: parsed };
 }
 
+/** `fixRoundLimit` is optional; when the key is present the value must be exactly 1 or 2, never defaulted. */
+function readOptionalFixRoundLimit(recordInput: Record<string, unknown>): {
+  ok: true;
+  fixRoundLimit: LaneRunFixRoundLimit | undefined;
+} | { ok: false; error: string } {
+  if (!Object.hasOwn(recordInput, 'fixRoundLimit')) {
+    return { ok: true, fixRoundLimit: undefined };
+  }
+  const parsed = parseLaneRunFixRoundLimit(recordInput.fixRoundLimit);
+  return parsed === undefined
+    ? { ok: false, error: 'LaneRun fixRoundLimit must be 1 or 2' }
+    : { ok: true, fixRoundLimit: parsed };
+}
+
 /** Read an optional winner attempt id and require it to belong to the run. */
 function readOptionalFanOutWinnerAttemptId(
   recordInput: Record<string, unknown>,
@@ -662,6 +680,7 @@ function readOptionalBranchFields(
   branchName: string | undefined;
   baseBranch: BaseBranchValue | undefined;
   provenance: LaneRunProvenance | undefined;
+  fixRoundLimit: LaneRunFixRoundLimit | undefined;
   reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
   seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
   ciUnreadable: LaneRunCiUnreadableRecord | null | undefined;
@@ -686,6 +705,10 @@ function readOptionalBranchFields(
   if (!provenance.ok) {
     return { ok: false, error: provenance.error };
   }
+  const fixRoundLimit = readOptionalFixRoundLimit(recordInput);
+  if (!fixRoundLimit.ok) {
+    return { ok: false, error: fixRoundLimit.error };
+  }
   const reviewTransportRetry = readOptionalReviewTransportRetry(recordInput);
   if (!reviewTransportRetry.ok) {
     return { ok: false, error: reviewTransportRetry.error };
@@ -708,6 +731,7 @@ function readOptionalBranchFields(
     branchName: branchName.branchName,
     baseBranch: baseBranch.baseBranch,
     provenance: provenance.provenance,
+    fixRoundLimit: fixRoundLimit.fixRoundLimit,
     reviewTransportRetry: reviewTransportRetry.reviewTransportRetry,
     seatEscalation: seatEscalation.seatEscalation,
     fanOut: fanOutFields.fanOut,
@@ -722,6 +746,7 @@ function optionalRecordFieldsOf(fields: {
   readonly branchName: string | undefined;
   readonly baseBranch: BaseBranchValue | undefined;
   readonly provenance: LaneRunProvenance | undefined;
+  readonly fixRoundLimit: LaneRunFixRoundLimit | undefined;
   readonly reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
   readonly seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
   readonly ciUnreadable: LaneRunCiUnreadableRecord | null | undefined;
@@ -735,6 +760,7 @@ function optionalRecordFieldsOf(fields: {
     ...(fields.branchName === undefined ? {} : { branchName: fields.branchName }),
     ...(fields.baseBranch === undefined ? {} : { baseBranch: fields.baseBranch }),
     ...(fields.provenance === undefined ? {} : { provenance: fields.provenance }),
+    ...(fields.fixRoundLimit === undefined ? {} : { fixRoundLimit: fields.fixRoundLimit }),
     ...(fields.reviewTransportRetry === undefined ? {} : { reviewTransportRetry: fields.reviewTransportRetry }),
     ...(fields.seatEscalation === undefined ? {} : { seatEscalation: fields.seatEscalation }),
     ...(fields.fanOut === undefined ? {} : { fanOut: fields.fanOut }),

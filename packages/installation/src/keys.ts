@@ -23,6 +23,7 @@ import type {
   ConductorOrchestratorTickScratch,
   ConductorOrchestratorTickScratchEntry,
   ConductorPolicy,
+  ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
@@ -461,6 +462,7 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'escalationCostCapUsd',
   'autoLandClasses',
   'ciFixRounds',
+  'reviewFixRounds',
   'maxSeatParks',
   'waitAttentionHours',
   'gateSequence',
@@ -498,6 +500,11 @@ export const CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS: readonly string[] =
 
 export const CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS: readonly string[] =
   freezeKeys<ConductorOrchestratorTickScratchEntry>()(['host', 'cloneDir']);
+
+export const CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS: readonly string[] = freezeKeys<ConductorReviewFixRoundsPolicy>()([
+  'tier1',
+  'tier2',
+]);
 
 export const CONDUCTOR_WORK_ORDERS_KEYS: readonly string[] = freezeKeys<ConductorWorkOrdersPolicy>()([
   'approvedTtlMinutes',
