@@ -129,6 +129,7 @@ import {
 import {
   type FleetInstallationModel,
   type LoadResult,
+  resolveConductorPolicy,
   resolveSeatsPolicy,
 } from '@fleet/installation';
 
@@ -615,6 +616,8 @@ export function composeExecution(input: ComposeExecutionInput) {
         ? { detachedGateJobOptions: options.detachedGateJobOptions }
         : {}),
       ...(gateSettleMs !== undefined ? { gateSettleMs } : {}),
+      // GATESEQ: an ordered gate list as one host-side sequence, off unless `policy.conductor.gateSequence` is true.
+      gateSequence: resolveConductorPolicy(installationModel?.policy).gateSequence,
       receiptReuse: {
         port: new GateReceiptReuseAdapter({ stateDir }),
         toolchainVersions: readGateToolchainVersions,
