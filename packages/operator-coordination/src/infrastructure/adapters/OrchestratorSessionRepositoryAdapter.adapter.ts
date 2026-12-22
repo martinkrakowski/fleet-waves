@@ -20,6 +20,10 @@
  * and `registerOrAdoptSession` is the one locked operation that adopts,
  * replaces or registers the identity's single session under the store's
  * lock.
+ *
+ * Every write also drops the retired sessions past the retention window
+ * (`orchestrator-session-retention.ts`), and a new session under an id that
+ * old is refused, so a dropped id is never reused.
  */
 
 import { promises as fs } from "node:fs";
@@ -34,6 +38,10 @@ import {
   isOrchestratorTokenId,
   ORCHESTRATOR_SESSION_LEASE_SECONDS,
 } from "../../domain/entities/OrchestratorSession.js";
+import {
+  isOrchestratorIdPastRetention,
+  retainOrchestratorSessions,
+} from "../../domain/orchestrator-session-retention.js";
 import { containsSecretShape, type IsProxy } from "@fleet/shared";
 import {
   OrchestratorSessionIdentityAlreadyActiveError,
@@ -452,7 +460,7 @@ function decideAdoption(
   fresh: OrchestratorSessionRecord,
   nowIso: string,
 ): AdoptionDecision {
-  if (records.has(fresh.orchestratorId)) {
+  if (records.has(fresh.orchestratorId) || isOrchestratorIdPastRetention(fresh.orchestratorId, nowIso)) {
     return { ok: false, reason: 'an orchestrator session with this id already exists' };
   }
   const candidates = [...records.values()].filter(
@@ -505,6 +513,53 @@ function applyAdoption(
   for (const update of decision.updates) {
     records.set(update.stored.session.orchestratorId, update.stored);
   }
+}
+
+/**
+ * A save lands only on the revision the caller read. A new session under an id
+ * past retention is refused the same way: its retired row may have been dropped.
+ */
+function assertExpectedRevision(
+  existing: StoredOrchestratorSession | undefined,
+  orchestratorId: string,
+  expectedRevision: number,
+  nowIso: string,
+): void {
+  if (
+    (existing?.revision ?? 0) !== expectedRevision ||
+    (existing === undefined && isOrchestratorIdPastRetention(orchestratorId, nowIso))
+  ) {
+    throw new OrchestratorSessionRevisionConflictError(
+      orchestratorId,
+      expectedRevision + 1,
+      "OrchestratorSessionRepositoryAdapter refuses a stale expected revision",
+    );
+  }
+}
+
+/** Drop the retired sessions past retention from an in-memory store. */
+function pruneInMemory(records: Map<string, StoredOrchestratorSession>, nowIso: string): void {
+  const kept = new Set(retainOrchestratorSessions([...records.values()], nowIso));
+  for (const [orchestratorId, stored] of records) {
+    if (!kept.has(stored)) {
+      records.delete(orchestratorId);
+    }
+  }
+}
+
+/** Write the retained rows, sorted by id, as one atomic replacement of the file. */
+async function writeRetained(
+  target: string,
+  records: ReadonlyMap<string, StoredOrchestratorSession>,
+  nowIso: string,
+): Promise<void> {
+  const list = retainOrchestratorSessions([...records.values()], nowIso)
+    .slice()
+    .sort((left, right) =>
+      left.session.orchestratorId.localeCompare(right.session.orchestratorId),
+    )
+    .map(toStoredRow);
+  await writeJsonAtomically(target, list);
 }
 
 /**
@@ -606,19 +661,13 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
 
     if (target === null) {
       const existing = this.inMemorySessions.get(validated.orchestratorId);
-      const storedRevision = existing === undefined ? 0 : existing.revision;
-      if (storedRevision !== expectedRevision) {
-        throw new OrchestratorSessionRevisionConflictError(
-          validated.orchestratorId,
-          expectedRevision + 1,
-          "OrchestratorSessionRepositoryAdapter refuses a stale expected revision",
-        );
-      }
+      const nowIso = this.nowIso();
+      assertExpectedRevision(existing, validated.orchestratorId, expectedRevision, nowIso);
       assertNoActiveIdentityConflict(this.inMemorySessions, validated);
       const admission = validated.status === 'retired' ? { ok: true as const } : assessPeerRoleAdmission(
         validated,
         [...this.inMemorySessions.values()].map((s) => s.session),
-        this.nowIso(),
+        nowIso,
         this.options.isProxy ?? types.isProxy,
       );
       if (!admission.ok) {
@@ -634,6 +683,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         session: validated,
       };
       this.inMemorySessions.set(validated.orchestratorId, stored);
+      pruneInMemory(this.inMemorySessions, nowIso);
       this.signal({
         kind: signalKindFor(existing?.session, validated),
         id: validated.orchestratorId,
@@ -657,19 +707,13 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
       }
       const records = await this.readRecordsFromDisk(target);
       const stored = records.get(validated.orchestratorId);
-      const storedRevision = stored === undefined ? 0 : stored.revision;
-      if (storedRevision !== expectedRevision) {
-        throw new OrchestratorSessionRevisionConflictError(
-          validated.orchestratorId,
-          expectedRevision + 1,
-          "OrchestratorSessionRepositoryAdapter refuses a stale expected revision",
-        );
-      }
+      const nowIso = this.nowIso();
+      assertExpectedRevision(stored, validated.orchestratorId, expectedRevision, nowIso);
       assertNoActiveIdentityConflict(records, validated);
       const admission = validated.status === 'retired' ? { ok: true as const } : assessPeerRoleAdmission(
         validated,
         [...records.values()].map((s) => s.session),
-        this.nowIso(),
+        nowIso,
         this.options.isProxy ?? types.isProxy,
       );
       if (!admission.ok) {
@@ -686,14 +730,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         session: validated,
       };
       records.set(validated.orchestratorId, next);
-      const list = [...records.values()]
-        .sort((left, right) =>
-          left.session.orchestratorId.localeCompare(
-            right.session.orchestratorId,
-          ),
-        )
-        .map(toStoredRow);
-      await writeJsonAtomically(target, list);
+      await writeRetained(target, records, nowIso);
       try {
         const stat = await fs.stat(target);
         written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
@@ -756,6 +793,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
       return { outcome: 'refused', reason: decision.reason };
     }
     applyAdoption(this.inMemorySessions, decision);
+    pruneInMemory(this.inMemorySessions, nowIso);
     for (const signalOf of decision.signals) {
       this.signal({
         kind: signalKindFor(signalOf.before, signalOf.after),
@@ -789,12 +827,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
           return decision;
         }
         applyAdoption(records, decision);
-        const list = [...records.values()]
-          .sort((left, right) =>
-            left.session.orchestratorId.localeCompare(right.session.orchestratorId),
-          )
-          .map(toStoredRow);
-        await writeJsonAtomically(target, list);
+        await writeRetained(target, records, nowIso);
         try {
           const stat = await fs.stat(target);
           written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
