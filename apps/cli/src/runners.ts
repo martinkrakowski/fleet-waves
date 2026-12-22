@@ -22,13 +22,15 @@ import {
 
 import { formatDoctorLine, type CliIo } from './index.js';
 import { parseRunnerHeartbeatEnvelope, type RunnerHeartbeatResult } from './runner-heartbeats.js';
+import { readShadowPullToken } from './shadow-pull-client.js';
 
 export { parseRunnerHeartbeatEnvelope, type RunnerHeartbeat, type RunnerHeartbeatFailure, type RunnerHeartbeatResult } from './runner-heartbeats.js';
 
 export const RUNNERS_HELP = `Usage: fleet-v2 runners list [--json] | fleet-v2 runners doctor [--json]
   runners list [--json]     list the registered runners with the age of their last pull (read-only)
   runners doctor [--json]   run the runner registry health checks, one line per check (read-only)
-Environment: FLEET_RUNNER_REGISTRY_PATH (absolute registry file), FLEET_API_URL (http or https base URL).
+Environment: FLEET_RUNNER_REGISTRY_PATH (absolute registry file), FLEET_API_URL (http or https base URL),
+FLEET_SHADOW_PULL_READ_TOKEN_FILE (optional: absolute 0600 file with the read token sent to the API).
 Exit codes: 0 every check passed, 1 refused, unknown or failed check, 2 usage error. The credential-mode
 check is never probed here, stays UNKNOWN and is excluded from the verdict.`;
 
@@ -56,7 +58,7 @@ export interface RunnersCliOptions {
   readonly fetchImpl?: RunnersFetch;
   /** Request budget in milliseconds; default 5000. */
   readonly timeoutMs?: number;
-  /** In-memory bearer token supplied by the host's wiring; never read from the environment or disk. */
+  /** Replaces the token read from the file `FLEET_SHADOW_PULL_READ_TOKEN_FILE` names (tests only). */
   readonly token?: string;
 }
 
@@ -197,6 +199,13 @@ export async function fetchRunnerHeartbeats(baseUrl: string, deps: RunnerHeartbe
   }
 }
 
+/** The token to send, undefined when none is configured, null when the configured file is not usable. */
+function tokenOf(options: RunnersCliOptions, env: Readonly<Record<string, string | undefined>>): string | undefined | null {
+  if (typeof options.token === 'string' && options.token.length > 0) return options.token;
+  const file = env.FLEET_SHADOW_PULL_READ_TOKEN_FILE;
+  return file === undefined || file === '' ? undefined : readShadowPullToken(file);
+}
+
 type ListOutcome = 'ok' | 'unknown' | 'refused';
 
 interface ListedRunner {
@@ -249,7 +258,8 @@ async function buildReport(options: RunnersCliOptions): Promise<ListReport> {
   const entries = registry.registry.runners;
   const unknown = (reason: string): ListReport => ({ outcome: 'unknown', reason, runners: listed(entries, new Map()) });
 
-  const token = typeof options.token === 'string' && options.token.length > 0 ? options.token : undefined;
+  const token = tokenOf(options, env);
+  if (token === null) return unknown('token-unavailable');
   const endpoint = resolveRunnersEndpoint(env.FLEET_API_URL, token !== undefined);
   if (!endpoint.ok) return unknown(endpoint.reason);
   const apiUrl = (env.FLEET_API_URL as string).trim();
@@ -311,14 +321,13 @@ async function buildDoctorReport(options: RunnersCliOptions): Promise<DoctorRepo
   }
 
   // One fetch, one clock reading taken after it; when it fails, or
-  // FLEET_API_URL is missing or invalid, no heartbeat probe is offered and
+  // FLEET_API_URL or the token file is missing or invalid, no heartbeat probe is offered and
   // every heartbeat line is UNKNOWN.
   let heartbeatMs: RunnerDoctorProbes['runnerHeartbeatMs'] | undefined;
   let doctorOptions: { readonly nowMs: () => number } | undefined;
   if (registryResult.ok) {
-    const token = typeof options.token === 'string' && options.token.length > 0 ? options.token : undefined;
-    const endpoint = resolveRunnersEndpoint(env.FLEET_API_URL, token !== undefined);
-    if (endpoint.ok) {
+    const token = tokenOf(options, env);
+    if (token !== null && resolveRunnersEndpoint(env.FLEET_API_URL, token !== undefined).ok) {
       const fetched = await fetchRunnerHeartbeats((env.FLEET_API_URL as string).trim(), {
         ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
         ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),

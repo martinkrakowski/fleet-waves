@@ -173,5 +173,9 @@ export function createDigestFileCredentialPort(filePath: string): RunnerCredenti
         return { ok: false, reason: "unavailable" };
       }
     },
+    runnerIds(): ReadonlySet<string> {
+      const file = readRunnerDigestFile(path);
+      return new Set(file.ok ? file.records.map((record) => record.runnerId) : []);
+    },
   };
 }

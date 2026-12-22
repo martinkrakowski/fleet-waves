@@ -346,9 +346,8 @@ describe('ShadowPullObserver', () => {
   });
 
   it('is composed only when the registry variable is set', () => {
-    const fileMode = async (): Promise<number> => 0o600;
-    expect(createShadowPullObserver({ stateDir: dir, env: {}, fileMode })).toBeNull();
-    expect(createShadowPullObserver({ stateDir: dir, env: { FLEET_SHADOW_PULL_RUNNERS: '/etc/registry.json' }, fileMode })).toBeInstanceOf(
+    expect(createShadowPullObserver({ stateDir: dir, env: {} })).toBeNull();
+    expect(createShadowPullObserver({ stateDir: dir, env: { FLEET_SHADOW_PULL_RUNNERS: '/etc/registry.json' } })).toBeInstanceOf(
       ShadowPullObserver,
     );
   });
