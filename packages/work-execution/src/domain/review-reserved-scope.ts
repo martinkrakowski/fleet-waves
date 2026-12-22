@@ -23,7 +23,8 @@ export const MAX_RESERVED_OWNED_PATHS = 20;
 /** Characters of one line of the extract; a longer one is cut. */
 export const MAX_RESERVED_LINE_LENGTH = 200;
 
-const CODE_FENCE = /^\s*(?:```|~~~)/;
+/** A CommonMark code fence line: at most three spaces, the run of markers, and what follows it. */
+const CODE_FENCE = /^ {0,3}(`{3,}|~{3,})([^]*)$/;
 const SECTION_HEADING = /^#{1,2} /;
 const LIST_ITEM = /^[-*] +(\S.*)$/;
 const NO_PART = /^(?:nothing|none|n\/a)\.?$/i;
@@ -37,17 +38,35 @@ function bounded(entries: readonly string[], max: number): readonly string[] {
   return entries.length > max ? [...lines, `(${entries.length - max} more not shown)`] : lines;
 }
 
+/**
+ * The marker run of the code fence that is open after `line`, or null. Only a
+ * run of the same character, at least as long and with nothing after it,
+ * closes a fence; one that is never closed runs to the end of the text.
+ */
+function openFenceAfter(open: string | null, line: string): string | null {
+  const [, run, rest] = CODE_FENCE.exec(line) ?? [];
+  if (run === undefined || rest === undefined) {
+    return open;
+  }
+  if (open === null) {
+    // A backtick after a backtick run makes the line inline code, not a fence.
+    return run.startsWith('`') && rest.includes('`') ? null : run;
+  }
+  return run.startsWith(open) && rest.trim() === '' ? null : open;
+}
+
 /** The list items of the `## Deferred` section, outside code fences; an indented line continues its item. */
 function reservedPartsOf(prose: string): readonly string[] {
   const parts: string[] = [];
-  let fenced = false;
+  let openFence: string | null = null;
   let inSection = false;
   for (const line of prose.split('\n')) {
-    if (CODE_FENCE.test(line)) {
-      fenced = !fenced;
-    } else if (fenced) {
+    const wasOpen = openFence !== null;
+    openFence = openFenceAfter(openFence, line);
+    if (wasOpen || openFence !== null) {
       continue;
-    } else if (SECTION_HEADING.test(line)) {
+    }
+    if (SECTION_HEADING.test(line)) {
       inSection = line.trimEnd() === RESERVED_PARTS_HEADING;
     } else if (inSection) {
       const item = LIST_ITEM.exec(line)?.[1];
