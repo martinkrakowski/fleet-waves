@@ -725,7 +725,10 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
       minUsd,
       readCredit: async () => ({ usd }),
       unusableReadings: creditFloorUnusableCount(),
-      setHalt: { set: async () => ({ outcome: 'refused', reason: 'marker-unreadable' }) },
+      setHalt: {
+        haltForCredit: async () => ({ outcome: 'refused', reason: 'marker-unreadable' }),
+        noteCreditBlock: async () => undefined,
+      },
     });
 
     expect(await fx.halt.read()).toMatchObject({ state: 'clear' });
