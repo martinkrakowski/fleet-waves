@@ -10,23 +10,7 @@
     "JSON.parse": 18
   },
   "packages": {
-    "billing": {
-      "getOwnPropertyDescriptor": 0,
-      "Reflect.ownKeys": 0,
-      "getPrototypeOf": 0,
-      "Proxy": 0,
-      "structuredClone": 0,
-      "JSON.parse": 0
-    },
     "brief-knowledge": {
-      "getOwnPropertyDescriptor": 0,
-      "Reflect.ownKeys": 0,
-      "getPrototypeOf": 0,
-      "Proxy": 0,
-      "structuredClone": 0,
-      "JSON.parse": 0
-    },
-    "cloud-runtime": {
       "getOwnPropertyDescriptor": 0,
       "Reflect.ownKeys": 0,
       "getPrototypeOf": 0,
@@ -79,14 +63,6 @@
       "Reflect.ownKeys": 0,
       "getPrototypeOf": 0,
       "Proxy": 0,
-      "structuredClone": 0,
-      "JSON.parse": 0
-    },
-    "tenancy": {
-      "getOwnPropertyDescriptor": 11,
-      "Reflect.ownKeys": 7,
-      "getPrototypeOf": 6,
-      "Proxy": 1,
       "structuredClone": 0,
       "JSON.parse": 0
     },

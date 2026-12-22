@@ -258,7 +258,7 @@ describe('onTelemetry hook is fire-and-forget and bounded', () => {
       const result = await generate(CALL);
       await new Promise((resolve) => setTimeout(resolve, 0));
 
-      expect(result).toEqual({ object: undefined, noObject: true });
+      expect(result).toEqual({ object: undefined, noObject: true, noObjectChars: 14 });
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({ model: 'fake-model', outcome: 'no-object' });
       expect(typeof events[0]!.wallSeconds).toBe('number');

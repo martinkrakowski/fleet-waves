@@ -67,10 +67,10 @@ describe('fixProofCommandsOf', () => {
     const commands = [['yarn', 'workspace', '@fleet/shared', 'test', 'src/a.test.ts'], ['sh', 'tests/x.test.sh']];
     const result = fixProofCommandsOf(input({
       commands,
-      changedFiles: ['packages/shared/src/a.test.ts', 'packages/tenancy/src/a.test.ts', 'tests/x.test.sh'],
+      changedFiles: ['packages/shared/src/a.test.ts', 'packages/onboarding/src/a.test.ts', 'tests/x.test.sh'],
       shellTestRunner: true,
     }));
-    expect(result.commands).toEqual([...commands, ['yarn', '--cwd', 'packages/tenancy', 'test', 'src/a.test.ts']]);
+    expect(result.commands).toEqual([...commands, ['yarn', '--cwd', 'packages/onboarding', 'test', 'src/a.test.ts']]);
   });
 
   it('drops a test file that is not tracked at the head, and keeps it when the tracked set is unknown', () => {

@@ -20,7 +20,7 @@ workspace:
     the existing Waves service supplies observation and decisions.
 planes:
   core: [work-execution, evidence-and-acceptance]
-  supporting: [brief-knowledge, operator-coordination, merge-coordination, tenancy, billing, cloud-runtime]
+  supporting: [brief-knowledge, operator-coordination, merge-coordination]
 
 monorepo:
   packageManager: yarn@4.12.0
@@ -344,7 +344,7 @@ apps:
       contexts declared in bounded_contexts.
       Routes delegate to application ports; execution and credentials stay behind
       the existing infrastructure boundaries.
-    depends_on: [work-execution, evidence-and-acceptance, brief-knowledge, operator-coordination, tenancy]
+    depends_on: [work-execution, evidence-and-acceptance, brief-knowledge, operator-coordination]
 
 bounded_contexts:
   - name: work-execution
@@ -386,6 +386,7 @@ bounded_contexts:
           - ExportRunTelemetryUseCase
           - CloseWorkOrderUseCase
           - ListStaleWorkOrdersUseCase
+          - RecommendUnitSizeUseCase
           - ListReadyUnitsUseCase
           - CheckDrainUseCase
           - ReapLaneWorktreesUseCase
@@ -485,6 +486,7 @@ bounded_contexts:
             - ExportRunTelemetryPort
             - CloseWorkOrderPort
             - ListStaleWorkOrdersPort
+            - RecommendUnitSizePort
             - ListReadyUnitsPort
             - CheckDrainPort
             - ReapLaneWorktreesPort
@@ -824,6 +826,7 @@ bounded_contexts:
       CloseWorkOrderPort: "Close one active work order as merged or stopped on the operator's explicit confirmation, releasing its owned paths; refused while any lane run naming it is not terminal, any of its attempts is outside the capacity-release states or holds a reservation, or it is already terminal; closing as merged needs a lane run naming it that ended merged; an unknown id is not-found; a stale revision is refused, never overwritten."
       CheckDrainPort: "Report, read-only, whether it is safe to stop the conductor driver or move the control plane: not drained while a run is gating, merging or collecting, a state-store lock lingers, a non-terminal work order has a run that ended merged, or the driver holds its per-phase lock; a missing or unreadable store and an unanswered probe are blockers, never a drain; ids, states, relative paths and store names only; never writes."
       DrainFactsPort: "Host facts for the drain check: which store files exist, which settled lock files linger in the state directory, and whether the conductor locks are held, read passively; unknown rather than a guess, never writes or creates a file."
+      RecommendUnitSizePort: "Answer, read-only, the size budget of one planned work unit (brief line, installation setting, shipped default), where the unit is over it, and per implementer model the size that finished runs or the declared context size of its seat support; advice only, it never refuses a unit for its size and writes nothing."
       ListStaleWorkOrdersPort: "List, read-only, the work orders whose state disagrees with their lane runs: active work orders whose every run is terminal, active work orders with no run, and non-terminal runs whose work order is terminal; never writes."
       ReconcileOrphanPullRequestsPort: "One bounded, interval-limited, one-at-a-time pass lists the open pull requests of the conductor's repository and flags each fleet/<runId> one whose run is unknown, stopped, merged or superseded by a newer run of the same work order: an attention item per orphan and, when wired, a neutral comment and a label; never closes, merges or edits a pull request, never touches a pull request on another branch, and reports those; a forge that cannot list is unavailable and nothing is written."
       PullRequestOrphanMarkPort: "Comment once and label one open conducted pull request as orphaned or superseded after verifying it is still open on the expected head branch; the label is the idempotence marker, the comment text is fixed from the cause code and a validated number, and it never closes, merges or edits a pull request."
@@ -1527,86 +1530,6 @@ bounded_contexts:
           out: []
       infrastructure:
         adapters: []
-
-  - name: tenancy
-    type: supporting
-    plane: supporting
-    status: active
-    description: >-
-      Owns organisation, project and membership records for deployments serving
-      more than one organisation. Domain entities, the organisation repository
-      port and its file-backed adapter; use cases and wiring belong to later
-      stations.
-    depends_on: []
-    layers:
-      domain:
-        entities: [Organization, Project, Membership, TenantDataKey, ForgeInstallation]
-        value_objects: [Role]
-      application:
-        use_cases: [GrantOperatorAccessUseCase, CreateOrganizationUseCase, StoreTenantKeyUseCase]
-        ports:
-          in: [CreateOrganizationPort, StoreTenantKeyPort]
-          out: [OrganizationRepositoryPort, MembershipRepositoryPort, ForgeInstallationRepositoryPort, KmsPort, AdmissionGateReaderPort, TenantDataKeyRepositoryPort, ApiTokenStorePort, ApiTokenMinterPort, ApiTokenAuditSinkPort]
-      infrastructure:
-        adapters: [OrganizationRepositoryAdapter, MembershipRepositoryAdapter, ForgeInstallationRepositoryAdapter, ApiTokenStoreAdapter]
-    contracts:
-      KmsPort: "Wrap and unwrap one per-organisation data key without ever exposing key material: read the untrusted request once through snapshotPlainData (O(own keys), one enumeration, bounded strings) before touching health or key state and refuse null, non-plain roots, arrays, getters, Proxies, polluting own keys, extra keys, missing required keys and oversize strings with invalid-request, fail closed with unavailable whenever the health switch is missing, throws or reports anything other than healthy, and return the single uniform key-not-usable reason for a missing key, a key belonging to another organisation or a destroyed key so no cross-tenant existence oracle exists; wrap always issues active keys, unwrap still allows a rotated key so existing data wrapped under it stays readable, never default an organizationId to a default organisation, and carry key material only inside an OpaqueKeyHandle class whose #private field never appears in toJSON, toString, inspect or property enumeration."
-      MembershipRepositoryPort: "Store per-organisation membership as one {schemaVersion: 1, organizationId, revision, members} record per organisation: under the store's guard verify the stored revision, refuse a change naming another organisation, re-run the pure FC3B membership decider and write only an accepted list at the stored revision plus one, so the store never holds a list the decider would refuse; read an absent schemaVersion as 1, refuse an unknown one without quarantining or echoing a stored value, treat an unreadable or cross-organisation mismatched store as a named error (quarantined when writable, refused without writing when read-only), refuse every write on a read-only store before locking, answer reads with fresh copies, answer an absent or hostile organisation id with an empty list or null, answer hostile arguments with a typed invalid-record without invoking a getter or a Proxy trap, and expose no raw list save that bypasses the decider."
-      CreateOrganizationPort: "Create one organisation through the admission gate: validate the untrusted input once through the bounded OrganizationRecord snapshot (O(1), zero getter and zero Proxy trap runs) and refuse invalid input with invalid-organization before any gate reader or repository call; create DEFAULT_ORGANIZATION_ID without ever reading the gate, and for any other id read AdmissionGateReaderPort exactly once per call (never cached) and decide through the pure FC3K decider before any repository call, so every gate, input and duplicate refusal is a typed result (gate-unreadable, gate-closed, gate-invalid with the decider reason, invalid-organization, already-exists) carrying zero writes and never echoing a rejected value."
-      AdmissionGateReaderPort: "Read the current admission gate record for the FC3K outside-tenant decision: read() is called exactly once per non-default createOrganization and never cached; returning null or undefined, throwing synchronously or rejecting is treated by the caller as gate-unreadable, and the returned raw gate is decided on by the decider's own bounded snapshot, never snapshotted or persisted by this port's caller."
-      ApiTokenStorePort: "Read all API token records, and replace them in one locked step decided by the caller; records hold digests only, a list over 64 records is refused, and an unreadable, malformed or unknown-version store is unavailable, never an empty list. The store is not bound to an organisation: the caller's service checks it on every record."
-      ApiTokenMinterPort: "Mint one token id, secret and secret digest from a cryptographically secure source; a source that fails is an error, never a weaker value, and the secret is returned once and never kept."
-      ApiTokenAuditSinkPort: "Record one token change (issued, rotated or revoked) by ids, actor, organisation and time; only true means recorded, and no secret or digest crosses the port."
-    adapter_bindings:
-      - { adapter: MembershipRepositoryAdapter, implements: MembershipRepositoryPort, integration: local-transactional-store }
-      - { adapter: ForgeInstallationRepositoryAdapter, implements: ForgeInstallationRepositoryPort, integration: local-transactional-store }
-      - { adapter: ApiTokenStoreAdapter, implements: ApiTokenStorePort, integration: local-transactional-store }
-
-  - name: billing
-    type: supporting
-    plane: supporting
-    status: active
-    description: >-
-      Owns usage metering records and plan structure records for optional
-      organisation-aware deployments. Scaffold only; no runtime behaviour and
-      no core package imports it.
-    depends_on: []
-    layers:
-      domain:
-        entities: []
-        value_objects: []
-      application:
-        use_cases: []
-        ports:
-          in: []
-          out: []
-      infrastructure:
-        adapters: []
-
-  - name: cloud-runtime
-    type: supporting
-    plane: supporting
-    status: active
-    description: >-
-      Holds optional hosted infrastructure adapters implementing ports owned by
-      other contexts. This scaffold station holds empty layers until adapters
-      are added in later stations.
-    depends_on: []
-    layers:
-      domain:
-        entities: []
-        value_objects: []
-      application:
-        use_cases: []
-        ports:
-          in: []
-          out: [InstallationTokenBrokerPort, KmsSignerPort, OrgScopedConnectionPort]
-      infrastructure:
-        adapters: []
-    contracts:
-      InstallationTokenBrokerPort: "Issue one short-lived forge installation token per request: read the untrusted request once through snapshotPlainData, refuse null, arrays, array-likes, accessors, Proxies, prototype-polluting, extra, missing, symbol and non-enumerable keys, oversized strings and malformed ISO instants with invalid-request, refuse a TTL above 3600 seconds with ttl-too-long, refuse a request whose organization, repository or permission sits outside the credential's scope with scope-denied and an already-expired credential with credential-expired; cap the computed expiresAtIso at the year-9999 instant so no expanded-year ISO string is ever emitted, mint a deterministic opaque token with no randomness and no ambient clock, keep the App private key out of every request, result and exported type, and expose fail-closed token-use verification."
-      KmsSignerPort: "Sign one bounded UTF-8 payload with one KMS-held key: read keyHandle and payload each at most once per call through snapshotPlainData, refuse null, arrays, array-likes, accessors, Proxies, prototype-polluting, extra, missing, symbol and non-enumerable keys and identifiers over 300 characters with invalid-request, fail closed with unavailable whenever keyHandle.health or the signer's configured health is a string other than healthy, refuse a payload over 65536 UTF-8 bytes with invalid-request, refuse an unregistered keyId or a mismatched algorithm with unknown-key, mint a deterministic opaque signature with no randomness and no ambient clock, and keep every key seed out of any result, serialisation and exported type."
-      OrgScopedConnectionPort: "Hand out one pooled database connection for one organisation-scoped transaction and take it back exactly once, reusable or to be destroyed; a query sends exactly one statement with its parameters apart from the text, and an adapter refuses a text with more than one statement; no driver type crosses the port."
 
 context_mappings:
   - { upstream: evidence-and-acceptance, downstream: work-execution, pattern: OHS, mechanism: in-process-application-contract, notes: "AcceptanceAssessmentAdapter delegates to supplier-owned application ports; AcceptanceReceiptReadAdapter (telemetry, OT2b) reads receipts through its own read-only InspectAcceptanceEvidenceUseCase instance; dependency is declared on work-execution." }

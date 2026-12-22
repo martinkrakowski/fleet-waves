@@ -307,6 +307,8 @@ export interface SeatSection {
   readonly until?: string;
   /** Optional bare provider wire model id used only by the `api` review transport. */
   readonly reviewApiModel?: string;
+  /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
+  readonly contextTokens?: number;
 }
 
 /**
@@ -1060,6 +1062,22 @@ export interface PolicySection {
   readonly ordering?: OrderingPolicySection;
   /** Absent means off (`DEFAULT_FAN_OUT_POLICY`); read it through `resolveFanOutPolicy`. */
   readonly fanOut?: FanOutPolicy;
+  /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
+  readonly unitSize?: UnitSizePolicy;
+}
+
+/** One tier's work unit size budget as written. */
+export interface UnitSizeTierPolicy {
+  /** Owned files, 1 to 15. */
+  readonly maxOwnedFiles?: number;
+  /** Changed lines, added and removed, 50 to 5000. */
+  readonly maxChangedLines?: number;
+}
+
+/** The optional `policy.unitSize` block as written. */
+export interface UnitSizePolicy {
+  readonly tier1?: UnitSizeTierPolicy;
+  readonly tier2?: UnitSizeTierPolicy;
 }
 
 /** The `policy.fanOut.bestOfN` block as written; absent fields resolve to the defaults. */
@@ -1358,6 +1376,8 @@ export interface SeatModel {
   readonly until?: string;
   /** Optional bare provider wire model id used only by the `api` review transport. */
   readonly reviewApiModel?: string;
+  /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
+  readonly contextTokens?: number;
 }
 
 /**

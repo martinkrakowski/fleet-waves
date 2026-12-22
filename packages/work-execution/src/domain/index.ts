@@ -190,6 +190,8 @@ export * from "./train-health-announcements.js";
 export * from "./train-health-rules.js";
 export * from "./unit-brief-lint.js";
 export * from "./unit-inventory.js";
+export * from "./unit-size-budget.js";
+export * from "./unit-size-recommendation.js";
 export * from "./unlock-suggestions.js";
 export * from "./value-objects/index.js";
 export * from "./watch-stream.js";
