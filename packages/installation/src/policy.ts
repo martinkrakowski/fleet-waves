@@ -1910,6 +1910,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     maxSeatParks: DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
+    gateSequence: false,
     orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
@@ -2039,6 +2040,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   if (Object.hasOwn(block, 'waitAttentionHours') && waitAttentionHours === undefined) {
     return freshDefaultConductorPolicy();
   }
+  const gateSequence = readOwnDataProperty(block, 'gateSequence');
+  if (Object.hasOwn(block, 'gateSequence') && typeof gateSequence !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
   const orchestratorTick = readResolvedConductorOrchestratorTick(block);
   if (orchestratorTick === undefined) {
     return freshDefaultConductorPolicy();
@@ -2140,6 +2145,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     maxSeatParks: maxSeatParks ?? DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: waitAttentionHours ?? DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
+    gateSequence: gateSequence === true,
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
