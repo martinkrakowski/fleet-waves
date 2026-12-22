@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -56,7 +56,7 @@ const throwing = (key: string): object =>
 describe('ShadowPullClient', () => {
   let dir = '';
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'fleet-v2-shadow-client-'));
+    dir = realpathSync(mkdtempSync(join(tmpdir(), 'fleet-v2-shadow-client-')));
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -144,7 +144,7 @@ describe('ShadowPullClient', () => {
       }
     });
 
-    it('a brief outside the worktree is sent as it is, for the route to refuse', async () => {
+    it('a brief outside the worktree is sent unchanged', async () => {
       const { init } = await requestOf((api) => api.submit(pending({ briefRef: `${WORKTREE}-other/brief.md` })));
       expect(JSON.parse(String(init.body))).toMatchObject({ briefRef: `${WORKTREE}-other/brief.md` });
     });
@@ -313,8 +313,14 @@ describe('ShadowPullClient', () => {
       const good = file('token', `${READ_TOKEN}\r\nsecond line\n`);
       expect(readShadowPullToken(good)).toBe(READ_TOKEN);
       symlinkSync(good, join(dir, 'link'));
+      mkdirSync(join(dir, 'real'));
+      const nested = file('real/token', READ_TOKEN);
+      expect(readShadowPullToken(nested)).toBe(READ_TOKEN);
+      symlinkSync(join(dir, 'real'), join(dir, 'linked-parent'));
       const refused: unknown[] = [
         join(dir, 'link'),
+        join(dir, 'linked-parent', 'token'),
+        `${dir}/real/../token`,
         join(dir, 'missing'),
         dir,
         '/dev/null',
