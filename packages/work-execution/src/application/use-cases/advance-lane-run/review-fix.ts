@@ -9,11 +9,14 @@ import type {
   FindReviewReceiptResult,
   ReReviewContext,
   ReReviewPriorFinding,
+  ReviewRequest,
   ReviewRequestFinding,
   ReviewRequestKind,
   ReviewRequestResult,
   ReviewVerdict,
 } from '../../ports/out/ReviewRequestPort.out-port.js';
+import { REVIEW_JOB_DEADLINE_MAX_SECONDS } from '../../ports/out/ReviewJobPort.out-port.js';
+import type { ReviewJobExit, ReviewJobPort, ReviewJobStatusResult } from '../../ports/out/ReviewJobPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
 import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
@@ -1094,104 +1097,32 @@ export async function performReview(
   // turn a failure into a pass. The out-of-path disposition runs only under `none`.
   const strictReason = scopeDecision.kind === 'strict' ? scopeDecision.reason : null;
   const reReview: ReReviewScope | undefined = scopeDecision.kind === 'scoped' ? scopeDecision : undefined;
+  const reviewRequest: ReviewRequest = {
+    requestId,
+    kind: decision.step as ReviewRequestKind,
+    attemptId: latest.id,
+    projectId: workOrder.projectId,
+    candidateHeadSha: head,
+    policyRevision: record.runPolicyRevision,
+    implementerModel,
+    reviewerModel,
+    ...(briefText !== undefined ? { briefText, briefManifestRaw, briefPackageDigest } : {}),
+    ...(reReview !== undefined ? { reReview: reReview.context } : {}),
+    ...(reservedScope !== undefined ? { reservedScope } : {}),
+    nowIso: request.nowIso,
+  };
+  const reviewJobs = detachedReviewJobsOf(ctx);
+  if (reviewJobs !== null) {
+    return startDetachedReview(reviewJobs, requestId, reviewRequest);
+  }
   let outcome: ReviewRequestResult;
   try {
-    outcome = await ctx.deps.reviewRequest!.requestReview({
-      requestId,
-      kind: decision.step as ReviewRequestKind,
-      attemptId: latest.id,
-      projectId: workOrder.projectId,
-      candidateHeadSha: head,
-      policyRevision: record.runPolicyRevision,
-      implementerModel,
-      reviewerModel,
-      ...(briefText !== undefined ? { briefText, briefManifestRaw, briefPackageDigest } : {}),
-      ...(reReview !== undefined ? { reReview: reReview.context } : {}),
-      ...(reservedScope !== undefined ? { reservedScope } : {}),
-      nowIso: request.nowIso,
-    });
+    outcome = await ctx.deps.reviewRequest!.requestReview(reviewRequest);
   } catch {
     return pendingReview(reviewDecision);
   }
-  // AB-TP4B: a seat-busy or transport no-receipt proves the seat was never
-  // reached. The result is journalled `completed` / `seat-busy` (never
-  // `review-no-receipt`), then the retry state is recorded with the capped
-  // backoff — or the run parks directly on the cap. An in-flight start also
-  // records the retry state (it counts toward the cap); it never parks
-  // itself: the state rules park on the next pass.
   if (outcome.outcome === 'no-receipt' && isLaneRunReviewUnreachableDetail(outcome.detail)) {
-    const busyHead12 = head12Of(head);
-    if (busyHead12 === null) {
-      return { outcome: 'waiting', reason: 'facts-inconsistent' };
-    }
-    const busyRefusal = await appendRunResult(ctx, request, reviewDecision.key, 'completed', 'seat-busy', outcome.detail);
-    if (busyRefusal !== null) {
-      return refusedResult(busyRefusal);
-    }
-    // AB-TP4B round 2: an in-flight busy attempt counts toward the retry cap
-    // and records the backoff state too, so a busy start beside the gate can
-    // neither bypass the backoff window nor dodge the four-attempt cap. Only
-    // the final park stays exclusive to the state-driven pass: an in-flight
-    // start reports the busy wait and lets the state's own rules park.
-    const priorRetry = record.reviewTransportRetry;
-    const priorCount =
-      priorRetry !== undefined && priorRetry !== null &&
-      priorRetry.step === decision.step && priorRetry.head12 === busyHead12
-        ? priorRetry.count
-        : 0;
-    const nextCount = priorCount + 1;
-    // CRI C6: a workspace base that is not the run's recorded base cannot heal by waiting. Two
-    // consecutive mismatches on the same head park `stale-base`, so the retry-budget exemption
-    // never loops, whichever transport raised it.
-    if (outcome.detail === 'review-base-mismatch' && nextCount >= LANE_RUN_STALE_BASE_MAX_ATTEMPTS && !inFlight) {
-      return performPark(ctx, record, 'stale-base', null, gathered.facts.state, request);
-    }
-    // CB43: the streak starts at the first busy result of this step and head and
-    // is read from the stored record, so a restart resumes the same schedule. An
-    // older record without a start reads as starting now.
-    const firstBusyAtIso =
-      priorCount > 0 && priorRetry?.firstBusyAtIso !== undefined && Number.isFinite(Date.parse(priorRetry.firstBusyAtIso))
-        ? priorRetry.firstBusyAtIso
-        : request.nowIso;
-    if (
-      !inFlight &&
-      reviewBusyWindowElapsed(
-        firstBusyAtIso,
-        Date.parse(request.nowIso),
-        ctx.deps.reviewSeatUnavailableWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT,
-      )
-    ) {
-      return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
-    }
-    // An in-flight start never parks itself; it records the streak, and the
-    // next state-driven pass applies the window.
-    // PF7: when the seat just journalled unavailable has a next chain entry that
-    // the seat choice now picks, the fall-through is immediate (no backoff wait);
-    // the count still advances, so the run's retry budget is unchanged.
-    const delayMs = (await reviewFallsThroughTo(ctx, record, gathered, decision, busyHead12))
-      ? 0
-      : reviewTransportBusyBackoffMs(nextCount);
-    const nextRetryAtIso = new Date(Date.parse(request.nowIso) + delayMs).toISOString();
-    const saved = await saveOrRefuse(ctx,
-      {
-        ...record,
-        // A review act's step is always one of the three review kinds; the
-        // retry record's narrower step type is satisfied at runtime.
-        reviewTransportRetry: {
-          step: decision.step as LaneRunReviewRetryStep,
-          head12: busyHead12,
-          count: nextCount,
-          nextRetryAtIso,
-          firstBusyAtIso,
-        },
-        revision: record.revision + 1,
-      },
-      request,
-    );
-    if (!saved.ok) {
-      return { outcome: 'refused', reason: saved.reason };
-    }
-    return { outcome: 'waiting', reason: 'review-seat-unavailable' };
+    return finishUnreachableReview(ctx, record, gathered, reviewDecision, request, head, outcome.detail, inFlight);
   }
   // RV3: the receipt's severity outcome decides the journal result, whatever
   // the raw verdict word. A severity-`failed` receipt (an unresolved
@@ -1244,6 +1175,124 @@ export async function performReview(
         ? REVIEW_CITATION_STANDS_DETAIL
         : resolved.detail;
   return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, detail);
+}
+
+/**
+ * AB-TP4B: a seat-busy or transport no-receipt proves the seat was never
+ * reached. The result is journalled `completed` / `seat-busy` (never
+ * `review-no-receipt`), then the retry state is recorded with the capped
+ * backoff — or the run parks directly on the cap. An in-flight start also
+ * records the retry state (it counts toward the cap); it never parks
+ * itself: the state rules park on the next pass.
+ */
+async function finishUnreachableReview(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: ActDecision,
+  request: AdvanceLaneRunRequest,
+  head: string,
+  detail: string,
+  inFlight: boolean,
+): Promise<AdvanceLaneRunResult> {
+  const busyHead12 = head12Of(head);
+  if (busyHead12 === null) {
+    return { outcome: 'waiting', reason: 'facts-inconsistent' };
+  }
+  const busyRefusal = await appendRunResult(ctx, request, decision.key, 'completed', 'seat-busy', detail);
+  if (busyRefusal !== null) {
+    return refusedResult(busyRefusal);
+  }
+  // AB-TP4B round 2: an in-flight busy attempt counts toward the retry cap
+  // and records the backoff state too, so a busy start beside the gate can
+  // neither bypass the backoff window nor dodge the four-attempt cap. Only
+  // the final park stays exclusive to the state-driven pass: an in-flight
+  // start reports the busy wait and lets the state's own rules park.
+  const priorRetry = record.reviewTransportRetry;
+  const priorCount =
+    priorRetry !== undefined && priorRetry !== null &&
+    priorRetry.step === decision.step && priorRetry.head12 === busyHead12
+      ? priorRetry.count
+      : 0;
+  const nextCount = priorCount + 1;
+  // CRI C6: a workspace base that is not the run's recorded base cannot heal by waiting. Two
+  // consecutive mismatches on the same head park `stale-base`, so the retry-budget exemption
+  // never loops, whichever transport raised it.
+  if (detail === 'review-base-mismatch' && nextCount >= LANE_RUN_STALE_BASE_MAX_ATTEMPTS && !inFlight) {
+    return performPark(ctx, record, 'stale-base', null, gathered.facts.state, request);
+  }
+  // CB43: the streak starts at the first busy result of this step and head and
+  // is read from the stored record, so a restart resumes the same schedule. An
+  // older record without a start reads as starting now.
+  const firstBusyAtIso =
+    priorCount > 0 && priorRetry?.firstBusyAtIso !== undefined && Number.isFinite(Date.parse(priorRetry.firstBusyAtIso))
+      ? priorRetry.firstBusyAtIso
+      : request.nowIso;
+  if (
+    !inFlight &&
+    reviewBusyWindowElapsed(
+      firstBusyAtIso,
+      Date.parse(request.nowIso),
+      ctx.deps.reviewSeatUnavailableWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT,
+    )
+  ) {
+    return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
+  }
+  // An in-flight start never parks itself; it records the streak, and the
+  // next state-driven pass applies the window.
+  // PF7: when the seat just journalled unavailable has a next chain entry that
+  // the seat choice now picks, the fall-through is immediate (no backoff wait);
+  // the count still advances, so the run's retry budget is unchanged.
+  const delayMs = (await reviewFallsThroughTo(ctx, record, gathered, decision, busyHead12))
+    ? 0
+    : reviewTransportBusyBackoffMs(nextCount);
+  const nextRetryAtIso = new Date(Date.parse(request.nowIso) + delayMs).toISOString();
+  const saved = await saveOrRefuse(ctx,
+    {
+      ...record,
+      // A review act's step is always one of the three review kinds; the
+      // retry record's narrower step type is satisfied at runtime.
+      reviewTransportRetry: {
+        step: decision.step as LaneRunReviewRetryStep,
+        head12: busyHead12,
+        count: nextCount,
+        nextRetryAtIso,
+        firstBusyAtIso,
+      },
+      revision: record.revision + 1,
+    },
+    request,
+  );
+  if (!saved.ok) {
+    return { outcome: 'refused', reason: saved.reason };
+  }
+  return { outcome: 'waiting', reason: 'review-seat-unavailable' };
+}
+
+/** The detached review jobs, or null when `policy.conductor.detachedReviews` is off or no port is wired (reviews run inline). */
+function detachedReviewJobsOf(ctx: AdvanceStepContext): ReviewJobPort | null {
+  return ctx.deps.detachedReviews === true ? (ctx.deps.reviewJobs ?? null) : null;
+}
+
+/**
+ * Starts the journalled review as a detached job instead of awaiting it. Whatever the port answers, the intent
+ * stays pending and nothing is written: a refused or throwing start leaves no job, which the next pass's
+ * reconcile reads as `lost` and closes like any review without a receipt.
+ */
+async function startDetachedReview(jobs: ReviewJobPort, requestId: string, review: ReviewRequest): Promise<AdvanceLaneRunResult> {
+  try {
+    await jobs.start({
+      requestId,
+      attemptId: review.attemptId,
+      candidateHeadSha: review.candidateHeadSha,
+      kind: review.kind,
+      deadlineSeconds: REVIEW_JOB_DEADLINE_MAX_SECONDS,
+      request: review,
+    });
+  } catch {
+    // Nothing started: as a refusal.
+  }
+  return { outcome: 'waiting', reason: 'review-pending' };
 }
 
 /**
@@ -1421,6 +1470,144 @@ export async function startReviewsInFlight(
   await startCodeReviewBesideBriefCheck(ctx, record, gathered, request, briefCheck);
 }
 
+type MappedReceipt = Awaited<ReturnType<typeof reviewScopeDispositionOf>>;
+
+/**
+ * The scope disposition of a reconciled receipt. A detached review ends only here, so it gets what
+ * `performReview` gives an inline one: the out-of-path disposition of an unscoped failure, and a pass that
+ * stands when the prior findings exceed the cap (a fixed fact of the earlier heads, so the review was asked
+ * without a scope). Any other strict reason may be new since the request, so its pass is no pass.
+ */
+async function reconciledDispositionOf(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+  latest: AttemptRecord,
+  head: string,
+  receipt: { readonly findings: readonly ReviewRequestFinding[] },
+  mapped: MappedReceipt,
+  scope: ReReviewDecision,
+  detached: boolean,
+): Promise<MappedReceipt> {
+  const failed = mapped.reasonCode === 'review-failed';
+  const passed = mapped.reasonCode === 'review-passed';
+  if (scope.kind === 'scoped') {
+    return failed || passed ? reReviewDispositionOf(ctx, latest, head, receipt, mapped, scope) : mapped;
+  }
+  if (scope.kind === 'none') {
+    return detached && failed ? reviewScopeDispositionOf(ctx, gathered, latest, head, receipt, mapped) : mapped;
+  }
+  const passStands = detached && scope.reason === 'prior-findings-over-cap';
+  if (passed && !passStands) {
+    return { result: 'completed', reasonCode: 'review-unknown', detail: scope.reason };
+  }
+  return mapped.detail === null ? { ...mapped, detail: scope.reason } : mapped;
+}
+
+/** The receipt of one journalled request; a throwing read is `unavailable`. */
+async function reviewReceiptOf(
+  ctx: AdvanceStepContext,
+  attemptId: string,
+  requestId: string,
+  candidateHeadSha: string,
+): Promise<FindReviewReceiptResult> {
+  try {
+    return await ctx.deps.reviewRequest!.findReviewReceipt({ attemptId, requestId, candidateHeadSha });
+  } catch {
+    return { outcome: 'unavailable', reason: 'unreadable' };
+  }
+}
+
+/**
+ * What a detached review without a receipt in evidence means for its pending key: `wait` leaves the intent
+ * pending; `receipt` goes on with that receipt read, as an inline review's reconcile does; `exit` closes the
+ * key from the outcome the job recorded. No answer is a verdict: only a found receipt is.
+ */
+type DetachedReviewReading =
+  | { readonly kind: 'wait' }
+  | { readonly kind: 'receipt'; readonly found: FindReviewReceiptResult }
+  | { readonly kind: 'exit'; readonly exit: ReviewJobExit };
+
+/** Whether the review's intent is younger than a job's deadline; an intent that cannot be dated is not. */
+async function reviewIntentWithinDeadline(ctx: AdvanceStepContext, key: string, nowIso: string): Promise<boolean> {
+  const intent = (await ctx.deps.runJournal.listForKey(key)).find((entry) => entry.kind === 'intent');
+  return Date.parse(nowIso) - Date.parse(intent?.recordedAtIso ?? '') < REVIEW_JOB_DEADLINE_MAX_SECONDS * 1000;
+}
+
+async function readDetachedReview(
+  ctx: AdvanceStepContext,
+  jobs: ReviewJobPort,
+  key: string,
+  requestId: string,
+  first: FindReviewReceiptResult,
+  readReceipt: () => Promise<FindReviewReceiptResult>,
+  nowIso: string,
+): Promise<DetachedReviewReading> {
+  // Not established: wait while the job may still be alive, then go on as today.
+  const undecided = async (found: FindReviewReceiptResult): Promise<DetachedReviewReading> =>
+    (await reviewIntentWithinDeadline(ctx, key, nowIso)) ? { kind: 'wait' } : { kind: 'receipt', found };
+  if (first.outcome === 'unavailable') {
+    return undecided(first);
+  }
+  let status: ReviewJobStatusResult;
+  try {
+    status = await jobs.status({ requestId });
+  } catch {
+    status = { state: 'unknown' };
+  }
+  if (status.state === 'running') {
+    return { kind: 'wait' };
+  }
+  if (status.state === 'unknown') {
+    return undecided(first);
+  }
+  if (status.state === 'lost') {
+    return { kind: 'receipt', found: first };
+  }
+  // The job may have recorded its receipt between the first read and its end: one more read.
+  const last = await readReceipt();
+  if (last.outcome === 'unavailable') {
+    return undecided(last);
+  }
+  return last.outcome === 'not-found' && status.state === 'finished'
+    ? { kind: 'exit', exit: status.exit }
+    : { kind: 'receipt', found: last };
+}
+
+/** Closes the key of a finished job without a receipt, as `performReview` closes the same outcome inline. */
+async function finishDetachedReviewExit(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  review: Extract<ParsedLaneRunKey, { readonly kind: 'step' }> & { readonly key: string },
+  request: AdvanceLaneRunRequest,
+  head: string,
+  exit: ReviewJobExit,
+): Promise<AdvanceLaneRunResult> {
+  const decision: ActDecision = {
+    kind: 'act',
+    step: review.step,
+    key: review.key,
+    round: review.round,
+    seatIndex: review.seatIndex,
+    head12: review.head12,
+    retry: review.retry,
+  };
+  if (exit.kind === 'no-receipt' && isLaneRunReviewUnreachableDetail(exit.detail)) {
+    // A review started beside the gate never parks the run itself: the state's own pass does.
+    const besideGate = gathered.facts.state === 'gating';
+    return finishUnreachableReview(ctx, record, gathered, decision, request, head, exit.detail, besideGate);
+  }
+  if (record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null) {
+    const cleared = await saveOrRefuse(ctx, { ...record, reviewTransportRetry: null, revision: record.revision + 1 }, request);
+    if (!cleared.ok) {
+      return { outcome: 'refused', reason: cleared.reason };
+    }
+  }
+  return exit.kind === 'refused'
+    ? finishReview(ctx, request, decision, 'refused', 'review-refused', exit.detail)
+    : finishReview(ctx, request, decision, 'completed', 'review-no-receipt', exit.detail);
+}
+
 /**
  * The review reconcile (§3.5): an intent without a final result — after a
  * crash, or a review whose `requestReview` left nothing established — is
@@ -1428,6 +1615,8 @@ export async function startReviewsInFlight(
  * a second `requestReview`. A receipt carrying the request id counts; the
  * key closes `review-no-receipt` and the decider issues the one retry key;
  * no minted id or an unavailable receipt stays `ambiguous` for the owner.
+ * With detached reviews on, this is also how every review ends: a job that may
+ * still be alive leaves the intent pending, and nothing is written.
  */
 export async function reconcileReview(
   ctx: AdvanceStepContext,
@@ -1456,15 +1645,22 @@ export async function reconcileReview(
     }
     return { outcome: 'acted', step: decision.step, key: decision.key, result: 'ambiguous', reasonCode: 'review-unknown' };
   }
-  let found: FindReviewReceiptResult;
-  try {
-    found = await ctx.deps.reviewRequest.findReviewReceipt({
-      attemptId: latest.id,
-      requestId,
-      candidateHeadSha: latest.artifacts.headCommit,
-    });
-  } catch {
-    found = { outcome: 'unavailable', reason: 'unreadable' };
+  const headCommit = latest.artifacts.headCommit;
+  const readReceipt = (): Promise<FindReviewReceiptResult> => reviewReceiptOf(ctx, latest.id, requestId, headCommit);
+  let found = await readReceipt();
+  const reviewJobs = detachedReviewJobsOf(ctx);
+  if (reviewJobs !== null && found.outcome !== 'found') {
+    const reading = await readDetachedReview(ctx, reviewJobs, decision.key, requestId, found, readReceipt, request.nowIso);
+    // A force stop never waits for a review, as it never waits for a gate job: the key closes without a verdict.
+    if (reading.kind === 'wait' && gathered.facts.stopMode !== 'force') {
+      return { outcome: 'waiting', reason: 'review-pending' };
+    }
+    if (reading.kind === 'exit') {
+      return finishDetachedReviewExit(ctx, record, gathered, { ...parsed, key: decision.key }, request, headCommit, reading.exit);
+    }
+    if (reading.kind === 'receipt') {
+      found = reading.found;
+    }
   }
   if (found.outcome === 'found') {
     // RV3: the receipt's severity outcome decides the reconciled result,
@@ -1480,20 +1676,12 @@ export async function reconcileReview(
     );
     if (citationDecision.reReview) {
       resolved = { result: 'completed', reasonCode: 'review-unknown', detail: REVIEW_CITATION_INVALID_DETAIL };
-    } else if (decision.step === 'code-review' && parsed.round >= 1) {
-      const scope = await reReviewContextOf(ctx, record.runId, gathered, latest, latest.artifacts.headCommit, parsed.round);
-      if (scope.kind === 'scoped') {
-        if (mappedReceipt.reasonCode === 'review-failed' || mappedReceipt.reasonCode === 'review-passed') {
-          resolved = await reReviewDispositionOf(ctx, latest, latest.artifacts.headCommit, found.receipt, mappedReceipt, scope);
-        }
-      } else if (scope.kind === 'strict') {
-        resolved =
-          mappedReceipt.reasonCode === 'review-passed'
-            ? { result: 'completed', reasonCode: 'review-unknown', detail: scope.reason }
-            : mappedReceipt.detail === null
-              ? { ...mappedReceipt, detail: scope.reason }
-              : mappedReceipt;
-      }
+    } else {
+      const scope: ReReviewDecision =
+        decision.step === 'code-review'
+          ? await reReviewContextOf(ctx, record.runId, gathered, latest, headCommit, parsed.round)
+          : { kind: 'none' };
+      resolved = await reconciledDispositionOf(ctx, gathered, latest, headCommit, found.receipt, mappedReceipt, scope, reviewJobs !== null);
     }
     if (citationDecision.stands && resolved.reasonCode === 'review-failed' && resolved.detail === null) {
       resolved = { ...resolved, detail: REVIEW_CITATION_STANDS_DETAIL };
