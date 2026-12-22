@@ -1309,6 +1309,27 @@ describe("mintScopedSessionToken", () => {
     expect(calls).toHaveLength(1);
     expect(store.get(webSessionId)).not.toBeNull();
   });
+
+  it("returns unauthenticated when the session is logged out while the exchange is pending", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    let releaseExchange!: (response: Response) => void;
+    const exchangeGate = new Promise<Response>((resolve) => {
+      releaseExchange = resolve;
+    });
+    const { fetchImpl } = makeFetch((url) => (url.endsWith("/sessions/exchange") ? exchangeGate : jsonResponse(200, {})));
+
+    const pending = mint(store, webSessionId, fetchImpl);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(
+      logoutWebSessionOnServer({ request: writeRequest(webSessionId, {}), store }),
+    ).toEqual({ status: 200, body: { ok: true, removed: true } });
+    releaseExchange(
+      jsonResponse(200, { tokenId: "t", token: "late-token", scopes: ["tail"], actor: "owner" }),
+    );
+    expect(await pending).toEqual({ outcome: "unauthenticated" });
+    expect(store.get(webSessionId)).toBeNull();
+  });
 });
 
 describe("the default globalThis store", () => {
