@@ -313,11 +313,16 @@ export function listReadyUnits(facts: ReadyUnitFacts): ReadyUnitsReport {
       ? { reason: 'unknown', detail: `the merged pull requests could not be read; depends on ${names}` }
       : { reason: 'depends', detail: `no proof of a merge: ${names}` };
   };
+  // As the conductor's escalation cost cap: at the budget is over it, and an unknown cost is never within it.
   const budgetVerdict = (unitId: string): Verdict | null => {
-    const { usd } = spendOf(unitId);
-    return facts.unitBudgetUsd === null || usd < facts.unitBudgetUsd
-      ? null
-      : { reason: 'over-budget', detail: `${usd.toFixed(2)} of ${facts.unitBudgetUsd} USD spent` };
+    const { usd, unmeasured } = spendOf(unitId);
+    if (facts.unitBudgetUsd === null || (usd < facts.unitBudgetUsd && unmeasured === 0)) {
+      return null;
+    }
+    const spent = `${usd.toFixed(2)} of ${facts.unitBudgetUsd} USD spent`;
+    return usd >= facts.unitBudgetUsd
+      ? { reason: 'over-budget', detail: spent }
+      : { reason: 'unknown', detail: `${spent}, attempts without a known cost: ${unmeasured}` };
   };
   const verdictOf = (brief: ReadyUnitBrief): Verdict => {
     const { unitId, notes } = brief;

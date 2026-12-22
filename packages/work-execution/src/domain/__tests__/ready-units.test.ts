@@ -105,6 +105,7 @@ describe('listReadyUnits', () => {
     ['an unreadable value', brief('AB1', { TIER: 'x' }), {}, 'unknown', 'cannot read TIER in the notes'],
     ['a dependency without a brief', brief('AB1', { DEPENDS: 'ZZ9' }), {}, 'depends', 'no proof of a merge: ZZ9 (no brief)'],
     ['its cost', brief('AB1'), { unitBudgetUsd: 2, spendByLane: new Map([['lane-ab1', { usd: 2, unmeasured: 1 }]]) }, 'over-budget', '2.00 of 2 USD spent'],
+    ['a cost that is not fully known', brief('AB1'), { unitBudgetUsd: 2, spendByLane: new Map([['lane-ab1', { usd: 1, unmeasured: 1 }]]) }, 'unknown', '1.00 of 2 USD spent, attempts without a known cost: 1'],
     ['a refused lint', brief('AB1', {}, { lint: 'refused' }), {}, 'lint-refused', 'brief-lint refused it'],
     ['no lint result', brief('AB1', {}, { lint: 'not-run' }), {}, 'lint-not-run', 'no lint result'],
     ['an old lint result', brief('AB1', {}, { lint: 'older-than-brief' }), {}, 'lint-not-run', 'the brief changed after the lint result'],
@@ -119,6 +120,16 @@ describe('listReadyUnits', () => {
     const result = report([one], facts);
     expect(result.units[0]).toMatchObject({ reason, detail });
     expect(result.counts).toMatchObject({ ready: 0, [reason]: 1 });
+  });
+
+  it.each<[string, number | null, number]>([
+    ['the cost is known and below the budget', 2, 0],
+    ['no budget is given, whatever is known of the cost', null, 1],
+  ])('is ready when %s', (_name, unitBudgetUsd, unmeasured) => {
+    const spendByLane = new Map([['lane-ab1', { usd: 1, unmeasured }]]);
+    expect(only(brief('AB1'), { unitBudgetUsd, spendByLane })).toMatchObject({
+      reason: 'ready', spentUsd: 1, unmeasuredAttempts: unmeasured,
+    });
   });
 
   it('does not say that a dependency is unmerged when the merged pull requests were not read', () => {

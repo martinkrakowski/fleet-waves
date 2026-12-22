@@ -72,6 +72,15 @@ describe('ListReadyUnitsUseCase', () => {
   });
 
   it.each([
+    ['no usage', null],
+    ['a usage without a cost', { costUsd: null }],
+  ])('does not call a unit ready within a budget when an attempt has %s', async (_name, usage) => {
+    const orders = [workOrder('wo-1', 'lane-ab1', 'stopped', [])];
+    const attempts = [{ workOrderId: 'wo-1', usage: { costUsd: 1 } }, { workOrderId: 'wo-1', usage }];
+    expect(await reasons({ orders, attempts }, { unitBudgetUsd: 2 })).toEqual({ unread: [], units: ['AB1 unknown', 'CD2 ready'] });
+  });
+
+  it.each([
     ['listMergedPullRequestsSince', { outcome: 'unavailable', reason: 'partial-pull-requests' }, 'merged pull requests: partial-pull-requests'],
     ['listOpenPullRequestHeads', { outcome: 'unavailable', reason: 'timed-out' }, 'open pull requests: timed-out'],
     ['readPullRequestChangedFiles', { outcome: 'unknown', reason: 'files-too-large' }, 'files of #5: files-too-large'],

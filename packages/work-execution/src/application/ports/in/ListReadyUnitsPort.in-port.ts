@@ -16,7 +16,7 @@ export interface ListReadyUnitsRequest {
   readonly projectId: string;
   /** Lines `<unit> <exit code of the brief check>`; absent: no unit counts as checked. */
   readonly lintFile?: string;
-  /** A unit whose attempts cost this much or more is over its budget; absent: not checked. */
+  /** A unit whose attempts cost this much or more is over its budget, one with an attempt of unknown cost is `unknown`; absent: not checked. */
   readonly unitBudgetUsd?: number;
   /** Pull requests merged at or after this instant are read as proof of a merge. */
   readonly mergedSinceIso: string;
