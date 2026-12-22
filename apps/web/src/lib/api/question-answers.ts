@@ -187,6 +187,7 @@ function mapSuccessBody(body: unknown): QuestionAnswerOutcome {
   if (
     outcome !== "answered" ||
     typeof replayed !== "boolean" ||
+    typeof revision !== "number" ||
     !Number.isInteger(revision)
   ) {
     return {

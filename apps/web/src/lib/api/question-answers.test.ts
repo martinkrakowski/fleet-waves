@@ -13,7 +13,6 @@ import {
   answerQuestionViaProxy,
   canAnswerQuestion,
   type AnswerableQuestion,
-  type OwnerQuestionAnswerAction,
 } from "./question-answers";
 import type { ProxySender } from "./board-actions";
 
