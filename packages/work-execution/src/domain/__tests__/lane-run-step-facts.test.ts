@@ -1237,6 +1237,8 @@ describe('uncertain results read like ambiguous ones (UN1)', () => {
     expect(laneRunPremergePost([intent(premergeKey), result(premergeKey, 'uncertain', 'unobservable')], RUN_ID, HEAD)).toBe('none');
     expect(laneRunPremergePost([intent(premergeKey), result(premergeKey, 'ambiguous', 'forge-ambiguous')], RUN_ID, HEAD)).toBe('none');
     expect(laneRunPremergePost([intent(premergeKey), result(premergeKey, 'completed', 'premerge-success')], RUN_ID, HEAD)).toBe('success');
+    expect(laneRunPremergePost([intent(premergeKey), result(premergeKey, 'overtaken', 'premerge-overtaken')], RUN_ID, HEAD)).toBe('overtaken');
+    expect(laneRunPremergePost([intent(premergeKey), result(premergeKey, 'refused', 'forge-refused')], RUN_ID, HEAD)).toBe('refused');
   });
 
   it('an uncertain merge-enqueue result is read as not enqueued', () => {

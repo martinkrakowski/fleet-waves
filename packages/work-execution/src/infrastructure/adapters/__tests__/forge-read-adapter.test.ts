@@ -268,6 +268,44 @@ describe('ForgeReadAdapter.readPullRequest', () => {
     });
   });
 
+  it('reads the full nested shape gh answers for the owner and the merge commit', () => {
+    const open = JSON.stringify({
+      ...JSON.parse(OPEN_FIXTURE),
+      headRepositoryOwner: { id: 'example-id', name: 'Example Owner', login: 'example-owner' },
+    });
+    expect(parsePullRequestView(open, { kind: 'number', number: 259 })).toMatchObject({
+      outcome: 'found',
+      pullRequest: { headRepositoryOwner: 'example-owner' },
+    });
+    expect(parsePullRequestView(MERGED_FIXTURE, { kind: 'number', number: 202 })).toMatchObject({
+      outcome: 'found',
+      pullRequest: { mergeCommitSha: '3fe9fac07688024ae64dc5a3da66010e4418d628' },
+    });
+  });
+
+  it.each([
+    ['a field that was not requested', '"title":"example"'],
+    ['an own __proto__ key', '"__proto__":{"state":"OPEN"}'],
+    ['an own constructor key', '"constructor":{}'],
+  ])('is unavailable when the answer carries %s', (_label, member) => {
+    const payload = `{${member},${OPEN_FIXTURE.slice(1)}`;
+    expect(parsePullRequestView(payload, { kind: 'number', number: 259 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'gh pr view returned an unreadable pull request',
+    });
+  });
+
+  it.each([
+    ['owner', { headRepositoryOwner: { login: 'example-owner', extra: true } }],
+    ['merge commit', { mergeCommit: { oid: '3fe9fac07688024ae64dc5a3da66010e4418d628', extra: true } }],
+  ])('is unavailable when the %s carries an unknown key', (_label, override) => {
+    const payload = JSON.stringify({ ...JSON.parse(MERGED_FIXTURE), ...override });
+    expect(parsePullRequestView(payload, { kind: 'number', number: 202 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'gh pr view returned an unreadable pull request',
+    });
+  });
+
   it('is not-found when gh reports no PR for the branch or the number', async () => {
     const branch = makeRunGh({ exitCode: 1, stdout: '', stderr: BRANCH_NOT_FOUND_STDERR });
     const branchResult = await makeAdapter({ runGh: branch.runGh }).readPullRequest({
