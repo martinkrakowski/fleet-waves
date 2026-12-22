@@ -29,6 +29,7 @@ import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJ
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
@@ -473,6 +474,36 @@ async function acceptedHarness(
   await appendIntent(harness, acceptKey(), null, NOW);
   await appendResult(harness, acceptKey(), 'completed', 'accepted', NOW);
   return harness;
+}
+
+/** Stores one slow-phase predicate row of the attempt's head in journal run `10 + run` (run 0 is the first slow run). */
+async function storeSlowPredicate(
+  harness: Harness,
+  run: number,
+  verdict: 'fail' | 'unknown',
+  files?: readonly string[],
+): Promise<void> {
+  const journal = harness.deps.executionJournal as unknown as { appendJournalEntry(entry: unknown): Promise<void> };
+  const suffix = run === 0 ? '/g10:1' : `/g${String(10 + run)}:1`;
+  await journal.appendJournalEntry({
+    id: `attempt-example-1:accept:${COMMIT}${suffix}`,
+    attemptId: 'attempt-example-1',
+    workOrderId: 'wo-example-1',
+    action: 'accept',
+    baseCommit: 'b'.repeat(40),
+    recordedAtIso: NOW,
+    sessionId: 'session-example-1',
+    status: verdict === 'unknown' ? 'ambiguous' : 'refused',
+    detail: JSON.stringify({
+      predicate: 'command 1: yarn test',
+      kind: 'command',
+      verdict,
+      exitCode: 1,
+      durationMs: 1,
+      detail: 'exit 1',
+      ...(files === undefined ? {} : { failingFiles: files }),
+    }),
+  });
 }
 
 describe('AdvanceLaneRunUseCase accept act (K6-5)', () => {
@@ -1327,36 +1358,6 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
   // infrastructure answer is retried a bounded number of times without using up that one retry.
   type SlowAnswer = 'failed' | 'unknown' | 'passed';
 
-  /** Stores one slow-phase predicate row of the attempt's head in journal run `10 + run` (run 0 is the first slow run). */
-  async function storeSlowPredicate(
-    harness: Harness,
-    run: number,
-    verdict: 'fail' | 'unknown',
-    files?: readonly string[],
-  ): Promise<void> {
-    const journal = harness.deps.executionJournal as unknown as { appendJournalEntry(entry: unknown): Promise<void> };
-    const suffix = run === 0 ? '/g10:1' : `/g${String(10 + run)}:1`;
-    await journal.appendJournalEntry({
-      id: `attempt-example-1:accept:${COMMIT}${suffix}`,
-      attemptId: 'attempt-example-1',
-      workOrderId: 'wo-example-1',
-      action: 'accept',
-      baseCommit: 'b'.repeat(40),
-      recordedAtIso: NOW,
-      sessionId: 'session-example-1',
-      status: verdict === 'unknown' ? 'ambiguous' : 'refused',
-      detail: JSON.stringify({
-        predicate: 'command 1: yarn test',
-        kind: 'command',
-        verdict,
-        exitCode: 1,
-        durationMs: 1,
-        detail: 'exit 1',
-        ...(files === undefined ? {} : { failingFiles: files }),
-      }),
-    });
-  }
-
   /** Wires a scripted slow gate: each call answers the next entry; the failing predicate names `files`. */
   async function scriptedSlowGate(
     harness: Harness,
@@ -1482,5 +1483,165 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     wireGate(harness, { verdict: 'failed', reason: 'slow failed', results: [], commandIndexes: [1] });
     expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'blocker-after-round-2', qualifier: null });
+  });
+});
+
+describe('AdvanceLaneRunUseCase: the test suites taken from the pull request\'s CI', () => {
+  const PROSE = '# brief\n';
+  const MANIFEST = {
+    acceptanceSpec: {
+      commands: [
+        { argv: ['yarn', 'build'] },
+        { argv: ['yarn', 'test'] },
+        { argv: ['node', 'scripts/check-duplication.mjs'] },
+        { argv: ['yarn', 'test:e2e'] },
+      ],
+    },
+    acceptanceChecks: ['build', 'test', 'duplication', 'e2e'],
+  };
+  const RAW = JSON.stringify(MANIFEST);
+  type Verdict = Awaited<ReturnType<NonNullable<AdvanceLaneRunDependencies['evaluateAttemptGate']>['evaluateAttemptGate']>>;
+  const gateKey = (): string => stepKey({ round: 0, step: 'gate' as never, seatIndex: 0, attemptOrdinal: null, head12: HEAD12 });
+
+  /** A run whose first gate recorded `pin`, in `state`, with the gate answering `answers` in turn. */
+  async function ciHarness(
+    options: { readonly pin?: string | null; readonly raw?: string; readonly answers?: readonly Verdict[]; readonly record?: Record<string, unknown> } = {},
+  ): Promise<{ harness: Harness; gate: unknown[] }> {
+    const attempt = collectedAttempt({ briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + RAW) });
+    const harness = await makeHarness(runRecord(options.record ?? {}), [attempt]);
+    const gate: unknown[] = [];
+    const queue = [...(options.answers ?? [])];
+    Object.assign(harness.deps, {
+      gatePhases: true,
+      artifactPort: {
+        ...harness.deps.artifactPort,
+        readBriefFile: async () => PROSE,
+        readBriefManifest: async () => options.raw ?? RAW,
+      },
+      workOrderRepo: { findWorkOrderById: async () => ({ repository: 'https://github.com/martinkrakowski/fleet-v2', ownedPaths: ['packages/mine/src'] }) },
+      evaluateAttemptGate: {
+        evaluateAttemptGate: async (request: unknown) => {
+          gate.push(request);
+          return queue.shift() ?? { verdict: 'passed', results: [], commandIndexes: [1, 3] };
+        },
+      },
+    });
+    await appendIntent(harness, gateKey(), options.pin === undefined ? 'suites-in-ci' : options.pin, NOW);
+    await appendResult(harness, gateKey(), 'completed', 'gate-passed', NOW, 'phased');
+    await conduct(harness, 'accepting', NOW);
+    return { harness, gate };
+  }
+
+  /** The head passed everything but its suites and its pull request is open. */
+  async function onPullRequest(answers: readonly Verdict[]): Promise<{ harness: Harness; gate: unknown[] }> {
+    const made = await ciHarness({ answers, record: { prNumber: 7 } });
+    expect(await advance(made.harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected', detail: 'ci-owed' });
+    expect(await advance(made.harness)).toEqual({ outcome: 'entered', state: 'pushing' });
+    expect(await advance(made.harness)).toEqual({ outcome: 'entered', state: 'watching-ci' });
+    expect(await advance(made.harness)).toEqual({ outcome: 'entered', state: 'accepting' });
+    return made;
+  }
+
+  it('goes to the pull request with only the suites\' checks open, and records no acceptance', async () => {
+    const { harness, gate } = await ciHarness();
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'accept', key: acceptKey(), result: 'completed', reasonCode: 'acceptance-rejected', detail: 'ci-owed',
+    });
+    expect(gate).toEqual([]);
+    expect(harness.receiptsRequests).toMatchObject([{ candidateHeadSha: COMMIT, deferredChecks: ['test', 'e2e'] }]);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'opening-pr' });
+  });
+
+  it('on the pull request it asks CI, assesses every check, and only then goes on towards the merge', async () => {
+    const { harness, gate } = await onPullRequest([{ verdict: 'pending', reason: 'CI is running' }]);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'gate-pending' });
+    expect(await advance(harness)).toMatchObject({ step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(gate).toMatchObject([{ phase: 'slow', slowInCi: true, candidateHeadSha: COMMIT }, { phase: 'slow', slowInCi: true }]);
+    expect(harness.receiptsRequests).toHaveLength(2);
+    expect(harness.receiptsRequests[1]).not.toHaveProperty('deferredChecks');
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'pushing' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'watching-ci' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'merging' });
+  });
+
+  it('a red CI goes to a fix round with the slow gate detail and is not asked again', async () => {
+    const { harness, gate } = await onPullRequest([{ verdict: 'failed', reason: 'yarn test fail', results: [], commandIndexes: [1] }]);
+    // A failure outside the lane's files: the one a local gate runs again.
+    await storeSlowPredicate(harness, 0, 'fail', ['packages/other/src/daemon.test.ts']);
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(gate).toHaveLength(1);
+  });
+
+  it('CI that never answers is asked a bounded number of times, then the run parks; a resume asks once more', async () => {
+    const none: Verdict = { verdict: 'unknown', reason: 'no answer in time' };
+    const { harness, gate } = await onPullRequest([none, none, none]);
+    for (let asked = 0; asked < 3; asked += 1) {
+      expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate-infra' });
+    }
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
+    expect(gate).toHaveLength(3);
+    await resumeAccepting(harness, LATER);
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'accepted' });
+  });
+
+  it('a run resumed before it reached its pull request goes there first and does not ask CI', async () => {
+    const { harness, gate } = await ciHarness();
+    expect(await advance(harness)).toMatchObject({ detail: 'ci-owed' });
+    await conduct(harness, 'opening-pr', LATER);
+    await conduct(harness, 'accepting', LATER);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'opening-pr' });
+    expect(gate).toEqual([]);
+  });
+
+  it('a review finding still blocks before the pull request', async () => {
+    const { harness } = await ciHarness();
+    harness.setReceiptsAnswer({ outcome: 'rejected', reason: BLOCKER_TEXT });
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'acceptance-rejected' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'acceptance-rejected' });
+  });
+
+  it('a brief that does not match its recorded digest sends nothing to a pull request', async () => {
+    const { harness } = await ciHarness({ raw: JSON.stringify({ ...MANIFEST, acceptanceChecks: ['build', 'x', 'y', 'z'] }) });
+    expect(await advance(harness)).toMatchObject({ result: 'ambiguous', reasonCode: 'acceptance-unknown' });
+    expect(harness.receiptsRequests).toEqual([]);
+  });
+
+  it('the first gate decides for the whole run: a started run keeps its mode whatever the setting says', async () => {
+    const local = await ciHarness({ pin: null });
+    Object.assign(local.harness.deps, { slowSuitesInCi: true });
+    expect(await advance(local.harness)).toMatchObject({ reasonCode: 'accepted' });
+    expect(local.gate).toEqual([{ attemptId: 'attempt-example-1', candidateHeadSha: COMMIT, phase: 'slow', allowPending: true }]);
+
+    const ci = await ciHarness();
+    Object.assign(ci.harness.deps, { slowSuitesInCi: false });
+    expect(await advance(ci.harness)).toMatchObject({ detail: 'ci-owed' });
+  });
+
+  it.each([
+    ['this platform\'s repository with the setting on', true, 'https://github.com/martinkrakowski/fleet-v2', true],
+    ['another repository', true, 'https://github.com/example/other', false],
+    ['the setting off', false, 'https://github.com/martinkrakowski/fleet-v2', false],
+  ])('the first gate records the choice: %s', async (_name, on, repository, expected) => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    const requests: unknown[] = [];
+    Object.assign(harness.deps, {
+      gatePhases: true,
+      slowSuitesInCi: on,
+      artifactPort: { ...harness.deps.artifactPort, verifyArtifactManifest: async () => ({ outcome: 'sealed' }) as never },
+      workOrderRepo: { findWorkOrderById: async () => ({ repository, ownedPaths: [] }) },
+      evaluateAttemptGate: {
+        evaluateAttemptGate: async (request: unknown) => {
+          requests.push(request);
+          return { verdict: 'pending', reason: 'running' };
+        },
+      },
+    });
+    await conduct(harness, 'gating', NOW);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'gate-pending' });
+    expect(requests).toHaveLength(1);
+    expect((requests[0] as { slowInCi?: boolean }).slowInCi).toBe(expected ? true : undefined);
+    const intents = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'intent');
+    expect(intents.map((entry) => entry.mintedId)).toEqual([expected ? 'suites-in-ci' : null]);
   });
 });

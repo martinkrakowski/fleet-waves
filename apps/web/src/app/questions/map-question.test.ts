@@ -238,6 +238,62 @@ describe("parseQuestionListEnvelope", () => {
     expect(parsed).toBeNull();
   });
 
+  it("maps an answer that was given by default", () => {
+    const parsed = parseQuestionListEnvelope(
+      envelope([
+        {
+          ...baseQuestion(),
+          answer: {
+            shape: "accept",
+            optionId: null,
+            text: null,
+            reason: null,
+            questionRevision: 1,
+            answeredVia: "default",
+            answeredAt: "2026-10-27T09:00:00.000Z",
+          },
+        },
+      ]),
+    );
+
+    expect(parsed).not.toBeNull();
+    expect(parsed?.[0].answer?.answeredVia).toBe("default");
+  });
+
+  it("still refuses an unknown answer route next to the default route", () => {
+    const parsed = parseQuestionListEnvelope(
+      envelope([
+        {
+          ...baseQuestion(),
+          answer: {
+            shape: "accept",
+            optionId: null,
+            text: null,
+            reason: null,
+            questionRevision: 1,
+            answeredVia: "default",
+            answeredAt: "2026-10-27T09:00:00.000Z",
+          },
+        },
+        {
+          ...baseQuestion(),
+          questionId: "q_live_2",
+          answer: {
+            shape: "accept",
+            optionId: null,
+            text: null,
+            reason: null,
+            questionRevision: 1,
+            answeredVia: "email",
+            answeredAt: "2026-10-27T09:00:00.000Z",
+          },
+        },
+      ]),
+    );
+
+    expect(parsed).toBeNull();
+  });
+
   it("refuses a non-OK code", () => {
     const parsed = parseQuestionListEnvelope({
       code: "NOT_IMPLEMENTED",

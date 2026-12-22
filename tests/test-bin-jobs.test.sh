@@ -202,7 +202,12 @@ kill -TERM "$main"
 wait "$main"
 rc=$?
 alive=''
-for p in $(cat "$T/mark/a.sleep" "$T/mark/a.deep" "$T/mark/b.sleep"); do kill -0 "$p" 2>/dev/null && alive="$alive $p"; done
+# A killed process stays visible until its new parent has collected it, so give each one up to 5 s.
+for p in $(cat "$T/mark/a.sleep" "$T/mark/a.deep" "$T/mark/b.sleep"); do
+  n=0
+  while kill -0 "$p" 2>/dev/null && [ "$n" -lt 50 ]; do n=$((n+1)); sleep 0.1; done
+  kill -0 "$p" 2>/dev/null && alive="$alive $p"
+done
 check 'TERM: exit 143, and no file is started after it' '[ "$rc" = 143 ] && [ ! -e "$T/mark/c.ran" ]'
 check 'TERM: the descendants are gone, also one that ignores TERM' '[ "$(cat "$T"/mark/*.sleep "$T/mark/a.deep" | wc -l | tr -d " ")" = 3 ] && [ -z "$alive" ]'
 check 'TERM: a test that traps it can clean up' 'grep -qx cleaned "$T/log"'
