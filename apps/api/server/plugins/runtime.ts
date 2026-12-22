@@ -10,6 +10,7 @@ import { listenHostRefusal } from "../wiring/listen-host";
 import { configureRunnerFromEnv } from "../wiring/runner/runner-operator-config";
 import { configureFleetApiRuntime } from "../wiring/runtime";
 import { bootstrapSetupModeFromEnv } from "../wiring/setup-mode";
+import { configureServiceCredentialFromEnv } from "../wiring/service-caller";
 import { configureSessionExchange } from "../wiring/session-exchange";
 import { readApiTokenFromFile, setActiveApiToken } from "../wiring/token";
 import { issueWebLoginCode, removeWebLoginCodeFile, resetWebLogin } from "../wiring/web-login";
@@ -63,7 +64,7 @@ const definePlugin =
 
 /**
  * Normal-mode startup order: the listen-host check, then the runner operator configuration, then the
- * runtime bootstrap. The first refusal wins and later steps do not run.
+ * service credential, then the runtime bootstrap. The first refusal wins and later steps do not run.
  */
 export function startFleetApi(
   env: NodeJS.ProcessEnv = process.env,
@@ -75,6 +76,10 @@ export function startFleetApi(
   const runner = configureRunnerFromEnv(env as Record<string, string | undefined>);
   if (!runner.ok) {
     return { ok: false, reason: runner.reason };
+  }
+  const service = configureServiceCredentialFromEnv(env);
+  if (!service.ok) {
+    return service;
   }
   bootstrapFleetApiFromEnv(env);
   return { ok: true };
