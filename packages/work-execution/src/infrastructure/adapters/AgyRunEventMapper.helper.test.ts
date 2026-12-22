@@ -12,7 +12,9 @@ import {
 const AT = '2026-12-22T10:00:00.000Z';
 const MAX_OUT_BYTES = 256 * 1024;
 const MAX_FILE_BYTES = 64 * 1024;
-const MAX_ERR_CHARS = 65_536;
+/** The domain's per-event text bound. */
+const MAX_EVENT_TEXT_CHARS = 65_536;
+const MAX_ERR_CHARS = MAX_EVENT_TEXT_CHARS;
 
 function input(
   overrides: Partial<Omit<MapAgyRunFilesInput, 'files'>> = {},
@@ -283,6 +285,29 @@ describe('mapAgyRunFiles', () => {
     const summaries = eventsOf(mapAgyRunFiles(input({}, { err: `${'A'.repeat(1000)}${tail}` })));
     expect(summaries.map((event) => event.kind)).toEqual(['status', 'gap', 'error']);
     expect(summaries.every((event) => event.text === undefined)).toBe(true);
+  });
+
+  it('maps a response longer than the event text bound to a message with its final characters', () => {
+    const tail = 'B'.repeat(MAX_EVENT_TEXT_CHARS);
+    const out = JSON.stringify({ response: `A${tail}` });
+    const full = eventsOf(mapAgyRunFiles(input({ contentPolicy: 'full' }, { out })));
+    expect(full.map((event) => event.kind)).toEqual(['status', 'message']);
+    expect(full.map((event) => event.seq)).toEqual([1, 2]);
+    expect(full[1]?.text).toBe(tail);
+    expect(full[1]?.redaction).toBe('none');
+
+    // The same sequence under both policies: only the carried text differs.
+    const summaries = eventsOf(mapAgyRunFiles(input({}, { out })));
+    expect(summaries.map((event) => event.kind)).toEqual(['status', 'message']);
+    expect(summaries.map((event) => event.seq)).toEqual([1, 2]);
+    expect(summaries.every((event) => event.text === undefined)).toBe(true);
+
+    const atLimit = 'B'.repeat(MAX_EVENT_TEXT_CHARS);
+    const atLimitEvents = eventsOf(mapAgyRunFiles(
+      input({ contentPolicy: 'full' }, { out: JSON.stringify({ response: atLimit }) }),
+    ));
+    expect(atLimitEvents.map((event) => event.kind)).toEqual(['status', 'message']);
+    expect(atLimitEvents[1]?.text).toBe(atLimit);
   });
 
   it('refuses a non-canonical observed timestamp', () => {

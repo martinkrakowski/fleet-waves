@@ -3,7 +3,9 @@
  * `last`) to validated `LaneSessionEvent` records. The caller owns all reading;
  * this helper reads no file, no clock and no environment. Every input is
  * snapshotted and schema-checked before use, oversized texts are refused before
- * parsing, and every failure path is a typed `unavailable` result.
+ * parsing, and every failure path is a typed `unavailable` result. A text longer
+ * than one event's bound is carried as its final characters; the unbounded `err`
+ * text also reports the dropped part with a gap event.
  */
 
 import { Buffer } from 'node:buffer';
@@ -24,6 +26,7 @@ import {
 } from '../../domain/plain-record-reads.js';
 import {
   createLaneSessionGapEvent,
+  LANE_SESSION_EVENT_LIMITS,
   parseLaneSessionEvent,
   validateLaneSessionEventStream,
   type LaneSessionEvent,
@@ -67,7 +70,8 @@ export type MapAgyRunFilesResult =
 const MAX_OUT_BYTES = 256 * 1024;
 const MAX_LOCK_BYTES = 64 * 1024;
 const MAX_LAST_BYTES = 64 * 1024;
-const MAX_ERR_CHARS = 65_536;
+/** The largest text one lane session event may carry (the domain's own bound). */
+const MAX_EVENT_TEXT_CHARS = LANE_SESSION_EVENT_LIMITS.maxStringLength;
 const MAX_SUMMARY_STRING = 512;
 const MAX_DENIED_ACTIONS = 4096;
 const RESERVED_OWN_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
@@ -182,7 +186,17 @@ function screenTextLines(text: string): { text: string; redacted: boolean } | nu
     redacted = true;
     return WITHHELD_LINE(pattern);
   });
-  return { text: lines.join('\n'), redacted };
+  const screened = lines.join('\n');
+  // One event carries at most the domain's text bound: a longer text keeps
+  // its final characters, so the head is dropped rather than refused. The
+  // text is screened whole before the cut, so no secret-shaped fragment
+  // survives the bound.
+  return {
+    text: screened.length > MAX_EVENT_TEXT_CHARS
+      ? screened.slice(-MAX_EVENT_TEXT_CHARS)
+      : screened,
+    redacted,
+  };
 }
 
 /** Builds and validates one event under the content policy. */
@@ -394,12 +408,12 @@ function mapGuarded(input: unknown): MapAgyRunFilesResult {
   }
 
   if (err !== null && err !== '') {
-    if (err.length > MAX_ERR_CHARS) {
+    if (err.length > MAX_EVENT_TEXT_CHARS) {
       if (!appendGap(events, source, observedAtIso)) {
         return unavailable('invalid-stream');
       }
     }
-    const errorText = err.length > MAX_ERR_CHARS ? err.slice(-MAX_ERR_CHARS) : err;
+    const errorText = err.length > MAX_EVENT_TEXT_CHARS ? err.slice(-MAX_EVENT_TEXT_CHARS) : err;
     if (!push(buildEvent(source, events.length + 1, 'error', observedAtIso, {}, errorText, contentPolicy))) {
       return unavailable('invalid-stream');
     }
@@ -439,6 +453,9 @@ function mapGuarded(input: unknown): MapAgyRunFilesResult {
       if (typeof response !== 'string') {
         return unavailable('invalid-out');
       }
+      // A response longer than one event's text bound is carried as its final
+      // characters. The event sequence does not depend on the content policy,
+      // so a held cursor stays right under both policies.
       if (!push(buildEvent(source, events.length + 1, 'message', observedAtIso, {}, response, contentPolicy))) {
         return unavailable('invalid-stream');
       }
