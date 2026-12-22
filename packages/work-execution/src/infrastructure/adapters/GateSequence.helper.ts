@@ -51,7 +51,7 @@ export const SEQUENCE_DEADLINE_SLACK_SECONDS = 60;
  * key or an internal value into a gate command. A test collects the assigned names from the script texts.
  */
 export const SEQUENCE_CLEANED_NAMES: readonly string[] = [
-  'CMDPID', 'METAFAIL', 'SUM', 'WT', '_argc', '_c', '_cnt', '_dir', '_dl', '_i', '_k', '_key', '_n', '_ref', '_rest',
+  'CMDPID', 'METAFAIL', 'SUM', 'WT', '_argc', '_c', '_cnt', '_dir', '_dl', '_i', '_k', '_key', '_n', '_p', '_ref', '_rest',
   '_s', '_secs', 'argc', 'base', 'cur', 'd', 'deadline', 'dirs', 'dl', 'ended', 'git', 'head', 'i', 'id', 'j', 'k',
   'key', 'kk', 'mac', 'mdead', 'mrun', 'mstart', 'n', 'now', 'pf', 'pfile', 'ps', 'py', 'py3', 'rc', 'ref', 'root',
   'runid', 'sdir', 'secs', 'seq', 'st', 'sup', 'tail', 'tmo', 'want', 'worktree', 'wrapper',
@@ -88,9 +88,10 @@ exit "$rc"`;
  * The n keys arrive on stdin, one per line. The supervisor reads all of them at once, before any command starts,
  * and closes its stdin and every other descriptor above 2, so no descriptor that carries a key outlives the start;
  * the keys then live only in the supervisor's own non-exported variables (memory a descendant cannot read while
- * the ptrace scope is 1 or more) and each is unset as soon as its command has been started. It works from inside the
- * worktree, so stopping an attempt (which ends every process whose working directory is in its worktree) ends the
- * supervisor together with the running command, and nothing outside that worktree.
+ * the ptrace scope is 1 or more) and each is unset as soon as its command has been started. It is born with the
+ * worktree as its working directory (the start script enters it before it starts anything), so stopping an attempt,
+ * which ends every process whose working directory is in its worktree, ends the supervisor together with the running
+ * command, and nothing outside that worktree.
  */
 const SEQUENCE_SUPERVISOR = CLEAN_SEQUENCE + String.raw`sdir=$1; root=$2; seq=$3; runid=$4; head=$5; n=$6; pfile=$7; tmo=$8; py3=$9
 shift 9; git=$1; wrapper=$2; shift 2
@@ -126,7 +127,6 @@ launch() { _ref=$1; _secs=$2; _key=$3; _argc=$4; shift 4
 }
 lastarg "$n" "$@"
 worktree=$WT
-cd -- "$worktree" 2>/dev/null || { end refused 0; exit 0; }
 i=0
 while [ "$i" -lt "$n" ]; do
   ref=$1; secs=$2; argc=$3; shift 3
@@ -153,7 +153,14 @@ exit 0`;
  * and counts all of them and checks their shape BEFORE it creates anything: a short, empty, malformed or too long
  * stream answers `KEYS` and leaves no directory. It holds them in non-exported variables only until the supervisor has
  * been started (or on a refusal or re-attach, until it answers), passes them on through a pipe with the `printf`
- * builtin, and unsets them on every path. Prints one line: `RUNNING <start> <deadline>`, `ENDED <start> <deadline>`
+ * builtin, and unsets them on every path.
+ *
+ * Order against a stop of the worktree (`kill-worktree-tree` lists the processes once and ends those whose working
+ * directory is in it): the start script enters the worktree first, so from then on it and all it starts are found
+ * there, and `RUNNING` is answered only after the supervisor is. The keys are held back until the supervisor has
+ * written its `pid`. If a stop of this worktree is then in progress (its list may predate the supervisor), or the
+ * start script itself has been ended, the keys are never sent, and a supervisor without keys ends before its first
+ * command. Prints one line: `RUNNING <start> <deadline>`, `ENDED <start> <deadline>`
  * (a re-attach to a sequence that already ended), or one refusal word.
  */
 const SEQUENCE_START = CLEAN_SEQUENCE + String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
@@ -170,6 +177,12 @@ for d in $dirs; do [ -z "$git" ] && [ -x "$d/git" ] && git=$d/git; done
 [ -n "$tmo" ] && [ -n "$py3" ] && [ -n "$git" ] || { echo NOTOOLS; exit 0; }
 ps=0; if [ -r "$pfile" ]; then read ps < "$pfile"; fi
 case $ps in 1|2|3) ;; *) echo NOPTRACE; exit 0;; esac
+case $root in /*) ;; *) root=$PWD/$root;; esac
+walk() { _n=$1; shift; SUM=0; _i=0
+  while [ "$_i" -lt "$_n" ]; do _s=$2; _c=$3; shift 3; SUM=$((SUM + _s)); while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
+  WT=$1; }
+walk "$n" "$@"
+cd -- "$WT" 2>/dev/null || { echo WORKTREE; exit 0; }
 ulimit -c 0
 i=0
 while [ "$i" -lt "$n" ]; do
@@ -187,10 +200,6 @@ want=$(printf '0\nrc0')
 [ "$tail" = "$want" ] || { echo KEYS; exit 0; }
 unset tail want
 { (umask 077; mkdir -p -- "$root") 2>/dev/null && [ -d "$root" ] && [ -w "$root" ]; } || { echo ROOT; exit 0; }
-walk() { _n=$1; shift; SUM=0; _i=0
-  while [ "$_i" -lt "$_n" ]; do _s=$2; _c=$3; shift 3; SUM=$((SUM + _s)); while [ "$_c" -gt 0 ]; do shift; _c=$((_c - 1)); done; _i=$((_i + 1)); done
-  WT=$1; }
-walk "$n" "$@"
 sdir=$root/$seq
 deadline=$((now + SUM + 60))
 if mkdir -m 700 -- "$sdir" 2>/dev/null; then
@@ -198,11 +207,23 @@ if mkdir -m 700 -- "$sdir" 2>/dev/null; then
      ! { printf '%s %s\n' "$n" "$WT" >"$sdir/plan.tmp" && mv "$sdir/plan.tmp" "$sdir/plan"; }; then
     rm -rf -- "$sdir"; echo ERROR; exit 0
   fi
+  # A stop is recognised by its name (or path) and the worktree, each a whole argument of its own.
+  stopping() {
+    for _p in $(grep -lzxE -- '(.*/)?kill-worktree-tree' /proc/[0-9]*/cmdline 2>/dev/null); do
+      grep -qzxF -- "$WT" "$_p" 2>/dev/null && return 0
+    done
+    return 1
+  }
+  # The order of the two checks matters: a stop that is already over has ended this script, so its cwd is unreadable.
   {
+    j=0; while [ ! -f "$sdir/pid" ] && [ "$j" -lt 200 ]; do sleep 0.05; j=$((j + 1)); done
+    [ -f "$sdir/pid" ] && ! stopping && readlink "/proc/$$/cwd" >/dev/null 2>&1 || exit 0
     i=0
     while [ "$i" -lt "$n" ]; do eval "kk=\$k$i"; printf '%s\n' "$kk"; i=$((i + 1)); done
-  } |
-    setsid sh -c "$sup" fleet-gate-seq "$sdir" "$root" "$seq" "$runid" "$head" "$n" "$pfile" "$tmo" "$py3" "$git" "$wrapper" "$@" >/dev/null 2>&1 &
+  } | {
+    exec 3<&0
+    setsid sh -c "$sup" fleet-gate-seq "$sdir" "$root" "$seq" "$runid" "$head" "$n" "$pfile" "$tmo" "$py3" "$git" "$wrapper" "$@" <&3 3<&- >/dev/null 2>&1 &
+  }
   i=0; while [ "$i" -lt "$n" ]; do eval "unset k$i"; i=$((i + 1)); done; unset kk
   echo "RUNNING $now $deadline"
   exit 0
@@ -250,6 +271,7 @@ export type SequenceStartRefusal =
   | 'no-trusted-tools'
   | 'ptrace-scope'
   | 'state-root-unwritable'
+  | 'worktree-missing'
   | 'sequence-exists-other-run';
 
 export type SequenceStartResult =
@@ -397,7 +419,7 @@ export function sequenceStartArgs(
 export type ParsedSequenceStart =
   | { readonly kind: 'RUNNING'; readonly startedAtMs: number; readonly deadlineMs: number }
   | { readonly kind: 'ENDED'; readonly startedAtMs: number; readonly deadlineMs: number }
-  | { readonly kind: 'NOTOOLS' | 'NOPTRACE' | 'ROOT' | 'EXISTS' | 'KEYS' | 'ERROR' };
+  | { readonly kind: 'NOTOOLS' | 'NOPTRACE' | 'ROOT' | 'EXISTS' | 'KEYS' | 'WORKTREE' | 'ERROR' };
 
 export function parseSequenceStartLine(stdout: string): ParsedSequenceStart | null {
   const line = stdout.trim();
@@ -409,7 +431,7 @@ export function parseSequenceStartLine(stdout: string): ParsedSequenceStart | nu
   if (ended !== null) {
     return { kind: 'ENDED', startedAtMs: Number(ended[1]) * 1000, deadlineMs: Number(ended[2]) * 1000 };
   }
-  if (line === 'NOTOOLS' || line === 'NOPTRACE' || line === 'ROOT' || line === 'EXISTS' || line === 'KEYS' || line === 'ERROR') {
+  if (line === 'NOTOOLS' || line === 'NOPTRACE' || line === 'ROOT' || line === 'EXISTS' || line === 'KEYS' || line === 'WORKTREE' || line === 'ERROR') {
     return { kind: line };
   }
   return null;
@@ -429,6 +451,8 @@ export function sequenceStartResult(parsed: ParsedSequenceStart | null): Sequenc
       return { ok: false, reason: 'ptrace-scope' };
     case 'ROOT':
       return { ok: false, reason: 'state-root-unwritable' };
+    case 'WORKTREE':
+      return { ok: false, reason: 'worktree-missing' };
     case 'EXISTS':
       return { ok: false, reason: 'sequence-exists-other-run' };
     case 'KEYS':

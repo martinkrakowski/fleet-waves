@@ -2,11 +2,11 @@
 // its own authenticated exit file; the supervisor advances only on its own wait status, ends on any non-zero status
 // and never reads stderr or an `exit` file. The start refuses with one typed word and starts nothing.
 
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { DetachedGateJobs, gateResultMacValid } from '../DetachedGateJobs.helper.js';
@@ -524,4 +524,92 @@ describe('GateSequence start', () => {
 
     expect(await jobs.startSequence(request([command(0, 'true')]))).toEqual({ ok: false, reason: 'sequence-invalid' });
   }, 20_000);
+
+  describe('against a stop of the worktree', () => {
+    const KILL_SCRIPT = readFileSync(resolve(import.meta.dirname, '../../../../../../bin/kill-worktree-tree'), 'utf8');
+    /** The real stop, with the argv `ProcessTreeTerminationAdapter` gives it. */
+    const stop = (): void => {
+      execFileSync('sh', ['-c', KILL_SCRIPT, 'kill-worktree-tree', worktree, '2']);
+    };
+    const cwdOf = (pid: number | string): string | null => {
+      try {
+        return readlinkSync(`/proc/${String(pid)}/cwd`);
+      } catch {
+        return null;
+      }
+    };
+    const inWorktree = (): string[] => readdirSync('/proc').filter((pid) => /^\d+$/.test(pid) && cwdOf(pid) === worktree);
+    const two = (): SequenceCommand[] => [command(0, `touch "${base}/ran"; sleep 20`), command(1, `touch "${base}/ran"`)];
+    /** Starts with a supervisor that takes a second before its first statement. */
+    const slowStart = (): Promise<unknown> => {
+      const inner = new LocalExecutor();
+      const run = (args: readonly string[], options?: object): Promise<unknown> =>
+        inner.run(args.map((arg, position) => (position === 11 ? 'sleep 1\n' + arg : arg)), options);
+      return new DetachedGateJobs({ run } as never, { root, ptraceScopeFile: ptrace }).startSequence(request(two()));
+    };
+    const until = async (check: () => boolean): Promise<void> => {
+      for (let i = 0; i < 100 && !check(); i += 1) await sleep(20);
+      expect(check()).toBe(true);
+    };
+
+    it('answers RUNNING only once the supervisor is in the worktree, so a stop right after it ends everything', async () => {
+      expect((await jobs.startSequence(request(two()))).ok).toBe(true);
+      const supervisor = Number(readFileSync(join(supervisorDir(), 'pid'), 'utf8'));
+      expect(cwdOf(supervisor)).toBe(worktree);
+      stop();
+      expect(cwdOf(supervisor)).toBeNull();
+      await sleep(500);
+      expect(existsSync(dirOf(1))).toBe(false);
+    }, 20_000);
+
+    it('is ended by a stop that comes before the supervisor has done anything', async () => {
+      const start = slowStart();
+      await until(() => existsSync(join(supervisorDir(), 'plan')) && inWorktree().length >= 3);
+      stop();
+      await start;
+      await sleep(1500);
+      expect(inWorktree()).toEqual([]);
+      expect(readdirSync(root)).toEqual([sequenceSupervisorRef(HASH)]);
+    }, 20_000);
+
+    it('runs no command when its start script was ended and the supervisor was not', async () => {
+      const start = slowStart();
+      const starter = (): string | undefined =>
+        inWorktree().find((pid) => readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.split(' ')[1] === String(process.pid));
+      await until(() => existsSync(join(supervisorDir(), 'plan')) && inWorktree().length >= 3);
+      process.kill(Number(starter()), 'SIGTERM');
+      await start;
+      expect(await waitEnded()).toMatch(/^refused \d+ 0$/);
+      expect(readdirSync(root)).toEqual([sequenceSupervisorRef(HASH)]);
+    }, 20_000);
+
+    it('runs no command while a stop of this worktree is in progress, and ignores a stop of another one', async () => {
+      const stopOf = (path: string, name = 'kill-worktree-tree'): ChildProcess => spawn('sh', ['-c', 'sleep 15; :', name, path, '5'], { cwd: base, detached: true });
+      const end = (child: ChildProcess): boolean => process.kill(-Number(child.pid), 'SIGKILL');
+      for (const name of ['kill-worktree-tree', '/opt/bin/kill-worktree-tree']) {
+        const same = stopOf(worktree, name);
+        try {
+          await jobs.startSequence(request(two()));
+          expect(await waitEnded(), name).toMatch(/^refused \d+ 0$/);
+          expect(readdirSync(root)).toEqual([sequenceSupervisorRef(HASH)]);
+        } finally {
+          end(same);
+        }
+        rmSync(root, { recursive: true });
+      }
+      const other = stopOf(worktree + '2');
+      try {
+        await jobs.startSequence(request([command(0, 'true'), command(1, 'true')]));
+        expect(await waitEnded()).toMatch(/^done \d+ 2$/);
+      } finally {
+        end(other);
+      }
+    }, 20_000);
+
+    it('starts nothing for a worktree that is gone', async () => {
+      const gone = join(base, 'gone');
+      expect(await jobs.startSequence(request(two(), { worktree: gone }))).toEqual({ ok: false, reason: 'worktree-missing' });
+      expect(existsSync(root)).toBe(false);
+    });
+  });
 });
