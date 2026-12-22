@@ -790,7 +790,7 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
       advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
     );
     expect(third).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1, debounced: 0 });
-    expect(h.calls).toEqual(['list', 'append', 'diagnose', 'append', 'attention', 'notify']);
+    expect(h.calls).toEqual(['list', 'append', 'diagnose', 'attention', 'append', 'notify']);
     expect(h.appended).toHaveLength(2);
     expect(h.attention).toHaveLength(1);
     expect(h.notified).toEqual([{ projectId: 'fleet-v2', invariantId: 'INV1', action: 'DA-resume', escalated: false }]);
@@ -802,14 +802,15 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
       verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] },
     });
     await h.useCase.diagnoseInvariantFailures(opening);
-    const callsAfterOpen = h.calls.length;
+    h.calls.length = 0;
     const rowsAfterOpen = h.appended.length;
     const noticesAfterOpen = h.notified.length;
 
     const repeat = await h.useCase.diagnoseInvariantFailures(opening);
 
     expect(repeat).toMatchObject({ outcome: 'completed', diagnosed: 0, debounced: 1 });
-    expect(h.calls).toHaveLength(callsAfterOpen);
+    // It only reads the findings log, to see whether the saved ask was reported.
+    expect(h.calls).toEqual(['list']);
     expect(h.appended).toHaveLength(rowsAfterOpen);
     expect(h.attention).toHaveLength(1);
     expect(h.notified).toHaveLength(noticesAfterOpen);
@@ -1360,6 +1361,133 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
     expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, advisoryStoreUnavailable: false });
     expect(h.calls).toEqual([]);
     expect(loads).toBe(inTime < 2 ? 0 : 1);
+  });
+
+  describe('an advisory that was asked about always ends with its attention item', () => {
+    const LATE = new Date(Date.parse(DEADLINE) + 500).toISOString();
+    const MINUTE = 60_000;
+
+    /** Passes over one store and one findings log, five minutes apart; a kill is a truncated log. */
+    function passes() {
+      const store = new AdvisoryStoreAdapter();
+      const log: DoctorFindingRecord[] = [];
+      let atMs = Date.parse(NOW);
+      return {
+        log,
+        async run(options: Omit<AdvisoryOptions, 'store' | 'list'> & { readonly verdict?: 'fail' | 'ok' } = {}) {
+          const nowIso = new Date(atMs).toISOString();
+          const h = advisoryHarness({
+            notifier: 'ok',
+            clock: () => nowIso,
+            ...options,
+            store,
+            list: async () => ({ outcome: 'listed', findings: [...log] }),
+          });
+          const out = await h.useCase.diagnoseInvariantFailures(
+            advisoryRequest([result('INV1', options.verdict ?? 'fail', ['stalled=5'], nowIso)], {
+              deadlineIso: new Date(atMs + 5 * MINUTE).toISOString(),
+              verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] },
+            }),
+          );
+          if (options.appendOutcome !== 'refused') log.push(...h.appended);
+          else log.push(...h.appended.filter((row) => row.reasonCode === 'diagnosis-pending'));
+          atMs += 5 * MINUTE;
+          return { h, out, items: h.attention.length, notices: h.notified.length, asks: h.calls.filter((call) => call === 'diagnose').length };
+        },
+      };
+    }
+    const QUIET = { items: 0, notices: 0, asks: 0 };
+
+    it.each(['the model uses up the deadline', 'the model throws after the deadline', 'the clock is unreadable once'] as const)(
+      'raises the item, closes the claim and sends one notice when %s',
+      async (ending) => {
+        const flow = passes();
+        let clock = NOW;
+        let unreadableReads = 0;
+        const first = await flow.run({
+          clock: () => {
+            if (unreadableReads > 0) {
+              unreadableReads -= 1;
+              return 'not a time';
+            }
+            return clock;
+          },
+          answer: async () => {
+            if (ending === 'the clock is unreadable once') unreadableReads = 1;
+            else clock = LATE;
+            if (ending === 'the model throws after the deadline') throw new Error('boom');
+            return { outcome: 'answered', answer: GOOD_ANSWER };
+          },
+        });
+        expect(first).toMatchObject({ items: 1, notices: 1, asks: 1 });
+        expect(first.h.attention[0]).toMatchObject({ kind: 'invariant-doctor-inv1' });
+        expect(flow.log).toHaveLength(2);
+        expect(await flow.run()).toMatchObject(QUIET);
+      },
+    );
+
+    it('keeps the diagnosis when raising the item uses up the deadline', async () => {
+      const flow = passes();
+      let clock = NOW;
+      const first = await flow.run({ clock: () => clock, onAttention: () => { clock = LATE; } });
+      expect(first.out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, diagnosed: 1, escalated: 0 });
+      expect(first.h.attention.map((item) => item.summary)).toEqual([expect.stringContaining('DA-resume')]);
+      expect(first.h.notified).toEqual([{ projectId: 'fleet-v2', invariantId: 'INV1', action: 'DA-resume', escalated: false }]);
+      expect(flow.log.map((row) => row.action)).toEqual(['none', 'DA-resume']);
+      expect(await flow.run()).toMatchObject(QUIET);
+    });
+
+    it('raises the item before it closes the claim, so a pass killed anywhere before the row is reported by the next one', async () => {
+      const flow = passes();
+      const first = await flow.run();
+      expect(first.h.calls.slice(first.h.calls.indexOf('diagnose'))).toEqual(['diagnose', 'attention', 'append', 'notify']);
+      // What a kill before the closing row leaves behind: the saved ask and its claim row.
+      flow.log.length = 1;
+      expect(flow.log[0]?.reasonCode).toBe('diagnosis-pending');
+
+      const next = await flow.run();
+      expect(next).toMatchObject({ items: 1, notices: 1, asks: 0 });
+      expect(next.out).toMatchObject({ outcome: 'completed', diagnosed: 0, debounced: 1, escalated: 1 });
+      expect(flow.log.at(-1)?.reasonCode).toBe('diagnosis-interrupted');
+      expect(await flow.run()).toMatchObject(QUIET);
+    });
+
+    it.each([
+      ['the item is refused', { attentionOutcome: 'refused' }],
+      ['the closing row is refused', { appendOutcome: 'refused' }],
+    ] as const)('sends no notice while %s, and exactly one afterwards', async (_label, fault) => {
+      const flow = passes();
+      await flow.run();
+      flow.log.length = 1;
+      for (let held = 0; held < 3; held += 1) {
+        const blocked = await flow.run(fault);
+        expect(blocked).toMatchObject({ items: 1, notices: 0, asks: 0 });
+        expect(blocked.out).toMatchObject({ exitCode: 1, escalated: 0 });
+        expect(flow.log).toHaveLength(1);
+      }
+      expect(await flow.run()).toMatchObject({ items: 1, notices: 1, asks: 0 });
+      expect(await flow.run()).toMatchObject(QUIET);
+    });
+
+    it('takes no claim of another time for the saved ask', async () => {
+      const flow = passes();
+      await flow.run();
+      flow.log.push({ ...(flow.log[0] as DoctorFindingRecord), recordedAtIso: new Date(Date.parse(NOW) + MINUTE).toISOString() });
+      expect(await flow.run()).toMatchObject(QUIET);
+      flow.log.splice(0, 2);
+      expect(await flow.run()).toMatchObject(QUIET);
+    });
+
+    it('says so when the findings log cannot be read while the ask is held back, and raises nothing', async () => {
+      const store = new AdvisoryStoreAdapter();
+      const opening = advisoryRequest([result('INV1', 'fail', ['stalled=5'])], {
+        verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] },
+      });
+      await advisoryHarness({ store }).useCase.diagnoseInvariantFailures(opening);
+      const h = advisoryHarness({ store, notifier: 'ok', list: { outcome: 'unreadable', reasonCode: 'x' } });
+      expect(await h.useCase.diagnoseInvariantFailures(opening)).toMatchObject({ debounced: 1, findingsLogUnavailable: true });
+      expect(h.attention).toHaveLength(0);
+    });
   });
 
   it('closes the claim row and raises the item without a notice when the ask cannot be saved', async () => {
