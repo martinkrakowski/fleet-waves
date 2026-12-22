@@ -18,7 +18,6 @@ import {
   composeExecutionHosts,
   findAttemptForReview,
   MAX_BRIEF_ATTEMPT_ID_LENGTH,
-  MAX_BRIEF_ATTEMPTS_READ,
 } from './composition/work-execution-hosts.js';
 import { composeEvidence } from './composition/evidence.js';
 import type { CoordinationRequestRecord } from '@fleet/operator-coordination';
@@ -2265,25 +2264,24 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     expect(lookup.log.listed).toBe(1);
   });
 
-  it('returns null, without throwing, for 4,097 attempts of which exactly one matches, and does not call findAttemptById', async () => {
+  it.each([4_095, 4_096, 4_097, 50_000])('finds the one match in a store of %i attempts, and still refuses a second one', async (size) => {
     const head = makeHeadH();
     const match = { ...makeAttempt('attempt-match', 'wo-match', head), briefDigest: BRIEF_DIGEST };
     const filler = { ...makeAttempt('attempt-filler', 'wo-filler', head), briefDigest: OTHER_DIGEST };
-    const listed = Array.from({ length: MAX_BRIEF_ATTEMPTS_READ + 1 }, () => filler);
-    listed[0] = match;
-    const lookup = briefLookup({
-      attempts: listed,
-      findThrows: true,
-      orders: new Map([['wo-match', orderFor('wo-match', BRIEF_PROJECT_ID)]]),
-    });
+    const locate = (matchesAt: readonly number[]) => {
+      const listed = new Array<AttemptRecord>(size).fill(filler);
+      for (const index of matchesAt) listed[index] = match;
+      const lookup = briefLookup({
+        attempts: listed,
+        findThrows: true,
+        orders: new Map([['wo-match', orderFor('wo-match', BRIEF_PROJECT_ID)]]),
+      });
+      return findAttemptForReview(attemptIdForBrief(BRIEF_PROJECT_ID, BRIEF_DIGEST), lookup.attempts, lookup.orders);
+    };
 
-    // Over the cap the list cannot prove uniqueness, so the result is null,
-    // the same as two matches: no throw, and no scan past the cap.
-    await expect(
-      findAttemptForReview(attemptIdForBrief(BRIEF_PROJECT_ID, BRIEF_DIGEST), lookup.attempts, lookup.orders),
-    ).resolves.toBeNull();
-    expect(lookup.log.listed).toBe(1);
-    expect(lookup.log.findIds).toEqual([]);
+    await expect(locate([0])).resolves.toBe(match);
+    await expect(locate([size - 1])).resolves.toBe(match);
+    await expect(locate([0, size - 1])).resolves.toBeNull();
   });
 
   it('returns the attempt findAttemptById records for an ordinary attempt id', async () => {

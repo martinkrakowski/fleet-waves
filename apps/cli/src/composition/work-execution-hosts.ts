@@ -130,13 +130,6 @@ export interface ComposeExecutionHostsInput {
  */
 export const MAX_BRIEF_ATTEMPT_ID_LENGTH = 'brief:'.length + 200 + 1 + 64;
 
-/**
- * A longer attempt list cannot prove a unique match, so the locator returns
- * null (the same result as two matches). The length is read once and the
- * scan never exceeds that count.
- */
-export const MAX_BRIEF_ATTEMPTS_READ = 4096;
-
 const BRIEF_ATTEMPT_PREFIX = 'brief:';
 const BRIEF_DIGEST_LENGTH = 64;
 
@@ -190,9 +183,8 @@ function classifyBriefAttemptId(attemptId: unknown): BriefAttemptIdClass {
  * project is `projectId`. Zero matches and several matches both return null.
  * Taking the first match is order-dependent and forbidden: two attempts of
  * one work order, or two work orders that share a brief digest, must not
- * pick one arbitrarily. A list longer than `MAX_BRIEF_ATTEMPTS_READ` cannot
- * prove uniqueness, so it returns null too. The length is read once and the
- * loop stops at that count. A repository failure is NOT "no attempt": a throw
+ * pick one arbitrarily. The whole store is scanned whatever its size: only an
+ * attempt with this digest costs a work order read. A repository failure is NOT "no attempt": a throw
  * while listing or reading a work order, or a list whose shape the locator
  * cannot read, propagates as the locator's failure, never as a null that
  * would read as "No attempt is recorded for ...". Only a successfully read
@@ -200,13 +192,12 @@ function classifyBriefAttemptId(attemptId: unknown): BriefAttemptIdClass {
  */
 /**
  * Read the attempt list and its length once, refusing a list whose shape the
- * locator cannot read. Over the cap the list cannot prove a unique match, so
- * the result is null (fail closed); a readable list comes back with the
- * length captured exactly once, so the scan never re-reads it.
+ * locator cannot read. The length is captured exactly once, so the scan never
+ * re-reads it.
  */
-async function readBoundedAttemptList(
+async function readAttemptList(
   attemptRepository: BriefAttemptStore,
-): Promise<{ readonly attempts: readonly unknown[]; readonly count: number } | null> {
+): Promise<{ readonly attempts: readonly unknown[]; readonly count: number }> {
   const listed = await attemptRepository.listAllAttempts();
   if (!Array.isArray(listed)) {
     throw new Error('The attempt repository returned a list that cannot be read');
@@ -214,9 +205,6 @@ async function readBoundedAttemptList(
   const count = listed.length;
   if (!Number.isSafeInteger(count) || count < 0) {
     throw new Error('The attempt repository returned a list whose length cannot be read');
-  }
-  if (count > MAX_BRIEF_ATTEMPTS_READ) {
-    return null;
   }
   return { attempts: listed, count };
 }
@@ -263,11 +251,7 @@ async function findUniqueBriefAttempt(
   attemptRepository: BriefAttemptStore,
   workOrderRepository: BriefWorkOrderStore,
 ): Promise<AttemptRecord | null> {
-  const bounded = await readBoundedAttemptList(attemptRepository);
-  if (bounded === null) {
-    return null;
-  }
-  const { attempts: listed, count } = bounded;
+  const { attempts: listed, count } = await readAttemptList(attemptRepository);
   let match: AttemptRecord | null = null;
   for (let index = 0; index < count; index += 1) {
     const attempt = listed[index];
