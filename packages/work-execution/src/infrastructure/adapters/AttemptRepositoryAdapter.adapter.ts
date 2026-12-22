@@ -31,7 +31,7 @@ import {
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
-import { noteStateRead } from './PassPhaseRecorder.adapter.js';
+import { noteStateRead, timeLockWait, timeStateWrite } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `attempts.json` (Q5a, D6). */
 export const ATTEMPT_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('attempts.json', {
@@ -311,7 +311,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     let before: ChangeSignal['before'] = null;
     let written: ChangeSignal['written'] = null;
 
-    await withFileLock(lockPath, async () => {
+    await timeLockWait('attempts', (acquired) => withFileLock(lockPath, async () => {
+      acquired();
       try {
         const stat = await fs.stat(target);
         before = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
@@ -324,14 +325,14 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
         guardExisting(existing);
       }
       records.set(record.id, normalizeRecord(record));
-      await writeJsonAtomically(target, [...records.values()]);
+      await timeStateWrite('attempts', () => writeJsonAtomically(target, [...records.values()]));
       try {
         const stat = await fs.stat(target);
         written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
       } catch {
         written = null;
       }
-    });
+    }));
 
     this.signal({
       kind: 'attempt',
