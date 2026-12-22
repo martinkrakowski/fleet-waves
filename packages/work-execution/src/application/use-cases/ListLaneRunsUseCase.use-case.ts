@@ -24,6 +24,7 @@ import type { ConductorPassTracePort } from '../ports/out/ConductorPassTracePort
 import { deriveConductorSchedule, deriveSessionStartMarks } from '../../domain/conductor-schedule.js';
 import type { ConductorPassTraceRead } from '../../domain/conductor-pass-trace.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { summariseLaneActivity } from '../../domain/lane-run-activity.js';
 import { readPlainRecordWithOptionalKeys } from '../../domain/plain-record-reads.js';
 import { journalsForRuns } from './run-journal-reads.js';
 
@@ -67,7 +68,7 @@ export class ListLaneRunsUseCase implements ListLaneRunsPort {
       throw new Error('Not implemented: ListLaneRunsUseCase');
     }
     try {
-      const snapshot = readPlainRecordWithOptionalKeys(request, ['nowIso'], []);
+      const snapshot = readPlainRecordWithOptionalKeys(request, ['nowIso'], ['activityLimits']);
       if (snapshot === null || typeof snapshot.nowIso !== 'string' || !isZonedIsoDateTime(snapshot.nowIso)) {
         return { outcome: 'rejected', reason: 'invalid-request' };
       }
@@ -122,6 +123,18 @@ export class ListLaneRunsUseCase implements ListLaneRunsPort {
       },
     );
 
-    return { outcome: 'listed', schedule, sessionStarts: marks, truncated };
+    if (request.activityLimits === undefined) {
+      return { outcome: 'listed', schedule, sessionStarts: marks, truncated };
+    }
+    const hostNameByAttempt = new Map(attempts.map((attempt) => [attempt.id, attempt.runner?.hostName ?? null]));
+    const hostNameByRunId = new Map<string, string>();
+    for (const run of runs) {
+      const hostName = hostNameByAttempt.get(run.attemptIds.at(-1) ?? '');
+      if (typeof hostName === 'string' && hostName.trim() !== '') {
+        hostNameByRunId.set(run.runId, hostName);
+      }
+    }
+    const activity = summariseLaneActivity({ schedule, hostNameByRunId, laneLimits: request.activityLimits });
+    return { outcome: 'listed', schedule, sessionStarts: marks, truncated, activity };
   }
 }
