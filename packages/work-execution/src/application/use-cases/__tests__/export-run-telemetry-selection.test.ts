@@ -584,6 +584,37 @@ describe('ExportRunTelemetryUseCase window boundaries (OT2c-1)', () => {
     expect(result.counts.attemptsSelected).toBe(1);
   });
 
+  it('reads the journal once for the whole window when the store offers a grouped read, and refuses when that read fails', async () => {
+    const { deps, fakes } = makeDeps();
+    for (const runId of [RUN_ID, RUN_ID_2]) {
+      fakes.runRepo.withRun(makeRun({ runId }));
+      fakes.journal.withEntries(runId, [conductEntry(runId, 5, 'running')]);
+    }
+    const request = makeRequest({ selection: { kind: 'window', sinceIso: time(1), untilIso: null } });
+    const perRun = await new ExportRunTelemetryUseCase(deps).execute(request);
+    let reads = 0;
+    const journal = {
+      listForRun: async () => {
+        throw new Error('example-per-run-read');
+      },
+      listForRuns: async (runIds: readonly string[]) => {
+        reads += 1;
+        return new Map(await Promise.all(runIds.map(async (id) => [id, await fakes.journal.listForRun(id)] as const)));
+      },
+    };
+    expect(await new ExportRunTelemetryUseCase({ ...deps, journal }).execute(request)).toEqual(perRun);
+    expect(perRun.counts.runsSelected).toBe(2);
+    expect(reads).toBe(1);
+
+    journal.listForRuns = async () => {
+      throw new Error('example-grouped-read');
+    };
+    expect(await new ExportRunTelemetryUseCase({ ...deps, journal }).execute(request)).toMatchObject({
+      outcome: 'refused',
+      reason: 'read-error',
+    });
+  });
+
   it('a run whose journal entries all lie outside the window is not selected', async () => {
     const { deps, fakes } = makeDeps();
     fakes.runRepo.withRun(makeRun());
