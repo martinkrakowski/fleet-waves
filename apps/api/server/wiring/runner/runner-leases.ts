@@ -150,8 +150,9 @@ function frameOf(lease: Live, frame: TrailingFrame): JobProtocolFrame {
  * | closed by a cancel       | cancelled                    | as its lease, if one is still live  | as its lease or its outcome |
  *
  * An epoch at or below the last granted one is `stale-epoch`. A superseded lease is told to stop with a `superseded`
- * cancel frame; until it does its posts are answered as before, but its outcome is not recorded, unless a cancel closes
- * the job while it is live: no later epoch can follow then, so the job's outcome is that lease's. Epochs and cancels are
+ * cancel frame. The later epoch is granted, to any runner, only once that frame was taken or the lease has expired. Up to
+ * that grant the older lease's posts are answered as before, but its outcome is not recorded, unless a cancel closes the
+ * job while it is live: no later epoch can follow then, so the job's outcome is that lease's. Epochs and cancels are
  * remembered for JOB_MEMORY_MS and never dropped earlier: a full memory refuses new jobs until entries age out. All of
  * it is lost with the process.
  */
@@ -227,7 +228,8 @@ export class LeaseStore {
   /**
    * Frames for an authenticated puller: pending renewal re-grants, pending cancels, then the oldest
    * queued lease this identity can serve (every scripted job verb must be in `verbs` when given).
-   * The token is minted here; a higher-epoch grant revokes the prior lease of the same job.
+   * The token is minted here; a higher-epoch grant revokes the prior lease of the same job,
+   * and waits until that lease's runner, which may be another one, took its cancel frame or the lease expired.
    */
   take(identity: RunnerTarget, verbs?: readonly string[]): JobProtocolFrame[] | null {
     this.sweep();
@@ -252,7 +254,7 @@ export class LeaseStore {
     }
     if (out.length === 0) {
       const index = this.queue.findIndex(
-        (entry) => sameIdentity(entry, identity) && (verbs === undefined || entry.spec.trailing.every((f) => f.type !== "job" || verbs.includes(f.verb))),
+        (entry) => sameIdentity(entry, identity) && !this.awaitsStop(entry) && (verbs === undefined || entry.spec.trailing.every((f) => f.type !== "job" || verbs.includes(f.verb))),
       );
       if (index === -1) {
         return null;
@@ -286,6 +288,11 @@ export class LeaseStore {
       }
     }
     return out.length === 0 ? null : out;
+  }
+
+  /** Whether an older lease of the entry's job is live and its runner has not taken the cancel frame yet; granting now would drop both. */
+  private awaitsStop({ spec }: Queued): boolean {
+    return this.live.get(spec.jobId)?.pending.some((frame) => frame.type === "cancel") ?? false;
   }
 
   /** Whether `token` is the job's current token (or its previous one within the rotation grace) and the lease has not expired. Constant-time either way. */
