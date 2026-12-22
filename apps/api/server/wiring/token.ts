@@ -22,13 +22,14 @@ export function readApiTokenFromFile(filePath: string): string | null {
     // Opened once, so that every check is about the bytes that are read. A link and a pipe do not open or do not pass.
     fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stats = fstatSync(fd);
-    if (!stats.isFile()) {
+    if (!stats.isFile() || stats.size > MAX_TOKEN_FILE_BYTES) {
       return null;
     }
     // Must have no group/other mode bits: (stats.mode & 0o077) === 0
     if ((stats.mode & 0o077) !== 0) {
       return null;
     }
+    // One byte more than allowed, so that a file that grew since then is noticed as well.
     const bytes = Buffer.alloc(MAX_TOKEN_FILE_BYTES + 1);
     const length = readSync(fd, bytes, 0, bytes.length, 0);
     if (length > MAX_TOKEN_FILE_BYTES) {

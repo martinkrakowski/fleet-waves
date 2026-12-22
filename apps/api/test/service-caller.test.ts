@@ -138,6 +138,13 @@ describe("a caller named by a service", () => {
     expect((await ask(SERVICE, CALLER)).status).toBe(401);
   });
 
+  it("never acts as the shared bearer, even when both have the same value", async () => {
+    setActiveApiToken(SERVICE);
+    expect(await ask(SERVICE)).toEqual(REFUSED);
+    expect(await ask(SERVICE, {}, "/v1/runs/halt", "POST")).toEqual(REFUSED);
+    expect((await ask(SERVICE, CALLER, "/v1/runs/halt", "POST")).status).toBe(403);
+  });
+
   it("reaches nothing outside /v1", async () => {
     expect((await ask(SHARED, {}, "/other")).status).toBe(200);
     expect((await ask(SERVICE, CALLER, "/other")).status).toBe(401);
