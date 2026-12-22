@@ -1424,7 +1424,7 @@ bounded_contexts:
       InspectOutstandingCoordinationPort: "List undecided proposals, unknown actions, undelivered observations and unacknowledged notices."
       AskOwnerQuestionPort: "Record a new open owner question at revision 1 with the injected clock; a one-way question must reference an existing action-decision or policy-proposal coordination request."
       AnswerOwnerQuestionPort: "Record the owner's answer on a two-way question at the current revision idempotently; a one-way question is answered only by a signed owner decision, and an answer grants nothing."
-      ExpireOwnerQuestionsPort: "Move open questions past their expiry to expired using the injected clock; expired questions stay blocking."
+      ExpireOwnerQuestionsPort: "Judge open two-way questions past their expiry by the injected clock: one without a default answer moves to expired and stays blocking, a harmless default is recorded as the answer, and any other stays open and is reported as overdue."
       AcknowledgeOwnerAnswerPort: "Record that the asker saw an answered or rejected question's answer, with the acknowledger from the request and the moment from the injected clock."
       ListOwnerQuestionsPort: "List owner questions, optionally narrowed by state and asked-at lower bound."
       ReadOwnerQuestionPort: "Read one owner question by id; known absence is reported, never invented."
