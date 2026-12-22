@@ -541,6 +541,15 @@ export interface ConductorPolicy {
   readonly waitAttentionHours?: number;
   /** Whether an ordered gate list runs on its host as one sequence, each command still with its own result; default false. */
   readonly gateSequence?: boolean;
+  /**
+   * Whether a review runs as a detached job that a later pass accepts from its receipt; default false.
+   * Remove the key before rolling back to a build that does not know it: an unknown key in this block
+   * resolves the whole block to the default policy, which is off. `release rollback` does not check this.
+   * Turning it on changes the conductor revision. Runs already started keep the revision recorded at their
+   * start; approved, unconsumed conductor grants of the old revision are then cancelled by the operator
+   * (`CancelPolicyGrantsUseCase`), and the next grant is issued under the new one.
+   */
+  readonly detachedReviews?: boolean;
   readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
@@ -691,6 +700,8 @@ export interface ResolvedConductorPolicy {
   readonly waitAttentionHours: number;
   /** Whether an ordered gate list runs on its host as one sequence (default false). */
   readonly gateSequence: boolean;
+  /** Whether a review runs as a detached job that a later pass accepts from its receipt (default false). */
+  readonly detachedReviews: boolean;
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
