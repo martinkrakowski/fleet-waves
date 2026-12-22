@@ -64,6 +64,21 @@ function positiveInteger(payload: Payload, key: string, flag: string): number | 
   return value;
 }
 
+const SIZE_KEYS: ReadonlySet<string> = new Set(['tier', 'model', 'ownedPaths', 'changedLines', 'brief', 'readTokens']);
+
+/** The number of owned paths: a comma-separated text, or a JSON array of texts. */
+function sizeOwnedFiles(payload: Payload): number {
+  if (!Object.hasOwn(payload, 'ownedPaths')) {
+    return 0;
+  }
+  const value = payload.ownedPaths;
+  const entries: readonly unknown[] = typeof value === 'string' ? value.split(',') : Array.isArray(value) ? value : [];
+  if (entries.length === 0 || entries.some((entry) => typeof entry !== 'string' || entry.trim() === '')) {
+    throw new CliUsageError('work-order size --owned-paths needs one or more paths, separated by commas');
+  }
+  return entries.length;
+}
+
 /** A given text flag must carry a value: a bare flag parses as `true`. */
 function sizeText(payload: Payload, key: string, flag: string): string | undefined {
   const value = payload[key];
@@ -149,14 +164,19 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
       });
     },
     size: async (p, rt) => {
+      for (const key of Object.keys(p)) {
+        if (!SIZE_KEYS.has(key)) {
+          throw new CliUsageError(`Unknown option for work-order size: ${key}.`);
+        }
+      }
       const tier = sizeTier(p);
-      const model = sizeText(p, 'model', '--model');
+      const model = sizeText(p, 'model', '--model')?.trim();
       const brief = sizeText(p, 'brief', '--brief');
       const changedLines = positiveInteger(p, 'changedLines', '--changed-lines');
       const readTokens = positiveInteger(p, 'readTokens', '--read-tokens');
       return rt.execution.recommendUnitSize.recommendUnitSize({
         tier,
-        ownedFiles: strArr(p, 'ownedPaths').length,
+        ownedFiles: sizeOwnedFiles(p),
         ...(model === undefined ? {} : { model }),
         ...(brief === undefined ? {} : { briefMarkdown: readBriefFile(brief) }),
         ...(changedLines === undefined ? {} : { changedLines }),
