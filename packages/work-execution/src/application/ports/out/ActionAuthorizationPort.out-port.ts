@@ -55,6 +55,12 @@ export interface ConsumeActionAuthorizationRequest {
    */
   readonly attemptId?: string;
   /**
+   * U6: the reviewed head a `post-status` was carried from across a verified
+   * base merge. The grant stays scoped to `expectedHeadSha`; the attempt is
+   * the one collected at this head. Refused on every other action kind.
+   */
+  readonly carriedFromHeadSha?: string;
+  /**
    * The release root the consumption names (CO14 follow-up); compared with the
    * root the grant was bound to at resolve time.
    */
