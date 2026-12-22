@@ -239,13 +239,10 @@ describe('decideParkedClaimRelease', () => {
   });
 
   it('refuses an invalid threshold and an invalid time with their own reasons', () => {
-    for (const thresholdMinutes of [0, -1, 525601, 1.5, '1440', null, {}, true]) {
+    for (const thresholdMinutes of [0, -1, 525601, 1.5, '1440', null, {}, true, NaN, Infinity, undefined]) {
       expectRefusal(validInput({ thresholdMinutes }), 'invalid-threshold');
     }
-    for (const thresholdMinutes of [NaN, Infinity, undefined]) {
-      expectRefusal(validInput({ thresholdMinutes }), 'malformed-input');
-    }
-    for (const nowIso of [null, 123, '2026-12-01', '2026-12-01T12:00:00', '2026-02-30T12:00:00.000Z']) {
+    for (const nowIso of [null, 123, '2026-12-01', '2026-12-01T12:00:00', '2026-02-30T12:00:00.000Z', undefined]) {
       expectRefusal(validInput({ nowIso }), 'invalid-now-iso');
     }
     expectRefusal(withoutKey(validInput(), 'nowIso'), 'invalid-now-iso');
@@ -356,10 +353,11 @@ describe('decideParkedClaimRelease', () => {
   it('refuses a missing or malformed run with its own reason', () => {
     expectRefusal(validInput({ run: null }), 'no-run');
     expectRefusal(withoutKey(validInput(), 'run'), 'no-run');
-    expectRefusal(validInput({ run: undefined }), 'malformed-input');
+    expectRefusal(validInput({ run: undefined }), 'no-run');
     expectRefusal(validInput({ run: 'run' }), 'malformed-input');
     expectRefusal(validInput({ run: [RUN_ID] }), 'malformed-input');
-    expectRefusal(validInput({ run: { runId: undefined, parked: {} } }), 'malformed-input');
+    expectRefusal(validInput({ run: { runId: undefined, parked: {} } }), 'no-run');
+    expectRefusal(validInput({ run: { runId: RUN_ID, parked: undefined } }), 'not-parked');
     for (const runId of [null, '', 'run-not-a-ulid', 42, 'run-' + ULID.slice(0, -1)]) {
       expectRefusal(validInput({ run: { runId, parked: {} } }), 'no-run');
     }

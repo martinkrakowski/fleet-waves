@@ -211,9 +211,45 @@ function decideFromSnapshot(record: Record<string, unknown>): ParkedClaimRelease
   return decideForRun(run, run['runId'], journalEntries, threshold, record['nowIso'] as string);
 }
 
+const VALUE_SNAPSHOT_REASONS: readonly string[] = [
+  'unsupported-type',
+  'non-finite-number',
+  'negative-zero',
+];
+
+/**
+ * `snapshotPlainData` refuses a field whose value is not plain data (such as
+ * `undefined`, a function, `NaN` or `Infinity`) before field validation. A
+ * leaf refusal at a named field's exact path belongs to that field's own
+ * refusal reason; every other snapshot refusal stays `malformed-input`.
+ */
+function fieldRefusalOf(
+  snapshot: Extract<ReturnType<typeof snapshotPlainData>, { ok: false }>,
+): ParkedClaimReleaseRefusalReason | null {
+  if (!VALUE_SNAPSHOT_REASONS.includes(snapshot.reason)) {
+    return null;
+  }
+  switch (snapshot.path) {
+    case 'thresholdMinutes':
+      return 'invalid-threshold';
+    case 'nowIso':
+      return 'invalid-now-iso';
+    case 'run':
+    case 'run.runId':
+      return 'no-run';
+    case 'run.parked':
+      return 'not-parked';
+    default:
+      return null;
+  }
+}
+
 export function decideParkedClaimRelease(input: unknown, isProxy: IsProxy): ParkedClaimReleaseDecision {
   const snap = snapshotPlainData(input, isProxy, SNAPSHOT_LIMITS);
-  if (!snap.ok || !isRecord(snap.value) || hasPollutingKey(snap.value, 0)) {
+  if (!snap.ok) {
+    return refuse(fieldRefusalOf(snap) ?? 'malformed-input');
+  }
+  if (!isRecord(snap.value) || hasPollutingKey(snap.value, 0)) {
     return refuse('malformed-input');
   }
   return decideFromSnapshot(snap.value);
