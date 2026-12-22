@@ -526,6 +526,78 @@ describe('recordAttemptUsageBestEffort', () => {
   });
 });
 
+describe('what a recording asks for and answers', () => {
+  it('reads the usage of the attempt it was given, and dates the save', async () => {
+    const usage = usagePort(async () => ({ outcome: 'read', usage: meteredUsage() }));
+    const repo = attemptRepo(attempt());
+    await recordAttemptUsageBestEffort({ attempt: attempt(), nowIso: NOW_ISO, attemptRepo: repo, deps: { usage: usage.port } });
+    expect(usage.calls).toEqual([attempt()]);
+    expect(repo.attempts.get('attempt-1')?.updatedAtIso).toBe(NOW_ISO);
+  });
+
+  it('returns an attempt without a session as it is, and reads nothing', async () => {
+    const usage = usagePort(async () => ({ outcome: 'read', usage: meteredUsage() }));
+    const sessionless = attempt({ sessionId: null });
+    const result = await recordAttemptUsageBestEffort({ attempt: sessionless, nowIso: NOW_ISO, attemptRepo: attemptRepo(sessionless), deps: { usage: usage.port } });
+    expect(result).toEqual({ attempt: sessionless, gap: undefined });
+    expect(usage.calls).toEqual([]);
+  });
+
+  it('names no spend gap where no ledger is wired', async () => {
+    const result = await recordAttemptUsageBestEffort({
+      attempt: attempt(),
+      nowIso: NOW_ISO,
+      attemptRepo: attemptRepo(attempt()),
+      deps: { usage: measuringUsage(), isProxy: types.isProxy },
+    });
+    expect(result.gap).toBeUndefined();
+  });
+
+  it('writes no usage row when the attempt cannot make one', async () => {
+    const usageLog = new UsageLogFake();
+    const unnamed = attempt({ workOrderId: '' });
+    await recordAttemptUsageBestEffort({ attempt: unnamed, nowIso: NOW_ISO, attemptRepo: attemptRepo(unnamed), deps: { usage: measuringUsage(), usageLog } });
+    expect(usageLog.rows).toEqual([]);
+  });
+
+  it('counts no spend for an attempt that is gone after a revision conflict', async () => {
+    const spendLedger = new SpendLedgerFake();
+    const result = await recordAttemptUsageBestEffort({
+      attempt: attempt(),
+      nowIso: NOW_ISO,
+      attemptRepo: {
+        ...attemptRepo(attempt()),
+        saveAttempt: async () => { throw new AttemptRevisionConflictError('attempt-1', 1, 1); },
+        findAttemptById: async () => null,
+      },
+      deps: { usage: measuringUsage(), spendLedger, isProxy: types.isProxy },
+    });
+    expect(result.gap).toBe('usage not saved on the attempt record');
+    expect(spendLedger.rows).toEqual([]);
+  });
+
+  it('after a conflict writes no revision onto a fresh record that already holds the later measurement', async () => {
+    const later = meteredUsage({ costUsd: 0.5, readAtIso: '2026-12-20T10:01:00.000Z' });
+    const fresh = attempt({ revision: 4, usage: later });
+    const repo = revisionCheckingRepo(fresh);
+    const result = await recordAttemptUsageBestEffort({ attempt: attempt({ revision: 3 }), nowIso: NOW_ISO, attemptRepo: repo, deps: { usage: measuringUsage() } });
+    expect(result).toEqual({ attempt: fresh, gap: undefined });
+    expect(repo.attempts.get('attempt-1')).toEqual(fresh);
+  });
+
+  it('gives up at once when the store fails for another reason than a newer revision', async () => {
+    let saves = 0;
+    const result = await recordAttemptUsageBestEffort({
+      attempt: attempt(),
+      nowIso: NOW_ISO,
+      attemptRepo: { ...attemptRepo(attempt()), saveAttempt: async () => { saves += 1; throw new Error('disk full'); } },
+      deps: { usage: measuringUsage() },
+    });
+    expect(saves).toBe(1);
+    expect(result.gap).toBe('usage not saved on the attempt record');
+  });
+});
+
 describe('terminal attempt usage recording', () => {
   it('records both rows for a stopped attempt without changing its outcome', async () => {
     const repo = attemptRepo(attempt({ state: 'running' }));
@@ -636,6 +708,26 @@ describe('terminal attempt usage recording', () => {
     expect(actionJournal.entries.at(-1)?.detail).toBe(
       'Session terminated and termination receipt recorded; usage not saved on the attempt record',
     );
+  });
+
+  it('leaves the usage of a record alone that was collected while it was being stopped', async () => {
+    const repo = revisionCheckingRepo(attempt({ state: 'running' }));
+    const usage = usagePort(async () => ({ outcome: 'read', usage: meteredUsage() }));
+    const collected = attempt({ state: 'ended', outcome: 'done', completionReceipt: receipt() });
+    const result = await new StopAttemptUseCase({
+      attemptRepo: repo,
+      journal: journal(),
+      runner: {
+        async stopSession() {
+          repo.attempts.set('attempt-1', { ...collected, revision: 7 });
+          return { outcome: 'terminated' as const, receipt: receipt() };
+        },
+      } as unknown as ExecutionRunnerPort,
+      usage: usage.port,
+    }).stopAttempt({ attemptId: 'attempt-1', nowIso: NOW_ISO });
+    expect(result.outcome).toBe('terminated');
+    expect(usage.calls).toEqual([]);
+    expect(repo.attempts.get('attempt-1')).toEqual({ ...collected, revision: 7 });
   });
 
   it('releases capacity and ends the process tree before the usage read of a stop', async () => {

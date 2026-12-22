@@ -460,6 +460,7 @@ describe('ConductorPassOutcomeStore (F281c1)', () => {
     expect(() => new ConductorPassOutcomeStore({ stateDir: '/tmp', fileName: 'attempts.json' })).toThrow();
     expect(() => new ConductorPassOutcomeStore({ stateDir: '/tmp', fileName: 'orchestrator-requests.json' })).toThrow();
     expect(() => new ConductorPassOutcomeStore({ stateDir: '/tmp', fileName: 'conductor-pass-metrics.prom' })).toThrow();
+    expect(() => new ConductorPassOutcomeStore({ stateDir: '/tmp', fileName: 'credit-floor-unusable.json' })).toThrow();
     expect(() => new ConductorPassOutcomeStore({ stateDir: '/tmp', fileName: 'custom-outcomes.json' })).not.toThrow();
   });
 
