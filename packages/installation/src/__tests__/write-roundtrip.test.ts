@@ -250,6 +250,7 @@ const fullV2File = {
       maxSeatParks: 3,
       waitAttentionHours: 24,
       gateSequence: true,
+      detachedReviews: true,
       orchestratorTick: {
         mode: 'shadow',
         actEnabled: false,

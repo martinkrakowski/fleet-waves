@@ -3931,6 +3931,9 @@ function parseConductorPolicy(
   const gateSequence = Object.hasOwn(value, 'gateSequence')
     ? readRequiredBoolean(value, 'gateSequence', 'policy.conductor.gateSequence', errors)
     : undefined;
+  const detachedReviews = Object.hasOwn(value, 'detachedReviews')
+    ? readRequiredBoolean(value, 'detachedReviews', 'policy.conductor.detachedReviews', errors)
+    : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
   const reviewFixRounds = parseConductorReviewFixRounds(value, errors);
@@ -3954,6 +3957,7 @@ function parseConductorPolicy(
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
     ...(gateSequence !== undefined ? { gateSequence } : {}),
+    ...(detachedReviews !== undefined ? { detachedReviews } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),
