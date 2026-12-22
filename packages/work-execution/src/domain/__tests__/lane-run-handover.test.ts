@@ -20,6 +20,7 @@ import {
   MAX_HANDOVER_BRIEF_BYTES,
   ARCHITECTURE_CONFIG_REVERT_REASON,
   isArchitectureConfigPath,
+  SUITES_LEFT_TO_GATE_NOTE,
 } from '../lane-run-handover.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../lane-run-handover.js';
 
@@ -1218,6 +1219,27 @@ describe('renderHandoverBrief output tails (GD2)', () => {
     }
     expect(utf8ByteLength(result.text)).toBeLessThanOrEqual(MAX_HANDOVER_BRIEF_BYTES);
     expect(result.text).toContain('========');
+  });
+});
+
+describe('renderHandoverBrief suites left to the gate', () => {
+  const base = { findings: [finding({ severity: 'major', summary: 'x' })], proofCommands: [['yarn', 'lint']], originalBrief: 'run yarn test' };
+
+  it('says that the full suites run at the gate, after the proof commands and before the original brief', () => {
+    const result = renderHandoverBrief(input({ ...base, suitesLeftToGate: true }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    const at = result.text.indexOf(SUITES_LEFT_TO_GATE_NOTE);
+    expect(at).toBeGreaterThan(result.text.indexOf('Proof commands (each must exit 0):'));
+    expect(at).toBeLessThan(result.text.indexOf(ORIGINAL_BRIEF_MARKER));
+    expect(originalBriefOf(result.text)).toBe('run yarn test');
+  });
+
+  it('renders the same text as before when no suite was left out', () => {
+    const without = renderHandoverBrief(input(base));
+    expect(renderHandoverBrief(input({ ...base, suitesLeftToGate: false }))).toEqual(without);
+    expect(without.ok && without.text.includes(SUITES_LEFT_TO_GATE_NOTE)).toBe(false);
   });
 });
 
