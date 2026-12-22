@@ -41,6 +41,7 @@ import {
   GatePredicateAdapter,
   GateReceiptReuseAdapter,
   HeldWorkOrderRepositoryAdapter,
+  DropHeldWorkOrderUseCase,
   ListHeldWorkOrdersUseCase,
   ProcessTreeTerminationAdapter,
   WorktreeExistenceAdapter,
@@ -120,7 +121,7 @@ import {
   type ProjectProbeRecordAdapter,
   type RunnerForAttemptAdapter,
   type RunnerSelectorAdapter,
-  type WorkOrderRepositoryAdapter,
+  WorkOrderRepositoryAdapter,
   type WorkspaceAdapter,
   type resolveInstallationForgeMode,
   type resolveRunnerCapabilityProfile,
@@ -873,6 +874,11 @@ export function composeExecution(input: ComposeExecutionInput) {
   // (in memory without a stateDir) and listed by `work-order held`.
   const heldWorkOrderRepository = new HeldWorkOrderRepositoryAdapter({ stateDir });
   const listHeldWorkOrders = new ListHeldWorkOrdersUseCase({ heldRepo: heldWorkOrderRepository });
+  const dropHeldWorkOrder = new DropHeldWorkOrderUseCase({
+    heldRepo: heldWorkOrderRepository,
+    // Read-only, so an unreadable work order file is refused and never moved aside by this command.
+    workOrderRepo: inMemory ? workOrderRepository : new WorkOrderRepositoryAdapter({ stateDir, readOnly: true }),
+  });
 
   // SR5a: the seat commit for `brief prepare --firstPassSeat auto`. The
   // ticket store and the observation store persist beside the other
@@ -961,6 +967,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     syncPlanDecisions,
     heldWorkOrderRepository,
     listHeldWorkOrders,
+    dropHeldWorkOrder,
     workOrderRepository,
     attemptRepository,
     worktreeExistence,
