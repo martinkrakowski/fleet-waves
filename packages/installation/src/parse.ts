@@ -6,6 +6,7 @@ import {
   SECRET_PATTERNS,
   containsSecretShape,
   isValidHostName,
+  parseIsoInstantMs,
 } from '@fleet/shared';
 
 import { AGY_SECURITY_TEXT_VERSION } from './agy-security.js';
@@ -1241,8 +1242,13 @@ function parseRunnerCapabilities(
 const ISO_TIMESTAMP_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 
+/**
+ * A zoned ISO-8601 timestamp of a real calendar date. `Date.parse` normalizes
+ * an impossible date (`2026-02-30` becomes `2026-03-02`), so the calendar
+ * date is checked as written: `parseIsoInstantMs` refuses it.
+ */
 function isIsoTimestamp(value: string): boolean {
-  return ISO_TIMESTAMP_PATTERN.test(value) && !Number.isNaN(Date.parse(value));
+  return ISO_TIMESTAMP_PATTERN.test(value) && parseIsoInstantMs(value) !== null;
 }
 
 function parseAgyAcknowledgement(

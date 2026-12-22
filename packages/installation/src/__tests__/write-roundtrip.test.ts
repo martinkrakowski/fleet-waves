@@ -1406,11 +1406,26 @@ describe('CAP-1K conductor unitFixCapActivatedAtIso', () => {
     ).toBe(false);
   });
 
+  it('round-trips a real leap day unchanged', () => {
+    const file = conductorWith('2024-02-29T00:00:00Z');
+    const parsed = parseV2(file);
+    expect(parsed.policy?.conductor?.unitFixCapActivatedAtIso).toBe(
+      '2024-02-29T00:00:00Z',
+    );
+    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
+    expect(block(written, ['policy', 'conductor']).unitFixCapActivatedAtIso).toBe(
+      '2024-02-29T00:00:00Z',
+    );
+  });
+
   it.each([
     ['a number', 1700000000],
     ['an empty string', ''],
     ['a time without a zone', '2026-12-01T00:00:00'],
     ['an impossible month', '2026-13-01T00:00:00Z'],
+    ['an impossible day', '2026-02-30T00:00:00Z'],
+    ['an impossible day with an offset', '2026-04-31T12:00:00+02:00'],
+    ['a leap day in a common year', '2026-02-29T00:00:00Z'],
   ])('refuses %s with the named error', (_label, value) => {
     expect(refusalErrors(conductorWith(value))).toStrictEqual([
       'policy.conductor.unitFixCapActivatedAtIso: must be a zoned ISO time',
