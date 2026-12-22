@@ -241,6 +241,7 @@ const fullV2File = {
       escalationCostCapUsd: 3,
       autoLandClasses: ['tier-1', 'tier-2'],
       ciFixRounds: 1,
+      slowSuites: 'ci',
       maxSeatParks: 3,
       waitAttentionHours: 24,
       orchestratorTick: {

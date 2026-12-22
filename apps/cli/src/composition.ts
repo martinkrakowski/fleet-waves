@@ -58,6 +58,7 @@ import {
   BriefKnowledgeAdapter,
   BuildFactPackUseCase,
   CiFailureDetailsAdapter,
+  CiSuiteResultsAdapter,
   CiStateAdapter,
   CloseWorkOrderUseCase,
   ChainRepositoryAdapter,
@@ -1755,7 +1756,21 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   });
   const laneRunStoresShared = stateDir === undefined || stateDir.trim().length === 0;
 
+  // The conducted run's own CI read and the slow suites' results share one reviewed gh subprocess and are bound in
+  // forge mode `github` only; unbound, neither ever answers with a pass.
+  const ciForgeRead =
+    forgeMode === 'github' && forgeGithubSection !== undefined
+      ? {
+          owner: forgeGithubSection.owner,
+          repo: forgeGithubSection.repo,
+          runGh:
+            options?.forgeGhRunner ??
+            ((ghArgs: readonly string[], ghTimeoutMs?: number) =>
+              runGhSubprocess(ghArgs, ghBinaryCandidates, undefined, ghTimeoutMs)),
+        }
+      : {};
   const { execution } = composeExecution({
+    ciSuites: new CiSuiteResultsAdapter(ciForgeRead),
     stateDir,
     options,
     ...(gateSettleMs !== undefined ? { gateSettleMs } : {}),
@@ -1824,18 +1839,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     installation: options?.installation,
     // CB41: the CI failure read shares the reviewed gh subprocess of the other forge reads and is bound in
     // forge mode `github` only; otherwise a CI failure after the review rounds are spent parks as before.
-    ciFailureDetails: new CiFailureDetailsAdapter(
-      forgeMode === 'github' && forgeGithubSection !== undefined
-        ? {
-            owner: forgeGithubSection.owner,
-            repo: forgeGithubSection.repo,
-            runGh:
-              options?.forgeGhRunner ??
-              ((ghArgs: readonly string[], ghTimeoutMs?: number) =>
-                runGhSubprocess(ghArgs, ghBinaryCandidates, undefined, ghTimeoutMs)),
-          }
-        : {},
-    ),
+    ciFailureDetails: new CiFailureDetailsAdapter(ciForgeRead),
     workOrderRepository,
     attemptRepository,
     forgeRead,
