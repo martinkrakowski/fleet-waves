@@ -9,7 +9,7 @@ import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import { computeMaterialSignature } from '../../../domain/advisory-condition.js';
-import { computeEvidenceDigest } from '../../../domain/invariant-doctor.js';
+import { PROBE_UNAVAILABLE_MARKER, computeEvidenceDigest } from '../../../domain/invariant-doctor.js';
 import type { AdvisoryStorePort } from '../../ports/out/AdvisoryStorePort.out-port.js';
 import type { DoctorAttentionBody, DoctorClearAttentionBody } from '../../ports/out/AttentionRecordPort.out-port.js';
 import type { DoctorDiagnosisPortResult } from '../../ports/out/DoctorDiagnosisPort.out-port.js';
@@ -1341,15 +1341,109 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
     expect(saveCalls).toBe(1);
   });
 
-  it('marks the advisory store unavailable when its load budget is exhausted', async () => {
+  it('says nothing about the advisory store when the budget is spent before it is asked', async () => {
     const h = advisoryHarness();
 
     const out = await h.useCase.diagnoseInvariantFailures(
       advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { deadlineIso: '2026-12-02T11:59:00.000Z' }),
     );
 
-    expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, advisoryStoreUnavailable: true });
+    expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, advisoryStoreUnavailable: false });
     expect(h.calls).toEqual([]);
+  });
+
+  describe('an advisory that was asked about always ends with its attention item', () => {
+    const LATE = new Date(Date.parse(DEADLINE) + 500).toISOString();
+    const opening = advisoryRequest([result('INV1', 'fail', ['stalled=5'])], {
+      verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] },
+    });
+
+    it.each(['the model uses up the deadline', 'the model throws after the deadline', 'the clock is unreadable once'] as const)(
+      'raises the item and sends the notice once when %s',
+      async (ending) => {
+        const store = new AdvisoryStoreAdapter();
+        let clock = NOW;
+        let unreadableReads = 0;
+        const h = advisoryHarness({
+          store,
+          notifier: 'ok',
+          clock: () => {
+            if (unreadableReads > 0) {
+              unreadableReads -= 1;
+              return 'not a time';
+            }
+            return clock;
+          },
+          answer: async () => {
+            if (ending === 'the clock is unreadable once') unreadableReads = 1;
+            else clock = LATE;
+            if (ending === 'the model throws after the deadline') throw new Error('boom');
+            return { outcome: 'answered', answer: GOOD_ANSWER };
+          },
+        });
+
+        await h.useCase.diagnoseInvariantFailures(opening);
+        expect(h.attention).toHaveLength(1);
+        expect(h.attention[0]).toMatchObject({ kind: 'invariant-doctor-inv1' });
+        expect(h.notified).toHaveLength(1);
+
+        // The next pass is held back by the saved ask: it raises and sends nothing more.
+        clock = NOW;
+        await h.useCase.diagnoseInvariantFailures(opening);
+        expect(h.attention).toHaveLength(1);
+        expect(h.notified).toHaveLength(1);
+        expect(h.calls.filter((call) => call === 'diagnose')).toHaveLength(1);
+      },
+    );
+
+    it('raises the item with the diagnosis when the finding row uses up the deadline', async () => {
+      let clock = NOW;
+      const h = advisoryHarness({ notifier: 'ok', clock: () => clock });
+      const append = h.appended.push.bind(h.appended);
+      h.appended.push = (...rows) => {
+        if (rows[0]?.reasonCode !== 'diagnosis-pending') clock = LATE;
+        return append(...rows);
+      };
+
+      const out = await h.useCase.diagnoseInvariantFailures(opening);
+
+      expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, diagnosed: 1, escalated: 0 });
+      expect(h.attention).toHaveLength(1);
+      expect(h.attention[0]?.summary).toContain('DA-resume');
+      expect(h.notified).toEqual([{ projectId: 'fleet-v2', invariantId: 'INV1', action: 'DA-resume', escalated: false }]);
+    });
+  });
+
+  it('closes the claim row and raises the item without a notice when the ask cannot be saved', async () => {
+    const store: AdvisoryStorePort = {
+      load: async () => ({ outcome: 'loaded', records: [], revision: 0 }),
+      save: async () => ({ outcome: 'refused', reasonCode: 'read-only' }),
+    };
+    const h = advisoryHarness({ store, notifier: 'ok' });
+
+    const out = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
+    );
+
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, advisoryStoreUnavailable: true, escalated: 1 });
+    expect(h.appended.map((row) => row.reasonCode)).toEqual(['diagnosis-pending', 'advisory-store-unwritable']);
+    expect(h.attention).toHaveLength(1);
+    expect(h.notified).toHaveLength(0);
+    expect(h.calls).not.toContain('diagnose');
+  });
+
+  it('opens an advisory at once for a check that is blind, and waits for three failures otherwise', async () => {
+    const unknowns = { verdictHistoryByInvariant: { INV12: ['unknown', 'unknown', 'unknown'] } };
+    const blind = advisoryHarness({ notifier: 'ok' });
+    await blind.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV12', 'fail', [PROBE_UNAVAILABLE_MARKER, 'consecutiveUnknown=6'])], unknowns),
+    );
+    expect(blind.calls).toContain('diagnose');
+    expect(blind.attention).toHaveLength(1);
+
+    const seen = advisoryHarness({ notifier: 'ok' });
+    await seen.useCase.diagnoseInvariantFailures(advisoryRequest([result('INV12', 'fail', ['x=1'])], unknowns));
+    expect(seen.calls).not.toContain('diagnose');
   });
 
   it('takes the existing flow unchanged when no advisoryStore is configured', async () => {
