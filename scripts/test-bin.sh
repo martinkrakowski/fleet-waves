@@ -144,6 +144,11 @@ if printf '%s\n' "$files" | grep -q '[[:blank:]]'; then
   echo "test-bin: a test file name contains whitespace" >&2
   exit 1
 fi
+# The lists below are expanded unquoted, so a pattern character would name other files.
+if printf '%s\n' "$files" | grep -q '[][*?\\]'; then
+  echo "test-bin: a test file name contains a shell pattern character" >&2
+  exit 1
+fi
 if [ "$sharded" = 1 ]; then
   files=$(printf '%s\n' "$files" | LC_ALL=C sort)
 fi
@@ -333,7 +338,7 @@ $t "*) alone="$alone $t" ;;
       *) together="$together $t" ;;
     esac
   done
-  # Unquoted on purpose: the names hold no blanks (checked above).
+  # Unquoted on purpose: the names hold no blank and no pattern character (checked above).
   run_pool "$jobs" $together
   run_pool 1 $alone
 
@@ -349,8 +354,11 @@ $t "*) alone="$alone $t" ;;
         cat "$work/${t##*/}.out"
         continue
         ;;
-      '' | *[!0-9]*) status=1 ;;
-      *) ;;
+      [1-9] | [1-9][0-9] | 1[0-9][0-9] | 2[0-4][0-9] | 25[0-5]) ;;
+      *) # not an exit code: no result
+        status=1
+        rm -f "$work/${t##*/}.status"
+        ;;
     esac
     failed="$failed $t"
     [ "$code" -ne 0 ] || code=$status

@@ -96,6 +96,32 @@ X
 run 2
 check 'files that no worker reached are failures too' '[ "$rc" = 1 ] && [ "$(grep -c "no result was recorded" "$T/o")" = 4 ]'
 
+# --- a recorded status that is no exit code (0 to 255) is a missing result, never a pass
+for v in 256 512 00 007 -1 0x 99999999999999999999; do
+  fresh
+  fake a <<X
+echo '$v' > "\$(echo "\$TMPDIR"/test-bin.*)/a.test.sh.status"; kill -KILL "\$PPID"
+X
+  echo : | fake b
+  run 2
+  check "a recorded status of '$v' is a failure with exit 1" '[ "$rc" = 1 ] && grep -qx "test-bin: FAILED tests/a.test.sh (no result was recorded)" "$T/o"'
+done
+fresh
+echo 'exit 255' | fake a
+run 2
+check 'exit code 255 is passed on' '[ "$rc" = 255 ]'
+
+# --- a file name with a shell pattern character is refused before anything runs
+for n in 'a*' 'a?' 'a[b]' 'a\b'; do
+  fresh
+  echo 'echo ab >> "$T/log"' | fake ab
+  echo 'echo odd >> "$T/log"' | fake "$n"
+  for j in - 2; do
+    run "$j"
+    check "jobs '$j': the file name '$n' is refused with exit 1, nothing runs" '[ "$rc" = 1 ] && grep -q "shell pattern character" "$T/e" && [ ! -s "$T/log" ]'
+  done
+done
+
 # --- files really overlap, never more than the limit, and the longest starts first
 fresh
 for n in a b; do
@@ -115,7 +141,7 @@ for n in a b c d e gate-slot s1-replay; do
   fake "$n" <<X
 : > "\$T/mark/$n"
 sleep 0.3
-ls "\$T/mark" | tr '\n' ' ' >> "\$T/log"; echo >> "\$T/log"
+echo \$(ls "\$T/mark") >> "\$T/log" # one write, so lines never mix
 sleep 0.3
 rm "\$T/mark/$n"
 X
