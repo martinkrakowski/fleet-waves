@@ -1,0 +1,125 @@
+# Runbook: starting lanes through a pull runner
+
+*Date: 2026-12-22 · Status: operator runbook for this checkout. Off by default. No live run has been made yet.*
+
+This is not the cutover of the merge train; that one is in `cutover.md`.
+
+## What changes and what stays on ssh
+
+Only the start of a lane moves. The conductor hands the start to the API as a job, and the agent on the lane host
+(`fleet-hostd --pull`) takes it and starts the session there. Everything else stays as it is: stop, inspect, abort and list of
+sessions, worktrees, gates, artifacts, agy lanes and reviews. The ssh access of the conductor is still needed.
+
+## The switch
+
+`dispatchMode` on the host's entry in the runner registry (the JSON file `FLEET_SHADOW_PULL_RUNNERS` names):
+
+| Value | A lane start |
+|---|---|
+| `ssh`, or no field | goes over ssh, and the runner sees nothing |
+| `shadow` | goes over ssh; afterwards a copy of the job is sent to the runner, which checks it and starts nothing |
+| `pull` | goes to the runner |
+
+The value is read at every start, so a change needs no restart, if the host had an entry when the driver started. A registry that
+cannot be read counts as `ssh`, and so does an entry with an unknown field or value, because such a file is refused as a whole.
+Change it on a copy and move the copy into place:
+
+```sh
+cp <registry> <registry>.new && "$EDITOR" <registry>.new
+python3 -m json.tool <registry>.new >/dev/null && chmod 600 <registry>.new && mv <registry>.new <registry>
+```
+
+## Settings
+
+| Process | Setting | Meaning |
+|---|---|---|
+| Conductor | `FLEET_SHADOW_PULL_RUNNERS` | absolute path of the runner registry; unset keeps every start on ssh |
+| Conductor | `FLEET_API_URL` | base URL of the API |
+| Conductor | `FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE`, `FLEET_SHADOW_PULL_READ_TOKEN_FILE` | absolute 0600 files, no link in the path |
+| API | `FLEET_STATE_DIR` | must be the conductor's: a submitted job is compared with the attempt recorded there |
+| API | `FLEET_RUNNER_DIGEST_FILE` | digests of the runners' credentials |
+| API | `FLEET_RUNNER_CLIENT_DIGEST_FILE` | digests of the conductor's two tokens, scopes `operate` and `read` |
+| API | `runner-registry` in its state directory, 0600 | one `<repository> <runnerId> <hostScope>` per line, one space between fields |
+| Agent | `FLEET_PULL_SHADOW=1` | answers shadow jobs; starts nothing |
+| Agent | `laneLauncher` in its config file | lets the agent start lanes |
+
+In `runner-registry`, `hostScope` must be the installation's name of the host, because the API picks the line by the host recorded
+on the attempt. A repository served on two hosts has two lines. A repository known under two URLs needs a line for each.
+
+`laneLauncher` has these fields and no others: `runnerScript` and `authFile` (absolute paths outside every worktree root; `authFile`
+is optional), `runnerScriptSha256`, `remotePort` (the session server's port on that host) and `allowedModels` (exact names). A new
+version of the script needs a new hash here, or every start is refused with `lane-runner-script-unverified`.
+
+Run the agent as a service that ends only its main process when it stops (for systemd, `KillMode=process`). Otherwise a restart of
+the agent also ends the clients of lanes it started.
+
+## Before `shadow`
+
+1. The API answers on the runner's route: `POST <api>/runner/v1/leases` without a credential is 401. A 404 means that
+   `FLEET_RUNNER_DIGEST_FILE` is not set.
+2. `fleet-v2 runners list` shows the runner with a recent pull, and `fleet-v2 runners doctor` exits 0 (its credential line stays
+   unknown, because the command does not contact the host). Both read the registry file `FLEET_RUNNER_REGISTRY_PATH` names; set it
+   to the same file.
+3. The agent has `FLEET_PULL_SHADOW=1` and no `laneLauncher`.
+
+## Reading the shadow
+
+```sh
+FLEET_RUNNER_REGISTRY_PATH=<registry> fleet-v2 --state-dir <state dir> runners shadow
+```
+
+It prints one line per registered runner. `healthy` counts the passes in a row, newest first, in which every shadow job was checked
+by the runner and answered; `ended-by` says what stopped the count; `skipped` counts the starts that were not offered, by reason.
+
+- `enough`: 20 healthy passes, each with at least one job. The command exits 0 only when every registered runner has this.
+- `not-enough`: wait, or look at `ended-by`.
+- `alarm`: a shadow job says that it started something. Set the host to `ssh` and stop the agent before looking further.
+
+## Before `pull`
+
+1. `runners shadow` says `enough` for the runner.
+2. The agent's user can read the session server's credential file and write to the worktrees.
+3. `laneLauncher` is in the agent's config and the agent was restarted. The shadow stays healthy: an agent with a launcher still
+   starts nothing for a shadow job.
+
+Then set the host's entry to `pull` and let one lane start.
+
+## Reading a pull start
+
+Each start has a record in `<state dir>/pull-starts/`, named after the job, `<attempt id>.p<dispatch number>`. The `.json` file is
+written before the job is submitted, the `.outcome.json` file when the wait is over.
+
+| Outcome | Meaning | What to do |
+|---|---|---|
+| `started` | the session runs; its id is in the record | nothing |
+| `refused` | the host refused this start and started nothing | read the reason, correct the setting |
+| `blocked` | a session already runs in the worktree | the attempt keeps its reservation; reconcile or a stop settles it |
+| `runner-unavailable` | nothing was started, because of the runner, the API or the provider | read the reason |
+| `unknown` | the start may have happened | nothing by hand at first: the attempt keeps its reservation until reconcile has looked at the worktree |
+
+A start goes over ssh instead only before its record is written: the runner is not healthy, the brief is outside the worktree, the
+time limit is over 24 hours, the repository is not known, or the record cannot be written. After the record is written, the same
+start is never tried over ssh. The driver prints each new reason once, on stderr, as `{"shadowPull":"<code>"}`.
+
+The conductor waits 60 seconds for a start and then sends one cancel. A cancel ends a job that has not started. It never stops a lane
+that runs: use the usual stop for that.
+
+If an attempt stays `unknown` after reconcile, follow `reconcile-an-attempt.md`. This can happen when the host lost power
+between its own record of the start and the start itself.
+
+## Going back
+
+1. Set `dispatchMode` to `ssh`. The next start goes over ssh, without a restart.
+2. Leave a start that is on its way alone. It ends by itself in about a minute, and reconcile settles an `unknown` one.
+3. To take the agent out completely, remove `laneLauncher` and restart it, or stop it. Running lanes are not affected.
+4. Before an older conductor build is installed, remove every `dispatchMode` field. An older build refuses a registry with a field
+   it does not know.
+
+Stop using `pull` at once when a worktree ever has two sessions, or when an `unknown` start is not settled by reconcile.
+
+## Never
+
+- Never delete a file in `pull-starts/`, or in `fleet-lane-starts/` in the clone's git directory, to repeat a start. They are what
+  keeps one start from happening twice.
+- Never start a lane by hand for an attempt whose start is `unknown`.
+- Never put a token on a command line, in a repository file or in the registry.
