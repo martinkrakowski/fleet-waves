@@ -126,7 +126,7 @@ const STATE_FILE = 'assessments.json';
 function copyReviewReceipt(receipt: ReviewReceiptRecord): ReviewReceiptRecord {
   const declared = dropUnknownReceiptKeys(receipt);
   const { diagnostics: rawDiagnostics, ...rest } = declared;
-  const diagnostics = receipt.result === 'unknown' ? readReviewDiagnostics(rawDiagnostics) : null;
+  const diagnostics = declared.result === 'unknown' ? readReviewDiagnostics(rawDiagnostics) : null;
   return {
     // Kept diagnostics stay at their place among the keys: a receipt as `ReviewReceipt` stores it is written back unchanged.
     ...(diagnostics === null ? rest : { ...declared, diagnostics }),
