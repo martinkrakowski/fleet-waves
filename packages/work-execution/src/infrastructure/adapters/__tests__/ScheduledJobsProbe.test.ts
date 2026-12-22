@@ -58,7 +58,7 @@ describe('readScheduledJobs', () => {
     readScheduledJobs({ listPath, stateDir, local: executor('local'), remote: executor, nowIso: () => new Date(NOW + minutes * 60_000).toISOString() }, 10_000);
 
   it('reads both hosts with read-only commands and finds nothing when all is well', async () => {
-    expect(await read()).toEqual({ settling: 0, jobs: 2, hostsUnread: 0, hostsNotChecked: 0, findingCount: 0, findings: [] });
+    expect(await read()).toEqual({ settling: 0, jobs: 2, hostsUnread: 0, hostsNotChecked: [], findingCount: 0, findings: [] });
     expect(new Set(calls.map((argv) => argv[1]))).toEqual(new Set(['systemctl', 'journalctl']));
     expect(calls.filter((argv) => argv[1] === 'systemctl').every((argv) => argv.includes('show') || argv.includes('list-units'))).toBe(true);
     expect(calls.find((argv) => argv[0] === 'b.example')).not.toContain('--user');

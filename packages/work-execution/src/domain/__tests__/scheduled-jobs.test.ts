@@ -126,7 +126,7 @@ describe("judgeScheduledJobs", () => {
     const list = listOf([TIMER, { host: "host-b", unit: "fleet-one.timer", expected: "off" }], [HOST, { name: "host-b", reach: null }]);
     const now = reading({ "fleet-one.timer": off });
     const last = judgeAll(list, [[0, now], [15, now], [20, null]]);
-    expect(last).toMatchObject({ findings: ["listed-on-but-off host-a/fleet-one.timer"], hostsUnread: 1, hostsNotChecked: 1 });
+    expect(last).toMatchObject({ findings: ["listed-on-but-off host-a/fleet-one.timer"], hostsUnread: 1, hostsNotChecked: ["host-b"] });
   });
 
   it("forgets a finding that went away, so that its return is new", () => {

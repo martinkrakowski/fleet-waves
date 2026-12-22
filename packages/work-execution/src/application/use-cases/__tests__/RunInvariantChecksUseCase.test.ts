@@ -35,7 +35,7 @@ function healthySnapshot(): Record<string, unknown> {
     premergePendingRuns: [],
     parkedRuns: [],
     defaultBranchCi: { baseBranch: 'main', headSha: '0123456789abcdef0123456789abcdef01234567', state: 'green' },
-    scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: 0, settling: 0, findingCount: 0, findings: [] },
+    scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
   };
 }
 

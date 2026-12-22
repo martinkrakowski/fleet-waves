@@ -80,7 +80,7 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV15: 'Checks the Tier 2 runs waiting on the pre-merge review; fails when one has waited longer than the configured minutes, usually a pre-merge seat that never answered or a receipt that was never read.',
   INV16: 'Checks the parked runs; fails when more runs than the configured maximum have been parked longer than the configured minutes, usually runs left parked with no one rescuing them.',
   INV17: 'Checks the base branch head commit against its required checks on the forge; fails when a required check is red, usually a broken commit on the default branch, and is unknown when the forge cannot answer.',
-  INV23: 'Checks the scheduled jobs of the hosts against the list the operator keeps; fails when a job keeps failing, only skips, is on or off against the list, runs without being listed or needs a job that is off, and is unknown when the list or a host cannot be read.',
+  INV23: 'Checks the scheduled jobs of the hosts against the list the operator keeps; fails when a job keeps failing, only skips, is on or off against the list, runs without being listed or needs a job that is off, and is unknown when the list cannot be read or a listed host was not checked.',
 });
 
 /** What a failure of each check may be answered with. Anything else becomes an escalation. */

@@ -1104,7 +1104,8 @@ async function runDoctor(
   try {
     // A check blind for N runs in a row is a failure of kind `probe-unavailable` for the doctor (suggest-only).
     // A failing INV23 raises its own item per finding (`raiseJobItems`), which a diagnosis would only repeat.
-    const diagnosable = (results ?? []).filter((r) => r.id !== 'INV23' || r.verdict !== 'fail');
+    // One that is unknown although every reachable host answered only has hosts the list marks as unreachable: no fault to diagnose.
+    const diagnosable = (results ?? []).filter((r) => r.id !== 'INV23' || (r.verdict !== 'fail' && !r.evidence.includes('hostsUnread=0')));
     const doctorResults = withBlindFailures(diagnosable, blind);
     const failed = doctorResults.some((r) => r.verdict === 'fail');
     if (!failed) return { status: 'skipped', reason: 'no-failed-check' };

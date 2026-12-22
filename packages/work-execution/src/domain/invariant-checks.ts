@@ -222,7 +222,7 @@ export interface InvariantSnapshot {
   readonly scheduledJobs: InvariantProbe<{
     readonly jobs: number;
     readonly hostsUnread: number;
-    readonly hostsNotChecked: number;
+    readonly hostsNotChecked: readonly string[];
     readonly settling: number;
     readonly findingCount: number;
     readonly findings: readonly string[];
@@ -851,7 +851,7 @@ function inv17(p: unknown): Outcome {
 
 const SCHEDULED_JOBS_EVIDENCE_FINDINGS = 4;
 
-/** INV23: any settled finding fails; with none, a host that could not be read is unknown and never ok. */
+/** INV23: any settled finding fails; with none, a listed host that was not read, by design or not, is unknown and never ok. */
 function inv23(p: unknown): Outcome {
   if (!isRec(p)) return MALFORMED;
   const jobs = own(p, "jobs");
@@ -860,16 +860,18 @@ function inv23(p: unknown): Outcome {
   const settling = own(p, "settling");
   const count = own(p, "findingCount");
   const findings = own(p, "findings");
-  if (![jobs, hostsUnread, hostsNotChecked, settling, count].every(isNonNegInt) || !Array.isArray(findings)) return MALFORMED;
+  if (![jobs, hostsUnread, settling, count].every(isNonNegInt) || !Array.isArray(findings) || !Array.isArray(hostsNotChecked)) return MALFORMED;
+  if (!hostsNotChecked.every((entry) => typeof entry === "string")) return MALFORMED;
   if (!findings.every((entry) => typeof entry === "string") || findings.length > (count as number)) return MALFORMED;
   if (jobs === 0 || (count !== 0 && findings.length === 0)) return MALFORMED;
-  const verdict = hostsUnread === 0 ? "ok" : "unknown";
+  const verdict = hostsUnread === 0 && hostsNotChecked.length === 0 ? "ok" : "unknown";
   return {
     verdict: count === 0 ? verdict : "fail",
     evidence: [
       `findings=${String(count)}`,
       `jobs=${String(jobs)} settling=${String(settling)}`,
-      `hostsUnread=${String(hostsUnread)} hostsNotChecked=${String(hostsNotChecked)}`,
+      `hostsUnread=${String(hostsUnread)}`,
+      `hostsNotChecked=${hostsNotChecked.length} ${hostsNotChecked.join(" ")}`.trimEnd(),
       ...(findings as string[]).slice(0, SCHEDULED_JOBS_EVIDENCE_FINDINGS),
     ],
   };

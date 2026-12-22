@@ -1340,6 +1340,30 @@ describe('sentinel INV23 scheduled jobs', () => {
     }
   });
 
+  it('stays unknown for a host that is only listed, without asking the doctor about it; an unread host goes to the doctor', async () => {
+    const pass = async (evidence: readonly string[]) => {
+      const seen: DiagnoseInvariantFailureRequest[] = [];
+      const c = capture();
+      const row: InvariantResult = { id: 'INV23', verdict: 'unknown', evidence, observedAt: NOW };
+      const code = await sentinelCommand(['invariants', '--doctor'], c.io, {
+        now: () => NOW,
+        run: async () => ({ outcome: 'ok', exitCode: 1, results: [...results().filter((r) => r.id !== 'INV23'), row], blind: [{ id: 'INV23', consecutive: 9 }] }),
+        doctor: async (request) => {
+          seen.push(request);
+          return { outcome: 'refused', exitCode: 1, reasonCode: 'doctor-busy' };
+        },
+        env: {},
+        stateDir: dir,
+      });
+      return { code, text: c.out.join(''), asked: seen.length };
+    };
+    const listed = await pass(['hostsUnread=0', 'hostsNotChecked=1 host-b']);
+    expect(listed).toMatchObject({ code: 1, asked: 0 });
+    expect(listed.text).toContain('INV23 unknown hostsUnread=0 hostsNotChecked=1 host-b');
+    expect((await pass(['hostsUnread=1', 'hostsNotChecked=1 host-b'])).asked).toBe(1);
+    expect((await pass(['refusal:probe-unavailable'])).asked).toBe(1);
+  });
+
   it('records one attention item for each finding, once, and only with --doctor', async () => {
     const long = '2026-12-02T11:00:00.000Z';
     memory({

@@ -86,7 +86,8 @@ export interface ScheduledJobsJudgement {
   readonly settling: number;
   readonly jobs: number;
   readonly hostsUnread: number;
-  readonly hostsNotChecked: number;
+  /** The listed hosts that cannot be read from here (`reach: null`): the list says so, and nobody checks them. */
+  readonly hostsNotChecked: readonly string[];
 }
 
 /** A finding about a unit's on/off state counts after this long; `failing` and `only-skipping` have their own limits. */
@@ -305,7 +306,7 @@ export function judgeScheduledJobs(
     settling: Object.keys(findings).length - settled.length,
     jobs: list.jobs.length,
     hostsUnread: unread.length,
-    hostsNotChecked: list.hosts.filter((host) => host.reach === null).length,
+    hostsNotChecked: list.hosts.filter((host) => host.reach === null).map((host) => host.name),
   };
 }
 
