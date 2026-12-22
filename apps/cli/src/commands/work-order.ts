@@ -194,6 +194,18 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
         nowIso: optStr(p, 'nowIso'),
       });
     },
+    'drop-held': async (p, rt) => {
+      // A bare `--work-order-id` parses as `true`: a missing id, not the id "true".
+      if (typeof p.workOrderId !== 'string' || p.workOrderId.trim() === '') {
+        throw new CliUsageError('work-order drop-held requires --work-order-id');
+      }
+      if (p.yes !== true) {
+        throw new CliUsageError(
+          'work-order drop-held needs --yes: it withdraws one held registration, so the conductor will not register it later; it changes no registered work order, run, branch or pull request, and cannot be undone. A release pass already under way can still register or hold the work order again: check "fleet-v2 work-order inspect" and "work-order held" afterwards.',
+        );
+      }
+      return rt.execution.dropHeldWorkOrder.dropHeldWorkOrder({ workOrderId: p.workOrderId });
+    },
     inspect: async (p, rt) =>
       rt.execution.inspectWorkOrder.inspectWorkOrder({ workOrderId: str(p, 'workOrderId') }),
     close: async (p, rt) => {
