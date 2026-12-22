@@ -10,6 +10,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import type { AttemptRecord } from "@fleet/work-execution";
 import { createApp, createRouter, eventHandler, toNodeListener } from "h3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -25,6 +26,7 @@ import routeSnapshot from "../__tests__/route-snapshot.json" with { type: "json"
 import { presentedToken } from "../presented-token.js";
 import { configureFleetApiRuntime, isFleetApiRuntimeConfigured } from "../runtime.js";
 import { getActiveApiToken, setActiveApiToken } from "../token.js";
+import { configureRunnerJobRecords } from "./runner-job-binding.js";
 import { configureRunnerRegistry } from "./runner-jobs.js";
 import { resetLeaseStore } from "./runner-leases.js";
 import { resetRunnerAuthRateLimiter } from "./runner-limits.js";
@@ -97,6 +99,7 @@ describe("runner client tokens", () => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     configureRunnerFromEnv({});
+    configureRunnerJobRecords(null);
     configureRunnerRegistry(null);
     configureFleetApiRuntime(null);
     setActiveApiToken(null);
@@ -112,6 +115,11 @@ describe("runner client tokens", () => {
       registryPath: join(dir, "unused"),
       hasUnfinishedJob: async () => false,
     });
+    const attempt = {
+      id: "attempt-1", worktreePath: "/worktrees/a", baseCommit: "a".repeat(40), state: "running", dispatchRevision: 1, sessionId: "session-1",
+      briefPackagePath: "/worktrees/a/.lane/brief.md", dispatchedTimeLimitSeconds: 600, runner: { hostName: "host-1", agent: "lane", model: "provider/model-1", variant: null },
+    } as unknown as AttemptRecord;
+    configureRunnerJobRecords({ find: async () => ({ attempt, repository: REPOSITORY }) });
     const submitted = await client.submit({
       kind: "shadow-pending", attemptId: "attempt-1", runId: "run-1", jobId: "attempt-1.s1", leaseId: "attempt-1.s1.l1", epoch: 1,
       runnerId: "runner-1", baseCommit: "a".repeat(40), sshSessionId: "session-1", at: "2026-12-22T10:00:00.000Z", repository: REPOSITORY,

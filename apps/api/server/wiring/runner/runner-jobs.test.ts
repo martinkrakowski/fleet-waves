@@ -213,6 +213,22 @@ describe("runner jobs: submit", () => {
     }
   });
 
+  it("a repository on two hosts resolves to the runner of the named host, and to none without a name", () => {
+    const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "runner-registry-")));
+    try {
+      vi.stubEnv("FLEET_STATE_DIR", stateDir);
+      writeFileSync(join(stateDir, RUNNER_REGISTRY_FILE_NAME), "org/repo runner-1 host-1\norg/repo runner-2 host-2\n", { mode: 0o600 });
+      expectRefusal(handleSubmitRunnerJob(body(), { store }), 404);
+      expectRefusal(handleSubmitRunnerJob(body(), { store, hostName: "host-3" }), 404);
+      expect(handleSubmitRunnerJob(body(), { store, hostName: "host-2" }).status).toBe(202);
+      expect(store.take(TARGET)).toBeNull();
+      expect(store.take({ runnerId: "runner-2", hostScope: "host-2" })).not.toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
   it("replayed epoch is 409 and duplicate job is 409", () => {
     expect(handleSubmitRunnerJob(body(), deps()).status).toBe(202);
     expectRefusal(handleSubmitRunnerJob(body(), deps()), 409);
