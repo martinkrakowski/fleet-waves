@@ -805,6 +805,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     declarationRepository,
     briefReadRepository,
     laneUsageLog,
+    spendLedger,
     linkPullRequest,
     declareLaneActivity,
     recordBriefRead,
