@@ -6,7 +6,7 @@
 
 import { assessmentIdForAttempt } from './assessment-id.js';
 import type { CheckCoverage } from './check-coverage.js';
-import { UNREADABLE_REVIEW_ANSWER_LABELS } from './review-answer-schema.js';
+import { readPlainRecord, UNREADABLE_REVIEW_ANSWER_LABELS } from './review-answer-schema.js';
 import type { EvidenceResultValue } from './value-objects/EvidenceResult.vo.js';
 import type { FindingStateValue } from './value-objects/FindingState.vo.js';
 import type { AssessmentStateValue } from './value-objects/AssessmentState.vo.js';
@@ -66,6 +66,85 @@ export const REVIEW_UNKNOWN_REASONS = [
   ...UNPARSEABLE_VERDICT_REASONS,
 ] as const;
 export type ReviewUnknownReason = (typeof REVIEW_UNKNOWN_REASONS)[number];
+
+/** REVCAPTURE-1: the verdict token a review answer carried; never the answer text. */
+export const REVIEW_VERDICT_TOKENS = ['PASS', 'FAIL', 'NONE', 'OTHER'] as const;
+export type ReviewVerdictToken = (typeof REVIEW_VERDICT_TOKENS)[number];
+
+/** REVCAPTURE-1: the provider finish reasons kept; any other value is stored as `other`. */
+export const REVIEW_FINISH_REASONS = ['stop', 'length', 'content-filter', 'tool-calls', 'error', 'other'] as const;
+export type ReviewFinishReason = (typeof REVIEW_FINISH_REASONS)[number];
+
+/**
+ * REVCAPTURE-1: why a review answer was unusable, as numbers, booleans and
+ * allow-listed tokens only. It never holds response text, a prompt, a path, a
+ * finding text or any model-produced string. The seat and the round are not
+ * repeated: the receipt's `requestId` is the id of the journaled review
+ * request, whose key carries the run, the round and the seat position.
+ */
+export interface ReviewDiagnostics {
+  readonly responseChars: number;
+  readonly jsonParsed: boolean;
+  readonly verdictToken: ReviewVerdictToken;
+  readonly findingsDeclared: number | null;
+  readonly findingsParsed: number;
+  readonly finishReason: ReviewFinishReason;
+  readonly truncated: boolean;
+  readonly inputChars: number;
+}
+
+const REVIEW_DIAGNOSTICS_KEYS: readonly string[] = [
+  'responseChars', 'jsonParsed', 'verdictToken', 'findingsDeclared', 'findingsParsed',
+  'finishReason', 'truncated', 'inputChars',
+];
+
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isToken<T extends string>(set: readonly T[], value: unknown): value is T {
+  return typeof value === 'string' && (set as readonly string[]).includes(value);
+}
+
+/**
+ * The strict, typed read of a diagnostics object: exactly the declared keys,
+ * each of the declared kind. Anything else (an extra key, a string where a
+ * number belongs, a hostile object) reads as `null`; it never throws and
+ * never copies a value it did not check.
+ */
+export function readReviewDiagnostics(raw: unknown): ReviewDiagnostics | null {
+  const record = readPlainRecord(raw);
+  if (record === null) {
+    return null;
+  }
+  const keys = Object.keys(record);
+  if (keys.length !== REVIEW_DIAGNOSTICS_KEYS.length || !keys.every((key) => REVIEW_DIAGNOSTICS_KEYS.includes(key))) {
+    return null;
+  }
+  const declared = record.findingsDeclared;
+  if (
+    !isCount(record.responseChars) ||
+    typeof record.jsonParsed !== 'boolean' ||
+    !isToken(REVIEW_VERDICT_TOKENS, record.verdictToken) ||
+    !(declared === null || isCount(declared)) ||
+    !isCount(record.findingsParsed) ||
+    !isToken(REVIEW_FINISH_REASONS, record.finishReason) ||
+    typeof record.truncated !== 'boolean' ||
+    !isCount(record.inputChars)
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    responseChars: record.responseChars,
+    jsonParsed: record.jsonParsed,
+    verdictToken: record.verdictToken,
+    findingsDeclared: declared,
+    findingsParsed: record.findingsParsed,
+    finishReason: record.finishReason,
+    truncated: record.truncated,
+    inputChars: record.inputChars,
+  });
+}
 
 /** The transport that produced a review; absent on receipts recorded before APIRV1a. */
 export const REVIEW_TRANSPORTS = ['api', 'opencode'] as const;
@@ -154,6 +233,8 @@ export interface ReviewReceiptRecord {
   readonly unreadableLength?: number;
   /** CB35: sha256 (64 hex) of the unreadable answer text; metadata only, set on an unknown receipt. */
   readonly unreadableSha256?: string;
+  /** REVCAPTURE-1: bounded facts on why an answer was unusable; set only on an unknown receipt. */
+  readonly diagnostics?: ReviewDiagnostics;
   /** The transport that produced the review; absent on receipts recorded before APIRV1a. */
   readonly transport?: ReviewTransport;
   /** Set only on a fell-back receipt: the transport it fell back from. */

@@ -671,6 +671,119 @@ function escalationFacts(snapshot: Record<string, unknown>): Record<string, unkn
   return facts;
 }
 
+/** Whether every optional escalation input that is present has its declared type. */
+function hasValidEscalationOptions(snapshot: Record<string, unknown>): boolean {
+  const { escalationSeat, reviewerModel, isProxy } = snapshot;
+  return !(
+    (Object.hasOwn(snapshot, 'escalationSeat') && escalationSeat !== null && typeof escalationSeat !== 'string') ||
+    (Object.hasOwn(snapshot, 'reviewerModel') && reviewerModel !== null && typeof reviewerModel !== 'string') ||
+    (Object.hasOwn(snapshot, 'isProxy') && typeof isProxy !== 'function') ||
+    !hasValidEscalationFacts(snapshot)
+  );
+}
+
+/** The first refusal the run itself gives, before its park is read: record shape, state, revision, stop mode. */
+function escalationRunRefusal(
+  snapshot: Record<string, unknown>,
+  proxyDetector: IsProxy | undefined,
+): ParkEscalationTransitionRefusal | undefined {
+  const { record, state, stopMode, expectedRevision } = snapshot;
+  if (proxyDetector !== undefined && isProxyOrUnknown(proxyDetector, record)) {
+    return 'malformed-input';
+  }
+  if (!isPlainRecordObject(record)) {
+    return 'malformed-input';
+  }
+  const revision = Object.getOwnPropertyDescriptor(record, 'revision')?.value;
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision)) {
+    return 'malformed-input';
+  }
+  if (typeof state !== 'string' || !(LANE_RUN_STATES as readonly string[]).includes(state)) {
+    return 'malformed-input';
+  }
+  if (state === 'stopped') {
+    return 'run-stopped';
+  }
+  if (expectedRevision !== revision) {
+    return 'stale-revision';
+  }
+  if (stopMode !== null) {
+    return 'stop-pending';
+  }
+  return undefined;
+}
+
+/** The refusal of a run that is not parked, or whose park is a Proxy; decided before any field of the park is read. */
+function escalationParkRefusal(
+  state: unknown,
+  parked: unknown,
+  proxyDetector: IsProxy | undefined,
+): ParkEscalationTransitionRefusal | undefined {
+  if (state !== 'parked' || parked === null) {
+    return 'not-parked';
+  }
+  if (proxyDetector !== undefined && isProxyOrUnknown(proxyDetector, parked)) {
+    return 'malformed-parked-record';
+  }
+  return undefined;
+}
+
+/** The refusal a park reason gives on its own, in `checkLaneRunResume`'s order. */
+function escalationReasonRefusal(parkedReason: unknown): ParkEscalationTransitionRefusal | undefined {
+  if (parkedReason === 'stop-unconfirmed' || parkedReason === 'stop-refused') {
+    return 'stop-pending';
+  }
+  if (parkedReason === 'one-way-door') {
+    return 'one-way-door';
+  }
+  return undefined;
+}
+
+/** The seat path (R7b): `decideSeatEscalation`'s answer as a transition check. */
+function checkSeatEscalation(
+  snapshot: Record<string, unknown>,
+  parked: unknown,
+  round: unknown,
+  proxyDetector: IsProxy | undefined,
+): ParkEscalationTransitionCheck {
+  const seatDecision = decideSeatEscalation(
+    {
+      parked,
+      history: snapshot.history,
+      round,
+      escalationSeat: snapshot.escalationSeat,
+      reviewerModel: snapshot.reviewerModel ?? null,
+      ...escalationFacts(snapshot),
+    },
+    proxyDetector ?? (() => false),
+  );
+  if (seatDecision.kind === 'stay-parked') {
+    return { ok: false, reason: seatDecision.reason };
+  }
+  return {
+    ok: true,
+    to: 'fixing',
+    mode: seatDecision.mode,
+    journalReasonCode: 'park-escalated',
+    journalDetail: seatDecision.mode,
+    seat: seatDecision.seat,
+    freshSession: seatDecision.freshSession,
+    findings: seatDecision.findings,
+  };
+}
+
+/** The dirty-worktree path (CE1): `decideParkEscalation`'s answer as a transition check. */
+function checkDirtyWorktreeEscalation(
+  snapshot: Record<string, unknown>,
+  parked: unknown,
+): ParkEscalationTransitionCheck {
+  const decision = decideParkEscalation(parked, snapshot.history, snapshot.dirtyWorktree);
+  if (decision.kind === 'stay-parked') {
+    return { ok: false, reason: decision.reason };
+  }
+  return { ok: true, to: 'fixing', mode: decision.mode, journalReasonCode: 'park-escalated', journalDetail: decision.mode };
+}
+
 /**
  * The rule the conductor applies before it journals a `park-escalated` result
  * and enters `fixing` (CE1). It follows `checkLaneRunResume`'s exact check
@@ -726,107 +839,44 @@ export function checkParkEscalation(input: {
     if (snapshot === null) {
       return { ok: false, reason: 'malformed-input' };
     }
-    const { record, state, stopMode, expectedRevision, history, dirtyWorktree } = snapshot as {
-      record: unknown;
-      state: unknown;
-      stopMode: unknown;
-      expectedRevision: unknown;
-      history: unknown;
-      dirtyWorktree?: unknown;
-    };
-    const { escalationSeat, reviewerModel, isProxy } = snapshot;
-    if (
-      (Object.hasOwn(snapshot, 'escalationSeat') && escalationSeat !== null && typeof escalationSeat !== 'string') ||
-      (Object.hasOwn(snapshot, 'reviewerModel') && reviewerModel !== null && typeof reviewerModel !== 'string') ||
-      (Object.hasOwn(snapshot, 'isProxy') && typeof isProxy !== 'function') ||
-      !hasValidEscalationFacts(snapshot)
-    ) {
+    if (!hasValidEscalationOptions(snapshot)) {
       return { ok: false, reason: 'malformed-input' };
     }
-    const proxyDetector = isProxy as IsProxy | undefined;
-    if (proxyDetector !== undefined && isProxyOrUnknown(proxyDetector, record)) {
-      return { ok: false, reason: 'malformed-input' };
+    const proxyDetector = snapshot.isProxy as IsProxy | undefined;
+    const runRefusal = escalationRunRefusal(snapshot, proxyDetector);
+    if (runRefusal !== undefined) {
+      return { ok: false, reason: runRefusal };
     }
-    if (!isPlainRecordObject(record)) {
-      return { ok: false, reason: 'malformed-input' };
+    const parked: unknown = Object.getOwnPropertyDescriptor(snapshot.record, 'parked')?.value;
+    const parkRefusal = escalationParkRefusal(snapshot.state, parked, proxyDetector);
+    if (parkRefusal !== undefined) {
+      return { ok: false, reason: parkRefusal };
     }
-    const revision = Object.getOwnPropertyDescriptor(record, 'revision')?.value;
-    if (typeof revision !== 'number' || !Number.isSafeInteger(revision)) {
-      return { ok: false, reason: 'malformed-input' };
+    const parkedReason: unknown = Object.getOwnPropertyDescriptor(parked, 'reason')?.value;
+    const reasonRefusal = escalationReasonRefusal(parkedReason);
+    if (reasonRefusal !== undefined) {
+      return { ok: false, reason: reasonRefusal };
     }
-    if (typeof state !== 'string' || !(LANE_RUN_STATES as readonly string[]).includes(state)) {
-      return { ok: false, reason: 'malformed-input' };
-    }
-    if (state === 'stopped') {
-      return { ok: false, reason: 'run-stopped' };
-    }
-    if (expectedRevision !== revision) {
-      return { ok: false, reason: 'stale-revision' };
-    }
-    if (stopMode !== null) {
-      return { ok: false, reason: 'stop-pending' };
-    }
-    const parked = Object.getOwnPropertyDescriptor(record, 'parked')?.value;
-    if (state !== 'parked' || parked === null) {
-      return { ok: false, reason: 'not-parked' };
-    }
-    if (proxyDetector !== undefined && isProxyOrUnknown(proxyDetector, parked)) {
-      return { ok: false, reason: 'malformed-parked-record' };
-    }
-    const parkedReason = Object.getOwnPropertyDescriptor(parked, 'reason')?.value;
-    if (parkedReason === 'stop-unconfirmed' || parkedReason === 'stop-refused') {
-      return { ok: false, reason: 'stop-pending' };
-    }
-    if (parkedReason === 'one-way-door') {
-      return { ok: false, reason: 'one-way-door' };
-    }
-    const seatConfigured = typeof escalationSeat === 'string';
+    const seatConfigured = typeof snapshot.escalationSeat === 'string';
     // Only `fix-no-progress` escalates to `commit-pending`, so the round cap is
     // checked only then, after the resume-order refusals and before the park
     // decision. With a seat configured the round is read for every reason,
     // because the seat decision needs it.
     let round: unknown;
     if (parkedReason === 'fix-no-progress' || seatConfigured) {
-      round = Object.getOwnPropertyDescriptor(record, 'round')?.value;
+      round = Object.getOwnPropertyDescriptor(snapshot.record, 'round')?.value;
       if (typeof round !== 'number' || !Number.isSafeInteger(round) || round < 0) {
         return { ok: false, reason: 'malformed-input' };
       }
     }
     const dirtyWorktreeEscalates = parkedReason === 'fix-no-progress' && (round as number) < LANE_RUN_MAX_ROUND;
     if (seatConfigured && !dirtyWorktreeEscalates) {
-      const seatDecision = decideSeatEscalation(
-        {
-          parked,
-          history,
-          round,
-          escalationSeat,
-          reviewerModel: reviewerModel ?? null,
-          ...escalationFacts(snapshot),
-        },
-        proxyDetector ?? (() => false),
-      );
-      if (seatDecision.kind === 'stay-parked') {
-        return { ok: false, reason: seatDecision.reason };
-      }
-      return {
-        ok: true,
-        to: 'fixing',
-        mode: seatDecision.mode,
-        journalReasonCode: 'park-escalated',
-        journalDetail: seatDecision.mode,
-        seat: seatDecision.seat,
-        freshSession: seatDecision.freshSession,
-        findings: seatDecision.findings,
-      };
+      return checkSeatEscalation(snapshot, parked, round, proxyDetector);
     }
     if (parkedReason === 'fix-no-progress' && (round as number) >= LANE_RUN_MAX_ROUND) {
       return { ok: false, reason: 'round-limit-reached' };
     }
-    const decision = decideParkEscalation(parked, history, dirtyWorktree);
-    if (decision.kind === 'stay-parked') {
-      return { ok: false, reason: decision.reason };
-    }
-    return { ok: true, to: 'fixing', mode: decision.mode, journalReasonCode: 'park-escalated', journalDetail: decision.mode };
+    return checkDirtyWorktreeEscalation(snapshot, parked);
   } catch {
     return { ok: false, reason: 'malformed-input' };
   }
