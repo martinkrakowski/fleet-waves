@@ -1,14 +1,21 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { evaluateInvariants } from '@fleet/work-execution';
+import { AttentionItemRepositoryAdapter } from '@fleet/operator-coordination';
+import {
+  AdvisoryStoreAdapter,
+  DiagnoseInvariantFailureUseCase,
+  evaluateInvariants,
+  FindingsLogJsonlAdapter,
+} from '@fleet/work-execution';
 import type {
   DiagnoseInvariantFailureRequest,
   DiagnoseInvariantFailureResult,
   InvariantResult,
   InvariantSnapshot,
+  InvariantVerdict,
   RunInvariantChecksResult,
 } from '@fleet/work-execution';
 
@@ -350,7 +357,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(reason(base, '/tmp/x')).toBe('ok');
   });
 
-  it('runs end to end: one proxy call, a 0600 findings line and an attention item, no change to anything else', async () => {
+  it('runs end to end: one proxy call after three failures, a 0600 findings line and an attention item, no change to anything else', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sentinel-doctor-'));
     dirs.push(dir);
     const calls: { url: string; headers: unknown; body: string }[] = [];
@@ -359,14 +366,15 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
       const answer = { category: 'stalled-gate', confidence: 0.6, action: 'DA-resume', nextCheck: 'none', summary: 'Runs are gating with no job.' };
       return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200 });
     });
-    const c = capture();
-    const code = await sentinelCommand(['invariants', '--doctor', '--json'], c.io, {
+    const history: InvariantVerdict[] = [];
+    const options = {
       stateDir: dir,
       now: () => NOW,
-      run: async () => ({
+      run: async (): Promise<RunInvariantChecksResult> => ({
         outcome: 'ok',
         exitCode: 1,
         results: results({ INV1: 'fail' }).map((r) => (r.id === 'INV1' ? { ...r, evidence: [`token ${FAKE_KEY} seen`] } : r)),
+        verdictHistory: { INV1: [...history, 'fail'] },
       }),
       env: {
         FLEET_DOCTOR_MODEL: 'openrouter/openai/gpt-6-luna',
@@ -374,10 +382,16 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
         FLEET_REVIEW_API_SCHEMA: 'json-object',
         FLEET_DOCTOR_IMPLEMENTER_MODELS: 'openrouter/z-ai/glm-5.3-flash',
       },
-    });
-    expect(code).toBe(1);
-    const parsed = JSON.parse(c.out.join(''));
-    expect(parsed.doctor).toMatchObject({ status: 'ran', outcome: 'completed', counts: { diagnosed: 1, escalated: 0 } });
+    };
+    for (let pass = 0; pass < 3; pass += 1) {
+      const c = capture();
+      const code = await sentinelCommand(['invariants', '--doctor', '--json'], c.io, options);
+      expect(code).toBe(1);
+      if (pass < 2) {
+        expect(JSON.parse(c.out.join('')).doctor.counts).toMatchObject({ diagnosed: 0, debounced: 1 });
+      }
+      history.push('fail');
+    }
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('http://127.0.0.1:8787/v1/chat/completions');
     expect(calls[0].body).not.toContain(FAKE_KEY);
@@ -392,6 +406,48 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(readdirSync(dir).some((name) => /attention/i.test(name))).toBe(true);
   });
 
+  it('clears the stored attention item of a recovered advisory, and skips again once nothing is active', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-doctor-'));
+    dirs.push(dir);
+    const fetchSpy = vi.fn(async () => {
+      const answer = { category: 'stalled-gate', confidence: 0.6, action: 'DA-resume', nextCheck: 'none', summary: 'Runs are gating with no job.' };
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    const items = async () => (await new AttentionItemRepositoryAdapter({ stateDir: dir }).list({ projectId: 'fleet-v2' })).map((stored) => stored.item.state);
+    const pass = async (verdict: 'fail' | 'ok', history: InvariantVerdict[]) => {
+      const c = capture();
+      const code = await sentinelCommand(['invariants', '--doctor', '--json'], c.io, {
+        stateDir: dir,
+        now: () => NOW,
+        run: async (): Promise<RunInvariantChecksResult> => ({
+          outcome: 'ok',
+          exitCode: verdict === 'fail' ? 1 : 0,
+          results: results({ INV1: verdict }),
+          verdictHistory: { INV1: history },
+        }),
+        env: {
+          FLEET_DOCTOR_MODEL: 'openrouter/openai/gpt-6-luna',
+          FLEET_DOCTOR_PROJECT_ID: 'fleet-v2',
+          FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
+          FLEET_REVIEW_API_SCHEMA: 'json-object',
+          FLEET_DOCTOR_IMPLEMENTER_MODELS: 'openrouter/z-ai/glm-5.3-flash',
+        },
+      });
+      return { code, doctor: JSON.parse(c.out.join('')).doctor };
+    };
+
+    await pass('fail', ['fail', 'fail', 'fail']);
+    expect(await items()).toEqual(['open']);
+    for (let count = 0; count < 3; count += 1) {
+      const recovering = await pass('ok', ['fail', 'ok']);
+      expect(recovering).toMatchObject({ code: 0, doctor: { status: 'ran' } });
+    }
+    expect(await items()).toEqual(['cleared']);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect((await pass('ok', ['ok'])).doctor).toMatchObject({ status: 'skipped', reason: 'no-failed-check' });
+  });
+
   it('refuses the doctor seat when it is configured as an implementer model and makes no proxy call', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sentinel-doctor-'));
     dirs.push(dir);
@@ -401,7 +457,12 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     await sentinelCommand(['invariants', '--doctor', '--json'], c.io, {
       stateDir: dir,
       now: () => NOW,
-      run: run({ INV1: 'fail' }),
+      run: async (): Promise<RunInvariantChecksResult> => ({
+        outcome: 'ok',
+        exitCode: 1,
+        results: results({ INV1: 'fail' }),
+        verdictHistory: { INV1: ['fail', 'fail', 'fail'] },
+      }),
       env: {
         FLEET_DOCTOR_MODEL: 'openrouter/z-ai/glm-5.3-flash',
         FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
@@ -411,6 +472,88 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     });
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(JSON.parse(c.out.join('')).doctor.counts).toMatchObject({ diagnosed: 0, escalated: 1 });
+  });
+
+  it('sentinel invariants --doctor persists sentinel/advisories.json under doctor.lock, suppresses repeats, and clears attention on 3 ok runs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-advisory-'));
+    dirs.push(dir);
+    const attention: unknown[] = [];
+    const cleared: unknown[] = [];
+    const notices: unknown[] = [];
+    const store = new AdvisoryStoreAdapter({ stateDir: dir });
+    const useCase = new DiagnoseInvariantFailureUseCase({
+      now: () => NOW,
+      isProxy: types.isProxy,
+      diagnosis: {
+        async diagnose() {
+          return {
+            outcome: 'answered' as const,
+            answer: { category: 'stalled-gate', confidence: 0.7, action: 'DA-resume' as const, nextCheck: 'none' as const, summary: 'Runs are gating with no job.' },
+          };
+        },
+      },
+      attention: {
+        async recordAttention(body) {
+          attention.push(body);
+          return { outcome: 'raised' as const };
+        },
+        async clearAttention(body) {
+          cleared.push(body);
+          return { outcome: 'cleared' as const };
+        },
+      },
+      findingsLog: new FindingsLogJsonlAdapter({ stateDir: dir, retainMinutes: 30 }),
+      advisoryStore: store,
+      notifier: {
+        async notify(notification) {
+          notices.push(notification);
+          return { outcome: 'sent' as const };
+        },
+      },
+    });
+    let phase: 'fail' | 'ok' = 'fail';
+    const history: InvariantVerdict[] = [];
+    const run = async (): Promise<RunInvariantChecksResult> => ({
+      outcome: 'ok',
+      exitCode: phase === 'fail' ? 1 : 0,
+      results: results({ INV1: phase }),
+      verdictHistory: { INV1: [...history, phase] },
+    });
+    const doctor = (request: DiagnoseInvariantFailureRequest) => useCase.diagnoseInvariantFailures(request);
+
+    for (let pass = 0; pass < 3; pass += 1) {
+      const c = capture();
+      await sentinelCommand(['invariants', '--doctor', '--json'], c.io, { stateDir: dir, now: () => NOW, run, doctor });
+      history.push('fail');
+    }
+    const repeat = capture();
+    await sentinelCommand(['invariants', '--doctor', '--json'], repeat.io, { stateDir: dir, now: () => NOW, run, doctor });
+    expect(JSON.parse(repeat.out.join('')).doctor.counts).toMatchObject({ diagnosed: 0, debounced: 1 });
+    expect(attention).toHaveLength(1);
+    expect(notices).toHaveLength(1);
+
+    phase = 'ok';
+    for (let pass = 0; pass < 3; pass += 1) {
+      const c = capture();
+      await sentinelCommand(['invariants', '--doctor', '--json'], c.io, { stateDir: dir, now: () => NOW, run, doctor });
+      history.push('ok');
+    }
+    expect(cleared).toHaveLength(1);
+    expect(notices).toHaveLength(2);
+    const advisoryPath = join(dir, 'sentinel', 'advisories.json');
+    expect(existsSync(advisoryPath)).toBe(true);
+    expect(statSync(advisoryPath).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(advisoryPath, 'utf8'))).toMatchObject({ schemaVersion: 1, records: [{ state: 'recovered' }] });
+    const findings = readFileSync(join(dir, 'sentinel', 'findings.jsonl'), 'utf8').trim().split('\n');
+    expect(findings).toHaveLength(2);
+
+    // An unreadable advisory store never skips the doctor: the pass runs and reports it, and the
+    // exit code of the invariants stays the one of the pass itself.
+    writeFileSync(advisoryPath, '{not json');
+    const unreadable = capture();
+    const code = await sentinelCommand(['invariants', '--doctor', '--json'], unreadable.io, { stateDir: dir, now: () => NOW, run, doctor });
+    expect(code).toBe(0);
+    expect(JSON.parse(unreadable.out.join('')).doctor).toMatchObject({ status: 'ran', counts: { advisoryStoreUnavailable: true } });
   });
 
   it('serialises concurrent passes so the second is debounced and the model is called once', async () => {
@@ -426,7 +569,12 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     const options = {
       stateDir: dir,
       now: () => NOW,
-      run: run({ INV1: 'fail' }),
+      run: async (): Promise<RunInvariantChecksResult> => ({
+        outcome: 'ok',
+        exitCode: 1,
+        results: results({ INV1: 'fail' }),
+        verdictHistory: { INV1: ['fail', 'fail', 'fail'] },
+      }),
       env: {
         FLEET_DOCTOR_MODEL: 'openrouter/openai/gpt-6-luna',
         FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',

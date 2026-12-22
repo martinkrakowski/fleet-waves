@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { types } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  AdvisoryStoreAdapter,
   DiagnoseInvariantFailureUseCase,
   FindingsLogJsonlAdapter,
   HeldWorkOrderRepositoryAdapter,
@@ -1300,7 +1301,7 @@ describe('sentinel INV17 default-branch required CI', () => {
     expect(rejected.text).not.toContain('SECRET');
   });
 
-  it('cli-sentinel-inv17-fail-and-doctor-debounce: a red required check fails INV17, and --doctor raises one attention item and one notice, then debounces the repeat', async () => {
+  it('cli-sentinel-inv17-fail-and-doctor-debounce: a red required check fails INV17, and --doctor opens after 3 failures, raises one attention item and one notice, then gates the repeat', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sentinel-inv17-'));
     dirs.push(dir);
     mkdirSync(join(dir, 'sentinel'), { recursive: true });
@@ -1322,6 +1323,7 @@ describe('sentinel INV17 default-branch required CI', () => {
         },
       },
       findingsLog: new FindingsLogJsonlAdapter({ stateDir: dir, retainMinutes: 30 }),
+      advisoryStore: new AdvisoryStoreAdapter({ stateDir: dir }),
       notifier: {
         notify: async (notification) => {
           notices.push(notification);
@@ -1342,10 +1344,18 @@ describe('sentinel INV17 default-branch required CI', () => {
       return { code, parsed: JSON.parse(c.out.join('')) as { results: { id: string; verdict: string }[]; doctor: { status: string; counts?: Record<string, unknown> } } };
     };
     const first = await pass();
+    const second = await pass();
     expect(first.code).toBe(1);
     expect(first.parsed.results.find((r) => r.id === 'INV17')).toMatchObject({ verdict: 'fail' });
     expect(first.parsed.results.filter((r) => r.verdict === 'fail').map((r) => r.id)).toEqual(['INV17']);
-    expect(first.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 1, debounced: 0 } });
+    expect(first.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 0, debounced: 1 } });
+    expect(second.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 0, debounced: 1 } });
+    expect(attention).toHaveLength(0);
+    expect(notices).toHaveLength(0);
+
+    const third = await pass();
+    expect(third.code).toBe(1);
+    expect(third.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 1, debounced: 0 } });
     expect(attention).toHaveLength(1);
     expect(notices).toHaveLength(1);
     expect(notices[0]).toMatchObject({ invariantId: 'INV17' });
