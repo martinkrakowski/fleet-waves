@@ -330,6 +330,7 @@ describe('conductor reap --worktrees (EX-2b)', () => {
           status: { tracked: 0, untracked: 0, unmerged: 0 },
           locked: false,
           inProgressOperations: [],
+          processInside: false,
           lastActivity: { iso: NOW, unknown: false },
           sizeBytes: 1,
         },
@@ -633,6 +634,7 @@ describe('conductor reap --worktrees against real git (C2\')', { timeout: 60_000
       profileRead: runtime.conductor.profileRead,
       workspace,
       attemptArtifact,
+      laneArchive: null,
       actionAuthorization,
       // The reap gate requires a runner resolver; this fixture's recorded host
       // has no real runner seat, so the resolver answers idle for any host.
@@ -1979,7 +1981,7 @@ describe('ReapLaneWorktreesUseCase merged runs with a fake workspace (GCMERGE1a)
     facts: {
       head: COMMIT, branch: `fleet/${RUN}`,
       status: { tracked: 0, untracked: 0, unmerged: 0, ...status },
-      locked: false, inProgressOperations: [],
+      locked: false, inProgressOperations: [], processInside: false,
       lastActivity: { iso: '2026-10-30T00:00:00.000Z', unknown: false },
       ...over,
     },
@@ -2236,6 +2238,8 @@ describe('ReapLaneWorktreesUseCase merged runs with a fake workspace (GCMERGE1a)
       ['branch-mismatch', { branch: 'main' }],
       ['locked', { locked: true }],
       ['busy', { inProgressOperations: ['rebase'] }],
+      ['busy', { processInside: true }],
+      ['unknown:process-probe', { processInside: null }],
     ];
     for (const [reason, over] of cases) {
       const ws = fakeWorkspace({ inspectWorktreeForRemoval: vi.fn(async () => inspected({ tracked: 1 }, over)) });

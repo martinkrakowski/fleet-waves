@@ -31,7 +31,7 @@ afterAll(async () => {
 
 type Tamper = (argv: readonly string[]) => Promise<'fail' | void>;
 
-async function parkedLane() {
+async function parkedLane(maxArchiveBytes?: number) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'lane-round-trip-')));
   dirs.push(root);
   const git = async (cwd: string, ...args: string[]) =>
@@ -96,7 +96,7 @@ async function parkedLane() {
   };
   const executorForRecordedHost = () => ({ ok: true as const, executor });
   const workspace = new WorkspaceAdapter({ executorForRecordedHost } as never);
-  const archive = new LaneArchiveAdapter({ archiveRoot: path.join(root, 'archive'), executorForRecordedHost, workspace });
+  const archive = new LaneArchiveAdapter({ archiveRoot: path.join(root, 'archive'), executorForRecordedHost, workspace, ...(maxArchiveBytes === undefined ? {} : { maxArchiveBytes }) });
   const recreate = new WorktreeRecreateAdapter({ executorForRecordedHost });
   const executionJournal = {
     listActiveReservations: async () => [],
@@ -177,7 +177,8 @@ const reasonOf = (result: unknown) => (result as { refused: { reason: string }[]
 /** One git subcommand of a pinned argv, for example `worktree remove`. */
 const runs = (argv: readonly string[], ...words: string[]) => argv.includes('git') && words.every((word) => argv.includes(word));
 
-describe('a parked lane, archived, released and resumed', () => {
+// Real git, dozens of processes a case: the default five seconds are too short on a busy host.
+describe('a parked lane, archived, released and resumed', { timeout: 30_000 }, () => {
   it('a resume finds every edited, deleted, new, binary, executable and linked file as it was, and the archive names that state', async () => {
     const l = await parkedLane();
     await dirty(l);
@@ -191,7 +192,9 @@ describe('a parked lane, archived, released and resumed', () => {
     // The archive on its own names the same tree, and is measured.
     await l.git(l.wt, 'add', '-A');
     const tree = (await l.git(l.wt, 'write-tree')).trim();
-    expect(await fs.readdir(path.join(l.root, 'archive', RUN))).toEqual([`${l.head.slice(0, 12)}-${tree.slice(0, 12)}`]);
+    expect(await fs.readdir(path.join(l.root, 'archive', RUN))).toEqual([
+      expect.stringMatching(new RegExp(`^${l.head.slice(0, 12)}-${tree.slice(0, 12)}-[0-9a-f]{12}$`)),
+    ]);
     const usage = await l.archive.laneArchiveUsage(HOST);
     expect(usage).toMatchObject({ outcome: 'measured', archives: 1 });
     expect((usage as { bytes: number }).bytes).toBeGreaterThan(100);
@@ -220,6 +223,19 @@ describe('a parked lane, archived, released and resumed', () => {
     expect(await l.state()).toEqual(before);
     // The second sweep took the first one's patch again instead of using up another name.
     expect((await fs.readdir(path.dirname(l.wt))).filter((name) => name.endsWith('.park.patch'))).toHaveLength(1);
+  });
+
+  it('touches nothing in a lane that is too large to archive', async () => {
+    const l = await parkedLane(4096);
+    await dirty(l);
+    await l.write('large.bin', Buffer.alloc(8192, 7));
+    const before = await l.state();
+    const status = await l.git(l.wt, 'status', '--porcelain');
+    expect(reasonOf(await l.release(FIRST))).toBe('lane-archive-refused');
+    expect(await l.state()).toEqual(before);
+    expect(await l.git(l.wt, 'status', '--porcelain')).toBe(status);
+    expect(l.journal).toEqual([]);
+    expect(await l.resume()).toEqual({ kind: 'not-released' });
   });
 
   it('keeps a lane with an edit git was told to overlook, which HEAD alone would not bring back', async () => {

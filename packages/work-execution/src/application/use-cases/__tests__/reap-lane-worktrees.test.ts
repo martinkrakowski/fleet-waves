@@ -205,6 +205,7 @@ function cleanFacts(overrides: Partial<RemovalFacts> = {}): RemovalFacts {
     status: { tracked: 0, untracked: 0, unmerged: 0 },
     locked: false,
     inProgressOperations: [],
+    processInside: false,
     lastActivity: { iso: NOW, unknown: false },
     sizeBytes: 1024,
     ...overrides,
@@ -438,7 +439,7 @@ function harness(options: {
       : {}),
     ...(options.graceReap !== undefined ? { graceReap: options.graceReap } : {}),
     ...(options.forgeRead !== undefined ? { forgeRead: options.forgeRead } : {}),
-    ...(options.laneArchive !== undefined ? { laneArchive: options.laneArchive } : {}),
+    laneArchive: 'laneArchive' in options ? options.laneArchive : null,
   } as ReapLaneWorktreesDependencies);
   return {
     useCase,
@@ -2433,6 +2434,92 @@ describe('ReapLaneWorktreesUseCase', () => {
   });
 });
 
+describe('a live process inside the worktree, on every removal path', () => {
+  const HOUR = 3_600_000;
+  const at = (hours: number) => new Date(Date.parse(NOW) + hours * HOUR).toISOString();
+  type Path = {
+    readonly state: 'merged' | 'stopped';
+    readonly hours: number;
+    readonly request: Record<string, unknown>;
+    readonly archive: 'published' | 'archived' | 'unpublished';
+    readonly attempts?: readonly AttemptRecord['state'][];
+    readonly sealed?: boolean;
+    readonly dirty?: boolean;
+    readonly steps: readonly string[];
+  };
+  const GC = { archiveUncollected: true };
+  const paths: readonly (readonly [string, Path])[] = [
+    ['sealed, published', { state: 'merged', hours: 0, request: {}, archive: 'published', sealed: true, steps: ['archive', 'remove'] }],
+    ['stopped, archived after seven days', { state: 'stopped', hours: 200, request: GC, archive: 'archived', steps: ['archive', 'remove'] }],
+    ['stopped, bundled after the grace', { state: 'stopped', hours: 73, request: GC, archive: 'unpublished', steps: ['archive', 'bundle', 'remove'] }],
+    ['an ended attempt beside a collected one', { state: 'stopped', hours: 73, request: GC, archive: 'unpublished', attempts: ['collected', 'ended'], steps: ['archive', 'bundle', 'remove'] }],
+    ['only ended attempts after seven days', { state: 'stopped', hours: 200, request: GC, archive: 'archived', attempts: ['ended'], steps: ['archive', 'remove'] }],
+    ['stopped, published, never collected', { state: 'stopped', hours: 73, request: GC, archive: 'published', steps: ['archive', 'remove'] }],
+    ['merged, clean', { state: 'merged', hours: 0, request: GC, archive: 'published', steps: ['archive', 'remove'] }],
+    ['merged, dirty', { state: 'merged', hours: 0, request: GC, archive: 'published', dirty: true, steps: ['archive', 'save', 'verify', 'reset', 'remove'] }],
+    ['forced with an owner approval', { state: 'merged', hours: 0, request: { forceUnsealed: true }, archive: 'published', steps: ['archive', 'remove'] }],
+  ];
+  /** `inside(n)` is the process fact of the n-th inspection, from 1. */
+  const run = async (p: Path, inside: (n: number) => unknown, dryRun = false) => {
+    const states = p.attempts ?? ['collected'];
+    const ids = states.map((_, index) => `attempt-${String(index + 1)}`);
+    let inspections = 0;
+    const h = harness({
+      workOrders: [makeWorkOrder('wo-a', { state: p.state })],
+      attempts: ids.map((id, index) => attemptFixture('wo-a', id, { state: states[index]!, artifacts: p.sealed === true ? sealedArtifacts() : null })),
+      runs: [runRecord(RUN_1, 'wo-a', { attemptIds: ids })],
+      journalStates: new Map([[RUN_1, p.state]]),
+      graceReap: { graceMs: 72 * HOUR, bundleDir: '/pool/worktree-bundles' },
+      forgeRead: { listOpenPullRequestHeads: async () => ({ outcome: 'listed', pullRequests: [] }) },
+      inspect: () => {
+        inspections += 1;
+        const facts = cleanFacts({
+          status: { tracked: p.dirty === true && inspections === 1 ? 1 : 0, untracked: 0, unmerged: 0 },
+        });
+        const answer = inside(inspections);
+        return { outcome: 'inspected', facts: { ...facts, processInside: answer } as RemovalFacts };
+      },
+    });
+    const { order } = h.workspace!;
+    h.workspace!.archive = () => (p.archive === 'archived' ? { outcome: 'archived', ref: `refs/archive/${RUN_1}` } : { outcome: p.archive });
+    const step = (name: string, answer: unknown) => async () => { order.push(name); return answer; };
+    Object.assign(h.workspace!, {
+      bundleWorktreeHead: step('bundle', { outcome: 'bundled', path: '/pool/worktree-bundles/x.bundle' }),
+      preserveWorktreeEdits: step('save', { outcome: 'preserved', patchPath: '/tmp/x.patch', patchBytes: 9 }),
+      verifySavedPatch: step('verify', true),
+      resetWorktreeToHead: step('reset', { outcome: 'reset', headCommit: COMMIT }),
+      removeUntrackedFiles: step('clean', { outcome: 'removed' }),
+    });
+    const result = await reap(h, { dryRun, nowIso: at(p.hours), ...p.request });
+    return { h, order, result };
+  };
+
+  it.each(paths)('%s: removed only when no process is inside', async (_name, p) => {
+    const free = await run(p, () => false);
+    expect(free.result.removed.map((entry) => entry.runId)).toEqual([RUN_1]);
+    expect(free.order).toEqual(p.steps);
+    for (const [answer, reason] of [[true, 'busy'], [null, 'unknown:process-probe'], [undefined, 'unknown:process-probe'], ['no', 'unknown:process-probe']] as const) {
+      const kept = await run(p, () => answer);
+      expect(kept.result.refused, String(answer)).toEqual([{ runId: RUN_1, reason }]);
+      expect(kept.result.removed).toEqual([]);
+      // Nothing is archived, saved, cleaned, approved or removed first.
+      expect(kept.order).toEqual([]);
+      expect(kept.h.authorization!.calls).toEqual([]);
+    }
+  });
+
+  it('a dry run does not list a worktree with a process inside', async () => {
+    const { result } = await run(paths[0]![1], () => true, true);
+    expect(result).toMatchObject({ removed: [], refused: [{ runId: RUN_1, reason: 'busy' }] });
+  });
+
+  it('a merged dirty worktree a process entered while it was saved is kept', async () => {
+    const { result, order } = await run(paths.find(([name]) => name === 'merged, dirty')![1], (n) => n > 1);
+    expect(result.refused).toEqual([{ runId: RUN_1, reason: 'busy' }]);
+    expect(order).not.toContain('remove');
+  });
+});
+
 describe('the clone listing shortcut namespace guard', () => {
   const CLONE = '/srv/fleet/clone';
   const ROOT = '/srv/fleet/worktrees';
@@ -3331,7 +3418,7 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
 
   describe('with a lane archive', () => {
     const archived = { outcome: 'archived', location: '/a/b', treeId: COMMIT, existing: false, secretShaped: false } as const;
-    const withArchive = (answer: () => unknown, state: 'merged' | 'stopped' = 'stopped') => {
+    const withArchive = (answer: () => unknown, state: 'merged' | 'stopped' = 'stopped', extra: Parameters<typeof build>[0] = {}) => {
       const asked: unknown[] = [];
       const built = build(
         {
@@ -3342,6 +3429,7 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
               return answer() as never;
             },
           },
+          ...extra,
         },
         state,
       );
@@ -3356,6 +3444,20 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
         expect.objectContaining({ runId: RUN_1, attemptId: 'attempt-1', worktreePath: '/tmp/wt-a', expectedHead: COMMIT, parkedReason: null, recordedHost: RECORDED_HOST }),
       ]);
       expect(JSON.stringify(h.journal)).toContain('; lane archived');
+    });
+
+    it('keeps a stopped worktree when it was not told whether to archive', async () => {
+      const { h } = build({ laneArchive: undefined });
+      expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'not-configured' }]);
+      expect(h.removeCalls()).toHaveLength(0);
+    });
+
+    it('passes a relative brief path on as recorded', async () => {
+      const { h, asked } = withArchive(() => archived, 'stopped', {
+        attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: '/tmp/wt-a', artifacts: sealedArtifacts(), briefPackagePath: '.lane/brief.md' })],
+      });
+      await reap(h, { dryRun: false, nowIso: at(73) });
+      expect(asked).toMatchObject([{ briefPath: '.lane/brief.md' }]);
     });
 
     it.each([
@@ -3395,6 +3497,25 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
       expect((await reap(on.h, { dryRun: false, nowIso: at(1), archiveUncollected: true })).removed).toHaveLength(1);
       const off = build(over(undefined));
       expect((await reap(off.h, { dryRun: false, nowIso: at(100), archiveUncollected: true })).skipped).toHaveLength(1);
+    });
+
+    it.each([
+      ['archives', () => archived],
+      ['refuses', () => ({ outcome: 'refused', reason: 'nested-repository' })],
+    ])('a stopped worktree with uncommitted files is kept as it is when the archive %s: nothing is saved, cleaned or removed', async (_label, answer) => {
+      const { h } = withArchive(answer, 'stopped', {
+        inspect: () => ({ outcome: 'inspected', facts: cleanFacts({ status: { tracked: 1, untracked: 1, unmerged: 0 } }) }),
+      });
+      const { order } = h.workspace!;
+      const step = (name: string, result: unknown) => async () => { order.push(name); return result; };
+      Object.assign(h.workspace!, {
+        preserveWorktreeEdits: step('save', { outcome: 'preserved', patchPath: '/tmp/x.patch', patchBytes: 9 }),
+        verifySavedPatch: step('verify', true),
+        resetWorktreeToHead: step('reset', { outcome: 'reset', headCommit: COMMIT }),
+        removeUntrackedFiles: step('clean', { outcome: 'removed' }),
+      });
+      expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'dirty' }]);
+      expect(order).toEqual([]);
     });
 
     it('writes no archive for a merged run or on a dry run', async () => {

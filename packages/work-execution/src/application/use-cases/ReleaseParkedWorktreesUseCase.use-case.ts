@@ -107,8 +107,11 @@ export interface ReleaseParkedWorktreesDependencies {
   readonly profileRead?: ProjectProfileReadPort;
   readonly workspace?: ParkReleaseWorkspace;
   readonly remote?: ParkedWorktreeRemotePort;
-  /** Absent: no archive is written and a release behaves as it did without one. */
-  readonly laneArchive?: LaneArchivePort;
+  /**
+   * Null is the installation's explicit "no lane archive": nothing is archived and a release behaves as it did without
+   * one. Left out by mistake, every release refuses `not-configured`.
+   */
+  readonly laneArchive: LaneArchivePort | null;
   /** Needed with a lane archive: takes a saved patch's edits out of a worktree, and puts them back. */
   readonly savedEdits?: SavedEdits;
   /** The trusted Proxy detector (`util.types.isProxy`), passed in by infrastructure. */
@@ -508,11 +511,12 @@ export class ReleaseParkedWorktreesUseCase {
       typeof workspace.removeWorktree !== 'function' ||
       remote?.pushBranch === undefined ||
       remote.readRemoteBranchHead === undefined ||
-      workspace.archiveWorktreeHead === undefined
+      workspace.archiveWorktreeHead === undefined ||
+      (this.deps.laneArchive !== null && typeof this.deps.laneArchive?.archiveLane !== 'function')
     ) {
       return refuse('not-configured');
     }
-    const archiving = this.deps.laneArchive !== undefined;
+    const archiving = this.deps.laneArchive !== null;
     if (archiving && (this.deps.savedEdits === undefined || this.deps.executionJournal.listJournalEntriesForAttempt === undefined)) {
       return refuse('not-configured');
     }
@@ -850,7 +854,7 @@ export class ReleaseParkedWorktreesUseCase {
   /** Archive the worktree's full state when an archive is configured; null when it is saved and proven, or there is none. */
   private async archiveLane(context: RunContext, head: string, patchPath: string | null): Promise<WorktreeReleaseRefusalReason | null> {
     const { laneArchive } = this.deps;
-    if (laneArchive === undefined) {
+    if (laneArchive === null) {
       return null;
     }
     const { run, attempt } = context;
@@ -864,14 +868,15 @@ export class ReleaseParkedWorktreesUseCase {
         worktreeRoot: context.worktreeRoot,
         worktreePath: attempt.worktreePath,
         expectedHead: head,
-        briefPath: attempt.briefPackagePath?.startsWith('/') === true ? attempt.briefPackagePath : null,
+        briefPath: attempt.briefPackagePath ?? null,
         restore: { patchPath },
         nowIso: context.nowIso,
         recordedHost: context.recordedHost,
       }),
     );
-    const outcome = raw.ok ? this.record(raw.value)?.['outcome'] : undefined;
-    if (outcome === 'archived') {
+    const answer = raw.ok ? this.record(raw.value) : null;
+    const outcome = answer?.['outcome'];
+    if (outcome === 'archived' && typeof answer?.['location'] === 'string' && answer['location'] !== '') {
       return null;
     }
     return outcome === 'refused' ? 'lane-archive-refused' : 'lane-archive-unknown';

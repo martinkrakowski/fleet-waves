@@ -1,8 +1,11 @@
 // Lane OT3b-1: the OTLP send adapter's core — the queue bound, batching, byte
 // splitting, result mapping, split resends, dispositions and error kinds. This
 // part uses an injected fake transport only: no fetch, no http, no network, no
-// filesystem, no clock reads, no timers. OT3b-2 supplies the real `OtlpPost`
-// (retry, deadlines, token file, loopback rule) and fills the
+// filesystem, no timers. The only clock read is the injected `nowMs`, used
+// solely to tell a request timeout (still inside the call) from a deadline
+// already reached, and the injected stop signal is read only to know the call
+// has been told to end (§3.5 "Two paths, two deadlines"). OT3b-2 supplies the
+// real `OtlpPost` (retry, deadlines, token file, loopback rule) and fills the
 // misconfiguration-breaker hook. Pure infrastructure: it never throws to its
 // caller, never logs, and records nothing but its counters (plan §3.3
 // "Infrastructure", §3.5).
@@ -12,7 +15,15 @@
  * adapter instance; sendable spans are batched in input order, dropped
  * oldest-first past the queue bound, and mapped to one disposition per span.
  * Every outcome that is not attributable to the spans leaves them `pending`
- * and stops the call with an error kind (§3.5 "Dispositions from a result").
+ * and records an error kind (§3.5 "Dispositions from a result"). A request
+ * timeout is a fact about one request: it ends that batch alone, and the next
+ * batch is still posted, so one slow batch cannot strand a backlog. During a
+ * split resend, it ends that split and returns the split's provisional 4xx
+ * results to `pending`; it still does not strand later batches. A timeout that
+ * follows an aborted stop signal or an expired call deadline is a call-ending
+ * cause: nothing more is posted, and every unsent span stays `pending`
+ * (§3.5 "Two paths, two deadlines"). An auth, 4xx, 5xx or network outcome,
+ * and the misconfiguration breaker, stop the call.
  */
 
 import type {
@@ -52,6 +63,9 @@ export type OtlpPostOutcome =
 /** The injected transport seam: one call, one final result (a throw reads as `network`). */
 export type OtlpPost = (payload: Uint8Array) => Promise<OtlpPostOutcome>;
 
+/** Whether an outcome came from an ordinary batch or a single-span split resend. */
+type OtlpOutcomeSource = 'batch' | 'split';
+
 export interface OtlpHttpRunTelemetryAdapterOptions {
   readonly post: OtlpPost;
   readonly route: TelemetryRoute;
@@ -66,12 +80,22 @@ export interface OtlpHttpRunTelemetryAdapterOptions {
    * call's.
    */
   readonly onDeadline?: (deadline: RunTelemetrySendDeadline) => void;
+  /**
+   * The shared stop signal, observed only to know whether the call has been
+   * told to end (§3.5 "Two paths, two deadlines"): a timeout that follows an
+   * abort ends the call, so nothing more is posted after a stop.
+   */
+  readonly stopSignal?: AbortSignal;
+  /** The injected clock, read only to tell an expired deadline from a request timeout. */
+  readonly nowMs?: () => number;
 }
 
 /** Per-call state threaded through the batch and split processing. */
 interface OtlpCallState {
   readonly dispositions: (RunTelemetrySpanDisposition | null)[];
   readonly positions: readonly number[];
+  /** The call's deadline, read to end the call on a timeout past it (§3.5). */
+  readonly deadline: RunTelemetrySendDeadline;
   errorKind: TelemetryErrorKind | null;
   stopped: boolean;
   sawPartialRejected: boolean;
@@ -79,6 +103,8 @@ interface OtlpCallState {
   breakerCount: number;
   /** Absolute sendable indices of the counted single-span 400/413 results. */
   breakerPending: number[];
+  /** The subset of breaker results observed during split resends. */
+  splitPending: number[];
 }
 
 const DEFAULT_MAX_QUEUE_SPANS = 2048;
@@ -101,6 +127,8 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
   readonly #maxBatchSpans: number;
   readonly #maxBatchBytes: number;
   readonly #onDeadline: ((deadline: RunTelemetrySendDeadline) => void) | null;
+  readonly #stopSignal: AbortSignal | undefined;
+  readonly #nowMs: () => number;
   #queueDrops = 0;
   #errorKinds: Partial<Record<TelemetryErrorKind, number>> = {};
   #tail: Promise<void> = Promise.resolve();
@@ -116,6 +144,8 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
     this.#maxBatchSpans = boundedInteger(options.maxBatchSpans, DEFAULT_MAX_BATCH_SPANS, 1, DEFAULT_MAX_BATCH_SPANS);
     this.#maxBatchBytes = boundedInteger(options.maxBatchBytes, DEFAULT_MAX_BATCH_BYTES, 1, DEFAULT_MAX_BATCH_BYTES);
     this.#onDeadline = options.onDeadline ?? null;
+    this.#stopSignal = options.stopSignal;
+    this.#nowMs = options.nowMs ?? (() => Date.now());
   }
 
   /**
@@ -172,14 +202,16 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
       }
 
       const call: OtlpCallState = {
-      dispositions,
-      positions,
-      errorKind: null,
-      stopped: false,
-      sawPartialRejected: false,
-      breakerCount: 0,
-      breakerPending: [],
-    };
+        dispositions,
+        positions,
+        deadline,
+        errorKind: null,
+        stopped: false,
+        sawPartialRejected: false,
+        breakerCount: 0,
+        breakerPending: [],
+        splitPending: [],
+      };
 
       // Batching (§3.5): groups of at most maxBatchSpans sendable spans, in
       // input order; a stopping outcome ends the call, the rest stay pending.
@@ -228,7 +260,7 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
       return;
     }
     const outcome = await this.#safePost(encoded.payload);
-    const tripped = await this.#mapOutcome(call, batchBase, batch, encodedIndices, outcome);
+    const tripped = await this.#mapOutcome(call, batchBase, batch, encodedIndices, outcome, 'batch');
     if (tripped) {
       // The breaker tripped on a single-span batch (plan §3.5): its spans go
       // back to `pending` and the call stops with `http-4xx`.
@@ -272,7 +304,12 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
   /**
    * Result mapping for one batch (§3.5 "Dispositions from a result"). Returns
    * whether the misconfiguration breaker tripped on this outcome (a single-span
-   * 400/413), so the caller can stop the call.
+   * 400/413), so the caller can stop the call. A request timeout — one inside
+   * the call's deadline with no stop — ends the request alone (its spans stay
+   * `pending`, the error kind is recorded). The caller decides whether that
+   * request was an ordinary batch or one step of a split. A timeout that
+   * follows an aborted stop signal or an expired call deadline is a
+   * call-ending cause and stops the call (§3.5 "Two paths, two deadlines").
    */
   async #mapOutcome(
     call: OtlpCallState,
@@ -280,9 +317,26 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
     batch: readonly TelemetrySpan[],
     encodedIndices: readonly number[],
     outcome: OtlpPostOutcome,
+    source: OtlpOutcomeSource,
   ): Promise<boolean> {
     if (outcome.kind === 'timeout') {
-      this.#stopCall(call, 'timeout', batchBase, batch, encodedIndices);
+      if (this.#callEnded(call.deadline)) {
+        // The call itself ended while the request was in flight — an aborted
+        // stop signal or an expired deadline — so nothing more may be posted
+        // and the call stops here (§3.5 "Two paths, two deadlines").
+        this.#stopCall(call, 'timeout', batchBase, batch, encodedIndices);
+        return false;
+      }
+      // A request timeout is a fact about one request, not about the call
+      // (plan §3.5): nothing is attributable to this batch, so its spans stay
+      // `pending` and the error kind is recorded — but the next batch is a
+      // separate request and is still posted, so one slow batch cannot strand
+      // a backlog. Confirmed single-span 4xx rejections stay rejected (and in
+      // the breaker's count) until an accepted 2xx resets the breaker or a
+      // call-ending outcome reverts them; a timeout is neither. Only the
+      // misconfiguration breaker, or a call-ending cause, stops a call.
+      this.#pendingAll(call, batchBase, batch, encodedIndices);
+      call.errorKind = call.errorKind ?? 'timeout';
       return false;
     }
     if (outcome.kind === 'network') {
@@ -296,6 +350,7 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
         // 2xx with `rejectedSpans > 0` never resets it.
         call.breakerCount = 0;
         call.breakerPending.length = 0;
+        call.splitPending.length = 0;
         for (const idx of encodedIndices) {
           this.#mark(call, batchBase + idx, {
             spanId: batch[idx].spanId,
@@ -322,7 +377,7 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
       }
       const idx = encodedIndices[0];
       this.#mark(call, batchBase + idx, rejectedDispositionFor(batch[idx], status === 413 ? 'too-large' : 'http-4xx'));
-      return this.#updateBreaker(call, batchBase + idx, outcome);
+      return this.#updateBreaker(call, batchBase + idx, outcome, source);
     }
     // Stopping outcomes: nothing is attributable to the spans, so they stay
     // `pending`, the call stops, and nothing more is posted.
@@ -364,7 +419,18 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
         continue;
       }
       const outcome = await this.#safePost(encoded.payload);
-      const tripped = await this.#mapOutcome(call, batchBase + idx, single, singleIndices, outcome);
+      const tripped = await this.#mapOutcome(call, batchBase + idx, single, singleIndices, outcome, 'split');
+      if (outcome.kind === 'timeout' && !call.stopped) {
+        // A request timeout ends this split, not the call. The split's 4xx
+        // results are provisional until a later accepted 2xx, so an interrupted
+        // split returns them to `pending`; later independent batches still go.
+        this.#revertSplitPending(call);
+        for (let j = i + 1; j < encodedIndices.length; j += 1) {
+          const unsentIdx = encodedIndices[j];
+          this.#mark(call, batchBase + unsentIdx, pendingDispositionFor(batch[unsentIdx]));
+        }
+        return;
+      }
       if (tripped || call.stopped) {
         // The call stops here — by the misconfiguration breaker or by a
         // stopping outcome: every single-span 4xx result of this call (across
@@ -393,10 +459,18 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
    * 400/413s with no accepted 2xx between them). Accepted 2xx resets happen
    * in `#mapOutcome`, which sees batch and single results alike.
    */
-  #updateBreaker(call: OtlpCallState, absIndex: number, outcome: OtlpPostOutcome): boolean {
+  #updateBreaker(
+    call: OtlpCallState,
+    absIndex: number,
+    outcome: OtlpPostOutcome,
+    source: OtlpOutcomeSource,
+  ): boolean {
     if (isSingleSpan4xx(outcome)) {
       call.breakerCount += 1;
       call.breakerPending.push(absIndex);
+      if (source === 'split') {
+        call.splitPending.push(absIndex);
+      }
       return call.breakerCount >= 3;
     }
     return false;
@@ -411,6 +485,18 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
       }
     }
     call.breakerPending.length = 0;
+    call.splitPending.length = 0;
+  }
+
+  /** Reverts only the 4xx results produced by an interrupted split. */
+  #revertSplitPending(call: OtlpCallState): void {
+    for (const sendableIndex of call.splitPending) {
+      const current = call.dispositions[call.positions[sendableIndex]];
+      if (current !== null) {
+        this.#mark(call, sendableIndex, { spanId: current.spanId, disposition: { state: 'pending' } });
+      }
+    }
+    call.splitPending.length = 0;
   }
 
   /** A stopping outcome: the breaker's 4xxs and this batch go back to pending and the call stops. */
@@ -425,6 +511,22 @@ export class OtlpHttpRunTelemetryAdapter implements RunTelemetryPort {
     this.#pendingAll(call, batchBase, batch, encodedIndices);
     call.errorKind = kind;
     call.stopped = true;
+  }
+
+  /**
+   * Whether the call itself has ended, not just the request whose outcome is a
+   * timeout: the shared stop signal has aborted, or a bounded deadline has
+   * already been reached (§3.5 "Two paths, two deadlines"). A timeout following
+   * either is a call-ending cause — the live path sends nothing after a stop,
+   * and a foreground export with a deadline works nothing past it — so the
+   * batch loop must not continue. The clock is read only when a deadline is
+   * present (the background exporter sends unbounded, with no deadline).
+   */
+  #callEnded(deadline: RunTelemetrySendDeadline): boolean {
+    if (this.#stopSignal?.aborted === true) {
+      return true;
+    }
+    return deadline !== null && this.#nowMs() >= deadline.atMs;
   }
 
   #pendingAll(call: OtlpCallState, batchBase: number, batch: readonly TelemetrySpan[], encodedIndices: readonly number[]): void {
@@ -526,6 +628,8 @@ export function createOtlpHttpRunTelemetryAdapter(
     onDeadline: (deadline) => {
       currentDeadline = deadline;
     },
+    stopSignal: options.stopSignal,
+    nowMs: options.nowMs,
   });
   return { ok: true, adapter };
 }
