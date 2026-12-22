@@ -27,6 +27,7 @@ import {
   runnerKeyDigest,
   runnerSourceKey,
 } from "../wiring/runner/runner-limits.js";
+import { matchesServiceCredential } from "../wiring/service-caller";
 import { getActiveApiToken } from "../wiring/token";
 
 const REFUSAL_BODIES = {
@@ -115,6 +116,11 @@ function authenticateRunner(token: string): Credential {
   }
 }
 
+/** The shared bearer and the service credential are for /v1 only. */
+function isApiCredential(token: string): boolean {
+  return matchesSharedBearer(token) || matchesServiceCredential(token);
+}
+
 function matchesSharedBearer(token: string): boolean {
   const active = getActiveApiToken();
   if (active === null || active.length === 0) {
@@ -183,8 +189,8 @@ export default defineEventHandler(async (event) => {
   }
 
   if (pathClass === "pull") {
-    // The shared API bearer is never a runner credential, even if its digest is listed.
-    if (matchesSharedBearer(token)) {
+    // An API credential is never a runner credential, even if its digest is listed.
+    if (isApiCredential(token)) {
       return failed(event, 401, keys, true);
     }
     const credential = authenticateRunner(token);
@@ -200,8 +206,8 @@ export default defineEventHandler(async (event) => {
     return undefined;
   }
 
-  // Job class: neither the shared API bearer nor a runner credential is valid here.
-  if (matchesSharedBearer(token) || authenticateRunner(token).kind === "identity") {
+  // Job class: neither an API credential nor a runner credential is valid here.
+  if (isApiCredential(token) || authenticateRunner(token).kind === "identity") {
     return failed(event, 403, keys, true);
   }
   const verifier = getJobTokenVerifierPort();

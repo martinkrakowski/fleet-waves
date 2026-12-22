@@ -13,6 +13,7 @@ import {
 } from "../../../../wiring/work/errors";
 import { readQueryRecord, routeParam } from "../../../../wiring/http-input";
 import { presentedToken } from "../../../../wiring/presented-token";
+import { isServiceTokenId } from "../../../../wiring/service-caller";
 
 const CALL_BUDGET_LIMIT = 60;
 const CALL_BUDGET_WINDOW_MS = 60_000;
@@ -27,6 +28,17 @@ interface CallerBudget {
 
 /** A fixed-window caller budget; expired windows are evicted before capacity is checked. */
 const callerBudgets = new Map<string, CallerBudget>();
+
+/**
+ * Whether `entries`, whose keys start with a token id, has a place for one more. Callers that a service
+ * names share half of the places, so that they never use up those of the local ones.
+ */
+function hasRoom(entries: ReadonlyMap<string, unknown>, key: string, places: number): boolean {
+  if (entries.size >= places) {
+    return false;
+  }
+  return !isServiceTokenId(key) || [...entries.keys()].filter(isServiceTokenId).length < places / 2;
+}
 
 function chargeCaller(tokenId: string): boolean {
   const now = Date.now();
@@ -45,7 +57,7 @@ function chargeCaller(tokenId: string): boolean {
     return true;
   }
 
-  if (callerBudgets.size >= MAX_TRACKED_CALLERS) {
+  if (!hasRoom(callerBudgets, tokenId, MAX_TRACKED_CALLERS)) {
     return false;
   }
   callerBudgets.set(tokenId, { windowStartMs: now, count: 1 });
@@ -185,7 +197,7 @@ function startRead(key: string, nowMs: number): ReadMark | null {
       readMarks.delete(markKey);
     }
   }
-  if (readMarks.has(key) || readMarks.size >= MAX_READ_MARKS_TOTAL) {
+  if (readMarks.has(key) || !hasRoom(readMarks, key, MAX_READ_MARKS_TOTAL)) {
     return null;
   }
   const mark: ReadMark = { startedMs: nowMs };
