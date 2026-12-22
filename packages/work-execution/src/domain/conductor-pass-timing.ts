@@ -260,6 +260,145 @@ function liveVerbCounts(reading: PhaseReading | undefined): VerbCounts | undefin
     : { verbCalls, verbFallbacks, shadowMismatches };
 }
 
+interface PassStart {
+  readonly snapped: Readonly<Partial<Record<ConductorPassPhase, PhaseReading>>>;
+  readonly total: number;
+}
+
+/**
+ * Snapshots the readings and validates the pass duration, in today's order:
+ * the snapshot and its plain-record check first, then the duration checks.
+ * Null refuses.
+ */
+function passStartOf(
+  readings: Readonly<Partial<Record<ConductorPassPhase, PhaseReading>>>,
+  durationMs: number,
+  isProxy: IsProxy,
+): PassStart | null {
+  const snap = snapshotPlainData(readings, isProxy);
+  if (!snap.ok || !isPlainRecordObject(snap.value)) {
+    return null;
+  }
+  const snapped = snap.value as Readonly<Partial<Record<ConductorPassPhase, PhaseReading>>>;
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0 || !isCount(Math.round(durationMs))) {
+    return null;
+  }
+  return { snapped, total: Math.round(durationMs) };
+}
+
+interface PhaseFields extends VerbCounts {
+  readonly ms: number;
+  readonly remoteCalls: number;
+  readonly remoteCallMs?: RemoteCallDurationSummary;
+}
+
+/**
+ * Validates one non-decide phase reading in today's read order: ms,
+ * remoteCalls, the verb counts, then remoteCallMs. Null refuses; a malformed
+ * remoteCallMs is only dropped.
+ */
+function livePhaseFieldsOf(reading: PhaseReading | undefined): PhaseFields | null {
+  const ms = reading === undefined ? 0 : Math.max(0, Math.round(reading.ms));
+  const calls = reading === undefined ? 0 : Math.max(0, Math.round(reading.remoteCalls));
+  if (!isCount(ms) || !isCount(calls)) {
+    return null;
+  }
+  const verbs = liveVerbCounts(reading);
+  if (verbs === undefined) {
+    return null;
+  }
+  const remoteCallMs = reading?.remoteCallMs === undefined ? undefined : roundedRemoteCallMs(reading.remoteCallMs);
+  return { ms, remoteCalls: calls, ...verbs, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) };
+}
+
+/**
+ * Builds the decide entry after the phase loop, reading remoteCallMs, the verb
+ * counts and remoteCalls in today's order. Null refuses.
+ */
+function decidePhaseTimingOf(
+  reading: PhaseReading | undefined,
+  total: number,
+  accounted: number,
+): ConductorPassPhaseTiming | null {
+  const remoteCallMs = reading?.remoteCallMs === undefined ? undefined : roundedRemoteCallMs(reading.remoteCallMs);
+  const verbs = liveVerbCounts(reading);
+  if (verbs === undefined) {
+    return null;
+  }
+  return {
+    phase: 'decide',
+    ms: Math.max(0, total - accounted),
+    remoteCalls: reading === undefined ? 0 : Math.max(0, Math.round(reading.remoteCalls)),
+    ...verbs,
+    ...(remoteCallMs === undefined ? {} : { remoteCallMs }),
+  };
+}
+
+/**
+ * Snapshots and reads the optional gate-poll source list, sorted into
+ * CONDUCTOR_GATE_POLL_SOURCES order. Undefined when absent, null refuses.
+ */
+function sortedGatePollSourcesOf(
+  value: readonly ConductorGatePollSourceTiming[] | undefined,
+  isProxy: IsProxy,
+): readonly ConductorGatePollSourceTiming[] | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  // A gate-poll source list is its own argument, so it is snapshotted on its
+  // own. Any invalid input (non-array, sparse, hostile, malformed entry)
+  // refuses the whole timing with null, exactly like an invalid stateReads
+  // list does; the snapshot value is an array, so it goes straight to
+  // `readGatePollSources` (an array is not a plain record object).
+  const snap = snapshotPlainData(value, isProxy);
+  const read = snap.ok ? readGatePollSources(snap.value) : undefined;
+  if (read === undefined) {
+    return null;
+  }
+  // The stored list is always in CONDUCTOR_GATE_POLL_SOURCES order,
+  // whatever order the live readings arrived in.
+  return [...read].sort(
+    (a, b) => CONDUCTOR_GATE_POLL_SOURCES.indexOf(a.source) - CONDUCTOR_GATE_POLL_SOURCES.indexOf(b.source),
+  );
+}
+
+/**
+ * Snapshots and reads the optional state-read list (live readings, so its
+ * numbers are rounded). Undefined when absent, null refuses.
+ */
+function liveStateReadsOf(
+  value: readonly ConductorStateReadTiming[] | undefined,
+  isProxy: IsProxy,
+): readonly ConductorStateReadTiming[] | null | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const snap = snapshotPlainData(value, isProxy);
+  if (!snap.ok) {
+    return null;
+  }
+  const reads = readStateReads(snap.value, true);
+  if (reads === undefined) {
+    return null;
+  }
+  return reads;
+}
+
+/** The returned record: stateReads and gatePollSources are omitted when absent or empty. */
+function passTimingRecordOf(
+  total: number,
+  phases: readonly ConductorPassPhaseTiming[],
+  readStates: readonly ConductorStateReadTiming[] | undefined,
+  gatePollSources: readonly ConductorGatePollSourceTiming[] | undefined,
+): ConductorPassTiming {
+  return {
+    durationMs: total,
+    phases,
+    ...(readStates === undefined || readStates.length === 0 ? {} : { stateReads: readStates }),
+    ...(gatePollSources === undefined || gatePollSources.length === 0 ? {} : { gatePollSources }),
+  };
+}
+
 /**
  * Builds the stored timing from raw per-phase readings: `decide` is the pass
  * time no other phase accounted for (never negative); every phase is present.
@@ -272,15 +411,11 @@ export function conductorPassTimingOf(
   gatePollSources?: readonly ConductorGatePollSourceTiming[],
 ): ConductorPassTiming | null {
   try {
-    const snap = snapshotPlainData(readings, isProxy);
-    if (!snap.ok || !isPlainRecordObject(snap.value)) {
+    const start = passStartOf(readings, durationMs, isProxy);
+    if (start === null) {
       return null;
     }
-    const snapped = snap.value as Readonly<Partial<Record<ConductorPassPhase, PhaseReading>>>;
-    if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0 || !isCount(Math.round(durationMs))) {
-      return null;
-    }
-    const total = Math.round(durationMs);
+    const { snapped, total } = start;
     const phases: ConductorPassPhaseTiming[] = [];
     let accounted = 0;
     for (const phase of CONDUCTOR_PASS_PHASES) {
@@ -288,68 +423,27 @@ export function conductorPassTimingOf(
         phases.push({ phase, ms: 0, remoteCalls: 0, verbCalls: 0, verbFallbacks: 0, shadowMismatches: 0 });
         continue;
       }
-      const reading = snapped[phase];
-      const ms = reading === undefined ? 0 : Math.max(0, Math.round(reading.ms));
-      const calls = reading === undefined ? 0 : Math.max(0, Math.round(reading.remoteCalls));
-      if (!isCount(ms) || !isCount(calls)) {
+      const fields = livePhaseFieldsOf(snapped[phase]);
+      if (fields === null) {
         return null;
       }
-      const verbs = liveVerbCounts(reading);
-      if (verbs === undefined) {
-        return null;
-      }
-      const remoteCallMs = reading?.remoteCallMs === undefined ? undefined : roundedRemoteCallMs(reading.remoteCallMs);
-      accounted += ms;
-      phases.push({ phase, ms, remoteCalls: calls, ...verbs, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
+      accounted += fields.ms;
+      phases.push({ phase, ...fields });
     }
-    const decideReading = snapped.decide;
-    const decideRemoteCallMs = decideReading?.remoteCallMs === undefined ? undefined : roundedRemoteCallMs(decideReading.remoteCallMs);
-    const decideVerbs = liveVerbCounts(decideReading);
-    if (decideVerbs === undefined) {
+    const decide = decidePhaseTimingOf(snapped.decide, total, accounted);
+    if (decide === null) {
       return null;
     }
-    phases[0] = {
-      phase: 'decide',
-      ms: Math.max(0, total - accounted),
-      remoteCalls: decideReading === undefined ? 0 : Math.max(0, Math.round(decideReading.remoteCalls)),
-      ...decideVerbs,
-      ...(decideRemoteCallMs === undefined ? {} : { remoteCallMs: decideRemoteCallMs }),
-    };
-    // A gate-poll source list is its own argument, so it is snapshotted on its
-    // own. Any invalid input (non-array, sparse, hostile, malformed entry)
-    // refuses the whole timing with null, exactly like an invalid stateReads
-    // list does; the snapshot value is an array, so it goes straight to
-    // `readGatePollSources` (an array is not a plain record object).
-    let gatePollSourcesFinal: readonly ConductorGatePollSourceTiming[] | undefined;
-    if (gatePollSources !== undefined) {
-      const gateSnap = snapshotPlainData(gatePollSources, isProxy);
-      const gateRead = gateSnap.ok ? readGatePollSources(gateSnap.value) : undefined;
-      if (gateRead === undefined) {
-        return null;
-      }
-      // The stored list is always in CONDUCTOR_GATE_POLL_SOURCES order,
-      // whatever order the live readings arrived in.
-      gatePollSourcesFinal = [...gateRead].sort(
-        (a, b) => CONDUCTOR_GATE_POLL_SOURCES.indexOf(a.source) - CONDUCTOR_GATE_POLL_SOURCES.indexOf(b.source),
-      );
+    phases[0] = decide;
+    const gatePollSourcesFinal = sortedGatePollSourcesOf(gatePollSources, isProxy);
+    if (gatePollSourcesFinal === null) {
+      return null;
     }
-    let readStates: readonly ConductorStateReadTiming[] | undefined;
-    if (stateReads !== undefined) {
-      const stateSnap = snapshotPlainData(stateReads, isProxy);
-      if (!stateSnap.ok) {
-        return null;
-      }
-      readStates = readStateReads(stateSnap.value, true);
-      if (readStates === undefined) {
-        return null;
-      }
+    const readStates = liveStateReadsOf(stateReads, isProxy);
+    if (readStates === null) {
+      return null;
     }
-    return {
-      durationMs: total,
-      phases,
-      ...(readStates === undefined || readStates.length === 0 ? {} : { stateReads: readStates }),
-      ...(gatePollSourcesFinal === undefined || gatePollSourcesFinal.length === 0 ? {} : { gatePollSources: gatePollSourcesFinal }),
-    };
+    return passTimingRecordOf(total, phases, readStates, gatePollSourcesFinal);
   } catch {
     return null;
   }
