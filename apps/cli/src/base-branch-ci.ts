@@ -5,7 +5,7 @@
  */
 import { types } from 'node:util';
 
-import type { FleetInstallation } from '@fleet/installation';
+import type { FleetInstallation, PolicySection } from '@fleet/installation';
 import {
   classifyBaseCi,
   isPlatformRepository,
@@ -19,17 +19,24 @@ export const BASE_BRANCH_CI_TIMEOUT_MS = 15_000;
 
 export type BaseBranchCiQuestion = (request: { readonly repository: string; readonly baseBranch: string }) => Promise<BaseCiState>;
 
+/** Whether two references name one GitHub repository; the platform's own answers to two names. */
 function sameRepository(asked: string, configured: string): boolean {
-  const coordinates = parseForgeRepositoryCoordinates(asked);
-  if (coordinates === null) {
-    return false;
+  const configuredUrl = `https://github.com/${configured}`;
+  if (isPlatformRepository(asked) && isPlatformRepository(configuredUrl)) {
+    return true;
   }
-  const name = `${coordinates.owner}/${coordinates.repo}`;
-  // The platform's repository answers to two names.
-  return (
-    name.toLowerCase() === configured.toLowerCase() ||
-    [name, configured].every((value) => isPlatformRepository(`https://github.com/${value}`))
-  );
+  const coordinates = parseForgeRepositoryCoordinates(asked);
+  return coordinates !== null && `${coordinates.owner}/${coordinates.repo}`.toLowerCase() === configured.toLowerCase();
+}
+
+/** The required contexts written for the repository: its exact key, else the one key that names the same repository. */
+function writtenRequiredContexts(policy: PolicySection, repository: string): readonly string[] {
+  const repos = policy.merge?.repos ?? {};
+  if (Object.hasOwn(repos, repository)) {
+    return repos[repository]?.requiredContexts ?? [];
+  }
+  const keys = Object.keys(repos).filter((key) => sameRepository(`https://github.com/${key}`, repository));
+  return keys.length === 1 ? (repos[keys[0] as string]?.requiredContexts ?? []) : [];
 }
 
 /** The question for this installation, or `undefined` when the policy is off or there is nothing to ask. */
@@ -43,7 +50,7 @@ export function baseBranchCiQuestion(
     return undefined;
   }
   const { owner, repo } = forge;
-  const requiredChecks = installation.policy.merge?.repos?.[`${owner}/${repo}`]?.requiredContexts ?? [];
+  const requiredChecks = writtenRequiredContexts(installation.policy, `${owner}/${repo}`);
   if (requiredChecks.length === 0) {
     return undefined;
   }

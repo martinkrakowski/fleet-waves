@@ -63,12 +63,23 @@ describe('baseBranchCiQuestion', () => {
     expect(await ask({ repository: 'acme/widgets', baseBranch: 'main' })).toBe('unknown');
   });
 
-  it('knows the platform repository by both its names', async () => {
+  it.each([
+    ['another case', { 'Acme/Widgets': { requiredContexts: ['gate'] } }, 'red'],
+    ['two other spellings', { 'Acme/Widgets': { requiredContexts: ['gate'] }, 'ACME/widgets': { requiredContexts: ['other'] } }, undefined],
+    ['another repository only', { 'acme/other': { requiredContexts: ['gate'] } }, undefined],
+  ])('reads the required contexts written under %s', async (_label, repos, expected) => {
+    const value = { ...installation(), policy: { dispatch: { holdOnRedBase: true }, merge: { repos } } } as unknown as Installation;
+    expect(await baseBranchCiQuestion(value, forge(red))?.({ repository: 'acme/widgets', baseBranch: 'main' })).toBe(expected);
+  });
+
+  it.each([
+    ['fleet-waves', 'https://github.com/martinkrakowski/fleet-v2'],
+    ['fleet-v2', 'ssh://git@github.com/martinkrakowski/fleet-waves/'],
+  ])('knows the platform repository by both its names (contexts written for %s, asked for %s)', async (written, repository) => {
     const platform = {
       forge: { mode: 'github', owner: 'martinkrakowski', repo: 'fleet-waves' },
-      policy: { dispatch: { holdOnRedBase: true }, merge: { repos: { 'martinkrakowski/fleet-waves': { requiredContexts: ['gate'] } } } },
+      policy: { dispatch: { holdOnRedBase: true }, merge: { repos: { [`martinkrakowski/${written}`]: { requiredContexts: ['gate'] } } } },
     } as unknown as Installation;
-    const ask = baseBranchCiQuestion(platform, forge(red))!;
-    expect(await ask({ repository: 'https://github.com/martinkrakowski/fleet-v2', baseBranch: 'main' })).toBe('red');
+    expect(await baseBranchCiQuestion(platform, forge(red))!({ repository, baseBranch: 'main' })).toBe('red');
   });
 });
