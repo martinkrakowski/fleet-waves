@@ -424,3 +424,137 @@ describe('CLI composition: grant record names its attempt (CO24e)', () => {
     expect(stored).toMatchObject({ grantRecordVersion: 2, grantAttemptId: 'att-A' });
   });
 });
+
+// U6: a premerge status carried across a base merge made on the forge. The run's
+// attempt stays collected at the reviewed head; the grant, the status and the
+// pull request are at the merged head. Real composition, real grant adapter,
+// delegate, coordination use cases and forge adapter; only gh and the worktree
+// head read are stubs, and the head read answers what the lane's worktree holds.
+describe('CLI composition: a status carried to the pull request head (U6)', () => {
+  const PR_HEAD = '4'.repeat(40);
+  const BRANCH = 'fleet/run-carried-1';
+  let tempDir: string;
+  const runGh = vi.fn(async (_args: readonly string[]) => ({ exitCode: 0, stdout: '', stderr: '' }));
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-cli-u6-'));
+    runGh.mockClear();
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  async function carriedRuntime(prHeadSha: string) {
+    const runtime = createFleetCliRuntime({
+      stateDir: tempDir,
+      ownerPublicKey: ownerKey.ownerPublicKey,
+      installation: {
+        schemaVersion: 2,
+        hosts: {},
+        forge: { mode: 'github', owner: 'org', repo: 'repo' },
+      },
+      forgeGhRunner: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          number: 7,
+          state: 'OPEN',
+          headRefOid: prHeadSha,
+          headRefName: BRANCH,
+          baseRefName: 'main',
+          mergedAt: null,
+          closedAt: null,
+          mergeCommit: null,
+          mergeStateStatus: 'CLEAN',
+          isCrossRepository: false,
+          headRepositoryOwner: { login: 'org' },
+        }),
+        stderr: '',
+      }),
+      forgeActionDelegate: { runGh, verifyCurrentHeadSha: async () => HEAD },
+    });
+    for (const suffix of ['A', 'B']) {
+      await runtime.execution.workOrderRepository.saveWorkOrder(workOrder(`wo-${suffix}`));
+      await runtime.execution.attemptRepository.saveAttempt(attempt(`att-${suffix}`, `wo-${suffix}`));
+    }
+    await runtime.coordination.coordinationRequestRepository.saveRequest({
+      ...grant('grant-c'),
+      actionScope: 'forge:post-status',
+      expectedHeadSha: PR_HEAD,
+      decisionRevision: 'policy:conductor@309ab8c40bf2',
+      policyGrant: { workOrderId: 'wo-A', attemptId: 'att-A', acceptanceReceiptId: 'receipt-1' },
+      grantRecordVersion: 2,
+      grantAttemptId: 'att-A',
+    });
+    return runtime;
+  }
+
+  function post(suffix: 'A' | 'B', carriedFromHeadSha: string | undefined) {
+    return {
+      actionId: `action-${suffix}`,
+      attemptId: `att-${suffix}`,
+      workOrderId: `wo-${suffix}`,
+      kind: 'post-status' as const,
+      expectedHeadSha: PR_HEAD,
+      ...(carriedFromHeadSha === undefined ? {} : { carriedFromHeadSha }),
+      authorizationGrantId: 'grant-c',
+      branchName: BRANCH,
+      status: {
+        context: 'premerge' as const,
+        state: 'success' as const,
+        description: 'pre-merge receipt recorded',
+      },
+    };
+  }
+
+  async function consumptionsOf(runtime: ReturnType<typeof createFleetCliRuntime>) {
+    return (await runtime.coordination.coordinationRequestRepository.findRequestByGrantId('grant-c'))?.consumptions ?? [];
+  }
+
+  it('posts the status at the pull request head and binds the grant to that head and the reviewed attempt', async () => {
+    const runtime = await carriedRuntime(PR_HEAD);
+    const result = await runtime.execution.executeAuthorizedForgeAction.executeAuthorizedForgeAction(post('A', HEAD));
+    expect(result).toMatchObject({ outcome: 'executed' });
+    expect(runGh).toHaveBeenCalledTimes(1);
+    expect(runGh.mock.calls[0]?.[0]).toContain(`repos/org/repo/statuses/${PR_HEAD}`);
+    expect(await consumptionsOf(runtime)).toMatchObject([{ attemptId: 'att-A', expectedHeadSha: PR_HEAD }]);
+  });
+
+  it('refuses without the reviewed head, for another attempt, and for another reviewed head: nothing posted, grant unconsumed', async () => {
+    const runtime = await carriedRuntime(PR_HEAD);
+    for (const request of [post('A', undefined), post('B', HEAD), post('A', '5'.repeat(40))]) {
+      const result = await runtime.execution.executeAuthorizedForgeAction.executeAuthorizedForgeAction(request);
+      expect(result).toMatchObject({ outcome: 'refused' });
+    }
+    expect(runGh).not.toHaveBeenCalled();
+    expect(await consumptionsOf(runtime)).toHaveLength(0);
+  });
+
+  it('the grant seam itself refuses a reviewed head the attempt is not at, and one on any other action kind', async () => {
+    const runtime = await carriedRuntime(PR_HEAD);
+    const consume = (overrides: Record<string, unknown>) =>
+      runtime.execution.actionAuthorization.consumeActionAuthorization({
+        authorizationGrantId: 'grant-c',
+        actionId: 'action-A',
+        actionKind: 'post-status',
+        expectedHeadSha: PR_HEAD,
+        attemptId: 'att-A',
+        ...overrides,
+      });
+    expect(await consume({ carriedFromHeadSha: '5'.repeat(40) })).toMatchObject({ outcome: 'refused' });
+    expect(await consume({ carriedFromHeadSha: PR_HEAD })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(await consume({ carriedFromHeadSha: 'short' })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(await consume({ actionKind: 'merge-pr', carriedFromHeadSha: HEAD })).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    });
+    expect(await consumptionsOf(runtime)).toHaveLength(0);
+  });
+
+  it('refuses when the pull request moved past the posted head', async () => {
+    const runtime = await carriedRuntime('6'.repeat(40));
+    const result = await runtime.execution.executeAuthorizedForgeAction.executeAuthorizedForgeAction(post('A', HEAD));
+    expect(result).toMatchObject({ outcome: 'refused' });
+    expect(runGh).not.toHaveBeenCalled();
+  });
+});
