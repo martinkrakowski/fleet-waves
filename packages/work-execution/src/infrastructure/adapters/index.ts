@@ -106,6 +106,7 @@ export * from "./KillallTrainPauseAdapter.adapter.js";
 export * from "./LandAdoptionFileRepositoryAdapter.adapter.js";
 export * from "./LandAdoptionListAdapter.adapter.js";
 export * from "./LaneArchiveAdapter.adapter.js";
+export * from "./LaneArchiveRoot.helper.js";
 export * from "./LaneDiffCheckAdapter.adapter.js";
 export * from "./LaneDiffCheckBatch.helper.js";
 export * from "./LaneEditSaveAdapter.adapter.js";

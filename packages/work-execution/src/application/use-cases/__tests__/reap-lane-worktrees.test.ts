@@ -3417,7 +3417,7 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
 
   describe('with a lane archive', () => {
     const archived = { outcome: 'archived', location: '/a/b', treeId: COMMIT, existing: false, secretShaped: false } as const;
-    const withArchive = (answer: () => unknown, state: 'merged' | 'stopped' = 'stopped') => {
+    const withArchive = (answer: () => unknown, state: 'merged' | 'stopped' = 'stopped', extra: Parameters<typeof build>[0] = {}) => {
       const asked: unknown[] = [];
       const built = build(
         {
@@ -3428,6 +3428,7 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
               return answer() as never;
             },
           },
+          ...extra,
         },
         state,
       );
@@ -3453,6 +3454,25 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
       const { h } = withArchive(answer);
       expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason }]);
       expect(h.removeCalls()).toHaveLength(0);
+    });
+
+    it.each([
+      ['archives', () => archived],
+      ['refuses', () => ({ outcome: 'refused', reason: 'nested-repository' })],
+    ])('a stopped worktree with uncommitted files is kept as it is when the archive %s: nothing is saved, cleaned or removed', async (_label, answer) => {
+      const { h } = withArchive(answer, 'stopped', {
+        inspect: () => ({ outcome: 'inspected', facts: cleanFacts({ status: { tracked: 1, untracked: 1, unmerged: 0 } }) }),
+      });
+      const { order } = h.workspace!;
+      const step = (name: string, result: unknown) => async () => { order.push(name); return result; };
+      Object.assign(h.workspace!, {
+        preserveWorktreeEdits: step('save', { outcome: 'preserved', patchPath: '/tmp/x.patch', patchBytes: 9 }),
+        verifySavedPatch: step('verify', true),
+        resetWorktreeToHead: step('reset', { outcome: 'reset', headCommit: COMMIT }),
+        removeUntrackedFiles: step('clean', { outcome: 'removed' }),
+      });
+      expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'dirty' }]);
+      expect(order).toEqual([]);
     });
 
     it('writes no archive for a merged run or on a dry run', async () => {

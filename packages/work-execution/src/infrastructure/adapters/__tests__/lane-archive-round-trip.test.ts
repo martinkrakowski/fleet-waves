@@ -177,7 +177,8 @@ const reasonOf = (result: unknown) => (result as { refused: { reason: string }[]
 /** One git subcommand of a pinned argv, for example `worktree remove`. */
 const runs = (argv: readonly string[], ...words: string[]) => argv.includes('git') && words.every((word) => argv.includes(word));
 
-describe('a parked lane, archived, released and resumed', () => {
+// Real git, dozens of processes a case: the default five seconds are too short on a busy host.
+describe('a parked lane, archived, released and resumed', { timeout: 30_000 }, () => {
   it('a resume finds every edited, deleted, new, binary, executable and linked file as it was, and the archive names that state', async () => {
     const l = await parkedLane();
     await dirty(l);

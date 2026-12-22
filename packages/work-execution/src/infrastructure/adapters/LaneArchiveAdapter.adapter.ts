@@ -42,6 +42,7 @@ import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS } from './GitClonePinning.helper.js';
+import { judgeLaneArchiveRoot } from './LaneArchiveRoot.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
 import { RECOVERY_GIT_CONFIG, isAbsoluteNormalisedPath } from './WorkspaceAdapter.adapter.js';
 
@@ -159,6 +160,7 @@ class LaneArchiveRun {
 
   async archive(): Promise<ArchiveLaneResult> {
     const { request } = this;
+    await this.checkRoot();
     // Judged before anything is written: the bundle call resolves every link and knows every registered worktree.
     await this.bundle(this.runDir, false);
     await this.checkWorktree();
@@ -183,6 +185,18 @@ class LaneArchiveRun {
     } finally {
       // Only ever this attempt's own staging folder; gone already when it was moved into place.
       await this.run(['rm', '-rf', '--', this.staging]).catch(() => undefined);
+    }
+  }
+
+  /** The archive root neither is nor contains the home folder, the clone or the worktree root. */
+  private async checkRoot(): Promise<void> {
+    const { repositoryRoot, worktreeRoot } = this.request;
+    const judged = await judgeLaneArchiveRoot(this.executor, this.options.archiveRoot, [repositoryRoot, worktreeRoot], COMMAND_TIMEOUT_MS);
+    if (judged === 'unknown') {
+      throw unknown('archive-root');
+    }
+    if (judged === 'unsafe') {
+      throw refused('archive-root-unsafe');
     }
   }
 

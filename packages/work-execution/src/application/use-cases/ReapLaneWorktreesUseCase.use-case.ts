@@ -1538,6 +1538,11 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
   if (archiveNote === null) {
     return;
   }
+  // Before the first step that could change the folder: without a proven archive nothing below runs.
+  const laneNote = dryRun ? '' : await archiveStoppedLane(params, ready.head);
+  if (laneNote === null) {
+    return;
+  }
   // A merged run's dirty worktree: its edits are saved and verified, then cleaned, before any removal.
   let savedPatchPath: string | undefined;
   if (ready.dirty) {
@@ -1562,10 +1567,6 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
       // Refusals made inside removeWorktree itself cannot be predicted without removing.
       removed.push({ runId: run.runId, branchTip: null });
     }
-    return;
-  }
-  const laneNote = await archiveStoppedLane(params, ready.head);
-  if (laneNote === null) {
     return;
   }
   const manifest = await resolveRemovalManifest(params, coords, priorEntries, ready.head, archiveNote);

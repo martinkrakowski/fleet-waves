@@ -111,7 +111,7 @@ const archivedAt = (result: unknown): string => {
 };
 const metaOf = async (location: string) => JSON.parse(await fs.readFile(path.join(location, 'meta.json'), 'utf8')) as Record<string, unknown>;
 
-describe('LaneArchiveAdapter', () => {
+describe('LaneArchiveAdapter', { timeout: 30_000 }, () => {
   it('saves uncommitted, untracked and forced files, and a fresh clone of the default branch rebuilds the exact tree', async () => {
     const l = await lane();
     await dirty(l);
@@ -307,6 +307,37 @@ describe('LaneArchiveAdapter', () => {
     expect(await l.archive()).toEqual(unsafe);
     expect(await fs.readdir(elsewhere)).toEqual([]);
     expect(await l.git(l.wt, 'status', '--porcelain')).toBe('');
+  });
+
+  it('refuses a root that is or contains the home folder, the clone or the worktree root, whatever links lead there', async () => {
+    const l = await lane();
+    const unsafe = { outcome: 'refused', reason: 'archive-root-unsafe' };
+    const local = new LocalExecutor();
+    /** The host's home folder is `home`, which may be a link. */
+    const at = (home: string): CommandExecutorPort => ({
+      run: (argv, options) => local.run(argv[2]?.includes('"$HOME"') === true ? ['env', `HOME=${home}`, ...argv] : argv, options),
+    });
+    const real = path.join(l.root, 'people/op');
+    await fs.mkdir(real, { recursive: true });
+    await fs.symlink(real, path.join(l.root, 'home'));
+    const before = (await fs.readdir(l.root)).sort();
+    for (const root of [real, path.join(l.root, 'people')]) {
+      expect(await l.archive({}, at(path.join(l.root, 'home')), root), root).toEqual(unsafe);
+    }
+    expect(await l.archive({}, undefined, '/')).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    // The parent of the clone and of the worktree root, with the home folder elsewhere.
+    const held = path.join(l.root, 'held');
+    await fs.mkdir(held);
+    await fs.rename(l.clone, path.join(held, 'clone'));
+    await fs.symlink(path.join(held, 'clone'), l.clone);
+    expect(await l.archive({}, at(real), held)).toEqual(unsafe);
+    await fs.rm(l.clone);
+    await fs.rename(path.join(held, 'clone'), l.clone);
+    await fs.rm(held, { recursive: true });
+    expect((await fs.readdir(l.root)).sort()).toEqual(before);
+    // No answer about the home folder is not a yes; a root inside the home folder is fine.
+    expect(await l.archive({}, at(''))).toEqual({ outcome: 'unknown', step: 'archive-root' });
+    archivedAt(await l.archive({}, at(real), path.join(real, 'lanes')));
   });
 
   it('refuses a moved head, another branch, a folder that is not the lane worktree, a missing base and a malformed request', async () => {

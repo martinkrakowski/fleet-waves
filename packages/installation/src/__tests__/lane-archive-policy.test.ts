@@ -26,6 +26,8 @@ describe('policy.conductor.reaper.archive.lanes', () => {
 
   it.each([
     ['the filesystem root', { lanes: '/' }, 'archive.lanes'],
+    ['a trailing slash', { lanes: `${ROOT}/` }, 'archive.lanes'],
+    ['an empty segment', { lanes: '//' }, 'archive.lanes'],
     ['a relative folder', { lanes: 'archive' }, 'archive.lanes'],
     ['a parent segment', { lanes: '/srv/../x' }, 'archive.lanes'],
     ['a wait of zero', { lanes: ROOT, laneParkedMinutes: 0 }, 'laneParkedMinutes'],
