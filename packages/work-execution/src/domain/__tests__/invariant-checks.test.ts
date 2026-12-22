@@ -37,6 +37,7 @@ function healthy(): Record<string, unknown> {
     premergePendingRuns: [],
     parkedRuns: [],
     defaultBranchCi: { baseBranch: "main", headSha: HEAD, state: "green" },
+    scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
   };
 }
 
@@ -652,6 +653,21 @@ describe("INV9 journal integrity", () => {
     expect(verdictOf("INV9", { journalIntegrity: UNAVAILABLE })).toBe(
       "unknown",
     );
+  });
+  it("fails once the fence-mark file is three quarters full", () => {
+    const inv9 = (usedBytes: unknown, corruptCount = 0) =>
+      run({ journalIntegrity: { corruptCount, fenceMarks: { usedBytes, maxBytes: 65536 } } }).find((r) => r.id === "INV9")!;
+    expect(inv9(49_151)).toMatchObject({ verdict: "ok", evidence: ["corrupt=0", "fenceMarksPercent=74"] });
+    expect(inv9(49_152)).toMatchObject({
+      verdict: "fail",
+      evidence: ["corrupt=0", "check=fence-marks-near-limit", "fenceMarksPercent=75"],
+    });
+    expect(inv9(0, 1)).toMatchObject({ verdict: "fail", evidence: ["corrupt=1", "fenceMarksPercent=0"] });
+  });
+  it("is unknown for a malformed fence-mark reading", () => {
+    for (const fenceMarks of [null, "x", {}, { usedBytes: -1, maxBytes: 65536 }, { usedBytes: 1, maxBytes: 0 }]) {
+      expect(verdictOf("INV9", { journalIntegrity: { corruptCount: 0, fenceMarks } })).toBe("unknown");
+    }
   });
 });
 
@@ -1775,5 +1791,41 @@ describe("INV17 default-branch required CI", () => {
       expect(r.filter((x) => x.id !== "INV17").every((x) => x.verdict === "ok")).toBe(true);
     }
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+});
+
+describe("INV23 scheduled jobs", () => {
+  const base = { jobs: 3, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] };
+  const inv23 = (probe: unknown) => run({ scheduledJobs: probe }).find((r) => r.id === "INV23")!;
+  const findings = ["a", "b", "c", "d", "e"].map((name) => `failing host-a/${name}.timer`);
+
+  it("is ok with no finding once every listed host was read", () => {
+    expect(inv23(base)).toMatchObject({ verdict: "ok", evidence: ["findings=0", "jobs=3 settling=0", "hostsUnread=0", "hostsNotChecked=0"] });
+  });
+  it("is unknown and names the hosts that are only listed, but a finding elsewhere still fails", () => {
+    const listed = { ...base, hostsNotChecked: ["host-b", "host-c"] };
+    expect(inv23(listed)).toMatchObject({
+      verdict: "unknown",
+      evidence: ["findings=0", "jobs=3 settling=0", "hostsUnread=0", "hostsNotChecked=2 host-b host-c"],
+    });
+    expect(inv23({ ...listed, findingCount: 1, findings: findings.slice(0, 1) }).verdict).toBe("fail");
+    const many = Array.from({ length: 16 }, (_, i) => `${"h".repeat(30)}${i}`);
+    expect(inv23({ ...listed, hostsNotChecked: many }).evidence.every((line) => line.length <= 200)).toBe(true);
+  });
+  it("fails on a finding, shows four and counts all", () => {
+    expect(inv23({ ...base, findingCount: 5, findings })).toMatchObject({
+      verdict: "fail",
+      evidence: ["findings=5", "jobs=3 settling=0", "hostsUnread=0", "hostsNotChecked=0", ...findings.slice(0, 4)],
+    });
+  });
+  it("is unknown and never ok while a host is unread, but a finding elsewhere still fails", () => {
+    expect(inv23({ ...base, hostsUnread: 1 }).verdict).toBe("unknown");
+    expect(inv23({ ...base, hostsUnread: 1, findingCount: 1, findings: findings.slice(0, 1) }).verdict).toBe("fail");
+  });
+  it.each([
+    [{ unavailable: true }], [null], [{ ...base, jobs: 0 }], [{ ...base, jobs: "3" }], [{ ...base, findings: [1], findingCount: 1 }],
+    [{ ...base, findingCount: 2 }], [{ ...base, findings: ["x"] }], [{ ...base, hostsUnread: undefined }], [{ ...base, hostsNotChecked: 1 }], [{ ...base, hostsNotChecked: [1] }],
+  ])("is unknown for %j", (probe) => {
+    expect(inv23(probe).verdict).toBe("unknown");
   });
 });
