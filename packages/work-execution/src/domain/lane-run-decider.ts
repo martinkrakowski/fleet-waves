@@ -421,6 +421,12 @@ export interface LaneRunAttemptFact {
    * commit on its worktree. Absent otherwise (an unreadable worktree reads absent, never true).
    */
   readonly fixNoProgress?: true;
+  /**
+   * Only for a cancelled attempt whose own `stop-timeout` recorded the new commit it left on a clean
+   * worktree (`laneRunStoppedHead`), the only one its collection may take. Absent otherwise, and for an
+   * ordinal without a record.
+   */
+  readonly stoppedHead?: string;
   /** Stop intents already journalled for this attempt (the next stop's retry ordinal). */
   readonly stopsIssued: number;
   /**
@@ -1311,7 +1317,8 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
         : enter('collecting');
     }
     if (attempt.phase === 'cancelled') {
-      return enter('seat-failed');
+      // A seat stopped at its limit after it committed its work is collected and gated, not run again.
+      return attempt.stoppedHead !== undefined ? enter('collecting') : enter('seat-failed');
     }
     if (attempt.phase === 'blocked') {
       return park('ambiguous', 'dispatch');
@@ -2428,6 +2435,10 @@ export function evaluateGlobalLaneRunGuards(
       // normalized fix-round refusal goes to the failure path only on a live clean-worktree read.
       if (facts.collectRefusalNormalized === true && facts.worktreeCleanForCollectRetry === true) {
         return afterFailure(record.round, 'gate');
+      }
+      // A stopped seat whose commit could not be collected is a stopped seat: the next one is prepared.
+      if (facts.attempt?.phase === 'cancelled' && facts.attempt.stoppedHead !== undefined) {
+        return enter('seat-failed');
       }
       return park('step-refused', 'collect');
     }
