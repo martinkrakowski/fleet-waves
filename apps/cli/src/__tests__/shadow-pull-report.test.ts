@@ -162,5 +162,13 @@ describe('shadow pull report', () => {
       writeFileSync(join(dir, 'shadow-pull', 'ledger.jsonl'), 'not a row\n');
       expect(await run([])).toEqual({ code: 1, out: 'refused ledger-malformed\n' });
     });
+
+    // The superuser may look into any directory.
+    it.skipIf(process.getuid?.() === 0)('a state directory that may not be searched is refused with a fixed reason', async () => {
+      const closed = join(dir, 'closed');
+      mkdirSync(closed, { mode: 0o600 });
+      expect(await run([], closed)).toEqual({ code: 1, out: 'refused ledger-unreadable\n' });
+      expect(await run(['--json'], closed)).toEqual({ code: 1, out: '{"outcome":"refused","reason":"ledger-unreadable"}\n' });
+    });
   });
 });

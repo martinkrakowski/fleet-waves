@@ -422,7 +422,11 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
 
   async readEntries(): Promise<ShadowLedgerEntriesResult> {
     // Reading leaves a state directory without a ledger as it is.
-    if (!(await pathExists(this.dirPath))) return { ok: true, entries: [] };
+    try {
+      if (!(await pathExists(this.dirPath))) return { ok: true, entries: [] };
+    } catch {
+      return { ok: false, reason: 'ledger-unreadable' };
+    }
     const outcome = await this.underLock(() => this.loadLocked());
     if (outcome.ok) return { ok: true, entries: outcome.value };
     if (outcome.reason === 'ledger-malformed') {

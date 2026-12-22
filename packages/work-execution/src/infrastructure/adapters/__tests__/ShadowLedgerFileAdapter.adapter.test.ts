@@ -190,6 +190,13 @@ describe('ShadowLedgerFileAdapter', () => {
     expect(next).toMatchObject({ ok: true, entry: { epoch: 3 } });
   });
 
+  it('a ledger directory that cannot be looked up is unreadable, never empty', async () => {
+    const notADirectory = path.join(stateDir, 'file');
+    await fs.writeFile(notADirectory, '');
+    expect(await new ShadowLedgerFileAdapter({ stateDir: notADirectory }).readEntries()).toEqual({ ok: false, reason: 'ledger-unreadable' });
+    expect(await new ShadowLedgerFileAdapter({ stateDir }).readEntries()).toEqual({ ok: true, entries: [] });
+  });
+
   it('returns lock-timeout when ledger lock cannot be acquired', async () => {
     const adapter = new ShadowLedgerFileAdapter({ stateDir, lockTimeoutMs: 1 });
     await fs.mkdir(path.dirname(ledgerPath), { recursive: true });
