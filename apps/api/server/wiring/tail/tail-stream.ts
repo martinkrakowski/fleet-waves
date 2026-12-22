@@ -265,6 +265,15 @@ export class TailStream {
     this.terminating = false;
   }
 
+  private closeAndEndSink(): void {
+    this.close();
+    try {
+      this.sink.end();
+    } catch {
+      // The stream is closed even when the sink cannot be ended.
+    }
+  }
+
   private stopTimers(): void {
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
@@ -280,9 +289,15 @@ export class TailStream {
     if (this.state !== 'open' || this.terminating) {
       return;
     }
-    if (!this.isLive()) {
-      this.close();
-      this.sink.end();
+    let live: boolean;
+    try {
+      live = this.isLive();
+    } catch {
+      this.closeAndEndSink();
+      return;
+    }
+    if (!live) {
+      this.closeAndEndSink();
       return;
     }
     if (this.reading) {
@@ -368,6 +383,9 @@ export class TailStream {
    * bounded by 256 lines and 256 KiB; `flush` is bounded by the same queue.
    */
   private enqueue(line: string): void {
+    if (this.state !== 'open') {
+      return;
+    }
     const bytes = Buffer.byteLength(line, 'utf8');
     const fits = (extraLines: number, extraBytes: number): boolean =>
       this.queue.length + extraLines <= this.maxQueue && this.queueBytes + extraBytes <= this.maxQueueBytes;
@@ -430,7 +448,11 @@ export class TailStream {
         if (next.isGap === true) {
           this.gapQueued = false;
         }
-        if (!this.sink.write(next.line)) {
+        const written = this.writeToSink(next.line);
+        if (written.failed) {
+          return;
+        }
+        if (!written.accepted) {
           this.blocked = true;
         }
         continue;
@@ -440,10 +462,23 @@ export class TailStream {
       }
       const terminal = this.pendingTerminal;
       this.pendingTerminal = null;
-      this.sink.write(terminal);
-      this.close();
-      this.sink.end();
+      const written = this.writeToSink(terminal);
+      if (written.failed) {
+        return;
+      }
+      this.closeAndEndSink();
       return;
+    }
+  }
+
+  private writeToSink(
+    line: string,
+  ): { readonly accepted: boolean; readonly failed: boolean } {
+    try {
+      return { accepted: this.sink.write(line), failed: false };
+    } catch {
+      this.closeAndEndSink();
+      return { accepted: false, failed: true };
     }
   }
 
@@ -461,7 +496,11 @@ export class TailStream {
     if (this.state !== 'open' || this.blocked || this.terminating) {
       return;
     }
-    if (!this.sink.write(KEEP_ALIVE_LINE)) {
+    const written = this.writeToSink(KEEP_ALIVE_LINE);
+    if (written.failed) {
+      return;
+    }
+    if (!written.accepted) {
       this.blocked = true;
     }
   }

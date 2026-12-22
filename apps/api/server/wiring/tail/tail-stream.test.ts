@@ -139,6 +139,89 @@ describe('TailStream', () => {
     }
   });
 
+  it('closes and ends the sink when the liveness check throws', async () => {
+    vi.useFakeTimers();
+    const fake = fakeSink();
+    const before = openTailStreamCount();
+    const isLive = vi.fn(() => { throw new Error('liveness failed'); });
+    const stream = new TailStream({
+      read: async () => ({ outcome: 'events', events: [] }),
+      after: null,
+      allowedSources: ALLOWED,
+      sink: fake.sink,
+      isLive,
+    });
+    try {
+      stream.start();
+      await settle();
+      expect(fake.ended).toBe(true);
+      expect(stream.isOpen).toBe(false);
+      expect(openTailStreamCount()).toBe(before);
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(60_000);
+      expect(isLive).toHaveBeenCalledTimes(1);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('closes and ends the sink when writing an event throws', async () => {
+    vi.useFakeTimers();
+    const fake = fakeSink();
+    const before = openTailStreamCount();
+    const write = vi.fn(() => { throw new Error('write failed'); });
+    const sink = {
+      write,
+      end: fake.sink.end,
+    };
+    const stream = new TailStream({
+      read: async () => ({ outcome: 'events', events: [event()] }),
+      after: null,
+      allowedSources: ALLOWED,
+      sink,
+    });
+    try {
+      stream.start();
+      await settle();
+      expect(fake.ended).toBe(true);
+      expect(stream.isOpen).toBe(false);
+      expect(openTailStreamCount()).toBe(before);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('closes and ends the sink when a keep-alive write throws', async () => {
+    vi.useFakeTimers();
+    const fake = fakeSink();
+    const before = openTailStreamCount();
+    const write = vi.fn(() => { throw new Error('keep-alive write failed'); });
+    const sink = {
+      write,
+      end: fake.sink.end,
+    };
+    const stream = new TailStream({
+      read: async () => ({ outcome: 'events', events: [] }),
+      after: null,
+      allowedSources: ALLOWED,
+      sink,
+    });
+    try {
+      stream.start();
+      await settle();
+      vi.advanceTimersByTime(15_000);
+      expect(fake.ended).toBe(true);
+      expect(stream.isOpen).toBe(false);
+      expect(openTailStreamCount()).toBe(before);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      stream.close();
+    }
+  });
+
   it('marks a gap for a malformed cursor', async () => {
     vi.useFakeTimers();
     try {
