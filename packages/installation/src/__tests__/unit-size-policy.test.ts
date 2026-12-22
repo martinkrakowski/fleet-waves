@@ -30,6 +30,8 @@ describe('policy.unitSize', () => {
     [1, 'policy.unitSize: must be an object'],
     [{ tier1: 4 }, 'policy.unitSize.tier1: must be an object'],
     [{ tier2: { maxOwnedFiles: 0 } }, 'policy.unitSize.tier2.maxOwnedFiles: must be an integer 1..15'],
+    [{ tier2: { maxOwnedFiles: 16 } }, 'policy.unitSize.tier2.maxOwnedFiles: must be an integer 1..15'],
+    [{ tier2: { maxChangedLines: 49 } }, 'policy.unitSize.tier2.maxChangedLines: must be an integer 50..5000'],
     [{ tier2: { maxChangedLines: 5001 } }, 'policy.unitSize.tier2.maxChangedLines: must be an integer 50..5000'],
   ])('refuses %j', (unitSize, message) => {
     const parsed = parseInstallation(withUnitSize(unitSize));
