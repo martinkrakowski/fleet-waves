@@ -14,6 +14,8 @@ import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out
 const GATE_RUN_SCAN_MAX = 19;
 const NAME_MAX_CHARS = 200;
 const WITHHELD_NAME = 'name withheld';
+/** The attempt number the role `c900` of a gate sequence's supervisor reads as; real retries stop at 3. */
+const SEQUENCE_ATTEMPT = 9;
 
 /** Same format as the use case's gate run prefix (run 0 has no suffix). */
 function progressRunPrefix(attemptId: string, head: string, run: number): string {
@@ -44,6 +46,10 @@ export function gateProgressEntryFor(input: {
     const role = roleOf(ref);
     if (role === null) {
       return null;
+    }
+    // The supervisor of a gate sequence (`c900`) is no command; the command it is at is listed beside it.
+    if (role.attempt === SEQUENCE_ATTEMPT) {
+      continue;
     }
     if (lowest === null || role.index < lowest.index || (role.index === lowest.index && role.attempt > lowest.attempt)) {
       lowest = role;

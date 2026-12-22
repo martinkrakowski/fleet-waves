@@ -78,6 +78,7 @@ const RUNTIME_ONLY = new Set([
   "FLEET_V2_GATE_LOCK_DIR",
   "FLEET_SENTINEL_DRIVER_UNIT",
   "FLEET_SENTINEL_GATE_HOST",
+  "FLEET_SENTINEL_JOBS_FILE",
   "FLEET_SENTINEL_WORKTREE_CLONE",
   "FLEET_SENTINEL_WORKTREE_FS",
   "FLEET_SENTINEL_WORKTREE_LIMIT",
@@ -112,6 +113,8 @@ const RUNTIME_ONLY = new Set([
   "FLEET_API_ALLOWED_ORIGINS",
   "FLEET_API_ALLOW_REMOTE",
   "FLEET_TELEMETRY_ENDPOINT",
+  // Operator-host switch: `process` leaves the driver's own telemetry exporter out (apps/cli/src/composition/telemetry.ts).
+  "FLEET_TELEMETRY_SENDER",
   "FLEET_OCM_RUN_BIN",
   "FLEET_AGY_RUN_BIN",
   "FLEET_RUNNER_AGENT",

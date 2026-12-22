@@ -20,6 +20,7 @@ import {
 } from '@fleet/work-execution';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
+import { conductorCommand, type ConductorCliOptions } from '../conductor.js';
 import { runCli } from '../index.js';
 import type { CliIo } from '../index.js';
 
@@ -165,6 +166,33 @@ describe('fleet-v2 conductor schedule (VZ2)', () => {
     expect(schedule.admission).toMatchObject({ active: 1 });
     for (const forbidden of ['alias-secret', '4166', '/srv/wt/run-1', 'holderId', 'sshAlias', 'transport', 'worktreePath']) {
       expect(result.stdout[0]).not.toContain(forbidden);
+    }
+  });
+
+  it('conductor status --summary prints the counts and configured limits, and refuses another argument', async () => {
+    const runtime = makeRuntime(tempStateDir());
+    await seedLiveRun(runtime);
+    const io = captureIo();
+    const hosts = {
+      sol: { transport: 'ssh', roles: ['lane-runner'], runner: { kind: 'opencode', maxLanes: 6 } },
+      desk: { transport: 'local', roles: ['orchestrator'], runner: { kind: 'opencode', maxLanes: 1 } },
+      one: { transport: 'local', roles: ['lane-runner'], runner: { kind: 'opencode' } },
+    };
+    const configured = { ...runtime, installation: { schemaVersion: 2, hosts } } as unknown as FleetCliRuntime;
+    const options = { now: () => NOW } as ConductorCliOptions;
+    expect(await conductorCommand(['status', '--summary'], io, configured, options)).toBe(0);
+    expect(JSON.parse(io.outLines.join(''))).toMatchObject({
+      outcome: 'summary',
+      observedAtIso: NOW,
+      unfinished: 1,
+      total: { coding: 0, checking: 0, waiting: 1, parked: 0 },
+      laneLimit: 7,
+      hosts: [{ hostName: 'one', laneLimit: 1 }, { hostName: 'sol', waiting: 1, slotsHeld: 1, laneLimit: 6 }],
+    });
+    for (const extra of ['--live', RUN_ID, '--summary']) {
+      const refused = captureIo();
+      expect(await conductorCommand(['status', '--summary', extra], refused, configured, options)).toBe(2);
+      expect(refused.outLines).toEqual([]);
     }
   });
 
