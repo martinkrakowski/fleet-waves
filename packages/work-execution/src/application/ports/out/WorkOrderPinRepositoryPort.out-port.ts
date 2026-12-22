@@ -22,7 +22,6 @@ export type WorkOrderPinStoreWriteRefusalCode =
 
 export type WorkOrderPinSaveResult =
   | { readonly outcome: 'saved' }
-  | { readonly outcome: 'conflict' }
   | { readonly outcome: 'refused'; readonly code: WorkOrderPinStoreWriteRefusalCode };
 
 export type WorkOrderPinRemoveResult =
@@ -58,9 +57,8 @@ export type WorkOrderPinCompareAndRemoveResult =
 
 export interface WorkOrderPinRepositoryPort {
   /**
-   * Inserts a pin only when its key is absent. An existing key is a conflict
-   * and is never replaced; use `compareAndSave` to update a pin that the
-   * caller read.
+   * Saves a pin, inserting it or replacing the record at its key. Conditional
+   * writes that compare a previously read value use `compareAndSave`.
    */
   save(pin: WorkOrderPinRecord): Promise<WorkOrderPinSaveResult>;
   remove(projectId: string, pinId: string): Promise<WorkOrderPinRemoveResult>;

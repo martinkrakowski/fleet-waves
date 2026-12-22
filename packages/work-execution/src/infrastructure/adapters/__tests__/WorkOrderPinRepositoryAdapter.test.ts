@@ -177,6 +177,32 @@ describe('WorkOrderPinRepositoryAdapter', () => {
     await expect(first.list()).resolves.toEqual({ outcome: 'listed', pins: [pin] });
     await expect(second.list()).resolves.toEqual({ outcome: 'listed', pins: [] });
 
+    const lockPin = makePin({
+      pinId: 'pin-lock',
+      pinKind: 'lock-order',
+      lockedWorkOrderIds: ['work-order-1', 'work-order-2'],
+    });
+    await expect(first.save(lockPin)).resolves.toEqual({ outcome: 'saved' });
+    const listedPins = await first.list();
+    if (listedPins.outcome !== 'listed') {
+      throw new Error('expected the pins to be listed');
+    }
+    const exposed = listedPins.pins.find((record) => record.pinId === 'pin-lock');
+    if (exposed === undefined) {
+      throw new Error('expected the lock pin to be listed');
+    }
+    (exposed.lockedWorkOrderIds as string[]).push('mutated');
+    (exposed.lockedWorkOrderIds as string[])[0] = 'changed';
+    const exposedById = await first.findById('project-1', 'pin-lock');
+    if (exposedById.outcome !== 'found') {
+      throw new Error('expected the lock pin to be found');
+    }
+    (exposedById.pin.lockedWorkOrderIds as string[]).push('mutated-again');
+    await expect(first.findById('project-1', 'pin-lock')).resolves.toEqual({
+      outcome: 'found',
+      pin: lockPin,
+    });
+
     const readOnly = new WorkOrderPinRepositoryAdapter({ readOnly: true });
     await expect(readOnly.save(pin)).resolves.toEqual({
       outcome: 'refused',
@@ -256,7 +282,12 @@ describe('WorkOrderPinRepositoryAdapter', () => {
 
     await expect(
       memory.save(makePin({ reason: 'unconditional update' })),
-    ).resolves.toEqual({ outcome: 'conflict' });
+    ).resolves.toEqual({ outcome: 'saved' });
+    await expect(memory.list()).resolves.toEqual({
+      outcome: 'listed',
+      pins: [makePin({ reason: 'unconditional update' })],
+    });
+    await expect(memory.save(original)).resolves.toEqual({ outcome: 'saved' });
     await expect(memory.list()).resolves.toEqual({ outcome: 'listed', pins: [original] });
 
     const changedExpected = makePin({ reason: 'changed' });
@@ -292,11 +323,14 @@ describe('WorkOrderPinRepositoryAdapter', () => {
     const file = new WorkOrderPinRepositoryAdapter({ stateDir });
     await file.save(original);
     const target = join(stateDir, 'work-ordering', 'pins.json');
-    const bytesBeforeSaveConflict = await fs.readFile(target);
     await expect(
       file.save(makePin({ reason: 'unconditional update' })),
-    ).resolves.toEqual({ outcome: 'conflict' });
-    expect(await fs.readFile(target)).toEqual(bytesBeforeSaveConflict);
+    ).resolves.toEqual({ outcome: 'saved' });
+    await expect(file.list()).resolves.toEqual({
+      outcome: 'listed',
+      pins: [makePin({ reason: 'unconditional update' })],
+    });
+    await expect(file.save(original)).resolves.toEqual({ outcome: 'saved' });
     await expect(file.compareAndSave(changedExpected, next)).resolves.toEqual({
       outcome: 'conflict',
     });

@@ -6,10 +6,9 @@
  *
  * The reader fails closed. A missing file is an empty list, but a corrupt,
  * unsupported, duplicated, non-regular or oversized file is unreadable and is
- * never quarantined, truncated or overwritten. A plain save inserts only; an
- * existing pin is a conflict. Replacing a pin requires a conditional write that
- * compares the whole stored record under the same lock and writes nothing on a
- * conflict.
+ * never quarantined, truncated or overwritten. A plain save inserts or replaces
+ * a pin unconditionally. A conditional write compares the whole stored record
+ * under the same lock and writes nothing on a conflict.
  */
 
 import * as path from 'node:path';
@@ -112,11 +111,25 @@ function isValidPinId(value: unknown): value is string {
   return typeof value === 'string' && PIN_ID_PATTERN.test(value);
 }
 
+function freezePin(record: WorkOrderPinRecord): WorkOrderPinRecord {
+  return Object.freeze({
+    ...record,
+    lockedWorkOrderIds: Object.freeze([...record.lockedWorkOrderIds]),
+  });
+}
+
+function clonePin(record: WorkOrderPinRecord): WorkOrderPinRecord {
+  return {
+    ...record,
+    lockedWorkOrderIds: [...record.lockedWorkOrderIds],
+  };
+}
+
 function validatePin(raw: unknown, isProxy: IsProxy): PinValidation {
   try {
     const parsed = parseWorkOrderPinRecord(raw, isProxy);
     if (parsed.ok) {
-      return { ok: true, record: parsed.record };
+      return { ok: true, record: freezePin(clonePin(parsed.record)) };
     }
     return {
       ok: false,
@@ -217,9 +230,30 @@ export class WorkOrderPinRepositoryAdapter implements WorkOrderPinRepositoryPort
   }
 
   async save(pin: WorkOrderPinRecord): Promise<WorkOrderPinSaveResult> {
-    // Creation and replacement share the conditional path so a plain save
-    // cannot bypass the whole-record revision check.
-    return this.compareAndSave(null, pin);
+    const validated = validatePin(pin, this.isProxy);
+    if (!validated.ok) {
+      return { outcome: 'refused', code: validated.code };
+    }
+    const outcome = await this.mutate<WorkOrderPinSaveResult>((records) => {
+      const index = records.findIndex(
+        (record) =>
+          record.projectId === validated.record.projectId &&
+          record.pinId === validated.record.pinId,
+      );
+      if (index >= 0) {
+        const updated = [...records];
+        updated[index] = validated.record;
+        return { result: { outcome: 'saved' }, next: updated };
+      }
+      if (records.length >= MAX_WORK_ORDER_PINS) {
+        return { result: { outcome: 'refused', code: 'too-many-pins' } };
+      }
+      return {
+        result: { outcome: 'saved' },
+        next: [...records, validated.record],
+      };
+    });
+    return outcome.ok ? outcome.value : { outcome: 'refused', code: outcome.code };
   }
 
   async remove(projectId: string, pinId: string): Promise<WorkOrderPinRemoveResult> {
@@ -352,7 +386,7 @@ export class WorkOrderPinRepositoryAdapter implements WorkOrderPinRepositoryPort
 
   private async readAll(): Promise<LoadedPins> {
     if (this.stateDir === undefined) {
-      return { ok: true, records: [...this.memory.values()] };
+      return { ok: true, records: [...this.memory.values()].map(clonePin) };
     }
     return this.readFile(this.targetPath());
   }
@@ -396,10 +430,13 @@ export class WorkOrderPinRepositoryAdapter implements WorkOrderPinRepositoryPort
 
     if (this.stateDir === undefined) {
       try {
-        const outcome = apply([...this.memory.values()]);
+        const outcome = apply([...this.memory.values()].map(clonePin));
         if (outcome.next !== undefined) {
           this.memory = new Map(
-            outcome.next.map((record) => [pinKey(record.projectId, record.pinId), record]),
+            outcome.next.map((record) => [
+              pinKey(record.projectId, record.pinId),
+              freezePin(clonePin(record)),
+            ]),
           );
         }
         return { ok: true, value: outcome.result };
