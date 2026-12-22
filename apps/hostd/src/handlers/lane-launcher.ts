@@ -10,8 +10,10 @@ export interface LaneRunnerExit {
 export interface LaneLauncherPorts {
   /** Whether the runner script is, byte for byte, the one the operator configured. */
   scriptVerified(): Promise<boolean>;
-  /** Records, durably, that this job is about to be started. False when it was recorded before; throws when it cannot be recorded. */
-  /** Records the job once for its worktree, whichever agent asks; false when it was recorded before. */
+  /**
+   * Records, durably, that this job is about to be started: once for the clone the worktree belongs to, whichever agent
+   * asks. False when it was recorded before; throws when it cannot be recorded.
+   */
   claimJob(jobId: string, worktree: string): Promise<boolean>;
   /** Runs the runner script once with these arguments, without a shell. */
   startRunner(args: readonly string[], cwd: string): Promise<LaneRunnerExit>;
