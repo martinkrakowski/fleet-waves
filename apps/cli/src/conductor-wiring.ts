@@ -645,6 +645,7 @@ export function buildLiveConductorDriver(
     runRepo: conductor.laneRunRepository,
     runJournal: passRunJournal,
     newEntryId: conductor.newUlid,
+    reviewFixRounds: policy.reviewFixRounds,
     cancelPreparedAttempt,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
@@ -678,6 +679,7 @@ export function buildLiveConductorDriver(
     executionJournal: execution.executionJournal,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
+    unitSize: runtime.installation?.policy?.unitSize,
     recordHeldRelease: createHeldReleaseRecorder(execution.executionJournal),
   });
   const creditFloor = buildCreditFloorOption();

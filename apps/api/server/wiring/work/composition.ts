@@ -787,7 +787,11 @@ export function createConfiguredWorkComposition(
       workOrderRepo,
       profileRead,
     }),
-    registerWorkOrder: new RegisterWorkOrderUseCase({ workOrderRepo, profileRead }),
+    registerWorkOrder: new RegisterWorkOrderUseCase({
+      workOrderRepo,
+      profileRead,
+      unitSize: installationModel?.policy?.unitSize,
+    }),
     inspectWorkOrder: new InspectWorkOrderUseCase({ workOrderRepo, attemptRepo, journal }),
     inspectAttempt: new InspectAttemptUseCase({ attemptRepo, runnerForAttempt }),
     attemptExecutorFor: (attempt) => {

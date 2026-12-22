@@ -16,7 +16,7 @@ import {
   LANE_RUN_MAX_RETRY,
   parseLaneRunKey,
 } from './lane-run-keys.js';
-import { ciUnreadableExhausted, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
+import { ciUnreadableExhausted, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND, laneRunFixRoundLimitOf } from './lane-run-records.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { IsProxy } from '@fleet/shared';
 import type {
@@ -33,6 +33,7 @@ import {
   laneRunBranchBehindExit,
   laneRunHeadChanged,
   laneRunMergeHold,
+  laneRunRoundsLeft,
   LANE_RUN_DRAIN_STEPS,
   LANE_RUN_HEAD_CHANGE_STATES,
   LANE_RUN_STEP_OF_STATE,
@@ -910,9 +911,10 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
   if (facts.premergePost === 'refused') {
     return { kind: 'park', reason: 'step-refused', qualifier: 'premerge', parkedFrom: facts.state };
   }
-  const hold = laneRunMergeHold(record.tier, facts.preMerge, record.round);
+  const limit = laneRunFixRoundLimitOf(record);
+  const hold = laneRunMergeHold(record.tier, facts.preMerge, record.round, limit);
   if (hold.kind === 'fail' && facts.premergePost === 'failure') {
-    const outcome = afterLaneRunFailure(record.round, 'pre-merge');
+    const outcome = afterLaneRunFailure(record.round, 'pre-merge', limit);
     return outcome.kind === 'enter'
       ? { kind: 'enter', to: outcome.to }
       : { kind: 'park', reason: outcome.reason, qualifier: null, parkedFrom: facts.state };
@@ -1109,8 +1111,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     });
   };
 
+  const fixRoundLimit = laneRunFixRoundLimitOf(record);
+
   const afterFailure = (round: number, cause: LaneRunFailureCause): LaneRunDecision => {
-    const outcome = afterLaneRunFailure(round, cause);
+    const outcome = afterLaneRunFailure(round, cause, fixRoundLimit);
     if (outcome.kind === 'enter') {
       return enter(outcome.to);
     }
@@ -1574,12 +1578,11 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       (attempt.phase === 'prepared' ||
         (attempt.phase === 'cancelled' && attempt.dispatchResult !== 'none') ||
         lostDispatchConduct(attempt, record.round));
-    const fixRound = raisedUnrun
-      ? record.round
-      : facts.seatEscalated === true || facts.ciFixRound === true
-        ? LANE_RUN_MAX_ROUND
-        : record.round + 1;
-    if (fixRound > 2) {
+    // An escalation or CI-fix round has its own budget and is placed in the last round, whatever the run's limit.
+    const extraRound = facts.seatEscalated === true || facts.ciFixRound === true;
+    const nextRound = extraRound ? LANE_RUN_MAX_ROUND : record.round + 1;
+    const fixRound = raisedUnrun ? record.round : nextRound;
+    if (!raisedUnrun && !extraRound && !laneRunRoundsLeft(record.round, fixRoundLimit)) {
       return park('blocker-after-round-2', null);
     }
     if (facts.costCeilingReached) {
@@ -1664,7 +1667,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       // AR1: a review-blocked acceptance rejection is terminal at this head;
       // the run goes to a fix round instead of retrying the accept act.
       if (facts.acceptanceRejection === 'review-findings') {
-        const outcome = afterLaneRunFailure(record.round, 'code-review');
+        const outcome = afterLaneRunFailure(record.round, 'code-review', fixRoundLimit);
         if (outcome.kind === 'enter') {
           return enter(outcome.to);
         }
@@ -1814,7 +1817,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     if (facts.ci === 'passed') {
       return enter('merging');
     }
-    const outcome = afterLaneRunFailure(record.round, 'ci');
+    const outcome = afterLaneRunFailure(record.round, 'ci', fixRoundLimit);
     // CB41: a quality-only CI failure after the review rounds are spent gets its own bounded CI-fix round
     // before the park; the `ci` result below is recorded at the last round and sends the run to `fixing`.
     if (outcome.kind === 'park' && facts.ciFixAvailable !== true) {
@@ -1893,7 +1896,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
         // left parks `ci-failed-no-rounds`, the clear reason.
         // With the review rounds spent the CI failure is judged in `watching-ci`, where a quality-only
         // failure may still take its bounded CI-fix round (CB41) and anything else parks as before.
-        if (facts.ci === 'failed' && record.round >= LANE_RUN_MAX_ROUND) {
+        if (facts.ci === 'failed' && !laneRunRoundsLeft(record.round, fixRoundLimit)) {
           return enter('watching-ci');
         }
         return afterFailure(record.round, facts.ci === 'failed' ? 'ci' : 'merge-queue');
