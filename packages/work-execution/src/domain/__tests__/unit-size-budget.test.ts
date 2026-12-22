@@ -43,6 +43,8 @@ describe('readBriefSizeBudget', () => {
     'Size-budget: because x',
     'Size-budget: files=0 because x',
     'size-budget: files=8 because x',
+    '- Size-budget: files=8 because x',
+    '**Size budget:** files=8 because x',
     'Size-budget: files=8 because x\nSize-budget: files=9 because y',
   ])('refuses %j instead of ignoring it', (header) => {
     expect(readBriefSizeBudget(header + '\n')).toEqual({ ok: false, reason: BRIEF_SIZE_BUDGET_INVALID });

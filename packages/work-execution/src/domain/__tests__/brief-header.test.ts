@@ -18,6 +18,17 @@ describe('readBriefFixRounds', () => {
     expect(readBriefFixRounds('Tier 2.\r## Goal\rFix-rounds: 1\r')).toEqual({ ok: true, limit: undefined });
   });
 
+  it.each(['- Fix-rounds: 1', '+ Fix-rounds: 1', '1. Fix-rounds: 1', '- [ ] Fix-rounds: 1', '**Fix-rounds:** 1', '> `Fix-rounds`: 1', '# Fix-rounds: 1', 'Fix rounds: 1', 'fix_rounds : 1'])(
+    'refuses the decorated line %j with the accepted form',
+    (line) => {
+      expect(readBriefFixRounds(`Tier 2.\n${line}\n## Goal\n`)).toEqual({ ok: false, reason: BRIEF_FIX_ROUNDS_INVALID });
+    },
+  );
+
+  it('leaves other header text alone', () => {
+    expect(readBriefFixRounds('# Fix rounds of the gate\n- `fixRounds`: a count\nThe fix-rounds: see below\nFix-rounds are few: two\n')).toEqual({ ok: true, limit: undefined });
+  });
+
   it.each(['Fix-rounds: 0', 'Fix-rounds: 3', 'Fix-rounds: 12', 'Fix-rounds:', 'fix-rounds: 1', ' Fix-rounds: 1', 'Fix-rounds: 1\nFix-rounds: 1'])(
     'refuses %j instead of ignoring it',
     (line) => {
