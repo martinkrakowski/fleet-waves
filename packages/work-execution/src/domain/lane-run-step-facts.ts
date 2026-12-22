@@ -250,26 +250,6 @@ export function laneRunStopsIssued(entries: readonly LaneRunJournalEntryRecord[]
   return count;
 }
 
-/**
- * The reason code of the last stop journalled for an attempt, or null when it has none. A stop key names
- * only a round and seat, which a later attempt may reuse, so a stop belongs to the attempt whose prepare
- * or dispatch intent is the latest before it.
- */
-export function laneRunAttemptStopResultCode(
-  entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string,
-): string | null {
-  let latestAttemptId: string | null = null;
-  let code: string | null = null;
-  for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
-    if (parsed.step === 'prepare' || parsed.step === 'dispatch') {
-      latestAttemptId = entry.mintedId;
-    } else if (parsed.step === 'stop' && latestAttemptId === attemptId && entry.key !== null) {
-      code = finalResultOf(entries, entry.key)?.reasonCode ?? code;
-    }
-  }
-  return code;
-}
-
 /** CB42: the detail of a `stop-timeout` result for a fix seat ended at the no-progress cap. */
 export const SEAT_NO_PROGRESS_DETAIL = 'seat-no-progress' as const;
 

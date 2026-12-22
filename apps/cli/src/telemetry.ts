@@ -32,7 +32,7 @@ export interface TelemetryCliOptions {
   readonly now?: () => Date;
 }
 
-export const TELEMETRY_HELP = `Usage: fleet-v2 telemetry export --run <runId>|--work-order <id>|--since <ISO> [--until <ISO>] [--deadline <seconds>] [--retry-rejected] [--dry-run [--canary]] [--json]
+export const TELEMETRY_HELP = `Usage: fleet-v2 telemetry export --run <runId>|--work-order <id>|--last <minutes>|--since <ISO> [--until <ISO>] [--deadline <seconds>] [--retry-rejected] [--dry-run [--canary]] [--json]
        fleet-v2 telemetry status
 
 Export selects conducted runs and hand-run attempts — one run, one work order,
@@ -43,6 +43,8 @@ The output is always JSON; --json is accepted and has no effect.
 
   --run <runId>        export one run (by its stored run id)
   --work-order <id>    export one work order's runs and hand-run attempts
+  --last <minutes>     export every record in the window of the last minutes
+                       (integer 1..10080); for a timer that sends outside the driver
   --since <ISO>        export every record in the time window at or after this
                        zoned ISO time (must contain a 'T')
   --until <ISO>        window end; only with --since; default is now
@@ -63,6 +65,7 @@ Exit codes: 0 completed (nothing selected, or every selected span exported),
 interface ExportFlags {
   readonly run?: string;
   readonly workOrder?: string;
+  readonly last?: number;
   readonly since?: string;
   readonly until?: string;
   readonly deadline: number;
@@ -76,17 +79,21 @@ function isIsoTime(value: string): boolean {
   return Number.isFinite(Date.parse(value)) && value.includes('T');
 }
 
+/** The longest `--last` window: seven days, in minutes. */
+const MAX_LAST_MINUTES = 10_080;
+
 /**
  * `telemetry export`'s private flag reader: exactly one of `--run`,
- * `--work-order` or `--since` (with the optional `--until`), `--deadline`,
+ * `--work-order`, `--last` or `--since` (with the optional `--until`), `--deadline`,
  * `--retry-rejected`, `--dry-run`, and the accepted no-op `--json`. A
- * missing or repeated value, an unknown flag, a non-ISO time, a deadline out
- * of range (integer 1..600), `--retry-rejected` with `--dry-run`, or a bare
+ * missing or repeated value, an unknown flag, a non-ISO time, a `--last` out of
+ * range (integer 1..10080), a deadline out of range (integer 1..600), `--retry-rejected` with `--dry-run`, or a bare
  * positional is a usage error; each prints one stderr line naming the problem.
  */
 function parseExportFlags(argv: readonly string[], io: CliIo): ExportFlags | null {
   let run: string | undefined;
   let workOrder: string | undefined;
+  let last: number | undefined;
   let since: string | undefined;
   let until: string | undefined;
   let deadline = 120;
@@ -149,13 +156,15 @@ function parseExportFlags(argv: readonly string[], io: CliIo): ExportFlags | nul
         ? 'run'
         : token === '--work-order' || token.startsWith('--work-order=')
           ? 'work-order'
-          : token === '--since' || token.startsWith('--since=')
-            ? 'since'
-            : token === '--until' || token.startsWith('--until=')
-              ? 'until'
-              : token === '--deadline' || token.startsWith('--deadline=')
-                ? 'deadline'
-                : null;
+          : token === '--last' || token.startsWith('--last=')
+            ? 'last'
+            : token === '--since' || token.startsWith('--since=')
+              ? 'since'
+              : token === '--until' || token.startsWith('--until=')
+                ? 'until'
+                : token === '--deadline' || token.startsWith('--deadline=')
+                  ? 'deadline'
+                  : null;
     if (flag === null) {
       io.stderr(`Unknown telemetry export option\n`);
       return null;
@@ -178,6 +187,14 @@ function parseExportFlags(argv: readonly string[], io: CliIo): ExportFlags | nul
     }
     if (flag === 'work-order') {
       workOrder = value;
+      continue;
+    }
+    if (flag === 'last') {
+      last = Number(value);
+      if (!Number.isSafeInteger(last) || last < 1 || last > MAX_LAST_MINUTES) {
+        io.stderr(`--last requires an integer from 1 to ${MAX_LAST_MINUTES}\n`);
+        return null;
+      }
       continue;
     }
     if (flag === 'since') {
@@ -207,10 +224,9 @@ function parseExportFlags(argv: readonly string[], io: CliIo): ExportFlags | nul
     io.stderr(`--until requires --since\n`);
     return null;
   }
-  const selections =
-    (run !== undefined ? 1 : 0) + (workOrder !== undefined ? 1 : 0) + (since !== undefined ? 1 : 0);
+  const selections = [run, workOrder, last, since].filter((value) => value !== undefined).length;
   if (selections !== 1) {
-    io.stderr(`telemetry export takes exactly one of --run, --work-order or --since\n`);
+    io.stderr(`telemetry export takes exactly one of --run, --work-order, --last or --since\n`);
     return null;
   }
   if (retryRejected && dryRun) {
@@ -221,7 +237,7 @@ function parseExportFlags(argv: readonly string[], io: CliIo): ExportFlags | nul
     io.stderr(`--canary requires --dry-run\n`);
     return null;
   }
-  return { run, workOrder, since, until, deadline, retryRejected, dryRun, canary };
+  return { run, workOrder, last, since, until, deadline, retryRejected, dryRun, canary };
 }
 
 /** Send exit code (plan §3.8): 0 when nothing was selected or every selected span exported. */
@@ -286,6 +302,9 @@ function buildExportRequest(
     selection = { kind: 'run' as const, runId: flags.run };
   } else if (flags.workOrder !== undefined) {
     selection = { kind: 'work-order' as const, workOrderId: flags.workOrder };
+  } else if (flags.last !== undefined) {
+    const sinceIso = new Date(now.getTime() - flags.last * 60_000).toISOString();
+    selection = { kind: 'window' as const, sinceIso, untilIso: null };
   } else {
     selection = { kind: 'window' as const, sinceIso: flags.since!, untilIso: flags.until ?? null };
   }

@@ -57,7 +57,7 @@ import {
 /** The read-only ports the export reads through; composition (OT4b) wires them. */
 export interface ExportRunTelemetryDependencies {
   readonly runRepo: Pick<LaneRunRepositoryPort, 'get' | 'list'>;
-  readonly journal: Pick<LaneRunJournalPort, 'listForRun'>;
+  readonly journal: Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'>;
   readonly attemptRepo: Pick<AttemptRepositoryPort, 'findAttemptById' | 'listAttemptsByWorkOrder' | 'listAllAttempts'>;
   readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
   readonly receipts: AcceptanceReceiptReadPort;
@@ -479,6 +479,19 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
     if (parsed === null) {
       return refused('invalid-request', counts);
     }
+    if (parsed.mode === 'dry-run') {
+      return await this.exportParsed(deps, parsed);
+    }
+    // One sender at a time, from the read that decides what to send to the write that records it.
+    const run = await tryPort(() => deps.dispositions.exclusiveSender(() => this.exportParsed(deps, parsed)));
+    if (!run.ok) {
+      return refused('store-error', counts);
+    }
+    return run.value.outcome === 'busy' ? refused('sender-busy', counts) : run.value.value;
+  }
+
+  private async exportParsed(deps: ExportRunTelemetryDependencies, parsed: ParsedRequest): Promise<ExportRunTelemetryResult> {
+    const counts = zeroCounts();
 
     // Step 4: the salt check first (plan §3.5); nothing is mapped or sent on a refusal.
     const fingerprint = telemetrySaltFingerprint(deps.hmac);
@@ -957,8 +970,15 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
       const until = selection.untilIso === null ? Date.parse(parsed.nowIso) : Date.parse(selection.untilIso);
       const runs: LaneRunRecord[] = [];
       const journalByRun = new Map<string, readonly LaneRunJournalEntryRecord[]>();
+      // One read of the journal for every run; a store without the grouped read is asked per run.
+      const grouped = await tryPort(async () => deps.journal.listForRuns?.(runsRead.value.map((run) => run.runId)));
+      if (!grouped.ok) {
+        return { outcome: 'read-error' };
+      }
       for (const run of runsRead.value) {
-        const entriesRead = await tryPort(() => deps.journal.listForRun(run.runId));
+        const known = grouped.value?.get(run.runId);
+        const entriesRead =
+          known === undefined ? await tryPort(() => deps.journal.listForRun(run.runId)) : { ok: true as const, value: known };
         if (!entriesRead.ok) {
           return { outcome: 'read-error' };
         }

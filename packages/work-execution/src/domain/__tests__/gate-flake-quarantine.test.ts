@@ -17,16 +17,9 @@ const SETUP_ROUTES = 'apps/api/test/setup-routes.test.ts';
 const QUARANTINED_FILES = [
   'apps/api/test/setup-routes.test.ts',
   'packages/work-execution/src/infrastructure/adapters/__tests__/relaunch-plan-repository.test.ts',
-  'packages/work-execution/src/infrastructure/adapters/__tests__/lane-diff-check-batched.test.ts',
-  'packages/work-execution/src/infrastructure/adapters/__tests__/gate-receipt-reuse-adapter.test.ts',
   'packages/work-execution/src/infrastructure/adapters/__tests__/WorktreeProbeBatch.test.ts',
-  'apps/cli/src/__tests__/conductor-driver-crash-resume.test.ts',
   'packages/work-execution/test/LaneDiffCommitRange.test.ts',
   'packages/work-execution/src/infrastructure/adapters/__tests__/DetachedGateJobs.list.test.ts',
-  'apps/cli/src/__tests__/conductor-reap.test.ts',
-  'apps/cli/src/__tests__/e2e/shadow-kill-recovery.e2e.test.ts',
-  'packages/work-execution/src/infrastructure/adapters/TelemetryDispositionAdapter.test.ts',
-  'packages/work-execution/src/infrastructure/adapters/journal-segments/__tests__/segmented-journal.test.ts',
   'packages/work-execution/src/infrastructure/adapters/ExecutionJournalAdapter.segmented.test.ts',
   'packages/work-execution/src/infrastructure/adapters/ReleaseStoreAdapter.test.ts',
   'packages/work-execution/src/infrastructure/adapters/ConductorPassTraceAdapter.test.ts',
@@ -36,11 +29,11 @@ const QUARANTINED_FILES = [
 ] as const;
 
 describe('gate flake quarantine list', () => {
-  it('is schema version 1 and lists exactly the eighteen known files, each once, in manifest order', () => {
+  it('is schema version 1 and lists exactly the eleven known files, each once, in manifest order', () => {
     expect(GATE_FLAKE_QUARANTINE_SCHEMA_VERSION).toBe(1);
     expect(GATE_FLAKE_QUARANTINE_MANIFEST.schemaVersion).toBe(1);
     expect(GATE_FLAKE_QUARANTINE_FILES).toEqual([...QUARANTINED_FILES]);
-    expect(new Set(GATE_FLAKE_QUARANTINE_FILES).size).toBe(18);
+    expect(new Set(GATE_FLAKE_QUARANTINE_FILES).size).toBe(11);
     expect(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => e.path)).toEqual([...GATE_FLAKE_QUARANTINE_FILES]);
   });
 
@@ -53,8 +46,8 @@ describe('gate flake quarantine list', () => {
       // manifest must carry each file already normalized.
       expect(e.path).toBe(e.path.split('/').filter((s) => s !== '' && s !== '.').join('/'));
       // An expiry in the past would fail loudly on the first flake, so the
-      // shipped manifest must live ahead of the round that wrote it.
-      expect(e.expiresOn > '2026-12-08').toBe(true);
+      // shipped manifest must live ahead of the review that renewed it.
+      expect(e.expiresOn > '2026-12-21').toBe(true);
     }
     expect(new Set(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => e.expiresOn)).size).toBe(1);
   });
@@ -63,17 +56,15 @@ describe('gate flake quarantine list', () => {
     const findings = Object.fromEntries(GATE_FLAKE_QUARANTINE_MANIFEST.entries.map((e) => [e.path, e.finding]));
     expect(findings[SETUP_ROUTES]).toBe('F230');
     expect(findings[QUARANTINED_FILES[1]]).toBe('F231');
-    expect(findings[QUARANTINED_FILES[2]]).toBe('F235');
+    expect(findings[QUARANTINED_FILES[2]]).toBeNull();
     expect(findings[QUARANTINED_FILES[3]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[4]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[5]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[6]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[7]]).toBeNull();
+    expect(findings[QUARANTINED_FILES[8]]).toBeNull();
     expect(findings[QUARANTINED_FILES[9]]).toBeNull();
     expect(findings[QUARANTINED_FILES[10]]).toBeNull();
-    expect(findings[QUARANTINED_FILES[11]]).toBeNull();
-    expect(findings[QUARANTINED_FILES[12]]).toBeNull();
-    expect(findings[QUARANTINED_FILES[13]]).toBeNull();
-    expect(findings[QUARANTINED_FILES[14]]).toBeNull();
-    expect(findings[QUARANTINED_FILES[15]]).toBeNull();
-    expect(findings[QUARANTINED_FILES[16]]).toBeNull();
-    expect(findings[QUARANTINED_FILES[17]]).toBeNull();
   });
 
   it('is frozen at every level so a caller cannot extend it', () => {
