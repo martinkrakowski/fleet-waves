@@ -73,9 +73,7 @@ describe("shadow pull against the real runner job handlers", () => {
         "registry.json",
         JSON.stringify({ schemaVersion: 1, runners: [{ runnerId: "runner-1", host: "host-1", leaseScope: "scope-1", credentialFile: "/runner/credential" }] }),
       ),
-      fileMode: async () => 0o600,
       hasUnfinishedJob: (runnerId) => hasUnfinishedShadowJob(ledger, runnerId),
-      nowMs: () => clock,
       fetchImpl,
     });
   }

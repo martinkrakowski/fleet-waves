@@ -96,7 +96,6 @@ import {
   retireConductorOrchestrator,
 } from './conductor-orchestrator.js';
 import { createShadowPullObserver, type ShadowPullObserver } from './shadow-pull-observer.js';
-import { SHADOW_PULL_PROBE_TIMEOUT_MS } from './shadow-pull-client.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
 import { premergeCommand } from './conductor-premerge-attest.js';
 import { landCommand } from './conductor-land.js';
@@ -1671,30 +1670,14 @@ async function resolveWakeReader(
   }
 }
 
-/** The mode of a file on a lane-runner host, by a fixed `stat`; the file itself is never read. */
-function hostFileMode(runtime: FleetCliRuntime): (host: string, path: string) => Promise<number | undefined> {
-  return async (host, path) => {
-    const resolved = runtime.execution.executorForHostName(host);
-    if (!resolved.ok) throw new Error('host unknown');
-    const result = await resolved.executor.run(['stat', '-c', '%a', '--', path], {
-      timeoutMs: SHADOW_PULL_PROBE_TIMEOUT_MS,
-      maxBufferBytes: 64,
-    });
-    const mode = result.stdout.trim();
-    if (result.exitCode !== 0 || !/^[0-7]{1,4}$/.test(mode)) throw new Error('mode unreadable');
-    return Number.parseInt(mode, 8);
-  };
-}
-
 /** The shadow pull observer of a live run, or null when it is off or cannot be composed. */
 function openShadowObserver(
-  runtime: FleetCliRuntime,
   options: ConductorCliOptions,
   stateDir: string,
 ): Pick<ShadowPullObserver, 'observe'> | null {
   if (options.shadowObserver !== undefined) return options.shadowObserver;
   try {
-    return createShadowPullObserver({ stateDir, env: process.env, fileMode: hostFileMode(runtime) });
+    return createShadowPullObserver({ stateDir, env: process.env });
   } catch {
     return null;
   }
@@ -1922,7 +1905,7 @@ async function runCommand(
       };
       // A new pass starts unrecorded: whatever throws after a pass has its outcome (post-record
       // handling, lease release, tunnel release) must not add a second outcome for it.
-      const shadowObserver = openShadowObserver(runtime, options, options.stateDir);
+      const shadowObserver = openShadowObserver(options, options.stateDir);
       const seenShadowCodes = new Set<string>();
       const trackedDriver: ConductorDriver = {
         ...driver,

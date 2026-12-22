@@ -109,7 +109,6 @@ describe("runner client tokens", () => {
       operateTokenFile: put(`${operate}\n`, "operate"),
       readTokenFile: put(`${read}\n`, "read"),
       registryPath: join(dir, "unused"),
-      fileMode: async () => 0o600,
       hasUnfinishedJob: async () => false,
     });
     const submitted = await client.submit({

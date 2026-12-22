@@ -29,7 +29,6 @@ import {
   ShadowPullClient,
   type ShadowPullCallOptions,
   type ShadowPullCancelResult,
-  type ShadowPullClientOptions,
   type ShadowPullStatusResult,
 } from './shadow-pull-client.js';
 
@@ -272,14 +271,12 @@ export class ShadowPullObserver {
 export function createShadowPullObserver(options: {
   readonly stateDir: string;
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly fileMode: ShadowPullClientOptions['fileMode'];
 }): ShadowPullObserver | null {
   const config = resolveShadowPullConfig(options.env);
   if (config === null) return null;
   const ledger = new ShadowLedgerFileAdapter({ stateDir: options.stateDir });
   const client = new ShadowPullClient({
     ...config,
-    fileMode: options.fileMode,
     hasUnfinishedJob: (runnerId) => hasUnfinishedShadowJob(ledger, runnerId),
   });
   return new ShadowPullObserver({ ledger, producer: client, admission: client });

@@ -107,6 +107,7 @@ These values belong to the operator's installation, never to this repository.
 | `FLEET_FORGE_PUSH_ORIGIN`, `FLEET_PR_TITLE`, `FLEET_PR_BODY`, `FLEET_PR_DELETE_BRANCH` | Forge settings used by `gh` after acceptance. |
 | `FLEET_API_URL`, `NEXT_PUBLIC_FLEET_API_URL` | Base URL of the HTTP API for the MCP server and the web app's client (`api-client.ts`). Pages currently render fixtures. |
 | `FLEET_API_TOKEN_FILE` | File holding the API's bearer token, read by the API, the MCP server and the web client. |
+| `FLEET_SHADOW_PULL_RUNNERS`, `FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE`, `FLEET_SHADOW_PULL_READ_TOKEN_FILE` | Conductor host only. The registry of pull runners, which switches the shadow pull on, and the canonical absolute paths of the two files (mode 0600) holding its `operate` and `read` tokens. `fleet-v2 runners list` and `doctor` send the same `read` token. |
 | `FLEET_API_ALLOWED_ORIGINS` | Origins the API accepts. |
 | `FLEET_API_ALLOW_REMOTE` | `1` lets the API listen on a non-loopback host. |
 | Owner key | The key that verifies signed decisions is pinned as `owner.publicKey` in the installation file (see the cutover runbook). `FLEET_OWNER_PUBLIC_KEY` is never an authority: when it is set it must equal the pinned key or the composition refuses. |

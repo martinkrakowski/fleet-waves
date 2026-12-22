@@ -93,7 +93,6 @@ describe("the CLI client against the API over HTTP", () => {
       operateTokenFile: file("operate", operate),
       readTokenFile: file("read", read),
       registryPath: join(dir, "unused"),
-      fileMode: async () => 0o600,
       hasUnfinishedJob: async () => false,
     });
   }

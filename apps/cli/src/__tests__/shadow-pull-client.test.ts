@@ -21,7 +21,6 @@ const OPERATE_TOKEN = 'operate-'.padEnd(40, 'A');
 const READ_TOKEN = 'read-'.padEnd(40, 'B');
 const JOB_ID = 'attempt-1.s1';
 const WORKTREE = '/work/tree-1';
-const NOW_MS = 1_700_000_000_000;
 const REQUEST = { attemptId: 'attempt-1', runnerId: 'runner-1', sshSessionId: 'session-1' };
 
 const pending = (over: Partial<ShadowPendingEntry> = {}): ShadowPendingEntry => ({
@@ -85,9 +84,7 @@ describe('ShadowPullClient', () => {
       operateTokenFile: file('operate', `${OPERATE_TOKEN}\n`),
       readTokenFile: file('read', `${READ_TOKEN}\n`),
       registryPath: registryFile(),
-      fileMode: async () => 0o600,
       hasUnfinishedJob: async () => false,
-      nowMs: () => NOW_MS,
       fetchImpl,
       ...over,
     });
@@ -446,9 +443,9 @@ describe('ShadowPullClient', () => {
     const listing = (ageMs: number, runnerId = 'runner-1'): ShadowPullFetch => async () => json(envelope([{ runnerId, ageMs }]));
 
     it('admits an enrolled, healthy and idle runner', async () => {
-      const fileMode = vi.fn(async () => 0o600);
-      await expect(client(listing(10), { fileMode }).check(REQUEST)).resolves.toEqual({ outcome: 'admitted', reasonCode: null });
-      expect(fileMode).toHaveBeenCalledWith('host-1', '/runner/credential');
+      for (const age of [0, 10, 120_000]) {
+        await expect(client(listing(age)).check(REQUEST), String(age)).resolves.toEqual({ outcome: 'admitted', reasonCode: null });
+      }
     });
 
     it('unhealthy or stale runner is skipped with a reason code', async () => {
@@ -456,17 +453,11 @@ describe('ShadowPullClient', () => {
         (await api.check({ ...REQUEST, runnerId })).reasonCode;
       await expect(refusal(client(listing(10)), 'runner-2')).resolves.toBe('runner-not-enrolled');
       await expect(refusal(client(listing(120_001)))).resolves.toBe('liveness-stale');
-      await expect(refusal(client(listing(10), { fileMode: async () => 0o644 }))).resolves.toBe('doctor-not-ok');
-      await expect(refusal(client(listing(120_001), { fileMode: async () => 0o644 }))).resolves.toBe('doctor-not-ok');
     });
 
-    it('an unknown doctor line is doctor-not-ok, never admitted', async () => {
-      const failing = async (): Promise<number> => {
-        throw new Error('no answer');
-      };
-      for (const api of [client(listing(10, 'runner-9')), client(listing(10), { fileMode: failing })]) {
-        await expect(api.check(REQUEST)).resolves.toEqual({ outcome: 'refused', reasonCode: 'doctor-not-ok' });
-      }
+    it('a runner without a recorded pull is doctor-not-ok, never admitted', async () => {
+      const api = client(listing(10, 'runner-9'));
+      await expect(api.check(REQUEST)).resolves.toEqual({ outcome: 'refused', reasonCode: 'doctor-not-ok' });
     });
 
     it('missing or unreadable registry file refuses admission', async () => {

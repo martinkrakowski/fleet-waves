@@ -9,7 +9,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { types } from 'node:util';
 
-import { checkRunnerEntry, readRunnerRegistryFile, type DoctorLine, type RunnerDoctorProbes } from '@fleet/onboarding';
+import { readRunnerRegistryFile } from '@fleet/onboarding';
 import { snapshotPlainData } from '@fleet/shared';
 import type {
   ShadowAdmissionPort,
@@ -26,8 +26,6 @@ import { parseRunnerHeartbeatEnvelope, type RunnerHeartbeat } from './runner-hea
 
 /** The longest any one HTTP call may take; a caller may ask for less, never more. */
 export const SHADOW_PULL_CALL_TIMEOUT_MS = 2_000;
-/** The longest one doctor probe (the credential file's mode on its host) may take. */
-export const SHADOW_PULL_PROBE_TIMEOUT_MS = 800;
 export const SHADOW_PULL_MAX_RESPONSE_BYTES = 262_144;
 const MAX_TOKEN_FILE_BYTES = 4_096;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,}$/;
@@ -76,12 +74,9 @@ export interface ShadowPullConfig {
 }
 
 export interface ShadowPullClientOptions extends ShadowPullConfig {
-  /** Reads a credential file's mode on the runner's host; it never reads the file. */
-  readonly fileMode: RunnerDoctorProbes['fileMode'];
   /** Whether the ledger holds a submitted shadow job of the runner without a result. */
   readonly hasUnfinishedJob: (runnerId: string) => Promise<boolean>;
   readonly fetchImpl?: ShadowPullFetch;
-  readonly nowMs?: () => number;
 }
 
 /** Null when `FLEET_SHADOW_PULL_RUNNERS` is unset or blank: the shadow is off. */
@@ -217,13 +212,6 @@ function callTimeout(options: ShadowPullCallOptions | undefined): number {
   return typeof asked === 'number' && asked >= 1 ? Math.min(asked, SHADOW_PULL_CALL_TIMEOUT_MS) : SHADOW_PULL_CALL_TIMEOUT_MS;
 }
 
-/** The refusal the three doctor lines call for, or null when all three pass. */
-function doctorRefusal(lines: readonly DoctorLine[]): ShadowAdmissionReasonCode | null {
-  const verdict = lines.map((line) => `${line.check}=${line.status}`).join(' ');
-  if (verdict === 'lease-scope=PASS heartbeat-age=PASS credential-mode=PASS') return null;
-  return verdict === 'lease-scope=PASS heartbeat-age=FAIL credential-mode=PASS' ? 'liveness-stale' : 'doctor-not-ok';
-}
-
 function refusedAdmission(reasonCode: ShadowAdmissionReasonCode): ShadowAdmissionResult {
   return { outcome: 'refused', reasonCode };
 }
@@ -293,7 +281,11 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
     return parsed.ok ? { ok: true, runners: parsed.heartbeats } : { ok: false, reason: 'malformed-response' };
   }
 
-  /** Enrolled, then healthy, then idle; anything that cannot be told is `unavailable`, never admitted. */
+  /**
+   * Enrolled, then healthy, then idle; anything that cannot be told is `unavailable`, never admitted. Healthy means a
+   * recent pull: only an authenticated pull counts, and the agent checks its own credential file before each one, so
+   * nothing is asked of the runner's host here.
+   */
   async check(request: ShadowAdmissionRequest, options?: ShadowPullCallOptions): Promise<ShadowAdmissionResult> {
     try {
       const runnerId = fieldsOf(request)?.runnerId;
@@ -304,18 +296,9 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
       if (entry === undefined) return refusedAdmission('runner-not-enrolled');
       const listed = await this.runners(options);
       if (!listed.ok) return refusedAdmission('unavailable');
-      const now = (this.options.nowMs ?? Date.now)();
       const age = listed.runners.find((runner) => runner.runnerId === runnerId)?.ageMs;
-      const lines = await checkRunnerEntry(
-        entry,
-        {
-          fileMode: this.options.fileMode,
-          runnerHeartbeatMs: async () => (age === undefined ? undefined : now - age),
-        },
-        { nowMs: () => now, timeoutMs: SHADOW_PULL_PROBE_TIMEOUT_MS },
-      );
-      const refusal = doctorRefusal(lines);
-      if (refusal !== null) return refusedAdmission(refusal);
+      if (age === undefined) return refusedAdmission('doctor-not-ok');
+      if (!(age <= entry.maxHeartbeatAgeMs)) return refusedAdmission('liveness-stale');
       const busy = await this.options.hasUnfinishedJob(runnerId);
       return busy === false ? { outcome: 'admitted', reasonCode: null } : refusedAdmission('runner-busy');
     } catch {
