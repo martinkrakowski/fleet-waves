@@ -202,6 +202,18 @@ describe('LaneRun.create', () => {
     }
   });
 
+  it('keeps a valid fixRoundLimit, reads an absent one as 2 and refuses any other value', () => {
+    const lowered = LaneRun.create({ ...VALID, fixRoundLimit: 1 });
+    expect(lowered.success && lowered.value.toRecord().fixRoundLimit).toBe(1);
+    const plain = LaneRun.create({ ...VALID });
+    expect(plain.success && Object.hasOwn(plain.value.toRecord(), 'fixRoundLimit')).toBe(false);
+    expect(plain.success && laneRunRecords.laneRunFixRoundLimitOf(plain.value.toRecord())).toBe(2);
+    for (const fixRoundLimit of [0, 3, '1', null, undefined]) {
+      const refused = LaneRun.create({ ...VALID, fixRoundLimit: fixRoundLimit as never });
+      expect(refused.success ? null : refused.error.message).toBe('LaneRun fixRoundLimit must be 1 or 2');
+    }
+  });
+
   it.each(['release', null])('refuses %j as baseBranch with the fixed message (CB1)', (baseBranch) => {
     const result = LaneRun.create({ ...VALID, baseBranch: baseBranch as never });
     expect(result.success).toBe(false);
