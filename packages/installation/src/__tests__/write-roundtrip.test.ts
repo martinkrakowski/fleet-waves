@@ -242,6 +242,7 @@ const fullV2File = {
       autoLandClasses: ['tier-1', 'tier-2'],
       ciFixRounds: 1,
       maxSeatParks: 3,
+      unitFixCapActivatedAtIso: '2026-12-01T00:00:00Z',
       waitAttentionHours: 24,
       orchestratorTick: {
         mode: 'shadow',
@@ -1373,5 +1374,61 @@ describe('optional root stateDir', () => {
     const model = deriveInstallationModel(result.installation);
     expect(model.model).not.toHaveProperty('stateDir');
     expect(model.model.daemon?.stateDir).toBe('/var/lib/fleet');
+  });
+});
+
+describe('CAP-1K conductor unitFixCapActivatedAtIso', () => {
+  const conductorWith = (unitFixCapActivatedAtIso: unknown) => ({
+    ...minimalV2File,
+    policy: { conductor: { enabled: true, unitFixCapActivatedAtIso } },
+  });
+
+  it('round-trips a valid zoned time through parse and write unchanged', () => {
+    const file = conductorWith('2026-12-01T09:30:00+02:00');
+    const parsed = parseV2(file);
+    expect(parsed.policy?.conductor?.unitFixCapActivatedAtIso).toBe(
+      '2026-12-01T09:30:00+02:00',
+    );
+    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
+    expect(block(written, ['policy', 'conductor']).unitFixCapActivatedAtIso).toBe(
+      '2026-12-01T09:30:00+02:00',
+    );
+    expect(parseInstallation(written)).toEqual({ ok: true, installation: parsed });
+  });
+
+  it('keeps the key absent on the parsed block and the written file when it is absent', () => {
+    const file = { ...minimalV2File, policy: { conductor: { enabled: true } } };
+    const parsed = parseV2(file);
+    expect(parsed.policy?.conductor).not.toHaveProperty('unitFixCapActivatedAtIso');
+    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
+    expect(
+      Object.hasOwn(block(written, ['policy', 'conductor']), 'unitFixCapActivatedAtIso'),
+    ).toBe(false);
+  });
+
+  it('round-trips a real leap day unchanged', () => {
+    const file = conductorWith('2024-02-29T00:00:00Z');
+    const parsed = parseV2(file);
+    expect(parsed.policy?.conductor?.unitFixCapActivatedAtIso).toBe(
+      '2024-02-29T00:00:00Z',
+    );
+    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
+    expect(block(written, ['policy', 'conductor']).unitFixCapActivatedAtIso).toBe(
+      '2024-02-29T00:00:00Z',
+    );
+  });
+
+  it.each([
+    ['a number', 1700000000],
+    ['an empty string', ''],
+    ['a time without a zone', '2026-12-01T00:00:00'],
+    ['an impossible month', '2026-13-01T00:00:00Z'],
+    ['an impossible day', '2026-02-30T00:00:00Z'],
+    ['an impossible day with an offset', '2026-04-31T12:00:00+02:00'],
+    ['a leap day in a common year', '2026-02-29T00:00:00Z'],
+  ])('refuses %s with the named error', (_label, value) => {
+    expect(refusalErrors(conductorWith(value))).toStrictEqual([
+      'policy.conductor.unitFixCapActivatedAtIso: must be a zoned ISO time',
+    ]);
   });
 });
