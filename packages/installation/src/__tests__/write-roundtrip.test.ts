@@ -245,6 +245,7 @@ const fullV2File = {
       maxSeatParks: 3,
       unitFixCapActivatedAtIso: '2026-12-01T00:00:00Z',
       waitAttentionHours: 24,
+      gateSequence: true,
       orchestratorTick: {
         mode: 'shadow',
         actEnabled: false,

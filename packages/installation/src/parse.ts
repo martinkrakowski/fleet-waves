@@ -3897,6 +3897,9 @@ function parseConductorPolicy(
     CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
     errors,
   );
+  const gateSequence = Object.hasOwn(value, 'gateSequence')
+    ? readRequiredBoolean(value, 'gateSequence', 'policy.conductor.gateSequence', errors)
+    : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
@@ -3919,6 +3922,7 @@ function parseConductorPolicy(
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(unitFixCapActivatedAtIso !== undefined ? { unitFixCapActivatedAtIso } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
+    ...(gateSequence !== undefined ? { gateSequence } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),

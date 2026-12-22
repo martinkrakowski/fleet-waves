@@ -6,6 +6,8 @@
 
 import { describe, expect, it } from "vitest";
 
+import type { FleetInstallation } from "@fleet/installation";
+
 import { createFleetCliRuntime } from "../composition.js";
 import { CliUsageError } from "../commands/payload.js";
 import { E2E_GATE_SETTLE_MS } from "./e2e/fixture.js";
@@ -17,6 +19,49 @@ function composedGateSettleMs(runtime: ReturnType<typeof createFleetCliRuntime>)
   };
   return gate.deps?.gatePredicates?.gateSettleMs;
 }
+
+describe("policy.conductor.gateSequence wiring", () => {
+  it("reaches the composed gate only as true, and is off without an installation or the key", () => {
+    const sequenceOf = (conductor?: object): unknown => {
+      const runtime = createFleetCliRuntime(
+        conductor === undefined
+          ? {}
+          : {
+              installation: {
+                schemaVersion: 2,
+                hosts: {
+                  local: {
+                    transport: "local",
+                    worktreeRoot: "/tmp/fleet-gate-sequence-worktrees",
+                    roles: ["orchestrator", "lane-runner"],
+                    runner: {
+                      kind: "opencode",
+                      port: 46000,
+                      capabilities: {
+                        networkEgressRestricted: true,
+                        cpuAndMemoryLimited: true,
+                        processTreeTermination: true,
+                        filesystemScope: "scoped-worktree",
+                      },
+                    },
+                  },
+                },
+                forge: { mode: "none" },
+                policy: { conductor: { enabled: true, ...conductor } },
+              } as FleetInstallation,
+            },
+      );
+      const gate = runtime.execution.attemptGate as unknown as {
+        deps?: { gatePredicates?: { gateSequence?: unknown } };
+      };
+      return gate.deps?.gatePredicates?.gateSequence;
+    };
+    expect(sequenceOf()).toBe(false);
+    expect(sequenceOf({})).toBe(false);
+    expect(sequenceOf({ gateSequence: false })).toBe(false);
+    expect(sequenceOf({ gateSequence: true })).toBe(true);
+  });
+});
 
 describe("gateSettleMs wiring", () => {
   it("omitting gateSettleMs leaves GatePredicateAdapter at the 10000 ms default", () => {
