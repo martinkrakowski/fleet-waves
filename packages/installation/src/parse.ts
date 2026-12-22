@@ -30,6 +30,7 @@ import type {
   ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
+  ConductorSlowSuites,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
@@ -3088,6 +3089,18 @@ function readConductorPremergeMode(
   return value;
 }
 
+function readConductorSlowSuites(record: JsonObject, errors: string[]): ConductorSlowSuites | undefined {
+  if (!Object.hasOwn(record, 'slowSuites')) {
+    return undefined;
+  }
+  const value = record.slowSuites;
+  if (value !== 'local' && value !== 'ci') {
+    errors.push('policy.conductor.slowSuites: must be one of local, ci');
+    return undefined;
+  }
+  return value;
+}
+
 const ESCALATION_SEAT_ID_MAX_LENGTH = 128;
 
 /** The optional escalation seat id: a bounded, whitespace-free, secret-free string; a value is never echoed. */
@@ -3933,6 +3946,7 @@ function parseConductorPolicy(
     CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
     errors,
   );
+  const slowSuites = readConductorSlowSuites(value, errors);
   const maxSeatParks = readConductorMinutes(
     value,
     'maxSeatParks',
@@ -3973,6 +3987,7 @@ function parseConductorPolicy(
     ...(escalationCostCapUsd !== undefined ? { escalationCostCapUsd } : {}),
     ...(autoLandClasses !== undefined ? { autoLandClasses } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
+    ...(slowSuites !== undefined ? { slowSuites } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
     ...(gateSequence !== undefined ? { gateSequence } : {}),

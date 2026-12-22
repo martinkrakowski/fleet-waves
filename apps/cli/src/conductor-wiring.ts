@@ -445,6 +445,24 @@ export function escalationWiringOf(installation?: FleetInstallation): {
   };
 }
 
+/**
+ * `policy.conductor.slowSuites` as the live conductor uses it. `ci` needs the two-phase gate, and it cannot work with
+ * merge train candidates: a candidate's first CI run reports no `gate`, which is the result this mode waits for. Either
+ * way the conductor refuses to start instead of waiting on every run.
+ */
+export function slowSuitesInCiOf(policy: { readonly slowSuites: 'local' | 'ci' }, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (policy.slowSuites !== 'ci') {
+    return false;
+  }
+  if (env['FLEET_GATE_PHASES'] !== '1') {
+    throw new Error("policy.conductor.slowSuites 'ci' needs FLEET_GATE_PHASES=1");
+  }
+  if (env['FLEET_TRAIN_TITLE_CODE'] === '1') {
+    throw new Error("policy.conductor.slowSuites 'ci' cannot be used with FLEET_TRAIN_TITLE_CODE=1");
+  }
+  return true;
+}
+
 export function buildLiveConductorDriver(
   runtime: FleetCliRuntime,
   options: { readonly maxActiveRuns: number; readonly passConcurrency?: number; readonly stateDir?: string },
@@ -565,6 +583,7 @@ export function buildLiveConductorDriver(
     evaluateAttemptGate: instrumentPort(conductorGateOf(runtime), passRecorder, { '*': 'gate-poll' }),
     // GATEPHASE: two-phase conducted gate, off unless the operator host sets `FLEET_GATE_PHASES=1`.
     gatePhases: process.env['FLEET_GATE_PHASES'] === '1',
+    slowSuitesInCi: slowSuitesInCiOf(policy),
     runnerForAttempt: execution.runnerForAttempt,
     reviewRequest: conductor.reviewRequest,
     reviewAssessment: conductor.reviewAssessment,
