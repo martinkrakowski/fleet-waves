@@ -514,6 +514,8 @@ export interface ConductorPolicy {
   readonly fixNoProgressCapMinutes?: number;
   /** CB43: minutes of continuous reviewer busy/transport results before a run parks `review-seat-unavailable`; default 120. */
   readonly reviewSeatUnavailableWindowMinutes?: number;
+  /** Whether a head's code review runs in the same step as its brief check, whatever the brief check says; default false. */
+  readonly codeReviewBesideBriefCheck?: boolean;
   readonly premergeMode?: ConductorPremergeMode;
   /**
    * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
@@ -670,6 +672,8 @@ export interface ResolvedConductorPolicy {
   readonly phantomRunGraceMinutes: number;
   readonly fixNoProgressCapMinutes: number;
   readonly reviewSeatUnavailableWindowMinutes: number;
+  /** Whether a head's code review runs in the same step as its brief check (default false). */
+  readonly codeReviewBesideBriefCheck: boolean;
   readonly premergeMode: ConductorPremergeMode;
   /** Whether automatic escalation triage is enabled (default off). */
   readonly escalationTriage: 'off' | 'on';

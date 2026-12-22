@@ -172,6 +172,36 @@ const EXPECTED_SUMMARY = {
 };
 
 describe('ReviewRequestAdapter.requestReview', () => {
+  describe('reserved scope of the frozen brief', () => {
+    const SCOPE = { reservedParts: ['the command registration -> UNIT-2'], ownedPaths: ['src/a.ts'] };
+    async function forwarded(kind: 'brief-check' | 'code-review' | 'pre-merge', reservedScope: unknown) {
+      const { calls, requestIndependentReview } = makeRequestReviewFake({ outcome: 'reviewed', receipt: makeReceipt() });
+      await new ReviewRequestAdapter({ requestIndependentReview }).requestReview(
+        makeReviewRequest({ kind, reservedScope: reservedScope as never }),
+      );
+      expect(calls).toHaveLength(1);
+      return calls[0]!;
+    }
+
+    it('reaches a code-review and a pre-merge review, and never a brief-check', async () => {
+      expect((await forwarded('code-review', SCOPE)).reservedScope).toEqual(SCOPE);
+      expect((await forwarded('pre-merge', SCOPE)).reservedScope).toEqual(SCOPE);
+      expect(await forwarded('brief-check', SCOPE)).not.toHaveProperty('reservedScope');
+    });
+
+    it.each([
+      ['not an object', 'x'],
+      ['a missing list', { reservedParts: ['a'] }],
+      ['too many parts', { ...SCOPE, reservedParts: Array.from({ length: 12 }, () => 'a') }],
+      ['too many paths', { ...SCOPE, ownedPaths: Array.from({ length: 22 }, () => 'a') }],
+      ['a line over the limit', { ...SCOPE, reservedParts: ['x'.repeat(201)] }],
+      ['a line break', { ...SCOPE, reservedParts: ['a\nb'] }],
+      ['an entry that is not text', { ...SCOPE, ownedPaths: [7] }],
+    ])('is dropped when malformed (%s), and the review still runs', async (_name, bad) => {
+      expect(await forwarded('code-review', bad)).not.toHaveProperty('reservedScope');
+    });
+  });
+
   describe('re-review context (owner decision 2026-12-15)', () => {
     const REREVIEW = {
       fixBaseSha: 'b'.repeat(40),
