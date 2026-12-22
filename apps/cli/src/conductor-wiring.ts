@@ -686,6 +686,7 @@ export function buildLiveConductorDriver(
     executionJournal: execution.executionJournal,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
+    unitSize: runtime.installation?.policy?.unitSize,
     recordHeldRelease: createHeldReleaseRecorder(execution.executionJournal),
   });
   const creditFloor = buildCreditFloorOption();
