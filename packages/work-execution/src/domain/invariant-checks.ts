@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV17 and INV23). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV17, INV19 and INV23). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -33,7 +33,9 @@ export const INVARIANT_IDS = [
   "INV15",
   "INV16",
   "INV17",
-  // INV18 to INV22 are taken by checks that are planned or under review.
+  // INV18 is reserved for the advisory escalation check (docs/planning/2026-12-14_peer-shadow-bus-plan.md).
+  "INV19",
+  // INV20 to INV22 are taken by checks that are planned or under review.
   "INV23",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
@@ -94,6 +96,8 @@ export interface InvariantThresholds {
   readonly parkedRunsMaxCount: number;
   /** INV16: a parked run counts only after it has been parked this many minutes. */
   readonly parkedRunsMinutes: number;
+  /** INV19: telemetry spans pending while none was exported for this many minutes fails the check. */
+  readonly telemetryStallMinutes: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -116,6 +120,7 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   premergePendingMinutes: 30,
   parkedRunsMaxCount: 3,
   parkedRunsMinutes: 30,
+  telemetryStallMinutes: 60,
 });
 
 export interface InvariantSnapshot {
@@ -222,6 +227,12 @@ export interface InvariantSnapshot {
     readonly headSha: string;
     readonly state: "green" | "red" | "pending";
   }>;
+  /** INV19: whether the installation exports telemetry, the pending span count and the last export time. */
+  readonly telemetryExport: InvariantProbe<{
+    readonly configured: boolean;
+    readonly pending: number;
+    readonly lastExportAtIso: string | null;
+  }>;
   /** INV23: the scheduled jobs against the operator's list; each finding is `<code> <host>/<unit>`. */
   readonly scheduledJobs: InvariantProbe<{
     readonly jobs: number;
@@ -262,6 +273,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV15: "premergePendingRuns",
   INV16: "parkedRuns",
   INV17: "defaultBranchCi",
+  INV19: "telemetryExport",
   INV23: "scheduledJobs",
 };
 
@@ -871,6 +883,39 @@ function inv17(p: unknown): Outcome {
   return { verdict: "ok", evidence: [`branch=${baseBranch}`, head, `state=${state}`] };
 }
 
+/** An export may start while a pass is reading, so a last export this far ahead of the pass's clock is no clock error. */
+const TELEMETRY_CLOCK_SLACK_MS = 60_000;
+const TELEMETRY_EXPORT_KEYS: readonly string[] = ["configured", "pending", "lastExportAtIso"];
+
+/**
+ * INV19: spans wait and none was exported for the configured minutes. An installation without telemetry and an
+ * empty backlog are both `ok`, each under its own `state=` code, so neither reads as a working export. A last
+ * export in the future says nothing about its age and is `unknown`.
+ */
+function inv19(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!isRec(p) || Object.keys(p).some((key) => !TELEMETRY_EXPORT_KEYS.includes(key))) return MALFORMED;
+  const configured = own(p, "configured");
+  const pending = own(p, "pending");
+  const last = own(p, "lastExportAtIso");
+  if (typeof configured !== "boolean" || !isNonNegInt(pending) || (last !== null && !isZonedIsoDateTime(last))) {
+    return MALFORMED;
+  }
+  if (!configured) return { verdict: "ok", evidence: ["state=not-configured"] };
+  if (pending === 0) return { verdict: "ok", evidence: ["state=nothing-to-send"] };
+  const ageMs = last === null ? Infinity : nowMs - Date.parse(last);
+  if (ageMs < -TELEMETRY_CLOCK_SLACK_MS) return { verdict: "unknown", evidence: ["refusal:future-export-timestamp"] };
+  const failing = ageMs >= t.telemetryStallMinutes * 60_000;
+  return {
+    verdict: failing ? "fail" : "ok",
+    evidence: [
+      `state=${failing ? "failing" : "sending"}`,
+      `pending=${pending}`,
+      `lastExportMin=${last === null ? "never" : Math.max(0, Math.floor(ageMs / 60_000))}`,
+      `thresholdMin=${t.telemetryStallMinutes}`,
+    ],
+  };
+}
+
 const SCHEDULED_JOBS_EVIDENCE_FINDINGS = 4;
 
 /** INV23: any settled finding fails; with none, a listed host that was not read, by design or not, is unknown and never ok. */
@@ -963,6 +1008,7 @@ function readThresholds(raw: unknown): Thresholds | null {
   const premergePendingMinutes = int(pick("premergePendingMinutes"), 30, 1, 10_080);
   const parkedRunsMaxCount = int(pick("parkedRunsMaxCount"), 3, 0, 255);
   const parkedRunsMinutes = int(pick("parkedRunsMinutes"), 30, 1, 10_080);
+  const telemetryStallMinutes = int(pick("telemetryStallMinutes"), 60, 1, 10_080);
   if (
     leaseLapse === null ||
     seatMinSample === null ||
@@ -975,7 +1021,8 @@ function readThresholds(raw: unknown): Thresholds | null {
     activeRunsStallMinutes === null ||
     premergePendingMinutes === null ||
     parkedRunsMaxCount === null ||
-    parkedRunsMinutes === null
+    parkedRunsMinutes === null ||
+    telemetryStallMinutes === null
   ) {
     return null;
   }
@@ -1017,6 +1064,7 @@ function readThresholds(raw: unknown): Thresholds | null {
     premergePendingMinutes,
     parkedRunsMaxCount,
     parkedRunsMinutes,
+    telemetryStallMinutes,
   };
 }
 
@@ -1118,6 +1166,9 @@ export function evaluateInvariants(
             break;
           case "INV17":
             outcome = inv17(probe);
+            break;
+          case "INV19":
+            outcome = inv19(probe, t, nowMs);
             break;
           case "INV23":
             outcome = inv23(probe);

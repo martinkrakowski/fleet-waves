@@ -76,6 +76,49 @@ describe('a lane start on the host', () => {
     expect(await readFile(path.join(worktree, 'runs'), 'utf8')).toBe('run\n');
   });
 
+  it('starts one job once across the linked worktrees of a clone, also after its first worktree is gone', async () => {
+    const config = await launcherConfig('echo run >> ../runs; echo "session started: ses_1 (detached)"');
+    const git = (...args: string[]) => execFileSync('git', ['-C', worktree, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { stdio: 'ignore' });
+    git('commit', '-q', '--allow-empty', '-m', 'base');
+    const linked = (name: string) => path.join(dir, 'worktrees', name);
+    for (const name of ['b', 'c']) {
+      git('worktree', 'add', '-q', '--detach', linked(name));
+      await mkdir(path.join(linked(name), '.lane'));
+      await writeFile(path.join(linked(name), '.lane', 'brief.md'), 'brief');
+    }
+    const inWorktree = (name: string, jobId?: string) => ({ ...request(jobId), worktree: linked(name), requestedWorktree: linked(name) });
+    await expect(launcher(config).launch(inWorktree('b'))).resolves.toMatchObject({ outcome: 'started' });
+    await expect(launcher(config).launch(inWorktree('c'))).resolves.toMatchObject({ outcome: 'unknown', reason: 'lane-start-already-recorded' });
+    git('worktree', 'remove', '--force', linked('b'));
+    git('worktree', 'add', '-q', '--detach', linked('b'));
+    await expect(launcher(config).launch(inWorktree('b'))).resolves.toMatchObject({ outcome: 'unknown', reason: 'lane-start-already-recorded' });
+    await expect(launcher(config).launch(inWorktree('c', 'attempt-1.p2'))).resolves.toMatchObject({ outcome: 'started' });
+    expect(await readFile(path.join(dir, 'worktrees', 'runs'), 'utf8')).toBe('run\nrun\n');
+  });
+
+  it('finds git at its fixed place, whatever PATH names first', async () => {
+    const config = await launcherConfig('echo "session started: ses_1 (detached)"');
+    const bin = path.join(dir, 'bin');
+    await mkdir(bin);
+    await writeFile(path.join(bin, 'git'), `#!/bin/sh\ntouch "${bin}/used"\nexit 1\n`, { mode: 0o700 });
+    const before = process.env.PATH;
+    process.env.PATH = `${bin}:${before ?? ''}`;
+    try {
+      await expect(launcher(config).launch(request())).resolves.toMatchObject({ outcome: 'started' });
+    } finally {
+      process.env.PATH = before;
+    }
+    await expect(stat(path.join(bin, 'used'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('hands the script its arguments without a shell and keeps only the end of a long output', async () => {
+    const config = await launcherConfig('printf "%s\\n" "$@" > args; head -c 200000 /dev/zero | tr "\\0" x; echo end');
+    const { exitCode, stdout } = await createLaneStartPorts({ config }).startRunner(['$(touch expanded)', 'a b; c'], worktree);
+    expect(await readFile(path.join(worktree, 'args'), 'utf8')).toBe('$(touch expanded)\na b; c\n');
+    await expect(stat(path.join(worktree, 'expanded'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect([exitCode, stdout.length, stdout.endsWith('xend\n')]).toEqual([0, 64 * 1024, true]);
+  });
+
   it('starts nothing when the script changed or the record cannot be written', async () => {
     const config = await launcherConfig('echo run >> runs; echo "session started: ses_1 (detached)"');
     await writeFile(path.join(worktree, '.git', 'fleet-lane-starts'), 'a file');

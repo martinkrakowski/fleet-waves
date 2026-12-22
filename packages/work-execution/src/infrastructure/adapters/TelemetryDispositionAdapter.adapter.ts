@@ -31,8 +31,10 @@ import type {
 import {
   FileLockTimeoutError,
   StateFileUnreadableError,
+  StateFileUnreadableReadOnlyError,
+  assertStoreWritable,
   inspectRecordListBytes,
-  quarantineUnreadable,
+  rejectUnreadableStateFile,
   withFileLock,
   writeJsonAtomically,
 } from './file-store.js';
@@ -43,6 +45,8 @@ export interface TelemetryDispositionAdapterOptions {
   readonly fileName?: string;
   /** The lock give-up of every write (plan §3.3 "Single writer"). */
   readonly lockTimeoutMs?: number;
+  /** The store never writes: an unreadable file is reported without being quarantined, and a write throws. */
+  readonly readOnly?: boolean;
 }
 
 const DEFAULT_FILE_NAME = 'telemetry-dispositions.json';
@@ -99,7 +103,7 @@ export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
     try {
       return { outcome: 'read', record: currentRecordOf(await this.readRecordsFromDisk(target)) };
     } catch (error: unknown) {
-      if (error instanceof StateFileUnreadableError) {
+      if (error instanceof StateFileUnreadableError || error instanceof StateFileUnreadableReadOnlyError) {
         return { outcome: 'unreadable' };
       }
       throw error;
@@ -107,6 +111,7 @@ export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
   }
 
   async write(request: TelemetryDispositionWriteRequest): Promise<TelemetryDispositionWriteResult> {
+    assertStoreWritable(this.options.readOnly === true, 'TelemetryDispositionAdapter');
     const target = this.statePath;
     if (target === null) {
       return this.mutateInMemory(request);
@@ -121,6 +126,7 @@ export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
    * a drain. A dead sender's file is taken over by the next one.
    */
   async exclusiveSender<T>(send: () => Promise<T>): Promise<TelemetrySenderRun<T>> {
+    assertStoreWritable(this.options.readOnly === true, 'TelemetryDispositionAdapter');
     const target = this.statePath;
     if (target === null) {
       if (this.inMemorySending) {
@@ -233,7 +239,7 @@ export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
     }
     const inspection = inspectRecordListBytes(buffer, parseTelemetryDispositionStateRecord);
     if (inspection.status === 'unreadable') {
-      return quarantineUnreadable(target, inspection.detail, buffer);
+      return rejectUnreadableStateFile(target, inspection.detail, buffer, this.options.readOnly === true);
     }
     return inspection.records;
   }

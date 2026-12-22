@@ -1,6 +1,9 @@
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
+/** Far above any real config; a larger file is refused before it is parsed. */
+export const MAX_CONFIG_FILE_BYTES = 1_048_576;
 const MAX_WORKTREE_ROOTS = 64;
 const AUDIT_LOG_FILE = 'audit.jsonl';
 const MAX_GATE_REPOSITORIES = 64;
@@ -21,6 +24,16 @@ export interface LaneLauncherConfig {
   readonly authFile?: string;
   readonly allowedModels: readonly string[];
 }
+
+// `repositories` is printed by `fleet-v2 hostd render-config`, so an installed file has it; the agent does not use it.
+const CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'worktreeRoots',
+  'auditLogPath',
+  'gateStateDir',
+  'gateCommands',
+  'laneLauncher',
+  'repositories',
+]);
 
 export interface HostdConfig {
   readonly worktreeRoots: readonly string[];
@@ -200,6 +213,11 @@ async function realPathOutsideRoots(target: string, worktreeRoots: readonly stri
 async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoadResult> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return MALFORMED;
   const record = value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => !CONFIG_KEYS.has(key))) return MALFORMED;
+  const repositories = record['repositories'];
+  if (repositories !== undefined && !(Array.isArray(repositories) && repositories.every((name) => typeof name === 'string'))) {
+    return MALFORMED;
+  }
   const worktreeRoots = readWorktreeRoots(record['worktreeRoots']);
   if (worktreeRoots === undefined) return MALFORMED;
   const declaredGateCommands = record['gateCommands'];
@@ -257,14 +275,36 @@ async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoad
   };
 }
 
+/**
+ * Reads the config through one handle, never more than one byte past the limit; undefined when it is larger. A link is
+ * followed, since the operator may install the file as one. O_NONBLOCK keeps a FIFO from blocking the open.
+ */
+async function readConfigText(configPath: string): Promise<string | undefined> {
+  const handle = await open(configPath, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!(await handle.stat()).isFile()) throw new Error('not a regular file');
+    const buffer = Buffer.alloc(MAX_CONFIG_FILE_BYTES + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    return total > MAX_CONFIG_FILE_BYTES ? undefined : buffer.toString('utf8', 0, total);
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function loadConfig(configPath: string, stateDir: string): Promise<ConfigLoadResult> {
   const resolvedStateDir = path.resolve(stateDir);
-  let text: string;
+  let text: string | undefined;
   try {
-    text = await readFile(configPath, 'utf8');
+    text = await readConfigText(configPath);
   } catch (error) {
     return { ok: false, reason: isMissingFile(error) ? 'missing' : 'unreadable' };
   }
+  if (text === undefined) return MALFORMED;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
