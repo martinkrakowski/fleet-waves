@@ -1,5 +1,5 @@
 // The host side of a real lane start: the pinned runner script, the durable record of started jobs, and the one spawn.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -14,11 +14,11 @@ import { childEnv } from './process-group.js';
 const START_MAX_SECONDS = 40;
 const START_GRACE_MS = 10_000;
 const MAX_STDOUT_BYTES = 64 * 1024;
-const RECORD_DIR = 'lane-starts';
+const RECORD_DIR = 'fleet-lane-starts';
+const GIT_TIMEOUT_MS = 10_000;
 
 export interface LaneStartDeps {
   readonly config: LaneLauncherConfig;
-  readonly stateDir: string;
   readonly timeoutMs?: number;
 }
 
@@ -35,9 +35,24 @@ async function syncDirectory(directory: string): Promise<void> {
   }
 }
 
-/** One file per job, created exclusively and flushed with its directory, so the record outlives this process and the host. */
-async function claimJob(stateDir: string, jobId: string): Promise<boolean> {
-  const directory = path.join(stateDir, RECORD_DIR);
+/** The worktree's own git directory: the same for every agent on the host, whatever state directory it was given. */
+function gitDirOf(worktree: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('git', ['rev-parse', '--absolute-git-dir'], { cwd: worktree, env: childEnv(process.env), timeout: GIT_TIMEOUT_MS, shell: false }, (error, stdout) => {
+      const gitDir = String(stdout).trim();
+      if (error !== null || !path.isAbsolute(gitDir)) reject(new Error('no git directory'));
+      else resolve(gitDir);
+    });
+  });
+}
+
+/**
+ * One file per job in the worktree's git directory, created exclusively and flushed with its directory, so the record
+ * outlives this process and the host, and any agent that would start the job finds it. The lane cannot reach it.
+ */
+async function claimJob(worktree: string, jobId: string): Promise<boolean> {
+  const gitDir = await gitDirOf(worktree);
+  const directory = path.join(gitDir, RECORD_DIR);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   let handle: Awaited<ReturnType<typeof open>>;
   try {
@@ -53,7 +68,7 @@ async function claimJob(stateDir: string, jobId: string): Promise<boolean> {
     await handle.close();
   }
   await syncDirectory(directory);
-  await syncDirectory(stateDir);
+  await syncDirectory(gitDir);
   return true;
 }
 
@@ -102,7 +117,7 @@ export function createLaneStartPorts(deps: LaneStartDeps): LaneLauncherPorts {
   return {
     scriptVerified: async () =>
       createHash('sha256').update(await readFile(deps.config.runnerScript)).digest('hex') === deps.config.runnerScriptSha256,
-    claimJob: (jobId) => claimJob(deps.stateDir, jobId),
+    claimJob: (jobId, worktree) => claimJob(worktree, jobId),
     startRunner: (args, cwd) => startRunner(deps, args, cwd),
   };
 }

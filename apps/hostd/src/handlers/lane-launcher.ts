@@ -11,7 +11,8 @@ export interface LaneLauncherPorts {
   /** Whether the runner script is, byte for byte, the one the operator configured. */
   scriptVerified(): Promise<boolean>;
   /** Records, durably, that this job is about to be started. False when it was recorded before; throws when it cannot be recorded. */
-  claimJob(jobId: string): Promise<boolean>;
+  /** Records the job once for its worktree, whichever agent asks; false when it was recorded before. */
+  claimJob(jobId: string, worktree: string): Promise<boolean>;
   /** Runs the runner script once with these arguments, without a shell. */
   startRunner(args: readonly string[], cwd: string): Promise<LaneRunnerExit>;
 }
@@ -84,7 +85,7 @@ export function createLaneLauncher({ allowedModels, ports }: LaneLauncherOptions
       if (!(await ports.scriptVerified().catch(() => false))) return answer('refused', 'lane-runner-script-unverified');
       let claimed: boolean;
       try {
-        claimed = await ports.claimJob(request.jobId);
+        claimed = await ports.claimJob(request.jobId, request.worktree);
       } catch {
         return answer('refused', 'lane-start-not-recorded');
       }

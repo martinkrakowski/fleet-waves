@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -20,6 +21,7 @@ beforeEach(async () => {
   await mkdir(stateDir);
   await mkdir(path.join(worktree, '.lane'), { recursive: true });
   await writeFile(path.join(worktree, '.lane', 'brief.md'), 'brief');
+  execFileSync('git', ['init', '-q', worktree]);
 });
 afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
@@ -33,7 +35,7 @@ async function launcherConfig(body: string): Promise<LaneLauncherConfig> {
   return { runnerScript: script, runnerScriptSha256: sha256(text), remotePort: 4166, authFile: '/etc/fleet/session-auth', allowedModels: ['provider/model-1'] };
 }
 function launcher(config: LaneLauncherConfig, timeoutMs?: number) {
-  return createLaneLauncher({ allowedModels: new Set(config.allowedModels), ports: createLaneStartPorts({ config, stateDir, ...(timeoutMs === undefined ? {} : { timeoutMs }) }) });
+  return createLaneLauncher({ allowedModels: new Set(config.allowedModels), ports: createLaneStartPorts({ config, ...(timeoutMs === undefined ? {} : { timeoutMs }) }) });
 }
 const request = (jobId = 'attempt-1.p1') => ({
   repository: 'org/repo', worktree, requestedWorktree: worktree, briefRef: '.lane/brief.md', attemptId: 'attempt-1', jobId, leaseId: `${jobId}.l1`, epoch: 1,
@@ -63,12 +65,22 @@ describe('a lane start on the host', () => {
     await expect(launcher(config).launch(request())).resolves.toMatchObject({ outcome: 'unknown', reason: 'lane-start-already-recorded' });
     await expect(launcher(config).launch(request('attempt-1.p2'))).resolves.toMatchObject({ outcome: 'started' });
     expect(await readFile(path.join(worktree, 'runs'), 'utf8')).toBe('run\nrun\n');
-    expect((await stat(path.join(stateDir, 'lane-starts', sha256('attempt-1.p1')))).mode & 0o777).toBe(0o600);
+    expect((await stat(path.join(worktree, '.git', 'fleet-lane-starts', sha256('attempt-1.p1')))).mode & 0o777).toBe(0o600);
+  });
+
+  it('two agents with their own state directories start one job once', async () => {
+    const config = await launcherConfig('echo run >> runs; echo "session started: ses_1 (detached)"');
+    const agent = (state: string) => createLaneLauncher({ allowedModels: new Set(config.allowedModels), ports: createLaneStartPorts({ config, stateDir: state } as Parameters<typeof createLaneStartPorts>[0]) });
+    await expect(agent(path.join(dir, 'state-1')).launch(request())).resolves.toMatchObject({ outcome: 'started' });
+    await expect(agent(path.join(dir, 'state-2')).launch(request())).resolves.toMatchObject({ outcome: 'unknown', reason: 'lane-start-already-recorded' });
+    expect(await readFile(path.join(worktree, 'runs'), 'utf8')).toBe('run\n');
   });
 
   it('starts nothing when the script changed or the record cannot be written', async () => {
     const config = await launcherConfig('echo run >> runs; echo "session started: ses_1 (detached)"');
-    await writeFile(path.join(stateDir, 'lane-starts'), 'a file');
+    await writeFile(path.join(worktree, '.git', 'fleet-lane-starts'), 'a file');
+    await expect(launcher(config).launch(request())).resolves.toMatchObject({ outcome: 'refused', reason: 'lane-start-not-recorded' });
+    await rm(path.join(worktree, '.git'), { recursive: true });
     await expect(launcher(config).launch(request())).resolves.toMatchObject({ outcome: 'refused', reason: 'lane-start-not-recorded' });
     await writeFile(script, '#!/bin/sh\necho changed\n');
     await expect(launcher(config).launch(request())).resolves.toMatchObject({ outcome: 'refused', reason: 'lane-runner-script-unverified' });
