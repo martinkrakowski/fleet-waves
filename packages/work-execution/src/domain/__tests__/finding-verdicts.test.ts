@@ -147,6 +147,32 @@ describe('deriveFindingVerdicts', () => {
     expect(entries[0]).toMatchObject({ findingId: 'f-1', verdict: 'open', basis: 'no-evidence' });
   });
 
+  it('reads a repeat from an equivalent spelling of the same file path', () => {
+    const entries = deriveFindingVerdicts([
+      run([
+        review({ receiptId: 'r-1', findings: [finding({ filePath: './src/parser.ts', line: 10 })] }),
+        review({
+          receiptId: 'r-2',
+          completedAtIso: '2026-01-01T01:00:00.000Z',
+          findings: [finding({ findingId: 'again', severity: 'major', filePath: 'src/parser.ts', line: 12 })],
+        }),
+      ]),
+    ]);
+    expect(entries[0]).toMatchObject({ findingId: 'f-1', verdict: 'open', basis: 'no-evidence' });
+
+    const reverse = deriveFindingVerdicts([
+      run([
+        review({ receiptId: 'r-1', findings: [finding({ filePath: 'src/parser.ts', line: 10 })] }),
+        review({
+          receiptId: 'r-2',
+          completedAtIso: '2026-01-01T01:00:00.000Z',
+          findings: [finding({ findingId: 'again', severity: 'major', filePath: './src/parser.ts', line: 12 })],
+        }),
+      ]),
+    ]);
+    expect(reverse[0]).toMatchObject({ findingId: 'f-1', verdict: 'open', basis: 'no-evidence' });
+  });
+
   it('reads a repeat only for a blocker or major of the same kind near the same file line', () => {
     const verdictWithLater = (later: Partial<FindingVerdictFinding>, kind = 'code-review') => {
       const entries = deriveFindingVerdicts([

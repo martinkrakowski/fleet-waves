@@ -11,6 +11,7 @@
 
 import type { ReReviewPriorRef } from './re-review-scope.js';
 import { resolvedPriorIdsOf } from './re-review-scope.js';
+import { normalisedRepoPathOf } from './review-finding-scope.js';
 
 export type FindingVerdictSeverity = 'blocker' | 'major' | 'minor' | 'nit';
 
@@ -104,10 +105,13 @@ function isNonBlank(value: string | null): boolean {
   return value !== null && value.trim().length > 0;
 }
 
-/** The trimmed path a finding names, or null when it names no file (null, empty or whitespace). */
+/** The comparable path a finding names, or null when it names no file (null, empty or whitespace). */
 function namedFileOf(finding: { readonly filePath: string | null }): string | null {
   const path = finding.filePath?.trim() ?? '';
-  return path.length === 0 ? null : path;
+  if (path.length === 0) {
+    return null;
+  }
+  return normalisedRepoPathOf(path) ?? path;
 }
 
 function compareText(left: string, right: string): number {
