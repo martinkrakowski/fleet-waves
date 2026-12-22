@@ -1,5 +1,8 @@
 import { lstatSync, readFileSync } from "node:fs";
 
+/** The first line holds the token; what follows it is ignored, so only the size limits it. */
+const MAX_TOKEN_FILE_BYTES = 16 * 1024;
+
 let activeToken: string | null = null;
 
 export function setActiveApiToken(token: string | null): void {
@@ -21,6 +24,9 @@ export function readApiTokenFromFile(filePath: string): string | null {
     }
     // Must have no group/other mode bits: (stats.mode & 0o077) === 0
     if ((stats.mode & 0o077) !== 0) {
+      return null;
+    }
+    if (stats.size > MAX_TOKEN_FILE_BYTES) {
       return null;
     }
     const content = readFileSync(filePath, "utf8");

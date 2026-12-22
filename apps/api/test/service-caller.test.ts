@@ -122,7 +122,9 @@ describe("a caller named by a service", () => {
         for (const [name, value] of Object.entries(CALLER)) {
           expect(await ask(token, { [name]: value }), name).toEqual(REFUSED);
         }
-        expect(await ask(token, { "x-fleet-actor": "" })).toEqual(REFUSED);
+        for (const headers of [CALLER, { "x-fleet-actor": "" }]) {
+          expect(await ask(token, headers)).toEqual(REFUSED);
+        }
       }
       expect(await ask(null, CALLER)).toEqual(REFUSED);
       expect(await ask("x".repeat(40), CALLER)).toEqual(REFUSED);
