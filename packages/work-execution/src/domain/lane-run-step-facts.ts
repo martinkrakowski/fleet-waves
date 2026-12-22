@@ -272,6 +272,29 @@ export function laneRunNoProgressSeatIndexes(entries: readonly LaneRunJournalEnt
   return [...found].sort((left, right) => left - right);
 }
 
+/** The detail of a `stop-timeout` result whose stopped seat left its own new commit on a clean worktree. */
+export const SEAT_HEAD_ADVANCED_DETAIL = 'head-advanced' as const;
+
+/**
+ * True when the attempt's own stop ended `stop-timeout` with the `head-advanced` detail. The stop key names
+ * only a round and a seat, which a later attempt of the run can share, so a stop counts for the attempt the
+ * last prepare or dispatch intent before it placed there.
+ */
+export function laneRunStopLeftNewHead(entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string): boolean {
+  let placed: { readonly round: number; readonly seatIndex: number } | null = null;
+  for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
+    if (parsed.step === 'prepare' || parsed.step === 'dispatch') {
+      placed = entry.mintedId === attemptId ? parsed : null;
+    } else if (parsed.step === 'stop' && placed?.round === parsed.round && placed.seatIndex === parsed.seatIndex && entry.key !== null) {
+      const result = finalResultOf(entries, entry.key);
+      if (result?.reasonCode === 'stop-timeout' && result.detail === SEAT_HEAD_ADVANCED_DETAIL) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** True when a stop of (round, seat) has a final result with reason code 'stop-timeout'. */
 export function laneRunTimedOut(entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number, seatIndex: number): boolean {
   for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
