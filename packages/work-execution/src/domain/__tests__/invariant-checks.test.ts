@@ -653,6 +653,21 @@ describe("INV9 journal integrity", () => {
       "unknown",
     );
   });
+  it("fails once the fence-mark file is three quarters full", () => {
+    const inv9 = (usedBytes: unknown, corruptCount = 0) =>
+      run({ journalIntegrity: { corruptCount, fenceMarks: { usedBytes, maxBytes: 65536 } } }).find((r) => r.id === "INV9")!;
+    expect(inv9(49_151)).toMatchObject({ verdict: "ok", evidence: ["corrupt=0", "fenceMarksPercent=74"] });
+    expect(inv9(49_152)).toMatchObject({
+      verdict: "fail",
+      evidence: ["corrupt=0", "check=fence-marks-near-limit", "fenceMarksPercent=75"],
+    });
+    expect(inv9(0, 1)).toMatchObject({ verdict: "fail", evidence: ["corrupt=1", "fenceMarksPercent=0"] });
+  });
+  it("is unknown for a malformed fence-mark reading", () => {
+    for (const fenceMarks of [null, "x", {}, { usedBytes: -1, maxBytes: 65536 }, { usedBytes: 1, maxBytes: 0 }]) {
+      expect(verdictOf("INV9", { journalIntegrity: { corruptCount: 0, fenceMarks } })).toBe("unknown");
+    }
+  });
 });
 
 describe("INV10 active run without a worktree", () => {

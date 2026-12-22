@@ -753,6 +753,22 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     return new Map(parsed.results.map((r) => [r.id, r]));
   }
 
+  it('INV9 fails when the fence-mark file of the run journal is three quarters full, and is unknown when it is not a plain file', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-marks-1', [{ state: 'running', at: minutesAgo(5) }]);
+    expect(await invRow(dir, 'INV9')).toMatchObject({ verdict: 'ok', evidence: ['corrupt=0', 'fenceMarksPercent=0'] });
+    const marks = join(dir, 'run-journal.json.fence.json');
+    writeFileSync(marks, ' '.repeat(49_152));
+    expect(await invRow(dir, 'INV9')).toMatchObject({
+      code: 1,
+      verdict: 'fail',
+      evidence: ['corrupt=0', 'check=fence-marks-near-limit', 'fenceMarksPercent=75'],
+    });
+    rmSync(marks);
+    mkdirSync(marks);
+    expect(await invRow(dir, 'INV9')).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+  });
+
   it('INV15 fails for a Tier 2 run awaiting pre-merge longer than 30 minutes', async () => {
     const dir = newDir();
     await seedRun(dir, 'wo-premerge-1', [{ state: 'awaiting-premerge', at: minutesAgo(45) }], { tier: 2 });

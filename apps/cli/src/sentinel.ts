@@ -57,6 +57,7 @@ import {
   parseGateHostCensus,
   ExecutionJournalAdapter,
   readInvariantSeatStats,
+  readRunJournalFenceUsage,
   slowestPhaseOf,
   withBlindFailures,
   withFileLock,
@@ -695,7 +696,7 @@ export function composeSentinelRun(
     },
     // A store that cannot be parsed counts as one corrupt record; a readable one counts none.
     journalIntegrity: async (ms) => {
-      if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined) return unavailable;
+      if (stateDir === undefined || runRepo === undefined || runJournal === undefined || attemptRepo === undefined) return unavailable;
       const [facts, attempts] = await Promise.allSettled([runFacts(ms), attemptRepo.listAllAttempts()]);
       // The run and journal stores answering `unavailable` means integrity could not be assessed: unknown.
       if (facts.status === 'rejected' || 'unavailable' in facts.value) return unavailable;
@@ -709,7 +710,7 @@ export function composeSentinelRun(
           return unavailable;
         }
       }
-      return { corruptCount: 0 };
+      return { corruptCount: 0, fenceMarks: await readRunJournalFenceUsage(stateDir) };
     },
     // INV10: the active runs' recorded worktrees, probed in one batch per host. The probe reaches the hosts
     // through the installation's own host resolution; without an installation the reading is unavailable.
