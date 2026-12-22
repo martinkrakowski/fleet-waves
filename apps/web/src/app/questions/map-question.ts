@@ -35,7 +35,7 @@ export interface QuestionAnswer {
   readonly text: string | null;
   readonly reason: string | null;
   readonly questionRevision: number;
-  readonly answeredVia: "web" | "cli" | "signed-decision";
+  readonly answeredVia: "web" | "cli" | "signed-decision" | "default";
   readonly answeredAt: string;
 }
 
@@ -73,7 +73,7 @@ const QUESTION_STATES = new Set([
 const DOOR_KINDS = new Set(["one-way", "two-way"]);
 const BLOCK_KINDS = new Set(["plan", "pr", "lane", "work-order"]);
 const ANSWER_SHAPES = new Set(["accept", "reject", "answer"]);
-const ANSWER_VIA = new Set(["web", "cli", "signed-decision"]);
+const ANSWER_VIA = new Set(["web", "cli", "signed-decision", "default"]);
 
 function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
