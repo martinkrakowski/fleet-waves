@@ -71,6 +71,8 @@ FLEET_RUNNER_REGISTRY_PATH="$registry" fleet-v2 --state-dir '<state dir>' runner
 
 It prints one line per registered runner. `healthy` counts the passes in a row, newest first, in which every shadow job was checked
 by the runner and answered; `ended-by` says what stopped the count; `skipped` counts the starts that were not offered, by reason.
+A pass with a job that is still waiting for its answer is not counted, and it does not end the count. The job ends the count when
+its time to answer is over.
 
 - `enough`: 20 healthy passes, each with at least one job. The command exits 0 only when every registered runner has this.
 - `not-enough`: wait, or look at `ended-by`.
