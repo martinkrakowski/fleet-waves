@@ -1494,6 +1494,47 @@ describe("bounded upstream JSON reads", () => {
     }
   });
 
+  it("returns an oversized upstream 502 without waiting for reader cancellation to settle", async () => {
+    const harness = await writeHarness();
+    let cancelCalls = 0;
+    const neverSettles = new Promise<void>(() => undefined);
+    const response = fakeResponse({
+      status: 200,
+      headers: new Headers(),
+      body: {
+        getReader: () => ({
+          read: () =>
+            Promise.resolve({
+              done: false,
+              value: new Uint8Array(MAX_WEB_JSON_BYTES + 1),
+            }),
+          cancel: () => {
+            cancelCalls += 1;
+            return neverSettles;
+          },
+        }),
+      },
+    });
+
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      deadlineTimer = setTimeout(() => {
+        reject(new Error("the oversized upstream refusal waited for cancellation"));
+      }, 1_000);
+    });
+    try {
+      expect(await Promise.race([harness.write(response), deadline])).toEqual({
+        status: 502,
+        body: { error: "the api boundary answer exceeded the allowed size" },
+      });
+    } finally {
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer);
+      }
+    }
+    expect(cancelCalls).toBe(1);
+  });
+
   it("maps malformed, invalid UTF-8, prototype-polluting, and hostile streaming upstream responses without leaking raw payloads", async () => {
     const harness = await writeHarness();
     const unreadable = { status: 200, body: { error: "the api boundary answer was unreadable" } };

@@ -251,6 +251,24 @@ export type BoundedJsonBody =
   | { readonly ok: true; readonly body: Record<string, unknown> }
   | { readonly ok: false; readonly status: number; readonly error: string };
 
+/**
+ * Start a stream cancellation without waiting for it to settle. Cancellation
+ * is best-effort: a hostile cancellation promise must not delay a refusal.
+ */
+function cancelBestEffort(target: unknown): void {
+  try {
+    const cancel: unknown =
+      target === null || target === undefined
+        ? undefined
+        : (target as { readonly cancel?: unknown }).cancel;
+    if (typeof cancel === "function") {
+      void Promise.resolve(cancel.call(target)).catch(() => undefined);
+    }
+  } catch {
+    // The refusal does not depend on the cancel succeeding.
+  }
+}
+
 function hasSafeJsonStructure(value: unknown, depth: number): boolean {
   if (value === null || typeof value !== "object") {
     return true;
@@ -287,11 +305,7 @@ export async function readBoundedJsonBody(
     if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
       // An over-limit header refuses the request before the body is read;
       // cancel the unconsumed stream so it is not left open.
-      try {
-        await request.body?.cancel?.();
-      } catch {
-        // The refusal does not depend on the cancel succeeding.
-      }
+      cancelBestEffort(request.body);
       return { ok: false, status: 413, error: "Payload Too Large: the request body exceeds the allowed size" };
     }
   }
@@ -316,11 +330,7 @@ export async function readBoundedJsonBody(
     }
     totalBytes += chunk.value.byteLength;
     if (totalBytes > maxBytes) {
-      try {
-        await reader.cancel();
-      } catch {
-        // The refusal does not depend on the cancel succeeding.
-      }
+      cancelBestEffort(reader);
       return { ok: false, status: 413, error: "Payload Too Large: the request body exceeds the allowed size" };
     }
     chunks.push(chunk.value);
@@ -440,20 +450,6 @@ async function readBoundedUpstreamJson(
     return { ok: false, reason: "unreadable" };
   }
 
-  const cancelBody = async (): Promise<void> => {
-    try {
-      const cancel: unknown =
-        body === null || body === undefined
-          ? undefined
-          : (body as { readonly cancel?: unknown }).cancel;
-      if (typeof cancel === "function") {
-        await cancel.call(body);
-      }
-    } catch {
-      // The refusal does not depend on the cancel succeeding.
-    }
-  };
-
   if (body === null || body === undefined) {
     return { ok: false, reason: "unreadable" };
   }
@@ -461,7 +457,7 @@ async function readBoundedUpstreamJson(
   if (contentLength !== null) {
     const parsedLength = Number(contentLength);
     if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
-      await cancelBody();
+      cancelBestEffort(body);
       return { ok: false, reason: "too-large" };
     }
   }
@@ -477,18 +473,8 @@ async function readBoundedUpstreamJson(
     return { ok: false, reason: "unreadable" };
   }
 
-  const cancelReader = async (): Promise<void> => {
-    try {
-      const cancel: unknown =
-        reader === null || reader === undefined
-          ? undefined
-          : (reader as { readonly cancel?: unknown }).cancel;
-      if (typeof cancel === "function") {
-        await cancel.call(reader);
-      }
-    } catch {
-      // The refusal does not depend on the cancel succeeding.
-    }
+  const cancelReader = (): void => {
+    cancelBestEffort(reader);
   };
 
   const chunks: Uint8Array[] = [];
@@ -501,12 +487,12 @@ async function readBoundedUpstreamJson(
           ? undefined
           : (reader as { readonly read?: unknown }).read;
       if (typeof read !== "function") {
-        await cancelReader();
+        cancelReader();
         return { ok: false, reason: "unreadable" };
       }
       readResult = await read.call(reader);
     } catch {
-      await cancelReader();
+      cancelReader();
       return { ok: false, reason: "unreadable" };
     }
 
@@ -514,13 +500,13 @@ async function readBoundedUpstreamJson(
     let value: unknown;
     try {
       if (readResult === null || typeof readResult !== "object") {
-        await cancelReader();
+        cancelReader();
         return { ok: false, reason: "unreadable" };
       }
       done = (readResult as { readonly done?: unknown }).done;
       value = (readResult as { readonly value?: unknown }).value;
     } catch {
-      await cancelReader();
+      cancelReader();
       return { ok: false, reason: "unreadable" };
     }
 
@@ -528,23 +514,23 @@ async function readBoundedUpstreamJson(
       break;
     }
     if (done !== false) {
-      await cancelReader();
+      cancelReader();
       return { ok: false, reason: "unreadable" };
     }
 
     const length = intrinsicChunkByteLength(value);
     if (length === null) {
-      await cancelReader();
+      cancelReader();
       return { ok: false, reason: "unreadable" };
     }
     totalBytes += length;
     if (totalBytes > maxBytes) {
-      await cancelReader();
+      cancelReader();
       return { ok: false, reason: "too-large" };
     }
     const copy = copyValidatedChunk(value, length);
     if (copy === null) {
-      await cancelReader();
+      cancelReader();
       return { ok: false, reason: "unreadable" };
     }
     chunks.push(copy);
