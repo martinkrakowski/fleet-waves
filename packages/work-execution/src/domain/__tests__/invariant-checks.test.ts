@@ -37,6 +37,7 @@ function healthy(): Record<string, unknown> {
     premergePendingRuns: [],
     parkedRuns: [],
     defaultBranchCi: { baseBranch: "main", headSha: HEAD, state: "green" },
+    telemetryExport: { configured: false, pending: 0, lastExportAtIso: null },
   };
 }
 
@@ -1775,5 +1776,37 @@ describe("INV17 default-branch required CI", () => {
       expect(r.filter((x) => x.id !== "INV17").every((x) => x.verdict === "ok")).toBe(true);
     }
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+});
+
+describe("INV19 run telemetry export", () => {
+  const at = (minutesAgo: number) => new Date(Date.parse(NOW) - minutesAgo * 60_000).toISOString();
+  const inv19 = (probe: unknown, thresholds?: object) => run({ telemetryExport: probe }, thresholds).find((r) => r.id === "INV19")!;
+
+  it.each([
+    [{ configured: false, pending: 9, lastExportAtIso: null }, "ok", ["state=not-configured"]],
+    [{ configured: true, pending: 0, lastExportAtIso: null }, "ok", ["state=nothing-to-send"]],
+    [{ configured: true, pending: 9, lastExportAtIso: at(59) }, "ok", ["state=sending", "pending=9", "lastExportMin=59", "thresholdMin=60"]],
+    [{ configured: true, pending: 9, lastExportAtIso: at(60) }, "fail", ["state=failing", "pending=9", "lastExportMin=60", "thresholdMin=60"]],
+    [{ configured: true, pending: 1, lastExportAtIso: null }, "fail", ["state=failing", "pending=1", "lastExportMin=never", "thresholdMin=60"]],
+  ])("reads %j as %s", (probe, verdict, evidence) => {
+    expect(inv19(probe)).toMatchObject({ verdict, evidence });
+  });
+
+  it("honours the threshold and refuses one out of range", () => {
+    const probe = { configured: true, pending: 1, lastExportAtIso: at(60) };
+    expect(inv19(probe, { telemetryStallMinutes: 61 }).verdict).toBe("ok");
+    expect(inv19(probe, { telemetryStallMinutes: 0 }).verdict).toBe("unknown");
+  });
+
+  it.each([
+    null,
+    {},
+    { configured: "yes", pending: 1, lastExportAtIso: null },
+    { configured: true, pending: -1, lastExportAtIso: null },
+    { configured: true, pending: 1, lastExportAtIso: "yesterday" },
+    { configured: true, pending: 1, lastExportAtIso: null, extra: 1 },
+  ])("is unknown for the malformed probe %j", (probe) => {
+    expect(inv19(probe)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
   });
 });

@@ -623,6 +623,13 @@ describe('material signature projection', () => {
     });
     expect(new Set(combos).size).toBe(4);
 
+    // INV19 keeps the state alone: the pending count and the age change every pass.
+    const stalled = computeMaterialSignature(
+      { invariantId: 'INV19', evidence: ['state=failing', 'pending=9', 'lastExportMin=75', 'thresholdMin=60'] },
+      isProxy,
+    );
+    expect(stalled.ok && stalled.projectedTokens).toEqual(['state=failing']);
+
     // INV12 distinguishes an exhausted role (error) from a partly usable one (degraded), sorted.
     const chains = computeMaterialSignature(
       { invariantId: 'INV12', evidence: ['review usable=1/3 seat-a:no-provider', 'plan usable=0/3 error seat-b:unhealthy'] },

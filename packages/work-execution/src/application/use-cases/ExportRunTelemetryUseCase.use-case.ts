@@ -9,6 +9,9 @@
  * value or free text reaches the result: counts and fixed reason codes only.
  */
 
+import {
+  TELEMETRY_BACKLOG_MAX_SPANS,
+} from '../ports/in/ExportRunTelemetryPort.in-port.js';
 import type {
   ExportRunTelemetryCounts,
   ExportRunTelemetryPort,
@@ -40,15 +43,21 @@ import { TelemetrySpan } from '../../domain/run-telemetry.js';
 import {
   TELEMETRY_ERROR_KINDS,
   TELEMETRY_ROUTES,
+  attemptTraceRoot,
   isFinalSpanDisposition,
+  runTraceRoot,
   spanDispositionText,
+  telemetryHashInput,
   telemetrySaltFingerprint,
+  telemetryTraceId,
   type SpanDisposition,
   type TelemetryErrorKind,
   type TelemetryHmac,
+  type TelemetryTraceRoot,
 } from '../../domain/run-telemetry-ids.js';
 import {
   dispositionsOfTrace,
+  pendingSpansByTrace,
   type TelemetryCounterKey,
   type TelemetryDispositionRecord,
   type TelemetryDispositionUpdate,
@@ -167,6 +176,16 @@ function parseSelection(value: unknown): ExportRunTelemetrySelection | null {
       return null;
     }
     return { kind: 'window', sinceIso: sinceIso.value, untilIso: untilIso.value as string | null };
+  }
+  if (kind.value === 'backlog') {
+    const maxSpans = ownDataField(value, 'maxSpans');
+    return maxSpans.ok &&
+      typeof maxSpans.value === 'number' &&
+      Number.isSafeInteger(maxSpans.value) &&
+      maxSpans.value >= 1 &&
+      maxSpans.value <= TELEMETRY_BACKLOG_MAX_SPANS
+      ? { kind: 'backlog', maxSpans: maxSpans.value }
+      : null;
   }
   if (kind.value === 'marks') {
     const targets = ownDataField(value, 'targets');
@@ -439,6 +458,13 @@ type SelectionOutcome =
   | { readonly outcome: 'empty' }
   | { readonly outcome: 'read-error' };
 
+/** The traces one backlog export works on: the targets that yield them, and every trace in the store no record yields. */
+interface BacklogChoice {
+  readonly targets: readonly RunTelemetryMarkTarget[];
+  readonly traceIds: readonly string[];
+  readonly orphanTraceIds: readonly string[];
+}
+
 /** The union of the attempt ids of the given runs (plan §3.8). */
 function conductedIdsOf(runs: readonly LaneRunRecord[]): Set<string> {
   const ids = new Set<string>();
@@ -503,6 +529,142 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
       };
     }
 
+    if (parsed.selection.kind === 'backlog') {
+      return await this.exportBacklog(deps, parsed, parsed.selection.maxSpans, record, fingerprint);
+    }
+    return await this.exportSelection(deps, parsed, record, fingerprint, true);
+  }
+
+  /**
+   * The backlog export: resend the oldest traces that still have pending
+   * spans. It reads only the stores, so a restart loses nothing; a span that
+   * is already final is skipped and a rejected one is never reopened. When
+   * every span the records still yield became final, whatever was pending in
+   * those traces before and after cannot be sent any more: it is written
+   * `expired`, as are pending spans of traces no record yields. A failing
+   * send expires nothing.
+   */
+  private async exportBacklog(
+    deps: ExportRunTelemetryDependencies,
+    parsed: ParsedRequest,
+    maxSpans: number,
+    record: TelemetryDispositionRecord,
+    fingerprint: string,
+  ): Promise<ExportRunTelemetryResult> {
+    const pendingBefore = pendingSpansByTrace(record);
+    const choice = await this.chooseBacklog(deps, pendingBefore, maxSpans);
+    if (choice === null) {
+      return refused('read-error', zeroCounts());
+    }
+    const result = await this.exportSelection(
+      deps,
+      { ...parsed, selection: { kind: 'marks', targets: choice.targets }, retryRejected: false },
+      record,
+      fingerprint,
+      false,
+    );
+    if (parsed.mode === 'dry-run' || result.outcome === 'refused' || result.outcome === 'dry-run') {
+      return result;
+    }
+    const errorKind = result.outcome === 'exported' ? result.errorKind : null;
+    const allFinal = errorKind === null && result.counts.pending + result.counts.refusedByStore === 0;
+    const candidates = [...(allFinal ? choice.traceIds : []), ...choice.orphanTraceIds];
+    const updates: TelemetryDispositionUpdate[] = [];
+    let remaining = 0;
+    const after = await tryPort(() => deps.dispositions.read());
+    if (!after.ok || after.value.outcome === 'unreadable') {
+      return refused('store-unreadable', result.counts);
+    }
+    const pendingAfter = pendingSpansByTrace(after.value.record);
+    for (const spanIds of pendingAfter.values()) {
+      remaining += spanIds.length;
+    }
+    for (const traceId of candidates) {
+      // Only a span that was pending before this export: another exporter may have added a new one since.
+      const before = new Set(pendingBefore.get(traceId));
+      for (const spanId of pendingAfter.get(traceId) ?? []) {
+        if (before.has(spanId) && updates.length < TELEMETRY_BACKLOG_MAX_SPANS) {
+          updates.push({ traceId, spanId, disposition: { state: 'expired' } });
+        }
+      }
+    }
+    let expired = 0;
+    if (updates.length > 0) {
+      const written = await tryPort(() =>
+        deps.dispositions.write({ saltFingerprint: fingerprint, updates, nowIso: parsed.nowIso }),
+      );
+      expired = written.ok && written.value.outcome === 'written' ? written.value.applied : 0;
+    }
+    return { outcome: 'exported', counts: result.counts, errorKind, backlog: { expired, remaining: remaining - expired } };
+  }
+
+  /**
+   * The backlog's targets, oldest first: runs by their id (a ULID, so by
+   * start time), then hand-run attempts by creation time, until the next
+   * trace would pass `maxSpans` pending spans. Null when a store cannot be
+   * read or holds no run at all: an empty run store must never make the whole
+   * backlog look like traces nothing yields.
+   */
+  private async chooseBacklog(
+    deps: ExportRunTelemetryDependencies,
+    pending: ReadonlyMap<string, readonly string[]>,
+    maxSpans: number,
+  ): Promise<BacklogChoice | null> {
+    const runsRead = await tryPort(() => deps.runRepo.list());
+    const attemptsRead = await tryPort(() => deps.attemptRepo.listAllAttempts());
+    if (!runsRead.ok || !attemptsRead.ok || runsRead.value.length === 0) {
+      return null;
+    }
+    const conductedIds = conductedIdsOf(runsRead.value);
+    const sources: { target: RunTelemetryMarkTarget; root: TelemetryTraceRoot | null }[] = [
+      ...[...runsRead.value]
+        .sort((a, b) => (a.runId < b.runId ? -1 : 1))
+        .map(({ runId }) => ({ target: { kind: 'run' as const, runId }, root: runTraceRoot(runId) })),
+      ...attemptsRead.value
+        .filter((attempt) => !conductedIds.has(attempt.id))
+        .sort((a, b) => Date.parse(a.createdAtIso) - Date.parse(b.createdAtIso))
+        .map(({ id }) => {
+          const input = telemetryHashInput(id);
+          return { target: { kind: 'attempt' as const, attemptId: id }, root: input === null ? null : attemptTraceRoot(input) };
+        }),
+    ];
+    const orphans = new Set(pending.keys());
+    const targets: RunTelemetryMarkTarget[] = [];
+    const traceIds: string[] = [];
+    let spans = 0;
+    let full = false;
+    for (const { target, root } of sources) {
+      const traceId = root === null ? null : telemetryTraceId(deps.hmac, root);
+      const count = traceId === null ? 0 : (pending.get(traceId)?.length ?? 0);
+      if (traceId === null || count === 0) {
+        continue;
+      }
+      orphans.delete(traceId);
+      full ||= targets.length > 0 && spans + count > maxSpans;
+      if (!full) {
+        targets.push(target);
+        traceIds.push(traceId);
+        spans += count;
+      }
+    }
+    return { targets, traceIds, orphanTraceIds: [...orphans] };
+  }
+
+  /**
+   * Steps 5 to 10: read the selected facts, map them, and return the dry run
+   * or send. `runReceipts` false leaves out the receipts of conducted runs,
+   * which no run span carries, so one unreadable receipt cannot hold up a
+   * whole backlog.
+   */
+  private async exportSelection(
+    deps: ExportRunTelemetryDependencies,
+    parsed: ParsedRequest,
+    record: TelemetryDispositionRecord,
+    fingerprint: string,
+    runReceipts: boolean,
+  ): Promise<ExportRunTelemetryResult> {
+    const counts = zeroCounts();
+
     // Step 5: select and read the facts.
     const selected = await this.select(deps, parsed);
     if (selected.outcome === 'empty') {
@@ -530,7 +692,7 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
     const receiptFacts = new Map<string, TelemetryReceiptFacts>();
     let receiptsDropped = 0;
     const allSelectedAttempts: AttemptRecord[] = [
-      ...keptRuns.flatMap((run) => selection.attemptsOfRun.get(run.runId) ?? []),
+      ...(runReceipts ? keptRuns.flatMap((run) => selection.attemptsOfRun.get(run.runId) ?? []) : []),
       ...selection.handAttempts,
     ];
     for (const attempt of allSelectedAttempts) {
@@ -998,6 +1160,10 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
         conductedIds,
         journalByRun,
       );
+    }
+
+    if (selection.kind === 'backlog') {
+      return { outcome: 'read-error' }; // `exportBacklog` turns it into marks before this read
     }
 
     // 'marks': each target as a run or an attempt (plan §3.8).

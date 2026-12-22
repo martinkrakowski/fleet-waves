@@ -1,5 +1,5 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV17.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV17 and INV19.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
  * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
@@ -43,7 +43,9 @@ import {
   LunaDoctorDiagnosisAdapter,
   RunInvariantChecksUseCase,
   SshExecutor,
+  TelemetryDispositionAdapter,
   createFetchDoctorGenerate,
+  dispositionCounts,
   proxyCreditTransport,
   readInvariantCredit,
   readInvariantRunFacts,
@@ -74,7 +76,7 @@ import {
   ForgeReadAdapter,
 } from '@fleet/work-execution';
 
-import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
+import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, resolveTelemetryPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
 
 import { runGhSubprocess } from './composition.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
@@ -811,6 +813,24 @@ export function composeSentinelRun(
     }
   };
   readers.defaultBranchCi = (ms) => defaultBranchCiReading(options, ms);
+  // INV19: the installation says whether telemetry is exported; the disposition store says whether it is.
+  readers.telemetryExport = async () => {
+    try {
+      const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+      if (loaded.status === 'invalid' || stateDir === undefined) return unavailable;
+      const { enabled } = resolveTelemetryPolicy((loaded.installation as { policy?: unknown }).policy);
+      if (!enabled) return { configured: false, pending: 0, lastExportAtIso: null };
+      const read = await new TelemetryDispositionAdapter({ stateDir, readOnly: true }).read();
+      if (read.outcome !== 'read') return unavailable;
+      return {
+        configured: true,
+        pending: dispositionCounts(read.record).pending,
+        lastExportAtIso: read.record.lastExportAtIso,
+      };
+    } catch {
+      return unavailable;
+    }
+  };
   // INV1 needs the host's gate-slot settings; values `bin/gate-slot` would refuse leave only INV1 unknown.
   const slotSettings = gateSlotSettings(env);
   if (slotSettings === null) readers.gatingRuns = async () => unavailable;

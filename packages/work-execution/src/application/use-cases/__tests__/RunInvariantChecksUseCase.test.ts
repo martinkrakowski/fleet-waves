@@ -35,6 +35,7 @@ function healthySnapshot(): Record<string, unknown> {
     premergePendingRuns: [],
     parkedRuns: [],
     defaultBranchCi: { baseBranch: 'main', headSha: '0123456789abcdef0123456789abcdef01234567', state: 'green' },
+    telemetryExport: { configured: false, pending: 0, lastExportAtIso: null },
   };
 }
 
@@ -88,7 +89,7 @@ describe('RunInvariantChecksUseCase', () => {
     expect(r.outcome).toBe('ok');
     if (r.outcome !== 'ok') return;
     expect(r.exitCode).toBe(0);
-    expect(r.results.map((x) => x.id)).toEqual(['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17']);
+    expect(r.results.map((x) => x.id)).toEqual(['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17', 'INV19']);
     expect(r.results.every((x) => x.verdict === 'ok')).toBe(true);
     expect(snapshotPort.calls).toEqual([5000]);
     expect(journal.journal).toHaveLength(1);

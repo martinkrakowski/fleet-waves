@@ -217,3 +217,27 @@ describe('telemetry export --last', () => {
     expect(result.err).toContain('exactly one of');
   });
 });
+
+describe('telemetry export --backlog', () => {
+  it('resends what an earlier failed export left pending, and nothing after that', async () => {
+    const failed = await exportCli(['--last', '60'], compose({ FLEET_TELEMETRY_ENDPOINT: 'http://127.0.0.1:1/v1/traces' }));
+    expect(failed.code).toBe(1);
+    const { counts } = JSON.parse(failed.out) as { counts: { pending: number } };
+    expect(counts.pending).toBeGreaterThan(0);
+
+    const sent = await exportCli(['--backlog', '500']);
+    expect(sent.code).toBe(0);
+    expect(JSON.parse(sent.out)).toMatchObject({ counts: { exported: counts.pending }, backlog: { expired: 0, remaining: 0 } });
+    expect((await exportCli(['--backlog', '500'])).code).toBe(0);
+    expect(received).toEqual([counts.pending]);
+  });
+
+  it.each(['0', '2049', 'all'])('refuses %s as a usage error', async (value) => {
+    const result = await exportCli([`--backlog=${value}`]);
+    expect(result).toMatchObject({ code: 2, err: '--backlog requires an integer from 1 to 2048\n' });
+  });
+
+  it.each([['--last', '60'], ['--retry-rejected']])('cannot be combined with %s', async (...flags) => {
+    expect((await exportCli(['--backlog', '5', ...flags])).code).toBe(2);
+  });
+});

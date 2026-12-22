@@ -572,7 +572,7 @@ describe('InvariantSnapshotAdapter refusals', () => {
       const snap = await read(adapter, deadline);
       for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
       expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
-      expect(Object.keys(snap)).toHaveLength(17);
+      expect(Object.keys(snap)).toHaveLength(18);
       expect(executor.calls).toHaveLength(0);
     }
   });

@@ -474,6 +474,8 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
     }
     return tokens;
   },
+  // `state=<state>`: the pending count and the age are jitter.
+  INV19: (evidence) => evidence.filter((line) => /^state=[a-z-]+$/.test(line)),
 });
 
 /**
