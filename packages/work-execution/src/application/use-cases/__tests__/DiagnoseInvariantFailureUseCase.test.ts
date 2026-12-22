@@ -802,14 +802,15 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
       verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] },
     });
     await h.useCase.diagnoseInvariantFailures(opening);
-    const callsAfterOpen = h.calls.length;
+    h.calls.length = 0;
     const rowsAfterOpen = h.appended.length;
     const noticesAfterOpen = h.notified.length;
 
     const repeat = await h.useCase.diagnoseInvariantFailures(opening);
 
     expect(repeat).toMatchObject({ outcome: 'completed', diagnosed: 0, debounced: 1 });
-    expect(h.calls).toHaveLength(callsAfterOpen);
+    // It only reads the findings log, to see whether the earlier ask was left unreported.
+    expect(h.calls).toEqual(['list']);
     expect(h.appended).toHaveLength(rowsAfterOpen);
     expect(h.attention).toHaveLength(1);
     expect(h.notified).toHaveLength(noticesAfterOpen);
@@ -1364,9 +1365,11 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
         const store = new AdvisoryStoreAdapter();
         let clock = NOW;
         let unreadableReads = 0;
+        const rows: DoctorFindingRecord[] = [];
         const h = advisoryHarness({
           store,
           notifier: 'ok',
+          list: async () => ({ outcome: 'listed', findings: rows }),
           clock: () => {
             if (unreadableReads > 0) {
               unreadableReads -= 1;
@@ -1387,6 +1390,7 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
         expect(h.attention[0]).toMatchObject({ kind: 'invariant-doctor-inv1' });
         expect(h.notified).toHaveLength(1);
 
+        rows.push(...h.appended);
         // The next pass is held back by the saved ask: it raises and sends nothing more.
         clock = NOW;
         await h.useCase.diagnoseInvariantFailures(opening);
@@ -1395,6 +1399,36 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
         expect(h.calls.filter((call) => call === 'diagnose')).toHaveLength(1);
       },
     );
+
+    it('reports an ask whose pass was killed, once, although the saved ask holds the next one back', async () => {
+      const store = new AdvisoryStoreAdapter();
+      const killed = advisoryHarness({ store, notifier: 'ok' });
+      await killed.useCase.diagnoseInvariantFailures(opening);
+      // What a kill after the saved ask leaves behind: the claim row alone.
+      const claim = killed.appended.filter((row) => row.reasonCode === 'diagnosis-pending');
+      expect(claim).toHaveLength(1);
+
+      const next = advisoryHarness({ store, notifier: 'ok', list: { outcome: 'listed', findings: claim } });
+      const out = await next.useCase.diagnoseInvariantFailures(opening);
+      expect(out).toMatchObject({ outcome: 'completed', diagnosed: 0, debounced: 1, escalated: 1 });
+      expect(next.calls).not.toContain('diagnose');
+      expect(next.attention).toHaveLength(1);
+      expect(next.notified).toHaveLength(1);
+      expect(next.appended.map((row) => row.reasonCode)).toEqual(['diagnosis-interrupted']);
+
+      const after = advisoryHarness({ store, notifier: 'ok', list: { outcome: 'listed', findings: [...claim, ...next.appended] } });
+      await after.useCase.diagnoseInvariantFailures(opening);
+      expect(after.attention).toHaveLength(0);
+      expect(after.notified).toHaveLength(0);
+    });
+
+    it('says so when the findings log cannot be read while an advisory is held back', async () => {
+      const store = new AdvisoryStoreAdapter();
+      await advisoryHarness({ store }).useCase.diagnoseInvariantFailures(opening);
+      const h = advisoryHarness({ store, notifier: 'ok', list: { outcome: 'unreadable', reasonCode: 'x' } });
+      expect(await h.useCase.diagnoseInvariantFailures(opening)).toMatchObject({ debounced: 1, findingsLogUnavailable: true });
+      expect(h.attention).toHaveLength(0);
+    });
 
     it('raises the item with the diagnosis when the finding row uses up the deadline', async () => {
       let clock = NOW;

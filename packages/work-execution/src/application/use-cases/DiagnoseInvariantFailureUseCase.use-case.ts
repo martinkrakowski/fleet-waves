@@ -26,6 +26,7 @@ import { computeCallBudget } from '../../domain/daemon-tick.js';
 import { INVARIANT_IDS, type InvariantId } from '../../domain/invariant-checks.js';
 import {
   buildDoctorEvidenceBundle,
+  computeEvidenceDigest,
   DEFAULT_DOCTOR_DEBOUNCE_MINUTES,
   DEFAULT_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
   isBlindDrivenEvidence,
@@ -131,6 +132,17 @@ interface OwedReport {
   readonly notification: DoctorNotification | null;
   /** False until the diagnosis ended: then the closing step counts the escalation itself. */
   readonly counted: boolean;
+  /** The row that ends the ask's `diagnosis-pending` row; null once it was written. */
+  readonly closingRow: DoctorFindingRecord | null;
+}
+
+/** True when the newest claim of a check has no later row: its pass was killed before it could report. */
+function hasUnfinishedClaim(findings: readonly unknown[], invariantId: InvariantId): boolean {
+  const own = findings.filter((entry): entry is Record<string, unknown> => isRecord(entry) && entry.invariantId === invariantId);
+  const newest = (rows: readonly Record<string, unknown>[]): number =>
+    rows.reduce((latest, row) => Math.max(latest, recordedAtMs(row)), Number.NEGATIVE_INFINITY);
+  const claims = own.filter((row) => row.reasonCode === 'diagnosis-pending');
+  return claims.length > 0 && newest(claims) > newest(own.filter((row) => row.reasonCode !== 'diagnosis-pending'));
 }
 
 /** The fixed time kept back from the pass budget for the last save and the queued notices. */
@@ -515,6 +527,9 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     if (raised.kind === 'stop') {
       pass.counters.attentionFailures += 1;
     }
+    if (owed.closingRow !== null) {
+      await this.append(pass.validated, pass.counters, owed.closingRow, closing);
+    }
     if (owed.notification !== null) {
       pass.pendingNotifications.push({ notification: owed.notification, recovered: false, needsSave: false });
     }
@@ -684,10 +699,62 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     }
     if (!ask.ask) {
       pass.counters.debounced += 1;
-      return null;
+      return this.reportInterruptedAsk(pass, result, nowIso);
     }
     const opening = transition.notify === 'open' || ask.reason === 'initial-open';
     return this.askAdvisoryModel(pass, result, transition.condition, signature.signature, opening);
+  }
+
+  /**
+   * An earlier pass that was killed after its ask was saved left a `diagnosis-pending` row and no attention
+   * item, and the saved ask holds the next one back. The doctor's lock admits one pass at a time, so such a row
+   * is never a pass still at work. The row is closed after the item was raised: a second kill only repeats this.
+   */
+  private async reportInterruptedAsk(
+    pass: AdvisoryPass,
+    result: ValidatedResult,
+    nowIso: string,
+  ): Promise<DiagnoseInvariantFailureResult | null> {
+    const recent = await this.recentAdvisoryFindings(pass);
+    if (recent.kind === 'stop') {
+      return recent.result;
+    }
+    if (recent.kind === 'failed') {
+      pass.counters.findingsLogUnavailable = true;
+      return null;
+    }
+    if (!hasUnfinishedClaim(recent.findings, result.id)) {
+      return null;
+    }
+    const reasonCode = 'diagnosis-interrupted';
+    const text = `Reason ${reasonCode}.`;
+    pass.counters.escalated += 1;
+    const raised = await this.raiseAdvisoryAttention(pass, result.id, attentionSummary(result.id, 'none', true, text, 'none'));
+    if (raised.kind === 'stop') {
+      return raised.result;
+    }
+    const digest = computeEvidenceDigest(result.id, result.evidence);
+    const closed = await this.append(pass.validated, pass.counters, {
+      invariantId: result.id,
+      evidenceDigest: digest,
+      recordedAtIso: nowIso,
+      category: 'escalated',
+      confidence: 0,
+      action: 'none',
+      summary: text,
+      escalated: true,
+      reasonCode,
+      ...this.identity(),
+    });
+    if (closed.kind === 'stop') {
+      return closed.result;
+    }
+    pass.pendingNotifications.push({
+      notification: { projectId: pass.validated.projectId, invariantId: result.id, action: 'none', escalated: true },
+      recovered: false,
+      needsSave: false,
+    });
+    return null;
   }
 
   /** Claims, persists and asks the model only when ADV1's gate allows it. */
@@ -783,6 +850,18 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       summary: attentionSummary(result.id, 'none', true, 'Reason diagnosis-unfinished.', 'none'),
       notification: unfinished,
       counted: false,
+      closingRow: {
+        invariantId: bundle.invariantId,
+        evidenceDigest: bundle.evidenceDigest,
+        recordedAtIso: claimTime.nowIso,
+        category: 'escalated',
+        confidence: 0,
+        action: 'none',
+        summary: 'Reason diagnosis-unfinished.',
+        escalated: true,
+        reasonCode: 'diagnosis-unfinished',
+        ...this.identity(),
+      },
     };
 
     const answered = await this.call(pass.validated.deadlineIso, () =>
@@ -834,23 +913,10 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     const text = diagnosis === null ? `Reason ${reasonCode}.` : diagnosis.summary;
     const summary = attentionSummary(result.id, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck);
     const notification: DoctorNotification = { projectId: pass.validated.projectId, invariantId: result.id, action, escalated };
-    pass.owed = {
-      invariantId: result.id,
-      summary,
-      notification: opening || escalated ? notification : null,
-      counted: true,
-    };
-    const completionTime = this.budget(pass.validated.deadlineIso);
-    if (!completionTime.ok) {
-      return refuse('invalid-clock');
-    }
-    if (!completionTime.allowed) {
-      return { outcome: 'budget-exhausted', exitCode: 1, ...pass.counters.snapshot() };
-    }
-    const stored = await this.append(pass.validated, pass.counters, {
+    const row: DoctorFindingRecord = {
       invariantId: bundle.invariantId,
       evidenceDigest: bundle.evidenceDigest,
-      recordedAtIso: completionTime.nowIso,
+      recordedAtIso: claimTime.nowIso,
       category: diagnosis === null ? 'escalated' : diagnosis.category,
       confidence: diagnosis === null ? 0 : diagnosis.confidence,
       action,
@@ -858,11 +924,30 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       escalated,
       reasonCode: diagnosis === null ? reasonCode : null,
       ...this.identity(),
-    });
+    };
+    const owed: OwedReport = {
+      invariantId: result.id,
+      summary,
+      notification: opening || escalated ? notification : null,
+      counted: true,
+      closingRow: row,
+    };
+    pass.owed = owed;
+    const completionTime = this.budget(pass.validated.deadlineIso);
+    if (!completionTime.ok) {
+      return refuse('invalid-clock');
+    }
+    if (!completionTime.allowed) {
+      return { outcome: 'budget-exhausted', exitCode: 1, ...pass.counters.snapshot() };
+    }
+    const stored = await this.append(pass.validated, pass.counters, { ...row, recordedAtIso: completionTime.nowIso });
     if (stored.kind === 'stop') {
       return stored.result;
     }
 
+    if (stored.ok) {
+      pass.owed = { ...owed, closingRow: null };
+    }
     const attention = await this.raiseAdvisoryAttention(pass, result.id, summary);
     if (attention.kind === 'stop') {
       return attention.result;
@@ -1235,8 +1320,9 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     validated: ValidatedRequest,
     counters: Counters,
     record: DoctorFindingRecord,
+    deadlineIso: string = validated.deadlineIso,
   ): Promise<{ readonly kind: 'done'; readonly ok: boolean } | { readonly kind: 'stop'; readonly result: DiagnoseInvariantFailureResult }> {
-    const appended = await this.call(validated.deadlineIso, () => this.deps.findingsLog.appendFinding(record));
+    const appended = await this.call(deadlineIso, () => this.deps.findingsLog.appendFinding(record));
     if (appended.kind === 'invalid-clock') {
       return { kind: 'stop', result: refuse('invalid-clock') };
     }
