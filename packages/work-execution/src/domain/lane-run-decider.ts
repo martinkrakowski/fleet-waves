@@ -584,7 +584,7 @@ export interface LaneRunFacts {
   /** Tier 2 pre-merge receipt for `head12` (D3) (K6). */
   readonly preMerge: 'none' | 'passed' | 'failed' | 'unknown';
   /** KS7a-2: the latest final `premerge` journal result at `head12` (the merging hold's post). */
-  readonly premergePost: 'none' | 'success' | 'failure' | 'refused';
+  readonly premergePost: 'none' | 'success' | 'failure' | 'refused' | 'overtaken';
   /**
    * U6: the verified base-merge carry from the lane head (`headSha`) to the PR
    * head, from the journal or a fresh `qualifyBaseMergeCarry`; absent or null
@@ -611,7 +611,12 @@ export interface LaneRunFacts {
    * brief-check or code-review receipt carrying findings at the head; absent reads
    * as `other`.
    */
-  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'other';
+  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'other';
+  /**
+   * With `acceptanceRejection` `ci-owed`: the accept retry ordinal that takes the suites from CI, or null/absent while the
+   * head is not on its pull request yet. Read in `accepting` only.
+   */
+  readonly ciOwedAccept?: number | null;
   /** CB21: the accept retry ordinal for re-assessing a head that needs a second review (see AcceptanceFacts); absent reads as none. */
   readonly secondReviewReassess?: number | null;
   /**
@@ -896,7 +901,10 @@ function laneRunHeadMoveRefusedPark(facts: LaneRunFacts): LaneRunDecision | null
  * never throws. A `wait` hold posts `pending`, a `released` hold posts
  * `success`, a `fail` hold posts `failure` (or sends the run to a fix round
  * when the failure is already posted); a park hold, a posted result whose
- * side mismatches the hold, and a refused post post nothing and park.
+ * side mismatches the hold, and a refused post post nothing and park. An
+ * `overtaken` post at the reviewed head never hides where the PR head is now:
+ * the head-move rule decides first, and only an unmoved head parks on it (its
+ * key is spent, so nothing is posted again).
  */
 function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): LaneRunDecision | null {
   if (facts.premergePost === 'refused') {
@@ -934,6 +942,9 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
       return laneRunHeadMoveRefusedPark(facts) ?? { kind: 'wait', reason: 'premerge-pending' };
     }
     postHead12 = facts.pr.head12;
+  }
+  if (facts.premergePost === 'overtaken') {
+    return { kind: 'park', reason: 'step-refused', qualifier: 'premerge', parkedFrom: facts.state };
   }
   if (hold.kind === 'released' && facts.premergePost === 'success') {
     return null;
@@ -1658,6 +1669,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
           return enter(outcome.to);
         }
       }
+      // Only the suites CI runs are owed: the head goes to its pull request first, and the acceptance waits there.
+      if (facts.acceptanceRejection === 'ci-owed') {
+        return retryAccept(facts.ciOwedAccept) ?? enter(afterLaneRunAcceptance(record.tier, record.prNumber, 'merging'));
+      }
       // GATEPHASE: the slow half of a two-phase gate failed after the reviews passed. It is a gate failure
       // at this head, so it takes the gate's own failure path: a fix round, or the park the gate would take.
       if (facts.acceptanceRejection === 'slow-gate') {
@@ -1776,6 +1791,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
   };
 
   const watchingCiRules = (): LaneRunDecision => {
+    // The head is on its pull request but not accepted: nothing below may move it towards a merge.
+    if (facts.acceptance === 'rejected' && facts.acceptanceRejection === 'ci-owed') {
+      return enter('accepting');
+    }
     // GB4: the CI failure is already journalled under the `ci` key (a
     // crash between the result and the transition): resume only the
     // transition, never the key.
@@ -1823,6 +1842,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       (facts.preMerge !== 'none' &&
         !(facts.preMerge === 'unknown' && facts.preMergeReview !== undefined)) ||
       facts.premergePost === 'refused' ||
+      facts.premergePost === 'overtaken' ||
       facts.preMergeReviewWired === false
     ) {
       return null;
@@ -2498,4 +2518,49 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
   } catch {
     return WAIT_FACTS_INCONSISTENT;
   }
+}
+
+/** The run states whose attempt may still be working or waits to be collected. */
+const CREDIT_HOLD_DRAIN_STATES: readonly LaneRunStateValue[] = ['dispatching', 'running', 'collecting'];
+/**
+ * The states a drain may enter: each only follows what the attempt already did. `dispatching` is entered only
+ * for an attempt that already started and whose state change a crash lost; without it no limit would apply.
+ */
+const CREDIT_HOLD_ENTER_STATES: readonly LaneRunStateValue[] = ['dispatching', 'running', 'collecting', 'seat-failed', 'stopped'];
+
+/** Whether a decision only watches, stops or collects work that is already paid for. */
+function drainsUnderCreditHold(decision: LaneRunDecision, state: LaneRunStateValue): boolean {
+  switch (decision.kind) {
+    case 'act':
+      return decision.step === 'stop' || decision.step === 'collect';
+    case 'reconcile':
+      return decision.step === 'collect';
+    case 'cancel':
+      return true;
+    case 'enter':
+      // A parked run leaves its park only to end: entering its old state would park it `halted` again, pass after pass.
+      return state === 'parked' ? decision.to === 'stopped' : CREDIT_HOLD_ENTER_STATES.includes(decision.to);
+    case 'park':
+    case 'wait':
+      return CREDIT_HOLD_DRAIN_STATES.includes(state);
+    default:
+      return false;
+  }
+}
+
+/**
+ * The decision under a credit hold: a halt the credit floor set, or a pass it blocked. What the run would do
+ * without a halt is allowed only when it ends or collects an attempt that already runs (the time and no-progress
+ * limits, a requested stop, the collection); everything else gets the decision of an ordinary halt. An
+ * operator's halt never reaches this function.
+ */
+export function nextLaneRunActionUnderCreditHold(
+  record: LaneRunRecord,
+  facts: LaneRunFacts,
+  nowIso: string,
+): LaneRunDecision {
+  const unhalted = nextLaneRunAction(record, { ...facts, halted: false }, nowIso);
+  return drainsUnderCreditHold(unhalted, facts.state)
+    ? unhalted
+    : nextLaneRunAction(record, { ...facts, halted: true }, nowIso);
 }

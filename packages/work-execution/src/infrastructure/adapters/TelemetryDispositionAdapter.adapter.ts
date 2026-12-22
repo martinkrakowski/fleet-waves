@@ -26,12 +26,15 @@ import type {
   TelemetryDispositionPort,
   TelemetryDispositionRead,
   TelemetryDispositionWriteResult,
+  TelemetrySenderRun,
 } from '../../application/ports/out/TelemetryDispositionPort.out-port.js';
 import {
   FileLockTimeoutError,
   StateFileUnreadableError,
+  StateFileUnreadableReadOnlyError,
+  assertStoreWritable,
   inspectRecordListBytes,
-  quarantineUnreadable,
+  rejectUnreadableStateFile,
   withFileLock,
   writeJsonAtomically,
 } from './file-store.js';
@@ -42,6 +45,8 @@ export interface TelemetryDispositionAdapterOptions {
   readonly fileName?: string;
   /** The lock give-up of every write (plan §3.3 "Single writer"). */
   readonly lockTimeoutMs?: number;
+  /** The store never writes: an unreadable file is reported without being quarantined, and a write throws. */
+  readonly readOnly?: boolean;
 }
 
 const DEFAULT_FILE_NAME = 'telemetry-dispositions.json';
@@ -86,6 +91,7 @@ function currentRecordOf(records: readonly TelemetryDispositionRecord[]): Teleme
 
 export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
   private inMemoryRecord: TelemetryDispositionRecord | null = null;
+  private inMemorySending = false;
 
   constructor(private readonly options: TelemetryDispositionAdapterOptions = {}) {}
 
@@ -97,7 +103,7 @@ export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
     try {
       return { outcome: 'read', record: currentRecordOf(await this.readRecordsFromDisk(target)) };
     } catch (error: unknown) {
-      if (error instanceof StateFileUnreadableError) {
+      if (error instanceof StateFileUnreadableError || error instanceof StateFileUnreadableReadOnlyError) {
         return { outcome: 'unreadable' };
       }
       throw error;
@@ -105,11 +111,50 @@ export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
   }
 
   async write(request: TelemetryDispositionWriteRequest): Promise<TelemetryDispositionWriteResult> {
+    assertStoreWritable(this.options.readOnly === true, 'TelemetryDispositionAdapter');
     const target = this.statePath;
     if (target === null) {
       return this.mutateInMemory(request);
     }
     return this.mutateOnDisk(target, request);
+  }
+
+  /**
+   * The sender lock is a file of its own beside the store, so a send in
+   * progress never blocks a write. Its name does not end in `.lock`: the drain
+   * check counts such files as a store in use, and telemetry must not hold up
+   * a drain. A dead sender's file is taken over by the next one.
+   */
+  async exclusiveSender<T>(send: () => Promise<T>): Promise<TelemetrySenderRun<T>> {
+    assertStoreWritable(this.options.readOnly === true, 'TelemetryDispositionAdapter');
+    const target = this.statePath;
+    if (target === null) {
+      if (this.inMemorySending) {
+        return { outcome: 'busy' };
+      }
+      this.inMemorySending = true;
+      try {
+        return { outcome: 'ran', value: await send() };
+      } finally {
+        this.inMemorySending = false;
+      }
+    }
+    let started = false;
+    try {
+      return await withFileLock(
+        `${target}.sender`,
+        async () => {
+          started = true;
+          return { outcome: 'ran' as const, value: await send() };
+        },
+        { timeoutMs: 0 },
+      );
+    } catch (error: unknown) {
+      if (!started && error instanceof FileLockTimeoutError) {
+        return { outcome: 'busy' };
+      }
+      throw error;
+    }
   }
 
   /** Memory mode: one record; the pure merge applies and the result replaces it. */
@@ -194,7 +239,7 @@ export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
     }
     const inspection = inspectRecordListBytes(buffer, parseTelemetryDispositionStateRecord);
     if (inspection.status === 'unreadable') {
-      return quarantineUnreadable(target, inspection.detail, buffer);
+      return rejectUnreadableStateFile(target, inspection.detail, buffer, this.options.readOnly === true);
     }
     return inspection.records;
   }

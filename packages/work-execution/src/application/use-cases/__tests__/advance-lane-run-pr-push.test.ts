@@ -522,8 +522,9 @@ async function appendResult(
   outcome: Parameters<typeof laneRunResultEntry>[3],
   reasonCode: Parameters<typeof laneRunResultEntry>[4],
   recordedAtIso: string,
+  detail: string | null = null,
 ): Promise<void> {
-  const entry = laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, outcome, reasonCode, recordedAtIso);
+  const entry = laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, outcome, reasonCode, recordedAtIso, detail);
   const appended = await harness.runJournal.append(entry);
   expect(appended.outcome).toBe('appended');
 }
@@ -627,6 +628,34 @@ describe('AdvanceLaneRunUseCase open-pr act (K6-6)', () => {
     expect(RECEIPT_ID.startsWith('rcp-')).toBe(true);
     expect(harness.portCalls).toContain('receipts');
     expect(harness.portCalls).not.toContain('acceptance');
+  });
+
+  it('a head whose suites are owed to CI opens its pull request: the grant leaves those checks open and the body says so', async () => {
+    const manifest = {
+      ...DEFAULT_MANIFEST,
+      acceptanceSpec: { commands: [{ argv: ['yarn', 'build'] }, { argv: ['yarn', 'test'] }] },
+      acceptanceChecks: ['build', 'test'],
+    };
+    const raw = JSON.stringify(manifest);
+    const harness = await makeHarness(runRecord(), [collectedAttempt({ briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + raw) })]);
+    const requests: unknown[] = [];
+    const { acceptanceAssessment, artifactPort } = harness.deps;
+    Object.assign(harness.deps, {
+      artifactPort: { ...artifactPort, readBriefManifest: async () => raw },
+      acceptanceAssessment: {
+        ...acceptanceAssessment,
+        assessHeadReceipts: async (request: unknown) => {
+          requests.push(request);
+          return { outcome: 'passed', receiptsId: RECEIPT_ID, assessedHeadSha: COMMIT };
+        },
+      },
+    });
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'ci-owed');
+    await conduct(harness, 'opening-pr', NOW);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'open-pr', reasonCode: 'pr-opened' });
+    expect(requests).toMatchObject([{ candidateHeadSha: COMMIT, deferredChecks: ['test'] }]);
+    expect(JSON.stringify(harness.forgeRequests[0])).toContain('fast gate passed, test suites run in this');
   });
 
   it('test 2: missing frozen prNotes refuses forge-refused with no grant and no forge call, then the next advance parks step-refused open-pr', async () => {
@@ -1179,8 +1208,14 @@ describe('AdvanceLaneRunUseCase merge train suffix', () => {
     readonly queue?: () => Promise<readonly string[]>;
     readonly wired?: boolean;
     readonly listRuns?: () => Promise<readonly LaneRunRecord[]>;
+    readonly suitesInCi?: boolean;
   }): Promise<string | undefined> {
     const harness = await openingPrHarness({}, runRecord({ ...SELF, ...input.self }));
+    if (input.suitesInCi !== undefined) {
+      const gate = stepKey({ round: 0, step: 'gate' as never, seatIndex: 0, attemptOrdinal: null, head12: HEAD12 });
+      await appendIntent(harness, gate, input.suitesInCi ? 'suites-in-ci' : null, NOW);
+      await appendResult(harness, gate, 'completed', 'gate-passed', NOW);
+    }
     if (input.partner !== undefined) {
       const { record, state } = input.partner;
       const created = await harness.runRepo.create(runRecord({ runId: OTHER_RUN, workOrderId: 'wo-example-2', ...record }));
@@ -1247,6 +1282,11 @@ describe('AdvanceLaneRunUseCase merge train suffix', () => {
     expect(await openedTitle({ partner: { state: 'merging', record: { baseBranch: 'chain/x' } } })).toBe(PLAIN);
     expect(await openedTitle({ self: { baseBranch: 'chain/x' }, queue: async () => [QUEUED] })).toBe(PLAIN);
     expect(await openedTitle({ self: { branchName: 'feat/x' }, queue: async () => [QUEUED] })).toBe(PLAIN);
+  });
+
+  it('adds nothing to a run that takes its test suites from its own pull request', async () => {
+    expect(await openedTitle({ suitesInCi: true, queue: async () => [QUEUED] })).toBe(PLAIN);
+    expect(await openedTitle({ suitesInCi: false, queue: async () => [QUEUED] })).toBe(`${PLAIN} [train]`);
   });
 
   it('adds nothing when the check fails or is slow, and still opens the pull request', async () => {

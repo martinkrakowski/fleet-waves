@@ -235,6 +235,7 @@ const fullV2File = {
       phantomRunGraceMinutes: 20,
       fixNoProgressCapMinutes: 30,
       reviewSeatUnavailableWindowMinutes: 90,
+      codeReviewBesideBriefCheck: true,
       premergeMode: 'auto-attest',
       escalationSeat: 'escalation',
       escalationTriage: 'on',
@@ -243,6 +244,8 @@ const fullV2File = {
       ciFixRounds: 1,
       maxSeatParks: 3,
       waitAttentionHours: 24,
+      gateSequence: true,
+      detachedReviews: true,
       orchestratorTick: {
         mode: 'shadow',
         actEnabled: false,

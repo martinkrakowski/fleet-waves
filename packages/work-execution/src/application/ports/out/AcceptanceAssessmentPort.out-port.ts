@@ -13,6 +13,11 @@ export interface AcceptanceAssessmentRequest {
   readonly policyRevision: string;
 }
 
+/** A receipts-only assessment that may leave named acceptance checks, still without a receipt, to a later one. */
+export interface AcceptanceReceiptsRequest extends AcceptanceAssessmentRequest {
+  readonly deferredChecks?: readonly string[];
+}
+
 /**
  * Kinds of acceptance blocker (auto-merge plan A11), declared here on the
  * consumer side; structurally identical to evidence-and-acceptance's
@@ -91,5 +96,5 @@ export interface AcceptanceAssessmentPort {
    * returns `accepted` and never stores acceptance; it is never a merge
    * decision.
    */
-  assessHeadReceipts(request: AcceptanceAssessmentRequest): Promise<AcceptanceReceiptsResult>;
+  assessHeadReceipts(request: AcceptanceReceiptsRequest): Promise<AcceptanceReceiptsResult>;
 }

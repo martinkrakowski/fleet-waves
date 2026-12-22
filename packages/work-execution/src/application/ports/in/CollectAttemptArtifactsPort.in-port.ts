@@ -28,4 +28,10 @@ export interface CollectAttemptArtifactsPort {
   collectAttemptArtifacts(
     request: CollectAttemptArtifactsRequest,
   ): Promise<CollectAttemptArtifactsResult>;
+  /**
+   * Record the usage of an ended attempt whose collection is refused before
+   * `collectAttemptArtifacts` is asked; that call records its own refusals.
+   * Does nothing for an attempt in any other state, may be repeated, and never throws.
+   */
+  recordEndedAttemptUsage?(attemptId: string): Promise<void>;
 }

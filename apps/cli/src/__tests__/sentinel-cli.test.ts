@@ -3,13 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DiagnoseInvariantFailureUseCase,
   FindingsLogJsonlAdapter,
   HeldWorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
+  TelemetryDispositionAdapter,
   WorkOrderRepositoryAdapter,
   computeRegisterWorkOrderRequestDigest,
   laneRunPremergeKey,
@@ -20,6 +21,7 @@ import {
   type InvariantResult,
   type RunInvariantChecksRequest,
   type RunInvariantChecksResult,
+  type SpanDisposition,
 } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
@@ -27,7 +29,7 @@ import { SENTINEL_DEADLINE_MS, driverUnitEnv, gateSlotSettings, readJournalFileE
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
-const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17'] as const;
+const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17', 'INV19', 'INV23'] as const;
 
 function results(verdicts: Record<string, 'ok' | 'fail' | 'unknown'> = {}): readonly InvariantResult[] {
   return IDS.map((id) => ({ id, verdict: verdicts[id] ?? 'ok', evidence: [`code=${id}`], observedAt: NOW }));
@@ -753,6 +755,22 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     return new Map(parsed.results.map((r) => [r.id, r]));
   }
 
+  it('INV9 fails when the fence-mark file of the run journal is three quarters full, and is unknown when it is not a plain file', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-marks-1', [{ state: 'running', at: minutesAgo(5) }]);
+    expect(await invRow(dir, 'INV9')).toMatchObject({ verdict: 'ok', evidence: ['corrupt=0', 'fenceMarksPercent=0'] });
+    const marks = join(dir, 'run-journal.json.fence.json');
+    writeFileSync(marks, ' '.repeat(49_152));
+    expect(await invRow(dir, 'INV9')).toMatchObject({
+      code: 1,
+      verdict: 'fail',
+      evidence: ['corrupt=0', 'check=fence-marks-near-limit', 'fenceMarksPercent=75'],
+    });
+    rmSync(marks);
+    mkdirSync(marks);
+    expect(await invRow(dir, 'INV9')).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+  });
+
   it('INV15 fails for a Tier 2 run awaiting pre-merge longer than 30 minutes', async () => {
     const dir = newDir();
     await seedRun(dir, 'wo-premerge-1', [{ state: 'awaiting-premerge', at: minutesAgo(45) }], { tier: 2 });
@@ -1062,7 +1080,7 @@ describe('fleet-v2 sentinel invariants --doctor gate-host census', () => {
     expect(seen[0].results.find((r) => r.id === 'INV16')).toMatchObject({ verdict: 'fail', evidence: ['code=INV16'] });
   });
 
-  it('a pass with every check failing sends all seventeen results, INV17 last, to the doctor request', async () => {
+  it('a pass with every check failing sends each result but INV23, which has its own items, to the doctor request', async () => {
     const seen: DiagnoseInvariantFailureRequest[] = [];
     const every = Object.fromEntries(IDS.map((id) => [id, 'fail'])) as Record<string, 'fail'>;
     const code = await sentinelCommand(['invariants', '--doctor'], capture().io, {
@@ -1073,8 +1091,90 @@ describe('fleet-v2 sentinel invariants --doctor gate-host census', () => {
     });
     expect(code).toBe(1);
     expect(seen).toHaveLength(1);
-    expect(seen[0].results.map((r) => r.id)).toEqual([...IDS]);
-    expect(seen[0].results.find((r) => r.id === 'INV17')).toMatchObject({ verdict: 'fail' });
+    expect(seen[0].results.map((r) => r.id)).toEqual(IDS.filter((id) => id !== 'INV23'));
+    expect(seen[0].results.find((r) => r.id === 'INV19')).toMatchObject({ verdict: 'fail' });
+  });
+});
+
+describe('sentinel INV19 run telemetry export', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  const SALT = '0123456789abcdef'.repeat(4);
+  const LAST_EXPORT = '2026-01-01T00:00:00.000Z';
+
+  /** A state directory whose store holds one exported span and `pending` pending ones. */
+  async function stateWith(pending: number): Promise<string> {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-inv19-'));
+    dirs.push(dir);
+    const span = (index: number, disposition: SpanDisposition) => ({
+      traceId: 'a'.repeat(32),
+      spanId: String(index).padStart(16, '0'),
+      disposition,
+    });
+    const written = await new TelemetryDispositionAdapter({ stateDir: dir }).write({
+      saltFingerprint: '0123abcd',
+      updates: [
+        span(1, { state: 'exported', route: 'collector' }),
+        ...Array.from({ length: pending }, (_, index) => span(index + 2, { state: 'pending' })),
+      ],
+      exportedAt: true,
+      nowIso: LAST_EXPORT,
+    });
+    expect(written.outcome).toBe('written');
+    return dir;
+  }
+
+  async function inv19(stateDir: string, now: string, installation: unknown) {
+    const c = capture();
+    await sentinelCommand(['invariants', '--json'], c.io, {
+      now: () => now,
+      env: { ...PROBE_ENV },
+      stateDir,
+      loadInstallation: () => installation,
+    } as never);
+    const parsed = JSON.parse(c.out.join('')) as { results: { id: string; verdict: string; evidence: string[] }[] };
+    return parsed.results.find((r) => r.id === 'INV19')!;
+  }
+  const installationWith = (telemetry?: unknown) => ({
+    status: 'loaded',
+    installation: { policy: telemetry === undefined ? {} : { telemetry } },
+    model: { policy: {} },
+  });
+  const ON = installationWith({ enabled: true, salt: SALT });
+
+  it('tells failing, sending, nothing to send and not configured apart', async () => {
+    const dir = await stateWith(3);
+    expect(await inv19(dir, '2026-01-01T01:00:00.000Z', ON)).toMatchObject({
+      verdict: 'fail',
+      evidence: ['state=failing', 'pending=3', 'lastExportMin=60', 'thresholdMin=60'],
+    });
+    expect(await inv19(dir, '2026-01-01T00:59:00.000Z', ON)).toMatchObject({
+      verdict: 'ok',
+      evidence: ['state=sending', 'pending=3', 'lastExportMin=59', 'thresholdMin=60'],
+    });
+    expect(await inv19(await stateWith(0), '2026-01-02T00:00:00.000Z', ON)).toMatchObject({
+      verdict: 'ok',
+      evidence: ['state=nothing-to-send'],
+    });
+    for (const off of [installationWith(), installationWith({ enabled: false })]) {
+      expect(await inv19(dir, '2026-01-02T00:00:00.000Z', off)).toMatchObject({
+        verdict: 'ok',
+        evidence: ['state=not-configured'],
+      });
+    }
+  });
+
+  it('is unknown on an unreadable store, which it leaves as it is, and on an invalid installation', async () => {
+    const dir = await stateWith(1);
+    writeFileSync(join(dir, 'telemetry-dispositions.json'), '{broken');
+    expect(await inv19(dir, '2026-01-01T00:01:00.000Z', ON)).toMatchObject({ verdict: 'unknown' });
+    expect(readFileSync(join(dir, 'telemetry-dispositions.json'), 'utf8')).toBe('{broken');
+    expect(readdirSync(dir).filter((name) => name.includes('quarantine'))).toEqual([]);
+    expect(await inv19(await stateWith(1), '2026-01-01T00:01:00.000Z', { status: 'invalid', errors: [] })).toMatchObject({
+      verdict: 'unknown',
+    });
   });
 });
 
@@ -1312,5 +1412,78 @@ describe('sentinel run journal read with a pending tail (CB4)', () => {
 
   it('an absent journal is empty', async () => {
     expect(await readJournalFileEntries(dirWith(null, null))).toEqual([]);
+  });
+});
+
+describe('sentinel INV23 scheduled jobs', () => {
+  let dir: string;
+  const JOB = { host: 'host-a', unit: 'fleet-none.timer', expected: 'on' };
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sentinel-inv23-'));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const memory = (findings: Record<string, unknown>) => {
+    mkdirSync(join(dir, 'sentinel'), { recursive: true });
+    writeFileSync(join(dir, 'sentinel/scheduled-jobs.json'), JSON.stringify({ version: 1, jobs: {}, findings }));
+  };
+  const items = () => readdirSync(dir).filter((name) => name.includes('attention')).map((name) => readFileSync(join(dir, name), 'utf8')).join('');
+
+  it('without the list, or with an invalid one, the check is unknown', async () => {
+    const list = join(dir, 'list.json');
+    writeFileSync(list, JSON.stringify({ version: 1, hosts: [{ name: 'host-a', reach: 'local' }], jobs: [{ ...JOB, typo: true }] }));
+    for (const env of [{ ...PROBE_ENV }, { ...PROBE_ENV, FLEET_SENTINEL_JOBS_FILE: list }, { ...PROBE_ENV, FLEET_SENTINEL_JOBS_FILE: join(dir, 'none.json') }]) {
+      const c = capture();
+      await sentinelCommand(['invariants', '--json'], c.io, { now: () => NOW, env, stateDir: dir });
+      const parsed = JSON.parse(c.out.join('')) as { results: { id: string; verdict: string }[] };
+      expect(parsed.results.find((r) => r.id === 'INV23')?.verdict).toBe('unknown');
+    }
+  });
+
+  it('stays unknown for a host that is only listed, without asking the doctor about it; an unread host goes to the doctor', async () => {
+    const pass = async (evidence: readonly string[]) => {
+      const seen: DiagnoseInvariantFailureRequest[] = [];
+      const c = capture();
+      const row: InvariantResult = { id: 'INV23', verdict: 'unknown', evidence, observedAt: NOW };
+      const code = await sentinelCommand(['invariants', '--doctor'], c.io, {
+        now: () => NOW,
+        run: async () => ({ outcome: 'ok', exitCode: 1, results: [...results().filter((r) => r.id !== 'INV23'), row], blind: [{ id: 'INV23', consecutive: 9 }] }),
+        doctor: async (request) => {
+          seen.push(request);
+          return { outcome: 'refused', exitCode: 1, reasonCode: 'doctor-busy' };
+        },
+        env: {},
+        stateDir: dir,
+      });
+      return { code, text: c.out.join(''), asked: seen.length };
+    };
+    const listed = await pass(['hostsUnread=0', 'hostsNotChecked=1 host-b']);
+    expect(listed).toMatchObject({ code: 1, asked: 0 });
+    expect(listed.text).toContain('INV23 unknown hostsUnread=0 hostsNotChecked=1 host-b');
+    expect((await pass(['hostsUnread=1', 'hostsNotChecked=1 host-b'])).asked).toBe(1);
+    expect((await pass(['refusal:probe-unavailable'])).asked).toBe(1);
+  });
+
+  it('records one attention item for each finding, once, and only with --doctor', async () => {
+    const long = '2026-12-02T11:00:00.000Z';
+    memory({
+      'failing host-a/worker@1.timer': { sinceIso: long, raised: false },
+      'not-listed host-a/fleet-x.service': { sinceIso: long, raised: false },
+      'listed-on-but-off host-a/new.timer': { sinceIso: NOW, raised: false },
+    });
+    const pass = async (...flags: string[]) => {
+      const c = capture();
+      await sentinelCommand(['invariants', ...flags], c.io, { now: () => NOW, run: okRun({ INV23: 'fail' }), env: {}, stateDir: dir });
+      return c.out.join('');
+    };
+    expect(await pass()).not.toContain('job-items');
+    expect(items()).toBe('');
+    expect(await pass('--doctor')).toContain('job-items raised=2 failed=0');
+    const recorded = items();
+    expect(recorded).toContain('failing host-a/worker@1.timer');
+    expect(recorded).toContain('not-listed host-a/fleet-x.service');
+    expect(recorded).not.toContain('new.timer');
+    expect(await pass('--doctor')).toContain('job-items raised=0 failed=0');
+    expect(items()).toBe(recorded);
   });
 });

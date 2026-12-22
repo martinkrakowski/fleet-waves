@@ -50,6 +50,7 @@
 #      OPENCODE_AUTH_FILE, default ~/.config/opencode/server-auth.env) for v2 basic auth.
 # Server calls used:
 #   v2 (opencode 2.x): GET /api/info (probe), GET /api/session/active, GET /api/session/<id>,
+#                      GET /api/session/<id>/message (--usage),
 #                      POST /api/session/<id>/interrupt, POST /api/session (--dir; --detach
 #                      local --dir too).
 #   v1 (opencode 1.18): GET /session/status?directory=…, POST /session/<id>/abort?directory=….
@@ -66,7 +67,7 @@ for arg do
     --help | -h)
       cat <<'EOF'
 Usage: ocm-run [--status|--wait|--abort|--check|--detach] --dir <path> [--agent <agent>] [-m <model>] [--variant <variant>] [--format json] ["<prompt>"]
-       ocm-run --usage <session-id>   (v2 servers: prints GET /api/session/<id> and, when readable, /api/session/<id>/message, one JSON line each)
+       ocm-run --usage <session-id> [--all-messages]   (v2 servers: prints GET /api/session/<id> and, when readable, /api/session/<id>/message, one JSON line each; that is the server's newest page only. With --all-messages the later lines are every page of assistant messages, newest first, and the last line is an empty page exactly when all were read)
 EOF
       exit 0
       ;;
@@ -179,6 +180,7 @@ has_model=0
 has_session=0
 prev=''
 usage_id=''
+all_messages=0
 for arg do
   shift
   if [ "$prev" = --usage ]; then
@@ -194,6 +196,11 @@ for arg do
         --usage=*) usage_id=${arg#--usage=}; prev='' ;;
         *) prev=--usage ;;
       esac
+      continue
+      ;;
+    --all-messages)
+      all_messages=1
+      prev=''
       continue
       ;;
     --attach | --attach=* | --server | --server=*)
@@ -242,6 +249,10 @@ for arg do
   set -- "$@" "$arg"
 done
 
+if [ "$all_messages" = 1 ] && [ "$mode" != usage ]; then
+  echo "ocm-run: --all-messages goes with --usage only" >&2
+  exit 2
+fi
 if [ "$mode" = usage ]; then
   # The id goes into a URL path: a session id and nothing else (M3's lesson for --usage).
   case "$usage_id" in
@@ -552,17 +563,38 @@ if [ "$mode" = usage ]; then
   # container, in opencode v2's session_v2 table), so they are read through the same
   # dial and auth as a dispatch, never from a database path on some host.
   [ "$api" = v2 ] || { echo "ocm-run: --usage needs a v2 server; $url answered v1" >&2; exit 3; }
+  # The answers pass through one temp file, removed on every way out. A signal is sent again once the
+  # file is gone, so the caller still sees this process ended by that signal, not an exit status.
+  uf=''
+  ocm_usage_clean() { [ -z "$uf" ] || rm -f "$uf"; }
+  ocm_usage_stop() { # $1: signal name
+    ocm_usage_clean
+    trap - EXIT "$1"
+    kill -s "$1" "$$"
+  }
+  trap ocm_usage_clean EXIT
+  for ocm_usig in HUP INT PIPE TERM; do trap "ocm_usage_stop $ocm_usig" "$ocm_usig"; done
   # Exit 1 is reserved for "no such session"; every other failure of this mode is 3.
   uf=$(mktemp "${TMPDIR:-/tmp}/ocm-run.XXXXXX") || { echo "ocm-run: --usage could not create a temp file under ${TMPDIR:-/tmp}" >&2; exit 3; }
   ocm_ucode=000
   ocm_usage_fetch() { # $1: path under /api/session/<id>; the body lands in $uf; 0 on a 200 JSON answer
     ocm_umeta=$(ocm_curl -s -m 8 -o "$uf" -w '%{http_code}:%{content_type}' "$url/api/session/$usage_id$1") || { ocm_ucode=000; return 1; }
+    ocm_usage_ok
+  }
+  # The same for one page, in $2 seconds and at most $3 bytes. head stops the write at one byte over
+  # the bound whatever length the server declares; a transfer that did not end by itself is ":cut".
+  ocm_usage_page() {
+    ocm_umeta=$({ { ocm_curl -s -m "$2" -w '%{stderr}%{http_code}:%{content_type}' "$url/api/session/$usage_id$1" || printf ':cut' >&2; } | head -c "$(($3 + 1))" > "$uf"; } 2>&1)
+    case "$ocm_umeta" in *:cut) ocm_ucode=000; return 1 ;; esac
+    [ "$(wc -c < "$uf")" -le "$3" ] || { ocm_ucode=000; return 1; }
+    ocm_usage_ok
+  }
+  ocm_usage_ok() { # reads $ocm_umeta
     ocm_ucode=${ocm_umeta%%:*}
     ocm_uct=$(printf '%s' "${ocm_umeta#*:}" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
     case "$ocm_ucode:$ocm_uct" in 200:application/json*) return 0 ;; *) return 1 ;; esac
   }
   if ! ocm_usage_fetch ""; then
-    rm -f "$uf"
     if [ "$ocm_ucode" = 404 ]; then
       echo "ocm-run: no session $usage_id on the server (HTTP 404)" >&2
       exit 1
@@ -573,11 +605,49 @@ if [ "$mode" = usage ]; then
   # One JSON document per line: a JSON string never holds a raw newline, so dropping them is lossless.
   tr -d '\n\r' < "$uf"
   echo
-  if ocm_usage_fetch "/message"; then
+  if [ "$all_messages" = 0 ]; then
+    if ocm_usage_fetch "/message"; then
+      tr -d '\n\r' < "$uf"
+      echo
+    fi
+    exit 0
+  fi
+  # The server's paging contract (opencode 2.x): limit is 1 to 200 (default 50); order goes on the
+  # first page only (a cursor carries it, and the two together are a 400); type goes on every page;
+  # the answer ends with "cursor":{"previous":…,"next":…}, and next is set even on the last page
+  # with messages, so only an empty page means the end. That empty page is printed as the marker.
+  # Bounds: 12 pages, 32 MiB and 6 s in all, inside the callers' 20 s. Whatever stops the walk
+  # early leaves the marker out; the session line is already printed, so the exit stays 0.
+  ocm_uq='?limit=200&type=assistant'
+  ocm_upath="/message$ocm_uq&order=desc"
+  ocm_upages=0
+  ocm_ubytes=33554432
+  ocm_uend=$(($(date +%s) + 6))
+  while :; do
+    ocm_uleft=$((ocm_uend - $(date +%s)))
+    if [ "$ocm_upages" -ge 12 ] || [ "$ocm_uleft" -le 0 ] || [ "$ocm_ubytes" -le 0 ]; then
+      echo "ocm-run: --all-messages stopped at its limit after $ocm_upages pages; the list is incomplete" >&2
+      break
+    fi
+    ocm_usize=0
+    if ocm_usage_page "$ocm_upath" "$ocm_uleft" "$ocm_ubytes"; then ocm_usize=$(($(wc -c < "$uf"))); fi
+    if [ "$ocm_usize" -eq 0 ]; then
+      echo "ocm-run: --all-messages could not read page $((ocm_upages + 1)) (HTTP $ocm_ucode); the list is incomplete" >&2
+      break
+    fi
+    ocm_ubytes=$((ocm_ubytes - ocm_usize))
+    ocm_upages=$((ocm_upages + 1))
     tr -d '\n\r' < "$uf"
     echo
-  fi
-  rm -f "$uf"
+    case "$(head -c 64 "$uf" | tr -d ' \n\r\t')" in '{"data":[]'*) break ;; esac
+    # Only the object that closes the body is the server's cursor; message content cannot be there.
+    ocm_ucur=$(tail -c 1024 "$uf" | tr -d '\n\r' | sed -n 's/.*"cursor":{\([^{}]*\)}}$/\1/p' | sed -n 's/.*"next":"\([A-Za-z0-9_-]*\)".*/\1/p')
+    if [ -z "$ocm_ucur" ]; then
+      echo "ocm-run: --all-messages found no next cursor on page $ocm_upages; the list is incomplete" >&2
+      break
+    fi
+    ocm_upath="/message$ocm_uq&cursor=$ocm_ucur"
+  done
   exit 0
 fi
 

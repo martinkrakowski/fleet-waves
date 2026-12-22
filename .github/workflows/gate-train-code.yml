@@ -15,7 +15,8 @@ jobs:
     # Body and base edits stop here, before a runner is used. The exact comparison is in the step.
     if: ${{ github.event.changes.title.from != null && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'fleet/run-') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Longer than the wait below, which is longer than a withheld run can take by its own job limits.
+    timeout-minutes: 60
     permissions:
       actions: write
       pull-requests: read
@@ -32,8 +33,9 @@ jobs:
         run: |
           case "$OLD_TITLE" in *' [train]') ;; *) echo "the suffix was not there: nothing to do"; exit 0 ;; esac
           case "$TITLE" in *' [train]') echo "the suffix is still there: nothing to do"; exit 0 ;; esac
-          # The quick jobs may still be running; a run can be re-run only once it has completed.
-          for _ in $(seq 1 60); do
+          # The quick jobs may still be running; a run can be re-run only once it has completed. 200 waits of
+          # 15 seconds are 50 minutes; the longest chain of jobs in gate.yml is limited to 40.
+          for _ in $(seq 1 200); do
             run=$(gh run list --repo "$REPO" --workflow gate.yml --event pull_request --branch "$BRANCH" --commit "$HEAD" \
               --json databaseId,attempt,status --jq 'sort_by(.databaseId) | last // empty | "\(.databaseId) \(.attempt) \(.status)"') || run=""
             read -r id attempt status <<< "$run"
@@ -42,7 +44,8 @@ jobs:
             if [ "$status" != completed ]; then sleep 15; continue; fi
             withheld=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" --jq 'any(.jobs[]; .name == "gate-withheld")') || { sleep 15; continue; }
             if [ "$withheld" != true ]; then echo "this head already had a full run"; exit 0; fi
-            # A head pushed since the edit has its own run, which a re-run of this one would cancel.
+            # A head pushed since the edit has its own run. One pushed from here on is safe too: a re-run never
+            # shares a concurrency group with it (gate.yml).
             current=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .head.sha) || { sleep 15; continue; }
             if [ "$current" != "$HEAD" ]; then echo "the head has moved: nothing to do"; exit 0; fi
             # The train may have asked at the same moment; then the run is no longer at attempt 1.

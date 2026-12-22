@@ -80,56 +80,88 @@ export function isOwnedPath(file: string, owned: readonly string[]): boolean {
 const REVIEW_STEPS: readonly string[] = ['brief-check', 'code-review'];
 const FINDING_PARKS: readonly string[] = ['blocker-after-round-2', 'acceptance-rejected'];
 
+/** The class of a park that needs no finding view, or `undefined` when the findings decide. */
+function parkClassWithoutFinding(input: ParkClassInput): LaneRunParkClass | undefined {
+  const { reason, qualifier } = input;
+  if (reason === 'step-refused') {
+    return qualifier === 'prepare' || qualifier === 'dispatch' ? 'step-refused' : 'other';
+  }
+  if (reason === 'review-seat-unavailable' || reason === 'second-review-unavailable') {
+    return 'transport-busy';
+  }
+  if (reason === 'ambiguous' && qualifier !== null && REVIEW_STEPS.includes(qualifier)) {
+    return 'transport-busy';
+  }
+  return undefined;
+}
+
+/**
+ * The class the triage answer names for a blocker-after-round-2 park, or
+ * `undefined` when it decides nothing.
+ */
+function parkClassFromTriage(input: ParkClassInput): LaneRunParkClass | undefined {
+  // The triage answer is about the findings that caused the park, so it is
+  // the more specific answer for a blocker-after-round-2 park: `robustness`
+  // names the class, a `dispute` is no blocker at all. Every other answer
+  // (including an absent one) applies the existing rules unchanged.
+  if (input.reason !== 'blocker-after-round-2') {
+    return undefined;
+  }
+  if (input.triage === 'robustness') {
+    return 'robustness';
+  }
+  if (input.triage === 'dispute') {
+    return 'other';
+  }
+  return undefined;
+}
+
+/** Whether a gated blocker-after-round-2 park named a failing gate file outside the owned paths. */
+function isGateOutsideOwned(input: ParkClassInput): boolean {
+  const file = input.gateFailingFile;
+  const owned = input.ownedPaths;
+  return (
+    input.reason === 'blocker-after-round-2' &&
+    input.parkedFrom === 'gating' &&
+    typeof file === 'string' &&
+    Array.isArray(owned) &&
+    owned.length > 0 &&
+    !isOwnedPath(file, owned)
+  );
+}
+
+/** The class the finding severities name, or `undefined` when they decide nothing. */
+function parkClassFromSeverities(severities: readonly string[] | null | undefined): LaneRunParkClass | undefined {
+  if (!Array.isArray(severities) || severities.length === 0) {
+    return undefined;
+  }
+  if (severities.some((severity) => severity === 'blocker' || severity === 'major')) {
+    return 'blocker';
+  }
+  if (severities.every((severity) => severity === 'minor' || severity === 'nit')) {
+    return 'minor-only-fail';
+  }
+  return undefined;
+}
+
 /** The class of a park about to be recorded. Total. */
 export function classifyPark(input: ParkClassInput): LaneRunParkClass {
   try {
-    const { reason, qualifier } = input;
-    if (reason === 'step-refused') {
-      return qualifier === 'prepare' || qualifier === 'dispatch' ? 'step-refused' : 'other';
+    const decided = parkClassWithoutFinding(input);
+    if (decided !== undefined) {
+      return decided;
     }
-    if (reason === 'review-seat-unavailable' || reason === 'second-review-unavailable') {
-      return 'transport-busy';
-    }
-    if (reason === 'ambiguous' && qualifier !== null && REVIEW_STEPS.includes(qualifier)) {
-      return 'transport-busy';
-    }
-    if (!FINDING_PARKS.includes(reason)) {
+    if (!FINDING_PARKS.includes(input.reason)) {
       return 'other';
     }
-    // The triage answer is about the findings that caused the park, so it is
-    // the more specific answer for a blocker-after-round-2 park: `robustness`
-    // names the class, a `dispute` is no blocker at all. Every other answer
-    // (including an absent one) applies the existing rules unchanged.
-    if (reason === 'blocker-after-round-2') {
-      if (input.triage === 'robustness') {
-        return 'robustness';
-      }
-      if (input.triage === 'dispute') {
-        return 'other';
-      }
+    const triageClass = parkClassFromTriage(input);
+    if (triageClass !== undefined) {
+      return triageClass;
     }
-    const file = input.gateFailingFile;
-    const owned = input.ownedPaths;
-    if (
-      reason === 'blocker-after-round-2' &&
-      input.parkedFrom === 'gating' &&
-      typeof file === 'string' &&
-      Array.isArray(owned) &&
-      owned.length > 0 &&
-      !isOwnedPath(file, owned)
-    ) {
+    if (isGateOutsideOwned(input)) {
       return 'gate-outside-owned';
     }
-    const severities = input.findingSeverities;
-    if (Array.isArray(severities) && severities.length > 0) {
-      if (severities.some((severity) => severity === 'blocker' || severity === 'major')) {
-        return 'blocker';
-      }
-      if (severities.every((severity) => severity === 'minor' || severity === 'nit')) {
-        return 'minor-only-fail';
-      }
-    }
-    return 'other';
+    return parkClassFromSeverities(input.findingSeverities) ?? 'other';
   } catch {
     return DEFAULT_PARK_CLASS;
   }

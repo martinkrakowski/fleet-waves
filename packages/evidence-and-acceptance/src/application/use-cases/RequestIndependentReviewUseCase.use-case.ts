@@ -26,6 +26,7 @@ import { EvidenceAssessment } from '../../domain/entities/EvidenceAssessment.js'
 import { AssessmentState } from '../../domain/value-objects/AssessmentState.vo.js';
 import { ReviewReceipt, isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import { scopeFindingIdsToReceipt } from './RecordReviewReceiptUseCase.use-case.js';
+import { carriesReservedScope } from '../../domain/review-reserved-scope.js';
 import { placeholderEvidenceRefusal, placeholderReviewReceiptField } from '../../domain/placeholder-evidence.js';
 import {
   EvidenceAssessmentRevisionConflictError,
@@ -717,6 +718,7 @@ export class RequestIndependentReviewUseCase implements RequestIndependentReview
       ...(request.kind !== undefined ? { kind: request.kind } : {}),
       ...(request.briefText !== undefined ? { briefText: request.briefText } : {}),
       ...(request.reReview !== undefined && request.kind === 'code-review' ? { reReview: request.reReview } : {}),
+      ...(request.reservedScope !== undefined && carriesReservedScope(request.kind) ? { reservedScope: request.reservedScope } : {}),
     });
     if (run.outcome === 'unavailable') {
       return unavailableRejection(deps, request, existing, run, nowIso);

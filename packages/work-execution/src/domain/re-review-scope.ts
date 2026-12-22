@@ -6,19 +6,57 @@
  * The reviewer answers each previous-round finding with a per-ID verdict: a
  * `minor`/`nit` finding whose summary starts `[resolved] <findingId>`. Then:
  *
- * - every prior finding id WITHOUT an explicit resolved verdict is unresolved;
+ * - every prior finding id WITHOUT an explicit resolved verdict is unresolved,
+ *   and an `[unresolved] <findingId>` finding overrides a resolved verdict on it.
+ *   A resolved verdict names the id exactly, followed by whitespace or the end; an
+ *   id next to the word "unresolved" anywhere in a summary stays open, whatever the
+ *   punctuation, formatting or case, so doubt leaves it open;
+ * - a returned blocking finding that so names a prior id as unresolved is that
+ *   prior finding, so it blocks whatever file it cites;
  * - a returned blocking finding is in scope (blocking) when it is a blocker,
  *   has no file, names a file of any prior finding, or names a file the fix
  *   diff touched (the fix files come from git, not from the reviewer);
  * - only a `major` outside every prior file and every fix-diff file is a
  *   follow-up: kept with its severity, never failing the verdict.
  *
- * Pure: no I/O. Summaries are untrusted data; only the verdict prefix is read.
+ * Pure: no I/O. Summaries are untrusted data; only the verdict words and ids are read.
  */
 
 import { normalisedRepoPathOf } from './review-finding-scope.js';
 
-const RESOLVED_PATTERN = /^\s{0,3}\[resolved\]\s+(\S{1,200})/i;
+const RESOLVED_TAG = /^\s{0,3}\[resolved\]\s+/i;
+
+/** The known prior ids a summary resolves in the strict form: the tag, the id as listed, then whitespace or the end. */
+function resolvedIdsIn(summary: unknown, knownIds: Iterable<string>): readonly string[] {
+  const match = typeof summary === 'string' ? RESOLVED_TAG.exec(summary) : null;
+  if (match === null) {
+    return [];
+  }
+  const rest = match.input.slice(match[0].length);
+  return [...knownIds].filter(
+    (id) => id !== '' && rest.startsWith(id) && /^(?:\s|$)/.test(rest.slice(id.length, id.length + 1)),
+  );
+}
+
+/** The words of a text, lower case and space-separated, everything but letters and digits dropped. */
+function wordsOf(text: string): string {
+  return ` ${text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((word) => word !== '').join(' ')} `;
+}
+
+/**
+ * The known prior ids that stand next to the word "unresolved" anywhere in a summary, whatever marks or case
+ * surround them. An id without a letter or digit cannot be told apart, so any "unresolved" keeps it open.
+ */
+function reopenedIdsIn(summary: unknown, knownIds: Iterable<string>): readonly string[] {
+  const words = typeof summary === 'string' ? wordsOf(summary) : '';
+  if (!words.includes(' unresolved ')) {
+    return [];
+  }
+  return [...knownIds].filter((id) => {
+    const idWords = wordsOf(id).trim();
+    return idWords === '' || words.includes(` unresolved ${idWords} `) || words.includes(` ${idWords} unresolved `);
+  });
+}
 
 export interface ReReviewScopedFinding {
   readonly findingId?: string;
@@ -35,7 +73,7 @@ export interface ReReviewPriorRef {
 export interface ReReviewPartition<T extends ReReviewScopedFinding> {
   /** Blocking-severity findings that still fail the verdict. */
   readonly blocking: readonly T[];
-  /** Majors outside every prior file and fix-diff file: follow-ups, never failing. */
+  /** Majors outside every prior file and fix-diff file that repeat no prior id: follow-ups, never failing. */
   readonly followUps: readonly T[];
   /** Prior finding ids with no explicit resolved verdict. */
   readonly unresolvedPriorIds: readonly string[];
@@ -63,35 +101,39 @@ function pathKeyOf(raw: unknown, worktreePath: string | null): string | null | t
   return normalisedRepoPathOf(raw, worktreePath) ?? UNRESOLVABLE;
 }
 
-/** The prior ids the reviewer explicitly marked resolved (minor/nit findings only). */
+/** The prior ids the reviewer explicitly marked resolved (minor/nit findings only) and nowhere marked unresolved. */
 export function resolvedPriorIdsOf(
   findings: readonly ReReviewScopedFinding[],
-  prior: readonly ReReviewPriorRef[] | null = null,
+  prior: readonly ReReviewPriorRef[],
   worktreePath: string | null = null,
 ): ReadonlySet<string> {
-  const priorFile = new Map<string, string | null>((prior ?? []).map((ref) => [ref.findingId, ref.filePath]));
+  const priorFile = new Map<string, string | null>(prior.map((ref) => [ref.findingId, ref.filePath]));
   const ids = new Set<string>();
   for (const finding of findings) {
     if (finding.severity !== 'minor' && finding.severity !== 'nit') {
       continue;
     }
-    const match = typeof finding.summary === 'string' ? RESOLVED_PATTERN.exec(finding.summary) : null;
-    if (match === null) {
+    const named = resolvedIdsIn(finding.summary, priorFile.keys());
+    // A tag that could name two known ids clears neither.
+    if (named.length !== 1) {
       continue;
     }
-    // A verdict clears a known prior id only when it cites the same (normalised) file.
-    const id = match[1]!;
-    if (priorFile.has(id)) {
-      // Path-less (raw null, undefined or empty) matches path-less only; an unresolvable
-      // non-empty path on either side never clears; otherwise the normalised files must be equal.
-      const wanted = priorFile.get(id);
-      const expected = pathKeyOf(wanted, worktreePath);
-      const cited = pathKeyOf(finding.filePath, worktreePath);
-      if (expected === UNRESOLVABLE || cited === UNRESOLVABLE || expected !== cited) {
-        continue;
-      }
+    // A verdict clears a prior id only when it cites the same (normalised) file.
+    // Path-less (raw null, undefined or empty) matches path-less only; an unresolvable
+    // non-empty path on either side never clears; otherwise the normalised files must be equal.
+    const id = named[0]!;
+    const expected = pathKeyOf(priorFile.get(id), worktreePath);
+    const cited = pathKeyOf(finding.filePath, worktreePath);
+    if (expected === UNRESOLVABLE || cited === UNRESOLVABLE || expected !== cited) {
+      continue;
     }
     ids.add(id);
+  }
+  // Contradictory verdicts on one id leave it open.
+  for (const finding of findings) {
+    for (const id of reopenedIdsIn(finding.summary, priorFile.keys())) {
+      ids.delete(id);
+    }
   }
   return ids;
 }
@@ -128,6 +170,7 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
     }
   }
   const tracked = input.trackedPaths === null ? null : new Set(input.trackedPaths);
+  const priorIds = new Set(input.prior.map((ref) => ref.findingId));
   const blocking: T[] = [];
   const followUps: T[] = [];
   for (const finding of input.findings) {
@@ -135,8 +178,9 @@ export function partitionReReview<T extends ReReviewScopedFinding>(input: {
       continue;
     }
     const file = typeof finding.filePath === 'string' ? findingPathOf(finding.filePath, worktreePath) : null;
+    const repeatsPrior = reopenedIdsIn(finding.summary, priorIds).length > 0;
     // An unrecognised spelling yields null: in scope, so it blocks.
-    if (finding.severity === 'major' && file !== null && tracked !== null && tracked.has(file) && !protectedFiles.has(file)) {
+    if (finding.severity === 'major' && !repeatsPrior && file !== null && tracked !== null && tracked.has(file) && !protectedFiles.has(file)) {
       followUps.push(finding);
     } else {
       blocking.push(finding);

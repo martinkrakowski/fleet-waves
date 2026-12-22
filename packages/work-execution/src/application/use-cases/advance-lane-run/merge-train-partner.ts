@@ -13,6 +13,7 @@ import {
   mergeTrainQueueHasPartner,
 } from '../../../domain/merge-train-candidate.js';
 import { journalsForRuns } from '../run-journal-reads.js';
+import { suitesInCiOf } from './collect-gate.js';
 import type { AdvanceStepContext } from './step-context.js';
 
 export const DEFAULT_MERGE_TRAIN_PARTNER_TIMEOUT_MS = 3_000;
@@ -49,6 +50,10 @@ async function search(
   repository: string,
   options: MergeTrainPartnerOptions,
 ): Promise<boolean> {
+  // Such a run waits for the full suites of its own pull request, which a candidate's first run leaves out.
+  if (await suitesInCiOf(ctx, record)) {
+    return false;
+  }
   if (mergeTrainQueueHasPartner(await options.readQueueLines().catch(() => []))) {
     return true;
   }

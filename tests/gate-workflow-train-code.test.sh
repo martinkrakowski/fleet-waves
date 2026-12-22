@@ -18,7 +18,7 @@ const put = (name, value) => fs.writeFileSync(out + "/" + name, String(value));
 put("classify.sh", jobs.changes.steps.find((s) => s.id === "classify").run);
 put("aggregate.sh", jobs.gate.steps[0].run);
 put("gate-name", jobs.gate.name); put("gate-if", jobs.gate.if); put("gate-needs", jobs.gate.needs.join(" "));
-put("test-if", jobs["build-test"].steps.find((s) => s.run === "yarn test").if);
+put("test-if", jobs["build-test"].steps.find((s) => (s.run ?? "").includes("test-groups.mjs run")).if);
 const all = yaml.load(fs.readFileSync(".github/workflows/gate.yml", "utf8")); const pr = (all.on ?? all[true]).pull_request;
 put("events", pr === null ? "default" : JSON.stringify(pr));
 const runs = (w) => Object.values(w.jobs).flatMap((j) => j.steps ?? []).map((s) => s.run ?? "").join("\n");
@@ -26,8 +26,13 @@ const code = yaml.load(fs.readFileSync(".github/workflows/gate-train-code.yml", 
 put("code-types", (code.on ?? code[true]).pull_request.types.join(" "));
 put("title-in-run", /\$\{\{[^}]*title/i.test(runs(all) + runs(code)));
 put("code-names", Object.entries(code.jobs).map(([id, j]) => j.name ?? id).join(" "));
-put("rerun.sh", Object.values(code.jobs)[0].steps[0].run);
-put("shell-if", jobs.shell.if); put("e2e-if", jobs.e2e.if); put("sync-if", jobs.sync.if);
+const start = Object.values(code.jobs)[0]; put("rerun.sh", start.steps[0].run);
+put("group", all.concurrency.group);
+// The longest a run can take by its own job limits, against the longest the suffix workflow waits for it.
+const chain = (id) => jobs[id]["timeout-minutes"] + Math.max(0, ...[jobs[id].needs ?? []].flat().map(chain));
+put("run-minutes", Math.max(...Object.keys(jobs).map(chain)));
+put("wait-minutes", Number(/seq 1 (\d+)/.exec(start.steps[0].run)[1]) * 15 / 60); put("start-minutes", start["timeout-minutes"]);
+put("tests-if", jobs.tests.if); put("shell-if", jobs.shell.if); put("e2e-if", jobs.e2e.if); put("sync-if", jobs.sync.if);
 ' "$T" ) || { echo 'FAIL could not read the workflow'; exit 1; }
 
 R=$T/repo
@@ -65,27 +70,34 @@ check 'an unreadable head is a full run'                "$(classify 000000000000
 check 'documents only keeps its own rule'               "$(classify "$docs")" 'true false'
 check 'documents only holds for main alone'             "$(classify "$docs" BASE_REF=chain/x)" "$full"
 
-# aggregate <withheld> <docs_only> <changes> <build-test> <sync> <shell> <e2e>: the exit code of the aggregate step.
-aggregate() { env WITHHELD="$1" DOCS_ONLY="$2" CHANGES="$3" BUILD_TEST="$4" SYNC="$5" SHELL_SHARDS="$6" E2E="$7" bash -e "$T/aggregate.sh" >/dev/null 2>&1; echo $?; }
+# aggregate <withheld> <docs_only> <changes> <build-test> <tests> <sync> <shell> <e2e>: the exit code of the aggregate step.
+aggregate() { env WITHHELD="$1" DOCS_ONLY="$2" CHANGES="$3" BUILD_TEST="$4" TESTS="$5" SYNC="$6" SHELL_SHARDS="$7" E2E="$8" bash -e "$T/aggregate.sh" >/dev/null 2>&1; echo $?; }
 s=success; k=skipped
-check 'full run, all green'                             "$(aggregate false false $s $s $s $s $s)" 0
-check 'full run never accepts a skipped shell job'      "$(aggregate false false $s $s $s $k $s)" 1
-check 'full run never accepts a skipped e2e job'        "$(aggregate false false $s $s $s $s $k)" 1
-check 'withheld run accepts the two skipped suites'     "$(aggregate true false $s $s $s $k $k)" 0
-check 'withheld run still needs build-test'             "$(aggregate true false $s $k $s $k $k)" 1
-check 'withheld run still needs sync'                   "$(aggregate true false $s $s failure $k $k)" 1
-check 'withheld run does not accept a cancelled suite'  "$(aggregate true false $s $s $s $k cancelled)" 1
-check 'a failed classification accepts no skip'         "$(aggregate '' '' failure $k $s $k $k)" 1
+check 'full run, all green'                             "$(aggregate false false $s $s $s $s $s $s)" 0
+check 'full run never accepts a skipped tests job'      "$(aggregate false false $s $s $k $s $s $s)" 1
+check 'full run never accepts a skipped shell job'      "$(aggregate false false $s $s $s $s $k $s)" 1
+check 'full run never accepts a skipped e2e job'        "$(aggregate false false $s $s $s $s $s $k)" 1
+check 'withheld run accepts the three skipped suites'   "$(aggregate true false $s $s $k $s $k $k)" 0
+check 'withheld run still needs build-test'             "$(aggregate true false $s $k $k $s $k $k)" 1
+check 'withheld run still needs sync'                   "$(aggregate true false $s $s $k failure $k $k)" 1
+check 'withheld run does not accept a cancelled suite'  "$(aggregate true false $s $s $k $s $k cancelled)" 1
+check 'a failed classification accepts no skip'         "$(aggregate '' '' failure $k $k $s $k $k)" 1
 
 # The name and the skips must read the same output: a run that skips a suite for deferral can never be called `gate`.
 D="needs.changes.outputs.withheld"
 check 'the aggregate name'           "$(cat "$T/gate-name")" "\${{ $D == 'true' && 'gate-withheld' || 'gate' }}"
 check 'the aggregate always runs'    "$(cat "$T/gate-if")" '${{ always() }}'
-check 'the aggregate needs them all' "$(cat "$T/gate-needs")" 'changes build-test sync shell e2e'
+check 'the aggregate needs them all' "$(cat "$T/gate-needs")" 'changes build-test tests sync shell e2e'
 check 'the test step condition'      "$(cat "$T/test-if")" "\${{ $D != 'true' }}"
+check 'the tests job condition'      "$(cat "$T/tests-if")" "\${{ needs.changes.outputs.docs_only != 'true' && $D != 'true' }}"
 check 'the shell job condition'      "$(cat "$T/shell-if")" "\${{ needs.changes.outputs.docs_only != 'true' && $D != 'true' }}"
 check 'the e2e job condition'        "$(cat "$T/e2e-if")" "\${{ needs.changes.outputs.docs_only != 'true' && $D != 'true' }}"
 check 'sync always runs'             "$(cat "$T/sync-if")" undefined
+
+# A re-run may belong to an older head, so it must not share a concurrency group with a newer head's run.
+check 'a re-run has its own concurrency group' "$(cat "$T/group")" "gate-\${{ github.ref }}\${{ github.run_attempt != 1 && format('-rerun-{0}', github.run_id) || '' }}"
+check 'the wait outlasts a run at its job limits' "$([ "$(cat "$T/wait-minutes")" -gt "$(cat "$T/run-minutes")" ] && echo yes)" yes
+check 'and the job outlasts the wait'             "$([ "$(cat "$T/start-minutes")" -gt "$(cat "$T/wait-minutes")" ] && echo yes)" yes
 
 check 'edits never start the gate workflow' "$(cat "$T/events")" default
 check 'the suffix workflow listens to edits' "$(cat "$T/code-types")" edited

@@ -229,14 +229,16 @@ describe('LaneRunJournalAdapter tail (CB4)', () => {
     expect(await ids(reader())).toEqual(before);
   });
 
-  it('compactTail folds into the layout older builds read, byte for byte', async () => {
+  it('compactTail folds into the layout older builds read: one JSON array, one entry per line', async () => {
     await seed(3);
     await writer().append(entry(RUN_A));
     await writer().append(entry(RUN_A));
     const merged = await reader().listAll();
     expect(await writer().compactTail()).toEqual({ outcome: 'compacted', folded: 2 });
     await expect(fs.stat(tail)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await fs.readFile(file, 'utf8')).toBe(`${JSON.stringify(merged, null, 2)}\n`);
+    const text = await fs.readFile(file, 'utf8');
+    expect(JSON.parse(text)).toEqual(merged);
+    expect(text).toBe(`[\n${merged.map((record) => JSON.stringify(record)).join(',\n')}\n]\n`);
     expect(await writer().compactTail()).toEqual({ outcome: 'none', folded: 0 });
   });
 
@@ -245,7 +247,9 @@ describe('LaneRunJournalAdapter tail (CB4)', () => {
     await writer(true).append(entry(RUN_A));
     await writer(false).append(entry(RUN_A));
     await expect(fs.stat(tail)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toHaveLength(4);
+    const text = await fs.readFile(file, 'utf8');
+    expect(JSON.parse(text)).toHaveLength(4);
+    expect(text.split('\n')).toHaveLength(7); // brackets, one line per entry, the final newline
   });
 
   it('is off unless switched on', async () => {

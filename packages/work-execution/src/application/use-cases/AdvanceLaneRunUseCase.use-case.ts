@@ -92,7 +92,7 @@ import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../domain/lane-run-decider.js';
-import { nextLaneRunAction } from '../../domain/lane-run-decider.js';
+import { nextLaneRunAction, nextLaneRunActionUnderCreditHold } from '../../domain/lane-run-decider.js';
 import { ciUnreadableExhausted } from '../../domain/lane-run-records.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './advance-lane-run/step-context.js';
 import {
@@ -113,7 +113,7 @@ import {
 import { abandonAmbiguousIntentForStop, performAbandonGate, performCancel, performStop } from './advance-lane-run/stop-cancel.js';
 import { performCollect, performGate } from './advance-lane-run/collect-gate.js';
 import { performReconcile } from './advance-lane-run/reconcile.js';
-import { performReview, reconcileReview } from './advance-lane-run/review-fix.js';
+import { performReview, reconcileReview, startCodeReviewBesideBriefCheck } from './advance-lane-run/review-fix.js';
 import { performAccept, performOpenPr, performPush } from './advance-lane-run/merge.js';
 import { dropHeldMergeEntryForForceStop, performMergeEnqueue } from './advance-lane-run/merge-enqueue.js';
 import { performCiFailure, performPremerge } from './advance-lane-run/premerge.js';
@@ -188,6 +188,13 @@ export interface AdvanceLaneRunDependencies {
   readonly fixNoProgressCapMinutes?: number;
   /** policy.conductor.reviewSeatUnavailableWindowMinutes (CB43); default 120. */
   readonly reviewSeatUnavailableWindowMinutes?: number;
+  /**
+   * `policy.conductor.codeReviewBesideBriefCheck`: when `true`, a head's code review runs in the step that got
+   * its brief-check verdict. Absent or `false`: it runs from its own state, only after a passed brief check.
+   */
+  readonly codeReviewBesideBriefCheck?: boolean;
+  /** Waits for the second review's session start; absent → a real timer. Tests inject a fake. */
+  readonly sleep?: (ms: number) => Promise<void>;
   /** policy.perLaneCostCeiling; absent = no ceiling. */
   readonly perLaneCostCeiling?: number;
   /** Dispatch a prepared attempt (K4-5); absent → `not-wired dispatch`. */
@@ -224,6 +231,12 @@ export interface AdvanceLaneRunDependencies {
    * slow phase. Absent or `false`: the gate runs whole and the accept step never asks for a second phase.
    */
   readonly gatePhases?: boolean;
+  /**
+   * With `gatePhases`: a run of this platform's own repository whose first gate starts now takes the test suites from
+   * CI's `gate` on its pull request instead of running them on the lane host. The run's first gate intent records the
+   * choice, so a later change of this value never moves a started run. Absent or `false`: today's order.
+   */
+  readonly slowSuitesInCi?: boolean;
   /** Open a lane pull request as a merge train candidate when a partner is in sight; absent → never. */
   readonly mergeTrainPartner?: MergeTrainPartnerOptions;
   /** The conductor's review request (K5); absent → `not-wired`. */
@@ -392,6 +405,10 @@ function requestShapeError(request: AdvanceLaneRunRequest): AdvanceLaneRunRefusa
     if (halted !== undefined && typeof halted !== 'boolean') {
       return 'invalid-request';
     }
+    const creditHold = read('creditHold');
+    if (creditHold !== undefined && typeof creditHold !== 'boolean') {
+      return 'invalid-request';
+    }
     const phantom = read('worktreePhantom');
     if (phantom !== undefined && typeof phantom !== 'boolean') {
       return 'invalid-request';
@@ -530,14 +547,17 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       }
       decisionRecord = fresh;
     }
-    let decision = nextLaneRunAction(decisionRecord, gathered.facts, request.nowIso);
+    const decide = request.halted === true && request.creditHold === true
+      ? nextLaneRunActionUnderCreditHold
+      : nextLaneRunAction;
+    let decision = decide(decisionRecord, gathered.facts, request.nowIso);
     const abandoned = await abandonAmbiguousIntentForStop(this.ctx, decisionRecord, gathered, decision, request);
     if (abandoned.kind === 'refused') {
       return abandoned.result;
     }
     if (abandoned.kind === 'resolved') {
       gathered = abandoned.gathered;
-      decision = nextLaneRunAction(decisionRecord, gathered.facts, request.nowIso);
+      decision = decide(decisionRecord, gathered.facts, request.nowIso);
     }
     return this.performDecision(decisionRecord, gathered, decision, request);
   }
@@ -645,7 +665,12 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         return performGate(this.ctx, record, gathered, decision, request);
       }
       if (decision.step === 'brief-check' || decision.step === 'code-review' || decision.step === 'pre-merge') {
-        return performReview(this.ctx, record, gathered, decision, request);
+        const reviewed = await performReview(this.ctx, record, gathered, decision, request);
+        // A passed brief check needs no early start: the run enters `code-review` next.
+        if (facts.state === 'brief-check' && reviewed.outcome === 'acted' && reviewed.reasonCode === 'review-failed') {
+          await startCodeReviewBesideBriefCheck(this.ctx, record, gathered, request, reviewed);
+        }
+        return reviewed;
       }
       return { outcome: 'not-built', decision: 'act', step: decision.step };
     }

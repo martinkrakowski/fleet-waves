@@ -25,7 +25,9 @@ import { mergeTrainPartnerInSight } from './merge-train-partner.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
-import { PHASED_GATE_PASS_DETAIL, recordGateReceipts } from './collect-gate.js';
+import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
+import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
+import { CI_OWED_DETAIL } from '../../../domain/park-causes.js';
 import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 
@@ -62,7 +64,9 @@ export interface AcceptanceFacts {
   /** KF-23: the accept retry ordinal at `head12`, or null when no retry is due. */
   readonly acceptanceRetry: number | null;
   /** AR1: why the head's acceptance was rejected; `review-findings` only for the review-blocked rejection. */
-  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'other';
+  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'other';
+  /** The accept retry ordinal of a `ci-owed` head that is on its pull request; null until then and otherwise. */
+  readonly ciOwedAccept: number | null;
   /**
    * CB21: the accept retry ordinal for a re-assessment of a head rejected only
    * because it needs a second review, or null when none is due. It is due when
@@ -293,7 +297,7 @@ function acceptanceRejectionOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   head12: string | null,
-): 'none' | 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'unclassified' {
+): 'none' | 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'unclassified' {
   if (head12 === null) {
     return 'none';
   }
@@ -317,6 +321,9 @@ function acceptanceRejectionOf(
   }
   if (final.detail === 'second-review-required') {
     return 'second-review-required';
+  }
+  if (final.detail === CI_OWED_DETAIL) {
+    return 'ci-owed';
   }
   if (final.detail === SLOW_GATE_REJECTION_DETAIL) {
     return 'slow-gate';
@@ -424,7 +431,28 @@ async function classifyRejectionFromAssessment(
   return needsSecondReview ? 'second-review-required' : 'other';
 }
 
-/** The head12 of the LATEST `accepted` accept result's key over all heads; null without one. */
+/**
+ * Whether the head left for its pull request before its suites ran (a `ci-owed` accept result) and has reached
+ * `watching-ci` since, which the run enters only with an open pull request at the head.
+ */
+function onPullRequestBeforeAcceptance(entries: readonly LaneRunJournalEntryRecord[], runId: string, head12: string | null): boolean {
+  const owedAt = entries.findIndex((entry) => {
+    if (entry.kind !== 'result' || entry.runId !== runId || entry.key === null || entry.detail !== CI_OWED_DETAIL) {
+      return false;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    return parsed !== null && parsed.kind === 'step' && parsed.step === 'accept' && parsed.head12 === head12;
+  });
+  return (
+    owedAt !== -1 &&
+    entries.slice(owedAt + 1).some((entry) => entry.kind === 'conduct' && entry.runId === runId && entry.state === 'watching-ci')
+  );
+}
+
+/**
+ * The head12 the run may leave `accepting` with: that of the LATEST `accepted` or `ci-owed` accept result over all heads;
+ * null without one. A `ci-owed` head is not accepted; it may only reach its pull request.
+ */
 function acceptedHead12Of(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
@@ -436,7 +464,7 @@ function acceptedHead12Of(
       entry.runId !== runId ||
       entry.key === null ||
       entry.outcome === 'ambiguous' ||
-      entry.reasonCode !== 'accepted'
+      (entry.reasonCode !== 'accepted' && entry.detail !== CI_OWED_DETAIL)
     ) {
       continue;
     }
@@ -810,6 +838,15 @@ async function slowGateRetryOf(
       latestKind = 'infra';
     }
   }
+  // CI ran a known flake again itself, so a red `gate` is final. After its bounded waits ran out and the run parked, an
+  // operator's resume is worth one more look at CI.
+  const inCi = latestKind !== null && (await suitesInCiOf(ctx, record));
+  if (inCi && latestKind === 'failed') {
+    return null;
+  }
+  if (inCi && infra > SLOW_GATE_INFRA_RETRIES) {
+    return acceptanceRetryOf(entries, record.runId, head12);
+  }
   if (latestKind === null || failed > 1 || infra > SLOW_GATE_INFRA_RETRIES) {
     return null;
   }
@@ -861,7 +898,7 @@ export async function acceptanceFactsOf(
   // never while halted. Every failed read parks as today (`other`).
   const rejectionRead = acceptanceRejectionOf(entries, record.runId, head12);
   let acceptanceRejection: AcceptanceFacts['acceptanceRejection'] = 'other';
-  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate' || rejectionRead === 'slow-gate-infra') {
+  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate' || rejectionRead === 'slow-gate-infra' || rejectionRead === 'ci-owed') {
     acceptanceRejection = rejectionRead;
   } else if (
     rejectionRead === 'unclassified' &&
@@ -880,6 +917,12 @@ export async function acceptanceFactsOf(
     state === 'accepting' && !halted && ctx.deps.gatePhases === true && latest !== null && latest.artifacts !== null &&
     acceptance === 'rejected' && (acceptanceRejection === 'slow-gate' || acceptanceRejection === 'slow-gate-infra')
       ? await slowGateRetryOf(ctx, record, entries, latest, head12)
+      : null;
+  const acceptIntents = head12 === null ? 0 : acceptIntentsOf(entries, record.runId, head12).acceptIntentsAtHead;
+  const ciOwedAccept =
+    state === 'accepting' && acceptanceRejection === 'ci-owed' && acceptIntents <= LANE_RUN_MAX_RETRY &&
+    onPullRequestBeforeAcceptance(entries, record.runId, head12)
+      ? acceptIntents
       : null;
   const acceptUnknownRetry =
     state === 'accepting' && !halted && acceptance === 'unknown' ? acceptUnknownRetryOf(entries, record.runId, head12) : null;
@@ -956,7 +999,7 @@ export async function acceptanceFactsOf(
     pr = await confirmedMergedPrOf(ctx, record, latest, ctx.deps.forgeRead);
   }
   const merge = mergeFactsOf(acceptance, ctx.deps.autoMergeEnabled);
-  return { acceptance, acceptanceRetry, acceptanceRejection, secondReviewReassess, slowGateRetry, acceptUnknownRetry, acceptedHead12, preMerge, ci, pr, merge };
+  return { acceptance, acceptanceRetry, acceptanceRejection, ciOwedAccept, secondReviewReassess, slowGateRetry, acceptUnknownRetry, acceptedHead12, preMerge, ci, pr, merge };
 }
 
 /**
@@ -1019,9 +1062,23 @@ async function runAcceptBody(
   let result: 'completed' | 'ambiguous';
   let reasonCode: LaneRunResultReasonCode;
   let detail: string | null = null;
+  // A run that takes its suites from CI needs its pull request first: until the head is on it, everything else is
+  // assessed here and the suites' checks are left open. Nothing is accepted by that.
+  const inCi = ctx.deps.gatePhases === true && (await suitesInCiOf(ctx, record));
+  let owed: readonly string[] = [];
+  if (inCi && !onPullRequestBeforeAcceptance(await ctx.deps.runJournal.listForRun(record.runId), record.runId, head12Of(headSha))) {
+    const checks = await checksOwedToCi(ctx, latest);
+    if (checks === null) {
+      const refusal = await appendRunResult(ctx, request, key, 'ambiguous', 'acceptance-unknown');
+      return refusal !== null
+        ? refusedResult(refusal)
+        : { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'acceptance-unknown' };
+    }
+    owed = checks;
+  }
   // GATEPHASE: the slow half of a two-phase gate runs here, after the reviews passed and before the
   // assessment. A gate that is not two-phase has nothing left to run and passes at once.
-  const slow = await runSlowGatePhase(ctx, record, latest, request, key);
+  const slow = owed.length > 0 ? 'passed' : await runSlowGatePhase(ctx, record, latest, request, key, inCi);
   if (slow === 'pending') {
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
@@ -1047,11 +1104,13 @@ async function runAcceptBody(
       workOrderId: record.workOrderId,
       candidateHeadSha: headSha,
       policyRevision: record.runPolicyRevision,
+      ...(owed.length > 0 ? { deferredChecks: owed } : {}),
     });
     if (outcome.outcome === 'passed') {
       if (outcome.assessedHeadSha === headSha) {
         result = 'completed';
-        reasonCode = 'accepted';
+        reasonCode = owed.length > 0 ? 'acceptance-rejected' : 'accepted';
+        detail = owed.length > 0 ? CI_OWED_DETAIL : null;
       } else {
         result = 'ambiguous';
         reasonCode = 'acceptance-unknown';
@@ -1076,6 +1135,21 @@ async function runAcceptBody(
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result, reasonCode, ...(detail !== null ? { detail } : {}) };
+}
+
+/** The acceptance checks of the frozen brief whose commands are suites CI runs; null when the brief cannot be read. */
+async function checksOwedToCi(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<readonly string[] | null> {
+  const manifest = await readVerifiedFrozenManifest(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
+  const checks = manifestAcceptanceChecks(manifest);
+  const spec = manifest?.acceptanceSpec as { readonly commands?: unknown } | null | undefined;
+  const commands = spec?.commands;
+  if (checks === null || !Array.isArray(commands) || commands.length !== checks.length) {
+    return null;
+  }
+  return checks.filter((_, index) => {
+    const argv = (commands[index] as { readonly argv?: unknown } | null)?.argv;
+    return Array.isArray(argv) && isCiCoveredSuite(argv);
+  });
 }
 
 /** Whether the run's gate at this head passed with only its fast phase (the `phased` gate-passed detail). */
@@ -1125,6 +1199,7 @@ async function runSlowGatePhase(
   latest: AttemptRecord,
   request: AdvanceLaneRunRequest,
   key: string,
+  inCi: boolean,
 ): Promise<'passed' | 'failed' | 'pending' | 'infra' | 'unknown'> {
   const gate = ctx.deps.evaluateAttemptGate;
   if (latest.artifacts === null) {
@@ -1146,6 +1221,7 @@ async function runSlowGatePhase(
       candidateHeadSha: latest.artifacts.headCommit,
       ...(gateRun === undefined ? {} : { gateRun }),
       phase: 'slow',
+      ...(inCi ? { slowInCi: true as const } : {}),
       allowPending: true,
     });
     if (verdict.verdict === 'pending') {
@@ -1472,6 +1548,8 @@ async function runPrPushBody(
     return { outcome: 'not-wired', step: decision.step };
   }
   const headSha = latest.artifacts.headCommit;
+  const beforeSuites = gathered.facts.acceptance === 'rejected' && gathered.facts.acceptanceRejection === 'ci-owed';
+  const gate = beforeSuites ? 'fast-passed' : 'passed';
 
   // CB-D2 (CB2): open-pr opens against the run's recorded base branch; the
   // same string names the base on the result's detail. Push-to-pr carries no
@@ -1511,7 +1589,7 @@ async function runPrPushBody(
       tier: record.tier,
       runId: record.runId,
       rounds: record.round,
-      gate: 'passed',
+      gate,
       reviews: [],
       frozen,
       ...(carriedMinors.length > 0 ? { carriedMinors } : {}),
@@ -1526,7 +1604,7 @@ async function runPrPushBody(
         tier: record.tier,
         runId: record.runId,
         rounds: record.round,
-        gate: 'passed',
+        gate,
         reviews: [],
         frozen,
       });
@@ -1544,11 +1622,13 @@ async function runPrPushBody(
   // else refuses the grant.
   let receiptId: string | null = null;
   try {
+    const owed = beforeSuites ? await checksOwedToCi(ctx, latest) : null;
     const assessment = await acceptanceAssessment.assessHeadReceipts({
       attemptId: latest.id,
       workOrderId: record.workOrderId,
       candidateHeadSha: headSha,
       policyRevision: record.runPolicyRevision,
+      ...(owed === null ? {} : { deferredChecks: owed }),
     });
     if (assessment.outcome === 'passed' && assessment.assessedHeadSha === headSha) {
       receiptId = assessment.receiptsId;
