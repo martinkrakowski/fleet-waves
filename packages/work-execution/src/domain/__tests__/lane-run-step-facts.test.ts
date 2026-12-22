@@ -19,7 +19,6 @@ import {
   laneRunGateLatestRound,
   laneRunFixRoundGateDriven,
   laneRunGateUnknown,
-  laneRunAttemptStopResultCode,
   laneRunIntentEntry,
   laneRunMergeEnqueueFact,
   laneRunParkedConductCount,
@@ -257,37 +256,6 @@ describe('laneRunTimedOut', () => {
   it('is false with no result', () => {
     const entries = [intent(stopKey)];
     expect(laneRunTimedOut(entries, RUN_ID, 0, 0)).toBe(false);
-  });
-});
-
-describe('laneRunAttemptStopResultCode', () => {
-  const stopKey = keyOf({ round: 0, step: 'stop', seatIndex: 0 });
-  const retryKey = keyOf({ round: 0, step: 'stop', seatIndex: 0, retry: 1 });
-  const prepare = (attemptId: string) => 
-    intent(keyOf({ round: 0, step: 'prepare', seatIndex: 0, attemptOrdinal: 1 }), { mintedId: attemptId });
-
-  it('reads the last stop of the attempt, past an unconfirmed one', () => {
-    const entries = [
-      prepare(ATTEMPT),
-      intent(stopKey), result(stopKey, 'completed', 'stop-unconfirmed'),
-      intent(retryKey), result(retryKey, 'completed', 'stop-force'),
-    ];
-    expect(laneRunAttemptStopResultCode(entries, RUN_ID, ATTEMPT)).toBe('stop-force');
-  });
-
-  it('gives a later stop on the same round and seat to the later attempt', () => {
-    const entries = [
-      prepare(ATTEMPT), intent(stopKey), result(stopKey, 'completed', 'stop-timeout'),
-      prepare('attempt-example-2'), intent(retryKey), result(retryKey, 'completed', 'stop-force'),
-    ];
-    expect(laneRunAttemptStopResultCode(entries, RUN_ID, ATTEMPT)).toBe('stop-timeout');
-    expect(laneRunAttemptStopResultCode(entries, RUN_ID, 'attempt-example-2')).toBe('stop-force');
-  });
-
-  it('is null without a stop, without a result and for a malformed run id', () => {
-    expect(laneRunAttemptStopResultCode([prepare(ATTEMPT)], RUN_ID, ATTEMPT)).toBeNull();
-    expect(laneRunAttemptStopResultCode([prepare(ATTEMPT), intent(stopKey)], RUN_ID, ATTEMPT)).toBeNull();
-    expect(laneRunAttemptStopResultCode([prepare(ATTEMPT)], BAD_RUN_ID, ATTEMPT)).toBeNull();
   });
 });
 
@@ -1269,6 +1237,8 @@ describe('uncertain results read like ambiguous ones (UN1)', () => {
     expect(laneRunPremergePost([intent(premergeKey), result(premergeKey, 'uncertain', 'unobservable')], RUN_ID, HEAD)).toBe('none');
     expect(laneRunPremergePost([intent(premergeKey), result(premergeKey, 'ambiguous', 'forge-ambiguous')], RUN_ID, HEAD)).toBe('none');
     expect(laneRunPremergePost([intent(premergeKey), result(premergeKey, 'completed', 'premerge-success')], RUN_ID, HEAD)).toBe('success');
+    expect(laneRunPremergePost([intent(premergeKey), result(premergeKey, 'overtaken', 'premerge-overtaken')], RUN_ID, HEAD)).toBe('overtaken');
+    expect(laneRunPremergePost([intent(premergeKey), result(premergeKey, 'refused', 'forge-refused')], RUN_ID, HEAD)).toBe('refused');
   });
 
   it('an uncertain merge-enqueue result is read as not enqueued', () => {

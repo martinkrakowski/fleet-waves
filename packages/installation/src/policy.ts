@@ -1903,6 +1903,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     phantomRunGraceMinutes: 15,
     fixNoProgressCapMinutes: 25,
     reviewSeatUnavailableWindowMinutes: 120,
+    codeReviewBesideBriefCheck: false,
     premergeMode: 'human-gate',
     escalationTriage: DEFAULT_CONDUCTOR_ESCALATION_TRIAGE,
     escalationCostCapUsd: DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD,
@@ -1912,6 +1913,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     maxSeatParks: DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
     gateSequence: false,
+    detachedReviews: false,
     orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
@@ -1971,6 +1973,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_MINUTE_BOUNDS.reviewSeatUnavailableWindowMinutes,
   );
   if (Object.hasOwn(block, 'reviewSeatUnavailableWindowMinutes') && reviewSeatUnavailableWindowMinutes === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const codeReviewBesideBriefCheck = readOwnDataProperty(block, 'codeReviewBesideBriefCheck');
+  if (Object.hasOwn(block, 'codeReviewBesideBriefCheck') && typeof codeReviewBesideBriefCheck !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
   const premergeMode = readResolvedConductorPremergeMode(block);
@@ -2047,6 +2053,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   }
   const gateSequence = readOwnDataProperty(block, 'gateSequence');
   if (Object.hasOwn(block, 'gateSequence') && typeof gateSequence !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
+  const detachedReviews = readOwnDataProperty(block, 'detachedReviews');
+  if (Object.hasOwn(block, 'detachedReviews') && typeof detachedReviews !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
   const orchestratorTick = readResolvedConductorOrchestratorTick(block);
@@ -2143,6 +2153,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     phantomRunGraceMinutes: phantomRunGraceMinutes ?? 15,
     fixNoProgressCapMinutes: fixNoProgressCapMinutes ?? 25,
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
+    codeReviewBesideBriefCheck: codeReviewBesideBriefCheck === true,
     premergeMode,
     escalationTriage,
     escalationCostCapUsd,
@@ -2152,6 +2163,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     maxSeatParks: maxSeatParks ?? DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: waitAttentionHours ?? DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
     gateSequence: gateSequence === true,
+    detachedReviews: detachedReviews === true,
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),

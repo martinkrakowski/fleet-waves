@@ -76,6 +76,10 @@ runner environment allowlist to smuggle a setting through.
   `unknown`, never `ok`. The provider credit read goes through the key proxy named by
   `FLEET_REVIEW_API_BASE_URL`.
 
+- `FLEET_SENTINEL_JOBS_FILE` — absolute path of the operator's list of scheduled jobs, read by the INV23 check of
+  `fleet-v2 sentinel invariants`. The check reads the units of each listed host and changes nothing there. Unset,
+  unreadable or invalid, INV23 is `unknown`. With `--doctor`, each finding raises one attention item. Owner OK 2026-12-22.
+
 - `FLEET_DOCTOR_MODEL`, `FLEET_DOCTOR_IMPLEMENTER_MODELS` (comma separated, required), `FLEET_DOCTOR_PROJECT_ID`,
   `FLEET_DOCTOR_DEBOUNCE_MINUTES`, `FLEET_DOCTOR_NTFY_ENDPOINT` and `FLEET_DOCTOR_NTFY_TOKEN_FILE` (the last
   two together or not at all) — the operator-host configuration of the opt-in Lane Doctor step,

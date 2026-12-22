@@ -394,8 +394,13 @@ export type TelemetryRejectReason = (typeof TELEMETRY_REJECT_REASONS)[number];
 export const TELEMETRY_ERROR_KINDS = ['timeout', 'network', 'auth', 'http-4xx', 'http-5xx', 'partial', 'salt-mismatch'] as const;
 export type TelemetryErrorKind = (typeof TELEMETRY_ERROR_KINDS)[number];
 
+/**
+ * `expired` is final: the span was recorded as pending, but nothing in the state directory yields it any
+ * more, so it can never be sent. It is a stored state of its own so that giving a span up is counted.
+ */
 export type SpanDisposition =
   | { readonly state: 'pending' }
+  | { readonly state: 'expired' }
   | { readonly state: 'exported'; readonly route: TelemetryRoute }
   | { readonly state: 'rejected'; readonly reason: TelemetryRejectReason };
 
@@ -408,9 +413,9 @@ export type SpanDisposition =
  */
 function validateSpanDisposition(value: unknown): SpanDisposition | null {
   try {
-    const pending = readExactPlainRecord(value, ['state']);
-    if (pending?.state === 'pending') {
-      return { state: 'pending' };
+    const bare = readExactPlainRecord(value, ['state']);
+    if (bare?.state === 'pending' || bare?.state === 'expired') {
+      return { state: bare.state };
     }
     const exported = readExactPlainRecord(value, ['state', 'route']);
     if (exported?.state === 'exported' && isOneOf(exported.route, TELEMETRY_ROUTES)) {
@@ -430,7 +435,7 @@ function isOneOf(value: unknown, allowed: readonly string[]): boolean {
   return typeof value === 'string' && allowed.includes(value);
 }
 
-/** `pending`, `exported@<route>` or `rejected:<reason>`; null for anything that is not a valid disposition. */
+/** `pending`, `expired`, `exported@<route>` or `rejected:<reason>`; null for anything that is not a valid disposition. */
 export function spanDispositionText(disposition: unknown): string | null {
   try {
     const valid = validateSpanDisposition(disposition);
@@ -443,7 +448,7 @@ export function spanDispositionText(disposition: unknown): string | null {
     if (valid.state === 'rejected') {
       return 'rejected:' + valid.reason;
     }
-    return 'pending';
+    return valid.state;
   } catch {
     return null;
   }
@@ -455,8 +460,8 @@ export function parseSpanDispositionText(value: unknown): SpanDisposition | null
     if (typeof value !== 'string') {
       return null;
     }
-    if (value === 'pending') {
-      return { state: 'pending' };
+    if (value === 'pending' || value === 'expired') {
+      return { state: value };
     }
     if (value.startsWith('exported@')) {
       const route = value.slice('exported@'.length);
@@ -478,7 +483,7 @@ export function parseSpanDispositionText(value: unknown): SpanDisposition | null
   }
 }
 
-/** True for a valid `exported` or `rejected` disposition; false (never a throw) for anything else. */
+/** True for a valid `exported`, `rejected` or `expired` disposition; false (never a throw) for anything else. */
 export function isFinalSpanDisposition(disposition: unknown): boolean {
   const valid = validateSpanDisposition(disposition);
   return valid !== null && valid.state !== 'pending';

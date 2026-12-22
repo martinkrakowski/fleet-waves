@@ -112,7 +112,7 @@ import {
 import { abandonAmbiguousIntentForStop, performAbandonGate, performCancel, performStop } from './advance-lane-run/stop-cancel.js';
 import { performCollect, performGate } from './advance-lane-run/collect-gate.js';
 import { performReconcile } from './advance-lane-run/reconcile.js';
-import { performReview, reconcileReview } from './advance-lane-run/review-fix.js';
+import { performReview, reconcileReview, startCodeReviewBesideBriefCheck } from './advance-lane-run/review-fix.js';
 import { performAccept, performOpenPr, performPush } from './advance-lane-run/merge.js';
 import { dropHeldMergeEntryForForceStop, performMergeEnqueue } from './advance-lane-run/merge-enqueue.js';
 import { performCiFailure, performPremerge } from './advance-lane-run/premerge.js';
@@ -187,6 +187,13 @@ export interface AdvanceLaneRunDependencies {
   readonly fixNoProgressCapMinutes?: number;
   /** policy.conductor.reviewSeatUnavailableWindowMinutes (CB43); default 120. */
   readonly reviewSeatUnavailableWindowMinutes?: number;
+  /**
+   * `policy.conductor.codeReviewBesideBriefCheck`: when `true`, a head's code review runs in the step that got
+   * its brief-check verdict. Absent or `false`: it runs from its own state, only after a passed brief check.
+   */
+  readonly codeReviewBesideBriefCheck?: boolean;
+  /** Waits for the second review's session start; absent → a real timer. Tests inject a fake. */
+  readonly sleep?: (ms: number) => Promise<void>;
   /** policy.perLaneCostCeiling; absent = no ceiling. */
   readonly perLaneCostCeiling?: number;
   /** Dispatch a prepared attempt (K4-5); absent → `not-wired dispatch`. */
@@ -659,7 +666,12 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         return performGate(this.ctx, record, gathered, decision, request);
       }
       if (decision.step === 'brief-check' || decision.step === 'code-review' || decision.step === 'pre-merge') {
-        return performReview(this.ctx, record, gathered, decision, request);
+        const reviewed = await performReview(this.ctx, record, gathered, decision, request);
+        // A passed brief check needs no early start: the run enters `code-review` next.
+        if (facts.state === 'brief-check' && reviewed.outcome === 'acted' && reviewed.reasonCode === 'review-failed') {
+          await startCodeReviewBesideBriefCheck(this.ctx, record, gathered, request, reviewed);
+        }
+        return reviewed;
       }
       return { outcome: 'not-built', decision: 'act', step: decision.step };
     }

@@ -584,7 +584,7 @@ export interface LaneRunFacts {
   /** Tier 2 pre-merge receipt for `head12` (D3) (K6). */
   readonly preMerge: 'none' | 'passed' | 'failed' | 'unknown';
   /** KS7a-2: the latest final `premerge` journal result at `head12` (the merging hold's post). */
-  readonly premergePost: 'none' | 'success' | 'failure' | 'refused';
+  readonly premergePost: 'none' | 'success' | 'failure' | 'refused' | 'overtaken';
   /**
    * U6: the verified base-merge carry from the lane head (`headSha`) to the PR
    * head, from the journal or a fresh `qualifyBaseMergeCarry`; absent or null
@@ -901,7 +901,10 @@ function laneRunHeadMoveRefusedPark(facts: LaneRunFacts): LaneRunDecision | null
  * never throws. A `wait` hold posts `pending`, a `released` hold posts
  * `success`, a `fail` hold posts `failure` (or sends the run to a fix round
  * when the failure is already posted); a park hold, a posted result whose
- * side mismatches the hold, and a refused post post nothing and park.
+ * side mismatches the hold, and a refused post post nothing and park. An
+ * `overtaken` post at the reviewed head never hides where the PR head is now:
+ * the head-move rule decides first, and only an unmoved head parks on it (its
+ * key is spent, so nothing is posted again).
  */
 function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): LaneRunDecision | null {
   if (facts.premergePost === 'refused') {
@@ -939,6 +942,9 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
       return laneRunHeadMoveRefusedPark(facts) ?? { kind: 'wait', reason: 'premerge-pending' };
     }
     postHead12 = facts.pr.head12;
+  }
+  if (facts.premergePost === 'overtaken') {
+    return { kind: 'park', reason: 'step-refused', qualifier: 'premerge', parkedFrom: facts.state };
   }
   if (hold.kind === 'released' && facts.premergePost === 'success') {
     return null;
@@ -1836,6 +1842,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       (facts.preMerge !== 'none' &&
         !(facts.preMerge === 'unknown' && facts.preMergeReview !== undefined)) ||
       facts.premergePost === 'refused' ||
+      facts.premergePost === 'overtaken' ||
       facts.preMergeReviewWired === false
     ) {
       return null;

@@ -124,7 +124,7 @@ class H(http.server.BaseHTTPRequestHandler):
             # opencode 2.x's paging rules (read from a 2.0.28 server): limit 1 to 200, default 50; newest
             # first by default; a cursor with an order is a 400; the cursor does not carry the type;
             # next is set on every page with messages, and only an empty page has none.
-            # "$T/usage/page-<n>": what the n-th page read does instead (fail, html, slow, no-cursor, split, chunked, dropped);
+            # "$T/usage/page-<n>": what the n-th page read does instead (fail, html, slow, hold, no-cursor, split, chunked, dropped);
             # "$T/usage/endless": every cursor answers the first page again.
             pf = os.path.join(T, "usage", u.path.split("/")[-2] + ".paged")
             if os.path.exists(pf):
@@ -138,6 +138,9 @@ class H(http.server.BaseHTTPRequestHandler):
                 if do == "fail": return self.send(500, "boom", "text/plain")
                 if do == "html": return self.send(200, "<html></html>", "text/html")
                 if do == "slow": time.sleep(4)
+                if do == "hold":  # no answer until "$T/usage/page-release" exists
+                    end = time.time() + 5
+                    while time.time() < end and not os.path.exists(os.path.join(T, "usage", "page-release")): time.sleep(0.05)
                 if do in ("chunked", "dropped"):  # no declared length: 200 MB ("chunks-sent" counts the MB taken), or 1 MB and a lost connection
                     self.protocol_version = "HTTP/1.1"; self.close_connection = True
                     self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
@@ -794,11 +797,13 @@ started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pi
 kill -HUP "$pid"; wait "$bg"; rc=$?
 check "HUP (a closed terminal or ssh): exit 129 and the session is aborted" '[ "$rc" = 129 ] && grep -q "^$id " "$T/aborts"'
 # A shell starts its background commands with INT ignored, and an ignored signal cannot be trapped:
-# this stand-in for the shell sets INT back to its default first, as a terminal has it.
+# this stand-in for the shell sets INT back to its default first, as a terminal has it. PIPE too:
+# python ignores it from its start, and some CI runners do.
 cat > "$T/bin/int-sh" <<'PY'
 #!/usr/bin/env python3
 import os, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 os.execvp(os.environ["INT_SH"], [os.environ["INT_SH"]] + sys.argv[1:])
 PY
 chmod +x "$T/bin/int-sh"
@@ -1314,6 +1319,15 @@ for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/usage/chunks-sent" ] && break; sleep 
 check "--all-messages: a chunked page of undeclared length is stopped while it downloads, and the list stays open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err" && [ "$(cat "$T/usage/chunks-sent")" -lt 100 ]'
 paged 388; echo dropped > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
 check "--all-messages: a page whose connection is lost half way is not printed, and the list stays open" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 2 ] && grep -q "could not read page 2" "$T/err"'
+# Stopped while page 2 is under way: page 1 is in the temp file at that moment ("held" proves it).
+for s in HUP:129 INT:130 PIPE:141 TERM:143; do
+  paged 388; echo hold > "$T/usage/page-2"; rm -f "$T/runpid" "$T/usage-tmp"/*
+  runbg TMPDIR="$T/usage-tmp" INT_SH="$RUNSH" RUNSH="$T/bin/int-sh" -- --usage ses_U1 --all-messages > "$T/out" 2> "$T/err"; bg=$!
+  i=0; while [ "$i" -lt 100 ] && [ "$(cat "$T/usage/page-reads" 2>/dev/null)" != 2 ]; do sleep 0.1; i=$((i + 1)); done
+  pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"; held=$(ls -A "$T/usage-tmp")
+  kill -s "${s%:*}" "$pid"; touch "$T/usage/page-release"; wait "$bg" 2>/dev/null; rc=$?
+  check "--all-messages stopped by ${s%:*}: no temp file is left behind, and the status is still ${s#*:}" '[ "$rc" = "${s#*:}" ] && [ -n "$held" ] && [ -z "$(ls -A "$T/usage-tmp")" ]'
+done
 rm -f "$T/usage"/*.paged "$T/usage"/page-* "$T/usage/endless"; : > "$T/http.log"
 out=$(run -- --all-messages --dir "$D" 2>"$T/err"); rc=$?
 check "--all-messages without --usage is a usage error (2) before any request" '[ "$rc" = 2 ] && [ ! -s "$T/http.log" ]'
