@@ -1168,6 +1168,12 @@ export const DEFAULT_CONDUCTOR_CI_FIX_ROUNDS = 1;
 export const CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS = Object.freeze({ min: 1, max: 2 });
 export const DEFAULT_CONDUCTOR_REVIEW_FIX_ROUNDS = 2;
 
+/** Inclusive bounds of one `policy.unitSize` tier. */
+export const UNIT_SIZE_BOUNDS = Object.freeze({
+  maxOwnedFiles: Object.freeze({ min: 1, max: 15 }),
+  maxChangedLines: Object.freeze({ min: 50, max: 5000 }),
+});
+
 /** Default of `policy.conductor.escalationTriage`: automatic escalation triage is off. */
 export const DEFAULT_CONDUCTOR_ESCALATION_TRIAGE = 'off' as const;
 
