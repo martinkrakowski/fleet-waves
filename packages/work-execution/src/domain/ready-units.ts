@@ -33,9 +33,9 @@ export type ReadyUnitReason = (typeof READY_UNIT_REASONS)[number];
 
 /** The dispatch script's required keys, and DEPENDS: without it nobody can say what must merge first. */
 const REQUIRED_KEYS = ['TIER', 'OWNED', 'ALLOWED', 'GATE', 'VERIFY', 'DEPENDS'] as const;
-const NOTE_LINE = /^([A-Z_]+):[ \t]*(.*)$/;
+const NOTE_LINE = /^([A-Z_]+):(.*)$/;
 const UNIT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const NEW_MARK = /\s*\(new\)$/i;
+const NEW_MARK = /\(new\)$/i;
 const NO_DEPENDENCY = new Set(['none', '-', '—']);
 
 export interface ReadyUnitNotes {
@@ -68,11 +68,11 @@ const splitList = (value: string, separator: RegExp): string[] =>
 export function parseReadyUnitNotes(text: string): ReadyUnitNotes {
   const values = noteValues(text);
   const tier = /^[012](?!\d)/.exec(values.get('TIER') ?? '');
-  const owned = splitList(values.get('OWNED') ?? '', /,/).map((item) => ({
-    path: item.replace(/`/g, '').replace(NEW_MARK, '').trim(),
-    isNew: NEW_MARK.test(item.replace(/`/g, '')),
+  const owned = splitList((values.get('OWNED') ?? '').replaceAll('`', ''), /,/).map((item) => ({
+    path: item.replace(NEW_MARK, '').trim(),
+    isNew: NEW_MARK.test(item),
   }));
-  const dependsOn = splitList((values.get('DEPENDS') ?? '').replace(/\([^()]*\)/g, ' ').replace(/`/g, ''), /[\s,]+/)
+  const dependsOn = splitList((values.get('DEPENDS') ?? '').replace(/\([^()]*\)/g, ' ').replaceAll('`', ''), /[\s,]+/)
     .filter((item) => !NO_DEPENDENCY.has(item.toLowerCase()));
   let unreadableKey: string | null = null;
   if (values.has('TIER') && tier === null) {
@@ -152,9 +152,33 @@ export interface ReadyUnitsReport {
 const isActive = (order: ReadyUnitWorkOrder): boolean => order.state !== 'merged' && order.state !== 'stopped';
 const laneOf = (unitId: string): string => `lane-${unitId.toLowerCase()}`;
 const compareText = (left: string, right: string): number => Number(left > right) - Number(left < right);
-const withoutNumber = (title: string): string => title.replace(/\s*\(#\d+\)$/, '').trim();
+const withoutNumber = (title: string): string => title.replace(/\(#\d+\)$/, '').trim();
 /** A `helper/<unit>` branch names its unit exactly; a suffix could be another unit's name, so none is cut off. */
 const branchUnit = (headRef: string): string | null => /^helper\/(.+)$/.exec(headRef)?.[1]?.toLowerCase() ?? null;
+
+/** The unit ids that a subject names: `ID: …`, `… (ID)` or `… [ID]`. */
+function subjectTags(subject: string): readonly string[] {
+  const lead = /^([A-Za-z0-9][\w.-]*):/.exec(subject)?.[1];
+  const bracketed = [...subject.matchAll(/[([]([A-Za-z][\w.-]*)[)\]]/g)].map((match) => match[1]);
+  return lead === undefined ? bracketed : [lead, ...bracketed];
+}
+
+/** The units whose `helper/<unit>` branch was merged, with the number of the pull request. */
+function mergedBranches(facts: ReadyUnitFacts): ReadonlyMap<string, string> {
+  const merges = facts.mainSubjects.map((subject) => /^Merge pull request (#\d+) from [^/\s]+\/(\S+)$/.exec(subject));
+  const pulls = [
+    ...merges.flatMap((merge) => (merge === null ? [] : [{ name: merge[1], headRef: merge[2] }])),
+    ...(facts.mergedPullRequests ?? []).map(({ number, headRef }) => ({ name: `#${number}`, headRef })),
+  ];
+  const branches = new Map<string, string>();
+  for (const { name, headRef } of pulls) {
+    const unit = branchUnit(headRef);
+    if (unit !== null) {
+      branches.set(unit, name);
+    }
+  }
+  return branches;
+}
 
 /** Says what proves that a unit merged, or null: no proof found is not a proof that it did not merge. */
 function mergeEvidence(facts: ReadyUnitFacts): (unitId: string, prTitle: string | null) => string | null {
@@ -164,29 +188,10 @@ function mergeEvidence(facts: ReadyUnitFacts): (unitId: string, prTitle: string 
       orders.set(order.laneId.toLowerCase(), order.workOrderId);
     }
   }
-  const tags = new Set<string>();
-  const branches = new Map<string, string>();
-  const titles = new Set<string>();
-  for (const subject of facts.mainSubjects) {
-    if (/^Revert\b/i.test(subject)) {
-      continue;
-    }
-    titles.add(withoutNumber(subject));
-    for (const match of subject.matchAll(/^([A-Za-z0-9][\w.-]*):|\(([A-Za-z][\w.-]*)\)|\[([A-Za-z][\w.-]*)\]/g)) {
-      tags.add(match[1] ?? match[2] ?? match[3]);
-    }
-    const merge = /^Merge pull request (#\d+) from [^/\s]+\/(\S+)$/.exec(subject);
-    const unit = merge === null ? null : branchUnit(merge[2]);
-    if (merge !== null && unit !== null) {
-      branches.set(unit, merge[1]);
-    }
-  }
-  for (const pull of facts.mergedPullRequests ?? []) {
-    const unit = branchUnit(pull.headRef);
-    if (unit !== null) {
-      branches.set(unit, `#${pull.number}`);
-    }
-  }
+  const subjects = facts.mainSubjects.filter((subject) => !/^Revert\b/i.test(subject));
+  const tags = new Set(subjects.flatMap(subjectTags));
+  const titles = new Set(subjects.map(withoutNumber));
+  const branches = mergedBranches(facts);
   return (unitId, prTitle) =>
     orders.get(laneOf(unitId)) ??
     branches.get(unitId.toLowerCase()) ??
