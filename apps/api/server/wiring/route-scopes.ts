@@ -105,6 +105,14 @@ const MUTATION_ROUTE_RULES: ReadonlyArray<readonly [string, string, string]> = [
   ["POST", "/v1/runner-jobs/:jobId/cancel", "operate"],
 ];
 
+/** The only routes a runner client token reaches; its scope then decides between them. */
+const RUNNER_CLIENT_ROUTES: ReadonlyArray<readonly [string, string]> = [
+  ["GET", "/v1/runners"],
+  ["GET", "/v1/runner-jobs/:jobId"],
+  ["POST", "/v1/runner-jobs"],
+  ["POST", "/v1/runner-jobs/:jobId/cancel"],
+];
+
 function isV1Path(path: string): boolean {
   return path === "/v1" || path.startsWith("/v1/");
 }
@@ -177,4 +185,11 @@ export function requiredScope(method: string, requestPath: string): string | nul
     }
   }
   return null;
+}
+
+export function isRunnerClientRoute(method: string, requestPath: string): boolean {
+  const normalized = normalizePath(requestPath);
+  return RUNNER_CLIENT_ROUTES.some(
+    ([m, pattern]) => m === method.toUpperCase() && matchesSegmentPattern(normalized, pattern),
+  );
 }

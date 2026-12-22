@@ -7,11 +7,12 @@
 import { loadInstallation } from "@fleet/installation";
 
 import { listenHostRefusal } from "../wiring/listen-host";
-import { configureRunnerFromEnv } from "../wiring/runner/runner-operator-config";
+import { authenticateRunnerClient } from "../wiring/runner/runner-client-tokens";
+import { configureRunnerFromEnv, RUNNER_CLIENT_DIGEST_FILE_ENV } from "../wiring/runner/runner-operator-config";
 import { configureFleetApiRuntime } from "../wiring/runtime";
 import { bootstrapSetupModeFromEnv } from "../wiring/setup-mode";
 import { configureSessionExchange } from "../wiring/session-exchange";
-import { readApiTokenFromFile, setActiveApiToken } from "../wiring/token";
+import { getActiveApiToken, readApiTokenFromFile, setActiveApiToken } from "../wiring/token";
 import { issueWebLoginCode, removeWebLoginCodeFile, resetWebLogin } from "../wiring/web-login";
 
 function refuse(stateDir?: string): false {
@@ -63,7 +64,7 @@ const definePlugin =
 
 /**
  * Normal-mode startup order: the listen-host check, then the runner operator configuration, then the
- * runtime bootstrap. The first refusal wins and later steps do not run.
+ * runtime bootstrap, then the check that needs the active token. The first refusal wins and later steps do not run.
  */
 export function startFleetApi(
   env: NodeJS.ProcessEnv = process.env,
@@ -77,6 +78,11 @@ export function startFleetApi(
     return { ok: false, reason: runner.reason };
   }
   bootstrapFleetApiFromEnv(env);
+  // The shared bearer is never a runner client token: listing it would hide which of the two is in use.
+  if (authenticateRunnerClient(getActiveApiToken() ?? "") !== null) {
+    refuse(env.FLEET_STATE_DIR?.trim());
+    return { ok: false, reason: `invalid ${RUNNER_CLIENT_DIGEST_FILE_ENV}` };
+  }
   return { ok: true };
 }
 

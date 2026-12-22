@@ -1,8 +1,9 @@
 // Operator configuration of the /runner path space, read once at API startup from the API process
-// environment only. Neither setting is ever placed in a subprocess environment allow-list.
+// environment only. No setting is ever placed in a subprocess environment allow-list.
 // Refusal reasons are fixed codes that name the setting, never its value.
 import { isIP } from "node:net";
 
+import { configureRunnerClientFile, readRunnerClientFile } from "./runner-client-tokens.js";
 import { createDigestFileCredentialPort, readRunnerDigestFile } from "./runner-digest-file.js";
 import { createJobTokenVerifier } from "./runner-job-verifier.js";
 import { configureJobTokenVerifierPort, configureRunnerCredentialPort } from "./runner-credentials.js";
@@ -10,11 +11,12 @@ import { RUNNER_MAX_TRUSTED_PROXIES, configureTrustedTlsProxies } from "./runner
 
 export const RUNNER_TRUSTED_PROXIES_ENV = "FLEET_RUNNER_TRUSTED_PROXIES";
 export const RUNNER_DIGEST_FILE_ENV = "FLEET_RUNNER_DIGEST_FILE";
+export const RUNNER_CLIENT_DIGEST_FILE_ENV = "FLEET_RUNNER_CLIENT_DIGEST_FILE";
 
 const MAX_RAW_PROXIES_LENGTH = 2048;
 const MAX_DIGEST_PATH_LENGTH = 1024;
 
-export type RunnerConfigRefusal = `invalid ${typeof RUNNER_TRUSTED_PROXIES_ENV}` | `invalid ${typeof RUNNER_DIGEST_FILE_ENV}`;
+export type RunnerConfigRefusal = `invalid ${typeof RUNNER_TRUSTED_PROXIES_ENV | typeof RUNNER_DIGEST_FILE_ENV | typeof RUNNER_CLIENT_DIGEST_FILE_ENV}`;
 export type RunnerConfigResult = { readonly ok: true } | { readonly ok: false; readonly reason: RunnerConfigRefusal };
 
 function hasControlChar(text: string): boolean {
@@ -132,6 +134,20 @@ function reset(): void {
   configureTrustedTlsProxies(null);
   configureRunnerCredentialPort(null);
   configureJobTokenVerifierPort(null);
+  configureRunnerClientFile(null);
+}
+
+/** Null when the setting is absent or empty. The exact string is validated and used: no trim, resolve or normalize. */
+function parseDigestPath(
+  raw: string | undefined,
+  isValidFile: (path: string) => boolean,
+): { readonly ok: true; readonly path: string | null } | { readonly ok: false } {
+  if (raw === undefined || raw === "") {
+    return { ok: true, path: null };
+  }
+  const refused =
+    raw !== raw.trim() || raw.length > MAX_DIGEST_PATH_LENGTH || hasControlChar(raw) || !raw.startsWith("/") || !isValidFile(raw);
+  return refused ? { ok: false } : { ok: true, path: raw };
 }
 
 /**
@@ -144,27 +160,22 @@ export function configureRunnerFromEnv(env: Record<string, string | undefined>):
   if (!proxies.ok) {
     return { ok: false, reason: `invalid ${RUNNER_TRUSTED_PROXIES_ENV}` };
   }
-  const digestPath = env.FLEET_RUNNER_DIGEST_FILE;
-  if (digestPath !== undefined && digestPath !== "") {
-    // The exact string is validated and handed to the adapter: no trim, resolve or normalize.
-    if (
-      digestPath.trim() === "" ||
-      digestPath !== digestPath.trim() ||
-      digestPath.length > MAX_DIGEST_PATH_LENGTH ||
-      hasControlChar(digestPath) ||
-      !digestPath.startsWith("/") ||
-      !readRunnerDigestFile(digestPath).ok
-    ) {
-      return { ok: false, reason: `invalid ${RUNNER_DIGEST_FILE_ENV}` };
-    }
+  const digests = parseDigestPath(env.FLEET_RUNNER_DIGEST_FILE, (path) => readRunnerDigestFile(path).ok);
+  if (!digests.ok) {
+    return { ok: false, reason: `invalid ${RUNNER_DIGEST_FILE_ENV}` };
+  }
+  const clients = parseDigestPath(env.FLEET_RUNNER_CLIENT_DIGEST_FILE, (path) => readRunnerClientFile(path) !== null);
+  if (!clients.ok) {
+    return { ok: false, reason: `invalid ${RUNNER_CLIENT_DIGEST_FILE_ENV}` };
   }
   if (proxies.addresses !== null && !configureTrustedTlsProxies([...proxies.addresses]).ok) {
     reset();
     return { ok: false, reason: `invalid ${RUNNER_TRUSTED_PROXIES_ENV}` };
   }
-  if (digestPath !== undefined && digestPath !== "") {
-    configureRunnerCredentialPort(createDigestFileCredentialPort(digestPath));
+  if (digests.path !== null) {
+    configureRunnerCredentialPort(createDigestFileCredentialPort(digests.path));
     configureJobTokenVerifierPort(createJobTokenVerifier());
   }
+  configureRunnerClientFile(clients.path);
   return { ok: true };
 }

@@ -14,7 +14,12 @@ import {
   presentedToken,
   SHARED_BEARER_TOKEN_ID,
 } from "../wiring/presented-token.js";
-import { normalizePath, requiredScope } from "../wiring/route-scopes.js";
+import { isRunnerClientRoute, normalizePath, requiredScope } from "../wiring/route-scopes.js";
+import {
+  authenticateRunnerClient,
+  requestRunnerClient,
+  setRequestRunnerClient,
+} from "../wiring/runner/runner-client-tokens.js";
 import { classifyRunnerPath } from "../wiring/runner/runner-credentials.js";
 import {
   authenticateSessionExchange,
@@ -80,8 +85,15 @@ function authenticationFailure(
     // T3b: a session-minted token authenticates through the in-memory registry
     // (memory only); the fallback applies only to /v1 paths, so a scoped token
     // never reaches an unscoped route. It is scope-checked afterwards like any non-shared token.
-    if (isV1Path(requestPath) && resolveSessionToken(event) !== null) {
-      return undefined;
+    if (isV1Path(requestPath)) {
+      if (resolveSessionToken(event) !== null) {
+        return undefined;
+      }
+      const client = authenticateRunnerClient(candidate);
+      if (client !== null) {
+        setRequestRunnerClient(event, client);
+        return undefined;
+      }
     }
     return unauthorized(event, "Unauthorized: invalid bearer token");
   }
@@ -101,7 +113,8 @@ function scopeFailure(
   if (scope === null) {
     return forbid(event, "Forbidden: unmapped route");
   }
-  if (!holdsScope(token, scope)) {
+  const allowed = requestRunnerClient(event) === null || isRunnerClientRoute(method, requestPath);
+  if (!allowed || !holdsScope(token, scope)) {
     return forbid(event, "Forbidden: scope required");
   }
   return undefined;
