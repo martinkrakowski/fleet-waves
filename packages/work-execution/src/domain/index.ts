@@ -146,6 +146,7 @@ export * from "./runner-image-window.js";
 export * from "./runner-preflight.js";
 export * from "./scoped-halt.js";
 export * from "./seat-availability.js";
+export * from "./seat-health.js";
 export * from "./seat-key-mode.js";
 export * from "./seat-plan-refresh.js";
 export * from "./seat-probes.js";
