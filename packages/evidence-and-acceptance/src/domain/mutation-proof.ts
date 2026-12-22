@@ -576,7 +576,7 @@ export function judgeMutation(
   if (mutatedCount === 0) {
     return NO_TESTS_SELECTED;
   }
-  if (mutated === 'fail') {
+  if (mutated === 'fail' && mutatedCount > 0) {
     return PROVES;
   }
   if (baselineCount !== mutatedCount) {

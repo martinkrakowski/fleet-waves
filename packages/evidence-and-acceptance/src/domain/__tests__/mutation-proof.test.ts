@@ -382,6 +382,11 @@ describe('judgeMutation (SX22)', () => {
     expect(judgeMutation(1, 0, 'pass', 3, 'pass', 4)).toEqual(TEST_COUNT_CHANGED);
   });
 
+  it('a zero-test mutated run that reports fail is not proof', () => {
+    expect(judgeMutation(1, 0, 'pass', 3, 'fail', 0)).toEqual(NO_TESTS_SELECTED);
+    expect(judgeMutation(1, 0, 'pass', 3, 'fail', 1)).toEqual(PROVES);
+  });
+
   it('an unreverted binary source change is inconclusive', () => {
     expect(judgeMutation(1, 1, 'pass', 3, 'pass', 3)).toEqual(BINARY_SOURCE_NOT_REVERTED);
   });
