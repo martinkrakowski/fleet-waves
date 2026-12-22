@@ -1,6 +1,7 @@
 // LaneArchiveAdapter against real git and coreutils in a temporary folder: what is saved, that it restores from a fresh
 // clone, that nothing in the worktree or clone changes, and that every doubt leaves no archive behind.
 import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -65,10 +66,10 @@ async function lane() {
     repositoryRoot: clone, worktreeRoot, worktreePath: wt, expectedHead: await git(wt, 'rev-parse', 'HEAD'),
     briefPath: path.join(wt, '.lane/brief.md'), nowIso: '2026-12-21T00:00:00.000Z', recordedHost: HOST, ...over,
   });
-  const archive = async (over: Partial<ArchiveLaneRequest> = {}, executor: CommandExecutorPort = local, rootDir = archiveRoot) => {
+  const archive = async (over: Partial<ArchiveLaneRequest> = {}, executor: CommandExecutorPort = local, rootDir = archiveRoot, maxArchiveBytes?: number) => {
     const executorForRecordedHost = () => ({ ok: true as const, executor });
     return new LaneArchiveAdapter({
-      archiveRoot: rootDir, executorForRecordedHost, workspace: new WorkspaceAdapter({ executorForRecordedHost }) as never,
+      ...(maxArchiveBytes === undefined ? {} : { maxArchiveBytes }), archiveRoot: rootDir, executorForRecordedHost, workspace: new WorkspaceAdapter({ executorForRecordedHost }) as never,
     }).archiveLane(await request(over));
   };
   /** Runs `before` just ahead of the first command `when` accepts. */
@@ -111,7 +112,7 @@ const archivedAt = (result: unknown): string => {
 };
 const metaOf = async (location: string) => JSON.parse(await fs.readFile(path.join(location, 'meta.json'), 'utf8')) as Record<string, unknown>;
 
-describe('LaneArchiveAdapter', () => {
+describe('LaneArchiveAdapter', { timeout: 60_000 }, () => {
   it('saves uncommitted, untracked and forced files, and a fresh clone of the default branch rebuilds the exact tree', async () => {
     const l = await lane();
     await dirty(l);
@@ -122,7 +123,7 @@ describe('LaneArchiveAdapter', () => {
     const location = archivedAt(result);
     const head = await l.git(l.wt, 'rev-parse', 'HEAD');
     const { treeId } = result as { treeId: string };
-    expect(result).toEqual({ outcome: 'archived', location: `${l.archiveRoot}/${RUN}/${head.slice(0, 12)}-${treeId.slice(0, 12)}`, treeId, existing: false, secretShaped: false });
+    expect(result).toEqual({ outcome: 'archived', location: expect.stringMatching(new RegExp(`^${l.archiveRoot}/${RUN}/${head.slice(0, 12)}-${treeId.slice(0, 12)}-[0-9a-f]{12}$`)), treeId, existing: false, secretShaped: false });
 
     const fresh = path.join(l.root, 'fresh');
     await l.git(l.root, 'clone', '-q', '-b', 'main', l.origin, fresh);
@@ -155,7 +156,7 @@ describe('LaneArchiveAdapter', () => {
       headCommit: await l.git(l.wt, 'rev-parse', 'HEAD'), treeId: await l.git(l.wt, 'rev-parse', 'HEAD^{tree}'), secretShaped: false,
     });
     const files = (await fs.readdir(location)).sort();
-    expect(files).toEqual(['brief.md', 'changes.diff', 'meta.json', expect.stringMatching(/^run-.*\.bundle$/)]);
+    expect(files).toEqual(['brief.md', 'changes.diff', 'left-out.json', 'meta.json', expect.stringMatching(/^run-.*\.bundle$/)]);
     expect(Object.keys(meta['sha256'] as object).sort()).toEqual(files.filter((name) => name !== 'meta.json'));
     expect(await fs.readFile(path.join(location, 'brief.md'), 'utf8')).toBe('# the frozen brief\n');
     for (const entry of [l.archiveRoot, path.dirname(location), location, ...files.map((name) => path.join(location, name))]) {
@@ -163,12 +164,13 @@ describe('LaneArchiveAdapter', () => {
     }
   });
 
-  it('archives a lane with no commit and no change, without a bundle or a missing brief', async () => {
+  it('archives a lane with no commit and no change, without a bundle, and says that its brief is missing', async () => {
     const l = await lane();
     await l.git(l.wt, 'reset', '-q', '--hard', l.base);
     await fs.rm(path.join(l.wt, '.lane'), { recursive: true });
     const location = archivedAt(await l.archive());
-    expect((await fs.readdir(location)).sort()).toEqual(['changes.diff', 'meta.json']);
+    expect((await fs.readdir(location)).sort()).toEqual(['changes.diff', 'left-out.json', 'meta.json']);
+    expect((await metaOf(location))['brief']).toEqual({ status: 'missing', reason: 'not-found' });
     expect((await fs.stat(path.join(location, 'changes.diff'))).size).toBe(0);
   });
 
@@ -193,6 +195,224 @@ describe('LaneArchiveAdapter', () => {
     expect((await fs.readFile(path.join(location, 'changes.diff'), 'utf8')).endsWith('x')).toBe(true);
     await fs.rm(path.join(location, 'meta.json'));
     expect(await l.archive()).toEqual({ outcome: 'refused', reason: 'existing-archive-damaged' });
+  });
+
+  describe('an existing archive whose meta.json was made to agree with what was done to it', () => {
+    /** Rewrites meta.json so that every file still there matches it, then applies `more`. */
+    const reseal = async (location: string, more: (meta: Record<string, unknown>) => void = () => undefined) => {
+      const meta = await metaOf(location);
+      const names = (await fs.readdir(location)).filter((name) => name !== 'meta.json');
+      const digest = async (name: string) => createHash('sha256').update(await fs.readFile(path.join(location, name))).digest('hex');
+      meta['sha256'] = Object.fromEntries(await Promise.all(names.map(async (name) => [name, await digest(name)])));
+      more(meta);
+      await fs.writeFile(path.join(location, 'meta.json'), JSON.stringify(meta));
+    };
+    const bundleIn = async (location: string) => path.join(location, (await fs.readdir(location)).find((name) => name.endsWith('.bundle'))!);
+
+    it.each<[string, (l: Lane, location: string) => Promise<void>]>([
+      ['the bundle is gone', async (_l, at) => { await fs.rm(await bundleIn(at)); await reseal(at); }],
+      ['the bundle is damaged', async (_l, at) => {
+        const file = await bundleIn(at);
+        const bytes = await fs.readFile(file);
+        bytes[bytes.length - 30]! ^= 0xff;
+        await fs.writeFile(file, bytes);
+        await reseal(at);
+      }],
+      ['the bundle holds another commit', async (l, at) => {
+        const file = await bundleIn(at);
+        const other = path.join(l.root, 'other.git');
+        await l.git(l.root, 'clone', '-q', l.origin, other);
+        await l.git(other, 'commit', '-q', '--allow-empty', '-m', 'other');
+        await l.git(other, 'branch', `fleet/${RUN}`);
+        await fs.rm(file);
+        await l.git(other, 'bundle', 'create', '-q', file, `refs/heads/fleet/${RUN}`, '^origin/main');
+        await reseal(at);
+      }],
+      ['the diff is empty', async (_l, at) => { await fs.writeFile(path.join(at, 'changes.diff'), ''); await reseal(at); }],
+      ['the brief is gone', async (_l, at) => {
+        await fs.rm(path.join(at, 'brief.md'));
+        await reseal(at, (meta) => { meta['brief'] = { status: 'missing', reason: 'not-found' }; });
+      }],
+      ['the brief is another one', async (_l, at) => { await fs.writeFile(path.join(at, 'brief.md'), 'other\n'); await reseal(at); }],
+      ['the left-out list is another one', async (_l, at) => { await fs.writeFile(path.join(at, 'left-out.json'), '{}'); await reseal(at); }],
+      ['a file was added', async (_l, at) => { await fs.writeFile(path.join(at, 'extra'), 'x'); await reseal(at); }],
+      ['it names another run', (_l, at) => reseal(at, (meta) => { meta['runId'] = 'run-01JB000000000000000000000B'; })],
+      ['it leaves the bundle out', (_l, at) => reseal(at, (meta) => {
+        const kept = Object.entries(meta['sha256'] as object).filter(([name]) => !name.endsWith('.bundle'));
+        meta['sha256'] = Object.fromEntries(kept);
+      })],
+    ])('is refused and left as it is when %s', async (_label, tamper) => {
+      const l = await lane();
+      await dirty(l);
+      const location = archivedAt(await l.archive());
+      await tamper(l, location);
+      const before = await fs.readFile(path.join(location, 'meta.json'), 'utf8');
+      expect(await l.archive()).toEqual({ outcome: 'refused', reason: 'existing-archive-damaged' });
+      expect(await fs.readFile(path.join(location, 'meta.json'), 'utf8')).toBe(before);
+      expect(await l.versions()).toEqual([path.basename(location)]);
+    });
+
+    it('is refused when its base is a commit only this clone has, even if the diff fits it', async () => {
+      const l = await lane();
+      const location = archivedAt(await l.archive());
+      await fs.writeFile(path.join(location, 'changes.diff'), '');
+      await reseal(location, (meta) => { meta['baseCommit'] = meta['headCommit']; });
+      expect(await l.archive()).toEqual({ outcome: 'refused', reason: 'existing-archive-damaged' });
+    });
+
+    it('is taken when nothing but the seal was rewritten, and a removed secret flag is found again', async () => {
+      const l = await lane();
+      await l.write('config.txt', `key ${SECRET}\n`);
+      const location = archivedAt(await l.archive());
+      await reseal(location, (meta) => { meta['secretShaped'] = false; });
+      expect(await l.archive()).toMatchObject({ outcome: 'archived', location, existing: true, secretShaped: true });
+    });
+
+    it('is still taken after its commits reached the default branch', async () => {
+      const l = await lane();
+      await l.write('kept.txt', 'edited\n');
+      const location = archivedAt(await l.archive());
+      await l.git(l.clone, 'update-ref', 'refs/remotes/origin/main', await l.git(l.wt, 'rev-parse', 'HEAD'));
+      expect(await l.archive()).toMatchObject({ outcome: 'archived', location, existing: true });
+    });
+  });
+
+  it('lists every ignored file with its size and the reason, and saves the content of none', async () => {
+    const l = await lane();
+    await fs.writeFile(path.join(l.wt, '.gitignore'), 'node_modules\n.lane\n*.log\n.env*\n*.pem\n');
+    const marker = 'content-that-must-not-be-saved';
+    await l.write('noise.log', marker);
+    await l.write('new dir/deep.log', 'xy');
+    await l.write('.env.local', marker);
+    await l.write('certs/server.pem', marker);
+    await l.write('.lane/notes/a b.txt', 'note');
+    await l.write('node_modules/pkg/index.js', marker);
+    await l.write('.lane/node_modules/inner.js', marker);
+    await fs.symlink('/etc/hostname', path.join(l.wt, '.lane/link'));
+    const location = archivedAt(await l.archive());
+    const { entries } = JSON.parse(await fs.readFile(path.join(location, 'left-out.json'), 'utf8')) as { entries: { path: string; bytes: number; reason: string }[] };
+    expect(entries).toEqual([
+      { path: '.env.local', bytes: marker.length, reason: 'key-like-name' },
+      { path: '.lane/brief.md', bytes: 19, reason: 'saved-as-brief' },
+      { path: '.lane/link', bytes: 13, reason: 'ignored-by-git' },
+      { path: '.lane/node_modules', bytes: expect.any(Number), reason: 'rebuildable' },
+      { path: '.lane/notes/a b.txt', bytes: 4, reason: 'ignored-by-git' },
+      { path: 'certs/server.pem', bytes: marker.length, reason: 'key-like-name' },
+      { path: 'new dir/deep.log', bytes: 2, reason: 'ignored-by-git' },
+      { path: 'node_modules', bytes: expect.any(Number), reason: 'rebuildable' },
+      { path: 'noise.log', bytes: marker.length, reason: 'ignored-by-git' },
+    ]);
+    const sum = entries.reduce((total, entry) => total + entry.bytes, 0);
+    expect(entries.find((entry) => entry.path === 'node_modules')!.bytes).toBeGreaterThanOrEqual(marker.length);
+    expect((await metaOf(location))['leftOut']).toEqual({ entries: 9, bytes: sum, keyLike: 2 });
+    for (const name of await fs.readdir(location)) {
+      expect((await fs.readFile(path.join(location, name))).includes(marker), name).toBe(false);
+    }
+    // Another left-out file is another state: the first archive's list is not taken for it.
+    await l.write('second.log', 'z');
+    expect(archivedAt(await l.archive())).not.toBe(location);
+  });
+
+  it('leaves no archive when the ignored files cannot be listed or measured', async () => {
+    const l = await lane();
+    await dirty(l);
+    const local = new LocalExecutor();
+    for (const [step, fails] of [
+      ['ignored', (argv: readonly string[]) => argv.includes('--ignored=matching')],
+      ['ignored-files', (argv: readonly string[]) => argv.includes('-prune')],
+      ['ignored-folders', (argv: readonly string[]) => argv[0] === 'du'],
+    ] as const) {
+      const executor: CommandExecutorPort = {
+        run: async (argv, options) => (fails(argv) ? { exitCode: 1, signal: null, stdout: '', stderr: '' } : local.run(argv, options)),
+      };
+      expect(await l.archive({}, executor)).toEqual({ outcome: 'unknown', step });
+      expect(await l.versions()).toEqual([]);
+    }
+  });
+
+  it('saves a brief recorded relative to the worktree, and says why any other is missing', async () => {
+    const l = await lane();
+    await fs.writeFile(path.join(l.root, 'outside.md'), 'not the brief\n');
+    const saved = archivedAt(await l.archive({ briefPath: '.lane/brief.md' }));
+    expect(await fs.readFile(path.join(saved, 'brief.md'), 'utf8')).toBe('# the frozen brief\n');
+    expect((await metaOf(saved))['brief']).toEqual({ status: 'saved' });
+    for (const [briefPath, reason] of [
+      [null, 'not-recorded'],
+      ['../../../outside.md', 'outside-worktree'],
+      [path.join(l.root, 'outside.md'), 'outside-worktree'],
+      ['.lane/none.md', 'not-found'],
+      ['none/brief.md', 'not-found'],
+      ['.lane', 'not-a-plain-file'],
+    ] as const) {
+      const location = archivedAt(await l.archive({ briefPath }));
+      expect((await metaOf(location))['brief'], String(briefPath)).toEqual({ status: 'missing', reason });
+      expect(await fs.readdir(location)).not.toContain('brief.md');
+    }
+  });
+
+  it('flushes the folder that names the archive after the move, and answers archived only then', async () => {
+    const l = await lane();
+    const local = new LocalExecutor();
+    const runDir = path.join(l.archiveRoot, RUN);
+    const seen: string[] = [];
+    let fails = true;
+    const executor: CommandExecutorPort = {
+      run: async (argv, options) => {
+        if ((argv[0] === 'mv' && argv.at(-1)!.startsWith(`${runDir}/`) && argv.includes('-T')) || (argv[0] === 'sync' && argv.at(-1) === runDir)) {
+          seen.push(argv[0]);
+        }
+        return fails && argv[0] === 'sync' && argv.at(-1) === runDir ? { exitCode: 1, signal: null, stdout: '', stderr: '' } : local.run(argv, options);
+      },
+    };
+    expect(await l.archive({}, executor)).toEqual({ outcome: 'unknown', step: 'flush-name' });
+    // The archive is whole; found again, its name is flushed before it counts.
+    expect(await l.archive({}, executor)).toEqual({ outcome: 'unknown', step: 'flush-name' });
+    fails = false;
+    expect(await l.archive({}, executor)).toMatchObject({ outcome: 'archived', existing: true });
+    expect(seen).toEqual(['mv', 'sync', 'sync', 'sync']);
+  });
+
+  it.each<[string, (l: Lane) => Promise<void>, readonly string[]]>([
+    // Refused before the file is copied anywhere.
+    ['an untracked file', (l) => l.write('big.bin', Buffer.alloc(300_000)), ['add']],
+    ['an edited file', (l) => l.write('kept.txt', 'x'.repeat(300_000)), ['add']],
+    ['an ignored file added by force', async (l) => { await l.write('big.log', 'x'.repeat(300_000)); await l.git(l.wt, 'add', '-f', 'big.log'); }, ['-f']],
+    ['a committed file', async (l) => { await l.write('big.txt', 'x'.repeat(300_000)); await l.git(l.wt, 'add', '.'); await l.git(l.wt, 'commit', '-qm', 'big'); }, ['--binary']],
+    ['the run history', async (l) => {
+      await l.write('big.bin', randomBytes(300_000));
+      await l.git(l.wt, 'add', '.');
+      await l.git(l.wt, 'commit', '-qm', 'big');
+      await l.git(l.wt, 'rm', '-q', 'big.bin');
+      await l.git(l.wt, 'commit', '-qm', 'gone');
+    }, ['--binary']],
+    // Small as an object, large as text: only the capped scan of the history sees it.
+    ['the text of the history', async (l) => {
+      await l.write('big.txt', 'x\n'.repeat(150_000));
+      await l.git(l.wt, 'add', '.');
+      await l.git(l.wt, 'commit', '-qm', 'big');
+      await l.git(l.wt, 'rm', '-q', 'big.txt');
+      await l.git(l.wt, 'commit', '-qm', 'gone');
+    }, ['grep']],
+    ['the brief', (l) => l.write('.lane/brief.md', 'x'.repeat(300_000)), ['cp']],
+  ])('refuses %s above the size bound, cuts nothing off and leaves nothing', async (_label, grow, never) => {
+    const l = await lane();
+    archivedAt(await l.archive({}, undefined, path.join(l.root, 'small'), 200_000));
+    await grow(l);
+    const local = new LocalExecutor();
+    const ran: (readonly string[])[] = [];
+    const executor: CommandExecutorPort = { run: async (argv, options) => { ran.push(argv); return local.run(argv, options); } };
+    expect(await l.archive({}, executor, l.archiveRoot, 200_000)).toEqual({ outcome: 'refused', reason: 'too-large' });
+    expect(ran.filter((argv) => never.some((word) => argv.includes(word)))).toEqual([]);
+    expect(await l.versions()).toEqual([]);
+    expect(await l.archive()).toMatchObject({ outcome: 'archived' });
+  });
+
+  it('bounds the archive as a whole, not only each part', async () => {
+    const l = await lane();
+    await l.write('half.bin', randomBytes(120_000));
+    await l.write('.lane/brief.md', 'x'.repeat(120_000));
+    expect(await l.archive({}, undefined, l.archiveRoot, 200_000)).toEqual({ outcome: 'refused', reason: 'too-large' });
+    expect(await l.versions()).toEqual([]);
   });
 
   it('flags a secret shape in the diff, or only in the history, and never answers with it', async () => {
@@ -242,13 +462,13 @@ describe('LaneArchiveAdapter', () => {
   });
 
   it('leaves no archive when the worktree changes, or commits, while it is being saved', async () => {
-    const isDigest = (argv: readonly string[]) => argv[0] === 'sha256sum';
+    const isLate = (argv: readonly string[]) => argv[0] === 'tee' && argv.at(-1)!.endsWith('/meta.json');
     const edited = await lane();
-    expect(await edited.archive({}, edited.interposed(isDigest, () => edited.write('kept.txt', 'changed late\n')))).toEqual({ outcome: 'refused', reason: 'worktree-changed' });
+    expect(await edited.archive({}, edited.interposed(isLate, () => edited.write('kept.txt', 'changed late\n')))).toEqual({ outcome: 'refused', reason: 'worktree-changed' });
     expect(await edited.versions()).toEqual([]);
     const committed = await lane();
     const commit = async () => { await committed.git(committed.wt, 'commit', '-q', '--allow-empty', '-m', 'late'); };
-    expect(await committed.archive({}, committed.interposed(isDigest, commit))).toEqual({ outcome: 'refused', reason: 'worktree-changed' });
+    expect(await committed.archive({}, committed.interposed(isLate, commit))).toEqual({ outcome: 'refused', reason: 'worktree-changed' });
     expect(await committed.versions()).toEqual([]);
   });
 
@@ -338,10 +558,13 @@ describe('LaneArchiveAdapter', () => {
     await fs.symlink(outside, path.join(l.wt, '.lane'));
     const folder = archivedAt(await l.archive());
     expect(await fs.readdir(folder)).not.toContain('brief.md');
+    expect((await metaOf(folder))['brief']).toEqual({ status: 'missing', reason: 'outside-worktree' });
     const other = await lane();
     await fs.rm(path.join(other.wt, '.lane/brief.md'));
     await fs.symlink('/etc/hostname', path.join(other.wt, '.lane/brief.md'));
-    expect(await fs.readdir(archivedAt(await other.archive()))).not.toContain('brief.md');
+    const linked = archivedAt(await other.archive());
+    expect(await fs.readdir(linked)).not.toContain('brief.md');
+    expect((await metaOf(linked))['brief']).toEqual({ status: 'missing', reason: 'not-a-plain-file' });
   });
 
   it('answers unknown with a fixed step and leaves nothing when the host stops answering', async () => {

@@ -45,6 +45,8 @@ export function buildWorktreeRelease(input: WorktreeReleaseInput): ReleaseParked
       executorForRecordedHost: input.executorForRecordedHost,
       profileRead: input.profileRead,
     }),
+    // No installation policy switches a lane archive on yet.
+    laneArchive: null,
     isProxy: types.isProxy,
     storeCallTimeoutMs: WORKTREE_RELEASE_CALL_TIMEOUT_MS,
   });

@@ -1,8 +1,9 @@
 import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
 
 /**
- * LaneArchivePort: save everything a lane's worktree holds that could not be rebuilt, prove the copy, and answer
- * where it is, so the worktree itself is no longer the only copy. It never changes the worktree, the clone's refs or
+ * LaneArchivePort: save a lane's commits, uncommitted and untracked files and brief, prove the copy, and answer where
+ * it is, so the worktree itself is no longer the only copy. Files git ignores are not saved: the archive lists each
+ * with its size and the reason, never its content. It never changes the worktree, the clone's refs or
  * an existing archive. Nothing here decides that a worktree may go; a caller may take only an `archived` answer as
  * leave to go on, and any other answer means the worktree is still the only copy.
  *
@@ -24,7 +25,10 @@ export interface ArchiveLaneRequest {
   readonly worktreePath: string;
   /** The HEAD the caller read; the archive must describe exactly this commit plus the uncommitted files. */
   readonly expectedHead: string;
-  /** The frozen brief inside the worktree; null when the attempt records none. */
+  /**
+   * The frozen brief's path exactly as the attempt records it, absolute or relative to the worktree; null when it
+   * records none. A brief that cannot be saved is recorded in the archive as missing, with the reason.
+   */
   readonly briefPath: string | null;
   readonly nowIso: string;
   /** The archive is written on this host and never leaves it. */
@@ -49,7 +53,9 @@ export type LaneArchiveRefusal =
   | 'worktree-changed'
   /** Applying the diff to the base did not give the worktree's tree. */
   | 'not-reproducible'
-  /** An archive of this state exists and its files no longer match their digests; it is left as it is. */
+  /** The state is above the size bound: nothing was cut off, and nothing was kept. */
+  | 'too-large'
+  /** An archive of this state exists and is not whole: a file is missing, extra or altered. It is left as it is. */
   | 'existing-archive-damaged';
 
 export type ArchiveLaneResult =
