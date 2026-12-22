@@ -82,6 +82,15 @@ async function nextChunk(reader: ChunkReader): Promise<Uint8Array | null> {
   return value;
 }
 
+/** Cancels the stream; a cancel that throws, rejects or answers no promise is ignored. */
+async function cancelQuietly(reader: ChunkReader): Promise<void> {
+  try {
+    await reader.cancel();
+  } catch {
+    // the refusal stands whether or not the cancel succeeds
+  }
+}
+
 async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> {
   const reader = openReader(stream);
   const chunks: { readonly bytes: Uint8Array; readonly size: number }[] = [];
@@ -93,15 +102,9 @@ async function readCounted(stream: unknown, limit: number): Promise<Uint8Array> 
       const size = byteLengthOf(chunk);
       total += size;
       if (total > limit) {
-        try {
-          // not awaited: a cancel that never settles must not hold the
-          // response-too-large rejection hostage
-          void reader.cancel().catch(() => {
-            // the refusal stands whether or not the cancel succeeds
-          });
-        } catch {
-          // the refusal stands whether or not the cancel fails synchronously
-        }
+        // not awaited: a cancel that never settles must not hold the
+        // response-too-large rejection hostage
+        void cancelQuietly(reader);
         throw new Error(TOO_LARGE);
       }
       chunks.push({ bytes: chunk, size });

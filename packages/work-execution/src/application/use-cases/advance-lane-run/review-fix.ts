@@ -726,6 +726,12 @@ async function recordFollowUpFindings(
  * `review-unknown` (the reviewer gave no verdict) so the decider retries and
  * then parks; with blocking findings the receipt fails as usual. A refused
  * recording keeps the unscoped mapping (fail closed).
+ *
+ * Follow-up dispositions are recorded before the receipt is downgraded to
+ * `review-unknown` / `prior-verdict-missing`: an unrecorded follow-up stays
+ * open in the assessment, so the head is blocked by a finding the reviewer
+ * already answered. A refused or failed recording fails closed to
+ * `review-failed` rather than downgrading the receipt.
  */
 async function reReviewDispositionOf(
   ctx: AdvanceStepContext,
@@ -744,9 +750,25 @@ async function reReviewDispositionOf(
   });
   const failed = { result: 'completed' as const, reasonCode: 'review-failed' as LaneRunResultReasonCode, detail: null };
   if (partition.unresolvedPriorIds.length > 0) {
-    return partition.blocking.length > 0
-      ? failed
-      : { result: 'completed', reasonCode: 'review-unknown', detail: 'prior-verdict-missing' };
+    if (partition.blocking.length > 0) {
+      return failed;
+    }
+    // Record the follow-ups of a receipt that leaves a prior finding
+    // unresolved before downgrading it: an unrecorded follow-up stays open in
+    // the assessment and blocks the head indefinitely. A refused or failed
+    // recording fails closed to `review-failed`.
+    if (partition.followUps.length > 0) {
+      const recorded = await recordFollowUpFindings(
+        ctx,
+        latest.id,
+        head,
+        partition.followUps.map((finding) => finding.findingId),
+      );
+      if (!recorded) {
+        return failed;
+      }
+    }
+    return { result: 'completed', reasonCode: 'review-unknown', detail: 'prior-verdict-missing' };
   }
   // A scoped re-review's verdict comes solely from the deterministic partition:
   // the out-of-path disposition (`reviewScopeDispositionOf`) never runs here.
