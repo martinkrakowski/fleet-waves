@@ -32,6 +32,7 @@
 import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape } from '@fleet/shared';
 import type { ActionJournalEntryRecord, AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../domain/execution-records.js';
 import { attemptManifestCoordinates } from '../../domain/artifact-manifest.js';
+import { runCleanupEntry, runCleanupState, type RunCleanupOutcome } from '../../domain/run-cleanup.js';
 import { readLaneRunRecord } from '../../domain/entities/LaneRun.js';
 import { WorkOrder } from '../../domain/entities/WorkOrder.js';
 import {
@@ -148,6 +149,12 @@ export interface GraceReapConfig {
 
 /** The default grace since a run became terminal (72 hours). */
 export const DEFAULT_GRACE_REAP_MS = 72 * 60 * 60 * 1000;
+
+/**
+ * How long a stopped run waits when its full state is archived before the removal: the archive replaces the longer
+ * waits, and one hour is left for a second look at a run that was just stopped.
+ */
+export const ARCHIVED_STOP_WAIT_MS = 60 * 60 * 1000;
 
 /** The default deadline of one outbound call. */
 const DEFAULT_STORE_CALL_TIMEOUT_MS = 15_000;
@@ -639,6 +646,7 @@ export class ReapLaneWorktreesUseCase implements ReapLaneWorktreesPort {
           dryRun,
           forceUnsealed,
           archiveUncollected,
+          recordCleanup: request.recordCleanup === true,
           nowIso,
           budget,
           removed,
@@ -995,6 +1003,9 @@ function validateReapRequest(input: unknown): ReapRequestValidation {
   if (forceUnsealed !== undefined && typeof forceUnsealed !== 'boolean') {
     return 'invalid-request';
   }
+  if (snap['recordCleanup'] !== undefined && typeof snap['recordCleanup'] !== 'boolean') {
+    return 'invalid-request';
+  }
   const archiveUncollected = snap['archiveUncollected'];
   if (archiveUncollected !== undefined && typeof archiveUncollected !== 'boolean') {
     return 'invalid-request';
@@ -1246,7 +1257,7 @@ function isLiveAttempt(attempt: AttemptRecord): boolean {
  * collected (attempt-missing); an unsettled attempt not yet ended is live;
  * only when every unsettled attempt has ended is the run uncollected.
  * A run whose every attempt is ended or missing (no other state) passes only
- * once its newest journal entry is at least `ENDED_RUN_IDLE_MS` old. A run
+ * once its newest journal entry is at least `endedIdleMs` old. A run
  * that also has a settled attempt passes after `mixedIdleMs`: an attempt left
  * `ended` when the run was stopped never settles, so waiting for it would last
  * for ever. Passing decides nothing about the folder: one with an uncommitted
@@ -1263,6 +1274,7 @@ function attemptSkipReason(
   nowMs: number,
   isMerged: boolean,
   mixedIdleMs: number,
+  endedIdleMs: number,
 ): 'attempt-missing' | 'attempt-live' | 'attempt-uncollected' | null {
   if (runAttempts.some(isLiveAttempt)) {
     return missingAttempt ? 'attempt-missing' : 'attempt-live';
@@ -1278,7 +1290,7 @@ function attemptSkipReason(
   const anySettled = runAttempts.some((attempt) => attempt.state !== 'ended');
   const unsettledLabel = anyEnded ? 'attempt-uncollected' : 'attempt-missing';
   const idle = lastActivityMs === null || !Number.isFinite(nowMs) ? null : nowMs - lastActivityMs;
-  return idle === null || idle < (anySettled ? mixedIdleMs : ENDED_RUN_IDLE_MS) ? unsettledLabel : null;
+  return idle === null || idle < (anySettled ? mixedIdleMs : endedIdleMs) ? unsettledLabel : null;
 }
 
 /**
@@ -1286,7 +1298,23 @@ function attemptSkipReason(
  * keeping a folder with nothing unsaved in it: the grace period, or seven days when the grace-period reap is off.
  */
 function unsettledIdleMs(deps: ReapLaneWorktreesDependencies): number {
-  return deps.graceReap === undefined ? ENDED_RUN_IDLE_MS : (deps.graceReap.graceMs ?? DEFAULT_GRACE_REAP_MS);
+  return deps.graceReap === undefined ? ENDED_RUN_IDLE_MS : stoppedGraceMs(deps, deps.graceReap);
+}
+
+/** The grace of a stopped run: the configured one, or the short wait when the lane archive saves its state first. */
+function stoppedGraceMs(deps: ReapLaneWorktreesDependencies, config: GraceReapConfig): number {
+  return archivedStopWait(deps) ?? config.graceMs ?? DEFAULT_GRACE_REAP_MS;
+}
+
+/**
+ * The short wait, or null when it does not apply: no lane archive, or the owner switched the grace-period rule off. It
+ * never lengthens a configured grace. No removal rests on it alone: `archiveStoppedLane` archives the state found
+ * after the wait, and a removal without that archive is refused.
+ */
+function archivedStopWait(deps: ReapLaneWorktreesDependencies): number | null {
+  return deps.laneArchive === undefined || deps.graceReap === undefined
+    ? null
+    : Math.min(ARCHIVED_STOP_WAIT_MS, deps.graceReap.graceMs ?? DEFAULT_GRACE_REAP_MS);
 }
 
 /** The project clone for the recorded host, or a skip, refusal or not-configured. */
@@ -1350,6 +1378,7 @@ async function evaluateRunCandidate(
     params.nowMs,
     isMerged,
     unsettledIdleMs(params.deps),
+    archivedStopWait(params.deps) ?? ENDED_RUN_IDLE_MS,
   );
   if (attemptReason === 'attempt-live' || (attemptReason === 'attempt-missing' && runAttempts.some(isLiveAttempt))) {
     return skipRun(params, run, attemptReason);
@@ -1487,6 +1516,8 @@ interface ReapCandidateWorktreeParams {
   readonly forceUnsealed: boolean;
   /** Conductor gc only: an uncollected worktree may go once its archive ref was written. */
   readonly archiveUncollected: boolean;
+  /** Record this clean-up of a merged run as facts (the pass that saw the merge). */
+  readonly recordCleanup: boolean;
   readonly nowIso: string;
   readonly budget: number;
   readonly removed: RemovedLaneWorktreeEntry[];
@@ -1510,13 +1541,59 @@ interface ReapCandidateWorktreeParams {
  * signed grant.
  */
 async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promise<void> {
-  const { deps, run, latestAttempt, dryRun, removed, alreadyRemoved, refused } = params;
-  // Keyed idempotence first: a repeat reap of an already-reaped attempt is
-  // `alreadyRemoved`, never a second removal and never a manifest refusal.
+  const { run, latestAttempt, nowIso, removed, alreadyRemoved, refused } = params;
   const priorEntries = await readPriorJournalEntries(params);
   if (priorEntries === null) {
     return;
   }
+  const cleanup = runCleanupState(priorEntries, run.runId);
+  const begins = params.recordCleanup && cleanup.open === null && !hasCompletedRemovalMarker(priorEntries, run.runId);
+  if (!params.isMerged || params.dryRun || (cleanup.open === null && !begins)) {
+    return reapWithEntries(params, priorEntries);
+  }
+  const subject = { runId: run.runId, attempt: latestAttempt, ordinal: cleanup.open ?? cleanup.next, nowIso };
+  if (begins && !(await appendCleanupFact(params, subject, null))) {
+    refused.push({ runId: run.runId, reason: 'cleanup-unrecorded' });
+    return;
+  }
+  const before = { removed: removed.length, gone: alreadyRemoved.length, refused: refused.length };
+  await reapWithEntries(params, priorEntries);
+  const outcome: RunCleanupOutcome =
+    removed.length > before.removed
+      ? 'removed'
+      : alreadyRemoved.length > before.gone
+        ? 'already-removed'
+        : `refused:${refused[before.refused]?.reason ?? 'unknown'}`;
+  // A result that cannot be written leaves the intent open: the next pass over the run writes it.
+  await appendCleanupFact(params, subject, outcome);
+}
+
+/** Append one clean-up fact; false when it may not be there. Never throws. */
+async function appendCleanupFact(
+  params: ReapCandidateWorktreeParams,
+  subject: Parameters<typeof runCleanupEntry>[0],
+  outcome: RunCleanupOutcome | null,
+): Promise<boolean> {
+  const { deps, budget, journalIndex, latestAttempt } = params;
+  const entry = runCleanupEntry(subject, outcome);
+  try {
+    await withBudget(deps.executionJournal.appendJournalEntry(entry), budget);
+    journalIndex.recordAppended(entry);
+    return true;
+  } catch {
+    // It may have landed after all: read this attempt afresh from now on.
+    journalIndex.markStale(latestAttempt.id);
+    return false;
+  }
+}
+
+async function reapWithEntries(
+  params: ReapCandidateWorktreeParams,
+  priorEntries: readonly ActionJournalEntryRecord[],
+): Promise<void> {
+  const { deps, run, latestAttempt, dryRun, removed, alreadyRemoved, refused } = params;
+  // Keyed idempotence first: a repeat reap of an already-reaped attempt is
+  // `alreadyRemoved`, never a second removal and never a manifest refusal.
   if (hasCompletedRemovalMarker(priorEntries, run.runId)) {
     alreadyRemoved.push({ runId: run.runId });
     return;
@@ -2064,7 +2141,7 @@ async function graceReapStep(
   if (ready.dirty) {
     return refuse('dirty');
   }
-  const graceMs = config.graceMs ?? DEFAULT_GRACE_REAP_MS;
+  const graceMs = stoppedGraceMs(deps, config);
   const sinceMs = params.terminalSinceMs;
   if (sinceMs === null || !Number.isFinite(Date.parse(nowIso)) || Date.parse(nowIso) - sinceMs < graceMs) {
     return refuse('unpublished-work-recent');

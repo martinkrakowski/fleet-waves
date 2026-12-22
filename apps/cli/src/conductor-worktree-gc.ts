@@ -20,7 +20,7 @@ import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 
 import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
-import { LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
+import { LANE_RUN_ID_PATTERN, LANE_RUN_TERMINAL_STATES, type ReaperPolicy } from '@fleet/work-execution';
 import type { FleetCliRuntime } from './composition.js';
 import {
   sweepExtraRoots,
@@ -279,6 +279,106 @@ export function passReachedTerminal(
           (LANE_RUN_TERMINAL_STATES as readonly string[]).includes(step.state),
       ),
   );
+}
+
+/** The runs a pass result shows entering `merged`: the ones whose final clean-up this pass starts. */
+export function mergedRunIdsOf(
+  runs: readonly {
+    readonly runId: string;
+    readonly outcome: string;
+    readonly steps?: readonly { readonly outcome: string; readonly state?: string }[];
+  }[],
+): readonly string[] {
+  return runs
+    .filter(
+      (run) =>
+        LANE_RUN_ID_PATTERN.test(run.runId) &&
+        run.outcome === 'advanced' &&
+        (run.steps ?? []).some((step) => (step.outcome === 'entered' || step.outcome === 'repaired') && step.state === 'merged'),
+    )
+    .map((run) => run.runId);
+}
+
+/** No further merged run is cleaned up this long after the phase began. */
+export const MERGED_CLEANUP_START_WINDOW_MS = 10_000;
+/** The longest a pass waits for the phase, whatever a host does. */
+export const MERGED_CLEANUP_MAX_WAIT_MS = 30_000;
+/** The lease the phase holds: longer than the calls of one removal can take, so nothing else touches the folder meanwhile. */
+export const MERGED_CLEANUP_LEASE_MS = 4 * 60_000;
+
+/** One line of the phase: counts and codes. `left` runs were not reached, or not answered in time; the hourly job has them. */
+export interface MergedCleanupSummary {
+  readonly merged: number;
+  readonly removed: number;
+  readonly left: number;
+  readonly refusedByCode?: Readonly<Record<string, number>>;
+  /** Why the phase did not start, or stopped. */
+  readonly stopped?: 'lease' | 'halted' | 'halt-unreadable' | 'window' | 'timeout';
+}
+
+/**
+ * The final clean-up of the runs this pass saw merge: one at a time, under the worktree lease, through the same reap
+ * as the hourly job, so every check is the same. It begins after the pass has saved its results, and the pass waits for
+ * it (the process ends with the pass, and would cut it off) but never longer than `MERGED_CLEANUP_MAX_WAIT_MS`.
+ * Whatever it leaves, the hourly job does. Never throws.
+ */
+export async function cleanUpMergedRuns(input: {
+  readonly runtime: FleetCliRuntime;
+  readonly gate: WorktreeGcGate;
+  readonly runIds: readonly string[];
+  readonly nowIso: () => string;
+  readonly checkHalt: () => Promise<'clear' | 'halted' | 'halt-unreadable'>;
+}): Promise<MergedCleanupSummary> {
+  const { runtime, gate, runIds, nowIso, checkHalt } = input;
+  const startedAtMs = Date.now();
+  const refused: { readonly reason: string }[] = [];
+  let removed = 0;
+  let stopped: MergedCleanupSummary['stopped'];
+  const work = async (): Promise<void> => {
+    const status = await withTimeout(checkHalt(), WORKTREE_GC_CALL_TIMEOUT_MS).catch(() => 'halt-unreadable' as const);
+    if (status !== 'clear') {
+      stopped = status;
+      return;
+    }
+    for (const runId of runIds) {
+      if (Date.now() - startedAtMs >= MERGED_CLEANUP_START_WINDOW_MS) {
+        stopped = 'window';
+        return;
+      }
+      if (!(await gate.renew(Date.parse(nowIso()), MERGED_CLEANUP_LEASE_MS))) {
+        stopped = 'lease';
+        return;
+      }
+      const result = await runtime.conductor.reapLaneWorktrees.reapLaneWorktrees({
+        dryRun: false, nowIso: nowIso(), archiveUncollected: true, recordCleanup: true, runIds: [runId],
+      });
+      if (result.outcome === 'reaped') {
+        removed += result.removed.length + result.alreadyRemoved.length;
+        refused.push(...result.refused, ...result.skipped);
+      } else {
+        refused.push(result);
+      }
+    }
+  };
+  try {
+    const ran = await withTimeout(gate.runExclusive(Date.parse(nowIso()), MERGED_CLEANUP_LEASE_MS, work), MERGED_CLEANUP_MAX_WAIT_MS);
+    if (!ran) {
+      stopped = 'lease';
+    }
+  } catch (error) {
+    if (sweepErrorCode(error) === 'timeout') {
+      stopped = 'timeout';
+    } else {
+      refused.push({ reason: `threw:${sweepErrorCode(error)}` });
+    }
+  }
+  return {
+    merged: runIds.length,
+    removed,
+    left: runIds.length - removed,
+    ...(refused.length > 0 ? { refusedByCode: countRefusals(refused) } : {}),
+    ...(stopped !== undefined ? { stopped } : {}),
+  };
 }
 
 /** The longest one outbound store call may take before the sweep treats it as unknown. */
@@ -1110,13 +1210,15 @@ export class WorktreeGcGate {
     terminal: boolean,
     leaseMs: number,
     force = false,
+    /** False: take the lease only, and leave when the next sweep is due as it is. */
+    reschedule = true,
   ): Promise<'lock' | 'not-due' | 'state-unwritable' | 'state-unreadable' | null> {
     const store = this.store;
     if (store === undefined) {
       this.refusedMemo = clampRefusedMemo(this.refusedMemo, nowMs);
       const reason = force && !this.inFlight ? null : this.notDueReason(nowMs, terminal);
       if (reason === null) {
-        this.takeLease(nowMs, leaseMs);
+        this.takeLease(nowMs, leaseMs, reschedule);
       }
       return reason;
     }
@@ -1142,7 +1244,7 @@ export class WorktreeGcGate {
         if (!force && this.notDueReason(nowMs, terminal) !== null) {
           return { next: null, result: 'not-due' as const };
         }
-        this.takeLease(nowMs, leaseMs);
+        this.takeLease(nowMs, leaseMs, reschedule);
         return { next: this.snapshot(), result: null };
       });
     } catch (error) {
@@ -1164,10 +1266,27 @@ export class WorktreeGcGate {
     }
   }
 
-  private takeLease(nowMs: number, leaseMs: number): void {
+  /** Run `work` under the lease without counting it as a sweep; false when the lease is not free. */
+  async runExclusive(nowMs: number, leaseMs: number, work: () => Promise<void>): Promise<boolean> {
+    if ((await this.claim(nowMs, false, leaseMs, true, false)) !== null) {
+      return false;
+    }
+    this.inFlight = true;
+    try {
+      await work();
+    } finally {
+      this.inFlight = false;
+      await this.release();
+    }
+    return true;
+  }
+
+  private takeLease(nowMs: number, leaseMs: number, reschedule: boolean): void {
     this.runningUntilMs = nowMs + leaseMs;
-    this.lastRunMs = nowMs;
-    this.nextDueMs = nowMs + this.intervalMs;
+    if (reschedule) {
+      this.lastRunMs = nowMs;
+      this.nextDueMs = nowMs + this.intervalMs;
+    }
     this.owns = true;
     this.claimedEver = true;
   }
