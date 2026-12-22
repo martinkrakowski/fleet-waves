@@ -2502,8 +2502,11 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
 
 /** The run states whose attempt may still be working or waits to be collected. */
 const CREDIT_HOLD_DRAIN_STATES: readonly LaneRunStateValue[] = ['dispatching', 'running', 'collecting'];
-/** The states a drain may enter: each only follows what the attempt already did. */
-const CREDIT_HOLD_ENTER_STATES: readonly LaneRunStateValue[] = ['running', 'collecting', 'seat-failed', 'stopped'];
+/**
+ * The states a drain may enter: each only follows what the attempt already did. `dispatching` is entered only
+ * for an attempt that already started and whose state change a crash lost; without it no limit would apply.
+ */
+const CREDIT_HOLD_ENTER_STATES: readonly LaneRunStateValue[] = ['dispatching', 'running', 'collecting', 'seat-failed', 'stopped'];
 
 /** Whether a decision only watches, stops or collects work that is already paid for. */
 function drainsUnderCreditHold(decision: LaneRunDecision, state: LaneRunStateValue): boolean {

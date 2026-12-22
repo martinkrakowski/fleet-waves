@@ -1382,15 +1382,19 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         fence: runHeld.lease.fence,
         leaseUntilIso: runHeld.lease.leaseUntilIso,
       };
-      const resumed = await this.deps.resume.applyPendingResume({
-        runId: record.runId,
-        lease: { holderId: lease.holderId, fence: lease.fence },
-        nowIso: runNowIso,
-      });
+      // While the credit floor holds, a requested resume stays pending: the first pass after the hold applies it.
+      const resumed =
+        ctx.creditHaltedForPass || (await this.isCreditHalt(await this.deps.halt.read()))
+          ? null
+          : await this.deps.resume.applyPendingResume({
+              runId: record.runId,
+              lease: { holderId: lease.holderId, fence: lease.fence },
+              nowIso: runNowIso,
+            });
       if (ctx.control.isStopped()) {
         return { report: { runId: record.runId, outcome: 'advanced', steps: [] }, attention: [], stop: null };
       }
-      if (resumed.outcome === 'refused' && resumed.reason === 'save-refused') {
+      if (resumed?.outcome === 'refused' && resumed.reason === 'save-refused') {
         return {
           report: { runId: record.runId, outcome: 'resume-refused', reason: resumed.reason },
           attention: [],

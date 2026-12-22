@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
+import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
 import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
@@ -24,6 +25,7 @@ import type { DispatchAttemptRequest } from '../../ports/in/DispatchAttemptPort.
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
 import { RunConductorPassUseCase } from '../RunConductorPassUseCase.use-case.js';
 import type { RunConductorPassDependencies } from '../RunConductorPassUseCase.use-case.js';
 
@@ -56,6 +58,7 @@ const FROZEN_MANIFEST_JSON = JSON.stringify({
   stepLimit: 100,
   timeLimitSeconds: 2700,
   expectedArtifacts: [],
+  acceptanceChecks: ['check-1'],
 });
 const BRIEF_DIGEST = simpleDeterministicHexDigest(`${BRIEF_PROSE}\n${FROZEN_MANIFEST_JSON}`);
 const CONDUCTED_RUNNER: AttemptRunnerRecord = {
@@ -74,7 +77,7 @@ const SEAT_PLAN = {
     { id: 'fp-2', model: 'model-example-2', tool: 'opencode' },
   ],
   fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
-  review: [],
+  review: [{ id: 'rv-1', model: 'review-model-1', tool: 'opencode' }],
 };
 const SEAT_SELECTION = {
   role: 'first-pass' as const,
@@ -84,6 +87,22 @@ const SEAT_SELECTION = {
   tool: 'opencode',
   variant: null,
   agent: null,
+};
+
+const WORK_ORDER = {
+  id: 'wo-example-1',
+  projectId: 'project-example-1',
+  taskId: 'task-example-1',
+  laneId: 'lane-example-1',
+  repository: 'example/repo',
+  baseCommit: COMMIT,
+  ownedPaths: [],
+  policyRevision: 'policy-example-1',
+  prerequisiteWorkOrderIds: [],
+  state: 'claimed',
+  revision: 1,
+  createdAtIso: NOW,
+  updatedAtIso: NOW,
 };
 
 type CreditFloor = NonNullable<RunConductorPassDependencies['creditFloor']>;
@@ -703,8 +722,25 @@ const PAST_LIMIT = '2026-12-20T11:00:00.000Z';
 type Balance = { readonly usd: number } | { readonly unavailable: true };
 
 /** A run whose first pass, with a good balance, dispatched its attempt; the lane then works until told otherwise. */
-async function runningLane() {
+async function runningLane(options: { readonly crashAfterDispatch?: boolean } = {}) {
   const fx = stores();
+  let crash = options.crashAfterDispatch === true;
+  // The crash: the runner started the lane and its result is saved, the run's `dispatching` entry is not.
+  const runJournal = new Proxy(fx.journal, {
+    get(target, name) {
+      const value: unknown = Reflect.get(target, name, target);
+      if (name !== 'append' || typeof value !== 'function') {
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+      return async (entry: { readonly kind: string; readonly state?: string | null }) => {
+        if (crash && entry.kind === 'conduct' && entry.state === 'dispatching') {
+          crash = false;
+          throw new Error('crashed after the dispatch');
+        }
+        return (value as (entry: unknown) => Promise<unknown>).call(target, entry);
+      };
+    },
+  });
   const attemptRepo = new AttemptRepositoryAdapter();
   const executionJournal = new ExecutionJournalAdapter();
   const newUlid = ulidFactory();
@@ -740,7 +776,7 @@ async function runningLane() {
   };
   const deps = {
     runRepo: fx.repo,
-    runJournal: fx.journal,
+    runJournal,
     attemptRepo,
     executionJournal,
     artifactPort: {
@@ -796,12 +832,23 @@ async function runningLane() {
         return { outcome: 'refused', reason: 'unused' };
       },
     },
-    gatePredicates: {
-      runGatePredicates: async () => {
+    evaluateAttemptGate: {
+      evaluateAttemptGate: async () => {
         calls.push('gate');
-        return { outcome: 'unknown', reason: 'unused' };
+        return { verdict: 'pending' };
       },
     },
+    reviewRequest: {
+      requestReview: async () => {
+        calls.push('review');
+        return { outcome: 'unknown', reason: 'unused' };
+      },
+      findReviewReceipt: async () => ({ outcome: 'not-found' }),
+      findLatestReceiptOfKind: async () => ({ outcome: 'not-found' }),
+    },
+    reviewAssessment: { openReviewAssessment: async () => ({ outcome: 'open' }) },
+    workOrderRepo: { findWorkOrderById: async () => WORK_ORDER },
+    sameModelFamily: (left: string, right: string) => left === right,
   } as unknown as AdvanceLaneRunDependencies;
   const useCase = new RunConductorPassUseCase({
     isProxy: () => false,
@@ -823,7 +870,11 @@ async function runningLane() {
     clock = nowIso;
     return useCase.runPass({ holderId: HOLDER, nowIso });
   };
-  await passAt(NOW);
+  if (options.crashAfterDispatch === true) {
+    await expect(passAt(NOW)).rejects.toThrow('crashed after the dispatch');
+  } else {
+    await passAt(NOW);
+  }
   expect(calls).toEqual(['dispatch']);
   expect((await attemptRepo.findAttemptById('attempt-example-1'))?.state).toBe('running');
   return {
@@ -863,7 +914,7 @@ describe('a running lane while the credit floor holds the conductor', () => {
     expect(lane.calls).toEqual(['dispatch', 'stop']);
   });
 
-  it.each(HOLDS)('%s collects it once when it ends, and starts neither gate nor review', async (_name, hold) => {
+  it.each(HOLDS)('%s collects it once when it ends; gate and review start only after the hold', async (_name, hold) => {
     const lane = await runningLane();
     await hold(lane);
     lane.endLane();
@@ -874,6 +925,25 @@ describe('a running lane while the credit floor holds the conductor', () => {
 
     expect(lane.calls).toEqual(['dispatch', 'collect']);
     expect(report).toMatchObject({ halted: true, runs: [{ steps: [{ outcome: 'waiting', reason: 'halted' }] }] });
+
+    // The same wiring does reach the gate and the review beside it once the balance is back.
+    lane.setBalance({ usd: 50 });
+    await lane.fx.halt.set({ halted: false, nowIso: LATER });
+    expect(await lane.passAt(LATER)).toMatchObject({ halted: false });
+    expect(lane.calls.slice(0, 2)).toEqual(['dispatch', 'collect']);
+    expect(lane.calls.slice(2).sort()).toEqual(['gate', 'review']);
+  });
+
+  it.each(HOLDS)('%s stops at its limit a lane whose start a crash left half recorded', async (_name, hold) => {
+    const lane = await runningLane({ crashAfterDispatch: true });
+    await hold(lane);
+
+    await lane.passAt(LATER);
+    expect(lane.calls).toEqual(['dispatch']);
+    await lane.passAt(PAST_LIMIT);
+    await lane.passAt(PAST_LIMIT);
+
+    expect(lane.calls).toEqual(['dispatch', 'stop']);
   });
 
   it('an operator halt neither stops nor collects it, also when asked for over a credit halt', async () => {
@@ -924,6 +994,105 @@ describe('a running lane while the credit floor holds the conductor', () => {
   });
 });
 
+describe('a parked run while the credit floor holds the conductor', () => {
+  /** A parked run with a resume the operator asked for, over the real resume step. */
+  async function parkedRun(requested: boolean) {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+    const automatic: string[] = [];
+    let balance: Balance = { usd: 5 };
+    const created = LaneRun.create({
+      ...BASE_RECORD,
+      parked: { reason: 'step-refused', qualifier: 'dispatch', parkedFrom: 'ready', questionId: null },
+      parkCount: 1,
+    });
+    if (!created.success) {
+      throw new Error('fixture must be a valid LaneRun record');
+    }
+    await expect(fx.repo.create(created.value.toRecord())).resolves.toMatchObject({ outcome: 'saved' });
+    await fx.journal.append(laneRunConductEntry('01JB0000000000000000000001', RUN_ID, 'parked', NOW));
+    const resume = new ResumeLaneRunUseCase({ runRepo: fx.repo, runJournal: fx.journal, newUlid: ulidFactory() });
+    if (requested) {
+      await expect(
+        resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: '01JB0000000000000000000002', nowIso: NOW }),
+      ).resolves.toMatchObject({ outcome: 'resume-recorded' });
+    }
+    const counter = await unusableCount(2);
+    const useCase = new RunConductorPassUseCase({
+      isProxy: () => false,
+      driverLease: fx.driverLease,
+      runRepo: fx.repo,
+      runJournal: fx.journal,
+      halt: fx.halt,
+      resume,
+      advance,
+      now: () => PAST_LIMIT,
+      creditFloor: { minUsd: 10, readCredit: async () => balance, unusableReadings: counter, setHalt: fx.halt },
+      autoEscalate: {
+        afterMinutes: 30,
+        newUlid: () => '01JB0000000000000000000009',
+        resume: {
+          requestResume: async (request) => {
+            automatic.push(request.runId);
+            return { outcome: 'refused', reason: 'not-parked' } as never;
+          },
+        },
+      },
+    });
+    return {
+      fx,
+      automatic,
+      setBalance: (next: Balance) => {
+        balance = next;
+      },
+      run: () => useCase.runPass({ holderId: HOLDER, nowIso: PAST_LIMIT }),
+      isParked: async () => (await fx.repo.get(RUN_ID))?.parked !== null,
+    };
+  }
+
+  it.each([
+    ['a halt', { usd: 5 }],
+    ['a block', { unavailable: true }],
+  ] as const)('%s leaves a requested resume pending; the first pass after it applies the resume', async (_name, held) => {
+    const parked = await parkedRun(true);
+    parked.setBalance(held);
+    const before = await parked.fx.journal.listForRun(RUN_ID);
+
+    expect(await parked.run()).toMatchObject({ halted: true });
+    expect(await parked.run()).toMatchObject({ halted: true });
+    expect(await parked.isParked()).toBe(true);
+    expect(await parked.fx.journal.listForRun(RUN_ID)).toEqual(before);
+
+    parked.setBalance({ usd: 50 });
+    await parked.fx.halt.set({ halted: false, nowIso: PAST_LIMIT });
+    expect(await parked.run()).toMatchObject({ halted: false });
+    expect(await parked.isParked()).toBe(false);
+  });
+
+  it('an operator halt still applies a requested resume', async () => {
+    const parked = await parkedRun(true);
+    await parked.fx.halt.set({ halted: true, nowIso: PAST_LIMIT });
+
+    expect(await parked.run()).toMatchObject({ halted: true });
+    expect(await parked.isParked()).toBe(false);
+  });
+
+  it.each([
+    ['a halt', { usd: 5 }],
+    ['a block', { unavailable: true }],
+  ] as const)('%s asks for no automatic resume', async (_name, held) => {
+    const parked = await parkedRun(false);
+    parked.setBalance(held);
+    await parked.run();
+    expect(parked.automatic).toEqual([]);
+
+    parked.setBalance({ usd: 50 });
+    await parked.fx.halt.set({ halted: false, nowIso: PAST_LIMIT });
+    await parked.run();
+    expect(parked.automatic).toEqual([RUN_ID]);
+  });
+});
+
 describe('what the credit floor records', () => {
   it('names only its own halt, on disk and for a second reader', async () => {
     const stateDir = mkdtempSync(join(tmpdir(), 'credit-hold-'));
@@ -963,6 +1132,25 @@ describe('what the credit floor records', () => {
     await halt.noteCreditBlock(false, LATER);
     expect(await halt.readForStart(LATER)).toMatchObject({ state: 'clear' });
     expect(await halt.lastCreditBlockIso()).toBe(NOW);
+  });
+
+  it('two unusable readings refuse no start, the third does, and a usable one ends it', async () => {
+    const fx = stores();
+    let balance: Balance = { unavailable: true };
+    const useCase = pass(fx, new ScriptedAdvance(), {
+      minUsd: 10,
+      readCredit: async () => balance,
+      unusableReadings: creditFloorUnusableCount(),
+      setHalt: fx.halt,
+    });
+    const startAfterPass = async () => {
+      await useCase.runPass({ holderId: HOLDER, nowIso: NOW });
+      return (await fx.halt.readForStart(NOW)).state;
+    };
+
+    expect([await startAfterPass(), await startAfterPass(), await startAfterPass()]).toEqual(['clear', 'clear', 'halted']);
+    balance = { usd: 20 };
+    expect(await startAfterPass()).toBe('clear');
   });
 
   it('resolves the notices once when the balance is good, not on an unusable or a low reading', async () => {
