@@ -576,7 +576,7 @@ describe('DetachedReviewJobAdapter', () => {
 
     it('does not count jobs that ended', async () => {
       const now = nowSec();
-      writeJobDir(nth(0), { exit: 'receipt - -\n' });
+      writeJobDir(nth(0), { exit: 'receipt - -\n', pid: '999999' });
       writeJobDir(nth(1), { pid: '999999' });
       writeJobDir(nth(2), { start: now - 100 });
       writeJobDir(nth(3), { start: now - 2200, deadline: now - 100 });
@@ -587,6 +587,21 @@ describe('DetachedReviewJobAdapter', () => {
       }
       // Two jobs inside their start grace and four tickets.
       expect(await reserve(nth(14), 'seat-14')).toEqual(FULL);
+    });
+
+    it.each([
+      ['an empty', ''],
+      ['a malformed', 'garbage\n'],
+      ['a complete', 'receipt - -\n'],
+    ])('counts a live job beside %s exit record', async (_name, exit) => {
+      expect((await startReserved(adapter, jobOf({}, requestOf({ requestId: nth(0) })))).outcome).toBe('started');
+      const pid = await started(nth(0));
+      writeFileSync(join(dirOf(nth(0)), 'exit'), exit);
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      expect(await reserve(nth(2))).toEqual(FULL);
+      process.kill(-pid, 'SIGKILL');
+      await until(() => existsSync(`/proc/${pid}`), (alive) => !alive);
+      expect(await reserve(nth(2))).toEqual(RESERVED);
     });
 
     it('waits for a held lock and takes over one whose holder is gone', async () => {

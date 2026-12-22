@@ -181,8 +181,8 @@ echo "PID $state"`;
  * seconds, longest job seconds, start grace seconds. Prints `RESERVED` or `FULL`; every doubt is `FULL`.
  *
  * The lock `slots/lock` is held while it is not empty: it holds one directory named after its holder, so it is
- * taken by renaming a filled directory over it, and a holder that is gone is removed by its own name, which
- * can never remove the next holder. A slot is held by a live ticket, by a job that is running, and by
+ * taken by renaming a directory with that one empty directory in it over the empty lock, and released by
+ * removing the inner one. A holder that is gone is removed by its own name, never the next holder. A slot is held by a live ticket, by a job that is running, and by
  * anything that cannot be read. Tickets are read before jobs, so one that is being consumed is not missed.
  *
  * The free slots then go to the waiting reviews in the order they were first refused, a new one last; a
@@ -225,7 +225,7 @@ for f in ticket-*; do
   elif [ $((now - at)) -gt "$tsecs" ]; then rm -f -- "$f"
   elif [ "$who" != "$id" ]; then fact "A 0 $who $seat_of"; fi
 done
-# Sets held to yes unless the job of directory $1 is known to have ended.
+# Sets held to yes unless the job of directory $1 is known to have ended. Its process decides, not its exit record.
 job_held() {
   held=yes
   if [ -L "$1" ] || [ ! -d "$1" ] || [ -L "$1/meta" ] || [ ! -f "$1/meta" ] || ! rd "$1/meta"; then return 0; fi
@@ -234,10 +234,6 @@ $data
 EOF
   case $start in ''|0*|*[!0-9]*|?????????????*) return 0;; esac
   case $deadline in ''|0*|*[!0-9]*|?????????????*) return 0;; esac
-  if [ -e "$1/exit" ] || [ -L "$1/exit" ]; then
-    if [ -f "$1/exit" ] && [ ! -L "$1/exit" ] && rd "$1/exit"; then held=no; fi
-    return 0
-  fi
   pid_state "$1"
   if [ "$state" = none ] && [ "$now" -lt $((start + grace)) ]; then return 0; fi
   if [ "$state" != alive ] || [ "$now" -ge "$deadline" ]; then held=no; fi
