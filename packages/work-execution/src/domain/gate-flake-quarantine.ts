@@ -31,14 +31,43 @@ export const GATE_FLAKE_QUARANTINE_SCHEMA_VERSION = 1 as const;
 const ISO_CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * The quarantine horizon for this revision of the list. Reviewed on
- * 2026-12-21 against current main: seven of the original eighteen entries
- * had their underlying stabilisations land (timeout raises, a determinism
- * rework, a receipt-store eviction fix and a clock-base retake) and were
- * dropped, so the eleven entries still on the list were renewed together to
- * one horizon. Renewing an entry is an explicit edit of this manifest — it
- * never happens by silence, and a still-failing flake past the horizon fails
- * loudly.
+ * The quarantine horizon for this revision of the list, renewed on 2026-12-21
+ * after every one of the eighteen entries was checked against main. The
+ * evidence for each decision is written down here, so that the next reader
+ * can check it instead of taking it on trust.
+ *
+ * Seven entries were dropped, because the change that makes each of them
+ * stable has landed on main. The entry, the main commit that carries its fix,
+ * and the date that fix landed:
+ *
+ * - `apps/cli/src/__tests__/conductor-driver-crash-resume.test.ts` — the
+ *   three tests no longer depend on the speed of the host (`110152e07`,
+ *   2026-12-19).
+ * - `apps/cli/src/__tests__/conductor-reap.test.ts` — the flaky tests are
+ *   stabilised (`6d56c14e0`, 2026-12-18).
+ * - `apps/cli/src/__tests__/e2e/shadow-kill-recovery.e2e.test.ts` — the
+ *   clock base is taken again for every test (`f2f294558`, 2026-12-10).
+ * - `packages/work-execution/src/infrastructure/adapters/TelemetryDispositionAdapter.test.ts`
+ *   — the interleaved-writes test no longer depends on the order of the
+ *   writes (`fd7328e59`, 2026-12-11).
+ * - `packages/work-execution/src/infrastructure/adapters/__tests__/gate-receipt-reuse-adapter.test.ts`
+ *   — the store drops its oldest receipts when it is full (`5c807aaab`,
+ *   2026-12-11).
+ * - `packages/work-execution/src/infrastructure/adapters/__tests__/lane-diff-check-batched.test.ts`
+ *   — the after-all timeouts are raised (`e185f1ee5`, 2026-12-18).
+ * - `packages/work-execution/src/infrastructure/adapters/journal-segments/__tests__/segmented-journal.test.ts`
+ *   — the concurrent listing test runs with a single writer (`1d9b883e2`,
+ *   2026-12-10).
+ *
+ * The eleven entries kept below (that is, every path in the manifest) are the
+ * ones whose fix has not landed: no stabilising change to any of them has
+ * reached main since the round that put them on the list (2026-12-09 and
+ * 2026-12-10) — the only later commit that touches one of them adds an
+ * unrelated feature — so the flakes the list records are still open. They
+ * are renewed together to the horizon below.
+ *
+ * Renewing an entry is an explicit edit of this manifest — it never happens
+ * by silence, and a still-failing flake past the horizon fails loudly.
  */
 const QUARANTINE_HORIZON = '2027-03-07';
 
