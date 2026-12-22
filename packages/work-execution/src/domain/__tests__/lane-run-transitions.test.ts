@@ -654,6 +654,20 @@ describe('park escalation (CE1)', () => {
     ).toEqual({ ok: true, to: 'fixing', mode: 'commit-pending', journalReasonCode: 'park-escalated', journalDetail: 'commit-pending' });
   });
 
+  it('refuses a run at its own lower fix-round limit, with or without an escalation seat', () => {
+    const check = (fixRoundLimit: 1 | 2, extra: object = {}) => {
+      const rec = record({
+        parked: PARKED_FIX_NO_PROGRESS, parkCount: 1, round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'], fixRoundLimit,
+      });
+      return checkParkEscalation({
+        record: rec, state: 'parked', stopMode: null, expectedRevision: rec.revision, history: [], dirtyWorktree: DIRTY, ...extra,
+      });
+    };
+    expect(check(2)).toMatchObject({ ok: true, mode: 'commit-pending' });
+    expect(check(1)).toEqual({ ok: false, reason: 'round-limit-reached' });
+    expect(check(1, { escalationSeat: 'seat-b', reviewerModel: 'model-a' })).toEqual({ ok: false, reason: 'round-limit-reached' });
+  });
+
   it('checkParkEscalation forwards and validates the three new keys', () => {
     const rec = record({
       parked: PARKED_BLOCKER,

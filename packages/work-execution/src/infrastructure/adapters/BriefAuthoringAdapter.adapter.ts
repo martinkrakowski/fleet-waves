@@ -29,6 +29,7 @@ import type {
   BriefAuthorSessionUnavailable,
 } from '../../application/ports/out/BriefAuthoringPort.out-port.js';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import { BRIEF_PACKAGE_MAX_PROSE_BYTES } from '../../domain/value-objects/BriefPackage.vo.js';
 import { withFileLock } from './file-store.js';
 
 export interface BriefAuthoringAdapterOptions {
@@ -359,6 +360,24 @@ function classifySeatRun(run: SeatRun | null, maxAnswerBytes: number): BriefAuth
   return Buffer.byteLength(run.stdout, 'utf8') > maxAnswerBytes ? 'session-output-too-large' : null;
 }
 
+/** Opened once and read to one byte past the limit; `null` for anything but a regular file within it. */
+async function readBriefFile(briefPath: string): Promise<string | null> {
+  const handle = await fs.open(briefPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  try {
+    if (!(await handle.stat()).isFile()) {
+      return null;
+    }
+    const bytes = Buffer.alloc(BRIEF_PACKAGE_MAX_PROSE_BYTES + 1);
+    let length = 0;
+    for (let read = -1; read !== 0 && length < bytes.length; length += read) {
+      read = (await handle.read(bytes, length, bytes.length - length, null)).bytesRead;
+    }
+    return length > BRIEF_PACKAGE_MAX_PROSE_BYTES ? null : bytes.toString('utf8', 0, length);
+  } finally {
+    await handle.close();
+  }
+}
+
 export class BriefAuthoringAdapter implements BriefAuthoringPort {
   constructor(private readonly options?: BriefAuthoringAdapterOptions) {}
 
@@ -366,7 +385,14 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
     if (request.handWrittenBriefPath !== null) {
       let content: string;
       try {
-        content = await fs.readFile(request.handWrittenBriefPath, 'utf8');
+        const read = await readBriefFile(request.handWrittenBriefPath);
+        if (read === null) {
+          return {
+            outcome: 'unavailable',
+            reason: `Hand-written brief file must be a regular file of at most 64 KiB: ${request.handWrittenBriefPath}`,
+          };
+        }
+        content = read;
       } catch {
         return {
           outcome: 'unavailable',

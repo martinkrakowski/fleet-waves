@@ -3,7 +3,7 @@
  * on its own and the closest to the work order first: the brief's header line, the installation's setting, the
  * shipped default. The budget only advises; a developer raises or lowers it for one work order with a reason.
  */
-import { briefHeaderLines } from './brief-header.js';
+import { briefDirectiveLines } from './brief-header.js';
 import type { LaneRunTier } from './lane-run-records.js';
 import type { WorkOrderRisk } from './execution-records.js';
 
@@ -73,7 +73,7 @@ const SIZE_BUDGET_LINE = /^Size-budget:(?: files=([1-9]\d{0,2}))?(?: lines=([1-9
 export function readBriefSizeBudget(
   proseMarkdown: string,
 ): { readonly ok: true; readonly budget: BriefSizeBudget | undefined } | { readonly ok: false; readonly reason: string } {
-  const lines = briefHeaderLines(proseMarkdown).filter((line) => /^\s*size-budget\s*:/iu.test(line));
+  const lines = briefDirectiveLines(proseMarkdown, 'size', 'budget');
   if (lines.length === 0) {
     return { ok: true, budget: undefined };
   }
