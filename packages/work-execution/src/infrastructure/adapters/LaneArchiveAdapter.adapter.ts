@@ -19,6 +19,9 @@
  * object store instead of the diff, so a damaged diff could pass.) The worktree is read again at the end; a change
  * in between is a refusal.
  *
+ * With `restore` given, the same proof is run for what a resume does: the saved patch on HEAD (or HEAD alone) must give
+ * the worktree's own tree too, or the answer is a refusal.
+ *
  * Every command is an argv array run on the recorded host; no content, path or command output is reported, and no
  * saved content is read back to this process. Needs GNU coreutils and grep with `-P` on the host.
  */
@@ -31,6 +34,7 @@ import type {
   ArchiveLaneResult,
   LaneArchivePort,
   LaneArchiveRefusal,
+  LaneArchiveUsage,
 } from '../../application/ports/out/LaneArchivePort.out-port.js';
 import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { WorkspacePort } from '../../application/ports/out/WorkspacePort.out-port.js';
@@ -85,6 +89,32 @@ export class LaneArchiveAdapter implements LaneArchivePort {
     }
   }
 
+  async laneArchiveUsage(recordedHost: AttemptRunnerRecord): Promise<LaneArchiveUsage> {
+    const { archiveRoot } = this.options;
+    try {
+      const resolved = this.options.executorForRecordedHost(recordedHost);
+      if (!resolved.ok || !isAbsoluteNormalisedPath(archiveRoot)) {
+        return { outcome: 'unknown' };
+      }
+      const options = { timeoutMs: COMMAND_TIMEOUT_MS, maxBufferBytes: MAX_OUTPUT_BYTES };
+      const there = await resolved.executor.run(['test', '-e', archiveRoot], options);
+      if (there.exitCode === 1 && there.error === undefined) {
+        return { outcome: 'measured', archives: 0, bytes: 0 };
+      }
+      const listed = await resolved.executor.run(['find', archiveRoot, '-type', 'f', '-printf', '%s %f\\n'], options);
+      if (there.exitCode !== 0 || listed.exitCode !== 0 || listed.error !== undefined) {
+        return { outcome: 'unknown' };
+      }
+      const files = listed.stdout.split('\n').filter((line) => line !== '').map((line) => line.split(' ', 2));
+      const bytes = files.reduce((sum, [size]) => sum + Number(size), 0);
+      return Number.isSafeInteger(bytes)
+        ? { outcome: 'measured', archives: files.filter(([, name]) => name === META_FILE).length, bytes }
+        : { outcome: 'unknown' };
+    } catch {
+      return { outcome: 'unknown' };
+    }
+  }
+
   private checked(request: ArchiveLaneRequest): CommandExecutorPort {
     const paths = [this.options.archiveRoot, request.repositoryRoot, request.worktreeRoot, request.worktreePath];
     if (
@@ -95,6 +125,7 @@ export class LaneArchiveAdapter implements LaneArchivePort {
       !SAFE_ID.test(request.attemptId) ||
       !OBJECT_ID.test(request.expectedHead) ||
       (request.briefPath !== null && !isAbsoluteNormalisedPath(request.briefPath)) ||
+      (typeof request.restore?.patchPath === 'string' && !isAbsoluteNormalisedPath(request.restore.patchPath)) ||
       !Number.isFinite(Date.parse(request.nowIso))
     ) {
       throw refused('invalid-request');
@@ -137,6 +168,7 @@ class LaneArchiveRun {
     try {
       const treeId = await this.worktreeTree('index');
       await this.refuseNestedRepositories(base, treeId);
+      await this.proveRestore(treeId);
       const final = `${this.runDir}/${request.expectedHead.slice(0, 12)}-${treeId.slice(0, 12)}`;
       const existing = await this.existing(final, treeId);
       if (existing !== null) {
@@ -279,7 +311,7 @@ class LaneArchiveRun {
       'diff',
       this.scratchEnv('index'),
     );
-    await this.prove(base, treeId);
+    await this.prove('proof', base, `${staging}/${DIFF_FILE}`, treeId, 'not-reproducible');
     const files = [DIFF_FILE];
     const bundle = await this.bundle(staging, true);
     if (bundle !== null) {
@@ -311,9 +343,23 @@ class LaneArchiveRun {
     return secretShaped;
   }
 
-  private async prove(base: string, treeId: string): Promise<void> {
+  /** What a resume would rebuild from HEAD is the worktree's full state; nothing to prove when the caller does not say how. */
+  private async proveRestore(treeId: string): Promise<void> {
+    const { restore, expectedHead, worktreePath } = this.request;
+    if (restore === undefined) {
+      return;
+    }
+    if (restore.patchPath !== null) {
+      await this.prove('restore', expectedHead, restore.patchPath, treeId, 'restore-incomplete');
+    } else if (this.objectId(await this.git(worktreePath, ['rev-parse', '--verify', `${expectedHead}^{tree}`]), 'head-tree') !== treeId) {
+      throw refused('restore-incomplete');
+    }
+  }
+
+  /** `diff` applied to the tree of `base`, in an empty repository that holds that tree's files only, gives `treeId`. */
+  private async prove(name: string, base: string, diff: string, treeId: string, otherwise: LaneArchiveRefusal): Promise<void> {
     const { worktreePath } = this.request;
-    const proof = `${this.work}/proof`;
+    const proof = `${this.work}/${name}`;
     const format = base.length === 64 ? 'sha256' : 'sha1';
     await this.ok(this.gitArgv(this.work, ['init', '-q', '--bare', `--object-format=${format}`, proof], []), 'proof-init');
     const objects = await this.gitOk(worktreePath, ['rev-list', '--objects', '--no-object-names', `${base}^{tree}`], 'proof-list');
@@ -322,17 +368,17 @@ class LaneArchiveRun {
     await this.gitOk(worktreePath, ['pack-objects', '-q', `${proof}/objects/pack/pack`], 'proof-pack', this.objectsEnv(`${proof}/objects`), objects);
     const baseTree = this.objectId(await this.git(worktreePath, ['rev-parse', '--verify', `${base}^{tree}`]), 'base-tree');
     await this.gitOk(proof, ['read-tree', baseTree], 'proof-read-tree');
-    const size = await this.run(['test', '-s', `${this.staging}/${DIFF_FILE}`]);
+    const size = await this.run(['test', '-s', diff]);
     if (size.exitCode === 0) {
-      const applied = await this.git(proof, ['apply', '--cached', '--whitespace=nowarn', `${this.staging}/${DIFF_FILE}`]);
+      const applied = await this.git(proof, ['apply', '--cached', '--whitespace=nowarn', diff]);
       if (applied.exitCode !== 0) {
-        throw refused('not-reproducible');
+        throw refused(otherwise);
       }
     } else if (size.exitCode !== 1) {
       throw unknown('diff-size');
     }
     if (this.objectId(await this.git(proof, ['write-tree']), 'proof-write-tree') !== treeId) {
-      throw refused('not-reproducible');
+      throw refused(otherwise);
     }
   }
 

@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ReleaseParkedWorktreesUseCase } from '@fleet/work-execution';
+import { LaneArchiveAdapter, ReleaseParkedWorktreesUseCase } from '@fleet/work-execution';
 import { createFleetCliRuntime } from '../composition.js';
 import { WORKTREE_RELEASE_CALL_TIMEOUT_MS } from './worktree-release.js';
 
@@ -22,5 +22,32 @@ describe('composition builds the parked-worktree release', () => {
     } finally {
       await fs.rm(stateDir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+
+  it('wires the lane archive into the release, the reap and the size read only when the policy names its folder', async () => {
+    const wired = (archive: Record<string, unknown> | undefined) => {
+      const installation = {
+        schemaVersion: 2,
+        hosts: {
+          one: { transport: 'local', worktreeRoot: '/srv/trees', roles: ['lane-runner'], runner: { kind: 'opencode', port: 4166 } },
+          sealed: { transport: 'local', worktreeRoot: '/srv/sealed', roles: ['lane-runner'], runner: { kind: 'agy' } },
+        },
+        tools: [], seats: [],
+        policy: { conductor: { enabled: true, reaper: { enabled: true, ...(archive === undefined ? {} : { archive }) } } },
+      };
+      const { conductor } = createFleetCliRuntime({ installation } as never);
+      const depsOf = (useCase: unknown) => (useCase as { deps: Record<string, unknown> }).deps;
+      return { release: depsOf(conductor.releaseParkedWorktrees), reap: depsOf(conductor.reapLaneWorktrees), usage: conductor.laneArchiveUsage };
+    };
+    const off = wired(undefined);
+    expect([off.release['laneArchive'], off.release['savedEdits'], off.reap['laneArchive'], off.usage]).toEqual([undefined, undefined, undefined, undefined]);
+    const root = path.join(os.tmpdir(), 'fleet-cli-no-such-lane-archive');
+    const on = wired({ lanes: root });
+    expect(on.release['laneArchive']).toBeInstanceOf(LaneArchiveAdapter);
+    expect(on.reap['laneArchive']).toBe(on.release['laneArchive']);
+    expect(typeof (on.release['savedEdits'] as { revertSavedPatch?: unknown }).revertSavedPatch).toBe('function');
+    // Reading the size creates nothing; the sealed host is never asked.
+    expect(await on.usage?.()).toEqual([{ outcome: 'measured', archives: 0, bytes: 0 }]);
+    await expect(fs.stat(root)).rejects.toThrow();
   });
 });

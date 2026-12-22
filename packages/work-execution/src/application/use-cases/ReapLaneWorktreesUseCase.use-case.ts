@@ -53,6 +53,7 @@ import type { AttemptArtifactPort, VerifyArtifactManifestRequest } from '../port
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
+import type { LaneArchivePort } from '../ports/out/LaneArchivePort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
@@ -110,6 +111,8 @@ export interface ReapLaneWorktreesDependencies {
    * rule is off and such a run keeps being refused `unpublished-work-recent`.
    */
   readonly graceReap?: GraceReapConfig;
+  /** Present: a stopped run's full state is archived and proven before its worktree is removed; absent: as without one. */
+  readonly laneArchive?: LaneArchivePort;
   /** The open-PR check the grace reap requires: absent refuses the grace reap `not-configured`. */
   readonly forgeRead?: Pick<ForgeReadPort, 'listOpenPullRequestHeads'>;
   /** C2': the deadline of one outbound store/journal/workspace call. Default 15 s. */
@@ -1561,11 +1564,56 @@ async function reapCandidateWorktree(params: ReapCandidateWorktreeParams): Promi
     }
     return;
   }
+  const laneNote = await archiveStoppedLane(params, ready.head);
+  if (laneNote === null) {
+    return;
+  }
   const manifest = await resolveRemovalManifest(params, coords, priorEntries, ready.head, archiveNote);
   if (manifest === null) {
     return;
   }
-  await removeWorktreeAndRecord(params, workspace, ready, manifest, archiveNote, savedPatchPath);
+  await removeWorktreeAndRecord(params, workspace, ready, manifest, archiveNote + laneNote, savedPatchPath);
+}
+
+/**
+ * With a lane archive configured, save and prove a stopped run's full state; the worktree may go only then. Returns
+ * the journal note, '' when there is nothing to do (no archive, or a merged run), or null when a refusal was reported.
+ * `removeWorktree` re-reads the head, status and activity, so what it removes is what was archived.
+ */
+async function archiveStoppedLane(params: ReapCandidateWorktreeParams, head: string): Promise<string | null> {
+  const { deps, run, latestAttempt, clone, recordedHost, nowIso, refused } = params;
+  if (deps.laneArchive === undefined || params.isMerged) {
+    return '';
+  }
+  const briefPath = latestAttempt.briefPackagePath;
+  let raw: unknown;
+  try {
+    raw = await withBudget(
+      deps.laneArchive.archiveLane({
+        runId: run.runId,
+        workOrderId: run.workOrderId,
+        attemptId: latestAttempt.id,
+        parkedReason: null,
+        repositoryRoot: clone.path,
+        worktreeRoot: clone.worktreeRoot,
+        worktreePath: latestAttempt.worktreePath,
+        expectedHead: head,
+        briefPath: briefPath?.startsWith('/') === true ? briefPath : null,
+        nowIso,
+        recordedHost,
+      }),
+      deps.storeCallTimeoutMs ?? DEFAULT_BUNDLE_CALL_TIMEOUT_MS,
+    );
+  } catch {
+    refused.push({ runId: run.runId, reason: 'lane-archive-unknown' });
+    return null;
+  }
+  const outcome = readOutcomeOf(raw);
+  if (outcome === 'archived') {
+    return '; lane archived';
+  }
+  refused.push({ runId: run.runId, reason: outcome === 'refused' ? 'lane-archive-refused' : 'lane-archive-unknown' });
+  return null;
 }
 
 /** The four ports a dirty merged worktree needs, each present. */

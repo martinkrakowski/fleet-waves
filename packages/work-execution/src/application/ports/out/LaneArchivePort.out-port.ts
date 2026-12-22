@@ -10,7 +10,14 @@ import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
  */
 export interface LaneArchivePort {
   archiveLane(request: ArchiveLaneRequest): Promise<ArchiveLaneResult>;
+  /** What the archives of one host hold today. Read-only; nothing here deletes an archive. */
+  laneArchiveUsage?(recordedHost: AttemptRunnerRecord): Promise<LaneArchiveUsage>;
 }
+
+export type LaneArchiveUsage =
+  /** `bytes` counts every stored file, a leftover of an interrupted archive included. */
+  | { readonly outcome: 'measured'; readonly archives: number; readonly bytes: number }
+  | { readonly outcome: 'unknown' };
 
 export interface ArchiveLaneRequest {
   readonly runId: string;
@@ -26,6 +33,11 @@ export interface ArchiveLaneRequest {
   readonly expectedHead: string;
   /** The frozen brief inside the worktree; null when the attempt records none. */
   readonly briefPath: string | null;
+  /**
+   * How a resume would rebuild the worktree from HEAD: the saved patch it applies, or null for HEAD alone. When it is
+   * given, `archived` also means that this gives exactly the archived state, so nothing is lost on a resume.
+   */
+  readonly restore?: { readonly patchPath: string | null };
   readonly nowIso: string;
   /** The archive is written on this host and never leaves it. */
   readonly recordedHost: AttemptRunnerRecord;
@@ -49,6 +61,8 @@ export type LaneArchiveRefusal =
   | 'worktree-changed'
   /** Applying the diff to the base did not give the worktree's tree. */
   | 'not-reproducible'
+  /** What a resume would rebuild is not the worktree's full state, for example an ignored file added by force. */
+  | 'restore-incomplete'
   /** An archive of this state exists and its files no longer match their digests; it is left as it is. */
   | 'existing-archive-damaged';
 
