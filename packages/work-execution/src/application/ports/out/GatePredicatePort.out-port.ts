@@ -174,7 +174,10 @@ export interface GateJobRecord {
 export type EvaluateGatePredicatesResult =
   | { readonly outcome: 'evaluated'; readonly results: readonly GatePredicateResult[] }
   | { readonly outcome: 'unavailable'; readonly reason: string }
-  /** Only for a request carrying `jobKey`: at least one detached job is still running. Nothing is decided yet. */
+  /**
+   * Only for a request carrying `jobKey`: a detached job is still running, or, with an empty list, another
+   * evaluation holds this gate. Nothing is decided yet.
+   */
   | { readonly outcome: 'pending'; readonly jobs: readonly GateJobRecord[] };
 
 export interface GatePredicatePort {
