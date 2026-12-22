@@ -35,7 +35,7 @@ import {
 import { buildLaneRunStepKey, head12Of } from '../../../domain/lane-run-keys.js';
 import { readBoundedDenseArray, readDataProperty } from '../../../domain/plain-record-reads.js';
 import { attemptStartHead, isStoppedWithReceipt } from '../../../domain/stopped-attempt.js';
-import { DEFAULT_CI_FIX_ROUNDS, LANE_RUN_MAX_ROUND, type LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { DEFAULT_CI_FIX_ROUNDS, LANE_RUN_MAX_ROUND, laneRunFixRoundLimitOf, type LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type {
   LaneRunAttemptFact,
   LaneRunFacts,
@@ -582,7 +582,7 @@ function ciFixFactsOf(
   state: LaneRunStateValue,
   entries: readonly LaneRunJournalEntryRecord[],
 ): { readonly ciFixRound?: true } {
-  return state === 'fixing' && laneRunCiFixRoundsUsed(entries, record.runId) > 0 ? { ciFixRound: true } : {};
+  return state === 'fixing' && laneRunCiFixRoundsUsed(entries, record.runId, laneRunFixRoundLimitOf(record)) > 0 ? { ciFixRound: true } : {};
 }
 
 /**
@@ -602,14 +602,15 @@ async function ciFixAvailableOf(
 ): Promise<{ readonly ciFixAvailable?: true }> {
   const port = ctx.deps.ciFailureDetails;
   const budget = ctx.deps.ciFixRounds ?? DEFAULT_CI_FIX_ROUNDS;
+  const limit = laneRunFixRoundLimitOf(record);
   if (
     port === undefined ||
     state !== 'watching-ci' ||
     ci !== 'failed' ||
     headSha === null ||
-    record.round < LANE_RUN_MAX_ROUND ||
+    record.round < limit ||
     !Number.isSafeInteger(budget) ||
-    laneRunCiFixRoundsUsed(entries, record.runId) >= budget ||
+    laneRunCiFixRoundsUsed(entries, record.runId, limit) >= budget ||
     laneRunCiFailureRecorded(entries, record.runId, record.round, head12)
   ) {
     return {};

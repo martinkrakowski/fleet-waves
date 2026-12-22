@@ -1336,13 +1336,14 @@ export function laneRunCiFailureRecorded(
 }
 
 /**
- * CB41: how many CI-fix rounds the run has used: the distinct `ci` keys at the last round (round 2 or above)
- * whose final result is `ci-failed`. A CI failure with a review round left is keyed below round 2 and never
- * counts. Bounded by the journal read; a malformed run id reads 0.
+ * CB41: how many CI-fix rounds the run has used: the distinct `ci` keys at the run's last review round
+ * (`limit`) or above whose final result is `ci-failed`. A CI failure with a review round left is keyed below it
+ * and never counts. Bounded by the journal read; a malformed run id reads 0.
  */
 export function laneRunCiFixRoundsUsed(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
+  limit: number = LANE_RUN_MAX_ROUND,
 ): number {
   if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
     return 0;
@@ -1355,7 +1356,7 @@ export function laneRunCiFixRoundsUsed(
     const parsed = parseLaneRunKey(entry.key);
     if (
       parsed !== null && parsed.kind === 'step' && parsed.runId === runId && parsed.step === 'ci' &&
-      entry.reasonCode === 'ci-failed' && parsed.round >= LANE_RUN_MAX_ROUND
+      entry.reasonCode === 'ci-failed' && parsed.round >= limit
     ) {
       keys.add(entry.key);
     }

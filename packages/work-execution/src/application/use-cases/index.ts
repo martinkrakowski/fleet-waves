@@ -88,6 +88,7 @@ export * from "./ReapOrphanReservationsUseCase.use-case.js";
 export * from "./ReapOrphanSessionsUseCase.use-case.js";
 export * from "./ReapOrphanWorktreesUseCase.use-case.js";
 export * from "./ReapZombiesUseCase.use-case.js";
+export * from "./RecommendUnitSizeUseCase.use-case.js";
 export * from "./ReconcileAttemptUseCase.use-case.js";
 export * from "./ReconcileOrphanPullRequestsUseCase.use-case.js";
 export * from "./record-attempt-usage.js";

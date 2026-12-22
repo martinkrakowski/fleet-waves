@@ -103,11 +103,17 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     // CB41: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.ciFixRounds === 1 ? {} : { ciFixRounds: policy.ciFixRounds }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
+    ...(policy.reviewFixRounds.tier1 === 2 && policy.reviewFixRounds.tier2 === 2
+      ? {}
+      : { reviewFixRounds: { tier1: policy.reviewFixRounds.tier1, tier2: policy.reviewFixRounds.tier2 } }),
+    // Hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.maxSeatParks === 3 ? {} : { maxSeatParks: policy.maxSeatParks }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.waitAttentionHours === 24 ? {} : { waitAttentionHours: policy.waitAttentionHours }),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.gateSequence ? { gateSequence: true } : {}),
+    // Hashed only when it is on, so existing installations keep their revision.
+    ...(policy.detachedReviews ? { detachedReviews: true } : {}),
     // C2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.workOrders.approvedTtlMinutes === 120 ? {} : { workOrders: { approvedTtlMinutes: policy.workOrders.approvedTtlMinutes } }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
