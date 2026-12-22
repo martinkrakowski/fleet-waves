@@ -537,9 +537,18 @@ function assertExpectedRevision(
   }
 }
 
-/** Drop the retired sessions past retention from an in-memory store. */
-function pruneInMemory(records: Map<string, StoredOrchestratorSession>, nowIso: string): void {
-  const kept = new Set(retainOrchestratorSessions([...records.values()], nowIso));
+/** The ids an adoption writes: the session it answers with and every one it retires. */
+function idsWrittenBy(decision: Extract<AdoptionDecision, { ok: true }>): ReadonlySet<string> {
+  return new Set(decision.updates.map((update) => update.stored.session.orchestratorId));
+}
+
+/** Drop the retired sessions past retention from an in-memory store, never one of the ids just written. */
+function pruneInMemory(
+  records: Map<string, StoredOrchestratorSession>,
+  nowIso: string,
+  written: ReadonlySet<string>,
+): void {
+  const kept = new Set(retainOrchestratorSessions([...records.values()], nowIso, written));
   for (const [orchestratorId, stored] of records) {
     if (!kept.has(stored)) {
       records.delete(orchestratorId);
@@ -547,13 +556,14 @@ function pruneInMemory(records: Map<string, StoredOrchestratorSession>, nowIso: 
   }
 }
 
-/** Write the retained rows, sorted by id, as one atomic replacement of the file. */
+/** Write the retained rows, the ids being written always among them, sorted by id, as one atomic replacement of the file. */
 async function writeRetained(
   target: string,
   records: ReadonlyMap<string, StoredOrchestratorSession>,
   nowIso: string,
+  written: ReadonlySet<string>,
 ): Promise<void> {
-  const list = retainOrchestratorSessions([...records.values()], nowIso)
+  const list = retainOrchestratorSessions([...records.values()], nowIso, written)
     .slice()
     .sort((left, right) =>
       left.session.orchestratorId.localeCompare(right.session.orchestratorId),
@@ -683,7 +693,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         session: validated,
       };
       this.inMemorySessions.set(validated.orchestratorId, stored);
-      pruneInMemory(this.inMemorySessions, nowIso);
+      pruneInMemory(this.inMemorySessions, nowIso, new Set([validated.orchestratorId]));
       this.signal({
         kind: signalKindFor(existing?.session, validated),
         id: validated.orchestratorId,
@@ -730,7 +740,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
         session: validated,
       };
       records.set(validated.orchestratorId, next);
-      await writeRetained(target, records, nowIso);
+      await writeRetained(target, records, nowIso, new Set([validated.orchestratorId]));
       try {
         const stat = await fs.stat(target);
         written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
@@ -793,7 +803,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
       return { outcome: 'refused', reason: decision.reason };
     }
     applyAdoption(this.inMemorySessions, decision);
-    pruneInMemory(this.inMemorySessions, nowIso);
+    pruneInMemory(this.inMemorySessions, nowIso, idsWrittenBy(decision));
     for (const signalOf of decision.signals) {
       this.signal({
         kind: signalKindFor(signalOf.before, signalOf.after),
@@ -827,7 +837,7 @@ export class OrchestratorSessionRepositoryAdapter implements OrchestratorSession
           return decision;
         }
         applyAdoption(records, decision);
-        await writeRetained(target, records, nowIso);
+        await writeRetained(target, records, nowIso, idsWrittenBy(decision));
         try {
           const stat = await fs.stat(target);
           written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };

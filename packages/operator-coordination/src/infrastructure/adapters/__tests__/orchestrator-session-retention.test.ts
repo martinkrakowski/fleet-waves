@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { HeartbeatOrchestratorSessionUseCase } from '../../../application/use-cases/HeartbeatOrchestratorSessionUseCase.use-case.js';
+import { RetireOrchestratorSessionUseCase } from '../../../application/use-cases/RetireOrchestratorSessionUseCase.use-case.js';
 import { RegisterOrchestratorSessionUseCase } from '../../../application/use-cases/RegisterOrchestratorSessionUseCase.use-case.js';
 import {
   ORCHESTRATOR_SESSION_RETAINED_NEWEST,
@@ -105,7 +106,7 @@ async function storeOf(kind: 'file' | 'memory', records: readonly OrchestratorSe
 }
 
 function kept(records: readonly OrchestratorSessionRecord[], nowIso = NOW): string[] {
-  return retainOrchestratorSessions(records.map((session) => ({ session })), nowIso).map(
+  return retainOrchestratorSessions(records.map((session) => ({ session })), nowIso, new Set()).map(
     (entry) => entry.session.orchestratorId,
   );
 }
@@ -126,6 +127,11 @@ describe('which sessions are kept', () => {
   it('keeps an old id whose lease ended inside the window', () => {
     const longLived = sessionAt(OLD_MS, { leaseUntilIso: new Date(NOW_MS - WINDOW_MS).toISOString() });
     expect(kept([longLived, ...recentRetired()])).toContain(OLD_ID);
+  });
+
+  it('keeps an old session that polled its mailbox inside the window, after its lease ended', () => {
+    const polled = sessionAt(OLD_MS, { lastPolledRequestsAtIso: new Date(NOW_MS - DAY_MS).toISOString() });
+    expect(kept([polled, ...recentRetired()])).toContain(OLD_ID);
   });
 
   it('keeps an old session whose id does not prove its age', () => {
@@ -164,6 +170,18 @@ describe.each(['file', 'memory'] as const)('a write to the %s store', (kind) => 
     const adapter = await seeded();
     await adapter.save(sessionAt(NOW_MS, { status: 'active' }), 0);
     expect(await adapter.get(OLD_ID)).toBeNull();
+  });
+
+  it('keeps a long-lapsed session in the write that retires it, by adoption and by its own retire', async () => {
+    const lapsed = sessionAt(OLD_MS, { status: 'active' });
+    const adopting = await storeOf(kind, [lapsed, ...recentRetired()]);
+    expect(await adopting.registerOrAdoptSession(registration(idAt(NOW_MS)), NOW)).toMatchObject({ outcome: 'registered' });
+    expect((await adopting.get(OLD_ID))?.session.status).toBe('retired');
+
+    const retiring = await storeOf(kind, [lapsed, ...recentRetired()]);
+    const retire = new RetireOrchestratorSessionUseCase({ sessionRepo: retiring, clock: { nowIso: () => NOW } });
+    expect(await retire.retireOrchestratorSession({ orchestratorId: OLD_ID }, TOKEN)).toMatchObject({ outcome: 'retired' });
+    expect((await retiring.get(OLD_ID))?.session.status).toBe('retired');
   });
 
   it('never lets a dropped id become a session again', async () => {

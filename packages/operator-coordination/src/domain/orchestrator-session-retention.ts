@@ -13,7 +13,7 @@
 
 import type { OrchestratorSessionRecord } from './orchestrator-session-records.js';
 
-/** A retired session stays for this many days after its lease ended. */
+/** A retired session stays for this many days after the latest time its record carries. */
 export const ORCHESTRATOR_SESSION_RETENTION_DAYS = 3;
 /** The newest retired sessions always kept, however old they are. */
 export const ORCHESTRATOR_SESSION_RETAINED_NEWEST = 200;
@@ -41,27 +41,43 @@ export function isOrchestratorIdPastRetention(orchestratorId: string, nowIso: st
 }
 
 /**
+ * The latest time a retired session is known to have existed. The record has
+ * no time of retirement, and an older build refuses a file with a field it
+ * does not know, so none is added. A session retired after its lease lapsed
+ * keeps the old lease end; a later mailbox poll counts too.
+ */
+function lastKnownMs(session: OrchestratorSessionRecord): number {
+  const leaseEndMs = Date.parse(session.leaseUntilIso);
+  return session.lastPolledRequestsAtIso === null
+    ? leaseEndMs
+    : Math.max(leaseEndMs, Date.parse(session.lastPolledRequestsAtIso));
+}
+
+/**
  * The entries to keep, in their given order: every session that is not
- * retired, every retired one whose lease ended inside the window or whose id
- * is not provably past it, and the newest retired ones. An unreadable
- * `nowIso` keeps everything.
+ * retired, every one whose id is in `written` (this write saves it, and may be
+ * what retires it), every retired one last known inside the window or whose id
+ * is not provably past it, and the newest retired ones. An unreadable `nowIso`
+ * keeps everything.
  */
 export function retainOrchestratorSessions<T extends { readonly session: OrchestratorSessionRecord }>(
   entries: readonly T[],
   nowIso: string,
+  written: ReadonlySet<string>,
 ): readonly T[] {
   const cutoffMs = Date.parse(nowIso) - RETENTION_MS;
   const newest = new Set(
     entries
       .filter((entry) => entry.session.status === 'retired')
-      .sort((left, right) => Date.parse(right.session.leaseUntilIso) - Date.parse(left.session.leaseUntilIso))
+      .sort((left, right) => lastKnownMs(right.session) - lastKnownMs(left.session))
       .slice(0, ORCHESTRATOR_SESSION_RETAINED_NEWEST),
   );
   return entries.filter(
     (entry) =>
       entry.session.status !== 'retired' ||
+      written.has(entry.session.orchestratorId) ||
       newest.has(entry) ||
-      !(Date.parse(entry.session.leaseUntilIso) < cutoffMs) ||
+      !(lastKnownMs(entry.session) < cutoffMs) ||
       !isOrchestratorIdPastRetention(entry.session.orchestratorId, nowIso),
   );
 }
