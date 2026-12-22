@@ -474,6 +474,13 @@ describe('ShadowPullClient', () => {
       }
     });
 
+    it('an age that is negative or not a finite number refuses admission', async () => {
+      for (const age of ['-1', '-0.5', '1e999', '-1e999', 'null', '"10"']) {
+        const body = `{"operationId":"operation-1","code":"OK","result":[{"runnerId":"runner-1","ageMs":${age}}]}`;
+        await expect(client(async () => new Response(body)).check(REQUEST), age).resolves.toEqual({ outcome: 'refused', reasonCode: 'unavailable' });
+      }
+    });
+
     it('runner with unfinished shadow job refuses admission', async () => {
       const hasUnfinishedJob = vi.fn(async () => true);
       await expect(client(listing(10), { hasUnfinishedJob }).check(REQUEST)).resolves.toEqual({ outcome: 'refused', reasonCode: 'runner-busy' });
