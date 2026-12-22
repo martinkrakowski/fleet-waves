@@ -154,7 +154,11 @@ export interface InvariantSnapshot {
   readonly haltMarker: InvariantProbe<{
     readonly state: "clear" | "halted" | "unreadable";
   }>;
-  readonly journalIntegrity: InvariantProbe<{ readonly corruptCount: number }>;
+  readonly journalIntegrity: InvariantProbe<{
+    readonly corruptCount: number;
+    /** The run journal's fence-mark file: its size and the most it may hold, in bytes. */
+    readonly fenceMarks?: { readonly usedBytes: number; readonly maxBytes: number };
+  }>;
   /**
    * INV10: the runs in an active state (running, gating, collecting, fixing) with whether each records a
    * worktree and host, and the existence probe's answer for a recorded one. Run ids and codes only.
@@ -516,11 +520,29 @@ function inv8(p: unknown): Outcome {
   };
 }
 
+/** INV9 fails from this fill of the fence-mark file on: at the limit no new run can be journaled. */
+const FENCE_MARKS_WARN_PERCENT = 75;
+
 function inv9(p: unknown): Outcome {
   if (!isRec(p)) return MALFORMED;
   const n = own(p, "corruptCount");
   if (!isNonNegInt(n)) return MALFORMED;
-  return { verdict: n > 0 ? "fail" : "ok", evidence: [`corrupt=${n}`] };
+  const marks = own(p, "fenceMarks");
+  if (marks === undefined) return { verdict: n > 0 ? "fail" : "ok", evidence: [`corrupt=${n}`] };
+  if (!isRec(marks)) return MALFORMED;
+  const used = own(marks, "usedBytes");
+  const max = own(marks, "maxBytes");
+  if (!isNonNegInt(used) || !isNonNegInt(max) || max === 0) return MALFORMED;
+  const percent = Math.floor((used * 100) / max);
+  const nearLimit = percent >= FENCE_MARKS_WARN_PERCENT;
+  return {
+    verdict: n > 0 || nearLimit ? "fail" : "ok",
+    evidence: [
+      `corrupt=${n}`,
+      ...(nearLimit ? ["check=fence-marks-near-limit"] : []),
+      `fenceMarksPercent=${percent}`,
+    ],
+  };
 }
 
 function inv10(p: unknown, t: Thresholds, nowIso: string): Outcome {
