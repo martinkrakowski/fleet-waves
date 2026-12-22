@@ -346,6 +346,10 @@ async function snapshot(dir: string): Promise<Record<string, string>> {
     if (name.startsWith('worktree-gc-state.json')) {
       continue;
     }
+    // Held while an export hangs past the end of the pass; it says who sends telemetry, not what a run did.
+    if (name === 'telemetry-dispositions.json.sender') {
+      continue;
+    }
     const full = join(dir, name);
     const stat = await fs.lstat(full);
     if (stat.isFile()) {
@@ -529,6 +533,7 @@ const ISOLATION_FAULTS: readonly IsolationFault[] = [
       const realDispositions = new TelemetryDispositionAdapter({ stateDir: dir });
       const faultedDispositions = {
         ...realDispositions,
+        exclusiveSender: <T>(send: () => Promise<T>) => realDispositions.exclusiveSender(send),
         read: () => realDispositions.read(),
         write: () =>
           new Promise<TelemetryDispositionWriteResult>((_resolve, reject) => {
@@ -537,6 +542,18 @@ const ISOLATION_FAULTS: readonly IsolationFault[] = [
       };
       const useCase = buildRealExportTelemetry(dir, { dispositions: faultedDispositions });
       return faultedRuntime(base, useCase);
+    },
+  },
+  {
+    name: 'a sender lock held by another sender',
+    setup: async (dir) => {
+      const lockPath = join(dir, 'telemetry-dispositions.json.sender');
+      await fs.writeFile(lockPath, `${process.pid}-other-sender-${Date.now()}`, 'utf8');
+      return () => fs.rm(lockPath, { force: true });
+    },
+    runtime: (base, dir) => {
+      const dispositions = new TelemetryDispositionAdapter({ stateDir: dir });
+      return faultedRuntime(base, buildRealExportTelemetry(dir, { dispositions }));
     },
   },
   {

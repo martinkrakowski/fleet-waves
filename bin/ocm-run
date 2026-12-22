@@ -20,7 +20,14 @@
 #      opencode disowned in its own process session, polls /api/session/active until
 #      that id is listed or OCM_START_MAX seconds (default 60) pass, prints
 #      "session started: <id> (detached)" and exits 0; a budget overrun aborts the
-#      session and exits 1. A signal between the create and the launch aborts the
+#      session and exits 1. A structured provider error event of THIS session in the detached
+#      log (a line beginning {"type":"error" that names the session id) before the session
+#      is listed ends the wait at once: the launcher cleans up, reads the status once more and,
+#      only when two status reads, 3 s apart and the second after the client has ended, both
+#      succeed and neither lists the session, prints the single line "start-refused: <code>"
+#      (provider-billing, provider-auth or rate-limit) and exits 76; a session that is listed in
+#      either read is reported as started (exit 0); an unreadable status is exit 1 with no such
+#      line. A caller's own -s id never gives 76: nothing aborts it, so its state is not known. A signal between the create and the launch aborts the
 #      created id in the trap; after the launch a signal leaves the lane running.
 #      On a v1 server --detach stays as above: it only disables the abort-on-signal
 #      trap and still waits for the lane to end.
@@ -43,12 +50,14 @@
 #      OPENCODE_AUTH_FILE, default ~/.config/opencode/server-auth.env) for v2 basic auth.
 # Server calls used:
 #   v2 (opencode 2.x): GET /api/info (probe), GET /api/session/active, GET /api/session/<id>,
+#                      GET /api/session/<id>/message (--usage),
 #                      POST /api/session/<id>/interrupt, POST /api/session (--dir; --detach
 #                      local --dir too).
 #   v1 (opencode 1.18): GET /session/status?directory=…, POST /session/<id>/abort?directory=….
 # Exit: the run's own status; 1 the tunnel, the server or its session status could not be used or
 # read, opencode is not on PATH, or a session still runs after --abort; 2 usage;
 # 3 (--status) a session is running; 75 refused, or --wait gave up while a session still runs;
+# 76 (--detach) the provider refused the start (one line "start-refused: <code>" on stdout);
 # 129/130/143 when stopped by HUP/INT/TERM.
 
 set -u
@@ -58,7 +67,7 @@ for arg do
     --help | -h)
       cat <<'EOF'
 Usage: ocm-run [--status|--wait|--abort|--check|--detach] --dir <path> [--agent <agent>] [-m <model>] [--variant <variant>] [--format json] ["<prompt>"]
-       ocm-run --usage <session-id>   (v2 servers: prints GET /api/session/<id> and, when readable, /api/session/<id>/message, one JSON line each)
+       ocm-run --usage <session-id> [--all-messages]   (v2 servers: prints GET /api/session/<id> and, when readable, /api/session/<id>/message, one JSON line each; that is the server's newest page only. With --all-messages the later lines are every page of assistant messages, newest first, and the last line is an empty page exactly when all were read)
 EOF
       exit 0
       ;;
@@ -171,6 +180,7 @@ has_model=0
 has_session=0
 prev=''
 usage_id=''
+all_messages=0
 for arg do
   shift
   if [ "$prev" = --usage ]; then
@@ -186,6 +196,11 @@ for arg do
         --usage=*) usage_id=${arg#--usage=}; prev='' ;;
         *) prev=--usage ;;
       esac
+      continue
+      ;;
+    --all-messages)
+      all_messages=1
+      prev=''
       continue
       ;;
     --attach | --attach=* | --server | --server=*)
@@ -234,6 +249,10 @@ for arg do
   set -- "$@" "$arg"
 done
 
+if [ "$all_messages" = 1 ] && [ "$mode" != usage ]; then
+  echo "ocm-run: --all-messages goes with --usage only" >&2
+  exit 2
+fi
 if [ "$mode" = usage ]; then
   # The id goes into a URL path: a session id and nothing else (M3's lesson for --usage).
   case "$usage_id" in
@@ -544,17 +563,38 @@ if [ "$mode" = usage ]; then
   # container, in opencode v2's session_v2 table), so they are read through the same
   # dial and auth as a dispatch, never from a database path on some host.
   [ "$api" = v2 ] || { echo "ocm-run: --usage needs a v2 server; $url answered v1" >&2; exit 3; }
+  # The answers pass through one temp file, removed on every way out. A signal is sent again once the
+  # file is gone, so the caller still sees this process ended by that signal, not an exit status.
+  uf=''
+  ocm_usage_clean() { [ -z "$uf" ] || rm -f "$uf"; }
+  ocm_usage_stop() { # $1: signal name
+    ocm_usage_clean
+    trap - EXIT "$1"
+    kill -s "$1" "$$"
+  }
+  trap ocm_usage_clean EXIT
+  for ocm_usig in HUP INT PIPE TERM; do trap "ocm_usage_stop $ocm_usig" "$ocm_usig"; done
   # Exit 1 is reserved for "no such session"; every other failure of this mode is 3.
   uf=$(mktemp "${TMPDIR:-/tmp}/ocm-run.XXXXXX") || { echo "ocm-run: --usage could not create a temp file under ${TMPDIR:-/tmp}" >&2; exit 3; }
   ocm_ucode=000
   ocm_usage_fetch() { # $1: path under /api/session/<id>; the body lands in $uf; 0 on a 200 JSON answer
     ocm_umeta=$(ocm_curl -s -m 8 -o "$uf" -w '%{http_code}:%{content_type}' "$url/api/session/$usage_id$1") || { ocm_ucode=000; return 1; }
+    ocm_usage_ok
+  }
+  # The same for one page, in $2 seconds and at most $3 bytes. head stops the write at one byte over
+  # the bound whatever length the server declares; a transfer that did not end by itself is ":cut".
+  ocm_usage_page() {
+    ocm_umeta=$({ { ocm_curl -s -m "$2" -w '%{stderr}%{http_code}:%{content_type}' "$url/api/session/$usage_id$1" || printf ':cut' >&2; } | head -c "$(($3 + 1))" > "$uf"; } 2>&1)
+    case "$ocm_umeta" in *:cut) ocm_ucode=000; return 1 ;; esac
+    [ "$(wc -c < "$uf")" -le "$3" ] || { ocm_ucode=000; return 1; }
+    ocm_usage_ok
+  }
+  ocm_usage_ok() { # reads $ocm_umeta
     ocm_ucode=${ocm_umeta%%:*}
     ocm_uct=$(printf '%s' "${ocm_umeta#*:}" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
     case "$ocm_ucode:$ocm_uct" in 200:application/json*) return 0 ;; *) return 1 ;; esac
   }
   if ! ocm_usage_fetch ""; then
-    rm -f "$uf"
     if [ "$ocm_ucode" = 404 ]; then
       echo "ocm-run: no session $usage_id on the server (HTTP 404)" >&2
       exit 1
@@ -565,11 +605,49 @@ if [ "$mode" = usage ]; then
   # One JSON document per line: a JSON string never holds a raw newline, so dropping them is lossless.
   tr -d '\n\r' < "$uf"
   echo
-  if ocm_usage_fetch "/message"; then
+  if [ "$all_messages" = 0 ]; then
+    if ocm_usage_fetch "/message"; then
+      tr -d '\n\r' < "$uf"
+      echo
+    fi
+    exit 0
+  fi
+  # The server's paging contract (opencode 2.x): limit is 1 to 200 (default 50); order goes on the
+  # first page only (a cursor carries it, and the two together are a 400); type goes on every page;
+  # the answer ends with "cursor":{"previous":…,"next":…}, and next is set even on the last page
+  # with messages, so only an empty page means the end. That empty page is printed as the marker.
+  # Bounds: 12 pages, 32 MiB and 6 s in all, inside the callers' 20 s. Whatever stops the walk
+  # early leaves the marker out; the session line is already printed, so the exit stays 0.
+  ocm_uq='?limit=200&type=assistant'
+  ocm_upath="/message$ocm_uq&order=desc"
+  ocm_upages=0
+  ocm_ubytes=33554432
+  ocm_uend=$(($(date +%s) + 6))
+  while :; do
+    ocm_uleft=$((ocm_uend - $(date +%s)))
+    if [ "$ocm_upages" -ge 12 ] || [ "$ocm_uleft" -le 0 ] || [ "$ocm_ubytes" -le 0 ]; then
+      echo "ocm-run: --all-messages stopped at its limit after $ocm_upages pages; the list is incomplete" >&2
+      break
+    fi
+    ocm_usize=0
+    if ocm_usage_page "$ocm_upath" "$ocm_uleft" "$ocm_ubytes"; then ocm_usize=$(($(wc -c < "$uf"))); fi
+    if [ "$ocm_usize" -eq 0 ]; then
+      echo "ocm-run: --all-messages could not read page $((ocm_upages + 1)) (HTTP $ocm_ucode); the list is incomplete" >&2
+      break
+    fi
+    ocm_ubytes=$((ocm_ubytes - ocm_usize))
+    ocm_upages=$((ocm_upages + 1))
     tr -d '\n\r' < "$uf"
     echo
-  fi
-  rm -f "$uf"
+    case "$(head -c 64 "$uf" | tr -d ' \n\r\t')" in '{"data":[]'*) break ;; esac
+    # Only the object that closes the body is the server's cursor; message content cannot be there.
+    ocm_ucur=$(tail -c 1024 "$uf" | tr -d '\n\r' | sed -n 's/.*"cursor":{\([^{}]*\)}}$/\1/p' | sed -n 's/.*"next":"\([A-Za-z0-9_-]*\)".*/\1/p')
+    if [ -z "$ocm_ucur" ]; then
+      echo "ocm-run: --all-messages found no next cursor on page $ocm_upages; the list is incomplete" >&2
+      break
+    fi
+    ocm_upath="/message$ocm_uq&cursor=$ocm_ucur"
+  done
   exit 0
 fi
 
@@ -958,6 +1036,56 @@ ocm_detach_cleanup() {
   fi
 }
 
+# The code of a structured provider error of THIS session in the launcher's own detached log, or
+# nothing: a line that BEGINS {"type":"error"} and holds this session's id (an error line of
+# another session never counts). Billing: status 402, or status 400 with one of the fixed
+# phrases; auth: status 401 or 403; rate limit: status 429. Anything else, and an unreadable
+# log, is nothing. The log is read bounded (1 MiB) and never written.
+ocm_detach_refusal_code() {
+  [ -r "$ocm_log" ] || return 0
+  ocm_ev=$(head -c 1048576 "$ocm_log" 2>/dev/null | LC_ALL=C grep -F -- "\"sessionID\":\"$ocm_sid\"" | LC_ALL=C grep '^{"type":"error"') || return 0
+  [ -n "$ocm_ev" ] || return 0
+  if printf '%s\n' "$ocm_ev" | LC_ALL=C grep -Eq '"status":[ ]*402([^0-9]|$)'; then
+    echo provider-billing
+  elif printf '%s\n' "$ocm_ev" | LC_ALL=C grep -E '"status":[ ]*400([^0-9]|$)' | LC_ALL=C grep -qF -e 'credit balance' -e 'insufficient credit' -e 'insufficient_quota'; then
+    echo provider-billing
+  elif printf '%s\n' "$ocm_ev" | LC_ALL=C grep -Eq '"status":[ ]*(401|403)([^0-9]|$)'; then
+    echo provider-auth
+  elif printf '%s\n' "$ocm_ev" | LC_ALL=C grep -Eq '"status":[ ]*429([^0-9]|$)'; then
+    echo rate-limit
+  fi
+  return 0
+}
+
+# A provider error before the session listed: clean up, then read the status twice, 3 s apart (an
+# error event may be followed by a retry of the client's own, so one read proves little). The
+# refusal is reported only when both reads succeed and neither lists the session; a session listed
+# in either is a started one, and an unreadable read is never reported as a refusal.
+ocm_detach_refused() { # $1: the code
+  ocm_detach_cleanup
+  ocm_pass=0
+  while [ "$ocm_pass" -lt 2 ]; do
+    [ "$ocm_pass" = 0 ] || sleep 3
+    if ! ocm_after=$(ocm_running); then
+      echo "ocm-run: could not read the session status from $url after a provider error; not reporting a refusal" >&2
+      exit 1
+    fi
+    case "
+$ocm_after
+" in
+      *"
+$ocm_sid
+"*)
+        echo "session started: $ocm_sid (detached)"
+        exit 0
+        ;;
+    esac
+    ocm_pass=$((ocm_pass + 1))
+  done
+  echo "start-refused: $1"
+  exit 76
+}
+
 # --detach poll: wait until the session is listed in /api/session/active, or OCM_START_MAX
 # seconds run out (then abort it and exit 1). While waiting, a "database is locked" log
 # entry relaunches once (the OCM_RETRY_SLEEP retry).
@@ -987,6 +1115,11 @@ $ocm_sid
         exit 0
         ;;
     esac
+    # A caller's own -s id never gives a refusal: nothing aborts it, so its state is not known.
+    if [ "$ocm_sid_caller" != 1 ]; then
+      ocm_refusal=$(ocm_detach_refusal_code)
+      [ -z "$ocm_refusal" ] || ocm_detach_refused "$ocm_refusal"
+    fi
     if [ $(( $(date +%s) - start )) -ge "$max" ]; then
       echo "ocm-run: session $ocm_sid did not appear within $max s; aborting it" >&2
       ocm_detach_cleanup

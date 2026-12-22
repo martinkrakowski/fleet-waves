@@ -1,5 +1,6 @@
 // @generated inbound contract scaffold — refined for lane VZ2.
 import type { ConductorSchedule, ConductorSessionStartMark } from '../../../domain/conductor-schedule.js';
+import type { LaneActivitySummary, LaneHostLimit } from '../../../domain/lane-run-activity.js';
 
 /**
  * The read-only schedule view of the live lane runs (plan §3.6): one read
@@ -14,6 +15,8 @@ export const LIST_LANE_RUNS_SESSION_MARK_LIMIT = 50;
 
 export interface ListLaneRunsRequest {
   readonly nowIso: string;
+  /** Ask for the activity summary too, with these configured host limits; absent keeps the result as it was. */
+  readonly activityLimits?: readonly LaneHostLimit[];
 }
 
 export type ListLaneRunsResult =
@@ -23,6 +26,8 @@ export type ListLaneRunsResult =
       readonly sessionStarts: readonly ConductorSessionStartMark[];
       /** True when older session-start marks were cut. */
       readonly truncated: boolean;
+      /** What the unfinished runs are doing, per host and in total; present only when `activityLimits` was given. */
+      readonly activity?: LaneActivitySummary;
     }
   | { readonly outcome: 'rejected'; readonly reason: 'invalid-request' };
 

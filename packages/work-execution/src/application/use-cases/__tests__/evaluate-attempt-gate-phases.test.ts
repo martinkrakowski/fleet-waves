@@ -11,6 +11,11 @@ import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-
 import type {
   AcceptanceAssessmentPort,
 } from '../../ports/out/AcceptanceAssessmentPort.out-port.js';
+import type {
+  CiSuiteResultsPort,
+  ReadCiSuiteResultsRequest,
+  ReadCiSuiteResultsResult,
+} from '../../ports/out/CiSuiteResultsPort.out-port.js';
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type {
@@ -330,5 +335,73 @@ describe('slow phase retry (SLOWGATE)', () => {
       }),
     ]);
     expect(archived).toEqual(['FAIL daemon.test.ts > starts', 'FAIL daemon.test.ts > starts']);
+  });
+});
+
+describe('slow suites taken from CI (slowInCi)', () => {
+  const DUPLICATION = ['node', 'scripts/check-duplication.mjs'];
+  const COMMANDS = [BUILD, DUPLICATION, TEST];
+  const inCi = (phase: 'fast' | 'slow' | 'all', gateRun?: number) => ({
+    ...request(phase), slowInCi: true as const, allowPending: true as const, ...(gateRun === undefined ? {} : { gateRun }),
+  });
+  function ciSetup(answers: ReadCiSuiteResultsResult[], clock: { now: string } = { now: NOW }) {
+    const asked: ReadCiSuiteResultsRequest[] = [];
+    const ciSuites: CiSuiteResultsPort = {
+      readCiSuiteResults: async (asks) => {
+        asked.push(asks);
+        return answers.length > 1 ? answers.shift()! : answers[0]!;
+      },
+    };
+    return { ...setup(COMMANDS, true, { ciSuites, now: () => clock.now }), asked };
+  }
+  const PASS: ReadCiSuiteResultsResult = { outcome: 'evaluated', results: [{ verdict: 'pass', detail: 'gate succeeded in CI run 7' }] };
+  const PENDING: ReadCiSuiteResultsResult = { outcome: 'pending', reason: 'no gate run at this head' };
+
+  it('keeps every command CI does not cover on the lane host and asks CI for the rest at the exact head', async () => {
+    const { useCase, gate, asked } = ciSetup([PASS]);
+    expect(await useCase.evaluateAttemptGate(inCi('fast'))).toMatchObject({ verdict: 'passed', commandIndexes: [0, 1] });
+    expect(gate.commandsOf(0)).toEqual(['yarn build', 'node scripts/check-duplication.mjs']);
+    const slow = await useCase.evaluateAttemptGate(inCi('slow'));
+    expect(slow).toMatchObject({ verdict: 'passed', commandIndexes: [2] });
+    expect(asked).toEqual([{ headSha: HEAD, suites: [TEST] }]);
+    expect(gate.requests).toHaveLength(1);
+  });
+
+  it('never reads CI as a slow phase before the fast phase passed at the head', async () => {
+    const { useCase, asked } = ciSetup([PASS]);
+    expect((await useCase.evaluateAttemptGate(inCi('slow'))).verdict).toBe('unknown');
+    expect(asked).toHaveLength(0);
+  });
+
+  it('a red CI suite is the same failing predicate a local failure stores', async () => {
+    const { useCase, journal } = ciSetup([
+      { outcome: 'evaluated', results: [{ verdict: 'fail', detail: 'failed in CI run 7: tests (cli)', outputTail: 'FAIL a', failingFiles: ['apps/cli/src/a.test.ts'] }] },
+    ]);
+    await useCase.evaluateAttemptGate(inCi('fast'));
+    expect(await useCase.evaluateAttemptGate(inCi('slow'))).toMatchObject({ verdict: 'failed', commandIndexes: [2] });
+    expect(nonPassingGatePredicatesOf(journal.entries, 'attempt-1', HEAD)).toMatchObject([
+      { name: 'command 1: yarn test', verdict: 'fail', exitCode: 1, failingFiles: ['apps/cli/src/a.test.ts'] },
+    ]);
+  });
+
+  it('waits for CI, then ends without a verdict at the time limit, and a retry waits afresh', async () => {
+    const clock = { now: NOW };
+    const { useCase } = ciSetup([PENDING], clock);
+    await useCase.evaluateAttemptGate(inCi('fast'));
+    expect((await useCase.evaluateAttemptGate(inCi('slow'))).verdict).toBe('pending');
+    clock.now = '2026-12-18T08:44:59.000Z';
+    expect((await useCase.evaluateAttemptGate(inCi('slow'))).verdict).toBe('pending');
+    clock.now = '2026-12-18T08:45:00.000Z';
+    expect((await useCase.evaluateAttemptGate(inCi('slow'))).verdict).toBe('unknown');
+    expect((await useCase.evaluateAttemptGate(inCi('slow', 1))).verdict).toBe('pending');
+  });
+
+  it('is unknown, never a pass, when CI gives another number of results or is not wired', async () => {
+    const short = ciSetup([{ outcome: 'evaluated', results: [] }]);
+    await short.useCase.evaluateAttemptGate(inCi('fast'));
+    expect((await short.useCase.evaluateAttemptGate(inCi('slow'))).verdict).toBe('unknown');
+    const unwired = setup(COMMANDS, true);
+    await unwired.useCase.evaluateAttemptGate(inCi('fast'));
+    expect((await unwired.useCase.evaluateAttemptGate(inCi('slow'))).verdict).toBe('unknown');
   });
 });

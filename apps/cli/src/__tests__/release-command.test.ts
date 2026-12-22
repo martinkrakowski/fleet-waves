@@ -721,11 +721,11 @@ describe('release command', () => {
     },
   );
 
-  it('install with a live driver lease is refused', async () => {
+  it('a live driver lease does not refuse an install, which still needs its grant', async () => {
     const d = deps(LIVE_LEASE);
     expect(await manageReleaseFromPayload({ ...installPayload, apply: true, project: PROJECT }, d)).toEqual({
       outcome: 'refused',
-      reason: 'driver-lease-live',
+      reason: 'authority-refused',
     });
     expect(d.executor.runs).toEqual([]);
   });

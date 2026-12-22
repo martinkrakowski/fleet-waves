@@ -12,9 +12,11 @@ import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
 import { parkLabelCommand } from './conductor-park-label.js';
 import { passHealthCommand } from './conductor-pass-health.js';
+import { readyUnitsCommand } from './conductor-ready-units.js';
 import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
+import { statusSummaryCommand } from './conductor-status-summary.js';
 import type { CliIo } from './index.js';
 
 export interface ConductorSubcommand {
@@ -97,6 +99,18 @@ nothing and takes no lock.`,
     run: (argv, io, runtime, options) => passHealthCommand(argv, io, runtime, options),
   },
   {
+    name: 'ready-units',
+    usage: ['fleet-v2 conductor ready-units --briefs <abs dir> --checkout <abs dir> [--ref <ref>] [--project <id>] [--lint <abs file>] [--budget-usd <n>] [--merged-days <n>] [--min <n>] [--all] [--json]'],
+    help: `conductor ready-units is read-only: it says which briefs of a folder can be dispatched now
+and gives one reason for each of the others, the units that unblock most first. It never
+dispatches, writes, fetches or runs brief-lint; --lint names a file of "<unit> <exit code>"
+lines, and a unit without a result newer than its brief is lint-not-run. What cannot be
+known is unknown, and is counted. Merged units are only counted unless --all is given. It
+exits 0 when the list was made, 1 when a source is unreadable or fewer than --min units are
+ready ("below <n> ready units" on stderr) and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => readyUnitsCommand(argv, io, runtime, options),
+  },
+  {
     name: 'refresh-seat-plan',
     usage: ['fleet-v2 conductor refresh-seat-plan <runId>'],
     help: `conductor refresh-seat-plan rebuilds the remaining seats of one parked run's plan from
@@ -129,6 +143,19 @@ pass makes and records only the outcome kind and fixed codes in the job's exit
 file (not a review result; only the receipt decides). It exits 0 when an exit
 was recorded, 1 when refused or not recorded and 2 on a usage error.`,
     run: (argv, io, runtime, options) => reviewJobRunCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'status',
+    usage: ['fleet-v2 conductor status --summary'],
+    help: `conductor status --summary is read-only: it counts what the unfinished runs are doing now,
+in total and per host: coding (a model session is started), checking (collect, gate, review,
+acceptance, CI), waiting (queued for a slot or for the merge) and parked, with the slots
+held and the configured lane limits. An unfinished run is not a busy lane: only coding
+counts as one. The field line holds the same numbers as one sentence. It takes no other argument,
+prints one JSON document and exits 0, or 2 on a usage error. conductor status --live lists the
+unfinished runs themselves.`,
+    claims: (argv) => argv.includes('--summary'),
+    run: (argv, io, runtime, options) => statusSummaryCommand(argv, io, runtime, options),
   },
 ];
 

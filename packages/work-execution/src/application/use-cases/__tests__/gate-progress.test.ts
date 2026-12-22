@@ -49,6 +49,11 @@ function result(prefix: string, index: number, verdict: 'pass' | 'fail'): Action
 }
 
 describe('gate progress', () => {
+  it('names the command a gate sequence is at, never its supervisor', () => {
+    expect(progress(P0, ['hash-c900', 'hash-c3']).detail).toBe('3 5 four');
+    expect(gateProgressEntryFor({ prefix: P0, jobRefs: ['hash-c900'], commandNames: NAMES })).toBeNull();
+  });
+
   it('shows "command 4 of 5" when three of five commands are done', () => {
     const e = progress(P0, ['hash-c3'], NAMES, '2026-12-11T11:11:11.000Z');
     expect(e.id).toBe(`${P0}progress:3`);

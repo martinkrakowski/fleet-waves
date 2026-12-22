@@ -378,12 +378,18 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     if (request.kind !== 'post-status' && request.status !== undefined) {
       return refusedOther('status is only valid for post-status');
     }
+    if (request.kind !== 'post-status' && request.carriedFromHeadSha !== undefined) {
+      return refusedOther('carriedFromHeadSha is only valid for post-status');
+    }
     if (request.kind === 'post-status') {
       const statusRefusal = this.statusFieldRefusal(request);
       if (statusRefusal !== null) {
         return statusRefusal;
       }
-      const verified = await this.verifyHead(request);
+      const verified =
+        request.carriedFromHeadSha === undefined
+          ? await this.verifyHead(request, request.expectedHeadSha)
+          : await this.verifyCarriedHead(request, request.carriedFromHeadSha);
       if (verified !== null) {
         return verified;
       }
@@ -402,7 +408,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
       return this.runPushToPr(request);
     }
 
-    const verified = await this.verifyHead(request);
+    const verified = await this.verifyHead(request, request.expectedHeadSha);
     if (verified !== null) {
       return verified;
     }
@@ -500,11 +506,11 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
   }
 
   /**
-   * Verify the branch's live head matches the expected head. Returns a
+   * Verify the attempt's live head matches `wantedHeadSha`. Returns a
    * final result (refused or ambiguous) when the check fails, or `null`
    * when the head matches and the action may proceed.
    */
-  private async verifyHead(request: ForgeActionRequest): Promise<ForgeActionResult | null> {
+  private async verifyHead(request: ForgeActionRequest, wantedHeadSha: string): Promise<ForgeActionResult | null> {
     const verifyCurrentHeadSha = this.delegate?.verifyCurrentHeadSha;
     if (!verifyCurrentHeadSha) {
       return {
@@ -523,12 +529,65 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
       };
     }
     // A moved head is refused; the old readiness is stale.
-    if (currentHead !== request.expectedHeadSha) {
+    if (currentHead !== wantedHeadSha) {
       return {
         outcome: 'refused',
-        reason: `Moved head: branch ${request.branchName} is at ${currentHead}, expected ${request.expectedHeadSha}`,
+        reason: `Moved head: branch ${request.branchName} is at ${currentHead}, expected ${wantedHeadSha}`,
         refusalKind: 'other',
       };
+    }
+    return null;
+  }
+
+  /**
+   * U6: the head check of a status carried across a verified base merge. The
+   * merge was made on the forge, so the attempt's own worktree never reaches
+   * `expectedHeadSha`: the worktree must still be at the reviewed head, and
+   * the branch's open pull request must be at exactly `expectedHeadSha`. A
+   * read that gives no answer is ambiguous (nothing was posted); any other
+   * head or state refuses. Returns `null` when the post may proceed.
+   */
+  private async verifyCarriedHead(
+    request: ForgeActionRequest,
+    carriedFromHeadSha: string,
+  ): Promise<ForgeActionResult | null> {
+    if (!HEX_40_PATTERN.test(carriedFromHeadSha) || carriedFromHeadSha === request.expectedHeadSha) {
+      return refusedOther('Invalid carried-from head SHA');
+    }
+    const reader = this.delegate?.pullRequestRead;
+    if (reader === undefined) {
+      return refusedOther('Cannot post a carried status without a pull request read');
+    }
+    const verified = await this.verifyHead(request, carriedFromHeadSha);
+    if (verified !== null) {
+      return verified;
+    }
+    let read: ReadPullRequestResult;
+    try {
+      read = await reader.readPullRequest({
+        ref: { kind: 'branch', branchName: request.branchName },
+        ...(this.delegate?.repository !== undefined ? { repository: this.delegate.repository } : {}),
+      });
+    } catch (error) {
+      return {
+        outcome: 'ambiguous',
+        reason: `Could not read the pull request for branch ${request.branchName}: ${errorMessage(error)}`,
+      };
+    }
+    if (read.outcome === 'unavailable') {
+      return {
+        outcome: 'ambiguous',
+        reason: `Could not read the pull request for branch ${request.branchName}: ${read.reason}`,
+      };
+    }
+    if (
+      read.outcome !== 'found' ||
+      read.pullRequest.state !== 'open' ||
+      read.pullRequest.headSha !== request.expectedHeadSha
+    ) {
+      return refusedOther(
+        `Moved head: branch ${request.branchName} has no open pull request at ${request.expectedHeadSha}`,
+      );
     }
     return null;
   }
@@ -601,7 +660,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
       };
     }
 
-    const verified = await this.verifyHead(request);
+    const verified = await this.verifyHead(request, request.expectedHeadSha);
     if (verified !== null) {
       return verified;
     }

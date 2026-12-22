@@ -2,3 +2,4 @@
 
 export * from "./InstallationTokenBrokerPort.out-port.js";
 export * from "./KmsSignerPort.out-port.js";
+export * from "./OrgScopedConnectionPort.out-port.js";

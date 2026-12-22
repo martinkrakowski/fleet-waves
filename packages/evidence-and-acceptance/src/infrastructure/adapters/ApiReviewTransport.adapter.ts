@@ -43,15 +43,18 @@ import { REVIEW_FINISH_REASONS } from '../../domain/evidence-records.js';
 import { containsReviewSecretShape } from '../../domain/review-answer-schema.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
+import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
 import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import {
+  BRIEF_NOT_JUDGED_NOTE,
   DEFAULT_REVIEW_TIMEOUT_MS,
   MAX_RAW_OUTPUT_LENGTH,
-  REVIEW_KNOWN_FALSE_POSITIVES,
   ReviewTransportError,
+  requireKindPromptPlan,
+  reviewKnownFalsePositives,
 } from './OcmReviewTransport.adapter.js';
 import type { ReviewLocation } from './ReviewTransportRouter.js';
 
@@ -254,8 +257,19 @@ const SYSTEM_PROMPT = [
   UNTRUSTED_INPUT_RULE,
 ].join('\n');
 
-/** The system text of a conductor review (a request with `kind`): the manual one plus the known false positives (RVP1). */
-const KIND_SYSTEM_PROMPT = SYSTEM_PROMPT + '\n' + REVIEW_KNOWN_FALSE_POSITIVES;
+/** Whether a review of this kind carries the brief, by the shared kind plan; a manual review forwards the one it was given. */
+function carriesBrief(kind: unknown): boolean {
+  return kind === undefined || requireKindPromptPlan(kind).brief;
+}
+
+/**
+ * The system text of a conductor review (a request with `kind`): the manual one
+ * plus the known false positives (RVP1), and the brief note when the kind carries no brief.
+ */
+function kindSystemPrompt(kind: unknown): string {
+  const brief = carriesBrief(kind);
+  return [SYSTEM_PROMPT, ...(brief ? [] : [BRIEF_NOT_JUDGED_NOTE]), reviewKnownFalsePositives(brief)].join('\n');
+}
 
 /**
  * One own DATA property. An absent, inherited or accessor-backed field, or a
@@ -719,7 +733,7 @@ function buildPrompt(
   if (lineNote !== '') {
     sections.push(lineNote);
   }
-  if (request.briefText !== undefined && request.briefText.trim() !== '') {
+  if (carriesBrief(kind) && request.briefText !== undefined && request.briefText.trim() !== '') {
     sections.push(BRIEF_INPUT_RULE, wrapUntrusted({ label: 'brief', text: request.briefText, nonce }));
   }
   sections.push(
@@ -735,6 +749,7 @@ function buildPrompt(
   if (request.reReview !== undefined && kind === 'code-review') {
     sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
   }
+  sections.push(...reservedScopeSections(request, nonce));
   return sections.join('\n\n');
 }
 
@@ -1053,7 +1068,7 @@ export function createApiReviewTransport(
     };
 
     try {
-      const system = kindPlan === undefined ? SYSTEM_PROMPT : KIND_SYSTEM_PROMPT;
+      const system = kindPlan === undefined ? SYSTEM_PROMPT : kindSystemPrompt(kind);
       const prompt = buildProviderPrompt(request, diff, nonce, kindPlan, kind, fixDiff);
       inputChars = system.length + prompt.length;
       answer = await callGenerate(generate, system, prompt, timeoutMs);

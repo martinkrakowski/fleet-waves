@@ -518,6 +518,28 @@ describe('brief-check requires the brief text (SEC-4)', () => {
     expect(reviewer.calls[0]?.briefText).toBe('Do the thing.');
   });
 
+  it.each([
+    ['code-review', true],
+    ['pre-merge', true],
+    ['brief-check', false],
+  ] as const)('hands the reserved scope of the brief to a %s: %s', async (kind, handed) => {
+    const reviewer = new StubReviewer();
+    const useCase = new RequestIndependentReviewUseCase({
+      repo: new InMemoryAssessmentRepo([sampleRecord()]),
+      reviewer,
+      archive: new StubArchive(),
+    });
+    const reservedScope = { reservedParts: ['the command registration -> UNIT-2'], ownedPaths: ['src/a.ts'] };
+    await useCase.requestIndependentReview({
+      ...requestFor('code-review', kind === 'brief-check' ? 'Do the thing.' : undefined),
+      kind,
+      requestId: REQUEST_ID,
+      reservedScope,
+    });
+    expect(reviewer.calls).toHaveLength(1);
+    expect(reviewer.calls[0]?.reservedScope).toEqual(handed ? reservedScope : undefined);
+  });
+
   it('still runs a code-review without a briefText', async () => {
     const repo = new InMemoryAssessmentRepo([sampleRecord()]);
     const reviewer = new StubReviewer();
