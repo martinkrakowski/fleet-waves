@@ -10,6 +10,7 @@
  */
 
 import { Buffer } from 'node:buffer';
+import { stat } from 'node:fs/promises';
 
 import {
   checkRunnerRegistry,
@@ -19,16 +20,19 @@ import {
   type RunnerRegistryEntry,
   type RunnerRegistryResult,
 } from '@fleet/onboarding';
+import { ShadowLedgerFileAdapter } from '@fleet/work-execution';
 
 import { formatDoctorLine, type CliIo } from './index.js';
 import { parseRunnerHeartbeatEnvelope, type RunnerHeartbeatResult } from './runner-heartbeats.js';
 import { readShadowPullToken } from './shadow-pull-client.js';
+import { reportShadowPull, type ShadowPullReport } from './shadow-pull-report.js';
 
 export { parseRunnerHeartbeatEnvelope, type RunnerHeartbeat, type RunnerHeartbeatFailure, type RunnerHeartbeatResult } from './runner-heartbeats.js';
 
-export const RUNNERS_HELP = `Usage: fleet-v2 runners list [--json] | fleet-v2 runners doctor [--json]
+export const RUNNERS_HELP = `Usage: fleet-v2 runners list [--json] | fleet-v2 runners doctor [--json] | fleet-v2 runners shadow [--json]
   runners list [--json]     list the registered runners with the age of their last pull (read-only)
   runners doctor [--json]   run the runner registry health checks, one line per check (read-only)
+  runners shadow [--json]   report the shadow pull's evidence per runner, from the state directory (read-only)
 Environment: FLEET_RUNNER_REGISTRY_PATH (absolute registry file), FLEET_API_URL (http or https base URL),
 FLEET_SHADOW_PULL_READ_TOKEN_FILE (optional: absolute 0600 file with the read token sent to the API).
 Exit codes: 0 every check passed, 1 refused, unknown or failed check, 2 usage error. The credential-mode
@@ -60,6 +64,8 @@ export interface RunnersCliOptions {
   readonly timeoutMs?: number;
   /** Replaces the token read from the file `FLEET_SHADOW_PULL_READ_TOKEN_FILE` names (tests only). */
   readonly token?: string;
+  /** The state directory whose shadow ledger `runners shadow` reads. */
+  readonly stateDir?: string;
 }
 
 export interface RunnerHeartbeatDeps {
@@ -75,7 +81,7 @@ export function runnersHelpRequested(argv: readonly string[]): boolean {
     const first: unknown = argv[0];
     if (typeof first !== 'string') return false;
     if (HELP_TOKENS.includes(first)) return true;
-    if (first === 'list' || first === 'doctor') {
+    if (first === 'list' || first === 'doctor' || first === 'shadow') {
       return argv.length === 2 && (argv[1] === '--help' || argv[1] === '-h');
     }
     return false;
@@ -359,6 +365,32 @@ function renderDoctor(lines: readonly DoctorLine[], json: boolean): string {
   return `${lines.map((doctorLine) => (json ? JSON.stringify(doctorLine) : formatDoctorLine(doctorLine))).join('\n')}\n`;
 }
 
+async function buildShadowReport(options: RunnersCliOptions): Promise<readonly ShadowPullReport[] | string> {
+  const registryPath = (options.env ?? process.env).FLEET_RUNNER_REGISTRY_PATH;
+  if (registryPath === undefined || registryPath.trim() === '') return 'registry-path-missing';
+  if (options.stateDir === undefined || options.stateDir.trim() === '') return 'state-dir-missing';
+  if (!(await stat(options.stateDir).then((found) => found.isDirectory(), () => false))) return 'state-dir-missing';
+  const registry = await readRunnerRegistryFile(registryPath);
+  if (!registry.ok) return registry.reason;
+  const read = await new ShadowLedgerFileAdapter({ stateDir: options.stateDir }).readEntries();
+  if (!read.ok) return read.reason;
+  return registry.registry.runners.map(({ runnerId }) => reportShadowPull(read.entries, runnerId, Date.now()));
+}
+
+async function shadowCommand(io: CliIo, options: RunnersCliOptions, json: boolean): Promise<number> {
+  const built = await buildShadowReport(options);
+  if (typeof built === 'string') {
+    io.stdout(json ? `${JSON.stringify({ outcome: 'refused', reason: built })}\n` : `refused ${built}\n`);
+    return 1;
+  }
+  const lines = built.map(({ runnerId, outcome, healthyPasses, requiredPasses, alarms, endedBy, skipped }) => {
+    const reasons = Object.entries(skipped).map(([reason, count]) => `${reason}:${count}`).join(',');
+    return `${runnerId} ${outcome} healthy=${healthyPasses}/${requiredPasses} alarms=${alarms} ended-by=${endedBy ?? 'none'} skipped=${reasons === '' ? 'none' : reasons}`;
+  });
+  io.stdout(json ? `${JSON.stringify({ outcome: 'read', runners: built }, null, 2)}\n` : `${lines.join('\n')}\n`);
+  return built.length > 0 && built.every(({ outcome }) => outcome === 'enough') ? 0 : 1;
+}
+
 export async function runnersCommand(
   argv: readonly string[],
   io: CliIo,
@@ -368,7 +400,7 @@ export async function runnersCommand(
     io.stdout(`${RUNNERS_HELP}\n`);
     return 0;
   }
-  if (argv[0] !== 'list' && argv[0] !== 'doctor') return usage(io);
+  if (argv[0] !== 'list' && argv[0] !== 'doctor' && argv[0] !== 'shadow') return usage(io);
   const flags = argv.slice(1);
   if (flags.length > 1 || (flags.length === 1 && flags[0] !== '--json')) return usage(io);
   const json = flags.length === 1;
@@ -377,6 +409,7 @@ export async function runnersCommand(
     io.stdout(renderDoctor(report.lines, json));
     return report.exitCode;
   }
+  if (argv[0] === 'shadow') return await shadowCommand(io, options, json);
   const report = await buildReport(options);
   io.stdout(render(report, json));
   return report.outcome === 'ok' ? 0 : 1;
