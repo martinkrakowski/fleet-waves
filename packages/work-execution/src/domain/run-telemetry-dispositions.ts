@@ -327,8 +327,8 @@ function decodeWriteRequest(request: unknown): DecodedWriteRequest | null {
  * applies to its one `(traceId, spanId)` entry only: a `pending` update keeps
  * a stored final entry unless `reopen` is true and that entry is rejected (a
  * stored exported entry is never reopened, so a stale reopen cannot undo
- * another exporter's export), and a final update always
- * replaces whatever is there. Counters are increments; `exportedAt` sets
+ * another exporter's export), an `expired` update keeps any stored final
+ * entry, and any other final update always replaces whatever is there. Counters are increments; `exportedAt` sets
  * `lastExportAtIso` from `nowIso`. The result is a new frozen record;
  * `current` is never mutated.
  */
@@ -364,7 +364,7 @@ export function applyDispositionWrite(
       const storedDisposition = stored === undefined ? null : parseSpanDispositionText(stored);
       const storedIsFinal = storedDisposition !== null && isFinalSpanDisposition(storedDisposition);
       const reopenable = decoded.reopen && storedDisposition !== null && storedDisposition.state === 'rejected';
-      if (storedIsFinal && text === 'pending' && !reopenable) {
+      if (storedIsFinal && (text === 'expired' || (text === 'pending' && !reopenable))) {
         kept += 1;
         continue;
       }
@@ -439,13 +439,13 @@ export function dispositionsOfTrace(
 
 /**
  * The disposition counts across all spans, for `telemetry status`: every
- * `pending`, `exported@<route>` and `rejected:<reason>` text with the number
+ * `pending`, `expired`, `exported@<route>` and `rejected:<reason>` text with the number
  * of spans carrying it. Keys the store can hold are all enumerated, so the
  * result is deterministic.
  */
 export function dispositionCounts(record: TelemetryDispositionRecord): Readonly<Record<string, number>> {
   const counts: Record<string, number> = Object.create(null);
-  const possibleTexts: string[] = ['pending'];
+  const possibleTexts: string[] = ['pending', 'expired'];
   for (const route of TELEMETRY_ROUTES) {
     possibleTexts.push(`exported@${route}`);
   }
@@ -467,4 +467,16 @@ export function dispositionCounts(record: TelemetryDispositionRecord): Readonly<
     return counts;
   }
   return Object.freeze(counts);
+}
+
+/** The pending span ids of each trace that has any, in stored order. */
+export function pendingSpansByTrace(record: TelemetryDispositionRecord): ReadonlyMap<string, readonly string[]> {
+  const out = new Map<string, readonly string[]>();
+  for (const [traceId, entry] of Object.entries(record.spans)) {
+    const pending = Object.keys(entry).filter((spanId) => entry[spanId] === 'pending');
+    if (pending.length > 0) {
+      out.set(traceId, pending);
+    }
+  }
+  return out;
 }
