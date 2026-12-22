@@ -690,4 +690,76 @@ describe('RunConductorPassUseCase credit floor (SPEND-1B)', () => {
 
     expect([await run(), await run()]).toEqual([false, true]);
   });
+
+  it.each([
+    ['a balance below the floor', 10, 5],
+    ['an invalid floor', -1, 50],
+  ])('admits nothing on %s even when the halt marker does not take', async (_name, minUsd, usd) => {
+    const fx = stores();
+    const advance = new ScriptedAdvance();
+
+    const result = await runWithRun(fx, advance, {
+      minUsd,
+      readCredit: async () => ({ usd }),
+      unusableReadings: creditFloorUnusableCount(),
+      setHalt: { set: async () => ({ outcome: 'refused', reason: 'marker-unreadable' }) },
+    });
+
+    expect(await fx.halt.read()).toMatchObject({ state: 'clear' });
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(advance.requests.every((request) => request.halted)).toBe(true);
+  });
+
+  it.each([
+    [10_000, false],
+    [10_000.01, true],
+  ])('takes a floor of $%d as invalid: %s', async (minUsd, halted) => {
+    const fx = stores();
+    const result = await runWithRun(fx, new ScriptedAdvance(), {
+      minUsd,
+      readCredit: async () => ({ usd: 50_000 }),
+      unusableReadings: creditFloorUnusableCount(),
+      setHalt: fx.halt,
+    });
+
+    expect(result).toMatchObject({ outcome: 'completed', halted });
+  });
+
+  it.each([
+    [undefined, 5000],
+    [250, 250],
+  ])('gives the balance probe its time limit (configured %s: %d ms)', async (timeoutMs, expected) => {
+    const fx = stores();
+    const limits: number[] = [];
+    await runWithRun(fx, new ScriptedAdvance(), {
+      minUsd: 10,
+      readCredit: async (limit) => {
+        limits.push(limit);
+        return { usd: 20 };
+      },
+      unusableReadings: creditFloorUnusableCount(),
+      setHalt: fx.halt,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    });
+
+    expect(limits).toEqual([expected]);
+  });
+
+  it('raises no notice when there is no project to raise it on, and still halts', async () => {
+    const fx = stores();
+    const attention: CreditAttentionBody[] = [];
+    const result = await runWithRun(fx, new ScriptedAdvance(), {
+      minUsd: 10,
+      readCredit: async () => ({ usd: 5 }),
+      unusableReadings: creditFloorUnusableCount(),
+      setHalt: fx.halt,
+      recordAttentionItem: async (body) => {
+        attention.push(body);
+      },
+      attentionProjectId: async () => null,
+    });
+
+    expect(result).toMatchObject({ outcome: 'completed', halted: true });
+    expect(attention).toEqual([]);
+  });
 });

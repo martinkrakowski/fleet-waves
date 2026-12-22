@@ -95,6 +95,35 @@ describe('conductor credit-floor configuration', () => {
     expect(option).toMatchObject({ configError: true });
   });
 
+  it.each([
+    ['10.55', 10.55],
+    ['10000', 10_000],
+  ])('takes the floor %s as written', (raw, minUsd) => {
+    expect(parseCreditFloorUsd(raw)).toBe(minUsd);
+  });
+
+  it('reads the balance through a plain http proxy, with spaces around its URL ignored', async () => {
+    const fetchMock = vi.fn(async () => new Response('{"data":{"total_credits":25,"total_usage":5}}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const option = buildCreditFloorOption({ FLEET_CREDIT_FLOOR_USD: '10', FLEET_REVIEW_API_BASE_URL: ' http://127.0.0.1:8080/v1 ' });
+
+    expect(option?.configError).toBeUndefined();
+    await expect(option?.readCredit(1000)).resolves.toEqual({ usd: 20 });
+    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:8080/v1/credits', expect.anything());
+  });
+
+  it.each([
+    ['another protocol', 'ftp://credit-proxy.example.invalid/v1'],
+    ['a user name only', 'https://operator@credit-proxy.example.invalid/v1'],
+    ['a password only', ['https://:', 'example', '@credit-proxy.example.invalid/v1'].join('')],
+    ['no URL at all', 'credit-proxy'],
+  ])('fails closed for a proxy setting with %s, and its reading is unavailable', async (_name, baseUrl) => {
+    const option = buildCreditFloorOption({ FLEET_CREDIT_FLOOR_USD: '10', FLEET_REVIEW_API_BASE_URL: baseUrl });
+
+    expect(option).toMatchObject({ minUsd: 10, configError: true });
+    await expect(option?.readCredit(1000)).resolves.toEqual({ unavailable: true });
+  });
+
   it('keeps the proxy URL and its secret path out of the attention output', async () => {
     vi.stubEnv('FLEET_CREDIT_FLOOR_USD', '10');
     vi.stubEnv('FLEET_REVIEW_API_BASE_URL', BASE_URL);
@@ -144,6 +173,16 @@ describe('conductor credit-floor configuration', () => {
     const option = buildCreditFloorOption({ FLEET_CREDIT_FLOOR_USD: '10', FLEET_REVIEW_API_BASE_URL: BASE_URL });
 
     await expect(option?.readCredit(1000)).resolves.toEqual({ usd: -3 });
+  });
+
+  it('waits for an answer that comes within the time limit it was given', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return new Response('{"data":{"total_credits":25,"total_usage":5}}', { status: 200 });
+    }));
+    const option = buildCreditFloorOption({ FLEET_CREDIT_FLOOR_USD: '10', FLEET_REVIEW_API_BASE_URL: BASE_URL });
+
+    await expect(option?.readCredit(5000)).resolves.toEqual({ usd: 20 });
   });
 
   it('gives up on a proxy that never answers at the deadline', async () => {
