@@ -65,30 +65,28 @@ function fileSteps(runs: readonly FinishedUnitRun[]): readonly FileStep[] {
   });
 }
 
-/** The largest step whose rate holds up, reading upwards from the smallest step with enough runs. */
+/** The largest step whose rate holds up, reading upwards from the smallest step that has enough runs and a good rate. */
 function measuredStep(runs: readonly FinishedUnitRun[]): FileStep | undefined {
   const steps = fileSteps(runs);
-  const first = steps.findIndex((step) => step.runs >= UNIT_SIZE_MIN_RUNS);
-  if (first === -1) {
-    return undefined;
-  }
-  const measured = steps.filter((step) => step.runs >= UNIT_SIZE_MIN_RUNS);
-  const best = Math.max(...measured.map((step) => step.rate));
+  const best = Math.max(0, ...steps.filter((step) => step.runs >= UNIT_SIZE_MIN_RUNS).map((step) => step.rate));
   if (best === 0) {
     return undefined;
   }
-  const rest = steps.slice(first);
-  const stop = rest.findIndex((step) => step.runs < UNIT_SIZE_MIN_RUNS || step.rate < best * KEEP_RATE);
-  const kept = stop === -1 ? rest : rest.slice(0, stop);
-  return kept.at(-1) ?? rest[0]!;
+  const good = (step: FileStep): boolean => step.runs >= UNIT_SIZE_MIN_RUNS && step.rate >= best * KEEP_RATE;
+  const rest = steps.slice(steps.findIndex(good));
+  const stop = rest.findIndex((step) => !good(step));
+  return (stop === -1 ? rest : rest.slice(0, stop)).at(-1);
 }
 
-/** Changed lines that fit beside the prompt, the brief, the read files and one fix handover; never below 50. */
+/** The least number of lines this answers, also when the context leaves less room. */
+const MIN_CHANGED_LINES = 50;
+
+/** Changed lines that fit beside the prompt, the brief, the read files and one fix handover; negative when nothing does. */
 function linesFromContext(contextTokens: number, needs: UnitSizeNeeds): number {
   const usable = Math.min(contextTokens, CONTEXT_CEILING_TOKENS) * CONTEXT_SHARE;
   const taken =
     FIXED_PROMPT_TOKENS + FIX_HANDOVER_TOKENS + (needs.briefTokens ?? DEFAULT_BRIEF_TOKENS) + (needs.readTokens ?? DEFAULT_READ_TOKENS);
-  return Math.max(50, Math.floor((usable - taken) / TOKENS_PER_CHANGED_LINE / 10) * 10);
+  return Math.floor((usable - taken) / TOKENS_PER_CHANGED_LINE / 10) * 10;
 }
 
 export function recommendUnitSize(input: {
@@ -101,21 +99,27 @@ export function recommendUnitSize(input: {
 }): UnitSizeRecommendation {
   const { model, budget, contextTokens } = input;
   const fits = contextTokens === undefined ? undefined : linesFromContext(contextTokens, input.needs ?? {});
-  const maxChangedLines = Math.min(budget.maxChangedLines, fits ?? budget.maxChangedLines);
+  const maxChangedLines = Math.min(budget.maxChangedLines, Math.max(MIN_CHANGED_LINES, fits ?? budget.maxChangedLines));
   const key = unitSizeModelKey(model);
-  const own = input.finished.filter((run) => run.tier === input.tier && unitSizeModelKey(run.model) === key);
+  const own = input.finished.filter(
+    (run) => run.tier === input.tier && unitSizeModelKey(run.model) === key && run.ownedFiles <= FILE_STEPS.at(-1)!,
+  );
   const measured = measuredStep(own);
   if (measured !== undefined) {
     const rate = Math.round(measured.rate * 100);
+    const above = measured.upTo > budget.maxOwnedFiles ? ` (above the budget of ${budget.maxOwnedFiles})` : '';
     return {
       model,
       maxOwnedFiles: measured.upTo,
       maxChangedLines,
       basis: 'measured',
       runs: measured.runs,
-      why: `files measured on ${measured.runs} runs: ${rate}% merged at this size; lines are not recorded per run, so they come from the ${fits !== undefined && fits < budget.maxChangedLines ? 'context size' : 'budget'}`,
+      why: `files measured on ${measured.runs} runs: ${rate}% merged at this size${above}; lines are not recorded per run, so they come from the ${fits !== undefined && fits < budget.maxChangedLines ? 'context size' : 'budget'}`,
     };
   }
+  const unmeasured = fileSteps(own).some((step) => step.runs >= UNIT_SIZE_MIN_RUNS)
+    ? `no size with enough finished runs merged any (${own.length} runs)`
+    : `too few finished runs (${own.length}) to measure`;
   if (fits === undefined || contextTokens === undefined) {
     return {
       model,
@@ -123,7 +127,7 @@ export function recommendUnitSize(input: {
       maxChangedLines,
       basis: 'budget',
       runs: 0,
-      why: `the budget: too few finished runs (${own.length}) and no contextTokens on the seat`,
+      why: `the budget: ${unmeasured}, and no contextTokens on the seat`,
     };
   }
   const files = Math.floor((maxChangedLines * budget.maxOwnedFiles) / budget.maxChangedLines);
@@ -133,6 +137,6 @@ export function recommendUnitSize(input: {
     maxChangedLines,
     basis: 'context-size',
     runs: 0,
-    why: `from context size: ${contextTokens} tokens leave room for about ${fits} changed lines; too few finished runs (${own.length}) to measure`,
+    why: `from context size: ${contextTokens} tokens leave ${fits < MIN_CHANGED_LINES ? `too little room for ${MIN_CHANGED_LINES} changed lines, the least answered here` : `room for about ${fits} changed lines`}; ${unmeasured}`,
   };
 }
