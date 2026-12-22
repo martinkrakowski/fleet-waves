@@ -32,6 +32,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor halt --lift --if-changed-at <iso>
        fleet-v2 conductor park label <runId> <true-blocker|false-positive|stale-base|no-op|valid-unfixed> --park <parkId>
        fleet-v2 conductor pass-health [--max-age-minutes <n>]
+       fleet-v2 conductor ready-units --briefs <abs dir> --checkout <abs dir> [--ref <ref>] [--project <id>] [--lint <abs file>] [--budget-usd <n>] [--merged-days <n>] [--min <n>] [--all] [--json]
        fleet-v2 conductor refresh-seat-plan <runId>
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
        fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>
@@ -69,6 +70,14 @@ one JSON document, exits 0 when a pass inside the window (default 30 minutes)
 succeeded, 1 when every recent pass failed, none is recent or the evidence is missing,
 unreadable, stale or dated in the future, and 2 on a usage error. It writes
 nothing and takes no lock.
+
+conductor ready-units is read-only: it says which briefs of a folder can be dispatched now
+and gives one reason for each of the others, the units that unblock most first. It never
+dispatches, writes, fetches or runs brief-lint; --lint names a file of "<unit> <exit code>"
+lines, and a unit without a result newer than its brief is lint-not-run. What cannot be
+known is unknown, and is counted. Merged units are only counted unless --all is given. It
+exits 0 when the list was made, 1 when a source is unreadable or fewer than --min units are
+ready ("below <n> ready units" on stderr) and 2 on a usage error.
 
 conductor refresh-seat-plan rebuilds the remaining seats of one parked run's plan from
 the installation as it is now: new fix seats are appended, the review list is
