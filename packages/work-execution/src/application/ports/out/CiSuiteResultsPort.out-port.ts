@@ -9,7 +9,8 @@ export interface ReadCiSuiteResultsRequest {
 
 /** One suite's result, in the order asked. */
 export interface CiSuiteResult {
-  readonly verdict: 'pass' | 'fail';
+  /** `not-applicable`: CI skipped every suite and the change was read to be documents only. */
+  readonly verdict: 'pass' | 'fail' | 'not-applicable';
   /** One short line naming the CI run and jobs; never log text. */
   readonly detail: string;
   /** On a failure: bounded, screened log text of the failing jobs. */
@@ -19,8 +20,9 @@ export interface CiSuiteResult {
 }
 
 /**
- * `evaluated` with every suite `pass` only when `gate` is successful at `headSha`. `pending`: no decided
- * `gate` there yet (none, running, being run again, unreadable). `unavailable`: CI ended without deciding.
+ * `evaluated` with every suite `pass` only when `gate` and every suite job are successful at `headSha`.
+ * `pending`: no decided `gate` there yet (none, running, being run again, unreadable). `unavailable`: CI ended
+ * without deciding, or it left suites out of a change that is not documents only.
  */
 export type ReadCiSuiteResultsResult =
   | { readonly outcome: 'evaluated'; readonly results: readonly CiSuiteResult[] }
