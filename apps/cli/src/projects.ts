@@ -5,7 +5,8 @@
  * comes from the use cases and the ProjectProfile entity:
  *
  * - list/show read without mutating state; list narrows by --status and
- *   prints one line per profile (or the use-case result with --json);
+ *   --generator-behind, appends the recorded generator marker to each line,
+ *   and prints one line per profile (or the use-case result with --json);
  * - add prints the candidate, confirms it, then registers (revision 0);
  * - edit inspects the profile, builds changes from only the flags given,
  *   prints a diff and confirms before updating with the revision it read;
@@ -41,8 +42,11 @@ is confirmed unless --yes is given; a declined confirmation prints 'nothing
 changed' and exits 1.
 
   list [--status active|retired] [--json]
+       [--generator-behind <version>]
                       print one line per profile, or the use-case result as
-                      one JSON document with --json
+                      one JSON document with --json; --generator-behind keeps
+                      projects not known to be at that generator version
+                      (three dot-separated numbers), keeping unknown ones
   show <projectId> [--json]
                       print every profile field; clones and last probe checks
                       get their own lines
@@ -86,7 +90,7 @@ type ProjectsSubcommand = 'list' | 'show' | 'probe' | 'add' | 'adopt' | 'edit' |
 
 /** Which flags each subcommand accepts; anything else is a usage error. */
 const SUBCOMMAND_FLAGS: Readonly<Record<ProjectsSubcommand, ReadonlySet<string>>> = {
-  list: new Set(['status', 'json']),
+  list: new Set(['status', 'json', 'generator-behind']),
   show: new Set(['json']),
   probe: new Set(['json']),
   add: new Set([
@@ -399,6 +403,112 @@ function probeWorst(receipt: import('@fleet/operator-coordination').ProjectProfi
   return worst;
 }
 
+type ProfileRecord = import('@fleet/operator-coordination').ProjectProfileRecord;
+
+/** Three numeric segments of a generator version, compared as BigInts. */
+interface VersionParts {
+  readonly major: bigint;
+  readonly minor: bigint;
+  readonly patch: bigint;
+  /** A pre-release of a version sorts below that version. */
+  readonly prerelease: boolean;
+}
+
+const BEHIND_VERSION_PATTERN = /^([0-9]+)\.([0-9]+)\.([0-9]+)$/;
+const STORED_VERSION_PATTERN =
+  /^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(?:alpha|beta|rc|next|canary)(?:\.[0-9]+)*)?$/;
+
+/** The text appended after the probe result on each list line. */
+function generatorLabel(profile: ProfileRecord): string {
+  const state = profile.lastProbe?.generatorState;
+  if (state === undefined) {
+    return 'generator unknown';
+  }
+  if (state.state === 'none') {
+    return 'generator none';
+  }
+  const version = state.pinnedVersion ?? state.generatorVersion;
+  return `generator ${state.state} ${version ?? 'unknown-version'}`;
+}
+
+/** Parse a stored generator version; null when it is not a version at all. */
+function parseStoredVersion(value: string): VersionParts | null {
+  const match = STORED_VERSION_PATTERN.exec(value);
+  if (match === null) {
+    return null;
+  }
+  return {
+    major: BigInt(match[1]),
+    minor: BigInt(match[2]),
+    patch: BigInt(match[3]),
+    prerelease: value.includes('-'),
+  };
+}
+
+/** Parse the flag value: exactly three dot-separated numbers, nothing else. */
+function parseBehindVersion(value: string): VersionParts | null {
+  const match = BEHIND_VERSION_PATTERN.exec(value);
+  if (match === null) {
+    return null;
+  }
+  return {
+    major: BigInt(match[1]),
+    minor: BigInt(match[2]),
+    patch: BigInt(match[3]),
+    prerelease: false,
+  };
+}
+
+/** -1 when a is older than b, 0 when equal, 1 when a is newer. */
+function compareVersions(a: VersionParts, b: VersionParts): number {
+  for (const part of ['major', 'minor', 'patch'] as const) {
+    if (a[part] < b[part]) {
+      return -1;
+    }
+    if (a[part] > b[part]) {
+      return 1;
+    }
+  }
+  if (a.prerelease === b.prerelease) {
+    return 0;
+  }
+  return a.prerelease ? -1 : 1;
+}
+
+/** Whether a profile is behind the target: unknown versions are kept, `none` is dropped. */
+function isGeneratorBehind(profile: ProfileRecord, target: VersionParts): boolean {
+  const state = profile.lastProbe?.generatorState;
+  if (state === undefined) {
+    return true;
+  }
+  if (state.state === 'none') {
+    return false;
+  }
+  const storedVersion = state.pinnedVersion ?? state.generatorVersion;
+  if (storedVersion === null) {
+    return true;
+  }
+  const parsed = parseStoredVersion(storedVersion);
+  return parsed === null || compareVersions(parsed, target) < 0;
+}
+
+/** Read and validate --generator-behind before the profile store is touched. */
+function readBehindFlag(
+  flags: Readonly<Record<string, string | true>>,
+  io: CliIo,
+): VersionParts | undefined | 'usage-error' {
+  const raw = flags['generator-behind'];
+  if (raw === undefined) {
+    return undefined;
+  }
+  const target = parseBehindVersion(String(raw));
+  if (target === null) {
+    io.stderr('--generator-behind requires three dot-separated numbers\n');
+    return 'usage-error';
+  }
+  return target;
+}
+
 async function projectsList(
   tokens: readonly string[],
   io: CliIo,
@@ -427,20 +537,31 @@ async function projectsList(
     }
     status = raw;
   }
+  const behind = readBehindFlag(parsed.flags, io);
+  if (behind === 'usage-error') {
+    return 2;
+  }
   const result = await runtime.coordination.listProjectProfiles.listProjectProfiles({
     ...(status !== undefined ? { status } : {}),
   });
+  const shown =
+    behind !== undefined && result.outcome === 'listed'
+      ? {
+          ...result,
+          profiles: result.profiles.filter((profile) => isGeneratorBehind(profile, behind)),
+        }
+      : result;
   if (parsed.flags.json === true) {
-    io.stdout(`${JSON.stringify(result)}\n`);
-    return exitCodeForResult(result);
+    io.stdout(`${JSON.stringify(shown)}\n`);
+    return exitCodeForResult(shown);
   }
-  if (result.outcome === 'rejected') {
-    io.stderr(`${result.reason}\n`);
+  if (shown.outcome === 'rejected') {
+    io.stderr(`${shown.reason}\n`);
     return 1;
   }
-  for (const profile of result.profiles) {
+  for (const profile of shown.profiles) {
     io.stdout(
-      `${profile.projectId}  ${profile.status}  rev ${profile.revision}  ${profile.repository}  probe ${probeWorst(profile.lastProbe)}\n`,
+      `${profile.projectId}  ${profile.status}  rev ${profile.revision}  ${profile.repository}  probe ${probeWorst(profile.lastProbe)}  ${generatorLabel(profile)}\n`,
     );
   }
   return 0;

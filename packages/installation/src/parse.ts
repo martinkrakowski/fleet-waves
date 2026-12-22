@@ -6,6 +6,7 @@ import {
   SECRET_PATTERNS,
   containsSecretShape,
   isValidHostName,
+  parseIsoInstantMs,
 } from '@fleet/shared';
 
 import { AGY_SECURITY_TEXT_VERSION } from './agy-security.js';
@@ -1241,8 +1242,13 @@ function parseRunnerCapabilities(
 const ISO_TIMESTAMP_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 
+/**
+ * A zoned ISO-8601 timestamp of a real calendar date. `Date.parse` normalizes
+ * an impossible date (`2026-02-30` becomes `2026-03-02`), so the calendar
+ * date is checked as written: `parseIsoInstantMs` refuses it.
+ */
 function isIsoTimestamp(value: string): boolean {
-  return ISO_TIMESTAMP_PATTERN.test(value) && !Number.isNaN(Date.parse(value));
+  return ISO_TIMESTAMP_PATTERN.test(value) && parseIsoInstantMs(value) !== null;
 }
 
 function parseAgyAcknowledgement(
@@ -3042,6 +3048,22 @@ function readConductorEscalationSeat(
   return value;
 }
 
+/** The optional unit fix cap activation time: a zoned ISO time; a malformed value is refused, never read as absent. */
+function readConductorUnitFixCapActivatedAtIso(
+  record: JsonObject,
+  errors: string[],
+): string | undefined {
+  if (!Object.hasOwn(record, 'unitFixCapActivatedAtIso')) {
+    return undefined;
+  }
+  const value = record.unitFixCapActivatedAtIso;
+  if (typeof value !== 'string' || !isIsoTimestamp(value)) {
+    errors.push('policy.conductor.unitFixCapActivatedAtIso: must be a zoned ISO time');
+    return undefined;
+  }
+  return value;
+}
+
 /** The optional escalation triage switch: exactly `off` or `on`. */
 function readConductorEscalationTriage(
   record: JsonObject,
@@ -3864,6 +3886,7 @@ function parseConductorPolicy(
     CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
     errors,
   );
+  const unitFixCapActivatedAtIso = readConductorUnitFixCapActivatedAtIso(value, errors);
   const waitAttentionHours = readConductorMinutes(
     value,
     'waitAttentionHours',
@@ -3871,6 +3894,9 @@ function parseConductorPolicy(
     CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
     errors,
   );
+  const gateSequence = Object.hasOwn(value, 'gateSequence')
+    ? readRequiredBoolean(value, 'gateSequence', 'policy.conductor.gateSequence', errors)
+    : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
@@ -3890,7 +3916,9 @@ function parseConductorPolicy(
     ...(autoLandClasses !== undefined ? { autoLandClasses } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
+    ...(unitFixCapActivatedAtIso !== undefined ? { unitFixCapActivatedAtIso } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
+    ...(gateSequence !== undefined ? { gateSequence } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),

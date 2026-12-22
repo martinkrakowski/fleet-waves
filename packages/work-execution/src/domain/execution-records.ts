@@ -514,10 +514,10 @@ export type SessionFinishReason = (typeof SESSION_FINISH_REASONS)[number];
 
 /**
  * CB34: maps a provider error NAME and numeric status to the closed class. Only the name (an
- * identifier such as `ProviderAuthError`) and the number are read, never a message.
+ * identifier such as `ProviderAuthError` or `provider.rate-limit`) and the number are read, never a message.
  */
 export function classifyTerminalError(name: unknown, status: unknown): TerminalErrorClass {
-  const n = typeof name === 'string' ? name.toLowerCase() : '';
+  const n = typeof name === 'string' ? name.toLowerCase().replaceAll('-', '_') : '';
   const code = typeof status === 'number' && Number.isInteger(status) ? status : null;
   if (n.includes('auth') || code === 401 || code === 403) return 'provider-auth';
   if (n.includes('ratelimit') || n.includes('rate_limit') || n.includes('quota') || code === 429) return 'rate-limit';
@@ -525,7 +525,7 @@ export function classifyTerminalError(name: unknown, status: unknown): TerminalE
   if (n.includes('outputlength') || n.includes('output_length')) return 'output-length';
   if (n.includes('contentfilter') || n.includes('content_filter') || n.includes('safety')) return 'content-filter';
   if (n.includes('abort')) return 'aborted';
-  if (n.includes('network') || n.includes('timeout') || n.includes('connect') || n.includes('fetch') || (code !== null && code >= 502 && code <= 504)) return 'network';
+  if (n.includes('network') || n.includes('transport') || n.includes('timeout') || n.includes('connect') || n.includes('fetch') || (code !== null && code >= 502 && code <= 504)) return 'network';
   return 'unknown';
 }
 

@@ -19,6 +19,7 @@ import { isOwnedPath } from '../../../domain/park-class.js';
 import { BASE_REFRESH_REASON_CODE, decideBaseRefresh } from '../../../domain/base-refresh.js';
 import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
+import { isPlatformRepository } from '../../../domain/ci-gate-parity.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -107,6 +108,20 @@ async function performCollectPass(ctx: AdvanceStepContext,
 }
 
 /**
+ * Record what an ended attempt used when its collection is refused before the
+ * collect port is asked (the port records its own refusals). It runs before the
+ * refusal is journalled: a crash in between repeats this body, and the
+ * recording may be repeated. It never changes the refusal.
+ */
+async function recordRefusedAttemptUsage(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<void> {
+  try {
+    await ctx.deps.collectAttemptArtifacts?.recordEndedAttemptUsage?.(latest.id);
+  } catch {
+    // Best effort: the refusal is already decided.
+  }
+}
+
+/**
  * The collect body after its intent (K4-6): the frozen artifact list is
  * read before any write, the edit-only commit step runs first for an agy
  * attempt, then the collection. Both steps are safe to repeat — the commit
@@ -135,6 +150,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     return { outcome: 'not-wired', step: decision.step };
   }
   if (latest.state !== 'ended' || latest.completionReceipt === null) {
+    await recordRefusedAttemptUsage(ctx, latest);
     const resultRefusal = await appendRunResult(ctx, request, key, 'refused', 'no-completion-receipt');
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
@@ -161,6 +177,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
   if (expectedArtifacts === null) {
     const refusalDetail =
       classified.kind === 'manifest-unreadable' || classified.kind === 'digest-mismatch' ? classified.kind : null;
+    await recordRefusedAttemptUsage(ctx, latest);
     const resultRefusal = await appendRunResult(ctx, request, key, 'refused', 'collect-refused', refusalDetail);
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
@@ -187,6 +204,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
             : committed.reason === 'staged-content-findings'
               ? 'staged-content-findings'
               : 'edit-only-refused';
+      await recordRefusedAttemptUsage(ctx, latest);
       const normalize = reasonCode !== 'edit-only-refused';
       // SN1: the refused result is journaled BEFORE anything is reset or
       // cleaned. If the append fails, the worktree is untouched, so a re-run
@@ -205,6 +223,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
       return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode };
     }
     if (committed.outcome === 'unknown') {
+      await recordRefusedAttemptUsage(ctx, latest);
       const resultRefusal = await appendRunResult(
         ctx,
         request,
@@ -557,7 +576,7 @@ async function normalizeRefusedWorktree(
 }
 
 /** `acceptanceChecks` of a frozen manifest: a non-empty array of non-empty strings, else null. */
-function manifestAcceptanceChecks(manifest: Record<string, unknown> | null): readonly string[] | null {
+export function manifestAcceptanceChecks(manifest: Record<string, unknown> | null): readonly string[] | null {
   if (manifest === null) {
     return null;
   }
@@ -584,6 +603,27 @@ function manifestAcceptanceChecks(manifest: Record<string, unknown> | null): rea
  */
 /** The `gate-passed` detail of a gate that covered only its fast phase (GATEPHASE). */
 export const PHASED_GATE_PASS_DETAIL = 'phased';
+
+/** The id a gate intent carries when the run takes its test suites from CI; a gate intent has none otherwise. */
+export const SUITES_IN_CI_ID = 'suites-in-ci';
+
+/**
+ * Whether this run takes its test suites from CI. The run's first gate intent decides for its whole life; before one
+ * exists, the setting does, and only for a work order of this platform's own repository, whose `gate` runs those suites.
+ */
+export async function suitesInCiOf(ctx: AdvanceStepContext, record: LaneRunRecord): Promise<boolean> {
+  for (const entry of await ctx.deps.runJournal.listForRun(record.runId)) {
+    const parsed = entry.kind === 'intent' && entry.key !== null ? parseLaneRunKey(entry.key) : null;
+    if (parsed !== null && parsed.kind === 'step' && parsed.step === 'gate') {
+      return entry.mintedId === SUITES_IN_CI_ID;
+    }
+  }
+  if (ctx.deps.gatePhases !== true || ctx.deps.slowSuitesInCi !== true || ctx.deps.workOrderRepo === undefined) {
+    return false;
+  }
+  const workOrder = await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId);
+  return workOrder !== null && isPlatformRepository(workOrder.repository);
+}
 
 export async function recordGateReceipts(
   ctx: AdvanceStepContext,
@@ -759,7 +799,8 @@ export async function performGate(ctx: AdvanceStepContext,
       }
     }
   }
-  const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
+  const inCi = await suitesInCiOf(ctx, record);
+  const intentRefusal = await appendRunIntent(ctx, request, decision.key, inCi ? SUITES_IN_CI_ID : null);
   if (intentRefusal !== null) {
     return refusedResult(intentRefusal);
   }
@@ -826,6 +867,7 @@ export async function runGateBody(ctx: AdvanceStepContext,
     ...(gateRun === undefined ? {} : { gateRun }),
     // GATEPHASE: the gate before review is the fast phase; the slow phase runs in the accept step.
     ...(ctx.deps.gatePhases === true ? { phase: 'fast' as const } : {}),
+    ...(await suitesInCiOf(ctx, record) ? { slowInCi: true as const } : {}),
     // ASYNC-GATE: the gate's commands run as detached host jobs, so this call
     // answers `pending` instead of holding the pass while they run.
     allowPending: true,

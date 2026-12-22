@@ -2391,3 +2391,87 @@ describe('GCW6: owner attention for a worktree gc keeps refusing', () => {
     });
   });
 });
+
+describe('finished runs whose folder is overdue', () => {
+  const HOUR = 60 * 60 * 1000;
+  const OFF = { ...REAPER, enabled: false };
+  const overdueRun = (runId: string, reason: string, projectId = 'p1') => ({ runId, reason, projectId });
+  const page = (over: Record<string, unknown>) => ({ ...reaped([]), skipped: [], ...over });
+
+  async function hourlyJob(pages: Record<string, unknown>[], record: ReturnType<typeof vi.fn>, opts: { dir?: string; nowIso?: string; stop?: boolean } = {}) {
+    const dir = opts.dir ?? mkdtempSync(join(tmpdir(), 'gc-overdue-'));
+    try {
+      const nowIso = opts.nowIso ?? NOW;
+      const reap = vi.fn();
+      for (const answer of pages) reap.mockResolvedValueOnce(answer);
+      const runtime = fakeRuntime({ reap }) as unknown as { coordination: Record<string, unknown> };
+      runtime.coordination.recordAttentionItem = { recordAttentionItem: record };
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(nowIso), false, 60_000, true)).toBeNull();
+      const summary = await sweepInBatches({
+        runtime: runtime as unknown as FleetCliRuntime, reaper: OFF, nowIso: () => nowIso, gate,
+        ...(opts.stop === true ? { shouldStop: () => reap.mock.calls.length > 0 } : {}),
+      });
+      await gate.release();
+      return { summary, reap };
+    } finally {
+      if (opts.dir === undefined) rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('raises one item per project over all batches, never one per run, naming the counts by reason and no path', async () => {
+    const record = vi.fn(async (_body: unknown, _actor: string) => ({ outcome: 'raised' }));
+    const { summary } = await hourlyJob([
+      page({ nextCursor: 'b', overdue: [overdueRun('a', 'dirty'), overdueRun('b', 'bundle-failed:timeout')] }),
+      page({ overdue: [overdueRun('c', 'bundle-failed:timeout'), overdueRun('d', 'dirty', 'p2')] }),
+    ], record);
+    expect(summary.overdue).toHaveLength(4);
+    expect(record.mock.calls.map(([body, actor]) => [body, actor])).toEqual([
+      [{
+        projectId: 'p1', kind: 'worktree-gc-overdue', subject: { kind: 'project', ref: 'p1' }, workOrderId: null,
+        summary: '3 finished runs still have a worktree folder more than 24 hours after they ended (bundle-failed:timeout 2, dirty 1); list them with: conductor worktrees gc --dry-run',
+      }, 'conductor'],
+      [expect.objectContaining({ projectId: 'p2', summary: expect.stringContaining('1 finished runs') }), 'conductor'],
+    ]);
+    expect(decisionOfSummary(summary)).toMatchObject({ overdueByReason: { dirty: 2, 'bundle-failed:timeout': 2 } });
+  });
+
+  it('counts a run an earlier job refused, with the reason that job recorded', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gc-overdue-'));
+    try {
+      const record = vi.fn(async () => ({ outcome: 'raised' }));
+      await hourlyJob([page({ refused: [{ runId: 'a', reason: 'bundle-failed:not-verified' }], overdue: [overdueRun('a', 'bundle-failed:not-verified')] })], record, { dir });
+      const later = await hourlyJob(
+        [page({ memoSkipped: 2, overdue: [overdueRun('a', 'remembered-refusal'), overdueRun('z', 'remembered-refusal')] })],
+        record, { dir, nowIso: new Date(Date.parse(NOW) + HOUR).toISOString() },
+      );
+      expect((later.reap.mock.calls[0] as unknown as [{ skipRunIds?: string[] }])[0].skipRunIds).toEqual(['a']);
+      expect(later.summary.overdue).toEqual([overdueRun('a', 'bundle-failed:not-verified'), overdueRun('z', 'remembered-refusal')]);
+      expect(record).toHaveBeenCalledTimes(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('raises nothing when no folder is overdue, or when the job was interrupted before the counts were complete', async () => {
+    const record = vi.fn(async () => ({ outcome: 'raised' }));
+    const { summary } = await hourlyJob([page({})], record);
+    expect(summary).not.toHaveProperty('overdue');
+    expect(decisionOfSummary(summary)).not.toHaveProperty('overdueByReason');
+    await hourlyJob([page({ nextCursor: 'a', overdue: [overdueRun('a', 'dirty')] })], record, { stop: true });
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('a failing attention store never fails the job, and a dry run reports the runs but raises nothing', async () => {
+    const failing = vi.fn(async () => { throw new Error('store down'); });
+    const answer = page({ overdue: [overdueRun('a', 'dirty')] });
+    expect((await hourlyJob([answer], failing)).summary.runWorktrees.outcome).toBe('reaped');
+    expect(failing).toHaveBeenCalledTimes(1);
+    const record = vi.fn(async () => ({ outcome: 'raised' }));
+    const runtime = fakeRuntime({ reap: vi.fn(async () => answer) }) as unknown as { coordination: Record<string, unknown> };
+    runtime.coordination.recordAttentionItem = { recordAttentionItem: record };
+    const dry = await sweepWorktrees({ runtime: runtime as unknown as FleetCliRuntime, reaper: OFF, nowIso: NOW, dryRun: true });
+    expect(dry.overdue).toEqual([overdueRun('a', 'dirty')]);
+    expect(record).not.toHaveBeenCalled();
+  });
+});

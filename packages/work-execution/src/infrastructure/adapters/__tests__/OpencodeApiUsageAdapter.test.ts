@@ -106,15 +106,24 @@ const SESSION_BODY = JSON.stringify({
   },
 });
 
-const MESSAGE_LIST = JSON.stringify({
-  data: [
-    ...Array.from({ length: 17 }, (_, i) => ({ id: `assistant-${i}`, type: 'assistant' })),
-    { id: 'user-1', type: 'user' },
-    { id: 'idle-1', type: 'idle' },
-    { id: 'switched-1', type: 'agent-switched' },
-    { id: 'model-switched-1', type: 'model-switched' },
-  ],
-});
+const OTHER_TYPES = ['idle', 'user', 'synthetic', 'agent-switched', 'model-switched'];
+
+/**
+ * One page line of `count` assistant messages; `newest` is merged into the first, newest one. A page
+ * with messages also holds one entry of every other type, which no count may include.
+ */
+function page(count: number, newest: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    data: [
+      ...(count === 0 ? [] : OTHER_TYPES.map((type) => ({ type }))),
+      ...Array.from({ length: count }, (_, i) => ({ type: 'assistant', finish: 'tool-calls', ...(i === 0 ? newest : {}) })),
+    ],
+  });
+}
+
+/** The empty page that closes a complete list. */
+const END = page(0);
+const MESSAGE_LIST = `${page(17, { finish: 'stop' })}\n${END}`;
 
 describe('OpencodeApiUsageAdapter', () => {
   it('runs the argv array through the injected bin and maps every field of a two-line stdout', async () => {
@@ -130,7 +139,7 @@ describe('OpencodeApiUsageAdapter', () => {
 
     expect(fake.calls).toHaveLength(1);
     expect(fake.calls[0].command).toBe('/custom/ocm-run');
-    expect(fake.calls[0].args).toEqual(['--usage', 'ses_test_123']);
+    expect(fake.calls[0].args).toEqual(['--usage', 'ses_test_123', '--all-messages']);
     expect(result).toEqual({
       outcome: 'read',
       usage: {
@@ -149,6 +158,7 @@ describe('OpencodeApiUsageAdapter', () => {
         model: 'minimax/minimax-m3.1-flash',
         agent: 'lane',
         reason: null,
+        finishReason: 'stop',
       },
     });
   });
@@ -170,7 +180,7 @@ describe('OpencodeApiUsageAdapter', () => {
       expect(result.outcome).toBe('read');
       const call = fake.calls[0];
       expect(call.command).toBe('/custom/ocm-run');
-      expect(call.args).toEqual(['--usage', 'ses_test_123']);
+      expect(call.args).toEqual(['--usage', 'ses_test_123', '--all-messages']);
       expect(call.env?.OCM_REMOTE_PORT).toBe('4166');
       expect(call.env?.OCM_HOST).toBe('runner-node-01.internal');
       expect(call.env?.OPENCODE_AUTH_FILE).toBe('/auth/env.txt');
@@ -213,6 +223,65 @@ describe('OpencodeApiUsageAdapter', () => {
       expect(result.usage.source).toBe('opencode-api');
       expect(result.usage.reason).toBeNull();
     }
+  });
+
+  async function usageOf(...pages: string[]) {
+    const fake = fakeRun(() => ({ exitCode: 0, stdout: `${[SESSION_BODY, ...pages].join('\n')}\n` }));
+    const adapter = new OpencodeApiUsageAdapter({ routeForAttempt: () => route(), run: fake.run });
+    const result = await adapter.readUsage({ attempt: attempt() });
+    expect(result.outcome).toBe('read');
+    expect(result.usage.costUsd).toBe(0.00791861);
+    return result.usage;
+  }
+
+  it('counts steps over every page and takes the finish reason from the newest message', async () => {
+    const usage = await usageOf(page(200, { finish: 'stop' }), page(188), END);
+    expect(usage.steps).toBe(388);
+    expect(usage.finishReason).toBe('stop');
+  });
+
+  it('records unknown steps, never a partial count, when the list has no closing empty page', async () => {
+    const cut = await usageOf(page(200, { finish: 'stop' }), page(188));
+    expect(cut.steps).toBeNull();
+    // The newest message is on the first page, so its finish reason is still certain.
+    expect(cut.finishReason).toBe('stop');
+    expect((await usageOf(page(200), '{"data":[{"type":"assis')).steps).toBeNull();
+    expect((await usageOf(page(200), 'not a page', END)).steps).toBeNull();
+  });
+
+  it('records no finish reason or error when the first page is unreadable', async () => {
+    const usage = await usageOf('not a page', page(3, { finish: 'stop', error: { type: 'aborted' } }), END);
+    expect(usage.steps).toBeNull();
+    expect(usage.finishReason).toBeUndefined();
+    expect(usage.terminalErrorClass).toBeUndefined();
+  });
+
+  it.each(['{"error":"x"}', 'null', '[]', '{"data":{}}'])('keeps the cost and records unknown steps when a page line is the JSON %s', async (line) => {
+    const usage = await usageOf(line, END);
+    expect(usage.steps).toBeNull();
+    expect(usage.finishReason).toBeUndefined();
+  });
+
+  it('counts an assistant message in each shape a server sends, and no other entry', async () => {
+    const entries = [null, 7, { type: 'assistant' }, { role: 'assistant' }, { info: { role: 'assistant' } }, { info: { type: 'assistant' } }, { type: 'assistant', info: { id: 'm-1' } }, { type: 'user' }, { info: { role: 'user' } }];
+    expect((await usageOf(JSON.stringify({ data: entries }), END)).steps).toBe(5);
+  });
+
+  it('records zero steps for a session with no assistant message', async () => {
+    const usage = await usageOf(END);
+    expect(usage.steps).toBe(0);
+    expect(usage.finishReason).toBeUndefined();
+  });
+
+  it('takes the terminal error from the newest message only, classed by its opencode 2.x type', async () => {
+    const quota = { type: 'provider.quota', status: 402, message: 'TEXT-MUST-NOT-APPEAR' };
+    const failed = await usageOf(page(60, { finish: 'error', error: quota }), END);
+    expect(failed).toMatchObject({ steps: 60, finishReason: 'error', terminalErrorClass: 'rate-limit', terminalStatusCode: 402 });
+    expect(JSON.stringify(failed)).not.toContain('TEXT-MUST-NOT-APPEAR');
+
+    const recovered = await usageOf(page(1, { finish: 'stop' }), page(1, { finish: 'error', error: quota }), END);
+    expect(recovered.finishReason).toBe('stop');
+    expect(recovered.terminalErrorClass).toBeUndefined();
   });
 
   it('maps a data object without tokens to nulls, still a read', async () => {
@@ -419,6 +488,13 @@ describe('OpencodeApiUsageAdapter', () => {
     expect(classifyTerminalError('ContentFilterError', null)).toBe('content-filter');
     expect(classifyTerminalError('MessageAbortedError', null)).toBe('aborted');
     expect(classifyTerminalError('FetchError', 503)).toBe('network');
+    expect([501, 502, 503, 504, 505].map((status) => classifyTerminalError('APIError', status))).toEqual(['unknown', 'network', 'network', 'network', 'unknown']);
+    expect(classifyTerminalError('provider.auth', null)).toBe('provider-auth');
+    expect(classifyTerminalError('provider.rate-limit', null)).toBe('rate-limit');
+    expect(classifyTerminalError('provider.content-filter', null)).toBe('content-filter');
+    expect(classifyTerminalError('provider.transport', null)).toBe('network');
+    expect(classifyTerminalError('aborted', null)).toBe('aborted');
+    expect(classifyTerminalError('provider.invalid-request', 400)).toBe('unknown');
     expect(classifyTerminalError('Whatever', null)).toBe('unknown');
     expect(classifyTerminalError({ not: 'a string' }, 'x')).toBe('unknown');
     expect(classifyFinishReason('tool_calls')).toBe('tool-calls');

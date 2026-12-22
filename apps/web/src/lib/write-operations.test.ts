@@ -16,7 +16,7 @@ import {
 } from "./write-operations";
 
 describe("WRITE_OPERATIONS", () => {
-  it("is a frozen map whose entries are the existing operate actions plus createApiToken, rotateApiToken and revokeApiToken", () => {
+  it("is a frozen map whose entries are the existing operate actions plus createApiToken, rotateApiToken, revokeApiToken and answerOwnerQuestion", () => {
     expect(Object.keys(WRITE_OPERATIONS)).toEqual([
       "reconcile",
       "stop",
@@ -29,11 +29,12 @@ describe("WRITE_OPERATIONS", () => {
       "createApiToken",
       "rotateApiToken",
       "revokeApiToken",
+      "answerOwnerQuestion",
     ]);
     expect(Object.isFrozen(WRITE_OPERATIONS)).toBe(true);
-    for (const spec of Object.values(WRITE_OPERATIONS)) {
+    for (const [id, spec] of Object.entries(WRITE_OPERATIONS)) {
       expect(spec.method).toBe("POST");
-      expect(spec.scope).toBe("operate");
+      expect(spec.scope).toBe(id === "answerOwnerQuestion" ? "message" : "operate");
     }
   });
 
@@ -102,6 +103,19 @@ describe("WRITE_OPERATIONS", () => {
     expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: ".." })).toBe(null);
     expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: "../escape" })).toBe(null);
     expect(WRITE_OPERATIONS["resolveOwnerItem"].buildPath({ id: "a/b" })).toBe(null);
+  });
+
+  it("maps answerOwnerQuestion to its fixed path and needs the message scope", () => {
+    const spec = WRITE_OPERATIONS["answerOwnerQuestion"];
+    expect(spec.scope).toBe("message");
+    expect(spec.buildPath({ id: "question-1" })).toBe("/v1/questions/question-1/answers");
+    expect(spec.buildPath({})).toBe(null);
+    expect(spec.buildPath({ id: "" })).toBe(null);
+    expect(spec.buildPath({ id: "." })).toBe(null);
+    expect(spec.buildPath({ id: ".." })).toBe(null);
+    expect(spec.buildPath({ id: "../escape" })).toBe(null);
+    expect(spec.buildPath({ id: "a/b" })).toBe(null);
+    expect(spec.buildPath({ id: null as unknown as string })).toBe(null);
   });
 });
 

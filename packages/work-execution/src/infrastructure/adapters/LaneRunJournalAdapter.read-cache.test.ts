@@ -72,6 +72,18 @@ describe('LaneRunJournalAdapter read cache (STATUSCOST1b)', () => {
     await writeJsonAtomically(file, entries);
   }
 
+  it('retains a journal above 64 MiB under the default limits', async () => {
+    const body = JSON.stringify([entry(RUN_A), entry(RUN_B)]);
+    // Trailing whitespace is valid JSON, so the size is real and the content stays small.
+    await writeBytesAtomically(file, Buffer.concat([Buffer.from(body), Buffer.alloc(65 * 1024 * 1024, ' ')]));
+    const adapter = cached();
+    const reads = await diskReads(async () => {
+      expect(await adapter.listForRun(RUN_A)).toHaveLength(1);
+      expect(await adapter.listForRun(RUN_B)).toHaveLength(1);
+    });
+    expect(reads).toBe(1);
+  }, 30_000);
+
   // RED against main: three reads there, one here.
   it('serves repeated reads of an unchanged file from one disk read', async () => {
     await seed(entry(RUN_A), entry(RUN_B));

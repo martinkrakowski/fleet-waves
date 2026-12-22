@@ -68,6 +68,8 @@ export const WORKTREE_GC_ALERT_CODES: ReadonlySet<string> = new Set(['dirty', 'b
 export const WORKTREE_GC_MAX_ATTENTION_ITEMS = 20;
 /** The attention item kind raised for a long-refused worktree. */
 export const WORKTREE_GC_ATTENTION_KIND = 'worktree-gc-refused';
+/** The one attention item per project that counts its finished runs whose folder is still there after 24 hours. */
+export const WORKTREE_GC_OVERDUE_ATTENTION_KIND = 'worktree-gc-overdue';
 const ATTENTION_SUMMARY_MAX_CODE_POINTS = 1024;
 const ATTENTION_COMMAND = 'conductor reap --worktrees --force-unsealed';
 
@@ -75,6 +77,11 @@ const ATTENTION_COMMAND = 'conductor reap --worktrees --force-unsealed';
 export interface WorktreeGcRefusalOutcome {
   readonly runId: string;
   readonly reason: string;
+}
+
+/** A finished run whose folder is still registered 24 hours after it ended: ids and a code only, never a path. */
+export interface WorktreeGcOverdueRun extends WorktreeGcRefusalOutcome {
+  readonly projectId: string;
 }
 
 /** The summary of one sweep: counts and codes only, never a path. */
@@ -169,6 +176,11 @@ export interface WorktreeGcSummary {
   readonly refusedOutcomes?: readonly WorktreeGcRefusalOutcome[];
   /** Live reaped sweeps only: the refusals an owner attention item was raised for in this sweep. */
   readonly alertedRefusals?: readonly WorktreeGcRefusalOutcome[];
+  /**
+   * The finished runs of this sweep whose folder is still there 24 hours after they ended, each with why it was kept;
+   * a run an earlier sweep refused is in here with that sweep's reason. Absent when there are none.
+   */
+  readonly overdue?: readonly WorktreeGcOverdueRun[];
   /** True when the sweep was given an invalid `nowIso`: its empty refusal arrays are not a clean sweep. */
   readonly invalidNowIso?: true;
 }
@@ -328,6 +340,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   let capped = false;
   let refusedRunIds: readonly string[] = [];
   let refusedOutcomes: readonly WorktreeGcRefusalOutcome[] | undefined;
+  let overdue: readonly WorktreeGcOverdueRun[] = [];
   if (input.renew !== undefined && !(await input.renew())) {
     return { dryRun, runWorktrees: { outcome: 'unknown', reason: 'lease-lost' }, idleWorktrees: null, orphanWorktrees: null, gateJobs: null, retrySoon: true, refusedRunIds: [] };
   }
@@ -375,6 +388,10 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     if (result.outcome === 'reaped') {
       capped = input.maxRemovals !== undefined && result.removed.length >= input.maxRemovals;
       refusedRunIds = result.refused.map((entry) => entry.runId);
+      overdue = nowIsoInvalid ? [] : (result.overdue ?? []).slice(0, WORKTREE_GC_MAX_MEMO_ENTRIES).map((entry) => ({
+        ...entry,
+        reason: entry.reason === 'remembered-refusal' ? rememberedReason(input.refusedHistory, entry.runId) : entry.reason,
+      }));
       if (!dryRun) {
         refusedOutcomes = nowIsoInvalid ? [] : result.refused
           .filter((entry) => WORKTREE_GC_ALERT_CODES.has(entry.reason) || entry.reason.startsWith('unknown:'))
@@ -509,8 +526,64 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     retrySoon,
     refusedRunIds,
     ...(refusedOutcomes !== undefined ? { refusedOutcomes, alertedRefusals: alertedRefusals ?? [] } : {}),
+    ...(overdue.length > 0 ? { overdue } : {}),
     ...(nowIsoInvalid ? { invalidNowIso: true as const } : {}),
   };
+}
+
+/** Why an earlier sweep refused a run this sweep passed over, or `remembered-refusal` when the history does not say. */
+function rememberedReason(history: WorktreeGcInput['refusedHistory'], runId: string): string {
+  return history !== undefined && Object.hasOwn(history, runId) ? (history[runId]?.reason ?? 'remembered-refusal') : 'remembered-refusal';
+}
+
+/** The refusals a sweep's history keeps: the alert codes, and every refusal of an overdue run, so a later sweep that passes over it can still say why. */
+function outcomesToRemember(summary: WorktreeGcSummary): readonly WorktreeGcRefusalOutcome[] {
+  const refused = new Set(summary.refusedRunIds);
+  const overdue = (summary.overdue ?? []).filter((entry) => refused.has(entry.runId)).map(({ runId, reason }) => ({ runId, reason }));
+  return mergeOutcomes(overdue, summary.refusedOutcomes);
+}
+
+/** The one-line text of a project's overdue item: the count, then the reasons, most frequent first. */
+export function overdueAttentionSummary(entries: readonly WorktreeGcOverdueRun[]): string {
+  const reasons = Object.entries(countRefusals(entries))
+    .sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1))
+    .map(([reason, count]) => `${reason} ${String(count)}`);
+  const text = `${String(entries.length)} finished runs still have a worktree folder more than 24 hours after they ended (${reasons.join(', ')}); list them with: conductor worktrees gc --dry-run`;
+  return [...text].slice(0, ATTENTION_SUMMARY_MAX_CODE_POINTS).join('');
+}
+
+/**
+ * Raise (or refresh) one owner item per project that has overdue folders, never one per run. Called once at the end
+ * of the hourly job, when the counts are complete. Never throws; a failure is retried by the next hourly job.
+ */
+async function raiseOverdueAttention(runtime: FleetCliRuntime, overdue: readonly WorktreeGcOverdueRun[]): Promise<void> {
+  const attention = (runtime as { readonly coordination?: { readonly recordAttentionItem?: AttentionDeps['attention'] } }).coordination?.recordAttentionItem;
+  if (attention?.recordAttentionItem === undefined) {
+    return;
+  }
+  const byProject = new Map<string, WorktreeGcOverdueRun[]>();
+  for (const entry of overdue) {
+    byProject.set(entry.projectId, [...(byProject.get(entry.projectId) ?? []), entry]);
+  }
+  for (const [projectId, entries] of [...byProject].slice(0, WORKTREE_GC_MAX_ATTENTION_ITEMS)) {
+    try {
+      await withTimeout(
+        attention.recordAttentionItem(
+          {
+            projectId,
+            kind: WORKTREE_GC_OVERDUE_ATTENTION_KIND,
+            subject: { kind: 'project', ref: projectId },
+            workOrderId: null,
+            summary: overdueAttentionSummary(entries),
+          },
+          'conductor',
+        ),
+        WORKTREE_GC_CALL_TIMEOUT_MS,
+      );
+    } catch {
+      // the next hourly job raises it again
+    }
+  }
 }
 
 interface AttentionDeps {
@@ -1292,7 +1365,7 @@ export class WorktreeGcGate {
           summary.runWorktrees.outcome === 'reaped' ? (summary.runWorktrees.nextCursor ?? null) : this.cursor,
           summary.refusedRunIds,
           summary.dryRun === false && summary.runWorktrees.outcome === 'reaped' && summary.invalidNowIso !== true
-            ? { refusedOutcomes: summary.refusedOutcomes ?? [], alertedRefusals: summary.alertedRefusals ?? [] }
+            ? { refusedOutcomes: outcomesToRemember(summary), alertedRefusals: summary.alertedRefusals ?? [] }
             : undefined,
         );
         if (summary.retrySoon) {
@@ -1377,6 +1450,8 @@ export type WorktreeGcDecision =
       readonly refusedByCode?: Readonly<Record<string, number>>;
       readonly skippedByReason?: Readonly<Record<string, number>>;
       readonly memoSkipped?: number;
+      /** Finished runs whose folder is still there 24 hours after they ended, by reason: counts only. */
+      readonly overdueByReason?: Readonly<Record<string, number>>;
       readonly extraRoots?: { readonly removed: number; readonly candidates: number; readonly refused: number; readonly skipped: number; readonly uncertain: number; readonly capped: boolean; readonly refusedByCode: Readonly<Record<string, number>> } | { readonly unknown: string };
       readonly orphans?: { readonly removed: number; readonly eligible: number; readonly refused: number; readonly unknown: number; readonly capped: boolean } | { readonly unknown: string };
     };
@@ -1433,6 +1508,7 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
     refusedByCode: r.refusedByCode ?? {},
     ...(r.skippedByReason !== undefined ? { skippedByReason: r.skippedByReason } : {}),
     ...(r.memoSkipped !== undefined ? { memoSkipped: r.memoSkipped } : {}),
+    ...(summary.overdue !== undefined ? { overdueByReason: countRefusals(summary.overdue) } : {}),
     ...orphans,
     ...extra,
     gateJobs,
@@ -1492,6 +1568,9 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
           refusedOutcomes: mergeOutcomes(total.refusedOutcomes, next.refusedOutcomes),
           alertedRefusals: mergeOutcomes(total.alertedRefusals, next.alertedRefusals),
         }
+      : {}),
+    ...(total.overdue !== undefined || next.overdue !== undefined
+      ? { overdue: [...new Map([...(total.overdue ?? []), ...(next.overdue ?? [])].map((entry) => [entry.runId, entry])).values()] }
       : {}),
   };
 }
@@ -1610,13 +1689,16 @@ export async function sweepInBatches(input: {
     await input.gate.recordProgress(Date.parse(input.nowIso()), next, summary.refusedRunIds,
       summary.invalidNowIso === true
         ? undefined
-        : { refusedOutcomes: summary.refusedOutcomes ?? [], alertedRefusals: summary.alertedRefusals ?? [] },
+        : { refusedOutcomes: outcomesToRemember(summary), alertedRefusals: summary.alertedRefusals ?? [] },
     );
     // Stop at the end of the run list (null or absent) and when a batch made no progress.
     if (next === null || next === cursor) {
       break;
     }
     cursor = next;
+  }
+  if (total?.overdue !== undefined && input.shouldStop?.() !== true) {
+    await raiseOverdueAttention(input.runtime, total.overdue);
   }
   return (
     total ?? {
