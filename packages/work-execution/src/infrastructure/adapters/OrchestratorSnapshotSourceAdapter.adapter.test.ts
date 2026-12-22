@@ -246,6 +246,7 @@ function reservation(
     id: `reservation-${attemptId}`,
     attemptId,
     hostId,
+    hostName: hostId,
     slotIndex: 0,
     held: true,
     seatTool: "opencode",
@@ -680,6 +681,43 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     const operations = snapshotOperations(input);
 
     expect(operations.capacity).toBeNull();
+    expect(operations.notes).toContain("fact-unreadable:executionJournal");
+  });
+
+  it("marks lane use unknown when a reservation has no usable host name", async () => {
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        executionJournal: {
+          listActiveReservations: vi.fn(async () => [
+            reservation("attempt-1", "host-a"),
+            {
+              ...reservation("attempt-legacy", "legacy-host-id"),
+              hostName: null,
+            },
+          ]),
+        },
+        hosts: [
+          { name: "host-a", maxLanes: 4, gateSlots: 8 },
+          { name: "host-b", maxLanes: 4, gateSlots: 8 },
+        ],
+      })
+      .read();
+    const operations = snapshotOperations(input);
+
+    expect(operations.capacity).toEqual([
+      {
+        host: "host-a",
+        lanesInUse: null,
+        lanesMax: 4,
+        gateSlots: 8,
+      },
+      {
+        host: "host-b",
+        lanesInUse: null,
+        lanesMax: 4,
+        gateSlots: 8,
+      },
+    ]);
     expect(operations.notes).toContain("fact-unreadable:executionJournal");
   });
 

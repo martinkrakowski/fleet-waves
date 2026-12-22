@@ -829,21 +829,23 @@ function capacityHostFactsOf(value: unknown): CapacityHostFacts | null {
 /** The installation host name carried by one active reservation. */
 function reservationHostOf(reservation: object): string | null {
   const hostName = ownDataProperty(reservation, "hostName");
-  if (typeof hostName === "string") {
-    return hostName;
-  }
-  const hostId = ownDataProperty(reservation, "hostId");
-  return typeof hostId === "string" ? hostId : null;
+  return typeof hostName === "string" && hostName.trim() !== ""
+    ? hostName
+    : null;
 }
 
-/** The active reservations held by one named host. */
+/** The active reservations held by one named host, or null when one has no usable host name. */
 function lanesInUseFor(
   reservations: readonly CapacityReservationRecord[],
   host: string,
-): number {
+): number | null {
   let lanesInUse = 0;
   for (const reservation of reservations) {
-    if (reservationHostOf(reservation) === host) {
+    const reservationHost = reservationHostOf(reservation);
+    if (reservationHost === null) {
+      return null;
+    }
+    if (reservationHost === host) {
       lanesInUse += 1;
     }
   }
@@ -1436,9 +1438,13 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
         return null;
       }
       names.add(facts.name);
+      const lanesInUse = lanesInUseFor(reservations, facts.name);
+      if (lanesInUse === null) {
+        addNote(notes, "executionJournal", true);
+      }
       entries.push({
         host: facts.name,
-        lanesInUse: lanesInUseFor(reservations, facts.name),
+        lanesInUse,
         lanesMax: facts.maxLanes,
         gateSlots: facts.gateSlots,
       });
