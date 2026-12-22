@@ -7,7 +7,8 @@
 // in-progress operation probes (only exit 1 means "absent") and the bounded
 // activity re-check (a write to an ignored file after the read refuses busy).
 
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -206,6 +207,9 @@ const REMOVE_MARKER = 'worktree remove';
 const PWD_MARKER = 'pwd -P';
 const REFLOG_MARKER = 'reflog show';
 const FIND_MARKER = 'find';
+/** The process probe is a `find` too: its marker is matched first, and by default it finds no process. */
+const PROCESS_MARKER = 'find /proc';
+const PROCESS_PROBE = ['find', '/proc', '-maxdepth', '2', '-name', 'cwd', '(', '-lname', WORKTREE, '-o', '-lname', `${WORKTREE}/*`, ')', '-print'];
 const STAT_MARKER = 'stat -c %Y';
 /** 2026-11-06T00:00:00Z, the epoch second of `ACTIVITY_ISO`. */
 const ACTIVITY_EPOCH = 1793923200;
@@ -246,6 +250,7 @@ async function removeWith(
 ): Promise<{ result: Awaited<ReturnType<WorkspaceAdapter['removeWorktree']>>; calls: RunCall[] }> {
   const { executor, calls } = fakeExecutor({
     [PWD_MARKER]: ({ argv }) => ({ stdout: `${argv[argv.length - 1]}\n` }),
+    [PROCESS_MARKER]: { stdout: '' },
     ...canned,
   });
   const adapter = new WorkspaceAdapter({
@@ -289,6 +294,7 @@ describe('removeWorktree over a fake executor', () => {
       hardenedRead(WORKTREE, 'rev-parse', '--git-path', 'index'),
       ['stat', '-c', '%Y %y', `${WORKTREE}/.git/index`],
       ['find', WORKTREE, '-name', '.git', '-prune', '-o', '-type', 'f', '-exec', 'stat', '-c', '%Y %y', '{}', '+'],
+      PROCESS_PROBE,
       pinnedRemove(),
       ['test', '-e', WORKTREE],
       hardenedRead(CLONE, 'worktree', 'list', '--porcelain'),
@@ -969,6 +975,26 @@ describe('removeWorktree manifest gate and hardening (C2\')', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it.each([
+    ['sealed', SEALED_MANIFEST],
+    ['force-unsealed', { kind: 'force-unsealed', attemptId: 'attempt-1', approvalReference: 'archive-ref' }],
+  ] as [string, RemoveWorktreeManifestCheck][])('refuses busy and issues no remove when a %s request finds a process inside, or cannot tell', async (_kind, manifest) => {
+    for (const probe of [
+      { stdout: '/proc/42/cwd\n' },
+      { stdout: '/proc/42/cwd\n', exitCode: 1, stderr: 'find: ‘/proc/1/cwd’: Permission denied\n' },
+      { exitCode: 2 },
+      { exitCode: 255, stderr: 'ssh: lost' },
+      { exitCode: null, error: 'timeout' },
+      { exitCode: 1, stderr: 'find: something else' },
+    ]) {
+      const { result, calls } = await removeWith({ [PROCESS_MARKER]: probe, ...CLEAN_CANNED }, makeRequest({ manifest }));
+      expect(result, JSON.stringify(probe)).toEqual({ outcome: 'refused', reason: 'busy' });
+      expect(calls.some((call) => call.argv.includes('remove'))).toBe(false);
+      // Every other guard had passed: the probe is the last thing read.
+      expect(calls[calls.length - 1]!.argv).toEqual(PROCESS_PROBE);
+    }
+  });
+
   it('refuses oversized paths and fields before running any command and sets maxBufferBytes on subprocess reads', async () => {
     const oversized = makeRequest({
       worktreePath: `/srv/fleet/worktrees/${'w'.repeat(5000)}`,
@@ -1083,6 +1109,28 @@ describe('removeWorktree against real git', () => {
       adapter,
     };
   }
+
+  it.skipIf(process.platform !== 'linux')('keeps a worktree with a silent process inside, sees it at inspection, and removes it once the process has gone', async () => {
+    const s = await setup();
+    const inside = path.join(s.physicalWorktreePath, 'src');
+    await fs.mkdir(inside);
+    const real = { ...s, worktreeRoot: await fs.realpath(s.worktreeRoot), worktreePath: s.physicalWorktreePath };
+    const baseline = await lastActivityIso(real);
+    const quiet = spawn('sleep', ['60'], { cwd: inside, stdio: 'ignore' });
+    try {
+      await once(quiet, 'spawn');
+      const seen = await s.adapter.inspectWorktreeForRemoval({
+        repositoryRoot: s.clonePath, worktreePath: s.physicalWorktreePath, defaultRef: 'origin/main', recordedHost: RECORDED_HOST,
+      });
+      expect(seen).toMatchObject({ outcome: 'inspected', facts: { processInside: true, lastActivity: { iso: baseline } } });
+      expect(await removeWorktree(real, { expectedLastActivityIso: baseline })).toEqual({ outcome: 'refused', reason: 'busy' });
+      expect((await fs.stat(inside)).isDirectory()).toBe(true);
+    } finally {
+      quiet.kill();
+      await once(quiet, 'exit');
+    }
+    expect(await removeWorktree(real, { expectedLastActivityIso: baseline })).toMatchObject({ outcome: 'removed' });
+  });
 
   /** The activity baseline a caller reads under its hold (KW2 `lastActivity.iso`). */
   async function lastActivityIso(
