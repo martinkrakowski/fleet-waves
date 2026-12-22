@@ -415,7 +415,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     });
     vi.stubGlobal('fetch', fetchSpy);
     const items = async () => (await new AttentionItemRepositoryAdapter({ stateDir: dir }).list({ projectId: 'fleet-v2' })).map((stored) => stored.item.state);
-    const pass = async (verdict: 'fail' | 'ok', history: InvariantVerdict[]) => {
+    const pass = async (verdict: 'fail' | 'ok', history: InvariantVerdict[], projectId = 'fleet-v2') => {
       const c = capture();
       const code = await sentinelCommand(['invariants', '--doctor', '--json'], c.io, {
         stateDir: dir,
@@ -428,7 +428,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
         }),
         env: {
           FLEET_DOCTOR_MODEL: 'openrouter/openai/gpt-6-luna',
-          FLEET_DOCTOR_PROJECT_ID: 'fleet-v2',
+          FLEET_DOCTOR_PROJECT_ID: projectId,
           FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
           FLEET_REVIEW_API_SCHEMA: 'json-object',
           FLEET_DOCTOR_IMPLEMENTER_MODELS: 'openrouter/z-ai/glm-5.3-flash',
@@ -439,6 +439,8 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
 
     await pass('fail', ['fail', 'fail', 'fail']);
     expect(await items()).toEqual(['open']);
+    // An advisory of another project keeps no pass of this one alive.
+    expect((await pass('ok', ['ok'], 'another-project')).doctor).toMatchObject({ status: 'skipped', reason: 'no-failed-check' });
     for (let count = 0; count < 3; count += 1) {
       const recovering = await pass('ok', ['fail', 'ok']);
       expect(recovering).toMatchObject({ code: 0, doctor: { status: 'ran' } });
@@ -446,6 +448,46 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(await items()).toEqual(['cleared']);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect((await pass('ok', ['ok'])).doctor).toMatchObject({ status: 'skipped', reason: 'no-failed-check' });
+  });
+
+  it('ends the advisory of a blind INV23 once the check is well again', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-doctor-'));
+    dirs.push(dir);
+    vi.stubGlobal('fetch', async () => {
+      const answer = { category: 'probe-fault', confidence: 0.6, action: 'none', nextCheck: 'none', summary: 'A host does not answer.' };
+      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200 });
+    });
+    const items = async () => (await new AttentionItemRepositoryAdapter({ stateDir: dir }).list({ projectId: 'fleet-v2' })).map((stored) => stored.item.state);
+    const pass = async (verdict: 'unknown' | 'ok', evidence: readonly string[], consecutive: number) => {
+      const c = capture();
+      const row: InvariantResult = { id: 'INV23', verdict, evidence, observedAt: NOW };
+      await sentinelCommand(['invariants', '--doctor', '--json'], c.io, {
+        stateDir: dir,
+        now: () => NOW,
+        run: async (): Promise<RunInvariantChecksResult> => ({
+          outcome: 'ok',
+          exitCode: 0,
+          results: [...results().filter((r) => r.id !== 'INV23'), row],
+          blind: consecutive > 0 ? [{ id: 'INV23', consecutive }] : [],
+        }),
+        env: {
+          FLEET_DOCTOR_MODEL: 'openrouter/openai/gpt-6-luna',
+          FLEET_DOCTOR_PROJECT_ID: 'fleet-v2',
+          FLEET_REVIEW_API_BASE_URL: 'http://127.0.0.1:8787/v1',
+          FLEET_REVIEW_API_SCHEMA: 'json-object',
+          FLEET_DOCTOR_IMPLEMENTER_MODELS: 'openrouter/z-ai/glm-5.3-flash',
+        },
+      });
+      return JSON.parse(c.out.join('')).doctor;
+    };
+
+    await pass('unknown', ['hostsUnread=1'], 6);
+    expect(await items()).toEqual(['open']);
+    for (let count = 0; count < 3; count += 1) {
+      expect(await pass('ok', ['hostsUnread=0'], 0)).toMatchObject({ status: 'ran' });
+    }
+    expect(await items()).toEqual(['cleared']);
+    expect(await pass('ok', ['hostsUnread=0'], 0)).toMatchObject({ status: 'skipped', reason: 'no-failed-check' });
   });
 
   it('refuses the doctor seat when it is configured as an implementer model and makes no proxy call', async () => {
@@ -474,7 +516,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
     expect(JSON.parse(c.out.join('')).doctor.counts).toMatchObject({ diagnosed: 0, escalated: 1 });
   });
 
-  it('sentinel invariants --doctor persists sentinel/advisories.json under doctor.lock, suppresses repeats, and clears attention on 3 ok runs', async () => {
+  it('sentinel invariants --doctor persists sentinel/advisories.json, suppresses repeats, and clears attention on 3 ok runs', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sentinel-advisory-'));
     dirs.push(dir);
     const attention: unknown[] = [];

@@ -1126,13 +1126,17 @@ function doctorableResults(results: RunInvariantChecksResult['results']): NonNul
 
 const ACTIVE_ADVISORY_STATES: ReadonlySet<string> = new Set(['open', 'acknowledged', 'acting']);
 
-/** The checks whose advisory has not recovered yet; null when the store cannot be read. */
-async function activeAdvisoryChecks(stateDir: string | undefined): Promise<ReadonlySet<string> | null> {
+/** The checks of this project whose advisory has not recovered yet; null when the store cannot be read. */
+async function activeAdvisoryChecks(stateDir: string | undefined, projectId: string): Promise<ReadonlySet<string> | null> {
   if (stateDir === undefined || stateDir.trim() === '') return new Set();
   try {
     const loaded = await new AdvisoryStoreAdapter({ stateDir, readOnly: true }).load();
     if (loaded.outcome !== 'loaded') return null;
-    return new Set(loaded.records.filter((record) => ACTIVE_ADVISORY_STATES.has(record.state)).map((record) => record.invariantId));
+    return new Set(
+      loaded.records
+        .filter((record) => record.projectId === projectId && ACTIVE_ADVISORY_STATES.has(record.state))
+        .map((record) => record.invariantId),
+    );
   } catch {
     return null;
   }
@@ -1154,7 +1158,7 @@ async function runDoctor(
     const failed = doctorResults.some((r) => r.verdict === 'fail');
     // An active advisory recovers only through later passes, so its check is sent also when it is `ok`. An
     // unreadable store never skips the pass: the doctor reports it.
-    const active = await activeAdvisoryChecks(options.stateDir);
+    const active = await activeAdvisoryChecks(options.stateDir, doctorProjectId(options));
     if (!failed && active !== null && active.size === 0) return { status: 'skipped', reason: 'no-failed-check' };
     let run = options.doctor;
     if (run === undefined) {
@@ -1168,7 +1172,12 @@ async function runDoctor(
       const census = await gateHostCensusExcerpt(options);
       for (const check of censusChecks) excerptsByInvariant[check.id] = [...(excerptsByInvariant[check.id] ?? []), census];
     }
-    const sent = [...doctorableResults(doctorResults), ...doctorResults.filter((r) => r.verdict === 'ok' && (active === null || active.has(r.id)))];
+    const asked = doctorableResults(doctorResults);
+    // From the unfiltered results: an INV23 that is well again is left out above, and its advisory must still end.
+    const recovering = (results ?? []).filter(
+      (r) => r.verdict !== 'fail' && (active === null ? r.verdict === 'ok' : active.has(r.id)) && !asked.some((sentResult) => sentResult.id === r.id),
+    );
+    const sent = [...asked, ...recovering];
     const sentIds = new Set<string>(sent.map((r) => r.id));
     const sentExcerpts = Object.fromEntries(Object.entries(excerptsByInvariant).filter(([id]) => sentIds.has(id)));
     const sentHistory = Object.fromEntries(Object.entries(verdictHistory).filter(([id]) => sentIds.has(id)));
