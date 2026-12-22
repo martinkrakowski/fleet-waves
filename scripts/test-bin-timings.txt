@@ -18,7 +18,7 @@ tests/e2e-ssh-fixture.test.sh 1 1
 tests/fleet-host-bootstrap-chmod.test.sh 1 1
 tests/fleet-host-bootstrap.test.sh 3 3
 tests/gate-slot.test.sh 16 16
-tests/hexagen-contract.test.sh 1 1
+tests/hexagen-contract.test.sh 31 31
 tests/kill-worktree-tree.test.sh 13 13
 tests/lane-diff-check-owned-paths.test.sh 4 4
 tests/lane-diff-check-lint-suppression.test.sh 2 2
@@ -27,5 +27,6 @@ tests/ocm-run.test.sh 187 187
 tests/s1-replay.test.sh 1 1
 tests/seams.test.sh 1 1
 tests/shell-interpreter.test.sh 2 2
+tests/test-bin-jobs.test.sh 12 12
 tests/test-bin-shard.test.sh 5 5
 tests/e2e-daemon-tick.test.sh 98 98

@@ -34,6 +34,7 @@ export * from "./ConductorOrchestratorActionAdapter.adapter.js";
 export * from "./ConductorPassTraceAdapter.adapter.js";
 export * from "./ConfirmRecordedHost.js";
 export * from "./ContainerDiskQuotaAdapter.adapter.js";
+export * from "./CreditFloorUnusableCount.helper.js";
 export * from "./CutoverJournalAdapter.adapter.js";
 export * from "./CutoverRecordRepositoryAdapter.adapter.js";
 export * from "./DaemonEventProjectionAdapter.adapter.js";
