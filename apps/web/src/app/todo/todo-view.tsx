@@ -50,8 +50,8 @@ export function TodoView({ data }: { data: TodoData }) {
     return (
       <div className={classes.page}>
         <p className={classes.muted}>
-          GET /v1/todo is not served yet, so no to-do list was read. There is
-          no sample to-do list.
+          The API is not configured or GET /v1/todo is not served, so no to-do
+          list was read. There is no sample to-do list.
         </p>
         <RouteChip variant="gap">not configured · not read</RouteChip>
       </div>
