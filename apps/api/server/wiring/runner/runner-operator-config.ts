@@ -4,7 +4,7 @@
 import { isIP } from "node:net";
 
 import { configureRunnerClientFile, readRunnerClientFile } from "./runner-client-tokens.js";
-import { createDigestFileCredentialPort, readRunnerDigestFile } from "./runner-digest-file.js";
+import { createDigestFileCredentialPort, matchDigestRecord, readRunnerDigestFile } from "./runner-digest-file.js";
 import { createJobTokenVerifier } from "./runner-job-verifier.js";
 import { configureJobTokenVerifierPort, configureRunnerCredentialPort } from "./runner-credentials.js";
 import { RUNNER_MAX_TRUSTED_PROXIES, configureTrustedTlsProxies } from "./runner-limits.js";
@@ -177,5 +177,26 @@ export function configureRunnerFromEnv(env: Record<string, string | undefined>):
     configureJobTokenVerifierPort(createJobTokenVerifier());
   }
   configureRunnerClientFile(clients.path);
+  return { ok: true };
+}
+
+/**
+ * The refusal when a configured digest file lists the API's own token, or null. Each file's records are compared
+ * directly, so the answer for one file never depends on the other. A file that can no longer be read is refused too.
+ */
+export function refuseListedApiToken(env: Record<string, string | undefined>, apiToken: string): RunnerConfigResult {
+  const runners = env.FLEET_RUNNER_DIGEST_FILE;
+  const clients = env.FLEET_RUNNER_CLIENT_DIGEST_FILE;
+  const runnerFile = runners === undefined || runners === "" ? null : readRunnerDigestFile(runners);
+  const files = [
+    { setting: RUNNER_DIGEST_FILE_ENV, records: runnerFile === null ? [] : runnerFile.ok ? runnerFile.records : null },
+    { setting: RUNNER_CLIENT_DIGEST_FILE_ENV, records: clients === undefined || clients === "" ? [] : readRunnerClientFile(clients) },
+  ] as const;
+  for (const { setting, records } of files) {
+    if (records === null || matchDigestRecord(records, apiToken) !== null) {
+      reset();
+      return { ok: false, reason: `invalid ${setting}` };
+    }
+  }
   return { ok: true };
 }
