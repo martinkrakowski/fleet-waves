@@ -20,6 +20,7 @@ export * from "./base-refresh.js";
 export * from "./brief-answer.js";
 export * from "./capacity-change.js";
 export * from "./chain-records.js";
+export * from "./change-cost-report.js";
 export * from "./ci-gate-parity.js";
 export * from "./collect-dead-ends.js";
 export * from "./conductor-halt.js";
