@@ -3691,7 +3691,7 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'unknown', reason: 'no executor for the recorded host' };
     }
     try {
-      return await this.removeCheckedListedWorktree(gated, executor, true, true);
+      return await this.removeCheckedListedWorktree(gated, executor, true);
     } catch {
       return { outcome: 'unknown', reason: 'the removal did not report' };
     }
@@ -3767,8 +3767,6 @@ export class WorkspaceAdapter implements WorkspacePort {
     executor: CommandExecutorPort,
     /** GCU3: an orphan has no attempt and no manifest; every git and activity guard still runs. */
     skipManifest = false,
-    /** GCU4: re-probe for a live process inside the worktree right before removal (the orphan path). */
-    probeProcess = false,
   ): Promise<RemoveWorktreeResult> {
     const { repositoryRoot, worktreeRoot, worktreePath, expectedHead, expectedBranch, expectedLastActivityIso } =
       request;
@@ -3873,11 +3871,6 @@ export class WorkspaceAdapter implements WorkspacePort {
       return { outcome: 'refused', reason: 'busy' };
     }
 
-    //    A live process whose working directory is inside the worktree (GCU4): unknown is busy.
-    if (probeProcess && (await this.readProcessInside(executor, worktreePath)) !== false) {
-      return { outcome: 'refused', reason: 'busy' };
-    }
-
     //    Bounded activity: the porcelain status cannot see writes to ignored
     //    files, so the removal re-runs the bounded file walk and refuses busy
     //    when the newest mtime moved past the value read under the caller's
@@ -3934,6 +3927,12 @@ export class WorkspaceAdapter implements WorkspacePort {
           return { outcome: 'unknown', reason: 'artifact-manifest-unreadable' };
         }
       }
+    }
+
+    // 4c. The last read before every removal: a live process whose working directory is inside the worktree.
+    //     A probe that cannot tell refuses too. A process that writes nothing is invisible to the activity walk.
+    if ((await this.readProcessInside(executor, worktreePath)) !== false) {
+      return { outcome: 'refused', reason: 'busy' };
     }
 
     // 5. Remove: the clone pins, and no flags on `worktree remove` itself.
