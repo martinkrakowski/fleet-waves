@@ -2,7 +2,7 @@
 import { defineEventHandler } from "h3";
 import { holdsScope, presentedToken } from "../../../wiring/presented-token.js";
 import { applyRunnerJobAnswer, readRunnerJobBody, refuseRunnerJob } from "../../../wiring/runner/runner-job-route.js";
-import { handleSubmitRunnerJob } from "../../../wiring/runner/runner-jobs.js";
+import { handleSubmitAttemptJob } from "../../../wiring/runner/runner-job-binding.js";
 import { isFleetApiRuntimeConfigured } from "../../../wiring/runtime";
 import { envelope, newOperationId } from "../../../wiring/work/errors";
 
@@ -18,6 +18,6 @@ export default defineEventHandler(async (event) => {
   if (!("body" in read)) {
     return refuseRunnerJob(event, read.status);
   }
-  const done = applyRunnerJobAnswer(event, handleSubmitRunnerJob(read.body));
+  const done = applyRunnerJobAnswer(event, await handleSubmitAttemptJob(read.body));
   return done.ok ? envelope(newOperationId(), "OK", done.result) : done.refusal;
 });

@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { ShadowPendingEntry } from "@fleet/work-execution";
+import type { AttemptRecord, ShadowPendingEntry } from "@fleet/work-execution";
 import { createApp, createRouter, toNodeListener } from "h3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -24,6 +24,7 @@ import runnersRoute from "../../routes/v1/runners.get.js";
 import { configureFleetApiRuntime } from "../runtime.js";
 import { configureSessionExchange, getInteractiveSession, mintSessionToken, registerInteractiveSession } from "../session-exchange.js";
 import { setActiveApiToken } from "../token.js";
+import { configureRunnerJobRecords } from "./runner-job-binding.js";
 import { configureRunnerRegistry } from "./runner-jobs.js";
 import { OUTCOME_ARTIFACT_NAME, resetLeaseStore, type LeaseStore } from "./runner-leases.js";
 import { getRunnerLivenessStore } from "./runner-liveness.js";
@@ -37,6 +38,12 @@ const JOB: ShadowPendingEntry = {
   baseCommit: "a".repeat(40), sshSessionId: "session-1", at: "2026-12-22T10:00:00.000Z", repository: REPOSITORY, worktree: "/worktrees/a",
   briefRef: "/worktrees/a/.lane/brief.md", seat: { agent: "lane", model: "provider/model-1", variant: null }, timeoutSeconds: 600,
 };
+/** The attempt the job belongs to, as the API's own work records hold it. */
+const ATTEMPT = {
+  id: "attempt-1", workOrderId: "wo-1", worktreePath: "/worktrees/a", baseCommit: "a".repeat(40), state: "running", dispatchRevision: 1, sessionId: "session-1",
+  briefPackagePath: "/worktrees/a/.lane/brief.md", dispatchedTimeLimitSeconds: 600,
+  runner: { kind: "opencode", remotePort: 4166, host: "box", hostName: "host-1", agent: "lane", model: "provider/model-1", variant: null },
+} as unknown as AttemptRecord;
 const REFUSAL = { outcome: "refused", sessionId: null, reason: "shadow-mode-not-launched" };
 
 describe("the CLI client against the API over HTTP", () => {
@@ -46,6 +53,7 @@ describe("the CLI client against the API over HTTP", () => {
   let store: LeaseStore;
 
   beforeEach(async () => {
+    configureRunnerJobRecords({ find: async (id) => (id === ATTEMPT.id ? { attempt: ATTEMPT, repository: REPOSITORY } : null) });
     dir = realpathSync(mkdtempSync(join(tmpdir(), "fleet-v2-client-http-")));
     store = resetLeaseStore();
     configureSessionExchange();
@@ -68,6 +76,7 @@ describe("the CLI client against the API over HTTP", () => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     configureRunnerRegistry(null);
+    configureRunnerJobRecords(null);
     configureSessionExchange();
     configureFleetApiRuntime(null);
     setActiveApiToken(null);
@@ -127,6 +136,12 @@ describe("the CLI client against the API over HTTP", () => {
     store.take(TARGET, ["lane.dispatch"]);
     await expect(api.cancel(JOB_ID)).resolves.toEqual({ ok: true, outcome: "cancelled" });
     expect(store.take(TARGET, ["lane.dispatch"])).toMatchObject([{ type: "cancel", jobId: JOB_ID }]);
+  });
+
+  it("a job of no known attempt is refused and nothing is queued", async () => {
+    await expect(client().submit({ ...JOB, attemptId: "attempt-2", jobId: "attempt-2.s1" })).resolves.toEqual({ outcome: "refused", reason: "not-admitted" });
+    await expect(client().submit({ ...JOB, worktree: "/worktrees/b", briefRef: "/worktrees/b/.lane/brief.md" })).resolves.toMatchObject({ outcome: "refused" });
+    expect(store.take(TARGET)).toBeNull();
   });
 
   it("lists the runners with the read token", async () => {

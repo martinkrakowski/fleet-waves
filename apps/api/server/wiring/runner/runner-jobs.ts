@@ -31,7 +31,11 @@ const FAILURE_CODES: ReadonlySet<string> = new Set([
 ]);
 
 const REPOSITORY_NAME_PATTERN = /^[\x21-\x7e]+$/;
-/** The owner-placed registry file inside the state directory: one `<repository> <runnerId> <hostScope>` per line. */
+/**
+ * The owner-placed registry file inside the state directory: one `<repository> <runnerId> <hostScope>` per line, at
+ * most one line per repository and host scope. A repository whose lanes run on two hosts has two lines, and the host
+ * scope of a line is the installation's name of that host.
+ */
 export const RUNNER_REGISTRY_FILE_NAME = "runner-registry";
 
 const REFUSAL_BODIES = {
@@ -53,12 +57,15 @@ export interface RunnerJobAnswer {
 
 /** The owner-placed registry: which runner and host scope serve a repository. */
 export interface RunnerRegistry {
-  resolveRunnerTarget(repository: string): RunnerTarget | null;
+  /** With a host name, only the runner of that host; without one, only a repository's single runner. */
+  resolveRunnerTarget(repository: string, hostName?: string): RunnerTarget | null;
 }
 
 export interface RunnerJobDeps {
   readonly store?: LeaseStore;
   readonly registry?: RunnerRegistry;
+  /** The host the job must run on. */
+  readonly hostName?: string;
   /** Reads the captured outcome of a job; defaults to the lease store's reader. */
   readonly readOutcome?: (jobId: string) => OutcomeRead;
 }
@@ -82,11 +89,16 @@ function refuse(status: RunnerJobRefusalStatus): RunnerJobAnswer {
   return answer(status, { error: REFUSAL_BODIES[status] });
 }
 
+/** A fixed refusal, for the callers that check a request before it reaches a handler here. */
+export function refuseRunnerJobAnswer(status: RunnerJobRefusalStatus): RunnerJobAnswer {
+  return refuse(status);
+}
+
 function isRegistryId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_REGISTRY_ID_LENGTH && JOB_ID_PATTERN.test(value);
 }
 
-function parseRegistryFile(bytes: Buffer): ReadonlyMap<string, RunnerTarget> | null {
+function parseRegistryFile(bytes: Buffer): ReadonlyMap<string, readonly RunnerTarget[]> | null {
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -100,7 +112,7 @@ function parseRegistryFile(bytes: Buffer): ReadonlyMap<string, RunnerTarget> | n
   if (lines.length > MAX_REGISTRY_LINES) {
     return null;
   }
-  const entries = new Map<string, RunnerTarget>();
+  const entries = new Map<string, RunnerTarget[]>();
   for (const line of lines) {
     if (line === "" || line.startsWith("#")) {
       continue;
@@ -115,11 +127,11 @@ function parseRegistryFile(bytes: Buffer): ReadonlyMap<string, RunnerTarget> | n
       !REPOSITORY_NAME_PATTERN.test(repository) ||
       !isRegistryId(runnerId) ||
       !isRegistryId(hostScope) ||
-      entries.has(repository)
+      entries.get(repository)?.some((target) => target.hostScope === hostScope) === true
     ) {
       return null;
     }
-    entries.set(repository, { runnerId, hostScope });
+    entries.set(repository, [...(entries.get(repository) ?? []), { runnerId, hostScope }]);
   }
   return entries;
 }
@@ -131,7 +143,7 @@ function parseRegistryFile(bytes: Buffer): ReadonlyMap<string, RunnerTarget> | n
  */
 export function createRunnerRegistryFile(filePath: string): RunnerRegistry {
   return {
-    resolveRunnerTarget(repository: string): RunnerTarget | null {
+    resolveRunnerTarget(repository: string, hostName?: string): RunnerTarget | null {
       let fd: number | null = null;
       try {
         fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -154,7 +166,9 @@ export function createRunnerRegistryFile(filePath: string): RunnerRegistry {
         if (total > MAX_REGISTRY_FILE_BYTES) {
           return null;
         }
-        return parseRegistryFile(buffer.subarray(0, total))?.get(repository) ?? null;
+        const targets = parseRegistryFile(buffer.subarray(0, total))?.get(repository) ?? [];
+        const fitting = hostName === undefined ? targets : targets.filter((target) => target.hostScope === hostName);
+        return fitting.length === 1 ? (fitting[0] ?? null) : null;
       } catch {
         return null;
       } finally {
@@ -185,7 +199,7 @@ function resolveTarget(repository: string, deps: RunnerJobDeps): RunnerTarget | 
     if (registry === null) {
       return null;
     }
-    const target: unknown = registry.resolveRunnerTarget(repository);
+    const target: unknown = registry.resolveRunnerTarget(repository, deps.hostName);
     if (typeof target !== "object" || target === null) {
       return null;
     }
