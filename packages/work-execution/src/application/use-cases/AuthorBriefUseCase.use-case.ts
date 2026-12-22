@@ -262,12 +262,10 @@ export class AuthorBriefUseCase implements AuthorBriefPort {
     const seat = authoring.authorBriefSession.bind(authoring);
     let attempt = await this.askSeat(seat, request, sessionKey, prompt, false);
     let failedAttempts: readonly string[] = [];
-    let answeredKey = sessionKey;
     if (!attempt.ok && attempt.retryable) {
       const first = attempt.code;
       const second = await this.askSeat(seat, request, `${sessionKey}/retry`, `${prompt}\n${RETRY_INSTRUCTION}`, true);
       failedAttempts = second.ok ? [first] : [first, second.code];
-      answeredKey = `${sessionKey}/retry`;
       attempt = second;
     }
     if (!attempt.ok) {
@@ -302,7 +300,7 @@ export class AuthorBriefUseCase implements AuthorBriefPort {
           outcome: 'authored',
           attemptId: prepared.attemptId,
           briefDigest: prepared.briefDigest,
-          sessionKey: answeredKey,
+          sessionKey,
         });
       }
       if (frozen.outcome !== 'rejected') {

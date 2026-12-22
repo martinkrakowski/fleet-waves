@@ -495,7 +495,7 @@ describe('AuthorBriefUseCase', () => {
     const canonical = `brief-author/wo-1/lane-1@${COMMIT.slice(0, 12)}`;
     expect(result).toEqual({
       outcome: 'authored', attemptId: 'attempt-1', briefDigest: 'digest-1',
-      sessionKey: `${canonical}/retry`, failedAttempts: ['text-before-notes-marker'],
+      sessionKey: canonical, failedAttempts: ['text-before-notes-marker'],
     });
     expect(h.sessionCalls).toHaveLength(2);
     const [first, second] = h.sessionCalls as [BriefAuthorSessionRequest, BriefAuthorSessionRequest];
