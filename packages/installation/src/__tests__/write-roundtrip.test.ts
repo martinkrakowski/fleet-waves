@@ -30,6 +30,7 @@ import {
   GITHUB_FORGE_KEYS,
   FAN_OUT_AUTO_SPLIT_KEYS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
+  DISPATCH_POLICY_KEYS,
   UNIT_SIZE_KEYS,
   UNIT_SIZE_TIER_KEYS,
   FAN_OUT_BEST_OF_N_KEYS,
@@ -347,6 +348,7 @@ const fullV2File = {
       autoSplit: { enabled: false, maxSubLanes: 2, tiers: [1] },
     },
     unitSize: { tier1: { maxOwnedFiles: 4, maxChangedLines: 450 }, tier2: { maxOwnedFiles: 3, maxChangedLines: 300 } },
+    dispatch: { holdOnRedBase: true },
   },
   shelf: {
     provider: 'git',
@@ -587,6 +589,7 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
       [fullWritten, FAN_OUT_BEST_OF_N_KEYS, ['policy', 'fanOut', 'bestOfN']],
       [fixtureRoot, FAN_OUT_AUTO_SPLIT_KEYS, ['policy', 'fanOut', 'autoSplit']],
       [fullWritten, FAN_OUT_AUTO_SPLIT_KEYS, ['policy', 'fanOut', 'autoSplit']],
+      [fullWritten, DISPATCH_POLICY_KEYS, ['policy', 'dispatch']],
       [fullWritten, UNIT_SIZE_KEYS, ['policy', 'unitSize']],
       [fullWritten, UNIT_SIZE_TIER_KEYS, ['policy', 'unitSize', 'tier2']],
       [fullWritten, CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS, ['policy', 'conductor', 'reviewFixRounds']],

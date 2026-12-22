@@ -1064,6 +1064,13 @@ export interface PolicySection {
   readonly fanOut?: FanOutPolicy;
   /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
   readonly unitSize?: UnitSizePolicy;
+  readonly dispatch?: DispatchPolicy;
+}
+
+/** The optional `policy.dispatch` block as written. */
+export interface DispatchPolicy {
+  /** No new lane starts while a required check of its base branch is red. Absent means off. */
+  readonly holdOnRedBase?: boolean;
 }
 
 /** One tier's work unit size budget as written. */
