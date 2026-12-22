@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
+import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
 import type { FindingSeverity, ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../../domain/evidence-records.js';
@@ -1053,6 +1054,7 @@ function buildKindReviewPrompt(
   if (request.kind === 'code-review' && request.reReview !== undefined) {
     sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
   }
+  sections.push(...reservedScopeSections(request, nonce));
   const offeredDiff = plan.diff ? embeddedDiff : null;
 
   let diffEmbedded = false;
@@ -2069,9 +2071,12 @@ export function createOcmReviewTransport(
       }
     }
     let prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff, undefined, fixDiff);
-    // The fix diff is extra context: it never pushes a prompt over the cap.
+    // The fix diff and the reserved scope are extra context: they never push a prompt over the cap.
     if (fixDiff !== null && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
       prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff);
+    }
+    if (request.reservedScope !== undefined && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
+      prompt = buildReviewPrompt({ ...request, reservedScope: undefined }, nonce, diffOutcome.embeddedDiff);
     }
     // The prompt travels as one argv element; Linux caps a single argument at
     // 131,072 bytes, and a larger prompt makes the spawn report E2BIG as a
