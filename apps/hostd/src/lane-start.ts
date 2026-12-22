@@ -15,6 +15,8 @@ const START_MAX_SECONDS = 40;
 const START_GRACE_MS = 10_000;
 const MAX_STDOUT_BYTES = 64 * 1024;
 const RECORD_DIR = 'fleet-lane-starts';
+/** Fixed, so the search path of the agent's service never decides which program names the record's place. */
+const GIT_BINARY = '/usr/bin/git';
 const GIT_TIMEOUT_MS = 10_000;
 
 export interface LaneStartDeps {
@@ -35,10 +37,13 @@ async function syncDirectory(directory: string): Promise<void> {
   }
 }
 
-/** The worktree's own git directory: the same for every agent on the host, whatever state directory it was given. */
-function gitDirOf(worktree: string): Promise<string> {
+/**
+ * The git directory of the clone the worktree belongs to: the same for every linked worktree of the clone and every
+ * agent on the host, and still there when a worktree is removed.
+ */
+function cloneGitDirOf(worktree: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile('git', ['rev-parse', '--absolute-git-dir'], { cwd: worktree, env: childEnv(process.env), timeout: GIT_TIMEOUT_MS, shell: false }, (error, stdout) => {
+    execFile(GIT_BINARY, ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: worktree, env: childEnv(process.env), timeout: GIT_TIMEOUT_MS, shell: false }, (error, stdout) => {
       const gitDir = String(stdout).trim();
       if (error !== null || !path.isAbsolute(gitDir)) reject(new Error('no git directory'));
       else resolve(gitDir);
@@ -47,11 +52,11 @@ function gitDirOf(worktree: string): Promise<string> {
 }
 
 /**
- * One file per job in the worktree's git directory, created exclusively and flushed with its directory, so the record
- * outlives this process and the host, and any agent that would start the job finds it. The lane cannot reach it.
+ * One file per job in the clone's git directory, created exclusively and flushed with its directory, so the record
+ * outlives this process, the host's restart and the worktree, and any agent that would start the job finds it.
  */
 async function claimJob(worktree: string, jobId: string): Promise<boolean> {
-  const gitDir = await gitDirOf(worktree);
+  const gitDir = await cloneGitDirOf(worktree);
   const directory = path.join(gitDir, RECORD_DIR);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   let handle: Awaited<ReturnType<typeof open>>;

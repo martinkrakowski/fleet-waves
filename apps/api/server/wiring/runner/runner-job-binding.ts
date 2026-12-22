@@ -14,17 +14,23 @@ export interface RunnerJobRecords {
   find(attemptId: string): Promise<{ readonly attempt: AttemptRecord; readonly repository: string } | null>;
 }
 
-const storedRecords: RunnerJobRecords = {
-  find: async (attemptId) => {
-    const work = workComposition();
-    const found = await work.inspectAttempt.inspectAttempt({ attemptId });
-    if (found.outcome !== "found") {
-      return null;
-    }
-    const order = await work.inspectWorkOrder.inspectWorkOrder({ workOrderId: found.attempt.workOrderId });
-    return order.outcome === "found" ? { attempt: found.attempt, repository: order.workOrder.repository } : null;
-  },
+type WorkReads = Pick<ReturnType<typeof workComposition>, "inspectAttempt" | "inspectWorkOrder">;
+
+/** The attempt is read again after its work order, so the state it is judged by is the last thing read before the job is queued. */
+export const findStoredRecord = async (attemptId: string, work: WorkReads = workComposition()): ReturnType<RunnerJobRecords["find"]> => {
+  const first = await work.inspectAttempt.inspectAttempt({ attemptId });
+  if (first.outcome !== "found") {
+    return null;
+  }
+  const { workOrderId } = first.attempt;
+  const order = await work.inspectWorkOrder.inspectWorkOrder({ workOrderId });
+  const last = await work.inspectAttempt.inspectAttempt({ attemptId });
+  return order.outcome === "found" && last.outcome === "found" && last.attempt.workOrderId === workOrderId
+    ? { attempt: last.attempt, repository: order.workOrder.repository }
+    : null;
 };
+
+const storedRecords: RunnerJobRecords = { find: (attemptId) => findStoredRecord(attemptId) };
 
 let configuredRecords: RunnerJobRecords | null = null;
 

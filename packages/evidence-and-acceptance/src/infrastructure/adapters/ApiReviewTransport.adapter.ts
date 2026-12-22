@@ -37,6 +37,7 @@ import type { ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../..
 import { containsReviewSecretShape } from '../../domain/review-answer-schema.js';
 import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
+import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
 import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
@@ -737,6 +738,7 @@ function buildPrompt(
   if (request.reReview !== undefined && kind === 'code-review') {
     sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
   }
+  sections.push(...reservedScopeSections(request, nonce));
   return sections.join('\n\n');
 }
 
