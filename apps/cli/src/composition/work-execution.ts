@@ -1009,6 +1009,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       attemptRepo: attemptRepository,
       executionJournal,
       computeDigest: sha256HexDigest,
+      unitSize: installationModel?.policy?.unitSize,
       isProxy: types.isProxy,
     }),
     importLanePlan: new ImportLanePlanUseCase({
