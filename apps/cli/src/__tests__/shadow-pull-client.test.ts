@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ShadowPendingEntry } from '@fleet/work-execution';
 
 import {
+  createPullStartClient,
   readShadowPullToken,
   resolveShadowPullConfig,
   SHADOW_PULL_CALL_TIMEOUT_MS,
@@ -436,6 +437,70 @@ describe('ShadowPullClient', () => {
       const fetchImpl = vi.fn<ShadowPullFetch>();
       await expect(client(fetchImpl, { baseUrl: null }).status(JOB_ID)).resolves.toEqual({ ok: false, reason: 'request-failed' });
       expect(fetchImpl).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('real starts', () => {
+    const START = {
+      jobId: 'attempt-1.p1', leaseId: 'attempt-1.p1.l1', epoch: 1, attemptId: 'attempt-1', repository: 'org/repo', worktree: '/work/a', briefRef: 'brief.md',
+      baseCommit: 'a'.repeat(40), timeoutSeconds: 60, seat: { model: 'provider/model-1' },
+    };
+    const record = (value: Record<string, unknown>): unknown => envelope({ jobId: START.jobId, ...value });
+
+    it('a submit is refused only when nothing can have been queued', async () => {
+      await expect(answering(record({ status: 'queued' }), 202).submitStart(START)).resolves.toEqual({ outcome: 'submitted' });
+      for (const status of [400, 401, 403, 404, 413, 415, 429]) {
+        await expect(answering({}, status).submitStart(START), String(status)).resolves.toEqual({ outcome: 'refused', reason: `pull-submit-${status}` });
+      }
+      const unconfirmed = { outcome: 'unknown', reason: 'pull-submit-unconfirmed' };
+      for (const status of [408, 409, 500, 501, 502, 503]) await expect(answering({}, status).submitStart(START), String(status)).resolves.toEqual(unconfirmed);
+      await expect(answering(envelope({ jobId: 'other', status: 'queued' }), 202).submitStart(START)).resolves.toEqual(unconfirmed);
+      const failing = client(async () => {
+        throw new Error('reset');
+      });
+      await expect(failing.submitStart(START)).resolves.toEqual(unconfirmed);
+    });
+
+    it('reads how a start ended, and nothing it cannot recognise as an end', async () => {
+      const read = (value: Record<string, unknown>): Promise<unknown> => answering(record(value)).readStart(START.jobId);
+      const complete = (outcome: unknown): Promise<unknown> => read({ state: 'complete', outcome });
+      await expect(read({ state: 'pending' })).resolves.toEqual({ state: 'pending' });
+      await expect(complete({ ok: true, result: { outcome: 'started', sessionId: 'ses_1', reason: null } })).resolves.toEqual({
+        state: 'ended', outcome: 'started', sessionId: 'ses_1', reason: null,
+      });
+      await expect(complete({ ok: false, code: 'busy' })).resolves.toEqual({ state: 'failed', code: 'busy' });
+      const malformed = { state: 'unreadable', reason: 'malformed-response' };
+      const result = { outcome: 'started', sessionId: 'ses_1', reason: null };
+      const wrong = [
+        null, {}, { ok: false }, { ok: false, code: 7 }, { ok: false, code: 'busy', more: 1 }, { ok: true, result, more: 1 },
+        ...[{ outcome: 'other', sessionId: null }, { more: 1 }, { reason: 7 }, { reason: undefined }, { sessionId: null }, { sessionId: '' }, { sessionId: 7 }].map((over) => ({ ok: true, result: { ...result, ...over } })),
+        // An answer that names a session and yet denies the start does not prove that nothing runs.
+        ...['refused', 'blocked', 'runner-unavailable', 'unknown'].map((outcome) => ({ ok: true, result: { ...result, outcome } })),
+      ];
+      for (const outcome of wrong) await expect(complete(outcome)).resolves.toEqual(malformed);
+      await expect(read({ state: 'too-large' })).resolves.toEqual(malformed);
+      await expect(answering({}, 404).readStart(START.jobId)).resolves.toEqual({ state: 'unreadable', reason: 'not-found' });
+      await expect(answering({}, 401).readStart(START.jobId)).resolves.toMatchObject({ state: 'unreadable' });
+    });
+
+    it('there is a client only when every setting is there and both token files can be used', () => {
+      const env = {
+        FLEET_SHADOW_PULL_RUNNERS: registryFile(), FLEET_API_URL: BASE_URL,
+        FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE: file('operate', OPERATE_TOKEN), FLEET_SHADOW_PULL_READ_TOKEN_FILE: file('read', READ_TOKEN),
+      };
+      expect(createPullStartClient(env)).not.toBeNull();
+      for (const name of Object.keys(env)) expect(createPullStartClient({ ...env, [name]: undefined }), name).toBeNull();
+      for (const name of ['FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE', 'FLEET_SHADOW_PULL_READ_TOKEN_FILE']) {
+        expect(createPullStartClient({ ...env, [name]: join(dir, 'missing') }), name).toBeNull();
+      }
+    });
+
+    it('a runner takes a start when it is enrolled and healthy, busy or not', async () => {
+      const listing: ShadowPullFetch = async () => json(envelope([{ runnerId: 'runner-1', ageMs: 10 }]));
+      const busy = client(listing, { hasUnfinishedJob: async () => true });
+      await expect(busy.admitStart('runner-1')).resolves.toEqual({ admitted: true });
+      await expect(busy.admitStart('runner-2')).resolves.toEqual({ admitted: false, reason: 'runner-not-enrolled' });
+      await expect(answering({}, 500).admitStart('runner-1')).resolves.toEqual({ admitted: false, reason: 'unavailable' });
     });
   });
 

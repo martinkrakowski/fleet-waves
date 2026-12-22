@@ -12,6 +12,11 @@ import { types } from 'node:util';
 import { readRunnerRegistryFile } from '@fleet/onboarding';
 import { snapshotPlainData } from '@fleet/shared';
 import type {
+  PullStartAdmission,
+  PullStartClientPort,
+  PullStartJob,
+  PullStartRead,
+  PullStartSubmission,
   ShadowAdmissionPort,
   ShadowAdmissionReasonCode,
   ShadowAdmissionRequest,
@@ -216,7 +221,39 @@ function refusedAdmission(reasonCode: ShadowAdmissionReasonCode): ShadowAdmissio
   return { outcome: 'refused', reasonCode };
 }
 
-export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionPort {
+/** The statuses the submit route answers with only when nothing was queued. A 409 may be about this very job. */
+const NOT_QUEUED: ReadonlySet<number | undefined> = new Set([400, 401, 403, 404, 413, 415, 429]);
+const START_OUTCOMES = ['started', 'refused', 'blocked', 'runner-unavailable', 'unknown'] as const;
+
+/** Whether the record has these keys, given in order, and no others. */
+function hasExactly(fields: Fields | null, keys: readonly string[]): fields is Fields {
+  return fields !== null && Object.keys(fields).sort((a, b) => (a < b ? -1 : 1)).join() === keys.join();
+}
+
+/** The captured end of a start job: `{ ok: true, result }` of the dispatch verb, or `{ ok: false, code }`. */
+function endedStart(value: unknown): PullStartRead {
+  const payload = fieldsOf(value);
+  if (hasExactly(payload, ['code', 'ok']) && payload.ok === false && typeof payload.code === 'string') return { state: 'failed', code: reasonCode(payload.code) };
+  const result = hasExactly(payload, ['ok', 'result']) && payload.ok === true ? fieldsOf(payload.result) : null;
+  const malformed: PullStartRead = { state: 'unreadable', reason: 'malformed-response' };
+  if (!hasExactly(result, ['outcome', 'reason', 'sessionId'])) return malformed;
+  const { sessionId, reason } = result;
+  const outcome = START_OUTCOMES.find((known) => known === result.outcome);
+  if (outcome === undefined || (sessionId !== null && typeof sessionId !== 'string') || (reason !== null && typeof reason !== 'string')) return malformed;
+  // Only a started lane has a session. An answer that says otherwise says nothing about whether one runs.
+  if ((outcome === 'started') !== (sessionId !== null && sessionId !== '')) return malformed;
+  return { state: 'ended', outcome, sessionId, reason: reason === null ? null : reasonCode(reason) };
+}
+
+/** The client of real starts, or null when a setting is missing or a token file cannot be used: the lane then starts over ssh. */
+export function createPullStartClient(env: Readonly<Record<string, string | undefined>>): PullStartClientPort | null {
+  const config = resolveShadowPullConfig(env);
+  if (config === null || config.baseUrl === null) return null;
+  if ([config.operateTokenFile, config.readTokenFile].some((file) => readShadowPullToken(file) === null)) return null;
+  return new ShadowPullClient({ ...config, hasUnfinishedJob: async () => false });
+}
+
+export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionPort, PullStartClientPort {
   constructor(private readonly options: ShadowPullClientOptions) {}
 
   /** `unknown` whenever the server may hold the job without having said so. Never retried here. */
@@ -281,6 +318,52 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
     return parsed.ok ? { ok: true, runners: parsed.heartbeats } : { ok: false, reason: 'malformed-response' };
   }
 
+  /** Enrolled and healthy; a start waits its turn, so a busy runner is not a reason to refuse. */
+  async admitStart(runnerId: string): Promise<PullStartAdmission> {
+    const refusal = await this.unfitness(runnerId).catch(() => 'unavailable');
+    return refusal === null ? { admitted: true } : { admitted: false, reason: refusal };
+  }
+
+  async submitStart(job: PullStartJob): Promise<PullStartSubmission> {
+    const body = submitBody(job);
+    if (body === null) return { outcome: 'refused', reason: 'pull-invalid-request' };
+    const answer = await this.request('POST', '/v1/runner-jobs', 'operate', undefined, body);
+    if (answer.ok) {
+      return jobRecordOf(answer.body, body.jobId)?.status === 'queued'
+        ? { outcome: 'submitted' }
+        : { outcome: 'unknown', reason: 'pull-submit-unconfirmed' };
+    }
+    if (answer.reason === 'token-unavailable') return { outcome: 'refused', reason: 'pull-token-unavailable' };
+    return NOT_QUEUED.has(answer.status)
+      ? { outcome: 'refused', reason: `pull-submit-${String(answer.status)}` }
+      : { outcome: 'unknown', reason: 'pull-submit-unconfirmed' };
+  }
+
+  async readStart(jobId: string): Promise<PullStartRead> {
+    const answer = await this.request('GET', `/v1/runner-jobs/${encodeURIComponent(jobId)}`, 'read', undefined);
+    if (!answer.ok) return { state: 'unreadable', reason: answer.status === 404 ? 'not-found' : answer.reason };
+    const record = jobRecordOf(answer.body, jobId);
+    if (record?.state === 'pending') return { state: 'pending' };
+    return record?.state === 'complete' ? endedStart(record.outcome) : { state: 'unreadable', reason: 'malformed-response' };
+  }
+
+  async cancelStart(jobId: string): Promise<void> {
+    await this.cancel(jobId);
+  }
+
+  /** Why the runner cannot take a job now, or null when it is enrolled and healthy. */
+  private async unfitness(runnerId: string, options?: ShadowPullCallOptions): Promise<ShadowAdmissionReasonCode | null> {
+    const registry = await readRunnerRegistryFile(this.options.registryPath);
+    if (!registry.ok) return 'unavailable';
+    const entry = registry.registry.runners.find((candidate) => candidate.runnerId === runnerId);
+    if (entry === undefined) return 'runner-not-enrolled';
+    const listed = await this.runners(options);
+    if (!listed.ok) return 'unavailable';
+    const age = listed.runners.find((runner) => runner.runnerId === runnerId)?.ageMs;
+    if (age === undefined) return 'doctor-not-ok';
+    return age <= entry.maxHeartbeatAgeMs ? null : 'liveness-stale';
+  }
+
   /**
    * Enrolled, then healthy, then idle; anything that cannot be told is `unavailable`, never admitted. Healthy means a
    * recent pull: only an authenticated pull counts, and the agent checks its own credential file before each one, so
@@ -290,15 +373,8 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
     try {
       const runnerId = fieldsOf(request)?.runnerId;
       if (typeof runnerId !== 'string') return refusedAdmission('unavailable');
-      const registry = await readRunnerRegistryFile(this.options.registryPath);
-      if (!registry.ok) return refusedAdmission('unavailable');
-      const entry = registry.registry.runners.find((candidate) => candidate.runnerId === runnerId);
-      if (entry === undefined) return refusedAdmission('runner-not-enrolled');
-      const listed = await this.runners(options);
-      if (!listed.ok) return refusedAdmission('unavailable');
-      const age = listed.runners.find((runner) => runner.runnerId === runnerId)?.ageMs;
-      if (age === undefined) return refusedAdmission('doctor-not-ok');
-      if (!(age <= entry.maxHeartbeatAgeMs)) return refusedAdmission('liveness-stale');
+      const refusal = await this.unfitness(runnerId, options);
+      if (refusal !== null) return refusedAdmission(refusal);
       const busy = await this.options.hasUnfinishedJob(runnerId);
       return busy === false ? { outcome: 'admitted', reasonCode: null } : refusedAdmission('runner-busy');
     } catch {
