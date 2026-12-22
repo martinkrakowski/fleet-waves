@@ -29,6 +29,20 @@ export type LaneRunTier = (typeof LANE_RUN_TIERS)[number];
 /** Round 0 is the first pass; rounds 1 and 2 are the two fix rounds (plan §3.2 "Rounds"). */
 export const LANE_RUN_MAX_ROUND = 2;
 
+/** How many fix rounds a run may take after a failed gate, review or CI; a seat replacement stays in its round. */
+export const LANE_RUN_FIX_ROUND_LIMITS = [1, 2] as const;
+export type LaneRunFixRoundLimit = (typeof LANE_RUN_FIX_ROUND_LIMITS)[number];
+
+/** Classify a value as a fix-round limit; anything else is `undefined`, never a default. */
+export function parseLaneRunFixRoundLimit(value: unknown): LaneRunFixRoundLimit | undefined {
+  return value === 1 || value === 2 ? value : undefined;
+}
+
+/** The run's own limit, fixed at its start; a run recorded without one keeps `LANE_RUN_MAX_ROUND`. */
+export function laneRunFixRoundLimitOf(record: Pick<LaneRunRecord, 'fixRoundLimit'>): LaneRunFixRoundLimit {
+  return record.fixRoundLimit ?? LANE_RUN_MAX_ROUND;
+}
+
 /** CB41: the default CI-fix round budget when `policy.conductor.ciFixRounds` is absent. */
 export const DEFAULT_CI_FIX_ROUNDS = 1;
 export const LANE_RUN_MAX_ATTEMPTS = 32;
@@ -520,6 +534,11 @@ export interface LaneRunRecord {
    * `started` through `resolveLaneRunProvenance`; an adopted run entered `collecting` without a dispatch.
    */
   readonly provenance?: LaneRunProvenance;
+  /**
+   * How many fix rounds this run may take, fixed at its start from the brief or
+   * `policy.conductor.reviewFixRounds`; absent reads as `LANE_RUN_MAX_ROUND` (`laneRunFixRoundLimitOf`).
+   */
+  readonly fixRoundLimit?: LaneRunFixRoundLimit;
   /** The additive fan-out mode; absent or `off` means no fan-out was requested. */
   readonly fanOut?: LaneRunFanOutMode;
   /** The candidate count for a best-of-n fan-out: 2 or 3. */

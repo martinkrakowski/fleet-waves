@@ -20,7 +20,6 @@
     "@fleet/installation": "workspace:*",
     "@fleet/onboarding": "workspace:*",
     "@fleet/operator-coordination": "workspace:*",
-    "@fleet/tenancy": "workspace:*",
     "@fleet/tooling": "workspace:*",
     "@fleet/work-execution": "workspace:*",
     "h3": "^1.15.11",

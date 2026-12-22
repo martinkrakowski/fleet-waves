@@ -21,7 +21,7 @@ import { classifyPark } from '../../../domain/park-class.js';
 import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import { autoParkLabel, citationClearedAtLatestReviewHead, escalationRefusalOf, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
-import { CI_UNREADABLE_COUNT_CAP, ciUnreadableCountOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
+import { CI_UNREADABLE_COUNT_CAP, LANE_RUN_MAX_ROUND, ciUnreadableCountOf, laneRunFixRoundLimitOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 import { canEnterLaneRunState, checkParkEscalation, workOrderReleaseFor } from '../../../domain/lane-run-transitions.js';
 import { SEAT_ESCALATION_ELIGIBLE_REASONS } from '../../../domain/park-escalation.js';
@@ -917,7 +917,7 @@ export function seatEscalationPrecheck(
  * Escalate a parked `fix-no-progress` run into `fixing` (`commit-pending`)
  * once, when the worktree has tracked uncommitted edits (CE1w). Every refusal
  * stays parked or is a typed `refused`; nothing here throws, and a run at
- * round 2 or above is not escalated (`fixingRules` would re-park
+ * its fix-round limit is not escalated (`fixingRules` would re-park
  * `blocker-after-round-2` on the next tick). The round check and the halt /
  * pending-intent guards are O(1) and run before any port read.
  *
@@ -931,7 +931,8 @@ export function seatEscalationPrecheck(
  * places the one escalation fix attempt in the last round and binds it to the
  * escalation seat (`implementerSeatOf`, `PrepareFixAttemptRequest.escalationSeatId`),
  * in a fresh attempt that never resumes the parked session. When the key is
- * absent every path above is unchanged.
+ * absent every path above is unchanged. A run started with a lower fix-round
+ * limit never escalates to the seat: its next step is a smaller unit.
  */
 export async function tryEscalatePark(
   ctx: AdvanceStepContext,
@@ -944,15 +945,17 @@ export async function tryEscalatePark(
   }
   const escalationSeat = ctx.deps.escalationSeat;
   const seatConfigured = typeof escalationSeat === 'string' && escalationSeat.trim().length > 0;
+  const limit = laneRunFixRoundLimitOf(record);
   const seatEscalation =
     seatConfigured &&
+    limit >= LANE_RUN_MAX_ROUND &&
     Number.isSafeInteger(record.round) &&
     record.round >= 2 &&
     (SEAT_ESCALATION_ELIGIBLE_REASONS as readonly unknown[]).includes(record.parked?.reason);
   if (!seatEscalation) {
-    // O(1). Round 2 is the last fix round; entering `fixing` from it mints
-    // round 3, which `fixingRules` parks immediately.
-    if (!Number.isSafeInteger(record.round) || record.round >= 2) {
+    // O(1). Entering `fixing` from the last fix round mints one past the
+    // limit, which `fixingRules` parks immediately.
+    if (!Number.isSafeInteger(record.round) || record.round >= limit) {
       return STAY_PARKED;
     }
     // PF8: only a `fix-no-progress` park is ever escalated (`decideParkEscalation`

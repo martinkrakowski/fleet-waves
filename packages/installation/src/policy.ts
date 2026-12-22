@@ -39,6 +39,7 @@ import type {
   ResolvedConductorOrchestratorTickCaps,
   ResolvedConductorOrchestratorTickPolicy,
   ResolvedConductorPolicy,
+  ResolvedConductorReviewFixRoundsPolicy,
   ResolvedConductorReaperArchivePolicy,
   ResolvedConductorReaperDiskPolicy,
   ConductorReaperExtraRoot,
@@ -68,6 +69,7 @@ import {
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
+  CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
   CONDUCTOR_REAPER_REPAIR_KINDS,
   CONDUCTOR_REAPER_EXTRA_ROOT_FORGE_KEYS,
   CONDUCTOR_REAPER_EXTRA_ROOT_KEYS,
@@ -1162,6 +1164,19 @@ export const CONDUCTOR_MINUTE_BOUNDS = Object.freeze({
 export const CONDUCTOR_CI_FIX_ROUNDS_BOUNDS = Object.freeze({ min: 0, max: 2 });
 export const DEFAULT_CONDUCTOR_CI_FIX_ROUNDS = 1;
 
+/** Inclusive bounds and per-tier default of `policy.conductor.reviewFixRounds`. */
+export const CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS = Object.freeze({ min: 1, max: 2 });
+export const DEFAULT_CONDUCTOR_REVIEW_FIX_ROUNDS = 2;
+
+/** Inclusive bounds of a seat's `contextTokens`. */
+export const SEAT_CONTEXT_TOKENS_BOUNDS = Object.freeze({ min: 1_000, max: 10_000_000 });
+
+/** Inclusive bounds of one `policy.unitSize` tier. */
+export const UNIT_SIZE_BOUNDS = Object.freeze({
+  maxOwnedFiles: Object.freeze({ min: 1, max: 15 }),
+  maxChangedLines: Object.freeze({ min: 50, max: 5000 }),
+});
+
 /** Default of `policy.conductor.escalationTriage`: automatic escalation triage is off. */
 export const DEFAULT_CONDUCTOR_ESCALATION_TRIAGE = 'off' as const;
 
@@ -1896,6 +1911,28 @@ function readResolvedConductorAutoLandClasses(
   return Object.freeze(classes);
 }
 
+function freshDefaultConductorReviewFixRounds(): ResolvedConductorReviewFixRoundsPolicy {
+  return Object.freeze({ tier1: DEFAULT_CONDUCTOR_REVIEW_FIX_ROUNDS, tier2: DEFAULT_CONDUCTOR_REVIEW_FIX_ROUNDS });
+}
+
+/** The fix rounds by tier: the default for an absent block or field, `undefined` for a malformed one. */
+function readReviewFixRounds(block: Record<string, unknown>): ResolvedConductorReviewFixRoundsPolicy | undefined {
+  if (!Object.hasOwn(block, 'reviewFixRounds')) {
+    return freshDefaultConductorReviewFixRounds();
+  }
+  const value = readOwnDataProperty(block, 'reviewFixRounds');
+  if (!isPlainRecordSafe(value) || hasUnknownKeys(value, CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS)) {
+    return undefined;
+  }
+  const tierRounds = (tier: 'tier1' | 'tier2'): number | undefined =>
+    Object.hasOwn(value, tier)
+      ? readBoundedInteger(readOwnDataProperty(value, tier), CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS)
+      : DEFAULT_CONDUCTOR_REVIEW_FIX_ROUNDS;
+  const tier1 = tierRounds('tier1');
+  const tier2 = tierRounds('tier2');
+  return tier1 === undefined || tier2 === undefined ? undefined : Object.freeze({ tier1, tier2 });
+}
+
 function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
   return Object.freeze({
     enabled: false,
@@ -1909,6 +1946,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     escalationCostCapUsd: DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD,
     autoLandClasses: freshDefaultConductorAutoLandClasses(),
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
+    reviewFixRounds: freshDefaultConductorReviewFixRounds(),
     maxSeatParks: DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
     gateSequence: false,
@@ -2030,6 +2068,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   );
   if (Object.hasOwn(block, 'ciFixRounds') && ciFixRounds === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const reviewFixRounds = readReviewFixRounds(block);
+  if (reviewFixRounds === undefined) {
     return freshDefaultConductorPolicy();
   }
   const maxSeatParks = readBoundedInteger(
@@ -2154,6 +2196,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     escalationCostCapUsd,
     autoLandClasses,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
+    reviewFixRounds,
     maxSeatParks: maxSeatParks ?? DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: waitAttentionHours ?? DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
     gateSequence: gateSequence === true,

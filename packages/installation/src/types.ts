@@ -307,6 +307,8 @@ export interface SeatSection {
   readonly until?: string;
   /** Optional bare provider wire model id used only by the `api` review transport. */
   readonly reviewApiModel?: string;
+  /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
+  readonly contextTokens?: number;
 }
 
 /**
@@ -533,6 +535,8 @@ export interface ConductorPolicy {
    * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
    */
   readonly ciFixRounds?: number;
+  /** Fix rounds a run may take after a failed gate, review or CI, by tier; a line in the brief overrides it for one work order. */
+  readonly reviewFixRounds?: ConductorReviewFixRoundsPolicy;
   /** After this many seat-unavailable parks (review or second review) a run escalates instead of re-parking quietly; 1..20, default 3. */
   readonly maxSeatParks?: number;
   /** Hours an approved work order may wait without a run before one attention item is raised (it is not released); 1..168, default 24. */
@@ -552,6 +556,20 @@ export interface ConductorPolicy {
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
   readonly workOrders?: ConductorWorkOrdersPolicy;
+}
+
+/** The v2 `policy.conductor.reviewFixRounds` block as written; absent fields default. */
+export interface ConductorReviewFixRoundsPolicy {
+  /** 1 or 2, default 2. */
+  readonly tier1?: number;
+  /** 1 or 2, default 2. */
+  readonly tier2?: number;
+}
+
+/** The effective `policy.conductor.reviewFixRounds` block: every field present. */
+export interface ResolvedConductorReviewFixRoundsPolicy {
+  readonly tier1: number;
+  readonly tier2: number;
 }
 
 /** The v2 `policy.conductor.workOrders` block as written (C2); absent fields default. */
@@ -676,6 +694,8 @@ export interface ResolvedConductorPolicy {
   readonly autoLandClasses: readonly ('tier-1' | 'tier-2')[];
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
+  /** Fix rounds by tier (1..2 each, default 2). */
+  readonly reviewFixRounds: ResolvedConductorReviewFixRoundsPolicy;
   /** The seat-unavailable park cap (1..20, default 3). */
   readonly maxSeatParks: number;
   /** Hours before a waiting approved work order raises an attention item (1..168, default 24). */
@@ -1042,6 +1062,22 @@ export interface PolicySection {
   readonly ordering?: OrderingPolicySection;
   /** Absent means off (`DEFAULT_FAN_OUT_POLICY`); read it through `resolveFanOutPolicy`. */
   readonly fanOut?: FanOutPolicy;
+  /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
+  readonly unitSize?: UnitSizePolicy;
+}
+
+/** One tier's work unit size budget as written. */
+export interface UnitSizeTierPolicy {
+  /** Owned files, 1 to 15. */
+  readonly maxOwnedFiles?: number;
+  /** Changed lines, added and removed, 50 to 5000. */
+  readonly maxChangedLines?: number;
+}
+
+/** The optional `policy.unitSize` block as written. */
+export interface UnitSizePolicy {
+  readonly tier1?: UnitSizeTierPolicy;
+  readonly tier2?: UnitSizeTierPolicy;
 }
 
 /** The `policy.fanOut.bestOfN` block as written; absent fields resolve to the defaults. */
@@ -1340,6 +1376,8 @@ export interface SeatModel {
   readonly until?: string;
   /** Optional bare provider wire model id used only by the `api` review transport. */
   readonly reviewApiModel?: string;
+  /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
+  readonly contextTokens?: number;
 }
 
 /**
