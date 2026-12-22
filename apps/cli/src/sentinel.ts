@@ -450,17 +450,14 @@ function pendingRunsFrom(snapshot: RunSnapshot | null): PendingRuns | null {
 }
 
 /**
- * Entries are appended under the journal lock in the order they are recorded, apart from the moments a writer
- * waits for that lock, so the newest time is among the last ones. The journal may be of any length.
+ * The newest `recordedAtIso` over every journal entry, whether or not its run is listed. The caller sets that
+ * time and nothing orders it, so no entry is skipped; the journal may be of any length.
  */
-const JOURNAL_NEWEST_ENTRIES = 1_000;
-
-/** The newest `recordedAtIso` of the journal, from its last entries, whether or not their run is listed. */
 function latestJournalIso(entries: unknown): { iso: string | null } | null {
   if (!Array.isArray(entries) || types.isProxy(entries)) return null;
   let lastMs = Number.NEGATIVE_INFINITY;
   let lastIso: string | null = null;
-  for (let index = Math.max(0, entries.length - JOURNAL_NEWEST_ENTRIES); index < entries.length; index += 1) {
+  for (let index = 0; index < entries.length; index += 1) {
     const at = ownData(ownData(entries, String(index)), 'recordedAtIso');
     if (!isZonedIsoDateTime(at)) return null;
     const atMs = Date.parse(at);

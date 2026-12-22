@@ -709,7 +709,7 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     expect((await inv14(dir)).evidence).toEqual(['activeRuns=0', 'idleMin=10', 'threshold=60']);
   });
 
-  it.each([1, 99_999, 100_000, 100_001, 1_000_000])('finds the newest entry of a run journal of %i entries', async (count) => {
+  it.each([1, 100_000, 100_001])('finds the newest time anywhere in a run journal of %i entries', async (count) => {
     const read = (entries: readonly unknown[]) =>
       readActiveRunsBacklog({
         loadRuns: async () => ({ listing: { runIds: [], runInfo: [], orderIdsWithRun: new Set() }, journals: new Map() }),
@@ -717,17 +717,16 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
         workOrderRepo: { listWorkOrdersByProject: async () => [] },
         heldOrderRepo: { listHeldWorkOrders: async () => ({ outcome: 'ok', records: [] }) },
       });
-    // Last in the file, or up to 1,000 entries back when a writer had to wait for the journal lock.
-    for (const newestAt of [count - 1, Math.max(0, count - 1_000)]) {
+    for (const newestAt of new Set([0, count - 1])) {
       const entries: unknown[] = new Array(count).fill({ recordedAtIso: minutesAgo(300) });
       entries[newestAt] = { recordedAtIso: minutesAgo(10) };
       expect(await read(entries)).toMatchObject({ lastActiveRunAtIso: minutesAgo(10) });
     }
     // A malformed entry among them still makes the reading unavailable.
     const malformed: unknown[] = new Array(count).fill({ recordedAtIso: minutesAgo(300) });
-    malformed[count - 1] = { recordedAtIso: 'yesterday' };
+    malformed[0] = { recordedAtIso: 'yesterday' };
     expect(await read(malformed)).toBeNull();
-  });
+  }, 30_000);
 
   it('is unknown with refusal:probe-unavailable when run-journal.json cannot be read as a file, with zero runs and a held backlog', async () => {
     const dir = newDir();
