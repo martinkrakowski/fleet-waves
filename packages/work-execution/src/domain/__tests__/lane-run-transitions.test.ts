@@ -207,6 +207,9 @@ describe('rounds and roles', () => {
     expect(laneRunRoundsLeft(0)).toBe(true);
     expect(laneRunRoundsLeft(1)).toBe(true);
     expect(laneRunRoundsLeft(2)).toBe(false);
+    // A run started with one fix round has none left after it.
+    expect(laneRunRoundsLeft(0, 1)).toBe(true);
+    expect(laneRunRoundsLeft(1, 1)).toBe(false);
   });
 
   it('the implementer role follows state and round', () => {

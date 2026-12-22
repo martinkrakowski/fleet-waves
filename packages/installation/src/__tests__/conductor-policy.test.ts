@@ -840,6 +840,39 @@ describe('policy.conductor.ciFixRounds (CB41)', () => {
   });
 });
 
+describe('policy.conductor.reviewFixRounds', () => {
+  const resolved = (reviewFixRounds: unknown) =>
+    resolveConductorPolicy({ conductor: { enabled: true, reviewFixRounds } } as never);
+
+  it('defaults to 2 for each tier and keeps the default conductor revision', () => {
+    const base = resolveConductorPolicy({ conductor: { enabled: true } } as never);
+    expect(base.reviewFixRounds).toEqual({ tier1: 2, tier2: 2 });
+    expect(conductorRevision(resolved({ tier1: 2, tier2: 2 }))).toBe(conductorRevision(base));
+    expect(conductorRevision(resolved({ tier2: 1 }))).not.toBe(conductorRevision(base));
+  });
+
+  it('parses each tier on its own', () => {
+    const parsed = parseV2Fixture(withConductor({ enabled: true, reviewFixRounds: { tier2: 1 } }));
+    expect(resolveConductorPolicy(parsed.policy).reviewFixRounds).toEqual({ tier1: 2, tier2: 1 });
+  });
+
+  it('refuses a malformed block and resolves it to the default policy', () => {
+    const cases: readonly (readonly [unknown, string])[] = [
+      [{ tier1: 0 }, 'policy.conductor.reviewFixRounds.tier1: must be an integer 1..2'],
+      [{ tier2: 3 }, 'policy.conductor.reviewFixRounds.tier2: must be an integer 1..2'],
+      [{ tier2: '1' }, 'policy.conductor.reviewFixRounds.tier2: must be an integer 1..2'],
+      [1, 'policy.conductor.reviewFixRounds: must be an object'],
+    ];
+    for (const [reviewFixRounds, message] of cases) {
+      const result = parseInstallation(withConductor({ enabled: true, reviewFixRounds }));
+      expect(result.ok ? [] : result.errors).toEqual([message]);
+      expect(resolved(reviewFixRounds)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+    expect(parseInstallation(withConductor({ enabled: true, reviewFixRounds: { tier3: 1 } })).ok).toBe(false);
+    expect(resolved({ tier3: 1 })).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+});
+
 describe('policy.conductor.gateSequence', () => {
   it('is off by default and changes the conductor revision only when it is on', () => {
     const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
@@ -861,6 +894,47 @@ describe('policy.conductor.gateSequence', () => {
       }
       expect(resolveConductorPolicy({ conductor: { enabled: true, gateSequence } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
     }
+  });
+});
+
+describe('policy.conductor.detachedReviews', () => {
+  const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
+
+  it('defaults detachedReviews to false', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.detachedReviews).toBe(false);
+    expect(resolveConductorPolicy({ conductor: { enabled: true } } as never).detachedReviews).toBe(false);
+  });
+
+  it('accepts a boolean detachedReviews and round-trips it', () => {
+    for (const detachedReviews of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, detachedReviews }));
+      expect(parsed.policy?.conductor?.detachedReviews).toBe(detachedReviews);
+      expect(resolveConductorPolicy(parsed.policy).detachedReviews).toBe(detachedReviews);
+    }
+  });
+
+  it('refuses a non-boolean detachedReviews like its neighbours', () => {
+    for (const detachedReviews of ['true', 1, null, [], {}]) {
+      const result = parseInstallation(withConductor({ enabled: true, detachedReviews }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual(['policy.conductor.detachedReviews: must be a boolean']);
+      }
+      expect(resolveConductorPolicy({ conductor: { enabled: true, detachedReviews } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+    const accessor = Object.defineProperty({ enabled: true }, 'detachedReviews', { enumerable: true, get: () => true });
+    expect(resolveConductorPolicy({ conductor: accessor } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+
+  it('keeps the conductor revision unchanged when detachedReviews is absent or false', () => {
+    const before = 'ed656a35e15c';
+    expect(revision({})).toBe(before);
+    expect(revision({ detachedReviews: false })).toBe(before);
+  });
+
+  it('changes the conductor revision only when detachedReviews is true', () => {
+    expect(revision({ detachedReviews: true })).not.toBe(revision({}));
+    expect(revision({ detachedReviews: true })).toBe(revision({ detachedReviews: true }));
   });
 });
 

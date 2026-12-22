@@ -27,6 +27,7 @@ import type {
   ConductorOrchestratorTickScratchEntry,
   ConductorOrchestratorTickTool,
   ConductorPolicy,
+  ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
   ConductorReaperArchivePolicy,
@@ -95,6 +96,7 @@ import type {
 import {
   BOARD_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
+  CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS,
@@ -139,6 +141,7 @@ import {
   CONDUCTOR_ORCHESTRATOR_TICK_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS,
+  CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
   CONDUCTOR_WORK_ORDERS_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
@@ -3883,8 +3886,12 @@ function parseConductorPolicy(
   const gateSequence = Object.hasOwn(value, 'gateSequence')
     ? readRequiredBoolean(value, 'gateSequence', 'policy.conductor.gateSequence', errors)
     : undefined;
+  const detachedReviews = Object.hasOwn(value, 'detachedReviews')
+    ? readRequiredBoolean(value, 'detachedReviews', 'policy.conductor.detachedReviews', errors)
+    : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
+  const reviewFixRounds = parseConductorReviewFixRounds(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
@@ -3905,10 +3912,28 @@ function parseConductorPolicy(
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
     ...(gateSequence !== undefined ? { gateSequence } : {}),
+    ...(detachedReviews !== undefined ? { detachedReviews } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
+    ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
   };
+}
+
+function parseConductorReviewFixRounds(conductor: JsonObject, errors: string[]): ConductorReviewFixRoundsPolicy | undefined {
+  if (!Object.hasOwn(conductor, 'reviewFixRounds')) {
+    return undefined;
+  }
+  const path = 'policy.conductor.reviewFixRounds';
+  const value = conductor.reviewFixRounds;
+  if (!isJsonObject(value)) {
+    errors.push(`${path}: must be an object`);
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS, path, errors);
+  const tier1 = readConductorMinutes(value, 'tier1', path, CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS, errors);
+  const tier2 = readConductorMinutes(value, 'tier2', path, CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS, errors);
+  return { ...(tier1 === undefined ? {} : { tier1 }), ...(tier2 === undefined ? {} : { tier2 }) };
 }
 
 function parseConductorWorkOrders(conductor: JsonObject, errors: string[]): ConductorWorkOrdersPolicy | undefined {
