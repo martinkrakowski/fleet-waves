@@ -272,21 +272,23 @@ export function laneRunNoProgressSeatIndexes(entries: readonly LaneRunJournalEnt
   return [...found].sort((left, right) => left - right);
 }
 
-/** `head-advanced-<commit id>`: a 40-digit id is the longest that fits a journal detail token. */
+/** The digits of a commit id a stop records: a whole SHA-1 id, or the start of a SHA-256 one, which does not fit the token. */
+const STOPPED_HEAD_DIGITS = 40;
 const SEAT_HEAD_ADVANCED_PATTERN = /^head-advanced-([0-9a-f]{40})$/;
 
-/**
- * The detail of a `stop-timeout` result whose stopped seat left the new commit `head` on a clean worktree.
- * Null for any other id (a 64-digit one does not fit the token): that seat is not collected.
- */
-export function seatHeadAdvancedDetail(head: string): string | null {
-  const detail = `head-advanced-${head}`;
-  return SEAT_HEAD_ADVANCED_PATTERN.test(detail) ? detail : null;
+/** The detail of a `stop-timeout` result whose stopped seat left the new commit `head` (a full id) on a clean worktree. */
+export function seatHeadAdvancedDetail(head: string): string {
+  return `head-advanced-${head.slice(0, STOPPED_HEAD_DIGITS)}`;
+}
+
+/** True when the full commit id `head` is the one a stop recorded as `stoppedHead`. */
+export function isStoppedHead(head: string, stoppedHead: string): boolean {
+  return head.slice(0, STOPPED_HEAD_DIGITS) === stoppedHead;
 }
 
 /**
- * The full id of the commit the attempt's own `stop-timeout` recorded (`head-advanced-<commit id>`), else
- * null. The stop key names only a round and a seat, which a later attempt of the run can share, so a stop
+ * The commit the attempt's own `stop-timeout` recorded (`head-advanced-<commit id>`), as the first 40 digits
+ * of its id, else null. Compare it with `isStoppedHead`. The stop key names only a round and a seat, which a later attempt of the run can share, so a stop
  * counts for the attempt the last prepare or dispatch intent before it placed there.
  */
 export function laneRunStoppedHead(entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string): string | null {

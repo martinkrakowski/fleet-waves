@@ -423,7 +423,7 @@ export interface LaneRunAttemptFact {
   readonly fixNoProgress?: true;
   /**
    * Only for a cancelled attempt whose own `stop-timeout` recorded the new commit it left on a clean
-   * worktree: that commit's full id, the only one its collection may take. Absent otherwise, and for an
+   * worktree (`laneRunStoppedHead`), the only one its collection may take. Absent otherwise, and for an
    * ordinal without a record.
    */
   readonly stoppedHead?: string;

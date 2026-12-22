@@ -22,7 +22,7 @@ import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { isPlatformRepository } from '../../../domain/ci-gate-parity.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
-import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
+import { isStoppedHead, type LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark, refusedResult } from './step-context.js';
 import {
@@ -123,11 +123,12 @@ async function collectStoppedAttempt(
   collectRequest: CollectAttemptArtifactsRequest,
 ): Promise<CollectAttemptArtifactsResult> {
   const collect = ctx.deps.collectAttemptArtifacts;
-  const expectedHeadCommit = gathered.facts.attempt?.stoppedHead;
-  if (collect?.collectStoppedAttemptArtifacts === undefined || expectedHeadCommit === undefined) {
+  const stoppedHead = gathered.facts.attempt?.stoppedHead;
+  if (collect?.collectStoppedAttemptArtifacts === undefined || stoppedHead === undefined) {
     return { outcome: 'refused', reason: 'The stopped attempt has no new commit to collect' };
   }
-  if ((await stoppedAttemptAdvancedHead(ctx, latest, gathered.attemptRecords)) !== expectedHeadCommit) {
+  const expectedHeadCommit = await stoppedAttemptAdvancedHead(ctx, latest, gathered.attemptRecords);
+  if (expectedHeadCommit === null || !isStoppedHead(expectedHeadCommit, stoppedHead)) {
     return { outcome: 'refused', reason: 'The worktree is no longer clean at the commit the stop recorded' };
   }
   return collect.collectStoppedAttemptArtifacts({ ...collectRequest, expectedHeadCommit });

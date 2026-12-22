@@ -240,6 +240,20 @@ describe('a stopped seat that left a new commit', () => {
     expect(adopted.probes[0]).toEqual({ ancestorCommit: OTHER_HEAD, descendantCommit: NEW_HEAD });
   });
 
+  it('is collected, and only that one, in a repository with SHA-256 ids', async () => {
+    const long = (digit: string) => digit.repeat(64);
+    for (const [headAtCollection, result] of [[long('c'), 'completed'], [long('d'), 'refused']] as const) {
+      const lane = await setup([attemptOf({ baseCommit: long('a') })]);
+      lane.world.head = long('c');
+      await lane.advance();
+      expect(await lane.stopDetail()).toEqual(['stop-timeout', HEAD_DETAIL]);
+      expect(await lane.advance()).toEqual({ outcome: 'entered', state: 'collecting' });
+      lane.world.head = headAtCollection;
+      expect(await lane.advance()).toMatchObject({ outcome: 'acted', step: 'collect', result });
+      expect((await lane.attemptRepo.findAttemptById('attempt-1'))?.artifacts?.headCommit).toBe(result === 'completed' ? long('c') : undefined);
+    }
+  });
+
   it('is recorded by the reconcile after a crash between the stop and its result', async () => {
     const lane = await setup();
     await lane.runJournal.append(laneRunIntentEntry(lane.newUlid(), RUN_ID, lane.stopKey, null, LATE));
@@ -297,7 +311,6 @@ describe('a stopped seat without a commit to collect', () => {
     }],
     ['the inspection throws', (lane) => { lane.world.inspectThrows = true; }],
     ['the head is malformed', (lane) => { lane.world.head = 'c'.repeat(39); }],
-    ['the commit id is too long for the stop result', (lane) => { lane.world.head = 'c'.repeat(64); }],
     ['a path list is missing', (lane) => { lane.world.untracked = undefined; }],
     ['a path list only looks like an array', (lane) => { lane.world.untracked = { length: 0 }; }],
     ['no ancestry probe is wired', (lane) => {
@@ -395,6 +408,12 @@ describe('a stopped seat whose commit can no longer be collected', () => {
     expect(await lane.advance()).toMatchObject({ outcome: 'acted', step: 'collect', result: 'refused', reasonCode: 'collect-refused' });
     expect((await lane.attemptRepo.findAttemptById('attempt-1'))?.state).toBe('cancelled');
     expect(await lane.advance()).toEqual({ outcome: 'entered', state: 'seat-failed' });
+    const prepared = await lane.advance();
+    expect(prepared).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    const next = (await lane.runJournal.listForRun(RUN_ID)).find((entry) => entry.kind === 'intent' && entry.key?.includes('/prepare/'));
+    expect(await lane.attemptRepo.findAttemptById(next!.mintedId!)).toMatchObject({
+      state: 'intent-recorded', priorAttemptId: 'attempt-1', seatSelection: { seatId: 'fp-2' },
+    });
   });
 });
 
