@@ -188,4 +188,101 @@ describe('conductor credit-floor configuration', () => {
     ]);
     expect(await runtime.conductor.halt.read()).toMatchObject({ state: 'clear' });
   });
+
+  /** The live driver with the floor on, and the balance its next pass reads (null: unreadable). */
+  function driverWithBalance() {
+    vi.stubEnv('FLEET_CREDIT_FLOOR_USD', '10');
+    vi.stubEnv('FLEET_REVIEW_API_BASE_URL', BASE_URL);
+    let usd: number | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        usd === null
+          ? new Response('{}', { status: 503 })
+          : new Response(JSON.stringify({ data: { total_credits: usd, total_usage: 0 } }), { status: 200 }),
+      ),
+    );
+    const runtime = createFleetCliRuntime();
+    const driver = buildLiveConductorDriver(runtime, { maxActiveRuns: 1 });
+    const creditFloor = (driver.pass as unknown as PassInternals).deps.creditFloor!;
+    creditFloor.attentionProjectId = async () => 'project-credit-floor';
+    return {
+      runtime,
+      driver,
+      pass: (next: number | null) => {
+        usd = next;
+        return driver.pass.runPass({ holderId: 'driver-credit-floor-wiring', nowIso: NOW });
+      },
+      openKinds: async () =>
+        (await runtime.coordination.listAttentionItems.listAttentionItems({ state: 'open' })).items.map(({ item }) => item.kind),
+    };
+  }
+
+  it('resolves the credit notices, and no other, on the first good balance', async () => {
+    const { runtime, pass, openKinds } = driverWithBalance();
+    await runtime.conductor.recordAttentionItem(
+      {
+        projectId: 'project-credit-floor',
+        kind: 'another-notice',
+        subject: { kind: 'project', ref: 'project-credit-floor' },
+        workOrderId: null,
+        summary: 'Something else.',
+      },
+      'fleet-v2-conductor',
+    );
+    await pass(null);
+    await pass(null);
+    await pass(null);
+    expect((await openKinds()).sort()).toEqual(['another-notice', 'credit-floor-unreadable']);
+
+    await expect(pass(20)).resolves.toMatchObject({ halted: false });
+    expect(await openKinds()).toEqual(['another-notice']);
+
+    await pass(5);
+    await runtime.conductor.halt.set({ halted: false, nowIso: NOW });
+    expect((await openKinds()).sort()).toEqual(['another-notice', 'credit-floor-halted']);
+    await pass(20);
+    expect(await openKinds()).toEqual(['another-notice']);
+  });
+
+  it('refuses a start during a credit block only', async () => {
+    const { driver, pass } = driverWithBalance();
+    const start = driver.start as unknown as { readonly deps: { readonly halt: { read(): Promise<{ state: string }> } } };
+    const { halt } = (driver.pass as unknown as { readonly deps: { readonly halt: { noteCreditBlock(blocked: boolean, nowIso: string): Promise<void> } } }).deps;
+
+    await pass(20);
+    expect(await start.deps.halt.read()).toMatchObject({ state: 'clear' });
+    // The start reads the real clock, so the block is noted at it too.
+    await halt.noteCreditBlock(true, new Date().toISOString());
+    expect(await start.deps.halt.read()).toMatchObject({ state: 'halted' });
+    await pass(20);
+    expect(await start.deps.halt.read()).toMatchObject({ state: 'clear' });
+  });
+
+  it('does not count blocked time towards the limit of an approved order', async () => {
+    const { runtime, driver } = driverWithBalance();
+    const { expireApprovedWorkOrders } = (
+      driver.pass as unknown as { readonly deps: { expireApprovedWorkOrders(nowIso: string): Promise<{ readonly expired: readonly string[] }> } }
+    ).deps;
+    await runtime.execution.workOrderRepository.saveWorkOrder({
+      id: 'wo-credit-1',
+      projectId: 'project-credit-floor',
+      taskId: 'task-1',
+      laneId: 'lane-1',
+      repository: 'example/repo',
+      baseCommit: 'a'.repeat(40),
+      ownedPaths: ['src'],
+      policyRevision: 'policy-1',
+      prerequisiteWorkOrderIds: [],
+      state: 'approved',
+      revision: 1,
+      createdAtIso: NOW,
+      updatedAtIso: NOW,
+    });
+    await runtime.conductor.halt.noteCreditBlock(true, '2026-12-20T12:30:00.000Z');
+    await runtime.conductor.halt.noteCreditBlock(false, '2026-12-20T12:31:00.000Z');
+
+    expect(await expireApprovedWorkOrders('2026-12-20T12:40:00.000Z')).toMatchObject({ expired: [] });
+    expect(await expireApprovedWorkOrders('2026-12-20T14:31:00.000Z')).toMatchObject({ expired: ['wo-credit-1'] });
+  });
 });

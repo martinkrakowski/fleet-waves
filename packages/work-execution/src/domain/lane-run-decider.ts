@@ -2499,3 +2499,48 @@ export function nextLaneRunAction(record: LaneRunRecord, facts: LaneRunFacts, no
     return WAIT_FACTS_INCONSISTENT;
   }
 }
+
+/** The run states whose attempt may still be working or waits to be collected. */
+const CREDIT_HOLD_DRAIN_STATES: readonly LaneRunStateValue[] = ['dispatching', 'running', 'collecting'];
+/**
+ * The states a drain may enter: each only follows what the attempt already did. `dispatching` is entered only
+ * for an attempt that already started and whose state change a crash lost; without it no limit would apply.
+ */
+const CREDIT_HOLD_ENTER_STATES: readonly LaneRunStateValue[] = ['dispatching', 'running', 'collecting', 'seat-failed', 'stopped'];
+
+/** Whether a decision only watches, stops or collects work that is already paid for. */
+function drainsUnderCreditHold(decision: LaneRunDecision, state: LaneRunStateValue): boolean {
+  switch (decision.kind) {
+    case 'act':
+      return decision.step === 'stop' || decision.step === 'collect';
+    case 'reconcile':
+      return decision.step === 'collect';
+    case 'cancel':
+      return true;
+    case 'enter':
+      // A parked run leaves its park only to end: entering its old state would park it `halted` again, pass after pass.
+      return state === 'parked' ? decision.to === 'stopped' : CREDIT_HOLD_ENTER_STATES.includes(decision.to);
+    case 'park':
+    case 'wait':
+      return CREDIT_HOLD_DRAIN_STATES.includes(state);
+    default:
+      return false;
+  }
+}
+
+/**
+ * The decision under a credit hold: a halt the credit floor set, or a pass it blocked. What the run would do
+ * without a halt is allowed only when it ends or collects an attempt that already runs (the time and no-progress
+ * limits, a requested stop, the collection); everything else gets the decision of an ordinary halt. An
+ * operator's halt never reaches this function.
+ */
+export function nextLaneRunActionUnderCreditHold(
+  record: LaneRunRecord,
+  facts: LaneRunFacts,
+  nowIso: string,
+): LaneRunDecision {
+  const unhalted = nextLaneRunAction(record, { ...facts, halted: false }, nowIso);
+  return drainsUnderCreditHold(unhalted, facts.state)
+    ? unhalted
+    : nextLaneRunAction(record, { ...facts, halted: true }, nowIso);
+}

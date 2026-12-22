@@ -112,6 +112,24 @@ export function buildCreditFloorOption(
   return { minUsd, readCredit: (timeoutMs) => readInvariantCredit(transport, timeoutMs) };
 }
 
+/** Resolve every open notice the credit floor raised; a refused resolve throws, so the caller tries again. */
+async function resolveCreditFloorItems(runtime: FleetCliRuntime): Promise<void> {
+  const { listAttentionItems, clearAttentionItem } = runtime.coordination;
+  const { items } = await listAttentionItems.listAttentionItems({ state: 'open' });
+  for (const { item } of items) {
+    if (item.kind.startsWith('credit-floor-')) {
+      const result = await clearAttentionItem.clearAttentionItem(
+        { action: 'resolve', projectId: item.projectId, kind: item.kind, subject: item.subject, reason: 'resolved' },
+        'machine',
+        'fleet-v2-conductor',
+      );
+      if (result.outcome === 'refused') {
+        throw new Error('a credit-floor notice was not resolved');
+      }
+    }
+  }
+}
+
 /**
  * The lane-runner hosts of a v2 installation, as the reserve's candidates
  * (H9a2). Only hosts carrying the lane-runner role with a runner block are
@@ -597,7 +615,8 @@ export function buildLiveConductorDriver(
   const start = new StartLaneRunUseCase({
     workOrderRepo: execution.workOrderRepository,
     profileRead: conductor.profileRead,
-    halt: conductor.halt,
+    // A start during a credit block would only hold a slot: it is refused as under a halt.
+    halt: { read: () => conductor.halt.readForStart(new Date().toISOString()) },
     capacity: admission,
     executionJournal: execution.executionJournal,
     workspace: execution.workspace,
@@ -692,6 +711,7 @@ export function buildLiveConductorDriver(
               unusableReadings: creditFloorUnusableCount(options.stateDir),
               setHalt: conductor.halt,
               recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
+              resolveAttentionItems: () => resolveCreditFloorItems(runtime),
               attentionProjectId,
             },
           }),
@@ -699,7 +719,14 @@ export function buildLiveConductorDriver(
       expireApprovedWorkOrders: async (nowIso) => {
         // The TTL never counts halted time: it runs from the last halt change at the earliest.
         const halt = await conductor.halt.read();
-        const windowStartIso = halt.state === 'clear' ? halt.record?.changedAtIso : undefined;
+        const haltChangedAtIso = halt.state === 'clear' ? halt.record?.changedAtIso : undefined;
+        // Nor time an unreadable credit balance blocked: from the last blocked pass, or from now when that is not known.
+        const blockedAtIso =
+          creditFloor === undefined ? null : await conductor.halt.lastCreditBlockIso().catch(() => nowIso);
+        const windowStartIso =
+          blockedAtIso !== null && (haltChangedAtIso === undefined || Date.parse(blockedAtIso) > Date.parse(haltChangedAtIso))
+            ? blockedAtIso
+            : haltChangedAtIso;
         return new ExpireApprovedWorkOrdersUseCase({
           workOrderRepo: execution.workOrderRepository,
           runRepo: conductor.laneRunRepository,
