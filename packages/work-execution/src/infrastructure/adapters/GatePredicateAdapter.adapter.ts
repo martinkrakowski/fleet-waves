@@ -53,6 +53,7 @@ import type {
 import { sshHostOf } from './HostdExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
 import { extractFailingFiles } from './GateFailingFile.helper.js';
+import { acquireRelayGateLock } from './RelayGateLock.helper.js';
 import {
   DECLARED_VALUE_MAX_BYTES as BATCH_DECLARED_VALUE_MAX_BYTES,
   HOST_ROUND_TAGS,
@@ -1396,6 +1397,57 @@ function readKnownJob(entry: unknown): GateJobRecord | null {
   return { jobRef, host, startedAtIso, deadlineIso, key };
 }
 
+/** The request's job key, or undefined when it carries no usable one. */
+function readJobKey(request: object): string | undefined {
+  const key = ownDataProperty(request, 'jobKey');
+  if (!key.present || typeof key.value !== 'string' || key.value.length === 0 || key.value.length > 512) {
+    return undefined;
+  }
+  return key.value;
+}
+
+/** The request's journalled job records by ref; unusable entries are dropped. */
+function readKnownJobs(request: object): Map<string, GateJobRecord> {
+  const known = new Map<string, GateJobRecord>();
+  const field = ownDataProperty(request, 'knownJobs');
+  if (field.present && isDenseDataArray(field.value, 64)) {
+    for (const entry of field.value) {
+      const record = readKnownJob(entry);
+      if (record !== null) {
+        known.set(record.jobRef, record);
+      }
+    }
+  }
+  return known;
+}
+
+/** Whether a job of this gate key is journalled. */
+function hasJournalledJob(request: object): boolean {
+  const jobKey = readJobKey(request);
+  if (jobKey === undefined) {
+    return false;
+  }
+  const prefix = gateJobKeyHash(jobKey) + '-';
+  return [...readKnownJobs(request).keys()].some((jobRef) => jobRef.startsWith(prefix));
+}
+
+/** The answer for a key this evaluation could not lock. */
+function refusedByRelayLock(
+  state: 'held' | 'stale' | 'unreadable',
+  jobKey: string | undefined,
+): EvaluateGatePredicatesResult {
+  if (state === 'stale') {
+    return { outcome: 'unavailable', reason: 'relay gate lock stale' };
+  }
+  if (state === 'unreadable') {
+    return { outcome: 'unavailable', reason: 'relay gate lock is not readable' };
+  }
+  if (jobKey === undefined) {
+    return { outcome: 'unavailable', reason: 'relay gate is being evaluated by another process' };
+  }
+  return { outcome: 'pending', jobs: [] };
+}
+
 function usableRequestLists(request: unknown): OptionalPathLists | null {
   if (request === null || typeof request !== 'object') {
     return null;
@@ -1790,6 +1842,44 @@ export class GatePredicateAdapter implements GatePredicatePort {
       };
     }
 
+    const jobKey = readJobKey(request);
+    const lock = await acquireRelayGateLock(executor, {
+      relayHost: relay.runner.host ?? relay.runner.hostName ?? "",
+      worktreePath: detachedWorktreePath,
+      nowMs: this.nowMs,
+      timeoutMs: GIT_TIMEOUT_MS,
+    });
+    if (lock.state !== "owned") {
+      return refusedByRelayLock(lock.state, jobKey);
+    }
+    try {
+      const refusal = await this.claimRelayWorktree(
+        executor,
+        relay,
+        request,
+        detachedWorktreePath,
+      );
+      if (refusal !== null) {
+        return refusal;
+      }
+      return await this.evaluateInRelayWorktree(
+        effectiveRequest,
+        resolved,
+        relay,
+        detachedWorktreePath,
+      );
+    } finally {
+      await lock.release();
+    }
+  }
+
+  /** Adopts or creates the key's worktree; a refusal leaves the path untouched. */
+  private async claimRelayWorktree(
+    executor: CommandExecutorPort,
+    relay: GateRelayTarget,
+    request: EvaluateGatePredicatesRequest,
+    detachedWorktreePath: string,
+  ): Promise<EvaluateGatePredicatesResult | null> {
     const probe = await executor.run(["test", "-e", detachedWorktreePath], {
       timeoutMs: GIT_TIMEOUT_MS,
     });
@@ -1803,79 +1893,127 @@ export class GatePredicateAdapter implements GatePredicatePort {
         reason: "relay worktree probe did not complete",
       };
     }
-
-    let ownsWorktree = false;
-    if (probe.exitCode === 0) {
-      const listed = await executor.run(
-        hardenedGitArgv(relay.barePath, ["worktree", "list", "--porcelain"]),
-        { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: 1024 * 1024 },
+    if (probe.exitCode === 1) {
+      return await this.addRelayWorktree(
+        executor,
+        relay,
+        request.candidateHeadSha,
+        detachedWorktreePath,
       );
-      if (
-        gitFailed(listed) ||
-        listed.exitCode !== 0 ||
-        !porcelainHasDetachedWorktree(listed.stdout, detachedWorktreePath)
-      ) {
-        return {
-          outcome: "unavailable",
-          reason: "relay gate worktree path conflict",
-        };
-      }
-      const head = await executor.run(
-        hardenedGitArgv(detachedWorktreePath, [
-          "rev-parse",
-          "--verify",
-          "--quiet",
-          "HEAD",
-        ]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (
-        gitFailed(head) ||
-        head.exitCode !== 0 ||
-        head.stdout.trim() !== request.candidateHeadSha
-      ) {
-        return {
-          outcome: "unavailable",
-          reason: "relay gate worktree path conflict",
-        };
-      }
-      const branch = await executor.run(
-        hardenedGitArgv(detachedWorktreePath, [
-          "symbolic-ref",
-          "--quiet",
-          "HEAD",
-        ]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (gitFailed(branch) || branch.exitCode !== 1) {
-        return {
-          outcome: "unavailable",
-          reason: "relay gate worktree path conflict",
-        };
-      }
-      ownsWorktree = true;
-    } else {
-      const added = await executor.run(
-        hardenedGitArgv(relay.barePath, [
-          "worktree",
-          "add",
-          "--detach",
-          detachedWorktreePath,
-          request.candidateHeadSha,
-        ]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (gitFailed(added) || added.exitCode !== 0) {
-        // A failed add never establishes ownership of the destination. It is
-        // left untouched, including when another process won the path race.
-        return {
-          outcome: "unavailable",
-          reason: "could not create relay gate worktree",
-        };
-      }
-      ownsWorktree = true;
     }
+    if (
+      !(await this.isAdoptableRelayWorktree(
+        executor,
+        relay,
+        request,
+        detachedWorktreePath,
+      ))
+    ) {
+      return {
+        outcome: "unavailable",
+        reason: "relay gate worktree path conflict",
+      };
+    }
+    return null;
+  }
 
+  /**
+   * Registered, detached and at the candidate. With no journalled job of this
+   * gate the tree must also be clean, which proves the checkout is complete; a
+   * running job may change the tree, so it is not read then.
+   */
+  private async isAdoptableRelayWorktree(
+    executor: CommandExecutorPort,
+    relay: GateRelayTarget,
+    request: EvaluateGatePredicatesRequest,
+    detachedWorktreePath: string,
+  ): Promise<boolean> {
+    const listed = await executor.run(
+      hardenedGitArgv(relay.barePath, ["worktree", "list", "--porcelain"]),
+      { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: 1024 * 1024 },
+    );
+    if (
+      gitFailed(listed) ||
+      listed.exitCode !== 0 ||
+      !porcelainHasDetachedWorktree(listed.stdout, detachedWorktreePath)
+    ) {
+      return false;
+    }
+    const head = await executor.run(
+      hardenedGitArgv(detachedWorktreePath, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "HEAD",
+      ]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (
+      gitFailed(head) ||
+      head.exitCode !== 0 ||
+      head.stdout.trim() !== request.candidateHeadSha
+    ) {
+      return false;
+    }
+    const branch = await executor.run(
+      hardenedGitArgv(detachedWorktreePath, [
+        "symbolic-ref",
+        "--quiet",
+        "HEAD",
+      ]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (gitFailed(branch) || branch.exitCode !== 1) {
+      return false;
+    }
+    if (hasJournalledJob(request)) {
+      return true;
+    }
+    const status = await executor.run(
+      hardenedGitArgv(detachedWorktreePath, [
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+      ]),
+      { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: 1024 * 1024 },
+    );
+    return !gitFailed(status) && status.exitCode === 0 && status.stdout === "";
+  }
+
+  private async addRelayWorktree(
+    executor: CommandExecutorPort,
+    relay: GateRelayTarget,
+    candidateHeadSha: string,
+    detachedWorktreePath: string,
+  ): Promise<EvaluateGatePredicatesResult | null> {
+    const added = await executor.run(
+      hardenedGitArgv(relay.barePath, [
+        "worktree",
+        "add",
+        "--detach",
+        detachedWorktreePath,
+        candidateHeadSha,
+      ]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (gitFailed(added) || added.exitCode !== 0) {
+      // A failed add never establishes ownership of the destination. It is
+      // left untouched, including when another process won the path race.
+      return {
+        outcome: "unavailable",
+        reason: "could not create relay gate worktree",
+      };
+    }
+    return null;
+  }
+
+  /** Runs the gate in the claimed worktree and reaps it unless jobs still use it. */
+  private async evaluateInRelayWorktree(
+    effectiveRequest: EvaluateGatePredicatesRequest,
+    resolved: Extract<ExecutorForRecordedHostResult, { readonly ok: true }>,
+    relay: GateRelayTarget,
+    detachedWorktreePath: string,
+  ): Promise<EvaluateGatePredicatesResult> {
     let result: EvaluateGatePredicatesResult | undefined;
     let keepForPending = false;
     let removalFailed = false;
@@ -1883,9 +2021,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
       result = await this.evaluateGuarded(effectiveRequest, resolved);
       keepForPending = result.outcome === "pending";
     } finally {
-      if (ownsWorktree && !keepForPending) {
+      if (!keepForPending) {
         removalFailed = !(await this.reapDetachedWorktree(
-          executor,
+          resolved.executor,
           relay,
           detachedWorktreePath,
         ));
@@ -2212,26 +2350,17 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (!this.detachedGateJobs) {
       return undefined;
     }
-    const key = ownDataProperty(request, 'jobKey');
-    if (!key.present || typeof key.value !== 'string' || key.value.length === 0 || key.value.length > 512) {
+    const jobKey = readJobKey(request);
+    if (jobKey === undefined) {
       return undefined;
     }
-    const known = new Map<string, GateJobRecord>();
-    const knownField = ownDataProperty(request, 'knownJobs');
-    if (knownField.present && isDenseDataArray(knownField.value, 64)) {
-      for (const entry of knownField.value) {
-        const record = readKnownJob(entry);
-        if (record !== null) {
-          known.set(record.jobRef, record);
-        }
-      }
-    }
+    const known = readKnownJobs(request);
     const recordJobField = ownDataProperty(request, 'recordJob');
     const recordJob =
       recordJobField.present && typeof recordJobField.value === 'function'
         ? (recordJobField.value as (job: GateJobRecord) => Promise<void>)
         : undefined;
-    const keyHash = gateJobKeyHash(key.value);
+    const keyHash = gateJobKeyHash(jobKey);
     const sequence = known.get(sequenceSupervisorRef(keyHash));
     if (sequence !== undefined) {
       for (let index = 0; index < request.spec.commands.length; index += 1) {
@@ -2249,7 +2378,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return {
       jobs: new DetachedGateJobs(executor, this.detachedGateJobOptions),
       keyHash,
-      runId: createHash('sha256').update('gate-run:' + key.value).digest('hex'),
+      runId: createHash('sha256').update('gate-run:' + jobKey).digest('hex'),
       host,
       known,
       ...(sequence === undefined ? {} : { sequence }),
