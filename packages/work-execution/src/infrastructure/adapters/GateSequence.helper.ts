@@ -23,8 +23,11 @@ import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/sh
  * file, argv or trace; core dumps are off. The per-command MAC is HMAC-SHA256(key, ref|code|ended), verified by the
  * conductor.
  *
- * The start refuses with one typed word and starts nothing; there is no probe mode. Stopping a live sequence is not
- * part of this file's start path yet.
+ * The start refuses with one typed word and starts nothing; there is no probe mode.
+ *
+ * Reading: the supervisor directory has a `meta` and a `pid` and never an `exit`, so the ordinary status scripts report
+ * it as running while the supervisor lives and as died once it has ended for any reason. Nothing reads `ended` to
+ * decide a verdict; only each command's own authenticated `exit` does.
  */
 
 /** The reserved job role of the supervisor; the existing job-reference patterns match it. */
@@ -43,12 +46,27 @@ export const SEQUENCE_MAX_LIMIT_SECONDS = 7200;
 export const SEQUENCE_DEADLINE_SLACK_SECONDS = 60;
 
 /**
+ * Every variable name the start script, the supervisor and the wrapper assign (`k0`.. hold the keys). Each of the three
+ * starts by unsetting them all and switching export-all off, so a name the host environment exports never carries a
+ * key or an internal value into a gate command. A test collects the assigned names from the script texts.
+ */
+export const SEQUENCE_CLEANED_NAMES: readonly string[] = [
+  'CMDPID', 'METAFAIL', 'SUM', 'WT', '_argc', '_c', '_cnt', '_dir', '_dl', '_i', '_k', '_key', '_n', '_ref', '_rest',
+  '_s', '_secs', 'argc', 'base', 'cur', 'd', 'deadline', 'dirs', 'dl', 'ended', 'git', 'head', 'i', 'id', 'j', 'k',
+  'key', 'kk', 'mac', 'mdead', 'mrun', 'mstart', 'n', 'now', 'pf', 'pfile', 'ps', 'py', 'py3', 'rc', 'ref', 'root',
+  'runid', 'sdir', 'secs', 'seq', 'st', 'sup', 'tail', 'tmo', 'want', 'worktree', 'wrapper',
+  ...Array.from({ length: SEQUENCE_MAX_COMMANDS }, (_, index) => 'k' + String(index)),
+];
+
+const CLEAN_SEQUENCE = `unset ${SEQUENCE_CLEANED_NAMES.join(' ')}\nset +a\n`;
+
+/**
  * The per-command wrapper of a sequence. Same contract as the detached job wrapper, with exit statuses the
  * supervisor can wait on: the command's own status, 126 when it cannot run, and 70 when the `exit` file cannot be
  * installed. Arguments: job directory, limit seconds, deadline, job ref, ptrace-scope file, the MAC script, python3,
  * timeout, then the command.
  */
-const SEQUENCE_WRAPPER = String.raw`d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
+const SEQUENCE_WRAPPER = CLEAN_SEQUENCE + String.raw`d=$1; secs=$2; dl=$3; id=$4; pf=$5; py=$6; py3=$7; tmo=$8; shift 8
 exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 read key
 exec </dev/null
@@ -70,9 +88,11 @@ exit "$rc"`;
  * The n keys arrive on stdin, one per line. The supervisor reads all of them at once, before any command starts,
  * and closes its stdin and every other descriptor above 2, so no descriptor that carries a key outlives the start;
  * the keys then live only in the supervisor's own non-exported variables (memory a descendant cannot read while
- * the ptrace scope is 1 or more) and each is unset as soon as its command has been started.
+ * the ptrace scope is 1 or more) and each is unset as soon as its command has been started. It works from inside the
+ * worktree, so stopping an attempt (which ends every process whose working directory is in its worktree) ends the
+ * supervisor together with the running command, and nothing outside that worktree.
  */
-const SEQUENCE_SUPERVISOR = String.raw`sdir=$1; root=$2; seq=$3; runid=$4; head=$5; n=$6; pfile=$7; tmo=$8; py3=$9
+const SEQUENCE_SUPERVISOR = CLEAN_SEQUENCE + String.raw`sdir=$1; root=$2; seq=$3; runid=$4; head=$5; n=$6; pfile=$7; tmo=$8; py3=$9
 shift 9; git=$1; wrapper=$2; shift 2
 exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-
 ulimit -c 0
@@ -106,6 +126,7 @@ launch() { _ref=$1; _secs=$2; _key=$3; _argc=$4; shift 4
 }
 lastarg "$n" "$@"
 worktree=$WT
+cd -- "$worktree" 2>/dev/null || { end refused 0; exit 0; }
 i=0
 while [ "$i" -lt "$n" ]; do
   ref=$1; secs=$2; argc=$3; shift 3
@@ -135,7 +156,7 @@ exit 0`;
  * builtin, and unsets them on every path. Prints one line: `RUNNING <start> <deadline>`, `ENDED <start> <deadline>`
  * (a re-attach to a sequence that already ended), or one refusal word.
  */
-const SEQUENCE_START = String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
+const SEQUENCE_START = CLEAN_SEQUENCE + String.raw`root=$1; seq=$2; runid=$3; head=$4; n=$5; pfile=$6; dirs=$7; sup=$8; wrapper=$9
 shift 9
 if [ -z "$root" ]; then
   if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
@@ -199,12 +220,11 @@ if [ -n "$mrun" ] && [ "$mrun" = "$runid" ]; then
 fi
 echo EXISTS`;
 
-const JOB_REF = /^[0-9a-f]{24}-c(0|[1-9][0-9]{0,2})$/;
-const SEQUENCE_REF = new RegExp('^[0-9a-f]{24}-' + SEQUENCE_SUPERVISOR_ROLE + '$');
+const COMMAND_REF = /^[0-9a-f]{24}-c(0|[1-9][0-9]?)$/;
 
 /** One command of a sequence. `argv` is the trusted-wrapper argv the gate adapter already builds. */
 export interface SequenceCommand {
-  /** `<keyHash>-c<i>`, with `i` the command's index in the sequence. */
+  /** `<keyHash>-c<i>`, with `i` the command's index in the gate's list: 0 to 99, ascending, gaps allowed. */
   readonly ref: string;
   /** The command's limit in seconds, 1 to 7200. */
   readonly timeoutSeconds: number;
@@ -296,10 +316,13 @@ export function snapshotSequenceStart(input: unknown, isProxy: IsProxy): Sequenc
     ) {
       return null;
     }
-    for (let index = 0; index < commands.length; index += 1) {
-      if (!validCommand(commands[index], keyHash, index)) {
+    let previous = -1;
+    for (let position = 0; position < commands.length; position += 1) {
+      const index = commandIndex(commands[position], keyHash);
+      if (index === null || index <= previous) {
         return null;
       }
+      previous = index;
     }
     return request as unknown as SequenceStartRequest;
   } catch {
@@ -307,9 +330,10 @@ export function snapshotSequenceStart(input: unknown, isProxy: IsProxy): Sequenc
   }
 }
 
-function validCommand(command: unknown, keyHash: string, index: number): boolean {
+/** The list index of a well-formed command, or null. Indexes from 100 belong to slot retries and the supervisor. */
+function commandIndex(command: unknown, keyHash: string): number | null {
   if (!isPlainRecord(command) || !exactKeys(command, COMMAND_KEYS)) {
-    return false;
+    return null;
   }
   const { ref, timeoutSeconds, key, argv } = command;
   if (
@@ -317,37 +341,23 @@ function validCommand(command: unknown, keyHash: string, index: number): boolean
     typeof key !== 'string' ||
     typeof timeoutSeconds !== 'number' ||
     !Array.isArray(argv) ||
-    !JOB_REF.test(ref) ||
-    ref !== keyHash + '-c' + String(index) ||
+    !COMMAND_REF.test(ref) ||
+    !ref.startsWith(keyHash + '-c') ||
     !Number.isInteger(timeoutSeconds) ||
     timeoutSeconds < 1 ||
     timeoutSeconds > SEQUENCE_MAX_LIMIT_SECONDS ||
     !/^[0-9a-f]{64}$/.test(key) ||
     argv.length < 1
   ) {
-    return false;
+    return null;
   }
   for (let position = 0; position < argv.length; position += 1) {
     const entry = argv[position];
     if (typeof entry !== 'string' || entry.includes('\0')) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/** The snapshot of a key-hash-only request (`stopByKeyHash`): exactly one own string, 24 hex. Never throws. */
-export function snapshotKeyHashRequest(input: unknown, isProxy: IsProxy): string | null {
-  try {
-    const snapshot = snapshotPlainData(input, isProxy, REQUEST_LIMITS);
-    if (!snapshot.ok || !isPlainRecord(snapshot.value) || !exactKeys(snapshot.value, ['keyHash'])) {
       return null;
     }
-    const { keyHash } = snapshot.value;
-    return typeof keyHash === 'string' && /^[0-9a-f]{24}$/.test(keyHash) ? keyHash : null;
-  } catch {
-    return null;
   }
+  return Number(ref.slice(keyHash.length + 2));
 }
 
 /** The argv and stdin of one sequence start. Only called with the copy `snapshotSequenceStart` returned. */
@@ -426,9 +436,4 @@ export function sequenceStartResult(parsed: ParsedSequenceStart | null): Sequenc
     case 'ENDED':
       return { ok: false, reason: 'sequence-ended' };
   }
-}
-
-/** Whether a name is the reserved supervisor reference of some key hash. */
-export function isSequenceSupervisorRef(ref: string): boolean {
-  return SEQUENCE_REF.test(ref);
 }

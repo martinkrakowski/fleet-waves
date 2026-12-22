@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { DetachedGateJobs, gateResultMacValid } from '../DetachedGateJobs.helper.js';
 import {
+  SEQUENCE_CLEANED_NAMES,
   sequenceStartArgs,
   sequenceSupervisorRef,
   type SequenceCommand,
@@ -430,6 +431,44 @@ describe('GateSequence start', () => {
     expect(trapCalls).toBe(0);
     expect(existsSync(root)).toBe(false);
   });
+
+  it('accepts ascending command indexes with gaps and refuses any other order or a reserved index', async () => {
+    expect((await jobs.startSequence(request([command(1, 'true'), command(4, 'true')]))).ok).toBe(true);
+    expect(await waitEnded()).toMatch(/^done \d+ 2$/);
+    expect(existsSync(dirOf(4))).toBe(true);
+    for (const pair of [[1, 1], [2, 1], [0, 100], [0, 900]] as const) {
+      expect(await jobs.startSequence(request([command(pair[0], 'true'), command(pair[1], 'true')]))).toEqual({
+        ok: false,
+        reason: 'sequence-invalid',
+      });
+    }
+  }, 20_000);
+
+  it('unsets every name its three scripts assign, so none reaches a command from the host environment', async () => {
+    const { argv } = sequenceStartArgs(request([command(0, 'true'), command(1, 'true')]), root, ptrace);
+    const scripts = [argv[2], argv[11], argv[12]] as string[];
+    const cleaned = `unset ${SEQUENCE_CLEANED_NAMES.join(' ')}\nset +a\n`;
+    for (const script of scripts) {
+      expect(script.startsWith(cleaned)).toBe(true);
+      const names = [...script.slice(cleaned.length).matchAll(/(?:^|[\s;&|({"])([A-Za-z_]\w*)=(?!=)|\bfor (\w+) in\b/gm)].map((m) => m[1] ?? m[2]);
+      const read = [...script.matchAll(/\bread (?:-r )?([\w ]+)/g)].flatMap((m) => (m[1] ?? '').trim().split(' '));
+      // `bs` and `count` are arguments of `dd`, not variables.
+      expect([...names, ...read].filter((name) => !['IFS', 'bs', 'count'].includes(name ?? '') && !SEQUENCE_CLEANED_NAMES.includes(name ?? ''))).toEqual([]);
+    }
+    const seen = join(base, 'env');
+    const inner = new LocalExecutor();
+    const inherited: Record<string, string> = { PATH: process.env['PATH'] ?? '/usr/bin:/bin', ...Object.fromEntries(SEQUENCE_CLEANED_NAMES.map((name) => [name, 'inherited'])) };
+    const exporting = new DetachedGateJobs(
+      { run: (args: readonly string[], options?: object) => inner.run(args, { ...options, env: inherited }) } as never,
+      { root, ptraceScopeFile: ptrace },
+    );
+    const commands = [command(0, `env > "${seen}"`), command(1, 'true')];
+    await exporting.startSequence(request(commands));
+    await waitEnded();
+    const text = readFileSync(seen, 'utf8');
+    expect(SEQUENCE_CLEANED_NAMES.filter((name) => text.split('\n').some((line) => line.startsWith(name + '=')))).toEqual([]);
+    expect(commands.some((c) => text.includes(c.key))).toBe(false);
+  }, 20_000);
 
   it('passes each command exactly its own arguments whatever the later commands have', async () => {
     const out = join(base, 'argv');
