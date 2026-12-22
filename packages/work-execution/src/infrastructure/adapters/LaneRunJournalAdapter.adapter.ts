@@ -898,6 +898,27 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
 /** The most a run journal's fence sidecar may hold; a larger one is refused, never read. */
 export const FENCE_MARK_MAX_BYTES = 65536;
 
+/**
+ * How full the fence sidecar of the run journal in `stateDir` is. A missing file is empty; anything that is
+ * not a plain file, or cannot be read, throws.
+ */
+export async function readRunJournalFenceUsage(
+  stateDir: string,
+): Promise<{ readonly usedBytes: number; readonly maxBytes: number }> {
+  try {
+    const stat = await fs.lstat(path.join(stateDir, `${DEFAULT_FILE_NAME}.fence.json`));
+    if (!stat.isFile()) {
+      throw new Error('the run journal fence sidecar is not a plain file');
+    }
+    return { usedBytes: stat.size, maxBytes: FENCE_MARK_MAX_BYTES };
+  } catch (error: unknown) {
+    if ((error as { code?: string } | null)?.code === 'ENOENT') {
+      return { usedBytes: 0, maxBytes: FENCE_MARK_MAX_BYTES };
+    }
+    throw error;
+  }
+}
+
 /** Past this size a sidecar write first drops the marks of finished runs. */
 const FENCE_MARK_PRUNE_BYTES = FENCE_MARK_MAX_BYTES / 2;
 
