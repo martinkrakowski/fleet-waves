@@ -964,3 +964,32 @@ describe('AssessHeadAcceptanceUseCase review dissent (R1)', () => {
     expect(repo.assessment?.state).toBe('accepted');
   });
 });
+describe('AssessHeadAcceptanceUseCase deferred checks', () => {
+  const base = { assessmentId: 'assessment-att-1', candidateHeadSha: CANDIDATE_HEAD, policyRevision: 'pol-1' };
+  function useCaseWith(verificationReceipts: EvidenceAssessmentRecord['verificationReceipts'] = []) {
+    return new AssessHeadAcceptanceUseCase({
+      repo: new InMemoryEvidenceAssessmentRepo(makePassingAssessmentRecord({ requiredChecks: ['suite'], verificationReceipts })),
+      attemptOwnerDecisionPort: new InMemoryAttemptOwnerDecisionPort({ outcome: 'recorded', ownerDecisionReferences: [] }),
+    });
+  }
+
+  it('a missing receipt of a deferred check does not block, and without the deferral it does', async () => {
+    expect((await useCaseWith().assessHeadReceipts({ ...base, deferredChecks: ['suite'] })).outcome).toBe('receipts-passed');
+    expect((await useCaseWith().assessHeadReceipts(base)).outcome).toBe('blocked');
+  });
+
+  it('a failing receipt of a deferred check still blocks', async () => {
+    const failing = {
+      id: 'v-1', assessmentId: 'assessment-att-1', projectId: 'proj-1', attemptId: 'att-1', candidateHeadSha: CANDIDATE_HEAD,
+      hostId: 'host-1', procedureName: 'suite', result: 'fail' as const, exitCode: 1, evidenceRef: 'evidence-ref-2',
+      policyRevision: 'pol-1', completedAtIso: '2026-10-15T10:00:00Z',
+    };
+    expect((await useCaseWith([failing]).assessHeadReceipts({ ...base, deferredChecks: ['suite'] })).outcome).toBe('blocked');
+  });
+
+  it('refuses a name that is not required, a malformed list, and any deferral of a full assessment', async () => {
+    expect((await useCaseWith().assessHeadReceipts({ ...base, deferredChecks: ['other'] })).outcome).toBe('rejected');
+    expect((await useCaseWith().assessHeadReceipts({ ...base, deferredChecks: 'suite' as never })).outcome).toBe('rejected');
+    expect((await useCaseWith().assessHeadAcceptance({ ...base, deferredChecks: ['suite'] } as never)).outcome).toBe('rejected');
+  });
+});

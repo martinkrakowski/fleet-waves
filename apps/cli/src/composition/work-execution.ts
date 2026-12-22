@@ -139,6 +139,7 @@ import {
 import {
   type FleetInstallationModel,
   type LoadResult,
+  resolveConductorPolicy,
   resolveSeatsPolicy,
 } from '@fleet/installation';
 
@@ -441,6 +442,7 @@ export function composeExecution(input: ComposeExecutionInput) {
         assessmentId,
         candidateHeadSha: request.candidateHeadSha,
         policyRevision: request.policyRevision,
+        ...(request.deferredChecks === undefined ? {} : { deferredChecks: request.deferredChecks }),
       });
       if (result.outcome === 'receipts-passed') {
         return {
@@ -732,6 +734,8 @@ export function composeExecution(input: ComposeExecutionInput) {
         ? { detachedGateJobOptions: options.detachedGateJobOptions }
         : {}),
       ...(gateSettleMs !== undefined ? { gateSettleMs } : {}),
+      // GATESEQ: an ordered gate list as one host-side sequence, off unless `policy.conductor.gateSequence` is true.
+      gateSequence: resolveConductorPolicy(installationModel?.policy).gateSequence,
       receiptReuse: {
         port: new GateReceiptReuseAdapter({ stateDir }),
         toolchainVersions: readGateToolchainVersions,
@@ -934,6 +938,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     declarationRepository,
     briefReadRepository,
     laneUsageLog,
+    spendLedger,
     linkPullRequest,
     declareLaneActivity,
     recordBriefRead,

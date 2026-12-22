@@ -210,6 +210,36 @@ describe('ListLaneRunsUseCase (VZ2)', () => {
     expect(result.schedule.caps).toBeNull();
   });
 
+  it('adds the activity summary only when limits are given, and places a run without a slot on its attempt host', async () => {
+    const h = makeHarness();
+    await h.laneRunRepository.create(runRecord());
+    await h.laneRunRepository.create(runRecord({ runId: RUN_ID_2, attemptIds: ['attempt-live-2'] }));
+    await h.workOrderRepo.saveWorkOrder(WORK_ORDER);
+    await h.executionJournal.saveCapacityReservation(RESERVATION);
+    await h.attemptRepo.saveAttempt({
+      id: 'attempt-live-2', workOrderId: WO_ID, kind: 'initial', fixNumber: 0, priorAttemptId: null,
+      worktreePath: '/srv/wt/run-2', baseCommit: 'a'.repeat(40), state: 'running', outcome: null,
+      briefDigest: null, briefPackagePath: null, sessionId: null, completionReceipt: null, artifacts: null,
+      runner: { kind: 'opencode', remotePort: 4166, host: 'alias-secret', hostName: 'moon', agent: null, model: null, variant: null },
+      createdAtIso: NOW, updatedAtIso: NOW,
+    } as AttemptRecord);
+    expect(await h.useCase.listLaneRuns({ nowIso: NOW })).not.toHaveProperty('activity');
+    const listed = await h.useCase.listLaneRuns({ nowIso: NOW, activityLimits: [{ hostName: 'moon', maxLanes: 8 }] });
+    expect(listed).toMatchObject({
+      activity: {
+        unfinished: 2,
+        total: { coding: 0, checking: 0, waiting: 2, parked: 0 },
+        slotsHeld: 1,
+        laneLimit: 8,
+        hosts: [
+          { hostName: 'moon', waiting: 1, slotsHeld: 0, laneLimit: 8 },
+          { hostName: 'sol', waiting: 1, slotsHeld: 1, laneLimit: null },
+        ],
+      },
+    });
+    expect(JSON.stringify(listed)).not.toContain('alias-secret');
+  });
+
   it('redacts lease and reservation secrets and fields', async () => {
     const h = makeHarness();
     await h.laneRunRepository.create(runRecord());

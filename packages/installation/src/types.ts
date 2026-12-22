@@ -514,6 +514,8 @@ export interface ConductorPolicy {
   readonly fixNoProgressCapMinutes?: number;
   /** CB43: minutes of continuous reviewer busy/transport results before a run parks `review-seat-unavailable`; default 120. */
   readonly reviewSeatUnavailableWindowMinutes?: number;
+  /** Whether a head's code review runs in the same step as its brief check, whatever the brief check says; default false. */
+  readonly codeReviewBesideBriefCheck?: boolean;
   readonly premergeMode?: ConductorPremergeMode;
   /**
    * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
@@ -533,10 +535,10 @@ export interface ConductorPolicy {
   readonly ciFixRounds?: number;
   /** After this many seat-unavailable parks (review or second review) a run escalates instead of re-parking quietly; 1..20, default 3. */
   readonly maxSeatParks?: number;
-  /** Zoned ISO time from which fix attempts count toward the unit fix cap; absent means the cap is off. */
-  readonly unitFixCapActivatedAtIso?: string;
   /** Hours an approved work order may wait without a run before one attention item is raised (it is not released); 1..168, default 24. */
   readonly waitAttentionHours?: number;
+  /** Whether an ordered gate list runs on its host as one sequence, each command still with its own result; default false. */
+  readonly gateSequence?: boolean;
   readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
@@ -654,6 +656,8 @@ export interface ResolvedConductorPolicy {
   readonly phantomRunGraceMinutes: number;
   readonly fixNoProgressCapMinutes: number;
   readonly reviewSeatUnavailableWindowMinutes: number;
+  /** Whether a head's code review runs in the same step as its brief check (default false). */
+  readonly codeReviewBesideBriefCheck: boolean;
   readonly premergeMode: ConductorPremergeMode;
   /** Whether automatic escalation triage is enabled (default off). */
   readonly escalationTriage: 'off' | 'on';
@@ -667,6 +671,8 @@ export interface ResolvedConductorPolicy {
   readonly maxSeatParks: number;
   /** Hours before a waiting approved work order raises an attention item (1..168, default 24). */
   readonly waitAttentionHours: number;
+  /** Whether an ordered gate list runs on its host as one sequence (default false). */
+  readonly gateSequence: boolean;
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;

@@ -1987,7 +1987,10 @@ async function runCommand(
           markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
           reportNewAttention(io, seenAttention, result.attention);
           reportInstallationTrust(io, options);
-          await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
+          // A `--once` process ends with its pass and could only end after the sweep: `conductor worktrees gc` on a timer does it.
+          if (!flags.once) {
+            await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
+          }
           maybeBundleArchive(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, archiveGate);
           return { stop: false };
         },
@@ -2035,7 +2038,7 @@ async function runCommand(
  * (ten minutes after a pass saw a run reach a terminal state), bounded to
  * `WORKTREE_GC_MAX_REMOVALS` removals and a deadline, never overlapping, and
  * never allowed to fail the pass: the outcome is one stderr line and a failed
- * or capped sweep is retried by the gate.
+ * or capped sweep is retried by the gate. Only a looping driver calls it: `run --once` starts no sweep.
  */
 export async function maybeSweepWorktrees(
   mode: 'live' | 'dry-run',
@@ -3131,7 +3134,7 @@ async function reapCommand(
 
 /**
  * `conductor worktrees gc [--dry-run]` and `bundle` (H18): one worktree sweep, the same one
- * the driver schedules hourly. It removes the clean worktree of every terminal
+ * a looping driver schedules hourly; where the driver runs `run --once`, a timer has to run this command. It removes the clean worktree of every terminal
  * run (branches kept) and runs the reaper's idle-worktree pass when
  * `policy.conductor.reaper.enabled` is on. A dry run removes and repairs
  * nothing. Prints one JSON summary of counts. Exit 0 unless the sweep refused,
