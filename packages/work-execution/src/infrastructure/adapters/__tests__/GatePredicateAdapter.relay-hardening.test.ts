@@ -394,6 +394,18 @@ describe('relay gate lock', () => {
     expect((await evaluate()).outcome).toBe('evaluated');
   });
 
+  it('frees the key when the clock throws before the lock is taken', async () => {
+    const unavailable = { outcome: 'unavailable', reason: 'gate predicate evaluation did not complete' };
+    const broken = makeAdapter({
+      nowMs: () => {
+        throw new Error('clock failed');
+      },
+    });
+    expect(await broken.evaluateGatePredicates(request())).toEqual(unavailable);
+    expect(locks()).toEqual([]);
+    expect((await evaluate()).outcome).toBe('evaluated');
+  });
+
   it('releases only a lock it still owns', async () => {
     const next = ownerText({ host: 'another-host' });
     hooks.beforeCommand = () => {

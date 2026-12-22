@@ -12,6 +12,12 @@ describe('readBriefFixRounds', () => {
     expect(readBriefFixRounds('Tier 2.\n\n## Goal\nFix-rounds: 1\n')).toEqual({ ok: true, limit: undefined });
   });
 
+  it('ends a line at a bare CR too, for the directive and for the heading', () => {
+    expect(readBriefFixRounds('Tier 2.\rFix-rounds: 1\r## Goal\r')).toEqual({ ok: true, limit: 1 });
+    expect(readBriefFixRounds('Tier 2.\rFix-rounds: 5\r## Goal\r')).toEqual({ ok: false, reason: BRIEF_FIX_ROUNDS_INVALID });
+    expect(readBriefFixRounds('Tier 2.\r## Goal\rFix-rounds: 1\r')).toEqual({ ok: true, limit: undefined });
+  });
+
   it.each(['Fix-rounds: 0', 'Fix-rounds: 3', 'Fix-rounds: 12', 'Fix-rounds:', 'fix-rounds: 1', ' Fix-rounds: 1', 'Fix-rounds: 1\nFix-rounds: 1'])(
     'refuses %j instead of ignoring it',
     (line) => {
