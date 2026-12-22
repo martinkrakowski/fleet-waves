@@ -14,7 +14,7 @@ export function briefHeaderLines(proseMarkdown: string): readonly string[] {
  * a quote) or between and after the two words. The caller refuses each one it cannot read, so none is silently ignored.
  */
 export function briefDirectiveLines(proseMarkdown: string, first: string, second: string): readonly string[] {
-  const directive = new RegExp(`^[^\\p{L}]*${first}[-_ ]${second}[^\\p{L}\\p{N}:]*:`, 'iu');
+  const directive = new RegExp(`^[^\\p{L}]*${first}[^\\p{L}\\p{N}:]+${second}[^\\p{L}\\p{N}:]*:`, 'iu');
   return briefHeaderLines(proseMarkdown).filter((line) => directive.test(line));
 }
 
