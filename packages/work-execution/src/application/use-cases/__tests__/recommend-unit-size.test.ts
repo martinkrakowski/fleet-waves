@@ -48,6 +48,37 @@ describe('RecommendUnitSizeUseCase', () => {
     expect(result).toMatchObject({ budget: { maxOwnedFiles: 8, reason: 'one rename' }, warnings: [], recommendations: [{ model: 'model-c' }] });
   });
 
+  it('sizes from the context a seat of the model declares, less the reading and the brief', async () => {
+    const useCaseWith = (seats: readonly { model: string; contextTokens?: number }[]) =>
+      new RecommendUnitSizeUseCase({
+        runRepo: { list: async () => [] },
+        runJournal: { listForRun: async () => [] },
+        attemptRepo: { listAllAttempts: async () => [] },
+        workOrderRepo: { listWorkOrdersByProject: async () => [] },
+        seats,
+      });
+    const seats = [{ model: 'route-a/model-a' }, { model: 'route-b/model-a', contextTokens: 120_000 }];
+    // 60k usable, less 14k fixed, 2.5k for a brief and the reading: 13.5k, then 3.5k, at 40 tokens per line.
+    const lines = async (request: object) => {
+      const result = await useCaseWith(seats).recommendUnitSize({ tier: 2, ...request });
+      return result.outcome === 'sized' ? result.recommendations : result;
+    };
+    expect(await lines({})).toMatchObject([{ model: 'route-a/model-a', basis: 'context-size', maxChangedLines: 330 }]);
+    expect(await lines({ readTokens: 40_000 })).toMatchObject([{ maxChangedLines: 80 }]);
+    expect(await lines({ briefMarkdown: 'x'.repeat(50_000) })).toMatchObject([{ maxChangedLines: 80 }]);
+  });
+
+  it('fails when a run journal cannot be read, instead of counting too few runs', async () => {
+    const broken = new RecommendUnitSizeUseCase({
+      runRepo: { list: async () => [{ runId: 'run-1', workOrderId: 'wo-1', tier: 2, attemptIds: ['attempt-1'] } as unknown as LaneRunRecord] },
+      runJournal: { listForRun: async () => Promise.reject(new Error('unreadable journal')) },
+      attemptRepo: { listAllAttempts: async () => [] },
+      workOrderRepo: { listWorkOrdersByProject: async () => [] },
+      seats: SEATS,
+    });
+    await expect(broken.recommendUnitSize({ tier: 2 })).rejects.toThrow('unreadable journal');
+  });
+
   it('refuses only a budget line it cannot read', async () => {
     expect(await useCase().recommendUnitSize({ tier: 2, briefMarkdown: 'Size-budget: files=8\n' })).toMatchObject({ outcome: 'refused' });
   });
