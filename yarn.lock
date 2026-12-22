@@ -3895,6 +3895,9 @@ __metadata:
     prettier: "npm:^3.0.0"
     turbo: "npm:^2.11.5"
     typescript: "npm:^5.5.4"
+  dependenciesMeta:
+    esbuild:
+      built: true
   languageName: unknown
   linkType: soft
 
