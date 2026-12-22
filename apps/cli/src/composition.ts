@@ -1964,19 +1964,6 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     ...(highRiskReviewerSeatIds !== undefined ? { highRiskReviewerSeatIds } : {}),
   });
 
-  const seatById = new Map((installationModel?.seats ?? []).map((seat) => [seat.id, seat]));
-  const recommendUnitSize = new RecommendUnitSizeUseCase({
-    workOrderRepo: workOrderRepository,
-    attemptRepo: attemptRepository,
-    runRepo: conductor.laneRunRepository,
-    runJournal: conductor.laneRunJournal,
-    unitSize: installationModel?.policy?.unitSize,
-    seats: (installationModel?.chains?.implementer ?? []).flatMap((step) => {
-      const seat = seatById.get(step.seatId);
-      return seat === undefined || seat.state === 'inactive' || step.state === 'inactive' ? [] : [seat];
-    }),
-  });
-
   // KF-36b-2: the read-only stale listing reads the same stores as the close,
   // so it is built beside it, after the conductor composes its lane-run stores.
   const listStaleWorkOrders = new ListStaleWorkOrdersUseCase({
@@ -2360,6 +2347,19 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   const scorecardAttemptRepo = durableCutover ? new AttemptRepositoryAdapter({ stateDir, readOnly: true }) : attemptRepository;
   const scorecardRunJournal = durableCutover ? new LaneRunJournalAdapter({ stateDir, readOnly: true }) : conductor.laneRunJournal;
   const scorecardWorkOrderRepo = durableCutover ? new WorkOrderRepositoryAdapter({ stateDir, readOnly: true }) : workOrderRepository;
+  const seatById = new Map((installationModel?.seats ?? []).map((seat) => [seat.id, seat]));
+  // Read-only stores: an unreadable one is reported and left as it is.
+  const recommendUnitSize = new RecommendUnitSizeUseCase({
+    workOrderRepo: scorecardWorkOrderRepo,
+    attemptRepo: scorecardAttemptRepo,
+    runRepo: scorecardRunRepo,
+    runJournal: scorecardRunJournal,
+    unitSize: installationModel?.policy?.unitSize,
+    seats: (installationModel?.chains?.implementer ?? []).flatMap((step) => {
+      const seat = seatById.get(step.seatId);
+      return seat === undefined || seat.state === 'inactive' || step.state === 'inactive' ? [] : [seat];
+    }),
+  });
   const scorecardReceipts = durableCutover
     ? telemetry.acceptanceReceiptRead
     : new AcceptanceReceiptReadAdapter({ inspector: evidence.inspectAcceptanceEvidence });

@@ -18,9 +18,9 @@ const recommend = (finished: readonly FinishedUnitRun[], contextTokens?: number)
 
 describe('recommendUnitSize', () => {
   it('recommends the largest size whose merge rate holds up, with the runs behind it', () => {
-    const finished = [...runs(2, 40, 10), ...runs(4, 40, 9), ...runs(6, 40, 4)];
-    expect(recommend(finished)).toMatchObject({ maxOwnedFiles: 4, basis: 'measured', runs: 120 });
-    expect(recommend(finished).why).toContain('measured on 120 runs: 23% merged');
+    const finished = [...runs(2, 40, 10), ...runs(4, 30, 7), ...runs(6, 40, 4)];
+    expect(recommend(finished)).toMatchObject({ maxOwnedFiles: 4, basis: 'measured', runs: 30 });
+    expect(recommend(finished).why).toContain('measured on 30 runs: 23% merged');
   });
 
   it('does not go past a size it has too few runs for, and starts above one', () => {

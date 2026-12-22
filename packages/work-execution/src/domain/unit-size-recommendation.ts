@@ -40,7 +40,7 @@ export interface UnitSizeRecommendation {
   readonly maxOwnedFiles: number;
   readonly maxChangedLines: number;
   readonly basis: 'measured' | 'context-size' | 'budget';
-  /** The finished runs the number rests on; 0 when it is not measured. */
+  /** The finished runs of the recommended size; 0 when it is not measured. */
   readonly runs: number;
   readonly why: string;
 }
@@ -66,7 +66,7 @@ function fileSteps(runs: readonly FinishedUnitRun[]): readonly FileStep[] {
 }
 
 /** The largest step whose rate holds up, reading upwards from the smallest step with enough runs. */
-function measuredStep(runs: readonly FinishedUnitRun[]): { readonly step: FileStep; readonly runs: number } | undefined {
+function measuredStep(runs: readonly FinishedUnitRun[]): FileStep | undefined {
   const steps = fileSteps(runs);
   const first = steps.findIndex((step) => step.runs >= UNIT_SIZE_MIN_RUNS);
   if (first === -1) {
@@ -80,7 +80,7 @@ function measuredStep(runs: readonly FinishedUnitRun[]): { readonly step: FileSt
   const rest = steps.slice(first);
   const stop = rest.findIndex((step) => step.runs < UNIT_SIZE_MIN_RUNS || step.rate < best * KEEP_RATE);
   const kept = stop === -1 ? rest : rest.slice(0, stop);
-  return { step: kept.at(-1) ?? rest[0]!, runs: measured.reduce((sum, step) => sum + step.runs, 0) };
+  return kept.at(-1) ?? rest[0]!;
 }
 
 /** Changed lines that fit beside the prompt, the brief, the read files and one fix handover; never below 50. */
@@ -106,10 +106,10 @@ export function recommendUnitSize(input: {
   const own = input.finished.filter((run) => run.tier === input.tier && unitSizeModelKey(run.model) === key);
   const measured = measuredStep(own);
   if (measured !== undefined) {
-    const rate = Math.round(measured.step.rate * 100);
+    const rate = Math.round(measured.rate * 100);
     return {
       model,
-      maxOwnedFiles: measured.step.upTo,
+      maxOwnedFiles: measured.upTo,
       maxChangedLines,
       basis: 'measured',
       runs: measured.runs,

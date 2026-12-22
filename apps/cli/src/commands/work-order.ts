@@ -1,6 +1,6 @@
 /** The `work-order` command group of the CLI driver; its entries moved verbatim from the command table. */
 
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 
 import {
   CLOSE_WORK_ORDER_STATES,
@@ -16,16 +16,41 @@ import type {
 
 const MAX_BRIEF_FILE_BYTES = 65_536;
 
+/** Opened once and read to one byte past the limit, so a file that grows meanwhile is refused, not read whole. */
 function readBriefFile(path: string): string {
+  let fd: number | undefined;
   try {
-    const stats = statSync(path);
-    if (stats.isFile() && stats.size <= MAX_BRIEF_FILE_BYTES) {
-      return readFileSync(path, 'utf8');
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    if (fstatSync(fd).isFile()) {
+      const bytes = Buffer.alloc(MAX_BRIEF_FILE_BYTES + 1);
+      let length = 0;
+      for (let read = -1; read !== 0 && length < bytes.length; length += read) {
+        read = readSync(fd, bytes, length, bytes.length - length, null);
+      }
+      if (length <= MAX_BRIEF_FILE_BYTES) {
+        return bytes.toString('utf8', 0, length);
+      }
     }
   } catch {
     // Reported below, without the system's text.
+  } finally {
+    if (fd !== undefined) {
+      closeSync(fd);
+    }
   }
   throw new CliUsageError('work-order size --brief must be a readable regular file of at most 64 KiB');
+}
+
+/** Only the numbers or their exact text: a bare flag parses as `true` and must not read as Tier 1. */
+function sizeTier(payload: Payload): 1 | 2 {
+  const tier = payload.tier;
+  if (tier === 1 || tier === '1') {
+    return 1;
+  }
+  if (tier === 2 || tier === '2') {
+    return 2;
+  }
+  throw new CliUsageError('work-order size --tier must be 1 or 2');
 }
 
 function positiveInteger(payload: Payload, key: string, flag: string): number | undefined {
@@ -124,10 +149,7 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
       });
     },
     size: async (p, rt) => {
-      const tier = Number(p.tier);
-      if (tier !== 1 && tier !== 2) {
-        throw new CliUsageError('work-order size --tier must be 1 or 2');
-      }
+      const tier = sizeTier(p);
       const model = sizeText(p, 'model', '--model');
       const brief = sizeText(p, 'brief', '--brief');
       const changedLines = positiveInteger(p, 'changedLines', '--changed-lines');
