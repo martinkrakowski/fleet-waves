@@ -140,7 +140,7 @@ interface BriefAttemptStore {
 }
 
 interface BriefWorkOrderStore {
-  findWorkOrderById(workOrderId: string): Promise<{ readonly projectId: string } | null>;
+  listWorkOrdersByProject(projectId: string): Promise<readonly { readonly id: string }[]>;
 }
 
 type BriefAttemptIdClass =
@@ -184,9 +184,10 @@ function classifyBriefAttemptId(attemptId: unknown): BriefAttemptIdClass {
  * project is `projectId`. Zero matches and several matches both return null.
  * Taking the first match is order-dependent and forbidden: two attempts of
  * one work order, or two work orders that share a brief digest, must not
- * pick one arbitrarily. The whole store is scanned whatever its size: only an
- * attempt with this digest costs a work order read. A repository failure is NOT "no attempt": a throw
- * while listing or reading a work order, or a list whose shape the locator
+ * pick one arbitrarily. The whole store is scanned whatever its size. The
+ * project's work orders are listed at most once, on the first attempt with this
+ * digest. A repository failure is NOT "no attempt": a throw
+ * while listing attempts or work orders, or a list whose shape the locator
  * cannot read, propagates as the locator's failure, never as a null that
  * would read as "No attempt is recorded for ...". Only a successfully read
  * store with zero (or several) matches returns null.
@@ -229,23 +230,6 @@ function hasBriefDigestAndWorkOrderId(attempt: unknown, digest: string): string 
   return typeof workOrderId === 'string' ? workOrderId : null;
 }
 
-/**
- * The matched entry's work order must belong to `projectId`. A repository
- * failure propagates; an `undefined` record is a store the locator cannot
- * read and throws. A `null` record is simply not that project.
- */
-async function matchesProjectWorkOrder(
-  workOrderId: string,
-  projectId: string,
-  workOrderRepository: BriefWorkOrderStore,
-): Promise<boolean> {
-  const workOrder = await workOrderRepository.findWorkOrderById(workOrderId);
-  if (workOrder === undefined) {
-    throw new Error('The work order repository returned a record that cannot be read');
-  }
-  return workOrder?.projectId === projectId;
-}
-
 async function findUniqueBriefAttempt(
   projectId: string,
   digest: string,
@@ -254,20 +238,17 @@ async function findUniqueBriefAttempt(
 ): Promise<AttemptRecord | null> {
   const { attempts: listed, count } = await readAttemptList(attemptRepository);
   let match: AttemptRecord | null = null;
-  // Each work order is read once per lookup: the store re-reads its whole file on every call.
-  const inProject = new Map<string, boolean>();
+  let projectWorkOrderIds: ReadonlySet<string> | undefined;
   for (let index = 0; index < count; index += 1) {
     const attempt = listed[index];
     const workOrderId = hasBriefDigestAndWorkOrderId(attempt, digest);
     if (workOrderId === null) {
       continue;
     }
-    let matches = inProject.get(workOrderId);
-    if (matches === undefined) {
-      matches = await matchesProjectWorkOrder(workOrderId, projectId, workOrderRepository);
-      inProject.set(workOrderId, matches);
-    }
-    if (!matches) {
+    projectWorkOrderIds ??= new Set(
+      (await workOrderRepository.listWorkOrdersByProject(projectId)).map((order) => order.id),
+    );
+    if (!projectWorkOrderIds.has(workOrderId)) {
       continue;
     }
     if (match !== null) {

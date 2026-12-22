@@ -1736,6 +1736,7 @@ function gitAt(cwd: string, args: readonly string[]): string {
 interface BriefLookupLog {
   findIds: string[];
   listed: number;
+  ordersListed: number;
 }
 
 function briefLookup(options: {
@@ -1750,10 +1751,10 @@ function briefLookup(options: {
     listAllAttempts(): Promise<readonly AttemptRecord[]>;
   };
   readonly orders: {
-    findWorkOrderById(workOrderId: string): Promise<WorkOrderRecord | null>;
+    listWorkOrdersByProject(projectId: string): Promise<readonly WorkOrderRecord[]>;
   };
 } {
-  const log: BriefLookupLog = { findIds: [], listed: 0 };
+  const log: BriefLookupLog = { findIds: [], listed: 0, ordersListed: 0 };
   const orders = options.orders ?? new Map<string, WorkOrderRecord>();
   return {
     log,
@@ -1774,8 +1775,9 @@ function briefLookup(options: {
       },
     },
     orders: {
-      async findWorkOrderById(workOrderId: string): Promise<WorkOrderRecord | null> {
-        return orders.get(workOrderId) ?? null;
+      async listWorkOrdersByProject(projectId: string): Promise<readonly WorkOrderRecord[]> {
+        log.ordersListed += 1;
+        return [...orders.values()].filter((order) => order.projectId === projectId);
       },
     },
   };
@@ -2017,13 +2019,13 @@ describe('CO18a3b brief-verify attempt resolution', () => {
   it('returns null for a null attempt id and does not read the repository', async () => {
     const lookup = briefLookup({ findThrows: true, list: async () => { throw new Error('listed'); } });
     await expect(findAttemptForReview(null, lookup.attempts, lookup.orders)).resolves.toBeNull();
-    expect(lookup.log).toEqual({ findIds: [], listed: 0 });
+    expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
   });
 
   it('returns null for an undefined attempt id and does not read the repository', async () => {
     const lookup = briefLookup({ findThrows: true, list: async () => { throw new Error('listed'); } });
     await expect(findAttemptForReview(undefined, lookup.attempts, lookup.orders)).resolves.toBeNull();
-    expect(lookup.log).toEqual({ findIds: [], listed: 0 });
+    expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
   });
 
   it('rejects when the attempt list is a non-iterable store shape instead of reading it as no attempt, and does not iterate it', async () => {
@@ -2069,7 +2071,7 @@ describe('CO18a3b brief-verify attempt resolution', () => {
       findThrows: true,
       orders: new Map([['wo-match', orderFor('wo-match', BRIEF_PROJECT_ID)]]),
     });
-    lookup.orders.findWorkOrderById = async () => {
+    lookup.orders.listWorkOrdersByProject = async () => {
       throw new Error('work order store unavailable');
     };
     await expect(
@@ -2107,7 +2109,7 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     for (const value of values) {
       await expect(findAttemptForReview(value, lookup.attempts, lookup.orders)).resolves.toBeNull();
     }
-    expect(lookup.log).toEqual({ findIds: [], listed: 0 });
+    expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
   });
 
   it('returns null for an object with throwing getters and does not read the repository', async () => {
@@ -2121,7 +2123,7 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     }
     const lookup = briefLookup({ findThrows: true, list: async () => { throw new Error('listed'); } });
     await expect(findAttemptForReview(hostile, lookup.attempts, lookup.orders)).resolves.toBeNull();
-    expect(lookup.log).toEqual({ findIds: [], listed: 0 });
+    expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
   });
 
   it('returns null for a Proxy whose traps throw and does not read the repository', async () => {
@@ -2138,7 +2140,7 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     );
     const lookup = briefLookup({ findThrows: true, list: async () => { throw new Error('listed'); } });
     await expect(findAttemptForReview(proxy, lookup.attempts, lookup.orders)).resolves.toBeNull();
-    expect(lookup.log).toEqual({ findIds: [], listed: 0 });
+    expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
   });
 
   it('returns null for an array-like with an enormous length and does not read it', async () => {
@@ -2158,7 +2160,7 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     const lookup = briefLookup({ findThrows: true, list: async () => { throw new Error('listed'); } });
     await expect(findAttemptForReview(arrayLike, lookup.attempts, lookup.orders)).resolves.toBeNull();
     expect(reads).toBe(0);
-    expect(lookup.log).toEqual({ findIds: [], listed: 0 });
+    expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
   });
 
   it('returns null for prototype-polluting keys, looks the key strings up by attempt id, and does not pollute Object.prototype', async () => {
@@ -2173,7 +2175,7 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     }
     const lookup = briefLookup({});
     await expect(findAttemptForReview(hostile, lookup.attempts, lookup.orders)).resolves.toBeNull();
-    expect(lookup.log).toEqual({ findIds: [], listed: 0 });
+    expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
 
     for (const key of ['__proto__', 'constructor', 'prototype']) {
       await expect(findAttemptForReview(key, lookup.attempts, lookup.orders)).resolves.toBeNull();
@@ -2191,7 +2193,7 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     const started = Date.now();
     await expect(findAttemptForReview(huge, lookup.attempts, lookup.orders)).resolves.toBeNull();
     expect(Date.now() - started).toBeLessThan(500);
-    expect(lookup.log).toEqual({ findIds: [], listed: 0 });
+    expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
   });
 
   it('returns null for a malformed brief id without calling findAttemptById', async () => {
@@ -2204,7 +2206,7 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     for (const attemptId of MALFORMED_BRIEF_IDS) {
       await expect(findAttemptForReview(attemptId, lookup.attempts, lookup.orders)).resolves.toBeNull();
     }
-    expect(lookup.log).toEqual({ findIds: [], listed: 0 });
+    expect(lookup.log).toEqual({ findIds: [], listed: 0, ordersListed: 0 });
   });
 
   it('returns null for attempts stored under the exact ids "brief:" and "brief:" with a malformed digest, and never calls findAttemptById', async () => {
@@ -2264,31 +2266,25 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     expect(lookup.log.listed).toBe(1);
   });
 
-  it('reads each work order once per lookup, however many attempts share the digest', async () => {
+  it('lists the work orders once per lookup, however many of them share the digest', async () => {
     const head = makeHeadH();
     const match = { ...makeAttempt('attempt-match', 'wo-match', head), briefDigest: BRIEF_DIGEST };
-    const others = Array.from({ length: 10 }, (_, n) => `wo-other-${n}`);
-    const listed: AttemptRecord[] = Array.from({ length: 50_000 }, (_, n) => ({
-      ...makeAttempt(`attempt-other-${n}`, others[n % others.length]!, head),
+    const listed: AttemptRecord[] = Array.from({ length: 5_000 }, (_, n) => ({
+      ...makeAttempt(`attempt-other-${n}`, `wo-other-${n}`, head),
       briefDigest: BRIEF_DIGEST,
     }));
-    listed[25_000] = match;
+    listed.push(match);
     const orders = new Map([
       ['wo-match', orderFor('wo-match', BRIEF_PROJECT_ID)],
-      ...others.map((id) => [id, orderFor(id, 'other-project')] as const),
+      ...listed.slice(0, -1).map(
+        ({ workOrderId }) => [workOrderId, orderFor(workOrderId, 'other-project')] as const,
+      ),
     ]);
     const lookup = briefLookup({ attempts: listed, findThrows: true, orders });
-    let reads = 0;
-    const counted = {
-      findWorkOrderById: async (id: string) => {
-        reads += 1;
-        return lookup.orders.findWorkOrderById(id);
-      },
-    };
     await expect(
-      findAttemptForReview(attemptIdForBrief(BRIEF_PROJECT_ID, BRIEF_DIGEST), lookup.attempts, counted),
+      findAttemptForReview(attemptIdForBrief(BRIEF_PROJECT_ID, BRIEF_DIGEST), lookup.attempts, lookup.orders),
     ).resolves.toBe(match);
-    expect(reads).toBe(others.length + 1);
+    expect(lookup.log.ordersListed).toBe(1);
   });
 
   it.each([4_095, 4_096, 4_097, 50_000])('finds the one match in a store of %i attempts, and still refuses a second one', async (size) => {
