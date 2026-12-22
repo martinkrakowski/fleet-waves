@@ -443,6 +443,64 @@ describe('conductor run live loop (K7-7)', () => {
     }
   });
 
+  describe('shadow pull observer', () => {
+    async function runTwoPasses(shadowObserver: ConductorCliOptions['shadowObserver']) {
+      const dir = tempStateDir();
+      const fake = makeFakeDriver({ enabled: true, passes: [completedPass(), completedPass()] });
+      const controller = new AbortController();
+      const result = await runConductor(runtimeOf(dir), ['run', '--live'], {
+        stateDir: dir,
+        buildDriver: () => fake.driver,
+        stopSignal: controller.signal,
+        sleep: recorderSleep([], 2, controller),
+        shadowObserver,
+      });
+      return { fake, result };
+    }
+
+    it('observes before each live pass and reports each problem code once', async () => {
+      const passesSeen: number[] = [];
+      const plain = await runTwoPasses(null);
+      const observed = await runTwoPasses({
+        observe: async () => {
+          passesSeen.push(passesSeen.length);
+          return ['status-timeout', 'ledger-malformed'];
+        },
+      });
+      expect(passesSeen).toEqual([0, 1]);
+      expect(observed.fake.passCalls).toHaveLength(2);
+      expect(observed.result.code).toBe(plain.result.code);
+      expect(observed.result.stdout).toEqual(plain.result.stdout);
+      expect(observed.result.stderr.filter((line) => line.includes('shadowPull'))).toEqual([
+        '{"shadowPull":"status-timeout"}\n',
+        '{"shadowPull":"ledger-malformed"}\n',
+      ]);
+      expect(plain.result.stderr.join('')).not.toContain('shadowPull');
+    });
+
+    it('observer failure never fails the pass', async () => {
+      const { fake, result } = await runTwoPasses({
+        observe: async () => {
+          throw new Error('observer broke');
+        },
+      });
+      expect(fake.passCalls).toHaveLength(2);
+      expect(result.code).toBe(0);
+      expect(result.stderr.join('')).not.toContain('observer broke');
+    });
+
+    it('a dry run never observes', async () => {
+      const dir = tempStateDir();
+      const observe = vi.fn(async () => []);
+      const result = await runConductor(runtimeOf(dir), ['run', '--dry-run', '--once'], {
+        stateDir: dir,
+        shadowObserver: { observe },
+      });
+      expect(result.code).toBe(0);
+      expect(observe).not.toHaveBeenCalled();
+    });
+  });
+
   it('polls with back-off to the 2-minute cap and releases on the stop signal', async () => {
     const dir = tempStateDir();
     const fake = makeFakeDriver({

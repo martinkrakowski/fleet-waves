@@ -4,8 +4,11 @@
  * composition root.
  */
 import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { types } from 'node:util';
 import { join } from 'node:path';
+
+import { MAX_RUNNER_REGISTRY_BYTES, parseRunnerRegistry, type RunnerRegistryEntry } from '@fleet/onboarding';
 
 import { withFileLock, writeJsonAtomically } from '../file-store.js';
 import { newUlid } from '../ulid.js';
@@ -81,6 +84,8 @@ import {
   SeatCatalogAdapter,
   SeatObservationRepositoryAdapter,
   SeatTicketRepositoryAdapter,
+  ShadowLedgerFileAdapter,
+  ShadowPullRunnerAdapter,
   SpendLedgerFileAdapter,
   StopAttemptUseCase,
   consumptionId,
@@ -100,6 +105,7 @@ import {
   type ExecutionJournalAdapter,
   type ExecutionRunnerAdapter,
   type ExecutionRunnerHost,
+  type ExecutionRunnerPort,
   type ExecutorForHost,
   type ExecutorForRecordedHostResult,
   type ForgeActionAdapter,
@@ -140,6 +146,66 @@ import { canonicalLanePlanSidecarJson, readAcceptanceForAttempt } from '@fleet/w
 interface AuthorizationCoordinates {
   readonly attemptId: string;
   readonly expectedHeadSha: string;
+}
+
+/**
+ * The bound on recording one start for the shadow pull, after the real start has answered. The run store alone takes
+ * a few hundred milliseconds to read on a busy installation, more than the adapter's default allows.
+ */
+const SHADOW_PULL_RECORD_TIMEOUT_MS = 1_500;
+
+export interface ShadowPullRunnerWiring {
+  /** `FLEET_SHADOW_PULL_RUNNERS`: the owner-placed runner registry; unset or blank turns the shadow off. */
+  readonly registryPath: string | undefined;
+  readonly stateDir: string | undefined;
+  readonly hostName: string | undefined;
+  readonly inner: ExecutionRunnerPort;
+  readonly listRuns: () => Promise<
+    readonly { readonly runId: string; readonly workOrderId: string; readonly attemptIds: readonly string[] }[]
+  >;
+  readonly findWorkOrder: (workOrderId: string) => Promise<{ readonly repository: string } | null>;
+}
+
+/** The registry's entry for a host, or undefined when there is none or the file cannot be read as a registry. */
+function shadowPullRunnerOf(registryPath: string, hostName: string): RunnerRegistryEntry | undefined {
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(registryPath, constants.O_RDONLY | constants.O_NONBLOCK);
+    const stats = fstatSync(descriptor);
+    if (!stats.isFile() || stats.size > MAX_RUNNER_REGISTRY_BYTES) return undefined;
+    const parsed = parseRunnerRegistry(JSON.parse(readFileSync(descriptor, 'utf8')));
+    return parsed.ok ? parsed.registry.runners.find((entry) => entry.host === hostName) : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+/**
+ * The dispatch runner of one host, recording each started session for the shadow pull when the host has a registered
+ * pull runner. In every other case this is the very same runner object. The real start always answers first and its
+ * answer is returned as it is.
+ */
+export function composeShadowPullRunnerForHost(wiring: ShadowPullRunnerWiring): ExecutionRunnerPort {
+  const { registryPath, stateDir, hostName, inner } = wiring;
+  if (registryPath === undefined || registryPath.trim() === '') return inner;
+  if (stateDir === undefined || stateDir.trim() === '' || hostName === undefined) return inner;
+  const entry = shadowPullRunnerOf(registryPath, hostName);
+  if (entry === undefined) return inner;
+  const runOf = async (attemptId: string) => (await wiring.listRuns()).find((run) => run.attemptIds.includes(attemptId));
+  return new ShadowPullRunnerAdapter({
+    mode: 'shadow',
+    inner,
+    ledger: new ShadowLedgerFileAdapter({ stateDir }),
+    runnerId: entry.runnerId,
+    runId: async ({ attemptId }) => (await runOf(attemptId))?.runId,
+    repository: async ({ attemptId }) => {
+      const run = await runOf(attemptId);
+      return run === undefined ? null : (await wiring.findWorkOrder(run.workOrderId))?.repository;
+    },
+    lockTimeoutMs: SHADOW_PULL_RECORD_TIMEOUT_MS,
+  });
 }
 
 export interface ComposeExecutionInput {
@@ -791,6 +857,17 @@ export function composeExecution(input: ComposeExecutionInput) {
       ),
   });
 
+  const shadowPullEnv = options?.env ?? process.env;
+  const wrapShadowRunner = (inner: ExecutionRunnerPort, hostName: string | undefined): ExecutionRunnerPort =>
+    composeShadowPullRunnerForHost({
+      registryPath: shadowPullEnv.FLEET_SHADOW_PULL_RUNNERS,
+      stateDir,
+      hostName,
+      inner,
+      listRuns: () => laneRunRepo.list(),
+      findWorkOrder: (workOrderId) => workOrderRepository.findWorkOrderById(workOrderId),
+    });
+
   const execution = {
     /** C4: the command executor of a named lane-runner host; the runner preflight's CLI check runs through it. */
     executorForHostName,
@@ -901,7 +978,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       attemptRepo: attemptRepository,
       journal: executionJournal,
       workspace,
-      runner,
+      runner: wrapShadowRunner(runner, runnerHost?.hostName),
       runnerSelector,
       ...(agyRunner !== undefined ? { agyRunner } : {}),
       // G1: a reservation held on a second lane-runner host dispatches
@@ -909,7 +986,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       // an unknown host resolves to null and the dispatch refuses.
       runnerForHost: (hostName) => {
         const resolved = runnerForAttempt.runnerForHostName(hostName);
-        return resolved.ok ? resolved.runner : null;
+        return resolved.ok ? wrapShadowRunner(resolved.runner, hostName) : null;
       },
       observation: executionObservation,
       artifactPort: attemptArtifact,
