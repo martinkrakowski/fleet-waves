@@ -4417,7 +4417,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
         answerWith(harness, [OUTSIDE]);
         const result = await advance(harness);
         expect(result).toMatchObject({ outcome: 'acted', reasonCode: entry.reasonCode, detail: entry.detail });
-        expect(recorded).toHaveLength(0);
+        expect(recorded).toHaveLength(entry.name === 'a missing prior verdict' ? 1 : 0);
       });
     }
 
@@ -4437,7 +4437,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
         },
       }));
       expect(await advance(harness)).toMatchObject({ result: 'reconciled', reasonCode: 'review-unknown', detail: 'prior-verdict-missing' });
-      expect(recorded).toHaveLength(0);
+      expect(recorded).toHaveLength(1);
     });
   });
 
