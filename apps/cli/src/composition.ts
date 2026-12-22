@@ -1138,6 +1138,8 @@ export interface FleetCliRuntime {
     readonly inspectHeadCiState: InspectHeadCiStateUseCase;
   };
   readonly execution: {
+    /** Fixed codes of real starts the shadow pull did not record; the conductor reports each once. */
+    readonly shadowPullProblems?: ReadonlySet<string>;
     /** WB4a/WB7a: the imported lane-plan store behind the `plan` group. */
     readonly lanePlanRepository: LanePlanRepositoryAdapter;
     readonly workOrderRepository: WorkOrderRepositoryAdapter;

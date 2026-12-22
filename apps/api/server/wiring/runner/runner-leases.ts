@@ -100,7 +100,7 @@ interface Live extends RunnerTarget {
   previousUntil: number;
   expiresAt: number;
   regrant: boolean;
-  /** A higher epoch of the job was accepted while this lease was live: its outcome is no longer the job's. */
+  /** A higher epoch of the job was accepted while this lease was live: its outcome is no longer the job's, unless a cancel closes the job first. */
   superseded: boolean;
   pending: TrailingFrame[];
   sink: SinkChunk[];
@@ -143,7 +143,8 @@ function frameOf(lease: Live, frame: TrailingFrame): JobProtocolFrame {
  * | closed by a cancel       | cancelled                    | as its lease, if one is still live  | as its lease or its outcome |
  *
  * An epoch at or below the last granted one is always `stale-epoch`. A superseded lease keeps running and its
- * posts are answered as before, but its outcome is never recorded. All of it is lost with the process.
+ * posts are answered as before, but its outcome is not recorded, unless a cancel closes the job while it is live: no
+ * later epoch can follow then, so the job's outcome is that lease's. All of it is lost with the process.
  */
 export class LeaseStore {
   private readonly now: () => number;
@@ -513,7 +514,7 @@ export class LeaseStore {
   /**
    * Cancel a job: drop every still-queued lease of it, remember the cancel so a later epoch of the
    * same job is never queued or granted, and queue a cancel frame for the live lease, which stays
-   * live so outcome frames land. Nothing changes and false is returned when the job is neither
+   * live so its outcome lands and is the job's, also after a retry that was never granted. Nothing changes and false is returned when the job is neither
    * queued nor live, or when the live lease's frame queue is full (so a cancel never half-applies).
    */
   cancel(jobId: string, reason: CancelReason, scripted: { leaseId?: string; epoch?: number } = {}): boolean {
@@ -531,7 +532,10 @@ export class LeaseStore {
       return false;
     });
     this.tombstone(jobId);
-    lease?.pending.push({ type: "cancel", reason, ...scripted });
+    if (lease !== undefined) {
+      lease.superseded = false;
+      lease.pending.push({ type: "cancel", reason, ...scripted });
+    }
     return true;
   }
 

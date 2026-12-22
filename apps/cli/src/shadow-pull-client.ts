@@ -339,7 +339,8 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
       headers: {
         accept: 'application/json',
         authorization: `Bearer ${token}`,
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+        // The API refuses a write without this type, a write without a body included.
+        ...(method === 'GET' ? {} : { 'content-type': 'application/json' }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: controller.signal,
