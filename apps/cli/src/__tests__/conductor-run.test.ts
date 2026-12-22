@@ -2031,6 +2031,18 @@ describe('admission blockers in start and run output (AB-CB10)', () => {
     expect(result.stderr.join('')).toContain('pending dependencies: wo-prereq-1');
   });
 
+  it('start names a red base branch as the reason on stdout', async () => {
+    const dir = tempStateDir();
+    const briefPath = writeBriefRequest(dir, briefFixture());
+    const fake = makeFakeDriver({ enabled: true, startResult: { outcome: 'no-capacity', reason: 'base-red' } });
+    const result = await runConductor(runtimeOf(dir), ['start', '--brief-request', briefPath, '--tier', '2'], {
+      stateDir: dir,
+      buildDriver: () => fake.driver,
+    });
+    expect(result.code).toBe(1);
+    expect(parseDocument(result.stdout)).toEqual({ outcome: 'no-capacity', reason: 'base-red' });
+  });
+
   it('start omits an unrecognised, non-string or accessor admission reason', async () => {
     for (const reason of ['bogus', 7, null, {}]) {
       const dir = tempStateDir();

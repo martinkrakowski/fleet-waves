@@ -1039,7 +1039,7 @@ function boundText(text: string, max: number): string {
 }
 
 /** The closed set of admission refusal reasons a `no-capacity` answer may carry on stdout. */
-const ADMISSION_REASON_CODES = ['dependency-pending', 'path-overlap'] as const;
+const ADMISSION_REASON_CODES = ['dependency-pending', 'path-overlap', 'base-red'] as const;
 type AdmissionReasonCode = (typeof ADMISSION_REASON_CODES)[number];
 
 function admissionReasonCode(value: unknown): AdmissionReasonCode | undefined {

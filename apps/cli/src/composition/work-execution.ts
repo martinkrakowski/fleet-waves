@@ -105,6 +105,7 @@ import {
   type AttemptRepositoryAdapter,
   type AutoMergeSettingsPort,
   type BriefAuthoringAdapter,
+  type CiSuiteResultsAdapter,
   type ExecutionJournalAdapter,
   type ExecutionRunnerAdapter,
   type ExecutionRunnerHost,
@@ -295,6 +296,7 @@ export interface ComposeExecutionInput {
   readonly workOrderRepository: WorkOrderRepositoryAdapter;
   readonly attemptRepository: AttemptRepositoryAdapter;
   readonly executionJournal: ExecutionJournalAdapter;
+  readonly ciSuites: CiSuiteResultsAdapter;
   readonly executorForHost: ExecutorForHost;
   readonly workspace: WorkspaceAdapter;
   readonly runner: ExecutionRunnerAdapter;
@@ -338,6 +340,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     workOrderRepository,
     attemptRepository,
     executionJournal,
+    ciSuites,
     executorForHost,
     workspace,
     runner,
@@ -757,6 +760,8 @@ export function composeExecution(input: ComposeExecutionInput) {
     computeDigest: sha256HexDigest,
     // GATEPHASE: two-phase conducted gate, off unless the operator host sets `FLEET_GATE_PHASES=1`.
     gatePhases: process.env['FLEET_GATE_PHASES'] === '1',
+    // Bound whatever `policy.conductor.slowSuites` reads now: a run that started in CI mode finishes in it.
+    ciSuites,
     // GD2: the CLI evidence archive — failed gate output tails are archived
     // and the journal carries only their evidence references.
     evidenceArchive: evidence.evidenceArchive,
