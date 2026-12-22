@@ -15,13 +15,21 @@ import type { TelemetrySpan } from '../../../domain/run-telemetry.js';
 import type { TelemetryErrorKind, TelemetryRoute } from '../../../domain/run-telemetry-ids.js';
 import type { TelemetryCounterKey } from '../../../domain/run-telemetry-dispositions.js';
 
-/** What the export selects (plan §3.8): one run, one attempt, a work order's runs and hand-run attempts, a time window, or the marked targets. */
+/** The most spans one backlog export may select: one send's queue bound. */
+export const TELEMETRY_BACKLOG_MAX_SPANS = 2048;
+
+/**
+ * What the export selects (plan §3.8): one run, one attempt, a work order's runs and hand-run attempts, a time
+ * window, the marked targets, or the backlog: the oldest traces that still have pending spans in the disposition
+ * store, up to `maxSpans` pending spans (1..TELEMETRY_BACKLOG_MAX_SPANS; one trace is always taken).
+ */
 export type ExportRunTelemetrySelection =
   | { readonly kind: 'run'; readonly runId: string }
   | { readonly kind: 'attempt'; readonly attemptId: string }
   | { readonly kind: 'work-order'; readonly workOrderId: string }
   | { readonly kind: 'window'; readonly sinceIso: string; readonly untilIso: string | null }
-  | { readonly kind: 'marks'; readonly targets: readonly RunTelemetryMarkTarget[] };
+  | { readonly kind: 'marks'; readonly targets: readonly RunTelemetryMarkTarget[] }
+  | { readonly kind: 'backlog'; readonly maxSpans: number };
 
 /**
  * The plain telemetry policy (plan §3.9): arrives as an input object because
@@ -76,8 +84,14 @@ export interface ExportRunTelemetryCounts {
   readonly refusedByStore: number;
 }
 
+/** What one backlog export left behind: spans it gave up as `expired`, and spans still pending in the store. */
+export interface ExportRunTelemetryBacklog {
+  readonly expired: number;
+  readonly remaining: number;
+}
+
 /**
- * The result. `dry-run` returns the spans exactly as they would be sent and
+ * The result. `backlog` is present only for a sent backlog selection. `dry-run` returns the spans exactly as they would be sent and
  * writes nothing; `refused` carries a fixed reason code and, for a salt
  * mismatch, the `salt-mismatch` counter (the store refuses such a write, so
  * the count travels in the result, plan §3.5).
@@ -85,7 +99,12 @@ export interface ExportRunTelemetryCounts {
 export type ExportRunTelemetryResult =
   | { readonly outcome: 'nothing-selected'; readonly counts: ExportRunTelemetryCounts }
   | { readonly outcome: 'dry-run'; readonly counts: ExportRunTelemetryCounts; readonly spans: readonly TelemetrySpan[] }
-  | { readonly outcome: 'exported'; readonly counts: ExportRunTelemetryCounts; readonly errorKind: TelemetryErrorKind | null }
+  | {
+      readonly outcome: 'exported';
+      readonly counts: ExportRunTelemetryCounts;
+      readonly errorKind: TelemetryErrorKind | null;
+      readonly backlog?: ExportRunTelemetryBacklog;
+    }
   | {
       readonly outcome: 'refused';
       readonly reason: 'invalid-request' | 'salt-mismatch' | 'store-unreadable' | 'store-error' | 'read-error' | 'sender-busy';
