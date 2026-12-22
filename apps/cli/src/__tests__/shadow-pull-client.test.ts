@@ -235,6 +235,9 @@ describe('ShadowPullClient', () => {
         envelope({ jobId: JOB_ID, state: 'complete', outcome: null }),
         envelope({ jobId: JOB_ID, state: 'complete', outcome: { ok: true } }),
         envelope({ jobId: JOB_ID, state: 'complete', outcome: { ok: true, result: { outcome: 'surprise' } } }),
+        ...['refused', 'blocked', 'runner-unavailable', 'unknown'].map((outcome) =>
+          envelope({ jobId: JOB_ID, state: 'complete', outcome: { ok: true, result: { outcome, sessionId: 'ses_1', reason: 'shadow-mode-not-launched' } } }),
+        ),
       ];
       for (const body of bodies) {
         await expect(answering(body).status(JOB_ID), JSON.stringify(body)).resolves.toEqual({ ok: false, reason: 'malformed-response' });

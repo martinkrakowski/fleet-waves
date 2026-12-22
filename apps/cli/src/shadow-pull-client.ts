@@ -190,6 +190,8 @@ function completedStatus(value: unknown): ShadowPullStatusResult {
     return { ok: true, state: 'refused', outcome: 'job-failed', reason: reasonCode(payload.code) };
   }
   const result = payload?.ok === true ? fieldsOf(payload.result) : null;
+  // An answer that names a session without saying `started` does not show that nothing was launched.
+  if (result !== null && result.outcome !== 'started' && result.sessionId !== null) return { ok: false, reason: 'malformed-response' };
   switch (result?.outcome) {
     case 'started':
       return { ok: true, state: 'completed', outcome: 'started', reason: reasonCode(result.reason) };

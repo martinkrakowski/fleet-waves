@@ -41,7 +41,7 @@ python3 -m json.tool "$registry.new" >/dev/null && chmod 600 "$registry.new" && 
 | API | `FLEET_RUNNER_DIGEST_FILE` | digests of the runners' credentials |
 | API | `FLEET_RUNNER_CLIENT_DIGEST_FILE` | digests of the conductor's two tokens, scopes `operate` and `read` |
 | API | `runner-registry` in its state directory, 0600 | one `<repository> <runnerId> <hostScope>` per line, one space between fields |
-| Agent | `FLEET_PULL_SHADOW=1` | answers shadow jobs; starts nothing |
+| Agent | `FLEET_PULL_SHADOW=1` | answers shadow jobs; starts nothing, also when the config has a `laneLauncher` |
 | Agent | `laneLauncher` in its config file | lets the agent start lanes |
 
 In `runner-registry`, `hostScope` must be the installation's name of the host, because the API picks the line by the host recorded
@@ -82,8 +82,9 @@ its time to answer is over.
 
 1. `runners shadow` says `enough` for the runner.
 2. The agent's user can read the session server's credential file and write to the worktrees.
-3. `laneLauncher` is in the agent's config and the agent was restarted. The shadow stays healthy: an agent with a launcher still
-   starts nothing for a shadow job.
+3. `laneLauncher` is in the agent's config, `FLEET_PULL_SHADOW` is no longer set, and the agent was restarted. The shadow stays
+   healthy: an agent with a launcher still starts nothing for a shadow job. While `FLEET_PULL_SHADOW=1` is set, a `pull` start is
+   answered `runner-unavailable` with the reason `shadow-mode-not-launched`.
 
 Then set the host's entry to `pull` and let one lane start.
 

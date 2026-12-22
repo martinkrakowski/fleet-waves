@@ -49,7 +49,7 @@ export interface PullAgentOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Repositories `lane.dispatch` accepts; defaults to the repositories with gate commands in the config. */
   readonly registeredRepositories?: ReadonlySet<string>;
-  /** Used only in shadow mode without a `laneLauncher`; defaults to the non-launching shadow launcher. */
+  /** Used only in shadow mode; defaults to the non-launching shadow launcher. */
   readonly shadowLauncher?: LaneRunnerLauncher;
 }
 
@@ -60,21 +60,23 @@ interface LaneDispatchSetup {
 
 /**
  * `lane.dispatch` is offered in shadow mode, on only for the exact value `1`, or with a `laneLauncher` in the config,
- * which starts real lanes for start jobs and answers a shadow job as the shadow launcher does. A throwing getter or
- * any unusable input leaves it off.
+ * which starts real lanes for start jobs and answers a shadow job as the shadow launcher does. Shadow mode comes
+ * first: while it is on, no job starts a lane, whatever the config names. A throwing getter or any unusable input
+ * leaves `lane.dispatch` off.
  */
 function readLaneDispatchSetup(options: PullAgentOptions, config: ConfigLoadResult): LaneDispatchSetup | undefined {
   const flag = 'FLEET_PULL_SHADOW';
   try {
     const env = options.env ?? process.env;
     const laneLauncher = config.ok ? config.config.laneLauncher : undefined;
-    if (env[flag] !== '1' && laneLauncher === undefined) return undefined;
+    const shadowMode = env[flag] === '1';
+    if (!shadowMode && laneLauncher === undefined) return undefined;
     const declared = options.registeredRepositories;
     const gateCommands = config.ok ? config.config.gateCommands : undefined;
     const registeredRepositories =
       declared ?? (gateCommands === undefined ? new Set<string>() : new Set<string>(gateCommands.keys()));
     const launcher =
-      laneLauncher === undefined
+      shadowMode || laneLauncher === undefined
         ? (options.shadowLauncher ?? createShadowLaneLauncher())
         : createLaneLauncher({
             allowedModels: new Set(laneLauncher.allowedModels),
