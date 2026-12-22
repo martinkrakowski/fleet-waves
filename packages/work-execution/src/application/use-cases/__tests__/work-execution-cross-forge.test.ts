@@ -1327,8 +1327,15 @@ baseRef: "main",
 
       expect(result).toMatchObject({ outcome: "executed" });
       expect(forgePort.requests).toHaveLength(1);
-      expect(forgePort.requests[0]).toMatchObject({ kind: "post-status", expectedHeadSha: OTHER_SHA });
-      expect(authorization.consumeRequests[0]).toMatchObject({ expectedHeadSha: OTHER_SHA });
+      expect(forgePort.requests[0]).toMatchObject({
+        kind: "post-status",
+        expectedHeadSha: OTHER_SHA,
+        carriedFromHeadSha: HEAD_SHA,
+      });
+      expect(authorization.consumeRequests[0]).toMatchObject({
+        expectedHeadSha: OTHER_SHA,
+        carriedFromHeadSha: HEAD_SHA,
+      });
     });
 
     it("refuses when the attempt is not at the reviewed head it names, before consuming any grant", async () => {

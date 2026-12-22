@@ -43,6 +43,13 @@ export interface ForgeActionRequest {
     readonly state: 'success' | 'pending' | 'failure';
     readonly description: string;
   };
+  /**
+   * U6: the reviewed head a `post-status` was carried from across a verified
+   * base merge. The attempt's worktree must still be at it, and the branch's
+   * open pull request must be at `expectedHeadSha`. Only `post-status` may
+   * carry it.
+   */
+  readonly carriedFromHeadSha?: string;
 }
 
 export type ForgeActionResult =

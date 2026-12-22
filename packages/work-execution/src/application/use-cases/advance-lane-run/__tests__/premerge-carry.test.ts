@@ -483,6 +483,8 @@ function cleanEvidence(overrides: Partial<Evidence> = {}): ReceiptCarryEvidenceR
 
 interface CarryRig {
   readonly harness: Harness;
+  /** Move the open PR's head from the next read on, with the carry evidence that head answers. */
+  movePrHead(headSha: string, evidence: ReceiptCarryEvidenceResult): void;
   /** Retarget the open PR to another base branch from the next read on. */
   setBaseRef(baseRef: string): void;
   readonly evidenceCalls: { count: number };
@@ -499,7 +501,8 @@ async function carryRig(options: {
   const harness = await mergingHarness({ premergeMode: 'auto-attest', prHeadSha: NEW_HEAD });
   harness.setReceiptAnswer(ownerReceipt());
   const evidenceCalls = { count: 0 };
-  const evidence = options.evidence ?? cleanEvidence();
+  let evidence = options.evidence ?? cleanEvidence();
+  let movedHeadSha: string | undefined;
   const port: ReceiptCarryEvidencePort = {
     readCarryEvidence: async () => {
       evidenceCalls.count += 1;
@@ -519,8 +522,15 @@ async function carryRig(options: {
       ...forgeRead,
       readPullRequest: async (request) => {
         const read = await forgeRead.readPullRequest(request);
-        return read.outcome === 'found' && baseRef !== undefined
-          ? { ...read, pullRequest: { ...read.pullRequest, baseRef } }
+        return read.outcome === 'found'
+          ? {
+              ...read,
+              pullRequest: {
+                ...read.pullRequest,
+                ...(baseRef === undefined ? {} : { baseRef }),
+                ...(movedHeadSha === undefined ? {} : { headSha: movedHeadSha }),
+              },
+            }
           : read;
       },
     },
@@ -531,6 +541,10 @@ async function carryRig(options: {
   return {
     harness,
     evidenceCalls,
+    movePrHead: (headSha, nextEvidence) => {
+      movedHeadSha = headSha;
+      evidence = nextEvidence;
+    },
     setBaseRef: (next) => {
       baseRef = next;
     },
@@ -686,6 +700,59 @@ describe('premerge carry (U6): the Tier 2 release across a base-merge head move'
     expect(posted).toMatchObject({ outcome: 'acted', step: 'premerge', key: carriedKey(), reasonCode: 'premerge-success' });
     expect(moved.harness.forgeRequests).toHaveLength(1);
     expect(moved.harness.forgeRequests[0]).toMatchObject({ expectedHeadSha: NEW_HEAD, carriedFromHeadSha: COMMIT });
+  });
+
+  describe('a recorded refusal at a carried head is read at that head only', () => {
+    const THIRD_HEAD = '9'.repeat(40);
+
+    /** The reviewed head's pending post overtaken, then the carried post refused by the forge action. */
+    async function refusedAtCarriedHead(): Promise<CarryRig> {
+      const rig = await carryRig();
+      await appendIntent(rig.harness, premergeKey(), 'forge-pending', NOW);
+      expect(await rig.run()).toMatchObject({ key: premergeKey(), result: 'overtaken' });
+      rig.harness.setForgeAnswer({ outcome: 'refused', reason: 'refused' });
+      expect(await rig.run()).toMatchObject({ key: carriedKey(), result: 'refused', reasonCode: 'forge-refused' });
+      return rig;
+    }
+
+    it('parks step-refused while the PR stays at the refused head, and posts nothing again', async () => {
+      const rig = await refusedAtCarriedHead();
+      expect(await rig.run()).toMatchObject({ outcome: 'parked', reason: 'step-refused' });
+      expect(rig.harness.forgeRequests).toHaveLength(1);
+    });
+
+    it('parks branch-behind, not step-refused, once the PR moved on to a head with no carry', async () => {
+      const rig = await refusedAtCarriedHead();
+      rig.movePrHead(THIRD_HEAD, cleanEvidence({ newHeadParents: [NEW_HEAD, MAIN_PARENT] }));
+      expect(await rig.run()).toMatchObject({ outcome: 'parked', reason: 'branch-behind' });
+      expect(rig.harness.forgeRequests).toHaveLength(1);
+    });
+
+    it('waits, not parks, while the evidence for the newer head is unavailable', async () => {
+      const rig = await refusedAtCarriedHead();
+      rig.movePrHead(THIRD_HEAD, { ok: false, reason: 'refused', code: 'no-mirror' });
+      expect(await rig.run()).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+      expect(rig.harness.forgeRequests).toHaveLength(1);
+    });
+
+    it('posts at a newer head that itself carries from the reviewed head', async () => {
+      const rig = await refusedAtCarriedHead();
+      rig.harness.setForgeAnswer({ outcome: 'executed', headSha: THIRD_HEAD });
+      rig.movePrHead(THIRD_HEAD, cleanEvidence());
+      expect(await rig.run()).toMatchObject({
+        outcome: 'acted',
+        key: premergeKey(THIRD_HEAD.slice(0, 12)),
+        reasonCode: 'premerge-success',
+      });
+      expect(rig.harness.forgeRequests).toHaveLength(2);
+    });
+
+    it('still parks step-refused when the PR is back at the reviewed head, whose key is spent', async () => {
+      const rig = await refusedAtCarriedHead();
+      rig.movePrHead(COMMIT, cleanEvidence());
+      expect(await rig.run()).toMatchObject({ outcome: 'parked', reason: 'step-refused' });
+      expect(rig.harness.forgeRequests).toHaveLength(1);
+    });
   });
 
   it('a carried release without the owner receipt at the reviewed head still waits', async () => {
