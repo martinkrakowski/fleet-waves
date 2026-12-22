@@ -1283,27 +1283,28 @@ async function startReviewInFlight(
   gathered: GatheredLaneRunFacts,
   request: AdvanceLaneRunRequest,
   kind: ReviewKind,
-): Promise<void> {
+  startOf: (request: AdvanceLaneRunRequest) => Promise<AdvanceLaneRunRequest | null> = async (own) => own,
+): Promise<AdvanceLaneRunResult | null> {
   if (
     ctx.deps.reviewRequest === undefined ||
     ctx.deps.reviewAssessment === undefined ||
     ctx.deps.workOrderRepo === undefined
   ) {
-    return;
+    return null;
   }
   const head12 = gathered.facts.head12;
   if (gathered.latestAttempt === null || gathered.latestAttempt.artifacts === null || head12 === null) {
-    return;
+    return null;
   }
   const fact = kind === 'brief-check' ? gathered.facts.briefCheck : gathered.facts.codeReview;
   if (fact.verdict !== 'none') {
-    return;
+    return null;
   }
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
     const seat = reviewSeatOf(ctx, record, kind, entries, gathered.attemptRecords, null, gathered.turnedOffReviewSeats);
     if (!seat.ok) {
-      return;
+      return null;
     }
     const key = buildLaneRunStepKey({
       runId: record.runId,
@@ -1315,7 +1316,7 @@ async function startReviewInFlight(
       retry: null,
     });
     if (!key.ok) {
-      return;
+      return null;
     }
     const decision: ActDecision = {
       kind: 'act',
@@ -1326,18 +1327,79 @@ async function startReviewInFlight(
       head12,
       retry: null,
     };
-    await performReview(ctx, record, gathered, decision, request, true);
+    const started = await startOf(request);
+    return started === null ? null : await performReview(ctx, record, gathered, decision, started, true);
   } catch {
     // A review that cannot start — a journal read, a seat, a key or the
     // request itself — never blocks the gate.
+    return null;
+  }
+}
+
+const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * The session start of the second review of one step. The first review took the run's turn, so the
+ * second waits for its own (the same spacing as every session start) and then goes on without the
+ * gate, because its turn is already spent. Null when the turn is still refused: nothing starts.
+ */
+async function secondReviewStartOf(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunRequest | null> {
+  const { startGate, ...admitted } = request;
+  if (startGate === undefined) {
+    return request;
+  }
+  const asked = startGate.tryStart(request.runId, request.nowIso);
+  if (asked.ok) {
+    return admitted;
+  }
+  await (ctx.deps.sleep ?? defaultSleep)(asked.retryAfterMs);
+  const turnIso = new Date(Date.parse(request.nowIso) + asked.retryAfterMs).toISOString();
+  return startGate.tryStart(request.runId, turnIso).ok ? admitted : null;
+}
+
+/**
+ * `policy.conductor.codeReviewBesideBriefCheck`: once the brief check has a verdict, passed or failed,
+ * the code review of the same head runs in the same step, so one fix brief can carry both reviews'
+ * findings. Off by default: a head that fails its brief check then gets a review it would not have had.
+ * The two run one after the other, never at the same time, because they share the attempt's worktree and
+ * its evidence assessment. A brief check without a verdict starts nothing, and a code review that cannot
+ * start or gives no verdict counts as nothing: its own state asks for it, as without the key.
+ */
+export async function startCodeReviewBesideBriefCheck(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  request: AdvanceLaneRunRequest,
+  briefCheck: AdvanceLaneRunResult | null,
+): Promise<void> {
+  if (
+    ctx.deps.codeReviewBesideBriefCheck !== true ||
+    briefCheck === null ||
+    briefCheck.outcome !== 'acted' ||
+    briefCheck.step !== 'brief-check' ||
+    (briefCheck.reasonCode !== 'review-passed' && briefCheck.reasonCode !== 'review-failed')
+  ) {
+    return;
+  }
+  try {
+    // The brief check may have saved the run record: a busy code review writes its retry state on the stored one.
+    const current = await ctx.deps.runRepo.get(record.runId);
+    if (current !== null) {
+      await startReviewInFlight(ctx, current, gathered, request, 'code-review', (own) => secondReviewStartOf(ctx, own));
+    }
+  } catch {
+    // As above: a review that cannot start here never changes the step's own result.
   }
 }
 
 /**
  * KS6: the brief-check starts beside the gate. It runs on the sealed diff
- * while the gate evaluates. The code-review is NOT started here: it starts
- * from its own state, exactly as today. A brief-check that cannot start here
- * starts later from its own state too.
+ * while the gate evaluates. The code-review starts from its own state, or
+ * right after the brief-check when `codeReviewBesideBriefCheck` is on. A
+ * review that cannot start here starts later from its own state too.
  */
 export async function startReviewsInFlight(
   ctx: AdvanceStepContext,
@@ -1345,7 +1407,8 @@ export async function startReviewsInFlight(
   gathered: GatheredLaneRunFacts,
   request: AdvanceLaneRunRequest,
 ): Promise<void> {
-  await startReviewInFlight(ctx, record, gathered, request, 'brief-check');
+  const briefCheck = await startReviewInFlight(ctx, record, gathered, request, 'brief-check');
+  await startCodeReviewBesideBriefCheck(ctx, record, gathered, request, briefCheck);
 }
 
 /**
@@ -2298,7 +2361,7 @@ async function fixPrepareReviewFindingsStep(
     return acceptHeadReviewFindings(shared, context.prior, context.entries, context.failure.acceptHead12, changed);
   }
   if (context.failure.key !== null) {
-    return keyedReviewFindings(shared, context.prior, context.failure.key, changed);
+    return keyedReviewFindings(shared, context.prior, context.entries, context.failure.key, changed);
   }
   return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-failure-source') };
 }
@@ -2361,10 +2424,41 @@ async function acceptHeadReviewFindings(
   return { status: 'ok', value: handoverFindingsOf({ findings: inScope }) };
 }
 
-/** The keyed review source: the receipt behind the failure's minted request id. */
+/**
+ * The in-scope blocking findings of the review kind other than `step`, when its latest result at the
+ * prior's exact head is a failure too. A missing, unread or passed review, or one of another head, adds
+ * nothing: the next review of the head still finds what is left out here.
+ */
+async function otherFailedReviewFindings(
+  shared: FixPrepareWired,
+  prior: ArtifactBearingAttempt,
+  entries: readonly LaneRunJournalEntryRecord[],
+  step: ReviewKind,
+  changed: readonly string[] | null,
+): Promise<readonly ReviewRequestFinding[]> {
+  const head12 = head12Of(prior.artifacts.headCommit);
+  if (head12 === null) {
+    return [];
+  }
+  const other = reviewResultKeysAtHead(entries, shared.record.runId, head12).find((candidate) => candidate.step !== step);
+  if (other === undefined || other.reasonCode !== 'review-failed') {
+    return [];
+  }
+  const receipt = await candidateReceiptOf(shared.ctx, prior, other, shared.gathered.attemptRecords);
+  const blocking = (receipt?.findings ?? []).filter(
+    (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+  );
+  return inScopeFindingsOf(shared.ctx, prior, prior.artifacts.headCommit, blocking, changed);
+}
+
+/**
+ * The keyed review source: the receipt behind the failure's minted request id, and the other review
+ * kind's findings when it failed at the same head too.
+ */
 async function keyedReviewFindings(
   shared: FixPrepareWired,
   prior: ArtifactBearingAttempt,
+  entries: readonly LaneRunJournalEntryRecord[],
   failureKey: string,
   changed: readonly string[] | null,
 ): Promise<FixPrepareStepOutcome<readonly HandoverFinding[]>> {
@@ -2395,10 +2489,13 @@ async function keyedReviewFindings(
     (finding) => finding.severity === 'blocker' || finding.severity === 'major',
   );
   const inScope = await inScopeFindingsOf(shared.ctx, prior, prior.artifacts.headCommit, blocking, changed);
-  if (blocking.length > 0 && inScope.length === 0) {
+  const parsed = parseLaneRunKey(failureKey);
+  const step = parsed !== null && parsed.kind === 'step' && parsed.step === 'brief-check' ? 'brief-check' : 'code-review';
+  const others = await otherFailedReviewFindings(shared, prior, entries, step, changed);
+  if (blocking.length > 0 && inScope.length === 0 && others.length === 0) {
     return { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
   }
-  return { status: 'ok', value: handoverFindingsOf({ findings: inScope }) };
+  return { status: 'ok', value: handoverFindingsOf({ findings: [...inScope, ...others] }) };
 }
 
 /**
@@ -2651,7 +2748,8 @@ async function fixPrepareGatePredicatesStep(
  * run's review keys at the head — final results and pending intents whose
  * receipt may already be recorded — are walked latest first, and the walk
  * stops at the first candidate whose receipt carries at least one in-scope
- * finding. No new refusals: a missing or unreadable receipt, a receipt with
+ * finding. When the other review kind failed at the same head too, its blocking
+ * findings join. No new refusals: a missing or unreadable receipt, a receipt with
  * no findings or a receipt whose findings are all out of scope simply adds
  * nothing — the gate's own deltas still make the brief.
  */
@@ -2670,7 +2768,8 @@ async function fixPrepareGateReviewFindingsStep(
     }
     const inScope = await inScopeFindingsOf(shared.ctx, context.prior, context.prior.artifacts.headCommit, found.findings, changed);
     if (inScope.length > 0) {
-      return { status: 'ok', value: handoverFindingsOf({ findings: inScope }) };
+      const others = await otherFailedReviewFindings(shared, context.prior, context.entries, candidate.step, changed);
+      return { status: 'ok', value: handoverFindingsOf({ findings: [...inScope, ...others] }) };
     }
   }
   return { status: 'ok', value: [] };
