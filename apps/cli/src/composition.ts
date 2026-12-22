@@ -212,6 +212,7 @@ import {
   type DetachedGateJobsOptions,
   type HeldWorkOrderRepositoryAdapter,
   type LaneUsageLogFileAdapter,
+  type SpendLedgerPort,
   type ExecutorForRecordedHostResult,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
@@ -1146,6 +1147,8 @@ export interface FleetCliRuntime {
     readonly executionJournal: ExecutionJournalAdapter;
     /** P0-5B: the read-only lane usage telemetry log behind the cost report. */
     readonly laneUsageLog: LaneUsageLogFileAdapter;
+    /** The monthly spend ledger, read by the change cost report. */
+    readonly spendLedger: Pick<SpendLedgerPort, 'readMonth'>;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
     readonly workspace: WorkspaceAdapter;
     /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */

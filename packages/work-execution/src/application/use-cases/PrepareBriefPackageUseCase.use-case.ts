@@ -198,12 +198,18 @@ const PR_NOTE_MAX_LENGTH = 4000;
  */
 export const PROSE_MARKDOWN_MAX_BYTES = 64 * 1024;
 
+const PROSE_TOO_LARGE = 'proseMarkdown must be at most 64 KiB';
+
+function proseTooLarge(text: string): boolean {
+  return new TextEncoder().encode(text).byteLength > PROSE_MARKDOWN_MAX_BYTES;
+}
+
 function proseMarkdownError(value: unknown): string | null {
   if (typeof value !== 'string' || value.trim().length === 0) {
     return 'proseMarkdown must be a non-empty string';
   }
-  if (new TextEncoder().encode(value).byteLength > PROSE_MARKDOWN_MAX_BYTES) {
-    return 'proseMarkdown must be at most 64 KiB';
+  if (proseTooLarge(value)) {
+    return PROSE_TOO_LARGE;
   }
   if (isPlanSecretShaped(value)) {
     return 'proseMarkdown contains a secret-shaped value and was refused';
@@ -220,7 +226,7 @@ function proseMarkdownError(value: unknown): string | null {
  */
 export function prepareBriefRejectionDetail(reason: unknown): string {
   switch (reason) {
-    case 'proseMarkdown must be at most 64 KiB':
+    case PROSE_TOO_LARGE:
       return 'prepare-brief-rejected-too-large';
     case 'proseMarkdown contains a secret-shaped value and was refused':
       return 'prepare-brief-rejected-secret-shaped';
@@ -1040,6 +1046,10 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       });
       if (authoredResult.outcome === 'unavailable') {
         return { reason: authoredResult.reason };
+      }
+      // Bounded like the caller's own text, before its header is read below.
+      if (proseTooLarge(authoredResult.brief.proseMarkdown)) {
+        return { reason: PROSE_TOO_LARGE };
       }
       authored = authoredResult;
     }

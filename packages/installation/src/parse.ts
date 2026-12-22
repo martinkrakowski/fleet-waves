@@ -3899,6 +3899,9 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.reviewSeatUnavailableWindowMinutes,
     errors,
   );
+  const codeReviewBesideBriefCheck = Object.hasOwn(value, 'codeReviewBesideBriefCheck')
+    ? readRequiredBoolean(value, 'codeReviewBesideBriefCheck', 'policy.conductor.codeReviewBesideBriefCheck', errors)
+    : undefined;
   const premergeMode = readConductorPremergeMode(value, errors);
   const escalationSeat = readConductorEscalationSeat(value, errors);
   const escalationTriage = readConductorEscalationTriage(value, errors);
@@ -3941,6 +3944,7 @@ function parseConductorPolicy(
     ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
     ...(fixNoProgressCapMinutes !== undefined ? { fixNoProgressCapMinutes } : {}),
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
+    ...(codeReviewBesideBriefCheck !== undefined ? { codeReviewBesideBriefCheck } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
     ...(escalationTriage !== undefined ? { escalationTriage } : {}),
