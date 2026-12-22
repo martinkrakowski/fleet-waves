@@ -15,8 +15,11 @@ export type OwnerQuestionDoorKind = 'one-way' | 'two-way';
 /** Lifecycle state of one owner question. */
 export type OwnerQuestionState = 'open' | 'answered' | 'rejected' | 'expired' | 'acknowledged';
 
-/** How an answer reached the record. */
-export type OwnerQuestionAnswerVia = 'web' | 'cli' | 'signed-decision';
+/**
+ * How an answer reached the record. A `default` answer is the record's own
+ * default answer applied at expiry, never a person's.
+ */
+export type OwnerQuestionAnswerVia = 'web' | 'cli' | 'signed-decision' | 'default';
 
 /** The record schema version this reader writes; absent on disk reads as 1. */
 export const OWNER_QUESTION_RECORD_VERSION = 2 as const;
@@ -38,6 +41,15 @@ export interface OwnerQuestionRecommendationRecord {
   readonly because: string;
 }
 
+/** What an unanswered question does at expiry: apply its option or escalate. */
+export type OwnerQuestionDefaultAnswerAtExpiry = 'apply' | 'escalate';
+
+/** The answer an unanswered question falls back to, and what happens at expiry. */
+export interface OwnerQuestionDefaultAnswerRecord {
+  readonly optionId: string;
+  readonly atExpiry: OwnerQuestionDefaultAnswerAtExpiry;
+}
+
 /** One work item the question blocks until it is decided. */
 export interface OwnerQuestionBlockRecord {
   readonly kind: 'plan' | 'pr' | 'lane' | 'work-order';
@@ -54,7 +66,10 @@ export interface OwnerQuestionAnswerRecord {
   readonly answeredVia: OwnerQuestionAnswerVia;
   readonly answeredAt: string;
   readonly sessionId: string | null;
-  /** Who answered: 'owner' or `agent:<id>`. Optional in the TS interface until FVM2b tightens the writers. */
+  /**
+   * Who answered: 'owner', `agent:<id>`, or `default-rule` on the default
+   * route. Optional in the TS interface until FVM2b tightens the writers.
+   */
   readonly actor?: string;
 }
 
@@ -79,6 +94,12 @@ export interface OwnerQuestionRecord {
   readonly state: OwnerQuestionState;
   readonly askedAt: string;
   readonly expiresAt: string | null;
+  /**
+   * The answer to use when nobody answers: its option and whether it is
+   * applied or escalated at expiry. Absent on records written before it
+   * existed, and absent stays absent when such a record is written back.
+   */
+  readonly defaultAnswer?: OwnerQuestionDefaultAnswerRecord;
   readonly answer: OwnerQuestionAnswerRecord | null;
   readonly acknowledgement: OwnerQuestionAcknowledgementRecord | null;
   /**
@@ -95,7 +116,8 @@ export interface OwnerQuestionRecord {
 /**
  * What a caller may hand to `OwnerQuestion.fromRecord`: `doorKind` may be
  * omitted and defaults to 'one-way'; `linkedRequestId`, `blocks`, `expiresAt`,
- * `answer` and `acknowledgement` may be omitted and default to empty.
+ * `answer` and `acknowledgement` may be omitted and default to empty;
+ * `defaultAnswer` may be omitted and stays absent.
  */
 export type OwnerQuestionRecordInput = Omit<
   OwnerQuestionRecord,
