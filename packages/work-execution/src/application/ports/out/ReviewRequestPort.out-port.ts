@@ -2,6 +2,8 @@
 
 import type { ReviewKind, ReviewUnknownReason } from '@fleet/evidence-and-acceptance';
 
+import type { ReviewReservedScope } from '../../../domain/review-reserved-scope.js';
+
 /** The kinds a request may name: the stored review kinds, including an active `brief-verify` for a brief subject. */
 export type ReviewRequestKind = ReviewKind | 'brief-verify';
 
@@ -87,6 +89,8 @@ export interface ReviewRequest {
   readonly diffSummary?: string;
   /** Only forwarded for a `code-review` of an attempt: the previous round's findings and the fix-diff base. */
   readonly reReview?: ReReviewContext;
+  /** Only forwarded for a `code-review` or a `pre-merge` of an attempt: the parts the frozen brief leaves to other units, and the files it owns. */
+  readonly reservedScope?: ReviewReservedScope;
   readonly nowIso?: string;
 }
 

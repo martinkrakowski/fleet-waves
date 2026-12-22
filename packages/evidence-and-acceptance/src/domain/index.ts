@@ -15,6 +15,7 @@ export * from "./placeholder-evidence.js";
 export * from "./review-answer-schema.js";
 export * from "./review-input.js";
 export * from "./review-rereview.js";
+export * from "./review-reserved-scope.js";
 export * from "./review-selection.js";
 export * from "./review-stream-grammar.js";
 export * from "./review-verdict-diagnostics.js";

@@ -50,6 +50,7 @@ import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../applicat
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
 import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
 import { partitionReReview, resolvedPriorIdsOf } from '../../../domain/re-review-scope.js';
+import { reviewReservedScopeOf, type ReviewReservedScope } from '../../../domain/review-reserved-scope.js';
 import { historyEntryOf, selectReviewSeat } from '../../../domain/seat-selection.js';
 import {
   implementerModelsOfRecords,
@@ -1052,6 +1053,14 @@ export async function performReview(
     briefManifestRaw = frozen.manifestRaw;
     briefPackageDigest = latest.briefDigest;
   }
+  // The other two kinds never see the brief: they are told only what it leaves to other units and
+  // what it owns. A fix attempt's text is a handover, so its original brief is read instead; a
+  // handover without one yields no extract.
+  let reservedScope: ReviewReservedScope | undefined;
+  if (decision.step !== 'brief-check' && frozen.kind === 'verified') {
+    const original = latest.kind === 'fix' ? originalBriefOf(frozen.prose) : frozen.prose;
+    reservedScope = original === null ? undefined : reviewReservedScopeOf(original, frozen.manifest);
+  }
   // Owner decision 2026-12-15: a code-review at round >= 1 is scoped.
   const scopeDecision: ReReviewDecision =
     decision.step === 'code-review'
@@ -1074,6 +1083,7 @@ export async function performReview(
       reviewerModel,
       ...(briefText !== undefined ? { briefText, briefManifestRaw, briefPackageDigest } : {}),
       ...(reReview !== undefined ? { reReview: reReview.context } : {}),
+      ...(reservedScope !== undefined ? { reservedScope } : {}),
       nowIso: request.nowIso,
     });
   } catch {
