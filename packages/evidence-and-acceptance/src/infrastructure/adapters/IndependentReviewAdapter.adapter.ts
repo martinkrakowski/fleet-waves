@@ -8,6 +8,7 @@ import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceRes
 import type {
   ReviewFallbackCode,
   ReviewFallbackSource,
+  ReviewDiagnostics,
   ReviewFindingRecord,
   ReviewTransport,
   ReviewUnknownReason,
@@ -17,6 +18,7 @@ import {
   REVIEW_FALLBACK_SOURCES,
   REVIEW_TRANSPORTS,
   REVIEW_UNKNOWN_REASONS,
+  readReviewDiagnostics,
 } from '../../domain/evidence-records.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import type {
@@ -40,6 +42,8 @@ export interface IndependentReviewTransportResult {
   /** CB35: length and sha256 of an unreadable answer; metadata only. */
   readonly unreadableLength?: number;
   readonly unreadableSha256?: string;
+  /** REVCAPTURE-1: bounded facts on an unusable answer; re-read strictly, dropped when malformed. */
+  readonly diagnostics?: ReviewDiagnostics;
   /** Which transport produced the review (APIRV1a); an unknown value is dropped. */
   readonly transport?: ReviewTransport;
   readonly fallbackFrom?: ReviewFallbackSource;
@@ -205,6 +209,8 @@ export class IndependentReviewAdapter implements IndependentReviewPort {
       const findings = (rawFindings as unknown as ReviewFindingRecord[]).map((finding) => ({ ...finding }));
       const result: unknown = review.result;
       const unknownReason: unknown = review.unknownReason;
+      const rawDiagnostics: unknown = review.diagnostics;
+      const diagnostics = result === 'unknown' && rawDiagnostics !== undefined ? readReviewDiagnostics(rawDiagnostics) : null;
       const rawTransport: unknown = review.transport;
       const rawFallbackFrom: unknown = review.fallbackFrom;
       const rawFallbackCode: unknown = review.fallbackCode;
@@ -240,6 +246,7 @@ export class IndependentReviewAdapter implements IndependentReviewPort {
         ...(result === 'unknown' && typeof review.unreadableSha256 === 'string' && /^[0-9a-f]{64}$/.test(review.unreadableSha256)
           ? { unreadableSha256: review.unreadableSha256 }
           : {}),
+        ...(diagnostics !== null ? { diagnostics } : {}),
         ...(transport !== undefined ? { transport } : {}),
         ...(fallback !== undefined ? fallback : {}),
       };
