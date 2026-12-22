@@ -222,6 +222,15 @@ describe("runner jobs: submit", () => {
     expect(handleSubmitRunnerJob(body({ leaseId: "lease-2", epoch: 2 }), deps()).status).toBe(202);
   });
 
+  it("answers 409 for a cancelled job id", () => {
+    expect(handleSubmitRunnerJob(body(), deps()).status).toBe(202);
+    expect(handleCancelRunnerJob("job-1", deps()).status).toBe(200);
+    expectRefusal(handleSubmitRunnerJob(body(), deps()), 409);
+    expectRefusal(handleSubmitRunnerJob(body({ leaseId: "lease-2", epoch: 2 }), deps()), 409);
+    expect(store.take(TARGET)).toBeNull();
+    expect(handleSubmitRunnerJob(body({ jobId: "job-2" }), deps()).status).toBe(202);
+  });
+
   it("queue full is 429", () => {
     for (let index = 0; index < MAX_QUEUED_JOBS; index += 1) {
       expect(handleSubmitRunnerJob(body({ jobId: `job-${index}` }), deps()).status).toBe(202);

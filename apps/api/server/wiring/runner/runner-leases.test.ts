@@ -583,6 +583,76 @@ describe("LeaseStore completed outcomes", () => {
     expect(store.enqueue(A, spec({ jobId: "job-2", epoch: 1, trailing: [] }))).toEqual({ ok: false, reason: "stale-epoch" });
     expect(store.outcomeOf("job-2").state).toBe("complete");
   });
+  it("never reports an older epoch's outcome after the retry expires", () => {
+    const sequences: ReadonlyArray<readonly [string, (store: LeaseStore, token: string) => void]> = [
+      ["posted while the retry is queued", (store, token) => expect(applyOutcome(store, "job-1", token, JSON.stringify(OUTCOME))).toBe("ok")],
+      ["too large, posted while the retry is queued", (store, token) => expect(applyOutcome(store, "job-1", token, "y".repeat(MAX_OUTCOME_BYTES + 1))).toBe("ok")],
+      ["left in the sink until the retry is granted", (store) => expect(appendOutcome(store, "job-1", JSON.stringify(OUTCOME))).toBe("ok")],
+    ];
+    for (const [name, post] of sequences) {
+      for (const end of ["expiry", "revoke"]) {
+        const store = make();
+        const first = grantJob(store);
+        expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2, trailing: [], ttlMs: 2_000 })).ok).toBe(true);
+        post(store, first.jobToken);
+        expect(store.outcomeOf("job-1"), name).toEqual({ state: "pending" });
+        expect(grantOf(store.take(A)).epoch).toBe(2);
+        if (end === "expiry") clock += 2_000;
+        else expect(store.revoke("job-1")).toBe(true);
+        expect(store.outcomeOf("job-1"), `${name}, ${end}`).toEqual({ state: "absent" });
+      }
+    }
+  });
+  it("never reports an older epoch's outcome after a queued retry ages out", () => {
+    const store = make();
+    const renewed = (epochToken: string): void => {
+      expect(store.renew({ v: 1, type: "lease.renew", jobId: "job-1", leaseId: "lease-1", epoch: 1, jobToken: epochToken, requestedTtlMs: LEASE_MAX_TTL_MS })).toBe("ok");
+    };
+    const first = grantJob(store, { ttlMs: LEASE_MAX_TTL_MS });
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2, trailing: [] })).ok).toBe(true);
+    clock += MAX_QUEUE_AGE_MS / 2;
+    renewed(first.jobToken);
+    clock += MAX_QUEUE_AGE_MS / 2;
+    // The retry has aged out and the older lease is still live: it stays pending and its late post is not kept.
+    expect(store.isLive("job-1", "lease-1", 1)).toBe(true);
+    expect(store.outcomeOf("job-1")).toEqual({ state: "pending" });
+    expect(applyOutcome(store, "job-1", first.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.outcomeOf("job-1")).toEqual({ state: "absent" });
+  });
+  it("reports the retry's own outcome, and a refused retry leaves the live lease's outcome its own", () => {
+    const store = make();
+    const first = grantJob(store);
+    // Refused submissions of a job do not supersede its live lease.
+    expect(store.enqueue(A, spec({ epoch: 1, trailing: [] }))).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.enqueue(A, spec({ epoch: Number.NaN, trailing: [] }))).toEqual({ ok: false, reason: "invalid" });
+    expect(applyOutcome(store, "job-1", first.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.outcomeOf("job-1").state).toBe("complete");
+    const second = grantJob(store, { epoch: 2 });
+    const post = artifactFrame("job-1", { text: "{}", final: true });
+    expect(store.applyBatch("job-1", second.jobToken, [{ ...post, frame: { ...post.frame, epoch: 2 } }])).toBe("ok");
+    expect(textOf(completeBytes(store.outcomeOf("job-1")))).toEqual({});
+  });
+  it("a cancel of a job with a live lease and a queued retry closes both and reports neither", () => {
+    const store = make();
+    const first = grantJob(store);
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
+    expect(store.cancel("job-1", "operator")).toBe(true);
+    expect(store.take(A)).toMatchObject([{ type: "cancel", epoch: 1 }]);
+    expect(applyOutcome(store, "job-1", first.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.take(A)).toBeNull();
+    expect(store.outcomeOf("job-1")).toEqual({ state: "absent" });
+    expect(store.enqueue(A, spec({ leaseId: "lease-3", epoch: 3 }))).toEqual({ ok: false, reason: "cancelled" });
+  });
+  it("a cancel that comes after the job aged out or expired changes nothing", () => {
+    const store = make();
+    expect(store.enqueue(A, spec()).ok).toBe(true);
+    clock += MAX_QUEUE_AGE_MS;
+    expect(store.cancel("job-1", "operator")).toBe(false);
+    grantJob(store, { ttlMs: 2_000 });
+    clock += 2_000;
+    expect(store.cancel("job-1", "operator")).toBe(false);
+    expect(store.enqueue(A, spec({ epoch: 2 })).ok).toBe(true);
+  });
   it("stale epoch and duplicate job refusals unchanged", () => {
     clock = 1_000_000;
     counter = 0;
