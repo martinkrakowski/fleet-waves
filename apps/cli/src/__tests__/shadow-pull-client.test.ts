@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ShadowPendingEntry } from '@fleet/work-execution';
 
 import {
+  createPullStartClient,
   readShadowPullToken,
   resolveShadowPullConfig,
   SHADOW_PULL_CALL_TIMEOUT_MS,
@@ -469,10 +470,29 @@ describe('ShadowPullClient', () => {
       });
       await expect(complete({ ok: false, code: 'busy' })).resolves.toEqual({ state: 'failed', code: 'busy' });
       const malformed = { state: 'unreadable', reason: 'malformed-response' };
-      for (const outcome of [null, {}, { ok: true, result: { outcome: 'other', sessionId: null, reason: null } }]) await expect(complete(outcome)).resolves.toEqual(malformed);
+      const result = { outcome: 'started', sessionId: 'ses_1', reason: null };
+      const wrong = [
+        null, {}, { ok: false }, { ok: false, code: 7 }, { ok: false, code: 'busy', more: 1 }, { ok: true, result, more: 1 },
+        ...[{ outcome: 'other', sessionId: null }, { more: 1 }, { reason: 7 }, { reason: undefined }, { sessionId: null }, { sessionId: '' }, { sessionId: 7 }].map((over) => ({ ok: true, result: { ...result, ...over } })),
+        // An answer that names a session and yet denies the start does not prove that nothing runs.
+        ...['refused', 'blocked', 'runner-unavailable', 'unknown'].map((outcome) => ({ ok: true, result: { ...result, outcome } })),
+      ];
+      for (const outcome of wrong) await expect(complete(outcome)).resolves.toEqual(malformed);
       await expect(read({ state: 'too-large' })).resolves.toEqual(malformed);
       await expect(answering({}, 404).readStart(START.jobId)).resolves.toEqual({ state: 'unreadable', reason: 'not-found' });
       await expect(answering({}, 401).readStart(START.jobId)).resolves.toMatchObject({ state: 'unreadable' });
+    });
+
+    it('there is a client only when every setting is there and both token files can be used', () => {
+      const env = {
+        FLEET_SHADOW_PULL_RUNNERS: registryFile(), FLEET_API_URL: BASE_URL,
+        FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE: file('operate', OPERATE_TOKEN), FLEET_SHADOW_PULL_READ_TOKEN_FILE: file('read', READ_TOKEN),
+      };
+      expect(createPullStartClient(env)).not.toBeNull();
+      for (const name of Object.keys(env)) expect(createPullStartClient({ ...env, [name]: undefined }), name).toBeNull();
+      for (const name of ['FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE', 'FLEET_SHADOW_PULL_READ_TOKEN_FILE']) {
+        expect(createPullStartClient({ ...env, [name]: join(dir, 'missing') }), name).toBeNull();
+      }
     });
 
     it('a runner takes a start when it is enrolled and healthy, busy or not', async () => {

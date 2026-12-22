@@ -32,7 +32,8 @@ function verdictOf(result: ShadowResultEntry | undefined, submittedAt: number, n
 }
 
 export function reportShadowPull(entries: readonly ShadowLedgerEntry[], runnerId: string, nowMs: number): ShadowPullReport {
-  const own = new Set<string>();
+  /** The runner each job was first recorded for; a job is never counted for another one. */
+  const owners = new Map<string, string>();
   const starts = new Set<string>();
   const results = new Map<string, ShadowResultEntry>();
   const skipped: Record<string, number> = {};
@@ -41,12 +42,12 @@ export function reportShadowPull(entries: readonly ShadowLedgerEntry[], runnerId
   let alarms = 0;
   for (const entry of entries) {
     if (entry.kind === 'shadow-pending') {
+      if (!owners.has(entry.jobId)) owners.set(entry.jobId, entry.runnerId);
       if (entry.runnerId !== runnerId) continue;
-      own.add(entry.jobId);
       starts.add(`${entry.attemptId} ${entry.sshSessionId}`);
     } else if (entry.kind === 'shadow-skipped') {
       if (starts.has(`${entry.attemptId} ${entry.sshSessionId}`)) skipped[entry.reason] = (skipped[entry.reason] ?? 0) + 1;
-    } else if (!own.has(entry.jobId)) {
+    } else if (owners.get(entry.jobId) !== runnerId) {
       continue;
     } else if (entry.kind === 'shadow-result') {
       results.set(entry.jobId, entry);

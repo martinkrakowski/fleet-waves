@@ -10,6 +10,7 @@
  */
 
 import { Buffer } from 'node:buffer';
+import { stat } from 'node:fs/promises';
 
 import {
   checkRunnerRegistry,
@@ -368,6 +369,7 @@ async function buildShadowReport(options: RunnersCliOptions): Promise<readonly S
   const registryPath = (options.env ?? process.env).FLEET_RUNNER_REGISTRY_PATH;
   if (registryPath === undefined || registryPath.trim() === '') return 'registry-path-missing';
   if (options.stateDir === undefined || options.stateDir.trim() === '') return 'state-dir-missing';
+  if (!(await stat(options.stateDir).then((found) => found.isDirectory(), () => false))) return 'state-dir-missing';
   const registry = await readRunnerRegistryFile(registryPath);
   if (!registry.ok) return registry.reason;
   const read = await new ShadowLedgerFileAdapter({ stateDir: options.stateDir }).readEntries();
