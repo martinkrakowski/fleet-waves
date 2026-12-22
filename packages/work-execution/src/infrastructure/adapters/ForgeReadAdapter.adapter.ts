@@ -88,6 +88,9 @@ export interface ForgeReadAdapterOptions {
 export const PULL_REQUEST_VIEW_FIELDS =
   'number,state,headRefOid,headRefName,baseRefName,mergedAt,closedAt,mergeCommit,mergeStateStatus,isCrossRepository,headRepositoryOwner';
 
+/** The only keys one `gh pr view` answer may carry: exactly the fields asked for. */
+const PULL_REQUEST_VIEW_KEYS: readonly string[] = PULL_REQUEST_VIEW_FIELDS.split(',');
+
 const HEX_40 = /^[0-9a-f]{40}$/;
 const ALL_DIGITS = /^\d+$/;
 
@@ -159,24 +162,21 @@ function parseTimestamp(value: unknown): string | null | undefined {
 /** Returns `undefined` when invalid, `null` when no merge commit. */
 function parseMergeCommit(value: unknown): string | null | undefined {
   if (value === null) return null;
-  if (typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const oid = (value as Record<string, unknown>).oid;
+  const oid = readExactPlainRecord(value, ['oid'])?.oid;
   return typeof oid === 'string' && HEX_40.test(oid) ? oid : undefined;
 }
 
 /**
  * The head repository's owner login from one `gh pr view` record: GitHub
- * answers an owner object carrying `login`; a plain string is also accepted.
+ * answers an owner object carrying `login`, and at most `id` and `name` beside
+ * it; a plain string is also accepted.
  * `null` when absent or unreadable — never assumed same-repository.
  */
 function parseHeadRepositoryOwner(value: unknown): string | null {
   if (typeof value === 'string') {
     return value.length > 0 ? value : null;
   }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return null;
-  }
-  const login = (value as Record<string, unknown>).login;
+  const login = readPlainRecordWithOptionalKeys(value, ['login'], ['id', 'name'])?.login;
   return typeof login === 'string' && login.length > 0 ? login : null;
 }
 
@@ -188,10 +188,12 @@ export function parsePullRequestView(stdout: string, ref: PullRequestRef): ReadP
   } catch {
     return UNAVAILABLE_UNREADABLE;
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  // A key outside the requested fields is unreadable. An absent one is judged
+  // by its own field check below.
+  const record = readPlainRecordWithOptionalKeys(parsed, [], PULL_REQUEST_VIEW_KEYS);
+  if (record === null) {
     return UNAVAILABLE_UNREADABLE;
   }
-  const record = parsed as Record<string, unknown>;
   const number = parseSafeInteger(record.number);
   const state = parseState(record.state);
   const headSha = parseHex40(record.headRefOid);

@@ -826,6 +826,10 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
         actionKind: request.kind,
         expectedHeadSha: request.expectedHeadSha,
         attemptId: request.attemptId,
+        ...(request.kind === "post-status" &&
+        request.carriedFromHeadSha !== undefined
+          ? { carriedFromHeadSha: request.carriedFromHeadSha }
+          : {}),
       });
     if (authorization.outcome !== "consumed") {
       await this.appendJournal(
@@ -885,6 +889,10 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
         // The status body is forwarded only for post-status.
         ...(request.kind === "post-status" && request.status !== undefined
           ? { status: request.status }
+          : {}),
+        ...(request.kind === "post-status" &&
+        request.carriedFromHeadSha !== undefined
+          ? { carriedFromHeadSha: request.carriedFromHeadSha }
           : {}),
         // The structurally pre-resolved PR number (WB5b) is forwarded when known.
         ...(preResolvedPrNumber !== undefined

@@ -113,6 +113,8 @@ const MAX_GRANT_ID_LENGTH = 256;
 const MAX_ACTION_ID_LENGTH = 512;
 const MAX_SCOPE_ID_LENGTH = 256;
 const MAX_HEAD_LENGTH = 64;
+/** The full lowercase commit id a carried status post names as its reviewed head. */
+const CARRIED_HEAD_PATTERN = /^[0-9a-f]{40}$/;
 const MAX_POLICY_REVISION_LENGTH = 256;
 const MAX_REASON_LENGTH = 300;
 const MAX_ROOT_LENGTH = 4096;
@@ -523,6 +525,20 @@ function readConsumeRequest(request: unknown): Validated<ConsumeActionAuthorizat
   if (!attemptId.ok) {
     return attemptId;
   }
+  // U6: only a status post may name the head it was carried from, and only a
+  // full head other than the one the grant is scoped to.
+  const carriedFromHeadSha = readOptionalRequestString(source, 'carriedFromHeadSha', MAX_HEAD_LENGTH, true);
+  if (!carriedFromHeadSha.ok) {
+    return carriedFromHeadSha;
+  }
+  if (
+    carriedFromHeadSha.value !== undefined &&
+    (required.actionKind !== 'post-status' ||
+      !CARRIED_HEAD_PATTERN.test(carriedFromHeadSha.value) ||
+      carriedFromHeadSha.value === expectedHeadSha.value)
+  ) {
+    return { ok: false, reason: 'invalid-request' };
+  }
   const releaseRoot = readOptionalRootPath(source, 'releaseRoot');
   if (!releaseRoot.ok) {
     return releaseRoot;
@@ -535,6 +551,7 @@ function readConsumeRequest(request: unknown): Validated<ConsumeActionAuthorizat
       actionKind: required.actionKind,
       ...(expectedHeadSha.value !== undefined ? { expectedHeadSha: expectedHeadSha.value } : {}),
       ...(attemptId.value !== undefined ? { attemptId: attemptId.value } : {}),
+      ...(carriedFromHeadSha.value !== undefined ? { carriedFromHeadSha: carriedFromHeadSha.value } : {}),
       ...(releaseRoot.value !== undefined ? { releaseRoot: releaseRoot.value } : {}),
     },
   };
