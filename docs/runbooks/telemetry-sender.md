@@ -11,6 +11,23 @@ The separate sender is a short process on a timer. It exports the runs journalle
 are already final, and never touches the driver. `FLEET_TELEMETRY_SENDER=process` in the driver's environment leaves the
 driver's own exporter out; without it nothing changes.
 
+## The backlog
+
+`fleet-v2 telemetry export --backlog 500` resends the oldest spans that are still `pending`, at most 500 of them. It reads
+its work list from the disposition store, so it survives restarts; it skips final spans and never reopens a rejected one.
+A pending span that no record yields any more can never be sent and is recorded as `expired`, which `telemetry status`
+counts. A trace that sampling or the dry-run policy leaves out now stays `pending`. Nothing expires while the run or the
+attempt store is empty, and the command refuses (`read-error`) when none of the chosen traces yields a span. At 500 spans every 5 minutes, 39,500 spans take about 80 runs, 7 to 8 hours (0.3 days), so nothing needs to expire by age.
+
+`expired` is a new value in `telemetry-dispositions.json`. A release from before it reads the file as unreadable, sets it
+aside and starts an empty one, so start the backlog only once a rollback past this release is no longer planned.
+
+## The check
+
+INV19 of `fleet-v2 sentinel invariants` fails (`state=failing`) when spans are pending and none was exported for 60 minutes.
+`state=not-configured`, `state=nothing-to-send` and `state=sending` are `ok`; a last export in the future is `unknown`. It reads the installation file and the
+disposition store, and needs no setting.
+
 ## Switch on
 
 1. Install `~/.config/systemd/user/fleet-v2-telemetry.service`. `CURRENT` is the installed release, `STATE` the state
@@ -48,6 +65,9 @@ driver's own exporter out; without it nothing changes.
 4. After one run, `fleet-v2 telemetry status` shows a new `lastExportAtIso` and more `exported` spans. Only then add
    `FLEET_TELEMETRY_SENDER=process` to the driver's `telemetry.env`. The driver unit reads it at its next restart; it restarts
    itself when the installed release changes.
+
+5. To send the backlog too, add a second line to the service, below the first `ExecStart=`:
+   `ExecStart=/usr/bin/env node CURRENT/apps/cli/dist/bin.js --state-dir STATE telemetry export --backlog 500 --deadline 120`
 
 Undo: remove the variable, then `systemctl --user disable --now fleet-v2-telemetry.timer`.
 
