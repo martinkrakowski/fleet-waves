@@ -816,6 +816,30 @@ describe('policy.conductor.ciFixRounds (CB41)', () => {
   });
 });
 
+describe('policy.conductor.gateSequence', () => {
+  it('is off by default and changes the conductor revision only when it is on', () => {
+    const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
+    expect(DEFAULT_CONDUCTOR_POLICY.gateSequence).toBe(false);
+    expect(revision({ gateSequence: false })).toBe(revision({}));
+    expect(revision({ gateSequence: true })).not.toBe(revision({}));
+    for (const gateSequence of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, gateSequence }));
+      expect(resolveConductorPolicy(parsed.policy).gateSequence).toBe(gateSequence);
+    }
+  });
+
+  it('refuses anything but a boolean, and resolves a malformed value to the default policy', () => {
+    for (const gateSequence of ['true', 1, null]) {
+      const result = parseInstallation(withConductor({ enabled: true, gateSequence }));
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors).toEqual(['policy.conductor.gateSequence: must be a boolean']);
+      }
+      expect(resolveConductorPolicy({ conductor: { enabled: true, gateSequence } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+  });
+});
+
 describe('policy.conductor escalation policy keys', () => {
   it('defaults escalationTriage off, escalationCostCapUsd null and autoLandClasses empty', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.escalationTriage).toBe('off');

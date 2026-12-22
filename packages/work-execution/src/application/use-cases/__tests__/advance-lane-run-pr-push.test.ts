@@ -521,8 +521,9 @@ async function appendResult(
   outcome: Parameters<typeof laneRunResultEntry>[3],
   reasonCode: Parameters<typeof laneRunResultEntry>[4],
   recordedAtIso: string,
+  detail: string | null = null,
 ): Promise<void> {
-  const entry = laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, outcome, reasonCode, recordedAtIso);
+  const entry = laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, outcome, reasonCode, recordedAtIso, detail);
   const appended = await harness.runJournal.append(entry);
   expect(appended.outcome).toBe('appended');
 }
@@ -626,6 +627,34 @@ describe('AdvanceLaneRunUseCase open-pr act (K6-6)', () => {
     expect(RECEIPT_ID.startsWith('rcp-')).toBe(true);
     expect(harness.portCalls).toContain('receipts');
     expect(harness.portCalls).not.toContain('acceptance');
+  });
+
+  it('a head whose suites are owed to CI opens its pull request: the grant leaves those checks open and the body says so', async () => {
+    const manifest = {
+      ...DEFAULT_MANIFEST,
+      acceptanceSpec: { commands: [{ argv: ['yarn', 'build'] }, { argv: ['yarn', 'test'] }] },
+      acceptanceChecks: ['build', 'test'],
+    };
+    const raw = JSON.stringify(manifest);
+    const harness = await makeHarness(runRecord(), [collectedAttempt({ briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + raw) })]);
+    const requests: unknown[] = [];
+    const { acceptanceAssessment, artifactPort } = harness.deps;
+    Object.assign(harness.deps, {
+      artifactPort: { ...artifactPort, readBriefManifest: async () => raw },
+      acceptanceAssessment: {
+        ...acceptanceAssessment,
+        assessHeadReceipts: async (request: unknown) => {
+          requests.push(request);
+          return { outcome: 'passed', receiptsId: RECEIPT_ID, assessedHeadSha: COMMIT };
+        },
+      },
+    });
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'ci-owed');
+    await conduct(harness, 'opening-pr', NOW);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'open-pr', reasonCode: 'pr-opened' });
+    expect(requests).toMatchObject([{ candidateHeadSha: COMMIT, deferredChecks: ['test'] }]);
+    expect(JSON.stringify(harness.forgeRequests[0])).toContain('fast gate passed, test suites run in this');
   });
 
   it('test 2: missing frozen prNotes refuses forge-refused with no grant and no forge call, then the next advance parks step-refused open-pr', async () => {

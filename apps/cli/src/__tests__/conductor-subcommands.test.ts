@@ -35,6 +35,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor refresh-seat-plan <runId>
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
        fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>
+       fleet-v2 conductor status --summary
 
 conductor close-work-order closes a hand-merged work order as merged against a
 pull request the forge confirms, and records a graceful stop for its parked
@@ -91,6 +92,14 @@ arguments, the digest and the job's record, makes the same review request a
 pass makes and records only the outcome kind and fixed codes in the job's exit
 file (not a review result; only the receipt decides). It exits 0 when an exit
 was recorded, 1 when refused or not recorded and 2 on a usage error.
+
+conductor status --summary is read-only: it counts what the unfinished runs are doing now,
+in total and per host: coding (a model session is started), checking (collect, gate, review,
+acceptance, CI), waiting (queued for a slot or for the merge) and parked, with the slots
+held and the configured lane limits. An unfinished run is not a busy lane: only coding
+counts as one. The field line holds the same numbers as one sentence. It takes no other argument,
+prints one JSON document and exits 0, or 2 on a usage error. conductor status --live lists the
+unfinished runs themselves.
 
 conductor status --stalled lists the runs held longer than
 policy.daemon.stallAfterMinutes (default 30), oldest first: a parked row is
@@ -204,6 +213,12 @@ describe('conductor subcommand table', () => {
     expect(findConductorSubcommand('halt', ['--lift'])).toBeUndefined();
     expect(findConductorSubcommand('halt', ['--lift', '--if-changed-at', 'x'])?.name).toBe('halt');
     expect(findConductorSubcommand('drain-check', [])?.name).toBe('drain-check');
+  });
+
+  it('claims status only when --summary is present', () => {
+    expect(findConductorSubcommand('status', [])).toBeUndefined();
+    expect(findConductorSubcommand('status', ['--live'])).toBeUndefined();
+    expect(findConductorSubcommand('status', ['--summary'])?.name).toBe('status');
   });
 
   async function route(argv: readonly string[], options: ConductorCliOptions) {

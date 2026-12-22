@@ -611,7 +611,12 @@ export interface LaneRunFacts {
    * brief-check or code-review receipt carrying findings at the head; absent reads
    * as `other`.
    */
-  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'other';
+  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'other';
+  /**
+   * With `acceptanceRejection` `ci-owed`: the accept retry ordinal that takes the suites from CI, or null/absent while the
+   * head is not on its pull request yet. Read in `accepting` only.
+   */
+  readonly ciOwedAccept?: number | null;
   /** CB21: the accept retry ordinal for re-assessing a head that needs a second review (see AcceptanceFacts); absent reads as none. */
   readonly secondReviewReassess?: number | null;
   /**
@@ -1658,6 +1663,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
           return enter(outcome.to);
         }
       }
+      // Only the suites CI runs are owed: the head goes to its pull request first, and the acceptance waits there.
+      if (facts.acceptanceRejection === 'ci-owed') {
+        return retryAccept(facts.ciOwedAccept) ?? enter(afterLaneRunAcceptance(record.tier, record.prNumber, 'merging'));
+      }
       // GATEPHASE: the slow half of a two-phase gate failed after the reviews passed. It is a gate failure
       // at this head, so it takes the gate's own failure path: a fix round, or the park the gate would take.
       if (facts.acceptanceRejection === 'slow-gate') {
@@ -1776,6 +1785,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
   };
 
   const watchingCiRules = (): LaneRunDecision => {
+    // The head is on its pull request but not accepted: nothing below may move it towards a merge.
+    if (facts.acceptance === 'rejected' && facts.acceptanceRejection === 'ci-owed') {
+      return enter('accepting');
+    }
     // GB4: the CI failure is already journalled under the `ci` key (a
     // crash between the result and the transition): resume only the
     // transition, never the key.
