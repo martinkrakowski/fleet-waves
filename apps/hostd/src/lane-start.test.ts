@@ -1,0 +1,111 @@
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { loadConfig, type LaneLauncherConfig } from './config.js';
+import { createLaneLauncher } from './handlers/lane-launcher.js';
+import { createLaneStartPorts } from './lane-start.js';
+
+let dir = '';
+let stateDir = '';
+let worktree = '';
+let script = '';
+
+beforeEach(async () => {
+  dir = await realpath(await mkdtemp(path.join(tmpdir(), 'lane-start-')));
+  stateDir = path.join(dir, 'state');
+  worktree = path.join(dir, 'worktrees', 'a');
+  script = path.join(dir, 'runner');
+  await mkdir(stateDir);
+  await mkdir(path.join(worktree, '.lane'), { recursive: true });
+  await writeFile(path.join(worktree, '.lane', 'brief.md'), 'brief');
+});
+afterEach(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+async function launcherConfig(body: string): Promise<LaneLauncherConfig> {
+  const text = `#!/bin/sh\n${body}\n`;
+  await writeFile(script, text, { mode: 0o700 });
+  return { runnerScript: script, runnerScriptSha256: sha256(text), remotePort: 4166, authFile: '/etc/fleet/session-auth', allowedModels: ['provider/model-1'] };
+}
+function launcher(config: LaneLauncherConfig, timeoutMs?: number) {
+  return createLaneLauncher({ allowedModels: new Set(config.allowedModels), ports: createLaneStartPorts({ config, stateDir, ...(timeoutMs === undefined ? {} : { timeoutMs }) }) });
+}
+const request = (jobId = 'attempt-1.p1') => ({
+  repository: 'org/repo', worktree, briefRef: '.lane/brief.md', attemptId: 'attempt-1', jobId, leaseId: `${jobId}.l1`, epoch: 1,
+  seat: { model: 'provider/model-1' }, timeoutSeconds: 600, baseCommit: 'a'.repeat(40),
+});
+
+describe('a lane start on the host', () => {
+  it('runs the script in the worktree with its arguments and only the named environment', async () => {
+    const config = await launcherConfig('printf "%s\\n" "$@" > args; pwd > cwd; env | cut -d= -f1 > names; env | grep "^O" > values; echo "session started: ses_1 (detached)"');
+    process.env.FLEET_TEST_CANARY = 'canary';
+    try {
+      await expect(launcher(config).launch(request())).resolves.toEqual({ outcome: 'started', sessionId: 'ses_1', reason: null });
+    } finally {
+      delete process.env.FLEET_TEST_CANARY;
+    }
+    const written = (name: string) => readFile(path.join(worktree, name), 'utf8');
+    expect(await written('args')).toBe(`--detach\n--dir\n${worktree}\n-m\nprovider/model-1\n--format\njson\nRead and execute .lane/brief.md\n`);
+    expect(await written('cwd')).toBe(`${worktree}\n`);
+    expect((await written('values')).trim().split('\n').filter((line) => !line.startsWith('OLDPWD')).sort()).toEqual(['OCM_REMOTE_PORT=4166', 'OCM_START_MAX=40', 'OPENCODE_AUTH_FILE=/etc/fleet/session-auth']);
+    const allowed = new Set(['PATH', 'LANG', 'LC_ALL', 'TZ', 'HOME', 'OCM_REMOTE_PORT', 'OCM_START_MAX', 'OPENCODE_AUTH_FILE', 'PWD', 'OLDPWD', 'SHLVL', '_']);
+    expect((await written('names')).trim().split('\n').filter((name) => !allowed.has(name))).toEqual([]);
+  });
+
+  it('a restarted agent does not start a job an earlier one recorded', async () => {
+    const config = await launcherConfig('echo run >> runs; echo "session started: ses_1 (detached)"');
+    await launcher(config).launch(request());
+    await expect(launcher(config).launch(request())).resolves.toMatchObject({ outcome: 'unknown', reason: 'lane-start-already-recorded' });
+    await expect(launcher(config).launch(request('attempt-1.p2'))).resolves.toMatchObject({ outcome: 'started' });
+    expect(await readFile(path.join(worktree, 'runs'), 'utf8')).toBe('run\nrun\n');
+    expect((await stat(path.join(stateDir, 'lane-starts', sha256('attempt-1.p1')))).mode & 0o777).toBe(0o600);
+  });
+
+  it('starts nothing when the script changed or the record cannot be written', async () => {
+    const config = await launcherConfig('echo run >> runs; echo "session started: ses_1 (detached)"');
+    await writeFile(path.join(stateDir, 'lane-starts'), 'a file');
+    await expect(launcher(config).launch(request())).resolves.toMatchObject({ outcome: 'refused', reason: 'lane-start-not-recorded' });
+    await writeFile(script, '#!/bin/sh\necho changed\n');
+    await expect(launcher(config).launch(request())).resolves.toMatchObject({ outcome: 'refused', reason: 'lane-runner-script-unverified' });
+    await expect(stat(path.join(worktree, 'runs'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('a script that does not end in time is asked to stop and reported as not known', async () => {
+    const config = await launcherConfig('trap "echo stopped > stopped; exit 0" TERM; while :; do sleep 0.05; done');
+    await expect(launcher(config, 300).launch(request())).resolves.toEqual({ outcome: 'unknown', sessionId: null, reason: 'lane-start-unconfirmed' });
+    await expect.poll(() => readFile(path.join(worktree, 'stopped'), 'utf8').catch(() => ''), { timeout: 5_000 }).toBe('stopped\n');
+  });
+});
+
+describe('the laneLauncher config', () => {
+  const load = async (laneLauncher: unknown) => {
+    const configPath = path.join(dir, 'config.json');
+    await writeFile(configPath, JSON.stringify({ worktreeRoots: [path.join(dir, 'worktrees')], laneLauncher }));
+    return loadConfig(configPath, stateDir);
+  };
+
+  it('is absent by default and read when complete', async () => {
+    const config = await launcherConfig('true');
+    await expect(load(config)).resolves.toMatchObject({ ok: true, config: { laneLauncher: config } });
+    const absent = await load(undefined);
+    expect(absent.ok && 'laneLauncher' in absent.config).toBe(false);
+  });
+
+  it('makes the whole config malformed when any part of it is unusable', async () => {
+    const config = await launcherConfig('true');
+    const inWorktree = path.join(worktree, 'runner');
+    await writeFile(inWorktree, '');
+    await symlink(inWorktree, path.join(dir, 'link'));
+    const bad: readonly unknown[] = [
+      null, [], {}, { ...config, extra: 1 }, { ...config, runnerScript: 'runner' }, { ...config, runnerScript: `${dir}/x/../runner` },
+      { ...config, runnerScript: inWorktree }, { ...config, runnerScript: path.join(dir, 'link') }, { ...config, runnerScriptSha256: 'A'.repeat(64) },
+      { ...config, remotePort: 0 }, { ...config, remotePort: '4166' }, { ...config, authFile: 'auth' }, { ...config, allowedModels: [] }, { ...config, allowedModels: [1] },
+    ];
+    for (const value of bad) await expect(load(value), JSON.stringify(value)).resolves.toEqual({ ok: false, reason: 'malformed' });
+  });
+});
