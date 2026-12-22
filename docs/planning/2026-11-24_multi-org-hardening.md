@@ -17,10 +17,9 @@ single-organisation installation behaving, byte for byte on disk, as it does now
 
 These are decisions already taken, not options.
 
-1. **Organisation-aware code stays in this repository.** Any organisation-aware package lives here, under the
-   same licence, is declared in the one manifest (`.architecture/manifest.yaml`), and is protected by an
-   arch-lint rule that no core package imports it. A self-hosted installation therefore builds and tests with
-   those packages removed.
+1. **Core packages do not depend on organisation-aware code.** The manifest (`.architecture/manifest.yaml`)
+   declares no organisation-aware package today, and the installation builds and tests without one. A package
+   added later is declared in that manifest and protected by an arch-lint rule that no core package imports it.
 2. **Isolation is composition, not new signatures.** Each organisation gets its own repository instances,
    composed at a composition root. Existing port signatures stay unchanged. An absent organisation id means
    the single default organisation. An unknown `schemaVersion` is refused: never quarantined, never
@@ -75,8 +74,8 @@ the test fail, restoring it, and saying which fixes were proved that way.
 - **The default-organisation rule.** An absent organisation id means the single default organisation. Once
   records are written under that reading, changing it would orphan them. Chosen by the owner's structural
   decision recorded in section 2.
-- **Which package boundary holds the organisation-aware code.** Moving it out of this repository later would
-  break the arch-lint rule and every installation that composes it.
+- **The boundary of an organisation-aware package, once one exists.** None exists today. After installations
+  compose one, changing its boundary would break the arch-lint rule and each of them.
 
 ## Assumptions
 
@@ -85,8 +84,8 @@ the test fail, restoring it, and saying which fixes were proved that way.
   design.
 - The compatibility corpus keeps being the single place stored shapes are pinned. If a writer bumps a version
   without adding its fixture, the corpus stops being a proof.
-- A removed organisation-aware package leaves a working single-organisation build. If a core package turns out
-  to depend on one, lane 4 will say so.
+- A single-organisation build works with no organisation-aware package present, as it does today. If a core
+  package comes to depend on one, lane 4 will say so.
 
 ## Challenge this
 

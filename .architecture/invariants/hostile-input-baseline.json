@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "status": "ratchet-baseline",
   "counts": {
-    "getOwnPropertyDescriptor": 255,
-    "Reflect.ownKeys": 86,
-    "getPrototypeOf": 96,
-    "Proxy": 1,
+    "getOwnPropertyDescriptor": 243,
+    "Reflect.ownKeys": 79,
+    "getPrototypeOf": 90,
+    "Proxy": 0,
     "structuredClone": 6,
     "JSON.parse": 18
   },
@@ -25,6 +25,14 @@
       "Proxy": 0,
       "structuredClone": 0,
       "JSON.parse": 3
+    },
+    "hostd-protocol": {
+      "getOwnPropertyDescriptor": 0,
+      "Reflect.ownKeys": 0,
+      "getPrototypeOf": 0,
+      "Proxy": 0,
+      "structuredClone": 0,
+      "JSON.parse": 0
     },
     "installation": {
       "getOwnPropertyDescriptor": 0,
@@ -51,7 +59,7 @@
       "JSON.parse": 0
     },
     "operator-coordination": {
-      "getOwnPropertyDescriptor": 30,
+      "getOwnPropertyDescriptor": 29,
       "Reflect.ownKeys": 16,
       "getPrototypeOf": 18,
       "Proxy": 0,
