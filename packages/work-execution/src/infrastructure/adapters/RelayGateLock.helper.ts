@@ -129,10 +129,13 @@ async function removeLink(context: LockContext, path: string): Promise<boolean> 
   return (await succeeded(context, ['rm', '-f', '--', path])) !== null;
 }
 
+function claimPathOf(lockPath: string, staleText: string): string {
+  return `${lockPath}.t-${createHash('sha256').update(staleText).digest('hex').slice(0, 16)}`;
+}
+
 /** Replaces a gone owner's lock; only the creator of the claim link may remove it. */
 async function takeOver(context: LockContext, lockPath: string, staleText: string): Promise<boolean> {
-  const digest = createHash('sha256').update(staleText).digest('hex').slice(0, 16);
-  const claimPath = `${lockPath}.t-${digest}`;
+  const claimPath = claimPathOf(lockPath, staleText);
   if (!(await createLink(context, claimPath))) {
     return false;
   }
@@ -144,6 +147,29 @@ async function takeOver(context: LockContext, lockPath: string, staleText: strin
   } finally {
     await removeLink(context, claimPath);
   }
+}
+
+/** Held, or stale when the owner took it more than two hours ago. */
+function heldSince(context: LockContext, owner: Owner): 'held' | 'stale' {
+  return Math.abs(context.request.nowMs() - owner.epochMs) > STALE_AFTER_MS ? 'stale' : 'held';
+}
+
+/**
+ * The state after a takeover that did not succeed. A lock that changed or went away is another evaluation at
+ * work, whatever the age of the gone owner; an unchanged one is as old as the claim that blocks it.
+ */
+async function afterFailedTakeOver(
+  context: LockContext,
+  lockPath: string,
+  text: string,
+  owner: Owner,
+): Promise<'held' | 'stale'> {
+  if ((await readOwnerText(context, lockPath)) !== text) {
+    return 'held';
+  }
+  const claimText = await readOwnerText(context, claimPathOf(lockPath, text));
+  const claimant = claimText === null ? null : parseOwner(claimText);
+  return heldSince(context, claimant ?? owner);
 }
 
 async function lockOnHost(context: LockContext, lockPath: string): Promise<RelayGateLock['state']> {
@@ -158,10 +184,10 @@ async function lockOnHost(context: LockContext, lockPath: string): Promise<Relay
   if (text === null || owner === null) {
     return 'unreadable';
   }
-  if (ownerIsGone(owner, context.identity) && (await takeOver(context, lockPath, text))) {
-    return 'owned';
+  if (!ownerIsGone(owner, context.identity)) {
+    return heldSince(context, owner);
   }
-  return Math.abs(context.request.nowMs() - owner.epochMs) > STALE_AFTER_MS ? 'stale' : 'held';
+  return (await takeOver(context, lockPath, text)) ? 'owned' : await afterFailedTakeOver(context, lockPath, text, owner);
 }
 
 /** Removes our own lock only. A failure here never changes the gate's result. */

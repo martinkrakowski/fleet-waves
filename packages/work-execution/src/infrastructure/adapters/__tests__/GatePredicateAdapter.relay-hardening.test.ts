@@ -335,6 +335,31 @@ describe('relay gate lock', () => {
     expect(locks()).toHaveLength(2);
   });
 
+  it.each([
+    ['a fresh claim holds the key', Date.now(), HELD],
+    ['a claim left behind long ago is reported', 1, { outcome: 'unavailable', reason: 'relay gate lock stale' }],
+  ])('judges a blocked takeover of a very old lock by its claim: %s', async (_label, epochMs, expected) => {
+    const stale = ownerText({ pid: deadPid(), epochMs: 1 });
+    const claim = lockPath() + '.t-' + createHash('sha256').update(stale).digest('hex').slice(0, 16);
+    symlinkSync(stale, lockPath());
+    symlinkSync(ownerText({ epochMs }), claim);
+
+    expect(await evaluate()).toEqual(expected);
+    expect(locks()).toHaveLength(2);
+  });
+
+  it('answers held, not stale, when the new link cannot be created after a very old lock was removed', async () => {
+    symlinkSync(ownerText({ pid: deadPid(), epochMs: 1 }), lockPath());
+    hooks.afterReal = (argv) => {
+      if (argv[0] === 'rm' && argv[argv.length - 1] === lockPath()) {
+        writeFileSync(lockPath(), 'x');
+      }
+    };
+
+    expect(await evaluate()).toEqual(HELD);
+    expect(worktreeCalls()).toEqual([]);
+  });
+
   it('releases the lock after a verdict, a pending answer and a throw', async () => {
     let seen: string[] = [];
     hooks.beforeCommand = () => {
