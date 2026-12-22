@@ -66,7 +66,7 @@ export interface LaneRunJournalEntryRecord {
   readonly kind: LaneRunJournalEntryKind;
   /** intent and result: a key parseLaneRunKey accepts; conduct: null. */
   readonly key: string | null;
-  /** The run the entry belongs to: the key's run for step, stop and resume keys; null or a run id for request and reaper keys; required for conduct. */
+  /** The run the entry belongs to: the key's run for step, stop, resume, park-label and claim keys; null or a run id for request and reaper keys; required for conduct. */
   readonly runId: string | null;
   readonly recordedAtIso: string;
   /**
@@ -437,20 +437,21 @@ function entryKeyError(kind: LaneRunJournalEntryKind, key: unknown): string | nu
   return null;
 }
 
+const RUN_BOUND_KEY_KINDS: ReadonlySet<ParsedLaneRunKey['kind']> = new Set([
+  'step', 'stop', 'resume', 'premerge', 'merge-enqueue', 'park-label', 'claim',
+]);
+
+function isRunBoundKey(parsedKey: ParsedLaneRunKey): parsedKey is Extract<ParsedLaneRunKey, { readonly runId: string }> {
+  return RUN_BOUND_KEY_KINDS.has(parsedKey.kind);
+}
+
 function entryRunIdError(
   kind: LaneRunJournalEntryKind,
   parsedKey: ParsedLaneRunKey | null,
   runId: unknown,
 ): string | null {
   if (parsedKey !== null) {
-    if (
-      parsedKey.kind === 'step' ||
-      parsedKey.kind === 'stop' ||
-      parsedKey.kind === 'resume' ||
-      parsedKey.kind === 'premerge' ||
-      parsedKey.kind === 'merge-enqueue' ||
-      parsedKey.kind === 'park-label'
-    ) {
+    if (isRunBoundKey(parsedKey)) {
       if (runId !== parsedKey.runId) {
         return 'LaneRunJournal runId does not match its key';
       }

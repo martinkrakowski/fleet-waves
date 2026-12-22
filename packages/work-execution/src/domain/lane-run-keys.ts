@@ -7,7 +7,9 @@
  * is still read but no longer buildable), the control keys `<runId>/stop@<via>` (graceful) and
  * `<runId>/stop-force@<via>` (force), with via web or cli and the mode read from
  * the key, `<runId>/park/<n>/resume@<via>` (with via web or cli), the request channel's
- * `request/<requestId>`, the reaper's `reaper/<subjectId>/<kind>@<findingId>`,
+ * `request/<requestId>`, the reaper's `reaper/<subjectId>/<kind>@<findingId>`, the path-claim
+ * control key `claim/<runId>/<action>@<eventId>` with action `claims-released` or `claims-reacquired`
+ * and a ULID event id,
  * the premerge receipt key `<runId>/r<round>/premerge@<head12>` (KS7a-1, PR #571),
  * the merge-enqueue key `<runId>/r<round>/merge-enqueue@<head12>` (KS7b; the two-way
  * hand-off to the merge queue that replaces the one-way `merge` step key, which is still
@@ -51,6 +53,10 @@ export const REQUEST_ID_PATTERN = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/; // the O1b-1 
 /** The stop modes a stop key names (plan §3.9.1). Same values as K1-2a's RunStopMode; aliased after both merge. */
 export const LANE_RUN_STOP_KEY_MODES = ['graceful', 'force'] as const;
 export type LaneRunStopKeyMode = (typeof LANE_RUN_STOP_KEY_MODES)[number];
+
+/** The actions of a path-claim control key. */
+export const LANE_RUN_CLAIM_ACTIONS = ['claims-released', 'claims-reacquired'] as const;
+export type LaneRunClaimAction = (typeof LANE_RUN_CLAIM_ACTIONS)[number];
 
 /** Where a control key came from: the web request channel or the CLI. */
 export const LANE_RUN_KEY_VIAS = ['web', 'cli', 'orchestrator'] as const;
@@ -153,6 +159,7 @@ export type ParsedLaneRunKey =
     }
   | { readonly kind: 'resume'; readonly runId: string; readonly parkOrdinal: number; readonly via: LaneRunKeyVia }
   | { readonly kind: 'request'; readonly requestId: string }
+  | { readonly kind: 'claim'; readonly runId: string; readonly action: LaneRunClaimAction; readonly eventId: string }
   | { readonly kind: 'park-label'; readonly runId: string; readonly labelId: string }
   | {
       readonly kind: 'premerge';
@@ -363,6 +370,20 @@ export function laneRunResumeKey(runId: string, parkOrdinal: number, via: LaneRu
     return { ok: false, error: 'LaneRun key via must be web or cli' };
   }
   return { ok: true, key: runId + '/park/' + String(parkOrdinal) + '/resume@' + via };
+}
+
+/** A path-claim control key `claim/<runId>/<action>@<ULID>`. Never throws. */
+export function laneRunClaimKey(runId: string, action: LaneRunClaimAction, eventId: string): LaneRunKeyResult {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+    return { ok: false, error: 'LaneRun key runId must be run- followed by a ULID' };
+  }
+  if (!LANE_RUN_CLAIM_ACTIONS.includes(action)) {
+    return { ok: false, error: 'LaneRun key claim action is not a known action' };
+  }
+  if (typeof eventId !== 'string' || !REQUEST_ID_PATTERN.test(eventId)) {
+    return { ok: false, error: 'LaneRun key claim event id must be a ULID' };
+  }
+  return { ok: true, key: 'claim/' + runId + '/' + action + '@' + eventId };
 }
 
 /** CRI C8: a park label's key `<runId>/park-label/<ULID>`; one fresh ULID per label entry, so a re-label never collides. */
@@ -839,6 +860,22 @@ function parseRequestKeySegments(segments: string[], key: string): ParsedLaneRun
   return { kind: 'request', requestId: segments[1] };
 }
 
+function parseClaimKeySegments(segments: string[], key: string): ParsedLaneRunKey | null {
+  if (segments.length !== 3) {
+    return null;
+  }
+  const atIndex = segments[2]!.indexOf('@');
+  if (atIndex === -1 || segments[2]!.indexOf('@', atIndex + 1) !== -1) {
+    return null;
+  }
+  const action = segments[2]!.slice(0, atIndex);
+  const eventId = segments[2]!.slice(atIndex + 1);
+  const built = laneRunClaimKey(segments[1]!, action as LaneRunClaimAction, eventId);
+  return built.ok && built.key === key
+    ? { kind: 'claim', runId: segments[1]!, action: action as LaneRunClaimAction, eventId }
+    : null;
+}
+
 function parseResumeKeySegments(segments: string[], key: string): ParsedLaneRunKey | null {
   if (!PARK_ORDINAL_TEXT_PATTERN.test(segments[2])) {
     return null;
@@ -867,6 +904,9 @@ export function parseLaneRunKey(key: unknown): ParsedLaneRunKey | null {
   const segments = key.split('/');
   if (segments[0] === 'merge') {
     return parseMergeKeySegments(segments, key);
+  }
+  if (segments[0] === 'claim') {
+    return parseClaimKeySegments(segments, key);
   }
   if (segments.length === 2) {
     if (segments[0] === 'request') {
