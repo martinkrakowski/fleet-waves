@@ -8,6 +8,8 @@
  * `../../../../test/DirtyWorktreeHandover.test.ts`.
  */
 
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
@@ -59,6 +61,13 @@ import type {
 import type { CommitEditOnlyAttemptResult } from '../../ports/in/CommitEditOnlyAttemptPort.in-port.js';
 import type { AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import { runCollectBody } from '../advance-lane-run/collect-gate.js';
+import {
+  CollectAttemptArtifactsUseCase,
+  type CollectAttemptArtifactsDependencies,
+} from '../CollectAttemptArtifactsUseCase.use-case.js';
+import type { SpendLedgerRow } from '../../../domain/spend-ledger.js';
+import type { LaneUsageLogRow } from '../../../domain/lane-usage-log.js';
+import type { ReadUsageResult } from '../../ports/out/UsagePort.out-port.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -779,6 +788,8 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
     readonly skipIntent?: boolean;
     /** Records each recovery call, tagged with whether the refused result was journaled yet. */
     readonly events?: string[];
+    /** Replaces the collect port, which otherwise only records that it was asked. */
+    readonly collectPort?: AdvanceLaneRunDependencies['collectAttemptArtifacts'];
   }
 
   /** Whether the real journal already holds one of the refused finding/path results (CB8 codes). */
@@ -848,7 +859,7 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
         ...(options.runJournal === undefined ? {} : { runJournal: options.runJournal }),
         ...(tracedRecovery === undefined ? {} : { worktreeRecovery: tracedRecovery }),
         commitEditOnlyAttempt,
-        collectAttemptArtifacts: {
+        collectAttemptArtifacts: options.collectPort ?? {
           collectAttemptArtifacts: async (request: unknown) => {
             collectRequests.push(request);
             return { outcome: 'refused', reason: 'unused' };
@@ -1097,6 +1108,203 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
     expect(run.cleanRequests).toEqual([]); // no removeUntrackedFiles was wired
     expect(harness.resetRequests).toEqual([]); // the override recovery ran, not the harness fake
     expect(run.collectRequests).toEqual([]);
+  });
+
+  describe('usage of an attempt whose collection is refused', () => {
+    /** The real collect use case over the harness stores, with row stores that refuse a second row per attempt. */
+    function recordingCollect(harness: Harness) {
+      const ledgerRows: SpendLedgerRow[] = [];
+      const logRows: LaneUsageLogRow[] = [];
+      const reads: string[] = [];
+      let costUsd: number | null = 0.02;
+      const append = <Row extends { readonly attemptId: string }>(rows: Row[]) => async (row: Row) => {
+        if (rows.some((stored) => stored.attemptId === row.attemptId)) {
+          return { outcome: 'duplicate' as const };
+        }
+        rows.push(row);
+        return { outcome: 'appended' as const };
+      };
+      const deps: CollectAttemptArtifactsDependencies = {
+        attemptRepo: harness.attemptRepo,
+        journal: harness.executionJournal,
+        artifactPort: {
+          collectCompletedAttemptArtifacts: async () => ({
+            outcome: 'collected',
+            artifacts: { headCommit: 'd'.repeat(40), commitsSinceBase: ['d'.repeat(40)], collectedArtifactPaths: [], notes: 'missing' },
+          }),
+        } as never,
+        usage: {
+          readUsage: async ({ attempt }): Promise<ReadUsageResult> => {
+            reads.push(attempt.id);
+            const measured = costUsd !== null;
+            return {
+              outcome: measured ? 'read' : 'unavailable',
+              usage: {
+                source: measured ? 'opencode-db' : 'unavailable',
+                readAtIso: LATER,
+                sessionId: attempt.sessionId,
+                steps: measured ? 12 : null,
+                wallSeconds: null,
+                runnerMinutes: null,
+                tokensInput: measured ? 500 : null,
+                tokensOutput: measured ? 100 : null,
+                tokensReasoning: null,
+                tokensCacheRead: null,
+                tokensCacheWrite: null,
+                costUsd,
+                model: measured ? 'provider/model-example-2' : null,
+                agent: null,
+                reason: measured ? null : 'server unreachable',
+              },
+            } as ReadUsageResult;
+          },
+        },
+        usageLog: { append: append(logRows) as never },
+        spendLedger: { append: append(ledgerRows) as never },
+        isProxy: types.isProxy,
+      };
+      return {
+        port: new CollectAttemptArtifactsUseCase(deps),
+        ledgerRows,
+        logRows,
+        reads,
+        setCost: (value: number | null) => {
+          costUsd = value;
+        },
+      };
+    }
+
+    async function endedHarness(overrides: Partial<AttemptRecord> = {}): Promise<Harness> {
+      return makeHarness(
+        runRecord({ attemptIds: ['attempt-example-1', 'attempt-example-2'] }),
+        [seat0Cancelled(), { ...endedCollectAttempt(), ...overrides }],
+        { wireRecovery: true },
+      );
+    }
+
+    const DIFF_FINDINGS: CommitEditOnlyAttemptResult = { outcome: 'refused', reason: 'diff-findings', findings: [] };
+
+    it.each<{
+      readonly name: string;
+      readonly attempt?: Partial<AttemptRecord>;
+      readonly commit?: CommitEditOnlyAttemptResult;
+      readonly reasonCode: LaneRunResultReasonCode;
+    }>([
+      { name: 'diff findings', commit: DIFF_FINDINGS, reasonCode: 'edit-only-diff-findings' },
+      {
+        name: 'edits outside the owned paths',
+        commit: { outcome: 'refused', reason: 'outside-allowed-paths', findings: [] },
+        reasonCode: 'edits-outside-owned-paths',
+      },
+      {
+        name: 'staged content findings',
+        commit: { outcome: 'refused', reason: 'staged-content-findings', findings: [] },
+        reasonCode: 'staged-content-findings',
+      },
+      {
+        name: 'any other commit refusal',
+        commit: { outcome: 'refused', reason: 'head-moved', findings: [] },
+        reasonCode: 'edit-only-refused',
+      },
+      {
+        name: 'an unknown commit',
+        commit: { outcome: 'unknown', reason: 'the lane diff check could not run', step: 'diff', code: 'diff-error' },
+        reasonCode: 'edit-only-unknown',
+      },
+      { name: 'a manifest that does not match its digest', attempt: { briefDigest: 'f'.repeat(64) }, reasonCode: 'collect-refused' },
+      { name: 'a missing completion receipt', attempt: { completionReceipt: null }, reasonCode: 'no-completion-receipt' },
+    ])('$name: usage and one row of each kind are recorded once', async ({ attempt, commit, reasonCode }) => {
+      const harness = await endedHarness(attempt);
+      const collect = recordingCollect(harness);
+
+      const run = await collectBodyWith(harness, commit === undefined ? [] : [commit], undefined, { collectPort: collect.port });
+
+      expect(run.result).toMatchObject({ outcome: 'acted', reasonCode });
+      expect(collect.reads).toEqual(['attempt-example-2']);
+      const stored = await harness.attemptRepo.findAttemptById('attempt-example-2');
+      expect(stored).toMatchObject({ state: 'ended', usage: { source: 'opencode-db', costUsd: 0.02 } });
+      expect(collect.logRows).toHaveLength(1);
+      expect(collect.ledgerRows).toHaveLength(1);
+      expect(collect.ledgerRows[0]).toMatchObject({ attemptId: 'attempt-example-2' });
+    });
+
+    it('an unreadable manifest records nothing while it waits, and once when it refuses', async () => {
+      const harness = await endedHarness();
+      harness.setManifest(null);
+      const collect = recordingCollect(harness);
+
+      let run = await collectBodyWith(harness, [], undefined, { collectPort: collect.port });
+      expect(run.result).toMatchObject({ outcome: 'waiting', reason: 'manifest-unreadable' });
+      expect(collect.reads).toEqual([]);
+      for (let pass = 0; run.result.outcome === 'waiting' && pass < 20; pass += 1) {
+        run = await collectBodyWith(harness, [], undefined, { collectPort: collect.port, skipIntent: true });
+      }
+
+      expect(run.result).toMatchObject({ result: 'refused', reasonCode: 'collect-refused' });
+      expect(collect.reads).toHaveLength(1);
+      expect(collect.ledgerRows).toHaveLength(1);
+    });
+
+    it('a repeated refusal without a reading keeps the measured usage and adds no row', async () => {
+      const harness = await endedHarness();
+      const collect = recordingCollect(harness);
+      await collectBodyWith(harness, [DIFF_FINDINGS], undefined, { collectPort: collect.port });
+      collect.setCost(null);
+
+      await collectBodyWith(harness, [DIFF_FINDINGS], undefined, { collectPort: collect.port, skipIntent: true });
+
+      const stored = await harness.attemptRepo.findAttemptById('attempt-example-2');
+      expect(stored?.usage).toMatchObject({ source: 'opencode-db', costUsd: 0.02 });
+      expect(collect.logRows).toHaveLength(1);
+      expect(collect.ledgerRows).toHaveLength(1);
+    });
+
+    it('a collection that succeeds after a refusal keeps one row', async () => {
+      const harness = await endedHarness();
+      const collect = recordingCollect(harness);
+      await collectBodyWith(harness, [DIFF_FINDINGS], undefined, { collectPort: collect.port });
+
+      await collectBodyWith(
+        harness,
+        [{ outcome: 'committed', headCommit: 'd'.repeat(40) } as never],
+        undefined,
+        { collectPort: collect.port, skipIntent: true },
+      );
+
+      const stored = await harness.attemptRepo.findAttemptById('attempt-example-2');
+      expect(stored).toMatchObject({ state: 'collected', usage: { costUsd: 0.02 } });
+      expect(collect.logRows).toHaveLength(1);
+      expect(collect.ledgerRows).toHaveLength(1);
+    });
+
+    it('a refusal without a reading leaves the row to the later collection', async () => {
+      const harness = await endedHarness();
+      const collect = recordingCollect(harness);
+      collect.setCost(null);
+      await collectBodyWith(harness, [DIFF_FINDINGS], undefined, { collectPort: collect.port });
+      expect(collect.ledgerRows).toEqual([]);
+      collect.setCost(0.03);
+
+      await collectBodyWith(harness, [DIFF_FINDINGS], undefined, { collectPort: collect.port, skipIntent: true });
+
+      expect(collect.ledgerRows).toHaveLength(1);
+      expect(collect.ledgerRows[0]).toMatchObject({ costUsd: 0.03 });
+    });
+
+    it('a recording that throws changes neither the refusal nor the cleanup', async () => {
+      const harness = await endedHarness();
+      const run = await collectBodyWith(harness, [DIFF_FINDINGS], undefined, {
+        collectPort: {
+          collectAttemptArtifacts: async () => ({ outcome: 'refused', reason: 'unused' }),
+          recordEndedAttemptUsage: async () => {
+            throw new Error('recording failed');
+          },
+        },
+      });
+
+      expect(run.result).toMatchObject({ result: 'refused', reasonCode: 'edit-only-diff-findings' });
+      expect(run.cleanRequests).toHaveLength(1);
+    });
   });
 
   it('4. a cancel that does not land parks the run at dispatch without preserve/reset', async () => {
