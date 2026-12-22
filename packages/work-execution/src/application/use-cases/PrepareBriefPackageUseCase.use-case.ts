@@ -59,6 +59,8 @@ import type {
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { CommitSeatSelectionPort } from '../ports/in/CommitSeatSelectionPort.in-port.js';
 import type { AuthoredBriefResult, BriefAuthoringPort } from '../ports/out/BriefAuthoringPort.out-port.js';
+import { readBriefFixRounds } from '../../domain/brief-header.js';
+import type { LaneRunFixRoundLimit } from '../../domain/lane-run-records.js';
 import type { BriefKnowledgePort } from '../ports/out/BriefKnowledgePort.out-port.js';
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
 import { seatMatchesAssignment, seatPlanFamilyConflicts } from '../../domain/seat-selection.js';
@@ -896,6 +898,7 @@ type BuiltBriefPackage =
   | { readonly reason: string; readonly reasonClass?: 'acceptance-spec-shell' }
   | {
       readonly authored: Extract<AuthoredBriefResult, { readonly outcome: 'authored' }>;
+      readonly fixRoundLimit: LaneRunFixRoundLimit | undefined;
       readonly attemptId: string;
       readonly worktreePath: string;
       readonly manifestJson: string;
@@ -1041,6 +1044,11 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       authored = authoredResult;
     }
 
+    const fixRounds = readBriefFixRounds(authored.brief.proseMarkdown);
+    if (!fixRounds.ok) {
+      return { reason: fixRounds.reason };
+    }
+
     const attemptId = request.attemptId ?? deps.attemptId ?? `${request.workOrderId}-attempt-1`;
 
     const verified = await deps.artifactPort.verifyIgnoredPaths({
@@ -1144,6 +1152,7 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
 
     return {
       authored,
+      fixRoundLimit: fixRounds.limit,
       attemptId,
       worktreePath: placementCheck.worktreePath,
       manifestJson,
@@ -1341,6 +1350,7 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
         prosePath: placed.prosePath,
         manifestPath: placed.manifestPath,
         selectedKnowledgeVersions: built.selectedKnowledgeVersions,
+        ...(built.fixRoundLimit === undefined ? {} : { fixRoundLimit: built.fixRoundLimit }),
       },
     };
   }

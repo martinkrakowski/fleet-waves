@@ -816,6 +816,39 @@ describe('policy.conductor.ciFixRounds (CB41)', () => {
   });
 });
 
+describe('policy.conductor.reviewFixRounds', () => {
+  const resolved = (reviewFixRounds: unknown) =>
+    resolveConductorPolicy({ conductor: { enabled: true, reviewFixRounds } } as never);
+
+  it('defaults to 2 for each tier and keeps the default conductor revision', () => {
+    const base = resolveConductorPolicy({ conductor: { enabled: true } } as never);
+    expect(base.reviewFixRounds).toEqual({ tier1: 2, tier2: 2 });
+    expect(conductorRevision(resolved({ tier1: 2, tier2: 2 }))).toBe(conductorRevision(base));
+    expect(conductorRevision(resolved({ tier2: 1 }))).not.toBe(conductorRevision(base));
+  });
+
+  it('parses each tier on its own', () => {
+    const parsed = parseV2Fixture(withConductor({ enabled: true, reviewFixRounds: { tier2: 1 } }));
+    expect(resolveConductorPolicy(parsed.policy).reviewFixRounds).toEqual({ tier1: 2, tier2: 1 });
+  });
+
+  it('refuses a malformed block and resolves it to the default policy', () => {
+    const cases: readonly (readonly [unknown, string])[] = [
+      [{ tier1: 0 }, 'policy.conductor.reviewFixRounds.tier1: must be an integer 1..2'],
+      [{ tier2: 3 }, 'policy.conductor.reviewFixRounds.tier2: must be an integer 1..2'],
+      [{ tier2: '1' }, 'policy.conductor.reviewFixRounds.tier2: must be an integer 1..2'],
+      [1, 'policy.conductor.reviewFixRounds: must be an object'],
+    ];
+    for (const [reviewFixRounds, message] of cases) {
+      const result = parseInstallation(withConductor({ enabled: true, reviewFixRounds }));
+      expect(result.ok ? [] : result.errors).toEqual([message]);
+      expect(resolved(reviewFixRounds)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+    expect(parseInstallation(withConductor({ enabled: true, reviewFixRounds: { tier3: 1 } })).ok).toBe(false);
+    expect(resolved({ tier3: 1 })).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+});
+
 describe('policy.conductor escalation policy keys', () => {
   it('defaults escalationTriage off, escalationCostCapUsd null and autoLandClasses empty', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.escalationTriage).toBe('off');

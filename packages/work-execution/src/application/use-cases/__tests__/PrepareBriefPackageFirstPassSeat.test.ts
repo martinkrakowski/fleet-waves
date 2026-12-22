@@ -273,3 +273,31 @@ describe('PrepareBriefPackageUseCase firstPassSeat auto', () => {
     expect(placeFrozenBrief).not.toHaveBeenCalled();
   });
 });
+
+describe('PrepareBriefPackageUseCase Fix-rounds line', () => {
+  const prepare = async (proseMarkdown: string) => {
+    const placeFrozenBrief = vi.fn(async () => ({
+      outcome: 'placed' as const, prosePath: '.lane/brief.md', manifestPath: '.lane/brief-manifest.json',
+    }));
+    const useCase = new PrepareBriefPackageUseCase({
+      briefAuthoring: makeBriefAuthoring(),
+      artifactPort: makeArtifactPort(placeFrozenBrief),
+      commitSeatSelection: { commitSeatSelection: async () => committedSelected() },
+    });
+    return { result: await useCase.prepareBriefPackage(autoRequest({ proseMarkdown })), placeFrozenBrief };
+  };
+
+  it('answers the limit of the brief header, and none without the line', async () => {
+    expect((await prepare('Tier 2.\nFix-rounds: 1\n\n## Goal\n')).result).toMatchObject({ prepared: { fixRoundLimit: 1 } });
+    const { result } = await prepare('Tier 2.\n\n## Goal\n');
+    expect(result.outcome === 'prepared' && Object.hasOwn(result.prepared, 'fixRoundLimit')).toBe(false);
+  });
+
+  it('rejects an unreadable line before anything is placed', async () => {
+    const { result, placeFrozenBrief } = await prepare('Fix-rounds: 5\n\n## Goal\n');
+    expect(result).toEqual({
+      outcome: 'rejected', reason: "the brief header must hold at most one line 'Fix-rounds: 1' or 'Fix-rounds: 2'",
+    });
+    expect(placeFrozenBrief).not.toHaveBeenCalled();
+  });
+});

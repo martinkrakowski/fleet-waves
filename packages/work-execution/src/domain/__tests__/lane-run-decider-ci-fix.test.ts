@@ -10,12 +10,13 @@ const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-12-16T12:00:00.000Z';
 const HEAD = '0123456789ab';
 
-function record(round: number): LaneRunRecord {
+function record(round: number, fixRoundLimit?: 1 | 2): LaneRunRecord {
   const result = LaneRun.create({
     version: 1, runId: RUN_ID, workOrderId: 'wo-example-1', tier: 2, seatPlanRef: 'a'.repeat(64),
     cursors: { 'first-pass': 0, fix: null, review: null }, round,
     attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'].slice(0, round + 1),
     prNumber: 7, parked: null, parkCount: 0, lease: null, revision: 3, runPolicyRevision: 'policy-example-1',
+    ...(fixRoundLimit === undefined ? {} : { fixRoundLimit }),
   });
   if (!result.success) throw new Error('fixture must be valid');
   return result.value.toRecord();
@@ -75,5 +76,36 @@ describe('CB41 CI-fix round in the decider', () => {
     expect(nextLaneRunAction(record(2), facts({ state: 'fixing' }), NOW)).toMatchObject({
       kind: 'park', reason: 'blocker-after-round-2',
     });
+  });
+});
+
+describe('a run started with one fix round', () => {
+  const atRound = (round: number) => attemptFact({ round });
+
+  it('takes its first fix round, then parks where a default run would take a second', () => {
+    const failed = (round: number) => facts({ state: 'gating', gate: 'failed', attempt: atRound(round) });
+    expect(nextLaneRunAction(record(0, 1), failed(0), NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+    expect(nextLaneRunAction(record(1, 1), failed(1), NOW)).toMatchObject({ kind: 'park', reason: 'blocker-after-round-2' });
+    expect(nextLaneRunAction(record(1), failed(1), NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+    expect(nextLaneRunAction(record(1, 2), failed(1), NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+  });
+
+  it('places no second fix round from fixing', () => {
+    const fixing = facts({ state: 'fixing', attempt: atRound(1) });
+    expect(nextLaneRunAction(record(1, 1), fixing, NOW)).toMatchObject({ kind: 'park', reason: 'blocker-after-round-2' });
+    expect(nextLaneRunAction(record(1), fixing, NOW)).toMatchObject({ kind: 'act', step: 'prepare', round: 2 });
+  });
+
+  it('replaces a seat within the one fix round: a raised round that never ran is not over the limit', () => {
+    const replaced = facts({ state: 'fixing', attempt: attemptFact({ round: 1, phase: 'cancelled', dispatchResult: 'not-started', collection: null }) });
+    expect(nextLaneRunAction(record(1, 1), replaced, NOW)).toMatchObject({ kind: 'act', step: 'prepare', round: 1 });
+  });
+
+  it('keeps the separate CI-fix round after the one review round', () => {
+    const ciFailed = facts({ attempt: atRound(1) });
+    expect(nextLaneRunAction(record(1, 1), ciFailed, NOW)).toMatchObject({ kind: 'park', reason: 'ci-failed-no-rounds' });
+    expect(nextLaneRunAction(record(1, 1), { ...ciFailed, ciFixAvailable: true }, NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 1 });
+    const ciFix = facts({ state: 'fixing', ciFixRound: true, attempt: atRound(1) });
+    expect(nextLaneRunAction(record(1, 1), ciFix, NOW)).toMatchObject({ kind: 'act', step: 'prepare', round: 2 });
   });
 });
