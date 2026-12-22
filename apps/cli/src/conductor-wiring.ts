@@ -57,6 +57,7 @@ import {
 
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
 
+import { baseBranchCiQuestion } from './base-branch-ci.js';
 import { createDryRunFakes } from './conductor-dry-run.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
@@ -613,9 +614,11 @@ export function buildLiveConductorDriver(
     // R7b2b: the park escalation seat and the primary reviewer model; absent policy key passes neither.
     ...escalationWiringOf(runtime.installation),
   });
+  const baseBranchCi = baseBranchCiQuestion(runtime.installation, execution.forgeRead);
   const start = new StartLaneRunUseCase({
     workOrderRepo: execution.workOrderRepository,
     profileRead: conductor.profileRead,
+    ...(baseBranchCi === undefined ? {} : { baseBranchCi }),
     // A start during a credit block would only hold a slot: it is refused as under a halt.
     halt: { read: () => conductor.halt.readForStart(new Date().toISOString()) },
     capacity: admission,

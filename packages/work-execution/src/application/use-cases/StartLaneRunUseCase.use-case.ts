@@ -70,6 +70,7 @@ import type {
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type { CommitSeatSelectionPort } from '../ports/in/CommitSeatSelectionPort.in-port.js';
 import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../ports/in/PrepareBriefPackagePort.in-port.js';
+import type { BaseCiState } from '../../domain/base-branch-ci.js';
 import { applyCiGateParity, isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import type { LaneRunFirstReservationResult } from '../ports/out/LaneRunStartCapacityPort.out-port.js';
 import type { ProjectHostScope } from '../../domain/project-host-scope.js';
@@ -135,6 +136,11 @@ export interface StartLaneRunDependencies {
    * reserve; an unreadable catalogue refuses. Absent, or an installation with no catalogue: not checked.
    */
   readonly seatCatalog?: Pick<SeatCatalogPort, 'readSeatCatalog'>;
+  /**
+   * The state of the required checks on a base branch's head (`policy.dispatch.holdOnRedBase`): `red` holds a new
+   * start as `no-capacity`. Absent: no start is held.
+   */
+  readonly baseBranchCi?: (request: { readonly repository: string; readonly baseBranch: string }) => Promise<BaseCiState>;
   /**
    * First-pass seat rotation (installation `policy.seats.rotate` names `first-pass`).
    * Absent, or `enabled` false: every start takes seat 0, as before. When enabled, a Tier 1
@@ -683,6 +689,9 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     const start = validated.value;
     // The request with the plan step 0 settled on: every later step reads this one.
     const request = start.request;
+    if (await this.heldByRedBase(request, start)) {
+      return { outcome: 'no-capacity', reason: 'base-red' };
+    }
 
     // The first-pass seat and the brief it freezes, still before any write.
     const seat = await this.resolveFirstPassSeat(request, start);
@@ -1091,6 +1100,22 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
    * Step 1 of a start: the held reservation is reused, a drained host's is
    * released and reserved afresh; the reserved host is recorded for the attempt.
    */
+  /**
+   * Whether the base branch's red checks hold this start. Asked before anything is taken, and only for a start that
+   * has nothing yet: one with a saved attempt or a held reservation goes on. Any answer but `red` lets the start go on.
+   */
+  private async heldByRedBase(request: StartLaneRunRequest, start: ValidatedStart): Promise<boolean> {
+    const baseBranchCi = this.deps?.baseBranchCi;
+    if (baseBranchCi === undefined || start.attempt !== null || (await this.heldReservationFor(request.attemptId)) !== null) {
+      return false;
+    }
+    try {
+      return (await baseBranchCi({ repository: start.profile.repository, baseBranch: start.baseBranch })) === 'red';
+    } catch {
+      return false;
+    }
+  }
+
   private async acquireOrReuseReservation(
     request: StartLaneRunRequest,
     seatTool: 'opencode' | 'agy',
