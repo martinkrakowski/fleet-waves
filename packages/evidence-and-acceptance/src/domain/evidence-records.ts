@@ -78,8 +78,9 @@ export type ReviewFinishReason = (typeof REVIEW_FINISH_REASONS)[number];
 /**
  * REVCAPTURE-1: why a review answer was unusable, as numbers, booleans and
  * allow-listed tokens only. It never holds response text, a prompt, a path, a
- * finding text or any model-produced string. The seat and attempt are already
- * on the receipt (`reviewerModel`, `attemptId`) and are not repeated.
+ * finding text or any model-produced string. The seat and the round are not
+ * repeated: the receipt's `requestId` is the id of the journaled review
+ * request, whose key carries the run, the round and the seat position.
  */
 export interface ReviewDiagnostics {
   readonly responseChars: number;
@@ -133,7 +134,7 @@ export function readReviewDiagnostics(raw: unknown): ReviewDiagnostics | null {
   ) {
     return null;
   }
-  return {
+  return Object.freeze({
     responseChars: record.responseChars,
     jsonParsed: record.jsonParsed,
     verdictToken: record.verdictToken,
@@ -142,7 +143,7 @@ export function readReviewDiagnostics(raw: unknown): ReviewDiagnostics | null {
     finishReason: record.finishReason,
     truncated: record.truncated,
     inputChars: record.inputChars,
-  };
+  });
 }
 
 /** The transport that produced a review; absent on receipts recorded before APIRV1a. */

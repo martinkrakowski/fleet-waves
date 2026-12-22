@@ -161,6 +161,8 @@ export interface ApiReviewGenerateResult {
    * allow-listed token; any other value is recorded as `other`.
    */
   readonly finishReason?: unknown;
+  /** The length of an answer that yielded no object (`noObject`); a number, never the text. */
+  readonly noObjectChars?: number;
   /**
    * The call declared no tools and ran no process, so nothing could have
    * written. Only the caller that MADE the call can say this, which is why it
@@ -935,15 +937,27 @@ function decodeProviderAnswer(answer: ApiReviewGenerateResult, schemaEnforcement
   return decodeApiVerdict(answer.object);
 }
 
-/** Upper bound on the characters measured from one answer; the count is a number, never the text. */
-const MAX_DIAGNOSTIC_CHARS = 100_000_000;
+/** Upper bound on the characters measured from one answer; a longer one is recorded as this many. */
+export const MAX_DIAGNOSTIC_CHARS = 1_000_000;
 
+function boundedCount(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? Math.min(value, MAX_DIAGNOSTIC_CHARS) : 0;
+}
+
+/** The serialised length of the answer. The walk stops at the bound, so a large answer is never copied whole. */
 function measureResponseChars(object: unknown): number {
+  let seen = 0;
   try {
-    const text = JSON.stringify(object);
-    return typeof text === 'string' ? Math.min(text.length, MAX_DIAGNOSTIC_CHARS) : 0;
+    const text = JSON.stringify(object, (key: string, value: unknown): unknown => {
+      seen += key.length + (typeof value === 'string' ? value.length : 1);
+      if (seen > MAX_DIAGNOSTIC_CHARS) {
+        throw new RangeError('answer over the measured bound');
+      }
+      return value;
+    });
+    return boundedCount(text?.length);
   } catch {
-    return 0;
+    return seen > MAX_DIAGNOSTIC_CHARS ? MAX_DIAGNOSTIC_CHARS : 0;
   }
 }
 
@@ -970,7 +984,7 @@ function declaredFindingsOf(object: unknown): number | null {
     if (read.kind !== 'value' || !Array.isArray(read.value)) {
       return null;
     }
-    return Math.min(read.value.length, MAX_DIAGNOSTIC_CHARS);
+    return boundedCount(read.value.length);
   } catch {
     return null;
   }
@@ -996,7 +1010,7 @@ export function diagnoseApiAnswer(
   const object: unknown = noObject ? undefined : answer.object;
   const finishReason = finishReasonOf(answer.finishReason);
   return {
-    responseChars: noObject ? 0 : measureResponseChars(object),
+    responseChars: noObject ? boundedCount(answer.noObjectChars) : measureResponseChars(object),
     jsonParsed: !noObject && object !== null && typeof object === 'object',
     verdictToken: verdictTokenOf(object),
     findingsDeclared: declaredFindingsOf(object),

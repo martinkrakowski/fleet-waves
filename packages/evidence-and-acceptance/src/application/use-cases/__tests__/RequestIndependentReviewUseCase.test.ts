@@ -572,6 +572,11 @@ describe('unknown cause codes on receipts and the chain-name guard (RV2, CO9 #77
     };
   }
 
+  const DIAGNOSTICS = {
+    responseChars: 10, jsonParsed: true, verdictToken: 'FAIL', findingsDeclared: 0, findingsParsed: 0,
+    finishReason: 'stop', truncated: false, inputChars: 99,
+  } as const;
+
   function unknownReviewer(unknownReason: string): StubReviewer {
     const reviewer = new StubReviewer();
     const delegate = reviewer.runIndependentReview.bind(reviewer);
@@ -586,6 +591,7 @@ describe('unknown cause codes on receipts and the chain-name guard (RV2, CO9 #77
         rawOutput: 'the reviewer could not decide',
         completedAtIso: '2026-11-06T00:00:00.000Z',
         unknownReason: unknownReason as never,
+        diagnostics: DIAGNOSTICS,
       };
     };
     return reviewer;
@@ -608,6 +614,7 @@ describe('unknown cause codes on receipts and the chain-name guard (RV2, CO9 #77
 
       const stored = await repo.findAssessmentById('asm-1');
       expect(stored?.reviewReceipts[0]?.unknownReason).toBe(unknownReason);
+      expect(stored?.reviewReceipts[0]?.diagnostics).toEqual(DIAGNOSTICS);
 
       // Replaying the same requestId returns the stored receipt, unknownReason
       // included, without running a second review.

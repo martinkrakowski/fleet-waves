@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { diagnoseApiAnswer, decodeApiVerdict } from '../ApiReviewTransport.adapter.js';
+import { MAX_DIAGNOSTIC_CHARS, diagnoseApiAnswer, decodeApiVerdict } from '../ApiReviewTransport.adapter.js';
 import type { ApiReviewGenerateResult } from '../ApiReviewTransport.adapter.js';
 import { readReviewDiagnostics } from '../../../domain/evidence-records.js';
 
@@ -26,6 +26,21 @@ describe('diagnoseApiAnswer (REVCAPTURE-1)', () => {
   it('an unparsable answer', () => {
     const d = diagnose({ object: undefined, noObject: true });
     expect(d).toMatchObject({ responseChars: 0, jsonParsed: false, verdictToken: 'NONE', findingsDeclared: null });
+  });
+
+  it('tells an empty answer from an unreadable one by its length', () => {
+    expect(diagnose({ object: undefined, noObject: true, noObjectChars: 0 }).responseChars).toBe(0);
+    expect(diagnose({ object: undefined, noObject: true, noObjectChars: 689 }).responseChars).toBe(689);
+  });
+
+  it('stops measuring an answer at the bound and never reads past it', () => {
+    let reads = 0;
+    const tail = { toJSON: () => { reads += 1; return 'read'; } };
+    const d = diagnose({ object: { result: 'fail', findings: [], big: 'x'.repeat(MAX_DIAGNOSTIC_CHARS + 1), tail } });
+    expect(d.responseChars).toBe(MAX_DIAGNOSTIC_CHARS);
+    expect(reads).toBe(0);
+    const escaped = { result: 'fail', findings: [], big: '"'.repeat(MAX_DIAGNOSTIC_CHARS - 100) };
+    expect(diagnose({ object: escaped }).responseChars).toBe(MAX_DIAGNOSTIC_CHARS);
   });
 
   it('a missing verdict token', () => {
