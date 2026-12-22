@@ -36,7 +36,7 @@ function launcher(config: LaneLauncherConfig, timeoutMs?: number) {
   return createLaneLauncher({ allowedModels: new Set(config.allowedModels), ports: createLaneStartPorts({ config, stateDir, ...(timeoutMs === undefined ? {} : { timeoutMs }) }) });
 }
 const request = (jobId = 'attempt-1.p1') => ({
-  repository: 'org/repo', worktree, briefRef: '.lane/brief.md', attemptId: 'attempt-1', jobId, leaseId: `${jobId}.l1`, epoch: 1,
+  repository: 'org/repo', worktree, requestedWorktree: worktree, briefRef: '.lane/brief.md', attemptId: 'attempt-1', jobId, leaseId: `${jobId}.l1`, epoch: 1,
   seat: { model: 'provider/model-1' }, timeoutSeconds: 600, baseCommit: 'a'.repeat(40),
 });
 
@@ -104,7 +104,8 @@ describe('the laneLauncher config', () => {
     const bad: readonly unknown[] = [
       null, [], {}, { ...config, extra: 1 }, { ...config, runnerScript: 'runner' }, { ...config, runnerScript: `${dir}/x/../runner` },
       { ...config, runnerScript: inWorktree }, { ...config, runnerScript: path.join(dir, 'link') }, { ...config, runnerScriptSha256: 'A'.repeat(64) },
-      { ...config, remotePort: 0 }, { ...config, remotePort: '4166' }, { ...config, authFile: 'auth' }, { ...config, allowedModels: [] }, { ...config, allowedModels: [1] },
+      { ...config, remotePort: 0 }, { ...config, remotePort: '4166' }, { ...config, authFile: 'auth' }, { ...config, authFile: path.join(worktree, 'auth') },
+      { ...config, authFile: path.join(dir, 'link') }, { ...config, allowedModels: [] }, { ...config, allowedModels: [1] },
     ];
     for (const value of bad) await expect(load(value), JSON.stringify(value)).resolves.toEqual({ ok: false, reason: 'malformed' });
   });
