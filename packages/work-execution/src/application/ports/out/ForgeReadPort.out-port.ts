@@ -371,7 +371,7 @@ export type ListMergedPullRequestsSinceResult =
 
 export interface ForgeReadPort {
   /**
-   * Read one pull request's changed file paths (at most
+   * Read one pull request's changed file paths (fewer than
    * `MAX_PULL_REQUEST_CHANGED_FILES`, every path screened); mutates nothing.
    * Anything that cannot be read in full is `unknown`, never an empty list.
    */

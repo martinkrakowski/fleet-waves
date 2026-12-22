@@ -460,6 +460,8 @@ export interface ConductorReaperPolicy {
 /** How the conductor handles Tier 2 `premerge` status once an independent pre-merge review passes (CO21). */
 export type ConductorPremergeMode = 'human-gate' | 'auto-attest';
 
+export type ConductorSlowSuites = 'local' | 'ci';
+
 /** The configured orchestrator-tick mode. Act is additionally gated by `actEnabled`. */
 export type ConductorOrchestratorTickMode = 'off' | 'shadow' | 'act';
 
@@ -535,6 +537,11 @@ export interface ConductorPolicy {
    * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
    */
   readonly ciFixRounds?: number;
+  /**
+   * Where a conducted run's slow test suites run: `local` (default) on the lane host before its pull request is
+   * opened, `ci` in the pull request's `gate`, opened as soon as the reviews and the fast gate pass.
+   */
+  readonly slowSuites?: ConductorSlowSuites;
   /** Fix rounds a run may take after a failed gate, review or CI, by tier; a line in the brief overrides it for one work order. */
   readonly reviewFixRounds?: ConductorReviewFixRoundsPolicy;
   /** After this many seat-unavailable parks (review or second review) a run escalates instead of re-parking quietly; 1..20, default 3. */
@@ -694,6 +701,8 @@ export interface ResolvedConductorPolicy {
   readonly autoLandClasses: readonly ('tier-1' | 'tier-2')[];
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
+  /** Where the slow test suites run (default `local`). */
+  readonly slowSuites: ConductorSlowSuites;
   /** Fix rounds by tier (1..2 each, default 2). */
   readonly reviewFixRounds: ResolvedConductorReviewFixRoundsPolicy;
   /** The seat-unavailable park cap (1..20, default 3). */
@@ -1064,6 +1073,13 @@ export interface PolicySection {
   readonly fanOut?: FanOutPolicy;
   /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
   readonly unitSize?: UnitSizePolicy;
+  readonly dispatch?: DispatchPolicy;
+}
+
+/** The optional `policy.dispatch` block as written. */
+export interface DispatchPolicy {
+  /** No new lane starts while a required check of its base branch is red. Absent means off. */
+  readonly holdOnRedBase?: boolean;
 }
 
 /** One tier's work unit size budget as written. */

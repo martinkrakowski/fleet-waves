@@ -1946,6 +1946,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     escalationCostCapUsd: DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD,
     autoLandClasses: freshDefaultConductorAutoLandClasses(),
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
+    slowSuites: 'local',
     reviewFixRounds: freshDefaultConductorReviewFixRounds(),
     maxSeatParks: DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
@@ -2018,6 +2019,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   }
   const premergeMode = readResolvedConductorPremergeMode(block);
   if (premergeMode === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const slowSuites = Object.hasOwn(block, 'slowSuites') ? readOwnDataProperty(block, 'slowSuites') : 'local';
+  if (slowSuites !== 'local' && slowSuites !== 'ci') {
     return freshDefaultConductorPolicy();
   }
   const escalationTriageRead = ownDataReadSafe(block, 'escalationTriage');
@@ -2196,6 +2201,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     escalationCostCapUsd,
     autoLandClasses,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
+    slowSuites,
     reviewFixRounds,
     maxSeatParks: maxSeatParks ?? DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: waitAttentionHours ?? DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,

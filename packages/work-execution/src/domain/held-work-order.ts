@@ -16,7 +16,8 @@ import { isCanonicalIso } from './lane-activity-records.js';
 import { isSharedAppendPath } from './lane-run-packages.js';
 import { validateWorktreeRelativePath } from './worktree-path.js';
 
-export const MAX_PULL_REQUEST_CHANGED_FILES = 100;
+/** The most files the forge lists for one pull request; a list this long may be cut short, so it is unknown. */
+export const MAX_PULL_REQUEST_CHANGED_FILES = 3000;
 export const MAX_REPO_REL_PATH_LENGTH = 512;
 export const MAX_OWNED_PATHS = 256;
 export const MAX_PREREQUISITE_WORK_ORDER_IDS = 128;

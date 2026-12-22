@@ -2,9 +2,9 @@
 import { parseLaneRunFixRoundLimit } from './lane-run-records.js';
 import type { LaneRunFixRoundLimit } from './lane-run-records.js';
 
-/** The brief's lines before the first `## ` heading. */
+/** The brief's lines before the first `## ` heading; a line ends at LF, CRLF or a bare CR. */
 export function briefHeaderLines(proseMarkdown: string): readonly string[] {
-  const lines = proseMarkdown.split(/\r?\n/u);
+  const lines = proseMarkdown.split(/\r\n|\r|\n/u);
   const heading = lines.findIndex((line) => line.startsWith('## '));
   return heading === -1 ? lines : lines.slice(0, heading);
 }
