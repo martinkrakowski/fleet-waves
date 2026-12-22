@@ -16,7 +16,8 @@ driver's own exporter out; without it nothing changes.
 `fleet-v2 telemetry export --backlog 500` resends the oldest spans that are still `pending`, at most 500 of them. It reads
 its work list from the disposition store, so it survives restarts; it skips final spans and never reopens a rejected one.
 A pending span that no record yields any more can never be sent and is recorded as `expired`, which `telemetry status`
-counts. At 500 spans every 5 minutes, 39,500 spans take about 80 runs, 7 to 8 hours (0.3 days), so nothing needs to expire by age.
+counts. A trace that sampling or the dry-run policy leaves out now stays `pending`. Nothing expires while the run or the
+attempt store is empty, and the command refuses (`read-error`) when none of the chosen traces yields a span. At 500 spans every 5 minutes, 39,500 spans take about 80 runs, 7 to 8 hours (0.3 days), so nothing needs to expire by age.
 
 `expired` is a new value in `telemetry-dispositions.json`. A release from before it reads the file as unreadable, sets it
 aside and starts an empty one, so start the backlog only once a rollback past this release is no longer planned.
@@ -24,7 +25,7 @@ aside and starts an empty one, so start the backlog only once a rollback past th
 ## The check
 
 INV19 of `fleet-v2 sentinel invariants` fails (`state=failing`) when spans are pending and none was exported for 60 minutes.
-`state=not-configured`, `state=nothing-to-send` and `state=sending` are `ok`. It reads the installation file and the
+`state=not-configured`, `state=nothing-to-send` and `state=sending` are `ok`; a last export in the future is `unknown`. It reads the installation file and the
 disposition store, and needs no setting.
 
 ## Switch on

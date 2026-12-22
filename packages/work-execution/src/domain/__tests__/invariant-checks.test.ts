@@ -1793,6 +1793,12 @@ describe("INV19 run telemetry export", () => {
     expect(inv19(probe)).toMatchObject({ verdict, evidence });
   });
 
+  it("is unknown for a last export in the future, past the minute a running pass may be behind", () => {
+    const probe = (minutesAgo: number) => ({ configured: true, pending: 1, lastExportAtIso: at(minutesAgo) });
+    expect(inv19(probe(-1)).verdict).toBe("ok");
+    expect(inv19(probe(-2))).toMatchObject({ verdict: "unknown", evidence: ["refusal:future-export-timestamp"] });
+  });
+
   it("honours the threshold and refuses one out of range", () => {
     const probe = { configured: true, pending: 1, lastExportAtIso: at(60) };
     expect(inv19(probe, { telemetryStallMinutes: 61 }).verdict).toBe("ok");

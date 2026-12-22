@@ -849,11 +849,14 @@ function inv17(p: unknown): Outcome {
   return { verdict: "ok", evidence: [`branch=${baseBranch}`, head, `state=${state}`] };
 }
 
+/** An export may start while a pass is reading, so a last export this far ahead of the pass's clock is no clock error. */
+const TELEMETRY_CLOCK_SLACK_MS = 60_000;
 const TELEMETRY_EXPORT_KEYS: readonly string[] = ["configured", "pending", "lastExportAtIso"];
 
 /**
  * INV19: spans wait and none was exported for the configured minutes. An installation without telemetry and an
- * empty backlog are both `ok`, each under its own `state=` code, so neither reads as a working export.
+ * empty backlog are both `ok`, each under its own `state=` code, so neither reads as a working export. A last
+ * export in the future says nothing about its age and is `unknown`.
  */
 function inv19(p: unknown, t: Thresholds, nowMs: number): Outcome {
   if (!isRec(p) || Object.keys(p).some((key) => !TELEMETRY_EXPORT_KEYS.includes(key))) return MALFORMED;
@@ -866,6 +869,7 @@ function inv19(p: unknown, t: Thresholds, nowMs: number): Outcome {
   if (!configured) return { verdict: "ok", evidence: ["state=not-configured"] };
   if (pending === 0) return { verdict: "ok", evidence: ["state=nothing-to-send"] };
   const ageMs = last === null ? Infinity : nowMs - Date.parse(last);
+  if (ageMs < -TELEMETRY_CLOCK_SLACK_MS) return { verdict: "unknown", evidence: ["refusal:future-export-timestamp"] };
   const failing = ageMs >= t.telemetryStallMinutes * 60_000;
   return {
     verdict: failing ? "fail" : "ok",

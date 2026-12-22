@@ -126,6 +126,7 @@ export class TelemetryDispositionAdapter implements TelemetryDispositionPort {
    * a drain. A dead sender's file is taken over by the next one.
    */
   async exclusiveSender<T>(send: () => Promise<T>): Promise<TelemetrySenderRun<T>> {
+    assertStoreWritable(this.options.readOnly === true, 'TelemetryDispositionAdapter');
     const target = this.statePath;
     if (target === null) {
       if (this.inMemorySending) {

@@ -463,6 +463,13 @@ interface BacklogChoice {
   readonly targets: readonly RunTelemetryMarkTarget[];
   readonly traceIds: readonly string[];
   readonly orphanTraceIds: readonly string[];
+  /** False when the run or the attempt store holds nothing: what no record yields is then no proof that it is gone. */
+  readonly mayExpire: boolean;
+}
+
+/** Sampling keeps or drops whole traces, deterministically (plan §3.9). */
+function isTraceSampled(traceId: string, sampleRatio: number): boolean {
+  return parseInt(traceId.slice(0, 8), 16) / 0x1_0000_0000 < sampleRatio;
 }
 
 /** The union of the attempt ids of the given runs (plan §3.8). */
@@ -555,7 +562,9 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
    * every span the records still yield became final, whatever was pending in
    * those traces before and after cannot be sent any more: it is written
    * `expired`, as are pending spans of traces no record yields. A failing
-   * send expires nothing.
+   * send expires nothing, and neither do a trace the policy leaves out now,
+   * an empty run or attempt store, or chosen traces that yield no span at all
+   * (a journal that is gone), which refuse the export.
    */
   private async exportBacklog(
     deps: ExportRunTelemetryDependencies,
@@ -565,7 +574,7 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
     fingerprint: string,
   ): Promise<ExportRunTelemetryResult> {
     const pendingBefore = pendingSpansByTrace(record);
-    const choice = await this.chooseBacklog(deps, pendingBefore, maxSpans);
+    const choice = await this.chooseBacklog(deps, parsed.policy, pendingBefore, maxSpans);
     if (choice === null) {
       return refused('read-error', zeroCounts());
     }
@@ -579,9 +588,12 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
     if (parsed.mode === 'dry-run' || result.outcome === 'refused' || result.outcome === 'dry-run') {
       return result;
     }
+    if (choice.targets.length > 0 && result.counts.spansMapped === 0) {
+      return refused('read-error', result.counts);
+    }
     const errorKind = result.outcome === 'exported' ? result.errorKind : null;
     const allFinal = errorKind === null && result.counts.pending + result.counts.refusedByStore === 0;
-    const candidates = [...(allFinal ? choice.traceIds : []), ...choice.orphanTraceIds];
+    const candidates = choice.mayExpire ? [...(allFinal ? choice.traceIds : []), ...choice.orphanTraceIds] : [];
     const updates: TelemetryDispositionUpdate[] = [];
     let remaining = 0;
     const after = await tryPort(() => deps.dispositions.read());
@@ -593,7 +605,7 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
       remaining += spanIds.length;
     }
     for (const traceId of candidates) {
-      // Only a span that was pending before this export: another exporter may have added a new one since.
+      // Only a span that was pending before this export, whatever was written since.
       const before = new Set(pendingBefore.get(traceId));
       for (const spanId of pendingAfter.get(traceId) ?? []) {
         if (before.has(spanId) && updates.length < TELEMETRY_BACKLOG_MAX_SPANS) {
@@ -614,25 +626,33 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
   /**
    * The backlog's targets, oldest first: runs by their id (a ULID, so by
    * start time), then hand-run attempts by creation time, until the next
-   * trace would pass `maxSpans` pending spans. Null when a store cannot be
-   * read or holds no run at all: an empty run store must never make the whole
-   * backlog look like traces nothing yields.
+   * trace would pass `maxSpans` pending spans. A trace the dry-run policy or
+   * the sampling leaves out is passed over and stays pending: a policy can
+   * change back. Null when a store cannot be read, or when nothing can be
+   * chosen while the run or the attempt store is empty.
    */
   private async chooseBacklog(
     deps: ExportRunTelemetryDependencies,
+    policy: ExportRunTelemetryPolicy,
     pending: ReadonlyMap<string, readonly string[]>,
     maxSpans: number,
   ): Promise<BacklogChoice | null> {
     const runsRead = await tryPort(() => deps.runRepo.list());
     const attemptsRead = await tryPort(() => deps.attemptRepo.listAllAttempts());
-    if (!runsRead.ok || !attemptsRead.ok || runsRead.value.length === 0) {
+    if (!runsRead.ok || !attemptsRead.ok) {
       return null;
     }
+    const mayExpire = runsRead.value.length > 0 && attemptsRead.value.length > 0;
+    const dryRunKindOf = deps.dryRunKindOf ?? (() => null);
     const conductedIds = conductedIdsOf(runsRead.value);
-    const sources: { target: RunTelemetryMarkTarget; root: TelemetryTraceRoot | null }[] = [
+    const sources: { target: RunTelemetryMarkTarget; root: TelemetryTraceRoot | null; leftOut?: boolean }[] = [
       ...[...runsRead.value]
         .sort((a, b) => (a.runId < b.runId ? -1 : 1))
-        .map(({ runId }) => ({ target: { kind: 'run' as const, runId }, root: runTraceRoot(runId) })),
+        .map((run) => ({
+          target: { kind: 'run' as const, runId: run.runId },
+          root: runTraceRoot(run.runId),
+          leftOut: !policy.includeDryRun && dryRunKindOf(run) !== null,
+        })),
       ...attemptsRead.value
         .filter((attempt) => !conductedIds.has(attempt.id))
         .sort((a, b) => Date.parse(a.createdAtIso) - Date.parse(b.createdAtIso))
@@ -646,13 +666,16 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
     const traceIds: string[] = [];
     let spans = 0;
     let full = false;
-    for (const { target, root } of sources) {
+    for (const { target, root, leftOut } of sources) {
       const traceId = root === null ? null : telemetryTraceId(deps.hmac, root);
       const count = traceId === null ? 0 : (pending.get(traceId)?.length ?? 0);
       if (traceId === null || count === 0) {
         continue;
       }
       orphans.delete(traceId);
+      if (leftOut === true || !isTraceSampled(traceId, policy.sampleRatio)) {
+        continue;
+      }
       full ||= targets.length > 0 && spans + count > maxSpans;
       if (!full) {
         targets.push(target);
@@ -660,7 +683,10 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
         spans += count;
       }
     }
-    return { targets, traceIds, orphanTraceIds: [...orphans] };
+    if (targets.length === 0 && orphans.size > 0 && !mayExpire) {
+      return null;
+    }
+    return { targets, traceIds, orphanTraceIds: [...orphans], mayExpire };
   }
 
   /**
@@ -803,8 +829,7 @@ export class ExportRunTelemetryUseCase implements ExportRunTelemetryPort {
     const traceKept = new Map<string, boolean>();
     for (const span of mapped) {
       if (!traceKept.has(span.traceId)) {
-        const head = parseInt(span.traceId.slice(0, 8), 16) / 0x1_0000_0000;
-        traceKept.set(span.traceId, head < parsed.policy.sampleRatio);
+        traceKept.set(span.traceId, isTraceSampled(span.traceId, parsed.policy.sampleRatio));
       }
     }
     const sampled: TelemetrySpan[] = [];
