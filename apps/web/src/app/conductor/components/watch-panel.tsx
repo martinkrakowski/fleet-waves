@@ -89,7 +89,7 @@ export function WatchPanel({
   configured: boolean;
   onClose?: () => void;
 }) {
-  const [state, setState] = useState<WatchPanelState>(() =>
+  const [current, setState] = useState<WatchPanelState>(() =>
     initialWatchState(runId),
   );
   const controllerRef = useRef<WatchController | null>(null);
@@ -98,7 +98,12 @@ export function WatchPanel({
     const controller = createWatchController({
       runId,
       configured,
-      onState: setState,
+      onState: (next) => {
+        // An answer for another run is never shown under this run's id.
+        if (next.runId === runId) {
+          setState(next);
+        }
+      },
     });
     controllerRef.current = controller;
     controller.start();
@@ -107,6 +112,13 @@ export function WatchPanel({
       controller.stop();
     };
   }, [runId, configured]);
+
+  // The effect that switches the controller runs after render, so a render
+  // with a new runId still holds the previous run's state for one pass.
+  // Never show those lines under the new run's id: until the new controller
+  // publishes, render the empty initial state of this run.
+  const state =
+    current.runId === runId ? current : initialWatchState(runId);
 
   const plainText = formatPlainWatchText(state.lines);
 

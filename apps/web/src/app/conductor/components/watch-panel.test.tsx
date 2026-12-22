@@ -126,4 +126,11 @@ describe("WatchPanel source contracts", () => {
       /\(state\.status === "streaming" \|\| state\.status === "eof"\) &&\s*state\.lines\.length > 0/,
     );
   });
+
+  it("the panel source never renders a previous run's state under a new run id", () => {
+    // Between a runId change and the effect publishing the new controller's
+    // state, the render pass must fall back to the new run's empty state.
+    expect(panel).toContain("current.runId === runId ? current : initialWatchState(runId)");
+    expect(panel).toContain("if (next.runId === runId)");
+  });
 });
