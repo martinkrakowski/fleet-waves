@@ -478,6 +478,49 @@ describe('AuthorBriefUseCase', () => {
     });
   });
 
+  it('reads a built fact-pack prompt once and uses the validated value', async () => {
+    let promptReads = 0;
+    const h = harness({
+      pack: {
+        outcome: 'built',
+        get prompt() {
+          promptReads += 1;
+          return promptReads === 1 ? 'VALID-PROMPT' : 'CHANGED-PROMPT';
+        },
+        factCount: 1,
+      },
+    });
+    expect(await author(h, validRequest())).toEqual({
+      outcome: 'authored', attemptId: 'attempt-1', briefDigest: 'digest-1',
+      sessionKey: `brief-author/wo-1/lane-1@${COMMIT.slice(0, 12)}`,
+    });
+    expect(promptReads).toBe(1);
+    expect(h.sessionCalls[0]?.prompt).toBe('VALID-PROMPT');
+  });
+
+  it('does not reject when a built fact-pack prompt would throw on a second read', async () => {
+    let promptReads = 0;
+    const h = harness({
+      pack: {
+        outcome: 'built',
+        get prompt() {
+          promptReads += 1;
+          if (promptReads === 1) {
+            return 'VALID-PROMPT';
+          }
+          throw new Error('second prompt read');
+        },
+        factCount: 1,
+      },
+    });
+    expect(await author(h, validRequest())).toEqual({
+      outcome: 'authored', attemptId: 'attempt-1', briefDigest: 'digest-1',
+      sessionKey: `brief-author/wo-1/lane-1@${COMMIT.slice(0, 12)}`,
+    });
+    expect(promptReads).toBe(1);
+    expect(h.sessionCalls[0]?.prompt).toBe('VALID-PROMPT');
+  });
+
   it('returns unknown with session-outcome-unknown when the prepare result has an unknown outcome', async () => {
     const malformed = harness({
       prepare: { outcome: 'unknown' } as unknown as PrepareBriefPackageResult,

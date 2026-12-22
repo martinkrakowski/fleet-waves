@@ -231,14 +231,17 @@ export class AuthorBriefUseCase implements AuthorBriefPort {
     } catch {
       return refuse('fact-pack-refused', 'invalid-request');
     }
+    let prompt: string | null = null;
     try {
       if (!isPlainObject(pack)) {
         return refuse('fact-pack-refused', null);
       }
       if (pack.outcome === 'built') {
-        if (!isNonEmptyString(pack.prompt)) {
+        const candidatePrompt = pack.prompt;
+        if (!isNonEmptyString(candidatePrompt)) {
           return refuse('fact-pack-refused', null);
         }
+        prompt = candidatePrompt;
       } else if (pack.outcome === 'refused') {
         const refusal = pack.refusal;
         const detail = isPlainObject(refusal) && typeof refusal.reason === 'string'
@@ -252,7 +255,9 @@ export class AuthorBriefUseCase implements AuthorBriefPort {
     } catch {
       return refuse('fact-pack-refused', null);
     }
-    const prompt = pack.prompt;
+    if (prompt === null) {
+      return refuse('fact-pack-refused', null);
+    }
 
     const sessionKey = `brief-author/${workOrderId}/${laneId}@${commit.slice(0, 12)}`;
     const authoring = this.briefAuthoring;
