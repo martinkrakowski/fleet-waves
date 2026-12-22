@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import * as domain from '../index.js';
@@ -8,6 +9,11 @@ import {
   seatCredentialKeyOf,
   seatIdsOfKeys,
 } from '../seat-health.js';
+
+const isProxy = (value: unknown): boolean => types.isProxy(value);
+const keyOf = (seat: unknown, host: unknown) => seatCredentialKeyOf(seat, host, isProxy);
+const healthOf = (input: unknown) => evaluateSeatHealth(input, isProxy);
+const idsOf = (seats: unknown, keys: unknown) => seatIdsOfKeys(seats, keys, isProxy);
 
 const NOW = '2026-12-18T12:00:00.000Z';
 const KEY = 'openrouter|opencode@lane-a';
@@ -47,6 +53,39 @@ describe('seat-health constants', () => {
     expect(domain.seatCredentialKeyOf).toBe(seatCredentialKeyOf);
     expect(domain.seatIdsOfKeys).toBe(seatIdsOfKeys);
   });
+
+  it('uses the injected proxy detector and refuses a missing detector', () => {
+    const seat = { id: 'seat-a', model: 'openrouter/model' };
+    const refusal = { ok: false, reason: 'invalid-input' };
+
+    expect(seatCredentialKeyOf(seat, 'lane-a', () => true)).toEqual(refusal);
+    expect(seatCredentialKeyOf(seat, 'lane-a', undefined as unknown as typeof isProxy)).toEqual(refusal);
+    expect(evaluateSeatHealth(healthInput(), () => true)).toEqual(refusal);
+    expect(evaluateSeatHealth(healthInput(), undefined as unknown as typeof isProxy)).toEqual(refusal);
+    expect(seatIdsOfKeys([{ id: 'seat-a', key: KEY }], [KEY], () => true)).toEqual(refusal);
+    expect(
+      seatIdsOfKeys([{ id: 'seat-a', key: KEY }], [KEY], undefined as unknown as typeof isProxy),
+    ).toEqual(refusal);
+  });
+
+  it('accepts valid input when only the runtime detector is injected', () => {
+    const seat = { id: 'seat-a', model: 'openrouter/model' };
+
+    expect(seatCredentialKeyOf(seat, 'lane-a', types.isProxy)).toEqual({
+      ok: true,
+      key: 'openrouter|opencode@lane-a',
+    });
+    expect(evaluateSeatHealth(healthInput(), types.isProxy)).toEqual({
+      ok: true,
+      unhealthyKeys: [],
+      countsByKey: {},
+      ignored: 0,
+    });
+    expect(seatIdsOfKeys([{ id: 'seat-a', key: KEY }], [KEY], types.isProxy)).toEqual({
+      ok: true,
+      seatIds: ['seat-a'],
+    });
+  });
 });
 
 describe('seatCredentialKeyOf', () => {
@@ -54,15 +93,15 @@ describe('seatCredentialKeyOf', () => {
     const seatA = { id: 'seat-a', model: 'openrouter/minimax/minimax-m3.1-flash', tool: 'opencode' };
     const seatB = { id: 'seat-b', model: 'openrouter/nvidia/nemotron', tool: 'opencode' };
 
-    expect(seatCredentialKeyOf(seatA, 'lane-a')).toEqual({
+    expect(keyOf(seatA, 'lane-a')).toEqual({
       ok: true,
       key: KEY,
     });
-    expect(seatCredentialKeyOf(seatB, 'lane-a')).toEqual({
+    expect(keyOf(seatB, 'lane-a')).toEqual({
       ok: true,
       key: KEY,
     });
-    expect(seatCredentialKeyOf(seatA, 'lane-b')).toEqual({
+    expect(keyOf(seatA, 'lane-b')).toEqual({
       ok: true,
       key: LANE_B_KEY,
     });
@@ -71,7 +110,7 @@ describe('seatCredentialKeyOf', () => {
   it('formats the credential key as provider|tool@host', () => {
     const seat = { id: 'seat-a', model: 'openrouter/minimax/minimax-m3.1-flash', tool: 'agy' };
 
-    expect(seatCredentialKeyOf(seat, 'lane-a')).toEqual({
+    expect(keyOf(seat, 'lane-a')).toEqual({
       ok: true,
       key: 'openrouter|agy@lane-a',
     });
@@ -80,12 +119,12 @@ describe('seatCredentialKeyOf', () => {
   it('uses opencode when the seat has no tool and has no key without a host or provider route', () => {
     const seat = { id: 'seat-a', model: 'openrouter/minimax/minimax-m3.1-flash' };
 
-    expect(seatCredentialKeyOf(seat, 'lane-a')).toEqual({
+    expect(keyOf(seat, 'lane-a')).toEqual({
       ok: true,
       key: KEY,
     });
-    expect(seatCredentialKeyOf(seat, undefined)).toEqual({ ok: true, key: null });
-    expect(seatCredentialKeyOf({ id: 'seat-a', model: 'minimax-m3.1-flash' }, 'lane-a')).toEqual({
+    expect(keyOf(seat, undefined)).toEqual({ ok: true, key: null });
+    expect(keyOf({ id: 'seat-a', model: 'minimax-m3.1-flash' }, 'lane-a')).toEqual({
       ok: true,
       key: null,
     });
@@ -95,12 +134,12 @@ describe('seatCredentialKeyOf', () => {
     const refusal = { ok: false, reason: 'invalid-input' };
     const seat = { id: 'seat-a', model: 'openrouter/minimax/minimax-m3.1-flash' };
 
-    expect(seatCredentialKeyOf(null, 'lane-a')).toEqual(refusal);
-    expect(seatCredentialKeyOf(seat, 42)).toEqual(refusal);
-    expect(seatCredentialKeyOf({ id: 'seat-a', model: 42 }, 'lane-a')).toEqual(refusal);
-    expect(seatCredentialKeyOf(new Proxy(seat, {}), 'lane-a')).toEqual(refusal);
-    expect(seatCredentialKeyOf(seat, new Proxy({}, {}))).toEqual(refusal);
-    expect(seatCredentialKeyOf(JSON.parse('{"model":"openrouter/model","__proto__":{}}'), 'lane-a')).toEqual(
+    expect(keyOf(null, 'lane-a')).toEqual(refusal);
+    expect(keyOf(seat, 42)).toEqual(refusal);
+    expect(keyOf({ id: 'seat-a', model: 42 }, 'lane-a')).toEqual(refusal);
+    expect(keyOf(new Proxy(seat, {}), 'lane-a')).toEqual(refusal);
+    expect(keyOf(seat, new Proxy({}, {}))).toEqual(refusal);
+    expect(keyOf(JSON.parse('{"model":"openrouter/model","__proto__":{}}'), 'lane-a')).toEqual(
       refusal,
     );
 
@@ -113,21 +152,21 @@ describe('seatCredentialKeyOf', () => {
         return 'openrouter/model';
       },
     });
-    expect(seatCredentialKeyOf(getterSeat, 'lane-a')).toEqual(refusal);
+    expect(keyOf(getterSeat, 'lane-a')).toEqual(refusal);
     expect(getterRan).toBe(false);
   });
 
   it('refuses a seat without a model as invalid-input', () => {
     const refusal = { ok: false, reason: 'invalid-input' };
 
-    expect(seatCredentialKeyOf({ id: 'seat-a' }, 'lane-a')).toEqual(refusal);
-    expect(seatCredentialKeyOf({ id: 'seat-a', tool: 'opencode' }, 'lane-a')).toEqual(refusal);
-    expect(seatCredentialKeyOf({ id: 'seat-a', variant: 'free' }, 'lane-a')).toEqual(refusal);
+    expect(keyOf({ id: 'seat-a' }, 'lane-a')).toEqual(refusal);
+    expect(keyOf({ id: 'seat-a', tool: 'opencode' }, 'lane-a')).toEqual(refusal);
+    expect(keyOf({ id: 'seat-a', variant: 'free' }, 'lane-a')).toEqual(refusal);
   });
 
   it('refuses an array-like seat with an enormous length', () => {
     expect(
-      seatCredentialKeyOf(
+      keyOf(
         { id: 'seat-a', model: 'openrouter/model', length: 1_000_000, 0: 'not-a-seat' },
         'lane-a',
       ),
@@ -137,7 +176,7 @@ describe('seatCredentialKeyOf', () => {
 
 describe('seatIdsOfKeys', () => {
   it('returns plan seat ids whose credential key is in the key set', () => {
-    const result = seatIdsOfKeys(
+    const result = idsOf(
       [
         { id: 'seat-a', credentialKey: KEY },
         { id: 'seat-b', credentialKey: LANE_B_KEY },
@@ -155,12 +194,12 @@ describe('seatIdsOfKeys', () => {
     const sparse = new Array<unknown>(2);
     sparse[1] = { id: 'seat-a', credentialKey: KEY };
 
-    expect(seatIdsOfKeys(null, [KEY])).toEqual(refusal);
-    expect(seatIdsOfKeys([{ id: 'seat-a', credentialKey: KEY }], null)).toEqual(refusal);
-    expect(seatIdsOfKeys(sparse, [KEY])).toEqual(refusal);
-    expect(seatIdsOfKeys(new Proxy([{ id: 'seat-a', credentialKey: KEY }], {}), [KEY])).toEqual(refusal);
-    expect(seatIdsOfKeys([{ id: 'seat-a', credentialKey: KEY }], new Proxy([KEY], {}))).toEqual(refusal);
-    expect(seatIdsOfKeys(JSON.parse('[{"id":"seat-a","credentialKey":"key","__proto__":{}}]'), [KEY])).toEqual(
+    expect(idsOf(null, [KEY])).toEqual(refusal);
+    expect(idsOf([{ id: 'seat-a', credentialKey: KEY }], null)).toEqual(refusal);
+    expect(idsOf(sparse, [KEY])).toEqual(refusal);
+    expect(idsOf(new Proxy([{ id: 'seat-a', credentialKey: KEY }], {}), [KEY])).toEqual(refusal);
+    expect(idsOf([{ id: 'seat-a', credentialKey: KEY }], new Proxy([KEY], {}))).toEqual(refusal);
+    expect(idsOf(JSON.parse('[{"id":"seat-a","credentialKey":"key","__proto__":{}}]'), [KEY])).toEqual(
       refusal,
     );
 
@@ -173,14 +212,14 @@ describe('seatIdsOfKeys', () => {
         return KEY;
       },
     });
-    expect(seatIdsOfKeys([getterSeat], [KEY])).toEqual(refusal);
+    expect(idsOf([getterSeat], [KEY])).toEqual(refusal);
     expect(getterRan).toBe(false);
   });
 });
 
 describe('evaluateSeatHealth', () => {
   it('marks a key after two billing or auth refusals within 30 minutes', () => {
-    const result = evaluateSeatHealth(
+    const result = healthOf(
       healthInput({
         refusals: [
           { key: KEY, code: 'provider-billing', atIso: '2026-12-18T11:50:00.000Z' },
@@ -199,7 +238,7 @@ describe('evaluateSeatHealth', () => {
 
   it('counts every refusal of one key without combining different keys', () => {
     const otherKey = LANE_B_KEY;
-    const result = evaluateSeatHealth(
+    const result = healthOf(
       healthInput({
         refusals: [
           { key: KEY, code: 'provider-billing', atIso: '2026-12-18T11:50:00.000Z' },
@@ -218,7 +257,7 @@ describe('evaluateSeatHealth', () => {
   });
 
   it('never marks on rate-limit refusals', () => {
-    const result = evaluateSeatHealth(
+    const result = healthOf(
       healthInput({
         refusals: [
           { key: KEY, code: 'rate-limit', atIso: '2026-12-18T11:59:00.000Z' },
@@ -236,7 +275,7 @@ describe('evaluateSeatHealth', () => {
   });
 
   it('does not count a refusal older than the window or one dated in the future', () => {
-    const result = evaluateSeatHealth(
+    const result = healthOf(
       healthInput({
         refusals: [
           { key: KEY, code: 'provider-billing', atIso: '2026-12-18T11:29:00.000Z' },
@@ -256,7 +295,7 @@ describe('evaluateSeatHealth', () => {
   });
 
   it('includes a refusal exactly 30 minutes old', () => {
-    const result = evaluateSeatHealth(
+    const result = healthOf(
       healthInput({
         refusals: [
           { key: KEY, code: 'provider-billing', atIso: '2026-12-18T11:30:00.000Z' },
@@ -273,7 +312,7 @@ describe('evaluateSeatHealth', () => {
   });
 
   it('uses the supplied positive threshold and window', () => {
-    const result = evaluateSeatHealth(
+    const result = healthOf(
       healthInput({
         threshold: 3,
         windowMinutes: 1,
@@ -294,7 +333,7 @@ describe('evaluateSeatHealth', () => {
   });
 
   it('ignores and counts a row with a missing key or an unparseable time', () => {
-    const result = evaluateSeatHealth(
+    const result = healthOf(
       healthInput({
         refusals: [
           { code: 'provider-billing', atIso: '2026-12-18T11:50:00.000Z' },
@@ -314,7 +353,7 @@ describe('evaluateSeatHealth', () => {
   });
 
   it('ignores refusal rows with impossible calendar dates instead of counting them', () => {
-    const result = evaluateSeatHealth(
+    const result = healthOf(
       healthInput({
         nowIso: '2026-03-02T12:00:00.000Z',
         refusals: [
@@ -332,21 +371,61 @@ describe('evaluateSeatHealth', () => {
     });
   });
 
+  it('requires an explicit timezone and ignores a zone-less refusal time', () => {
+    const result = healthOf(
+      healthInput({
+        refusals: [
+          { key: KEY, code: 'provider-billing', atIso: '2026-12-18T11:50:00.000Z' },
+          { key: KEY, code: 'provider-auth', atIso: '2026-12-18T11:40:00' },
+        ],
+      }),
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      unhealthyKeys: [],
+      countsByKey: { [KEY]: 1 },
+      ignored: 1,
+    });
+    expect(healthOf(healthInput({ nowIso: '2026-12-18T12:00:00' }))).toEqual({
+      ok: false,
+      reason: 'invalid-input',
+    });
+  });
+
+  it('accepts an explicit numeric offset', () => {
+    const result = healthOf(
+      healthInput({
+        refusals: [
+          { key: KEY, code: 'provider-billing', atIso: '2026-12-18T03:50:00.000-08:00' },
+          { key: KEY, code: 'provider-auth', atIso: '2026-12-18T11:40:00+00:00' },
+        ],
+      }),
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      unhealthyKeys: [KEY],
+      countsByKey: { [KEY]: 2 },
+      ignored: 0,
+    });
+  });
+
   it('refuses invalid window, threshold, and clock values as invalid-input', () => {
     const refusal = { ok: false, reason: 'invalid-input' };
 
-    expect(evaluateSeatHealth(healthInput({ windowMinutes: 0 }))).toEqual(refusal);
-    expect(evaluateSeatHealth(healthInput({ windowMinutes: 1.5 }))).toEqual(refusal);
-    expect(evaluateSeatHealth(healthInput({ threshold: -1 }))).toEqual(refusal);
-    expect(evaluateSeatHealth(healthInput({ threshold: Number.NaN }))).toEqual(refusal);
-    expect(evaluateSeatHealth(healthInput({ nowIso: 'not-a-time' }))).toEqual(refusal);
-    expect(evaluateSeatHealth(healthInput({ nowIso: '2026-02-30T12:00:00.000Z' }))).toEqual(refusal);
+    expect(healthOf(healthInput({ windowMinutes: 0 }))).toEqual(refusal);
+    expect(healthOf(healthInput({ windowMinutes: 1.5 }))).toEqual(refusal);
+    expect(healthOf(healthInput({ threshold: -1 }))).toEqual(refusal);
+    expect(healthOf(healthInput({ threshold: Number.NaN }))).toEqual(refusal);
+    expect(healthOf(healthInput({ nowIso: 'not-a-time' }))).toEqual(refusal);
+    expect(healthOf(healthInput({ nowIso: '2026-02-30T12:00:00.000Z' }))).toEqual(refusal);
   });
 
   it('refuses an overlong clock value as invalid-input', () => {
     const overlongNowIso = '2026-12-18T12:00:00.' + '0'.repeat(513) + 'Z';
 
-    expect(evaluateSeatHealth(healthInput({ nowIso: overlongNowIso }))).toEqual({
+    expect(healthOf(healthInput({ nowIso: overlongNowIso }))).toEqual({
       ok: false,
       reason: 'invalid-input',
     });
@@ -355,22 +434,22 @@ describe('evaluateSeatHealth', () => {
   it('refuses a hostile input as invalid-input', () => {
     const refusal = { ok: false, reason: 'invalid-input' };
 
-    expect(evaluateSeatHealth(null)).toEqual(refusal);
-    expect(evaluateSeatHealth(undefined)).toEqual(refusal);
-    expect(evaluateSeatHealth('refusals')).toEqual(refusal);
-    expect(evaluateSeatHealth([])).toEqual(refusal);
-    expect(evaluateSeatHealth(healthInput({ refusals: null }))).toEqual(refusal);
-    expect(evaluateSeatHealth(healthInput({ refusals: { length: 1_000_000, 0: [] } }))).toEqual(refusal);
+    expect(healthOf(null)).toEqual(refusal);
+    expect(healthOf(undefined)).toEqual(refusal);
+    expect(healthOf('refusals')).toEqual(refusal);
+    expect(healthOf([])).toEqual(refusal);
+    expect(healthOf(healthInput({ refusals: null }))).toEqual(refusal);
+    expect(healthOf(healthInput({ refusals: { length: 1_000_000, 0: [] } }))).toEqual(refusal);
 
     const sparse = new Array<unknown>(2);
     sparse[1] = { key: KEY, code: 'provider-auth', atIso: NOW };
-    expect(evaluateSeatHealth(healthInput({ refusals: sparse }))).toEqual(refusal);
+    expect(healthOf(healthInput({ refusals: sparse }))).toEqual(refusal);
 
     const oversized = Array.from({ length: 10_001 }, () => ({ key: KEY, code: 'provider-auth', atIso: NOW }));
-    expect(evaluateSeatHealth(healthInput({ refusals: oversized }))).toEqual(refusal);
+    expect(healthOf(healthInput({ refusals: oversized }))).toEqual(refusal);
 
     expect(
-      evaluateSeatHealth(
+      healthOf(
         healthInput({ refusals: [new Proxy({ key: KEY, code: 'provider-auth', atIso: NOW }, {})] }),
       ),
     ).toEqual({ ok: true, unhealthyKeys: [], countsByKey: {}, ignored: 1 });
@@ -384,7 +463,7 @@ describe('evaluateSeatHealth', () => {
         return [];
       },
     });
-    expect(evaluateSeatHealth(getterInput)).toEqual(refusal);
+    expect(healthOf(getterInput)).toEqual(refusal);
     expect(getterRan).toBe(false);
 
     let rowGetterRan = false;
@@ -396,7 +475,7 @@ describe('evaluateSeatHealth', () => {
         return 'provider-auth';
       },
     });
-    expect(evaluateSeatHealth(healthInput({ refusals: [rowWithGetter] }))).toEqual({
+    expect(healthOf(healthInput({ refusals: [rowWithGetter] }))).toEqual({
       ok: true,
       unhealthyKeys: [],
       countsByKey: {},
@@ -404,8 +483,8 @@ describe('evaluateSeatHealth', () => {
     });
     expect(rowGetterRan).toBe(false);
 
-    expect(evaluateSeatHealth(new Proxy(healthInput(), {}))).toEqual(refusal);
-    expect(evaluateSeatHealth(inputWithPollutingKey())).toEqual(refusal);
+    expect(healthOf(new Proxy(healthInput(), {}))).toEqual(refusal);
+    expect(healthOf(inputWithPollutingKey())).toEqual(refusal);
 
     let rootTraps = 0;
     const hostileRoot = new Proxy(healthInput(), {
@@ -426,7 +505,7 @@ describe('evaluateSeatHealth', () => {
         return Reflect.getOwnPropertyDescriptor(target, property);
       },
     });
-    expect(evaluateSeatHealth(hostileRoot)).toEqual(refusal);
+    expect(healthOf(hostileRoot)).toEqual(refusal);
     expect(rootTraps).toBe(0);
 
     let listTraps = 0;
@@ -448,7 +527,7 @@ describe('evaluateSeatHealth', () => {
         return Reflect.getOwnPropertyDescriptor(target, property);
       },
     });
-    expect(evaluateSeatHealth(healthInput({ refusals: hostileList }))).toEqual(refusal);
+    expect(healthOf(healthInput({ refusals: hostileList }))).toEqual(refusal);
     expect(listTraps).toBe(0);
 
     let rowTraps = 0;
@@ -470,7 +549,7 @@ describe('evaluateSeatHealth', () => {
         return Reflect.getOwnPropertyDescriptor(target, property);
       },
     });
-    expect(evaluateSeatHealth(healthInput({ refusals: [hostileRow] }))).toEqual({
+    expect(healthOf(healthInput({ refusals: [hostileRow] }))).toEqual({
       ok: true,
       unhealthyKeys: [],
       countsByKey: {},

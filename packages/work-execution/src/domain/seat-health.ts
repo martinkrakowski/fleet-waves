@@ -11,7 +11,7 @@
  */
 
 import { snapshotPlainData } from '@fleet/shared';
-import type { PlainDataLimits } from '@fleet/shared';
+import type { IsProxy, PlainDataLimits } from '@fleet/shared';
 
 import { PARK_CAUSE_PROVIDER_CODES } from './park-causes.js';
 import { isCalendarDateTime, readBoundedDenseArray, readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
@@ -120,36 +120,13 @@ function hasPollutingKey(value: unknown): boolean {
   return Object.keys(value).some((key) => POLLUTING_KEYS.has(key) || hasPollutingKey(value[key]));
 }
 
-/**
- * The shared kernel accepts an injected detector so a runtime can identify a
- * Proxy before reflection. The public contract has no detector parameter, so
- * this module binds the runtime's own zero-trap detector once.
- */
-interface NodeProcessWithBuiltin {
-  readonly getBuiltinModule?: (id: 'node:util') => unknown;
+function hasDetector(value: unknown): value is IsProxy {
+  return typeof value === 'function';
 }
-
-interface NodeUtilWithTypes {
-  readonly types?: {
-    readonly isProxy?: (value: unknown) => boolean;
-  };
-}
-
-function trustedProxyDetector(): (value: unknown) => boolean {
-  try {
-    const process = (globalThis as { readonly process?: NodeProcessWithBuiltin }).process;
-    const util = process?.getBuiltinModule?.('node:util') as NodeUtilWithTypes | undefined;
-    const detector = util?.types?.isProxy;
-    return typeof detector === 'function' ? detector : () => true;
-  } catch {
-    return () => true;
-  }
-}
-
-const isProxy = trustedProxyDetector();
 
 function snapshotOf(
   value: unknown,
+  isProxy: IsProxy,
   limits: PlainDataLimits = SEAT_HEALTH_INPUT_LIMITS,
 ): { readonly ok: true; readonly value: unknown } | SeatHealthRefusal {
   const snapshot = snapshotPlainData(value, isProxy, limits);
@@ -167,8 +144,11 @@ function positiveSafeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
+const ISO_INSTANT_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
 function parseInstant(value: unknown): number | null {
-  if (typeof value !== 'string' || !isCalendarDateTime(value)) {
+  if (typeof value !== 'string' || !ISO_INSTANT_PATTERN.test(value) || !isCalendarDateTime(value)) {
     return null;
   }
   const parsed = Date.parse(value);
@@ -238,12 +218,19 @@ function seatFieldsAreValid(seat: Readonly<Record<string, unknown>>, host: unkno
  * missing host has no key, never a shared empty key; a seat without a model
  * is malformed input and is refused.
  */
-export function seatCredentialKeyOf(seat: unknown, host: unknown): SeatCredentialKeyResult {
-  const seatSnapshot = snapshotOf(seat);
+export function seatCredentialKeyOf(
+  seat: unknown,
+  host: unknown,
+  isProxy: IsProxy,
+): SeatCredentialKeyResult {
+  if (!hasDetector(isProxy)) {
+    return refusal();
+  }
+  const seatSnapshot = snapshotOf(seat, isProxy);
   if (!seatSnapshot.ok || !isRecord(seatSnapshot.value)) {
     return refusal();
   }
-  const hostSnapshot = snapshotOf(host === undefined ? null : host);
+  const hostSnapshot = snapshotOf(host === undefined ? null : host, isProxy);
   if (!hostSnapshot.ok || !seatFieldsAreValid(seatSnapshot.value, hostSnapshot.value)) {
     return refusal();
   }
@@ -253,6 +240,7 @@ export function seatCredentialKeyOf(seat: unknown, host: unknown): SeatCredentia
 
 function snapshotEvaluationRoot(
   value: unknown,
+  isProxy: IsProxy,
 ): { readonly ok: true; readonly value: Readonly<Record<string, unknown>> } | SeatHealthRefusal {
   try {
     if (isProxy(value)) {
@@ -272,7 +260,7 @@ function snapshotEvaluationRoot(
   }
 }
 
-function readRefusalRows(value: unknown): readonly unknown[] | null {
+function readRefusalRows(value: unknown, isProxy: IsProxy): readonly unknown[] | null {
   try {
     if (isProxy(value)) {
       return null;
@@ -284,7 +272,7 @@ function readRefusalRows(value: unknown): readonly unknown[] | null {
   }
 }
 
-function prepareRefusal(value: unknown): PreparedRefusal {
+function prepareRefusal(value: unknown, isProxy: IsProxy): PreparedRefusal {
   const snapshot = snapshotPlainData(value, isProxy, REFUSAL_ROW_LIMITS);
   if (!snapshot.ok || hasPollutingKey(snapshot.value) || !isRecord(snapshot.value)) {
     return { fact: null };
@@ -306,35 +294,42 @@ function readPositiveInteger(
   record: Readonly<Record<string, unknown>>,
   key: string,
   fallback: number,
+  isProxy: IsProxy,
 ): number | null {
   if (!Object.hasOwn(record, key)) {
     return fallback;
   }
-  const snapshot = snapshotOf(record[key]);
+  const snapshot = snapshotOf(record[key], isProxy);
   if (!snapshot.ok || !positiveSafeInteger(snapshot.value)) {
     return null;
   }
   return snapshot.value;
 }
 
-function readEvaluationInput(value: unknown): EvaluationInput | null {
-  const root = snapshotEvaluationRoot(value);
+function readEvaluationInput(value: unknown, isProxy: IsProxy): EvaluationInput | null {
+  const root = snapshotEvaluationRoot(value, isProxy);
   if (!root.ok) {
     return null;
   }
-  const rawRefusals = readRefusalRows(root.value['refusals']);
-  const nowSnapshot = snapshotOf(root.value['nowIso']);
+  const rawRefusals = readRefusalRows(root.value['refusals'], isProxy);
+  const nowSnapshot = snapshotOf(root.value['nowIso'], isProxy);
   const nowMs = nowSnapshot.ok ? parseInstant(nowSnapshot.value) : null;
   if (rawRefusals === null || nowMs === null) {
     return null;
   }
-  const refusals = rawRefusals.map(prepareRefusal);
+  const refusals = rawRefusals.map((row) => prepareRefusal(row, isProxy));
   const windowMinutes = readPositiveInteger(
     root.value,
     'windowMinutes',
     SEAT_HEALTH_WINDOW_MINUTES,
+    isProxy,
   );
-  const threshold = readPositiveInteger(root.value, 'threshold', SEAT_HEALTH_THRESHOLD);
+  const threshold = readPositiveInteger(
+    root.value,
+    'threshold',
+    SEAT_HEALTH_THRESHOLD,
+    isProxy,
+  );
   if (windowMinutes === null || threshold === null) {
     return null;
   }
@@ -376,8 +371,11 @@ function countsEvaluation(input: EvaluationInput): {
  * Evaluate typed provider-refusal facts for the current instant. A malformed
  * row is skipped and counted as ignored; malformed top-level input is refused.
  */
-export function evaluateSeatHealth(input: unknown): SeatHealthEvaluationResult {
-  const parsed = readEvaluationInput(input);
+export function evaluateSeatHealth(input: unknown, isProxy: IsProxy): SeatHealthEvaluationResult {
+  if (!hasDetector(isProxy)) {
+    return refusal();
+  }
+  const parsed = readEvaluationInput(input, isProxy);
   if (parsed === null) {
     return refusal();
   }
@@ -415,12 +413,19 @@ function readKeyedSeat(value: unknown): NormalizedSeatCredential | null {
  * seats as `{ id, credentialKey }` (or `{ id, key }`); plan order is preserved
  * and each seat id appears once.
  */
-export function seatIdsOfKeys(planSeats: unknown, keys: unknown): SeatCredentialIdsResult {
-  const seatSnapshot = snapshotOf(planSeats);
+export function seatIdsOfKeys(
+  planSeats: unknown,
+  keys: unknown,
+  isProxy: IsProxy,
+): SeatCredentialIdsResult {
+  if (!hasDetector(isProxy)) {
+    return refusal();
+  }
+  const seatSnapshot = snapshotOf(planSeats, isProxy);
   if (!seatSnapshot.ok || !Array.isArray(seatSnapshot.value)) {
     return refusal();
   }
-  const keySnapshot = snapshotOf(keys);
+  const keySnapshot = snapshotOf(keys, isProxy);
   if (!keySnapshot.ok || !Array.isArray(keySnapshot.value)) {
     return refusal();
   }
