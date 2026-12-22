@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -46,6 +46,16 @@ describe('shadow pull report', () => {
     expect(report(together)).toMatchObject({ outcome: 'not-enough', healthyPasses: 1 });
   });
 
+  it('a pass counts only when every job in it is healthy', () => {
+    const other: Result = { state: 'timeout', outcome: 'timeout', reason: 'cancel-cancelled' };
+    for (const mixed of [[HEALTHY, other], [other, HEALTHY]]) {
+      const pass = mixed.flatMap((result, index) => job(30 + index, 30 * 60_000 + index * 50, result));
+      expect(report([...passes(25), ...pass])).toMatchObject({ outcome: 'not-enough', healthyPasses: 0, endedBy: 'timeout:cancel-cancelled' });
+    }
+    const young = [...job(30, 100 * 60_000 - 1_000), ...job(31, 100 * 60_000 - 950, null)];
+    expect(report([...passes(25), ...young])).toMatchObject({ outcome: 'enough', healthyPasses: 25 });
+  });
+
   it('any other end starts the count again', () => {
     const others: Result[] = [
       { state: 'refused', outcome: 'refused', reason: 'shadow-brief-unavailable' },
@@ -60,8 +70,14 @@ describe('shadow pull report', () => {
   });
 
   it('a job that started is an alarm, however many healthy passes follow', () => {
-    const started: Result = { state: 'completed', outcome: 'started', reason: 'none' };
-    expect(report([...job(1, 60_000, started), ...passes(40, 2)])).toMatchObject({ outcome: 'alarm', alarms: 1, healthyPasses: 40 });
+    const launched: Result[] = [
+      { state: 'completed', outcome: 'started', reason: 'none' },
+      { state: 'completed', outcome: 'other', reason: 'none' },
+      { state: 'unknown', outcome: 'started', reason: 'none' },
+    ];
+    for (const started of launched) {
+      expect(report([...job(1, 60_000, started), ...passes(40, 2)])).toMatchObject({ outcome: 'alarm', alarms: 1, healthyPasses: 40 });
+    }
   });
 
   it('a job without a result is not counted while it is young, and ends the count when it is old', () => {
@@ -75,14 +91,25 @@ describe('shadow pull report', () => {
     expect(report(entries)).toMatchObject({ healthyPasses: 2, alarms: 0, skipped: { 'runner-busy': 1 } });
   });
 
+  it('a job recorded for two runners counts for the first one only', () => {
+    const [pending, ...rest] = job(1, 60_000);
+    const entries = [pending!, { ...pending!, runnerId: 'runner-2' } as ShadowLedgerEntry, ...rest];
+    expect(reportShadowPull(entries, 'runner-1', NOW).healthyPasses).toBe(1);
+    expect(reportShadowPull(entries, 'runner-2', NOW).healthyPasses).toBe(0);
+  });
+
   describe('runners shadow', () => {
     let dir = '';
     beforeEach(() => {
       dir = mkdtempSync(join(tmpdir(), 'fleet-v2-shadow-report-'));
-      const runner = { runnerId: 'runner-1', host: 'host-1', leaseScope: 'scope-1', credentialFile: '/runner/credential' };
-      writeFileSync(join(dir, 'registry.json'), JSON.stringify({ schemaVersion: 1, runners: [runner] }));
+      register('runner-1');
     });
     afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+    function register(...runnerIds: string[]): void {
+      const runners = runnerIds.map((runnerId) => ({ runnerId, host: `host-of-${runnerId}`, leaseScope: 'scope-1', credentialFile: '/runner/credential' }));
+      writeFileSync(join(dir, 'registry.json'), JSON.stringify({ schemaVersion: 1, runners }));
+    }
 
     async function run(args: readonly string[], stateDir: string | undefined = dir): Promise<{ code: number; out: string }> {
       let out = '';
@@ -104,6 +131,29 @@ describe('shadow pull report', () => {
       const text = await run([]);
       expect(text).toEqual({ code: 1, out: 'runner-1 not-enough healthy=1/20 alarms=0 ended-by=none skipped=none\n' });
       expect(JSON.parse((await run(['--json'])).out)).toMatchObject({ outcome: 'read', runners: [{ runnerId: 'runner-1', healthyPasses: 1 }] });
+    });
+
+    it('exits 0 only when every registered runner has enough', async () => {
+      mkdirSync(join(dir, 'shadow-pull'));
+      const rows = (runnerId: string, first: number): ShadowLedgerEntry[] =>
+        Array.from({ length: SHADOW_PULL_REQUIRED_PASSES }, (_, index) => job(first + index, (first + index) * 60_000, HEALTHY, runnerId)).flat();
+      const write = (entries: ShadowLedgerEntry[]) => writeFileSync(join(dir, 'shadow-pull', 'ledger.jsonl'), entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+      write(rows('runner-1', 1));
+      expect((await run([])).code).toBe(0);
+      for (const order of [['runner-1', 'runner-2'], ['runner-2', 'runner-1']]) {
+        register(...order);
+        expect((await run([])).code, order.join()).toBe(1);
+      }
+      write([...rows('runner-1', 1), ...rows('runner-2', 30)]);
+      expect((await run([])).code).toBe(0);
+    });
+
+    it('reads without creating anything', async () => {
+      expect(await run([])).toMatchObject({ code: 1, out: expect.stringContaining('not-enough healthy=0/20') });
+      expect(readdirSync(dir)).toEqual(['registry.json']);
+      expect(await run([], join(dir, 'absent'))).toEqual({ code: 1, out: 'refused state-dir-missing\n' });
+      expect(await run([], join(dir, 'registry.json'))).toEqual({ code: 1, out: 'refused state-dir-missing\n' });
+      expect(readdirSync(dir)).toEqual(['registry.json']);
     });
 
     it('a ledger or a state directory that is not there to read is never enough', async () => {
