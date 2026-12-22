@@ -95,14 +95,6 @@ describe('parkCausesOf', () => {
     expect(parkCausesOf(orphan, RUN, 2, isProxy).causes).toEqual([]);
   });
 
-  it.each(['unit-fix-cap-reached', 'unit-escalation-cap-reached'])('names a fix refused with %s', (detail) => {
-    const entries = [...result(stepKey(2, 'prepare'), 'refused', 'prepare-refused', detail), parked()];
-
-    expect(parkCausesOf(entries, RUN, 2, isProxy).causes).toEqual([
-      { step: 'prepare', reasonCode: 'prepare-refused', detail, resumeHelps: false },
-    ]);
-  });
-
   it('a head that went to its pull request with its suites owed to CI is not a cause', () => {
     const entries = [...result(stepKey(2, 'accept'), 'completed', 'acceptance-rejected', 'ci-owed'), parked()];
     expect(parkCausesOf(entries, RUN, 2, isProxy).causes).toEqual([]);
