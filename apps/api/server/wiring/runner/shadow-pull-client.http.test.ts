@@ -24,6 +24,7 @@ import runnersRoute from "../../routes/v1/runners.get.js";
 import { configureFleetApiRuntime } from "../runtime.js";
 import { configureSessionExchange, getInteractiveSession, mintSessionToken, registerInteractiveSession } from "../session-exchange.js";
 import { setActiveApiToken } from "../token.js";
+import { configureRunnerCredentialPort } from "./runner-credentials.js";
 import { configureRunnerJobRecords } from "./runner-job-binding.js";
 import { configureRunnerRegistry } from "./runner-jobs.js";
 import { OUTCOME_ARTIFACT_NAME, resetLeaseStore, type LeaseStore } from "./runner-leases.js";
@@ -76,6 +77,7 @@ describe("the CLI client against the API over HTTP", () => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     configureRunnerRegistry(null);
+    configureRunnerCredentialPort(null);
     configureRunnerJobRecords(null);
     configureSessionExchange();
     configureFleetApiRuntime(null);
@@ -146,6 +148,8 @@ describe("the CLI client against the API over HTTP", () => {
 
   it("lists the runners with the read token", async () => {
     getRunnerLivenessStore().record("runner-1");
+    await expect(client().runners()).resolves.toEqual({ ok: true, runners: [] });
+    configureRunnerCredentialPort({ authenticate: () => ({ ok: false, reason: "unknown" }), runnerIds: () => new Set(["runner-1"]) });
     await expect(client().runners()).resolves.toMatchObject({ ok: true, runners: [{ runnerId: "runner-1" }] });
   });
 
