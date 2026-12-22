@@ -11,6 +11,10 @@ import { getLeaseStore, type LeaseSpec, type LeaseStore, type OutcomeRead, type 
 
 const JOB_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const MAX_REGISTRY_ID_LENGTH = 128;
+/** `lane.dispatch` starts a lane and answers; the lease covers that start, never the hours the lane then runs. */
+export const START_LEASE_TTL_MS = 120_000;
+/** A real start nobody took in this time is dropped, so none begins long after its submitter stopped waiting. */
+export const START_MAX_QUEUE_AGE_MS = 60_000;
 const MAX_REGISTRY_FILE_BYTES = 65536;
 const MAX_REGISTRY_LINES = 256;
 /**
@@ -253,7 +257,8 @@ export function handleSubmitRunnerJob(rawBody: unknown, deps: RunnerJobDeps = {}
       jobId: args.jobId,
       leaseId: args.leaseId,
       epoch: args.epoch,
-      ttlMs: args.timeoutSeconds * 1000,
+      ttlMs: START_LEASE_TTL_MS,
+      ...(args.jobId.startsWith(`${args.attemptId}.p`) ? { maxQueueAgeMs: START_MAX_QUEUE_AGE_MS } : {}),
       trailing: [{ type: "job", verb: "lane.dispatch", args: jobFrameArgs(args) }],
     };
     const result = (deps.store ?? getLeaseStore()).enqueue(target, spec);

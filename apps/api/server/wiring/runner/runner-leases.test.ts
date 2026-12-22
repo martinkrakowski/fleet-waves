@@ -9,6 +9,7 @@ import {
   MAX_QUEUED_JOBS,
   MAX_CANCELLED_JOBS,
   MAX_EPOCH_MARKS,
+  JOB_MEMORY_MS,
   MAX_FRAMES_PER_PULL,
   MAX_QUEUE_AGE_MS,
   MAX_SINK_BYTES_PER_JOB,
@@ -64,8 +65,7 @@ describe("LeaseStore cancel", () => {
     store.take(A);
     store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 }));
     expect(store.cancel("job-1", "operator")).toBe(true);
-    const frames = store.take(A)!;
-    expect(frames.map((f) => f.type)).toEqual(["cancel"]);
+    expect(store.take(A)).toMatchObject([{ type: "cancel", reason: "superseded" }, { type: "cancel", reason: "operator" }]);
     expect(store.take(A)).toBeNull();
   });
 });
@@ -121,6 +121,8 @@ describe("LeaseStore cancelled memory cap", () => {
 
     expect(store.enqueue(A, spec({ jobId: "cancelled-0" }))).toEqual({ ok: false, reason: "cancelled" });
     expect(store.take(A)).toBeNull();
+    clock += JOB_MEMORY_MS;
+    expect(store.enqueue(A, spec({ jobId: "new-job" })).ok).toBe(true);
   });
 });
 
@@ -196,6 +198,7 @@ describe("LeaseStore leases", () => {
     const first = grantOf(store.take(A));
     expect(store.enqueue(A, spec({ epoch: 1, leaseId: "lease-2" }))).toEqual({ ok: false, reason: "stale-epoch" });
     expect(store.enqueue(A, spec({ epoch: 2, leaseId: "lease-2" })).ok).toBe(true);
+    expect(store.take(A)!.map((f) => f.type)).toEqual(["cancel"]);
     expect(store.verifyToken(first.jobToken, "job-1")).toBe(true);
     const second = grantOf(store.take(A));
     expect(store.verifyToken(first.jobToken, "job-1")).toBe(false);
@@ -402,16 +405,24 @@ describe("LeaseStore leases", () => {
     store.finish("job-1");
     expect(store.enqueue(A, spec({ epoch: 4, leaseId: "lease-3" }))).toEqual({ ok: false, reason: "stale-epoch" });
   });
-  it("keeps refusing old epochs after the mark map evicts (global floor)", () => {
+  it("remembers every granted epoch for a day, refuses new jobs while that memory is full, and then recovers", () => {
     const store = make();
-    for (let i = 0; i <= MAX_EPOCH_MARKS; i += 1) {
+    for (let i = 0; i < MAX_EPOCH_MARKS; i += 1) {
       expect(store.enqueue(A, spec({ jobId: `job-${i}`, trailing: [] })).ok).toBe(true);
       expect(store.take(A)).not.toBeNull();
       store.finish(`job-${i}`);
     }
-    // job-0 was evicted from the map; its old epoch must still be refused, a higher one accepted
     expect(store.enqueue(A, spec({ jobId: "job-0", epoch: 1 }))).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.enqueue(A, spec({ jobId: "new-job" }))).toEqual({ ok: false, reason: "queue-full" });
     expect(store.enqueue(A, spec({ jobId: "job-0", epoch: 2 })).ok).toBe(true);
+    clock += JOB_MEMORY_MS;
+    expect(store.enqueue(A, spec({ jobId: "new-job" })).ok).toBe(true);
+  });
+  it("a high epoch of one job does not hold back another", () => {
+    const store = make();
+    store.enqueue(A, spec({ epoch: Number.MAX_SAFE_INTEGER }));
+    store.take(A);
+    expect(store.enqueue(A, spec({ jobId: "job-2", epoch: 1 })).ok).toBe(true);
   });
   it("answers stale at the total-life cap instead of ok with an unchanged expiry", () => {
     const store = make();
@@ -432,6 +443,43 @@ describe("LeaseStore leases", () => {
     clock += MAX_QUEUE_AGE_MS;
     expect(store.take(A)).toBeNull();
     expect(store.enqueue(A, spec()).ok).toBe(true);
+    // An entry may ask for less, never for more.
+    store.enqueue(A, spec({ jobId: "short", maxQueueAgeMs: 5_000 }));
+    store.enqueue(A, spec({ jobId: "long", maxQueueAgeMs: MAX_QUEUE_AGE_MS * 2 }));
+    clock += 5_000;
+    expect([store.outcomeOf("short").state, store.outcomeOf("long").state]).toEqual(["absent", "pending"]);
+    clock += MAX_QUEUE_AGE_MS;
+    expect(store.outcomeOf("long").state).toBe("absent");
+  });
+  it("tells a live lease to stop when a later epoch is accepted, or accepts nothing", () => {
+    const store = make();
+    store.enqueue(A, spec());
+    store.take(A);
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
+    expect(store.take(A)).toMatchObject([{ type: "cancel", reason: "superseded", leaseId: "lease-1", epoch: 1 }]);
+    expect(grantOf(store.take(A)).epoch).toBe(2);
+    store.script("job-1", Array.from({ length: MAX_FRAMES_PER_PULL }, () => ({ type: "cancel", reason: "operator" }) as const));
+    expect(store.enqueue(A, spec({ leaseId: "lease-3", epoch: 3 }))).toEqual({ ok: false, reason: "queue-full" });
+  });
+  it("grants a later epoch to another runner only after the first runner has its cancel, or its lease has expired", () => {
+    for (const end of ["cancel taken", "lease expired"]) {
+      const store = make();
+      store.enqueue(A, spec());
+      const first = grantOf(store.take(A));
+      expect(store.enqueue(B, spec({ leaseId: "lease-2", epoch: 2 })).ok, end).toBe(true);
+      expect(store.enqueue(B, spec({ jobId: "job-2" })).ok, end).toBe(true);
+      // The other runner pulls first: only a job without an older lease is granted to it.
+      expect(grantOf(store.take(B)).jobId, end).toBe("job-2");
+      expect(store.take(B), end).toBeNull();
+      expect(store.verifyToken(first.jobToken, "job-1"), end).toBe(true);
+      if (end === "cancel taken") {
+        expect(store.take(A)).toMatchObject([{ type: "cancel", reason: "superseded", leaseId: "lease-1", epoch: 1 }]);
+      } else {
+        clock = first.expiresAt;
+      }
+      expect(grantOf(store.take(B)), end).toMatchObject({ jobId: "job-1", leaseId: "lease-2", epoch: 2 });
+      expect(store.verifyToken(first.jobToken, "job-1"), end).toBe(false);
+    }
   });
 });
 
@@ -596,7 +644,9 @@ describe("LeaseStore completed outcomes", () => {
         expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2, trailing: [], ttlMs: 2_000 })).ok).toBe(true);
         post(store, first.jobToken);
         expect(store.outcomeOf("job-1"), name).toEqual({ state: "pending" });
-        expect(grantOf(store.take(A)).epoch).toBe(2);
+        // The first lease is told to stop before the retry is granted, unless it ended by itself.
+        const next = store.take(A);
+        expect(grantOf(next?.[0]?.type === "cancel" ? store.take(A) : next).epoch).toBe(2);
         if (end === "expiry") clock += 2_000;
         else expect(store.revoke("job-1")).toBe(true);
         expect(store.outcomeOf("job-1"), `${name}, ${end}`).toEqual({ state: "absent" });
@@ -637,7 +687,7 @@ describe("LeaseStore completed outcomes", () => {
     const first = grantJob(store);
     expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
     expect(store.cancel("job-1", "operator")).toBe(true);
-    expect(store.take(A)).toMatchObject([{ type: "cancel", epoch: 1 }]);
+    expect(store.take(A)).toMatchObject([{ type: "cancel", epoch: 1, reason: "superseded" }, { type: "cancel", epoch: 1, reason: "operator" }]);
     expect(applyOutcome(store, "job-1", first.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
     expect(store.take(A)).toBeNull();
     expect(textOf(completeBytes(store.outcomeOf("job-1")))).toEqual(OUTCOME);

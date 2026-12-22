@@ -23,7 +23,12 @@ export const SINK_CHUNK_OVERHEAD_BYTES = 128;
 /** Bounded rotation grace: after a rotation the previous token, and a body still in flight under it, is accepted for at most this long. */
 export const TOKEN_GRACE_MS = 5_000;
 export const MAX_QUEUE_AGE_MS = 900_000;
-export const MAX_EPOCH_MARKS = 4096;
+export const MAX_EPOCH_MARKS = 10_000;
+/**
+ * How long a job's last granted epoch and its cancel are remembered. Longer than a job can be queued and live
+ * together, and past it a submit is refused on other grounds: its attempt is no longer in the state the job needs.
+ */
+export const JOB_MEMORY_MS = 86_400_000;
 const MAX_VERBS = 64;
 
 export interface RunnerTarget {
@@ -42,6 +47,8 @@ export interface LeaseSpec {
   readonly epoch: number;
   readonly ttlMs: number;
   readonly trailing: readonly TrailingFrame[];
+  /** Dropped when no runner took it within this time; at most, and by default, MAX_QUEUE_AGE_MS. */
+  readonly maxQueueAgeMs?: number;
 }
 
 export type EnqueueResult =
@@ -133,18 +140,21 @@ function frameOf(lease: Live, frame: TrailingFrame): JobProtocolFrame {
  * | ------------------------ | ---------------------------- | ----------------------------------- | --------------------------- |
  * | unknown                  | queued                       | false, nothing remembered           | absent                      |
  * | N queued                 | duplicate                    | dropped, job closed for good        | pending                     |
- * | N live                   | queued, N superseded         | cancel frame to N, job closed       | pending                     |
+ * | N live                   | queued, cancel frame to N    | cancel frame to N, job closed       | pending                     |
  * | N live, N+1 queued       | duplicate                    | N+1 dropped, frame to N, job closed | pending                     |
- * | N live, its frames full  | as "N live"                  | false, nothing changes              | pending                     |
+ * | N live, its frames full  | queue-full, nothing changes  | false, nothing changes              | pending                     |
  * | N+1 granted              | as "N live"                  | as "N live"                         | pending (N's lease is gone) |
  * | N ended with an outcome  | queued, the outcome dropped  | false, nothing remembered           | complete or too-large       |
  * | N ended without one      | queued                       | false, nothing remembered           | absent                      |
  * | N+1 aged out, N live     | queued                       | cancel frame to N, job closed       | pending, then absent        |
  * | closed by a cancel       | cancelled                    | as its lease, if one is still live  | as its lease or its outcome |
  *
- * An epoch at or below the last granted one is always `stale-epoch`. A superseded lease keeps running and its
- * posts are answered as before, but its outcome is not recorded, unless a cancel closes the job while it is live: no
- * later epoch can follow then, so the job's outcome is that lease's. All of it is lost with the process.
+ * An epoch at or below the last granted one is `stale-epoch`. A superseded lease is told to stop with a `superseded`
+ * cancel frame. The later epoch is granted, to any runner, only once that frame was taken or the lease has expired. Up to
+ * that grant the older lease's posts are answered as before, but its outcome is not recorded, unless a cancel closes the
+ * job while it is live: no later epoch can follow then, so the job's outcome is that lease's. Epochs and cancels are
+ * remembered for JOB_MEMORY_MS and never dropped earlier: a full memory refuses new jobs until entries age out. All of
+ * it is lost with the process.
  */
 export class LeaseStore {
   private readonly now: () => number;
@@ -153,16 +163,15 @@ export class LeaseStore {
   private queuedBytes = 0;
   private readonly live = new Map<string, Live>();
   private sinkTotal = 0;
-  private readonly epochMarks = new Map<string, number>();
+  /** The last granted epoch of each job, oldest first. */
+  private readonly epochMarks = new Map<string, { readonly epoch: number; readonly at: number }>();
   /** Bounded completed-outcome capture, insertion-ordered; a captured outcome evicts the oldest past MAX_COMPLETED_OUTCOMES. Never holds a token. */
   private readonly outcomes = new Map<
     string,
     { readonly state: "complete"; readonly bytes: Uint8Array } | { readonly state: "too-large" }
   >();
-  /** Jobs that were cancelled: a lease of one is never queued afterwards. Never evicted. */
-  private readonly cancelled = new Set<string>();
-  /** Highest epoch of any evicted mark: a job without a mark is held to it, so eviction never re-opens an old epoch. Deliberately fail-closed: once marks have been evicted, a new job at or below the floor is refused too. */
-  private epochFloor = -1;
+  /** When each job was cancelled, oldest first: a lease of one is not queued while it is remembered. */
+  private readonly cancelled = new Map<string, number>();
   private readonly sinkPerJob: number;
   private readonly sinkTotalMax: number;
 
@@ -178,7 +187,7 @@ export class LeaseStore {
     this.sweep();
     if (
       !isId(target.runnerId) || !isId(target.hostScope) || !isId(spec.jobId) || !isId(spec.leaseId) ||
-      !isSafeNonNegative(spec.epoch) || !Number.isFinite(spec.ttlMs) || !Array.isArray(spec.trailing) ||
+      !isSafeNonNegative(spec.epoch) || !Number.isFinite(spec.ttlMs) || !Number.isFinite(spec.maxQueueAgeMs ?? 0) || !Array.isArray(spec.trailing) ||
       spec.trailing.length > MAX_FRAMES_PER_PULL - 1
     ) {
       return { ok: false, reason: "invalid" };
@@ -190,15 +199,18 @@ export class LeaseStore {
       return { ok: false, reason: "cancelled" };
     }
     const live = this.live.get(spec.jobId);
-    const mark = Math.max(live?.epoch ?? -1, this.epochMarks.get(spec.jobId) ?? this.epochFloor);
-    if (spec.epoch <= mark) {
+    const mark = this.epochMarks.get(spec.jobId);
+    if (spec.epoch <= Math.max(live?.epoch ?? -1, mark?.epoch ?? -1)) {
       return { ok: false, reason: "stale-epoch" };
     }
-    if (this.cancelled.size >= MAX_CANCELLED_JOBS) {
+    if (this.cancelled.size >= MAX_CANCELLED_JOBS || (mark === undefined && this.epochMarks.size >= MAX_EPOCH_MARKS)) {
       return { ok: false, reason: "queue-full" };
     }
     const bytes = Buffer.byteLength(JSON.stringify(spec), "utf8") + 256;
     if (this.queue.length >= MAX_QUEUED_JOBS || this.queuedBytes + bytes > MAX_QUEUED_BYTES) {
+      return { ok: false, reason: "queue-full" };
+    }
+    if (live !== undefined && live.pending.length >= MAX_FRAMES_PER_PULL) {
       return { ok: false, reason: "queue-full" };
     }
     // A re-enqueue at a higher epoch is a new attempt: drop the previous epoch's captured outcome so a
@@ -206,6 +218,7 @@ export class LeaseStore {
     this.outcomes.delete(spec.jobId);
     if (live !== undefined) {
       live.superseded = true;
+      live.pending.push({ type: "cancel", reason: "superseded" });
     }
     this.queue.push({ runnerId: target.runnerId, hostScope: target.hostScope, spec, bytes, queuedAt: this.now() });
     this.queuedBytes += bytes;
@@ -215,7 +228,8 @@ export class LeaseStore {
   /**
    * Frames for an authenticated puller: pending renewal re-grants, pending cancels, then the oldest
    * queued lease this identity can serve (every scripted job verb must be in `verbs` when given).
-   * The token is minted here; a higher-epoch grant revokes the prior lease of the same job.
+   * The token is minted here; a higher-epoch grant revokes the prior lease of the same job,
+   * and waits until that lease's runner, which may be another one, took its cancel frame or the lease expired.
    */
   take(identity: RunnerTarget, verbs?: readonly string[]): JobProtocolFrame[] | null {
     this.sweep();
@@ -240,14 +254,14 @@ export class LeaseStore {
     }
     if (out.length === 0) {
       const index = this.queue.findIndex(
-        (entry) => sameIdentity(entry, identity) && (verbs === undefined || entry.spec.trailing.every((f) => f.type !== "job" || verbs.includes(f.verb))),
+        (entry) => sameIdentity(entry, identity) && !this.awaitsStop(entry) && (verbs === undefined || entry.spec.trailing.every((f) => f.type !== "job" || verbs.includes(f.verb))),
       );
       if (index === -1) {
         return null;
       }
       const entry = this.queue[index]!;
       const existing = this.live.get(entry.spec.jobId);
-      const mark = Math.max(existing?.epoch ?? -1, this.epochMarks.get(entry.spec.jobId) ?? this.epochFloor);
+      const mark = Math.max(existing?.epoch ?? -1, this.epochMarks.get(entry.spec.jobId)?.epoch ?? -1);
       if (entry.spec.epoch <= mark) {
         this.dropQueued(index);
         return null;
@@ -274,6 +288,11 @@ export class LeaseStore {
       }
     }
     return out.length === 0 ? null : out;
+  }
+
+  /** Whether an older lease of the entry's job is live and its runner has not taken the cancel frame yet; granting now would drop both. */
+  private awaitsStop({ spec }: Queued): boolean {
+    return this.live.get(spec.jobId)?.pending.some((frame) => frame.type === "cancel") ?? false;
   }
 
   /** Whether `token` is the job's current token (or its previous one within the rotation grace) and the lease has not expired. Constant-time either way. */
@@ -539,9 +558,10 @@ export class LeaseStore {
     return true;
   }
 
-  /** Permanent for the store's lifetime (only `clear` forgets): never evicted by count, or a cancelled job could be granted later. */
+  /** Never evicted by count, or a cancelled job could be granted later. */
   private tombstone(jobId: string): void {
-    this.cancelled.add(jobId);
+    this.cancelled.delete(jobId);
+    this.cancelled.set(jobId, this.now());
   }
 
   /** Queue further job or cancel frames for the next pull of the lease's runner (the lease stays as it is). */
@@ -561,20 +581,12 @@ export class LeaseStore {
     this.sinkTotal = 0;
     this.epochMarks.clear();
     this.cancelled.clear();
-    this.epochFloor = -1;
     this.outcomes.clear();
   }
 
   private markEpoch(jobId: string, epoch: number): void {
     this.epochMarks.delete(jobId);
-    this.epochMarks.set(jobId, epoch);
-    if (this.epochMarks.size > MAX_EPOCH_MARKS) {
-      const oldest = this.epochMarks.keys().next().value;
-      if (oldest !== undefined) {
-        this.epochFloor = Math.max(this.epochFloor, this.epochMarks.get(oldest) ?? -1);
-        this.epochMarks.delete(oldest);
-      }
-    }
+    this.epochMarks.set(jobId, { epoch, at: this.now() });
   }
 
   private dropQueued(index: number): void {
@@ -595,14 +607,24 @@ export class LeaseStore {
 
   private sweep(): void {
     const now = this.now();
-    if (this.queue.some((entry) => now - entry.queuedAt >= MAX_QUEUE_AGE_MS)) {
-      this.queue = this.queue.filter((entry) => now - entry.queuedAt < MAX_QUEUE_AGE_MS);
+    const waiting = ({ queuedAt, spec }: Queued): boolean => now - queuedAt < Math.min(spec.maxQueueAgeMs ?? MAX_QUEUE_AGE_MS, MAX_QUEUE_AGE_MS);
+    if (!this.queue.every(waiting)) {
+      this.queue = this.queue.filter(waiting);
       this.queuedBytes = this.queue.reduce((sum, entry) => sum + entry.bytes, 0);
     }
     for (const lease of [...this.live.values()]) {
       if (lease.expiresAt <= now) {
         this.release(lease);
       }
+    }
+    // Both maps are ordered by time, so the first entry that is still remembered ends the scan.
+    for (const [jobId, at] of this.cancelled) {
+      if (now - at < JOB_MEMORY_MS) break;
+      this.cancelled.delete(jobId);
+    }
+    for (const [jobId, { at }] of this.epochMarks) {
+      if (now - at < JOB_MEMORY_MS) break;
+      this.epochMarks.delete(jobId);
     }
   }
 }

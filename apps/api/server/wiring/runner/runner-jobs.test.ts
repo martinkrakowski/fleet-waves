@@ -13,9 +13,9 @@ import {
   MAX_FRAMES_PER_PULL,
   MAX_QUEUED_JOBS,
   OUTCOME_ARTIFACT_NAME,
+  LeaseStore,
   resetLeaseStore,
   type BatchFrame,
-  type LeaseStore,
   type RunnerTarget,
 } from "./runner-leases.js";
 import {
@@ -25,6 +25,8 @@ import {
   handleSubmitRunnerJob,
   RUNNER_REGISTRY_FILE_NAME,
   resetRunnerRegistry,
+  START_LEASE_TTL_MS,
+  START_MAX_QUEUE_AGE_MS,
   type RunnerJobAnswer,
   type RunnerJobDeps,
   type RunnerRegistry,
@@ -227,6 +229,18 @@ describe("runner jobs: submit", () => {
       vi.unstubAllEnvs();
       rmSync(stateDir, { recursive: true, force: true });
     }
+  });
+
+  it("a start has a short lease of its own and a short time in the queue; a shadow job waits longer", () => {
+    let clock = 1_000_000;
+    store = new LeaseStore({ now: () => clock });
+    const submit = (jobId: string) => handleSubmitRunnerJob(body({ attemptId: "attempt-1", jobId, timeoutSeconds: 86_400 }), { store, registry }).status;
+    expect(submit("attempt-1.p1")).toBe(202);
+    const grant = store.take(TARGET)?.[0];
+    expect(grant).toMatchObject({ type: "lease.grant", expiresAt: clock + START_LEASE_TTL_MS });
+    expect([submit("attempt-1.p2"), submit("attempt-1.s1")]).toEqual([202, 202]);
+    clock += START_MAX_QUEUE_AGE_MS;
+    expect([store.outcomeOf("attempt-1.p2").state, store.outcomeOf("attempt-1.s1").state]).toEqual(["absent", "pending"]);
   });
 
   it("replayed epoch is 409 and duplicate job is 409", () => {
