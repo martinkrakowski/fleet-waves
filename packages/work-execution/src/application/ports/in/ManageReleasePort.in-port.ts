@@ -6,7 +6,8 @@
  * grant for this release action at the target sha (resolved and consumed
  * through ActionAuthorizationPort, never a free-text token) and it holds the
  * conductor driver lease from just before the repoint through the repoint, so
- * nothing is repointed while a driver is live. It never installs or edits a
+ * nothing is repointed or pruned while a driver is live. An install only adds a
+ * new build, so it also runs beside a live driver. It never installs or edits a
  * scheduler unit, and no result carries a path or a grant id.
  */
 
@@ -40,7 +41,7 @@ export type ManageReleaseRefusal =
   | /** The grant is bound to another release root than the one this release names. */ 'release-grant-root-mismatch'
   | /** The root's driver state directory cannot be determined (CLI binding). */ 'release-root-state-dir-unknown'
   | 'current-moved'
-  | 'driver-lease-live'
+  | /** A driver is live; swap and rollback only, an install is allowed then. */ 'driver-lease-live'
   | 'lease-unknown'
   | 'not-found'
   | 'build-failed'
