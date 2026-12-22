@@ -210,20 +210,20 @@ export async function acquireRelayGateLock(
     return { state: 'held' };
   }
   heldKeys.add(key);
-  const identity = localIdentity();
-  const own = [
-    'v1',
-    identity.host,
-    identity.pidns,
-    String(process.pid),
-    identity.boot,
-    String(Math.trunc(request.nowMs())),
-    randomBytes(8).toString('hex'),
-  ].join(':');
-  const context: LockContext = { executor, request, identity, own };
-  const lockPath = `${request.worktreePath}.lock`;
   let owned = false;
   try {
+    const identity = localIdentity();
+    const own = [
+      'v1',
+      identity.host,
+      identity.pidns,
+      String(process.pid),
+      identity.boot,
+      String(Math.trunc(request.nowMs())),
+      randomBytes(8).toString('hex'),
+    ].join(':');
+    const context: LockContext = { executor, request, identity, own };
+    const lockPath = `${request.worktreePath}.lock`;
     const state = await lockOnHost(context, lockPath);
     if (state !== 'owned') {
       return { state };
