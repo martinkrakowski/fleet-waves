@@ -307,6 +307,8 @@ export interface SeatSection {
   readonly until?: string;
   /** Optional bare provider wire model id used only by the `api` review transport. */
   readonly reviewApiModel?: string;
+  /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
+  readonly contextTokens?: number;
 }
 
 /**
@@ -1355,6 +1357,8 @@ export interface SeatModel {
   readonly until?: string;
   /** Optional bare provider wire model id used only by the `api` review transport. */
   readonly reviewApiModel?: string;
+  /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
+  readonly contextTokens?: number;
 }
 
 /**

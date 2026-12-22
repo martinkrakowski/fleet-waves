@@ -1,5 +1,7 @@
 /** The `work-order` command group of the CLI driver; its entries moved verbatim from the command table. */
 
+import { readFileSync, statSync } from 'node:fs';
+
 import {
   CLOSE_WORK_ORDER_STATES,
   WORK_ORDER_RISKS,
@@ -9,7 +11,42 @@ import {
 import { CliUsageError, str, optStr, optNum, strArr, enumOf } from './payload.js';
 import type {
   CommandHandler,
+  Payload,
 } from './payload.js';
+
+const MAX_BRIEF_FILE_BYTES = 65_536;
+
+function readBriefFile(path: string): string {
+  try {
+    const stats = statSync(path);
+    if (stats.isFile() && stats.size <= MAX_BRIEF_FILE_BYTES) {
+      return readFileSync(path, 'utf8');
+    }
+  } catch {
+    // Reported below, without the system's text.
+  }
+  throw new CliUsageError('work-order size --brief must be a readable regular file of at most 64 KiB');
+}
+
+function positiveInteger(payload: Payload, key: string, flag: string): number | undefined {
+  if (!Object.hasOwn(payload, key)) {
+    return undefined;
+  }
+  const value = optNum(payload, key);
+  if (value === undefined || !Number.isSafeInteger(value) || value < 1) {
+    throw new CliUsageError(`work-order size ${flag} needs a positive whole number`);
+  }
+  return value;
+}
+
+/** A given text flag must carry a value: a bare flag parses as `true`. */
+function sizeText(payload: Payload, key: string, flag: string): string | undefined {
+  const value = payload[key];
+  if (value !== undefined && (typeof value !== 'string' || value.trim() === '')) {
+    throw new CliUsageError(`work-order size ${flag} needs a value`);
+  }
+  return value;
+}
 
 export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
     register: async (p, rt) => {
@@ -84,6 +121,24 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
         pullRequestTitle,
         splitWaiver: optStr(p, 'splitWaiver'),
         nowIso: optStr(p, 'nowIso'),
+      });
+    },
+    size: async (p, rt) => {
+      const tier = Number(p.tier);
+      if (tier !== 1 && tier !== 2) {
+        throw new CliUsageError('work-order size --tier must be 1 or 2');
+      }
+      const model = sizeText(p, 'model', '--model');
+      const brief = sizeText(p, 'brief', '--brief');
+      const changedLines = positiveInteger(p, 'changedLines', '--changed-lines');
+      const readTokens = positiveInteger(p, 'readTokens', '--read-tokens');
+      return rt.execution.recommendUnitSize.recommendUnitSize({
+        tier,
+        ownedFiles: strArr(p, 'ownedPaths').length,
+        ...(model === undefined ? {} : { model }),
+        ...(brief === undefined ? {} : { briefMarkdown: readBriefFile(brief) }),
+        ...(changedLines === undefined ? {} : { changedLines }),
+        ...(readTokens === undefined ? {} : { readTokens }),
       });
     },
     held: async (p, rt) => {

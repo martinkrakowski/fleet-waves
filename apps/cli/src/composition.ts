@@ -74,6 +74,7 @@ import {
   type SeatCatalogPort,
   ListHeldWorkOrdersUseCase,
   ListStaleWorkOrdersUseCase,
+  RecommendUnitSizeUseCase,
   ConductorForgeGrantAdapter,
   DispatchAttemptUseCase,
   ExecuteAuthorizedForgeActionUseCase,
@@ -1189,6 +1190,7 @@ export interface FleetCliRuntime {
     readonly closeWorkOrder: CloseWorkOrderUseCase;
     /** KF-36b-2: the read-only stale work-order listing; built beside closeWorkOrder from the same stores. */
     readonly listStaleWorkOrders: ListStaleWorkOrdersUseCase;
+    readonly recommendUnitSize: RecommendUnitSizeUseCase;
     /** PT1ca: the read-only listing of registrations held by overlap admission. */
     readonly listHeldWorkOrders: ListHeldWorkOrdersUseCase;
     /** HLD1b3: the held registration store, read by the live conductor's per-pass release. */
@@ -1959,6 +1961,19 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     ...(highRiskReviewerSeatIds !== undefined ? { highRiskReviewerSeatIds } : {}),
   });
 
+  const seatById = new Map((installationModel?.seats ?? []).map((seat) => [seat.id, seat]));
+  const recommendUnitSize = new RecommendUnitSizeUseCase({
+    workOrderRepo: workOrderRepository,
+    attemptRepo: attemptRepository,
+    runRepo: conductor.laneRunRepository,
+    runJournal: conductor.laneRunJournal,
+    unitSize: installationModel?.policy?.unitSize,
+    seats: (installationModel?.chains?.implementer ?? []).flatMap((step) => {
+      const seat = seatById.get(step.seatId);
+      return seat === undefined || seat.state === 'inactive' || step.state === 'inactive' ? [] : [seat];
+    }),
+  });
+
   // KF-36b-2: the read-only stale listing reads the same stores as the close,
   // so it is built beside it, after the conductor composes its lane-run stores.
   const listStaleWorkOrders = new ListStaleWorkOrdersUseCase({
@@ -2597,6 +2612,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       registerWorkOrder,
       closeWorkOrder,
       listStaleWorkOrders,
+      recommendUnitSize,
       inspectMergeReadiness,
       inventoryRelaunch,
       /** CO29a: the immutable relaunch plan store, keyed by canonical plan digest. */
