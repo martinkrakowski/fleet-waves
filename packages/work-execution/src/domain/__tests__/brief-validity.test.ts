@@ -651,6 +651,8 @@ describe('evaluateBriefValidity', () => {
       '',
       'x'.repeat(513),
       '/etc/passwd',
+      'C:/etc/passwd',
+      'c:/etc/passwd',
       'docs/\u0000brief.md',
       'docs\\brief.md',
       'docs/../brief.md',

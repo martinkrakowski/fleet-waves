@@ -140,6 +140,9 @@ const MALFORMED_RESULT: BriefValidityResult = Object.freeze({
 
 const BASE_SHA = /^[0-9a-f]{40,64}$/;
 
+/** A Windows drive-letter prefix (`C:/...` or `C:...`), never a repo-relative path. */
+const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:/;
+
 /** A C0 control character or DEL. */
 function hasControlCharacter(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -218,7 +221,12 @@ function isWellFormedPath(value: unknown): value is string {
   if (value.length === 0 || value.length > MAX_PATH_LENGTH) {
     return false;
   }
-  if (value.startsWith('/') || value.includes('\\') || hasControlCharacter(value)) {
+  if (
+    value.startsWith('/')
+    || WINDOWS_DRIVE_PREFIX.test(value)
+    || value.includes('\\')
+    || hasControlCharacter(value)
+  ) {
     return false;
   }
   return !value.split('/').includes('..');
