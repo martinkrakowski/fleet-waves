@@ -257,6 +257,24 @@ describe('partitionDiff (SX22)', () => {
     );
   });
 
+  it('classifies a quoted test path with an escaped quote as a test', () => {
+    withDiff(
+      { 'src/"quoted"/__tests__/x.test.ts': "it('a', () => {});\n" },
+      (repo) => writeFileSync(join(repo, 'src/"quoted"/__tests__/x.test.ts'), "it('b', () => {});\n"),
+      (diff) => {
+        expect(diff).toContain('\\"quoted\\"');
+        expect(partitionDiff(diff)).toEqual({
+          ok: true,
+          sourcePatch: '',
+          testPatch: diff,
+          sourceSections: 0,
+          testSections: 1,
+          binarySourceSections: 0,
+        });
+      },
+    );
+  });
+
   it('a removed line that looks like a file header stays inside its hunk', () => {
     withDiff(
       { 'src/__tests__/flow.test.ts': 'line one\n-- a/src/helpers.ts\nline three\n' },

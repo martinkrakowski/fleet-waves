@@ -208,6 +208,25 @@ function stepHunk(raw: string, line: string, section: Section): HunkStep {
   return 'consumed';
 }
 
+function readQuoted(rest: string): { text: string; end: number } | null {
+  if (rest[0] !== '"') {
+    return null;
+  }
+  let i = 1;
+  while (i < rest.length) {
+    const ch = rest[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      return { text: rest.slice(1, i), end: i + 1 };
+    }
+    i++;
+  }
+  return null;
+}
+
 function pathFromMarker(line: string, marker: string): string | null {
   let rest = line.slice(marker.length);
   if (rest.endsWith('\r')) {
@@ -217,11 +236,8 @@ function pathFromMarker(line: string, marker: string): string | null {
     return null;
   }
   if (rest.startsWith('"')) {
-    const close = rest.indexOf('"', 1);
-    if (close === -1) {
-      return null;
-    }
-    return rest.slice(1, close);
+    const quoted = readQuoted(rest);
+    return quoted === null ? null : quoted.text;
   }
   const tab = rest.indexOf('\t');
   if (tab !== -1) {
@@ -260,11 +276,8 @@ function firstToken(rest: string): { token: string; end: number } | null {
     return null;
   }
   if (rest[0] === '"') {
-    const close = rest.indexOf('"', 1);
-    if (close === -1) {
-      return null;
-    }
-    return { token: rest.slice(1, close), end: close + 1 };
+    const quoted = readQuoted(rest);
+    return quoted === null ? null : { token: quoted.text, end: quoted.end };
   }
   const space = rest.indexOf(' ');
   const end = space === -1 ? rest.length : space;
