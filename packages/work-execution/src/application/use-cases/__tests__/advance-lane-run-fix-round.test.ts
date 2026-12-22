@@ -2021,6 +2021,32 @@ describe('AdvanceLaneRunUseCase fix-round prepare (K5-5)', () => {
     expect(request.acceptanceSpec).toEqual({ commitRequired: true, diffCheck: true, commands });
   });
 
+  it.each([
+    ['opted in', true, ['yarn build', 'sh tests/tool.test.sh']],
+    ['not opted in', false, ['yarn build', 'yarn test']],
+  ])('s3) a shell test of a project that is %s to the shell test runner', async (_label, shellTestRunner, expected) => {
+    const commands = [['yarn', 'build'], ['yarn', 'test']].map((argv) => ({ argv }));
+    const manifest = JSON.stringify({
+      ...(JSON.parse(FULL_MANIFEST_JSON) as Record<string, unknown>),
+      acceptanceSpec: { commitRequired: true, diffCheck: true, commands },
+    });
+    const harness = await makeHarness(runRecord(), [
+      { ...collectedAttempt(), briefDigest: simpleDeterministicHexDigest(DEFAULT_PROSE + '\n' + manifest) },
+    ]);
+    harness.setManifest(manifest);
+    harness.setChangedPaths(['src/ex.ts', 'tests/tool.test.sh']);
+    (harness.deps.artifactPort as { readTrackedPaths: () => Promise<readonly string[]> }).readTrackedPaths = async () => ['src/ex.ts', 'tests/tool.test.sh'];
+    (harness.deps as { profileRead?: unknown }).profileRead = {
+      readProjectProfile: async () => ({ status: 'active', shellTestRunner }),
+    };
+    await seedReviewFailure(harness, [blockerFinding()]);
+
+    expect(await advance(harness)).toMatchObject({ step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    const prose = harness.briefRequests[0]!.proseMarkdown!;
+    expect(prose.split('Proof commands (each must exit 0):\n```\n')[1]!.split('\n```')[0]!.split('\n')).toEqual(expected);
+    expect(prose.includes(SUITES_LEFT_TO_GATE_NOTE)).toBe(shellTestRunner);
+  });
+
   it('t) a review failure also carries the proof commands and the original brief', async () => {
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);
     await seedReviewFailure(harness, [blockerFinding()]);

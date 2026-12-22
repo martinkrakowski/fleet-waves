@@ -32,6 +32,8 @@ export interface FixProofCommandsInput {
   readonly changedFiles: readonly string[] | null;
   /** The files tracked at the failed head; null when unknown (no file is then dropped as absent). */
   readonly trackedFiles: readonly string[] | null;
+  /** The project's shell test runner opt-in; without it no `sh tests/<name>.test.sh` command is added. */
+  readonly shellTestRunner: boolean;
 }
 
 export interface FixProofCommands {
@@ -79,7 +81,7 @@ function unitTestFilesOf(input: FixProofCommandsInput): readonly string[] {
   const files = new Set([...input.failingFiles, ...input.findingFiles, ...input.ownedPaths, ...(input.changedFiles ?? [])]);
   return [...files].filter(
     (file) =>
-      (TEST_FILE.test(file) || isShellTestRunnerArgv(['sh', file])) &&
+      (TEST_FILE.test(file) || (input.shellTestRunner && isShellTestRunnerArgv(['sh', file]))) &&
       file.length <= MAX_ARGUMENT_CHARACTERS &&
       isRenderableHandoverPath(file) &&
       (tracked === null || tracked.has(file)),
@@ -119,6 +121,11 @@ function unitTestCommandsOf(
   return [...[...byPackage].map(([packageDir, names]) => [...yarn, '--cwd', packageDir, 'test', ...names]), ...shell];
 }
 
+/** Whether a command runs a test by name. */
+function namesATest(argv: readonly string[]): boolean {
+  return isShellTestRunnerArgv(argv) || argv.some((entry) => TEST_FILE.test(entry));
+}
+
 /** Typecheck and lint of the touched packages, or of the repository when they are unknown or many. */
 function fallbackChecksOf(input: FixProofCommandsInput, yarn: readonly string[]): readonly (readonly string[])[] {
   const packages = new Set<string>();
@@ -135,19 +142,16 @@ function fallbackChecksOf(input: FixProofCommandsInput, yarn: readonly string[])
 /**
  * The fix lane's proof commands. Slow suites and whole-package test runs are left to the gate; the unit's own test
  * files (failing, named by a finding, owned, changed) are added by name. When no frozen command remains, typecheck
- * and lint stand in. A list that names no yarn command and would become empty is handed over unchanged.
+ * and lint stand in. A list that would hold no test by name is handed over whole, suites included, so that a fix
+ * lane always runs a test when the frozen list has one.
  */
 export function fixProofCommandsOf(input: FixProofCommandsInput): FixProofCommands {
   const kept = input.commands.filter((argv) => classifyGateCommandPhase(argv) !== 'slow' && !isWholePackageTest(argv));
   const yarn = yarnFrontOf(input.commands);
-  if (yarn === null) {
-    return kept.length === 0
-      ? { commands: input.commands, suitesLeftToGate: false }
-      : { commands: kept, suitesLeftToGate: kept.length < input.commands.length };
+  const unitTests = yarn === null ? [] : unitTestCommandsOf(unitTestFilesOf(input), kept, yarn);
+  if (unitTests.length === 0 && !kept.some(namesATest)) {
+    return { commands: input.commands, suitesLeftToGate: false };
   }
-  const checks = kept.length === 0 ? fallbackChecksOf(input, yarn) : kept;
-  return {
-    commands: [...checks, ...unitTestCommandsOf(unitTestFilesOf(input), kept, yarn)],
-    suitesLeftToGate: kept.length < input.commands.length,
-  };
+  const checks = kept.length === 0 && yarn !== null ? fallbackChecksOf(input, yarn) : kept;
+  return { commands: [...checks, ...unitTests], suitesLeftToGate: kept.length < input.commands.length };
 }

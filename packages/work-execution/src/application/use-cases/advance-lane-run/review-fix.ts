@@ -2708,8 +2708,8 @@ async function fixPrepareCiIssuesStep(
  * Step 14: the frozen acceptance spec's argv, trusted only through the
  * value object; an invalid spec refuses the prepare. The fix lane is told the
  * fast commands and the unit's own test files only (`fixProofCommandsOf`); the
- * frozen spec, and so the gate, keeps the whole list. An unreadable changed or
- * tracked set only narrows the hints, never the gate.
+ * frozen spec, and so the gate, keeps the whole list. When no test of the unit
+ * can be named, the lane is told the whole list too.
  */
 async function fixPrepareProofCommandsStep(
   shared: FixPrepareWired,
@@ -2720,9 +2720,8 @@ async function fixPrepareProofCommandsStep(
 ): Promise<FixPrepareStepOutcome<FixProofCommands>> {
   // The shell-test-runner opt-in is re-resolved from the stored profile of the run's work order, never the manifest.
   const fixWorkOrder = await shared.ctx.deps.workOrderRepo?.findWorkOrderById(shared.record.workOrderId);
-  const spec = AcceptanceSpec.create(manifest.acceptanceSpec, {
-    shellTestRunner: await resolveShellTestRunner(shared.ctx.deps.profileRead, fixWorkOrder?.projectId),
-  });
+  const shellTestRunner = await resolveShellTestRunner(shared.ctx.deps.profileRead, fixWorkOrder?.projectId);
+  const spec = AcceptanceSpec.create(manifest.acceptanceSpec, { shellTestRunner });
   if (!spec.success || spec.value === undefined) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-acceptance-spec-invalid') };
   }
@@ -2736,6 +2735,7 @@ async function fixPrepareProofCommandsStep(
       ownedPaths: manifestOwnedPathsOf(manifest),
       changedFiles: await context.changedPaths(),
       trackedFiles: head === undefined ? null : await trackedPathsOf(shared.ctx, context.prior, head),
+      shellTestRunner,
     }),
   };
 }
