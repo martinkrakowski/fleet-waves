@@ -12,6 +12,7 @@ const input = (partial: Partial<FixProofCommandsInput>): FixProofCommandsInput =
   ownedPaths: [],
   changedFiles: [],
   trackedFiles: null,
+  shellTestRunner: false,
   ...partial,
 });
 
@@ -19,7 +20,8 @@ const FAST = CI_PARITY_GATE_ARGV.filter((argv) => classifyGateCommandPhase(argv)
 
 describe('fixProofCommandsOf', () => {
   it('keeps exactly the commands the gate calls fast, in order, and says that suites were left out', () => {
-    expect(fixProofCommandsOf(input({}))).toEqual({ commands: FAST, suitesLeftToGate: true });
+    const own = ['yarn', '--cwd', 'packages/shared', 'test', 'src/a.test.ts'];
+    expect(fixProofCommandsOf(input({ changedFiles: ['packages/shared/src/a.test.ts'] }))).toEqual({ commands: [...FAST, own], suitesLeftToGate: true });
     expect(FAST).toContainEqual(['yarn', 'build']);
     expect(FAST).not.toContainEqual(['yarn', 'test']);
   });
@@ -51,6 +53,7 @@ describe('fixProofCommandsOf', () => {
       findingFiles: ['packages/shared/src/finding.spec.tsx', 'packages/shared/src/finding.ts'],
       ownedPaths: ['packages/shared/src/owned.test.ts', 'packages/shared/src'],
       changedFiles: ['packages/shared/src/changed.test.ts', 'packages/shared/src/owned.test.ts', 'tests/tool.test.sh', 'root.test.ts'],
+      shellTestRunner: true,
     }));
     expect(result.commands).toEqual([
       ['corepack', 'yarn', 'lint'],
@@ -65,6 +68,7 @@ describe('fixProofCommandsOf', () => {
     const result = fixProofCommandsOf(input({
       commands,
       changedFiles: ['packages/shared/src/a.test.ts', 'packages/tenancy/src/a.test.ts', 'tests/x.test.sh'],
+      shellTestRunner: true,
     }));
     expect(result.commands).toEqual([...commands, ['yarn', '--cwd', 'packages/tenancy', 'test', 'src/a.test.ts']]);
   });
@@ -86,6 +90,7 @@ describe('fixProofCommandsOf', () => {
         `packages/shared/src/${'a'.repeat(200)}.test.ts`,
         'tests/-c.test.sh/../x.test.sh',
       ],
+      shellTestRunner: true,
     }));
     expect(result.commands).toEqual([['yarn', 'lint']]);
   });
@@ -101,8 +106,41 @@ describe('fixProofCommandsOf', () => {
     expect(commands[1]!.length).toBeLessThanOrEqual(64);
   });
 
-  it('falls back to typecheck and lint of the touched packages when only suites were frozen', () => {
-    const suites = { commands: [['yarn', 'test'], ['yarn', 'test:e2e']] };
+  it('names a shell test only for a project that opted in to the shell test runner', () => {
+    const files = {
+      commands: [['yarn', 'lint'], ['yarn', 'test:bin']],
+      ownedPaths: ['tests/owned.test.sh'],
+      changedFiles: ['tests/changed.test.sh', 'packages/shared/src/a.test.ts'],
+    };
+    const own = ['yarn', '--cwd', 'packages/shared', 'test', 'src/a.test.ts'];
+    expect(fixProofCommandsOf(input(files)).commands).toEqual([['yarn', 'lint'], own]);
+    expect(fixProofCommandsOf(input({ ...files, shellTestRunner: true })).commands).toEqual([
+      ['yarn', 'lint'], own, ['sh', 'tests/owned.test.sh'], ['sh', 'tests/changed.test.sh'],
+    ]);
+  });
+
+  it.each<[string, Partial<FixProofCommandsInput>]>([
+    ['the changed files are unknown', { changedFiles: null }],
+    ['no test file belongs to the unit', { changedFiles: ['packages/shared/src/a.ts'] }],
+    ['its test files are gone at the head', { changedFiles: ['packages/shared/src/a.test.ts'], trackedFiles: [] }],
+    ['its only test is a shell test without the opt-in', { changedFiles: ['tests/x.test.sh'] }],
+    ['its only test file is outside a package', { changedFiles: ['root.test.ts'] }],
+  ])('hands the full list over, suites included, when %s', (_label, partial) => {
+    for (const commands of [[['yarn', 'build'], ['yarn', 'test']], [['yarn', 'test'], ['yarn', 'test:e2e']]]) {
+      expect(fixProofCommandsOf(input({ ...partial, commands }))).toEqual({ commands, suitesLeftToGate: false });
+    }
+  });
+
+  it('counts a frozen command that names a test as a test the lane can run', () => {
+    const named = ['yarn', 'workspace', '@fleet/shared', 'test', 'src/a.test.ts'];
+    for (const kept of [named, ['sh', 'tests/x.test.sh']]) {
+      expect(fixProofCommandsOf(input({ commands: [kept, ['yarn', 'test']] }))).toEqual({ commands: [kept], suitesLeftToGate: true });
+    }
+  });
+
+  it('puts typecheck and lint of the touched packages before the unit tests when only suites were frozen', () => {
+    const suites = { commands: [['yarn', 'test'], ['yarn', 'test:e2e']], failingFiles: ['packages/shared/src/a.test.ts'] };
+    const own = ['yarn', '--cwd', 'packages/shared', 'test', 'src/a.test.ts'];
     expect(fixProofCommandsOf(input({
       ...suites, ownedPaths: ['packages/shared/src/a.ts'], changedFiles: ['apps/cli/src/b.ts', 'packages/shared/src/a.ts'],
     }))).toEqual({
@@ -111,17 +149,18 @@ describe('fixProofCommandsOf', () => {
         ['yarn', '--cwd', 'packages/shared', 'lint'],
         ['yarn', '--cwd', 'apps/cli', 'typecheck'],
         ['yarn', '--cwd', 'apps/cli', 'lint'],
+        own,
       ],
       suitesLeftToGate: true,
     });
-    const root = [['yarn', 'typecheck'], ['yarn', 'lint']];
+    const root = [['yarn', 'typecheck'], ['yarn', 'lint'], own];
     expect(fixProofCommandsOf(input({ ...suites, changedFiles: null })).commands).toEqual(root);
     expect(fixProofCommandsOf(input({ ...suites, changedFiles: ['a', 'b', 'c', 'd', 'e'].map((name) => `packages/${name}/src/x.ts`) })).commands).toEqual(root);
   });
 
-  it('hands a suite-only list without yarn over unchanged rather than empty, and never says the suites were left out', () => {
-    const commands = [['pnpm', 'test']];
-    expect(fixProofCommandsOf(input({ commands }))).toEqual({ commands, suitesLeftToGate: false });
-    expect(fixProofCommandsOf(input({ commands: [['pnpm', 'lint'], ['pnpm', 'test']] }))).toEqual({ commands: [['pnpm', 'lint']], suitesLeftToGate: true });
+  it('hands a list without yarn over unchanged, because no test command can be built for it', () => {
+    for (const commands of [[['pnpm', 'test']], [['pnpm', 'lint'], ['pnpm', 'test']]]) {
+      expect(fixProofCommandsOf(input({ commands, changedFiles: ['packages/shared/src/a.test.ts'] }))).toEqual({ commands, suitesLeftToGate: false });
+    }
   });
 });

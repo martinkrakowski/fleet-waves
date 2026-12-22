@@ -726,6 +726,12 @@ async function recordFollowUpFindings(
  * `review-unknown` (the reviewer gave no verdict) so the decider retries and
  * then parks; with blocking findings the receipt fails as usual. A refused
  * recording keeps the unscoped mapping (fail closed).
+ *
+ * Follow-up dispositions are recorded before the receipt is downgraded to
+ * `review-unknown` / `prior-verdict-missing`: an unrecorded follow-up stays
+ * open in the assessment, so the head is blocked by a finding the reviewer
+ * already answered. A refused or failed recording fails closed to
+ * `review-failed` rather than downgrading the receipt.
  */
 async function reReviewDispositionOf(
   ctx: AdvanceStepContext,
@@ -744,9 +750,25 @@ async function reReviewDispositionOf(
   });
   const failed = { result: 'completed' as const, reasonCode: 'review-failed' as LaneRunResultReasonCode, detail: null };
   if (partition.unresolvedPriorIds.length > 0) {
-    return partition.blocking.length > 0
-      ? failed
-      : { result: 'completed', reasonCode: 'review-unknown', detail: 'prior-verdict-missing' };
+    if (partition.blocking.length > 0) {
+      return failed;
+    }
+    // Record the follow-ups of a receipt that leaves a prior finding
+    // unresolved before downgrading it: an unrecorded follow-up stays open in
+    // the assessment and blocks the head indefinitely. A refused or failed
+    // recording fails closed to `review-failed`.
+    if (partition.followUps.length > 0) {
+      const recorded = await recordFollowUpFindings(
+        ctx,
+        latest.id,
+        head,
+        partition.followUps.map((finding) => finding.findingId),
+      );
+      if (!recorded) {
+        return failed;
+      }
+    }
+    return { result: 'completed', reasonCode: 'review-unknown', detail: 'prior-verdict-missing' };
   }
   // A scoped re-review's verdict comes solely from the deterministic partition:
   // the out-of-path disposition (`reviewScopeDispositionOf`) never runs here.
@@ -2785,8 +2807,8 @@ async function fixPrepareCiIssuesStep(
  * Step 14: the frozen acceptance spec's argv, trusted only through the
  * value object; an invalid spec refuses the prepare. The fix lane is told the
  * fast commands and the unit's own test files only (`fixProofCommandsOf`); the
- * frozen spec, and so the gate, keeps the whole list. An unreadable changed or
- * tracked set only narrows the hints, never the gate.
+ * frozen spec, and so the gate, keeps the whole list. When no test of the unit
+ * can be named, the lane is told the whole list too.
  */
 async function fixPrepareProofCommandsStep(
   shared: FixPrepareWired,
@@ -2797,9 +2819,8 @@ async function fixPrepareProofCommandsStep(
 ): Promise<FixPrepareStepOutcome<FixProofCommands>> {
   // The shell-test-runner opt-in is re-resolved from the stored profile of the run's work order, never the manifest.
   const fixWorkOrder = await shared.ctx.deps.workOrderRepo?.findWorkOrderById(shared.record.workOrderId);
-  const spec = AcceptanceSpec.create(manifest.acceptanceSpec, {
-    shellTestRunner: await resolveShellTestRunner(shared.ctx.deps.profileRead, fixWorkOrder?.projectId),
-  });
+  const shellTestRunner = await resolveShellTestRunner(shared.ctx.deps.profileRead, fixWorkOrder?.projectId);
+  const spec = AcceptanceSpec.create(manifest.acceptanceSpec, { shellTestRunner });
   if (!spec.success || spec.value === undefined) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-acceptance-spec-invalid') };
   }
@@ -2813,6 +2834,7 @@ async function fixPrepareProofCommandsStep(
       ownedPaths: manifestOwnedPathsOf(manifest),
       changedFiles: await context.changedPaths(),
       trackedFiles: head === undefined ? null : await trackedPathsOf(shared.ctx, context.prior, head),
+      shellTestRunner,
     }),
   };
 }
