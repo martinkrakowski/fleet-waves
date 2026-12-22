@@ -124,12 +124,13 @@ const STATE_FILE = 'assessments.json';
  * (exactly the declared fields, on an unknown receipt); otherwise the key is left out and the receipt stays.
  */
 function copyReviewReceipt(receipt: ReviewReceiptRecord): ReviewReceiptRecord {
-  const { diagnostics: rawDiagnostics, ...rest } = dropUnknownReceiptKeys(receipt);
+  const declared = dropUnknownReceiptKeys(receipt);
+  const { diagnostics: rawDiagnostics, ...rest } = declared;
   const diagnostics = receipt.result === 'unknown' ? readReviewDiagnostics(rawDiagnostics) : null;
   return {
-    ...rest,
+    // Kept diagnostics stay at their place among the keys, so a well-formed receipt is written back byte for byte.
+    ...(diagnostics === null ? rest : { ...declared, diagnostics }),
     findings: receipt.findings.map((finding) => ({ ...finding })),
-    ...(diagnostics === null ? {} : { diagnostics }),
   };
 }
 

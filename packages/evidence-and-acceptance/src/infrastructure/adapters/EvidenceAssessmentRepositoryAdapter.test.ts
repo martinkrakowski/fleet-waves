@@ -449,6 +449,14 @@ describe('EvidenceAssessmentRepositoryAdapter stored review diagnostics', () => 
     }
   });
 
+  it('writes a well-formed receipt back with its keys in the stored order', async () => {
+    const reviewReceipt = receipt({ diagnostics: good, transport: 'api' });
+    for (const deltaAppend of [false, true]) {
+      const { written } = await readAndResave(reviewReceipt, deltaAppend);
+      expect(JSON.stringify(written)).toBe(JSON.stringify(reviewReceipt));
+    }
+  });
+
   it('drops diagnostics that are not well formed from a record handed to an in-memory save', async () => {
     const adapter = new EvidenceAssessmentRepositoryAdapter();
     const record = stored(receipt({ diagnostics: { ...good, note: 'text' } })) as unknown as EvidenceAssessmentRecord;
