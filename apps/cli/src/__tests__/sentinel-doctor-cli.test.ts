@@ -211,7 +211,7 @@ describe('fleet-v2 sentinel invariants --doctor', () => {
       INV1: ['cofail=INV11', 'census=unknown'],
       INV11: ['cofail=INV1', 'census=unknown'],
     });
-    expect(seen[0].results.find((r) => r.id === 'INV1')?.evidence).toEqual(['stalled=5', 'min=5', 'noJob=2', 'oldestMin=50', 'waitingForSlot=0']);
+    expect(seen[0].results.find((r) => r.id === 'INV1')?.evidence).toEqual(['stalled=5', 'min=5', 'noJob=2', 'oldestMin=50', 'waitingForSlot=0', 'exempt=0']);
   });
 
   it('lists every other failing id in cofail, in result order, and counts a blind-driven failure', async () => {

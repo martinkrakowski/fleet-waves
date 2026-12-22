@@ -238,6 +238,190 @@ describe("INV1 gating stalls", () => {
     expect(r.evidence).toEqual(["refusal:hostile-input"]);
   });
 
+  it("INV1S2: the 04:35Z shape (five gating rows over 30 minutes old, each with a running job started under 30 minutes ago or a clean finish under 30 minutes ago and fewer than 3 passes) is ok with exempt=5", () => {
+    // The 04:35Z reading: five gates older than the 30 minute window (64 and 74 minutes), four of them
+    // without a job in the listing. Each one is visibly progressing, so none of them is a stall.
+    const rows = [
+      ...Array.from({ length: 3 }, (_, i) => ({
+        ...entry(`running-${i}`, 64, false),
+        newestJobState: "running",
+        newestJobAtIso: minutesAgo(5),
+        driverPassesSince: 0,
+      })),
+      ...Array.from({ length: 2 }, (_, i) => ({
+        ...entry(`finished-${i}`, 74, false),
+        newestJobState: "finished-ok",
+        newestJobAtIso: minutesAgo(4),
+        driverPassesSince: 2,
+      })),
+    ];
+    const r = inv1(rows, { gatingStallMinCount: 5 });
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toEqual([
+      "stalled=0",
+      "min=5",
+      "noJob=0",
+      "oldestMin=0",
+      "waitingForSlot=0",
+      "exempt=5",
+    ]);
+  });
+
+  it("INV1S2: a row whose newest job finished clean 30 minutes ago or more is stalled", () => {
+    const row = {
+      ...entry("finished-old", 64, true),
+      newestJobState: "finished-ok",
+      newestJobAtIso: minutesAgo(30),
+      driverPassesSince: 0,
+    };
+    const r = inv1([row], { gatingStallMinCount: 1 });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual([
+      "stalled=1",
+      "min=1",
+      "noJob=0",
+      "oldestMin=64",
+      "waitingForSlot=0",
+      "exempt=0",
+    ]);
+  });
+
+  it("INV1S2: a row whose newest job finished clean with 3 driver passes since and no new job is stalled", () => {
+    const row = {
+      ...entry("finished-three-passes", 64, true),
+      newestJobState: "finished-ok",
+      newestJobAtIso: minutesAgo(5),
+      driverPassesSince: 3,
+    };
+    const r = inv1([row], { gatingStallMinCount: 1 });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual([
+      "stalled=1",
+      "min=1",
+      "noJob=0",
+      "oldestMin=64",
+      "waitingForSlot=0",
+      "exempt=0",
+    ]);
+    // Two passes are still a moving driver; the third one is the limit.
+    const two = inv1([{ ...row, driverPassesSince: 2 }], { gatingStallMinCount: 1 });
+    expect(two.verdict).toBe("ok");
+    expect(two.evidence).toContain("exempt=1");
+  });
+
+  it("INV1S2: a row whose newest job died, was lost or finished with a non-zero exit is stalled past the age rule", () => {
+    // A job without a live process reads `died`, a swept directory reads `lost` and a non-zero exit reads
+    // `other`: the host's own states, all of which the domain knows as `other`.
+    const died = {
+      ...entry("died", 64, false),
+      newestJobState: "other",
+      newestJobAtIso: minutesAgo(5),
+      driverPassesSince: 0,
+    };
+    const failed = {
+      ...entry("failed", 64, false),
+      newestJobState: "other",
+      newestJobAtIso: minutesAgo(5),
+      driverPassesSince: 0,
+    };
+    // A lost record has no job at all: the row carries no reading and is judged as today.
+    const lost = entry("lost", 64, false);
+    const r = inv1([died, failed, lost], { gatingStallMinCount: 1 });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual([
+      "stalled=3",
+      "min=1",
+      "noJob=3",
+      "oldestMin=64",
+      "waitingForSlot=0",
+      "exempt=0",
+    ]);
+  });
+
+  it("INV1S2: a running job started 30 minutes ago or more does not exempt its row", () => {
+    const row = {
+      ...entry("running-old", 64, true),
+      newestJobState: "running",
+      newestJobAtIso: minutesAgo(30),
+      driverPassesSince: 0,
+    };
+    const r = inv1([row], { gatingStallMinCount: 1 });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual([
+      "stalled=1",
+      "min=1",
+      "noJob=0",
+      "oldestMin=64",
+      "waitingForSlot=0",
+      "exempt=0",
+    ]);
+    // One millisecond inside the window is still progressing.
+    const fresh = inv1([{ ...row, newestJobAtIso: minutesAgo(30, -1) }], { gatingStallMinCount: 1 });
+    expect(fresh.verdict).toBe("ok");
+    expect(fresh.evidence).toContain("exempt=1");
+  });
+
+  it("INV1S2: a row without the three fields is judged as today", () => {
+    const plain = inv1([entry("plain", 64, false)], { gatingStallMinCount: 1 });
+    expect(plain.verdict).toBe("fail");
+    expect(plain.evidence).toEqual([
+      "stalled=1",
+      "min=1",
+      "noJob=1",
+      "oldestMin=64",
+      "waitingForSlot=0",
+      "exempt=0",
+    ]);
+    // A reading that cannot be completed is no reading: no time, or no pass count for a finished job.
+    const noTime = inv1(
+      [{ ...entry("no-time", 64, true), newestJobState: "running" }],
+      { gatingStallMinCount: 1 },
+    );
+    expect(noTime.verdict).toBe("fail");
+    expect(noTime.evidence).toContain("exempt=0");
+    const noPasses = inv1(
+      [{ ...entry("no-passes", 64, true), newestJobState: "finished-ok", newestJobAtIso: minutesAgo(2) }],
+      { gatingStallMinCount: 1 },
+    );
+    expect(noPasses.verdict).toBe("fail");
+    expect(noPasses.evidence).toContain("exempt=0");
+  });
+
+  it("INV1S2: a wrongly typed field, a malformed time or a negative pass count is unknown, never ok", () => {
+    const base = entry("a", 64, true);
+    const bad: unknown[] = [
+      { ...base, newestJobState: "RUNNING" },
+      { ...base, newestJobState: 1 },
+      { ...base, newestJobState: null },
+      { ...base, newestJobAtIso: "yesterday" },
+      { ...base, newestJobAtIso: "2026-12-02T11:00:00" },
+      { ...base, newestJobAtIso: 5 },
+      { ...base, driverPassesSince: -1 },
+      { ...base, driverPassesSince: 1.5 },
+      { ...base, driverPassesSince: "2" },
+    ];
+    for (const probe of bad) {
+      const r = inv1([probe]);
+      expect(r.verdict, JSON.stringify(probe)).toBe("unknown");
+      expect(r.evidence, JSON.stringify(probe)).toEqual(["refusal:malformed-field"]);
+    }
+    // A getter is never run: the bounded snapshot refuses the row and the whole check is unknown.
+    let ran = false;
+    const throwing = [
+      {
+        ...base,
+        get newestJobState(): string {
+          ran = true;
+          throw new Error("boom");
+        },
+      },
+    ];
+    const refused = inv1(throwing);
+    expect(refused.verdict).toBe("unknown");
+    expect(refused.evidence).toEqual(["refusal:hostile-input"]);
+    expect(ran).toBe(false);
+  });
+
   it("is unknown when unavailable", () => {
     expect(verdictOf("INV1", { gatingStalls: UNAVAILABLE })).toBe("unknown");
     expect(run({ gatingStalls: UNAVAILABLE }).find((r) => r.id === "INV1")).toMatchObject({
@@ -265,28 +449,29 @@ describe("INV1 gating stalls", () => {
       entry("f", 40, false),
     ]);
     expect(r.verdict).toBe("ok");
-    expect(r.evidence).toEqual(["stalled=4", "min=5", "noJob=2", "oldestMin=45", "waitingForSlot=0"]);
+    expect(r.evidence).toEqual(["stalled=4", "min=5", "noJob=2", "oldestMin=45", "waitingForSlot=0", "exempt=0"]);
   });
 
   it("does not let an unstalled entry set oldestMin or noJob", () => {
     const r = inv1([entry("a", 3, false), entry("b", 29, true), entry("c", 1, false)]);
-    expect(r.evidence).toEqual(["stalled=1", "min=5", "noJob=1", "oldestMin=3", "waitingForSlot=0"]);
+    expect(r.evidence).toEqual(["stalled=1", "min=5", "noJob=1", "oldestMin=3", "waitingForSlot=0", "exempt=0"]);
   });
 
   it("floors oldestMin to whole minutes", () => {
     const r = inv1([entry("a", 31, true, 59_999)], { gatingStallMinCount: 1 });
     expect(r.verdict).toBe("fail");
-    expect(r.evidence).toEqual(["stalled=1", "min=1", "noJob=0", "oldestMin=31", "waitingForSlot=0"]);
+    expect(r.evidence).toEqual(["stalled=1", "min=1", "noJob=0", "oldestMin=31", "waitingForSlot=0", "exempt=0"]);
   });
 
   it("reports noJob=0 and oldestMin=0 when nothing is stalled", () => {
-    expect(inv1([]).evidence).toEqual(["stalled=0", "min=5", "noJob=0", "oldestMin=0", "waitingForSlot=0"]);
+    expect(inv1([]).evidence).toEqual(["stalled=0", "min=5", "noJob=0", "oldestMin=0", "waitingForSlot=0", "exempt=0"]);
     expect(inv1([entry("a", 29, true), entry("b", 1, false)]).evidence).toEqual([
       "stalled=0",
       "min=5",
       "noJob=0",
       "oldestMin=0",
       "waitingForSlot=0",
+      "exempt=0",
     ]);
   });
 
@@ -295,7 +480,7 @@ describe("INV1 gating stalls", () => {
       gatingStallMinCount: 3,
     });
     expect(r.verdict).toBe("fail");
-    expect(r.evidence).toEqual(["stalled=3", "min=3", "noJob=2", "oldestMin=60", "waitingForSlot=0"]);
+    expect(r.evidence).toEqual(["stalled=3", "min=3", "noJob=2", "oldestMin=60", "waitingForSlot=0", "exempt=0"]);
   });
 
   it("INV1 returns unknown with refusal:malformed-field for malformed gatingStalls entries", () => {

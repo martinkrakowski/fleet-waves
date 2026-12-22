@@ -63,7 +63,7 @@ export const DOCTOR_ACTION_GLOSSARY: Readonly<Record<DoctorSuggestedAction, { re
  * failure usually means. The seat is told this so it does not guess what an id stands for.
  */
 export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.freeze({
-  INV1: 'Checks runs sitting in the gating phase too long (or with no gate job); a run whose gate is queued for a host gate slot is not counted as stalled; fails when too many are stalled, usually a wedged gate, a lost job or a full host.',
+  INV1: 'Checks runs sitting in the gating phase too long (or with no gate job); a run whose gate is queued for a host gate slot is not counted as stalled, and a run whose gate is visibly progressing (its newest job is running, or finished clean inside the stall window while the driver still passes) is exempt; fails when too many are stalled, usually a wedged gate, a lost job or a full host; a driver that stopped passing is INV7, and a dead, lost or failed job is never exempt.',
   INV2: 'Checks worktree capacity against active runs; fails when the free margin is below the required one, usually leaked or unreaped worktrees.',
   INV3: 'Checks free disk on each configured root; fails when a root is below its minimum, usually build artefacts or worktrees filling the volume.',
   INV4: 'Checks the paid-seat credit balance; fails when it is below the minimum, which only a person can top up.',

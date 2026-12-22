@@ -753,6 +753,14 @@ export function composeSentinelRun(
       }
       return rows;
     },
+    // INV1S2: the driver's pass times, so a gate that is visibly progressing is told from one whose
+    // driver stopped passing. An unreadable ring leaves every row plain (judged as today).
+    passTimes: async () => {
+      if (stateDir === undefined) return unavailable;
+      const listed = await new ConductorPassTraceAdapter({ stateDir, readOnly: true }).list();
+      if (listed.outcome !== 'listed') return unavailable;
+      return listed.traces.map((trace) => trace.nowIso);
+    },
   };
 
   // INV12 and INV13 read the installation file itself; a missing or invalid file is unknown, never a pass.
