@@ -11,10 +11,15 @@
  * does. Setting `halted: true` quarantines the unreadable bytes and replaces
  * the file; setting `halted: false` refuses until a readable marker exists.
  * The file joins `fleet-v2 state check` and `state restore`.
+ *
+ * The marker does not say who halted. What the credit floor knows is kept beside it in
+ * `conductor-credit-hold.json`, so an older build reads the marker as before: the stamp of the halt the
+ * floor set (a stamp names one change of the marker), and the last pass an unreadable balance blocked.
+ * A `halted: true` from anyone else over a credit halt takes the stamp away: it is an ordinary halt then.
  */
 
 import { promises as fs } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import {
   CONDUCTOR_HALT_RECORD_VERSION,
@@ -51,6 +56,34 @@ export interface ConductorHaltAdapterOptions {
 }
 
 const DEFAULT_FILE_NAME = 'conductor-halt.json';
+const CREDIT_HOLD_FILE_NAME = 'conductor-credit-hold.json';
+/** How long a noted block still counts when no pass renews or ends it (a stopped driver, a floor turned off). */
+const CREDIT_BLOCK_FRESH_MS = 30 * 60_000;
+
+/** What the credit floor recorded beside the marker. */
+interface CreditHoldRecord {
+  readonly version: 1;
+  /** `changedAtIso` of the halt the floor set; null when none, or when another halt was asked for since. */
+  readonly haltChangedAtIso: string | null;
+  /** True from a blocked pass until the next usable reading. */
+  readonly blocked: boolean;
+  /** The last pass that an unreadable balance blocked. */
+  readonly blockedAtIso: string | null;
+}
+
+const NO_CREDIT_HOLD: CreditHoldRecord = { version: 1, haltChangedAtIso: null, blocked: false, blockedAtIso: null };
+
+function parseCreditHoldRecord(raw: unknown): CreditHoldRecord | undefined {
+  const isTimeOrNull = (value: unknown): value is string | null => value === null || isZonedIsoDateTime(value);
+  try {
+    const { version, haltChangedAtIso, blocked, blockedAtIso } = snapshotPlainDataRecord(raw) ?? {};
+    return version === 1 && isTimeOrNull(haltChangedAtIso) && typeof blocked === 'boolean' && isTimeOrNull(blockedAtIso)
+      ? { version, haltChangedAtIso, blocked, blockedAtIso }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 /** The other work-execution stores own their own files; never those. */
 const OTHER_STORE_FILE_NAMES = [
   'cutover-shadow-attestations.json',
@@ -102,6 +135,7 @@ function stateOfRecord(record: ConductorHaltRecord | null): ConductorHaltState {
 
 export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCompareAndLiftPort {
   private inMemoryRecord: ConductorHaltRecord | null = null;
+  private inMemoryCreditHold: CreditHoldRecord = NO_CREDIT_HOLD;
 
   constructor(private readonly options: ConductorHaltAdapterOptions = {}) {
     const { fileName } = options;
@@ -134,6 +168,18 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
   }
 
   async set(request: { readonly halted: boolean; readonly nowIso: string }): Promise<ConductorHaltSetResult> {
+    return this.change(request, false);
+  }
+
+  /** Halt for the credit floor; a halt already in force stays whose it is. */
+  async haltForCredit(nowIso: string): Promise<ConductorHaltSetResult> {
+    return this.change({ halted: true, nowIso }, true);
+  }
+
+  private async change(
+    request: { readonly halted: boolean; readonly nowIso: string },
+    forCredit: boolean,
+  ): Promise<ConductorHaltSetResult> {
     assertStoreWritable(this.options?.readOnly === true, 'ConductorHaltAdapter');
     // F96: snapshot and validate every field before any state is read or
     // written, so a malformed input never touches memory or disk and never
@@ -159,19 +205,28 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
     const valid = { halted: snapshot.halted, nowIso: snapshot.nowIso };
     const target = this.statePath;
     if (target === null) {
-      return this.mutateInMemory(valid);
+      return this.mutateInMemory(valid, forCredit);
     }
-    return this.mutateOnDisk(target, valid);
+    return this.mutateOnDisk(target, valid, forCredit);
   }
 
   /** Memory mode: one field; nothing stored and `halted: false` still writes the record. */
-  private mutateInMemory(request: { readonly halted: boolean; readonly nowIso: string }): ConductorHaltSetResult {
+  private async mutateInMemory(
+    request: { readonly halted: boolean; readonly nowIso: string },
+    forCredit: boolean,
+  ): Promise<ConductorHaltSetResult> {
     const current = this.inMemoryRecord;
     if (current !== null && current.halted === request.halted) {
+      if (!forCredit) {
+        await this.stampCreditHalt(null);
+      }
       return { outcome: 'unchanged', record: current };
     }
     const record = recordFor(request, current);
     this.inMemoryRecord = record;
+    if (forCredit) {
+      await this.stampCreditHalt(record.changedAtIso);
+    }
     return { outcome: 'changed', record };
   }
 
@@ -182,6 +237,7 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
   private async mutateOnDisk(
     target: string,
     request: { readonly halted: boolean; readonly nowIso: string },
+    forCredit: boolean,
   ): Promise<ConductorHaltSetResult> {
     return withFileLock(`${target}.lock`, async () => {
       let current: ConductorHaltRecord | null;
@@ -197,12 +253,117 @@ export class ConductorHaltAdapter implements ConductorHaltPort, ConductorHaltCom
         current = null;
       }
       if (current !== null && current.halted === request.halted) {
+        if (!forCredit) {
+          await this.stampCreditHalt(null);
+        }
         return { outcome: 'unchanged', record: current };
       }
       const record = recordFor(request, current);
       await writeJsonAtomically(target, [record]);
+      if (forCredit) {
+        // After the marker: a crash in between leaves an ordinary halt.
+        await this.stampCreditHalt(record.changedAtIso);
+      }
       return { outcome: 'changed', record };
     });
+  }
+
+  /** Record which halt is the credit floor's, null for none. Under the marker's lock; an absent stamp is not written. */
+  private async stampCreditHalt(haltChangedAtIso: string | null): Promise<void> {
+    const hold = await this.readCreditHold();
+    const current = hold === 'unreadable' ? NO_CREDIT_HOLD : hold;
+    if (current.haltChangedAtIso !== haltChangedAtIso) {
+      await this.writeCreditHold({ ...current, haltChangedAtIso });
+    }
+  }
+
+  /** True while the marker holds the very halt the credit floor set; an unreadable record is no. */
+  async isCreditHalt(state: ConductorHaltState): Promise<boolean> {
+    if (state.state !== 'halted') {
+      return false;
+    }
+    const hold = await this.readCreditHold();
+    return hold !== 'unreadable' && hold.haltChangedAtIso === state.record.changedAtIso;
+  }
+
+  /** Note that this pass is blocked because the balance cannot be read, or that a usable reading ended the block. */
+  async noteCreditBlock(blocked: boolean, nowIso: string): Promise<void> {
+    const hold = await this.readCreditHold();
+    if (blocked || hold === 'unreadable' || hold.blocked) {
+      await this.updateCreditHold((current) => ({
+        ...current,
+        blocked,
+        // An unreadable record may have held a block, so its time starts again now.
+        blockedAtIso: blocked || hold === 'unreadable' ? new Date(nowIso).toISOString() : current.blockedAtIso,
+      }));
+    }
+  }
+
+  /** The last pass an unreadable balance blocked, null when none is recorded; throws when that cannot be read. */
+  async lastCreditBlockIso(): Promise<string | null> {
+    const hold = await this.readCreditHold();
+    if (hold === 'unreadable') {
+      throw new Error('the credit hold record cannot be read');
+    }
+    return hold.blockedAtIso;
+  }
+
+  /**
+   * The state a new start reads: a current credit block counts as a halt. A block nobody renewed for 30
+   * minutes, or an unreadable credit record, does not; such a start waits for its first pass instead.
+   */
+  async readForStart(nowIso: string): Promise<ConductorHaltState> {
+    const state = await this.read();
+    const hold = await this.readCreditHold();
+    if (state.state !== 'clear' || hold === 'unreadable' || !hold.blocked || hold.blockedAtIso === null) {
+      return state;
+    }
+    return Date.parse(nowIso) - Date.parse(hold.blockedAtIso) <= CREDIT_BLOCK_FRESH_MS
+      ? {
+          state: 'halted',
+          record: { version: CONDUCTOR_HALT_RECORD_VERSION, halted: true, changedAtIso: hold.blockedAtIso },
+        }
+      : state;
+  }
+
+  private creditHoldPath(): string | null {
+    const target = this.statePath;
+    return target === null ? null : join(dirname(target), CREDIT_HOLD_FILE_NAME);
+  }
+
+  private async readCreditHold(): Promise<CreditHoldRecord | 'unreadable'> {
+    const target = this.creditHoldPath();
+    if (target === null) {
+      return this.inMemoryCreditHold;
+    }
+    let buffer: Buffer;
+    try {
+      buffer = await fs.readFile(target);
+    } catch (error: unknown) {
+      return (error as { code?: string }).code === 'ENOENT' ? NO_CREDIT_HOLD : 'unreadable';
+    }
+    const stored = inspectRecordListBytes(buffer, parseCreditHoldRecord);
+    return stored.status === 'ok' && stored.records.length === 1 ? stored.records[0] : 'unreadable';
+  }
+
+  private async writeCreditHold(next: CreditHoldRecord): Promise<void> {
+    const target = this.creditHoldPath();
+    if (target === null) {
+      this.inMemoryCreditHold = next;
+    } else {
+      await writeJsonAtomically(target, [next]);
+    }
+  }
+
+  /** Change the record under the marker's lock, which `set` holds too; an unreadable one is replaced. */
+  private async updateCreditHold(change: (current: CreditHoldRecord) => CreditHoldRecord): Promise<void> {
+    assertStoreWritable(this.options?.readOnly === true, 'ConductorHaltAdapter');
+    const apply = async (): Promise<void> => {
+      const hold = await this.readCreditHold();
+      await this.writeCreditHold(change(hold === 'unreadable' ? NO_CREDIT_HOLD : hold));
+    };
+    const target = this.statePath;
+    await (target === null ? apply() : withFileLock(`${target}.lock`, apply));
   }
 
   /** Compare-and-lift: lifts the halt only while its stamp is the caller's; one critical section with `set`. */

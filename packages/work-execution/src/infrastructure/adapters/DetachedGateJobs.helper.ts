@@ -718,19 +718,17 @@ export class DetachedGateJobs {
   ) {}
 
   /**
-   * Starts one shadow comparison without waiting for it. A comparison beyond the in-flight budget is skipped.
-   * Never throws and returns nothing: the ssh answer never depends on the verb.
+   * Runs one shadow comparison; callers do not wait for it. A comparison beyond the in-flight budget is skipped.
+   * Never rejects and answers nothing: the ssh answer never depends on the verb.
    */
-  private runShadow(start: () => Promise<void>): void {
+  private async runShadow(start: () => Promise<void>): Promise<void> {
     if (this.shadowInFlight >= MAX_SHADOW_IN_FLIGHT) return;
     this.shadowInFlight += 1;
     try {
-      void start()
-        .catch(() => undefined)
-        .finally(() => {
-          this.shadowInFlight -= 1;
-        });
+      await start();
     } catch {
+      // a failed comparison is only lost
+    } finally {
       this.shadowInFlight -= 1;
     }
   }
@@ -768,7 +766,7 @@ export class DetachedGateJobs {
         return await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
       }
       const viaSsh = await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
-      this.runShadow(async () => {
+      void this.runShadow(async () => {
         const outcome = await listGateJobsOverVerb(verbs, prefixes);
         if (!sameListing(viaSsh, outcome.kind === 'ok' ? { ok: true, jobs: outcome.jobs } : { ok: false })) {
           noteShadowMismatch();
@@ -984,7 +982,7 @@ export class DetachedGateJobs {
       if (verbs.mode === 'on') return await this.answerPollFromVerb(request, await pollGateJobOverVerb(verbs, request.jobRef));
       // Shadow: the ssh answer is read first and is returned; a stalled agent only loses its comparison.
       const viaSsh = await this.pollOverSsh(request);
-      this.runShadow(async () => {
+      void this.runShadow(async () => {
         const outcome = await pollGateJobOverVerb(verbs, request.jobRef);
         if (verbPollClass(outcome) !== sshPollClass(viaSsh)) noteShadowMismatch();
       });
