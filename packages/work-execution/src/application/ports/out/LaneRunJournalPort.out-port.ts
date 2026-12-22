@@ -20,7 +20,8 @@ export interface LaneRunJournalPort {
    * Validate and append one entry under the store's guard; a refusal writes nothing.
    * With a `FenceToken` (FT2) the append is additionally fenced against the
    * store's monotonic high-water mark and the lease verifier, and a stale or
-   * unverifiable token is refused as `stale-fence` with nothing written.
+   * unverifiable token is refused as `stale-fence` with nothing written; a good
+   * token whose mark no longer fits the store is refused as `fence-mark-full`.
    * Without one, the legacy unfenced behaviour is kept exactly.
    */
   append(

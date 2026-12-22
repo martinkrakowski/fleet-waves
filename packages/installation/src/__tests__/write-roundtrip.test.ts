@@ -243,6 +243,7 @@ const fullV2File = {
       ciFixRounds: 1,
       maxSeatParks: 3,
       waitAttentionHours: 24,
+      gateSequence: true,
       orchestratorTick: {
         mode: 'shadow',
         actEnabled: false,
