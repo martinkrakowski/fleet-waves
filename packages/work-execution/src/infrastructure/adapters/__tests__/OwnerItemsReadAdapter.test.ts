@@ -209,6 +209,15 @@ describe('OwnerItemsReadAdapter happy paths', () => {
     expect(JSON.stringify(outcome)).not.toContain('the answered text');
     expect(JSON.stringify(outcome)).not.toContain('the answered reason');
   });
+
+  it('reads a question that carries a default answer', async () => {
+    const record = questionRecord({
+      defaultAnswer: { shape: 'accept', optionId: 'opt-1', text: null, answeredVia: 'default' },
+    });
+    const { delegate } = recorder(() => listedResponse([]), () => questionsResponse([record]));
+    const outcome = await adapter(delegate).readQuestions();
+    expect(outcome).toEqual({ outcome: 'read', readAtIso: READ_AT, questions: [MAPPED_QUESTION] });
+  });
 });
 
 describe('OwnerItemsReadAdapter refusals', () => {
@@ -356,6 +365,12 @@ describe('OwnerItemsReadAdapter refusals', () => {
       const { delegate } = recorder(() => listedResponse([]), () => response);
       expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
     }
+  });
+
+  it('still refuses a question with an unknown extra key', async () => {
+    const record = questionRecord({ surprise: 1 });
+    const { delegate } = recorder(() => listedResponse([]), () => questionsResponse([record]));
+    expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
   });
 
   it('returns unavailable on a secret-shaped, over-long, control-bearing or blank subject or title', async () => {
