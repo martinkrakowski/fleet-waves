@@ -483,9 +483,14 @@ export function composeTelemetry({ stateDir, policy, env, telemetryPort: injecte
 
   // The live driver's background exporter (OT5): it marks advances and drains
   // them in the background, off the lane's critical path. Only a valid salt
-  // builds it; the no-op mark adapter is the default.
+  // builds it; the no-op mark adapter is the default. A `conductor run --once`
+  // driver marks its runs and stops in the same moment, so its exporter reads
+  // the state and then has its request aborted: FLEET_TELEMETRY_SENDER=process
+  // leaves the exporter out, and `fleet-v2 telemetry export --last <minutes>`,
+  // run on a timer as its own process, sends the spans instead. Any other
+  // value keeps the exporter.
   const exporter =
-    hmac === null || exportTelemetry === null
+    hmac === null || exportTelemetry === null || env.FLEET_TELEMETRY_SENDER === 'process'
       ? null
       : new DriverTelemetryExporter({
           exportTelemetry,
