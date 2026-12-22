@@ -172,6 +172,36 @@ const EXPECTED_SUMMARY = {
 };
 
 describe('ReviewRequestAdapter.requestReview', () => {
+  describe('reserved scope of the frozen brief', () => {
+    const SCOPE = { reservedParts: ['the command registration -> UNIT-2'], ownedPaths: ['src/a.ts'] };
+    async function forwarded(kind: 'brief-check' | 'code-review' | 'pre-merge', reservedScope: unknown) {
+      const { calls, requestIndependentReview } = makeRequestReviewFake({ outcome: 'reviewed', receipt: makeReceipt() });
+      await new ReviewRequestAdapter({ requestIndependentReview }).requestReview(
+        makeReviewRequest({ kind, reservedScope: reservedScope as never }),
+      );
+      expect(calls).toHaveLength(1);
+      return calls[0]!;
+    }
+
+    it('reaches a code-review and a pre-merge review, and never a brief-check', async () => {
+      expect((await forwarded('code-review', SCOPE)).reservedScope).toEqual(SCOPE);
+      expect((await forwarded('pre-merge', SCOPE)).reservedScope).toEqual(SCOPE);
+      expect(await forwarded('brief-check', SCOPE)).not.toHaveProperty('reservedScope');
+    });
+
+    it.each([
+      ['not an object', 'x'],
+      ['a missing list', { reservedParts: ['a'] }],
+      ['too many parts', { ...SCOPE, reservedParts: Array.from({ length: 12 }, () => 'a') }],
+      ['too many paths', { ...SCOPE, ownedPaths: Array.from({ length: 22 }, () => 'a') }],
+      ['a line over the limit', { ...SCOPE, reservedParts: ['x'.repeat(201)] }],
+      ['a line break', { ...SCOPE, reservedParts: ['a\nb'] }],
+      ['an entry that is not text', { ...SCOPE, ownedPaths: [7] }],
+    ])('is dropped when malformed (%s), and the review still runs', async (_name, bad) => {
+      expect(await forwarded('code-review', bad)).not.toHaveProperty('reservedScope');
+    });
+  });
+
   describe('re-review context (owner decision 2026-12-15)', () => {
     const REREVIEW = {
       fixBaseSha: 'b'.repeat(40),
@@ -805,33 +835,33 @@ describe('ReviewRequestAdapter.findLatestReceiptOfKind', () => {
     expect(calls).toEqual([{ assessmentId: ASSESSMENT_ID }]);
   });
 
-  it('returns the receipt with the later instant when the older is listed last', async () => {
+  it('returns the receipt listed last when an earlier one carries a later completion time', async () => {
     const { result } = await latestOf(withReceipts([
       makeReceipt({ id: RECEIPT_ID + '-newer', completedAtIso: '2026-10-28T12:00:00.000Z' }),
       makeReceipt({ id: RECEIPT_ID + '-older', completedAtIso: '2026-10-28T06:00:00.000Z' }),
     ]));
 
-    expect(receiptIdOf(result)).toBe(RECEIPT_ID + '-newer');
+    expect(receiptIdOf(result)).toBe(RECEIPT_ID + '-older');
   });
 
-  it('compares instants, not strings: a sub-second timestamp beats a whole-second one that sorts after it', async () => {
+  it('ignores timestamp precision and offsets: the receipt listed last is returned', async () => {
     const { result } = await latestOf(withReceipts([
       makeReceipt({ id: RECEIPT_ID + '-whole', completedAtIso: '2026-10-28T12:00:00Z' }),
       makeReceipt({ id: RECEIPT_ID + '-half', completedAtIso: '2026-10-28T12:00:00.500Z' }),
       makeReceipt({ id: RECEIPT_ID + '-offset', completedAtIso: '2026-10-28T13:00:00.000+02:00' }),
     ]));
 
-    expect(receiptIdOf(result)).toBe(RECEIPT_ID + '-half');
+    expect(receiptIdOf(result)).toBe(RECEIPT_ID + '-offset');
   });
 
-  it('never lets an unparseable timestamp win', async () => {
+  it('neither prefers nor skips an unparseable timestamp: the receipt listed last is returned', async () => {
     const { result } = await latestOf(withReceipts([
       makeReceipt({ id: RECEIPT_ID + '-garbage', completedAtIso: 'not-a-time' }),
       makeReceipt({ id: RECEIPT_ID + '-real', completedAtIso: '2026-10-28T00:00:00.000Z' }),
       makeReceipt({ id: RECEIPT_ID + '-garbage-2', completedAtIso: 'later?' }),
     ]));
 
-    expect(receiptIdOf(result)).toBe(RECEIPT_ID + '-real');
+    expect(receiptIdOf(result)).toBe(RECEIPT_ID + '-garbage-2');
   });
 
   it('lets the later listed receipt win on an equal instant', async () => {

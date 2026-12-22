@@ -87,6 +87,8 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.fixNoProgressCapMinutes === 25 ? {} : { fixNoProgressCapMinutes: policy.fixNoProgressCapMinutes }),
     // CB43: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.reviewSeatUnavailableWindowMinutes === 120 ? {} : { reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes }),
+    // Hashed only when it is on, so existing installations keep their revision.
+    ...(policy.codeReviewBesideBriefCheck ? { codeReviewBesideBriefCheck: true } : {}),
     ...(policy.premergeMode === 'auto-attest' ? { premergeMode: 'auto-attest' } : {}),
     // Hashed only when they differ from their defaults, so existing installations keep their revision.
     ...(policy.escalationTriage === DEFAULT_CONDUCTOR_ESCALATION_TRIAGE
@@ -104,6 +106,10 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.maxSeatParks === 3 ? {} : { maxSeatParks: policy.maxSeatParks }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.waitAttentionHours === 24 ? {} : { waitAttentionHours: policy.waitAttentionHours }),
+    // Hashed only when it is on, so existing installations keep their revision.
+    ...(policy.gateSequence ? { gateSequence: true } : {}),
+    // Hashed only when it is on, so existing installations keep their revision.
+    ...(policy.detachedReviews ? { detachedReviews: true } : {}),
     // C2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.workOrders.approvedTtlMinutes === 120 ? {} : { workOrders: { approvedTtlMinutes: policy.workOrders.approvedTtlMinutes } }),
     // Hashed only when it differs from the default, so existing installations keep their revision.

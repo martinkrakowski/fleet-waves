@@ -6,6 +6,7 @@ import {
   SECRET_PATTERNS,
   containsSecretShape,
   isValidHostName,
+  parseIsoInstantMs,
 } from '@fleet/shared';
 
 import { AGY_SECURITY_TEXT_VERSION } from './agy-security.js';
@@ -1241,8 +1242,13 @@ function parseRunnerCapabilities(
 const ISO_TIMESTAMP_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 
+/**
+ * A zoned ISO-8601 timestamp of a real calendar date. `Date.parse` normalizes
+ * an impossible date (`2026-02-30` becomes `2026-03-02`), so the calendar
+ * date is checked as written: `parseIsoInstantMs` refuses it.
+ */
 function isIsoTimestamp(value: string): boolean {
-  return ISO_TIMESTAMP_PATTERN.test(value) && !Number.isNaN(Date.parse(value));
+  return ISO_TIMESTAMP_PATTERN.test(value) && parseIsoInstantMs(value) !== null;
 }
 
 function parseAgyAcknowledgement(
@@ -3845,6 +3851,9 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.reviewSeatUnavailableWindowMinutes,
     errors,
   );
+  const codeReviewBesideBriefCheck = Object.hasOwn(value, 'codeReviewBesideBriefCheck')
+    ? readRequiredBoolean(value, 'codeReviewBesideBriefCheck', 'policy.conductor.codeReviewBesideBriefCheck', errors)
+    : undefined;
   const premergeMode = readConductorPremergeMode(value, errors);
   const escalationSeat = readConductorEscalationSeat(value, errors);
   const escalationTriage = readConductorEscalationTriage(value, errors);
@@ -3871,6 +3880,12 @@ function parseConductorPolicy(
     CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
     errors,
   );
+  const gateSequence = Object.hasOwn(value, 'gateSequence')
+    ? readRequiredBoolean(value, 'gateSequence', 'policy.conductor.gateSequence', errors)
+    : undefined;
+  const detachedReviews = Object.hasOwn(value, 'detachedReviews')
+    ? readRequiredBoolean(value, 'detachedReviews', 'policy.conductor.detachedReviews', errors)
+    : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
@@ -3883,6 +3898,7 @@ function parseConductorPolicy(
     ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
     ...(fixNoProgressCapMinutes !== undefined ? { fixNoProgressCapMinutes } : {}),
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
+    ...(codeReviewBesideBriefCheck !== undefined ? { codeReviewBesideBriefCheck } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
     ...(escalationTriage !== undefined ? { escalationTriage } : {}),
@@ -3891,6 +3907,8 @@ function parseConductorPolicy(
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
+    ...(gateSequence !== undefined ? { gateSequence } : {}),
+    ...(detachedReviews !== undefined ? { detachedReviews } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
@@ -4236,18 +4254,36 @@ export function parsePrepareArgv(
   if (value === undefined) {
     return undefined;
   }
-  if (!Array.isArray(value)) {
+  // One try/catch covers the whole array/length probe: a throwing or revoked
+  // Proxy fails closed here. `length` is read once and cached so the loop never
+  // triggers a second (possibly throwing) `length` trap.
+  let length: number;
+  try {
+    if (!Array.isArray(value)) {
+      errors.push(`${path}: must be an array`);
+      return undefined;
+    }
+    length = value.length;
+  } catch {
     errors.push(`${path}: must be an array`);
     return undefined;
   }
   const maxArgs = MERGE_POLICY_BOUNDS.prepareMaxArgs;
-  if (value.length < 1 || value.length > maxArgs) {
+  // A Proxy may report NaN or a fractional length; reject it before the range
+  // comparisons, where NaN would pass both bounds and skip the element scan.
+  if (!Number.isInteger(length) || length < 1 || length > maxArgs) {
     errors.push(`${path}: must hold 1 to ${maxArgs} entries`);
     return undefined;
   }
   const out: string[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, index);
+  for (let index = 0; index < length; index += 1) {
+    let descriptor: PropertyDescriptor | undefined;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(value, index);
+    } catch {
+      errors.push(`${path}[${index}]: must be a non-empty string`);
+      continue;
+    }
     const item: unknown = descriptor?.value;
     if (
       descriptor === undefined ||
@@ -4279,7 +4315,7 @@ export function parsePrepareArgv(
     }
     out.push(item);
   }
-  return out.length === value.length ? out : undefined;
+  return out.length === length ? out : undefined;
 }
 
 function buildMergeRepositoryPolicy(

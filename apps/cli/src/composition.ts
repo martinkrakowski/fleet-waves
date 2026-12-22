@@ -212,6 +212,7 @@ import {
   type DetachedGateJobsOptions,
   type HeldWorkOrderRepositoryAdapter,
   type LaneUsageLogFileAdapter,
+  type SpendLedgerPort,
   type ExecutorForRecordedHostResult,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
@@ -1146,6 +1147,8 @@ export interface FleetCliRuntime {
     readonly executionJournal: ExecutionJournalAdapter;
     /** P0-5B: the read-only lane usage telemetry log behind the cost report. */
     readonly laneUsageLog: LaneUsageLogFileAdapter;
+    /** The monthly spend ledger, read by the change cost report. */
+    readonly spendLedger: Pick<SpendLedgerPort, 'readMonth'>;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
     readonly workspace: WorkspaceAdapter;
     /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */
@@ -1929,6 +1932,10 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     // `leaseGuard` here, so it refuses `needs-lease-wiring`: that close runs through
     // `fleet-v2 conductor close-work-order`, which wraps it in the driver-lease guard.
     attemptJournal: executionJournal,
+    // PREREQ-1: the stopped-to-merged transition reads the stored state and the
+    // forge answers, so it needs the trusted Proxy detector. Without it the
+    // transition refuses `pr-unverifiable` and the operator path cannot complete.
+    isProxy: types.isProxy,
     ...(forgeMode === 'github' ? { forgeRead } : {}),
   });
 

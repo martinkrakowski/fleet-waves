@@ -47,6 +47,7 @@ const UNREGISTERED_STORE_FILE_NAMES = [
   'accepted-receipts.json',
   'authorization-coordinates.json',
   'conductor-pass-metrics.prom',
+  'credit-floor-unusable.json',
   'cutover-journal.json',
   'cutover-retirement-ledger.json',
   'relaunch-plans.json',

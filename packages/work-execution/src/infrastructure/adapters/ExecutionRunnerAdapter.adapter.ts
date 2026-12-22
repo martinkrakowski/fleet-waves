@@ -10,7 +10,6 @@
 import { execFile } from 'node:child_process';
 import { constants as fsConstants, existsSync } from 'node:fs';
 import { open, readdir } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify, types } from 'node:util';
@@ -41,7 +40,8 @@ import type {
   AttemptRunnerRecord,
   CommandCompletionReceipt,
 } from '../../domain/execution-records.js';
-// Type only: the provider codes are typed by the domain list (`PROVIDER_REFUSAL_CODES`); no value is needed here.
+// The closed provider codes of the domain: the runner adapter reads the same list the park causes read.
+import { PROVIDER_REFUSAL_CODES } from '../../domain/park-causes.js';
 import type { ProviderRefusalCode } from '../../domain/park-causes.js';
 
 const execFileAsync = promisify(execFile);
@@ -198,9 +198,9 @@ export interface ExecutionRunnerAdapterOptions {
   /** Optional resolver for attempt record (used to verify recorded runner port/host). */
   readonly resolveAttempt?: (attemptId: string) => Promise<AttemptRecord | null> | AttemptRecord | null;
   /**
-   * Reads the detached start log of an aborted session (its structured
-   * lines), or null when none is readable. Default: the bounded
-   * `ocm-run.<session>.*` file under the temp directory. Injected in tests.
+   * Legacy detached-log reader retained for source compatibility. The adapter
+   * never invokes it: a detached log is diagnostic material only and can never
+   * supply a start decision or provider refusal code.
    */
   readonly readDetachedStartLog?: (sessionId: string) => Promise<string | null>;
   /** Deterministic subprocess execution for unit tests. */
@@ -582,7 +582,7 @@ const STEP1_EVENT_LIMITS = {
   maxStringLength: 4096,
 };
 
-const STEP1_POLLUTING_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
+const POLLUTING_KEYS = ['__proto__', 'constructor', 'prototype'] as const;
 
 /**
  * Visits each line of one launcher output stream by index, without splitting
@@ -608,8 +608,8 @@ function forEachLauncherLine(text: string, visit: (line: string) => void): boole
   return true;
 }
 
-function hasStep1PollutingKey(record: Record<string, unknown>): boolean {
-  return STEP1_POLLUTING_KEYS.some((key) => Object.hasOwn(record, key));
+function hasPollutingKey(record: Record<string, unknown>): boolean {
+  return POLLUTING_KEYS.some((key) => Object.hasOwn(record, key));
 }
 
 function inspectStep1Container(
@@ -659,12 +659,12 @@ function inspectStep1Event(
   const snapshot = snapshotPlainData(value, isProxy, STEP1_EVENT_LIMITS);
   if (!snapshot.ok) return false;
   const event = snapshot.value;
-  if (!isPlainRecord(event) || hasStep1PollutingKey(event)) return false;
+  if (!isPlainRecord(event) || hasPollutingKey(event)) return false;
 
   let part: Record<string, unknown> | null = null;
   if (Object.hasOwn(event, 'part')) {
     const rawPart = event['part'];
-    if (!isPlainRecord(rawPart) || hasStep1PollutingKey(rawPart)) return false;
+    if (!isPlainRecord(rawPart) || hasPollutingKey(rawPart)) return false;
     part = rawPart;
   }
 
@@ -686,7 +686,7 @@ export function classifyOpencodeStep1Failure(
     const snapshot = snapshotPlainData(input, isProxy, STEP1_INPUT_LIMITS);
     if (!snapshot.ok) return { ok: false, code: 'unreadable' };
     const data = snapshot.value;
-    if (!isPlainRecord(data) || hasStep1PollutingKey(data)) {
+    if (!isPlainRecord(data) || hasPollutingKey(data)) {
       return { ok: false, code: 'unreadable' };
     }
 
@@ -842,10 +842,71 @@ function unknownRunnerStatus(): RunnerSessionStatus {
 }
 
 /**
- * The closed code of a provider refusal in the structured lines of a start's
- * detached log, or null when there is none or the log is not fully readable.
- * Read: each `{` line's `type: error` event, its numeric `status` and a screen
- * of its `message` against fixed phrases. The message itself is never kept.
+ * The start subprocess's own answer: its exit code and its two output
+ * streams, read once as a frozen copy. Every value of a runner answer is
+ * untrusted, so the answer is snapshotted (bounded) before any property of it
+ * is read, and only the frozen copy is read afterwards.
+ */
+export interface StartAnswer {
+  /** The start's exit code, or -1 when the answer could not be read. */
+  readonly exitCode: number;
+  /** The start's own stdout, or an empty text when it could not be read. */
+  readonly stdout: string;
+  /** The start's own stderr, or an empty text when it could not be read. */
+  readonly stderr: string;
+}
+
+const START_ANSWER_LIMITS = Object.freeze({
+  maxDepth: 2,
+  maxKeys: 4,
+  maxArrayLength: 4,
+  maxNodes: 8,
+  // Never below the subprocess buffer: every output the launcher may return is readable.
+  maxStringLength: RUNNER_MAX_BUFFER_BYTES,
+});
+
+/** An answer that could not be read: no exit code, no output, today's path. */
+const UNREADABLE_START_ANSWER: StartAnswer = Object.freeze({
+  exitCode: -1,
+  stdout: '',
+  stderr: '',
+});
+
+/**
+ * The start answer as a frozen copy. The answer is untrusted: a getter, a
+ * Proxy, an own accessor, a prototype-polluting key, an array-like or an
+ * oversized stream makes the whole answer unreadable, so no later read of it
+ * can throw and no hostile text can reach a decision.
+ */
+export function startAnswerOf(result: unknown, isProxy: IsProxy): StartAnswer {
+  const snapshot = snapshotPlainData(result, isProxy, START_ANSWER_LIMITS);
+  if (!snapshot.ok) {
+    return UNREADABLE_START_ANSWER;
+  }
+  const record = snapshot.value;
+  if (!isPlainRecord(record) || hasPollutingKey(record)) {
+    return UNREADABLE_START_ANSWER;
+  }
+  const exitCode = record['exitCode'];
+  const stdout = record['stdout'];
+  const stderr = record['stderr'];
+  if (
+    typeof exitCode !== 'number'
+    || !Number.isSafeInteger(exitCode)
+    || typeof stdout !== 'string'
+    || typeof stderr !== 'string'
+  ) {
+    return UNREADABLE_START_ANSWER;
+  }
+  return Object.freeze({ exitCode, stdout, stderr });
+}
+
+/**
+ * The closed code found in the structured lines of a detached log, or null when
+ * there is none or the log is not fully readable. This is a diagnostic
+ * classifier only: no start decision reads a detached log. Read: each `{`
+ * line's `type: error` event, its numeric `status` and a screen of its
+ * `message` against fixed phrases. The message itself is never kept.
  */
 export function classifyProviderRefusalLog(log: string, isProxy: IsProxy): ProviderRefusalCode | null {
   let found: ProviderRefusalCode | null = null;
@@ -860,9 +921,9 @@ export function classifyProviderRefusalLog(log: string, isProxy: IsProxy): Provi
     const snapshot = snapshotPlainData(parsed, isProxy, STEP1_EVENT_LIMITS);
     if (!snapshot.ok) return;
     const event = snapshot.value;
-    if (!isPlainRecord(event) || hasStep1PollutingKey(event) || event['type'] !== 'error') return;
+    if (!isPlainRecord(event) || hasPollutingKey(event) || event['type'] !== 'error') return;
     const error = event['error'];
-    if (!isPlainRecord(error) || hasStep1PollutingKey(error)) return;
+    if (!isPlainRecord(error) || hasPollutingKey(error)) return;
     const status = error['status'];
     const message = typeof error['message'] === 'string' ? error['message'].toLowerCase() : '';
     let code: ProviderRefusalCode | null = null;
@@ -883,7 +944,8 @@ const DETACHED_LOG_MAX_BYTES = 65_536;
 /**
  * The detached start log `ocm-run` wrote for an aborted session: exactly one
  * regular file of `dir` named `ocm-run.<session>.<suffix>`, owned by `uid`,
- * within the size bound. Anything else is null.
+ * within the size bound. Anything else is null. This reader is diagnostic
+ * only; its contents never feed a start decision.
  */
 export async function readDetachedStartLogIn(
   dir: string,
@@ -917,10 +979,60 @@ export async function readDetachedStartLogIn(
   }
 }
 
-/** The directory `ocm-run` writes detached start logs to, read with the current user's uid. */
-async function readDetachedStartLogFromTmp(sessionId: string): Promise<string | null> {
-  // Same directory ocm-run writes to; only a regular file owned by this user is read.
-  return readDetachedStartLogIn(process.env.TMPDIR?.trim() || tmpdir(), sessionId); // NOSONAR
+/** The one fixed line a launcher prints on its own stdout when it refuses a start. */
+const START_REFUSED_PREFIX = 'start-refused: ';
+
+/**
+ * The provider code of a refused start, read from the start process's own
+ * stdout: the exit code 76 and the one fixed line `start-refused: <code>`.
+ * The stdout, trimmed, must be exactly that one line — another text, a second
+ * line or a repeated line is not a refusal — and the code must be one of the
+ * closed provider codes. The line and the exit code must agree: a launcher
+ * that prints the line with another exit code is not trusted, and the line on
+ * stderr is never read at all.
+ */
+export function classifyStartRefusal(answer: StartAnswer): ProviderRefusalCode | null {
+  if (answer.exitCode !== 76 || typeof answer.stdout !== 'string') {
+    return null;
+  }
+  const trimmed = answer.stdout.trim();
+  if (!trimmed.startsWith(START_REFUSED_PREFIX)) {
+    return null;
+  }
+  const code = trimmed.slice(START_REFUSED_PREFIX.length);
+  return PROVIDER_REFUSAL_CODES.find((candidate) => candidate === code) ?? null;
+}
+
+/**
+ * The typed detail of a start that came up with no session: the launcher's own
+ * refusal code when its stdout carries the one fixed line and the exit code
+ * agrees, today's generic diagnostic otherwise. A detached log is diagnostic
+ * material only; it never participates in this decision.
+ */
+function startDetailOf(answer: StartAnswer): string {
+  const refusal = classifyStartRefusal(answer);
+  if (refusal !== null) {
+    return refusal;
+  }
+  const exitText = answer.exitCode < 0 ? 'unknown' : String(answer.exitCode);
+  const startDetail =
+    answer.exitCode === 0
+      ? answer.stderr || answer.stdout || 'Runner exited 0 without returning a sessionId'
+      : answer.stderr || answer.stdout || `Runner start outcome ambiguous (exit ${exitText})`;
+  const diagnostic = classifyOpencodeStep1Failure(
+    {
+      exitCode: answer.exitCode,
+      stdout: answer.stdout,
+      stderr: answer.stderr,
+    },
+    types.isProxy,
+  );
+  const signalExit = answer.exitCode === 129 || answer.exitCode === 130 || answer.exitCode === 143;
+  const pinnedStartDetail =
+    startDetail === 'Runner exited 0 without returning a sessionId'
+    || startDetail === 'boom'
+    || startDetail === 'terminated';
+  return diagnostic.ok && !signalExit && !pinnedStartDetail ? diagnostic.code : startDetail;
 }
 
 export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
@@ -1079,7 +1191,13 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       const carried =
         error instanceof RunnerSubprocessError
           ? { stdout: error.stdout, stderr: error.stderr, message: error.message }
-          : { stdout: '', stderr: '', message: String(error) };
+          : { stdout: '', stderr: '', message: describeThrown(error) };
+      // The carried output is untrusted like any other runner answer: it is
+      // read as a frozen copy before the lookup reads it.
+      const carriedAnswer = startAnswerOf(
+        { exitCode: -1, stdout: carried.stdout, stderr: carried.stderr },
+        types.isProxy,
+      );
       return this.startUnknownAfterLookup(
         request.worktreePath,
         env,
@@ -1087,64 +1205,35 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
         agent,
         model,
         variant,
-        carried.stdout,
-        carried.stderr,
+        carriedAnswer.stdout,
+        carriedAnswer.stderr,
       );
     }
 
-    if (result.exitCode === 75) {
+    // The runner's own answer is untrusted: it is read once as a frozen copy
+    // (bounded), and only that copy is read below.
+    const answer = startAnswerOf(result, types.isProxy);
+
+    if (answer.exitCode === 75) {
       return { outcome: 'blocked', reason: 'Worktree already has an active session (exit 75)' };
     }
 
-    if (result.exitCode === 2) {
+    if (answer.exitCode === 2) {
       // A usage error created nothing, so refusing is safe.
       return {
         outcome: 'refused',
-        reason: `Runner refused the start (exit 2, usage error): ${result.stderr || result.stdout || 'no output'}`,
+        reason: `Runner refused the start (exit 2, usage error): ${answer.stderr || answer.stdout || 'no output'}`,
       };
     }
 
-    if (result.exitCode === 0) {
-      const sessionId = parseSessionId(result.stdout);
+    if (answer.exitCode === 0) {
+      const sessionId = parseSessionId(answer.stdout);
       if (sessionId !== null) {
         return this.startedSessionResult(sessionId, agent, model, variant);
       }
     }
 
-    const startDetail =
-      result.exitCode === 0
-        ? result.stderr || result.stdout || 'Runner exited 0 without returning a sessionId'
-        : result.stderr || result.stdout || `Runner start outcome ambiguous (exit ${result.exitCode})`;
-    const diagnostic = classifyOpencodeStep1Failure(
-      {
-        exitCode: result.exitCode,
-        stdout: result.stdout,
-        stderr: result.stderr,
-      },
-      types.isProxy,
-    );
-    const signalExit =
-      result.exitCode === 129 || result.exitCode === 130 || result.exitCode === 143;
-    const pinnedStartDetail =
-      startDetail === 'Runner exited 0 without returning a sessionId'
-      || startDetail === 'boom'
-      || startDetail === 'terminated';
-    let diagnosticDetail: string =
-      diagnostic.ok && !signalExit && !pinnedStartDetail ? diagnostic.code : startDetail;
-    if (diagnosticDetail === 'step1-nonzero-exit' || diagnosticDetail === 'step1-empty-stream') {
-      // The launcher's own output names no event when it aborts a session that
-      // never listed; that session's detached log holds the provider's refusal.
-      const aborted = [...startOutputIds(result.stdout, result.stderr).confirmedAborted];
-      if (aborted.length === 1) {
-        try {
-          const log = await (this.options?.readDetachedStartLog ?? readDetachedStartLogFromTmp)(aborted[0]!);
-          const refusal = log === null ? null : classifyProviderRefusalLog(log, types.isProxy);
-          if (refusal !== null) diagnosticDetail = refusal;
-        } catch {
-          // An unreadable log keeps the generic code.
-        }
-      }
-    }
+    const diagnosticDetail = startDetailOf(answer);
     return this.startUnknownAfterLookup(
       request.worktreePath,
       env,
@@ -1152,10 +1241,10 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       agent,
       model,
       variant,
-      result.stdout,
-      result.stderr,
+      answer.stdout,
+      answer.stderr,
       // A signal exit names no id while the launched session may still run on.
-      result.exitCode !== 129 && result.exitCode !== 130 && result.exitCode !== 143,
+      answer.exitCode !== 129 && answer.exitCode !== 130 && answer.exitCode !== 143,
     );
   }
 

@@ -20,7 +20,12 @@ bad() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 finish() {
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
-  for p in $(cat "$T/pids" "$T/fakepids" 2>/dev/null); do kill -9 "$p" 2>/dev/null; done
+  # Only a pid that still belongs to this test run: a recorded pid may have ended and been reused.
+  for p in $(cat "$T/pids" "$T/fakepids" 2>/dev/null); do
+    case "$(ps -o args= -p "$p" 2>/dev/null)" in
+      *"$T"* | *ocm-run.test*) kill -9 "$p" 2>/dev/null ;;
+    esac
+  done
   rm -rf "$T"
 }
 trap finish EXIT
@@ -73,6 +78,34 @@ class H(http.server.BaseHTTPRequestHandler):
                     open(sq, "w").write(str(n - 1))
                 else:
                     os.remove(sq); return self.send(500, "boom", "text/plain")
+            # SEATHLTH-1 switches. "wait-event": a read waits (at most 2 s) until the fake client has
+            # written its provider error line ("event-written"), so the launcher sees the line at its
+            # first look. "hide-n": that many reads, after the line, answer an empty list. "broken-after-
+            # interrupt": once an interrupt was posted, every read is a 500.
+            if os.path.exists(os.path.join(T, "wait-event")):
+                import time
+                for _ in range(40):
+                    if os.path.exists(os.path.join(T, "event-written")): break
+                    time.sleep(0.05)
+            hn = os.path.join(T, "hide-n")
+            if os.path.exists(hn) and os.path.exists(os.path.join(T, "event-written")):
+                try: n = int(open(hn).read().strip())
+                except Exception: n = 0
+                if n > 0:
+                    open(hn, "w").write(str(n - 1)); return self.send(200, '{"data":{}}')
+            if os.path.exists(os.path.join(T, "broken-after-interrupt")) and os.path.getsize(os.path.join(T, "interrupts")) > 0:
+                return self.send(500, "boom", "text/plain")
+            # "second-read-busy" / "second-read-broken": counted from the first interrupt, the second
+            # read lists every created session as running / answers 500.
+            if os.path.getsize(os.path.join(T, "interrupts")) > 0 and (os.path.exists(os.path.join(T, "second-read-busy")) or os.path.exists(os.path.join(T, "second-read-broken"))):
+                cf = os.path.join(T, "post-reads")
+                n = (int(open(cf).read().strip()) if os.path.exists(cf) else 0) + 1
+                open(cf, "w").write(str(n))
+                if n == 2 and os.path.exists(os.path.join(T, "second-read-broken")): return self.send(500, "boom", "text/plain")
+                if n >= 2 and os.path.exists(os.path.join(T, "second-read-busy")):
+                    for name in os.listdir(os.path.join(T, "sessions")):
+                        fp = os.path.join(T, "sessions", name); where = open(fp).read().split("\n")[1]
+                        open(fp, "w").write("busy\n" + where + "\n")
             if os.path.exists(os.path.join(T, "broken-once")):
                 os.remove(os.path.join(T, "broken-once")); return self.send(500, "boom", "text/plain")
             if os.path.exists(os.path.join(T, "broken-json")): return self.send(400, '{"error": "bad request"}')
@@ -87,6 +120,50 @@ class H(http.server.BaseHTTPRequestHandler):
                 out.append('"%s":{"type":"%s"}' % (n, kind))
             return self.send(200, '{"data":{' + ",".join(out) + '}}')
         if u.path.startswith("/api/session/ses_") and u.path.endswith("/message") and os.path.exists(os.path.join(T, "v2")):
+            # --usage --all-messages: "$T/usage/<id>.paged" holds the whole list, oldest first, served with
+            # opencode 2.x's paging rules (read from a 2.0.28 server): limit 1 to 200, default 50; newest
+            # first by default; a cursor with an order is a 400; the cursor does not carry the type;
+            # next is set on every page with messages, and only an empty page has none.
+            # "$T/usage/page-<n>": what the n-th page read does instead (fail, html, slow, hold, no-cursor, split, chunked, dropped);
+            # "$T/usage/endless": every cursor answers the first page again.
+            pf = os.path.join(T, "usage", u.path.split("/")[-2] + ".paged")
+            if os.path.exists(pf):
+                import time
+                q = {k: v[0] for k, v in q.items()}
+                nf = os.path.join(T, "usage", "page-reads")
+                n = (int(open(nf).read()) if os.path.exists(nf) else 0) + 1
+                open(nf, "w").write(str(n))
+                sw = os.path.join(T, "usage", "page-%d" % n)
+                do = open(sw).read().strip() if os.path.exists(sw) else ""
+                if do == "fail": return self.send(500, "boom", "text/plain")
+                if do == "html": return self.send(200, "<html></html>", "text/html")
+                if do == "slow": time.sleep(4)
+                if do == "hold":  # no answer until "$T/usage/page-release" exists
+                    end = time.time() + 5
+                    while time.time() < end and not os.path.exists(os.path.join(T, "usage", "page-release")): time.sleep(0.05)
+                if do in ("chunked", "dropped"):  # no declared length: 200 MB ("chunks-sent" counts the MB taken), or 1 MB and a lost connection
+                    self.protocol_version = "HTTP/1.1"; self.close_connection = True
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+                    if do == "dropped": self.wfile.write(b"f4240\r\n" + b"x" * 1000000 + b"\r\n"); return None
+                    sent = 0
+                    try:
+                        for sent in range(200): self.wfile.write(b"f4240\r\n" + b"x" * 1000000 + b"\r\n")
+                        self.wfile.write(b"0\r\n\r\n")
+                    except OSError: pass
+                    open(os.path.join(T, "usage", "chunks-sent"), "w").write(str(sent)); return None
+                lim = int(q.get("limit", "50"))
+                if not 1 <= lim <= 200 or ("cursor" in q and "order" in q): return self.send(400, '{"_tag":"InvalidRequestError"}')
+                rows = json.load(open(pf))
+                if q.get("order", "desc") == "desc": rows.reverse()
+                if "cursor" in q and not os.path.exists(os.path.join(T, "usage", "endless")):
+                    rows = rows[[m["id"] for m in rows].index(q["cursor"][4:]) + 1:]
+                rows = [m for m in rows if q.get("type", m["type"]) == m["type"]][:lim]
+                cur = {"previous": "cur_" + rows[0]["id"], "next": "cur_" + rows[-1]["id"]} if rows else {"previous": None, "next": None}
+                body = {"data": rows} if do == "no-cursor" else {"data": rows, "cursor": cur}
+                text = json.dumps(body, separators=(",", ":"))
+                if do == "split": text = text.replace(',"cursor":{"previous"', ',\r\n"cursor":{"previous"')
+                try: return self.send(200, text)
+                except BrokenPipeError: return None  # the client stopped at its size bound
             # --usage: "$T/usage/<id>.messages" is the message list; none means 404.
             mf = os.path.join(T, "usage", u.path.split("/")[-2] + ".messages")
             if not os.path.exists(mf): return self.send(404, '{"error":"not found"}')
@@ -151,7 +228,17 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, '{"data":{"id":"%s","location":{"directory":"%s"}}}' % (sid, loc))
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "session" and parts[3] == "interrupt":
             open(os.path.join(T, "interrupts"), "a").write(parts[2] + "\n")
-            try: os.remove(os.path.join(T, "sessions", parts[2]))
+            # "interrupt-mode": revive = answer 200 but the session starts anyway; fail-busy = answer
+            # 500 and the session is running; fail = answer 500 and nothing changes; default: stopped.
+            mf = os.path.join(T, "interrupt-mode")
+            mode = open(mf).read().strip() if os.path.exists(mf) else ""
+            sf = os.path.join(T, "sessions", parts[2])
+            if mode in ("revive", "fail-busy") and os.path.exists(sf):
+                where = open(sf).read().split("\n")[1]
+                open(sf, "w").write("busy\n" + where + "\n")
+            if mode in ("fail", "fail-busy"): return self.send(500, "boom", "text/plain")
+            if mode == "revive": return self.send(200, '{"interrupted":true}')
+            try: os.remove(sf)
             except OSError: pass
             return self.send(200, '{"interrupted":true}')
         if len(parts) == 3 and parts[0] == "session" and parts[2] == "abort":
@@ -200,6 +287,31 @@ if [ -n "$sid" ]; then
 fi
 [ -n "$d" ] || d="$(pwd)"
 echo "$d" > "$T/client-dir"
+# FAKE_ERROR: the client reports a provider error as one stdout line (the launcher's detached log),
+# before the session lists, and then waits to be stopped. FAKE_ERROR_SID names another session in the
+# line; FAKE_ERROR_BUSY=1 also makes the session run on the server (hidden or not from the poll).
+if [ -n "${FAKE_ERROR:-}" ] && [ "$FAKE_ERROR" != none ]; then
+  esid=${FAKE_ERROR_SID:-$id}
+  case "$FAKE_ERROR" in
+    billing402) body='"status":402,"message":"Payment required"' ;;
+    billing400) body='"status":400,"message":"Your credit balance is too low to access the API"' ;;
+    billing400-plain) body='"status":400,"message":"bad request"' ;;
+    auth401) body='"status":401,"message":"Unauthorized"' ;;
+    auth403) body='"status":403,"message":"Forbidden"' ;;
+    rate429) body='"status":429,"message":"Too many requests"' ;;
+    other500) body='"status":500,"message":"server error"' ;;
+    *) body='"status":402,"message":"x"' ;;
+  esac
+  if [ "$FAKE_ERROR" = leading-text ]; then
+    printf 'note: {"type":"error","sessionID":"%s","error":{"data":{"status":402}}}\n' "$esid"
+  else
+    printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"name":"APIError","data":{%s}}}\n' "$esid" "$body"
+  fi
+  : > "$T/event-written"
+  [ -z "${FAKE_ERROR_BUSY:-}" ] || printf 'busy\n%s\n' "$d" > "$T/sessions/$id"
+  trap 'exit 143' TERM
+  while :; do sleep 0.1; done
+fi
 # The readiness handshake: the server created this session as "created" (POST); the
 # client's start is exactly the moment it flips the session to "busy", which makes it
 # visible in /api/session/active. FAKE_START_TICKS delays this flip.
@@ -358,7 +470,7 @@ kill_fake_clients() {
     fake_alive "$p" && kill -9 "$p" 2>/dev/null
   done
 }
-clear_all() { kill_fake_clients; rm -rf "$T/proc"; rm -f "$T/sessions"/* "$T/usage"/* "$T/usage-broken" "$T/broken" "$T/broken-once" "$T/active-seq" "$T/broken-json" "$T/locked-once" "$T/seq" "$T/html-shell" "$T/v2-bad-info" "$T/v2-unknown-shape" "$T/v2-session-fail" "$T/auth-required" "$T/lsof-pid" "$T/ps-cmd" "$T/ps-cmd"-* "$T/client-dir" "$T/racepid" "$T/slow-create" "$T/locked-hang"; : > "$T/aborts"; : > "$T/interrupts"; : > "$T/args.log"; : > "$T/http.log"; : > "$T/ssh.log"; : > "$T/curl.args.log"; : > "$T/curl.stdin"; }
+clear_all() { kill_fake_clients; rm -rf "$T/proc"; rm -f "$T/sessions"/* "$T/usage"/* "$T/usage-broken" "$T/broken" "$T/broken-once" "$T/active-seq" "$T/broken-json" "$T/locked-once" "$T/seq" "$T/html-shell" "$T/v2-bad-info" "$T/v2-unknown-shape" "$T/v2-session-fail" "$T/auth-required" "$T/lsof-pid" "$T/ps-cmd" "$T/ps-cmd"-* "$T/client-dir" "$T/racepid" "$T/slow-create" "$T/locked-hang" "$T/wait-event" "$T/event-written" "$T/hide-n" "$T/interrupt-mode" "$T/broken-after-interrupt" "$T/second-read-busy" "$T/second-read-broken" "$T/post-reads" "$T/forged.log" "$T/tmp"/*; : > "$T/aborts"; : > "$T/interrupts"; : > "$T/args.log"; : > "$T/http.log"; : > "$T/ssh.log"; : > "$T/curl.args.log"; : > "$T/curl.stdin"; }
 
 # --- 0. the guards
 check "guard: the server on the test port is the fake" '[ "$(curl -s -m 3 http://127.0.0.1:$P/__who)" = fake-opencode-server ]'
@@ -684,6 +796,22 @@ runbg FAKE_TICKS=300 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
 started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
 kill -HUP "$pid"; wait "$bg"; rc=$?
 check "HUP (a closed terminal or ssh): exit 129 and the session is aborted" '[ "$rc" = 129 ] && grep -q "^$id " "$T/aborts"'
+# A shell starts its background commands with INT ignored, and an ignored signal cannot be trapped:
+# this stand-in for the shell sets INT back to its default first, as a terminal has it. PIPE too:
+# python ignores it from its start, and some CI runners do.
+cat > "$T/bin/int-sh" <<'PY'
+#!/usr/bin/env python3
+import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+os.execvp(os.environ["INT_SH"], [os.environ["INT_SH"]] + sys.argv[1:])
+PY
+chmod +x "$T/bin/int-sh"
+clear_all; c0=$(cat "$T/count")
+runbg FAKE_TICKS=300 INT_SH="$RUNSH" RUNSH="$T/bin/int-sh" -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
+started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
+kill -INT "$pid"; wait "$bg"; rc=$?
+check "INT (Ctrl-C): exit 130 and the session is aborted" '[ "$rc" = 130 ] && grep -q "^$id " "$T/aborts" && [ ! -e "$T/sessions/$id" ]'
 clear_all; busy ses_OLD "$D"; c0=$(cat "$T/count")
 runbg FAKE_TICKS=300 OCM_ALLOW_BUSY=1 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
 started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
@@ -1036,6 +1164,92 @@ out=$(run OCM_ALLOW_BUSY=1 -- --detach --dir "$D" -s ses_http9 "p" 2>&1); rc=$?
 check "D5: an active caller -s id is refused with exit 75 under OCM_ALLOW_BUSY=1" '[ "$rc" = 75 ] && echo "$out" | grep -q "already running; --detach needs an idle session"'
 check "D5: the refused active id launched no client and was not interrupted" '[ ! -s "$T/args.log" ] && ! grep -q ses_http9 "$T/interrupts" && [ -e "$T/sessions/ses_http9" ]'
 
+# --- 8b. SEATHLTH-1: a structured provider error of THIS session, before it lists, ends --detach at once.
+# The fake client writes the error line to the detached log (its stdout) and waits; "wait-event" makes the
+# poll's first read come after that line. Rules: exit 76 and the single line "start-refused: <code>" only
+# when the last status read succeeds and does not list the session; a listed session is "started" (exit 0);
+# an unreadable status is exit 1 with no such line; the caller's own -s id is never aborted.
+mkdir -p "$T/tmp"
+refuse_setup() { clear_all; mkdir -p "$T/tmp"; : > "$T/wait-event"; }
+refuse_run() { # env... -- args : runs --detach with a short budget, output in $T/out and $T/err
+  run TMPDIR="$T/tmp" OCM_START_MAX=6 "$@" > "$T/out" 2> "$T/err"; rc=$?
+}
+only_line() { [ "$(wc -l < "$T/out" | tr -d ' ')" = 1 ] && [ "$(cat "$T/out")" = "$1" ]; }
+
+refuse_setup
+refuse_run FAKE_ERROR=billing402 -- --detach --dir "$D" "p"
+check "a billing error event before the session lists exits 76 with the single stdout line start-refused: provider-billing" '[ "$rc" = 76 ] && only_line "start-refused: provider-billing"'
+check "the refusal never prints the provider message, cleans up (the created id is aborted) and leaves no session" '! grep -qi "payment" "$T/out" "$T/err" && grep -q "^ses_http1$" "$T/interrupts" && [ ! -e "$T/sessions/ses_http1" ]'
+refuse_setup
+refuse_run FAKE_ERROR=billing400 -- --detach --dir "$D" "p"
+check "a billing phrase with status 400 is provider-billing" '[ "$rc" = 76 ] && only_line "start-refused: provider-billing" && ! grep -qi "credit" "$T/out"'
+refuse_setup
+refuse_run FAKE_ERROR=auth401 -- --detach --dir "$D" "p"
+check "an auth error event exits 76 with start-refused: provider-auth" '[ "$rc" = 76 ] && only_line "start-refused: provider-auth"'
+refuse_setup
+refuse_run FAKE_ERROR=auth403 -- --detach --dir "$D" "p"
+check "a 403 error event is provider-auth too" '[ "$rc" = 76 ] && only_line "start-refused: provider-auth"'
+refuse_setup
+refuse_run FAKE_ERROR=rate429 -- --detach --dir "$D" "p"
+check "a rate-limit event exits 76 with start-refused: rate-limit" '[ "$rc" = 76 ] && only_line "start-refused: rate-limit"'
+
+# Another session's error line, an id that only begins like ours, and a status/phrase that is not a known
+# refusal: nothing ends the wait early; the budget decides, exactly as before (exit 1, nothing printed).
+refuse_setup
+refuse_run FAKE_ERROR=billing402 FAKE_ERROR_SID=ses_other OCM_START_MAX=3 -- --detach --dir "$D" "p"
+check "an error line of another session id never counts" '[ "$rc" = 1 ] && ! grep -q "start-refused" "$T/out" "$T/err" && grep -q "did not appear within 3 s" "$T/err"'
+refuse_setup
+refuse_run FAKE_ERROR=billing402 FAKE_ERROR_SID=ses_http10 OCM_START_MAX=3 -- --detach --dir "$D" "p"
+check "an error line of an id that only begins like this one never counts" '[ "$rc" = 1 ] && ! grep -q "start-refused" "$T/out" "$T/err"'
+for kind in billing400-plain other500; do
+  refuse_setup
+  refuse_run FAKE_ERROR=$kind OCM_START_MAX=3 -- --detach --dir "$D" "p"
+  check "a $kind event matches no fixed code: the existing budget decides (exit 1, no start-refused)" '[ "$rc" = 1 ] && ! grep -q "start-refused" "$T/out" "$T/err" && grep -q "did not appear within 3 s" "$T/err"'
+done
+
+# Forged or unrelated text never counts: a matching line in other files, and a matching event that does
+# not begin the line.
+refuse_setup
+printf '{"type":"error","sessionID":"ses_http1","error":{"data":{"status":402}}}\n' > "$T/forged.log"
+printf '{"type":"error","sessionID":"ses_http1","error":{"data":{"status":402}}}\n' > "$T/tmp/ocm-run.ses_http1.forged"
+refuse_run FAKE_ERROR=leading-text OCM_START_MAX=3 -- --detach --dir "$D" "p"
+check "a forged line in an unrelated file or in stderr never counts" '[ "$rc" = 1 ] && ! grep -q "start-refused" "$T/out" "$T/err" && grep -q "did not appear within 3 s" "$T/err"'
+
+# Unchanged: no error event, the session lists as before.
+refuse_setup
+run TMPDIR="$T/tmp" FAKE_TICKS=30 -- --detach --dir "$D" "p" > "$T/out" 2> "$T/err"; rc=$?
+check "no error event keeps the existing poll and budget unchanged" '[ "$rc" = 0 ] && only_line "session started: ses_http1 (detached)" && [ ! -s "$T/interrupts" ]'
+
+# The worst fault would be a session that HAS started and is reported refused (two lanes in one
+# worktree): every way the last read can disagree with the log.
+for mode in fail-busy revive fail; do
+  refuse_setup; printf '1' > "$T/hide-n"; printf '%s' "$mode" > "$T/interrupt-mode"
+  refuse_run FAKE_ERROR=billing402 FAKE_ERROR_BUSY=1 -- --detach --dir "$D" "p"
+  check "a session still listed after the cleanup is reported started, never refused (abort mode: $mode)" '[ "$rc" = 0 ] && only_line "session started: ses_http1 (detached)" && ! grep -q "start-refused" "$T/out" "$T/err"'
+done
+refuse_setup; : > "$T/second-read-busy"; printf 'fail' > "$T/interrupt-mode"
+refuse_run FAKE_ERROR=billing402 -- --detach --dir "$D" "p"
+check "a session that appears only in the second status read is reported started, never refused" '[ "$rc" = 0 ] && only_line "session started: ses_http1 (detached)" && ! grep -q "start-refused" "$T/out" "$T/err"'
+refuse_setup; : > "$T/second-read-broken"; printf 'fail' > "$T/interrupt-mode"
+refuse_run FAKE_ERROR=billing402 -- --detach --dir "$D" "p"
+check "an unreadable second status read is exit 1 with no start-refused line" '[ "$rc" = 1 ] && [ ! -s "$T/out" ] && ! grep -q "start-refused" "$T/err" && grep -q "could not read the session status" "$T/err"'
+refuse_setup; : > "$T/broken-after-interrupt"
+refuse_run FAKE_ERROR=billing402 -- --detach --dir "$D" "p"
+check "an unreadable status after the cleanup is exit 1 with no start-refused line" '[ "$rc" = 1 ] && [ ! -s "$T/out" ] && ! grep -q "start-refused" "$T/err" && grep -q "could not read the session status" "$T/err"'
+# The caller's own -s id: never aborted; refused only when it does not list, started when it does.
+refuse_setup; printf 'idle\n%s\n' "$D" > "$T/sessions/ses_http9"
+refuse_run FAKE_ERROR=billing402 OCM_START_MAX=3 -- --detach --dir "$D" -s ses_http9 "p"
+check "an own -s id with a billing error never gives 76 or start-refused: exit 1 as before, and it is never aborted" '[ "$rc" = 1 ] && [ ! -s "$T/out" ] && ! grep -q "start-refused" "$T/err" && [ ! -s "$T/interrupts" ] && [ -e "$T/sessions/ses_http9" ]'
+refuse_setup; printf 'idle\n%s\n' "$D" > "$T/sessions/ses_http9"; printf '1' > "$T/hide-n"
+refuse_run FAKE_ERROR=billing402 FAKE_ERROR_BUSY=1 -- --detach --dir "$D" -s ses_http9 "p"
+check "an own -s id that lists after the error is reported started, never refused, and is never aborted" '[ "$rc" = 0 ] && only_line "session started: ses_http9 (detached)" && [ ! -s "$T/interrupts" ]'
+
+# The pin names this launcher.
+sum=$( (command -v sha256sum >/dev/null 2>&1 && sha256sum "$here/bin/ocm-run" || shasum -a 256 "$here/bin/ocm-run") | cut -c1-64 )
+read -r want pinjunk < "$here/scripts/ocm-run-hash.txt"
+check "the pin file matches the changed launcher" '[ -n "$want" ] && [ "$sum" = "$want" ]'
+clear_all
+
 # --- 9. KF-15: --usage <id> prints the session body and its message list, one JSON line each
 clear_all; touch "$T/v2"; : > "$T/http.log"
 printf '{"data":{"id":"ses_U1","cost":0.0079,\n  "tokens":{"input":25563,"output":3775,"reasoning":4494,"cache":{"read":246651,"write":0}},\n  "time":{"created":1793313007225,"updated":1793313077884},"agent":"lane","model":{"id":"minimax/minimax-m3.1-flash","providerID":"openrouter"}}}\n' > "$T/usage/ses_U1"
@@ -1058,6 +1272,65 @@ out=$(run -- --usage 2>"$T/err"); rc=$?
 check "--usage without an id is a usage error (2)" '[ "$rc" = 2 ]'
 out=$(run -- --usage ses_U1 --status --dir "$D" 2>"$T/err"); rc=$?
 check "--usage with another mode is a usage error (2)" '[ "$rc" = 2 ] && [ ! -s "$T/http.log" ]'
+# --all-messages: every page of assistant messages, newest first, closed by an empty page.
+paged() { # $1: assistant messages; a prompt first and an idle last, and a cursor-shaped tool input
+  rm -f "$T/usage"/page-* "$T/usage/endless"; : > "$T/http.log"
+  python3 -c '
+import json, sys
+n = int(sys.argv[1])
+rows = [{"id": "u0", "type": "user"}]
+rows += [{"id": "a%d" % i, "type": "assistant", "finish": "tool-calls", "content": [{"input": {"cursor": {"next": "WRONG"}}}]} for i in range(1, n + 1)]
+if n: rows[-1]["finish"] = "stop"
+json.dump(rows + [{"id": "i0", "type": "idle"}], sys.stdout)' "$1" > "$T/usage/ses_U1.paged"
+}
+tally() { printf '%s\n' "$out" | sed 1d | python3 -c '
+import json, sys
+pages = [json.loads(l)["data"] for l in sys.stdin if l.strip()]
+ids = [m["id"] for p in pages for m in p]
+print(len(pages), len(ids), len(set(ids)), "end" if pages and not pages[-1] else "open", pages[0][0]["finish"] if pages and pages[0] else "-")'; }
+paged 388; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: 388 steps are all printed once, newest first, and closed by an empty page" '[ "$rc" = 0 ] && [ "$(tally)" = "3 388 388 end stop" ] && [ ! -s "$T/err" ] && [ "$(printf "%s\n" "$out" | sed -n 1p)" = "$(tr -d "\n" < "$T/usage/ses_U1")" ]'
+mkdir "$T/usage-tmp"; out=$(run TMPDIR="$T/usage-tmp" -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: no temp file is left behind" '[ "$rc" = 0 ] && [ -z "$(ls -A "$T/usage-tmp")" ]'
+paged 200; out=$(run -- --all-messages --usage ses_U1 2>"$T/err"); rc=$?
+check "--all-messages: exactly one full page still ends with the empty page" '[ "$rc" = 0 ] && [ "$(tally)" = "2 200 200 end stop" ]'
+paged 0; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: no assistant message is one empty page" '[ "$rc" = 0 ] && [ "$(tally)" = "1 0 0 end -" ]'
+paged 388; echo fail > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page that fails leaves the list open and says so, still exit 0" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2 (HTTP 500)" "$T/err"'
+paged 388; echo html > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a 200 that is not JSON is not printed, and the list stays open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err"'
+paged 388; echo split > "$T/usage/page-1"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page sent over several lines is printed as one, and its cursor is still found" '[ "$rc" = 0 ] && [ "$(tally)" = "3 388 388 end stop" ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 4 ]'
+paged 388; echo no-cursor > "$T/usage/page-1"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page with no cursor of its own leaves the list open; message content is never taken for the cursor" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "no next cursor" "$T/err" && [ "$(cat "$T/usage/page-reads")" = 1 ]'
+paged 3; touch "$T/usage/endless"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a list that never ends stops after 12 pages, open" '[ "$rc" = 0 ] && [ "$(cat "$T/usage/page-reads")" = 12 ] && [ "$(tally)" = "12 36 3 open stop" ] && grep -q "stopped at its limit" "$T/err"'
+paged 388; echo slow > "$T/usage/page-1"; echo slow > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: two pages of 4 s each: the second is cut at 6 s in all, open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ]'
+paged 0; python3 -c 'import json; print(json.dumps([{"id":"a1","type":"assistant","text":"x"*34000000}]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page over 32 MiB is not printed" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 1 ] && grep -q "could not read page 1" "$T/err"'
+paged 0; python3 -c 'import json; print(json.dumps([{"id":"a1","type":"assistant","text":"x"*(33554432-len(json.dumps({"data":[{"id":"a1","type":"assistant","text":""}],"cursor":{"previous":"cur_a1","next":"cur_a1"}},separators=(",",":")))+1)}]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page one byte over 32 MiB is not printed, not even cut short" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 1 ] && grep -q "could not read page 1" "$T/err"'
+paged 0; python3 -c 'import json; print(json.dumps([{"id":"a%d"%i,"type":"assistant","finish":"stop","text":"x"*100000} for i in range(400)]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: the 32 MiB are for all pages together: 20 MB is printed, the next 20 MB is not" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err"'
+paged 388; echo chunked > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/usage/chunks-sent" ] && break; sleep 0.3; done
+check "--all-messages: a chunked page of undeclared length is stopped while it downloads, and the list stays open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err" && [ "$(cat "$T/usage/chunks-sent")" -lt 100 ]'
+paged 388; echo dropped > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: a page whose connection is lost half way is not printed, and the list stays open" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 2 ] && grep -q "could not read page 2" "$T/err"'
+# Stopped while page 2 is under way: page 1 is in the temp file at that moment ("held" proves it).
+for s in HUP:129 INT:130 PIPE:141 TERM:143; do
+  paged 388; echo hold > "$T/usage/page-2"; rm -f "$T/runpid" "$T/usage-tmp"/*
+  runbg TMPDIR="$T/usage-tmp" INT_SH="$RUNSH" RUNSH="$T/bin/int-sh" -- --usage ses_U1 --all-messages > "$T/out" 2> "$T/err"; bg=$!
+  i=0; while [ "$i" -lt 100 ] && [ "$(cat "$T/usage/page-reads" 2>/dev/null)" != 2 ]; do sleep 0.1; i=$((i + 1)); done
+  pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"; held=$(ls -A "$T/usage-tmp")
+  kill -s "${s%:*}" "$pid"; touch "$T/usage/page-release"; wait "$bg" 2>/dev/null; rc=$?
+  check "--all-messages stopped by ${s%:*}: no temp file is left behind, and the status is still ${s#*:}" '[ "$rc" = "${s#*:}" ] && [ -n "$held" ] && [ -z "$(ls -A "$T/usage-tmp")" ]'
+done
+rm -f "$T/usage"/*.paged "$T/usage"/page-* "$T/usage/endless"; : > "$T/http.log"
+out=$(run -- --all-messages --dir "$D" 2>"$T/err"); rc=$?
+check "--all-messages without --usage is a usage error (2) before any request" '[ "$rc" = 2 ] && [ ! -s "$T/http.log" ]'
 touch "$T/usage-broken"
 out=$(run -- --usage ses_U1 2>"$T/err"); rc=$?
 check "--usage: a server error on the session read is exit 3, nothing printed" '[ "$rc" = 3 ] && [ -z "$out" ] && grep -q "could not read session ses_U1" "$T/err"'

@@ -117,6 +117,10 @@ export interface InvariantSnapshotAdapterOptions {
     readonly parkedRuns?: InvariantProbeReader;
     /** INV17: the base branch's required-check state from the forge; an absent reader is unavailable. */
     readonly defaultBranchCi?: InvariantProbeReader;
+    /** INV19: the telemetry export's configuration, pending count and last export; an absent reader is unavailable. */
+    readonly telemetryExport?: InvariantProbeReader;
+    /** INV23: the scheduled jobs against the operator's list; an absent reader is unavailable. */
+    readonly scheduledJobs?: InvariantProbeReader;
   };
 }
 
@@ -340,7 +344,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -425,6 +429,8 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         premergePendingRuns,
         parkedRuns,
         defaultBranchCi,
+        telemetryExport,
+        scheduledJobs,
       ] = await Promise.all([
         budgeted((ms) => this.gatingStalls(o, ms, injected)),
         budgeted((ms) => this.worktrees(o, ms)),
@@ -443,6 +449,8 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         injected('premergePendingRuns'),
         injected('parkedRuns'),
         injected('defaultBranchCi'),
+        injected('telemetryExport'),
+        injected('scheduledJobs'),
       ]);
       const snapshot = {
         gatingStalls: gatingRuns,
@@ -462,6 +470,8 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         premergePendingRuns,
         parkedRuns,
         defaultBranchCi,
+        telemetryExport,
+        scheduledJobs,
       };
       return { ok: true, snapshot: snapshot as unknown as InvariantSnapshot };
     } catch {
@@ -649,6 +659,8 @@ function allUnavailable(): InvariantSnapshot {
     premergePendingRuns: UNAVAILABLE,
     parkedRuns: UNAVAILABLE,
     defaultBranchCi: UNAVAILABLE,
+    telemetryExport: UNAVAILABLE,
+    scheduledJobs: UNAVAILABLE,
   };
 }
 

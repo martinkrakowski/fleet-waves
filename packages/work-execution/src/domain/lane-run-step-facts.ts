@@ -925,19 +925,21 @@ const PREMERGE_HEAD12_PATTERN = /^[0-9a-f]{12}$/;
  * final result (outcome not `ambiguous`) whose parsed key is kind `premerge`,
  * same `runId` and same `head12` maps `premerge-success` → `success`,
  * `premerge-failure` → `failure`, and `forge-refused` / `grant-refused` (or
- * any other reason code) → `refused`; the last such result wins. An
- * `overtaken` result sits on the old head's key, so filtering by `head12`
- * leaves a new head `'none'`. A null or non-12-hex head12 is `'none'`.
+ * any other reason code) → `refused`; the last such result wins.
+ * `premerge-overtaken` → `overtaken`: the post was settled because the head
+ * moved on, which is not a refusal. It sits on the old head's key, so a new
+ * head reads `'none'`; the reviewed head reads `overtaken` again when a later
+ * move has no carry. A null or non-12-hex head12 is `'none'`.
  */
 export function laneRunPremergePost(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   head12: string | null,
-): 'none' | 'success' | 'failure' | 'refused' {
+): 'none' | 'success' | 'failure' | 'refused' | 'overtaken' {
   if (typeof head12 !== 'string' || !PREMERGE_HEAD12_PATTERN.test(head12)) {
     return 'none';
   }
-  let post: 'none' | 'success' | 'failure' | 'refused' = 'none';
+  let post: 'none' | 'success' | 'failure' | 'refused' | 'overtaken' = 'none';
   for (const entry of entries) {
     if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
       continue;
@@ -953,6 +955,8 @@ export function laneRunPremergePost(
       post = 'success';
     } else if (entry.reasonCode === 'premerge-failure') {
       post = 'failure';
+    } else if (entry.outcome === 'overtaken' && entry.reasonCode === 'premerge-overtaken') {
+      post = 'overtaken';
     } else {
       post = 'refused';
     }

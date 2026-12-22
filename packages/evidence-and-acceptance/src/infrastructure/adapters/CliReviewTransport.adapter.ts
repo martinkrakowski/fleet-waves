@@ -23,19 +23,21 @@ import type {
 } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
-import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
+import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import {
+  briefInstructions,
   DEFAULT_REVIEW_TIMEOUT_MS,
   MAX_RAW_OUTPUT_LENGTH,
   MAX_TRANSPORT_STDERR_BYTES,
   parseReviewReply,
   parseReviewReplyStrict,
-  REVIEW_KNOWN_FALSE_POSITIVES,
   REVIEW_REPLY_CONTRACT,
   ReviewTransportError,
   requireKindPromptPlan,
+  reviewKnownFalsePositives,
   unreadableMetadata,
 } from './OcmReviewTransport.adapter.js';
 import type { KindPromptPlan } from './OcmReviewTransport.adapter.js';
@@ -290,29 +292,18 @@ export function buildEmbeddedReviewPrompt(
   const plan = cliKindPromptPlan(request.kind);
   const scope =
     'You have no access to the repository. The complete change under review is embedded below as a unified diff. Do not try to read, edit, create or run anything.';
-  const sections: string[] = [header, scope, UNTRUSTED_INPUT_RULE, REVIEW_KNOWN_FALSE_POSITIVES, diffSection];
+  const sections: string[] = [header, scope, UNTRUSTED_INPUT_RULE, reviewKnownFalsePositives(plan.brief), diffSection];
 
   const summarySection = wrappedDiffSummarySection();
   if (summarySection !== null) {
     sections.push(summarySection);
   }
 
-  if (request.kind === 'brief-check') {
-    if (typeof request.briefText === 'string' && request.briefText.trim() !== '') {
-      const wrappedBrief = wrapUntrusted({ label: 'brief', text: request.briefText, nonce });
-      sections.push(
-        `${BRIEF_INPUT_RULE}\n\nBrief:\n${wrappedBrief}\n\n` +
-          'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.',
-      );
-    } else {
-      throw new Error('a brief-check review requires the brief text');
-    }
-  } else {
-    sections.push(plan.instructions);
-    if (request.kind === 'code-review' && request.reReview !== undefined) {
-      sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
-    }
+  sections.push(plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions);
+  if (request.kind === 'code-review' && request.reReview !== undefined) {
+    sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
   }
+  sections.push(...reservedScopeSections(request, nonce));
 
   sections.push(REVIEW_REPLY_CONTRACT);
 
@@ -458,16 +449,19 @@ function buildAndValidateCliPrompt(
   const isAgy = options.argvTemplate[0] === 'agy';
   const isGrok = options.argvTemplate[0] === 'grok';
   const maxPromptBytes = options.maxPromptBytes ?? MAX_CLI_PROMPT_BYTES;
-  const promptWith = (fix: string | null): string => {
-    const basePrompt = buildEmbeddedReviewPrompt(request, diff, nonce, fix);
+  const promptWith = (fix: string | null, from: RunIndependentReviewRequest = request): string => {
+    const basePrompt = buildEmbeddedReviewPrompt(from, diff, nonce, fix);
     // Headless agy auto-denies shell commands and then answers empty, so its
     // prompt starts with the no-shell preamble; the grok prompt is unchanged.
     return isAgy ? `${AGY_NO_SHELL_PREAMBLE}\n\n${basePrompt}` : basePrompt;
   };
-  // The fix diff is extra context: it never pushes a prompt over the cap.
+  // The fix diff and the reserved scope are extra context: they never push a prompt over the cap.
   let prompt = promptWith(fixDiff);
   if (fixDiff !== null && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
     prompt = promptWith(null);
+  }
+  if (request.reservedScope !== undefined && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+    prompt = promptWith(null, { ...request, reservedScope: undefined });
   }
   const bytes = Buffer.byteLength(prompt, 'utf8');
   if (bytes > maxPromptBytes) {

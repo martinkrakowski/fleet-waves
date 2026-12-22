@@ -64,6 +64,7 @@ import { laneReviewSeatOf, latestSeatPlanOf } from '../gather-seat-selection-fac
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-run/step-context.js';
 import { appendRunIntent, appendRunResult, performEnter } from '../advance-lane-run/step-context.js';
 import { ReviewRequestAdapter } from '../../../infrastructure/adapters/ReviewRequestAdapter.adapter.js';
+import { ORIGINAL_BRIEF_MARKER } from '../../../domain/lane-run-handover.js';
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../../domain/lane-run-journal.js';
 import { SECRET_PATTERNS } from '@fleet/shared';
 import {
@@ -297,6 +298,23 @@ interface Harness {
   setWorkOrderAnswer(answer: WorkOrderRecord | null): void;
   setSameFamily(fn: SameModelFamily): void;
   setJournalBaseline(length: number): void;
+}
+
+const BRIEF_WITH_RESERVED_PART = '# brief\n\n- SECRET-STEP\n\n## Deferred\n\n- the command registration -> UNIT-2\n';
+const RESERVED_SCOPE = { reservedParts: ['the command registration -> UNIT-2'], ownedPaths: ['src/a.ts'] };
+
+/** Freezes this prose, with an owned path in the manifest, for every stored attempt. */
+async function freezeBrief(harness: Harness, prose: string): Promise<void> {
+  const manifest = JSON.stringify({ acceptanceChecks: ['check-1'], ownedPaths: ['src/a.ts'] });
+  harness.setChangedManifestOnDisk(manifest);
+  harness.setChangedProseOnDisk(prose);
+  for (const attempt of await harness.attemptRepo.listAllAttempts()) {
+    await harness.attemptRepo.saveAttempt({
+      ...attempt,
+      revision: (attempt.revision ?? 0) + 1,
+      briefDigest: sha256HexDigest(`${prose}\n${manifest}`),
+    });
+  }
 }
 
 async function makeHarness(
@@ -888,6 +906,19 @@ describe('AdvanceLaneRunUseCase review acts (K5-4a)', () => {
     expect(hCode.reviewRequests).toHaveLength(1);
     expect(hCode.reviewRequests[0]!.kind).toBe('code-review');
     expect(hCode.reviewRequests[0]!.briefText).toBeUndefined();
+  });
+
+  it('tells a code-review what the frozen brief reserves and owns, and a brief-check nothing beside the brief', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await freezeBrief(harness, BRIEF_WITH_RESERVED_PART);
+    await conduct(harness, 'brief-check', NOW);
+    await advance(harness);
+    await advance(harness);
+    await advance(harness);
+    expect(harness.reviewRequests.map((sent) => sent.kind)).toEqual(['brief-check', 'code-review']);
+    expect(harness.reviewRequests[0]).not.toHaveProperty('reservedScope');
+    expect(harness.reviewRequests[1]!.reservedScope).toEqual(RESERVED_SCOPE);
+    expect(harness.reviewRequests[1]).not.toHaveProperty('briefText');
   });
 
   it('regression guard: prose changed on disk after dispatch refuses assessment-unavailable before opening or requesting (SEC-3b)', async () => {
@@ -2960,6 +2991,15 @@ describe('PMR1: the pre-merge review request (awaiting-premerge)', () => {
     };
   }
 
+  it('tells a pre-merge review only what the frozen brief reserves and owns', async () => {
+    const harness = await awaitingPremergeHarness();
+    await freezeBrief(harness, BRIEF_WITH_RESERVED_PART);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', reasonCode: 'review-passed' });
+    expect(harness.reviewRequests).toHaveLength(1);
+    expect(harness.reviewRequests[0]).toMatchObject({ kind: 'pre-merge', reservedScope: RESERVED_SCOPE });
+    expect(JSON.stringify(harness.reviewRequests[0])).not.toContain('SECRET-STEP');
+  });
+
   it('requests a pre-merge review with no brief text, journals the result, and the next advance waits on the receipt read', async () => {
     const harness = await awaitingPremergeHarness();
     const result = await advance(harness);
@@ -4130,6 +4170,21 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
     });
   });
 
+  it('takes the reserved scope of a fix round from the original brief, never from the handover around it', async () => {
+    const original = `\n${ORIGINAL_BRIEF_MARKER}\n\n## Original brief (task reference; the numbered items above take priority)\n\n${BRIEF_WITH_RESERVED_PART}`;
+    const handover = '# Fix round 1\n\n## Deferred\n\n- the parser -> UNIT-9\n';
+    const { harness } = await roundOneHarness();
+    await freezeBrief(harness, handover + original);
+    await advance(harness);
+    expect(harness.reviewRequests[0]?.reservedScope).toEqual(RESERVED_SCOPE);
+
+    const { harness: without } = await roundOneHarness();
+    await freezeBrief(without, handover);
+    await advance(without);
+    expect(without.reviewRequests).toHaveLength(1);
+    expect(without.reviewRequests[0]).not.toHaveProperty('reservedScope');
+  });
+
   it('round 1 with a resolved verdict and only new majors in untouched files passes and records follow-ups', async () => {
     const { harness, recorded } = await roundOneHarness();
     const answered = [RESOLVED, ...NEW_MAJORS];
@@ -4417,7 +4472,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
         answerWith(harness, [OUTSIDE]);
         const result = await advance(harness);
         expect(result).toMatchObject({ outcome: 'acted', reasonCode: entry.reasonCode, detail: entry.detail });
-        expect(recorded).toHaveLength(0);
+        expect(recorded).toHaveLength(entry.name === 'a missing prior verdict' ? 1 : 0);
       });
     }
 
@@ -4437,7 +4492,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
         },
       }));
       expect(await advance(harness)).toMatchObject({ result: 'reconciled', reasonCode: 'review-unknown', detail: 'prior-verdict-missing' });
-      expect(recorded).toHaveLength(0);
+      expect(recorded).toHaveLength(1);
     });
   });
 

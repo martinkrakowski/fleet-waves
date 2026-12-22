@@ -7,9 +7,11 @@ import {
   dispositionCounts,
   dispositionsOfTrace,
   emptyTelemetryDispositionRecord,
+  pendingSpansByTrace,
   readTelemetryDispositionRecord,
   type TelemetryDispositionRecord,
 } from '../run-telemetry-dispositions.js';
+import type { SpanDisposition } from '../run-telemetry-ids.js';
 
 const TRACE = 'a'.repeat(32);
 const OTHER_TRACE = 'b'.repeat(32);
@@ -445,5 +447,40 @@ describe('the reader round-trips what a write produces', () => {
     if (read.ok) {
       expect(read.record).toEqual(result.record);
     }
+  });
+});
+
+describe('the expired disposition', () => {
+  const write = (current: TelemetryDispositionRecord, disposition: SpanDisposition, reopen?: boolean) => {
+    const result = applyDispositionWrite(current, {
+      saltFingerprint: FINGERPRINT,
+      updates: [{ traceId: TRACE, spanId: SPAN, disposition }],
+      ...(reopen === undefined ? {} : { reopen }),
+      nowIso: NOW,
+    });
+    if (result.outcome === 'refused') throw new Error(result.reason);
+    return result;
+  };
+
+  it('replaces a pending span, is counted, survives a read, and is never reopened', () => {
+    const pending = write(emptyTelemetryDispositionRecord(), { state: 'pending' }).record;
+    expect([...pendingSpansByTrace(pending)]).toEqual([[TRACE, [SPAN]]]);
+    const expired = write(pending, { state: 'expired' }).record;
+    expect(dispositionCounts(expired)).toMatchObject({ pending: 0, expired: 1 });
+    expect(pendingSpansByTrace(expired).size).toBe(0);
+    expect(readTelemetryDispositionRecord(JSON.parse(JSON.stringify(expired)))).toEqual({ ok: true, record: expired });
+    for (const reopen of [undefined, true]) {
+      expect(write(expired, { state: 'pending' }, reopen)).toMatchObject({ applied: 0, kept: 1 });
+    }
+  });
+
+  it.each<SpanDisposition>([
+    { state: 'exported', route: 'collector' },
+    { state: 'rejected', reason: 'http-4xx' },
+  ])('never replaces a stored final %j', (final) => {
+    const stored = write(emptyTelemetryDispositionRecord(), final).record;
+    const after = write(stored, { state: 'expired' });
+    expect(after).toMatchObject({ applied: 0, kept: 1 });
+    expect(dispositionsOfTrace(after.record, TRACE).get(SPAN)).toEqual(final);
   });
 });

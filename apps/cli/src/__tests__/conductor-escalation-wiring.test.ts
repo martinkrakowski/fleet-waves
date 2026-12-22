@@ -55,6 +55,7 @@ beforeEach(() => {
 interface EscalationDeps {
   readonly escalationSeat?: unknown;
   readonly reviewerModel?: unknown;
+  readonly codeReviewBesideBriefCheck?: unknown;
 }
 
 /**
@@ -76,6 +77,17 @@ function liveAdvanceDeps(shape: Record<string, unknown>): EscalationDeps {
 function policyOf(escalationSeat?: string): Record<string, unknown> {
   return { conductor: { enabled: true, ...(escalationSeat === undefined ? {} : { escalationSeat }) } };
 }
+
+describe('policy.conductor.codeReviewBesideBriefCheck wiring', () => {
+  it.each([
+    ['no policy', {}, false],
+    ['the key absent', { policy: policyOf() }, false],
+    ['the key off', { policy: { conductor: { enabled: true, codeReviewBesideBriefCheck: false } } }, false],
+    ['the key on', { policy: { conductor: { enabled: true, codeReviewBesideBriefCheck: true } } }, true],
+  ])('%s reaches AdvanceLaneRunUseCase', (_label, shape, expected) => {
+    expect(liveAdvanceDeps(shape).codeReviewBesideBriefCheck).toBe(expected);
+  });
+});
 
 describe('live conductor escalation wiring (R7b2b)', () => {
   it('wires configured escalationSeat and reviewerModel into AdvanceLaneRunUseCase', () => {

@@ -268,6 +268,44 @@ describe('ForgeReadAdapter.readPullRequest', () => {
     });
   });
 
+  it('reads the full nested shape gh answers for the owner and the merge commit', () => {
+    const open = JSON.stringify({
+      ...JSON.parse(OPEN_FIXTURE),
+      headRepositoryOwner: { id: 'example-id', name: 'Example Owner', login: 'example-owner' },
+    });
+    expect(parsePullRequestView(open, { kind: 'number', number: 259 })).toMatchObject({
+      outcome: 'found',
+      pullRequest: { headRepositoryOwner: 'example-owner' },
+    });
+    expect(parsePullRequestView(MERGED_FIXTURE, { kind: 'number', number: 202 })).toMatchObject({
+      outcome: 'found',
+      pullRequest: { mergeCommitSha: '3fe9fac07688024ae64dc5a3da66010e4418d628' },
+    });
+  });
+
+  it.each([
+    ['a field that was not requested', '"title":"example"'],
+    ['an own __proto__ key', '"__proto__":{"state":"OPEN"}'],
+    ['an own constructor key', '"constructor":{}'],
+  ])('is unavailable when the answer carries %s', (_label, member) => {
+    const payload = `{${member},${OPEN_FIXTURE.slice(1)}`;
+    expect(parsePullRequestView(payload, { kind: 'number', number: 259 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'gh pr view returned an unreadable pull request',
+    });
+  });
+
+  it.each([
+    ['owner', { headRepositoryOwner: { login: 'example-owner', extra: true } }],
+    ['merge commit', { mergeCommit: { oid: '3fe9fac07688024ae64dc5a3da66010e4418d628', extra: true } }],
+  ])('is unavailable when the %s carries an unknown key', (_label, override) => {
+    const payload = JSON.stringify({ ...JSON.parse(MERGED_FIXTURE), ...override });
+    expect(parsePullRequestView(payload, { kind: 'number', number: 202 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'gh pr view returned an unreadable pull request',
+    });
+  });
+
   it('is not-found when gh reports no PR for the branch or the number', async () => {
     const branch = makeRunGh({ exitCode: 1, stdout: '', stderr: BRANCH_NOT_FOUND_STDERR });
     const branchResult = await makeAdapter({ runGh: branch.runGh }).readPullRequest({
@@ -922,6 +960,137 @@ describe('ForgeReadAdapter.readPullRequestChangedFiles', () => {
       });
     }
     expect(calls).toEqual([]);
+  });
+});
+
+// --- PREREQ-1: read-only pull-request body -----------------------------------
+
+describe('ForgeReadAdapter.readPullRequestBody', () => {
+  function adapterFor(stdout: string, exitCode = 0) {
+    const calls: (readonly string[])[] = [];
+    const adapter = new ForgeReadAdapter({
+      owner: 'acme',
+      repo: 'fleet',
+      runGh: async (args) => {
+        calls.push(args);
+        return { exitCode, stdout, stderr: '' };
+      },
+    });
+    return { adapter, calls };
+  }
+
+  it('reads the body through one gh pr view call and answers it verbatim', async () => {
+    const body = 'Helper change\n\nWork order: wo-1\n';
+    const { adapter, calls } = adapterFor(JSON.stringify({ body }));
+
+    const result = await adapter.readPullRequestBody({ pullRequestNumber: 42 });
+
+    expect(result).toEqual({ outcome: 'found', body });
+    expect(calls).toHaveLength(1);
+    expect(calls).toEqual([['pr', 'view', '42', '-R', 'acme/fleet', '--json', 'body']]);
+  });
+
+  it('reads an empty body as an empty body, not as an unreadable one', async () => {
+    const { adapter } = adapterFor(JSON.stringify({ body: '' }));
+
+    expect(await adapter.readPullRequestBody({ pullRequestNumber: 42 })).toEqual({
+      outcome: 'found',
+      body: '',
+    });
+  });
+
+  it('names the repository of the request and falls back to the configured one', async () => {
+    const { adapter, calls } = adapterFor(JSON.stringify({ body: 'text' }));
+
+    await adapter.readPullRequestBody({ pullRequestNumber: 42, repository: { owner: 'other', repo: 'repo' } });
+
+    expect(calls[0]).toEqual(['pr', 'view', '42', '-R', 'other/repo', '--json', 'body']);
+  });
+
+  it('reads the request repository from the screened copy only', async () => {
+    const { adapter, calls } = adapterFor(JSON.stringify({ body: 'text' }));
+    const request = new Proxy(
+      { pullRequestNumber: 42, repository: { owner: 'other', repo: 'repo' } },
+      {
+        get() {
+          throw new Error('read from the original');
+        },
+      },
+    );
+
+    const result = await adapter.readPullRequestBody(request);
+
+    expect(result).toEqual({ outcome: 'found', body: 'text' });
+    expect(calls[0]).toEqual(['pr', 'view', '42', '-R', 'other/repo', '--json', 'body']);
+  });
+
+  it('answers an unreadable, missing, non-string or oversized body as unavailable', async () => {
+    expect(await adapterFor('', 1).adapter.readPullRequestBody({ pullRequestNumber: 42 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'body-failed',
+    });
+    expect(await adapterFor('not json').adapter.readPullRequestBody({ pullRequestNumber: 42 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-body',
+    });
+    expect(await adapterFor(JSON.stringify({ body: 42 })).adapter.readPullRequestBody({ pullRequestNumber: 42 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-body',
+    });
+    expect(await adapterFor(JSON.stringify({})).adapter.readPullRequestBody({ pullRequestNumber: 42 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unreadable-body',
+    });
+    const oversizedBody = adapterFor(JSON.stringify({ body: 'x'.repeat(262_145) }));
+    expect(await oversizedBody.adapter.readPullRequestBody({ pullRequestNumber: 42 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'body-too-large',
+    });
+    const oversizedStdout = adapterFor(`${' '.repeat(1_048_576)}${JSON.stringify({ body: 'x' })}`);
+    expect(await oversizedStdout.adapter.readPullRequestBody({ pullRequestNumber: 42 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'body-too-large',
+    });
+  });
+
+  it('refuses a malformed request and an unconfigured forge without calling gh', async () => {
+    const { adapter, calls } = adapterFor(JSON.stringify({ body: 'text' }));
+    const throwingGetter = Object.defineProperty({}, 'pullRequestNumber', {
+      enumerable: true,
+      get() {
+        throw new Error('hostile getter');
+      },
+    });
+    const requests: unknown[] = [
+      null,
+      7,
+      'text',
+      [],
+      {},
+      { pullRequestNumber: 0 },
+      { pullRequestNumber: 1.5 },
+      { pullRequestNumber: '42' },
+      { pullRequestNumber: 1_000_000_000 },
+      { pullRequestNumber: 3, unknownKey: true },
+      { pullRequestNumber: 3, timeoutMs: '20' },
+      throwingGetter,
+    ];
+
+    for (const request of requests) {
+      expect(await adapter.readPullRequestBody(request as never)).toEqual({
+        outcome: 'unavailable',
+        reason: 'invalid-request',
+      });
+    }
+    expect(calls).toEqual([]);
+    expect(await new ForgeReadAdapter().readPullRequestBody({ pullRequestNumber: 42 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'forge-not-configured',
+    });
+    expect(await adapter.readPullRequestBody({ pullRequestNumber: 42, repository: { owner: 'bad owner', repo: 'fleet' } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'invalid-repository',
+    });
   });
 });
 
