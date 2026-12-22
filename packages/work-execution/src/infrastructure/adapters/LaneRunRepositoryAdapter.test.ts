@@ -290,6 +290,18 @@ describe.each(['memory', 'file'] as const)('LaneRunRepositoryAdapter (%s)', (mod
     });
   });
 
+  it('keeps the fix-round limit a run started with and refuses to change or drop it', async () => {
+    await adapter.create(validRun({ fixRoundLimit: 1 }));
+    const runId = validRun().runId;
+    await adapter.acquireLease(runId, ACQUIRE);
+    expect((await adapter.get(runId))?.fixRoundLimit).toBe(1);
+    const next = { revision: 2, lease: LEASE };
+    for (const changed of [validRun({ fixRoundLimit: 2, ...next }), validRun(next)]) {
+      expect(await adapter.save(changed, HOLD)).toEqual({ outcome: 'refused', reason: 'identity-changed' });
+    }
+    expect((await adapter.save(validRun({ fixRoundLimit: 1, ...next }), HOLD)).outcome).toBe('saved');
+  });
+
   it('save refuses a changed, added or dropped baseBranch and accepts the same one (CB1)', async () => {
     await adapter.create(validRun({ branchName: 'fleet/run-01JB0000000000000000000000', baseBranch: 'chain/example' }));
     const runId = validRun().runId;

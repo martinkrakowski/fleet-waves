@@ -169,6 +169,9 @@ interface HarnessOptions {
   readonly freeSeatBar?: StartLaneRunDependencies['freeSeatBar'];
   readonly turnedOffSeats?: StartLaneRunDependencies['turnedOffSeats'];
   readonly seatCatalog?: StartLaneRunDependencies['seatCatalog'];
+  readonly reviewFixRounds?: StartLaneRunDependencies['reviewFixRounds'];
+  /** The `Fix-rounds:` line the prepared brief carried. */
+  readonly briefFixRounds?: 1 | 2;
   /** CB33: a persisted capacity journal in this state directory. */
   readonly stateDir?: string;
 }
@@ -321,6 +324,7 @@ function makeHarness(options: HarnessOptions = {}) {
             prosePath: (placed.worktreePath ?? WORKTREE_PATH) + '/.lane/brief.md',
             manifestPath: (placed.worktreePath ?? WORKTREE_PATH) + '/.lane/brief-manifest.json',
             selectedKnowledgeVersions: [],
+            ...(options.briefFixRounds === undefined ? {} : { fixRoundLimit: options.briefFixRounds }),
           },
         };
       }
@@ -361,6 +365,7 @@ function makeHarness(options: HarnessOptions = {}) {
     cancelPreparedAttempt,
     computeDigest: (content) => DIGEST.slice(0, 8) + String(content.length).padStart(56, '0'),
     isProxy: types.isProxy,
+    ...(options.reviewFixRounds === undefined ? {} : { reviewFixRounds: options.reviewFixRounds }),
     ...(options.firstPassRotation === undefined ? {} : { firstPassRotation: options.firstPassRotation }),
     ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
     ...(options.turnedOffSeats === undefined ? {} : { turnedOffSeats: options.turnedOffSeats }),
@@ -503,6 +508,28 @@ describe('StartLaneRunUseCase stored baseBranch (RP1c)', () => {
     expect((await harness.useCase.startLaneRun(requestFixture())).outcome).toBe('started');
     expect(harness.resolveTipCalls.map((call) => call.baseBranch)).toEqual(['chain/example-1']);
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ baseBranch: 'chain/example-1' }));
+  });
+});
+
+describe('StartLaneRunUseCase fix rounds', () => {
+  const limitOf = async (tier: 1 | 2, options: HarnessOptions) => {
+    const harness = makeHarness(options);
+    await harness.useCase.startLaneRun(requestFixture({ tier }));
+    const run = await harness.runRepo.get(RUN_ID);
+    expect(run).not.toBeNull();
+    return Object.hasOwn(run!, 'fixRoundLimit') ? run!.fixRoundLimit : 'absent';
+  };
+  const setting = { tier1: 2, tier2: 1 };
+
+  it('records the setting of the run tier, and nothing at the default', async () => {
+    expect(await limitOf(2, { reviewFixRounds: setting })).toBe(1);
+    expect(await limitOf(1, { reviewFixRounds: setting })).toBe('absent');
+    expect(await limitOf(2, {})).toBe('absent');
+  });
+
+  it('lets the brief override the setting in both directions', async () => {
+    expect(await limitOf(2, { reviewFixRounds: setting, briefFixRounds: 2 })).toBe('absent');
+    expect(await limitOf(1, { reviewFixRounds: setting, briefFixRounds: 1 })).toBe(1);
   });
 });
 
