@@ -3048,22 +3048,6 @@ function readConductorEscalationSeat(
   return value;
 }
 
-/** The optional unit fix cap activation time: a zoned ISO time; a malformed value is refused, never read as absent. */
-function readConductorUnitFixCapActivatedAtIso(
-  record: JsonObject,
-  errors: string[],
-): string | undefined {
-  if (!Object.hasOwn(record, 'unitFixCapActivatedAtIso')) {
-    return undefined;
-  }
-  const value = record.unitFixCapActivatedAtIso;
-  if (typeof value !== 'string' || !isIsoTimestamp(value)) {
-    errors.push('policy.conductor.unitFixCapActivatedAtIso: must be a zoned ISO time');
-    return undefined;
-  }
-  return value;
-}
-
 /** The optional escalation triage switch: exactly `off` or `on`. */
 function readConductorEscalationTriage(
   record: JsonObject,
@@ -3867,6 +3851,9 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.reviewSeatUnavailableWindowMinutes,
     errors,
   );
+  const codeReviewBesideBriefCheck = Object.hasOwn(value, 'codeReviewBesideBriefCheck')
+    ? readRequiredBoolean(value, 'codeReviewBesideBriefCheck', 'policy.conductor.codeReviewBesideBriefCheck', errors)
+    : undefined;
   const premergeMode = readConductorPremergeMode(value, errors);
   const escalationSeat = readConductorEscalationSeat(value, errors);
   const escalationTriage = readConductorEscalationTriage(value, errors);
@@ -3886,7 +3873,6 @@ function parseConductorPolicy(
     CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
     errors,
   );
-  const unitFixCapActivatedAtIso = readConductorUnitFixCapActivatedAtIso(value, errors);
   const waitAttentionHours = readConductorMinutes(
     value,
     'waitAttentionHours',
@@ -3909,6 +3895,7 @@ function parseConductorPolicy(
     ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
     ...(fixNoProgressCapMinutes !== undefined ? { fixNoProgressCapMinutes } : {}),
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
+    ...(codeReviewBesideBriefCheck !== undefined ? { codeReviewBesideBriefCheck } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
     ...(escalationTriage !== undefined ? { escalationTriage } : {}),
@@ -3916,7 +3903,6 @@ function parseConductorPolicy(
     ...(autoLandClasses !== undefined ? { autoLandClasses } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
-    ...(unitFixCapActivatedAtIso !== undefined ? { unitFixCapActivatedAtIso } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
     ...(gateSequence !== undefined ? { gateSequence } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
