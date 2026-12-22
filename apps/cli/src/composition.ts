@@ -74,6 +74,7 @@ import {
   type SeatCatalogPort,
   ListHeldWorkOrdersUseCase,
   ListStaleWorkOrdersUseCase,
+  RecommendUnitSizeUseCase,
   ConductorForgeGrantAdapter,
   DispatchAttemptUseCase,
   ExecuteAuthorizedForgeActionUseCase,
@@ -1192,6 +1193,7 @@ export interface FleetCliRuntime {
     readonly closeWorkOrder: CloseWorkOrderUseCase;
     /** KF-36b-2: the read-only stale work-order listing; built beside closeWorkOrder from the same stores. */
     readonly listStaleWorkOrders: ListStaleWorkOrdersUseCase;
+    readonly recommendUnitSize: RecommendUnitSizeUseCase;
     /** PT1ca: the read-only listing of registrations held by overlap admission. */
     readonly listHeldWorkOrders: ListHeldWorkOrdersUseCase;
     /** HLD1b3: the held registration store, read by the live conductor's per-pass release. */
@@ -1910,6 +1912,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     attemptRepo: attemptRepository,
     executionJournal,
     computeDigest: sha256HexDigest,
+    unitSize: installationModel?.policy?.unitSize,
     // PT1ca fix 3: a hold skipped for an invalid blocker id is recorded as a
     // work-execution attention item, through the same recorder the conductor
     // and the daemon use.
@@ -2344,6 +2347,19 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   const scorecardAttemptRepo = durableCutover ? new AttemptRepositoryAdapter({ stateDir, readOnly: true }) : attemptRepository;
   const scorecardRunJournal = durableCutover ? new LaneRunJournalAdapter({ stateDir, readOnly: true }) : conductor.laneRunJournal;
   const scorecardWorkOrderRepo = durableCutover ? new WorkOrderRepositoryAdapter({ stateDir, readOnly: true }) : workOrderRepository;
+  const seatById = new Map((installationModel?.seats ?? []).map((seat) => [seat.id, seat]));
+  // Read-only stores: an unreadable one is reported and left as it is.
+  const recommendUnitSize = new RecommendUnitSizeUseCase({
+    workOrderRepo: scorecardWorkOrderRepo,
+    attemptRepo: scorecardAttemptRepo,
+    runRepo: scorecardRunRepo,
+    runJournal: scorecardRunJournal,
+    unitSize: installationModel?.policy?.unitSize,
+    seats: (installationModel?.chains?.implementer ?? []).flatMap((step) => {
+      const seat = seatById.get(step.seatId);
+      return seat === undefined || seat.state === 'inactive' || step.state === 'inactive' ? [] : [seat];
+    }),
+  });
   const scorecardReceipts = durableCutover
     ? telemetry.acceptanceReceiptRead
     : new AcceptanceReceiptReadAdapter({ inspector: evidence.inspectAcceptanceEvidence });
@@ -2599,6 +2615,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       registerWorkOrder,
       closeWorkOrder,
       listStaleWorkOrders,
+      recommendUnitSize,
       inspectMergeReadiness,
       inventoryRelaunch,
       /** CO29a: the immutable relaunch plan store, keyed by canonical plan digest. */
