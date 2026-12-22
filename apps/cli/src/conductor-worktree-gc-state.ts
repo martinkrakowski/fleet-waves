@@ -1,9 +1,9 @@
 /**
  * The worktree sweep's schedule, kept across driver passes (GC1).
  *
- * The live driver runs one `conductor run --live --once` process per pass, so an
- * in-memory time gate starts every pass fresh: it is due at once, every pass,
- * and no cadence can hold. This file stores the gate's two timestamps in the
+ * A driver may restart at any time, and the hourly `conductor worktrees gc` is a
+ * process of its own, so an in-memory time gate would start fresh each time and
+ * no cadence could hold. (`conductor run --once` schedules no sweep at all.) This file stores the gate's two timestamps in the
  * state directory so the hourly, terminal-spacing and retry rules hold across
  * processes. A missing or unreadable file is "never swept" (due), never a
  * failure, and a write failure never reaches the driver.

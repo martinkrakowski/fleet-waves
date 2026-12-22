@@ -10,6 +10,7 @@ import {
   HeldWorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
+  TelemetryDispositionAdapter,
   WorkOrderRepositoryAdapter,
   computeRegisterWorkOrderRequestDigest,
   laneRunPremergeKey,
@@ -20,6 +21,7 @@ import {
   type InvariantResult,
   type RunInvariantChecksRequest,
   type RunInvariantChecksResult,
+  type SpanDisposition,
 } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
@@ -27,7 +29,7 @@ import { SENTINEL_DEADLINE_MS, driverUnitEnv, gateSlotSettings, readActiveRunsBa
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
-const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17', 'INV23'] as const;
+const IDS = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17', 'INV19', 'INV23'] as const;
 
 function results(verdicts: Record<string, 'ok' | 'fail' | 'unknown'> = {}): readonly InvariantResult[] {
   return IDS.map((id) => ({ id, verdict: verdicts[id] ?? 'ok', evidence: [`code=${id}`], observedAt: NOW }));
@@ -1119,7 +1121,89 @@ describe('fleet-v2 sentinel invariants --doctor gate-host census', () => {
     expect(code).toBe(1);
     expect(seen).toHaveLength(1);
     expect(seen[0].results.map((r) => r.id)).toEqual(IDS.filter((id) => id !== 'INV23'));
-    expect(seen[0].results.find((r) => r.id === 'INV17')).toMatchObject({ verdict: 'fail' });
+    expect(seen[0].results.find((r) => r.id === 'INV19')).toMatchObject({ verdict: 'fail' });
+  });
+});
+
+describe('sentinel INV19 run telemetry export', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  const SALT = '0123456789abcdef'.repeat(4);
+  const LAST_EXPORT = '2026-01-01T00:00:00.000Z';
+
+  /** A state directory whose store holds one exported span and `pending` pending ones. */
+  async function stateWith(pending: number): Promise<string> {
+    const dir = mkdtempSync(join(tmpdir(), 'sentinel-inv19-'));
+    dirs.push(dir);
+    const span = (index: number, disposition: SpanDisposition) => ({
+      traceId: 'a'.repeat(32),
+      spanId: String(index).padStart(16, '0'),
+      disposition,
+    });
+    const written = await new TelemetryDispositionAdapter({ stateDir: dir }).write({
+      saltFingerprint: '0123abcd',
+      updates: [
+        span(1, { state: 'exported', route: 'collector' }),
+        ...Array.from({ length: pending }, (_, index) => span(index + 2, { state: 'pending' })),
+      ],
+      exportedAt: true,
+      nowIso: LAST_EXPORT,
+    });
+    expect(written.outcome).toBe('written');
+    return dir;
+  }
+
+  async function inv19(stateDir: string, now: string, installation: unknown) {
+    const c = capture();
+    await sentinelCommand(['invariants', '--json'], c.io, {
+      now: () => now,
+      env: { ...PROBE_ENV },
+      stateDir,
+      loadInstallation: () => installation,
+    } as never);
+    const parsed = JSON.parse(c.out.join('')) as { results: { id: string; verdict: string; evidence: string[] }[] };
+    return parsed.results.find((r) => r.id === 'INV19')!;
+  }
+  const installationWith = (telemetry?: unknown) => ({
+    status: 'loaded',
+    installation: { policy: telemetry === undefined ? {} : { telemetry } },
+    model: { policy: {} },
+  });
+  const ON = installationWith({ enabled: true, salt: SALT });
+
+  it('tells failing, sending, nothing to send and not configured apart', async () => {
+    const dir = await stateWith(3);
+    expect(await inv19(dir, '2026-01-01T01:00:00.000Z', ON)).toMatchObject({
+      verdict: 'fail',
+      evidence: ['state=failing', 'pending=3', 'lastExportMin=60', 'thresholdMin=60'],
+    });
+    expect(await inv19(dir, '2026-01-01T00:59:00.000Z', ON)).toMatchObject({
+      verdict: 'ok',
+      evidence: ['state=sending', 'pending=3', 'lastExportMin=59', 'thresholdMin=60'],
+    });
+    expect(await inv19(await stateWith(0), '2026-01-02T00:00:00.000Z', ON)).toMatchObject({
+      verdict: 'ok',
+      evidence: ['state=nothing-to-send'],
+    });
+    for (const off of [installationWith(), installationWith({ enabled: false })]) {
+      expect(await inv19(dir, '2026-01-02T00:00:00.000Z', off)).toMatchObject({
+        verdict: 'ok',
+        evidence: ['state=not-configured'],
+      });
+    }
+  });
+
+  it('is unknown on an unreadable store, which it leaves as it is, and on an invalid installation', async () => {
+    const dir = await stateWith(1);
+    writeFileSync(join(dir, 'telemetry-dispositions.json'), '{broken');
+    expect(await inv19(dir, '2026-01-01T00:01:00.000Z', ON)).toMatchObject({ verdict: 'unknown' });
+    expect(readFileSync(join(dir, 'telemetry-dispositions.json'), 'utf8')).toBe('{broken');
+    expect(readdirSync(dir).filter((name) => name.includes('quarantine'))).toEqual([]);
+    expect(await inv19(await stateWith(1), '2026-01-01T00:01:00.000Z', { status: 'invalid', errors: [] })).toMatchObject({
+      verdict: 'unknown',
+    });
   });
 });
 
