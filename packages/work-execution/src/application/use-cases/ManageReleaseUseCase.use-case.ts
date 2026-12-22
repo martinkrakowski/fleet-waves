@@ -18,7 +18,11 @@
  *   A crash after the consumption but before the repoint is recoverable: the
  *   deterministic action id resumes the same grant idempotently, the same
  *   consumption id replays as consumed, and the retry reaches the repoint.
- * - The driver: a live lease refuses before any write; the build then runs
+ * - The driver: a live lease refuses a swap and a rollback before any write.
+ *   An install is allowed beside a live driver: it only adds `<root>/<sha>`
+ *   (never over an existing folder), so the running build, the rollback target
+ *   and `current` stay as they are, and it removes no build. An unreadable
+ *   lease refuses every action. The build runs
  *   outside any lock, and the repoint runs only while this process holds the
  *   conductor driver lease itself (acquired by CAS just before the repoint,
  *   renewed and re-checked by the store's fence immediately before its one
@@ -358,7 +362,7 @@ export class ManageReleaseUseCase implements ManageReleasePort {
       };
       return plan;
     }
-    if (live) {
+    if (live && request.action !== 'install') {
       return refuse('driver-lease-live');
     }
     // The apply path is unaffected by which listing resolved `target`:
