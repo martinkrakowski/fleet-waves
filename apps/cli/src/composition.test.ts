@@ -2264,6 +2264,33 @@ describe('CO18a3b brief-verify attempt resolution', () => {
     expect(lookup.log.listed).toBe(1);
   });
 
+  it('reads each work order once per lookup, however many attempts share the digest', async () => {
+    const head = makeHeadH();
+    const match = { ...makeAttempt('attempt-match', 'wo-match', head), briefDigest: BRIEF_DIGEST };
+    const others = Array.from({ length: 10 }, (_, n) => `wo-other-${n}`);
+    const listed: AttemptRecord[] = Array.from({ length: 50_000 }, (_, n) => ({
+      ...makeAttempt(`attempt-other-${n}`, others[n % others.length]!, head),
+      briefDigest: BRIEF_DIGEST,
+    }));
+    listed[25_000] = match;
+    const orders = new Map([
+      ['wo-match', orderFor('wo-match', BRIEF_PROJECT_ID)],
+      ...others.map((id) => [id, orderFor(id, 'other-project')] as const),
+    ]);
+    const lookup = briefLookup({ attempts: listed, findThrows: true, orders });
+    let reads = 0;
+    const counted = {
+      findWorkOrderById: async (id: string) => {
+        reads += 1;
+        return lookup.orders.findWorkOrderById(id);
+      },
+    };
+    await expect(
+      findAttemptForReview(attemptIdForBrief(BRIEF_PROJECT_ID, BRIEF_DIGEST), lookup.attempts, counted),
+    ).resolves.toBe(match);
+    expect(reads).toBe(others.length + 1);
+  });
+
   it.each([4_095, 4_096, 4_097, 50_000])('finds the one match in a store of %i attempts, and still refuses a second one', async (size) => {
     const head = makeHeadH();
     const match = { ...makeAttempt('attempt-match', 'wo-match', head), briefDigest: BRIEF_DIGEST };

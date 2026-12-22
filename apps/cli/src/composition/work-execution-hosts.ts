@@ -253,13 +253,20 @@ async function findUniqueBriefAttempt(
 ): Promise<AttemptRecord | null> {
   const { attempts: listed, count } = await readAttemptList(attemptRepository);
   let match: AttemptRecord | null = null;
+  // Each work order is read once per lookup: the store re-reads its whole file on every call.
+  const inProject = new Map<string, boolean>();
   for (let index = 0; index < count; index += 1) {
     const attempt = listed[index];
     const workOrderId = hasBriefDigestAndWorkOrderId(attempt, digest);
     if (workOrderId === null) {
       continue;
     }
-    if (!(await matchesProjectWorkOrder(workOrderId, projectId, workOrderRepository))) {
+    let matches = inProject.get(workOrderId);
+    if (matches === undefined) {
+      matches = await matchesProjectWorkOrder(workOrderId, projectId, workOrderRepository);
+      inProject.set(workOrderId, matches);
+    }
+    if (!matches) {
       continue;
     }
     if (match !== null) {
