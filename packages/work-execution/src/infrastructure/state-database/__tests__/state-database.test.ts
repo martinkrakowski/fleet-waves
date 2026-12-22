@@ -261,6 +261,22 @@ describe('state database transactions', () => {
     expect(caught).toBeInstanceOf(TypeError);
     expect(rowsOf(db, 'SELECT id FROM items')).toEqual([{ id: 1 }]);
 
+    let getterCaught: unknown;
+    try {
+      db.write((statements) => {
+        statements.run('INSERT INTO items VALUES (2)');
+        return {
+          get then(): never {
+            throw new Error('then getter must not escape');
+          },
+        };
+      });
+    } catch (error) {
+      getterCaught = error;
+    }
+    expect(getterCaught).toBeInstanceOf(TypeError);
+    expect(rowsOf(db, 'SELECT id FROM items')).toEqual([{ id: 1 }]);
+
     let kept: StateStatements | undefined;
     db.read((statements) => {
       kept = statements;

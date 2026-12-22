@@ -149,7 +149,11 @@ function makeStatements(connection: DatabaseSync, fileName: string, kind: Kind):
 function isThenable(value: unknown): boolean {
   if (value === null) return false;
   if (typeof value !== 'object' && typeof value !== 'function') return false;
-  return typeof (value as { readonly then?: unknown }).then === 'function';
+  try {
+    return typeof (value as { readonly then?: unknown }).then === 'function';
+  } catch {
+    return true;
+  }
 }
 
 /** Watches a returned promise so its own rejection cannot end the process later. */
