@@ -30,6 +30,7 @@ import type {
   ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
+  ConductorSlowSuites,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
@@ -44,6 +45,7 @@ import type {
   DecisionsSectionV2,
   FallbackSeat,
   FanOutPolicy,
+  DispatchPolicy,
   UnitSizePolicy,
   UnitSizeTierPolicy,
   FleetInstallation,
@@ -147,6 +149,7 @@ import {
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
   CONDUCTOR_WORK_ORDERS_KEYS,
+  DISPATCH_POLICY_KEYS,
   UNIT_SIZE_KEYS,
   UNIT_SIZE_TIER_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
@@ -2725,6 +2728,7 @@ function parseV2Policy(
   }
   const fanOut = parseFanOutPolicy(section, errors);
   const unitSize = parseUnitSizePolicy(section, errors);
+  const dispatch = parseDispatchPolicy(section, errors);
   return {
     ...(forbiddenRoutes !== undefined ? { forbiddenRoutes } : {}),
     ...(providerBudgets !== undefined ? { providerBudgets } : {}),
@@ -2743,6 +2747,7 @@ function parseV2Policy(
     ...(ordering !== undefined ? { ordering } : {}),
     ...(fanOut !== undefined ? { fanOut } : {}),
     ...(unitSize !== undefined ? { unitSize } : {}),
+    ...(dispatch !== undefined ? { dispatch } : {}),
   };
 }
 
@@ -2996,6 +3001,21 @@ function readConductorBoolean(
   return value;
 }
 
+/** The optional `policy.dispatch` block. */
+function parseDispatchPolicy(section: JsonObject, errors: string[]): DispatchPolicy | undefined {
+  if (!Object.hasOwn(section, 'dispatch')) {
+    return undefined;
+  }
+  const value = section.dispatch;
+  if (!isJsonObject(value)) {
+    errors.push('policy.dispatch: must be an object');
+    return undefined;
+  }
+  collectUnknownKeys(value, DISPATCH_POLICY_KEYS, 'policy.dispatch', errors);
+  const holdOnRedBase = readConductorBoolean(value, 'holdOnRedBase', 'policy.dispatch', errors, false);
+  return holdOnRedBase === undefined ? {} : { holdOnRedBase };
+}
+
 /** The optional `policy.unitSize` block: a budget per tier, every field optional. */
 function parseUnitSizePolicy(section: JsonObject, errors: string[]): UnitSizePolicy | undefined {
   if (!Object.hasOwn(section, 'unitSize')) {
@@ -3064,6 +3084,18 @@ function readConductorPremergeMode(
   const value = record.premergeMode;
   if (value !== 'human-gate' && value !== 'auto-attest') {
     errors.push('policy.conductor.premergeMode: must be one of human-gate, auto-attest');
+    return undefined;
+  }
+  return value;
+}
+
+function readConductorSlowSuites(record: JsonObject, errors: string[]): ConductorSlowSuites | undefined {
+  if (!Object.hasOwn(record, 'slowSuites')) {
+    return undefined;
+  }
+  const value = record.slowSuites;
+  if (value !== 'local' && value !== 'ci') {
+    errors.push('policy.conductor.slowSuites: must be one of local, ci');
     return undefined;
   }
   return value;
@@ -3914,6 +3946,7 @@ function parseConductorPolicy(
     CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
     errors,
   );
+  const slowSuites = readConductorSlowSuites(value, errors);
   const maxSeatParks = readConductorMinutes(
     value,
     'maxSeatParks',
@@ -3954,6 +3987,7 @@ function parseConductorPolicy(
     ...(escalationCostCapUsd !== undefined ? { escalationCostCapUsd } : {}),
     ...(autoLandClasses !== undefined ? { autoLandClasses } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
+    ...(slowSuites !== undefined ? { slowSuites } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
     ...(gateSequence !== undefined ? { gateSequence } : {}),
