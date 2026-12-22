@@ -107,6 +107,28 @@ describe('mapAgyRunFiles', () => {
     }
   });
 
+  it('does not report completion for last-line fields the producer cannot write', () => {
+    const malformedLines = [
+      'end=2026-12-22T10:00:05Z exit=0 secs=1 tokens=1 denied=0 model=model-a mode=evil before=none',
+      'end=2026-12-22T10:00:05Z exit=0 secs=1 tokens=1 denied=0 model=model-a mode=full before=bad',
+      `end=2026-12-22T10:00:05Z exit=0 secs=1 tokens=1 denied=0 model=model-a mode=full before=${'A'.repeat(40)}`,
+      'end=2026-12-22T10:00:05Z exit=0 secs=1 tokens=?1 denied=0 model=model-a mode=full before=none',
+      'end=2026-12-22T10:00:05Z exit=0 secs=1 tokens=?? denied=0 model=model-a mode=full before=none',
+      'end=2026-12-22T10:00:05Z exit=0 secs=1 tokens=1 denied=0 model=-bad mode=full before=none',
+      'end=2026-12-22T10:00:05Z exit=0 secs=1 tokens=1 denied=0 model=bad model mode=full before=none',
+      'end=2026-12-22T10:00:05Z exit=-1 secs=1 tokens=1 denied=0 model=model-a mode=full before=none',
+      'end=2026-12-22T10:00:05Z exit=256 secs=1 tokens=1 denied=0 model=model-a mode=full before=none',
+      'end=2026-12-22T10:00:05Z exit=01 secs=1 tokens=1 denied=0 model=model-a mode=full before=none',
+      'end=2026-12-22T10:00:05Z exit=0 secs=01 tokens=1 denied=0 model=model-a mode=full before=none',
+      'end=2026-12-22T10:00:05Z exit=0 secs=1 tokens=1 denied=01 model=model-a mode=full before=none',
+    ];
+    for (const finalLine of malformedLines) {
+      const events = eventsOf(mapAgyRunFiles(input({}, { last: [lastLine(), finalLine].join('\n') })));
+      expect(events.map((event) => event.kind)).toEqual(['status', 'gap']);
+      expect(events.some((event) => event.kind === 'status' && event.summary.exit !== undefined)).toBe(false);
+    }
+  });
+
   it('refuses out text that is not the expected object', () => {
     const badOut = [
       '{not json',
@@ -114,6 +136,9 @@ describe('mapAgyRunFiles', () => {
       'null',
       '42',
       '"text"',
+      '{}',
+      '{"denied_actions":[]}',
+      '{"denied_actions":[{"action":"read_file"}]}',
       '{"response":"ok","denied_actions":{}}',
       '{"response":"ok","denied_actions":{"0":{"action":"read_file"},"length":1}}',
     ];

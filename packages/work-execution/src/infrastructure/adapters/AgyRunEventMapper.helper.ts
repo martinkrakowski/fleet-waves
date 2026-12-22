@@ -95,9 +95,9 @@ const CONTROL_CHAR_PATTERN = new RegExp(
 const WITHHELD_FIELD = (name: string): string => `[withheld: secret-shaped (${name})]`;
 const WITHHELD_LINE = (name: string): string => `[line withheld: secret-shaped (${name})]`;
 
-/** Producer's one-line completion record, in exact field order. */
+/** Producer's one-line completion record, in exact field order and formats. */
 const LAST_LINE_PATTERN =
-  /^end=(?<end>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) exit=(?<exit>-?\d+) secs=(?<secs>\d+) tokens=(?<tokens>[0-9?]+) denied=(?<denied>\d+) model=(?<model>.*?) mode=(?<mode>\S+) before=(?<before>\S+)$/;
+  /^end=(?<end>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) exit=(?<exit>0|[1-9][0-9]*) secs=(?<secs>0|[1-9][0-9]*) tokens=(?<tokens>\?|[0-9]+) denied=(?<denied>0|[1-9][0-9]*) model=(?<model>[^-\s]\S*) mode=(?<mode>accept-edits|auto|plan|full) before=(?<before>none|[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 const FILE_KEYS = ['lock', 'out', 'err', 'last'] as const;
 const INPUT_REQUIRED_KEYS = ['attemptId', 'files', 'observedAtIso'] as const;
@@ -310,6 +310,8 @@ function parseCompletion(line: string): CompletionFacts | null {
   const elapsedSecs = Number(secs);
   if (
     !Number.isSafeInteger(exitCode)
+    || exitCode < 0
+    || exitCode > 255
     || !Number.isSafeInteger(elapsedSecs)
     || !Number.isSafeInteger(elapsedSecs * 1000)
   ) {
@@ -434,7 +436,7 @@ function mapGuarded(input: unknown): MapAgyRunFilesResult {
         }
       }
       const response = parsedOut.record.response;
-      if (response !== undefined && typeof response !== 'string') {
+      if (typeof response !== 'string') {
         return unavailable('invalid-out');
       }
       if (!push(buildEvent(source, events.length + 1, 'message', observedAtIso, {}, response, contentPolicy))) {
