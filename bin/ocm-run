@@ -563,6 +563,17 @@ if [ "$mode" = usage ]; then
   # container, in opencode v2's session_v2 table), so they are read through the same
   # dial and auth as a dispatch, never from a database path on some host.
   [ "$api" = v2 ] || { echo "ocm-run: --usage needs a v2 server; $url answered v1" >&2; exit 3; }
+  # The answers pass through one temp file, removed on every way out. A signal is sent again once the
+  # file is gone, so the caller still sees this process ended by that signal, not an exit status.
+  uf=''
+  ocm_usage_clean() { [ -z "$uf" ] || rm -f "$uf"; }
+  ocm_usage_stop() { # $1: signal name
+    ocm_usage_clean
+    trap - EXIT "$1"
+    kill -s "$1" "$$"
+  }
+  trap ocm_usage_clean EXIT
+  for ocm_usig in HUP INT PIPE TERM; do trap "ocm_usage_stop $ocm_usig" "$ocm_usig"; done
   # Exit 1 is reserved for "no such session"; every other failure of this mode is 3.
   uf=$(mktemp "${TMPDIR:-/tmp}/ocm-run.XXXXXX") || { echo "ocm-run: --usage could not create a temp file under ${TMPDIR:-/tmp}" >&2; exit 3; }
   ocm_ucode=000
@@ -584,7 +595,6 @@ if [ "$mode" = usage ]; then
     case "$ocm_ucode:$ocm_uct" in 200:application/json*) return 0 ;; *) return 1 ;; esac
   }
   if ! ocm_usage_fetch ""; then
-    rm -f "$uf"
     if [ "$ocm_ucode" = 404 ]; then
       echo "ocm-run: no session $usage_id on the server (HTTP 404)" >&2
       exit 1
@@ -600,7 +610,6 @@ if [ "$mode" = usage ]; then
       tr -d '\n\r' < "$uf"
       echo
     fi
-    rm -f "$uf"
     exit 0
   fi
   # The server's paging contract (opencode 2.x): limit is 1 to 200 (default 50); order goes on the
@@ -639,7 +648,6 @@ if [ "$mode" = usage ]; then
     fi
     ocm_upath="/message$ocm_uq&cursor=$ocm_ucur"
   done
-  rm -f "$uf"
   exit 0
 fi
 
