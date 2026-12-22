@@ -28,7 +28,8 @@ import { getActiveApiToken, setActiveApiToken } from "../token.js";
 import { configureRunnerRegistry } from "./runner-jobs.js";
 import { resetLeaseStore } from "./runner-leases.js";
 import { resetRunnerAuthRateLimiter } from "./runner-limits.js";
-import { configureRunnerFromEnv, RUNNER_CLIENT_DIGEST_FILE_ENV } from "./runner-operator-config.js";
+import { getRunnerCredentialPort } from "./runner-credentials.js";
+import { configureRunnerFromEnv, RUNNER_CLIENT_DIGEST_FILE_ENV, RUNNER_DIGEST_FILE_ENV } from "./runner-operator-config.js";
 
 const newToken = (): string => randomBytes(32).toString("base64url");
 const digestOf = (token: string): string => createHash("sha256").update(token).digest("hex");
@@ -203,12 +204,23 @@ describe("runner client tokens", () => {
     expect(configure("")).toEqual({ ok: true });
   });
 
-  it("the start is refused when the file lists the shared bearer", () => {
+  it.each([
+    ["the client file only", true, false, RUNNER_CLIENT_DIGEST_FILE_ENV],
+    ["the runner file only", false, true, RUNNER_DIGEST_FILE_ENV],
+    ["both files", true, true, RUNNER_DIGEST_FILE_ENV],
+  ] as const)("the start is refused when the shared bearer is listed in %s", (_name, inClients, inRunners, setting) => {
     const env = { HOST: "127.0.0.1", FLEET_STATE_DIR: join(dir, "state"), FLEET_API_TOKEN_FILE: put(`${bearer}\n`, "bearer"), FLEET_INSTALLATION_FILE: "" };
-    const start = (path: string) => startFleetApi({ ...env, [RUNNER_CLIENT_DIGEST_FILE_ENV]: path } as NodeJS.ProcessEnv);
-    expect(start(file)).toEqual({ ok: true });
+    const start = (clients: string, runners: string) =>
+      startFleetApi({ ...env, [RUNNER_CLIENT_DIGEST_FILE_ENV]: clients, [RUNNER_DIGEST_FILE_ENV]: runners } as NodeJS.ProcessEnv);
+    const runners = `runner-1 scope-1 ${digestOf(newToken())}\n`;
+    expect(start(file, put(runners, "runners"))).toEqual({ ok: true });
     expect(isFleetApiRuntimeConfigured()).toBe(true);
-    expect(start(put(`jobs operate ${digestOf(bearer)}\n`, "with-bearer"))).toEqual(REFUSED_FILE);
-    expect([isFleetApiRuntimeConfigured(), getActiveApiToken()]).toEqual([false, null]);
+    const clientsFile = put(`${bothLines()}${inClients ? `third operate ${digestOf(bearer)}\n` : ""}`, "clients-listed");
+    const runnersFile = put(`${runners}${inRunners ? `runner-2 scope-1 ${digestOf(bearer)}\n` : ""}`, "runners-listed");
+    const refusal = { ok: false, reason: `invalid ${setting}` };
+    expect(start(clientsFile, runnersFile)).toEqual(refusal);
+    expect([isFleetApiRuntimeConfigured(), getActiveApiToken(), getRunnerCredentialPort()]).toEqual([false, null, null]);
+    // One file is refused without the other being configured.
+    if (inClients !== inRunners) expect(start(inClients ? clientsFile : "", inRunners ? runnersFile : "")).toEqual(refusal);
   });
 });
