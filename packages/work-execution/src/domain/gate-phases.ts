@@ -13,7 +13,11 @@
  *
  * Fail safe: an argv with no classification is `fast` (it keeps running
  * before review, as it always did), and a list with no `slow` command, or
- * with nothing left for phase one, keeps today's single phase. Everything
+ * with nothing left for phase one, keeps today's single phase.
+ *
+ * When the slow suites are taken from CI (`slowInCi`), `slow` holds exactly the
+ * suites CI's `gate` runs whole (`CI_COVERED_SUITE_ARGV`); every other command,
+ * the duplication scan included, is `fast` and stays on the lane host. Everything
  * here is pure: no I/O, no process access, no environment reads.
  */
 
@@ -84,15 +88,30 @@ export type GatePhasePlan =
 export const SINGLE_GATE_PHASE_PLAN: GatePhasePlan = Object.freeze({ kind: 'single' });
 
 /**
+ * The suites CI's required `gate` runs whole at the pull request's head (`.github/workflows/gate.yml`: jobs
+ * `build-test` and `tests`, `shell`, `e2e`). An argv with any other argument is not the whole suite.
+ */
+export const CI_COVERED_SUITE_ARGV: readonly (readonly string[])[] = [
+  ['yarn', 'test'],
+  ['yarn', 'test:bin'],
+  ['yarn', 'test:e2e'],
+];
+
+export function isCiCoveredSuite(argv: readonly string[]): boolean {
+  return CI_COVERED_SUITE_ARGV.some((suite) => gateArgvEquals(argv, suite));
+}
+
+/**
  * The plan for one command list. Two-phase only when at least one command is
  * classified `slow` and at least one command stays in phase one; an
  * unclassified command stays in phase one. Any other list is single-phase.
+ * With `slowInCi` only the suites CI covers are slow.
  */
-export function planGatePhases(commands: readonly GateCommand[]): GatePhasePlan {
+export function planGatePhases(commands: readonly GateCommand[], slowInCi = false): GatePhasePlan {
   const fast: number[] = [];
   const slow: number[] = [];
   commands.forEach((command, index) => {
-    if (classifyGateCommandPhase(command.argv) === 'slow') {
+    if (slowInCi ? isCiCoveredSuite(command.argv) : classifyGateCommandPhase(command.argv) === 'slow') {
       slow.push(index);
     } else {
       fast.push(index);
@@ -128,12 +147,16 @@ export const CI_PARITY_FAST_ARGV: readonly (readonly string[])[] = CI_PARITY_GAT
 export const CI_PARITY_SLOW_ARGV: readonly (readonly string[])[] = CI_PARITY_GATE_ARGV.filter(
   (argv) => classifyGateCommandPhase(argv) === 'slow',
 );
+/** The fast phase when the slow suites are taken from CI: every parity command CI does not run as a whole suite. */
+export const CI_PARITY_LOCAL_ARGV: readonly (readonly string[])[] = CI_PARITY_GATE_ARGV.filter(
+  (argv) => !isCiCoveredSuite(argv),
+);
 
 /** Whether a command list is CI-ordered as a whole or as one phase of the parity set. */
 export function isCiOrderedGatePhaseCommandList(commands: readonly GateCommand[]): boolean {
   return (
     isCiOrderedGateCommandList(commands) ||
-    [CI_PARITY_FAST_ARGV, CI_PARITY_SLOW_ARGV].some(
+    [CI_PARITY_FAST_ARGV, CI_PARITY_SLOW_ARGV, CI_PARITY_LOCAL_ARGV].some(
       (set) =>
         commands.length >= set.length &&
         set.every((argv, index) => gateArgvEquals(commands[index].argv, argv)),

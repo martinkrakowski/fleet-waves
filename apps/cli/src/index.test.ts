@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FleetInstallation } from '@fleet/installation';
-import { RegisterWorkOrderUseCase, type SubprocessRunner } from '@fleet/work-execution';
+import { RegisterWorkOrderUseCase, SpendLedgerFileAdapter, type SubprocessRunner } from '@fleet/work-execution';
 import { exitCodeForResult, resolveRunnerSettings, runCli, type CliIo } from './index.js';
 import { createFleetCliRuntime } from './composition.js';
 
@@ -340,6 +340,35 @@ describe('CLI installation wiring', () => {
       expect(parsed.usage.reason).toBe('no session id');
       const saved = await runtime.execution.attemptRepository.findAttemptById(attemptId);
       expect(saved?.usage?.reason).toBe('no session id');
+    });
+
+    it('attempt stop reads the usage of the stopped session and writes its usage and spend rows', async () => {
+      const nowIso = '2026-10-15T02:00:00.000Z';
+      const runtime = createFleetCliRuntime({ stateDir: tempDir });
+      await runtime.execution.attemptRepository.saveAttempt({
+        id: 'att-stop-usage', workOrderId: 'wo-1', kind: 'initial', fixNumber: 0, priorAttemptId: null,
+        worktreePath: tempDir, baseCommit: 'commit-base', state: 'running', outcome: null, briefDigest: 'digest-1',
+        briefPackagePath: '.lane/brief.md', sessionId: 'session-1', completionReceipt: null, artifacts: null,
+        runner: null, createdAtIso: '2026-10-15T00:00:00.000Z', updatedAtIso: '2026-10-15T00:00:00.000Z',
+      });
+      vi.spyOn(runtime.execution.runner, 'stopSession').mockResolvedValue({
+        outcome: 'terminated',
+        receipt: { attemptId: 'att-stop-usage', sessionId: 'session-1', endedAtIso: nowIso, authoritative: true, exitStatus: 0, stoppedByRequest: true },
+      });
+      vi.spyOn(runtime.execution.opencodeUsage, 'readUsage').mockResolvedValue({
+        outcome: 'read',
+        usage: {
+          source: 'opencode-api', readAtIso: nowIso, sessionId: 'session-1', steps: 1, wallSeconds: 1, runnerMinutes: 1,
+          tokensInput: 1, tokensOutput: 1, tokensReasoning: 0, tokensCacheRead: 0, tokensCacheWrite: 0, costUsd: 0.5,
+          model: 'openai/gpt-6-luna', agent: null, reason: null,
+        },
+      });
+      const stopped = await runtime.execution.stopAttempt.stopAttempt({ attemptId: 'att-stop-usage', nowIso });
+      expect(stopped.outcome).toBe('terminated');
+      expect((await runtime.execution.attemptRepository.findAttemptById('att-stop-usage'))?.usage?.costUsd).toBe(0.5);
+      expect(await runtime.execution.laneUsageLog.read()).toMatchObject({ rows: [{ attemptId: 'att-stop-usage', costUsd: 0.5 }] });
+      const month = await new SpendLedgerFileAdapter({ stateDir: tempDir }).readMonth('2026-10');
+      expect(month).toMatchObject({ rows: [{ attemptId: 'att-stop-usage', costUsd: 0.5 }] });
     });
 
     it('attempt usage keeps a stored measurement of the session when the new read is unavailable', async () => {

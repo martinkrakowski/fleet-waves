@@ -256,6 +256,17 @@ describe('OpencodeApiUsageAdapter', () => {
     expect(usage.terminalErrorClass).toBeUndefined();
   });
 
+  it.each(['{"error":"x"}', 'null', '[]', '{"data":{}}'])('keeps the cost and records unknown steps when a page line is the JSON %s', async (line) => {
+    const usage = await usageOf(line, END);
+    expect(usage.steps).toBeNull();
+    expect(usage.finishReason).toBeUndefined();
+  });
+
+  it('counts an assistant message in each shape a server sends, and no other entry', async () => {
+    const entries = [null, 7, { type: 'assistant' }, { role: 'assistant' }, { info: { role: 'assistant' } }, { info: { type: 'assistant' } }, { type: 'assistant', info: { id: 'm-1' } }, { type: 'user' }, { info: { role: 'user' } }];
+    expect((await usageOf(JSON.stringify({ data: entries }), END)).steps).toBe(5);
+  });
+
   it('records zero steps for a session with no assistant message', async () => {
     const usage = await usageOf(END);
     expect(usage.steps).toBe(0);
@@ -477,6 +488,7 @@ describe('OpencodeApiUsageAdapter', () => {
     expect(classifyTerminalError('ContentFilterError', null)).toBe('content-filter');
     expect(classifyTerminalError('MessageAbortedError', null)).toBe('aborted');
     expect(classifyTerminalError('FetchError', 503)).toBe('network');
+    expect([501, 502, 503, 504, 505].map((status) => classifyTerminalError('APIError', status))).toEqual(['unknown', 'network', 'network', 'network', 'unknown']);
     expect(classifyTerminalError('provider.auth', null)).toBe('provider-auth');
     expect(classifyTerminalError('provider.rate-limit', null)).toBe('rate-limit');
     expect(classifyTerminalError('provider.content-filter', null)).toBe('content-filter');
