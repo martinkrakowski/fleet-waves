@@ -81,6 +81,7 @@ describe('CB41 CI-fix round in the decider', () => {
 
 describe('a run started with one fix round', () => {
   const atRound = (round: number) => attemptFact({ round });
+  const open = { state: 'open', head12: HEAD, containsLaneHead: true } as const;
 
   it('takes its first fix round, then parks where a default run would take a second', () => {
     const failed = (round: number) => facts({ state: 'gating', gate: 'failed', attempt: atRound(round) });
@@ -88,6 +89,21 @@ describe('a run started with one fix round', () => {
     expect(nextLaneRunAction(record(1, 1), failed(1), NOW)).toMatchObject({ kind: 'park', reason: 'blocker-after-round-2' });
     expect(nextLaneRunAction(record(1), failed(1), NOW)).toEqual({ kind: 'enter', to: 'fixing' });
     expect(nextLaneRunAction(record(1, 2), failed(1), NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+  });
+
+  it.each([
+    ['a failed pre-merge review', { state: 'merging', preMerge: 'failed', premergePost: 'failure', pr: open }, 'blocker-after-round-2'],
+    ['review findings at acceptance', { state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'review-findings' }, 'acceptance-rejected'],
+  ] as const)('counts %s against the limit', (_name, over, reason) => {
+    const at = facts({ ...over, ci: 'passed', attempt: atRound(1) });
+    expect(nextLaneRunAction(record(1), at, NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+    expect(nextLaneRunAction(record(1, 1), at, NOW)).toMatchObject({ kind: 'park', reason });
+  });
+
+  it('judges a queue drop for failed CI in watching-ci once its rounds are spent', () => {
+    const dropped = facts({ state: 'merging', acceptance: 'accepted', preMerge: 'passed', premergePost: 'success', mergeEnqueue: 'dropped-fixable', pr: open, attempt: atRound(1) });
+    expect(nextLaneRunAction(record(1), dropped, NOW)).toEqual({ kind: 'enter', to: 'fixing' });
+    expect(nextLaneRunAction(record(1, 1), dropped, NOW)).toEqual({ kind: 'enter', to: 'watching-ci' });
   });
 
   it('places no second fix round from fixing', () => {
