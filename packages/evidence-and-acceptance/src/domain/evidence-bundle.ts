@@ -430,6 +430,237 @@ function serializeSeat(seat: Readonly<Record<string, unknown>>): string {
     .join(',')}}`;
 }
 
+/** The four snapshotted lists carried forward from the list checks. */
+interface SnapshottedBundleLists {
+  readonly receipts: readonly Readonly<Record<string, unknown>>[];
+  readonly findings: readonly Readonly<Record<string, unknown>>[];
+  readonly gateOutput: readonly Readonly<Record<string, unknown>>[];
+  readonly seats: readonly Readonly<Record<string, unknown>>[];
+}
+
+/** The top-level key set and scalar checks, in their present order. */
+function validateTopLevelScalars(record: Readonly<Record<string, unknown>>) {
+  if (!hasExactKeys(record, TOP_LEVEL_KEYS)) {
+    return { ok: false, reason: 'invalid-input' } as const;
+  }
+
+  const headSha = record.headSha;
+  if (typeof headSha !== 'string' || !HEAD_SHA_PATTERN.test(headSha)) {
+    return { ok: false, reason: 'invalid-head-sha' } as const;
+  }
+
+  const organizationId = record.organizationId;
+  if (organizationId !== null) {
+    if (!isBoundedString(organizationId, MAX_ID_LENGTH) || organizationId.length === 0) {
+      return { ok: false, reason: 'string-too-long' } as const;
+    }
+  }
+
+  const policyRevision = record.policyRevision;
+  if (
+    typeof policyRevision !== 'string'
+    || policyRevision.length === 0
+    || policyRevision.length > MAX_POLICY_REVISION_LENGTH
+  ) {
+    return { ok: false, reason: 'invalid-policy-revision' } as const;
+  }
+
+  const authorityEventsJsonl = record.authorityEventsJsonl;
+  if (typeof authorityEventsJsonl !== 'string'
+    || authorityEventsJsonl.length > MAX_AUTHORITY_EVENTS_JSONL_LENGTH) {
+    return { ok: false, reason: 'string-too-long' } as const;
+  }
+
+  return {
+    ok: true as const,
+    headSha,
+    organizationId,
+    policyRevision,
+    authorityEventsJsonl,
+  };
+}
+
+/** Snapshot the four lists in check order, returning the first list refusal. */
+function validateBundleLists(record: Readonly<Record<string, unknown>>) {
+  const refusalReason = {
+    'too-large': 'list-too-large',
+    hostile: 'hostile-input',
+    invalid: 'invalid-input',
+  } as const;
+  const receipts = snapshotList(record.receipts);
+  if (receipts.kind !== 'ok') {
+    return { ok: false, reason: refusalReason[receipts.kind] } as const;
+  }
+  const findings = snapshotList(record.findings);
+  if (findings.kind !== 'ok') {
+    return { ok: false, reason: refusalReason[findings.kind] } as const;
+  }
+  const gateOutput = snapshotList(record.gateOutput);
+  if (gateOutput.kind !== 'ok') {
+    return { ok: false, reason: refusalReason[gateOutput.kind] } as const;
+  }
+  const seats = snapshotList(record.seats);
+  if (seats.kind !== 'ok') {
+    return { ok: false, reason: refusalReason[seats.kind] } as const;
+  }
+  return {
+    ok: true as const,
+    receipts: receipts.items,
+    findings: findings.items,
+    gateOutput: gateOutput.items,
+    seats: seats.items,
+  };
+}
+
+/** Check every receipt item's exact keys, bounded strings and timestamp. */
+function refuseInvalidReceipts(
+  items: SnapshottedBundleLists['receipts'],
+): EvidenceBundleResult | undefined {
+  for (const item of items) {
+    if (!hasExactKeys(item, RECEIPT_KEYS)) {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    for (const key of ['receiptId', 'kind', 'verdict'] as const) {
+      if (!isBoundedString(item[key], MAX_ID_LENGTH)) {
+        return { ok: false, reason: 'string-too-long' };
+      }
+    }
+    const atIso = item.atIso;
+    if (typeof atIso !== 'string' || atIso.length > MAX_TIMESTAMP_LENGTH
+      || !AT_ISO_PATTERN.test(atIso) || !Number.isFinite(Date.parse(atIso))) {
+      return { ok: false, reason: 'invalid-timestamp' };
+    }
+  }
+  return undefined;
+}
+
+/** Check every finding or seat item's exact keys and bounded strings. */
+function refuseInvalidBoundedItems(
+  items: SnapshottedBundleLists['findings'],
+  keys: readonly string[],
+): EvidenceBundleResult | undefined {
+  for (const item of items) {
+    if (!hasExactKeys(item, keys)) {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    for (const key of keys) {
+      if (!isBoundedString(item[key], MAX_ID_LENGTH)) {
+        return { ok: false, reason: 'string-too-long' };
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Check every gate-output item's command, exit code and output excerpt. */
+function refuseInvalidGateOutput(
+  items: SnapshottedBundleLists['gateOutput'],
+): EvidenceBundleResult | undefined {
+  for (const item of items) {
+    if (!hasExactKeys(item, GATE_OUTPUT_KEYS)) {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    if (!isBoundedString(item.command, MAX_COMMAND_LENGTH)) {
+      return { ok: false, reason: 'string-too-long' };
+    }
+    if (typeof item.exitCode !== 'number' || !Number.isSafeInteger(item.exitCode)) {
+      return { ok: false, reason: 'invalid-input' };
+    }
+    if (typeof item.outputExcerpt !== 'string'
+      || item.outputExcerpt.length > MAX_GATE_OUTPUT_EXCERPT_LENGTH) {
+      return { ok: false, reason: 'excerpt-too-long' };
+    }
+  }
+  return undefined;
+}
+
+/** Parse and check one non-empty authority-events JSONL line. */
+function readAuthorityEventLine(line: string) {
+  const duplicateKeyCheck = checkJsonDuplicateKeys(line, MAX_AUTHORITY_EVENTS_JSONL_LENGTH);
+  if (!duplicateKeyCheck.ok) {
+    // Refused before `JSON.parse`, so a duplicate `organizationId` key
+    // cannot bypass the organisation check by last-write-wins parsing.
+    return { ok: false, reason: 'invalid-input' } as const;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return { ok: false, reason: 'invalid-input' } as const;
+  }
+  const lineSnapshot = snapshotRecord(parsed);
+  if (lineSnapshot.kind !== 'ok') {
+    return { ok: false, reason: 'invalid-input' } as const;
+  }
+  // A line that is not a complete `AuthorityEvent` is malformed data,
+  // refused even when its `organizationId` matches: it must never be
+  // archived as audit evidence.
+  if (!isAuthorityEventLine(lineSnapshot.value)) {
+    return { ok: false, reason: 'invalid-input' } as const;
+  }
+  return { ok: true as const, value: lineSnapshot.value };
+}
+
+/** Check the authority-events JSONL lines and their organisation match. */
+function refuseInvalidAuthorityEvents(
+  authorityEventsJsonl: string,
+  organizationId: string | null,
+): EvidenceBundleResult | undefined {
+  // The authority-events JSONL: every non-empty line must be a complete
+  // `AuthorityEvent` object with unique keys, whose `organizationId`
+  // matches the bundle's.
+  for (const line of authorityEventsJsonl.split('\n')) {
+    if (line === '') {
+      continue;
+    }
+    const lineResult = readAuthorityEventLine(line);
+    if (!lineResult.ok) {
+      return lineResult;
+    }
+    const lineOrgId = lineResult.value.organizationId;
+    const expectedOrgMatches = organizationId === null
+      ? lineOrgId === undefined || lineOrgId === null
+      : lineOrgId === organizationId;
+    if (!expectedOrgMatches) {
+      return { ok: false, reason: 'cross-organization-event' };
+    }
+  }
+  return undefined;
+}
+
+/** Screen raw fields and serialised entries for secret-shaped content. */
+function refuseSecretShapedContent(
+  record: Readonly<Record<string, unknown>>,
+  lists: SnapshottedBundleLists,
+  entries: readonly EvidenceBundleEntry[],
+): EvidenceBundleResult | undefined {
+  // Secret screen over every raw string field, before serialisation. Only
+  // the corresponding entry path is named, never the matched value.
+  const rawFieldPaths: readonly (readonly [unknown, string])[] = [
+    [record.headSha, BUNDLE_ENTRY_PATH_RECEIPTS],
+    [record.organizationId, BUNDLE_ENTRY_PATH_AUTHORITY_EVENTS],
+    [record.policyRevision, BUNDLE_ENTRY_PATH_POLICY],
+    [record.authorityEventsJsonl, BUNDLE_ENTRY_PATH_AUTHORITY_EVENTS],
+    ...lists.receipts.flatMap((item) => RECEIPT_KEYS.map((key) => [item[key], BUNDLE_ENTRY_PATH_RECEIPTS] as const)),
+    ...lists.findings.flatMap((item) => FINDING_KEYS.map((key) => [item[key], BUNDLE_ENTRY_PATH_FINDINGS] as const)),
+    ...lists.gateOutput.flatMap((item) => ['command', 'outputExcerpt'].map((key) => [item[key], BUNDLE_ENTRY_PATH_GATE_OUTPUT] as const)),
+    ...lists.seats.flatMap((item) => SEAT_KEYS.map((key) => [item[key], BUNDLE_ENTRY_PATH_SEATS] as const)),
+  ];
+  for (const [value, path] of rawFieldPaths) {
+    if (typeof value === 'string' && containsReviewSecretShape(value)) {
+      return secretRefusal(path);
+    }
+  }
+
+  // Secret screen across every serialised entry, manifest included.
+  for (const entry of entries) {
+    if (containsReviewSecretShape(entry.text)) {
+      return secretRefusal(entry.path);
+    }
+  }
+  return undefined;
+}
+
 /**
  * Assemble the per-PR evidence bundle. Never throws, never mutates `input`,
  * never runs an accessor and never echoes an input value: every failure is a
@@ -442,168 +673,22 @@ export function assembleEvidenceBundle(input: unknown): EvidenceBundleResult {
       return { ok: false, reason: root.kind === 'hostile' ? 'hostile-input' : 'invalid-input' };
     }
     const record = root.value;
-    if (!hasExactKeys(record, TOP_LEVEL_KEYS)) {
-      return { ok: false, reason: 'invalid-input' };
+    const scalars = validateTopLevelScalars(record);
+    if (!scalars.ok) {
+      return scalars;
+    }
+    const lists = validateBundleLists(record);
+    if (!lists.ok) {
+      return lists;
     }
 
-    const headSha = record.headSha;
-    if (typeof headSha !== 'string' || !HEAD_SHA_PATTERN.test(headSha)) {
-      return { ok: false, reason: 'invalid-head-sha' };
-    }
-
-    const organizationId = record.organizationId;
-    if (organizationId !== null) {
-      if (!isBoundedString(organizationId, MAX_ID_LENGTH) || organizationId.length === 0) {
-        return { ok: false, reason: 'string-too-long' };
-      }
-    }
-
-    const policyRevision = record.policyRevision;
-    if (
-      typeof policyRevision !== 'string'
-      || policyRevision.length === 0
-      || policyRevision.length > MAX_POLICY_REVISION_LENGTH
-    ) {
-      return { ok: false, reason: 'invalid-policy-revision' };
-    }
-
-    const authorityEventsJsonl = record.authorityEventsJsonl;
-    if (typeof authorityEventsJsonl !== 'string'
-      || authorityEventsJsonl.length > MAX_AUTHORITY_EVENTS_JSONL_LENGTH) {
-      return { ok: false, reason: 'string-too-long' };
-    }
-
-    const receipts = snapshotList(record.receipts);
-    if (receipts.kind !== 'ok') {
-      return receipts.kind === 'too-large'
-        ? { ok: false, reason: 'list-too-large' }
-        : { ok: false, reason: receipts.kind === 'hostile' ? 'hostile-input' : 'invalid-input' };
-    }
-    const findings = snapshotList(record.findings);
-    if (findings.kind !== 'ok') {
-      return findings.kind === 'too-large'
-        ? { ok: false, reason: 'list-too-large' }
-        : { ok: false, reason: findings.kind === 'hostile' ? 'hostile-input' : 'invalid-input' };
-    }
-    const gateOutput = snapshotList(record.gateOutput);
-    if (gateOutput.kind !== 'ok') {
-      return gateOutput.kind === 'too-large'
-        ? { ok: false, reason: 'list-too-large' }
-        : { ok: false, reason: gateOutput.kind === 'hostile' ? 'hostile-input' : 'invalid-input' };
-    }
-    const seats = snapshotList(record.seats);
-    if (seats.kind !== 'ok') {
-      return seats.kind === 'too-large'
-        ? { ok: false, reason: 'list-too-large' }
-        : { ok: false, reason: seats.kind === 'hostile' ? 'hostile-input' : 'invalid-input' };
-    }
-
-    for (const item of receipts.items) {
-      if (!hasExactKeys(item, RECEIPT_KEYS)) {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      for (const key of ['receiptId', 'kind', 'verdict'] as const) {
-        if (!isBoundedString(item[key], MAX_ID_LENGTH)) {
-          return { ok: false, reason: 'string-too-long' };
-        }
-      }
-      const atIso = item.atIso;
-      if (typeof atIso !== 'string' || atIso.length > MAX_TIMESTAMP_LENGTH
-        || !AT_ISO_PATTERN.test(atIso) || !Number.isFinite(Date.parse(atIso))) {
-        return { ok: false, reason: 'invalid-timestamp' };
-      }
-    }
-    for (const item of findings.items) {
-      if (!hasExactKeys(item, FINDING_KEYS)) {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      for (const key of FINDING_KEYS) {
-        if (!isBoundedString(item[key], MAX_ID_LENGTH)) {
-          return { ok: false, reason: 'string-too-long' };
-        }
-      }
-    }
-    for (const item of gateOutput.items) {
-      if (!hasExactKeys(item, GATE_OUTPUT_KEYS)) {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      if (!isBoundedString(item.command, MAX_COMMAND_LENGTH)) {
-        return { ok: false, reason: 'string-too-long' };
-      }
-      if (typeof item.exitCode !== 'number' || !Number.isSafeInteger(item.exitCode)) {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      if (typeof item.outputExcerpt !== 'string'
-        || item.outputExcerpt.length > MAX_GATE_OUTPUT_EXCERPT_LENGTH) {
-        return { ok: false, reason: 'excerpt-too-long' };
-      }
-    }
-    for (const item of seats.items) {
-      if (!hasExactKeys(item, SEAT_KEYS)) {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      for (const key of SEAT_KEYS) {
-        if (!isBoundedString(item[key], MAX_ID_LENGTH)) {
-          return { ok: false, reason: 'string-too-long' };
-        }
-      }
-    }
-
-    // The authority-events JSONL: every non-empty line must be a complete
-    // `AuthorityEvent` object with unique keys, whose `organizationId`
-    // matches the bundle's.
-    for (const line of authorityEventsJsonl.split('\n')) {
-      if (line === '') {
-        continue;
-      }
-      const duplicateKeyCheck = checkJsonDuplicateKeys(line, MAX_AUTHORITY_EVENTS_JSONL_LENGTH);
-      if (!duplicateKeyCheck.ok) {
-        // Refused before `JSON.parse`, so a duplicate `organizationId` key
-        // cannot bypass the organisation check by last-write-wins parsing.
-        return { ok: false, reason: 'invalid-input' };
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      const lineSnapshot = snapshotRecord(parsed);
-      if (lineSnapshot.kind !== 'ok') {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      // A line that is not a complete `AuthorityEvent` is malformed data,
-      // refused even when its `organizationId` matches: it must never be
-      // archived as audit evidence.
-      if (!isAuthorityEventLine(lineSnapshot.value)) {
-        return { ok: false, reason: 'invalid-input' };
-      }
-      const lineOrgId = lineSnapshot.value.organizationId;
-      if (organizationId !== null) {
-        if (lineOrgId !== organizationId) {
-          return { ok: false, reason: 'cross-organization-event' };
-        }
-      } else if (lineOrgId !== undefined && lineOrgId !== null) {
-        return { ok: false, reason: 'cross-organization-event' };
-      }
-    }
-
-    // Secret screen over every raw string field, before serialisation. Only
-    // the corresponding entry path is named, never the matched value.
-    const rawFieldPaths: readonly (readonly [unknown, string])[] = [
-      [headSha, BUNDLE_ENTRY_PATH_RECEIPTS],
-      [organizationId, BUNDLE_ENTRY_PATH_AUTHORITY_EVENTS],
-      [policyRevision, BUNDLE_ENTRY_PATH_POLICY],
-      [authorityEventsJsonl, BUNDLE_ENTRY_PATH_AUTHORITY_EVENTS],
-      ...receipts.items.flatMap((item) => RECEIPT_KEYS.map((key) => [item[key], BUNDLE_ENTRY_PATH_RECEIPTS] as const)),
-      ...findings.items.flatMap((item) => FINDING_KEYS.map((key) => [item[key], BUNDLE_ENTRY_PATH_FINDINGS] as const)),
-      ...gateOutput.items.flatMap((item) => ['command', 'outputExcerpt'].map((key) => [item[key], BUNDLE_ENTRY_PATH_GATE_OUTPUT] as const)),
-      ...seats.items.flatMap((item) => SEAT_KEYS.map((key) => [item[key], BUNDLE_ENTRY_PATH_SEATS] as const)),
-    ];
-    for (const [value, path] of rawFieldPaths) {
-      if (typeof value === 'string' && containsReviewSecretShape(value)) {
-        return secretRefusal(path);
-      }
+    const refusal = refuseInvalidReceipts(lists.receipts)
+      ?? refuseInvalidBoundedItems(lists.findings, FINDING_KEYS)
+      ?? refuseInvalidGateOutput(lists.gateOutput)
+      ?? refuseInvalidBoundedItems(lists.seats, SEAT_KEYS)
+      ?? refuseInvalidAuthorityEvents(scalars.authorityEventsJsonl, scalars.organizationId);
+    if (refusal !== undefined) {
+      return refusal;
     }
 
     // Canonical serialisation: fixed key order, never input insertion order.
@@ -611,31 +696,31 @@ export function assembleEvidenceBundle(input: unknown): EvidenceBundleResult {
     const payloadEntries: EvidenceBundleEntry[] = [
       {
         path: BUNDLE_ENTRY_PATH_RECEIPTS,
-        text: `{"headSha":${jsonLeaf(headSha)},"receipts":[${receipts.items.map(serializeReceipt).join(',')}]}\n`,
+        text: `{"headSha":${jsonLeaf(scalars.headSha)},"receipts":[${lists.receipts.map(serializeReceipt).join(',')}]}\n`,
       },
       {
         path: BUNDLE_ENTRY_PATH_FINDINGS,
-        text: `{"headSha":${jsonLeaf(headSha)},"findings":[${findings.items.map(serializeFinding).join(',')}]}\n`,
+        text: `{"headSha":${jsonLeaf(scalars.headSha)},"findings":[${lists.findings.map(serializeFinding).join(',')}]}\n`,
       },
       {
         path: BUNDLE_ENTRY_PATH_GATE_OUTPUT,
-        text: `{"headSha":${jsonLeaf(headSha)},"gateOutput":[${gateOutput.items.map(serializeGateOutput).join(',')}]}\n`,
+        text: `{"headSha":${jsonLeaf(scalars.headSha)},"gateOutput":[${lists.gateOutput.map(serializeGateOutput).join(',')}]}\n`,
       },
       {
         path: BUNDLE_ENTRY_PATH_SEATS,
-        text: `{"headSha":${jsonLeaf(headSha)},"seats":[${seats.items.map(serializeSeat).join(',')}]}\n`,
+        text: `{"headSha":${jsonLeaf(scalars.headSha)},"seats":[${lists.seats.map(serializeSeat).join(',')}]}\n`,
       },
       {
         path: BUNDLE_ENTRY_PATH_POLICY,
-        text: `{"headSha":${jsonLeaf(headSha)},"policyRevision":${jsonLeaf(policyRevision)}}\n`,
+        text: `{"headSha":${jsonLeaf(scalars.headSha)},"policyRevision":${jsonLeaf(scalars.policyRevision)}}\n`,
       },
       {
         path: BUNDLE_ENTRY_PATH_AUTHORITY_EVENTS,
-        text: `{"headSha":${jsonLeaf(headSha)},"authorityEventsJsonl":${jsonLeaf(authorityEventsJsonl)}}\n`,
+        text: `{"headSha":${jsonLeaf(scalars.headSha)},"authorityEventsJsonl":${jsonLeaf(scalars.authorityEventsJsonl)}}\n`,
       },
     ];
 
-    const manifestText = `{"headSha":${jsonLeaf(headSha)},"entries":[${payloadEntries
+    const manifestText = `{"headSha":${jsonLeaf(scalars.headSha)},"entries":[${payloadEntries
       .map((entry) => `{"path":${jsonLeaf(entry.path)},"byteLength":${encoder.encode(entry.text).byteLength}}`)
       .join(',')}]}\n`;
 
@@ -644,14 +729,8 @@ export function assembleEvidenceBundle(input: unknown): EvidenceBundleResult {
       ...payloadEntries,
     ];
 
-    // Secret screen across every serialised entry, manifest included.
-    for (const entry of entries) {
-      if (containsReviewSecretShape(entry.text)) {
-        return secretRefusal(entry.path);
-      }
-    }
-
-    return { ok: true, entries, manifestText };
+    return refuseSecretShapedContent(record, lists, entries)
+      ?? { ok: true, entries, manifestText };
   } catch {
     // A hostile trap escaping every inner guard reads as a typed refusal,
     // never an exception and never a pass.
