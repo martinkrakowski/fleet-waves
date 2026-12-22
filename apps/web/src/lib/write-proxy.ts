@@ -35,11 +35,28 @@ export const DEFAULT_WEB_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const MAX_JSON_BODY_BYTES = 65_536;
 const MAX_JSON_DEPTH = 8;
 
+/**
+ * Hard byte bound for one token-exchange answer. The answer is read through a
+ * streaming reader that stops (and refuses) as soon as it passes this many
+ * bytes, never through `response.text()` or `response.json()`.
+ */
+const MAX_EXCHANGE_ANSWER_BYTES = 4_096;
+
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   "__proto__",
   "constructor",
   "prototype",
 ]);
+
+/**
+ * A scope a live read or tail relay may ask a web session to mint: the login
+ * already grants both. Write-operation scopes (`WriteOperationScope`) stay
+ * separate and unchanged.
+ */
+export type ScopedTokenScope = "read" | "tail";
+
+/** Every scope under which a session may hold one cached minted bearer. */
+export type MintCacheKey = WriteOperationScope | ScopedTokenScope;
 
 export interface WebSessionEntry {
   readonly webSessionId: string;
@@ -48,8 +65,8 @@ export interface WebSessionEntry {
   readonly scopes: readonly string[];
   readonly actor: string;
   readonly createdAtMs: number;
-  readonly mintedTokens: Map<WriteOperationScope, string>;
-  readonly inFlightMints: Map<WriteOperationScope, Promise<MintOutcome>>;
+  readonly mintedTokens: Map<MintCacheKey, string>;
+  readonly inFlightMints: Map<MintCacheKey, Promise<MintOutcome>>;
 }
 
 /**
@@ -467,8 +484,8 @@ async function loginIntoReservedSlot(
     scopes: parsed.scopes,
     actor: parsed.actor,
     createdAtMs: nowMs,
-    mintedTokens: new Map<WriteOperationScope, string>(),
-    inFlightMints: new Map<WriteOperationScope, Promise<MintOutcome>>(),
+    mintedTokens: new Map<MintCacheKey, string>(),
+    inFlightMints: new Map<MintCacheKey, Promise<MintOutcome>>(),
   });
 
   return { status: 200, body: { webSessionId, scopes: parsed.scopes, actor: parsed.actor } };
@@ -492,17 +509,98 @@ interface ExchangeTokenSuccessBody {
   readonly token: string;
 }
 
-function isExchangeTokenSuccessBody(value: unknown): value is ExchangeTokenSuccessBody {
+/**
+ * A token-exchange answer is acceptable only when it is a plain object with no
+ * reserved key, a non-empty string `token`, and a `scopes` array holding
+ * exactly the one scope that was asked for. Further fields are allowed.
+ */
+function isExchangeTokenSuccessBody(value: unknown, scope: MintCacheKey): value is ExchangeTokenSuccessBody {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return false;
   }
   const record = value as Record<string, unknown>;
-  return typeof record.token === "string" && record.token.length > 0;
+  for (const key of Object.keys(record)) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      return false;
+    }
+  }
+  if (typeof record.token !== "string" || record.token.length === 0) {
+    return false;
+  }
+  if (!Array.isArray(record.scopes)) {
+    return false;
+  }
+  return record.scopes.length === 1 && record.scopes[0] === scope;
+}
+
+/**
+ * Read one token-exchange answer body under a hard byte bound, decoding and
+ * parsing it only after the bytes are in. Never uses `response.text()` or
+ * `response.json()`; the reader is cancelled as soon as the bound is passed.
+ * Returns the parsed value, or null when the body is missing, unreadable, over
+ * the bound, not valid UTF-8, or not valid JSON.
+ */
+async function readBoundedExchangeAnswer(
+  response: Response,
+  maxBytes: number = MAX_EXCHANGE_ANSWER_BYTES,
+): Promise<unknown | null> {
+  const bodyStream = response.body;
+  if (bodyStream === null) {
+    return null;
+  }
+  const reader = bodyStream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  for (;;) {
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch {
+      return null;
+    }
+    if (chunk.done) {
+      break;
+    }
+    totalBytes += chunk.value.byteLength;
+    if (totalBytes > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The refusal does not depend on the cancel succeeding.
+      }
+      return null;
+    }
+    chunks.push(chunk.value);
+  }
+
+  if (totalBytes === 0) {
+    return null;
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(merged);
+  } catch {
+    return null;
+  }
+
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
 }
 
 async function performMint(
   session: WebSessionEntry,
-  scope: WriteOperationScope,
+  scope: MintCacheKey,
   apiBaseUrl: string,
   fetchImpl: typeof fetch,
   store: WebSessionStore,
@@ -534,11 +632,11 @@ async function performMint(
 
   let parsed: unknown;
   try {
-    parsed = await response.json();
+    parsed = await readBoundedExchangeAnswer(response);
   } catch {
     return { ok: false, status: 502, error: "the api boundary token exchange answer was unreadable" };
   }
-  if (!isExchangeTokenSuccessBody(parsed)) {
+  if (parsed === null || !isExchangeTokenSuccessBody(parsed, scope)) {
     return { ok: false, status: 502, error: "the api boundary token exchange answer was unreadable" };
   }
 
@@ -548,7 +646,7 @@ async function performMint(
 
 async function mintBearerToken(
   session: WebSessionEntry,
-  scope: WriteOperationScope,
+  scope: MintCacheKey,
   apiBaseUrl: string,
   fetchImpl: typeof fetch,
   store: WebSessionStore,
@@ -566,6 +664,59 @@ async function mintBearerToken(
   });
   session.inFlightMints.set(scope, mintPromise);
   return mintPromise;
+}
+
+export interface MintScopedSessionTokenInput {
+  readonly webSessionId: string;
+  readonly scope: ScopedTokenScope;
+  readonly apiBaseUrl: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly store?: WebSessionStore;
+  readonly nowMs?: number;
+}
+
+export type ScopedSessionTokenMint =
+  | { readonly outcome: "minted"; readonly token: string }
+  | { readonly outcome: "unauthenticated" }
+  | { readonly outcome: "unavailable" };
+
+/**
+ * Mint one `read`- or `tail`-scoped bearer token from a live web session, for
+ * the live relays. Reuses the single-flight mint and the dead-session
+ * eviction shared with write operations, so concurrent callers for the same
+ * (session, scope) share one exchange. The minted token stays on the server:
+ * no result of this function is ever handed to a browser.
+ *
+ * `unauthenticated`: the session is missing or expired, the scope is not one
+ * of `read`/`tail`, the session does not hold the scope (asking would burn a
+ * 403 and the session with it), or the exchange answered 403 and the session
+ * was dropped. `unavailable`: the exchange failed, or its answer was
+ * unreadable, oversized, or not exactly for the scope asked.
+ */
+export async function mintScopedSessionToken(input: MintScopedSessionTokenInput): Promise<ScopedSessionTokenMint> {
+  const store = input.store ?? getDefaultWebSessionStore();
+  const fetchImpl = input.fetchImpl ?? globalThis.fetch.bind(globalThis);
+
+  if (input.scope !== "read" && input.scope !== "tail") {
+    return { outcome: "unauthenticated" };
+  }
+  const session = store.get(input.webSessionId, input.nowMs ?? Date.now());
+  if (session === null) {
+    return { outcome: "unauthenticated" };
+  }
+  if (!session.scopes.includes(input.scope)) {
+    // Asking the API anyway would answer 403, and a 403 drops the session.
+    return { outcome: "unauthenticated" };
+  }
+
+  const mint = await mintBearerToken(session, input.scope, input.apiBaseUrl, fetchImpl, store);
+  if (mint.ok) {
+    return { outcome: "minted", token: mint.token };
+  }
+  if (mint.status === 403) {
+    return { outcome: "unauthenticated" };
+  }
+  return { outcome: "unavailable" };
 }
 
 function isStringToStringRecord(value: unknown): value is Record<string, string> {

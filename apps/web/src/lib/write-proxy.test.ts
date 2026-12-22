@@ -15,6 +15,7 @@ import {
   getDefaultWebSessionStore,
   hasJsonContentType,
   logoutWebSessionOnServer,
+  mintScopedSessionToken,
   proxyWriteOperation,
   readBoundedJsonBody,
   resetWebSessionStoreForTests,
@@ -1085,7 +1086,7 @@ describe("proxyWriteOperation with an injected registry", () => {
     const webSessionId = await createSession(store);
     const { fetchImpl, calls } = makeFetch((url) => {
       if (url.endsWith("/sessions/exchange")) {
-        return jsonResponse(200, { token: "bearer-token-1" });
+        return jsonResponse(200, { token: "bearer-token-1", scopes: ["message"] });
       }
       throw new TypeError("Failed to fetch");
     });
@@ -1115,6 +1116,198 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(result).toEqual({ status: 422, body: { error: "nope" } });
+  });
+});
+
+describe("mintScopedSessionToken", () => {
+  interface ScopedExchangeOptions {
+    status?: number;
+    answer?: () => Response;
+  }
+
+  function scopedExchange(options: ScopedExchangeOptions = {}): {
+    fetchImpl: typeof fetch;
+    calls: FetchCall[];
+  } {
+    const { fetchImpl, calls } = makeFetch((url, init) => {
+      if (!url.endsWith("/sessions/exchange")) {
+        return jsonResponse(200, { done: true });
+      }
+      if (options.answer !== undefined) {
+        return options.answer();
+      }
+      const requested = JSON.parse(String(init.body)) as { scopes: string[] };
+      const scope = requested.scopes[0] ?? "read";
+      return jsonResponse(options.status ?? 200, {
+        tokenId: `token-id-${scope}`,
+        token: `bearer-${scope}`,
+        scopes: [scope],
+        actor: "owner",
+      });
+    });
+    return { fetchImpl, calls };
+  }
+
+  async function mint(
+    store: WebSessionStore,
+    webSessionId: string,
+    fetchImpl: typeof fetch,
+    scope: "read" | "tail" = "tail",
+  ): Promise<ReturnType<typeof mintScopedSessionToken>> {
+    return await mintScopedSessionToken({
+      webSessionId,
+      scope,
+      apiBaseUrl: API_BASE,
+      fetchImpl,
+      store,
+    });
+  }
+
+  it("asks nothing for an unknown session", async () => {
+    const store = new WebSessionStore();
+    const { fetchImpl, calls } = scopedExchange();
+    const result = await mint(store, "no-such-session", fetchImpl);
+    expect(result).toEqual({ outcome: "unauthenticated" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("asks nothing for a scope the session lacks", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store, { scopes: ["read"] });
+    const { fetchImpl, calls } = scopedExchange();
+    const result = await mint(store, webSessionId, fetchImpl, "tail");
+    expect(result).toEqual({ outcome: "unauthenticated" });
+    expect(calls).toHaveLength(0);
+    expect(store.get(webSessionId)).not.toBeNull();
+
+    const invalidScope = await mintScopedSessionToken({
+      webSessionId,
+      scope: "message" as unknown as "read" | "tail",
+      apiBaseUrl: API_BASE,
+      fetchImpl,
+      store,
+    });
+    expect(invalidScope).toEqual({ outcome: "unauthenticated" });
+    expect(calls).toHaveLength(0);
+    expect(store.get(webSessionId)).not.toBeNull();
+  });
+
+  it("drops a dead session", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const { fetchImpl } = scopedExchange({ status: 403 });
+    const result = await mint(store, webSessionId, fetchImpl);
+    expect(result).toEqual({ outcome: "unauthenticated" });
+    expect(store.get(webSessionId)).toBeNull();
+
+    const after = scopedExchange();
+    const next = await mint(store, webSessionId, after.fetchImpl);
+    expect(next).toEqual({ outcome: "unauthenticated" });
+    expect(after.calls).toHaveLength(0);
+  });
+
+  it("caches nothing when the exchange fails", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+
+    const thrown = makeFetch(() => {
+      throw new Error("fetch failed");
+    });
+    expect(await mint(store, webSessionId, thrown.fetchImpl)).toEqual({ outcome: "unavailable" });
+
+    const unparseable = scopedExchange({ answer: () => textResponse(200, "not json") });
+    expect(await mint(store, webSessionId, unparseable.fetchImpl)).toEqual({ outcome: "unavailable" });
+
+    const healthy = scopedExchange();
+    const recovered = await mint(store, webSessionId, healthy.fetchImpl);
+    expect(recovered).toEqual({ outcome: "minted", token: "bearer-tail" });
+    expect(healthy.calls).toHaveLength(1);
+  });
+
+  it("refuses an oversized or mismatched exchange answer", async () => {
+    const oversizedMultibyte = JSON.stringify({ pad: "é".repeat(2_100), token: "t", scopes: ["read"] });
+    const rows: ReadonlyArray<{ name: string; answer: () => Response }> = [
+      { name: "a multibyte body over the byte bound", answer: () => textResponse(200, oversizedMultibyte) },
+      { name: "a body that is not an object", answer: () => textResponse(200, "[1, 2]") },
+      { name: "a missing token", answer: () => jsonResponse(200, { scopes: ["read"] }) },
+      { name: "a null token", answer: () => jsonResponse(200, { token: null, scopes: ["read"] }) },
+      { name: "a token of a wrong type", answer: () => jsonResponse(200, { token: 5, scopes: ["read"] }) },
+      { name: "scopes that is not an array", answer: () => jsonResponse(200, { token: "t", scopes: "read" }) },
+      { name: "scopes that names another scope", answer: () => jsonResponse(200, { token: "t", scopes: ["tail"] }) },
+      {
+        name: "the reserved key __proto__",
+        answer: () => textResponse(200, '{"__proto__":{"x":1},"token":"t","scopes":["read"]}'),
+      },
+      {
+        name: "the reserved key constructor",
+        answer: () => textResponse(200, '{"constructor":1,"token":"t","scopes":["read"]}'),
+      },
+      {
+        name: "the reserved key prototype",
+        answer: () => textResponse(200, '{"prototype":1,"token":"t","scopes":["read"]}'),
+      },
+    ];
+
+    for (const row of rows) {
+      const store = new WebSessionStore();
+      const webSessionId = await createSession(store);
+      const { fetchImpl } = scopedExchange({ answer: row.answer });
+      const result = await mint(store, webSessionId, fetchImpl, "read");
+      expect(result, row.name).toEqual({ outcome: "unavailable" });
+      expect(store.get(webSessionId), row.name).not.toBeNull();
+
+      const healthy = scopedExchange();
+      const retry = await mint(store, webSessionId, healthy.fetchImpl, "read");
+      expect(retry, row.name).toEqual({ outcome: "minted", token: "bearer-read" });
+    }
+  });
+
+  it("mints one token per scope and asks for that scope only", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const { fetchImpl, calls } = scopedExchange();
+
+    const tail = await mint(store, webSessionId, fetchImpl, "tail");
+    const read = await mint(store, webSessionId, fetchImpl, "read");
+    expect(tail).toEqual({ outcome: "minted", token: "bearer-tail" });
+    expect(read).toEqual({ outcome: "minted", token: "bearer-read" });
+    expect(read).not.toEqual(tail);
+
+    const exchangeCalls = calls.filter((call) => call.url.endsWith("/sessions/exchange"));
+    expect(exchangeCalls.map((call) => call.init.body)).toEqual(['{"scopes":["tail"]}', '{"scopes":["read"]}']);
+    expect(exchangeCalls[0]?.init.redirect).toBe("error");
+
+    const again = await mint(store, webSessionId, fetchImpl, "tail");
+    expect(again).toEqual({ outcome: "minted", token: "bearer-tail" });
+    expect(calls).toHaveLength(2);
+  });
+
+  it("mints once for concurrent callers", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    let exchangeCalls = 0;
+    let releaseExchange!: (response: Response) => void;
+    const exchangeGate = new Promise<Response>((resolve) => {
+      releaseExchange = resolve;
+    });
+    const { fetchImpl, calls } = makeFetch((url) => {
+      if (url.endsWith("/sessions/exchange")) {
+        exchangeCalls += 1;
+        return exchangeGate;
+      }
+      return jsonResponse(200, { done: true });
+    });
+
+    const mints = Array.from({ length: 2 }, () => mint(store, webSessionId, fetchImpl));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(exchangeCalls).toBe(1);
+    releaseExchange(jsonResponse(200, { tokenId: "t", token: "shared-token", scopes: ["tail"], actor: "owner" }));
+    const results = await Promise.all(mints);
+    for (const result of results) {
+      expect(result).toEqual({ outcome: "minted", token: "shared-token" });
+    }
+    expect(calls).toHaveLength(1);
+    expect(store.get(webSessionId)).not.toBeNull();
   });
 });
 
