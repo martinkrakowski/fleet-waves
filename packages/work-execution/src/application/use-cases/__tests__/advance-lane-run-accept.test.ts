@@ -1578,6 +1578,37 @@ describe('AdvanceLaneRunUseCase: the test suites taken from the pull request\'s 
     expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'accepted' });
   });
 
+  it.each([
+    ['a halt', async () => true],
+    ['a halt marker that cannot be read', async () => Promise.reject(new Error('unreadable'))],
+  ])('%s that begins while the green CI is read accepts nothing; after it the run goes on', async (_name, haltedAfterRead) => {
+    const { harness } = await onPullRequest([]);
+    const gate = harness.deps.evaluateAttemptGate!;
+    let read = false;
+    Object.assign(harness.deps, {
+      evaluateAttemptGate: {
+        evaluateAttemptGate: async (request: Parameters<typeof gate.evaluateAttemptGate>[0]) => {
+          const verdict = await gate.evaluateAttemptGate(request);
+          read = true;
+          return verdict;
+        },
+      },
+    });
+    const haltedNow = async (): Promise<boolean> => (read ? await haltedAfterRead() : false);
+    const accepted = async () => (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.reasonCode === 'accepted');
+    expect(await advance(harness, { haltedNow })).toEqual({ outcome: 'waiting', reason: 'halted' });
+    expect(read).toBe(true);
+    expect(await advance(harness, { halted: true, creditHold: true, haltedNow })).toEqual({ outcome: 'waiting', reason: 'halted' });
+    expect(await accepted()).toHaveLength(0);
+    expect(await advance(harness, { haltedNow: async () => false })).toMatchObject({ step: 'accept', reasonCode: 'accepted' });
+    expect(await accepted()).toHaveLength(1);
+  });
+
+  it('refuses a request whose halt reader is not a function', async () => {
+    const { harness } = await onPullRequest([]);
+    expect(await advance(harness, { haltedNow: true })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+  });
+
   it('while a credit hold is on, a head owed to CI does not leave for its pull request, nor an accepted one for the merge', async () => {
     const owed = await ciHarness();
     expect(await advance(owed.harness)).toMatchObject({ detail: 'ci-owed' });

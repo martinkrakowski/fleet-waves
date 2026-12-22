@@ -399,6 +399,10 @@ function requestShapeError(request: AdvanceLaneRunRequest): AdvanceLaneRunRefusa
     if (creditHold !== undefined && typeof creditHold !== 'boolean') {
       return 'invalid-request';
     }
+    const haltedNow = read('haltedNow');
+    if (haltedNow !== undefined && typeof haltedNow !== 'function') {
+      return 'invalid-request';
+    }
     const phantom = read('worktreePhantom');
     if (phantom !== undefined && typeof phantom !== 'boolean') {
       return 'invalid-request';
