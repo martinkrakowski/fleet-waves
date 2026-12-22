@@ -76,6 +76,7 @@ import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJ
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import { SessionStartSpacing } from '../advance-lane-run/session-start-gate.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
 
@@ -2569,6 +2570,198 @@ describe('AdvanceLaneRunUseCase force stops release the work order (KF-36a-2)', 
     // No brief-check intent or result was appended: the review never started.
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(entries.some((entry) => entry.kind !== 'conduct' && entry.key === briefCheckKey())).toBe(false);
+  });
+});
+
+describe('the code review beside the brief check (policy.conductor.codeReviewBesideBriefCheck)', () => {
+  type Answer = 'passed' | 'failed' | 'busy' | 'unknown' | 'throws';
+
+  interface Beside {
+    readonly harness: Harness;
+    /** `kind head` of every review asked for, in order. */
+    readonly asked: string[];
+  }
+
+  /** A run in `state` whose reviews answer as told; `on` is the policy key. */
+  async function besideRun(
+    answers: { readonly 'brief-check': Answer; readonly 'code-review': Answer },
+    options: { readonly on?: boolean; readonly state?: LaneRunStateValue; readonly seatPlan?: AttemptRecord['seatPlan'] } = {},
+  ): Promise<Beside> {
+    const seatPlan = options.seatPlan ?? SEAT_PLAN_WITH_REVIEW;
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS, seatPlan });
+    const harness = await makeHarness(runRecord(), [collected], { wireReviewRequest: true, wireReviewAssessment: true });
+    await harness.setManifest(JSON.stringify({ stepLimit: 100, timeLimitSeconds: 2700, expectedArtifacts: [], acceptanceChecks: ['command 1'] }));
+    harness.setManifestVerdict('sealed');
+    harness.setGateAnswer({ verdict: 'pending' } as EvaluateAttemptGateResult);
+    const asked: string[] = [];
+    const deps = harness.deps as { -readonly [K in keyof AdvanceLaneRunDependencies]: AdvanceLaneRunDependencies[K] };
+    if (options.on !== undefined) {
+      deps.codeReviewBesideBriefCheck = options.on;
+    }
+    deps.reviewRequest = {
+      ...deps.reviewRequest!,
+      requestReview: async (request: ReviewRequest): Promise<ReviewRequestResult> => {
+        asked.push(`${request.kind} ${request.candidateHeadSha}`);
+        const answer = answers[request.kind as 'brief-check' | 'code-review'];
+        if (answer === 'throws') {
+          throw new Error('review transport failed');
+        }
+        if (answer === 'unknown') {
+          return { outcome: 'unknown', reason: 'delegate-failed' };
+        }
+        if (answer === 'busy') {
+          return { outcome: 'no-receipt', reason: 'review-unavailable', detail: 'seat-busy' };
+        }
+        return {
+          outcome: 'receipt',
+          receipt: {
+            receiptId: 'rcpt-' + request.requestId,
+            requestId: request.requestId,
+            kind: request.kind,
+            reviewerModel: request.reviewerModel,
+            candidateHeadSha: request.candidateHeadSha,
+            verdict: answer,
+            findings: answer === 'passed'
+              ? []
+              : [{ findingId: 'finding-' + request.kind, severity: 'blocker', summary: 'blocks', filePath: 'src/ex.ts', line: 4 }],
+          },
+        };
+      },
+    };
+    await conduct(harness, options.state ?? 'gating', NOW);
+    return { harness, asked };
+  }
+
+  const BRIEF_AT_HEAD = `brief-check ${COMMIT}`;
+  const CODE_AT_HEAD = `code-review ${COMMIT}`;
+  const GATE_PENDING = { outcome: 'waiting', reason: 'gate-pending' };
+
+  async function resultsOf(harness: Harness): Promise<string[]> {
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    return entries.flatMap((entry) => (entry.kind === 'result' ? [`${entry.key} ${entry.reasonCode}`] : []));
+  }
+
+  it('on: a head that fails its brief check gets its code review in the same step, and the two failures make one fix round', async () => {
+    const { harness, asked } = await besideRun({ 'brief-check': 'failed', 'code-review': 'failed' }, { on: true });
+
+    expect(await advance(harness)).toEqual(GATE_PENDING);
+    expect(asked).toEqual([BRIEF_AT_HEAD, CODE_AT_HEAD]);
+    expect(await resultsOf(harness)).toEqual([`${briefCheckKey()} review-failed`, `${codeReviewKey()} review-failed`]);
+
+    // The next steps abandon the running gate once and enter one fix round for both.
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'gate', reasonCode: 'gate-abandoned-on-review-fail' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    const fixing = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'conduct' && entry.state === 'fixing');
+    expect(fixing).toHaveLength(1);
+    expect(asked).toHaveLength(2);
+  });
+
+  it.each([undefined, false])('off (%s): only the brief check runs beside the gate', async (on) => {
+    const { harness, asked } = await besideRun({ 'brief-check': 'failed', 'code-review': 'failed' }, on === undefined ? {} : { on });
+
+    expect(await advance(harness)).toEqual(GATE_PENDING);
+    expect(asked).toEqual([BRIEF_AT_HEAD]);
+  });
+
+  it('on: a failed code review after a passed brief check ends the wait for the gate', async () => {
+    const { harness, asked } = await besideRun({ 'brief-check': 'passed', 'code-review': 'failed' }, { on: true });
+
+    expect(await advance(harness)).toEqual(GATE_PENDING);
+    expect(asked).toEqual([BRIEF_AT_HEAD, CODE_AT_HEAD]);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'gate', reasonCode: 'gate-abandoned-on-review-fail' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+  });
+
+  it.each(['busy', 'unknown', 'throws'] as const)('on: a brief check that ends %s starts no code review', async (answer) => {
+    const { harness, asked } = await besideRun({ 'brief-check': answer, 'code-review': 'passed' }, { on: true });
+
+    expect(await advance(harness)).toEqual(GATE_PENDING);
+    expect(asked).toEqual([BRIEF_AT_HEAD]);
+  });
+
+  it.each(['busy', 'unknown', 'throws'] as const)('on: a code review that ends %s is no pass: the run does not leave review on it, and it does not park here', async (answer) => {
+    const { harness, asked } = await besideRun({ 'brief-check': 'passed', 'code-review': answer }, { on: true });
+
+    expect(await advance(harness)).toEqual(GATE_PENDING);
+    expect(asked).toEqual([BRIEF_AT_HEAD, CODE_AT_HEAD]);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    harness.setGateAnswer({ verdict: 'passed' });
+    for (let step = 0; step < 8; step += 1) {
+      await advance(harness);
+    }
+    const states = (await harness.runJournal.listForRun(RUN_ID)).flatMap((entry) => (entry.kind === 'conduct' ? [entry.state] : []));
+    expect(states).not.toContain('accepting');
+    expect(await resultsOf(harness)).not.toContain(`${codeReviewKey()} review-passed`);
+  });
+
+  it('on: a busy code review leaves its own retry state, for its own step and head', async () => {
+    const { harness } = await besideRun({ 'brief-check': 'passed', 'code-review': 'busy' }, { on: true });
+
+    await advance(harness);
+    expect((await harness.runRepo.get(RUN_ID))?.reviewTransportRetry).toMatchObject({ step: 'code-review', head12: HEAD12, count: 1 });
+  });
+
+  it('on: a brief check that fails in its own state is followed by the code review in the same step', async () => {
+    const { harness, asked } = await besideRun({ 'brief-check': 'failed', 'code-review': 'failed' }, { on: true, state: 'brief-check' });
+
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'brief-check', key: briefCheckKey(), result: 'completed', reasonCode: 'review-failed',
+    });
+    expect(asked).toEqual([BRIEF_AT_HEAD, CODE_AT_HEAD]);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+  });
+
+  it('on: a brief check that passes in its own state leaves the code review to the next state', async () => {
+    const { harness, asked } = await besideRun({ 'brief-check': 'passed', 'code-review': 'passed' }, { on: true, state: 'brief-check' });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'brief-check', reasonCode: 'review-passed' });
+    expect(asked).toEqual([BRIEF_AT_HEAD]);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'code-review' });
+  });
+
+  it('off: a brief check that fails in its own state is followed by the fix round only', async () => {
+    const { harness, asked } = await besideRun({ 'brief-check': 'failed', 'code-review': 'failed' }, { state: 'brief-check' });
+
+    await advance(harness);
+    expect(asked).toEqual([BRIEF_AT_HEAD]);
+  });
+
+  it('on: a review seat with the implementer model never takes the code review', async () => {
+    const { harness, asked } = await besideRun(
+      { 'brief-check': 'failed', 'code-review': 'failed' },
+      { on: true, seatPlan: { ...SEAT_PLAN, review: [{ id: 'rv-same', model: 'model-example-1', tool: 'opencode' }] } },
+    );
+
+    expect(await advance(harness)).toEqual(GATE_PENDING);
+    expect(asked).toEqual([]);
+  });
+
+  it('on: the code review waits for its own session start', async () => {
+    const { harness, asked } = await besideRun({ 'brief-check': 'failed', 'code-review': 'failed' }, { on: true });
+    const slept: number[] = [];
+    (harness.deps as { sleep?: (ms: number) => Promise<void> }).sleep = async (ms) => {
+      slept.push(ms);
+    };
+
+    expect(await advance(harness, { startGate: new SessionStartSpacing(20_000, null) })).toEqual(GATE_PENDING);
+    expect(asked).toEqual([BRIEF_AT_HEAD, CODE_AT_HEAD]);
+    expect(slept).toEqual([20_000]);
+  });
+
+  it('on: a session start refused again after the wait starts no code review', async () => {
+    const { harness, asked } = await besideRun({ 'brief-check': 'failed', 'code-review': 'failed' }, { on: true });
+    (harness.deps as { sleep?: (ms: number) => Promise<void> }).sleep = async () => undefined;
+    let starts = 0;
+    const startGate = {
+      tryStart: () => {
+        starts += 1;
+        return starts === 1 ? { ok: true as const } : { ok: false as const, retryAfterMs: 5 };
+      },
+    };
+
+    expect(await advance(harness, { startGate })).toEqual(GATE_PENDING);
+    expect(starts).toBe(3);
+    expect(asked).toEqual([BRIEF_AT_HEAD]);
   });
 });
 
