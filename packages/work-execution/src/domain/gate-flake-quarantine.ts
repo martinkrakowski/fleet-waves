@@ -31,12 +31,16 @@ export const GATE_FLAKE_QUARANTINE_SCHEMA_VERSION = 1 as const;
 const ISO_CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * The quarantine horizon for this revision of the list: the eleven entries were
- * all put on the list in the same round (2026-12-08), so they lapse on the
- * same day. Renewing an entry is an explicit edit of this manifest — it never
- * happens by silence, and a still-failing flake past the horizon fails loudly.
+ * The quarantine horizon for this revision of the list. Reviewed on
+ * 2026-12-21 against current main: seven of the original eighteen entries
+ * had their underlying stabilisations land (timeout raises, a determinism
+ * rework, a receipt-store eviction fix and a clock-base retake) and were
+ * dropped, so the eleven entries still on the list were renewed together to
+ * one horizon. Renewing an entry is an explicit edit of this manifest — it
+ * never happens by silence, and a still-failing flake past the horizon fails
+ * loudly.
  */
-const QUARANTINE_HORIZON = '2027-01-07';
+const QUARANTINE_HORIZON = '2027-03-07';
 
 export interface GateFlakeQuarantineEntry {
   readonly path: string;
@@ -59,16 +63,9 @@ export const GATE_FLAKE_QUARANTINE_MANIFEST: GateFlakeQuarantineManifest = Objec
   entries: Object.freeze([
     entry('apps/api/test/setup-routes.test.ts', 'F230', QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/__tests__/relaunch-plan-repository.test.ts', 'F231', QUARANTINE_HORIZON),
-    entry('packages/work-execution/src/infrastructure/adapters/__tests__/lane-diff-check-batched.test.ts', 'F235', QUARANTINE_HORIZON),
-    entry('packages/work-execution/src/infrastructure/adapters/__tests__/gate-receipt-reuse-adapter.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/__tests__/WorktreeProbeBatch.test.ts', null, QUARANTINE_HORIZON),
-    entry('apps/cli/src/__tests__/conductor-driver-crash-resume.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/test/LaneDiffCommitRange.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/__tests__/DetachedGateJobs.list.test.ts', null, QUARANTINE_HORIZON),
-    entry('apps/cli/src/__tests__/conductor-reap.test.ts', null, QUARANTINE_HORIZON),
-    entry('apps/cli/src/__tests__/e2e/shadow-kill-recovery.e2e.test.ts', null, QUARANTINE_HORIZON),
-    entry('packages/work-execution/src/infrastructure/adapters/TelemetryDispositionAdapter.test.ts', null, QUARANTINE_HORIZON),
-    entry('packages/work-execution/src/infrastructure/adapters/journal-segments/__tests__/segmented-journal.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/ExecutionJournalAdapter.segmented.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/ReleaseStoreAdapter.test.ts', null, QUARANTINE_HORIZON),
     entry('packages/work-execution/src/infrastructure/adapters/ConductorPassTraceAdapter.test.ts', null, QUARANTINE_HORIZON),
