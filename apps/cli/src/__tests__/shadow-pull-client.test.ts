@@ -154,7 +154,7 @@ describe('ShadowPullClient', () => {
         outcome: 'submitted',
         jobId: JOB_ID,
       });
-      for (const body of [envelope({ jobId: 'other.s1', status: 'queued' }), envelope({ jobId: JOB_ID, status: 'other' }), envelope(null), {}]) {
+      for (const body of [envelope({ jobId: 'other.s1', status: 'queued' }), envelope({ jobId: JOB_ID, status: 'other' }), envelope({ jobId: JOB_ID, status: 'queued', more: 1 }), envelope(null), {}]) {
         await expect(answering(body, 202).submit(pending())).resolves.toEqual({ outcome: 'unknown', reason: 'submit-unconfirmed' });
       }
     });
@@ -206,6 +206,7 @@ describe('ShadowPullClient', () => {
       await expect(answering({}, 404).cancel(JOB_ID)).resolves.toEqual({ ok: true, outcome: 'not-live' });
       await expect(answering({}, 409).cancel(JOB_ID)).resolves.toEqual({ ok: true, outcome: 'conflict' });
       await expect(answering({}, 500).cancel(JOB_ID)).resolves.toEqual({ ok: false, reason: 'request-failed' });
+      await expect(answering(envelope({ jobId: JOB_ID, status: 'cancel-queued', more: 1 })).cancel(JOB_ID)).resolves.toMatchObject({ ok: false });
       await expect(answering(envelope({ jobId: 'other.s1', status: 'cancel-queued' })).cancel(JOB_ID)).resolves.toEqual({
         ok: false,
         reason: 'malformed-response',
@@ -226,8 +227,10 @@ describe('ShadowPullClient', () => {
         'text',
         { jobId: JOB_ID, state: 'pending' },
         { ok: true, result: { jobId: JOB_ID, state: 'pending' } },
-        { operationId: 'operation-1', code: 'FAILED', result: { jobId: JOB_ID, state: 'pending' } },
-        envelope({ jobId: 'other.s1', state: 'pending' }),
+        { operationId: 'operation-1', code: 'FAILED', result: { jobId: JOB_ID, state: 'pending', outcome: null } },
+        envelope({ jobId: 'other.s1', state: 'pending', outcome: null }),
+        envelope({ jobId: JOB_ID, state: 'pending' }),
+        envelope({ jobId: JOB_ID, state: 'pending', outcome: null, more: 1 }),
         envelope({ jobId: JOB_ID }),
         envelope({ jobId: JOB_ID, state: 'complete', outcome: null }),
         envelope({ jobId: JOB_ID, state: 'complete', outcome: { ok: true } }),
@@ -455,6 +458,7 @@ describe('ShadowPullClient', () => {
       const unconfirmed = { outcome: 'unknown', reason: 'pull-submit-unconfirmed' };
       for (const status of [408, 409, 500, 501, 502, 503]) await expect(answering({}, status).submitStart(START), String(status)).resolves.toEqual(unconfirmed);
       await expect(answering(envelope({ jobId: 'other', status: 'queued' }), 202).submitStart(START)).resolves.toEqual(unconfirmed);
+      await expect(answering(record({ status: 'queued', more: 1 }), 202).submitStart(START)).resolves.toEqual(unconfirmed);
       const failing = client(async () => {
         throw new Error('reset');
       });
@@ -462,7 +466,7 @@ describe('ShadowPullClient', () => {
     });
 
     it('reads how a start ended, and nothing it cannot recognise as an end', async () => {
-      const read = (value: Record<string, unknown>): Promise<unknown> => answering(record(value)).readStart(START.jobId);
+      const read = (value: Record<string, unknown>): Promise<unknown> => answering(record({ outcome: null, ...value })).readStart(START.jobId);
       const complete = (outcome: unknown): Promise<unknown> => read({ state: 'complete', outcome });
       await expect(read({ state: 'pending' })).resolves.toEqual({ state: 'pending' });
       await expect(complete({ ok: true, result: { outcome: 'started', sessionId: 'ses_1', reason: null } })).resolves.toEqual({
@@ -473,12 +477,17 @@ describe('ShadowPullClient', () => {
       const result = { outcome: 'started', sessionId: 'ses_1', reason: null };
       const wrong = [
         null, {}, { ok: false }, { ok: false, code: 7 }, { ok: false, code: 'busy', more: 1 }, { ok: true, result, more: 1 },
-        ...[{ outcome: 'other', sessionId: null }, { more: 1 }, { reason: 7 }, { reason: undefined }, { sessionId: null }, { sessionId: '' }, { sessionId: 7 }].map((over) => ({ ok: true, result: { ...result, ...over } })),
+        ...[{ outcome: 'other', sessionId: null }, { more: 1 }, { reason: 7 }, { reason: undefined }, { sessionId: null }, { sessionId: '' }, { sessionId: 7 }, { sessionId: 's'.repeat(129) }, { sessionId: 'ses\n1' }, { sessionId: 'ses_1\n' }, { sessionId: 'ses_1\u007f' }].map((over) => ({ ok: true, result: { ...result, ...over } })),
         // An answer that names a session and yet denies the start does not prove that nothing runs.
         ...['refused', 'blocked', 'runner-unavailable', 'unknown'].map((outcome) => ({ ok: true, result: { ...result, outcome } })),
       ];
       for (const outcome of wrong) await expect(complete(outcome)).resolves.toEqual(malformed);
       await expect(read({ state: 'too-large' })).resolves.toEqual(malformed);
+      for (const state of ['pending', 'complete']) {
+        const outcome = state === 'complete' ? { ok: true, result } : null;
+        await expect(read({ state, outcome, more: 1 }), state).resolves.toEqual(malformed);
+      }
+      await expect(complete({ ok: true, result: { ...result, sessionId: 's'.repeat(128) } })).resolves.toMatchObject({ state: 'ended', outcome: 'started' });
       await expect(answering({}, 404).readStart(START.jobId)).resolves.toEqual({ state: 'unreadable', reason: 'not-found' });
       await expect(answering({}, 401).readStart(START.jobId)).resolves.toMatchObject({ state: 'unreadable' });
     });

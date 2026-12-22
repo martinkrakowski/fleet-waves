@@ -97,6 +97,8 @@ describe('PullRunnerAdapter', () => {
       [ended('refused'), { outcome: 'refused', reason: 'why' }],
       [ended('refused', 'shadow-mode-not-launched'), { outcome: 'runner-unavailable', reason: 'shadow-mode-not-launched' }],
       [ended('unknown', null), { outcome: 'unknown', reason: 'pull-start-no-reason' }],
+      [ended('refused', 'why', 'ses_1'), { outcome: 'unknown', reason: 'why' }],
+      [ended('refused', 'shadow-mode-not-launched', 'ses_1'), { outcome: 'unknown', reason: 'shadow-mode-not-launched' }],
       [ended('started', null, null), { outcome: 'unknown', reason: 'pull-start-no-reason' }],
       [{ state: 'failed', code: 'path-refused' }, { outcome: 'runner-unavailable', reason: 'pull-start-path-refused' }],
       [{ state: 'failed', code: 'cancelled' }, { outcome: 'unknown', reason: 'pull-start-cancelled' }],

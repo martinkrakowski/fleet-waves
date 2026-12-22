@@ -162,6 +162,8 @@ export class PullRunnerAdapter implements ExecutionRunnerPort {
     if (read.outcome === 'started') {
       return read.sessionId === null ? { outcome: 'unknown', reason } : { outcome: 'started', sessionId: read.sessionId, ...this.runnerOf(job) };
     }
+    // An end that names a session does not prove that nothing runs.
+    if (read.sessionId !== null) return { outcome: 'unknown', reason };
     if (read.outcome === 'refused' && read.reason === SHADOW_REFUSAL) return { outcome: 'runner-unavailable', reason };
     return { outcome: read.outcome, reason };
   }
