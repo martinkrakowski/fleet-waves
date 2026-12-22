@@ -3,9 +3,13 @@ import { defineEventHandler } from "h3";
 import { holdsScope, presentedToken } from "../../../wiring/presented-token.js";
 import { applyRunnerJobAnswer, readRunnerJobBody, refuseRunnerJob } from "../../../wiring/runner/runner-job-route.js";
 import { handleSubmitRunnerJob } from "../../../wiring/runner/runner-jobs.js";
+import { isFleetApiRuntimeConfigured } from "../../../wiring/runtime";
 import { envelope, newOperationId } from "../../../wiring/work/errors";
 
 export default defineEventHandler(async (event) => {
+  if (!isFleetApiRuntimeConfigured()) {
+    return refuseRunnerJob(event, 501);
+  }
   const token = presentedToken(event);
   if (!holdsScope(token, "operate")) {
     return refuseRunnerJob(event, 403);

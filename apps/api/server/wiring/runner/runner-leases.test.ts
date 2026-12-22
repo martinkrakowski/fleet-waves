@@ -632,7 +632,7 @@ describe("LeaseStore completed outcomes", () => {
     expect(store.applyBatch("job-1", second.jobToken, [{ ...post, frame: { ...post.frame, epoch: 2 } }])).toBe("ok");
     expect(textOf(completeBytes(store.outcomeOf("job-1")))).toEqual({});
   });
-  it("a cancel of a job with a live lease and a queued retry closes both and reports neither", () => {
+  it("a cancel of a job with a live lease and a queued retry closes both and reports the live lease's outcome", () => {
     const store = make();
     const first = grantJob(store);
     expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
@@ -640,7 +640,7 @@ describe("LeaseStore completed outcomes", () => {
     expect(store.take(A)).toMatchObject([{ type: "cancel", epoch: 1 }]);
     expect(applyOutcome(store, "job-1", first.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
     expect(store.take(A)).toBeNull();
-    expect(store.outcomeOf("job-1")).toEqual({ state: "absent" });
+    expect(textOf(completeBytes(store.outcomeOf("job-1")))).toEqual(OUTCOME);
     expect(store.enqueue(A, spec({ leaseId: "lease-3", epoch: 3 }))).toEqual({ ok: false, reason: "cancelled" });
   });
   it("a cancel that comes after the job aged out or expired changes nothing", () => {

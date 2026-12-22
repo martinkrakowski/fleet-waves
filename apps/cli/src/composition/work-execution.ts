@@ -164,6 +164,8 @@ export interface ShadowPullRunnerWiring {
     readonly { readonly runId: string; readonly workOrderId: string; readonly attemptIds: readonly string[] }[]
   >;
   readonly findWorkOrder: (workOrderId: string) => Promise<{ readonly repository: string } | null>;
+  /** Told, as a fixed code, that a real start was not recorded for the shadow. */
+  readonly onNotRecorded?: (code: string) => void;
 }
 
 /** The registry's entry for a host, or undefined when there is none or the file cannot be read as a registry. */
@@ -193,18 +195,25 @@ export function composeShadowPullRunnerForHost(wiring: ShadowPullRunnerWiring): 
   if (stateDir === undefined || stateDir.trim() === '' || hostName === undefined) return inner;
   const entry = shadowPullRunnerOf(registryPath, hostName);
   if (entry === undefined) return inner;
-  const runOf = async (attemptId: string) => (await wiring.listRuns()).find((run) => run.attemptIds.includes(attemptId));
+  // One read of the run store per start, shared by the two values below: it is most of the time the record takes.
+  const runs = new WeakMap<object, ReturnType<ShadowPullRunnerWiring['listRuns']>>();
+  const runOf = async (request: { readonly attemptId: string }) => {
+    const listed = runs.get(request) ?? wiring.listRuns();
+    runs.set(request, listed);
+    return (await listed).find((run) => run.attemptIds.includes(request.attemptId));
+  };
   return new ShadowPullRunnerAdapter({
     mode: 'shadow',
     inner,
     ledger: new ShadowLedgerFileAdapter({ stateDir }),
     runnerId: entry.runnerId,
-    runId: async ({ attemptId }) => (await runOf(attemptId))?.runId,
-    repository: async ({ attemptId }) => {
-      const run = await runOf(attemptId);
+    runId: async (request) => (await runOf(request))?.runId,
+    repository: async (request) => {
+      const run = await runOf(request);
       return run === undefined ? null : (await wiring.findWorkOrder(run.workOrderId))?.repository;
     },
     lockTimeoutMs: SHADOW_PULL_RECORD_TIMEOUT_MS,
+    ...(wiring.onNotRecorded === undefined ? {} : { onNotRecorded: wiring.onNotRecorded }),
   });
 }
 
@@ -859,6 +868,7 @@ export function composeExecution(input: ComposeExecutionInput) {
   });
 
   const shadowPullEnv = options?.env ?? process.env;
+  const shadowPullProblems = new Set<string>();
   const wrapShadowRunner = (inner: ExecutionRunnerPort, hostName: string | undefined): ExecutionRunnerPort =>
     composeShadowPullRunnerForHost({
       registryPath: shadowPullEnv.FLEET_SHADOW_PULL_RUNNERS,
@@ -867,9 +877,11 @@ export function composeExecution(input: ComposeExecutionInput) {
       inner,
       listRuns: () => laneRunRepo.list(),
       findWorkOrder: (workOrderId) => workOrderRepository.findWorkOrderById(workOrderId),
+      onNotRecorded: (code) => void shadowPullProblems.add(code),
     });
 
   const execution = {
+    shadowPullProblems,
     /** C4: the command executor of a named lane-runner host; the runner preflight's CLI check runs through it. */
     executorForHostName,
     freeSeatBar,

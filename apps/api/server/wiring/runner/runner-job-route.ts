@@ -1,5 +1,6 @@
 // Shared glue of the three /v1/runner-jobs route files: status, headers and fixed bodies. The route files
-// check their scope themselves; nothing here echoes any part of the request.
+// check their scope themselves, and first that the runtime is configured: the security middleware lets every
+// request through while it is not, so without that check a request would arrive unauthenticated; nothing here echoes any part of the request.
 import type { H3Event } from "h3";
 import { setResponseHeader, setResponseStatus } from "h3";
 
@@ -13,6 +14,7 @@ const FIXED_BODIES = {
   409: "Conflict",
   413: "Payload Too Large",
   429: "Too Many Requests",
+  501: "Not Implemented",
   503: "Service Unavailable",
 } as const;
 

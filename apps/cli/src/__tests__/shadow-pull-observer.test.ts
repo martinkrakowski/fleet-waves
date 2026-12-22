@@ -228,14 +228,22 @@ describe('ShadowPullObserver', () => {
     expect(await rows()).toEqual(['submitted attempt-1.s1', 'timeout attempt-1.s1 timeout cancel-unavailable']);
   });
 
-  it('status 404 or 401 writes lost, not timeout', async () => {
-    for (const reason of ['not-found', 'unauthorized'] as const) {
-      await submittedAgo(SHADOW_PULL_JOB_TIMEOUT_MS);
-      status.mockResolvedValueOnce({ ok: false, reason });
-      await observer().observe();
-      expect((await rows()).at(-1)).toMatch(new RegExp(`^lost .* status-${reason}$`));
-    }
+  it('status 404 writes lost, not timeout', async () => {
+    await submittedAgo(SHADOW_PULL_JOB_TIMEOUT_MS);
+    status.mockResolvedValueOnce({ ok: false, reason: 'not-found' });
+    await observer().observe();
+    expect((await rows()).at(-1)).toMatch(/^lost .* status-not-found$/);
     expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it('a refused read token is reported and leaves the job open for a later read', async () => {
+    await submittedAgo(1);
+    status.mockResolvedValueOnce({ ok: false, reason: 'unauthorized' });
+    await expect(observer().observe()).resolves.toEqual(['status-unauthorized']);
+    expect(await rows()).toEqual(['submitted attempt-1.s1']);
+    status.mockResolvedValueOnce({ ok: true, state: 'refused', outcome: 'refused', reason: 'shadow-mode-not-launched' });
+    await observer().observe();
+    expect((await rows()).at(-1)).toBe('refused attempt-1.s1 refused shadow-mode-not-launched');
   });
 
   it('an unreadable status leaves the job open until its time limit, which still ends it', async () => {

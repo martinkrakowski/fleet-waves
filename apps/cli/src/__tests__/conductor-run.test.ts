@@ -444,11 +444,13 @@ describe('conductor run live loop (K7-7)', () => {
   });
 
   describe('shadow pull observer', () => {
-    async function runTwoPasses(shadowObserver: ConductorCliOptions['shadowObserver']) {
+    async function runTwoPasses(shadowObserver: ConductorCliOptions['shadowObserver'], recordProblems?: ReadonlySet<string>) {
       const dir = tempStateDir();
       const fake = makeFakeDriver({ enabled: true, passes: [completedPass(), completedPass()] });
       const controller = new AbortController();
-      const result = await runConductor(runtimeOf(dir), ['run', '--live'], {
+      const runtime = runtimeOf(dir);
+      if (recordProblems !== undefined) Object.assign(runtime.execution, { shadowPullProblems: recordProblems });
+      const result = await runConductor(runtime, ['run', '--live'], {
         stateDir: dir,
         buildDriver: () => fake.driver,
         stopSignal: controller.signal,
@@ -476,6 +478,11 @@ describe('conductor run live loop (K7-7)', () => {
         '{"shadowPull":"ledger-malformed"}\n',
       ]);
       expect(plain.result.stderr.join('')).not.toContain('shadowPull');
+    });
+
+    it('reports a start that was not recorded once', async () => {
+      const { result } = await runTwoPasses({ observe: async () => [] }, new Set(['start-record-timeout']));
+      expect(result.stderr.filter((line) => line.includes('shadowPull'))).toEqual(['{"shadowPull":"start-record-timeout"}\n']);
     });
 
     it('observer failure never fails the pass', async () => {

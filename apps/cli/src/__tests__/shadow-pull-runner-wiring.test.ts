@@ -100,9 +100,20 @@ describe('shadow pull runner wiring', () => {
     await compose(slow(300)).startSession(REQUEST);
     expect(await entries()).toHaveLength(1);
     const before = performance.now();
-    await expect(compose(slow(10_000)).startSession(REQUEST)).resolves.toBe(started);
+    const codes: string[] = [];
+    await expect(compose({ ...slow(10_000), onNotRecorded: (code) => void codes.push(code) }).startSession(REQUEST)).resolves.toBe(started);
     expect(performance.now() - before).toBeLessThan(3_000);
+    expect(codes).toEqual(['start-record-timeout']);
     expect(await entries()).toHaveLength(1);
+  });
+
+  it('reads the run store once per start', async () => {
+    const listRuns = vi.fn(async () => [{ runId: 'run-1', workOrderId: 'wo-1', attemptIds: ['attempt-1'] }]);
+    const runner = compose({ listRuns });
+    await runner.startSession({ ...REQUEST });
+    await runner.startSession({ ...REQUEST });
+    expect(listRuns).toHaveBeenCalledTimes(2);
+    expect(await entries()).toHaveLength(2);
   });
 
   it('a failing or unknowing run store changes nothing for the real start', async () => {

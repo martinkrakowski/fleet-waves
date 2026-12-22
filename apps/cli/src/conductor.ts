@@ -1704,11 +1704,12 @@ function openShadowObserver(
 async function observeShadowPull(
   io: CliIo,
   observer: Pick<ShadowPullObserver, 'observe'> | null,
+  recordProblems: ReadonlySet<string>,
   seenCodes: Set<string>,
 ): Promise<void> {
   if (observer === null) return;
   try {
-    for (const code of await observer.observe()) {
+    for (const code of [...recordProblems, ...(await observer.observe())]) {
       if (seenCodes.has(code)) continue;
       seenCodes.add(code);
       io.stderr(`${JSON.stringify({ shadowPull: code })}\n`);
@@ -1928,7 +1929,7 @@ async function runCommand(
         pass: {
           runPass: async (request) => {
             passOutcomeRecorded = false;
-            await observeShadowPull(io, shadowObserver, seenShadowCodes);
+            await observeShadowPull(io, shadowObserver, runtime.execution?.shadowPullProblems ?? new Set(), seenShadowCodes);
             return await driver.pass.runPass(request);
           },
           releaseLeases: (request) => driver.pass.releaseLeases(request),

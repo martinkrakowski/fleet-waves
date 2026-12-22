@@ -184,8 +184,9 @@ export class ShadowPullObserver {
         return;
       }
       if (!status.ok) {
-        if (status.reason === 'not-found' || status.reason === 'unauthorized') {
-          await this.end(jobId, 'lost', 'lost', `status-${status.reason}`, pass);
+        // Only a job the API does not know is lost; a refused token says nothing about the job.
+        if (status.reason === 'not-found') {
+          await this.end(jobId, 'lost', 'lost', 'status-not-found', pass);
           return;
         }
         pass.errors.add(`status-${status.reason}`);
