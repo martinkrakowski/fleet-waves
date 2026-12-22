@@ -2056,11 +2056,12 @@ export function evaluateGlobalLaneRunGuards(
 
     // G3a: an unread intent without a result is reconciled first, in any state —
     // except under a halt, where a collect or gate reconcile would re-run its act
-    // body (an edit-only commit, a collect, a gate on the lane host; §3.7): the
+    // body (an edit-only commit, a collect, a gate on the lane host, an accept, which runs or reads
+    // the slow suites and can accept the head; §3.7): the
     // halt rules' decision (G4b/G6) applies instead. Prepare, dispatch, stop and
     // cancel reconciles stay as they are under halt (read-only or record-only).
     if (facts.pendingIntent !== null && facts.pendingIntent.reconciliation === 'unread') {
-      if (facts.halted && (facts.pendingIntent.step === 'collect' || facts.pendingIntent.step === 'gate' || facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue')) {
+      if (facts.halted && (facts.pendingIntent.step === 'collect' || facts.pendingIntent.step === 'gate' || facts.pendingIntent.step === 'accept' || facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue')) {
         if (facts.state === 'parked') {
           return wait('parked');
         }

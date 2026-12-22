@@ -91,6 +91,14 @@ describe('nextLaneRunActionUnderCreditHold', () => {
     expect(nextLaneRunActionUnderCreditHold(record(), over, NOW)).toEqual({ kind: 'reconcile', step: 'dispatch', key });
   });
 
+  it('an acceptance that waits for its suites is not finished under a hold or a halt, and is without one', () => {
+    const key = `${RUN_ID}/r0/accept/0@${HEAD}`;
+    const over = facts({ state: 'accepting', gate: 'passed', briefCheck: PASSED, codeReview: PASSED, pendingIntent: { step: 'accept', key, reconciliation: 'unread' } });
+    expect(nextLaneRunAction(record(), { ...over, halted: false }, NOW)).toEqual({ kind: 'reconcile', step: 'accept', key });
+    expect(nextLaneRunActionUnderCreditHold(record(), over, NOW)).toEqual(HALTED);
+    expect(nextLaneRunAction(record(), over, NOW)).toEqual(HALTED);
+  });
+
   it.each(['ready', 'seat-failed', 'fixing'] as const)('a started attempt found in %s is watched again', (state) => {
     const round = state === 'fixing' ? 1 : 0;
     const over = facts({ state, attempt: attempt({ round, phase: 'running', collection: null }) });
