@@ -27,6 +27,7 @@ import { createOrchestratorReaders, type OrchestratorReaders } from "./api/orche
 import { createProjectReaders, type ProjectReaders } from "./api/projects";
 import { createRunReaders, type RunReaders } from "./api/runs";
 import { createSeatReaders, type SeatReaders } from "./api/seats";
+import { createTodoReaders, type TodoReaders } from "./api/todo";
 import { createWorkOrderReaders, type WorkOrderReaders } from "./api/work-orders";
 
 export { NOT_IMPLEMENTED_STATUS } from "./api/transport";
@@ -54,7 +55,8 @@ export type FleetWebApiClient = WorkOrderReaders &
   ProjectReaders &
   RunReaders &
   OrchestratorReaders &
-  SeatReaders;
+  SeatReaders &
+  TodoReaders;
 
 export function readWebClientApiToken(tokenFile?: string): string | null {
   if (typeof window !== "undefined") {
@@ -119,5 +121,6 @@ export function createFleetWebApiClient(
     ...createRunReaders(read),
     ...createOrchestratorReaders(read),
     ...createSeatReaders(read),
+    ...createTodoReaders(read),
   };
 }
