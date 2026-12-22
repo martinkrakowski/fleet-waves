@@ -1576,6 +1576,13 @@ async function reviewIntentWithinDeadline(ctx: AdvanceStepContext, key: string, 
   return Date.parse(nowIso) - Date.parse(intent?.recordedAtIso ?? '') < REVIEW_JOB_DEADLINE_MAX_SECONDS * 1000;
 }
 
+/**
+ * The outcome of a job that ended without recording one: it died, or its deadline passed while nobody read it.
+ * A driver stop ends every running job this way and says nothing about the reviewer, so it is an unreachable
+ * reviewer: the one retry stays unspent, and the backoff and the busy window bound the repeats.
+ */
+const UNRECORDED_JOB_EXIT: ReviewJobExit = { kind: 'no-receipt', reason: 'review-unavailable', detail: 'transport' };
+
 async function readDetachedReview(
   ctx: AdvanceStepContext,
   jobs: ReviewJobPort,
@@ -1611,8 +1618,8 @@ async function readDetachedReview(
   if (last.outcome === 'unavailable') {
     return undecided(last);
   }
-  return last.outcome === 'not-found' && status.state === 'finished'
-    ? { kind: 'exit', exit: status.exit }
+  return last.outcome === 'not-found'
+    ? { kind: 'exit', exit: status.state === 'finished' ? status.exit : UNRECORDED_JOB_EXIT }
     : { kind: 'receipt', found: last };
 }
 

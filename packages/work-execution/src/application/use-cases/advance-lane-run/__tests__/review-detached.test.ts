@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import type { AttemptRecord } from '../../../../domain/execution-records.js';
 import { LaneRun } from '../../../../domain/entities/LaneRun.js';
 import { buildLaneRunStepKey, laneRunStopForceKey, laneRunStopKey } from '../../../../domain/lane-run-keys.js';
+import { LANE_RUN_REVIEW_GENERATION_KEY_BUDGET } from '../../../../domain/lane-run-review-facts.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../../domain/value-objects/LaneRunState.vo.js';
 import { AttemptRepositoryAdapter } from '../../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
@@ -566,23 +567,54 @@ describe('detached reviews', () => {
     });
   });
 
-  it('falls through to no-receipt when the job died, was lost or timed out without a receipt', async () => {
-    const ends: readonly ReviewJobStatusResult[] = [{ state: 'died', ...TIMES }, { state: 'timeout', ...TIMES }, { state: 'lost' }];
-    for (const status of ends) {
+  it('falls through to no-receipt when the job was lost without a receipt', async () => {
+    const harness = await startedHarness();
+    harness.fakes.status = async () => ({ state: 'lost' });
+    expect(await harness.advance()).toEqual({
+      outcome: 'acted',
+      step: 'brief-check',
+      key: keyOf('brief-check'),
+      result: 'completed',
+      reasonCode: 'review-no-receipt',
+    });
+    // The next pass opens the retry key with a new request, as for an inline review.
+    expect(await harness.advance(at(120))).toEqual(PENDING);
+    expect(harness.started).toHaveLength(2);
+    expect(harness.started[1]!.requestId).not.toBe(harness.started[0]!.requestId);
+  });
+
+  describe('a job that ended without recording an outcome, as when the driver was stopped', () => {
+    // A job killed by a stop reads `died`, or `timeout` when it is read only after its deadline.
+    const states = ['died', 'timeout'] as const;
+
+    it.each(states)('closes a %s job as an unreachable reviewer and leaves the one retry unspent', async (state) => {
       const harness = await startedHarness();
-      harness.fakes.status = async () => status;
-      expect(await harness.advance()).toEqual({
-        outcome: 'acted',
-        step: 'brief-check',
-        key: keyOf('brief-check'),
-        result: 'completed',
-        reasonCode: 'review-no-receipt',
-      });
-      // The next pass opens the retry key with a new request, as for an inline review.
-      expect(await harness.advance(at(120))).toEqual(PENDING);
-      expect(harness.started).toHaveLength(2);
-      expect(harness.started[1]!.requestId).not.toBe(harness.started[0]!.requestId);
-    }
+      harness.fakes.status = async () => ({ state, ...TIMES });
+      expect(await harness.advance()).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+      expect(await resultOf(harness, keyOf('brief-check'))).toEqual({ outcome: 'completed', reasonCode: 'seat-busy', detail: 'transport' });
+      expect((await harness.record()).reviewTransportRetry).toMatchObject({ step: 'brief-check', count: 1, firstBusyAtIso: LATER });
+
+      // The review is asked for again, and its own missing receipt still gets the retry.
+      const none: ReviewJobExit = { kind: 'no-receipt', reason: 'review-unavailable', detail: null };
+      harness.fakes.status = finished(none);
+      expect(await harness.advance(at(300))).toEqual(PENDING);
+      expect(await harness.advance(at(360))).toMatchObject({ reasonCode: 'review-no-receipt' });
+      expect(await harness.advance(at(420))).toEqual(PENDING);
+      expect(new Set(harness.started.map((job) => job.requestId)).size).toBe(3);
+      expect((await harness.record()).parked).toBeNull();
+    });
+
+    it.each(states)('parks the run once %s jobs have filled the unavailable window', async (state) => {
+      const harness = await startedHarness();
+      harness.fakes.status = async () => ({ state, ...TIMES });
+      let answer = await harness.advance();
+      let passes = 0;
+      for (; answer.outcome !== 'parked' && passes < 200; passes += 1) {
+        answer = await harness.advance(at(120 + passes * 60));
+      }
+      expect(answer).toMatchObject({ outcome: 'parked', reason: 'review-seat-unavailable' });
+      expect(harness.started.length).toBeLessThanOrEqual(LANE_RUN_REVIEW_GENERATION_KEY_BUDGET);
+    });
   });
 
   it('waits review-pending on an unknown status or unreadable receipt until the intent is older than the deadline', async () => {
