@@ -1,9 +1,12 @@
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'vitest';
 
 import { GATE_FLAKE_QUARANTINE_FILES } from '../../../domain/gate-flake-quarantine.js';
-import { CiSuiteResultsAdapter } from '../CiSuiteResultsAdapter.adapter.js';
+import { CI_NOT_DOCUMENTS, CI_SUITE_JOBS, CiSuiteResultsAdapter } from '../CiSuiteResultsAdapter.adapter.js';
 
 const HEAD = 'a'.repeat(40);
+const BASE = 'c'.repeat(40);
 const TEST = ['yarn', 'test'];
 const BIN = ['yarn', 'test:bin'];
 const E2E = ['yarn', 'test:e2e'];
@@ -20,6 +23,7 @@ const run = (over: Json = {}): Json => ({
   path: '.github/workflows/gate.yml',
   head_repository: { full_name: 'o/r' },
   status: 'completed',
+  pull_requests: [{ number: 5, head: { sha: HEAD }, base: { sha: BASE } }],
   ...over,
 });
 const job = (id: number, name: string, conclusion: string | null = 'success', head_sha = HEAD): Json => ({ id, name, conclusion, head_sha });
@@ -32,7 +36,19 @@ const cliLog = (...lines: string[]): string =>
     .map((line) => STAMP + line)
     .join('\n');
 
-function forge(over: { runs?: unknown; jobs?: unknown; logs?: Record<number, string>; post?: number; rerunSeen?: Json } = {}) {
+/** A green gate whose suites CI left out, as GitHub lists them: a skipped matrix is one job with its raw name. */
+const SKIPPED = [
+  job(1, 'changes'),
+  job(2, 'build-test', 'skipped'),
+  job(3, 'tests (${{ matrix.group }})', 'skipped'),
+  job(4, 'shell (${{ matrix.shard }}/4)', 'skipped'),
+  job(5, 'e2e', 'skipped'),
+  job(6, 'sync'),
+  job(9, 'gate'),
+];
+const file = (filename: string, previous_filename?: string): Json => ({ filename, ...(previous_filename === undefined ? {} : { previous_filename }) });
+
+function forge(over: { files?: unknown; runs?: unknown; jobs?: unknown; logs?: Record<number, string>; post?: number; rerunSeen?: Json } = {}) {
   const calls: string[][] = [];
   let posted = false;
   const adapter = new CiSuiteResultsAdapter({
@@ -55,6 +71,9 @@ function forge(over: { runs?: unknown; jobs?: unknown; logs?: Record<number, str
         const jobs = over.jobs ?? GREEN;
         return answer(JSON.stringify(Array.isArray(jobs) ? { total_count: jobs.length, jobs } : jobs));
       }
+      if (path === `repos/o/r/compare/${BASE}...${HEAD}`) {
+        return over.files === undefined ? answer('', 1) : answer(JSON.stringify({ files: over.files }));
+      }
       const log = over.logs?.[Number(/jobs\/(\d+)\/logs$/.exec(path)?.[1])];
       return log === undefined ? answer('', 1) : answer(log);
     },
@@ -69,6 +88,51 @@ describe('CiSuiteResultsAdapter', () => {
   it('passes every suite on a successful gate at the exact head', async () => {
     const answer = await read(forge());
     expect(answer).toMatchObject({ outcome: 'evaluated', results: [{ verdict: 'pass' }, { verdict: 'pass' }, { verdict: 'pass' }] });
+  });
+
+  it('says the suites do not apply, never that they passed, when CI skipped them for a documents-only change', async () => {
+    const answer = await read(forge({ jobs: SKIPPED, files: [file('docs/a.md'), file('README.md', 'READ.md')] }));
+    const result = { verdict: 'not-applicable', detail: 'suites not applicable, documents only: skipped in CI run 7' };
+    expect(answer).toEqual({ outcome: 'evaluated', results: [result, result, result] });
+  });
+
+  it.each<[string, Json[]]>([
+    ['a source file', [file('docs/a.md'), file('packages/x/src/a.ts')]],
+    ['a source file renamed to a document', [file('docs/a.md', 'packages/x/src/a.ts')]],
+    ['a file whose name only contains .md', [file('docs/a.md.ts')]],
+    ...CI_NOT_DOCUMENTS.map((path) => ['the file ' + path, [file(path)]] as [string, Json[]]),
+  ])('refuses skipped suites on a change with %s', async (_name, files) => {
+    expect(await read(forge({ jobs: SKIPPED, files }))).toMatchObject({ outcome: 'unavailable', reason: expect.stringContaining('not documents only') });
+  });
+
+  it.each([
+    ['cannot be read', undefined, undefined],
+    ['are none', [], undefined],
+    ['may be cut off', Array.from({ length: 300 }, (_, n) => file(`docs/${n}.md`)), undefined],
+    ['hold an unreadable entry', [file('docs/a.md'), {}], undefined],
+    ['belong to no known pull request', [file('docs/a.md')], []],
+    ['belong to a pull request at another head', [file('docs/a.md')], [{ head: { sha: BASE }, base: { sha: BASE } }]],
+    ['belong to one of two pull requests', [file('docs/a.md')], [1, 2].map(() => ({ head: { sha: HEAD }, base: { sha: BASE } }))],
+  ])('decides nothing on skipped suites while the changed files %s', async (_name, files, pulls) => {
+    const runs = pulls === undefined ? undefined : [run({ pull_requests: pulls })];
+    expect(await read(forge({ jobs: SKIPPED, files, runs }))).toMatchObject({ outcome: 'pending' });
+  });
+
+  it.each([
+    ['one suite job skipped', GREEN.map((entry) => (entry.name === 'e2e' ? job(5, 'e2e', 'skipped') : entry))],
+    ['one suite job run and the rest skipped', SKIPPED.map((entry) => (entry.name === 'e2e' ? job(5, 'e2e') : entry))],
+    ['no job of one suite', GREEN.filter((entry) => entry.name !== 'e2e')],
+    ['no suite job at all', [job(1, 'changes'), job(9, 'gate')]],
+  ])('refuses a green gate with %s, also for documents', async (_name, jobs) => {
+    expect(await read(forge({ jobs, files: [file('docs/a.md')] }))).toMatchObject({ outcome: 'unavailable' });
+  });
+
+  it('knows the suite jobs and the exceptions the workflow itself uses', () => {
+    const workflow = readFileSync(new URL('../../../../../../.github/workflows/gate.yml', import.meta.url), 'utf8');
+    const skippable = workflow.split(/^(?= {2}[a-z][a-z0-9-]*:$)/m).filter((part) => /^ {4}if: .*docs_only != 'true'/m.test(part));
+    expect(skippable.map((part) => part.trim().split(':')[0])).toEqual([...CI_SUITE_JOBS]);
+    const exceptions = /grep -q -x -E '([^']+)'/.exec(workflow)?.[1]?.replaceAll('\\.', '.').split('|');
+    expect(exceptions).toEqual([...CI_NOT_DOCUMENTS]);
   });
 
   it.each([
