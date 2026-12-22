@@ -666,6 +666,15 @@ describe('park escalation (CE1)', () => {
     expect(check(2)).toMatchObject({ ok: true, mode: 'commit-pending' });
     expect(check(1)).toEqual({ ok: false, reason: 'round-limit-reached' });
     expect(check(1, { escalationSeat: 'seat-b', reviewerModel: 'model-a' })).toEqual({ ok: false, reason: 'round-limit-reached' });
+    const rec = record({ parked: PARKED_FIX_NO_PROGRESS, parkCount: 1 });
+    let getterRuns = 0;
+    const accessor = Object.defineProperty({ ...rec }, 'fixRoundLimit', { enumerable: true, get: () => { getterRuns += 1; return 1; } });
+    for (const malformed of [accessor, ...[0, 3, '1', null, undefined].map((fixRoundLimit) => ({ ...rec, fixRoundLimit }))]) {
+      expect(checkParkEscalation({
+        record: malformed as never, state: 'parked', stopMode: null, expectedRevision: rec.revision, history: [], dirtyWorktree: DIRTY,
+      })).toEqual({ ok: false, reason: 'malformed-input' });
+    }
+    expect(getterRuns).toBe(0);
   });
 
   it('checkParkEscalation forwards and validates the three new keys', () => {

@@ -795,7 +795,11 @@ export function checkParkEscalation(input: {
       }
     }
     // A run started with a lower fix-round limit ends at that limit and never escalates to the seat.
-    const limit = parseLaneRunFixRoundLimit(own(record, 'fixRoundLimit')) ?? LANE_RUN_MAX_ROUND;
+    // A present limit that is not one of the two values is malformed, as `LaneRun.create` has it.
+    const limit = Object.hasOwn(record, 'fixRoundLimit') ? parseLaneRunFixRoundLimit(own(record, 'fixRoundLimit')) : LANE_RUN_MAX_ROUND;
+    if (limit === undefined) {
+      return { ok: false, reason: 'malformed-input' };
+    }
     const dirtyWorktreeEscalates = parkedReason === 'fix-no-progress' && (round as number) < limit;
     if (seatConfigured && !dirtyWorktreeEscalates && limit >= LANE_RUN_MAX_ROUND) {
       const seatDecision = decideSeatEscalation(
