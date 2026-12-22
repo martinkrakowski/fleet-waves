@@ -1573,6 +1573,17 @@ async function readDetachedReview(
     : { kind: 'receipt', found: last };
 }
 
+/**
+ * Whether the review of this key was started beside the gate: its intent was journalled while the run was
+ * `gating`. The run may have left that state since, so the current one does not tell.
+ */
+async function reviewStartedBesideGate(ctx: AdvanceStepContext, runId: string, key: string): Promise<boolean> {
+  const entries = await ctx.deps.runJournal.listForRun(runId);
+  const intentAt = entries.findIndex((entry) => entry.kind === 'intent' && entry.key === key);
+  const startedIn = entries.slice(0, intentAt).filter((entry) => entry.kind === 'conduct').at(-1);
+  return startedIn?.state === 'gating';
+}
+
 /** Closes the key of a finished job without a receipt, as `performReview` closes the same outcome inline. */
 async function finishDetachedReviewExit(
   ctx: AdvanceStepContext,
@@ -1593,8 +1604,8 @@ async function finishDetachedReviewExit(
     retry: review.retry,
   };
   if (exit.kind === 'no-receipt' && isLaneRunReviewUnreachableDetail(exit.detail)) {
-    // A review started beside the gate never parks the run itself: the state's own pass does.
-    const besideGate = gathered.facts.state === 'gating';
+    // A review started beside the gate never parks the run itself: the state's own review does.
+    const besideGate = await reviewStartedBesideGate(ctx, record.runId, review.key);
     return finishUnreachableReview(ctx, record, gathered, decision, request, head, exit.detail, besideGate);
   }
   if (record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null) {

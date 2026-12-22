@@ -274,6 +274,7 @@ async function harnessOf(options: HarnessOptions = {}) {
     },
     intent: async (key: string, requestId: string, recordedAtIso = NOW) =>
       journal(laneRunIntentEntry(newUlid(), RUN_ID, key, requestId, recordedAtIso)),
+    enter: async (state: LaneRunStateValue) => journal(laneRunConductEntry(newUlid(), RUN_ID, state, NOW)),
     requestStop: async (mode: 'force' | 'graceful') => {
       const built = mode === 'force' ? laneRunStopForceKey(RUN_ID, 'cli') : laneRunStopKey(RUN_ID, 'cli');
       if (!built.ok) {
@@ -526,9 +527,18 @@ describe('detached reviews', () => {
     it('parks a second base mismatch from its own state, and never from beside the gate', async () => {
       const exit: ReviewJobExit = { kind: 'no-receipt', reason: 'review-unavailable', detail: 'review-base-mismatch' };
       const retry = { step: 'brief-check', head12: HEAD_A.slice(0, 12), count: 1, nextRetryAtIso: NOW, firstBusyAtIso: NOW };
-      for (const [state, outcome] of [['brief-check', 'parked'], ['gating', 'waiting']] as const) {
-        const harness = await harnessOf({ detached: true, state });
+      const cases = [
+        { startedIn: 'brief-check', endedIn: 'brief-check', outcome: 'parked' },
+        { startedIn: 'gating', endedIn: 'gating', outcome: 'waiting' },
+        // The gate ended first: the review keeps its origin.
+        { startedIn: 'gating', endedIn: 'brief-check', outcome: 'waiting' },
+      ] as const;
+      for (const { startedIn, endedIn, outcome } of cases) {
+        const harness = await harnessOf({ detached: true, state: startedIn });
         await harness.intent(keyOf('brief-check'), 'review-1');
+        if (endedIn !== startedIn) {
+          await harness.enter(endedIn);
+        }
         await harness.saveRecord({ reviewTransportRetry: retry });
         harness.fakes.status = finished(exit);
         expect(await harness.advance()).toMatchObject({ outcome });
