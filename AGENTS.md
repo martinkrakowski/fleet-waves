@@ -153,6 +153,13 @@ runner environment allowlist to smuggle a setting through.
   (a fixed 404); setting it mounts the lease pull and frames routes. An unreadable or malformed
   file stops the API from starting. Never passed to a runner.
 
+- `FLEET_RUNNER_CLIENT_DIGEST_FILE` — API process only. Absolute path to the digests of the lasting runner client
+  tokens, one `<token name> <operate|read> <sha256 hex>` per line, at most two lines per name, under the file rules of
+  `FLEET_RUNNER_DIGEST_FILE`. An `operate` token reaches only the runner job submit and cancel routes, a `read` token
+  only the job status and `GET /v1/runners`. Read on every use. Absent means no such token exists; an unreadable or
+  malformed file, or one that lists the API's own token, stops the API from starting. Never passed to a runner.
+  Owner OK 2026-12-22.
+
 - `AGY_BIN` — set in the lane host's own environment (never added to the runner
   environment allow-list) to override the agy binary used by `bin/agy-run`, the agy
   sibling of `bin/ocm-run`. agy lanes dispatch only through that script: the prompt is

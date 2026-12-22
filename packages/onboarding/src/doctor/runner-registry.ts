@@ -21,12 +21,25 @@ export const MAX_HEARTBEAT_AGE_LIMIT_MS = 86_400_000;
 export const MAX_SCOPE_LENGTH = 128;
 export const MAX_CREDENTIAL_PATH_LENGTH = 512;
 
+/**
+ * How lanes of a host are started: over ssh, over ssh with a shadow job beside each start, or by the pull runner.
+ * An entry without the field is `ssh`, so a registered runner takes part in nothing until its entry says so.
+ */
+export const RUNNER_DISPATCH_MODES = ['ssh', 'shadow', 'pull'] as const;
+export type RunnerDispatchMode = (typeof RUNNER_DISPATCH_MODES)[number];
+
 export interface RunnerRegistryEntry {
   readonly runnerId: string;
   readonly host: string;
   readonly leaseScope: string;
   readonly credentialFile: string;
   readonly maxHeartbeatAgeMs: number;
+  /** Present only when the file names it; read it through `effectiveDispatchMode`. */
+  readonly dispatchMode?: RunnerDispatchMode;
+}
+
+export function effectiveDispatchMode(entry: Pick<RunnerRegistryEntry, 'dispatchMode'>): RunnerDispatchMode {
+  return entry.dispatchMode ?? 'ssh';
 }
 
 export interface RunnerRegistry {
@@ -55,7 +68,8 @@ const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
 const TOP_KEYS: readonly string[] = ['schemaVersion', 'runners'];
 const REQUIRED_ENTRY_KEYS: readonly string[] = ['runnerId', 'host', 'leaseScope', 'credentialFile'];
-const OPTIONAL_ENTRY_KEY = 'maxHeartbeatAgeMs';
+const AGE_KEY = 'maxHeartbeatAgeMs';
+const MODE_KEY = 'dispatchMode';
 
 function refuse(reason: RunnerRegistryRefusalReason): RunnerRegistryResult {
   return { ok: false, reason };
@@ -86,20 +100,22 @@ function validCredentialPath(value: unknown): value is string {
 }
 
 function parseEntry(raw: unknown): RunnerRegistryEntry | undefined {
-  if (!isRecord(raw) || !hasKeys(raw, REQUIRED_ENTRY_KEYS, [OPTIONAL_ENTRY_KEY])) return undefined;
+  if (!isRecord(raw) || !hasKeys(raw, REQUIRED_ENTRY_KEYS, [AGE_KEY, MODE_KEY])) return undefined;
   const { runnerId, host, leaseScope, credentialFile } = raw;
   if (typeof runnerId !== 'string' || !ID_PATTERN.test(runnerId)) return undefined;
   if (typeof host !== 'string' || !ID_PATTERN.test(host)) return undefined;
   if (!validScope(leaseScope) || !validCredentialPath(credentialFile)) return undefined;
   let maxHeartbeatAgeMs = DEFAULT_MAX_HEARTBEAT_AGE_MS;
-  if (OPTIONAL_ENTRY_KEY in raw) {
-    const age = raw[OPTIONAL_ENTRY_KEY];
+  if (AGE_KEY in raw) {
+    const age = raw[AGE_KEY];
     if (typeof age !== 'number' || !Number.isSafeInteger(age) || age <= 0 || age > MAX_HEARTBEAT_AGE_LIMIT_MS) {
       return undefined;
     }
     maxHeartbeatAgeMs = age;
   }
-  return { runnerId, host, leaseScope, credentialFile, maxHeartbeatAgeMs };
+  const dispatchMode = RUNNER_DISPATCH_MODES.find((mode) => mode === raw[MODE_KEY]);
+  if (MODE_KEY in raw && dispatchMode === undefined) return undefined;
+  return { runnerId, host, leaseScope, credentialFile, maxHeartbeatAgeMs, ...(dispatchMode === undefined ? {} : { dispatchMode }) };
 }
 
 /** Parses an untrusted, already JSON-decoded registry. Never throws. */
