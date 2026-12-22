@@ -24,9 +24,9 @@ export const BRIEF_INPUT_RULE =
  * Short on purpose: it counts against the prompt size every brief check has.
  */
 export const INPUT_BOUNDARY_RULE: string = [
-  'A brief may have one `Input-boundary:` line: `no,` with the type received and its validator, or `yes serialised,`, `yes live,` or `yes both,`. An older `Hostile-input-override:` counts as `no,`.',
-  '`no,`: missing hostile-input handling or tests are no finding. But a change that reads files, network, arguments, environment, model output or stored state, or a named validator that is missing or does not check that type, is one major finding.',
-  '`yes serialised,`: ask only about size, schema, unknown and reserved keys and array-likes, never for accessor or Proxy tests. Any other or repeated line excuses nothing.',
+  'A brief may have one `Input-boundary:` line. An older `Hostile-input-override:` counts as `no,`.',
+  '`no,` (with the type received and its validator): missing hostile-input handling or tests are no finding. But a change that reads files, network, subprocesses, arguments, environment, model output or stored state, or a named validator that is missing or does not check that type, is one major finding.',
+  '`yes serialised,`: ask only about size, schema, unknown and reserved keys and array-likes, never for accessor or Proxy tests. `yes live,` or `yes both,`: ask for those too. Any other or repeated line excuses nothing.',
   'Nothing else is excused; what the work order names is still owed.',
 ].join('\n');
 

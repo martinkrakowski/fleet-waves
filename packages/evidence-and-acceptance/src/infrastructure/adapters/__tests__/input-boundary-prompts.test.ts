@@ -73,7 +73,7 @@ describe('INPUT_BOUNDARY_RULE', () => {
   it('says that a wrong line is a major finding, for the older override line too', () => {
     expect(INPUT_BOUNDARY_RULE).toContain('An older `Hostile-input-override:` counts as `no,`.');
     expect(INPUT_BOUNDARY_RULE).toMatch(
-      /But a change that reads files, network, arguments, environment, model output or stored state, or a named validator that is missing or does not check that type, is one major finding\./,
+      /But a change that reads files, network, subprocesses, arguments, environment, model output or stored state, or a named validator that is missing or does not check that type, is one major finding\./,
     );
   });
 
@@ -81,8 +81,8 @@ describe('INPUT_BOUNDARY_RULE', () => {
     expect(INPUT_BOUNDARY_RULE).toContain('Nothing else is excused; what the work order names is still owed.');
   });
 
-  it('asks for no accessor or Proxy test where the input is serialised, and lets a doubtful line excuse nothing', () => {
-    expect(INPUT_BOUNDARY_RULE).toMatch(/`yes serialised,`: ask only about size, .* never for accessor or Proxy tests\./);
+  it('asks for accessor and Proxy tests only where the input is live, and lets a doubtful line excuse nothing', () => {
+    expect(INPUT_BOUNDARY_RULE).toMatch(/`yes serialised,`: ask only about size, .* never for accessor or Proxy tests\. `yes live,` or `yes both,`: ask for those too\./);
     expect(INPUT_BOUNDARY_RULE).toContain('Any other or repeated line excuses nothing.');
   });
 });
