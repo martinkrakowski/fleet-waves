@@ -9,15 +9,6 @@ export function briefHeaderLines(proseMarkdown: string): readonly string[] {
   return heading === -1 ? lines : lines.slice(0, heading);
 }
 
-/**
- * The header lines that mean to set `<first>-<second>:`, also when decorated (a list dash, bold, a quote) or written
- * with a space or underscore: the caller refuses what it cannot read, so such a line is never silently ignored.
- */
-export function briefDirectiveLines(proseMarkdown: string, first: string, second: string): readonly string[] {
-  const directive = new RegExp(`^[\\s>*_\`-]*${first}[-_ ]${second}[*_\`]*\\s*:`, 'iu');
-  return briefHeaderLines(proseMarkdown).filter((line) => directive.test(line));
-}
-
 export const BRIEF_FIX_ROUNDS_INVALID = "the brief header must hold at most one line 'Fix-rounds: 1' or 'Fix-rounds: 2'";
 
 /**
@@ -27,7 +18,7 @@ export const BRIEF_FIX_ROUNDS_INVALID = "the brief header must hold at most one 
 export function readBriefFixRounds(
   proseMarkdown: string,
 ): { readonly ok: true; readonly limit: LaneRunFixRoundLimit | undefined } | { readonly ok: false; readonly reason: string } {
-  const lines = briefDirectiveLines(proseMarkdown, 'fix', 'rounds');
+  const lines = briefHeaderLines(proseMarkdown).filter((line) => /^\s*fix-rounds\s*:/iu.test(line));
   if (lines.length === 0) {
     return { ok: true, limit: undefined };
   }
