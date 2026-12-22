@@ -15,6 +15,7 @@ import type {
   ReviewReceiptRecord,
   ReviewKind,
   ReviewTransport,
+  ReviewDiagnostics,
   ReviewUnknownReason,
 } from '../evidence-records.js';
 import {
@@ -28,6 +29,7 @@ import {
   attemptIdForBrief,
   isValidBriefPackageDigest,
   isValidBriefProjectId,
+  readReviewDiagnostics,
   receiptSubjectOf,
 } from '../evidence-records.js';
 import type { EvidenceResultValue } from '../value-objects/EvidenceResult.vo.js';
@@ -39,7 +41,7 @@ export const REVIEW_RECEIPT_FIELDS: ReadonlySet<string> = new Set([
   'id', 'assessmentId', 'projectId', 'attemptId', 'candidateHeadSha', 'reviewerModel', 'implementerModel',
   'readOnlyVerified', 'result', 'findings', 'evidenceRef', 'policyRevision', 'completedAtIso', 'kind',
   'requestId', 'subject', 'unknownReason', 'unreadableLength', 'unreadableSha256', 'transport', 'fallbackFrom',
-  'fallbackCode',
+  'fallbackCode', 'diagnostics',
 ]);
 
 /** A copy of a stored receipt without any key outside the allowlist (read-time cleaning of old or planted keys). */
@@ -73,6 +75,8 @@ export interface ReviewReceiptProps {
   readonly unreadableLength?: number;
   /** CB35: sha256 (64 hex) of the unreadable answer text; metadata only, set on an unknown receipt. */
   readonly unreadableSha256?: string;
+  /** REVCAPTURE-1: bounded facts on why an answer was unusable; set only on an unknown receipt. */
+  readonly diagnostics?: ReviewDiagnostics;
   /** The transport that produced the review; absent on receipts recorded before APIRV1a. */
   readonly transport?: ReviewTransport;
   /** Set only on a fell-back receipt: the transport it fell back from. */
@@ -370,6 +374,11 @@ export class ReviewReceipt {
       ) {
         return { success: false, error: new Error('ReviewReceipt has an invalid unreadable digest') };
       }
+      // REVCAPTURE-1: the diagnostics are re-read strictly and stored as that copy, only on an unknown receipt.
+      const diagnostics = props.diagnostics === undefined ? undefined : readReviewDiagnostics(props.diagnostics);
+      if (props.diagnostics !== undefined && (diagnostics === null || props.result !== 'unknown')) {
+        return { success: false, error: new Error('ReviewReceipt has invalid diagnostics') };
+      }
       const optionalFieldsError = checkOptionalFields(props, transport, fallbackFrom, fallbackCode);
       if (optionalFieldsError !== null) {
         return { success: false, error: new Error(optionalFieldsError) };
@@ -380,6 +389,7 @@ export class ReviewReceipt {
       const storedProps: ReviewReceiptProps = {
         ...rest,
         ...(unknownReason === undefined ? {} : { unknownReason }),
+        ...(diagnostics === undefined || diagnostics === null ? {} : { diagnostics }),
         ...(transport === undefined ? {} : { transport }),
         ...(fallbackFrom === undefined ? {} : { fallbackFrom }),
         ...(fallbackCode === undefined ? {} : { fallbackCode }),
