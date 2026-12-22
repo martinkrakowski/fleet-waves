@@ -513,6 +513,15 @@ function assessChangedRange(
     return;
   }
   if (found.includes(range.fromLine)) {
+    const lineCount = file.lineCountAtTip;
+    if (lineCount === null) {
+      assessment.fileUnread.add(file.path);
+      return;
+    }
+    if (range.toLine > lineCount) {
+      addReason(assessment, 'range-invalid', file.path);
+      return;
+    }
     addChangedElsewhere(assessment, file.path);
     return;
   }

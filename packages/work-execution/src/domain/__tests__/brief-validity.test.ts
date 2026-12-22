@@ -161,6 +161,24 @@ describe('evaluateBriefValidity', () => {
     expect(result).toEqual({ outcome: 'valid', refreshed: [], changedElsewhere: [PATH] });
   });
 
+  it('rejects an out-of-bounds changed range whose text remains at fromLine', () => {
+    const result = evaluate(
+      input({
+        files: [
+          file({
+            changed: true,
+            lineCountAtTip: 5,
+            ranges: [range({ fromLine: 10, toLine: 20, foundAtLines: [10] })],
+          }),
+        ],
+      }),
+    );
+    expect(result).toEqual({
+      outcome: 'invalid',
+      reasons: [{ reason: 'range-invalid', subject: PATH }],
+    });
+  });
+
   it('refreshes a range whose text moved to exactly one other place', () => {
     const result = evaluate(
       input({
@@ -448,7 +466,17 @@ describe('evaluateBriefValidity', () => {
         }),
       ),
     ).toEqual({ outcome: 'unknown', unreadable: [`file:${PATH}`] });
-    // Not compared: a range whose text is still at fromLine, or a refresh.
+    // A range whose text remains at fromLine still has to fit the tip.
+    expect(
+      evaluate(
+        input({
+          files: [
+            file({ changed: true, lineCountAtTip: null, ranges: [range({ foundAtLines: [10] })] }),
+          ],
+        }),
+      ),
+    ).toEqual({ outcome: 'unknown', unreadable: [`file:${PATH}`] });
+    // A refresh does not compare with the tip count when it was not read.
     expect(
       evaluate(
         input({
@@ -456,7 +484,7 @@ describe('evaluateBriefValidity', () => {
             file({
               changed: true,
               lineCountAtTip: null,
-              ranges: [range({ foundAtLines: [10] }), range({ fromLine: 10, toLine: 12, foundAtLines: [30] })],
+              ranges: [range({ fromLine: 10, toLine: 12, foundAtLines: [30] })],
             }),
           ],
         }),
@@ -464,7 +492,7 @@ describe('evaluateBriefValidity', () => {
     ).toEqual({
       outcome: 'valid',
       refreshed: [{ path: PATH, fromLine: 10, toLine: 12, newFromLine: 30, newToLine: 32 }],
-      changedElsewhere: [PATH],
+      changedElsewhere: [],
     });
   });
 
