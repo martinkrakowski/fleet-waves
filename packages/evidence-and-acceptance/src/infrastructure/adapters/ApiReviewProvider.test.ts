@@ -4,9 +4,10 @@
  * ApiReviewTransport.adapter.ts must be re-checked before the upgrade lands.
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { APICallError, RetryError, generateObject, jsonSchema } from 'ai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { createSdkApiReviewGenerate } from './ApiReviewProvider.js';
 import { findStatusCode } from './ApiReviewTransport.adapter.js';
 
 type OwnKind = 'absent' | 'accessor' | 'data';
@@ -154,6 +155,22 @@ describe('end-to-end retry path surfaces a 429 through findStatusCode', () => {
     expect(status).toBe(429);
     // Called more than once proves the retry path ran (default would be 3 total for maxRetries=2)
     expect(fetchCallCount).toBeGreaterThan(1);
+  });
+});
+
+describe('a reply that holds no object (REVCAPTURE-1)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(['', 'I could not decide.'])('reports the length of the reply %j and never its text', async (content) => {
+    vi.stubGlobal('fetch', async () => Response.json({
+      id: 'c1', object: 'chat.completion', created: 1, model: 'test-model',
+      choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+    }));
+    const generate = createSdkApiReviewGenerate({
+      baseURL: 'http://127.0.0.1:4176', model: 'test-model', schemaEnforcement: 'native-json-schema', maxRetries: 0,
+    });
+    const answer = await generate({ system: 's', prompt: 'p', abortSignal: AbortSignal.timeout(5_000) });
+    expect(answer).toEqual({ object: undefined, noObject: true, noObjectChars: content.length });
   });
 });
 

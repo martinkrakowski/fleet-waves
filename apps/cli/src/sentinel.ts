@@ -16,8 +16,7 @@
  * operator's list of scheduled jobs (INV23). A probe without its configuration is `unknown`, never `ok`.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
-import { mkdir, open } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
@@ -41,6 +40,7 @@ import {
   LANE_RUN_TERMINAL_STATES,
   WorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
+  type LaneRunJournalEntryRecord,
   LaneRunRepositoryAdapter,
   LocalExecutor,
   LunaDoctorDiagnosisAdapter,
@@ -221,8 +221,8 @@ export function gateSlotSettings(
 }
 
 const BACKLOG_MAX_RECORDS = 4096;
+/** Per run, never for the whole journal. */
 const BACKLOG_MAX_JOURNAL_ENTRIES = 100_000;
-const BACKLOG_MAX_JOURNAL_BYTES = 256 * 1024 * 1024;
 
 function ownData(record: unknown, key: string): unknown {
   if (typeof record !== 'object' || record === null || types.isProxy(record)) return undefined;
@@ -257,6 +257,20 @@ async function loadRunSnapshot(stores: RunStores): Promise<RunSnapshot | null> {
   if (listing === null) return null;
   const journals = await readRunJournals(stores.runJournal, listing.runIds);
   return journals === null ? null : { listing, journals };
+}
+
+/** The per-run lists `loadRunSnapshot` needs, taken from one read of the whole journal. */
+function perRunLists(readAll: () => ReturnType<LaneRunJournalAdapter['listAll']>): RunStores['runJournal'] {
+  return {
+    listForRun: async (runId) => (await readAll()).filter((entry) => entry.runId === runId),
+    listForRuns: async (runIds) => {
+      const grouped = new Map<string, LaneRunJournalEntryRecord[]>(runIds.map((runId) => [runId, []]));
+      for (const entry of await readAll()) {
+        if (entry.runId !== null) grouped.get(entry.runId)?.push(entry);
+      }
+      return grouped;
+    },
+  };
 }
 
 interface ActiveRunsBacklogDeps {
@@ -436,14 +450,28 @@ function pendingRunsFrom(snapshot: RunSnapshot | null): PendingRuns | null {
   };
 }
 
-/** The newest `recordedAtIso` over every entry the journal holds, whether or not its run is listed. */
-function latestJournalIso(value: unknown): { iso: string | null } | null {
-  const entries = denseList(value, BACKLOG_MAX_JOURNAL_ENTRIES);
-  if (entries === null) return null;
+const BACKLOG_MAX_JOURNAL_BYTES = 256 * 1024 * 1024;
+
+/** Refuses a run journal that is not a plain file (a link included) or is too large; an absent one is empty. */
+export async function requirePlainJournal(stateDir: string): Promise<void> {
+  const info = await lstat(join(stateDir, 'run-journal.json')).catch((error: unknown) => {
+    if (ownData(error, 'code') === 'ENOENT') return null;
+    throw error;
+  });
+  if (info !== null && !info.isFile()) throw new Error('run journal file is not a plain file');
+  if (info !== null && info.size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal too large');
+}
+
+/**
+ * The newest `recordedAtIso` over every journal entry, whether or not its run is listed. The caller sets that
+ * time and nothing orders it, so no entry is skipped; only the file's size is bounded, never its number of entries.
+ */
+function latestJournalIso(entries: unknown): { iso: string | null } | null {
+  if (!Array.isArray(entries) || types.isProxy(entries)) return null;
   let lastMs = Number.NEGATIVE_INFINITY;
   let lastIso: string | null = null;
-  for (const entry of entries) {
-    const at = ownData(entry, 'recordedAtIso');
+  for (let index = 0; index < entries.length; index += 1) {
+    const at = ownData(ownData(entries, String(index)), 'recordedAtIso');
     if (!isZonedIsoDateTime(at)) return null;
     const atMs = Date.parse(at);
     if (atMs > lastMs) {
@@ -485,92 +513,13 @@ async function countQueuedOrders(
   return queued;
 }
 
-/** Reads a state file without following a symlink, bounded; null when absent. Anything else unusual throws a fixed reason. */
-async function readPlainStateFile(filePath: string): Promise<string | null> {
-  let handle;
-  try {
-    handle = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-  } catch (error: unknown) {
-    const code = typeof error === 'object' && error !== null ? (error as { code?: string }).code : undefined;
-    if (code === 'ENOENT') return null;
-    throw new Error('run journal file is not a plain file');
-  }
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) throw new Error('run journal file is not a plain file');
-    if (info.size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal too large');
-    return await handle.readFile('utf8');
-  } finally {
-    await handle.close();
-  }
-}
-
-/** The entry id of one raw journal entry (own data property only); undefined when it has none. */
-function rawEntryId(entry: unknown): unknown {
-  if (typeof entry !== 'object' || entry === null) return undefined;
-  const descriptor = Object.getOwnPropertyDescriptor(entry, 'entryId');
-  return descriptor !== undefined && !descriptor.get && !descriptor.set ? descriptor.value : undefined;
-}
-
-/** The whole run journal as parsed records; a missing file is an empty journal, anything unreadable throws. */
-export async function readJournalFileEntries(stateDir: string): Promise<unknown> {
-  const target = join(stateDir, 'run-journal.json');
-  // The pending tail is read BEFORE the snapshot (a compaction landing between them then shows as a
-  // snapshot that already holds the tail's entries). Parsing stays as tolerant as it always was.
-  const tail = await readPendingTailEntries(`${target}.tail`);
-  const text = await readPlainStateFile(target);
-  if (text === null) {
-    if (tail !== null && tail.baseCount > 0) throw new Error('run journal tail does not match its snapshot');
-    return tail === null ? [] : tail.entries;
-  }
-  const snapshot: unknown = JSON.parse(text);
-  if (tail === null || !Array.isArray(snapshot)) return snapshot;
-  // The tail binds to the snapshot it extends: its base entry must sit at the base position.
-  const baseOk =
-    tail.baseCount === 0
-      ? tail.baseLastEntryId === null
-      : snapshot.length >= tail.baseCount && rawEntryId(snapshot[tail.baseCount - 1]) === tail.baseLastEntryId;
-  if (!baseOk) throw new Error('run journal tail does not match its snapshot');
-  if (snapshot.length === tail.baseCount) return [...snapshot, ...tail.entries];
-  // Longer: a compaction already folded the tail in, which holds only when every tail entry is there.
-  for (let index = 0; index < tail.entries.length; index += 1) {
-    const expected = rawEntryId(tail.entries[index]);
-    if (expected === undefined || rawEntryId(snapshot[tail.baseCount + index]) !== expected) {
-      throw new Error('run journal tail does not match its snapshot');
-    }
-  }
-  return snapshot;
-}
-
-/** The tail's header base and entries (unvalidated, like the snapshot read); null when there is no tail. */
-async function readPendingTailEntries(tailPath: string): Promise<{
-  readonly baseCount: number;
-  readonly baseLastEntryId: unknown;
-  readonly entries: readonly unknown[];
-} | null> {
-  const text = await readPlainStateFile(tailPath);
-  if (text === null) return null;
-  const complete = text.slice(0, text.lastIndexOf('\n') + 1);
-  if (complete === '') return null; // a creation torn before its header completed holds nothing
-  const lines = complete.slice(0, -1).split('\n');
-  const header: unknown = JSON.parse(lines[0] as string);
-  const read = (key: string): unknown =>
-    typeof header === 'object' && header !== null ? Object.getOwnPropertyDescriptor(header, key)?.value : undefined;
-  const baseCount = read('baseCount');
-  const baseLastEntryId = read('baseLastEntryId');
-  if (typeof baseCount !== 'number' || !Number.isSafeInteger(baseCount) || baseCount < 0) {
-    throw new Error('run journal tail header is not valid');
-  }
-  return { baseCount, baseLastEntryId, entries: lines.slice(1).map((line) => JSON.parse(line) as unknown) };
-}
-
 /**
- * INV14's reading: active runs (live, not parked, not waiting to start), the newest journaled timestamp over
- * every journal entry (not only the listed runs'), and the backlog (parked runs, held work orders, queued
+ * INV14's reading: active runs (live, not parked, not waiting to start), the newest journaled timestamp of the
+ * whole journal (not only the listed runs'), and the backlog (parked runs, held work orders, queued
  * units: a `ready` run, or a live work order with no run).
  * Own data properties only; `null` when any store or record cannot be read.
  */
-async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<ActiveRunsBacklog | null> {
+export async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<ActiveRunsBacklog | null> {
   const snapshot = await deps.loadRuns();
   if (snapshot === null) return null;
   const { listing, journals } = snapshot;
@@ -784,9 +733,11 @@ export function composeSentinelRun(
   // be read, or a record that is malformed, makes the reading unavailable, never an empty backlog.
   // One read of the run and journal stores per pass, shared by INV14, INV15 and INV16 (reset for each request).
   let runsRead: Promise<RunSnapshot | null> | undefined;
+  let journalRead: ReturnType<LaneRunJournalAdapter['listAll']> | undefined;
+  const readJournal = (journal: LaneRunJournalAdapter): ReturnType<LaneRunJournalAdapter['listAll']> => (journalRead ??= journal.listAll());
   const loadRuns = (): Promise<RunSnapshot | null> => {
     if (runRepo === undefined || runJournal === undefined) return Promise.resolve(null);
-    runsRead ??= loadRunSnapshot({ runRepo, runJournal });
+    runsRead ??= loadRunSnapshot({ runRepo, runJournal: perRunLists(() => readJournal(runJournal)) });
     return runsRead;
   };
   const workOrderRepo = stateDir === undefined ? undefined : new WorkOrderRepositoryAdapter({ stateDir, readOnly: true });
@@ -796,7 +747,8 @@ export function composeSentinelRun(
       return unavailable;
     }
     try {
-      const readJournalEntries = (): Promise<unknown> => readJournalFileEntries(stateDir);
+      await requirePlainJournal(stateDir);
+      const readJournalEntries = (): Promise<unknown> => readJournal(runJournal);
       return (await readActiveRunsBacklog({ loadRuns, readJournalEntries, workOrderRepo, heldOrderRepo })) ?? unavailable;
     } catch {
       return unavailable;
@@ -878,6 +830,7 @@ export function composeSentinelRun(
   });
   return (request) => {
     runsRead = undefined;
+    journalRead = undefined;
     return useCase.runInvariantChecks(request);
   };
 }
