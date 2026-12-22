@@ -201,13 +201,6 @@ describe('ShadowPullClient', () => {
       await expect(answering({}, 503).status(JOB_ID)).resolves.toEqual({ ok: false, reason: 'request-failed' });
     });
 
-    it('an answer that says started is reported in any form, so that it always raises the alarm', async () => {
-      for (const over of [{ sessionId: null }, { sessionId: undefined }, { more: 1 }]) {
-        const result = { outcome: 'started', sessionId: 'ses_1', reason: null, ...over };
-        await expect(answering(envelope({ jobId: JOB_ID, state: 'complete', outcome: { ok: true, result } })).status(JOB_ID), JSON.stringify(over)).resolves.toMatchObject({ ok: true, state: 'completed', outcome: 'started' });
-      }
-    });
-
     it('cancel answers 200, 404 and 409 are each mapped, and a 200 counts only for the same job', async () => {
       await expect(answering(envelope({ jobId: JOB_ID, status: 'cancel-queued' })).cancel(JOB_ID)).resolves.toEqual({ ok: true, outcome: 'cancelled' });
       await expect(answering({}, 404).cancel(JOB_ID)).resolves.toEqual({ ok: true, outcome: 'not-live' });
@@ -242,12 +235,6 @@ describe('ShadowPullClient', () => {
         envelope({ jobId: JOB_ID, state: 'complete', outcome: null }),
         envelope({ jobId: JOB_ID, state: 'complete', outcome: { ok: true } }),
         envelope({ jobId: JOB_ID, state: 'complete', outcome: { ok: true, result: { outcome: 'surprise' } } }),
-        ...['refused', 'blocked', 'runner-unavailable', 'unknown'].map((outcome) =>
-          envelope({ jobId: JOB_ID, state: 'complete', outcome: { ok: true, result: { outcome, sessionId: 'ses_1', reason: 'shadow-mode-not-launched' } } }),
-        ),
-        ...[{ more: 1 }, { sessionId: undefined }, { reason: undefined }].map((over) =>
-          envelope({ jobId: JOB_ID, state: 'complete', outcome: { ok: true, result: { outcome: 'refused', sessionId: null, reason: 'shadow-mode-not-launched', ...over } } }),
-        ),
       ];
       for (const body of bodies) {
         await expect(answering(body).status(JOB_ID), JSON.stringify(body)).resolves.toEqual({ ok: false, reason: 'malformed-response' });

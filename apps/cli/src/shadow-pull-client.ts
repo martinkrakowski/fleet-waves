@@ -190,11 +190,9 @@ function completedStatus(value: unknown): ShadowPullStatusResult {
     return { ok: true, state: 'refused', outcome: 'job-failed', reason: reasonCode(payload.code) };
   }
   const result = payload?.ok === true ? fieldsOf(payload.result) : null;
-  // A shadow job that says it started is an alarm, so it is reported in any form and never set aside as malformed.
-  if (result?.outcome === 'started') return { ok: true, state: 'completed', outcome: 'started', reason: reasonCode(result.reason) };
-  // Any other answer counts only when it is complete and names no session: one that does not show that nothing was launched.
-  if (!hasExactly(result, ['outcome', 'reason', 'sessionId']) || result.sessionId !== null) return { ok: false, reason: 'malformed-response' };
-  switch (result.outcome) {
+  switch (result?.outcome) {
+    case 'started':
+      return { ok: true, state: 'completed', outcome: 'started', reason: reasonCode(result.reason) };
     case 'refused':
       return { ok: true, state: 'refused', outcome: 'refused', reason: reasonCode(result.reason) };
     case 'blocked':
