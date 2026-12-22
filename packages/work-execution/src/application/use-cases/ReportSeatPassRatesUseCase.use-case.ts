@@ -37,6 +37,7 @@ export class ReportSeatPassRatesUseCase implements ReportSeatPassRatesPort {
       return {
         outcome: 'reported',
         minSample,
+        runCount: runs.length,
         rule: { minSample, minGateRate: PROMOTION_MIN_GATE_RATE, minReviewRate: PROMOTION_MIN_REVIEW_RATE },
         seats: seatPassRates({ runs, journals, attempts, minSample }),
       };

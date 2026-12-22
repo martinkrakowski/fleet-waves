@@ -2,6 +2,9 @@
  * Gate and review pass rates by seat, role and tier, read from run records, run journals and attempt records.
  * Pure. A report only: its proposal is for an operator to act on, and nothing changes configuration.
  *
+ * A two-phase gate counts once both phases are known: its slow phase is judged by the accept step. A gate that
+ * could not run or be tracked is not a verdict on the seat and is not counted.
+ *
  * The rule: with at least `minSample` gate verdicts and `minSample` review verdicts, a row whose gate rate and
  * review rate both reach the bar reads `propose-promotion`, and any other such row `keep`. With fewer of
  * either it reads `insufficient-sample`.
@@ -38,6 +41,46 @@ export interface SeatPassRateRow {
 interface Verdicts {
   gate?: boolean;
   review?: boolean;
+  /** The last gate pass covered only the fast phase: the accept step decides the rest. */
+  fastPhaseOnly?: boolean;
+}
+
+/** `gate-failed` details that say the gate itself could not run or be tracked: no verdict on the work. */
+const GATE_INFRASTRUCTURE_DETAILS: ReadonlySet<string> = new Set(['command-not-found', 'gate-record-unwritable']);
+
+function gateVerdictOf(entry: LaneRunJournalEntryRecord): Pick<Verdicts, 'gate' | 'fastPhaseOnly'> | null {
+  if (entry.reasonCode === 'gate-passed') {
+    return entry.detail === 'phased' ? { gate: undefined, fastPhaseOnly: true } : { gate: true, fastPhaseOnly: false };
+  }
+  if (entry.reasonCode !== 'gate-failed' || GATE_INFRASTRUCTURE_DETAILS.has(entry.detail ?? '')) {
+    return null;
+  }
+  return { gate: false, fastPhaseOnly: false };
+}
+
+/** The accept step runs the slow half of a two-phase gate: only then does it say anything about the gate. */
+function acceptVerdictOf(entry: LaneRunJournalEntryRecord, own: Verdicts): Pick<Verdicts, 'gate'> | null {
+  if (own.fastPhaseOnly !== true) {
+    return null;
+  }
+  if (entry.reasonCode === 'accepted') {
+    return { gate: true };
+  }
+  return entry.reasonCode === 'acceptance-rejected' && entry.detail === 'slow-gate' ? { gate: false } : null;
+}
+
+/** What one completed step result says about the attempt, or null when it says nothing. */
+function stepVerdictOf(step: string, entry: LaneRunJournalEntryRecord, own: Verdicts): Verdicts | null {
+  if (step === 'gate') {
+    return gateVerdictOf(entry);
+  }
+  if (step === 'accept') {
+    return acceptVerdictOf(entry, own);
+  }
+  if (step === 'code-review' && (entry.reasonCode === 'review-passed' || entry.reasonCode === 'review-failed')) {
+    return { review: entry.reasonCode === 'review-passed' };
+  }
+  return null;
 }
 
 /** The last gate and code-review verdict each attempt of one run received. */
@@ -50,26 +93,14 @@ function verdictsByAttempt(entries: readonly LaneRunJournalEntryRecord[]): Map<s
       current = typeof entry.mintedId === 'string' && entry.mintedId.length > 0 ? entry.mintedId : null;
       continue;
     }
-    if (entry.kind !== 'result' || entry.outcome !== 'completed' || current === null) {
+    if (entry.kind !== 'result' || entry.outcome !== 'completed' || current === null || parsed?.kind !== 'step') {
       continue;
     }
     const own = verdicts.get(current) ?? {};
-    if (
-      (entry.reasonCode === 'gate-passed' || entry.reasonCode === 'gate-failed') &&
-      parsed?.kind === 'step' &&
-      parsed.step === 'gate'
-    ) {
-      own.gate = entry.reasonCode === 'gate-passed';
-    } else if (
-      (entry.reasonCode === 'review-passed' || entry.reasonCode === 'review-failed') &&
-      parsed?.kind === 'step' &&
-      parsed.step === 'code-review'
-    ) {
-      own.review = entry.reasonCode === 'review-passed';
-    } else {
-      continue;
+    const verdict = stepVerdictOf(parsed.step, entry, own);
+    if (verdict !== null) {
+      verdicts.set(current, { ...own, ...verdict });
     }
-    verdicts.set(current, own);
   }
   return verdicts;
 }
