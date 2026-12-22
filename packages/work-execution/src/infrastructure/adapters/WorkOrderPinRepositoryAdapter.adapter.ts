@@ -156,10 +156,17 @@ function samePin(left: WorkOrderPinRecord, right: WorkOrderPinRecord): boolean {
   );
 }
 
+function projectPinCount(
+  records: readonly WorkOrderPinRecord[],
+  projectId: string,
+): number {
+  return records.reduce(
+    (count, record) => count + (record.projectId === projectId ? 1 : 0),
+    0,
+  );
+}
+
 function validStoreShape(records: readonly WorkOrderPinRecord[]): boolean {
-  if (records.length > MAX_WORK_ORDER_PINS) {
-    return false;
-  }
   const keys = new Set<string>();
   const projectCounts = new Map<string, number>();
   for (const record of records) {
@@ -245,7 +252,7 @@ export class WorkOrderPinRepositoryAdapter implements WorkOrderPinRepositoryPort
         updated[index] = validated.record;
         return { result: { outcome: 'saved' }, next: updated };
       }
-      if (records.length >= MAX_WORK_ORDER_PINS) {
+      if (projectPinCount(records, validated.record.projectId) >= MAX_WORK_ORDER_PINS) {
         return { result: { outcome: 'refused', code: 'too-many-pins' } };
       }
       return {
@@ -339,7 +346,9 @@ export class WorkOrderPinRepositoryAdapter implements WorkOrderPinRepositoryPort
         if (current !== undefined) {
           return { result: { outcome: 'conflict' } };
         }
-        if (records.length >= MAX_WORK_ORDER_PINS) {
+        if (
+          projectPinCount(records, validatedNext.record.projectId) >= MAX_WORK_ORDER_PINS
+        ) {
           return { result: { outcome: 'refused', code: 'too-many-pins' } };
         }
         return {
@@ -456,7 +465,7 @@ export class WorkOrderPinRepositoryAdapter implements WorkOrderPinRepositoryPort
           }
           const outcome = apply(loaded.records);
           if (outcome.next !== undefined) {
-            if (outcome.next.length > MAX_WORK_ORDER_PINS) {
+            if (!validStoreShape(outcome.next)) {
               return { ok: false, code: 'too-many-pins' } as const;
             }
             if (storedFileBytes(outcome.next) > this.maxFileBytes) {

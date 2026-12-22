@@ -168,6 +168,37 @@ describe('WorkOrderPinRepositoryAdapter', () => {
     expect(target.endsWith(join('work-ordering', 'pins.json'))).toBe(true);
   });
 
+  it('enforces the pin limit per project across projects', async () => {
+    const stateDir = await makeStateDir();
+    const projectAPins = Array.from({ length: MAX_WORK_ORDER_PINS }, (_, index) =>
+      makePin({
+        projectId: 'project-a',
+        pinId: `pin-a-${index}`,
+        workOrderId: `work-order-a-${index}`,
+      }),
+    );
+    await writeStore(
+      stateDir,
+      projectAPins.map((pin) => storedRow(pin)),
+    );
+
+    const adapter = new WorkOrderPinRepositoryAdapter({ stateDir });
+    const projectBPin = makePin({
+      projectId: 'project-b',
+      pinId: 'pin-b-1',
+      workOrderId: 'work-order-b-1',
+    });
+    await expect(adapter.save(projectBPin)).resolves.toEqual({ outcome: 'saved' });
+
+    const listed = await adapter.list();
+    expect(listed.outcome).toBe('listed');
+    if (listed.outcome !== 'listed') {
+      throw new Error('expected pins from both projects to be listed');
+    }
+    expect(listed.pins).toHaveLength(MAX_WORK_ORDER_PINS + 1);
+    expect(listed.pins.filter((pin) => pin.projectId === 'project-b')).toEqual([projectBPin]);
+  });
+
   it('in-memory mode keeps state isolated and readOnly mode refuses writes', async () => {
     const first = new WorkOrderPinRepositoryAdapter();
     const second = new WorkOrderPinRepositoryAdapter({ stateDir: '   ' });
