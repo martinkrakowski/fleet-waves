@@ -88,7 +88,7 @@ describe('lane.dispatch handler', () => {
     expect(highestEpochByJob.get('job-1')).toBe(2);
   });
 
-  it('passes on a linked worktree with both its real path and the requested spelling', async () => {
+  it('passes on a worktree requested through a symbolic link with both its real path and the requested spelling', async () => {
     const { handler, launcher } = setup();
     const linked = path.join(root, 'linked');
     await symlink(worktree, linked);

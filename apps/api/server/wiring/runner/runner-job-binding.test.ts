@@ -2,7 +2,7 @@ import type { AttemptRecord } from "@fleet/work-execution";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { configureFleetApiRuntime } from "../runtime.js";
-import { configureRunnerJobRecords, handleSubmitAttemptJob, type RunnerJobRecords } from "./runner-job-binding.js";
+import { configureRunnerJobRecords, findStoredRecord, handleSubmitAttemptJob, type RunnerJobRecords } from "./runner-job-binding.js";
 import type { RunnerRegistry } from "./runner-jobs.js";
 import { resetLeaseStore, type LeaseStore } from "./runner-leases.js";
 
@@ -75,6 +75,24 @@ describe("a submitted job is tied to its attempt", () => {
     const answer = await handleSubmitAttemptJob(body(), { store, registry });
     expect([answer.status, answer.body]).toEqual([503, { error: "Service Unavailable" }]);
     expect(await submit({ ...body(), token: "x" })).toBe(400);
+  });
+
+  it("an attempt that moves on while its work order is read is judged by its later state", async () => {
+    let current = attempt();
+    const work = {
+      inspectAttempt: { inspectAttempt: async () => ({ outcome: "found", attempt: current }) },
+      inspectWorkOrder: {
+        inspectWorkOrder: async () => {
+          current = attempt({ state: "running", sessionId: "ses_1" });
+          return { outcome: "found", workOrder: { repository: "org/repo" } };
+        },
+      },
+    } as unknown as Parameters<typeof findStoredRecord>[1];
+    const records: RunnerJobRecords = { find: (id) => findStoredRecord(id, work) };
+    expect((await handleSubmitAttemptJob(body(), { store, registry, records })).status).toBe(404);
+    expect(store.take(TARGETS["host-1"])).toBeNull();
+    current = attempt();
+    expect((await handleSubmitAttemptJob(body({ jobId: "attempt-1.s1" }), { store, registry, records })).status).toBe(202);
   });
 
   it("reads the API's own records by default, where an unknown attempt is refused", async () => {

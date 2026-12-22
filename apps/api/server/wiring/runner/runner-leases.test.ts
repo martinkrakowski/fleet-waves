@@ -461,6 +461,26 @@ describe("LeaseStore leases", () => {
     store.script("job-1", Array.from({ length: MAX_FRAMES_PER_PULL }, () => ({ type: "cancel", reason: "operator" }) as const));
     expect(store.enqueue(A, spec({ leaseId: "lease-3", epoch: 3 }))).toEqual({ ok: false, reason: "queue-full" });
   });
+  it("grants a later epoch to another runner only after the first runner has its cancel, or its lease has expired", () => {
+    for (const end of ["cancel taken", "lease expired"]) {
+      const store = make();
+      store.enqueue(A, spec());
+      const first = grantOf(store.take(A));
+      expect(store.enqueue(B, spec({ leaseId: "lease-2", epoch: 2 })).ok, end).toBe(true);
+      expect(store.enqueue(B, spec({ jobId: "job-2" })).ok, end).toBe(true);
+      // The other runner pulls first: only a job without an older lease is granted to it.
+      expect(grantOf(store.take(B)).jobId, end).toBe("job-2");
+      expect(store.take(B), end).toBeNull();
+      expect(store.verifyToken(first.jobToken, "job-1"), end).toBe(true);
+      if (end === "cancel taken") {
+        expect(store.take(A)).toMatchObject([{ type: "cancel", reason: "superseded", leaseId: "lease-1", epoch: 1 }]);
+      } else {
+        clock = first.expiresAt;
+      }
+      expect(grantOf(store.take(B)), end).toMatchObject({ jobId: "job-1", leaseId: "lease-2", epoch: 2 });
+      expect(store.verifyToken(first.jobToken, "job-1"), end).toBe(false);
+    }
+  });
 });
 
 describe("LeaseStore completed outcomes", () => {
