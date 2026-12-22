@@ -126,6 +126,58 @@ async function heldRecord(state: State, id = 'wo-b'): Promise<HeldWorkOrderRecor
 }
 
 describe('releaseHeldWorkOrders', () => {
+  it.each([
+    ['withdrawn', { outcome: 'not-found' } as const],
+    ['that cannot be read any more', { outcome: 'unreadable' } as const],
+  ])('neither registers nor holds again a record %s after the pass listed it', async (_label, lookup) => {
+    let listed = false;
+    const state = setup({}, {
+      heldOverride: (base) => ({
+        ...base,
+        listHeldWorkOrders: async () => {
+          const result = await base.listHeldWorkOrders();
+          listed = true;
+          return result;
+        },
+        findByWorkOrderId: async (id) => (listed ? lookup : base.findByWorkOrderId(id)),
+      }),
+    });
+    await registerA(state);
+    await holdB(state);
+    await state.setState('wo-a', 'stopped');
+    state.saved.length = 0;
+    listed = false;
+    expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: [], reheld: [] });
+    expect(listed).toBe(true);
+    expect(state.saved).toEqual([]);
+    expect(state.log).toEqual([]);
+  });
+
+  it('does not register a record replaced by another request after the pass listed it', async () => {
+    let listed = false;
+    const state = setup({}, {
+      heldOverride: (base) => ({
+        ...base,
+        listHeldWorkOrders: async () => {
+          const result = await base.listHeldWorkOrders();
+          listed = true;
+          return result;
+        },
+        findByWorkOrderId: async (id) => {
+          const found = await base.findByWorkOrderId(id);
+          return listed && found.outcome === 'found' ? { outcome: 'found', record: { ...found.record, requestDigest: 'f'.repeat(64) } } : found;
+        },
+      }),
+    });
+    await registerA(state);
+    await holdB(state);
+    await state.setState('wo-a', 'stopped');
+    state.saved.length = 0;
+    listed = false;
+    expect(await state.useCase.releaseHeldWorkOrders(NOW)).toEqual({ outcome: 'completed', released: [], reheld: [] });
+    expect(state.saved).toEqual([]);
+  });
+
   it.each(['merged', 'stopped'] as const)(
     're-registers as approved once the blocker is %s, journalling before deleting',
     async (terminal) => {
