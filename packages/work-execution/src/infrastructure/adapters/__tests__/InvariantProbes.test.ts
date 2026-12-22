@@ -259,6 +259,7 @@ describe('readInvariantCredit (INV4 input)', () => {
   it('returns the balance in dollars', async () => {
     expect(await readInvariantCredit(async () => 12.5, 1000)).toEqual({ usd: 12.5 });
     expect(await readInvariantCredit(async () => 0, 1000)).toEqual({ usd: 0 });
+    expect(await readInvariantCredit(async () => -3.5, 1000)).toEqual({ usd: -3.5 });
   });
 
   it('is unavailable when unconfigured, on an HTTP-style failure, an empty body, null or a timeout', async () => {
@@ -270,8 +271,8 @@ describe('readInvariantCredit (INV4 input)', () => {
     expect(await readInvariantCredit(async () => 1, 0)).toEqual(UNAVAILABLE);
   });
 
-  it('is unavailable for a non-finite, negative, oversized or non-numeric balance and never echoes it', async () => {
-    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1, INVARIANT_CREDIT_MAX_USD + 1, '12', { usd: 12 }, 'sk-SECRETSECRET']) {
+  it('is unavailable for a non-finite, oversized or non-numeric balance and never echoes it', async () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, INVARIANT_CREDIT_MAX_USD + 1, -INVARIANT_CREDIT_MAX_USD - 1, '12', { usd: 12 }, 'sk-SECRETSECRET']) {
       const out = await readInvariantCredit(async () => bad, 1000);
       expect(out).toEqual(UNAVAILABLE);
       expect(JSON.stringify(out)).not.toContain('SECRET');
