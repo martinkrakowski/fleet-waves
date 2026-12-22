@@ -16,6 +16,7 @@ import { readyUnitsCommand } from './conductor-ready-units.js';
 import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
+import { statusSummaryCommand } from './conductor-status-summary.js';
 import type { CliIo } from './index.js';
 
 export interface ConductorSubcommand {
@@ -142,6 +143,19 @@ pass makes and records only the outcome kind and fixed codes in the job's exit
 file (not a review result; only the receipt decides). It exits 0 when an exit
 was recorded, 1 when refused or not recorded and 2 on a usage error.`,
     run: (argv, io, runtime, options) => reviewJobRunCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'status',
+    usage: ['fleet-v2 conductor status --summary'],
+    help: `conductor status --summary is read-only: it counts what the unfinished runs are doing now,
+in total and per host: coding (a model session is started), checking (collect, gate, review,
+acceptance, CI), waiting (queued for a slot or for the merge) and parked, with the slots
+held and the configured lane limits. An unfinished run is not a busy lane: only coding
+counts as one. The field line holds the same numbers as one sentence. It takes no other argument,
+prints one JSON document and exits 0, or 2 on a usage error. conductor status --live lists the
+unfinished runs themselves.`,
+    claims: (argv) => argv.includes('--summary'),
+    run: (argv, io, runtime, options) => statusSummaryCommand(argv, io, runtime, options),
   },
 ];
 
