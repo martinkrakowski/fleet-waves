@@ -628,19 +628,23 @@ function refuseInvalidAuthorityEvents(
   return undefined;
 }
 
-/** Screen raw fields and serialised entries for secret-shaped content. */
-function refuseSecretShapedContent(
-  record: Readonly<Record<string, unknown>>,
+/** Screen every raw string field for secret-shaped content before serialisation. */
+function refuseSecretShapedRawFields(
+  scalars: {
+    readonly headSha: string;
+    readonly organizationId: string | null;
+    readonly policyRevision: string;
+    readonly authorityEventsJsonl: string;
+  },
   lists: SnapshottedBundleLists,
-  entries: readonly EvidenceBundleEntry[],
 ): EvidenceBundleResult | undefined {
   // Secret screen over every raw string field, before serialisation. Only
   // the corresponding entry path is named, never the matched value.
   const rawFieldPaths: readonly (readonly [unknown, string])[] = [
-    [record.headSha, BUNDLE_ENTRY_PATH_RECEIPTS],
-    [record.organizationId, BUNDLE_ENTRY_PATH_AUTHORITY_EVENTS],
-    [record.policyRevision, BUNDLE_ENTRY_PATH_POLICY],
-    [record.authorityEventsJsonl, BUNDLE_ENTRY_PATH_AUTHORITY_EVENTS],
+    [scalars.headSha, BUNDLE_ENTRY_PATH_RECEIPTS],
+    [scalars.organizationId, BUNDLE_ENTRY_PATH_AUTHORITY_EVENTS],
+    [scalars.policyRevision, BUNDLE_ENTRY_PATH_POLICY],
+    [scalars.authorityEventsJsonl, BUNDLE_ENTRY_PATH_AUTHORITY_EVENTS],
     ...lists.receipts.flatMap((item) => RECEIPT_KEYS.map((key) => [item[key], BUNDLE_ENTRY_PATH_RECEIPTS] as const)),
     ...lists.findings.flatMap((item) => FINDING_KEYS.map((key) => [item[key], BUNDLE_ENTRY_PATH_FINDINGS] as const)),
     ...lists.gateOutput.flatMap((item) => ['command', 'outputExcerpt'].map((key) => [item[key], BUNDLE_ENTRY_PATH_GATE_OUTPUT] as const)),
@@ -649,13 +653,6 @@ function refuseSecretShapedContent(
   for (const [value, path] of rawFieldPaths) {
     if (typeof value === 'string' && containsReviewSecretShape(value)) {
       return secretRefusal(path);
-    }
-  }
-
-  // Secret screen across every serialised entry, manifest included.
-  for (const entry of entries) {
-    if (containsReviewSecretShape(entry.text)) {
-      return secretRefusal(entry.path);
     }
   }
   return undefined;
@@ -689,6 +686,11 @@ export function assembleEvidenceBundle(input: unknown): EvidenceBundleResult {
       ?? refuseInvalidAuthorityEvents(scalars.authorityEventsJsonl, scalars.organizationId);
     if (refusal !== undefined) {
       return refusal;
+    }
+
+    const rawFieldRefusal = refuseSecretShapedRawFields(scalars, lists);
+    if (rawFieldRefusal !== undefined) {
+      return rawFieldRefusal;
     }
 
     // Canonical serialisation: fixed key order, never input insertion order.
@@ -729,8 +731,14 @@ export function assembleEvidenceBundle(input: unknown): EvidenceBundleResult {
       ...payloadEntries,
     ];
 
-    return refuseSecretShapedContent(record, lists, entries)
-      ?? { ok: true, entries, manifestText };
+    // Secret screen across every serialised entry, manifest included.
+    for (const entry of entries) {
+      if (containsReviewSecretShape(entry.text)) {
+        return secretRefusal(entry.path);
+      }
+    }
+
+    return { ok: true, entries, manifestText };
   } catch {
     // A hostile trap escaping every inner guard reads as a typed refusal,
     // never an exception and never a pass.
