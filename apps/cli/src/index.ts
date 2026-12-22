@@ -1132,7 +1132,7 @@ sha enables the base-line allowance; any other base value is never a clean
 exit. Run 'fleet-v2 lane diff-check --help'.
 
 Commands:
-  work-order register|held|drop-held|inspect|close|stale|rerun
+  work-order register|inspect|close|stale|rerun|held|drop-held
   work-order size --tier 1|2 [--model <id>] [--owned-paths <a,b>] [--changed-lines <n>] [--brief <file>] [--read-tokens <n>]
   doctor [--probe-seats] [--host <name>] [--json]
   hosts list|add|edit|remove|rename|daemon|show
