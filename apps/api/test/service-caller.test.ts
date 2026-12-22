@@ -28,9 +28,8 @@ const handle = (() => {
   return toWebHandler(app);
 })();
 
-/** Ask with `headers`; a request that passes answers with the caller that a route would see. */
-async function ask(token: string | null, headers: Headers = {}, path = "/v1/runs", method = "GET") {
-  const response = await handle(
+function send(token: string | null, headers: Headers, path = "/v1/runs", method = "GET"): Promise<Response> {
+  return handle(
     new Request(`http://localhost${path}`, {
       method,
       headers: {
@@ -40,6 +39,11 @@ async function ask(token: string | null, headers: Headers = {}, path = "/v1/runs
       },
     }),
   );
+}
+
+/** Ask with `headers`; a request that passes answers with the caller that a route would see. */
+async function ask(token: string | null, headers: Headers = {}, path = "/v1/runs", method = "GET") {
+  const response = await send(token, headers, path, method);
   return { status: response.status, body: (await response.json()) as unknown };
 }
 
@@ -73,17 +77,19 @@ describe("a caller named by a service", () => {
       status: 200,
       body: { presented: { tokenId: "service:ada", scopes: ["read"] } },
     });
-    for (const scopes of ["read,tail", "tail,read"]) {
-      expect(await ask(SERVICE, { ...CALLER, "x-fleet-scopes": scopes })).toEqual({
-        status: 200,
-        body: { presented: { tokenId: "service:ada", scopes: scopes.split(",") } },
-      });
-    }
   });
 
-  it("gets only what its scope allows", async () => {
+  it("finds its name in the answer, and nobody else does", async () => {
+    const named = async (token: string, headers: Headers) =>
+      (await send(token, headers)).headers.get("x-fleet-actor");
+    expect(await named(SERVICE, CALLER)).toBe("ada");
+    expect(await named(SERVICE, { ...CALLER, "x-fleet-scopes": "operate" })).toBeNull();
+    expect(await named(SHARED, CALLER)).toBeNull();
+    expect(await named(SHARED, {})).toBeNull();
+  });
+
+  it("can read and nothing else", async () => {
     const forbidden = { status: 403, body: { error: "Forbidden: scope required" } };
-    expect(await ask(SERVICE, { ...CALLER, "x-fleet-scopes": "tail" })).toEqual(forbidden);
     for (const path of ["/v1/runs/halt", "/v1/questions/q/answers", "/v1/orchestrators"]) {
       expect(await ask(SERVICE, CALLER, path, "POST"), path).toEqual(forbidden);
     }
@@ -102,11 +108,11 @@ describe("a caller named by a service", () => {
     ["an actor with a colon", { ...CALLER, "x-fleet-actor": "service:ada" }],
     ["too long an actor", { ...CALLER, "x-fleet-actor": "a".repeat(129) }],
     ["empty scopes", { ...CALLER, "x-fleet-scopes": "" }],
-    ["repeated scopes", { ...CALLER, "x-fleet-scopes": "read, tail" }],
+    ["repeated scopes", { ...CALLER, "x-fleet-scopes": "read, read" }],
     ["a doubled scope", { ...CALLER, "x-fleet-scopes": "read,read" }],
     ["an open list", { ...CALLER, "x-fleet-scopes": "read," }],
     ["an unknown scope", { ...CALLER, "x-fleet-scopes": "admin" }],
-    ...["message", "hook", "verdict", "operate", "orchestrate", "read,operate"].map(
+    ...["message", "hook", "verdict", "operate", "orchestrate", "tail", "read,operate"].map(
       (scopes): [string, Headers] => [`the scope ${scopes}`, { ...CALLER, "x-fleet-scopes": scopes }],
     ),
   ])("is refused with %s", async (_name, headers) => {

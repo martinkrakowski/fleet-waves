@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { getRequestHeader, type H3Event } from "h3";
+import { getRequestHeader, type H3Event, setResponseHeader } from "h3";
 
 import type { PresentedToken } from "./presented-token.js";
 import { isValidActor } from "./session-exchange.js";
@@ -15,7 +15,8 @@ const SERVICE_SCOPES_HEADER = "x-fleet-scopes";
 /** Records and budgets see this id, never the bare name: that could be a local login's. */
 const TOKEN_ID_PREFIX = "service:";
 
-const SCOPE_LISTS: ReadonlySet<string> = new Set(["read", "tail", "read,tail", "tail,read"]);
+/** The one scope there is for a named caller. The header is required, so that more can follow. */
+const SCOPE = "read";
 
 let credential: string | null = null;
 
@@ -63,16 +64,31 @@ export function claimsServiceCaller(event: H3Event): boolean {
 }
 
 /**
+ * Let a named caller pass. The answer repeats the name, so that the service can see that this
+ * installation read it: one that does not know the headers would answer without a word about them.
+ */
+export function acceptServiceCaller(event: H3Event): boolean {
+  if (resolveServiceCaller(event) === null) {
+    return false;
+  }
+  setResponseHeader(event, SERVICE_ACTOR_HEADER, getRequestHeader(event, SERVICE_ACTOR_HEADER));
+  return true;
+}
+
+/**
  * The person that the service names, or null unless the credential and both headers are right. A repeated
  * header arrives joined by a comma and a space, which neither form allows.
  */
 export function resolveServiceCaller(event: H3Event): PresentedToken | null {
-  const actor = getRequestHeader(event, SERVICE_ACTOR_HEADER);
-  const scopes = getRequestHeader(event, SERVICE_SCOPES_HEADER);
-  if (!presentsCredential(event) || !isValidActor(actor) || scopes === undefined || !SCOPE_LISTS.has(scopes)) {
+  if (credential === null) {
     return null;
   }
-  return { tokenId: `${TOKEN_ID_PREFIX}${actor}`, scopes: scopes.split(",") };
+  const actor = getRequestHeader(event, SERVICE_ACTOR_HEADER);
+  const scopes = getRequestHeader(event, SERVICE_SCOPES_HEADER);
+  if (!presentsCredential(event) || !isValidActor(actor) || scopes !== SCOPE) {
+    return null;
+  }
+  return { tokenId: `${TOKEN_ID_PREFIX}${actor}`, scopes: [SCOPE] };
 }
 
 export function isServiceTokenId(tokenId: string): boolean {
