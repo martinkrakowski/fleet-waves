@@ -109,7 +109,7 @@ mkdir -p "$T/bin"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/sleep"
 cat > "$T/bin/gh" <<'G'
 #!/bin/sh
 case "$1 $2" in
-  "run list") echo "$RUN" ;;
+  "run list") if [ -n "${LATER:-}" ] && [ -e "$CALLS.listed" ]; then echo "$LATER"; else echo "$RUN"; fi; : > "$CALLS.listed" ;;
   "run rerun") echo "$3" >> "$CALLS"; [ -z "${REFUSE:-}" ] || { REFUSE=; exit 1; } ;;
   "api "*/pulls/*) echo "${CURRENT:-abc}" ;;
   "api "*) echo "$JOB" ;;
@@ -117,20 +117,22 @@ esac
 G
 chmod +x "$T/bin/gh" "$T/bin/sleep"
 start() {
-  : > "$T/calls"
+  : > "$T/calls"; rm -f "$T/calls.listed"
   env PATH="$T/bin:$PATH" CALLS="$T/calls" OLD_TITLE="$1" TITLE="$2" RUN="$3" JOB="$4" REPO=o/r NUMBER=5 HEAD=abc BRANCH=fleet/run-1 bash -e "$T/rerun.sh" >/dev/null 2>&1
   printf '%s:%s' "$?" "$(tr '\n' ' ' < "$T/calls")"
 }
-check 'removing the suffix starts the full run'      "$(start 'a [train]' 'a' '7 1 completed' true)" '0:7 '
-check 'another title edit starts nothing'            "$(start 'a' 'b' '7 1 completed' true)" '0:'
-check 'an edit that keeps the suffix starts nothing' "$(start 'a [train]' 'b [train]' '7 1 completed' true)" '0:'
-check 'adding the suffix starts nothing'             "$(start 'a' 'a [train]' '7 1 completed' true)" '0:'
-check 'a head that had its full run is left alone'   "$(start 'a [train]' 'a' '7 1 completed' false)" '0:'
-check 'a full run already started is left alone'     "$(start 'a [train]' 'a' '7 2 in_progress' true)" '0:'
-check 'a finished second attempt is left alone'      "$(start 'a [train]' 'a' '7 2 completed' true)" '0:'
+check 'removing the suffix starts the full run'      "$(start 'a [train]' 'a' '7 completed' true)" '0:7 '
+check 'another title edit starts nothing'            "$(start 'a' 'b' '7 completed' true)" '0:'
+check 'an edit that keeps the suffix starts nothing' "$(start 'a [train]' 'b [train]' '7 completed' true)" '0:'
+check 'adding the suffix starts nothing'             "$(start 'a' 'a [train]' '7 completed' true)" '0:'
+check 'a head that had its full run is left alone'   "$(start 'a [train]' 'a' '7 completed' false)" '0:'
+LATER='7 completed'; export LATER
+check 'a full run in progress is awaited, not repeated' "$(start 'a [train]' 'a' '7 in_progress' false)" '0:'
+check 'a withheld run in progress is awaited, then re-run' "$(start 'a [train]' 'a' '7 in_progress' true)" '0:7 '
+unset LATER
 CURRENT=def; export CURRENT
-check 'a head that moved since is left alone'        "$(start 'a [train]' 'a' '7 1 completed' true)" '0:'
+check 'a head that moved since is left alone'        "$(start 'a [train]' 'a' '7 completed' true)" '0:'
 unset CURRENT
-check 'a run that never completes fails visibly'     "$(start 'a [train]' 'a' '7 1 in_progress' true)" '1:'
+check 'a run that never completes fails visibly'     "$(start 'a [train]' 'a' '7 in_progress' true)" '1:'
 
 [ "$fails" = 0 ] && echo 'all gate workflow train code tests passed' || { echo "$fails failure(s)"; exit 1; }

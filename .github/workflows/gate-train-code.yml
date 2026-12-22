@@ -33,14 +33,14 @@ jobs:
         run: |
           case "$OLD_TITLE" in *' [train]') ;; *) echo "the suffix was not there: nothing to do"; exit 0 ;; esac
           case "$TITLE" in *' [train]') echo "the suffix is still there: nothing to do"; exit 0 ;; esac
-          # The quick jobs may still be running; a run can be re-run only once it has completed. 200 waits of
+          # The quick jobs may still be running; a run can be re-run only once it has completed. Only its jobs say
+          # whether it was a full run: a re-run of single jobs is a later attempt and still withheld. 200 waits of
           # 15 seconds are 50 minutes; the longest chain of jobs in gate.yml is limited to 40.
           for _ in $(seq 1 200); do
             run=$(gh run list --repo "$REPO" --workflow gate.yml --event pull_request --branch "$BRANCH" --commit "$HEAD" \
-              --json databaseId,attempt,status --jq 'sort_by(.databaseId) | last // empty | "\(.databaseId) \(.attempt) \(.status)"') || run=""
-            read -r id attempt status <<< "$run"
+              --json databaseId,status --jq 'sort_by(.databaseId) | last // empty | "\(.databaseId) \(.status)"') || run=""
+            read -r id status <<< "$run"
             if [ -z "$id" ]; then sleep 15; continue; fi
-            if [ "$attempt" != 1 ]; then echo "a full run was already started"; exit 0; fi
             if [ "$status" != completed ]; then sleep 15; continue; fi
             withheld=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" --jq 'any(.jobs[]; .name == "gate-withheld")') || { sleep 15; continue; }
             if [ "$withheld" != true ]; then echo "this head already had a full run"; exit 0; fi
@@ -48,7 +48,7 @@ jobs:
             # shares a concurrency group with it (gate.yml).
             current=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .head.sha) || { sleep 15; continue; }
             if [ "$current" != "$HEAD" ]; then echo "the head has moved: nothing to do"; exit 0; fi
-            # The train may have asked at the same moment; then the run is no longer at attempt 1.
+            # The train may have asked at the same moment; then this is refused, and the next turns wait for that run.
             gh run rerun "$id" --repo "$REPO" && { echo "full run started"; exit 0; }
             sleep 15
           done
