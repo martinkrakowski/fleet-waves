@@ -593,6 +593,16 @@ describe('material signature projection', () => {
     if (sighted.ok) expect(sighted.signature).not.toBe(blindA.signature);
   });
 
+  it('INV23 is the same condition while its findings are the same, whatever the counts', () => {
+    const sign = (evidence: readonly string[]) => {
+      const answer = computeMaterialSignature({ invariantId: 'INV23', evidence }, isProxy);
+      return answer.ok ? answer.signature : answer.reason;
+    };
+    const finding = 'failing host-a/worker@1.service';
+    expect(sign(['findings=1', 'jobs=3 settling=0', finding])).toBe(sign(['findings=1', 'jobs=9 settling=2', finding]));
+    expect(sign(['findings=1', finding])).not.toBe(sign(['findings=1', 'failing host-a/worker@2.service']));
+  });
+
   it('projects each invariant onto its fixed evidence tokens and never truncates an INV17 branch name at 128 characters', () => {
     // INV2 reads `margin=<n>` with no whitespace, and keeps the sign distinction.
     const marginPositive = computeMaterialSignature({ invariantId: 'INV2', evidence: ['margin=3', 'required=1'] }, isProxy);

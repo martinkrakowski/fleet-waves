@@ -12,6 +12,7 @@ import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
 import { parkLabelCommand } from './conductor-park-label.js';
 import { passHealthCommand } from './conductor-pass-health.js';
+import { readyUnitsCommand } from './conductor-ready-units.js';
 import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
@@ -96,6 +97,18 @@ succeeded, 1 when every recent pass failed, none is recent or the evidence is mi
 unreadable, stale or dated in the future, and 2 on a usage error. It writes
 nothing and takes no lock.`,
     run: (argv, io, runtime, options) => passHealthCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'ready-units',
+    usage: ['fleet-v2 conductor ready-units --briefs <abs dir> --checkout <abs dir> [--ref <ref>] [--project <id>] [--lint <abs file>] [--budget-usd <n>] [--merged-days <n>] [--min <n>] [--all] [--json]'],
+    help: `conductor ready-units is read-only: it says which briefs of a folder can be dispatched now
+and gives one reason for each of the others, the units that unblock most first. It never
+dispatches, writes, fetches or runs brief-lint; --lint names a file of "<unit> <exit code>"
+lines, and a unit without a result newer than its brief is lint-not-run. What cannot be
+known is unknown, and is counted. Merged units are only counted unless --all is given. It
+exits 0 when the list was made, 1 when a source is unreadable or fewer than --min units are
+ready ("below <n> ready units" on stderr) and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => readyUnitsCommand(argv, io, runtime, options),
   },
   {
     name: 'refresh-seat-plan',
