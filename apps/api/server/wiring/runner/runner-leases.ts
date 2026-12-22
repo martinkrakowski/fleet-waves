@@ -100,6 +100,8 @@ interface Live extends RunnerTarget {
   previousUntil: number;
   expiresAt: number;
   regrant: boolean;
+  /** A higher epoch of the job was accepted while this lease was live: its outcome is no longer the job's. */
+  superseded: boolean;
   pending: TrailingFrame[];
   sink: SinkChunk[];
   /** Charged bytes: data plus name plus a fixed overhead per chunk. */
@@ -124,6 +126,25 @@ function frameOf(lease: Live, frame: TrailingFrame): JobProtocolFrame {
     : { ...base, type: "cancel", reason: frame.reason };
 }
 
+/**
+ * One job id over its epochs. "Accepted" is the last epoch `enqueue` took; only that epoch's outcome is ever reported.
+ *
+ * | job state                | submit of a higher epoch     | cancel                              | status                      |
+ * | ------------------------ | ---------------------------- | ----------------------------------- | --------------------------- |
+ * | unknown                  | queued                       | false, nothing remembered           | absent                      |
+ * | N queued                 | duplicate                    | dropped, job closed for good        | pending                     |
+ * | N live                   | queued, N superseded         | cancel frame to N, job closed       | pending                     |
+ * | N live, N+1 queued       | duplicate                    | N+1 dropped, frame to N, job closed | pending                     |
+ * | N live, its frames full  | as "N live"                  | false, nothing changes              | pending                     |
+ * | N+1 granted              | as "N live"                  | as "N live"                         | pending (N's lease is gone) |
+ * | N ended with an outcome  | queued, the outcome dropped  | false, nothing remembered           | complete or too-large       |
+ * | N ended without one      | queued                       | false, nothing remembered           | absent                      |
+ * | N+1 aged out, N live     | queued                       | cancel frame to N, job closed       | pending, then absent        |
+ * | closed by a cancel       | cancelled                    | as its lease, if one is still live  | as its lease or its outcome |
+ *
+ * An epoch at or below the last granted one is always `stale-epoch`. A superseded lease keeps running and its
+ * posts are answered as before, but its outcome is never recorded. All of it is lost with the process.
+ */
 export class LeaseStore {
   private readonly now: () => number;
   private readonly randomToken: () => string;
@@ -182,6 +203,9 @@ export class LeaseStore {
     // A re-enqueue at a higher epoch is a new attempt: drop the previous epoch's captured outcome so a
     // retry that never completes reports absent or pending, never the result it was submitted to replace.
     this.outcomes.delete(spec.jobId);
+    if (live !== undefined) {
+      live.superseded = true;
+    }
     this.queue.push({ runnerId: target.runnerId, hostScope: target.hostScope, spec, bytes, queuedAt: this.now() });
     this.queuedBytes += bytes;
     return { ok: true };
@@ -239,7 +263,7 @@ export class LeaseStore {
       const lease: Live = {
         runnerId: entry.runnerId, hostScope: entry.hostScope, jobId: entry.spec.jobId, leaseId: entry.spec.leaseId,
         epoch: entry.spec.epoch, grantedAt: now, ttlMs, digest: digestOf(token), previousDigest: null, previousUntil: 0,
-        expiresAt: now + ttlMs, regrant: false, pending: [], sink: [], sinkBytes: 0,
+        expiresAt: now + ttlMs, regrant: false, superseded: false, pending: [], sink: [], sinkBytes: 0,
       };
       this.live.set(lease.jobId, lease);
       this.markEpoch(lease.jobId, lease.epoch);
@@ -417,8 +441,11 @@ export class LeaseStore {
     return { state: "absent" };
   }
 
-  /** Record a captured outcome for the job, deleting any prior entry and evicting the oldest past the entry cap. */
-  private storeOutcome(jobId: string, entry: { readonly state: "complete"; readonly bytes: Uint8Array } | { readonly state: "too-large" }): void {
+  /** Record a captured outcome for the lease's job, evicting the oldest past the entry cap. A superseded lease records nothing. */
+  private storeOutcome({ jobId, superseded }: Live, entry: { readonly state: "complete"; readonly bytes: Uint8Array } | { readonly state: "too-large" }): void {
+    if (superseded) {
+      return;
+    }
     this.outcomes.delete(jobId);
     this.outcomes.set(jobId, entry);
     while (this.outcomes.size > MAX_COMPLETED_OUTCOMES) {
@@ -457,14 +484,14 @@ export class LeaseStore {
       return "none";
     }
     if (expectedOffset > MAX_OUTCOME_BYTES) {
-      this.storeOutcome(lease.jobId, { state: "too-large" });
+      this.storeOutcome(lease, { state: "too-large" });
       return "too-large";
     }
     const bytes = new Uint8Array(expectedOffset);
     for (const chunk of chunks) {
       bytes.set(chunk.data, chunk.offset);
     }
-    this.storeOutcome(lease.jobId, { state: "complete", bytes });
+    this.storeOutcome(lease, { state: "complete", bytes });
     return "complete";
   }
 
@@ -490,6 +517,7 @@ export class LeaseStore {
    * queued nor live, or when the live lease's frame queue is full (so a cancel never half-applies).
    */
   cancel(jobId: string, reason: CancelReason, scripted: { leaseId?: string; epoch?: number } = {}): boolean {
+    this.sweep();
     const lease = this.live.get(jobId);
     const queued = this.queue.some((entry) => entry.spec.jobId === jobId);
     if ((lease === undefined && !queued) || (lease !== undefined && lease.pending.length >= MAX_FRAMES_PER_PULL)) {
