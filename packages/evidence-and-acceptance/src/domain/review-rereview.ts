@@ -37,7 +37,12 @@ export const RE_REVIEW_INSTRUCTIONS = [
   '(b) regressions the fix diff (the change from the previously reviewed head to this head) introduced.',
   'Give a verdict for EVERY listed finding id. For each id that is now resolved, report one finding with severity "nit",',
   'the listed file and line, and a summary that starts exactly "[resolved] <id>" (the id as listed).',
-  'A listed id with no such "[resolved]" finding counts as UNRESOLVED and fails the review; do not report an unresolved one again.',
+  'For each id that is still open, report one finding with its listed severity, file and line (the closest existing line when the file is now shorter),',
+  'and a summary under 300 characters that starts exactly "[unresolved] <id>", then a space and one sentence on what is still missing.',
+  'Never answer FAIL with an empty findings list: a finding that is still open must be in it.',
+  'A listed finding whose own summary starts "[unresolved] <other id>" repeats that other listed id. When the defect is fixed, report "[resolved]" for both ids;',
+  'when it is still open, report it once, under the id that is not a repeat.',
+  'A listed id with neither form counts as UNRESOLVED.',
   'Report any other defect you notice with its true severity, including a blocker for a security or data-loss defect; do not hold it back.',
 ].join('\n');
 

@@ -79,9 +79,34 @@ export async function readInvariantSeatStats(
 /** The injected credit transport: the remaining balance in dollars, or anything else when it could not be read. */
 export type InvariantCreditTransport = (timeoutMs: number) => Promise<unknown>;
 
+const CREDIT_BODY_MAX_BYTES = 64 * 1024;
+
+/** The provider credit in dollars through the key proxy; the key is added by the proxy, never read here. */
+export function proxyCreditTransport(baseUrl: string): InvariantCreditTransport {
+  return async (timeoutMs) => {
+    const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/credits`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'error',
+    });
+    if (!response.ok) return undefined;
+    const declared = Number(response.headers.get('content-length') ?? '0');
+    if (Number.isFinite(declared) && declared > CREDIT_BODY_MAX_BYTES) return undefined;
+    const text = await response.text();
+    if (text.length > CREDIT_BODY_MAX_BYTES) return undefined;
+    const data = (JSON.parse(text) as { data?: { total_credits?: unknown; total_usage?: unknown } }).data;
+    const total = data?.total_credits;
+    const used = data?.total_usage;
+    return typeof total === 'number' && typeof used === 'number' ? total - used : undefined;
+  };
+}
+
 export const INVARIANT_CREDIT_MAX_USD = 1_000_000_000;
 
-/** Reads the credit through the transport within the deadline. Never throws; nothing but the number is kept. */
+/**
+ * Reads the credit through the transport within the deadline. Never throws; nothing but the number is kept.
+ * A negative balance is a real reading: the account is overdrawn.
+ */
 export async function readInvariantCredit(
   transport: InvariantCreditTransport | undefined,
   deadlineMs: number,
@@ -94,7 +119,7 @@ export async function readInvariantCredit(
     });
     const work = Promise.resolve(transport(deadlineMs)).catch(() => UNAVAILABLE);
     const answer: unknown = await Promise.race([work, timeout]);
-    if (typeof answer !== 'number' || !Number.isFinite(answer) || answer < 0 || answer > INVARIANT_CREDIT_MAX_USD) {
+    if (typeof answer !== 'number' || !Number.isFinite(answer) || Math.abs(answer) > INVARIANT_CREDIT_MAX_USD) {
       return UNAVAILABLE;
     }
     return { usd: answer };

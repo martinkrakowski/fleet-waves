@@ -341,6 +341,29 @@ describe('CLI installation wiring', () => {
       const saved = await runtime.execution.attemptRepository.findAttemptById(attemptId);
       expect(saved?.usage?.reason).toBe('no session id');
     });
+
+    it('attempt usage keeps a stored measurement of the session when the new read is unavailable', async () => {
+      const runtime = createFleetCliRuntime({ stateDir: tempDir });
+      const usage = {
+        source: 'opencode-api' as const, readAtIso: '2026-10-15T00:00:00.000Z', sessionId: 'session-1', steps: 1,
+        wallSeconds: 1, runnerMinutes: 1, tokensInput: 1, tokensOutput: 1, tokensReasoning: 0, tokensCacheRead: 0,
+        tokensCacheWrite: 0, costUsd: 0.5, model: 'openai/gpt-6-luna', agent: null, reason: null,
+      };
+      await runtime.execution.attemptRepository.saveAttempt({
+        id: 'att-usage-kept', workOrderId: 'wo-1', kind: 'initial', fixNumber: 0, priorAttemptId: null,
+        worktreePath: tempDir, baseCommit: 'commit-base', state: 'ended', outcome: null, briefDigest: 'digest-1',
+        briefPackagePath: '.lane/brief.md', sessionId: 'session-1', completionReceipt: null, artifacts: null,
+        runner: null, usage, createdAtIso: '2026-10-15T00:00:00.000Z', updatedAtIso: '2026-10-15T00:00:00.000Z',
+      });
+      const read = vi.spyOn(runtime.execution.opencodeUsage, 'readUsage').mockResolvedValue({
+        outcome: 'unavailable',
+        usage: { ...usage, source: 'unavailable', readAtIso: '2026-10-15T01:00:00.000Z', costUsd: null, reason: 'server away' },
+      });
+      const { io } = createMockIo();
+      expect(await runCli(['attempt', 'usage', '--attemptId', 'att-usage-kept'], io, runtime)).toBe(1);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect((await runtime.execution.attemptRepository.findAttemptById('att-usage-kept'))?.usage).toEqual(usage);
+    });
   });
 
   describe('work-order rerun stored baseBranch (RP1c)', () => {
