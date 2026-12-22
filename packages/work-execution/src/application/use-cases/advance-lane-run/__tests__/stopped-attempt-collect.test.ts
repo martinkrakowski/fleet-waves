@@ -14,7 +14,7 @@ import {
   laneRunConductEntry,
   laneRunIntentEntry,
   laneRunResultEntry,
-  laneRunStopLeftNewHead,
+  laneRunStoppedHead,
 } from '../../../../domain/lane-run-step-facts.js';
 import { AttemptRepositoryAdapter } from '../../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
@@ -34,6 +34,8 @@ const BASE = 'a'.repeat(40);
 const PRIOR_HEAD = 'b'.repeat(40);
 const NEW_HEAD = 'c'.repeat(40);
 const OTHER_HEAD = 'd'.repeat(40);
+/** What the stop records: the commit itself, so the collection can take that one only. */
+const HEAD_DETAIL = `head-advanced-${NEW_HEAD}`;
 const PROSE = '# brief\n';
 const MANIFEST = JSON.stringify({ stepLimit: 100, timeLimitSeconds: 60, expectedArtifacts: [] });
 const RUNNER = { kind: 'opencode' as const, remotePort: 4166, host: 'lane-alias', hostName: 'lane-host', agent: null, model: 'model-1', variant: null };
@@ -211,7 +213,7 @@ describe('a stopped seat that left a new commit', () => {
   it('is collected and gated, and no next seat is prepared', async () => {
     const lane = await setup();
     expect(await lane.advance()).toMatchObject({ outcome: 'acted', step: 'stop', reasonCode: 'stop-timeout' });
-    expect(await lane.stopDetail()).toEqual(['stop-timeout', 'head-advanced']);
+    expect(await lane.stopDetail()).toEqual(['stop-timeout', HEAD_DETAIL]);
     expect(lane.probes).toEqual([{ ancestorCommit: BASE, descendantCommit: NEW_HEAD }]);
 
     expect(await lane.advance()).toEqual({ outcome: 'entered', state: 'collecting' });
@@ -229,12 +231,12 @@ describe('a stopped seat that left a new commit', () => {
     const fixRun = runOf({ round: 1, attemptIds: ['attempt-1', 'attempt-2'], cursors: { 'first-pass': 0, fix: 0, review: null } });
     const fix = await setup([FIRST_COLLECTED, FIX], fixRun);
     await fix.advance();
-    expect(await fix.stopDetail()).toEqual(['stop-timeout', 'head-advanced']);
+    expect(await fix.stopDetail()).toEqual(['stop-timeout', HEAD_DETAIL]);
     expect(fix.probes[0]).toEqual({ ancestorCommit: PRIOR_HEAD, descendantCommit: NEW_HEAD });
 
     const adopted = await setup([attemptOf({ adoptedHeadCommit: OTHER_HEAD })]);
     await adopted.advance();
-    expect(await adopted.stopDetail()).toEqual(['stop-timeout', 'head-advanced']);
+    expect(await adopted.stopDetail()).toEqual(['stop-timeout', HEAD_DETAIL]);
     expect(adopted.probes[0]).toEqual({ ancestorCommit: OTHER_HEAD, descendantCommit: NEW_HEAD });
   });
 
@@ -243,7 +245,7 @@ describe('a stopped seat that left a new commit', () => {
     await lane.runJournal.append(laneRunIntentEntry(lane.newUlid(), RUN_ID, lane.stopKey, null, LATE));
     await lane.cancelLatest();
     expect(await lane.advance()).toMatchObject({ outcome: 'acted', step: 'stop', reasonCode: 'stop-timeout' });
-    expect(await lane.stopDetail()).toEqual(['stop-timeout', 'head-advanced']);
+    expect(await lane.stopDetail()).toEqual(['stop-timeout', HEAD_DETAIL]);
     expect(await lane.advance()).toEqual({ outcome: 'entered', state: 'collecting' });
   });
 
@@ -295,6 +297,7 @@ describe('a stopped seat without a commit to collect', () => {
     }],
     ['the inspection throws', (lane) => { lane.world.inspectThrows = true; }],
     ['the head is malformed', (lane) => { lane.world.head = 'c'.repeat(39); }],
+    ['the commit id is too long for the stop result', (lane) => { lane.world.head = 'c'.repeat(64); }],
     ['a path list is missing', (lane) => { lane.world.untracked = undefined; }],
     ['a path list only looks like an array', (lane) => { lane.world.untracked = { length: 0 }; }],
     ['no ancestry probe is wired', (lane) => {
@@ -363,7 +366,7 @@ describe('a stopped seat without a commit to collect', () => {
       ({ latestAttempt: cancelled, attemptRecords: [cancelled], facts: { stopMode: null, pr: { mergedConfirmed } } }) as never;
     const ctx = { deps: lane.deps } as never;
     const request = { runId: RUN_ID, nowIso: LATE } as never;
-    expect(await stopTimeoutDetailOf(ctx, gathered(false), cancelled, request)).toBe('head-advanced');
+    expect(await stopTimeoutDetailOf(ctx, gathered(false), cancelled, request)).toBe(HEAD_DETAIL);
     expect(await stopTimeoutDetailOf(ctx, gathered(true), cancelled, request)).toBeNull();
   });
 });
@@ -379,6 +382,7 @@ describe('a stopped seat whose commit can no longer be collected', () => {
   const changes: readonly (readonly [string, (lane: Setup) => void])[] = [
     ['the tree turned dirty', (lane) => { lane.world.untracked = ['late.ts']; }],
     ['the worktree cannot be read', (lane) => { lane.world.inspectThrows = true; }],
+    ['the head moved to a later descendant before the collection', (lane) => { lane.world.head = OTHER_HEAD; }],
     ['the head moved during the collection', (lane) => { lane.world.collectedHead = OTHER_HEAD; }],
     ['the collection lost the method', (lane) => {
       lane.deps.collectAttemptArtifacts = { collectAttemptArtifacts: async () => { throw new Error('must not be called'); } };
@@ -394,7 +398,7 @@ describe('a stopped seat whose commit can no longer be collected', () => {
   });
 });
 
-describe('laneRunStopLeftNewHead', () => {
+describe('laneRunStoppedHead', () => {
   const at = (step: string) => `${RUN_ID}/r0/${step}`;
   const intent = (id: string, key: string, mintedId: string | null) => laneRunIntentEntry('01JB0000000000000000000' + id, RUN_ID, key, mintedId, START);
   const stopped = (detail: string | null, reasonCode: 'stop-timeout' | 'stop-force' = 'stop-timeout') => [
@@ -403,28 +407,29 @@ describe('laneRunStopLeftNewHead', () => {
     laneRunResultEntry('01JB0000000000000000000003', RUN_ID, at('stop/0'), 'completed', reasonCode, LATE, detail),
   ];
 
-  it('reads only the exact detail of a stop-timeout', () => {
-    expect(laneRunStopLeftNewHead(stopped('head-advanced'), RUN_ID, 'attempt-1')).toBe(true);
-    expect(laneRunStopLeftNewHead(stopped(null), RUN_ID, 'attempt-1')).toBe(false);
-    expect(laneRunStopLeftNewHead(stopped('seat-no-progress'), RUN_ID, 'attempt-1')).toBe(false);
-    expect(laneRunStopLeftNewHead(stopped('head-advanced', 'stop-force'), RUN_ID, 'attempt-1')).toBe(false);
+  it('reads the commit only from the exact detail of a stop-timeout', () => {
+    expect(laneRunStoppedHead(stopped(HEAD_DETAIL), RUN_ID, 'attempt-1')).toBe(NEW_HEAD);
+    for (const detail of [null, 'seat-no-progress', 'head-advanced', 'head-advanced-', HEAD_DETAIL.slice(0, -1), `${HEAD_DETAIL}c`, `x${HEAD_DETAIL}`]) {
+      expect(laneRunStoppedHead(stopped(detail), RUN_ID, 'attempt-1')).toBeNull();
+    }
+    expect(laneRunStoppedHead(stopped(HEAD_DETAIL, 'stop-force'), RUN_ID, 'attempt-1')).toBeNull();
   });
 
   it('gives a stop only to the attempt it stopped, when two attempts used the same seat', () => {
-    const entries = [...stopped('head-advanced'), intent('004', at('dispatch/0/a2'), 'attempt-2')];
-    expect(laneRunStopLeftNewHead(entries, RUN_ID, 'attempt-1')).toBe(true);
-    expect(laneRunStopLeftNewHead(entries, RUN_ID, 'attempt-2')).toBe(false);
-    expect(laneRunStopLeftNewHead(entries, RUN_ID, 'attempt-3')).toBe(false);
+    const entries = [...stopped(HEAD_DETAIL), intent('004', at('dispatch/0/a2'), 'attempt-2')];
+    expect(laneRunStoppedHead(entries, RUN_ID, 'attempt-1')).toBe(NEW_HEAD);
+    expect(laneRunStoppedHead(entries, RUN_ID, 'attempt-2')).toBeNull();
+    expect(laneRunStoppedHead(entries, RUN_ID, 'attempt-3')).toBeNull();
 
     // The later attempt's own stop belongs to it alone.
     const both = [
       ...stopped(null),
       intent('004', at('dispatch/0/a2'), 'attempt-2'),
       intent('005', at('stop/0/retry1'), null),
-      laneRunResultEntry('01JB0000000000000000000006', RUN_ID, at('stop/0/retry1'), 'completed', 'stop-timeout', LATE, 'head-advanced'),
+      laneRunResultEntry('01JB0000000000000000000006', RUN_ID, at('stop/0/retry1'), 'completed', 'stop-timeout', LATE, HEAD_DETAIL),
     ];
-    expect(laneRunStopLeftNewHead(both, RUN_ID, 'attempt-1')).toBe(false);
-    expect(laneRunStopLeftNewHead(both, RUN_ID, 'attempt-2')).toBe(true);
+    expect(laneRunStoppedHead(both, RUN_ID, 'attempt-1')).toBeNull();
+    expect(laneRunStoppedHead(both, RUN_ID, 'attempt-2')).toBe(NEW_HEAD);
   });
 });
 

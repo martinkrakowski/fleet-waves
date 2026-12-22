@@ -21,7 +21,7 @@ export interface CollectAttemptArtifactsRequest {
 
 /** The collection of an attempt that was stopped at its limit after it had committed. */
 export interface CollectStoppedAttemptArtifactsRequest extends CollectAttemptArtifactsRequest {
-  /** The full id of the commit the caller verified in the worktree; any other collected head is refused. */
+  /** The full id of the commit the stop recorded; any other collected head is refused. */
   readonly expectedHeadCommit: string;
 }
 

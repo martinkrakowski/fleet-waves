@@ -272,27 +272,37 @@ export function laneRunNoProgressSeatIndexes(entries: readonly LaneRunJournalEnt
   return [...found].sort((left, right) => left - right);
 }
 
-/** The detail of a `stop-timeout` result whose stopped seat left a new commit on a clean worktree. */
-export const SEAT_HEAD_ADVANCED_DETAIL = 'head-advanced' as const;
+/** `head-advanced-<commit id>`: a 40-digit id is the longest that fits a journal detail token. */
+const SEAT_HEAD_ADVANCED_PATTERN = /^head-advanced-([0-9a-f]{40})$/;
 
 /**
- * True when the attempt's own stop ended `stop-timeout` with the `head-advanced` detail. The stop key names
- * only a round and a seat, which a later attempt of the run can share, so a stop counts for the attempt the
- * last prepare or dispatch intent before it placed there.
+ * The detail of a `stop-timeout` result whose stopped seat left the new commit `head` on a clean worktree.
+ * Null for any other id (a 64-digit one does not fit the token): that seat is not collected.
  */
-export function laneRunStopLeftNewHead(entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string): boolean {
+export function seatHeadAdvancedDetail(head: string): string | null {
+  const detail = `head-advanced-${head}`;
+  return SEAT_HEAD_ADVANCED_PATTERN.test(detail) ? detail : null;
+}
+
+/**
+ * The full id of the commit the attempt's own `stop-timeout` recorded (`head-advanced-<commit id>`), else
+ * null. The stop key names only a round and a seat, which a later attempt of the run can share, so a stop
+ * counts for the attempt the last prepare or dispatch intent before it placed there.
+ */
+export function laneRunStoppedHead(entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string): string | null {
   let placed: { readonly round: number; readonly seatIndex: number } | null = null;
   for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
     if (parsed.step === 'prepare' || parsed.step === 'dispatch') {
       placed = entry.mintedId === attemptId ? parsed : null;
     } else if (parsed.step === 'stop' && placed?.round === parsed.round && placed.seatIndex === parsed.seatIndex && entry.key !== null) {
       const result = finalResultOf(entries, entry.key);
-      if (result?.reasonCode === 'stop-timeout' && result.detail === SEAT_HEAD_ADVANCED_DETAIL) {
-        return true;
+      const head = result?.reasonCode === 'stop-timeout' ? SEAT_HEAD_ADVANCED_PATTERN.exec(result.detail ?? '')?.[1] : undefined;
+      if (head !== undefined) {
+        return head;
       }
     }
   }
-  return false;
+  return null;
 }
 
 /** True when a stop of (round, seat) has a final result with reason code 'stop-timeout'. */

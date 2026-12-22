@@ -422,10 +422,11 @@ export interface LaneRunAttemptFact {
    */
   readonly fixNoProgress?: true;
   /**
-   * True only for a cancelled attempt whose own `stop-timeout` recorded that it left a new commit on a
-   * clean worktree (`head-advanced`). Absent otherwise, and for an ordinal without a record.
+   * Only for a cancelled attempt whose own `stop-timeout` recorded the new commit it left on a clean
+   * worktree: that commit's full id, the only one its collection may take. Absent otherwise, and for an
+   * ordinal without a record.
    */
-  readonly headAdvancedAfterStop?: true;
+  readonly stoppedHead?: string;
   /** Stop intents already journalled for this attempt (the next stop's retry ordinal). */
   readonly stopsIssued: number;
   /**
@@ -1317,7 +1318,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     }
     if (attempt.phase === 'cancelled') {
       // A seat stopped at its limit after it committed its work is collected and gated, not run again.
-      return attempt.headAdvancedAfterStop === true ? enter('collecting') : enter('seat-failed');
+      return attempt.stoppedHead !== undefined ? enter('collecting') : enter('seat-failed');
     }
     if (attempt.phase === 'blocked') {
       return park('ambiguous', 'dispatch');
@@ -2435,7 +2436,7 @@ export function evaluateGlobalLaneRunGuards(
         return afterFailure(record.round, 'gate');
       }
       // A stopped seat whose commit could not be collected is a stopped seat: the next one is prepared.
-      if (facts.attempt?.phase === 'cancelled' && facts.attempt.headAdvancedAfterStop === true) {
+      if (facts.attempt?.phase === 'cancelled' && facts.attempt.stoppedHead !== undefined) {
         return enter('seat-failed');
       }
       return park('step-refused', 'collect');

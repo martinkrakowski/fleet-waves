@@ -28,7 +28,7 @@ import {
   laneRunRecordedSeatAdvance,
   laneRunRefusedStep,
   laneRunSeatEscalated,
-  laneRunStopLeftNewHead,
+  laneRunStoppedHead,
   laneRunStopsIssued,
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
@@ -279,6 +279,7 @@ export async function attemptFactOf(
     seatIndex: latest.seatSelection?.seatIndex ?? 0,
   };
   const timedOut = laneRunTimedOut(entries, record.runId, placementOfRecord.round, placementOfRecord.seatIndex);
+  const stoppedHead = isStoppedWithReceipt(latest) ? laneRunStoppedHead(entries, record.runId, latest.id) : null;
   return {
     attemptId: latest.id,
     round: placementOfRecord.round,
@@ -289,9 +290,7 @@ export async function attemptFactOf(
     stopsIssued: laneRunStopsIssued(entries, record.runId, placementOfRecord.round, placementOfRecord.seatIndex),
     dispatchResult: laneRunAttemptDispatchResult(entries, record.runId, latest.id),
     collection: await collectionFactOf(latest, prior, artifactPort),
-    ...(isStoppedWithReceipt(latest) && laneRunStopLeftNewHead(entries, record.runId, latest.id)
-      ? { headAdvancedAfterStop: true as const }
-      : {}),
+    ...(stoppedHead === null ? {} : { stoppedHead }),
   };
 }
 

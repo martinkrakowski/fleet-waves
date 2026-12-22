@@ -112,10 +112,10 @@ async function performCollectPass(ctx: AdvanceStepContext,
 /** An ended attempt, or one stopped at its limit whose stop recorded a new commit, with a completion receipt. */
 function isCollectable(gathered: GatheredLaneRunFacts, latest: AttemptRecord): boolean {
   return latest.completionReceipt !== null &&
-    (latest.state === 'ended' || (latest.state === 'cancelled' && gathered.facts.attempt?.headAdvancedAfterStop === true));
+    (latest.state === 'ended' || (latest.state === 'cancelled' && gathered.facts.attempt?.stoppedHead !== undefined));
 }
 
-/** Collect a stopped attempt at the commit its worktree holds now; anything but a clean new commit is refused. */
+/** Collect a stopped attempt at the commit its stop recorded; a worktree that is not clean at that commit is refused. */
 async function collectStoppedAttempt(
   ctx: AdvanceStepContext,
   gathered: GatheredLaneRunFacts,
@@ -123,9 +123,12 @@ async function collectStoppedAttempt(
   collectRequest: CollectAttemptArtifactsRequest,
 ): Promise<CollectAttemptArtifactsResult> {
   const collect = ctx.deps.collectAttemptArtifacts;
-  const expectedHeadCommit = await stoppedAttemptAdvancedHead(ctx, latest, gathered.attemptRecords);
-  if (collect?.collectStoppedAttemptArtifacts === undefined || expectedHeadCommit === null) {
+  const expectedHeadCommit = gathered.facts.attempt?.stoppedHead;
+  if (collect?.collectStoppedAttemptArtifacts === undefined || expectedHeadCommit === undefined) {
     return { outcome: 'refused', reason: 'The stopped attempt has no new commit to collect' };
+  }
+  if ((await stoppedAttemptAdvancedHead(ctx, latest, gathered.attemptRecords)) !== expectedHeadCommit) {
+    return { outcome: 'refused', reason: 'The worktree is no longer clean at the commit the stop recorded' };
   }
   return collect.collectStoppedAttemptArtifacts({ ...collectRequest, expectedHeadCommit });
 }

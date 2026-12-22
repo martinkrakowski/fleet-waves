@@ -3,7 +3,7 @@ import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in
 import type { StopAttemptResult } from '../../ports/in/StopAttemptPort.in-port.js';
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
-import { LANE_RUN_INTENT_ABANDONED_REASON_CODE, SEAT_HEAD_ADVANCED_DETAIL, SEAT_NO_PROGRESS_DETAIL } from '../../../domain/lane-run-step-facts.js';
+import { LANE_RUN_INTENT_ABANDONED_REASON_CODE, SEAT_NO_PROGRESS_DETAIL, seatHeadAdvancedDetail } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import { isNonFinalLaneRunOutcome } from '../../../domain/lane-run-journal.js';
 import type { LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
@@ -179,8 +179,8 @@ export async function runStopOutcomeOf(
 
 /**
  * The detail of a `stop-timeout` result, read from the worktree after the stop: `seat-no-progress` for a
- * fix seat ended at the no-progress cap (CB42), `head-advanced` for a seat that left a new commit on
- * a clean worktree, so the run collects it instead of running the next seat, else null. An operator's
+ * fix seat ended at the no-progress cap (CB42), `head-advanced-<commit id>` for a seat that left a new
+ * commit on a clean worktree, so the run collects that commit instead of running the next seat, else null. An operator's
  * stop, a confirmed merge and a conductor that cannot collect a stopped attempt never record the second.
  */
 export async function stopTimeoutDetailOf(
@@ -201,7 +201,7 @@ export async function stopTimeoutDetailOf(
     return null;
   }
   const head = await stoppedAttemptAdvancedHead(ctx, stopped, gathered.attemptRecords);
-  return head === null ? null : SEAT_HEAD_ADVANCED_DETAIL;
+  return head === null ? null : seatHeadAdvancedDetail(head);
 }
 
 /**
