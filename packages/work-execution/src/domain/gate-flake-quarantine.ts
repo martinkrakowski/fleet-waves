@@ -32,9 +32,9 @@ const ISO_CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
  * The quarantine horizon for this revision of the list, renewed on 2026-12-21
- * after every one of the eighteen entries was checked against main. The
- * evidence for each decision is written down here, so that the next reader
- * can check it instead of taking it on trust.
+ * after every one of the eighteen entries was checked through `origin/main` at
+ * `178e8250f` (2026-12-21). The evidence for each decision is written down
+ * here, so that the next reader can check it instead of taking it on trust.
  *
  * Seven entries were dropped, because the change that makes each of them
  * stable has landed on main. The entry, the main commit that carries its fix,
@@ -59,12 +59,63 @@ const ISO_CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
  *   — the concurrent listing test runs with a single writer (`1d9b883e2`,
  *   2026-12-10).
  *
- * The eleven entries kept below (that is, every path in the manifest) are the
- * ones whose fix has not landed: no stabilising change to any of them has
- * reached main since the round that put them on the list (2026-12-09 and
- * 2026-12-10) — the only later commit that touches one of them adds an
- * unrelated feature — so the flakes the list records are still open. They
- * are renewed together to the horizon below.
+ * The eleven retained entries were checked separately. Each entry names the
+ * commit that admitted it and the later path history found through the
+ * reviewed main tip. "No later path change" means exactly that; it is not an
+ * inference from a test passing once.
+ *
+ * - `apps/api/test/setup-routes.test.ts` — admitted by `c04f9cc6d`
+ *   (2026-12-09); its last direct test change is `033aa6042`
+ *   (2026-11-29), and no later main commit changes the test. The later
+ *   setup-guard hardening `accdbb04f` (2026-12-10) changes request and
+ *   setup-path handling, not this test's flake; renewed.
+ * - `packages/work-execution/src/infrastructure/adapters/__tests__/relaunch-plan-repository.test.ts`
+ *   — admitted by `c04f9cc6d` (2026-12-09); its last direct test change
+ *   is `05ba58ac7` (2026-11-16), and no later main commit changes the test,
+ *   its adapter, or its port; renewed.
+ * - `packages/work-execution/src/infrastructure/adapters/__tests__/WorktreeProbeBatch.test.ts`
+ *   — admitted by `c04f9cc6d` (2026-12-09); its last direct test change
+ *   is `86ad60129` (2026-12-02), and no later main commit changes the test
+ *   or its helper. The later gate-wide timeout change `05c4606d1`
+ *   (2026-12-10) is not a path-specific change; renewed.
+ * - `packages/work-execution/test/LaneDiffCommitRange.test.ts` — admitted by
+ *   `c04f9cc6d` (2026-12-09); its last direct test change is `bd6d799cf`
+ *   (2026-11-24), and no later main commit changes the test. The later
+ *   helper export `957cbb3d9` (2026-12-12) changes no range-scan behaviour;
+ *   renewed.
+ * - `packages/work-execution/src/infrastructure/adapters/__tests__/DetachedGateJobs.list.test.ts`
+ *   — admitted by `c04f9cc6d` (2026-12-09); its last direct test change
+ *   is `de280dcdf` (2026-12-03), and no later main commit changes the test.
+ *   The later detached-job cleanup fix `4b97bfd7d` (2026-12-10) applies to
+ *   `GatePredicateAdapter.detached.test.ts`, not this listing suite; renewed.
+ * - `packages/work-execution/src/infrastructure/adapters/ExecutionJournalAdapter.segmented.test.ts`
+ *   — admitted by `0746a62cb` (2026-12-09); its only later direct change,
+ *   `e2ac94733` (2026-12-10), adds versioned-record parser and action
+ *   validation rather than stabilising the flaky behaviour. The sequential
+ *   writer fix `1d9b883e2` (2026-12-10) applies to the separate
+ *   `journal-segments/__tests__/segmented-journal.test.ts`; renewed.
+ * - `packages/work-execution/src/infrastructure/adapters/ReleaseStoreAdapter.test.ts`
+ *   — admitted by `0746a62cb` (2026-12-09), and no later main commit changes
+ *   the test. The later release-claim hardening `6dbf83d2a` (2026-12-10)
+ *   adds separate claim-intent coverage and is not recorded as this suite's
+ *   flake fix; renewed.
+ * - `packages/work-execution/src/infrastructure/adapters/ConductorPassTraceAdapter.test.ts`
+ *   — admitted by `0746a62cb` (2026-12-09), and no later main commit changes
+ *   the test or its adapter; renewed.
+ * - `packages/work-execution/src/infrastructure/adapters/journal-segments/__tests__/migrate-journal.test.ts`
+ *   — admitted by `e31ebbf32` (2026-12-10), and no later main commit changes
+ *   the test. The later journal-segment changes `d3bc55d32` and `825f89646`
+ *   (2026-12-19) replace a sort comparator and resolve static-analysis
+ *   findings, not this test's flake; renewed.
+ * - `apps/cli/src/daemon.test.ts` — admitted by `e31ebbf32` (2026-12-10),
+ *   and no later main commit changes the test. The later daemon-tick bound
+ *   `a902ee301` (2026-12-10) changes the work-execution tick use case, while
+ *   `44d7aa693` (2026-12-19) only refactors the CLI argument parser; neither
+ *   is a recorded fix for this test's flake; renewed.
+ * - `packages/work-execution/src/infrastructure/adapters/__tests__/GateFailingFile.test.ts`
+ *   — admitted by `e31ebbf32` (2026-12-10); its last direct test and helper
+ *   change is `e7a54fb06` (2026-12-09), before admission, and no later main
+ *   commit changes the test or helper; renewed.
  *
  * Renewing an entry is an explicit edit of this manifest — it never happens
  * by silence, and a still-failing flake past the horizon fails loudly.
