@@ -93,7 +93,7 @@ const EXPECTED_EXITS: Record<LaneRunStateValue, readonly LaneRunStateValue[]> = 
   'awaiting-premerge': ['opening-pr', 'pushing', 'fixing', 'gating', 'merged'],
   'opening-pr': ['watching-ci', 'gating', 'merged'],
   pushing: ['watching-ci', 'gating', 'merged'],
-  'watching-ci': ['merging', 'fixing', 'gating', 'merged'],
+  'watching-ci': ['accepting', 'merging', 'fixing', 'gating', 'merged'],
   merging: ['merged', 'fixing', 'watching-ci', 'gating'],
   merged: [],
   stopped: [],
