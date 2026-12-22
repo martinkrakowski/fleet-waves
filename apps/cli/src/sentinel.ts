@@ -15,7 +15,7 @@
  * window; a set-but-invalid value makes every check `unknown`. FLEET_SENTINEL_JOBS_FILE is the absolute path of the
  * operator's list of scheduled jobs (INV23). A probe without its configuration is `unknown`, never `ok`.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { mkdir, open } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -941,7 +941,7 @@ function sentinelAttention(stateDir: string): DoctorAttentionAdapter {
   const recordAttention = new RecordAttentionItemUseCase({
     itemRepo: new AttentionItemRepositoryAdapter({ stateDir }),
     clock: { nowIso: () => new Date().toISOString() },
-    ids: { newItemId: () => `att-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}` },
+    ids: { newItemId: () => `att-${Date.now().toString(36)}${randomBytes(4).toString('hex')}` },
   });
   return new DoctorAttentionAdapter({ recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor) });
 }
@@ -1037,7 +1037,8 @@ function summarizeDoctor(result: DiagnoseInvariantFailureResult): DoctorSummary 
   return { status: 'ran', outcome, counts };
 }
 
-function doctorText(summary: DoctorSummary): string {
+function doctorText(summary: DoctorSummary | undefined): string {
+  if (summary === undefined) return '';
   if (summary.status !== 'ran') return `doctor ${summary.status} ${summary.reason}\n`;
   const counts = Object.entries(summary.counts).map(([key, value]) => `${key}=${String(value)}`);
   return `doctor ${summary.outcome} ${counts.join(' ')}\n`;
@@ -1141,6 +1142,10 @@ async function runDoctor(
 interface JobItems {
   readonly raised: number;
   readonly failed: number;
+}
+
+function jobItemsText(items: JobItems | undefined): string {
+  return items === undefined ? '' : `job-items raised=${items.raised} failed=${items.failed}\n`;
 }
 
 /** One attention item for each INV23 finding that has none yet; undefined when INV23 did not fail. */
@@ -1282,10 +1287,7 @@ export async function sentinelCommand(
     const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS, thresholds: sentinelThresholds(options), blindAfterRuns: sentinelBlindAfterRuns(options) });
     const doctor = withDoctor && result.outcome === 'ok' ? await runDoctor(options, result.results, nowIso, blindOf(result), result.outcome === 'ok' ? result.verdictHistory : undefined) : undefined;
     const jobItems = withDoctor && result.outcome === 'ok' ? await raiseJobItems(options, result.results, nowIso) : undefined;
-    const jobItemsText = jobItems === undefined ? '' : `job-items raised=${jobItems.raised} failed=${jobItems.failed}\n`;
-    io.stdout(
-      json ? formatJson(result, nowIso, doctor, jobItems) : formatText(result) + (doctor === undefined ? '' : doctorText(doctor)) + jobItemsText,
-    );
+    io.stdout(json ? formatJson(result, nowIso, doctor, jobItems) : formatText(result) + doctorText(doctor) + jobItemsText(jobItems));
     return result.exitCode === 0 ? 0 : 1;
   } catch {
     io.stderr('sentinel invariants could not complete\n');

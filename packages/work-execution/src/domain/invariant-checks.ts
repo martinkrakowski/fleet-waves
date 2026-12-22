@@ -863,8 +863,9 @@ function inv23(p: unknown): Outcome {
   if (![jobs, hostsUnread, hostsNotChecked, settling, count].every(isNonNegInt) || !Array.isArray(findings)) return MALFORMED;
   if (!findings.every((entry) => typeof entry === "string") || findings.length > (count as number)) return MALFORMED;
   if (jobs === 0 || (count !== 0 && findings.length === 0)) return MALFORMED;
+  const verdict = hostsUnread === 0 ? "ok" : "unknown";
   return {
-    verdict: count !== 0 ? "fail" : hostsUnread !== 0 ? "unknown" : "ok",
+    verdict: count === 0 ? verdict : "fail",
     evidence: [
       `findings=${String(count)}`,
       `jobs=${String(jobs)} settling=${String(settling)}`,

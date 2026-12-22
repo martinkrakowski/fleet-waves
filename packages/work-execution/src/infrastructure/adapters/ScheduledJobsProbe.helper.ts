@@ -111,23 +111,28 @@ function parseUnits(stdout: string, asked: readonly string[]): ReadonlyMap<strin
 
 const manager = (command: string, scope: ScheduledJobScope): string[] => (scope === 'user' ? [command, '--user'] : [command]);
 
+/** The lines of the job's newest output: its log's last line, or its last run's journal. None when there is no run to look at. */
+async function newestLines(run: Run, job: ScheduledJob, log: string | null, service: ScheduledUnitState | undefined): Promise<readonly string[]> {
+  let argv: readonly string[];
+  if (log !== null) {
+    argv = ['tail', '-n', '1', '--', log];
+  } else {
+    if (service === undefined || !INVOCATION.test(service.invocation) || service.active === 'activating') return [];
+    argv = [...manager('journalctl', job.scope), '-q', '--no-pager', '-o', 'cat', '-n', '50', `_SYSTEMD_INVOCATION_ID=${service.invocation}`];
+  }
+  return (await run(argv)).split('\n').filter((line) => line.trim() !== '');
+}
+
 /**
- * Whether the job's newest output has its skip text, or undefined when it has no output to look at. A log file and a
- * service that runs all the time are judged by the last line, one timer run by all of its lines.
+ * Whether the job's newest output has its skip text, or undefined when it has no output to look at. A service that
+ * runs all the time is judged by its last line, one timer run by all of its lines.
  */
 async function readSkipping(run: Run, job: ScheduledJob, service: ScheduledUnitState | undefined): Promise<boolean | undefined> {
   if (job.skip === null) return undefined;
-  let stdout: string;
-  if (job.skip.log !== null) {
-    stdout = await run(['tail', '-n', '1', '--', job.skip.log]);
-  } else {
-    if (service === undefined || !INVOCATION.test(service.invocation) || service.active === 'activating') return undefined;
-    stdout = await run([...manager('journalctl', job.scope), '-q', '--no-pager', '-o', 'cat', '-n', '50', `_SYSTEMD_INVOCATION_ID=${service.invocation}`]);
-  }
-  const lines = stdout.split('\n').filter((line) => line.trim() !== '');
+  const { text, log } = job.skip;
+  const lines = await newestLines(run, job, log, service);
   if (lines.length === 0) return undefined;
-  const { text } = job.skip;
-  return job.unit.endsWith('.timer') && job.skip.log === null ? lines.some((line) => line.includes(text)) : lines.at(-1)!.includes(text);
+  return (job.unit.endsWith('.timer') ? lines : lines.slice(-1)).some((line) => line.includes(text));
 }
 
 async function readHost(run: Run, host: ScheduledJobHost, jobs: readonly ScheduledJob[]): Promise<ScheduledHostReading> {

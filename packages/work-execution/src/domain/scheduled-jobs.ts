@@ -180,23 +180,25 @@ export function readScheduledJobList(raw: unknown): ScheduledJobList | null {
 
 function matches(pattern: string, unit: string): boolean {
   if (!pattern.includes("*")) return pattern === unit;
-  const source = pattern.split("*").map((part) => part.replace(/[.\\]/g, "\\$&")).join(".*");
+  const source = pattern.split("*").map((part) => part.replaceAll(".", String.raw`\.`)).join(".*");
   return new RegExp(`^${source}$`).test(unit);
 }
 
-const ON_STATES: readonly string[] = ["active", "activating", "reloading", "deactivating"];
-const isOn = (state: ScheduledUnitState | undefined): boolean => state !== undefined && ON_STATES.includes(state.active);
+const ON_STATES: ReadonlySet<string> = new Set(["active", "activating", "reloading", "deactivating"]);
+const isOn = (state: ScheduledUnitState | undefined): boolean => state !== undefined && ON_STATES.has(state.active);
+
+const NEW_JOB: ScheduledJobsMemory["jobs"][string] = { invocation: "", failures: 0, skipSinceIso: null };
 
 /** True when the service's `result` is the outcome of a finished run, not the blank slate of one in progress. */
 function hasEnded(state: ScheduledUnitState): boolean {
   return state.active === "inactive" || state.active === "failed" || state.sub === "auto-restart" || state.sub === "exited";
 }
 
-function failuresInARow(state: ScheduledUnitState | undefined, before: ScheduledJobsMemory["jobs"][string]): { invocation: string; failures: number } {
-  if (state === undefined || state.invocation === "") return before;
+function failuresInARow(state: ScheduledUnitState | undefined, { invocation, failures }: ScheduledJobsMemory["jobs"][string]): { invocation: string; failures: number } {
+  if (state === undefined || state.invocation === "") return { invocation, failures };
   if (state.active === "active" && state.sub === "running") return { invocation: state.invocation, failures: 0 };
-  if (!hasEnded(state) || state.invocation === before.invocation) return before;
-  return { invocation: state.invocation, failures: state.result === "success" ? 0 : before.failures + 1 };
+  if (!hasEnded(state) || state.invocation === invocation) return { invocation, failures };
+  return { invocation: state.invocation, failures: state.result === "success" ? 0 : failures + 1 };
 }
 
 function onOffFinding(job: ScheduledJob, state: ScheduledUnitState | undefined): ScheduledJobFindingCode | null {
@@ -221,7 +223,32 @@ export function settledFindings(memory: ScheduledJobsMemory, nowIso: string): re
   return Object.entries(memory.findings)
     .filter(([key, entry]) => SETTLED_AT_ONCE.includes(key.split(" ")[0]!) || Date.parse(entry.sinceIso) <= settledBefore)
     .map(([key]) => key)
-    .sort();
+    .sort((a, b) => a.localeCompare(b, "en"));
+}
+
+interface JudgedJob {
+  readonly memory: ScheduledJobsMemory["jobs"][string];
+  readonly findings: readonly string[];
+}
+
+/** The runs, the skipping and the dependencies of one job that is on. */
+function judgeRunningJob(
+  job: ScheduledJob,
+  before: ScheduledJobsMemory["jobs"][string],
+  reading: ScheduledHostReading,
+  isDependencyOff: (id: string) => boolean,
+  nowIso: string,
+): JudgedJob {
+  const runs = failuresInARow(reading.units.get(`${job.scope}/${job.service}`), before);
+  const skipping = reading.skipping.get(job.id);
+  let { skipSinceIso } = before;
+  if (skipping === true) skipSinceIso ??= nowIso;
+  if (skipping === false) skipSinceIso = null;
+  const findings = job.dependsOn.filter(isDependencyOff).map((id) => `dependency-off ${job.id} ${id}`);
+  if (runs.failures >= job.failLimit) findings.push(`failing ${job.id}`);
+  const skippedMinutes = skipSinceIso === null ? -1 : (Date.parse(nowIso) - Date.parse(skipSinceIso)) / 60_000;
+  if (job.skip !== null && skippedMinutes >= job.skip.limitMinutes) findings.push(`only-skipping ${job.id}`);
+  return { memory: { ...runs, skipSinceIso }, findings };
 }
 
 /**
@@ -234,56 +261,40 @@ export function judgeScheduledJobs(
   memory: ScheduledJobsMemory,
   nowIso: string,
 ): ScheduledJobsJudgement {
-  const nowMs = Date.parse(nowIso);
-  const minutesSince = (iso: string): number => (nowMs - Date.parse(iso)) / 60_000;
   const jobsById = new Map(list.jobs.map((job) => [job.id, job]));
-  const stateOf = (job: ScheduledJob, unit: string): ScheduledUnitState | undefined =>
-    readings.get(job.host)?.units.get(`${job.scope}/${unit}`);
+  const isDependencyOff = (id: string): boolean => {
+    const job = jobsById.get(id)!;
+    const reading = readings.get(job.host) ?? null;
+    return reading !== null && !isOn(reading.units.get(`${job.scope}/${job.unit}`));
+  };
   const jobs: Record<string, ScheduledJobsMemory["jobs"][string]> = {};
   const seen: string[] = [];
-  let hostsUnread = 0;
+  const unread: string[] = [];
 
-  for (const host of list.hosts) {
-    if (host.reach === null) continue;
+  for (const host of list.hosts.filter((entry) => entry.reach !== null)) {
     const own = list.jobs.filter((job) => job.host === host.name);
     const reading = readings.get(host.name) ?? null;
     if (reading === null) {
-      hostsUnread += 1;
+      unread.push(host.name);
       for (const job of own) if (Object.hasOwn(memory.jobs, job.id)) jobs[job.id] = memory.jobs[job.id]!;
       continue;
     }
-    for (const job of own) {
-      if (job.unit.includes("*")) continue;
-      const state = stateOf(job, job.unit);
+    for (const job of own.filter((entry) => !entry.unit.includes("*"))) {
+      const state = reading.units.get(`${job.scope}/${job.unit}`);
       const code = onOffFinding(job, state);
       if (code !== null) seen.push(`${code} ${job.id}`);
       // A job that is off has no runs to judge, and turning it on starts the count again.
       if (!isOn(state)) continue;
-
-      const before = Object.hasOwn(memory.jobs, job.id) ? memory.jobs[job.id]! : { invocation: "", failures: 0, skipSinceIso: null };
-      const runs = failuresInARow(stateOf(job, job.service), before);
-      const skipping = reading.skipping.get(job.id);
-      const skipSinceIso = skipping === undefined ? before.skipSinceIso : skipping ? (before.skipSinceIso ?? nowIso) : null;
-      jobs[job.id] = { invocation: runs.invocation, failures: runs.failures, skipSinceIso };
-      if (runs.failures >= job.failLimit) seen.push(`failing ${job.id}`);
-      if (job.skip !== null && skipSinceIso !== null && minutesSince(skipSinceIso) >= job.skip.limitMinutes) {
-        seen.push(`only-skipping ${job.id}`);
-      }
-      for (const id of job.dependsOn) {
-        const dependency = jobsById.get(id)!;
-        if ((readings.get(dependency.host) ?? null) !== null && !isOn(stateOf(dependency, dependency.unit))) {
-          seen.push(`dependency-off ${job.id} ${id}`);
-        }
-      }
+      const before = Object.hasOwn(memory.jobs, job.id) ? memory.jobs[job.id]! : NEW_JOB;
+      const judged = judgeRunningJob(job, before, reading, isDependencyOff, nowIso);
+      jobs[job.id] = judged.memory;
+      seen.push(...judged.findings);
     }
-    for (const unit of notListed(host, reading, own)) seen.push(`not-listed ${host.name}/${unit}`);
+    seen.push(...notListed(host, reading, own).map((unit) => `not-listed ${host.name}/${unit}`));
   }
 
-  const findings: Record<string, ScheduledJobsMemory["findings"][string]> = {};
-  const unread = list.hosts.filter((host) => host.reach !== null && (readings.get(host.name) ?? null) === null).map((host) => ` ${host.name}/`);
-  for (const [key, entry] of Object.entries(memory.findings)) {
-    if (unread.some((part) => key.includes(part))) findings[key] = entry;
-  }
+  const kept = Object.entries(memory.findings).filter(([key]) => unread.some((name) => key.includes(` ${name}/`)));
+  const findings: Record<string, ScheduledJobsMemory["findings"][string]> = Object.fromEntries(kept);
   for (const key of seen) {
     findings[key] = Object.hasOwn(memory.findings, key) ? memory.findings[key]! : { sinceIso: nowIso, raised: false };
   }
@@ -293,7 +304,7 @@ export function judgeScheduledJobs(
     findings: settled,
     settling: Object.keys(findings).length - settled.length,
     jobs: list.jobs.length,
-    hostsUnread,
+    hostsUnread: unread.length,
     hostsNotChecked: list.hosts.filter((host) => host.reach === null).length,
   };
 }
