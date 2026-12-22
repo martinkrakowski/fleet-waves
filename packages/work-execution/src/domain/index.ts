@@ -181,7 +181,6 @@ export * from "./stranded-remedy.js";
 export * from "./train-health-announcements.js";
 export * from "./train-health-rules.js";
 export * from "./unit-brief-lint.js";
-export * from "./unit-fix-cap.js";
 export * from "./unit-inventory.js";
 export * from "./unlock-suggestions.js";
 export * from "./value-objects/index.js";
