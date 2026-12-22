@@ -77,12 +77,12 @@ describe('INPUT_BOUNDARY_RULE', () => {
     );
   });
 
-  it('says that the line excuses nothing else, and that a test the work order names still stands', () => {
-    expect(INPUT_BOUNDARY_RULE).toContain('The line excuses nothing else: tests the work order names are still owed.');
+  it('says that nothing else is excused, and that what the work order names is still owed', () => {
+    expect(INPUT_BOUNDARY_RULE).toContain('Nothing else is excused; what the work order names is still owed.');
   });
 
-  it('asks for no accessor or Proxy test where the input is serialised, and reads a doubtful line as the full rule', () => {
+  it('asks for no accessor or Proxy test where the input is serialised, and lets a doubtful line excuse nothing', () => {
     expect(INPUT_BOUNDARY_RULE).toMatch(/`yes serialised,`: ask only about size, .* never for accessor or Proxy tests\./);
-    expect(INPUT_BOUNDARY_RULE).toContain('Any other or repeated line: the full rule.');
+    expect(INPUT_BOUNDARY_RULE).toContain('Any other or repeated line excuses nothing.');
   });
 });
