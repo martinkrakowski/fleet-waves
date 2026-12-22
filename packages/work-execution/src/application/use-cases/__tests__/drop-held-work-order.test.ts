@@ -56,11 +56,11 @@ describe('DropHeldWorkOrderUseCase', () => {
 
   it.each([
     ['an id that is not a work order id', {}, 'a/b', { outcome: 'refused', reason: 'invalid-request' }],
-    ['no held record', { found: () => ({ outcome: 'not-found' }) as const }, 'wo-drop', { outcome: 'not-found' }],
+    ['no held record, whatever the work order store does', { found: () => ({ outcome: 'not-found' }) as const, registered: fail }, 'wo-drop', { outcome: 'not-found' }],
     ['a held store that cannot be read', { found: () => ({ outcome: 'unreadable' }) as const }, 'wo-drop', { outcome: 'refused', reason: 'unreadable' }],
     ['a held store that throws', { found: fail }, 'wo-drop', { outcome: 'refused', reason: 'unreadable' }],
     ['a work order store that throws', { registered: fail }, 'wo-drop', { outcome: 'refused', reason: 'unreadable' }],
-    ['a registration still being written', { found: () => ({ outcome: 'found', record: { ...HELD, stage: 'intent' } }) as const }, 'wo-drop', { outcome: 'refused', reason: 'not-held' }],
+    ['a registration still being written, whatever the work order store does', { found: () => ({ outcome: 'found', record: { ...HELD, stage: 'intent' } }) as const, registered: fail }, 'wo-drop', { outcome: 'refused', reason: 'not-held' }],
     ['a work order that is registered', { registered: () => ({ workOrderId: 'wo-drop' }) as unknown as WorkOrderRecord }, 'wo-drop', { outcome: 'refused', reason: 'already-registered' }],
   ])('deletes nothing for %s', async (_label, options, workOrderId, expected) => {
     const { drop, deletes } = setup(options);

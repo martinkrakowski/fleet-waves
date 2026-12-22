@@ -38,10 +38,8 @@ export class DropHeldWorkOrderUseCase implements DropHeldWorkOrderPort {
     }
 
     let found;
-    let registered;
     try {
       found = await this.deps.heldRepo.findByWorkOrderId(workOrderId);
-      registered = await this.deps.workOrderRepo.findWorkOrderById(workOrderId);
     } catch {
       return refused('unreadable');
     }
@@ -54,6 +52,12 @@ export class DropHeldWorkOrderUseCase implements DropHeldWorkOrderPort {
     const { stage, requestDigest, heldAtIso, blockerKind, blockerId } = found.record;
     if (stage !== 'held') {
       return refused('not-held');
+    }
+    let registered;
+    try {
+      registered = await this.deps.workOrderRepo.findWorkOrderById(workOrderId);
+    } catch {
+      return refused('unreadable');
     }
     if (registered !== null) {
       return refused('already-registered');
