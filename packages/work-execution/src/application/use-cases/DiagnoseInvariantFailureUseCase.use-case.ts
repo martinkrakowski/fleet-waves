@@ -831,7 +831,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
 
   /**
    * The ask could not be saved, so the model is not asked. The attention item is raised without a notice (the
-   * next pass tries again and only refreshes it), and then the claim row gets its closing row.
+   * next pass tries again and only refreshes it), and once it stands the claim row gets its closing row.
    */
   private async recordUnsavedAsk(
     pass: AdvisoryPass,
@@ -839,8 +839,9 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     bundle: DoctorEvidenceBundle,
   ): Promise<DiagnoseInvariantFailureResult | null> {
     const reasonCode = 'advisory-store-unwritable';
+    const failuresBefore = pass.counters.attentionFailures;
     const stopped = await this.escalateOnly(pass.validated, result, reasonCode, pass.counters, bundle);
-    if (stopped !== null) {
+    if (stopped !== null || pass.counters.attentionFailures > failuresBefore) {
       return stopped;
     }
     const now = this.budget(pass.validated.deadlineIso);

@@ -1341,15 +1341,25 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
     expect(saveCalls).toBe(1);
   });
 
-  it('says nothing about the advisory store when the budget is spent before it is asked', async () => {
-    const h = advisoryHarness();
+  it.each([0, 1, 2])('says nothing about the advisory store when the budget is spent before it is asked (%i readings in time)', async (inTime) => {
+    let readings = 0;
+    let loads = 0;
+    const h = advisoryHarness({
+      clock: () => (readings++ < inTime ? NOW : new Date(Date.parse(DEADLINE) + 1).toISOString()),
+      store: {
+        load: async () => {
+          loads += 1;
+          return { outcome: 'loaded', records: [], revision: 0 };
+        },
+        save: async () => ({ outcome: 'saved', revision: 1 }),
+      },
+    });
 
-    const out = await h.useCase.diagnoseInvariantFailures(
-      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { deadlineIso: '2026-12-02T11:59:00.000Z' }),
-    );
+    const out = await h.useCase.diagnoseInvariantFailures(advisoryRequest([result('INV1', 'fail', ['stalled=5'])]));
 
     expect(out).toMatchObject({ outcome: 'budget-exhausted', exitCode: 1, advisoryStoreUnavailable: false });
     expect(h.calls).toEqual([]);
+    expect(loads).toBe(inTime < 2 ? 0 : 1);
   });
 
   it('closes the claim row and raises the item without a notice when the ask cannot be saved', async () => {
@@ -1369,6 +1379,20 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
     expect(h.attention).toHaveLength(1);
     expect(h.notified).toHaveLength(0);
     expect(h.calls).not.toContain('diagnose');
+  });
+
+  it('leaves the claim row open when the ask cannot be saved and the item is refused', async () => {
+    const store: AdvisoryStorePort = {
+      load: async () => ({ outcome: 'loaded', records: [], revision: 0 }),
+      save: async () => ({ outcome: 'refused', reasonCode: 'read-only' }),
+    };
+    const h = advisoryHarness({ store, attentionOutcome: 'refused' });
+
+    await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV1', 'fail', ['stalled=5'])], { verdictHistoryByInvariant: { INV1: ['fail', 'fail', 'fail'] } }),
+    );
+
+    expect(h.appended.map((row) => row.reasonCode)).toEqual(['diagnosis-pending']);
   });
 
   it('opens an advisory at once for a check that is blind, and waits for three failures otherwise', async () => {
