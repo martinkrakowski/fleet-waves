@@ -21,7 +21,11 @@ import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import type { AcceptanceSpecProps } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 
 export type GatePredicateKind = 'commit' | 'diff-check' | 'command';
-export type GatePredicateVerdict = 'pass' | 'fail' | 'unknown' | 'skipped';
+/**
+ * `not-applicable` is a command that did not run because it does not apply to the change (CI's suites on a
+ * documents-only change). It holds nothing back, and it is never recorded as a pass.
+ */
+export type GatePredicateVerdict = 'pass' | 'fail' | 'unknown' | 'skipped' | 'not-applicable';
 /**
  * Why a command verdict is `unknown` without being the command's own result,
  * or why a `fail` is a typed host-side classification rather than the

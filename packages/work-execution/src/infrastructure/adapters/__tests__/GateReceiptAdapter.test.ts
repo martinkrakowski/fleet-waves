@@ -104,6 +104,13 @@ describe('GateReceiptAdapter.recordGateReceipts', () => {
     expect(calls).toEqual(recorded);
   });
 
+  it('records a check that does not apply under its own name, never as a pass', async () => {
+    const { recorded, delegates } = makeDelegateFake();
+    const receipts = [{ procedureName: 'test', result: 'not-applicable' as const, exitCode: null }];
+    await new GateReceiptAdapter(delegates).recordGateReceipts(makeRequest({ receipts }));
+    expect(recorded).toMatchObject([{ procedureName: 'test', result: 'not-applicable', exitCode: null }]);
+  });
+
   it('uses the custom receiptIdOf when provided', async () => {
     const { recorded, delegates } = makeDelegateFake();
     const adapter = new GateReceiptAdapter({
