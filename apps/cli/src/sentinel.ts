@@ -735,8 +735,8 @@ export function composeSentinelRun(
     seatStats: async (ms) => (attemptRepo === undefined ? unavailable : readInvariantSeatStats(attemptRepo, nowMs(), 60, ms)),
     // INV11: the timed passes of the conductor-passes ring, oldest first; an unreadable ring is unknown, never a pass.
     passTimings: async () => {
-      if (stateDir === undefined) return unavailable;
-      const listed = await new ConductorPassTraceAdapter({ stateDir, readOnly: true }).list();
+      const listed = await loadPassTraces();
+      if (listed === null) return unavailable;
       if (listed.outcome !== 'listed') return unavailable;
       const rows: { durationMs: number | null; slowestPhase: string | null; slowestPhaseCalls: number }[] = [];
       for (const trace of listed.traces) {
@@ -756,8 +756,8 @@ export function composeSentinelRun(
     // INV1S2: the driver's pass times, so a gate that is visibly progressing is told from one whose
     // driver stopped passing. An unreadable ring leaves every row plain (judged as today).
     passTimes: async () => {
-      if (stateDir === undefined) return unavailable;
-      const listed = await new ConductorPassTraceAdapter({ stateDir, readOnly: true }).list();
+      const listed = await loadPassTraces();
+      if (listed === null) return unavailable;
       if (listed.outcome !== 'listed') return unavailable;
       return listed.traces.map((trace) => trace.nowIso);
     },
@@ -791,6 +791,13 @@ export function composeSentinelRun(
   // be read, or a record that is malformed, makes the reading unavailable, never an empty backlog.
   // One read of the run and journal stores per pass, shared by INV14, INV15 and INV16 (reset for each request).
   let runsRead: Promise<RunSnapshot | null> | undefined;
+  // One read of the pass ring per request too, shared by INV1 and INV11.
+  let passTracesRead: ReturnType<ConductorPassTraceAdapter['list']> | undefined;
+  const loadPassTraces = (): Promise<Awaited<ReturnType<ConductorPassTraceAdapter['list']>> | null> => {
+    if (stateDir === undefined) return Promise.resolve(null);
+    passTracesRead ??= new ConductorPassTraceAdapter({ stateDir, readOnly: true }).list();
+    return passTracesRead;
+  };
   const loadRuns = (): Promise<RunSnapshot | null> => {
     if (runRepo === undefined || runJournal === undefined) return Promise.resolve(null);
     runsRead ??= loadRunSnapshot({ runRepo, runJournal });
@@ -885,6 +892,7 @@ export function composeSentinelRun(
   });
   return (request) => {
     runsRead = undefined;
+    passTracesRead = undefined;
     return useCase.runInvariantChecks(request);
   };
 }
