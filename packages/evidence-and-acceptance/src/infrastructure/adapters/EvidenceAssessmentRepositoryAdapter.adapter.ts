@@ -128,7 +128,7 @@ function copyReviewReceipt(receipt: ReviewReceiptRecord): ReviewReceiptRecord {
   const { diagnostics: rawDiagnostics, ...rest } = declared;
   const diagnostics = receipt.result === 'unknown' ? readReviewDiagnostics(rawDiagnostics) : null;
   return {
-    // Kept diagnostics stay at their place among the keys, so a well-formed receipt is written back byte for byte.
+    // Kept diagnostics stay at their place among the keys: a receipt as `ReviewReceipt` stores it is written back unchanged.
     ...(diagnostics === null ? rest : { ...declared, diagnostics }),
     findings: receipt.findings.map((finding) => ({ ...finding })),
   };
