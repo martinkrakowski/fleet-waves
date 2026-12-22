@@ -1296,6 +1296,12 @@ function commitContextPageDecision(
 /** Stdout above four mebibytes is not parsed; the changed-file read is unknown. */
 export const MAX_PULL_REQUEST_FILES_STDOUT_BYTES = 4_194_304;
 
+/** `gh pr view --json files` lists at most this many files; a longer list is read page by page. */
+const PULL_REQUEST_VIEW_LISTED_FILES = 100;
+
+/** One `{ path }` line per changed file, from every page. */
+const PULL_REQUEST_FILES_JQ = '.[] | {path: .filename}';
+
 const CHANGED_FILES_REQUEST_KEYS: readonly string[] = ['pullRequestNumber', 'repository', 'timeoutMs'];
 
 function unknownChangedFiles(reason: PullRequestChangedFilesUnknownReason): ReadPullRequestChangedFilesResult {
@@ -1306,17 +1312,25 @@ function compareCodeUnits(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+/** The view lists its first files only: the pull request changes this many, to be read page by page. */
+interface PagedChangedFiles {
+  readonly outcome: 'paged';
+  readonly changedFiles: number;
+}
+
 /**
  * Pure parse of one `gh pr view --json files,changedFiles` stdout: a plain
- * object whose `files` is a dense array of fewer than 100 `{ path }` entries,
- * every path already screened and exactly as the forge named it, and
- * `changedFiles` is a non-negative integer equal to `files.length`.
+ * object whose `files` is a dense array of `{ path }` entries, every path
+ * already screened and exactly as the forge named it, and `changedFiles` is a
+ * non-negative integer equal to `files.length`. From 100 files on the view is
+ * cut short, so the answer is `paged` and the caller reads every page.
  * When `changedFiles` is missing or not a non-negative integer, or
  * `changedFiles !== files.length` (an inconsistent forge count is unknown,
- * in either direction), or `files.length >= 100`, the read is `unknown`;
- * the result is deduplicated and sorted in code-unit order.
+ * in either direction), or the pull request reaches
+ * `MAX_PULL_REQUEST_CHANGED_FILES`, the read is `unknown`; the result is
+ * deduplicated and sorted in code-unit order.
  */
-export function parsePullRequestChangedFiles(stdout: string): ReadPullRequestChangedFilesResult {
+export function parsePullRequestChangedFiles(stdout: string): ReadPullRequestChangedFilesResult | PagedChangedFiles {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -1332,7 +1346,37 @@ export function parsePullRequestChangedFiles(stdout: string): ReadPullRequestCha
   if (typeof changedFiles !== 'number' || !Number.isSafeInteger(changedFiles) || changedFiles < 0) {
     return unknownChangedFiles('unreadable-files');
   }
-  if (changedFiles !== files.length || files.length >= MAX_PULL_REQUEST_CHANGED_FILES) {
+  if (changedFiles >= MAX_PULL_REQUEST_CHANGED_FILES) {
+    return unknownChangedFiles('too-many-files');
+  }
+  if (changedFiles >= PULL_REQUEST_VIEW_LISTED_FILES) {
+    return { outcome: 'paged', changedFiles };
+  }
+  return screenChangedFiles(files, changedFiles);
+}
+
+/**
+ * Pure parse of the paginated files listing: one `{ path }` object per line,
+ * exactly `changedFiles` lines. One line that is not JSON makes the whole read
+ * unknown, never a shorter list.
+ */
+export function parsePullRequestFilePages(stdout: string, changedFiles: number): ReadPullRequestChangedFilesResult {
+  const files: unknown[] = [];
+  try {
+    for (const line of stdout.split('\n')) {
+      if (line.trim().length > 0) {
+        files.push(JSON.parse(line));
+      }
+    }
+  } catch {
+    return unknownChangedFiles('unreadable-files');
+  }
+  return screenChangedFiles(files, changedFiles);
+}
+
+/** Every entry screened and the count equal to the forge's own, or `unknown`. */
+function screenChangedFiles(files: readonly unknown[], changedFiles: number): ReadPullRequestChangedFilesResult {
+  if (changedFiles !== files.length) {
     return unknownChangedFiles('too-many-files');
   }
   const paths = new Set<string>();
@@ -2492,27 +2536,53 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       if (!isValidRepository(repository)) {
         return unknownChangedFiles('invalid-repository');
       }
-      const raced = await this.runGhWithinDeadline(
-        ['pr', 'view', String(pullRequestNumber), '-R', `${String(repository.owner)}/${String(repository.repo)}`, '--json', 'files,changedFiles'],
+      const slug = `${String(repository.owner)}/${String(repository.repo)}`;
+      const deadlineMs = this.readDeadlineMs(timeoutMs);
+      const view = await this.readFilesStdout(
+        ['pr', 'view', String(pullRequestNumber), '-R', slug, '--json', 'files,changedFiles'],
         timeoutMs,
       );
-      if (raced.kind === 'timed-out') {
+      if (typeof view !== 'string') {
+        return view;
+      }
+      const listed = parsePullRequestChangedFiles(view);
+      if (listed.outcome !== 'paged') {
+        return listed;
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (!(remainingMs > 0)) {
         return unknownChangedFiles('files-timed-out');
       }
-      if (raced.kind === 'failed' || raced.gh.exitCode !== 0) {
-        return unknownChangedFiles('files-failed');
-      }
-      const stdout: unknown = raced.gh.stdout;
-      if (typeof stdout !== 'string') {
-        return unknownChangedFiles('unreadable-files');
-      }
-      if (Buffer.byteLength(stdout, 'utf8') > MAX_PULL_REQUEST_FILES_STDOUT_BYTES) {
-        return unknownChangedFiles('files-too-large');
-      }
-      return parsePullRequestChangedFiles(stdout);
+      const pages = await this.readFilesStdout(
+        ['api', '--paginate', `repos/${slug}/pulls/${pullRequestNumber}/files?per_page=100`, '--jq', PULL_REQUEST_FILES_JQ],
+        remainingMs,
+      );
+      return typeof pages === 'string' ? parsePullRequestFilePages(pages, listed.changedFiles) : pages;
     } catch {
       return unknownChangedFiles('invalid-request');
     }
+  }
+
+  /** The bounded stdout of one changed-files read, or the reason it is unknown. */
+  private async readFilesStdout(
+    args: readonly string[],
+    timeoutMs: number,
+  ): Promise<string | ReadPullRequestChangedFilesResult> {
+    const raced = await this.runGhWithinDeadline(args, timeoutMs);
+    if (raced.kind === 'timed-out') {
+      return unknownChangedFiles('files-timed-out');
+    }
+    if (raced.kind === 'failed' || raced.gh.exitCode !== 0) {
+      return unknownChangedFiles('files-failed');
+    }
+    const stdout: unknown = raced.gh.stdout;
+    if (typeof stdout !== 'string') {
+      return unknownChangedFiles('unreadable-files');
+    }
+    if (Buffer.byteLength(stdout, 'utf8') > MAX_PULL_REQUEST_FILES_STDOUT_BYTES) {
+      return unknownChangedFiles('files-too-large');
+    }
+    return stdout;
   }
 
   /** Absolute deadline for one paginated read: `min(adapter timeout, timeoutMs)` from now. */

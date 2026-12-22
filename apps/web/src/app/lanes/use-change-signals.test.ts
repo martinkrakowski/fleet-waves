@@ -2,6 +2,16 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
+const effectHarness = vi.hoisted(() => ({
+  cleanup: null as null | (() => void),
+}));
+
+vi.mock("react", () => ({
+  useEffect: (effect: () => void | (() => void)): void => {
+    effectHarness.cleanup = effect() ?? null;
+  },
+}));
+
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh: vi.fn() }),
 }));
@@ -9,12 +19,12 @@ vi.mock("next/navigation", () => ({
 import {
   CHANGE_SIGNAL_DEBOUNCE_MS,
   CHANGE_SIGNAL_PATH,
-  CHANGE_SIGNAL_RETRY_MS,
   TODO_SIGNAL_KINDS,
   matchesSignalKind,
   parseSignalData,
   refreshDelayMs,
   resolveChangeSignalOptions,
+  useChangeSignals,
 } from "./use-change-signals";
 
 function holey(): unknown[] {
@@ -84,9 +94,9 @@ describe("resolveChangeSignalOptions", () => {
       enabled: true,
       kinds: undefined,
     });
-    expect(
-      resolveChangeSignalOptions({ kinds: ["a"], enabled: true }),
-    ).toEqual({ enabled: true, kinds: ["a"] });
+    expect(resolveChangeSignalOptions({ kinds: ["a"], enabled: true })).toEqual(
+      { enabled: true, kinds: ["a"] },
+    );
     expect(resolveChangeSignalOptions({ enabled: false })).toEqual(off);
   });
 
@@ -156,6 +166,81 @@ describe("matchesSignalKind", () => {
   });
 });
 
+describe("change-signal retry lifecycle", () => {
+  it("clears a waiting retry when hidden or unmounted", () => {
+    class FakeEventSource {
+      static instances: FakeEventSource[] = [];
+
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      readonly addEventListener = vi.fn();
+      readonly close = vi.fn();
+
+      constructor(readonly url: string) {
+        FakeEventSource.instances.push(this);
+      }
+    }
+
+    const visibilityListeners = new Set<() => void>();
+    const documentStub = {
+      visibilityState: "visible",
+      addEventListener: vi.fn((type: string, listener: () => void) => {
+        if (type === "visibilitychange") {
+          visibilityListeners.add(listener);
+        }
+      }),
+      removeEventListener: vi.fn((type: string, listener: () => void) => {
+        if (type === "visibilitychange") {
+          visibilityListeners.delete(listener);
+        }
+      }),
+    };
+    const emitVisibilityChange = (): void => {
+      for (const listener of visibilityListeners) {
+        listener();
+      }
+    };
+
+    vi.useFakeTimers();
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("document", documentStub);
+    vi.stubGlobal("EventSource", FakeEventSource);
+
+    try {
+      useChangeSignals();
+
+      const first = FakeEventSource.instances[0];
+      expect(first).toBeDefined();
+      first?.onerror?.();
+      expect(vi.getTimerCount()).toBe(1);
+
+      documentStub.visibilityState = "hidden";
+      emitVisibilityChange();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(first?.close).toHaveBeenCalled();
+
+      documentStub.visibilityState = "visible";
+      emitVisibilityChange();
+      const second = FakeEventSource.instances[1];
+      expect(second).toBeDefined();
+      second?.onerror?.();
+      expect(vi.getTimerCount()).toBe(1);
+
+      effectHarness.cleanup?.();
+      effectHarness.cleanup = null;
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(120_000);
+      expect(FakeEventSource.instances).toHaveLength(2);
+    } finally {
+      effectHarness.cleanup?.();
+      effectHarness.cleanup = null;
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("change-signal source wiring", () => {
   const LANES_DIR = join(import.meta.dirname);
   const read = (...parts: string[]) =>
@@ -172,19 +257,24 @@ describe("change-signal source wiring", () => {
     expect(hook).toContain("router.refresh()");
     expect(hook).toContain("matchesSignalKind(signal, kinds)");
     expect(hook).toContain("document.visibilityState");
-    expect(hook).toContain("CHANGE_SIGNAL_RETRY_MS");
+    expect(hook).toContain("createRetrySchedule(");
+    expect(hook).toContain("retrySchedule.failed(subscribe)");
+    expect(hook).toContain("retrySchedule.opened()");
+    expect(hook).toContain("retrySchedule.cancel()");
     expect(hook).toContain(".close()");
   });
 
   it("adds signals next to the kept 30 s poll", () => {
     expect(client).toContain("useChangeSignals(");
-    expect(client).toContain("useAutoRefresh(data.source, data.fallbackReason)");
+    expect(client).toContain(
+      "useAutoRefresh(data.source, data.fallbackReason)",
+    );
     expect(client).toContain("refreshes on change signals");
     expect(client).toContain("30 s poll as fallback");
   });
 
-  it("keeps the declared constants", () => {
+  it("keeps the declared relay path and debounce", () => {
     expect(CHANGE_SIGNAL_PATH).toBe("/live/changes");
-    expect(CHANGE_SIGNAL_RETRY_MS).toBe(5_000);
+    expect(CHANGE_SIGNAL_DEBOUNCE_MS).toBe(250);
   });
 });
