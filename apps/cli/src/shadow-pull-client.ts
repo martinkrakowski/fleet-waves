@@ -22,7 +22,7 @@ import type {
 } from '@fleet/work-execution';
 
 import { normalizeWakeBaseUrl } from './conductor-wake.js';
-import { parseRunnerHeartbeatEnvelope, type RunnerHeartbeat } from './runners.js';
+import { parseRunnerHeartbeatEnvelope, type RunnerHeartbeat } from './runner-heartbeats.js';
 
 /** The longest any one HTTP call may take; a caller may ask for less, never more. */
 export const SHADOW_PULL_CALL_TIMEOUT_MS = 2_000;
