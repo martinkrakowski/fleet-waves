@@ -1,5 +1,6 @@
 import type { AttemptRepositoryPort } from "../../application/ports/out/AttemptRepositoryPort.out-port.js";
 import type { ConductorHaltPort } from "../../application/ports/out/ConductorHaltPort.out-port.js";
+import type { ConductorPassTracePort } from "../../application/ports/out/ConductorPassTracePort.out-port.js";
 import type { ExecutionJournalPort } from "../../application/ports/out/ExecutionJournalPort.out-port.js";
 import type { FindingsLogPort } from "../../application/ports/out/FindingsLogPort.out-port.js";
 import type { ForgeReadPort } from "../../application/ports/out/ForgeReadPort.out-port.js";
@@ -11,8 +12,13 @@ import type {
   OrchestratorTickJournalPort,
   OrchestratorTickRecord,
 } from "../../application/ports/out/OrchestratorTickJournalPort.out-port.js";
+import type { WorkOrderRepositoryPort } from "../../application/ports/out/WorkOrderRepositoryPort.out-port.js";
 import { CRASHED_START_GRACE_MINUTES } from "../../application/ports/in/InspectLaneRunsPort.in-port.js";
-import type { AttemptRecord } from "../../domain/execution-records.js";
+import type {
+  AttemptRecord,
+  CapacityReservationRecord,
+} from "../../domain/execution-records.js";
+import { ID_TOKEN_PATTERN } from "../../domain/held-work-order.js";
 import {
   laneRunJournalPendingIntent,
   laneRunJournalStopFacts,
@@ -24,14 +30,20 @@ import {
   RUN_STOP_REFUSAL_KINDS,
 } from "../../domain/lane-run-records.js";
 import { isTerminalLaneRunState } from "../../domain/value-objects/LaneRunState.vo.js";
+import {
+  WORK_ORDER_STATES,
+  type WorkOrderStateValue,
+} from "../../domain/value-objects/WorkOrderState.vo.js";
 import type { LaneRunRecord } from "../../domain/lane-run-records.js";
 import type {
   LanePlanRecord,
   PlannedLaneRecord,
 } from "../../domain/lane-plan-records.js";
 import type {
+  OrchestratorSnapshotCapacity,
   OrchestratorSnapshotFinding,
   OrchestratorSnapshotInput,
+  OrchestratorSnapshotOperations,
   OrchestratorSnapshotPendingIntent,
   OrchestratorSnapshotPr,
   OrchestratorSnapshotRun,
@@ -46,7 +58,7 @@ import {
   type TimingStage,
 } from "../../domain/stage-timings.js";
 
-/** The most runs handed on: the domain's plain-data bound. Live runs come first, so a cut only drops history. */
+/** The most runs read and handed on: the domain's plain-data bound. */
 const MAX_RUNS = 4096;
 const UNKNOWN_STATE = "unknown";
 const SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -63,7 +75,16 @@ const MAX_RESERVATIONS = 5000;
 const MAX_ATTEMPTS = 50_000;
 /** The merged-run journal read stays small enough to prove every sample. */
 const MAX_MERGED_RUNS = 300;
-const MAX_MERGED_JOURNAL_ENTRIES = 2000;
+/** Every run journal list and the whole journal answer are bounded before mapping. */
+const MAX_RUN_JOURNAL_ENTRIES = 2000;
+const MAX_TOTAL_RUN_JOURNAL_ENTRIES = 100_000;
+const MAX_PASS_TRACES = 32;
+const MAX_CAPACITY_HOSTS = 8;
+const MAX_WORK_ORDERS = 5000;
+const MAX_APPROVED_WITHOUT_RUN = 10;
+const MAX_OPERATION_COUNT = 100_000;
+const MAX_FINDING_SUMMARY_CHARS = 4096;
+const FINDING_WINDOW_HOURS = 24;
 const MIN_STAGE_SAMPLES = 5;
 const MIN_STAGE_LIMIT_MINUTES = 30;
 const STAGE_WINDOW_HOURS = 24;
@@ -74,6 +95,67 @@ const DEFAULT_RETENTION_DAYS = 30;
 const MAX_RETENTION_DAYS = 3650;
 const TIER_LABEL_PATTERN = /^tier:\d+$/;
 const SAFE_TIER_LABEL_PATTERN = /^tier:[0-2]$/;
+
+type NoteSource =
+  | "runRepo"
+  | "runJournal"
+  | "halt"
+  | "executionJournal"
+  | "attemptRepo"
+  | "forgeRead"
+  | "lanePlans"
+  | "findingsLog"
+  | "tickJournal"
+  | "passTrace"
+  | "workOrderRepo"
+  | "release";
+
+/** The domain carries at most twelve notes; this order keeps their output stable. */
+const NOTE_SOURCES: readonly NoteSource[] = [
+  "runRepo",
+  "runJournal",
+  "halt",
+  "executionJournal",
+  "attemptRepo",
+  "forgeRead",
+  "lanePlans",
+  "findingsLog",
+  "tickJournal",
+  "passTrace",
+  "workOrderRepo",
+  "release",
+];
+
+function addNote(
+  notes: Set<string>,
+  source: NoteSource,
+  unreadable = false,
+): void {
+  notes.delete(`port-unwired:${source}`);
+  notes.delete(`fact-unreadable:${source}`);
+  notes.add(`${unreadable ? "fact-unreadable" : "port-unwired"}:${source}`);
+}
+
+function orderedNotes(notes: ReadonlySet<string>): readonly string[] {
+  const ordered: string[] = [];
+  for (const source of NOTE_SOURCES) {
+    const portNote = `port-unwired:${source}`;
+    const factNote = `fact-unreadable:${source}`;
+    if (notes.has(portNote)) {
+      ordered.push(portNote);
+    } else if (notes.has(factNote)) {
+      ordered.push(factNote);
+    }
+  }
+  return ordered;
+}
+
+/** One installation host's plain capacity facts carried in the snapshot. */
+export interface OrchestratorSnapshotHost {
+  readonly name: string;
+  readonly maxLanes: number | null;
+  readonly gateSlots: number | null;
+}
 
 /** Required run readers form one source; the optional journal reader leaves its facts unknown. */
 export interface OrchestratorSnapshotSourceAdapterOptions {
@@ -89,6 +171,12 @@ export interface OrchestratorSnapshotSourceAdapterOptions {
   readonly lanePlans?: Pick<LanePlanRepositoryPort, "listLanePlans">;
   readonly findingsLog?: Pick<FindingsLogPort, "listRecentFindings">;
   readonly tickJournal?: Pick<OrchestratorTickJournalPort, "list">;
+  readonly passTrace?: Pick<ConductorPassTracePort, "list">;
+  readonly workOrderRepo?: Pick<
+    WorkOrderRepositoryPort,
+    "listWorkOrdersByProject"
+  >;
+  readonly hosts: readonly OrchestratorSnapshotHost[];
   readonly baseBranch: string;
   readonly nowIso: () => string;
   readonly retentionDays?: number;
@@ -96,8 +184,14 @@ export interface OrchestratorSnapshotSourceAdapterOptions {
 
 interface RunSourceResult {
   readonly runs: readonly OrchestratorSnapshotRun[];
+  readonly records: readonly LaneRunRecord[];
+  readonly available: boolean;
+  readonly statesKnown: boolean;
+}
+
+interface OperationsSourceResult {
   readonly halt: "clear" | "halted";
-  readonly crashedStarts: number;
+  readonly operations: OrchestratorSnapshotOperations;
 }
 
 type SnapshotPendingIntent = OrchestratorSnapshotPendingIntent | "none" | null;
@@ -445,15 +539,46 @@ function ackedFindingIds(
   return ids;
 }
 
-/** Open findings first, newest first; acked ones follow. An unreadable finding throws. */
+/** The first line of one finding summary, with control characters made harmless. */
+function oneLineSummary(finding: object): string | null {
+  const value = ownDataProperty(finding, "summary");
+  if (typeof value !== "string") {
+    return null;
+  }
+  const prefix = value.slice(0, MAX_FINDING_SUMMARY_CHARS + 1);
+  let result = "";
+  for (const character of prefix) {
+    const code = character.codePointAt(0) ?? 0;
+    if (
+      code === 10 ||
+      code === 13 ||
+      code === 0x85 ||
+      code === 0x2028 ||
+      code === 0x2029
+    ) {
+      break;
+    }
+    result += code < 32 || code === 127 ? " " : character;
+  }
+  return result.length <= MAX_FINDING_SUMMARY_CHARS ? result : null;
+}
+
+interface FindingFacts {
+  readonly findings: readonly OrchestratorSnapshotFinding[];
+  readonly detailUnreadable: boolean;
+}
+
+/** Newest findings first. Findings older than the cutoff are dropped. */
 function orderedFindings(
   findings: readonly object[],
   ackIds: ReadonlySet<string>,
-): readonly OrchestratorSnapshotFinding[] {
+  cutoffMs: number | null,
+): FindingFacts {
   if (!Array.isArray(findings) || findings.length > MAX_FINDINGS) {
     throw new Error("finding list unusable");
   }
-  const rows = findings.map((finding) => {
+  let detailUnreadable = false;
+  const rows = findings.flatMap((finding, index) => {
     const id = findingIdOf(finding);
     if (id === null) {
       throw new Error("unreadable finding");
@@ -462,15 +587,46 @@ function orderedFindings(
     const acked =
       ackIds.has(id) || (typeof digest === "string" && ackIds.has(digest));
     const at = ownDataProperty(finding, "recordedAtIso");
-    return { id, acked, at: typeof at === "string" ? at : "" };
-  });
-  rows.sort((a, b) => {
-    if (a.acked !== b.acked) {
-      return a.acked ? 1 : -1;
+    const recordedAtMs = typeof at === "string" ? Date.parse(at) : Number.NaN;
+    if (!Number.isFinite(recordedAtMs)) {
+      detailUnreadable = true;
+    } else if (cutoffMs !== null && recordedAtMs < cutoffMs) {
+      return [];
     }
-    return b.at.localeCompare(a.at);
+    const summary = oneLineSummary(finding);
+    if (summary === null) {
+      detailUnreadable = true;
+    }
+    return [
+      {
+        id,
+        acked,
+        recordedAtIso:
+          typeof at === "string" && Number.isFinite(recordedAtMs) ? at : null,
+        summary,
+        recordedAtMs: Number.isFinite(recordedAtMs) ? recordedAtMs : null,
+        index,
+      },
+    ];
   });
-  return rows.map(({ id, acked }) => ({ id, acked }));
+  rows.sort((left, right) => {
+    if (left.recordedAtMs === null) {
+      return right.recordedAtMs === null ? left.index - right.index : 1;
+    }
+    if (right.recordedAtMs === null) {
+      return -1;
+    }
+    return right.recordedAtMs - left.recordedAtMs || left.index - right.index;
+  });
+  return {
+    findings: rows.map(({ id, acked, recordedAtIso, summary }) => ({
+      id,
+      acked,
+      recordedAtIso,
+      summary,
+    })),
+    detailUnreadable,
+  };
 }
 
 /** The last conduct state of a run; a run with no conduct entry is unknown, never `ready`. */
@@ -581,11 +737,126 @@ function elapsedMinutes(
   return Math.floor((nowMs - thenMs) / MINUTE_MS);
 }
 
+interface WorkOrderFacts {
+  readonly id: string;
+  readonly state: WorkOrderStateValue;
+  readonly updatedAtIso: unknown;
+}
+
+/** The identity and lifecycle state of one work-order row. */
+function workOrderFactsOf(value: unknown): WorkOrderFacts | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const id = ownDataProperty(value, "id");
+  if (typeof id !== "string" || !ID_TOKEN_PATTERN.test(id)) {
+    return null;
+  }
+  const state = ownDataProperty(value, "state");
+  if (
+    typeof state !== "string" ||
+    !WORK_ORDER_STATES.includes(state as WorkOrderStateValue)
+  ) {
+    return null;
+  }
+  return {
+    id,
+    state: state as WorkOrderStateValue,
+    updatedAtIso: ownDataProperty(value, "updatedAtIso"),
+  };
+}
+
+/** Read and validate every work-order row before any approved-order fact is derived. */
+async function readWorkOrderFacts(
+  workOrderRepo: Pick<WorkOrderRepositoryPort, "listWorkOrdersByProject">,
+  notes: Set<string>,
+): Promise<readonly WorkOrderFacts[] | null> {
+  try {
+    const listed = await workOrderRepo.listWorkOrdersByProject();
+    if (!Array.isArray(listed) || listed.length > MAX_WORK_ORDERS) {
+      throw new Error("work order list unusable");
+    }
+    const facts: WorkOrderFacts[] = [];
+    for (const row of listed) {
+      const rowFacts = workOrderFactsOf(row);
+      if (rowFacts === null) {
+        throw new Error("work order row unusable");
+      }
+      facts.push(rowFacts);
+    }
+    return facts;
+  } catch {
+    addNote(notes, "workOrderRepo", true);
+    return null;
+  }
+}
+
+/** A bounded, non-negative whole count. */
+function boundedCount(value: unknown): number | null {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > MAX_OPERATION_COUNT
+  ) {
+    return null;
+  }
+  return value;
+}
+
+interface CapacityHostFacts {
+  readonly name: string;
+  readonly maxLanes: number | null;
+  readonly gateSlots: number | null;
+}
+
+/** The plain capacity facts of one installation host. */
+function capacityHostFactsOf(value: unknown): CapacityHostFacts | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const name = ownDataProperty(value, "name");
+  if (typeof name !== "string" || name.length === 0) {
+    return null;
+  }
+  return {
+    name,
+    maxLanes: boundedCount(ownDataProperty(value, "maxLanes")),
+    gateSlots: boundedCount(ownDataProperty(value, "gateSlots")),
+  };
+}
+
+/** The installation host name carried by one active reservation. */
+function reservationHostOf(reservation: object): string | null {
+  const hostName = ownDataProperty(reservation, "hostName");
+  return typeof hostName === "string" && hostName.trim() !== ""
+    ? hostName
+    : null;
+}
+
+/** The active reservations held by one named host, or null when one has no usable host name. */
+function lanesInUseFor(
+  reservations: readonly CapacityReservationRecord[],
+  host: string,
+): number | null {
+  let lanesInUse = 0;
+  for (const reservation of reservations) {
+    const reservationHost = reservationHostOf(reservation);
+    if (reservationHost === null) {
+      return null;
+    }
+    if (reservationHost === host) {
+      lanesInUse += 1;
+    }
+  }
+  return lanesInUse;
+}
+
 function pendingIntentOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
 ): SnapshotPendingIntent {
-  if (!RUN_ID_PATTERN.test(runId)) {
+  if (!RUN_ID_PATTERN.test(runId) || entries.length === 0) {
     return null;
   }
   try {
@@ -606,7 +877,7 @@ function stopModeOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
 ): SnapshotStopMode {
-  if (!RUN_ID_PATTERN.test(runId)) {
+  if (!RUN_ID_PATTERN.test(runId) || entries.length === 0) {
     return null;
   }
   try {
@@ -682,6 +953,16 @@ function runFactsByRun(
   return facts;
 }
 
+/** An unknown run state leaves every count derived from run states unknown. */
+function runStatesKnown(facts: ReadonlyMap<string, RunFacts>): boolean {
+  for (const runFacts of facts.values()) {
+    if (runFacts.state === UNKNOWN_STATE) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function isJournalMap(
   value: unknown,
 ): value is ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]> {
@@ -701,7 +982,21 @@ function journalBatchComplete(
   grouped: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>,
 ): boolean {
   try {
-    return records.every((record) => Array.isArray(grouped.get(record.runId)));
+    let totalEntries = 0;
+    for (const record of records) {
+      const entries = grouped.get(record.runId);
+      if (
+        !Array.isArray(entries) ||
+        entries.length > MAX_RUN_JOURNAL_ENTRIES
+      ) {
+        return false;
+      }
+      totalEntries += entries.length;
+      if (totalEntries > MAX_TOTAL_RUN_JOURNAL_ENTRIES) {
+        return false;
+      }
+    }
+    return true;
   } catch {
     return false;
   }
@@ -766,7 +1061,7 @@ function mergedEntriesById(
       const entries = grouped.get(runId);
       if (
         !Array.isArray(entries) ||
-        entries.length > MAX_MERGED_JOURNAL_ENTRIES
+        entries.length > MAX_RUN_JOURNAL_ENTRIES
       ) {
         return null;
       }
@@ -795,8 +1090,7 @@ function stageLimitsFromAggregate(
 
 /**
  * Live runs first (an unknown state counts as live), oldest first, then finished runs newest
- * first (run ids sort by time), cut at the bound. A cut only drops finished history: more live
- * runs than the bound make the whole source unavailable instead of dropping one.
+ * first (run ids sort by time). The source list was bounded before journal reads and mapping.
  */
 function orderedRuns(
   records: readonly LaneRunRecord[],
@@ -830,19 +1124,44 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
   async read(): Promise<OrchestratorSnapshotInput> {
     const takenAt = this.takenAt();
     const unavailable: OrchestratorSource[] = [];
-    const runSource = await this.readRuns(takenAt, unavailable);
-    const openPrs = await this.readPullRequests(unavailable);
-    const units = await this.readUnits(unavailable);
-    const findings = await this.readFindings(takenAt, unavailable);
+    const notes = new Set<string>();
+    const runSource = await this.readRuns(takenAt, unavailable, notes);
+    const openPrs = await this.readPullRequests(unavailable, notes);
+    const units = await this.readUnits(unavailable, notes);
+    const findings = await this.readFindings(takenAt, unavailable, notes);
+    const reservations = await this.readReservations(notes);
+    let crashedStarts = 0;
+    let crashedStartsKnown = true;
+    try {
+      crashedStarts = await this.readCrashedStarts(
+        runSource.records,
+        reservations,
+        takenAt,
+        notes,
+      );
+    } catch {
+      crashedStartsKnown = false;
+    }
+    const usableRunSource = this.usableRunSource(runSource, crashedStartsKnown);
+    if (!usableRunSource.available && !unavailable.includes("runs")) {
+      unavailable.push("runs");
+    }
+    const operationsSource = await this.readOperations(
+      takenAt,
+      usableRunSource,
+      reservations,
+      notes,
+    );
     return {
       takenAt,
-      halt: runSource.halt,
-      runs: runSource.runs,
-      crashedStarts: runSource.crashedStarts,
+      halt: operationsSource.halt,
+      runs: usableRunSource.runs,
+      crashedStarts: usableRunSource.available ? crashedStarts : 0,
       openPrs,
       units,
       findings,
       sourcesUnavailable: unavailable,
+      ops: operationsSource.operations,
     };
   }
 
@@ -859,39 +1178,66 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     return "";
   }
 
-  private hasRunSources(): boolean {
-    const runRepo = this.options.runRepo;
-    const halt = this.options.halt;
+  private async readReservations(
+    notes: Set<string>,
+  ): Promise<readonly CapacityReservationRecord[] | null> {
     const executionJournal = this.options.executionJournal;
-    const attemptRepo = this.options.attemptRepo;
-    return (
-      runRepo !== undefined &&
-      typeof runRepo.list === "function" &&
-      halt !== undefined &&
-      typeof halt.read === "function" &&
-      executionJournal !== undefined &&
-      typeof executionJournal.listActiveReservations === "function" &&
-      attemptRepo !== undefined &&
-      typeof attemptRepo.listAllAttempts === "function"
-    );
+    if (
+      executionJournal === undefined ||
+      typeof executionJournal.listActiveReservations !== "function"
+    ) {
+      addNote(notes, "executionJournal");
+      return null;
+    }
+    try {
+      const reservations = await executionJournal.listActiveReservations();
+      if (
+        !Array.isArray(reservations) ||
+        reservations.length > MAX_RESERVATIONS
+      ) {
+        throw new Error("reservation list unusable");
+      }
+      return reservations;
+    } catch {
+      addNote(notes, "executionJournal", true);
+      return null;
+    }
   }
 
   private async readRuns(
     takenAt: string,
     unavailable: OrchestratorSource[],
+    notes: Set<string>,
   ): Promise<RunSourceResult> {
-    if (!this.hasRunSources()) {
-      unavailable.push("runs");
-      return { runs: [], halt: "halted", crashedStarts: 0 };
+    const journal = this.options.runJournal;
+    if (journal === undefined || typeof journal.listForRuns !== "function") {
+      addNote(notes, "runJournal");
     }
-    const runRepo = this.options.runRepo!;
+    const runRepo = this.options.runRepo;
+    if (runRepo === undefined || typeof runRepo.list !== "function") {
+      addNote(notes, "runRepo");
+      unavailable.push("runs");
+      return {
+        runs: [],
+        records: [],
+        available: false,
+        statesKnown: false,
+      };
+    }
     try {
-      const records = await runRepo.list();
-      if (!Array.isArray(records)) {
+      let records: readonly LaneRunRecord[];
+      try {
+        records = await runRepo.list();
+      } catch {
+        addNote(notes, "runRepo", true);
+        throw new Error("lane-run list unreadable");
+      }
+      if (!Array.isArray(records) || records.length > MAX_RUNS) {
+        addNote(notes, "runRepo", true);
         throw new Error("invalid lane-run list");
       }
-      const journal = await this.readRunJournal(records);
-      const limits = await this.readStageLimits(records, journal, takenAt);
+      const journal = await this.readRunJournal(records, notes);
+      const limits = this.readStageLimits(records, journal, takenAt);
       const nowMs = Date.parse(takenAt);
       const facts = runFactsByRun(
         records,
@@ -900,44 +1246,69 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
         limits,
       );
       const runs = orderedRuns(records, facts);
-      const halt = await this.readHalt();
-      const crashedStarts = await this.readCrashedStarts(records, takenAt);
-      return { runs, halt, crashedStarts };
+      return {
+        runs,
+        records,
+        available: true,
+        statesKnown: journal.readable && runStatesKnown(facts),
+      };
     } catch {
       unavailable.push("runs");
-      return { runs: [], halt: "halted", crashedStarts: 0 };
+      return {
+        runs: [],
+        records: [],
+        available: false,
+        statesKnown: false,
+      };
     }
+  }
+
+  /** An unreadable crashed-start source makes the run source unusable, as before. */
+  private usableRunSource(
+    runSource: RunSourceResult,
+    crashedStartsKnown: boolean,
+  ): RunSourceResult {
+    if (runSource.available && crashedStartsKnown) {
+      return runSource;
+    }
+    return {
+      runs: [],
+      records: runSource.records,
+      available: false,
+      statesKnown: false,
+    };
   }
 
   private async readRunJournal(
     records: readonly LaneRunRecord[],
+    notes: Set<string>,
   ): Promise<JournalBatch> {
     const journal = this.options.runJournal;
     if (journal === undefined || typeof journal.listForRuns !== "function") {
+      addNote(notes, "runJournal");
       return { entriesByRun: new Map(), readable: false, complete: false };
     }
+    let grouped: unknown;
     try {
-      const grouped: unknown = await journal.listForRuns(
+      grouped = await journal.listForRuns(
         records.map((record) => record.runId),
       );
-      if (!isJournalMap(grouped)) {
-        return { entriesByRun: new Map(), readable: false, complete: false };
-      }
-      return {
-        entriesByRun: grouped,
-        readable: true,
-        complete: journalBatchComplete(records, grouped),
-      };
     } catch {
-      return { entriesByRun: new Map(), readable: false, complete: false };
+      addNote(notes, "runJournal", true);
+      throw new Error("run journal unreadable");
     }
+    if (!isJournalMap(grouped) || !journalBatchComplete(records, grouped)) {
+      addNote(notes, "runJournal", true);
+      throw new Error("run journal answer unusable");
+    }
+    return { entriesByRun: grouped, readable: true, complete: true };
   }
 
-  private async readStageLimits(
+  private readStageLimits(
     records: readonly LaneRunRecord[],
     batch: JournalBatch,
     nowIso: string,
-  ): Promise<StageLimitFacts> {
+  ): StageLimitFacts {
     if (!batch.complete) {
       return { limits: new Map() };
     }
@@ -945,17 +1316,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     if (mergedRunIds.length === 0 || mergedRunIds.length > MAX_MERGED_RUNS) {
       return { limits: new Map() };
     }
-    const journal = this.options.runJournal;
-    if (journal === undefined || typeof journal.listForRuns !== "function") {
-      return { limits: new Map() };
-    }
-    let grouped: unknown;
-    try {
-      grouped = await journal.listForRuns(mergedRunIds);
-    } catch {
-      return { limits: new Map() };
-    }
-    const entriesById = mergedEntriesById(grouped, mergedRunIds);
+    const entriesById = mergedEntriesById(batch.entriesByRun, mergedRunIds);
     if (entriesById === null) {
       return { limits: new Map() };
     }
@@ -973,53 +1334,255 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     return stageLimitsFromAggregate(aggregate);
   }
 
-  private async readHalt(): Promise<"clear" | "halted"> {
+  private async readHalt(
+    takenAt: string,
+    notes: Set<string>,
+  ): Promise<{
+    readonly state: "clear" | "halted";
+    readonly minutes: number | null;
+  }> {
     const halt = this.options.halt;
     if (halt === undefined || typeof halt.read !== "function") {
-      throw new Error("conductor halt unavailable");
+      addNote(notes, "halt");
+      return { state: "halted", minutes: null };
     }
-    const state = await halt.read();
-    if (state.state === "clear") {
-      return "clear";
+    try {
+      const answer = await halt.read();
+      if (answer.state === "clear") {
+        return { state: "clear", minutes: null };
+      }
+      if (answer.state !== "halted" || answer.record === null) {
+        addNote(notes, "halt", true);
+        return { state: "halted", minutes: null };
+      }
+      const changedAt = ownDataProperty(answer.record, "changedAtIso");
+      const changedAtMs =
+        typeof changedAt === "string" ? Date.parse(changedAt) : Number.NaN;
+      const minutes = elapsedMinutes(Date.parse(takenAt), changedAtMs);
+      if (minutes === null) {
+        addNote(notes, "halt", true);
+      }
+      return { state: "halted", minutes };
+    } catch {
+      addNote(notes, "halt", true);
+      return { state: "halted", minutes: null };
     }
-    if (state.state === "halted") {
-      return "halted";
+  }
+
+  private async readPassMinutes(
+    notes: Set<string>,
+  ): Promise<readonly (number | null)[] | null> {
+    const passTrace = this.options.passTrace;
+    if (passTrace === undefined || typeof passTrace.list !== "function") {
+      addNote(notes, "passTrace");
+      return null;
     }
-    throw new Error("conductor halt unreadable");
+    try {
+      const answer = await passTrace.list();
+      if (
+        answer.outcome !== "listed" ||
+        !Array.isArray(answer.traces) ||
+        answer.traces.length > MAX_PASS_TRACES
+      ) {
+        throw new Error("pass trace list unusable");
+      }
+      return answer.traces.slice(-3).map((trace) => {
+        const timing = ownDataProperty(trace, "timing");
+        if (timing === undefined) {
+          return null;
+        }
+        if (!isRecord(timing)) {
+          addNote(notes, "passTrace", true);
+          return null;
+        }
+        const durationMs = ownDataProperty(timing, "durationMs");
+        if (
+          typeof durationMs !== "number" ||
+          !Number.isSafeInteger(durationMs) ||
+          durationMs < 0
+        ) {
+          addNote(notes, "passTrace", true);
+          return null;
+        }
+        const minutes = Math.floor(durationMs / MINUTE_MS);
+        if (minutes > 100_000) {
+          addNote(notes, "passTrace", true);
+          return null;
+        }
+        return minutes;
+      });
+    } catch {
+      addNote(notes, "passTrace", true);
+      return null;
+    }
+  }
+
+  private mapCapacity(
+    reservations: readonly CapacityReservationRecord[] | null,
+    notes: Set<string>,
+  ): readonly OrchestratorSnapshotCapacity[] | null {
+    const hosts = this.options.hosts;
+    if (!Array.isArray(hosts) || hosts.length > MAX_CAPACITY_HOSTS) {
+      addNote(notes, "executionJournal", true);
+      return null;
+    }
+    if (reservations === null) {
+      return null;
+    }
+    const names = new Set<string>();
+    const entries: OrchestratorSnapshotCapacity[] = [];
+    for (const host of hosts) {
+      const facts = capacityHostFactsOf(host);
+      if (facts === null || names.has(facts.name)) {
+        addNote(notes, "executionJournal", true);
+        return null;
+      }
+      names.add(facts.name);
+      const lanesInUse = lanesInUseFor(reservations, facts.name);
+      if (lanesInUse === null) {
+        addNote(notes, "executionJournal", true);
+      }
+      entries.push({
+        host: facts.name,
+        lanesInUse,
+        lanesMax: facts.maxLanes,
+        gateSlots: facts.gateSlots,
+      });
+    }
+    return entries;
+  }
+
+  private gateRunsOf(runSource: RunSourceResult): number | null {
+    if (!runSource.available || !runSource.statesKnown) {
+      return null;
+    }
+    return runSource.runs.filter((run) => run.state === "gating").length;
+  }
+
+  private async approvedWithoutRunOf(
+    takenAt: string,
+    runSource: RunSourceResult,
+    notes: Set<string>,
+  ): Promise<{
+    readonly entries: readonly {
+      readonly workOrderId: string;
+      readonly minutes: number | null;
+    }[];
+    readonly total: number;
+  } | null> {
+    const workOrderRepo = this.options.workOrderRepo;
+    if (
+      workOrderRepo === undefined ||
+      typeof workOrderRepo.listWorkOrdersByProject !== "function"
+    ) {
+      addNote(notes, "workOrderRepo");
+      return null;
+    }
+    const workOrders = await readWorkOrderFacts(workOrderRepo, notes);
+    if (workOrders === null) {
+      return null;
+    }
+    if (!runSource.available || !runSource.statesKnown) {
+      return null;
+    }
+    const activeWorkOrderIds = new Set<string>();
+    for (const run of runSource.runs) {
+      if (run.workOrderId !== null && !isTerminalLaneRunState(run.state)) {
+        activeWorkOrderIds.add(run.workOrderId);
+      }
+    }
+    const approved = workOrders.filter(
+      (workOrder) =>
+        workOrder.state === "approved" &&
+        !activeWorkOrderIds.has(workOrder.id),
+    );
+    const nowMs = Date.parse(takenAt);
+    const entries = approved
+      .slice(0, MAX_APPROVED_WITHOUT_RUN)
+      .map((workOrder) => {
+        const updatedAtMs =
+          typeof workOrder.updatedAtIso === "string"
+            ? Date.parse(workOrder.updatedAtIso)
+            : Number.NaN;
+        const minutes = elapsedMinutes(
+          Number.isFinite(nowMs) ? nowMs : null,
+          Number.isFinite(updatedAtMs) ? updatedAtMs : null,
+        );
+        if (minutes === null) {
+          addNote(notes, "workOrderRepo", true);
+        }
+        return { workOrderId: workOrder.id, minutes };
+      });
+    return { entries, total: approved.length };
+  }
+
+  private async readOperations(
+    takenAt: string,
+    runSource: RunSourceResult,
+    reservations: readonly CapacityReservationRecord[] | null,
+    notes: Set<string>,
+  ): Promise<OperationsSourceResult> {
+    const halt = await this.readHalt(takenAt, notes);
+    const passMinutes = await this.readPassMinutes(notes);
+    const capacity = this.mapCapacity(reservations, notes);
+    const gateRuns = this.gateRunsOf(runSource);
+    const approvedWithoutRun = await this.approvedWithoutRunOf(
+      takenAt,
+      runSource,
+      notes,
+    );
+    addNote(notes, "release");
+    return {
+      halt: halt.state,
+      operations: {
+        haltSinceMinutes: halt.minutes,
+        releaseRunning: null,
+        passMinutes,
+        capacity,
+        gateRuns,
+        queuedStarts: null,
+        approvedWithoutRun,
+        dayState: null,
+        notes: orderedNotes(notes),
+      },
+    };
   }
 
   private async readCrashedStarts(
     records: readonly LaneRunRecord[],
+    reservations: readonly CapacityReservationRecord[] | null,
     nowIso: string,
+    notes: Set<string>,
   ): Promise<number> {
-    const executionJournal = this.options.executionJournal;
     const attemptRepo = this.options.attemptRepo;
     if (
-      executionJournal === undefined ||
       attemptRepo === undefined ||
-      typeof executionJournal.listActiveReservations !== "function" ||
       typeof attemptRepo.listAllAttempts !== "function"
     ) {
+      addNote(notes, "attemptRepo");
       throw new Error("crashed-start sources unavailable");
     }
-    const reservations = await executionJournal.listActiveReservations();
-    if (!Array.isArray(reservations)) {
-      throw new Error("invalid reservation list");
+    if (reservations === null) {
+      throw new Error("crashed-start sources unavailable");
     }
-    if (reservations.length > MAX_RESERVATIONS) {
-      throw new Error("reservation list too large");
-    }
-    const attempts = await attemptRepo.listAllAttempts();
-    if (!Array.isArray(attempts)) {
-      throw new Error("invalid attempt list");
-    }
-    if (attempts.length > MAX_ATTEMPTS) {
-      throw new Error("attempt list too large");
+    let attempts;
+    try {
+      attempts = await attemptRepo.listAllAttempts();
+      if (!Array.isArray(attempts)) {
+        throw new Error("invalid attempt list");
+      }
+      if (attempts.length > MAX_ATTEMPTS) {
+        throw new Error("attempt list too large");
+      }
+    } catch {
+      addNote(notes, "attemptRepo", true);
+      throw new Error("attempt list unreadable");
     }
     const attemptsById = new Map<string, AttemptRecord>();
     for (const attempt of attempts) {
-      if (!attemptsById.has(attempt.id)) {
-        attemptsById.set(attempt.id, attempt);
+      const id = ownDataProperty(attempt, "id");
+      if (typeof id === "string" && !attemptsById.has(id)) {
+        attemptsById.set(id, attempt);
       }
     }
     const nowMs = Date.parse(nowIso);
@@ -1031,18 +1594,23 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     );
     let crashedStarts = 0;
     for (const reservation of reservations) {
-      if (listedAttemptIds.has(reservation.attemptId)) {
+      const attemptId = ownDataProperty(reservation, "attemptId");
+      const reservedAt = ownDataProperty(reservation, "reservedAtIso");
+      if (typeof attemptId !== "string" || listedAttemptIds.has(attemptId)) {
         continue;
       }
-      const reservedAtMs = Date.parse(reservation.reservedAtIso);
+      const reservedAtMs =
+        typeof reservedAt === "string" ? Date.parse(reservedAt) : Number.NaN;
       if (!Number.isFinite(reservedAtMs)) {
         continue;
       }
       if (nowMs - reservedAtMs < CRASHED_START_GRACE_MINUTES * 60_000) {
         continue;
       }
-      const attempt = attemptsById.get(reservation.attemptId);
-      if (attempt === undefined || attempt.state === "intent-recorded") {
+      const attempt = attemptsById.get(attemptId);
+      const state =
+        attempt === undefined ? null : ownDataProperty(attempt, "state");
+      if (attempt === undefined || state === "intent-recorded") {
         crashedStarts += 1;
       }
     }
@@ -1051,12 +1619,14 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
 
   private async readPullRequests(
     unavailable: OrchestratorSource[],
+    notes: Set<string>,
   ): Promise<readonly OrchestratorSnapshotPr[]> {
     const forgeRead = this.options.forgeRead;
     if (
       forgeRead === undefined ||
       typeof forgeRead.listOpenPullRequestsByBase !== "function"
     ) {
+      addNote(notes, "forgeRead");
       unavailable.push("prs");
       return [];
     }
@@ -1065,8 +1635,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
         base: this.options.baseBranch,
       });
       if (result.outcome !== "listed") {
-        unavailable.push("prs");
-        return [];
+        throw new Error("pull request list unreadable");
       }
       if (
         !Array.isArray(result.pullRequests) ||
@@ -1083,6 +1652,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       }
       return mapped as OrchestratorSnapshotPr[];
     } catch {
+      addNote(notes, "forgeRead", true);
       unavailable.push("prs");
       return [];
     }
@@ -1090,12 +1660,14 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
 
   private async readUnits(
     unavailable: OrchestratorSource[],
+    notes: Set<string>,
   ): Promise<readonly OrchestratorSnapshotUnit[]> {
     const lanePlans = this.options.lanePlans;
     if (
       lanePlans === undefined ||
       typeof lanePlans.listLanePlans !== "function"
     ) {
+      addNote(notes, "lanePlans");
       unavailable.push("units");
       return [];
     }
@@ -1109,6 +1681,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       }
       return mapUnits(plans);
     } catch {
+      addNote(notes, "lanePlans", true);
       unavailable.push("units");
       return [];
     }
@@ -1117,24 +1690,77 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
   private async readFindings(
     takenAt: string,
     unavailable: OrchestratorSource[],
+    notes: Set<string>,
   ): Promise<readonly OrchestratorSnapshotFinding[]> {
-    const findingsLog = this.options.findingsLog;
     const tickJournal = this.options.tickJournal;
+    const ticksAvailable =
+      tickJournal !== undefined && typeof tickJournal.list === "function";
+    if (!ticksAvailable) {
+      addNote(notes, "tickJournal");
+    }
+    const findingsLog = this.options.findingsLog;
     if (
       findingsLog === undefined ||
-      tickJournal === undefined ||
-      typeof findingsLog.listRecentFindings !== "function" ||
-      typeof tickJournal.list !== "function"
+      typeof findingsLog.listRecentFindings !== "function"
     ) {
+      addNote(notes, "findingsLog");
       unavailable.push("findings");
       return [];
     }
+    if (!ticksAvailable) {
+      unavailable.push("findings");
+      return [];
+    }
+    const ackIds = await this.readAckIds(
+      tickJournal,
+      takenAt,
+      unavailable,
+      notes,
+    );
+    if (ackIds === null) {
+      return [];
+    }
+    const listed = await this.readListedFindings(
+      findingsLog,
+      takenAt,
+      unavailable,
+      notes,
+    );
+    if (listed === null) {
+      return [];
+    }
+    const nowMs = Date.parse(takenAt);
+    const cutoffMs = Number.isFinite(nowMs)
+      ? nowMs - FINDING_WINDOW_HOURS * 60 * MINUTE_MS
+      : null;
+    let result: FindingFacts;
+    try {
+      result = orderedFindings(listed, ackIds, cutoffMs);
+    } catch {
+      addNote(notes, "findingsLog", true);
+      unavailable.push("findings");
+      return [];
+    }
+    if (result.detailUnreadable) {
+      addNote(notes, "findingsLog", true);
+    }
+    return result.findings;
+  }
+
+  /** The applied finding acknowledgements in the bounded tick-journal read. */
+  private async readAckIds(
+    tickJournal: Pick<OrchestratorTickJournalPort, "list">,
+    takenAt: string,
+    unavailable: OrchestratorSource[],
+    notes: Set<string>,
+  ): Promise<ReadonlySet<string> | null> {
     const sinceIso = sinceIsoAt(
       takenAt,
       normalizedRetentionDays(this.options.retentionDays),
     );
+    let ticks;
     try {
-      const ticks = await tickJournal.list({
+      ticks = await tickJournal.list({
         since: sinceIso,
         limit: MAX_TICK_RECORDS,
       });
@@ -1145,16 +1771,39 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
         // The journal's order is unstated: a full page may have cut the newest acks.
         throw new Error("tick journal page full");
       }
-      const ackIds = ackedFindingIds(ticks);
-      const listed = await findingsLog.listRecentFindings({ sinceIso });
-      if (listed.outcome !== "listed") {
-        unavailable.push("findings");
-        return [];
-      }
-      return orderedFindings(listed.findings, ackIds);
     } catch {
+      addNote(notes, "tickJournal", true);
       unavailable.push("findings");
-      return [];
+      return null;
+    }
+    try {
+      return ackedFindingIds(ticks);
+    } catch {
+      addNote(notes, "tickJournal", true);
+      unavailable.push("findings");
+      return null;
+    }
+  }
+
+  /** The findings list from its bounded recent read. */
+  private async readListedFindings(
+    findingsLog: Pick<FindingsLogPort, "listRecentFindings">,
+    takenAt: string,
+    unavailable: OrchestratorSource[],
+    notes: Set<string>,
+  ): Promise<readonly object[] | null> {
+    try {
+      const listed = await findingsLog.listRecentFindings({
+        sinceIso: sinceIsoAt(takenAt, 1),
+      });
+      if (listed.outcome !== "listed") {
+        throw new Error("finding list unreadable");
+      }
+      return listed.findings;
+    } catch {
+      addNote(notes, "findingsLog", true);
+      unavailable.push("findings");
+      return null;
     }
   }
 }
