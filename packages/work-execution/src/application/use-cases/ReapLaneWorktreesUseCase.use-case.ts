@@ -1915,11 +1915,13 @@ function inspectRefusalReason(runId: string, facts: ValidatedRemovalFacts, allow
     facts.head === null ||
     facts.inProgressOperations.length > 0 ||
     facts.lastActivity.unknown ||
-    facts.lastActivity.iso === null
+    facts.lastActivity.iso === null ||
+    facts.processInside === true
   ) {
     return 'busy';
   }
-  return null;
+  // Only a definite "no process inside" goes on.
+  return facts.processInside === false ? null : 'unknown:process-probe';
 }
 
 /** Reads the facts under the caller's hold (an unreadable read is unknown); null when an outcome was reported. */
@@ -2392,6 +2394,8 @@ type ValidatedRemovalFacts = {
   readonly status: { readonly tracked: number; readonly untracked: number; readonly unmerged: number };
   readonly locked: boolean;
   readonly inProgressOperations: readonly unknown[];
+  /** Whether a live process has its working directory inside; null when that could not be told or was not answered. */
+  readonly processInside: boolean | null;
   readonly lastActivity: { readonly iso: string | null; readonly unknown: boolean };
 };
 
@@ -2492,6 +2496,7 @@ function readInspectResult(raw: unknown): InspectRead {
         status: { tracked, untracked, unmerged },
         locked,
         inProgressOperations: operations.items,
+        processInside: typeof facts['processInside'] === 'boolean' ? facts['processInside'] : null,
         lastActivity: { iso: iso as string | null, unknown },
       },
     };
