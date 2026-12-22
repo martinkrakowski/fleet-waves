@@ -374,3 +374,94 @@ describe('EvidenceAssessmentRepositoryAdapter parsed-snapshot reuse', () => {
     expect((await adapter.findAssessmentById('a1'))?.revision).toBe(2);
   });
 });
+
+describe('EvidenceAssessmentRepositoryAdapter stored review diagnostics', () => {
+  const FILE = 'assessments.json';
+  const good = {
+    responseChars: 10, jsonParsed: true, verdictToken: 'FAIL', findingsDeclared: 0, findingsParsed: 0,
+    finishReason: 'stop', truncated: false, inputChars: 99,
+  };
+  const receipt = (fields: Record<string, unknown>): Record<string, unknown> => ({
+    id: 'rr-1', assessmentId: 'assessment-1', projectId: 'proj-1', attemptId: 'att-1',
+    candidateHeadSha: 'head-sha-1', reviewerModel: 'provider-a/model-reviewer',
+    implementerModel: 'provider-b/other-implementer', readOnlyVerified: true, result: 'unknown', findings: [],
+    evidenceRef: 'ev-1', policyRevision: 'pol-1', completedAtIso: '2026-10-15T10:00:00.000Z',
+    unknownReason: 'no-findings-on-fail', ...fields,
+  });
+  const stored = (reviewReceipt: Record<string, unknown>): Record<string, unknown> => ({
+    id: 'assessment-1', projectId: 'proj-1', attemptId: 'att-1', candidateHeadSha: 'head-sha-1',
+    policyRevision: 'pol-1', implementerModel: 'provider-b/other-implementer', requiredChecks: ['test'],
+    state: 'pending', verificationReceipts: [], reviewReceipts: [reviewReceipt], findingDispositions: [],
+    acceptanceReceiptId: null, blockers: [], revision: 1, updatedAtIso: '2026-10-15T10:00:00.000Z',
+  });
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-assessment-diagnostics-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  /** Reads the stored record, saves its next revision, and returns the receipt as read and as written back. */
+  async function readAndResave(
+    reviewReceipt: Record<string, unknown>,
+    deltaAppend: boolean,
+  ): Promise<{ readonly read: unknown; readonly written: unknown }> {
+    const file = path.join(tempDir, FILE);
+    await fs.writeFile(file, JSON.stringify([stored(reviewReceipt)]), 'utf8');
+    const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: tempDir, deltaAppend });
+    const found = await adapter.findAssessmentById('assessment-1');
+    if (found === null) {
+      throw new Error('the stored assessment was not read');
+    }
+    await adapter.saveAssessment({ ...found, revision: 2 });
+    await adapter.compactDelta();
+    const [written] = JSON.parse(await fs.readFile(file, 'utf8')) as EvidenceAssessmentRecord[];
+    expect(written?.revision).toBe(2);
+    return { read: found.reviewReceipts[0], written: written?.reviewReceipts[0] };
+  }
+
+  it.each([
+    ['an undeclared key', { diagnostics: { ...good, note: 'text' } }],
+    ['a missing key', { diagnostics: { responseChars: 10 } }],
+    ['a count of the wrong type', { diagnostics: { ...good, responseChars: '10' } }],
+    ['a token outside the list', { diagnostics: { ...good, finishReason: 'free text' } }],
+    ['a value that is not an object', { diagnostics: 'text' }],
+    ['a null value', { diagnostics: null }],
+    ['a result other than unknown', { result: 'pass', unknownReason: undefined, diagnostics: good }],
+  ])('reads and writes back the receipt without its diagnostics for %s', async (_name, fields) => {
+    // The JSON round trip leaves out the keys set to undefined.
+    const expected = JSON.parse(JSON.stringify(receipt({ ...fields, diagnostics: undefined }))) as unknown;
+    for (const deltaAppend of [false, true]) {
+      const { read, written } = await readAndResave(receipt(fields), deltaAppend);
+      expect(read).toStrictEqual(expected);
+      expect(written).toStrictEqual(expected);
+    }
+  });
+
+  it('keeps well-formed diagnostics of an unknown receipt', async () => {
+    for (const deltaAppend of [false, true]) {
+      const { read, written } = await readAndResave(receipt({ diagnostics: good }), deltaAppend);
+      expect(read).toStrictEqual(receipt({ diagnostics: good }));
+      expect(written).toStrictEqual(receipt({ diagnostics: good }));
+    }
+  });
+
+  it('writes a well-formed receipt back with its keys in the stored order', async () => {
+    const reviewReceipt = receipt({ diagnostics: good, transport: 'api' });
+    for (const deltaAppend of [false, true]) {
+      const { written } = await readAndResave(reviewReceipt, deltaAppend);
+      expect(JSON.stringify(written)).toBe(JSON.stringify(reviewReceipt));
+    }
+  });
+
+  it('drops diagnostics that are not well formed from a record handed to an in-memory save', async () => {
+    const adapter = new EvidenceAssessmentRepositoryAdapter();
+    const record = stored(receipt({ diagnostics: { ...good, note: 'text' } })) as unknown as EvidenceAssessmentRecord;
+    await adapter.saveAssessment(record);
+    const found = await adapter.findAssessmentById('assessment-1');
+    expect(found?.reviewReceipts[0]).toStrictEqual(receipt({}));
+  });
+});
