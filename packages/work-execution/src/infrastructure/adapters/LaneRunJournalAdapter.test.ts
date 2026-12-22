@@ -801,7 +801,9 @@ describe('LaneRunJournalAdapter fence (FT2)', () => {
     await fs.writeFile(`${journalPath()}.fence.json`, body, 'utf8');
     const before = await journalBytes();
     const result = await adapter.append(stepIntent('dispatch'), token(1));
-    expect(result).toEqual({ outcome: 'refused', reason: 'stale-fence', detail: 'fence-mark-full' });
+    expect(result).toEqual({
+      outcome: 'refused', reason: 'fence-mark-full', detail: `unfinished-run-marks-${Object.keys(runs).length + 1}`,
+    });
     expect(await fs.readFile(`${journalPath()}.fence.json`, 'utf8')).toBe(body);
     expect(await journalBytes()).toBe(before);
   });

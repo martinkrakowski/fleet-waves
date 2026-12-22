@@ -30,7 +30,7 @@ import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.o
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
-import type { LaneDiffCheckPort } from '../ports/out/LaneDiffCheckPort.out-port.js';
+import type { LaneDiffCheckPort, LaneDiffCheckResult } from '../ports/out/LaneDiffCheckPort.out-port.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 import { simpleDeterministicHexDigest } from './PrepareBriefPackageUseCase.use-case.js';
@@ -119,6 +119,34 @@ function dataStringValue(record: Record<string, unknown>, key: string): string |
     return null;
   }
   return descriptor.value;
+}
+
+/**
+ * The guarded read of one lane diff check answer. The record is snapshotted
+ * through its own property descriptors (no getter ever runs), and only an
+ * own enumerable data property `outcome` of exactly 'clean' or 'findings'
+ * passes; everything else — null, undefined, a plain string, a missing or
+ * accessor `outcome`, an unknown value, a Proxy whose trap throws — answers
+ * 'error', the closed state in which the check could not run.
+ */
+function readLaneDiffOutcome(verdict: unknown): 'clean' | 'findings' | 'error' {
+  let snapshot: Record<string, unknown> | null;
+  try {
+    snapshot = snapshotPlainDataRecord(verdict);
+  } catch {
+    return 'error';
+  }
+  if (snapshot === null) {
+    return 'error';
+  }
+  const outcome = snapshot['outcome'];
+  if (outcome === 'clean') {
+    return 'clean';
+  }
+  if (outcome === 'findings') {
+    return 'findings';
+  }
+  return 'error';
 }
 
 /**
@@ -583,23 +611,30 @@ export class CommitEditOnlyAttemptUseCase {
     if (diffCheck === null) {
       return journalUnknown({ outcome: 'unknown', reason: 'the recorded host cannot run the lane diff check', step: 'diff', code: 'no-diff-check' });
     }
-    const diffVerdict = await diffCheck.checkLaneDiff({
-      worktreePath: attempt.worktreePath,
-      baseCommit: attempt.baseCommit,
-      allowedPathPrefixes,
-      ownedPaths,
-      expectedArtifacts,
-      policyProtectedPaths: deps.policyProtectedPaths,
-    });
-    if (diffVerdict.outcome === 'error') {
+    let diffVerdict: LaneDiffCheckResult | null = null;
+    try {
+      diffVerdict = await diffCheck.checkLaneDiff({
+        worktreePath: attempt.worktreePath,
+        baseCommit: attempt.baseCommit,
+        allowedPathPrefixes,
+        ownedPaths,
+        expectedArtifacts,
+        policyProtectedPaths: deps.policyProtectedPaths,
+      });
+    } catch {
+      // Fail closed below: a rejected or throwing check could not run.
+    }
+    const diffOutcome = readLaneDiffOutcome(diffVerdict);
+    if (diffOutcome === 'error') {
       // Fixed text: an adapter reason never reaches the result.
       return journalUnknown({ outcome: 'unknown', reason: 'the lane diff check could not run', step: 'diff', code: 'diff-error' });
     }
-    if (diffVerdict.outcome === 'findings') {
+    if (diffOutcome === 'findings') {
       // CB8: the detail carries the finding rules and paths only (never a
       // matched value, never line content), bounded to five findings and
       // 300 characters; a hostile findings value falls back to the fixed
       // malformed-findings detail instead of throwing or passing silently.
+      const findings = (diffVerdict as Extract<LaneDiffCheckResult, { outcome: 'findings' }>).findings;
       await appendEditOnlyJournalEntry(
         deps.journal,
         attempt,
@@ -607,12 +642,12 @@ export class CommitEditOnlyAttemptUseCase {
         attempt.sessionId ?? null,
         nowIso,
         'refused',
-        diffFindingsDetail(diffVerdict.findings),
+        diffFindingsDetail(findings),
       );
       return {
         outcome: 'refused',
         reason: 'diff-findings',
-        findings: diffVerdict.findings,
+        findings,
       };
     }
 
@@ -636,15 +671,16 @@ export class CommitEditOnlyAttemptUseCase {
       // staging and before the commit is written.
       verifyStagedContent: async () => {
         try {
-          const verdict = await diffCheck.checkLaneDiff({
-            worktreePath: attempt.worktreePath,
-            baseCommit: attempt.baseCommit,
-            allowedPathPrefixes,
-            ownedPaths,
-            expectedArtifacts,
-            policyProtectedPaths: deps.policyProtectedPaths,
-          });
-          return verdict.outcome === 'findings' ? 'findings' : verdict.outcome === 'error' ? 'error' : 'clean';
+          return readLaneDiffOutcome(
+            await diffCheck.checkLaneDiff({
+              worktreePath: attempt.worktreePath,
+              baseCommit: attempt.baseCommit,
+              allowedPathPrefixes,
+              ownedPaths,
+              expectedArtifacts,
+              policyProtectedPaths: deps.policyProtectedPaths,
+            }),
+          );
         } catch {
           return 'error';
         }

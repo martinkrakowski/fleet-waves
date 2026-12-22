@@ -1,5 +1,5 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV17.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV17 and INV23.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
  * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
@@ -12,8 +12,10 @@
  * FLEET_SENTINEL_WORKTREE_CLONE, FLEET_SENTINEL_WORKTREE_LIMIT, FLEET_SENTINEL_WORKTREE_FS (optional),
  * FLEET_SENTINEL_GATE_HOST (optional; `local` or an ssh destination) and FLEET_REVIEW_API_BASE_URL for the
  * provider credit read. FLEET_SENTINEL_STALL_MINUTES (optional, integer 1..10080, default 60) sets INV14's idle
- * window; a set-but-invalid value makes every check `unknown`. A probe without its configuration is `unknown`, never `ok`.
+ * window; a set-but-invalid value makes every check `unknown`. FLEET_SENTINEL_JOBS_FILE is the absolute path of the
+ * operator's list of scheduled jobs (INV23). A probe without its configuration is `unknown`, never `ok`.
  */
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
@@ -57,9 +59,12 @@ import {
   parseGateHostCensus,
   ExecutionJournalAdapter,
   readInvariantSeatStats,
+  readRunJournalFenceUsage,
   slowestPhaseOf,
   withBlindFailures,
   withFileLock,
+  raiseScheduledJobItems,
+  readScheduledJobs,
   type CommandExecutorPort,
   type DiagnoseInvariantFailureRequest,
   type DiagnoseInvariantFailureResult,
@@ -83,6 +88,7 @@ import type { CliIo } from './index.js';
 export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
   sentinel invariants [--json]            run the invariant checks once, read-only
   sentinel invariants --doctor [--json]   also ask the Lane Doctor about failed checks (suggest only: it records a finding and an attention item and changes nothing)
+                                          and records one attention item for each finding about a scheduled job (INV23)
   sentinel findings [--json]              list the doctor findings of the last 24 hours (newest 200), claim rows that were answered hidden; runs no check
 Exit codes: 0 all checks ok, 1 any check failed or unknown (or the pass was refused), 2 usage error. The doctor never changes the exit code.`;
 
@@ -107,7 +113,7 @@ const SAFE_ISO = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,16}(?:Z|[+-][0-9]{2}:[0-
 /** The look-back and the row cap of `sentinel findings`. */
 const FINDINGS_WINDOW_MS = 24 * 60 * 60_000;
 const FINDINGS_MAX_ITEMS = 200;
-const SAFE_EVIDENCE = /^[A-Za-z0-9=:._\- /]{0,200}$/;
+const SAFE_EVIDENCE = /^[A-Za-z0-9=:._\- /@]{0,200}$/;
 
 export interface SentinelCliOptions {
   readonly stateDir?: string;
@@ -635,7 +641,7 @@ export function composeSentinelRun(
     },
     // A store that cannot be parsed counts as one corrupt record; a readable one counts none.
     journalIntegrity: async (ms) => {
-      if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined) return unavailable;
+      if (stateDir === undefined || runRepo === undefined || runJournal === undefined || attemptRepo === undefined) return unavailable;
       const [facts, attempts] = await Promise.allSettled([runFacts(ms), attemptRepo.listAllAttempts()]);
       // The run and journal stores answering `unavailable` means integrity could not be assessed: unknown.
       if (facts.status === 'rejected' || 'unavailable' in facts.value) return unavailable;
@@ -649,7 +655,7 @@ export function composeSentinelRun(
           return unavailable;
         }
       }
-      return { corruptCount: 0 };
+      return { corruptCount: 0, fenceMarks: await readRunJournalFenceUsage(stateDir) };
     },
     // INV10: the active runs' recorded worktrees, probed in one batch per host. The probe reaches the hosts
     // through the installation's own host resolution; without an installation the reading is unavailable.
@@ -753,6 +759,18 @@ export function composeSentinelRun(
     }
   };
   readers.defaultBranchCi = (ms) => defaultBranchCiReading(options, ms);
+  readers.scheduledJobs = (ms) =>
+    readScheduledJobs(
+      {
+        listPath: envValue(env, 'FLEET_SENTINEL_JOBS_FILE'),
+        stateDir,
+        local: executor,
+        remote: (host) => new SshExecutor({ host }),
+        localEnv: driverUnitEnv(env),
+        nowIso: options.now ?? (() => new Date().toISOString()),
+      },
+      ms,
+    );
   // INV1 needs the host's gate-slot settings; values `bin/gate-slot` would refuse leave only INV1 unknown.
   const slotSettings = gateSlotSettings(env);
   if (slotSettings === null) readers.gatingRuns = async () => unavailable;
@@ -863,6 +881,15 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
   };
 }
 
+function sentinelAttention(stateDir: string): DoctorAttentionAdapter {
+  const recordAttention = new RecordAttentionItemUseCase({
+    itemRepo: new AttentionItemRepositoryAdapter({ stateDir }),
+    clock: { nowIso: () => new Date().toISOString() },
+    ids: { newItemId: () => `att-${Date.now().toString(36)}${randomBytes(4).toString('hex')}` },
+  });
+  return new DoctorAttentionAdapter({ recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor) });
+}
+
 /**
  * Composes the suggest-only Lane Doctor pass from the operator environment, or returns a fixed reason
  * code when it is not configured. The diagnosis seat is reached through the host key proxy named by
@@ -894,12 +921,6 @@ export function composeSentinelDoctor(
   // Fail closed: with no list there is nothing to prove the seat is not an implementer.
   if (implementerModels.length === 0) return { ok: false, reason: 'implementer-models-missing' };
   const nowIso = options.now ?? (() => new Date().toISOString());
-  const attentionClock = { nowIso: () => new Date().toISOString() };
-  const recordAttention = new RecordAttentionItemUseCase({
-    itemRepo: new AttentionItemRepositoryAdapter({ stateDir }),
-    clock: attentionClock,
-    ids: { newItemId: () => `att-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}` },
-  });
   const useCase = new DiagnoseInvariantFailureUseCase({
     diagnosis: new LunaDoctorDiagnosisAdapter({
       generate: createFetchDoctorGenerate({ baseURL: api.apiBaseURL, model, schemaEnforcement: api.apiSchemaEnforcement }),
@@ -907,7 +928,7 @@ export function composeSentinelDoctor(
       implementerModels,
       nowMs: () => Date.parse(nowIso()),
     }),
-    attention: new DoctorAttentionAdapter({ recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor) }),
+    attention: sentinelAttention(stateDir),
     findingsLog: new FindingsLogJsonlAdapter({ stateDir, retainMinutes: Math.max(doctorDebounce(options).debounceMinutes ?? 30, sentinelDoctorUnchangedDebounceMinutes(options)) }),
     now: nowIso,
     isProxy: types.isProxy,
@@ -960,7 +981,8 @@ function summarizeDoctor(result: DiagnoseInvariantFailureResult): DoctorSummary 
   return { status: 'ran', outcome, counts };
 }
 
-function doctorText(summary: DoctorSummary): string {
+function doctorText(summary: DoctorSummary | undefined): string {
+  if (summary === undefined) return '';
   if (summary.status !== 'ran') return `doctor ${summary.status} ${summary.reason}\n`;
   const counts = Object.entries(summary.counts).map(([key, value]) => `${key}=${String(value)}`);
   return `doctor ${summary.outcome} ${counts.join(' ')}\n`;
@@ -1025,7 +1047,10 @@ async function runDoctor(
 ): Promise<DoctorSummary> {
   try {
     // A check blind for N runs in a row is a failure of kind `probe-unavailable` for the doctor (suggest-only).
-    const doctorResults = withBlindFailures(results ?? [], blind);
+    // A failing INV23 raises its own item per finding (`raiseJobItems`), which a diagnosis would only repeat.
+    // One that is unknown although every reachable host answered only has hosts the list marks as unreachable: no fault to diagnose.
+    const diagnosable = (results ?? []).filter((r) => r.id !== 'INV23' || (r.verdict !== 'fail' && !r.evidence.includes('hostsUnread=0')));
+    const doctorResults = withBlindFailures(diagnosable, blind);
     const failed = doctorResults.some((r) => r.verdict === 'fail');
     if (!failed) return { status: 'skipped', reason: 'no-failed-check' };
     let run = options.doctor;
@@ -1059,6 +1084,37 @@ async function runDoctor(
   }
 }
 
+interface JobItems {
+  readonly raised: number;
+  readonly failed: number;
+}
+
+function jobItemsText(items: JobItems | undefined): string {
+  return items === undefined ? '' : `job-items raised=${items.raised} failed=${items.failed}\n`;
+}
+
+/** One attention item for each INV23 finding that has none yet; undefined when INV23 did not fail. */
+async function raiseJobItems(options: SentinelCliOptions, results: RunInvariantChecksResult['results'], nowIso: string): Promise<JobItems | undefined> {
+  const { stateDir } = options;
+  if (stateDir === undefined || !(results ?? []).some((r) => r.id === 'INV23' && r.verdict === 'fail')) return undefined;
+  try {
+    const attention = sentinelAttention(stateDir);
+    const projectId = doctorProjectId(options);
+    return await raiseScheduledJobItems(stateDir, nowIso, async (finding) => {
+      const answer = await attention.recordAttention({
+        projectId,
+        kind: `scheduled-job-${createHash('sha256').update(finding).digest('hex').slice(0, 12)}`,
+        subject: { kind: 'project', ref: projectId },
+        workOrderId: null,
+        summary: `Scheduled job: ${finding}. The list of scheduled jobs says what it does and who may change it.`,
+      });
+      return answer.outcome !== 'refused';
+    });
+  } catch {
+    return { raised: 0, failed: 1 };
+  }
+}
+
 function blindOf(result: RunInvariantChecksResult): readonly BlindCheck[] {
   return result.outcome === 'ok' ? (result.blind ?? []) : [];
 }
@@ -1078,7 +1134,7 @@ function formatText(result: RunInvariantChecksResult): string {
   return `${lines.join('\n')}\n`;
 }
 
-function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor?: DoctorSummary): string {
+function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor?: DoctorSummary, jobItems?: JobItems): string {
   const results = (result.results ?? []).map((r) => ({
     id: r.id,
     verdict: r.verdict,
@@ -1093,6 +1149,7 @@ function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor
     observedAt,
     ...(blindOf(result).length === 0 ? {} : { blind: blindOf(result).map((b) => ({ id: b.id, consecutive: b.consecutive })) }),
     ...(doctor === undefined ? {} : { doctor }),
+    ...(jobItems === undefined ? {} : { jobItems }),
   })}\n`;
 }
 
@@ -1174,7 +1231,8 @@ export async function sentinelCommand(
     const run = options.run ?? composeSentinelRun(options);
     const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS, thresholds: sentinelThresholds(options), blindAfterRuns: sentinelBlindAfterRuns(options) });
     const doctor = withDoctor && result.outcome === 'ok' ? await runDoctor(options, result.results, nowIso, blindOf(result), result.outcome === 'ok' ? result.verdictHistory : undefined) : undefined;
-    io.stdout(json ? formatJson(result, nowIso, doctor) : formatText(result) + (doctor === undefined ? '' : doctorText(doctor)));
+    const jobItems = withDoctor && result.outcome === 'ok' ? await raiseJobItems(options, result.results, nowIso) : undefined;
+    io.stdout(json ? formatJson(result, nowIso, doctor, jobItems) : formatText(result) + doctorText(doctor) + jobItemsText(jobItems));
     return result.exitCode === 0 ? 0 : 1;
   } catch {
     io.stderr('sentinel invariants could not complete\n');
