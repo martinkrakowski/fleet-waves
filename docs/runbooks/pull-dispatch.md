@@ -25,8 +25,9 @@ cannot be read counts as `ssh`, and so does an entry with an unknown field or va
 Change it on a copy and move the copy into place:
 
 ```sh
-cp <registry> <registry>.new && "$EDITOR" <registry>.new
-python3 -m json.tool <registry>.new >/dev/null && chmod 600 <registry>.new && mv <registry>.new <registry>
+registry='<absolute path of the registry>'
+cp "$registry" "$registry.new" && "$EDITOR" "$registry.new"
+python3 -m json.tool "$registry.new" >/dev/null && chmod 600 "$registry.new" && mv "$registry.new" "$registry"
 ```
 
 ## Settings
@@ -65,7 +66,7 @@ the agent also ends the clients of lanes it started.
 ## Reading the shadow
 
 ```sh
-FLEET_RUNNER_REGISTRY_PATH=<registry> fleet-v2 --state-dir <state dir> runners shadow
+FLEET_RUNNER_REGISTRY_PATH="$registry" fleet-v2 --state-dir '<state dir>' runners shadow
 ```
 
 It prints one line per registered runner. `healthy` counts the passes in a row, newest first, in which every shadow job was checked
@@ -97,8 +98,16 @@ written before the job is submitted, the `.outcome.json` file when the wait is o
 | `runner-unavailable` | nothing was started, because of the runner, the API or the provider | read the reason |
 | `unknown` | the start may have happened | nothing by hand at first: the attempt keeps its reservation until reconcile has looked at the worktree |
 
-A start goes over ssh instead only before its record is written: the runner is not healthy, the brief is outside the worktree, the
-time limit is over 24 hours, the repository is not known, or the record cannot be written. After the record is written, the same
+A start goes over ssh instead only before its record is written, when something the runner needs is missing. The reasons are:
+
+- the conductor's settings are incomplete or a token file cannot be used (`pull-client-unavailable`), or the registry cannot be read
+  (`pull-registry-unreadable`);
+- the runner is not enrolled or not healthy (`pull-runner-not-enrolled`, `pull-doctor-not-ok`, `pull-liveness-stale`, `pull-unavailable`);
+- the start itself does not fit: no dispatch number, no model, a brief outside the worktree, an unknown repository, or a time limit over
+  24 hours (`pull-no-dispatch-revision`, `pull-no-model`, `pull-brief-outside-worktree`, `pull-no-repository`, `pull-time-limit-too-long`);
+- the run records or the start record failed (`pull-not-ready`, `pull-intent-not-recorded`).
+
+After the record is written, the same
 start is never tried over ssh. The driver prints each new reason once, on stderr, as `{"shadowPull":"<code>"}`.
 
 The conductor waits 60 seconds for a start and then sends one cancel. A cancel ends a job that has not started. It never stops a lane
