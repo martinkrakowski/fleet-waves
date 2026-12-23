@@ -47,7 +47,7 @@ export interface WorkOrderRepositoryAdapterOptions {
    * (`StateFileUnreadableReadOnlyError`), and every write throws `ReadOnlyStateStoreError`.
    */
   readonly readOnly?: boolean;
-  /** The most bytes the store file may have; defaults to `WORK_ORDER_STORE_MAX_BYTES`. */
+  /** The most bytes the store file may have, a positive whole number; defaults to `WORK_ORDER_STORE_MAX_BYTES`. */
   readonly maxBytes?: number;
 }
 
@@ -107,6 +107,10 @@ export class WorkOrderRepositoryAdapter implements WorkOrderRepositoryPort {
 
   constructor(private readonly options?: WorkOrderRepositoryAdapterOptions) {
     this.maxBytes = options?.maxBytes ?? WORK_ORDER_STORE_MAX_BYTES;
+    // The bounded reader refuses every file under any other limit, so a save under one could never be read back.
+    if (!Number.isInteger(this.maxBytes) || this.maxBytes < 1) {
+      throw new RangeError('WorkOrderRepositoryAdapter: maxBytes must be a positive whole number');
+    }
     this.changeSignal = options?.changeSignal ?? new NoopChangeSignalAdapter();
   }
 

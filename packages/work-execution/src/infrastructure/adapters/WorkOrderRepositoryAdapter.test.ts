@@ -485,6 +485,13 @@ describe('WorkOrderRepositoryAdapter bounded and checked store', () => {
     expect(signals).toHaveLength(1);
   });
 
+  it('refuses a limit that is not a positive whole number, and accepts one', () => {
+    for (const maxBytes of [Number.POSITIVE_INFINITY, Number.NaN, 1.5, 0, -1]) {
+      expect(() => new WorkOrderRepositoryAdapter({ stateDir: tempDir, maxBytes }), String(maxBytes)).toThrow(RangeError);
+    }
+    expect(() => new WorkOrderRepositoryAdapter({ stateDir: tempDir, maxBytes: 1 })).not.toThrow();
+  });
+
   it('saves a record whose optional key is undefined, and reads it back without the key', async () => {
     const adapter = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
     await adapter.saveWorkOrder(full({ baseBranch: undefined }));
