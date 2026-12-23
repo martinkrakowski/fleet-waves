@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Badge, EmptyState, PageHeader, RouteChip } from "@fleet/ui";
+import { Badge, Banner, EmptyState, PageHeader, RouteChip } from "@fleet/ui";
 import { canResolveOwnerItem } from "../../lib/api/board-actions";
 import { TODO_SIGNAL_KINDS, useChangeSignals } from "../lanes/use-change-signals";
 import { ResolveOwnerItemButton } from "../lanes/components/resolve-owner-item-button";
@@ -26,7 +26,33 @@ import {
 import type { OwnerTodoList } from "./todo-wire";
 import classes from "./todo.module.css";
 
+/**
+ * The success notice is kept here, above the list: the refresh after a
+ * recorded write removes the row, and may replace the whole list by the empty
+ * state. The next recorded write replaces the notice.
+ */
 export function TodoView({ data }: { data: TodoData }) {
+  const [resolvedSubject, setResolvedSubject] = useState<string | null>(null);
+  return (
+    <div className={classes.page}>
+      {resolvedSubject !== null ? (
+        <Banner tone="ok" className={classes.notice}>
+          Recorded as resolved: {resolvedSubject}
+        </Banner>
+      ) : null}
+      <TodoContent data={data} onResolved={setResolvedSubject} />
+    </div>
+  );
+}
+
+interface ResolvedProps {
+  readonly onResolved: (subject: string) => void;
+}
+
+function TodoContent({
+  data,
+  onResolved,
+}: Readonly<{ data: TodoData }> & ResolvedProps) {
   if (data.view === "empty") {
     return (
       <div className={classes.page}>
@@ -61,14 +87,15 @@ export function TodoView({ data }: { data: TodoData }) {
     );
   }
 
-  return <TodoListed list={data.list} />;
+  return <TodoListed list={data.list} onResolved={onResolved} />;
 }
 
 const FILTER_ALL = "all";
 
 function TodoListed({
   list,
-}: Readonly<{ list: OwnerTodoList }>) {
+  onResolved,
+}: Readonly<{ list: OwnerTodoList }> & ResolvedProps) {
   useChangeSignals({ kinds: TODO_SIGNAL_KINDS, enabled: true });
   const router = useRouter();
   const [filter, setFilter] = useState<TodoFilter>(DEFAULT_TODO_FILTER);
@@ -215,7 +242,10 @@ function TodoListed({
                       <div className={classes.rowActions}>
                         <ResolveOwnerItemButton
                           item={entry}
-                          onCompleted={() => router.refresh()}
+                          onCompleted={() => {
+                            onResolved(entry.subject ?? "owner item");
+                            router.refresh();
+                          }}
                         />
                       </div>
                     ) : null}

@@ -122,9 +122,31 @@ describe("To-do source wiring", () => {
     );
     expect(view).toContain("canResolveOwnerItem(entry) ?");
     expect(view).toContain("item={entry}");
-    expect(view).toContain("onCompleted={() => router.refresh()}");
+    expect(view).toMatch(
+      /onCompleted=\{\(\) => \{\s+onResolved\([^;]+;\s+router\.refresh\(\);\s+\}\}/,
+    );
     expect(view).toContain('import { useRouter } from "next/navigation"');
     expect(view).toContain("const router = useRouter()");
+  });
+
+  it("keeps the success notice above the list, where a refresh cannot remove it", () => {
+    const start = view.indexOf("export function TodoView(");
+    const end = view.indexOf("function TodoContent(");
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const outer = view.slice(start, end);
+    const inner = view.slice(end);
+    expect(outer).toContain("useState<string | null>(null)");
+    expect(outer).toMatch(/<Banner tone="ok"[^>]*>\s+Recorded as resolved: \{resolvedSubject\}/);
+    expect(outer).toContain(
+      "<TodoContent data={data} onResolved={setResolvedSubject} />",
+    );
+    // The outer view has one return, so every data state keeps the notice.
+    expect(outer.match(/\breturn\b/g)).toHaveLength(1);
+    expect(inner).not.toContain("<Banner");
+    expect(inner).toContain(
+      "<TodoListed list={data.list} onResolved={onResolved} />",
+    );
   });
 
   it("states the only writes on the page header", () => {
