@@ -29,6 +29,7 @@ import {
   computeEvidenceDigest,
   DEFAULT_DOCTOR_DEBOUNCE_MINUTES,
   DEFAULT_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
+  INSPECT_HOST_CHECKLIST,
   isBlindDrivenEvidence,
   MAX_DOCTOR_DEBOUNCE_MINUTES,
   MAX_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
@@ -259,7 +260,8 @@ function attentionSummary(
     ? `Lane Doctor escalation for ${invariantId}: suggested action none`
     : `Lane Doctor suggestion for ${invariantId}: ${action}`;
   const next = escalated || nextCheck === 'none' ? '' : ` Next check: ${nextCheck}.`;
-  return `${head}.${next} ${text}`.slice(0, 600);
+  const checklist = !escalated && action === 'DA-inspect-host' ? ` ${INSPECT_HOST_CHECKLIST}` : '';
+  return `${head}.${next}${checklist} ${text}`.slice(0, 600);
 }
 
 function advisoryKey(projectId: string, invariantId: InvariantId): string {
