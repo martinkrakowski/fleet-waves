@@ -473,6 +473,8 @@ describe('WorkOrderRepositoryAdapter bounded and checked store', () => {
     for (const change of [{ revision: Number.NaN }, { state: 'unheard-of-state' }, { ownedPaths: undefined }, { repository: '' }]) {
       await expect(adapter.saveWorkOrder(full({ id: 'wo-bad', ...change }))).rejects.toThrow(/wo-bad failed validation/);
     }
+    // A stored id with a malformed revision is refused for the record, not as a stale revision.
+    await expect(adapter.saveWorkOrder(full({ revision: null }))).rejects.toThrow(/failed validation/);
     await expect(adapter.saveWorkOrder(full({ id: 'wo-big' }))).rejects.toThrow(
       `would exceed ${maxBytes} bytes: work order wo-big was not saved`,
     );

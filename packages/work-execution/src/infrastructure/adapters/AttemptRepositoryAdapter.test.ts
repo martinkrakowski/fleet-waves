@@ -827,4 +827,63 @@ describe('AttemptRepositoryAdapter store limits and stored seat selection', () =
     expect(await fs.readFile(target())).toEqual(before);
     expect((await new AttemptRepositoryAdapter({ stateDir: tempDir }).listAllAttempts())[0]?.seatSelection).toEqual(seat);
   });
+
+  const usageWith = (tokensTotal: unknown) => ({ source: 'agy-run', sessionId: 'ses-1', tokensTotal });
+
+  async function loadStored(text: string): Promise<Map<string, AttemptRecord>> {
+    await fs.writeFile(target(), text, 'utf8');
+    const loaded = await new AttemptRepositoryAdapter({ stateDir: tempDir }).listAllAttempts();
+    return new Map(loaded.map((record) => [record.id, record]));
+  }
+
+  it('keeps a good stored agy-run measurement and drops a malformed one', async () => {
+    const stored = [
+      { ...makeAttempt({ id: 'good' }), agyRunUsage: { tokensTotal: 120, wallSeconds: 3.5, extra: 1 } },
+      { ...makeAttempt({ id: 'numbers' }), agyRunUsage: { tokensTotal: -1, wallSeconds: 'x' } },
+      { ...makeAttempt({ id: 'text' }), agyRunUsage: 'agy' },
+      { ...makeAttempt({ id: 'list' }), agyRunUsage: [1, 2] },
+      { ...makeAttempt({ id: 'null' }), agyRunUsage: null },
+    ];
+    const loaded = await loadStored(JSON.stringify(stored));
+
+    expect(loaded.size).toBe(5);
+    expect(loaded.get('good')?.agyRunUsage).toStrictEqual({ tokensTotal: 120, wallSeconds: 3.5 });
+    expect(loaded.get('numbers')?.agyRunUsage).toStrictEqual({ tokensTotal: null, wallSeconds: null });
+    for (const id of ['text', 'list', 'null']) {
+      expect(loaded.get(id)).not.toHaveProperty('agyRunUsage');
+    }
+  });
+
+  it('keeps a good stored usage tokensTotal and drops a malformed one', async () => {
+    const stored = [
+      { ...makeAttempt({ id: 'good' }), usage: usageWith(120) },
+      { ...makeAttempt({ id: 'negative' }), usage: usageWith(-1) },
+      { ...makeAttempt({ id: 'text' }), usage: usageWith('120') },
+      { ...makeAttempt({ id: 'null' }), usage: usageWith(null) },
+      { ...makeAttempt({ id: 'infinite' }), usage: usageWith('INFINITE') },
+    ];
+    // `1e999` is valid JSON text that parses to a number that is not finite.
+    const loaded = await loadStored(JSON.stringify(stored).replace('"INFINITE"', '1e999'));
+
+    expect(loaded.size).toBe(5);
+    expect(loaded.get('good')?.usage).toStrictEqual(usageWith(120));
+    for (const id of ['negative', 'text', 'null', 'infinite']) {
+      expect(loaded.get(id)?.usage).toStrictEqual({ source: 'agy-run', sessionId: 'ses-1' });
+    }
+  });
+
+  it('reads an attempt without the agy-run fields back as it was stored', async () => {
+    const stored = [
+      { ...makeAttempt({ id: 'bare' }), schemaVersion: 1, revision: 0 },
+      {
+        ...makeAttempt({ id: 'other' }),
+        schemaVersion: 1,
+        revision: 0,
+        usage: { source: 'unlisted-source', sessionId: 'ses-1' },
+      },
+    ];
+    const loaded = await loadStored(JSON.stringify(stored));
+
+    expect([loaded.get('bare'), loaded.get('other')]).toStrictEqual(stored);
+  });
 });

@@ -183,16 +183,31 @@ function reasonCode(value: unknown): string {
   return typeof value === 'string' && REASON_CODE_PATTERN.test(value) ? value : 'other';
 }
 
-/** The outcome of a complete job: exactly `{ ok: true, result }` of the dispatch verb, or `{ ok: false, code }`. */
+/** One own field of a value that `JSON.parse` returned, as it is: no copy, so no size limit but that of the whole answer. */
+function parsedField(value: unknown, key: string): unknown {
+  return typeof value === 'object' && value !== null && Object.hasOwn(value, key) ? (value as Fields)[key] : undefined;
+}
+
+/**
+ * The alarm of a shadow job that says it started, or null. It is read before the bounded copy and before any check of
+ * the form, so that neither an oversized field nor a wrong one can hide it.
+ */
+function startedStatus(body: unknown, jobId: string): ShadowPullStatusResult | null {
+  const record = parsedField(body, 'result');
+  if (parsedField(body, 'code') !== 'OK' || parsedField(record, 'jobId') !== jobId || parsedField(record, 'state') !== 'complete') return null;
+  const result = parsedField(parsedField(record, 'outcome'), 'result');
+  if (parsedField(result, 'outcome') !== 'started') return null;
+  return { ok: true, state: 'completed', outcome: 'started', reason: reasonCode(parsedField(result, 'reason')) };
+}
+
+/** The outcome of a complete job that does not say it started: exactly `{ ok: true, result }` of the dispatch verb, or `{ ok: false, code }`. */
 function completedStatus(value: unknown): ShadowPullStatusResult {
   const payload = fieldsOf(value);
   const result = fieldsOf(payload?.result);
-  // A shadow job that says it started is an alarm, so this one answer is reported even when the rest of it is wrong.
-  if (result?.outcome === 'started') return { ok: true, state: 'completed', outcome: 'started', reason: reasonCode(result.reason) };
   if (hasExactly(payload, ['code', 'ok']) && payload.ok === false && typeof payload.code === 'string') {
     return { ok: true, state: 'refused', outcome: 'job-failed', reason: reasonCode(payload.code) };
   }
-  // Any other answer counts only when it is complete and names no session: otherwise it does not show that nothing was launched.
+  // The answer counts only when it is complete and names no session: otherwise it does not show that nothing was launched.
   const complete = hasExactly(payload, ['ok', 'result']) && payload.ok === true && hasExactly(result, ['outcome', 'reason', 'sessionId']);
   if (!complete || result.sessionId !== null || (result.reason !== null && typeof result.reason !== 'string')) {
     return { ok: false, reason: 'malformed-response' };
@@ -297,6 +312,8 @@ export class ShadowPullClient implements ShadowJobProducerPort, ShadowAdmissionP
       if (answer.status === 404) return { ok: false, reason: 'not-found' };
       return { ok: false, reason: answer.status === 401 ? 'unauthorized' : answer.reason };
     }
+    const started = startedStatus(answer.body, jobId);
+    if (started !== null) return started;
     const record = jobRecordOf(answer.body, jobId, READ_KEYS);
     if (record === null || typeof record.state !== 'string') return { ok: false, reason: 'malformed-response' };
     switch (record.state) {

@@ -19,7 +19,7 @@ import {
   type EvidenceAssessmentRepositoryPort,
 } from '../../application/ports/out/EvidenceAssessmentRepositoryPort.out-port.js';
 import { dropUnknownReceiptKeys } from '../../domain/entities/ReviewReceipt.js';
-import { assertStoreWritable, inspectRecordListBytes, rejectUnreadableStateFile, StateFileUnreadableReadOnlyError, withFileLock, writeJsonAtomically } from './file-store.js';
+import { assertStoreWritable, inspectRecordListBytes, rejectUnreadableStateFile, StateFileUnreadableReadOnlyError, withFileLock, writeBytesAtomically } from './file-store.js';
 import {
   appendKeyedDeltaLine,
   KEYED_DELTA_COMPACT_BYTES,
@@ -83,6 +83,22 @@ export interface EvidenceAssessmentRepositoryOptions {
   readonly deltaAppend?: boolean;
   /** Reports how long reads, writes and lock waits take; absent measures nothing. */
   readonly timing?: AssessmentStoreTiming;
+  /**
+   * The largest `assessments.json` that is read or written, in bytes: a positive safe integer, else
+   * {@link ASSESSMENT_SNAPSHOT_MAX_BYTES}. Set by tests.
+   */
+  readonly snapshotMaxBytes?: number;
+}
+
+/** The largest snapshot that is read or written. */
+export const ASSESSMENT_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
+
+/** The snapshot is, or would become, larger than the limit: it was neither read in full nor written. */
+export class AssessmentSnapshotTooLargeError extends Error {
+  constructor() {
+    super('the assessments snapshot is over the size limit; it was refused and the snapshot was not changed');
+    this.name = 'AssessmentSnapshotTooLargeError';
+  }
 }
 
 /** The delta cannot take another line and could not be folded; the save is refused and nothing was written. */
@@ -102,6 +118,11 @@ export const ASSESSMENT_DELTA_COMPACTION_FAILED = 'delta-compaction-failed';
  * consumes it later.
  */
 export const ASSESSMENT_DELTA_CLEANUP_FAILED = 'delta-cleanup-failed';
+
+/** What a save answers when the snapshot commit that stood in for a full delta failed. */
+function fallbackRefusal(error: unknown): Error {
+  return error instanceof AssessmentSnapshotTooLargeError ? error : new AssessmentDeltaFullError();
+}
 
 type AssessmentDeltaWarningCode = typeof ASSESSMENT_DELTA_COMPACTION_FAILED | typeof ASSESSMENT_DELTA_CLEANUP_FAILED;
 
@@ -152,6 +173,35 @@ const PARSED_SNAPSHOT_LIMIT = 4;
 const retainedSnapshots = new Map<string, { bigIdentity: string; settled: boolean; map: Map<string, EvidenceAssessmentRecord> }>();
 
 const STATE_FILE = 'assessments.json';
+
+/**
+ * Reads the handle to its end, taking at most `maxBytes` plus one byte from it; a file that has more than
+ * `maxBytes` is refused. `expectedSize` only sizes the first buffer: the file may have changed since.
+ */
+async function readWithinLimit(
+  handle: Awaited<ReturnType<typeof fs.open>>,
+  expectedSize: number,
+  maxBytes: number,
+): Promise<Buffer> {
+  const ceiling = maxBytes + 1;
+  let buffer = Buffer.allocUnsafe(Math.min(expectedSize + 1, ceiling));
+  let length = 0;
+  for (;;) {
+    if (length === buffer.length) {
+      if (length === ceiling) {
+        throw new AssessmentSnapshotTooLargeError();
+      }
+      const larger = Buffer.allocUnsafe(Math.min(buffer.length * 2, ceiling));
+      buffer.copy(larger);
+      buffer = larger;
+    }
+    const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
+    if (bytesRead === 0) {
+      return buffer.subarray(0, length);
+    }
+    length += bytesRead;
+  }
+}
 
 /**
  * A copy of a stored receipt. The optional `diagnostics` are kept only in the form `ReviewReceipt` accepts
@@ -246,10 +296,6 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
 
     await this.withStoreLock(stateFilePath, async () => {
       const view = await this.readMerged(stateFilePath, 'exact');
-      if (view.state === 'consumed') {
-        // A compaction landed but its unlink did not: the delta holds nothing the snapshot lacks.
-        await removeKeyedDelta(stateFilePath);
-      }
       const existing = view.map.get(record.id);
       if (existing !== undefined && record.revision <= existing.revision) {
         throw new EvidenceAssessmentRevisionConflictError(
@@ -279,13 +325,18 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
         let committed: 'done' | 'cleanup-failed';
         try {
           committed = await this.commitSnapshot(stateFilePath, view.map, view.identity, true);
-        } catch {
-          throw new AssessmentDeltaFullError();
+        } catch (error: unknown) {
+          throw fallbackRefusal(error);
         }
         if (committed === 'cleanup-failed') {
           this.noteCleanupFailed();
         }
         return;
+      }
+      if (view.state === 'consumed') {
+        // A compaction landed but its unlink did not: the delta holds nothing the snapshot lacks. It is removed
+        // only here, before the append; a snapshot write removes it after its commit, so a refusal keeps it.
+        await removeKeyedDelta(stateFilePath);
       }
       const sizeAfter = await this.timedWrite(() => appendKeyedDeltaLine(stateFilePath, liveDelta, view.identity, line));
       // Acknowledged. A compaction failure from here on never changes the outcome.
@@ -333,6 +384,11 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     }
   }
 
+  private get snapshotMaxBytes(): number {
+    const given = this.options.snapshotMaxBytes;
+    return given !== undefined && Number.isSafeInteger(given) && given > 0 ? given : ASSESSMENT_SNAPSHOT_MAX_BYTES;
+  }
+
   private get deltaAppendEnabled(): boolean {
     return this.options.deltaAppend ?? process.env['FLEET_ASSESSMENT_DELTA'] === '1';
   }
@@ -342,7 +398,8 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
    * delta. The caller holds the lock. Throws only when the commit did not happen. When the snapshot was
    * replaced but a later step failed (the directory sync inside the write, or removing the delta), the
    * records are committed and this answers `cleanup-failed`; the leftover delta holds nothing the snapshot
-   * lacks, so a later read consumes it and a later write or compaction removes it.
+   * lacks, so a later read consumes it and a later write or compaction removes it. A snapshot over the size
+   * limit is refused before anything is written, so the store never writes one it cannot read back.
    */
   private async commitSnapshot(
     target: string,
@@ -350,10 +407,15 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     priorIdentity: KeyedSnapshotIdentity | null,
     removeDelta: boolean,
   ): Promise<'done' | 'cleanup-failed'> {
+    // The bytes of `writeJsonAtomically`, built here so their size is checked before the write.
+    const bytes = Buffer.from(`${JSON.stringify([...merged.values()], null, 2)}\n`, 'utf8');
+    if (bytes.length > this.snapshotMaxBytes) {
+      throw new AssessmentSnapshotTooLargeError();
+    }
     let postCommitFailure = false;
     try {
       try {
-        await this.timedWrite(() => writeJsonAtomically(target, [...merged.values()]));
+        await this.timedWrite(() => writeBytesAtomically(target, bytes));
       } catch (error: unknown) {
         if (!(await this.snapshotReplaced(target, priorIdentity))) {
           throw error;
@@ -567,6 +629,10 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     let settled = false;
     try {
       const stat = await handle.stat();
+      // Refused from the size alone: no read and no quarantine copy, which would read the whole file.
+      if (stat.size > this.snapshotMaxBytes) {
+        throw new AssessmentSnapshotTooLargeError();
+      }
       identity = { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
       const nowMs = Date.now();
       const big = await handle.stat({ bigint: true });
@@ -580,10 +646,20 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       if (mode === 'cached' && trusted?.settled === true && trusted.identity === bigIdentity) {
         return { map: new Map(trusted.map), identity };
       }
-      buffer = await handle.readFile();
+      buffer = await readWithinLimit(handle, stat.size, this.snapshotMaxBytes);
     } finally {
       await handle.close();
     }
+    return { map: await this.snapshotMap(stateFilePath, buffer, bigIdentity, settled), identity };
+  }
+
+  /** The records of the bytes just read, reusing the last parse of identical bytes and keeping this one. */
+  private async snapshotMap(
+    stateFilePath: string,
+    buffer: Buffer,
+    bigIdentity: string,
+    settled: boolean,
+  ): Promise<Map<string, EvidenceAssessmentRecord>> {
     const reused = parsedSnapshots.get(stateFilePath);
     if (reused !== undefined && reused.bytes.equals(buffer)) {
       reused.identity = bigIdentity;
@@ -591,7 +667,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       if (this.deltaAppendEnabled) {
         retainedSnapshots.set(stateFilePath, { bigIdentity, settled, map: reused.map });
       }
-      return { map: new Map(reused.map), identity };
+      return new Map(reused.map);
     }
     const map = await this.parseSnapshot(stateFilePath, buffer);
     parsedSnapshots.delete(stateFilePath);
@@ -605,7 +681,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     if (this.deltaAppendEnabled) {
       retainedSnapshots.set(stateFilePath, { bigIdentity, settled, map: kept });
     }
-    return { map, identity };
+    return map;
   }
 
   private async parseSnapshot(

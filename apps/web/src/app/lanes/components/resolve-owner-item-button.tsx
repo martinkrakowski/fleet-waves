@@ -7,8 +7,10 @@ import {
   canResolveOwnerItem,
   isWithdrawReason,
   resolveConfirmBody,
+  resolveOutcomeBanner,
   resolveOwnerItemViaProxy,
   withdrawConfirmBody,
+  type BoardActionBanner,
   type BoardActionOutcome,
   type ResolvableOwnerItemKind,
   type ResolveOwnerItemWebAction,
@@ -23,24 +25,6 @@ export interface ResolvableOwnerItem {
 
 type OpenDialog = "done" | "withdraw" | null;
 
-interface OutcomeBanner {
-  readonly tone: "ok" | "danger";
-  readonly text: string;
-}
-
-function outcomeBanner(result: BoardActionOutcome): OutcomeBanner {
-  if (result.ok) {
-    return {
-      tone: "ok",
-      text:
-        result.outcome === "resolved"
-          ? "Recorded; the item leaves Waiting."
-          : "Already resolved; nothing was changed.",
-    };
-  }
-  return { tone: "danger", text: "Not recorded (" + result.code + "): " + result.reason };
-}
-
 export function ResolveOwnerItemButton({
   item,
   onResolve,
@@ -53,7 +37,7 @@ export function ResolveOwnerItemButton({
   const [dialog, setDialog] = useState<OpenDialog>(null);
   const [withdrawReason, setWithdrawReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [banner, setBanner] = useState<OutcomeBanner | null>(null);
+  const [banner, setBanner] = useState<BoardActionBanner | null>(null);
 
   if (!canResolveOwnerItem(item)) {
     return (
@@ -85,7 +69,7 @@ export function ResolveOwnerItemButton({
       result = { ok: false, code: "network", reason: "the request failed" };
     }
     setSubmitting(false);
-    setBanner(outcomeBanner(result));
+    setBanner(resolveOutcomeBanner(result));
     close();
     if (result.ok === true) {
       onCompleted?.();
@@ -106,6 +90,7 @@ export function ResolveOwnerItemButton({
         tone="warn"
         title="Mark owner item done?"
         confirmLabel="Mark done"
+        busy={submitting}
         confirmDisabled={submitting}
         onConfirm={() => void confirm({ action: "done" })}
         onCancel={close}
@@ -119,6 +104,7 @@ export function ResolveOwnerItemButton({
         tone="warn"
         title="Withdraw owner item?"
         confirmLabel="Withdraw"
+        busy={submitting}
         confirmDisabled={submitting || !isWithdrawReason(withdrawReason)}
         onConfirm={() => {
           if (isWithdrawReason(withdrawReason)) {

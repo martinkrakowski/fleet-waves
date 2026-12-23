@@ -55,20 +55,40 @@ const RESERVED_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype
 const KNOWN_STATES: ReadonlySet<unknown> = new Set(WORK_ORDER_STATES);
 const FINISHED_STATES: ReadonlySet<unknown> = new Set(['merged', 'stopped']);
 
+const isString = (value: unknown): boolean => typeof value === 'string';
+
 function isNonEmptyString(value: unknown): boolean {
   return typeof value === 'string' && value !== '';
 }
 
 function isStringList(value: unknown): boolean {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+  return Array.isArray(value) && value.every(isString);
 }
 
-/** The keys that may be absent, each with the rule its value meets when the key is there. */
+function isPlanRef(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const ref = value as Record<string, unknown>;
+  return isString(ref.projectId) && isString(ref.planId) && isString(ref.laneId);
+}
+
+/**
+ * The keys that may be absent, each with the rule its value meets when the key is there. The expiry pass reads
+ * the project, task, lane, plan, supersession, prerequisite and time keys to follow successors; an unparseable
+ * timestamp text passes, as the expiry rule itself never releases on one.
+ */
 const OPTIONAL_KEY_RULES: readonly (readonly [string, (value: unknown) => boolean])[] = [
   ['baseBranch', isSafeWorkOrderBranchName],
   ['repository', isNonEmptyString],
   ['ownedPaths', isStringList],
   ['state', (value) => KNOWN_STATES.has(value)],
+  ['projectId', isString],
+  ['taskId', isString],
+  ['laneId', isString],
+  ['planRef', isPlanRef],
+  ['supersedesWorkOrderId', isString],
+  ['prerequisiteWorkOrderIds', isStringList],
+  ['createdAtIso', isString],
+  ['updatedAtIso', isString],
 ];
 
 /** Unfinished work must say what it owns: the overlap checks compare its repository and its owned paths. */
@@ -153,11 +173,13 @@ export class WorkOrderRepositoryAdapter implements WorkOrderRepositoryPort {
         before = null;
       }
       const records = await this.readRecordsFromDisk(target);
+      // Checked before the revisions are compared: a comparison would read a null revision as 0.
+      const stored = this.storedForm(record);
       const existing = records.get(record.id);
       if (existing !== undefined && existing.revision >= record.revision) {
         throw new StaleWorkOrderRevisionError(record.id, existing.revision, record.revision);
       }
-      records.set(record.id, this.storedForm(record));
+      records.set(record.id, stored);
       const bytes = Buffer.from(`${JSON.stringify([...records.values()], null, 2)}\n`, 'utf8');
       if (bytes.length > this.maxBytes) {
         throw new Error(`work-orders.json would exceed ${this.maxBytes} bytes: work order ${record.id} was not saved`);

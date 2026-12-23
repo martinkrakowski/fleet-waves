@@ -166,6 +166,18 @@ describe('OwnerItemRepositoryAdapter', () => {
     expect(entries.filter((name) => name.endsWith('.tmp') || name.endsWith('.lock'))).toEqual([]);
   });
 
+  it('keeps a finding, options and a recommendation through a save and a reload', async () => {
+    const fields = {
+      finding: 'the check was dropped',
+      options: ['fix it', 'revert it'],
+      recommendation: 'fix it',
+    };
+    await new OwnerItemRepositoryAdapter({ stateDir: tempDir }).save({ ...openItem(), ...fields }, 0);
+
+    const reloaded = await new OwnerItemRepositoryAdapter({ stateDir: tempDir }).get('oi-example-1');
+    expect(reloaded).toEqual({ revision: 1, item: { ...openItem(), ...fields } });
+  });
+
   it('refuses . and .. as a state file name', async () => {
     for (const fileName of ['.', '..']) {
       const adapter = new OwnerItemRepositoryAdapter({ stateDir: tempDir, fileName });

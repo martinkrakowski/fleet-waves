@@ -6,7 +6,7 @@
 // alone verifies MACs, kills timeouts and reads tails.
 
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -115,6 +115,63 @@ describe('DetachedGateJobs.readStatuses against a real shell', () => {
       mac: null,
     });
   });
+
+  /** A job directory whose recorded pid is a live process that carries the directory on its command line. */
+  function liveJob(ref: string, meta: string): string {
+    const dir = join(root, ref);
+    job(root, ref, meta);
+    const child = holdingProcess(dir);
+    children.push(child);
+    writeFileSync(join(dir, 'pid'), `${child.pid}\n`);
+    return dir;
+  }
+
+  it('reports DIED, never RUNNING, for a live job whose exit record is empty, cut off or not a file', async () => {
+    const hash = gateJobKeyHash('run-unreadable-exit');
+    const now = Math.floor(Date.now() / 1000);
+    const start = now - 100;
+    const deadline = now + 300;
+    const meta = `${start} ${deadline} ${RUN_A}\n`;
+    writeFileSync(join(liveJob(`${hash}-c0`, meta), 'exit'), '');
+    writeFileSync(join(liveJob(`${hash}-c1`, meta), 'exit'), `0 200 ${MAC}`);
+    mkdirSync(join(liveJob(`${hash}-c2`, meta), 'exit'));
+    symlinkSync(join(base, 'absent'), join(liveJob(`${hash}-c3`, meta), 'exit'));
+    // The control: the same live job with no exit entry is running, so only the entry makes the difference.
+    liveJob(`${hash}-c4`, meta);
+    const batch = await new DetachedGateJobs(new LocalExecutor(), { root }).readStatuses([hash]);
+    expect(batch.ok).toBe(true);
+    if (!batch.ok) return;
+    expect(Object.fromEntries([...batch.statuses].map(([ref, s]) => [ref, s.state]))).toEqual({
+      [`${hash}-c0`]: 'DIED',
+      [`${hash}-c1`]: 'DIED',
+      [`${hash}-c2`]: 'DIED',
+      [`${hash}-c3`]: 'DIED',
+      [`${hash}-c4`]: 'RUNNING',
+    });
+    for (const ref of [`${hash}-c0`, `${hash}-c1`, `${hash}-c2`, `${hash}-c3`]) {
+      expect(batch.statuses.get(ref)).toMatchObject({ startSec: start, deadlineSec: deadline, exitCode: null, endedSec: null, mac: null });
+    }
+  }, 15_000);
+
+  it('still reports TIMEDOUT for a job past its deadline whose exit record cannot be read', async () => {
+    const hash = gateJobKeyHash('run-unreadable-late');
+    const now = Math.floor(Date.now() / 1000);
+    writeFileSync(join(liveJob(`${hash}-c0`, `${now - 100} ${now - 10} ${RUN_A}\n`), 'exit'), '');
+    const batch = await new DetachedGateJobs(new LocalExecutor(), { root }).readStatuses([hash]);
+    expect(batch.ok).toBe(true);
+    if (!batch.ok) return;
+    expect(batch.statuses.get(`${hash}-c0`)).toMatchObject({ state: 'TIMEDOUT', startSec: now - 100, deadlineSec: now - 10 });
+  }, 15_000);
+
+  it('still reports RUNNING for a live job without an exit record', async () => {
+    const hash = gateJobKeyHash('run-no-exit');
+    const now = Math.floor(Date.now() / 1000);
+    liveJob(`${hash}-c0`, `${now - 100} ${now + 300} ${RUN_A}\n`);
+    const batch = await new DetachedGateJobs(new LocalExecutor(), { root }).readStatuses([hash]);
+    expect(batch.ok).toBe(true);
+    if (!batch.ok) return;
+    expect(batch.statuses.get(`${hash}-c0`)).toMatchObject({ state: 'RUNNING', startSec: now - 100, deadlineSec: now + 300 });
+  }, 15_000);
 
   it('never changes the job directories', async () => {
     const hash = gateJobKeyHash('run-readonly');
