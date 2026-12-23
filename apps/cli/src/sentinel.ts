@@ -747,8 +747,8 @@ function deadWaitIds(waiting: readonly WorkOrderRecord[], byId: ReadonlyMap<stri
     const reusable = group === undefined || groups.get(order.id) !== group;
     const answer = reusable ? answers.get(prerequisiteId) : undefined;
     if (answer !== undefined) return answer;
-    // At most one pass over the group for each stopped order in it.
-    comparisons += group === undefined ? 1 : group.orders.length * Math.max(1, group.stopped);
+    // One pass over the group to find the prerequisite, and at most one more for each stopped order in it.
+    comparisons += group === undefined ? 1 : group.orders.length * (1 + group.stopped);
     if (comparisons > DEAD_WAIT_MAX_COMPARISONS) return null;
     const { dead } = deadWaitOf({ ...order, prerequisiteWorkOrderIds: [prerequisiteId] }, group?.orders ?? []);
     if (reusable) answers.set(prerequisiteId, dead);

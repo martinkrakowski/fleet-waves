@@ -232,11 +232,12 @@ describe('readStrandedWorkOrders', () => {
     const lineage = (count: number): Record<string, unknown>[] =>
       Array.from({ length: count }, (_, i) => order(`wo-retry-${i}`, { state: 'stopped', taskId: 'task-shared', createdAtIso: minutesAgo(9000 - i) }));
     const last = (count: number): Record<string, unknown> => order('wo-waiting', { prerequisiteWorkOrderIds: [`wo-retry-${count - 1}`] });
-    expect(await readStrandedWorkOrders(deps([...lineage(1400), last(1400)]))).toEqual([
+    // One pass to find the prerequisite and one for each stopped order: 1413 * 1414 is within the limit, 1414 * 1415 is not.
+    expect(await readStrandedWorkOrders(deps([...lineage(1413), last(1413)]))).toEqual([
       { workOrderId: 'wo-waiting', code: 'dead-prerequisite', sinceIso: minutesAgo(60) },
     ]);
     vi.mocked(deadWaitOf).mockClear();
-    expect(await readStrandedWorkOrders(deps([...lineage(1500), last(1500)]))).toBeNull();
+    expect(await readStrandedWorkOrders(deps([...lineage(1414), last(1414)]))).toBeNull();
     expect(deadWaitOf).not.toHaveBeenCalled();
   });
 
