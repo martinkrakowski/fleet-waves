@@ -4632,6 +4632,45 @@ describe('CB53: each fix seat is tried at most once per round, and transient exh
     expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 3), reasonCode: 'prepared' });
   });
 
+  /** The fix port binds the first fix to the second seat, as a ticket commit can; later ones to the first. */
+  function commitSecondSeatFirst(harness: Harness): void {
+    let prepares = 0;
+    harness.setFixAnswer(async (request) => {
+      if (prepares++ > 0) {
+        return { outcome: 'prepared', attempt: buildFixAttempt(request, 0) };
+      }
+      const attempt = buildFixAttempt(request, 1);
+      return { outcome: 'prepared', attempt: { ...attempt, seatSelection: { ...attempt.seatSelection!, ticket: 1, availableCount: 2 } } };
+    });
+  }
+
+  /** Dispatch the fix attempt on the seat it recorded and have the runner refuse it with `stopReason`. */
+  async function refuseCommittedSeat(harness: Harness, stopReason: AttemptRecord['stopReason']): Promise<void> {
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    await admit(harness, (await harness.runRepo.get(RUN_ID))?.attemptIds[1] as string);
+    harness.setDispatchAnswer(async (request) => {
+      await harness.markAttemptCancelled(request.attemptId, stopReason);
+      return { outcome: 'refused', reason: 'no new commit' };
+    });
+    expect(await advance(harness)).toMatchObject({ step: 'dispatch', key: dispatchKey(1, 1, 2), reasonCode: 'runner-refused' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'seat-failed' });
+  }
+
+  it('a no-commit on a seat other than the one first keyed leaves the keyed seat to be tried', async () => {
+    const harness = await seedFixRound(SEAT_PLAN);
+    commitSecondSeatFirst(harness);
+    await refuseCommittedSeat(harness, 'no-commit');
+    expect(await advance(harness)).toMatchObject({ step: 'prepare', key: prepareKey(1, 0, 3), reasonCode: 'prepared' });
+  });
+
+  it('a runner refusal on a seat other than the one first keyed moves on to the untried seat', async () => {
+    const harness = await seedFixRound(SEAT_PLAN);
+    commitSecondSeatFirst(harness);
+    await refuseCommittedSeat(harness, 'runner-unavailable');
+    expect(await tokens(harness)).toEqual(['next-seat-provider-error-0']);
+    expect(await advance(harness)).toMatchObject({ step: 'prepare', key: prepareKey(1, 0, 3), reasonCode: 'prepared' });
+  });
+
   it('an exhaustion that includes a no-commit attempt stays fix-seats-exhausted and is not resumable', async () => {
     const harness = await seedFixRound(SEAT_PLAN);
     await refuseNextFix(harness, 2, 'runner-unavailable', 0);
