@@ -15,6 +15,7 @@ const MAX_GATE_COMMANDS = 32;
 const KEY_LINE = /^([A-Z][A-Z_]*):(.*)$/;
 const ID_PATTERN = /^[A-Za-z0-9._-]{1,19}$/;
 const CONTROL_CHARACTER = /\p{Cc}/u;
+const DRIVE_PREFIX = /^[A-Za-z]:/;
 const REQUIRED_KEYS = ['ID', 'TIER', 'OWNED', 'ALLOWED', 'GATE', 'DEPENDS'] as const;
 const TIERS: ReadonlyMap<string, 0 | 1 | 2> = new Map([
   ['0', 0],
@@ -107,7 +108,10 @@ function cleanPath(entry: string): string {
 }
 
 function isRepoRelative(path: string): boolean {
-  if (path === '' || path.startsWith('/') || path.includes('\\') || CONTROL_CHARACTER.test(path)) {
+  if (path === '' || path.startsWith('/') || DRIVE_PREFIX.test(path)) {
+    return false;
+  }
+  if (path.includes('\\') || CONTROL_CHARACTER.test(path)) {
     return false;
   }
   return !path.split('/').some((segment) => segment === '.' || segment === '..');

@@ -135,6 +135,8 @@ describe('readBriefNotes', () => {
           '``',
           'a.ts,',
           '/etc/a',
+          'C:/outside/a.ts',
+          'c:a',
           'a\\b',
           'a\u0007b',
           'a\u0085b',
