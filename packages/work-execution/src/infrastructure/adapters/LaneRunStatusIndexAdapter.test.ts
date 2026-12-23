@@ -361,7 +361,7 @@ describe('LaneRunStatusIndexAdapter', () => {
     const { release, done } = await holdLock(indexPath());
 
     expect(await adapter.appendEvents([runCreated(RUN_A)])).toEqual(refusedResult('lock-busy'));
-    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)]))).toEqual(refusedResult('lock-busy'));
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)]), null)).toEqual(refusedResult('lock-busy'));
 
     release();
     await done;
@@ -419,7 +419,7 @@ describe('LaneRunStatusIndexAdapter', () => {
         runs[runId(index)] = entryOf(runId(index), 1);
       }
       const oversized = { version: 1, indexRevision: 1, updatedAtMs: NOW, runs, removedRevisions: {} };
-      expect(await hostile.replaceIndex(oversized as never)).toEqual(refusedResult('too-large'));
+      expect(await hostile.replaceIndex(oversized as never, null)).toEqual(refusedResult('too-large'));
       expect(await fs.readdir(hostileDir)).toEqual([]);
     } finally {
       await fs.rm(hostileDir, { recursive: true, force: true }).catch(() => {});
@@ -430,7 +430,7 @@ describe('LaneRunStatusIndexAdapter', () => {
     const adapter = await adapterWithRunA();
     const eventsBefore = await fs.readFile(eventsPath());
 
-    const replaced = await adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 3)]));
+    const replaced = await adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 3)]), 1);
     expect(replaced).toEqual({
       outcome: 'replaced',
       indexRevision: 7,
@@ -447,11 +447,11 @@ describe('LaneRunStatusIndexAdapter', () => {
     const indexBefore = await fs.readFile(indexPath());
 
     failIndexDirectorySync(indexPath());
-    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 3)]))).toEqual(refusedResult('write-failed'));
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 3)]), 1)).toEqual(refusedResult('write-failed'));
     expect(await fs.readFile(indexPath())).toEqual(indexBefore);
     vi.restoreAllMocks();
     failIndexDirectorySync(indexPath(), true);
-    await expect(adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 3)]))).rejects.toBeInstanceOf(
+    await expect(adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 3)]), 1)).rejects.toBeInstanceOf(
       DurableWriteNotRestoredError,
     );
     expect((await readIndexFile())['indexRevision']).toBe(7);
@@ -466,8 +466,8 @@ describe('LaneRunStatusIndexAdapter', () => {
     for (const refused of [
       await reader.appendEvents([runCreated(RUN_B)]),
       await reader.appendEvents(null as never),
-      await reader.replaceIndex(snapshotIndex([entryOf(RUN_B, 1)])),
-      await reader.replaceIndex(null as never),
+      await reader.replaceIndex(snapshotIndex([entryOf(RUN_B, 1)]), 1),
+      await reader.replaceIndex(null as never, 1),
     ]) {
       expect(refused).toEqual(refusedResult('read-only'));
     }
@@ -476,5 +476,123 @@ describe('LaneRunStatusIndexAdapter', () => {
     expect(await reader.readRun(RUN_A)).toMatchObject({ outcome: 'found' });
     expect(await fs.readFile(indexPath())).toEqual(before);
     expect(await fs.readFile(eventsPath())).toEqual(eventsBefore);
+  });
+
+  /** The state a process death between the event append and the index write leaves behind. */
+  const orphan = async (event: StatusEventRecord): Promise<void> => {
+    await fs.appendFile(eventsPath(), `${JSON.stringify(event)}\n`);
+  };
+  const loggedRevisions = async (target: string): Promise<number[]> =>
+    (await readEvents())
+      .slice(1)
+      .map((line) => JSON.parse(line) as StatusEventRecord)
+      .filter((event) => event.runId === target)
+      .map((event) => event.revision);
+
+  it('gives every concurrent append from separate adapters its own revision', async () => {
+    await adapterWithRunA();
+    const results = await Promise.all(
+      Array.from({ length: 12 }, () =>
+        new LaneRunStatusIndexAdapter({ stateDir: tempDir }).appendEvents([stateChanged(RUN_A, 1)]),
+      ),
+    );
+
+    expect(results.map((result) => result.outcome)).toEqual(Array.from({ length: 12 }, () => 'appended'));
+    expect(await runEntry(RUN_A)).toMatchObject({ revision: 13 });
+    expect((await loggedRevisions(RUN_A)).sort((a, b) => a - b)).toEqual(
+      Array.from({ length: 13 }, (_unused, index) => index + 1),
+    );
+  });
+
+  it('refuses a replace built before a concurrent append and keeps the appended event', async () => {
+    const adapter = await adapterWithRunA();
+    // A rebuild reads revision 1, then another writer appends before it replaces.
+    const other = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
+    expect(await other.appendEvents([stateChanged(RUN_A, 1)])).toEqual(appendedResult(1, 2));
+
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)]), 1)).toEqual(
+      refusedResult('revision-conflict'),
+    );
+    expect(await runEntry(RUN_A)).toMatchObject({ state: 'running', revision: 2 });
+  });
+
+  it('refuses a replace that does not move the index revision forward or expects no index', async () => {
+    const adapter = await adapterWithRunA();
+    const before = await fs.readFile(indexPath());
+    const same = { ...snapshotIndex([entryOf(RUN_A, 1)]), indexRevision: 1 };
+
+    expect(await adapter.replaceIndex(same, 1)).toEqual(refusedResult('revision-conflict'));
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)]), null)).toEqual(
+      refusedResult('revision-conflict'),
+    );
+    for (const expected of [undefined, -1, 1.5, '1']) {
+      expect(await adapter.replaceIndex(snapshotIndex([]), expected as never)).toEqual(refusedResult('malformed'));
+    }
+    expect(await fs.readFile(indexPath())).toEqual(before);
+  });
+
+  it('never lowers a run revision and tombstones a run the replacement drops', async () => {
+    const adapter = await adapterWithRunA();
+    expect(await adapter.appendEvents([stateChanged(RUN_A), runCreated(RUN_B)])).toEqual(appendedResult(2, 3));
+
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)]), 3)).toMatchObject({
+      outcome: 'replaced',
+      runCount: 1,
+    });
+
+    expect(await runEntry(RUN_A)).toMatchObject({ state: 'ready', revision: 2 });
+    expect((await readIndexFile())['removedRevisions']).toEqual({ [RUN_B]: 1 });
+    // The older log lines must not come back over the replacement.
+    expect(await adapter.appendEvents([runCreated(runId(3))])).toEqual(appendedResult(1, 8));
+    expect(await runEntry(RUN_A)).toMatchObject({ state: 'ready', revision: 2 });
+    expect(await adapter.readRun(RUN_B)).toMatchObject({ outcome: 'not-found' });
+  });
+
+  it('refuses to append over a missing index while the log holds events, until it is replaced', async () => {
+    const adapter = await adapterWithRunA();
+    await fs.rm(indexPath());
+    const eventsBefore = await fs.readFile(eventsPath());
+
+    expect(await adapter.appendEvents([runCreated(RUN_B)])).toEqual(refusedResult('index-missing'));
+    expect(await adapter.readIndex()).toEqual({ outcome: 'absent' });
+    expect(await fs.readFile(eventsPath())).toEqual(eventsBefore);
+
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)]), null)).toMatchObject({
+      outcome: 'replaced',
+    });
+    expect(await adapter.appendEvents([stateChanged(RUN_A)])).toEqual(appendedResult(1, 8));
+  });
+
+  it('appends over a missing index when the log holds only its header', async () => {
+    await fs.writeFile(eventsPath(), '{"version":1}\n', { mode: 0o600 });
+    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
+
+    expect(await adapter.appendEvents([runCreated(RUN_A)])).toEqual(appendedResult(1, 1));
+  });
+
+  it('folds an orphaned event into the index instead of reusing its revision', async () => {
+    const adapter = await adapterWithRunA();
+    await orphan({ ...stateChanged(RUN_A, 2), state: 'merging' });
+    await orphan(runCreated(RUN_B, 1));
+    await fs.appendFile(eventsPath(), '{"version":1,"runId":');
+
+    expect(await adapter.appendEvents([{ ...stateChanged(RUN_A), kind: 'round-updated', state: null, round: 1 }]))
+      .toEqual(appendedResult(1, 4));
+
+    expect(await runEntry(RUN_A)).toMatchObject({ state: 'merging', round: 1, revision: 3 });
+    expect(await runEntry(RUN_B)).toMatchObject({ revision: 1 });
+  });
+
+  it('refuses a replace built before an orphaned event, after folding the event in', async () => {
+    const adapter = await adapterWithRunA();
+    await orphan(stateChanged(RUN_A, 2));
+
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)]), 1)).toEqual(
+      refusedResult('revision-conflict'),
+    );
+    expect(await runEntry(RUN_A)).toMatchObject({ state: 'running', revision: 2 });
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)]), 2)).toMatchObject({
+      outcome: 'replaced',
+    });
   });
 });

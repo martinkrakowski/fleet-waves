@@ -11,7 +11,13 @@ import { types } from 'node:util';
 
 import type { IsProxy } from '@fleet/shared';
 
-import { STATUS_PROJECTION_VERSION, readStatusSnapshotIndex, reduceStatusEvents } from '../../domain/status-projection.js';
+import {
+  STATUS_PROJECTION_VERSION,
+  STATUS_REDUCE_MAX_EVENTS_PER_CHUNK,
+  readStatusEvent,
+  readStatusSnapshotIndex,
+  reduceStatusEvents,
+} from '../../domain/status-projection.js';
 import type {
   StatusEventRecord,
   StatusSnapshotIndex,
@@ -37,6 +43,15 @@ export const STATUS_INDEX_DEFAULT_LOCK_WAIT_MS = 10_000;
 
 /** The header line the event log starts with. */
 const STATUS_EVENTS_HEADER = '{"version":1}\n';
+
+/**
+ * How much of the log's end is checked for events the index does not hold.
+ * Every write folds them in first, so they are only ever the last batches; this
+ * covers three batches of the largest size.
+ */
+const STATUS_EVENTS_TAIL_BYTES = 2 * 1024 * 1024;
+
+const STATUS_EVENTS_READ_CHUNK_BYTES = 64 * 1024;
 
 const EMPTY_STATUS_INDEX: StatusSnapshotIndex = Object.freeze({
   version: STATUS_PROJECTION_VERSION,
@@ -111,8 +126,19 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           if (!loaded.ok) {
             return { outcome: 'refused' as const, reason: loaded.reason };
           }
-          const stamped = this.stampRevisions(batch.events, loaded.index);
-          const reduced = reduceStatusEvents(stamped, this.isProxy, loaded.index);
+          const logged = await this.readLoggedEvents(loaded.absent ? 'all' : 'tail');
+          if (logged === null) {
+            return { outcome: 'refused' as const, reason: 'store-unreadable' as const };
+          }
+          if (loaded.absent && logged.length > 0) {
+            return { outcome: 'refused' as const, reason: 'index-missing' as const };
+          }
+          const base = this.foldLoggedEvents(loaded.index, logged);
+          if (!base.ok) {
+            return { outcome: 'refused' as const, reason: base.reason };
+          }
+          const stamped = this.stampRevisions(batch.events, base.value);
+          const reduced = reduceStatusEvents(stamped, this.isProxy, base.value);
           if (!reduced.ok) {
             return { outcome: 'refused' as const, reason: reduced.reason };
           }
@@ -194,7 +220,10 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
   }
 
   /** Atomically replaces the snapshot index on rebuild; a failed write leaves the old index in place. */
-  async replaceIndex(index: StatusSnapshotIndex): Promise<LaneRunStatusReplaceResult> {
+  async replaceIndex(
+    index: StatusSnapshotIndex,
+    expectedIndexRevision: number | null,
+  ): Promise<LaneRunStatusReplaceResult> {
     if (this.options.readOnly === true) {
       return { outcome: 'refused', reason: 'read-only' };
     }
@@ -202,7 +231,12 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     if (!read.ok) {
       return { outcome: 'refused', reason: read.reason };
     }
-    const value = read.value;
+    if (
+      expectedIndexRevision !== null &&
+      !(Number.isSafeInteger(expectedIndexRevision) && expectedIndexRevision >= 0)
+    ) {
+      return { outcome: 'refused', reason: 'malformed' };
+    }
     try {
       return await withFileLock(
         `${this.indexPath}.lock`,
@@ -210,6 +244,44 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           // The old bytes decide whether a failed write is a clean refusal;
           // an unreadable old index counts as not confirmed.
           const previousBytes = await this.readPreviousIndexBytes();
+          // An index that cannot be decoded counts as none: replacing it is the repair.
+          const loaded = await this.loadIndex();
+          const current = loaded.ok && !loaded.absent ? loaded.index : null;
+          const logged = await this.readLoggedEvents(current === null ? 'all' : 'tail');
+          if (logged === null) {
+            return { outcome: 'refused' as const, reason: 'store-unreadable' as const };
+          }
+          const folded = this.foldLoggedEvents(current ?? EMPTY_STATUS_INDEX, logged);
+          if (!folded.ok) {
+            return { outcome: 'refused' as const, reason: folded.reason };
+          }
+          if (current !== null && folded.value.indexRevision !== current.indexRevision) {
+            // Keep the events the rebuild could not have seen, then make it start again.
+            try {
+              await writeFileDurably(this.indexPath, `${JSON.stringify(folded.value, null, 2)}\n`);
+            } catch (error: unknown) {
+              const indexRestored = await this.indexMatchesPrevious(previousBytes).catch(() => false);
+              if (!indexRestored) {
+                throw error;
+              }
+              return { outcome: 'refused' as const, reason: 'write-failed' as const };
+            }
+            return { outcome: 'refused' as const, reason: 'revision-conflict' as const };
+          }
+          if (
+            expectedIndexRevision !== (current?.indexRevision ?? null) ||
+            (current !== null && read.value.indexRevision <= current.indexRevision)
+          ) {
+            return { outcome: 'refused' as const, reason: 'revision-conflict' as const };
+          }
+          const merged = readStatusSnapshotIndex(
+            this.keepRevisionFloors(read.value, folded.value, logged),
+            this.isProxy,
+          );
+          if (!merged.ok) {
+            return { outcome: 'refused' as const, reason: merged.reason };
+          }
+          const value = merged.value;
           try {
             await writeFileDurably(this.indexPath, `${JSON.stringify(value, null, 2)}\n`);
           } catch (error: unknown) {
@@ -244,7 +316,119 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     return path.join(this.stateDir, STATUS_INDEX_FILE_NAME);
   }
 
-  /** The current index; a missing file is the empty index, an unreadable one is a refusal. */
+  /**
+   * The log's decodable events, oldest first: all of them, or those in its last
+   * STATUS_EVENTS_TAIL_BYTES. A torn or foreign line is skipped. A missing log
+   * holds none; `null` when the log cannot be read.
+   */
+  private async readLoggedEvents(scope: 'all' | 'tail'): Promise<StatusEventRecord[] | null> {
+    let handle: Awaited<ReturnType<typeof fs.open>>;
+    try {
+      handle = await fs.open(
+        this.eventsPath,
+        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+      );
+    } catch (error: unknown) {
+      return isENOENT(error) ? [] : null;
+    }
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        return null;
+      }
+      const events: StatusEventRecord[] = [];
+      const decode = (line: string): void => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line) as unknown;
+        } catch {
+          return;
+        }
+        const read = readStatusEvent(parsed, this.isProxy);
+        if (read.ok) {
+          events.push(read.value);
+        }
+      };
+      let position = scope === 'all' ? 0 : Math.max(0, stat.size - STATUS_EVENTS_TAIL_BYTES);
+      const chunk = Buffer.alloc(STATUS_EVENTS_READ_CHUNK_BYTES);
+      let rest = '';
+      while (position < stat.size) {
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+        if (bytesRead === 0) {
+          break;
+        }
+        position += bytesRead;
+        // Event lines are ASCII, so a chunk boundary never splits a character in one.
+        const lines = (rest + chunk.toString('utf8', 0, bytesRead)).split('\n');
+        rest = lines.pop() ?? '';
+        lines.forEach(decode);
+      }
+      decode(rest);
+      return events;
+    } catch {
+      return null;
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+
+  /** Folds the logged events that are above the index's revisions; the rest are ignored. */
+  private foldLoggedEvents(
+    base: StatusSnapshotIndex,
+    logged: readonly StatusEventRecord[],
+  ):
+    | { readonly ok: true; readonly value: StatusSnapshotIndex }
+    | { readonly ok: false; readonly reason: StatusValidationReason } {
+    const known = new Set([...Object.keys(base.runs), ...Object.keys(base.removedRevisions)]);
+    // An update for a run nothing created cannot be folded, so it is left out.
+    const foldable = logged.filter((event) => {
+      if (event.kind === 'run-created') {
+        known.add(event.runId);
+      }
+      return known.has(event.runId);
+    });
+    let value = base;
+    for (let start = 0; start < foldable.length; start += STATUS_REDUCE_MAX_EVENTS_PER_CHUNK) {
+      const chunk = foldable.slice(start, start + STATUS_REDUCE_MAX_EVENTS_PER_CHUNK);
+      const reduced = reduceStatusEvents(chunk, this.isProxy, value);
+      if (!reduced.ok) {
+        return reduced;
+      }
+      value = reduced.value;
+    }
+    return { ok: true, value };
+  }
+
+  /**
+   * The replacement with no run's revision below the one the store or the log
+   * already used, so no revision is used twice and no older line folds back.
+   */
+  private keepRevisionFloors(
+    next: StatusSnapshotIndex,
+    current: StatusSnapshotIndex,
+    logged: readonly StatusEventRecord[],
+  ): StatusSnapshotIndex {
+    const floors = new Map<string, number>(Object.entries(current.removedRevisions));
+    for (const entry of Object.values(current.runs)) {
+      floors.set(entry.runId, entry.revision);
+    }
+    for (const event of logged) {
+      floors.set(event.runId, Math.max(event.revision, floors.get(event.runId) ?? 0));
+    }
+    const runs = { ...next.runs };
+    const removedRevisions = { ...next.removedRevisions };
+    for (const [runId, floor] of floors) {
+      const entry = Object.hasOwn(runs, runId) ? runs[runId] : undefined;
+      if (entry !== undefined) {
+        runs[runId] = { ...entry, revision: Math.max(entry.revision, floor) };
+      } else {
+        removedRevisions[runId] = Math.max(removedRevisions[runId] ?? 0, floor);
+      }
+    }
+    return { ...next, runs, removedRevisions };
+  }
+
+  /** Raises each event's revision above its run's current one. */
   private stampRevisions(
     events: readonly StatusEventRecord[],
     base: StatusSnapshotIndex,
