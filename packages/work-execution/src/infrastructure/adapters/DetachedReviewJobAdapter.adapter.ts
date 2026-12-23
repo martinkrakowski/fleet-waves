@@ -406,7 +406,8 @@ function parseMeta(line: string | undefined, requestId: string): ParsedMeta | nu
 function stateWithoutExit(meta: ParsedMeta, pid: string, now: number): ReviewJobStatusResult {
   const base = { startedAtSec: meta.startedAtSec, deadlineSec: meta.deadlineSec };
   const starting = pid === 'none' && now < meta.startedAtSec + START_GRACE_SECONDS;
-  if (now < meta.deadlineSec && (pid === 'alive' || starting)) {
+  // A live process past the deadline is about to be killed: until it is gone the review has not ended.
+  if (pid === 'alive' || (now < meta.deadlineSec && starting)) {
     return { state: 'running', ...base };
   }
   return { state: now >= meta.deadlineSec ? 'timeout' : 'died', ...base };

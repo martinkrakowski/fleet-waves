@@ -234,7 +234,7 @@ describe('DetachedReviewJobAdapter', () => {
     }
   });
 
-  it('reads timeout once the deadline has passed', async () => {
+  it('reads timeout once the deadline has passed and the process is gone', async () => {
     const now = Math.floor(Date.now() / 1000);
     writeJobDir(ID, { start: now - 2000, deadline: now - 10 });
     expect(await adapter.status({ requestId: ID })).toMatchObject({ state: 'timeout' });
@@ -244,7 +244,9 @@ describe('DetachedReviewJobAdapter', () => {
     expect((await adapter.status({ requestId: liveId })).state).toBe('running');
     const meta = join(dirOf(liveId), 'meta');
     writeFileSync(meta, `${now - 2000} ${now - 10} ${liveId} attempt-1 ${HEAD} code-review\n`);
-    expect((await adapter.status({ requestId: liveId })).state).toBe('timeout');
+    expect((await adapter.status({ requestId: liveId })).state).toBe('running');
+    process.kill(-pidOf(liveId), 'SIGKILL');
+    expect((await until(() => adapter.status({ requestId: liveId }), (s) => s.state !== 'running')).state).toBe('timeout');
   });
 
   it('reads died when no pid file appeared within the start grace, running within it', async () => {

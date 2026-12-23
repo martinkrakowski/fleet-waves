@@ -3,7 +3,8 @@
  * the body of one detached review job. The redacted request arrives on stdin; the verb refuses unless its
  * SHA-256 equals the digest and its id, attempt, head and kind equal the argv and the job's meta, makes the
  * same composed `requestReview` call, and writes `exit` by rename with the outcome kind and fixed codes only
- * (never reply text). It takes no lock beyond `requestReview`'s and never edits the run record or journal.
+ * (never reply text). Shortly before the job's deadline it ends the reviewer it still waits for, which would
+ * outlive the job otherwise, and records that as a timed-out review. It takes no lock beyond `requestReview`'s and never edits the run record or journal.
  * Exit codes: 0 an exit was recorded, 1 refused or not recorded, 2 usage error.
  */
 
@@ -11,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
+import { expireOpenSpawnRuns } from '@fleet/evidence-and-acceptance';
 import {
   formatReviewJobExit,
   REVIEW_JOB_EXIT_DETAIL_PATTERN,
@@ -34,6 +36,9 @@ const USAGE =
 const FLAGS = ['--job', '--request-id', '--attempt', '--head', '--kind', '--digest'] as const;
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
+/** How long before the job's deadline its reviewer is ended: time for the reviewer's own stop and the exit record. */
+const REVIEWER_END_MARGIN_MS = 60_000;
+const REVIEWER_END_CHECK_MS = 1_000;
 const KINDS: readonly string[] = ['brief-check', 'brief-verify', 'code-review', 'pre-merge'];
 
 export interface ReviewJobRunSeams {
@@ -88,16 +93,20 @@ async function readProcessStdin(maxBytes: number): Promise<string | null> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function jobDirectoryMatches(args: JobArgs): boolean {
+/** The deadline in the job's meta record, in seconds; null when the directory is not the one argv names. */
+function deadlineOfJobDirectory(args: JobArgs): number | null {
   try {
     const stat = lstatSync(args.job);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) return false;
-    if (existsSync(join(args.job, 'exit'))) return false;
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) return null;
+    if (existsSync(join(args.job, 'exit'))) return null;
     const meta = readFileSync(join(args.job, 'meta'), 'utf8').split('\n');
     const fields = (meta[0] ?? '').split(' ');
-    return meta.length === 2 && meta[1] === '' && fields.length === 6 && fields[2] === args.requestId && fields[3] === args.attemptId && fields[4] === args.head && fields[5] === args.kind;
+    const matches =
+      meta.length === 2 && meta[1] === '' && fields.length === 6 && /^\d{1,12}$/.test(fields[1] ?? '') &&
+      fields[2] === args.requestId && fields[3] === args.attemptId && fields[4] === args.head && fields[5] === args.kind;
+    return matches ? Number(fields[1]) : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -165,12 +174,18 @@ function writeExit(job: string, exit: ReviewJobExit): boolean {
   }
 }
 
-async function requestedOutcome(runtime: FleetCliRuntime, request: ReviewRequest | null): Promise<ReviewJobExit> {
+async function requestedOutcome(runtime: FleetCliRuntime, request: ReviewRequest | null, deadlineSec: number): Promise<ReviewJobExit> {
   if (request === null) return { kind: 'error', reason: 'invalid-job', detail: null };
+  // Repeated, so that a reviewer started after the first check (a fallback) is ended too.
+  const reviewerEnd = setInterval(() => {
+    if (Date.now() >= deadlineSec * 1000 - REVIEWER_END_MARGIN_MS) expireOpenSpawnRuns();
+  }, REVIEWER_END_CHECK_MS);
   try {
     return exitOfResult(await runtime.conductor.reviewRequest.requestReview(request));
   } catch {
     return { kind: 'error', reason: 'threw', detail: null };
+  } finally {
+    clearInterval(reviewerEnd);
   }
 }
 
@@ -186,13 +201,14 @@ export async function reviewJobRunCommand(
     io.stderr(`${USAGE}\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
-  if (!jobDirectoryMatches(args)) {
+  const deadlineSec = deadlineOfJobDirectory(args);
+  if (deadlineSec === null) {
     io.stderr('conductor review-job run: job directory refused\n');
     return 1;
   }
   const raw = await (seams.readStdin ?? readProcessStdin)(REVIEW_JOB_MAX_REQUEST_BYTES);
   const request = requestOf(raw, args);
-  const exit = await requestedOutcome(runtime, request);
+  const exit = await requestedOutcome(runtime, request, deadlineSec);
   if (!writeExit(args.job, exit)) {
     io.stderr('conductor review-job run: the outcome could not be recorded\n');
     return 1;

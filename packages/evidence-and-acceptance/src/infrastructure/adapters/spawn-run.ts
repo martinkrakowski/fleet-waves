@@ -136,6 +136,18 @@ function killProcessTree(child: ChildProcess): void {
   }
 }
 
+/** The runs of this process that have not settled yet, each with the call that ends it early. */
+const openRuns = new Set<() => void>();
+
+/**
+ * End every run this process still waits for, as if its timeout had come: SIGTERM to its process tree, its
+ * own grace, then SIGKILL. A child leads its own process group, so it would outlive a kill of this process:
+ * a process with a deadline of its own calls this shortly before it. A run started later is not ended.
+ */
+export function expireOpenSpawnRuns(): void {
+  for (const expire of [...openRuns]) expire();
+}
+
 /**
  * Spawn `file` with `args` (no shell), forward `input` on stdin, enforce the
  * wall-clock timeout and the captured-output cap, and resolve with the
@@ -203,6 +215,7 @@ export function runSpawnOutcome(
     const settle = (outcome: SpawnRunOutcome): void => {
       if (settled) return;
       settled = true;
+      openRuns.delete(expireEarly);
       clearTimeout(timer);
       clearTimeout(killGrace);
       clearTimeout(drainTimer);
@@ -242,10 +255,10 @@ export function runSpawnOutcome(
       armDrainSettle('SIGKILL');
     };
 
-    const timer = setTimeout(() => {
+    const expire = (reason: string): void => {
       if (killed === null) {
         killed = 'SIGTERM';
-        error = `command exceeded its ${String(timeoutMs)}ms timeout and its process tree was killed`;
+        error = reason;
         // SIGTERM first so a well-behaved tree can flush; SIGKILL follows.
         if (child.pid !== undefined) {
           try {
@@ -269,7 +282,17 @@ export function runSpawnOutcome(
           armDrainSettle(killed);
         }
       }, options.killGraceMs ?? KILL_GRACE_MS);
-    }, timeoutMs);
+    };
+    const timer = setTimeout(
+      () => expire(`command exceeded its ${String(timeoutMs)}ms timeout and its process tree was killed`),
+      timeoutMs,
+    );
+    const expireEarly = (): void => {
+      openRuns.delete(expireEarly);
+      clearTimeout(timer);
+      expire(`command was ended before its ${String(timeoutMs)}ms timeout and its process tree was killed`);
+    };
+    openRuns.add(expireEarly);
 
     const considerBuffer = (chunk: string): boolean => {
       buffered += Buffer.byteLength(chunk, 'utf8');
