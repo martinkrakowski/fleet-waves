@@ -148,7 +148,12 @@ function validateCandidate(raw: unknown): ValidatedCandidate | null {
 
   const id = idField.value;
   const projectId = projectIdField.value;
-  if (isSecretShaped(id) || isSecretShaped(projectId)) {
+  const createdAtIso = createdAtIsoField.value;
+  if (
+    isSecretShaped(id) ||
+    isSecretShaped(projectId) ||
+    isSecretShaped(createdAtIso)
+  ) {
     return null;
   }
 
@@ -160,7 +165,7 @@ function validateCandidate(raw: unknown): ValidatedCandidate | null {
     verification: verificationField.value as KnowledgeVerificationValue,
     triageFlag,
     revision: revisionField.value,
-    createdAtIso: createdAtIsoField.value,
+    createdAtIso,
   };
 }
 

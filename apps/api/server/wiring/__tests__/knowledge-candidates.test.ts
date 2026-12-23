@@ -281,6 +281,7 @@ describe("GET /v1/knowledge/candidates", () => {
       ["a non-integer revision", { ...base, revision: "1" }],
       ["a fractional revision", { ...base, revision: 1.5 }],
       ["a non-string creation time", { ...base, createdAtIso: 7 }],
+      ["a secret-shaped creation time", { ...base, createdAtIso: SECRET_SHAPED_TEXT }],
       ["a secret-shaped id", { ...base, id: SECRET_SHAPED_TEXT }],
       ["a secret-shaped project id", { ...base, projectId: SECRET_SHAPED_TEXT }],
       ...reservedCases,
@@ -293,6 +294,7 @@ describe("GET /v1/knowledge/candidates", () => {
       expect(response.body.code, name).toBe("INTERNAL_ERROR");
       expect(response.body.result, name).toBeNull();
       expect(JSON.stringify(response.body), name).not.toContain("candidate-id");
+      expect(JSON.stringify(response.body), name).not.toContain(SECRET_SHAPED_TEXT);
     }
   });
 
