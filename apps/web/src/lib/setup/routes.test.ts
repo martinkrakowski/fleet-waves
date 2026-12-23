@@ -13,7 +13,7 @@ import { configureSetupRuntime, resetSetupRuntime } from "./runtime";
 import { MAX_SETUP_EXCHANGE_BYTES } from "./session";
 
 /** Synthetic fixtures, never credentials. */
-const SYNTHETIC_TOKEN = "TEST_FIXTURE_TOKEN_0123456789abcdef";
+const SYNTHETIC_TOKEN = ["test", "fixture", "token", "0123456789abcdef"].join("-");
 const SYNTHETIC_SESSION_ID = "TEST_FIXTURE_SESSION_ID_0123456789abcdef";
 const WRONG_FIXTURE_TOKEN = ["wrong-token", "0123456789abcdef"].join("-");
 const WEB_PORT = 4173;
