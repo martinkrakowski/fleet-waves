@@ -119,13 +119,16 @@ function readProbeWorst(checks: unknown): ProjectProbeWorst | null {
   return checks.length === 0 ? "unknown" : worst;
 }
 
-function mapProbeSuccessBody(body: unknown): ProjectProbeOutcome {
+function mapProbeSuccessBody(body: unknown, projectId: string): ProjectProbeOutcome {
   if (!isRecord(body) || body["code"] !== "OK") {
     return malformedOutcome("the answer was not a recognised envelope");
   }
   const result = body["result"];
   if (!isRecord(result) || result["outcome"] !== "probed") {
     return malformedOutcome("the answer result was not a recognised probe record");
+  }
+  if (result["projectId"] !== projectId) {
+    return malformedOutcome("the answer result did not match the requested project");
   }
   const recorded = result["recorded"];
   const report = result["report"];
@@ -139,7 +142,7 @@ function mapProbeSuccessBody(body: unknown): ProjectProbeOutcome {
   return { ok: true, outcome: "probed", recorded, worst };
 }
 
-function mapRetireSuccessBody(body: unknown): ProjectRetireOutcome {
+function mapRetireSuccessBody(body: unknown, projectId: string): ProjectRetireOutcome {
   if (!isRecord(body) || body["code"] !== "OK") {
     return malformedOutcome("the answer was not a recognised envelope");
   }
@@ -150,6 +153,9 @@ function mapRetireSuccessBody(body: unknown): ProjectRetireOutcome {
   const profile = result["profile"];
   if (!isRecord(profile)) {
     return malformedOutcome("the answer result was not a recognised retire record");
+  }
+  if (profile["projectId"] !== projectId) {
+    return malformedOutcome("the answer result did not match the requested project");
   }
   const revision = profile["revision"];
   if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 0) {
@@ -174,13 +180,13 @@ function mapRetireFailure(result: FailedProxyResult): ProjectActionFailure {
   return mappedFailure(mapped.code, mapped.reason);
 }
 
-function finishProbe(result: unknown): ProjectProbeOutcome {
+function finishProbe(result: unknown, projectId: string): ProjectProbeOutcome {
   try {
     if (!isRecord(result)) {
       return malformedOutcome("the proxy answer was not recognised");
     }
     if (result["ok"] === true) {
-      return mapProbeSuccessBody(result["body"]);
+      return mapProbeSuccessBody(result["body"], projectId);
     }
     return mapProbeFailure(result as unknown as FailedProxyResult);
   } catch {
@@ -188,13 +194,13 @@ function finishProbe(result: unknown): ProjectProbeOutcome {
   }
 }
 
-function finishRetire(result: unknown): ProjectRetireOutcome {
+function finishRetire(result: unknown, projectId: string): ProjectRetireOutcome {
   try {
     if (!isRecord(result)) {
       return malformedOutcome("the proxy answer was not recognised");
     }
     if (result["ok"] === true) {
-      return mapRetireSuccessBody(result["body"]);
+      return mapRetireSuccessBody(result["body"], projectId);
     }
     return mapRetireFailure(result as unknown as FailedProxyResult);
   } catch {
@@ -226,7 +232,7 @@ export async function probeProjectViaProxy(
   } catch (error) {
     return { ...thrownWriteFailure(error), happened: "unknown" };
   }
-  return finishProbe(result);
+  return finishProbe(result, projectId);
 }
 
 /**
@@ -260,5 +266,5 @@ export async function retireProjectViaProxy(
   } catch (error) {
     return { ...thrownWriteFailure(error), happened: "unknown" };
   }
-  return finishRetire(result);
+  return finishRetire(result, projectId);
 }

@@ -37,7 +37,8 @@ const retireResult = (overrides: Record<string, unknown> = {}) => ({
   profile: { projectId: "project-1", revision: 4 },
   ...overrides,
 });
-const retireEnvelope = (revision: number) => envelope(retireResult({ profile: { revision } }));
+const retireEnvelope = (revision: number) =>
+  envelope(retireResult({ profile: { projectId: "project-1", revision } }));
 
 describe("project confirm bodies", () => {
   it("describes the probe's read-only checks and receipt refusal for the named project", () => {
@@ -267,13 +268,17 @@ describe("project actions uncertainty", () => {
     ["missing result", { code: "OK" }],
     ["null result", { code: "OK", result: null }],
     ["wrong result type", { code: "OK", result: "probed" }],
-    ["missing outcome", envelope({ recorded: true, report: { checks: [] } })],
+    ["missing project id", envelope(probeResult({ projectId: undefined }))],
+    ["null project id", envelope(probeResult({ projectId: null }))],
+    ["wrong project id type", envelope(probeResult({ projectId: 1 }))],
+    ["project id of another project", envelope(probeResult({ projectId: "project-2" }))],
+    ["missing outcome", envelope({ projectId: "project-1", recorded: true, report: { checks: [] } })],
     ["null outcome", envelope(probeResult({ outcome: null }))],
     ["wrong outcome", envelope(probeResult({ outcome: "retired" }))],
-    ["missing recorded", envelope({ outcome: "probed", report: { checks: [] } })],
+    ["missing recorded", envelope({ projectId: "project-1", outcome: "probed", report: { checks: [] } })],
     ["null recorded", envelope(probeResult({ recorded: null }))],
     ["wrong recorded type", envelope(probeResult({ recorded: "true" }))],
-    ["missing report", envelope({ outcome: "probed", recorded: true })],
+    ["missing report", envelope({ projectId: "project-1", outcome: "probed", recorded: true })],
     ["null report", envelope(probeResult({ report: null }))],
     ["wrong report type", envelope(probeResult({ report: [] }))],
     ["missing checks", envelope(probeResult({ report: {} }))],
@@ -315,20 +320,47 @@ describe("project actions uncertainty", () => {
     ["retire missing result", { code: "OK" }],
     ["retire null result", { code: "OK", result: null }],
     ["retire wrong result type", { code: "OK", result: [] }],
-    ["retire missing outcome", envelope({ profile: { revision: 4 } })],
+    ["retire missing outcome", envelope({ profile: { projectId: "project-1", revision: 4 } })],
     ["retire null outcome", envelope(retireResult({ outcome: null }))],
     ["retire wrong outcome", envelope(retireResult({ outcome: "probed" }))],
     ["retire missing profile", envelope({ outcome: "retired" })],
     ["retire null profile", envelope(retireResult({ profile: null }))],
     ["retire wrong profile type", envelope(retireResult({ profile: "profile" }))],
-    ["retire missing revision", envelope(retireResult({ profile: {} }))],
-    ["retire null revision", envelope(retireResult({ profile: { revision: null } }))],
-    ["retire wrong revision type", envelope(retireResult({ profile: { revision: "4" } }))],
-    ["retire negative revision", envelope(retireResult({ profile: { revision: -1 } }))],
-    ["retire fraction revision", envelope(retireResult({ profile: { revision: 1.5 } }))],
+    [
+      "retire missing project id",
+      envelope(retireResult({ profile: { revision: 4 } })),
+    ],
+    ["retire null project id", envelope(retireResult({ profile: { projectId: null, revision: 4 } }))],
+    [
+      "retire wrong project id type",
+      envelope(retireResult({ profile: { projectId: 1, revision: 4 } })),
+    ],
+    [
+      "retire project id of another project",
+      envelope(retireResult({ profile: { projectId: "project-2", revision: 4 } })),
+    ],
+    ["retire missing revision", envelope(retireResult({ profile: { projectId: "project-1" } }))],
+    [
+      "retire null revision",
+      envelope(retireResult({ profile: { projectId: "project-1", revision: null } })),
+    ],
+    [
+      "retire wrong revision type",
+      envelope(retireResult({ profile: { projectId: "project-1", revision: "4" } })),
+    ],
+    [
+      "retire negative revision",
+      envelope(retireResult({ profile: { projectId: "project-1", revision: -1 } })),
+    ],
+    [
+      "retire fraction revision",
+      envelope(retireResult({ profile: { projectId: "project-1", revision: 1.5 } })),
+    ],
     [
       "retire infinity revision",
-      envelope(retireResult({ profile: { revision: Number.POSITIVE_INFINITY } })),
+      envelope(
+        retireResult({ profile: { projectId: "project-1", revision: Number.POSITIVE_INFINITY } }),
+      ),
     ],
   ];
 
@@ -370,6 +402,7 @@ describe("project actions uncertainty", () => {
       result: {
         ...reserved,
         outcome: "probed",
+        projectId: "project-1",
         recorded: false,
         extra: "result-extra",
         report: { ...reserved, checks: [check], extra: "report-extra" },
@@ -392,7 +425,7 @@ describe("project actions uncertainty", () => {
         ...reserved,
         outcome: "retired",
         extra: "result-extra",
-        profile: { ...reserved, revision: 7, extra: "profile-extra" },
+        profile: { ...reserved, projectId: "project-1", revision: 7, extra: "profile-extra" },
       },
     };
     const retireSender: ProxySender = () => ok(retireBody);
