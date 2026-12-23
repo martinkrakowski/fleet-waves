@@ -232,8 +232,24 @@ describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
       maxExamined: 16,
       deadlineAtMs: expect.any(Number),
     });
-    expect(summary.parkedRelease).toEqual({ outcome: 'completed', released: 1, refused: 1, skipped: 2, journalFailed: 0, journalFailedRuns: [] });
+    expect(summary.parkedRelease).toEqual({ outcome: 'completed', released: 1, refused: 1, skipped: 2, journalFailed: 0, journalFailedRuns: [], refusedByCode: { busy: 1 } });
     expect(summary.retrySoon).toBe(false);
+  });
+
+  it('with the lane archive on: the policy sets the wait, the hourly job releases more, and the size is reported', async () => {
+    const reaper = { ...RELEASE_ON, archive: { ...RELEASE_ON.archive, lanes: { root: '/srv/lane-archive', parkedMinutes: 120 } } };
+    const release = vi.fn(async () => released());
+    const runtime = fakeRuntime({ release });
+    (runtime.conductor as unknown as Record<string, unknown>)['laneArchiveUsage'] = async () => [
+      { outcome: 'measured', archives: 2, bytes: 300 }, { outcome: 'unknown' }, { outcome: 'measured', archives: 1, bytes: 50 },
+    ];
+    const summary = await sweepWorktrees({ runtime, reaper, nowIso: NOW, dryRun: false, renewFor: async () => true });
+    expect(release).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, maxReleases: 8, maxExamined: 256, graceMinutes: 120, deadlineAtMs: expect.any(Number) });
+    expect(summary.laneArchives).toEqual({ archives: 3, bytes: 350, hostsUnknown: 1 });
+    // The driver's own sweep leaves parked lanes to the hourly job.
+    const inPass = await sweepWorktrees({ runtime, reaper, nowIso: NOW, dryRun: false, renewFor: async () => true, leaveParked: true });
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(inPass).not.toHaveProperty('laneArchives');
   });
 
   it('a dry run asks for a dry run, so nothing is released', async () => {

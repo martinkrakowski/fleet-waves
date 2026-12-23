@@ -12,10 +12,13 @@
 
 import { types } from 'node:util';
 import {
+  LaneArchiveAdapter,
   ParkedWorktreeRemoteAdapter,
   ReleaseParkedWorktreesUseCase,
+  WorktreeRecreateAdapter,
   type AttemptRunnerRecord,
   type ExecutorForRecordedHostResult,
+  type LaneArchivePort,
   type ProjectProfileReadPort,
   type ReleaseParkedWorktreesDependencies,
 } from '@fleet/work-execution';
@@ -25,7 +28,7 @@ export const WORKTREE_RELEASE_CALL_TIMEOUT_MS = 150_000;
 
 export type WorktreeReleaseInput = Pick<
   ReleaseParkedWorktreesDependencies,
-  'runRepo' | 'runJournal' | 'attemptRepo' | 'workOrderRepo' | 'executionJournal' | 'workspace'
+  'runRepo' | 'runJournal' | 'attemptRepo' | 'workOrderRepo' | 'executionJournal' | 'workspace' | 'laneArchive'
 > & {
   /** Required here: the remote adapter binds every push and read to the project's recorded clone. */
   readonly profileRead: ProjectProfileReadPort;
@@ -45,7 +48,18 @@ export function buildWorktreeRelease(input: WorktreeReleaseInput): ReleaseParked
       executorForRecordedHost: input.executorForRecordedHost,
       profileRead: input.profileRead,
     }),
+    // Null is the policy's explicit "no lane archive".
+    laneArchive: input.laneArchive,
+    ...(input.laneArchive !== null ? { savedEdits: new WorktreeRecreateAdapter({ executorForRecordedHost: input.executorForRecordedHost }) } : {}),
     isProxy: types.isProxy,
     storeCallTimeoutMs: WORKTREE_RELEASE_CALL_TIMEOUT_MS,
   });
+}
+
+/** The lane archive the policy switches on (`policy.conductor.reaper.archive.lanes`), or null when it is off. */
+export function buildLaneArchive(
+  lanes: { readonly root: string } | undefined,
+  options: Omit<ConstructorParameters<typeof LaneArchiveAdapter>[0], 'archiveRoot'>,
+): Required<LaneArchivePort> | null {
+  return lanes === undefined ? null : new LaneArchiveAdapter({ ...options, archiveRoot: lanes.root });
 }
