@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type Server } from "node:http";
@@ -196,6 +196,30 @@ describe("GET /v1/runners", () => {
       expect(refused.headers.get("cache-control"), query).toBe("no-store");
       expect(await refused.json(), query).toEqual({ error: "Bad Request" });
     }
+  });
+  it("lists a runner only while the digest file names it", async () => {
+    const listed = async (): Promise<unknown> =>
+      ((await (await fetch(`${base}/v1/runners`, { headers: { authorization: `Bearer ${apiToken}` } })).json()) as { result: unknown }).result;
+    const file = join(dir, "digests");
+    const own = readFileSync(file, "utf8");
+    const line = (runnerId: string): string => `${runnerId} ${ID.hostScope} ${createHash("sha256").update(newToken()).digest("hex")}\n`;
+    expect((await post("/runner/v1/leases", runnerToken, PULL_BODY)).status).toBe(204);
+    const seen = [{ runnerId: ID.runnerId, ageMs: 0 }];
+    expect(await listed()).toEqual(seen);
+    // Removed, or a file that cannot be used: not listed, although the pull was a moment ago.
+    for (const content of [line("runner-2"), "# none\n", "broken\n"]) {
+      writeFileSync(file, content);
+      expect(await listed(), content).toEqual([]);
+    }
+    rmSync(file);
+    expect(await listed()).toEqual([]);
+    // A second line for the same runner keeps it listed.
+    writeFileSync(file, own + line(ID.runnerId), { mode: 0o600 });
+    expect(await listed()).toEqual(seen);
+    configureRunnerCredentialPort({ authenticate: () => ({ ok: false, reason: "unknown" }) });
+    expect(await listed()).toEqual([]);
+    configureRunnerCredentialPort(null);
+    expect(await listed()).toEqual([]);
   });
   it("GET /v1/runners with no read scope is refused", async () => {
     expect((await fetch(`${base}/v1/runners`)).status).toBe(401);

@@ -206,6 +206,26 @@ describe('createApiReviewTransport: configuration is declared, never inferred', 
   });
 });
 
+describe('createApiReviewTransport: diagnostics of an unusable answer (REVCAPTURE-1)', () => {
+  it('reports them on an unknown answer, with the size of the prompt that was sent', async () => {
+    let sent = 0;
+    const run = transport(async (input) => {
+      sent = input.system.length + input.prompt.length;
+      return { object: undefined, noObject: true, noObjectChars: 689, readOnly: true };
+    });
+    const review = await run(request);
+    expect(review.diagnostics).toEqual({
+      responseChars: 689, jsonParsed: false, verdictToken: 'NONE', findingsDeclared: null, findingsParsed: 0,
+      finishReason: 'other', truncated: false, inputChars: sent,
+    });
+    expect(sent).toBeGreaterThan(0);
+  });
+
+  it('leaves them out of a usable answer', async () => {
+    expect('diagnostics' in (await transport(answers({ result: 'pass', findings: [] }))(request))).toBe(false);
+  });
+});
+
 describe('createApiReviewTransport: the head and the diff are checked before the call', () => {
   it('refuses when the head moved under the review', async () => {
     let called = false;

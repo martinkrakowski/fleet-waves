@@ -17,7 +17,11 @@ import {
   CHAIN_STEP_KEYS,
   CI_RUNNER_SLOT_KEYS,
   CONDUCTOR_KEYS,
+  CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
   CONDUCTOR_WORK_ORDERS_KEYS,
+  DISPATCH_POLICY_KEYS,
+  UNIT_SIZE_KEYS,
+  UNIT_SIZE_TIER_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
@@ -72,7 +76,11 @@ import type {
   ConductorReaperExtraRoot,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
+  ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
+  DispatchPolicy,
+  UnitSizePolicy,
+  UnitSizeTierPolicy,
   ConductorReaperWorktreePolicy,
   DaemonSection,
   DaemonShadowSection,
@@ -265,7 +273,14 @@ function serializePolicy(policy: PolicySection): Record<string, unknown> {
     merge: (merge) => serializeMergePolicy(merge as MergePolicySection),
     daemon: (daemon) => serializeByKeys(daemon as MergeDaemonSection, POLICY_DAEMON_KEYS),
     ordering: (ordering) => serializeOrdering(ordering as OrderingPolicySection),
+    unitSize: (unitSize) => serializeUnitSize(unitSize as UnitSizePolicy),
+    dispatch: (dispatch) => serializeByKeys(dispatch as DispatchPolicy, DISPATCH_POLICY_KEYS),
   });
+}
+
+function serializeUnitSize(unitSize: UnitSizePolicy): Record<string, unknown> {
+  const tier = (value: unknown) => serializeByKeys(value as UnitSizeTierPolicy, UNIT_SIZE_TIER_KEYS);
+  return serializeByKeys(unitSize, UNIT_SIZE_KEYS, { tier1: tier, tier2: tier });
 }
 
 function serializeOrdering(ordering: OrderingPolicySection): Record<string, unknown> {
@@ -322,6 +337,7 @@ function serializeConductorPolicy(
 ): Record<string, unknown> {
   return serializeByKeys(conductor, CONDUCTOR_KEYS, {
     reaper: (reaper) => serializeConductorReaper(reaper as ConductorReaperPolicy),
+    reviewFixRounds: (rounds) => serializeByKeys(rounds as ConductorReviewFixRoundsPolicy, CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS),
     workOrders: (workOrders) => serializeByKeys(workOrders as ConductorWorkOrdersPolicy, CONDUCTOR_WORK_ORDERS_KEYS),
   });
 }

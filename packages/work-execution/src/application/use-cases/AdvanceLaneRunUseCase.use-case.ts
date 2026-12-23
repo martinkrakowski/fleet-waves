@@ -335,9 +335,11 @@ export interface AdvanceLaneRunDependencies {
   /**
    * GD1: read a fix attempt's worktree clean/dirty state (read-only) so a
    * clean gate-driven fix round may be re-gated once; absent → the fix round
-   * is never clean and keeps today's `fix-no-progress` park.
+   * is never clean and keeps today's `fix-no-progress` park. The ancestry
+   * probe tells whether a stopped seat left a new commit; absent → the
+   * next seat is prepared.
    */
-  readonly worktreeInspect?: Pick<WorkspacePort, 'inspectWorktree'>;
+  readonly worktreeInspect?: Pick<WorkspacePort, 'inspectWorktree' | 'isStrictDescendant'>;
   /**
    * GD2: the evidence archive a fix handover reads a failed gate's archived
    * output tail from (read-only); absent → the handover renders without the
@@ -409,6 +411,10 @@ function requestShapeError(request: AdvanceLaneRunRequest): AdvanceLaneRunRefusa
     }
     const creditHold = read('creditHold');
     if (creditHold !== undefined && typeof creditHold !== 'boolean') {
+      return 'invalid-request';
+    }
+    const haltedNow = read('haltedNow');
+    if (haltedNow !== undefined && typeof haltedNow !== 'function') {
       return 'invalid-request';
     }
     const phantom = read('worktreePhantom');

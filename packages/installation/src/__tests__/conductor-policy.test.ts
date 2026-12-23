@@ -840,6 +840,39 @@ describe('policy.conductor.ciFixRounds (CB41)', () => {
   });
 });
 
+describe('policy.conductor.reviewFixRounds', () => {
+  const resolved = (reviewFixRounds: unknown) =>
+    resolveConductorPolicy({ conductor: { enabled: true, reviewFixRounds } } as never);
+
+  it('defaults to 2 for each tier and keeps the default conductor revision', () => {
+    const base = resolveConductorPolicy({ conductor: { enabled: true } } as never);
+    expect(base.reviewFixRounds).toEqual({ tier1: 2, tier2: 2 });
+    expect(conductorRevision(resolved({ tier1: 2, tier2: 2 }))).toBe(conductorRevision(base));
+    expect(conductorRevision(resolved({ tier2: 1 }))).not.toBe(conductorRevision(base));
+  });
+
+  it('parses each tier on its own', () => {
+    const parsed = parseV2Fixture(withConductor({ enabled: true, reviewFixRounds: { tier2: 1 } }));
+    expect(resolveConductorPolicy(parsed.policy).reviewFixRounds).toEqual({ tier1: 2, tier2: 1 });
+  });
+
+  it('refuses a malformed block and resolves it to the default policy', () => {
+    const cases: readonly (readonly [unknown, string])[] = [
+      [{ tier1: 0 }, 'policy.conductor.reviewFixRounds.tier1: must be an integer 1..2'],
+      [{ tier2: 3 }, 'policy.conductor.reviewFixRounds.tier2: must be an integer 1..2'],
+      [{ tier2: '1' }, 'policy.conductor.reviewFixRounds.tier2: must be an integer 1..2'],
+      [1, 'policy.conductor.reviewFixRounds: must be an object'],
+    ];
+    for (const [reviewFixRounds, message] of cases) {
+      const result = parseInstallation(withConductor({ enabled: true, reviewFixRounds }));
+      expect(result.ok ? [] : result.errors).toEqual([message]);
+      expect(resolved(reviewFixRounds)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+    expect(parseInstallation(withConductor({ enabled: true, reviewFixRounds: { tier3: 1 } })).ok).toBe(false);
+    expect(resolved({ tier3: 1 })).toEqual(DEFAULT_CONDUCTOR_POLICY);
+  });
+});
+
 describe('policy.conductor.gateSequence', () => {
   it('is off by default and changes the conductor revision only when it is on', () => {
     const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
@@ -1235,5 +1268,25 @@ describe('policy.conductor.workOrders.approvedTtlMinutes (C2)', () => {
     expect(JSON.stringify(parse({ enabled: true, workOrders: { approvedTtlMinutes: 60 } }))).not.toContain('approvedTtlMinutes: must');
     expect(JSON.stringify(parse({ enabled: true, workOrders: { approvedTtlMinutes: 1 } }))).toContain('policy.conductor.workOrders.approvedTtlMinutes');
     expect(JSON.stringify(parse({ enabled: true, workOrders: { bogus: 1 } }))).toContain('policy.conductor.workOrders');
+  });
+});
+
+describe('policy.conductor.slowSuites', () => {
+  it('defaults to local and keeps the default conductor revision; ci changes it', () => {
+    const revisionOf = (conductor: object) => conductorRevision(resolveConductorPolicy({ conductor } as never));
+    expect(DEFAULT_CONDUCTOR_POLICY.slowSuites).toBe('local');
+    expect(resolveConductorPolicy({ conductor: { enabled: true } } as never).slowSuites).toBe('local');
+    expect(revisionOf({ enabled: true, slowSuites: 'local' })).toBe(revisionOf({ enabled: true }));
+    const parsed = parseV2Fixture(withConductor({ enabled: true, slowSuites: 'ci' }));
+    expect(resolveConductorPolicy(parsed.policy).slowSuites).toBe('ci');
+    expect(revisionOf({ enabled: true, slowSuites: 'ci' })).not.toBe(revisionOf({ enabled: true }));
+  });
+
+  it('refuses any other value, and resolves a malformed one to the default policy', () => {
+    for (const slowSuites of ['CI', '', true, null]) {
+      const result = parseInstallation(withConductor({ enabled: true, slowSuites }));
+      expect(result.ok ? [] : result.errors).toEqual(['policy.conductor.slowSuites: must be one of local, ci']);
+    }
+    expect(resolveConductorPolicy({ conductor: { enabled: true, slowSuites: 'CI' } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
   });
 });

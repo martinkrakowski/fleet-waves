@@ -326,6 +326,8 @@ interface OpenFenceState {
 function scanFences(lines: readonly string[]): {
   readonly fences: readonly ScannedFence[];
   readonly unclosed: boolean;
+  /** The fence still open at the end of the text, or null. */
+  readonly open: OpenFenceState | null;
 } {
   const fences: ScannedFence[] = [];
   let open: OpenFenceState | null = null;
@@ -360,10 +362,10 @@ function scanFences(lines: readonly string[]): {
     const glued = tryCloseGluedTrailingJsonFence(open);
     if (glued !== null) {
       fences.push(glued);
-      return { fences, unclosed: false };
+      return { fences, unclosed: false, open: null };
     }
   }
-  return { fences, unclosed: open !== null };
+  return { fences, unclosed: open !== null, open };
 }
 
 /**
@@ -467,6 +469,38 @@ export function extractSingleTrailingJsonFence(
     return { kind: 'none' };
   }
   return checkTrailingRegion(lines, lastFence);
+}
+
+/**
+ * The body of a trailing ```json block whose closing fence is missing or too
+ * short (`{...}` followed by one backtick, for example), or `null`. Only the
+ * shape is read here: exactly one json-named fence, opened with backticks and
+ * the exact info string `json`, placed last and never closed. A backtick run at
+ * the very end is taken off, glued or on a line of its own.
+ *
+ * This is NOT a readable answer by itself: a caller must validate the body
+ * like a closed block and may use it only to block, never to pass. A reply
+ * that was cut off is not complete JSON, so it fails that validation.
+ *
+ * Cost bound: linear in the text, which the reply length cap bounds.
+ */
+export function extractUnclosedTrailingJsonBody(strippedText: string): string | null {
+  if (typeof strippedText !== 'string' || strippedText.length > MAX_REVIEW_REPLY_LENGTH) {
+    return null;
+  }
+  const { fences, open } = scanFences(strippedText.split(/\r?\n/));
+  if (open === null || !open.fence.startsWith('`') || open.info !== 'json') {
+    return null;
+  }
+  if (fences.some((fence) => INFO_JSON.test(fence.info.trim()))) {
+    return null;
+  }
+  const body = open.body.join('\n').trimEnd();
+  let end = body.length;
+  while (end > 0 && body[end - 1] === '`') {
+    end -= 1;
+  }
+  return body.slice(0, end).trimEnd();
 }
 
 /**

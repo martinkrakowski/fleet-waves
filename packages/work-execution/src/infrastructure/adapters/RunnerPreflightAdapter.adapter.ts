@@ -4,7 +4,7 @@
  * nothing; it runs three checks in order and answers with the first that fails:
  *
  *  - `endpoint`: the runner endpoint answers (the host's tunnel is up; `endpointUp` is true for a host that needs none);
- *  - `cli`: the runner CLI loads, for the kinds that have one (`agy`: `agy-run --check`; `cliLoads` is absent for `opencode`);
+ *  - `cli`: the runner CLI loads, for the kinds that have one (`agy`: `--check` of the script a dispatch starts; `cliLoads` is absent for `opencode`);
  *  - `reserve`: the host's held reservations fit its lane budget (no more than `maxLanes`).
  *
  * The CLI check goes through the host's own command executor, never a local spawn. Every check failure or
@@ -15,6 +15,7 @@ import type { CommandExecutorPort } from '../../application/ports/out/CommandExe
 import type { ExecutionJournalPort } from '../../application/ports/out/ExecutionJournalPort.out-port.js';
 import type { RunnerPreflightPort } from '../../application/ports/out/RunnerPreflightPort.out-port.js';
 import type { PreflightVerdict, RunnerPair } from '../../domain/runner-preflight.js';
+import { agyRunBinOf } from './AgyRunnerAdapter.adapter.js';
 
 export interface RunnerPreflightAdapterOptions {
   readonly hosts: () => readonly ReserveExecutionCapacityCandidateHost[];
@@ -23,13 +24,12 @@ export interface RunnerPreflightAdapterOptions {
   readonly executionJournal: Pick<ExecutionJournalPort, 'listActiveReservations'>;
   /** The command executor of a named host, or null when there is none. Absent: the CLI check is skipped. */
   readonly executorForHost?: (hostName: string) => CommandExecutorPort | null;
-  /** The reviewed agy-run script path on the lane host. */
+  /** The agy-run script path on the lane host; absent, the path a dispatch would start (`agyRunBinOf`). */
   readonly agyRunBin?: string;
   /** Bound of the CLI check's own command, in milliseconds. */
   readonly cliTimeoutMs?: number;
 }
 
-const DEFAULT_AGY_RUN_BIN = 'agy-run';
 const DEFAULT_CLI_TIMEOUT_MS = 4_000;
 
 export class RunnerPreflightAdapter implements RunnerPreflightPort {
@@ -72,7 +72,7 @@ export class RunnerPreflightAdapter implements RunnerPreflightPort {
     if (executor === null) {
       return false;
     }
-    const result = await executor.run([this.options.agyRunBin ?? DEFAULT_AGY_RUN_BIN, '--check'], {
+    const result = await executor.run([agyRunBinOf(this.options.agyRunBin), '--check'], {
       timeoutMs: this.options.cliTimeoutMs ?? DEFAULT_CLI_TIMEOUT_MS,
     });
     return result.exitCode === 0;
