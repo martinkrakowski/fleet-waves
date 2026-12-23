@@ -187,6 +187,12 @@ describe('LaneArchiveAdapter', { timeout: 60_000 }, () => {
     expect(await l.versions()).toEqual([path.basename(location), path.basename(second)].sort());
   });
 
+  it('reuses the archive an earlier attempt of the run made of the same state', async () => {
+    const l = await lane();
+    const first = await l.archive();
+    expect(await l.archive({ attemptId: 'attempt-later', parkedReason: null })).toEqual({ ...first, existing: true });
+  });
+
   it('refuses a damaged archive of the same state and leaves it as it is', async () => {
     const l = await lane();
     const location = archivedAt(await l.archive());
@@ -237,6 +243,12 @@ describe('LaneArchiveAdapter', { timeout: 60_000 }, () => {
       ['the left-out list is another one', async (_l, at) => { await fs.writeFile(path.join(at, 'left-out.json'), '{}'); await reseal(at); }],
       ['a file was added', async (_l, at) => { await fs.writeFile(path.join(at, 'extra'), 'x'); await reseal(at); }],
       ['it names another run', (_l, at) => reseal(at, (meta) => { meta['runId'] = 'run-01JB000000000000000000000B'; })],
+      ['it has a key that is not known', (_l, at) => reseal(at, (meta) => { meta['extra'] = 1; })],
+      ['it lacks a key', (_l, at) => reseal(at, (meta) => { delete meta['savedAtIso']; })],
+      ['a known key gives way to an unknown one', (_l, at) => reseal(at, (meta) => { delete meta['attemptId']; meta['extra'] = 'x'; })],
+      ['it has another version', (_l, at) => reseal(at, (meta) => { meta['version'] = 2; })],
+      ['a value has another shape', (_l, at) => reseal(at, (meta) => { meta['sourceFolder'] = 'relative/folder'; })],
+      ['the secret flag is not a boolean', (_l, at) => reseal(at, (meta) => { meta['secretShaped'] = 'no'; })],
       ['it leaves the bundle out', (_l, at) => reseal(at, (meta) => {
         const kept = Object.entries(meta['sha256'] as object).filter(([name]) => !name.endsWith('.bundle'));
         meta['sha256'] = Object.fromEntries(kept);
