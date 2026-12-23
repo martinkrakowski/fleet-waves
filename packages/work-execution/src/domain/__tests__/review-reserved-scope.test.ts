@@ -69,6 +69,58 @@ describe('the reserved scope of a brief', () => {
     expect(scope?.ownedPaths.at(-1)).toBe('(2 more not shown)');
   });
 
+  it('carries the input boundary line of the brief, with or without deferred parts', () => {
+    const withParts = reviewReservedScopeOf(
+      brief('## Deferred', '', '- a part -> UNIT-2', '', 'Input-boundary: yes live, the request object read by the adapter'),
+      MANIFEST,
+    );
+    expect(withParts).toEqual({
+      reservedParts: ['a part -> UNIT-2'],
+      ownedPaths: ['src/a.ts', 'src/a.test.ts'],
+      inputBoundary: 'Input-boundary: yes live, the request object read by the adapter',
+    });
+    const withoutParts = reviewReservedScopeOf('# UNIT-1\n\nInput-boundary: yes both, the argument vector\n', MANIFEST);
+    expect(withoutParts).toEqual({
+      reservedParts: [],
+      ownedPaths: ['src/a.ts', 'src/a.test.ts'],
+      inputBoundary: 'Input-boundary: yes both, the argument vector',
+    });
+  });
+
+  it('takes no input boundary line that is repeated, too long or inside a code fence', () => {
+    const repeated = reviewReservedScopeOf(
+      brief('## Deferred', '', '- a part -> UNIT-2', '', 'Input-boundary: yes live, x', 'Input-boundary: no, y'),
+      MANIFEST,
+    );
+    expect(repeated).toEqual({ reservedParts: ['a part -> UNIT-2'], ownedPaths: ['src/a.ts', 'src/a.test.ts'] });
+    expect(repeated).not.toHaveProperty('inputBoundary');
+    const tooLong = reviewReservedScopeOf(
+      brief('## Deferred', '', '- a part -> UNIT-2', '', `Input-boundary: ${'x'.repeat(MAX_RESERVED_LINE_LENGTH)}`),
+      MANIFEST,
+    );
+    expect(tooLong).not.toHaveProperty('inputBoundary');
+    expect(JSON.stringify(tooLong)).not.toContain('…');
+    const fenced = reviewReservedScopeOf(
+      brief('## Deferred', '', '- a part -> UNIT-2', '', '```text', 'Input-boundary: yes live, x', '```'),
+      MANIFEST,
+    );
+    expect(fenced).not.toHaveProperty('inputBoundary');
+    const mixedSpelling = reviewReservedScopeOf(brief('## Deferred', '', '- a part -> UNIT-2', '', 'Hostile-input-override: no, y', 'Input-boundary: no, z'), MANIFEST);
+    expect(mixedSpelling).not.toHaveProperty('inputBoundary');
+  });
+
+  it('gives no scope for a brief with no deferred part and no boundary line', () => {
+    expect(reviewReservedScopeOf(brief(), MANIFEST)).toBeUndefined();
+    expect(reviewReservedScopeOf(brief('## Deferred', '', '- nothing'), MANIFEST)).toBeUndefined();
+  });
+
+  it('reads the input boundary line of a brief with CRLF line endings', () => {
+    const prose = ['# UNIT-1', '', 'Hostile-input-override: no, argv (parsed elsewhere)', ''].join('\r\n');
+    const scope = reviewReservedScopeOf(prose, MANIFEST);
+    expect(scope?.inputBoundary).toBe('Hostile-input-override: no, argv (parsed elsewhere)');
+    expect(scope?.inputBoundary).not.toContain('\r');
+  });
+
   it('keeps each entry on one line and takes no owned path that is not text', () => {
     const scope = reviewReservedScopeOf(brief('## Deferred', '', '- a\tpart\u0007 -> UNIT-2'), {
       ownedPaths: ['src/a.ts\n- injected', 7, null],

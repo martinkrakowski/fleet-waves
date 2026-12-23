@@ -49,6 +49,8 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // API process switch that lets a named service caller answer a question, read once at start; no build or test output depends on it.
+  "FLEET_API_SERVICE_ANSWERS",
   // Operator-host settings of the conductor worktree gc's grace-period reap (grace hours, bundle directory), read once when the
   // conductor is composed (apps/cli/src/composition/conductor.ts); no build or test output depends on them.
   "FLEET_GC_GRACE_HOURS",
@@ -158,6 +160,8 @@ const RUNTIME_ONLY = new Set([
   "YARN_NM_MODE",
   // The speech runtime dir the spd-say adapter forwards to its child at runtime; never a build input.
   "XDG_RUNTIME_DIR",
+  // The session bus address the CLI's keychain helper process is given at runtime (apps/cli/src/credential-keychain.ts); never a build input.
+  "DBUS_SESSION_BUS_ADDRESS",
   // Operator opt-in for spoken train-health alerts on the operator host; never a build input.
   "FLEET_AUDIBLE_ALERT",
   // Passed through by the release runner's child allowlist; never a build input.

@@ -42,6 +42,7 @@ const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/projects/:id",
   "/v1/orchestrators",
   "/v1/heads/:sha/evidence",
+  "/v1/knowledge/candidates",
   "/v1/todo",
   "/v1/runners",
   "/v1/runner-jobs/:jobId",
@@ -191,5 +192,13 @@ export function isRunnerClientRoute(method: string, requestPath: string): boolea
   const normalized = normalizePath(requestPath);
   return RUNNER_CLIENT_ROUTES.some(
     ([m, pattern]) => m === method.toUpperCase() && matchesSegmentPattern(normalized, pattern),
+  );
+}
+
+/** The one route beyond reading that a caller named by a service reaches. */
+export function isServiceCallerWriteRoute(method: string, requestPath: string): boolean {
+  return (
+    method.toUpperCase() === "POST" &&
+    matchesSegmentPattern(normalizePath(requestPath), "/v1/questions/:id/answers")
   );
 }

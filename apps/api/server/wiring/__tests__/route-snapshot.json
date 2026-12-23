@@ -230,6 +230,15 @@
     ]
   },
   {
+    "method": "GET",
+    "path": "/v1/knowledge/candidates",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
     "method": "POST",
     "path": "/v1/knowledge/checks",
     "envelope": [

@@ -23,9 +23,9 @@ export interface PrepareFixAttemptRequest {
   readonly briefDigest?: string;
   readonly briefPackagePath?: string;
   /**
-   * Seat ids the installation currently marks unhealthy (S1). They are only
-   * ever skipped, never added; absent means none. Used only when the prior
-   * attempt carries a seat plan.
+   * Seat ids the installation currently marks unhealthy (S1), and the fix seats
+   * this run cannot express. They are only ever skipped, never added; absent
+   * means none. Used only when the prior attempt carries a seat plan.
    */
   readonly unhealthySeatIds?: readonly string[];
   /**

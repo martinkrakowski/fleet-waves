@@ -27,6 +27,12 @@ export const DOCTOR_ACTION_MENU = ['DA-resume', 'DA-gc', 'DA-orphan-label', 'DA-
 export type DoctorSuggestedAction = (typeof DOCTOR_ACTION_MENU)[number];
 
 /**
+ * Fixed static checklist shown beside a `DA-inspect-host` suggestion: what a person looks at on the
+ * lane host. No host name, path, command line or credential, and nothing here is executed.
+ */
+export const INSPECT_HOST_CHECKLIST = "Check disk space, memory and swap, the lane server's health, stale locks and clock drift.";
+
+/**
  * What each action is, in the doctor's own words and in the order of the menu. The text is shown to the
  * diagnosis seat; the preconditions are what a later executor must re-check, never what the seat asserts.
  */

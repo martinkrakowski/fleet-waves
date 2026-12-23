@@ -71,7 +71,7 @@ import { citationDecisionOf } from './review-citation.js';
 import { REVIEW_CITATION_INVALID_DETAIL, REVIEW_CITATION_STANDS_DETAIL } from '../../../domain/review-citation.js';
 import { readFrozenBriefVerified } from './frozen-manifest.js';
 import { conductedRunnerOf } from './conducted-host.js';
-import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
+import type { AdvanceStepContext, AdvanceStepRefusal, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { lastDispatchLeftDirtyWorktree } from './dirty-handover.js';
 import { nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
@@ -1578,11 +1578,15 @@ async function reviewIntentWithinDeadline(ctx: AdvanceStepContext, key: string, 
 }
 
 /**
- * The outcome of a job that ended without recording one: it died, or its deadline passed while nobody read it.
- * A driver stop ends every running job this way and says nothing about the reviewer, so it is an unreachable
- * reviewer: the one retry stays unspent, and the backoff and the busy window bound the repeats.
+ * The outcome of a job that ended without recording one. A driver stop ends every running job (`died`) and
+ * says nothing about the reviewer, so it is an unreachable reviewer: the one retry stays unspent, and the
+ * backoff and the busy window bound the repeats. A job that reached its deadline used a whole review's time,
+ * so it is a timed-out review and spends the retry, as an inline one does.
  */
-const UNRECORDED_JOB_EXIT: ReviewJobExit = { kind: 'no-receipt', reason: 'review-unavailable', detail: 'transport' };
+const UNRECORDED_JOB_EXIT: Readonly<Record<'died' | 'timeout', ReviewJobExit>> = {
+  died: { kind: 'no-receipt', reason: 'review-unavailable', detail: 'transport' },
+  timeout: { kind: 'no-receipt', reason: 'review-unavailable', detail: 'timeout' },
+};
 
 async function readDetachedReview(
   ctx: AdvanceStepContext,
@@ -1620,7 +1624,7 @@ async function readDetachedReview(
     return undecided(last);
   }
   return last.outcome === 'not-found'
-    ? { kind: 'exit', exit: status.state === 'finished' ? status.exit : UNRECORDED_JOB_EXIT }
+    ? { kind: 'exit', exit: status.state === 'finished' ? status.exit : UNRECORDED_JOB_EXIT[status.state] }
     : { kind: 'receipt', found: last };
 }
 
@@ -3354,6 +3358,42 @@ function escalationParkFindingsOf(shared: FixPrepareShared): readonly HandoverFi
   }));
 }
 
+/** The seats the prepare request marks unhealthy: none for an escalation, which names its own seat. */
+function unexpressibleFixSeatsField(
+  shared: FixPrepareWired,
+  escalationSeatId: string | undefined,
+): Pick<PrepareFixAttemptRequest, 'unhealthySeatIds'> {
+  const ids = shared.gathered.inexpressibleSeatIds ?? [];
+  return escalationSeatId === undefined && ids.length > 0 ? { unhealthySeatIds: ids } : {};
+}
+
+/**
+ * The prepare key is minted before the seat commit. When the committed seat is another one, journal a prepare intent and result under that seat's key: it places the attempt from here on.
+ */
+async function keyRecordedSeat(shared: FixPrepareWired, attempt: AttemptRecord): Promise<AdvanceStepRefusal | null> {
+  const parsed = parseLaneRunKey(shared.decision.key);
+  const selection = attempt.seatSelection;
+  if (parsed === null || parsed.kind !== 'step' || selection?.ticket === undefined || selection.seatIndex === parsed.seatIndex) {
+    return null;
+  }
+  const built = buildLaneRunStepKey({
+    runId: parsed.runId,
+    round: parsed.round,
+    step: 'prepare',
+    seatIndex: selection.seatIndex,
+    attemptOrdinal: parsed.attemptOrdinal,
+    head12: null,
+    retry: parsed.retry,
+  });
+  if (!built.ok) {
+    return { reason: 'journal-refused', detail: built.error };
+  }
+  return (
+    (await appendRunIntent(shared.ctx, shared.request, built.key, attempt.id)) ??
+    (await appendRunResult(shared.ctx, shared.request, built.key, 'completed', 'prepared'))
+  );
+}
+
 /**
  * Steps 18–23: mint the fix attempt id and journal its intent, place the
  * brief package, prepare the fix attempt, save the record and append the
@@ -3426,6 +3466,8 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
     briefPackagePath: briefResult.prepared.prosePath,
     ...(noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
     ...(escalationSeatId === undefined ? {} : { escalationSeatId }),
+    // The use case selects the seat again, so it has to skip the same seats.
+    ...unexpressibleFixSeatsField(shared, escalationSeatId),
   };
   let prepared: PrepareFixAttemptResult;
   try {
@@ -3435,6 +3477,10 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
   }
   if (prepared.outcome !== 'prepared' || prepared.attempt.id !== fixRequest.fixAttemptId) {
     return refusePrepared('prepare-fix-refused');
+  }
+  const keyRefusal = await keyRecordedSeat(shared, prepared.attempt);
+  if (keyRefusal !== null) {
+    return refusedResult(keyRefusal);
   }
   const saved = await saveOrRefuse(shared.ctx,
     { ...shared.record, attemptIds: [...shared.record.attemptIds, prepared.attempt.id], revision: shared.record.revision + 1 },

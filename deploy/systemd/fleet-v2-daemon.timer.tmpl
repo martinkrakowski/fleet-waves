@@ -3,10 +3,9 @@ Description=Fleet v2 daemon tick timer
 
 [Timer]
 Unit=fleet-v2-daemon.service
-OnBootSec=60s
+OnActiveSec=60s
 OnUnitActiveSec=60s
 AccuracySec=1s
-Persistent=true
 
 [Install]
 WantedBy=timers.target

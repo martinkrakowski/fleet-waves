@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   DEFAULT_MAX_BUFFER_BYTES,
+  expireOpenSpawnRuns,
   runSpawnOutcome,
   type SpawnRunOptions,
   type SpawnRunOutcome,
@@ -32,6 +33,27 @@ describe('runSpawnOutcome kill grace', () => {
     );
     expect(outcome.exitCode).toBeNull();
     expect(outcome.signal).toBe('SIGKILL');
+  });
+});
+
+describe('expireOpenSpawnRuns', () => {
+  const stubborn = ['-c', 'trap "" TERM; echo ready; while :; do sleep 0.05; done'];
+
+  it('ends every open run as a timeout, a TERM-ignoring child included, and leaves later runs alone', async () => {
+    const startedAt = Date.now();
+    const open = [
+      runSpawnOutcome('/bin/sleep', ['30'], { timeoutMs: 30_000 }),
+      runSpawnOutcome('/bin/sh', stubborn, { timeoutMs: 30_000, killGraceMs: 200 }),
+    ];
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expireOpenSpawnRuns();
+    expireOpenSpawnRuns();
+    const later = runSpawnOutcome('/bin/sh', ['-c', 'sleep 0.3; echo done'], { timeoutMs: 10_000 });
+    const [plain, ignoring] = await Promise.all(open);
+    expect(plain).toMatchObject({ exitCode: null, signal: 'SIGTERM', error: expect.stringContaining('timeout') });
+    expect(ignoring).toMatchObject({ exitCode: null, signal: 'SIGKILL', stdout: 'ready\n', error: expect.stringContaining('timeout') });
+    expect(await later).toEqual({ exitCode: 0, signal: null, stdout: 'done\n', stderr: '' });
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
   });
 });
 

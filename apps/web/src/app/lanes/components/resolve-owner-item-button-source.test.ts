@@ -32,6 +32,10 @@ describe("ResolveOwnerItemButton source wiring", () => {
     expect(source).toContain("confirmDisabled={submitting || !isWithdrawReason(withdrawReason)}");
   });
 
+  it("holds both dialogs open while a request is in flight", () => {
+    expect(source.match(/busy=\{submitting\}/g)).toHaveLength(2);
+  });
+
   it("never renders markdown or raw html", () => {
     expect(source).not.toContain("dangerouslySetInnerHTML");
     expect(source).not.toMatch(/console\./);
@@ -40,7 +44,7 @@ describe("ResolveOwnerItemButton source wiring", () => {
   it("falls back to the proxy and reports the outcome in a Banner", () => {
     expect(source).toContain("onResolve ?? resolveOwnerItemViaProxy");
     expect(source).toContain("<Banner");
-    expect(source).toContain("setBanner(outcomeBanner(result))");
+    expect(source).toContain("setBanner(resolveOutcomeBanner(result))");
   });
 
   it("calls onCompleted only on an ok result and cancels without a request", () => {

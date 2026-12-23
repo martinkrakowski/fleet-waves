@@ -55,6 +55,14 @@ export interface StopAttemptDependencies {
   readonly spendLedger?: Partial<Pick<SpendLedgerPort, 'append'>>;
   /** The trusted Proxy detector; without it the spend ledger row is skipped. */
   readonly isProxy?: IsProxy;
+  /**
+   * Optional. Cancels the start still queued for a `dispatching` attempt that
+   * has a dispatch revision, before its worktree is aborted and again after the
+   * cancelled record is saved. Best effort: a failure never changes the stop. A
+   * cancel covers only a start the server already holds, so the second one
+   * reaches a start submitted while the record still read `dispatching`.
+   */
+  readonly cancelPendingStart?: (attempt: AttemptRecord) => Promise<void>;
 }
 
 type JournalEntryDraft = Omit<ActionJournalEntryRecord, 'id'>;
@@ -161,6 +169,29 @@ function isSessionLessRefused(record: AttemptRecord): boolean {
   return !record.sessionId && !SESSION_LESS_ABORTABLE_STATES.includes(record.state);
 }
 
+/** One best-effort cancel of a dispatching attempt's pending start. Never throws. */
+async function cancelPendingStartOf(
+  cancel: StopAttemptDependencies['cancelPendingStart'],
+  attempt: AttemptRecord,
+): Promise<void> {
+  // Only the fields the cancel uses are checked: a start can be queued for a record that other readers refuse.
+  const revision = attempt.dispatchRevision;
+  if (
+    typeof attempt.id !== 'string' ||
+    attempt.id === '' ||
+    attempt.state !== 'dispatching' ||
+    !Number.isSafeInteger(revision) ||
+    Number(revision) < 0
+  ) {
+    return;
+  }
+  try {
+    await cancel?.(attempt);
+  } catch {
+    // The stop goes on: the queue age limit still ends a start that was not cancelled.
+  }
+}
+
 export class StopAttemptUseCase implements StopAttemptPort {
   constructor(private readonly deps?: StopAttemptDependencies) {}
 
@@ -238,6 +269,7 @@ export class StopAttemptUseCase implements StopAttemptPort {
         sessionId: null,
         detail: 'Stop intent recorded before worktree abort',
       });
+      await cancelPendingStartOf(deps.cancelPendingStart, attempt);
 
       const abortResult = await runner.abortWorktreeRun({
         attemptId: attempt.id,
@@ -270,6 +302,8 @@ export class StopAttemptUseCase implements StopAttemptPort {
           });
           return { outcome: 'unknown', attempt: cancelled, reason: detail };
         }
+        // A start submitted since the first cancel, before the save above, is queued by now.
+        await cancelPendingStartOf(deps.cancelPendingStart, attempt);
         const capacityReleased = ownsReservation
           ? await deps.journal.releaseCapacityReservation(attempt.id, nowIso)
           : false;

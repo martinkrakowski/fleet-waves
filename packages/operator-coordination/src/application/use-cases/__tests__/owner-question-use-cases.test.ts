@@ -11,7 +11,10 @@ import { describe, expect, it } from 'vitest';
 import type {
   CoordinationRequestRecord,
 } from '../../../domain/coordination-records.js';
-import type { OwnerQuestionRecord } from '../../../domain/owner-question-records.js';
+import {
+  OWNER_QUESTION_RECORD_VERSION,
+  type OwnerQuestionRecord,
+} from '../../../domain/owner-question-records.js';
 import { OwnerQuestion } from '../../../domain/entities/OwnerQuestion.js';
 import type { OwnerQuestionClock } from '../../ports/in/AskOwnerQuestionPort.in-port.js';
 import type {
@@ -158,6 +161,11 @@ class StubDecisionTransport implements DecisionTransportPort {
 /* ------------------------------------------------------------------ *
  * Record factories
  * ------------------------------------------------------------------ */
+
+const ANY_AUDIENCE = {
+  schemaVersion: OWNER_QUESTION_RECORD_VERSION,
+  audience: 'any' as const,
+};
 
 function twoWayRecord(overrides: Partial<OwnerQuestionRecord> = {}): OwnerQuestionRecord {
   return {
@@ -475,6 +483,142 @@ describe('AnswerOwnerQuestionUseCase', () => {
       answerRequest({ answeredVia: 'signed-decision' as 'web' }),
     );
     expect(result.outcome).toBe('refused');
+  });
+
+  it('records an agent answer on a question open to any answerer', async () => {
+    const { repo, useCase } = setup(twoWayRecord(ANY_AUDIENCE));
+    const result = await useCase.answerOwnerQuestion(
+      answerRequest({ actor: 'agent:relay-1' }),
+    );
+    expect(result.outcome).toBe('answered');
+    if (result.outcome !== 'answered') return;
+    expect(result.question.answer?.actor).toBe('agent:relay-1');
+    expect(repo.saveCalls).toBe(1);
+    expect(repo.records.get('q-two-way')?.answer?.actor).toBe('agent:relay-1');
+  });
+
+  const person = `user:acc_${'0123456789abcdef'.repeat(2)}`;
+
+  it("records a signed-in person's answer on an owner-only question", async () => {
+    const { repo, useCase } = setup(twoWayRecord({ audience: 'owner-only' }));
+    const result = await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    expect(result).toMatchObject({ outcome: 'answered', replayed: false });
+    expect(repo.records.get('q-two-way')?.answer?.actor).toBe(person);
+  });
+
+  it('replays the same answer of the same account without a second save', async () => {
+    const { repo, useCase } = setup(twoWayRecord());
+    await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    const again = await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    expect(again).toMatchObject({ outcome: 'answered', replayed: true });
+    expect(repo.saveCalls).toBe(1);
+  });
+
+  it('refuses the identical answer of another account', async () => {
+    const { repo, useCase } = setup(twoWayRecord());
+    await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    const other = await useCase.answerOwnerQuestion(
+      answerRequest({ actor: `user:acc_${'f'.repeat(32)}` }),
+    );
+    expect(other).toEqual({
+      outcome: 'refused',
+      reason: 'this question revision already carries a different answer',
+    });
+    expect(repo.saveCalls).toBe(1);
+  });
+
+  it('refuses a signed-in person on a one-way question', async () => {
+    const { repo, useCase } = setup(oneWayRecord());
+    const result = await useCase.answerOwnerQuestion(
+      answerRequest({ questionId: 'q-one-way', actor: person }),
+    );
+    expect(result.outcome).toBe('refused');
+    expect(repo.saveCalls).toBe(0);
+  });
+
+  it('records the owner when no actor was named', async () => {
+    const { repo, useCase } = setup(twoWayRecord());
+    const result = await useCase.answerOwnerQuestion(answerRequest());
+    expect(result.outcome).toBe('answered');
+    if (result.outcome !== 'answered') return;
+    expect(result.question.answer?.actor).toBe('owner');
+    expect(repo.records.get('q-two-way')?.answer?.actor).toBe('owner');
+  });
+
+  it('refuses an answering identity of an unknown form', async () => {
+    for (const actor of [null, '', 'default-rule']) {
+      const { repo, useCase } = setup(twoWayRecord(ANY_AUDIENCE));
+      const result = await useCase.answerOwnerQuestion(
+        answerRequest({ actor: actor as unknown as string }),
+      );
+      expect(result).toEqual({
+        outcome: 'refused',
+        reason: 'the answering identity is not valid',
+      });
+      expect(repo.saveCalls).toBe(0);
+    }
+  });
+
+  it('refuses an agent on a question that is not open to any answerer', async () => {
+    const open = setup(twoWayRecord({ audience: 'owner-only' }));
+    const openResult = await open.useCase.answerOwnerQuestion(
+      answerRequest({ actor: 'agent:relay-1' }),
+    );
+    expect(openResult).toEqual({
+      outcome: 'refused',
+      reason: 'this question is answered by the owner only',
+    });
+    expect(open.repo.saveCalls).toBe(0);
+
+    const answered = setup(
+      twoWayRecord({
+        audience: 'owner-only',
+        state: 'answered',
+        answer: {
+          shape: 'accept',
+          optionId: 'a',
+          text: null,
+          reason: null,
+          questionRevision: 1,
+          answeredVia: 'web',
+          answeredAt: NOW_ISO,
+          sessionId: null,
+          actor: 'owner',
+        },
+      }),
+    );
+    const answeredResult = await answered.useCase.answerOwnerQuestion(
+      answerRequest({ actor: 'agent:relay-1' }),
+    );
+    expect(answeredResult).toEqual({
+      outcome: 'refused',
+      reason: 'this question is answered by the owner only',
+    });
+    expect(answered.repo.saveCalls).toBe(0);
+  });
+
+  it('refuses an agent on a one-way question', async () => {
+    const { repo, useCase } = setup(oneWayRecord(ANY_AUDIENCE));
+    const result = await useCase.answerOwnerQuestion(
+      answerRequest({ questionId: 'q-one-way', actor: 'agent:relay-1' }),
+    );
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'one-way questions are answered only by a signed owner decision',
+    });
+    expect(repo.saveCalls).toBe(0);
+  });
+
+  it('does not replay an answer given by another identity', async () => {
+    const { repo, useCase } = setup(twoWayRecord(ANY_AUDIENCE));
+    const first = await useCase.answerOwnerQuestion(answerRequest({ actor: 'agent:relay-1' }));
+    expect(first.outcome).toBe('answered');
+    const second = await useCase.answerOwnerQuestion(answerRequest({ actor: 'agent:relay-2' }));
+    expect(second).toEqual({
+      outcome: 'refused',
+      reason: 'this question revision already carries a different answer',
+    });
+    expect(repo.saveCalls).toBe(1);
   });
 });
 

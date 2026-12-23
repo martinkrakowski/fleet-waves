@@ -3,16 +3,22 @@
  * the body of one detached review job. The redacted request arrives on stdin; the verb refuses unless its
  * SHA-256 equals the digest and its id, attempt, head and kind equal the argv and the job's meta, makes the
  * same composed `requestReview` call, and writes `exit` by rename with the outcome kind and fixed codes only
- * (never reply text). It takes no lock beyond `requestReview`'s and never edits the run record or journal.
+ * (never reply text). Shortly before the job's deadline it ends the reviewer it still waits for, which would
+ * outlive the job otherwise, and records that as a timed-out review. Each child it starts is written to
+ * `reviewers` (pid and start time), so that one left by a job that died is found and ended. It takes no lock
+ * beyond `requestReview`'s and never edits the run record or journal.
  * Exit codes: 0 an exit was recorded, 1 refused or not recorded, 2 usage error.
  */
 
 import { createHash } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, writeSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
+import { expireOpenSpawnRuns, observeSpawnRunStarts } from '@fleet/evidence-and-acceptance';
 import {
   formatReviewJobExit,
+  REVIEW_JOB_DEADLINE_MAX_SECONDS,
+  REVIEW_JOB_DEADLINE_MIN_SECONDS,
   REVIEW_JOB_EXIT_DETAIL_PATTERN,
   REVIEW_JOB_REQUEST_ID_PATTERN,
   REVIEW_NO_RECEIPT_REASONS,
@@ -34,7 +40,18 @@ const USAGE =
 const FLAGS = ['--job', '--request-id', '--attempt', '--head', '--kind', '--digest'] as const;
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
+/** How long before the job's deadline its reviewer is ended: time for the reviewer's own stop and the exit record. */
+const REVIEWER_END_MARGIN_MS = 60_000;
+const REVIEWER_END_CHECK_MS = 1_000;
+const META_MAX_BYTES = 4096;
+const SECONDS_PATTERN = /^\d{1,12}$/;
 const KINDS: readonly string[] = ['brief-check', 'brief-verify', 'code-review', 'pre-merge'];
+/** Every key a request may carry; the type makes a new field of the port fail the build here. */
+const REQUEST_KEYS: Readonly<Record<keyof ReviewRequest, true>> = {
+  requestId: true, kind: true, attemptId: true, projectId: true, candidateHeadSha: true, subject: true,
+  policyRevision: true, implementerModel: true, reviewerModel: true, briefText: true, briefManifestRaw: true,
+  briefPackageDigest: true, diffSummary: true, reReview: true, reservedScope: true, nowIso: true,
+};
 
 export interface ReviewJobRunSeams {
   readonly readStdin?: (maxBytes: number) => Promise<string | null>;
@@ -88,16 +105,46 @@ async function readProcessStdin(maxBytes: number): Promise<string | null> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function jobDirectoryMatches(args: JobArgs): boolean {
+/** The text of the job's meta record; null when it is not a regular file of at most 4096 bytes. */
+function readMeta(job: string): string | null {
+  const fd = openSync(join(job, 'meta'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const stat = lstatSync(args.job);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) return false;
-    if (existsSync(join(args.job, 'exit'))) return false;
-    const meta = readFileSync(join(args.job, 'meta'), 'utf8').split('\n');
+    if (!fstatSync(fd).isFile()) return null;
+    const buffer = Buffer.alloc(META_MAX_BYTES + 1);
+    const size = readSync(fd, buffer, 0, buffer.length, 0);
+    return size > META_MAX_BYTES ? null : buffer.toString('utf8', 0, size);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The deadline of a job that has started and lasts as long as a job may; null for any other pair of times. */
+function deadlineOfTimes(start: string | undefined, deadline: string | undefined): number | null {
+  if (!SECONDS_PATTERN.test(start ?? '') || !SECONDS_PATTERN.test(deadline ?? '')) return null;
+  const span = Number(deadline) - Number(start);
+  const valid =
+    span >= REVIEW_JOB_DEADLINE_MIN_SECONDS && span <= REVIEW_JOB_DEADLINE_MAX_SECONDS && Number(start) * 1000 <= Date.now();
+  return valid ? Number(deadline) : null;
+}
+
+/** A real directory of this user, closed to group and other. */
+function isPrivateDirectory(path: string): boolean {
+  const stat = lstatSync(path);
+  return stat.isDirectory() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0 && stat.uid === process.getuid?.();
+}
+
+/** The deadline in the job's meta record, in seconds; null when the directory is not the one argv names. */
+function deadlineOfJobDirectory(args: JobArgs): number | null {
+  try {
+    if (!isPrivateDirectory(args.job) || existsSync(join(args.job, 'exit'))) return null;
+    const meta = (readMeta(args.job) ?? '').split('\n');
     const fields = (meta[0] ?? '').split(' ');
-    return meta.length === 2 && meta[1] === '' && fields.length === 6 && fields[2] === args.requestId && fields[3] === args.attemptId && fields[4] === args.head && fields[5] === args.kind;
+    const matches =
+      meta.length === 2 && meta[1] === '' && fields.length === 6 &&
+      fields[2] === args.requestId && fields[3] === args.attemptId && fields[4] === args.head && fields[5] === args.kind;
+    return matches ? deadlineOfTimes(fields[0], fields[1]) : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -110,7 +157,7 @@ function requestOf(raw: string | null, args: JobArgs): ReviewRequest | null {
     return null;
   }
   const record = snapshotPlainDataRecord(parsed);
-  if (record === null) return null;
+  if (record === null || !Object.keys(parsed as object).every((key) => Object.hasOwn(REQUEST_KEYS, key))) return null;
   const same =
     record.requestId === args.requestId && record.attemptId === args.attemptId &&
     record.candidateHeadSha === args.head && record.kind === args.kind;
@@ -165,12 +212,33 @@ function writeExit(job: string, exit: ReviewJobExit): boolean {
   }
 }
 
-async function requestedOutcome(runtime: FleetCliRuntime, request: ReviewRequest | null): Promise<ReviewJobExit> {
+/** Appends `<pid> <start time>`, the start time as `/proc/<pid>/stat` has it, to the job's `reviewers`. */
+function recordReviewer(job: string, pid: number): void {
+  const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8');
+  const born = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
+  const flag = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW;
+  const fd = openSync(join(job, 'reviewers'), flag, 0o600);
+  try {
+    writeSync(fd, `${String(pid)} ${born}\n`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function requestedOutcome(runtime: FleetCliRuntime, request: ReviewRequest | null, job: string, deadlineSec: number): Promise<ReviewJobExit> {
   if (request === null) return { kind: 'error', reason: 'invalid-job', detail: null };
+  // Repeated, so that a reviewer started after the first check (a fallback) is ended too.
+  const reviewerEnd = setInterval(() => {
+    if (Date.now() >= deadlineSec * 1000 - REVIEWER_END_MARGIN_MS) expireOpenSpawnRuns();
+  }, REVIEWER_END_CHECK_MS);
+  const stopRecording = observeSpawnRunStarts((pid) => recordReviewer(job, pid));
   try {
     return exitOfResult(await runtime.conductor.reviewRequest.requestReview(request));
   } catch {
     return { kind: 'error', reason: 'threw', detail: null };
+  } finally {
+    clearInterval(reviewerEnd);
+    stopRecording();
   }
 }
 
@@ -186,13 +254,14 @@ export async function reviewJobRunCommand(
     io.stderr(`${USAGE}\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
-  if (!jobDirectoryMatches(args)) {
+  const deadlineSec = deadlineOfJobDirectory(args);
+  if (deadlineSec === null) {
     io.stderr('conductor review-job run: job directory refused\n');
     return 1;
   }
   const raw = await (seams.readStdin ?? readProcessStdin)(REVIEW_JOB_MAX_REQUEST_BYTES);
   const request = requestOf(raw, args);
-  const exit = await requestedOutcome(runtime, request);
+  const exit = await requestedOutcome(runtime, request, args.job, deadlineSec);
   if (!writeExit(args.job, exit)) {
     io.stderr('conductor review-job run: the outcome could not be recorded\n');
     return 1;

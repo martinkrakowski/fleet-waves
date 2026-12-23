@@ -36,4 +36,9 @@ export type SpendLedgerReadMonthResult =
 export interface SpendLedgerPort {
   append(row: SpendLedgerRow): Promise<SpendLedgerAppendResult>;
   readMonth(month: string): Promise<SpendLedgerReadMonthResult>;
+  /**
+   * Whether the month may be missing a row of an attempt that is not in
+   * `settledAttemptIds`. Never throws; what cannot be established is `true`.
+   */
+  hasGap?(month: string, settledAttemptIds: readonly string[]): Promise<boolean>;
 }

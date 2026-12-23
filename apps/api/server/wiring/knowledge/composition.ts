@@ -12,6 +12,7 @@ import {
   CaptureCompletedAttemptNotesUseCase,
   CheckKnowledgeClaimUseCase,
   DecideKnowledgeDispositionUseCase,
+  ListCandidateClaimsUseCase,
   ProposeBriefContextUseCase,
   PublishAcceptedKeeperUseCase,
   RecordContextSelectionUseCase,
@@ -23,6 +24,7 @@ export interface KnowledgeComposition {
   captureCompletedAttemptNotes: CaptureCompletedAttemptNotesUseCase;
   checkKnowledgeClaim: CheckKnowledgeClaimUseCase;
   decideKnowledgeDisposition: DecideKnowledgeDispositionUseCase;
+  listCandidateClaims: ListCandidateClaimsUseCase;
   proposeBriefContext: ProposeBriefContextUseCase;
   publishAcceptedKeeper: PublishAcceptedKeeperUseCase;
   recordContextSelection: RecordContextSelectionUseCase;
@@ -60,6 +62,7 @@ function unconfiguredKnowledgeComposition(): KnowledgeComposition {
     captureCompletedAttemptNotes: new CaptureCompletedAttemptNotesUseCase(),
     checkKnowledgeClaim: new CheckKnowledgeClaimUseCase(),
     decideKnowledgeDisposition: new DecideKnowledgeDispositionUseCase(),
+    listCandidateClaims: new ListCandidateClaimsUseCase(),
     proposeBriefContext: new ProposeBriefContextUseCase(),
     publishAcceptedKeeper: new PublishAcceptedKeeperUseCase(),
     recordContextSelection: new RecordContextSelectionUseCase(),
@@ -115,6 +118,7 @@ export function createConfiguredKnowledgeComposition(
     }),
     checkKnowledgeClaim: new CheckKnowledgeClaimUseCase({ repo, verifier }),
     decideKnowledgeDisposition: new DecideKnowledgeDispositionUseCase({ repo }),
+    listCandidateClaims: new ListCandidateClaimsUseCase({ repo }),
     proposeBriefContext: new ProposeBriefContextUseCase({ repo, retrieval }),
     publishAcceptedKeeper: new PublishAcceptedKeeperUseCase({ repo, publisher }),
     recordContextSelection: new RecordContextSelectionUseCase({ repo }),

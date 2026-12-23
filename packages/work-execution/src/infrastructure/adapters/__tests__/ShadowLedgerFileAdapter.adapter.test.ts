@@ -212,6 +212,67 @@ describe('ShadowLedgerFileAdapter', () => {
     }
   });
 
+  /** Removes the ledger just before its nth lookup; the returned function says whether that lookup came. */
+  function removeLedgerBeforeLookup(nth: number): { removed: () => boolean; restore: () => void } {
+    const lstat = fs.lstat.bind(fs) as (target: unknown, ...rest: unknown[]) => Promise<never>;
+    let lookups = 0;
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation((async (target: unknown, ...rest: unknown[]) => {
+      if (target === ledgerPath) {
+        lookups += 1;
+        if (lookups === nth) await fs.rm(ledgerPath);
+      }
+      return lstat(target, ...rest);
+    }) as typeof fs.lstat);
+    return { removed: () => lookups >= nth, restore: () => spy.mockRestore() };
+  }
+
+  it.each([2, 3])('a ledger removed just before lookup %i of a read is unreadable, never empty', async (nth) => {
+    await new ShadowLedgerFileAdapter({ stateDir }).appendPending(pendingInput());
+    const removal = removeLedgerBeforeLookup(nth);
+    try {
+      expect(await new ShadowLedgerFileAdapter({ stateDir }).readEntries()).toEqual({ ok: false, reason: 'ledger-unreadable' });
+      expect(removal.removed()).toBe(true);
+    } finally {
+      removal.restore();
+    }
+  });
+
+  it('an append refuses a ledger removed after its lookup and starts no new one', async () => {
+    await new ShadowLedgerFileAdapter({ stateDir }).appendPending(pendingInput());
+    const removal = removeLedgerBeforeLookup(2);
+    try {
+      expect(await new ShadowLedgerFileAdapter({ stateDir }).appendPending(pendingInput('attempt-2'))).toEqual({
+        ok: false,
+        reason: 'ledger-unreadable',
+      });
+      expect(removal.removed()).toBe(true);
+    } finally {
+      removal.restore();
+    }
+    await expect(fs.stat(ledgerPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('an append refuses a ledger removed after it was read and starts no new one', async () => {
+    const adapter = new ShadowLedgerFileAdapter({ stateDir });
+    await adapter.appendPending(pendingInput());
+    const open = fs.open.bind(fs);
+    let removed = false;
+    const spy = vi.spyOn(fs, 'open').mockImplementation(async (target, flags, mode) => {
+      if (target === ledgerPath && typeof flags === 'number' && (flags & fs.constants.O_WRONLY) !== 0) {
+        await fs.rm(ledgerPath);
+        removed = true;
+      }
+      return open(target, flags, mode);
+    });
+    try {
+      expect(await adapter.appendPending(pendingInput('attempt-2'))).toEqual({ ok: false, reason: 'ledger-unreadable' });
+      expect(removed).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+    await expect(fs.stat(ledgerPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('returns lock-timeout when ledger lock cannot be acquired', async () => {
     const adapter = new ShadowLedgerFileAdapter({ stateDir, lockTimeoutMs: 1 });
     await fs.mkdir(path.dirname(ledgerPath), { recursive: true });
