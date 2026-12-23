@@ -336,6 +336,28 @@ describe('DrainMarkerAdapter file shape, unreadable marker and file names', () =
     expect(await adapter.clear()).toEqual({ outcome: 'refused', reason: 'marker-unreadable' });
   });
 
+  it('treats records for multiple scopes as an unreadable marker instead of returning only the last record', async () => {
+    const payload = JSON.stringify([
+      MARKER,
+      { ...MARKER, scope: 'installation', reason: 'installation drain' },
+    ]);
+    const file = path.join(tempDir, 'drain-marker.json');
+    await fs.writeFile(file, payload, 'utf8');
+    const adapter = new DrainMarkerAdapter({ stateDir: tempDir });
+
+    const state = await adapter.read();
+    expect(state).toEqual({ state: 'unknown' });
+    expect(isDrainActive(state)).toBe(true);
+    expect(await adapter.clear()).toEqual({ outcome: 'refused', reason: 'marker-unreadable' });
+
+    const quarantineDir = path.join(tempDir, 'quarantine');
+    const entries = await fs.readdir(quarantineDir);
+    expect(entries.length).toBeGreaterThanOrEqual(1);
+    for (const entry of entries) {
+      expect(await fs.readFile(path.join(quarantineDir, entry), 'utf8')).toBe(payload);
+    }
+  });
+
   it('an oversized marker reads as unknown without being read whole and refuses clear', async () => {
     const file = path.join(tempDir, 'drain-marker.json');
     const oversized = Buffer.alloc(STORE_FILE_MAX_BYTES + 1, 0x20);

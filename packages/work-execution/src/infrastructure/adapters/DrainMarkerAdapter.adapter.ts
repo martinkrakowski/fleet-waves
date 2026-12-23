@@ -353,6 +353,13 @@ export class DrainMarkerAdapter implements DrainMarkerPort {
     if (inspection.status === 'unreadable') {
       return rejectUnreadableStateFile(target, inspection.detail, buffer, readOnly);
     }
+    // The store holds at most one marker record and every reader of it returns
+    // that one record; a list holding several (for example records for
+    // different scopes) can never be represented, so it is unreadable (fail
+    // closed) instead of silently returning only the last record.
+    if (inspection.records.length > 1) {
+      return rejectUnreadableStateFile(target, 'expects at most one record', buffer, readOnly);
+    }
     return inspection.records;
   }
 }
