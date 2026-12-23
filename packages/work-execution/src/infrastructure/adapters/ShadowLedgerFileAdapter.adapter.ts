@@ -429,10 +429,8 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
     } catch {
       return { ok: false, reason: 'ledger-unreadable' };
     }
-    // A ledger that is gone once the lock is held was removed during the read; it is not an empty one.
-    const outcome = await this.underLock(async () =>
-      found && !(await pathExists(this.ledgerPath)) ? refused('ledger-unreadable') : this.loadLocked(),
-    );
+    // A ledger that was there before the lock and is gone under it was removed during the read; it is not an empty one.
+    const outcome = await this.underLock(() => this.loadLocked(found));
     if (outcome.ok) return { ok: true, entries: outcome.value };
     if (outcome.reason === 'ledger-malformed') {
       return { ok: false, reason: 'ledger-malformed', line: outcome.line ?? 0 };
@@ -484,15 +482,18 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
    * pending entry; one that answers none is malformed too. The validated entries
    * are reused while the file's identity is unchanged, so a writer's own appends
    * never force a full re-read of the whole ledger.
+   *
+   * A missing ledger is empty only when nothing has seen it: `mustExist` says the
+   * caller has, and a file that goes missing after the lookup here is refused too.
    */
-  private async loadLocked(): Promise<Locked<readonly ShadowLedgerEntry[]>> {
+  private async loadLocked(mustExist = false): Promise<Locked<readonly ShadowLedgerEntry[]>> {
     let before: Stats;
     try {
       before = await fs.lstat(this.ledgerPath);
     } catch (error: unknown) {
       if ((error as { code?: unknown } | null)?.code !== 'ENOENT') return refused('ledger-unreadable');
       this.cache = null;
-      return { ok: true, value: [] };
+      return mustExist ? refused('ledger-unreadable') : { ok: true, value: [] };
     }
     if (this.cache !== null && sameFile(before, this.cache)) return { ok: true, value: this.cache.entries };
     let bounded: Awaited<ReturnType<typeof readBoundedStoreBytes>>;
@@ -501,7 +502,6 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
     } catch {
       return refused('ledger-unreadable');
     }
-    if (bounded.status === 'missing') return { ok: true, value: [] };
     if (bounded.status !== 'ok') return refused('ledger-unreadable');
     const text = bounded.bytes.toString('utf8');
     if (text === '') return { ok: true, value: [] };
