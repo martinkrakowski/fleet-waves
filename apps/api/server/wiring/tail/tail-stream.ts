@@ -31,7 +31,9 @@ export interface TailStreamOptions {
   readonly isLive?: () => boolean;
   readonly pollMs?: number;
   readonly keepAliveMs?: number;
+  /** May lower TAIL_STREAM_MAX_QUEUE, never raise it. */
   readonly maxQueue?: number;
+  /** May lower TAIL_STREAM_MAX_QUEUE_BYTES, never raise it. */
   readonly maxQueueBytes?: number;
 }
 
@@ -209,8 +211,8 @@ export class TailStream {
     this.isLive = options.isLive ?? (() => true);
     this.pollMs = options.pollMs ?? TAIL_STREAM_POLL_MS;
     this.keepAliveMs = options.keepAliveMs ?? TAIL_STREAM_KEEP_ALIVE_MS;
-    this.maxQueue = options.maxQueue ?? TAIL_STREAM_MAX_QUEUE;
-    this.maxQueueBytes = options.maxQueueBytes ?? TAIL_STREAM_MAX_QUEUE_BYTES;
+    this.maxQueue = Math.min(options.maxQueue ?? TAIL_STREAM_MAX_QUEUE, TAIL_STREAM_MAX_QUEUE);
+    this.maxQueueBytes = Math.min(options.maxQueueBytes ?? TAIL_STREAM_MAX_QUEUE_BYTES, TAIL_STREAM_MAX_QUEUE_BYTES);
   }
 
   get queuedLines(): number {

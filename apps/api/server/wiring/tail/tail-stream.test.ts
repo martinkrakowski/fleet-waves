@@ -3,6 +3,8 @@ import type { LaneSessionSourceKind } from '@fleet/work-execution';
 import {
   KEEP_ALIVE_LINE,
   TAIL_STREAM_MAX_OPEN,
+  TAIL_STREAM_MAX_QUEUE,
+  TAIL_STREAM_MAX_QUEUE_BYTES,
   TailStream,
   openTailStreamCount,
   parseTailAfter,
@@ -615,6 +617,57 @@ describe('TailStream', () => {
     } finally {
       stream.close();
     }
+  });
+
+  it('caps a larger queue limit at the default and keeps a smaller one', async () => {
+    const queuedAfterReads = async (
+      batches: readonly unknown[][],
+      limits: { readonly maxQueue?: number; readonly maxQueueBytes?: number },
+    ) => {
+      vi.useFakeTimers();
+      let readCount = 0;
+      const stream = new TailStream({
+        read: async () => {
+          const events = batches[readCount] ?? [];
+          readCount += 1;
+          return { outcome: 'events', events };
+        },
+        after: null,
+        allowedSources: ALLOWED,
+        sink: fakeSink(() => false).sink,
+        ...limits,
+      });
+      try {
+        stream.start();
+        await settle();
+        for (let i = 1; i < batches.length; i += 1) {
+          vi.advanceTimersByTime(250);
+          await settle();
+        }
+        return { lines: stream.queuedLines, bytes: stream.queuedBytes };
+      } finally {
+        stream.close();
+      }
+    };
+
+    // The blocked sink takes the first line; every later line stays queued.
+    const many = [0, 1].map((batch) =>
+      Array.from({ length: 200 }, (_, i) => event({}, batch * 200 + i + 1)));
+    for (const maxQueue of [TAIL_STREAM_MAX_QUEUE + 1, 10_000, Number.POSITIVE_INFINITY]) {
+      expect((await queuedAfterReads(many, { maxQueue })).lines).toBe(TAIL_STREAM_MAX_QUEUE);
+    }
+    expect((await queuedAfterReads(many, { maxQueue: 10 })).lines).toBe(10);
+
+    const large = [Array.from({ length: 8 }, (_, i) => event({ text: 'a'.repeat(60_000) }, i + 1))];
+    const byDefault = await queuedAfterReads(large, {});
+    expect(byDefault.bytes).toBeGreaterThan(4 * 60_000);
+    expect(byDefault.bytes).toBeLessThanOrEqual(TAIL_STREAM_MAX_QUEUE_BYTES);
+    for (const maxQueueBytes of [TAIL_STREAM_MAX_QUEUE_BYTES * 2, Number.POSITIVE_INFINITY]) {
+      expect(await queuedAfterReads(large, { maxQueueBytes })).toEqual(byDefault);
+    }
+    const small = await queuedAfterReads(large, { maxQueueBytes: 130_000 });
+    expect(small.bytes).toBeGreaterThan(2 * 60_000);
+    expect(small.bytes).toBeLessThanOrEqual(130_000);
   });
 
   it('defers a terminal control line while the sink is blocked', async () => {
