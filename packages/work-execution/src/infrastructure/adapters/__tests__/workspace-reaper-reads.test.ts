@@ -478,6 +478,14 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     expect((await probe({ stdout: '', exitCode: 1, stderr: denied })).value).toBe(false);
     const gone = denied + 'find: \u2018/proc/41\u2019: No such file or directory\n';
     expect((await probe({ stdout: '', exitCode: 1, stderr: gone })).value).toBe(false);
+    // A process that ends while its directory is being listed: every entry of that pid answers `No such process`.
+    const ended = denied + ['task', 'map_files', 'cwd'].map((name) => `find: \u2018/proc/41/${name}\u2019: No such process\n`).join('');
+    expect((await probe({ stdout: '', exitCode: 1, stderr: ended })).value).toBe(false);
+    expect((await probe({ stdout: '/proc/5/cwd\n', exitCode: 1, stderr: ended })).value).toBe(true);
+    for (const other of ['/proc', '/proc/self/cwd', '/proc/41/task/41', '/srv/41/cwd']) {
+      expect((await probe({ stdout: '', exitCode: 1, stderr: `${denied}find: '${other}': No such process\n` })).value, other).toBeNull();
+    }
+    expect((await probe({ stdout: '', exitCode: 1, stderr: `${denied}find: '/proc/41/fd': No such file or directory\n` })).value).toBeNull();
     expect((await probe({ stdout: '', exitCode: 1, stderr: denied + "find: '/proc/9/fd': Permission denied\n" })).value).toBeNull();
     expect((await probe({ stdout: '', exitCode: 1, stderr: 'find: /proc: No such file or directory\n' })).value).toBeNull();
     expect((await probe({ stdout: '', exitCode: 2, stderr: denied })).value).toBeNull();

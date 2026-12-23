@@ -60,6 +60,7 @@ const args = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
 const launchRequest = (over: Partial<LaneDispatchLaunchRequest> = {}): LaneDispatchLaunchRequest => ({
   repository: 'org/repo',
   worktree,
+  requestedWorktree: worktree,
   briefRef: '.lane/brief.md',
   attemptId: 'attempt-1',
   jobId: 'job-1',

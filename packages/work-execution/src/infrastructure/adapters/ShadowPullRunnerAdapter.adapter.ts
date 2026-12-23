@@ -2,7 +2,7 @@
  * ShadowPullRunnerAdapter decorates an SSH ExecutionRunnerPort in shadow mode.
  * `startSession` runs the SSH start first and always returns, or rethrows,
  * that exact result. Only a started session records a `shadow-pending` entry,
- * and a failure in the shadow write is swallowed so the SSH result stands. It
+ * and a failure in the shadow write is reported as a fixed code only, so the SSH result stands. It
  * never submits a job, never calls the producer and never admits: admission
  * runs in the observer, off the dispatch path. The other methods delegate
  * untouched; optional methods exist only when the inner runner has them.
@@ -58,7 +58,11 @@ export interface ShadowPullRunnerAdapterOptions {
   /** Bound on the shadow ledger write, clamped to 1..2000; defaults to 250. */
   readonly lockTimeoutMs?: number;
   readonly nowIso?: () => string;
+  /** Called with a fixed code when a started session was not recorded, or not within the bound. */
+  readonly onNotRecorded?: (code: ShadowRecordFailureCode) => void;
 }
+
+export type ShadowRecordFailureCode = 'start-record-timeout' | 'start-record-failed' | 'start-record-unresolved';
 
 const DEFAULT_TIMEOUT_MS = 250;
 const MAX_TIMEOUT_MS = 2000;
@@ -82,10 +86,13 @@ function resolveValue(
     .catch(() => null);
 }
 
-function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+function withTimeout(
+  work: Promise<ShadowRecordFailureCode | null>,
+  timeoutMs: number,
+): Promise<ShadowRecordFailureCode | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new Error('shadow ledger write timed out')), timeoutMs);
+  const expired = new Promise<ShadowRecordFailureCode>((resolve) => {
+    timer = setTimeout(() => resolve('start-record-timeout'), timeoutMs);
   });
   return Promise.race([work, expired]).finally(() => clearTimeout(timer));
 }
@@ -107,6 +114,7 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
   private readonly repository: ShadowPullRunnerValue;
   private readonly timeoutMs: number;
   private readonly nowIso: () => string;
+  private readonly onNotRecorded: ((code: ShadowRecordFailureCode) => void) | undefined;
 
   describeRunner?: () => AttemptRunnerRecord | undefined;
   inspectWorktreeRun?: (ref: WorktreeRunRef) => Promise<WorktreeRunState>;
@@ -145,6 +153,7 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
     this.repository = options.repository;
     this.timeoutMs = clampTimeout(options.lockTimeoutMs);
     this.nowIso = options.nowIso ?? (() => new Date().toISOString());
+    this.onNotRecorded = options.onNotRecorded;
     if (typeof inner.describeRunner === 'function') {
       this.describeRunner = () => inner.describeRunner?.();
     }
@@ -167,8 +176,9 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
     const result = await this.inner.startSession(request);
     try {
       // The whole shadow record — per-run resolution included — is bounded by
-      // the same lock timeout and swallowed: the SSH result stands unchanged.
-      await withTimeout(this.recordPending(request, result), this.timeoutMs);
+      // the same lock timeout and never thrown: the SSH result stands unchanged.
+      const failure = await withTimeout(this.recordPending(request, result), this.timeoutMs);
+      if (failure !== null) this.onNotRecorded?.(failure);
     } catch {
       // The shadow record is best effort; the SSH result stands unchanged.
     }
@@ -186,9 +196,9 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
   private async recordPending(
     request: StartRunnerSessionRequest,
     result: StartRunnerSessionResult,
-  ): Promise<void> {
+  ): Promise<ShadowRecordFailureCode | null> {
     try {
-      if (result.outcome !== 'started') return;
+      if (result.outcome !== 'started') return null;
       // `request.runId` wins when the dispatch use case wires it; otherwise the
       // composition root's static id or per-run resolver answers. A blank
       // resolution yields no entry: the observer could not associate it anyway.
@@ -196,7 +206,7 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
         ? request.runId
         : await resolveValue(this.runId, request);
       const resolvedRepository = await resolveValue(this.repository, request);
-      if (!isNonBlank(resolvedRunId) || !isNonBlank(resolvedRepository)) return;
+      if (!isNonBlank(resolvedRunId) || !isNonBlank(resolvedRepository)) return 'start-record-unresolved';
       const runId: string = resolvedRunId;
       const repository: string = resolvedRepository;
       const input: ShadowLedgerPendingInput = {
@@ -212,9 +222,9 @@ export class ShadowPullRunnerAdapter implements ExecutionRunnerPort {
         seat: seatOf(request),
         timeoutSeconds: request.timeLimitSeconds,
       };
-      await this.ledger.appendPending(input);
+      return (await this.ledger.appendPending(input)).ok ? null : 'start-record-failed';
     } catch {
-      // The shadow record is best effort; the SSH result stands unchanged.
+      return 'start-record-failed';
     }
   }
 }

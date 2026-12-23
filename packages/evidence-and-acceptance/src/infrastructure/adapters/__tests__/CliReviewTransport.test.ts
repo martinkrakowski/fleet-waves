@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
-import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE } from '../../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE } from '../../../domain/untrusted-input.js';
 import type { IndependentReviewTransportResult } from '../IndependentReviewAdapter.adapter.js';
 import { IndependentReviewAdapter } from '../IndependentReviewAdapter.adapter.js';
 import {
@@ -1346,7 +1346,8 @@ describe('CliReviewTransport', () => {
         reviewKnownFalsePositives(true),
         `Diff:\n<<<UNTRUSTED nonce=${NONCE} label="diff">>>\n${DIFF}\n<<<END UNTRUSTED nonce=${NONCE}>>>`,
         `${BRIEF_INPUT_RULE}\n\nBrief:\n<<<UNTRUSTED nonce=${NONCE} label="brief">>>\n${BRIEF}\n<<<END UNTRUSTED nonce=${NONCE}>>>\n\n` +
-          'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.',
+          'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.' +
+          `\n\n${INPUT_BOUNDARY_RULE}`,
         REVIEW_REPLY_CONTRACT,
       ].join('\n\n');
       expect(prompt).toBe(expected);
