@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import type { AttemptRecord } from '../../../../domain/execution-records.js';
 import { LaneRun } from '../../../../domain/entities/LaneRun.js';
 import { buildLaneRunStepKey, laneRunStopForceKey, laneRunStopKey } from '../../../../domain/lane-run-keys.js';
+import { REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS } from '../../../../domain/lane-run-decider.js';
 import { LANE_RUN_REVIEW_GENERATION_KEY_BUDGET } from '../../../../domain/lane-run-review-facts.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../../domain/value-objects/LaneRunState.vo.js';
@@ -119,6 +120,8 @@ interface HarnessOptions {
   readonly jobs?: boolean;
   /** Round 1: attempt 1 at head A had a failed code review with this many findings; the fix is at head B. */
   readonly priorFindings?: number;
+  /** Minutes of an unreachable reviewer before the run parks; the default window when absent. */
+  readonly windowMinutes?: number;
 }
 
 async function harnessOf(options: HarnessOptions = {}) {
@@ -250,6 +253,7 @@ async function harnessOf(options: HarnessOptions = {}) {
       },
     },
     ...(options.detached === undefined ? {} : { detachedReviews: options.detached }),
+    ...(options.windowMinutes === undefined ? {} : { reviewSeatUnavailableWindowMinutes: options.windowMinutes }),
     ...(options.jobs === false
       ? {}
       : {
@@ -605,15 +609,21 @@ describe('detached reviews', () => {
     });
 
     it.each(states)('parks the run once %s jobs have filled the unavailable window', async (state) => {
-      const harness = await startedHarness();
+      const windowMinutes = 20;
+      const harness = await startedHarness({ windowMinutes });
       harness.fakes.status = async () => ({ state, ...TIMES });
-      let answer = await harness.advance();
-      let passes = 0;
-      for (; answer.outcome !== 'parked' && passes < 200; passes += 1) {
-        answer = await harness.advance(at(120 + passes * 60));
+      // The first ended job is read one minute after NOW, which opens the window.
+      let answer = await harness.advance(at(60));
+      let minute = 1;
+      while (answer.outcome !== 'parked' && minute < 200) {
+        minute += 1;
+        answer = await harness.advance(at(minute * 60));
       }
       expect(answer).toMatchObject({ outcome: 'parked', reason: 'review-seat-unavailable' });
-      expect(harness.started.length).toBeLessThanOrEqual(LANE_RUN_REVIEW_GENERATION_KEY_BUDGET);
+      // The window ended it, not the key budget: it is over, by at most one backoff, and keys are left.
+      expect(minute - 1).toBeGreaterThanOrEqual(windowMinutes);
+      expect(minute - 1).toBeLessThanOrEqual(windowMinutes + REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS / 60_000 + 1);
+      expect(harness.started.length).toBeLessThan(LANE_RUN_REVIEW_GENERATION_KEY_BUDGET);
     });
   });
 
