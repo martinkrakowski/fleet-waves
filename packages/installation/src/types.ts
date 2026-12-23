@@ -531,11 +531,6 @@ export interface ConductorPolicy {
   /** Whether a head's code review runs in the same step as its brief check, whatever the brief check says; default false. */
   readonly codeReviewBesideBriefCheck?: boolean;
   readonly premergeMode?: ConductorPremergeMode;
-  /**
-   * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
-   * feature is off. Its seat's model must differ from every reviewer seat's model.
-   */
-  readonly escalationSeat?: string;
   /** Whether automatic escalation triage is enabled; absent means off. */
   readonly escalationTriage?: 'off' | 'on';
   /** Maximum escalation spend in USD; absent or null means no cap. */

@@ -375,20 +375,7 @@ function escalationGuardedSeat(
   if (facts.seatEscalated !== true || fixSeat.kind === 'refused') {
     return fixSeat;
   }
-  const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
-  const recorded = record.seatEscalation?.seat;
-  if (
-    fixSeat.kind !== 'seat' ||
-    configured === '' ||
-    fixSeat.seat.seatId !== configured ||
-    (recorded !== undefined && recorded !== configured)
-  ) {
-    return { kind: 'refused', detail: 'seat-not-in-plan' };
-  }
-  if (latest.sessionId !== null) {
-    return { kind: 'refused', detail: 'seat-not-expressible' };
-  }
-  return fixSeat;
+  return { kind: 'refused', detail: 'seat-not-in-plan' };
 }
 
 function isWorktreePathValid(worktreePath: unknown): worktreePath is string {

@@ -243,7 +243,6 @@ const fullV2File = {
       reviewSeatUnavailableWindowMinutes: 90,
       codeReviewBesideBriefCheck: true,
       premergeMode: 'auto-attest',
-      escalationSeat: 'escalation',
       escalationTriage: 'on',
       escalationCostCapUsd: 3,
       autoLandClasses: ['tier-1', 'tier-2'],
