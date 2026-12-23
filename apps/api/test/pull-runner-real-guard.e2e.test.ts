@@ -136,11 +136,13 @@ describe("pull runner against the real guard and routes", () => {
   });
   const auditOf = (audit: string): Json[] => audit.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Json);
 
-  /** The decoded bytes of the one outcome artifact held by the store. */
+  /** The decoded bytes of the one outcome artifact the store captured; the sink is dropped once it is captured. */
   function outcomeOf(jobId: string): Json {
-    const chunks = store.sinkOf(jobId).filter((c) => c.type === "artifact" && c.name === "outcome.json");
-    expect(chunks.length).toBeGreaterThan(0);
-    return JSON.parse(Buffer.concat(chunks.map((c) => Buffer.from(c.data))).toString("utf8")) as Json;
+    const read = store.outcomeOf(jobId);
+    if (read.state !== "complete") {
+      throw new Error(`outcome of ${jobId} is ${read.state}, not complete`);
+    }
+    return JSON.parse(Buffer.from(read.bytes).toString("utf8")) as Json;
   }
 
   it("answers one granted job: digest-verified outcome stored, intent before result in the audit log", async () => {

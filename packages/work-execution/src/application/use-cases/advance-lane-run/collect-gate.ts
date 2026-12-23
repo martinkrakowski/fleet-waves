@@ -1,5 +1,6 @@
 /** The `act collect` and `act gate` steps of AdvanceLaneRunUseCase (AL-2). */
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
+import type { CollectAttemptArtifactsRequest, CollectAttemptArtifactsResult } from '../../ports/in/CollectAttemptArtifactsPort.in-port.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { classifyGateCommandInfrastructureFailure, type GateInfrastructureCheckResult } from '../../../domain/lane-run-decider.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
@@ -21,7 +22,7 @@ import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { isPlatformRepository } from '../../../domain/ci-gate-parity.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
-import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
+import { isStoppedHead, type LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark, refusedResult } from './step-context.js';
 import {
@@ -30,6 +31,7 @@ import {
   readFrozenBriefVerified, readFrozenManifestVerified,
 } from './frozen-manifest.js';
 import { historyEntryOf } from '../../../domain/seat-selection.js';
+import { stoppedAttemptAdvancedHead } from './facts.js';
 import { startReviewsInFlight } from './review-fix.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { worktreeRecoveryPatchInputsValid } from './prepare-dispatch.js';
@@ -85,7 +87,7 @@ async function performCollectPass(ctx: AdvanceStepContext,
   // RSTPARK1b: an unreadable frozen manifest is transient. Wait (bounded, per
   // collect key) BEFORE the intent, so an initial wait appends no run-journal
   // intent; the same wait runs again in `runCollectBody` for a reconciled key.
-  if (latest.state === 'ended' && latest.completionReceipt !== null) {
+  if (isCollectable(gathered, latest)) {
     const early = await classifyCollectManifestRead(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
     if (early.kind === 'manifest-unreadable' && early.unresolvableHost !== true) {
       const waited = await waitOnUnreadableCollectManifest(ctx, record, latest, decision.key, request);
@@ -105,6 +107,31 @@ async function performCollectPass(ctx: AdvanceStepContext,
     return refusedResult(intentRefusal);
   }
   return runCollectBody(ctx, record, gathered, decision, request, decision.key);
+}
+
+/** An ended attempt, or one stopped at its limit whose stop recorded a new commit, with a completion receipt. */
+function isCollectable(gathered: GatheredLaneRunFacts, latest: AttemptRecord): boolean {
+  return latest.completionReceipt !== null &&
+    (latest.state === 'ended' || (latest.state === 'cancelled' && gathered.facts.attempt?.stoppedHead !== undefined));
+}
+
+/** Collect a stopped attempt at the commit its stop recorded; a worktree that is not clean at that commit is refused. */
+async function collectStoppedAttempt(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+  latest: AttemptRecord,
+  collectRequest: CollectAttemptArtifactsRequest,
+): Promise<CollectAttemptArtifactsResult> {
+  const collect = ctx.deps.collectAttemptArtifacts;
+  const stoppedHead = gathered.facts.attempt?.stoppedHead;
+  if (collect?.collectStoppedAttemptArtifacts === undefined || stoppedHead === undefined) {
+    return { outcome: 'refused', reason: 'The stopped attempt has no new commit to collect' };
+  }
+  const expectedHeadCommit = await stoppedAttemptAdvancedHead(ctx, latest, gathered.attemptRecords);
+  if (expectedHeadCommit === null || !isStoppedHead(expectedHeadCommit, stoppedHead)) {
+    return { outcome: 'refused', reason: 'The worktree is no longer clean at the commit the stop recorded' };
+  }
+  return collect.collectStoppedAttemptArtifacts({ ...collectRequest, expectedHeadCommit });
 }
 
 /**
@@ -149,7 +176,8 @@ export async function runCollectBody(ctx: AdvanceStepContext,
   if (ctx.deps.commitEditOnlyAttempt === undefined) {
     return { outcome: 'not-wired', step: decision.step };
   }
-  if (latest.state !== 'ended' || latest.completionReceipt === null) {
+  const receipt = latest.completionReceipt;
+  if (receipt === null || !isCollectable(gathered, latest)) {
     await recordRefusedAttemptUsage(ctx, latest);
     const resultRefusal = await appendRunResult(ctx, request, key, 'refused', 'no-completion-receipt');
     if (resultRefusal !== null) {
@@ -185,7 +213,10 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode: 'collect-refused' };
   }
   const commitEditOnlyAttempt = ctx.deps.commitEditOnlyAttempt;
-  {
+  // A stopped attempt is collected only for a new commit on a clean worktree, where this step has
+  // nothing to commit; `collectStoppedAttempt` reads both again.
+  const stopped = latest.state === 'cancelled';
+  if (!stopped) {
     const committed = await commitEditOnlyAttempt.commitEditOnlyAttempt({
       attemptId: latest.id,
       nowIso: request.nowIso,
@@ -238,12 +269,15 @@ export async function runCollectBody(ctx: AdvanceStepContext,
       return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'edit-only-unknown' };
     }
   }
-  const collected = await collect.collectAttemptArtifacts({
+  const collectRequest: CollectAttemptArtifactsRequest = {
     attemptId: latest.id,
     workOrderId: record.workOrderId,
     expectedArtifacts,
-    completionReceipt: latest.completionReceipt,
-  });
+    completionReceipt: receipt,
+  };
+  const collected = stopped
+    ? await collectStoppedAttempt(ctx, gathered, latest, collectRequest)
+    : await collect.collectAttemptArtifacts(collectRequest);
   if (collected.outcome === 'collected') {
     // Refuse early: a head that a required reviewer role cannot take parks here, before the gate and the
     // review spend time. Unreadable facts or absent wiring never park (the review refuses later, as today).
