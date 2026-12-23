@@ -4283,6 +4283,23 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
     expect(escalationRefusalOf(entries, RUN_ID)).toBe('escalation-seat-unconfigured');
   });
 
+  it('refuses the dispatch of a fix attempt prepared by an older build for an escalated run', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    await admit(harness, (await harness.runRepo.get(RUN_ID))?.attemptIds[1] as string);
+    const appended = await harness.runJournal.append(
+      laneRunConductEntry(harness.deps.newUlid(), RUN_ID, 'fixing', LATER, 'escalation-seat'),
+    );
+    expect(appended.outcome).toBe('appended');
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
+    expect(harness.dispatchRequests).toHaveLength(0);
+    const refused = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.reasonCode === 'dispatch-refused');
+    expect(refused).toHaveLength(1);
+    expect(refused[0]).toMatchObject({ outcome: 'refused', detail: 'seat-not-in-plan' });
+  });
+
   it('an escalation-seat-unavailable park raises exactly one owner question and one notice', async () => {
     const harness = await escalatedHarness('escalation-seat', { wireParkNotice: true });
     const notice = harness.deps.parkNotice as NonNullable<typeof harness.deps.parkNotice>;

@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -6,6 +8,7 @@ import {
   PARK_ESCALATION_STAY_REASONS,
   decideParkEscalation,
 } from '../park-escalation.js';
+import { checkParkEscalation } from '../lane-run-transitions.js';
 import { PARK_FINDINGS_MAX_COUNT } from '../park-findings-view.js';
 
 const PARKED_FIX = {
@@ -410,5 +413,27 @@ describe('decideParkEscalation', () => {
         getPrototypeOf() { throw new Error('boom'); },
       }), [], DIRTY),
     ).toEqual({ kind: 'stay-parked', reason: 'malformed-parked-record' });
+  });
+});
+
+describe('checkParkEscalation with a Proxy detector', () => {
+  it('refuses a Proxy record or parked with a typed result and runs no trap', () => {
+    const traps: string[] = [];
+    const observed = <T extends object>(target: T): T =>
+      new Proxy(target, new Proxy({}, { get: (_handler, trap) => void traps.push(String(trap)) }));
+    const record = { revision: 1, round: 0, parked: { ...PARKED_FIX } };
+    const check = (input: unknown) =>
+      checkParkEscalation({
+        record: input,
+        state: 'parked',
+        stopMode: null,
+        expectedRevision: 1,
+        history: [],
+        dirtyWorktree: DIRTY,
+        isProxy: types.isProxy,
+      } as never);
+    expect(check(observed(record))).toEqual({ ok: false, reason: 'malformed-input' });
+    expect(check({ ...record, parked: observed({ ...PARKED_FIX }) })).toEqual({ ok: false, reason: 'malformed-parked-record' });
+    expect(traps).toEqual([]);
   });
 });
