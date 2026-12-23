@@ -14,7 +14,7 @@
  * be frozen as `['yarn', '<script>']` without ever naming a shell.
  */
 
-import { snapshotPlainData } from '@fleet/shared';
+import { sameRepository, snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 
 import { AcceptanceSpec, MAX_GATE_COMMANDS } from './value-objects/AcceptanceSpec.vo.js';
@@ -77,13 +77,13 @@ export const CI_PARITY_LIMIT_REASON =
 /**
  * Whether a project's repository is this platform's own: the CI-parity set
  * names scripts that exist only in this repository, so any other project's
- * conducted gate keeps its declared commands.
+ * conducted gate keeps its declared commands. `sameRepository` decides which
+ * spellings and which earlier name are that repository.
  */
-const PLATFORM_REPOSITORY_PATTERN =
-  /^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)martinkrakowski\/(?:fleet-v2|fleet-waves)(?:\.git)?\/?$/;
+const PLATFORM_REPOSITORY = 'martinkrakowski/fleet-waves';
 
 export function isPlatformRepository(repository: string): boolean {
-  return PLATFORM_REPOSITORY_PATTERN.test(repository);
+  return sameRepository(repository, PLATFORM_REPOSITORY);
 }
 
 /** Byte-identical argv comparison, order-sensitive. */
