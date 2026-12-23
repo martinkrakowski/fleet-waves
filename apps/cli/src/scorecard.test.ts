@@ -102,7 +102,7 @@ async function seedStoppedRun(runtime: FleetCliRuntime, finish: boolean = true):
     ownedPaths: [],
     policyRevision: 'policy-example-1',
     prerequisiteWorkOrderIds: [],
-    state: 'registered',
+    state: 'approved',
     revision: 1,
     createdAtIso: '2026-11-09T08:00:00.000Z',
     updatedAtIso: '2026-11-09T08:00:00.000Z',
