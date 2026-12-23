@@ -28,7 +28,7 @@ export const MAX_RUN_ID_LENGTH = 128;
 /** The verdicts `mapSpendDecisionToCapVerdict` can produce. */
 export type SpendCapVerdict = 'within' | 'exceeded' | 'invalid';
 
-/** Park reason, kept local to this module (see also admission-order). */
+/** Park reason, kept local to this module. */
 export type SpendCapAdmissionParkReason = 'spend-cap';
 
 /**

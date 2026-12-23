@@ -13,7 +13,6 @@ export * from './seat-availability.js';
 export * from './auto-merge-revision.js';
 export * from './runner-defaults.js';
 export * from './conductor-revision.js';
-export * from './ordering-policy.js';
 export * from './keys.js';
 export {
   CONDUCTOR_REAPER_REPAIR_KINDS,

@@ -536,9 +536,8 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
       [fullWritten, CHAIN_KEYS, ['chains']],
       [fixtureRoot, CHAIN_STEP_KEYS, ['chains', 'implementer', '0']],
       [fullWritten, CHAIN_STEP_KEYS, ['chains', 'implementer', '0']],
-      // policy.ordering is serialized by WO3b; drop this filter with that change.
-      [fixtureRoot, POLICY_KEYS.filter((key) => key !== 'ordering'), ['policy']],
-      [fullWritten, POLICY_KEYS.filter((key) => key !== 'ordering'), ['policy']],
+      [fixtureRoot, POLICY_KEYS, ['policy']],
+      [fullWritten, POLICY_KEYS, ['policy']],
       [fixtureRoot, FORBIDDEN_ROUTE_KEYS, ['policy', 'forbiddenRoutes', '0']],
       [fullWritten, FORBIDDEN_ROUTE_KEYS, ['policy', 'forbiddenRoutes', '0']],
       [fixtureRoot, PROVIDER_BUDGET_KEYS, ['policy', 'providerBudgets', '0']],
