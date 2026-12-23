@@ -169,6 +169,10 @@ interface HarnessOptions {
   readonly freeSeatBar?: StartLaneRunDependencies['freeSeatBar'];
   readonly turnedOffSeats?: StartLaneRunDependencies['turnedOffSeats'];
   readonly seatCatalog?: StartLaneRunDependencies['seatCatalog'];
+  readonly baseBranchCi?: StartLaneRunDependencies['baseBranchCi'];
+  readonly reviewFixRounds?: StartLaneRunDependencies['reviewFixRounds'];
+  /** The `Fix-rounds:` line the prepared brief carried. */
+  readonly briefFixRounds?: 1 | 2;
   /** CB33: a persisted capacity journal in this state directory. */
   readonly stateDir?: string;
 }
@@ -321,6 +325,7 @@ function makeHarness(options: HarnessOptions = {}) {
             prosePath: (placed.worktreePath ?? WORKTREE_PATH) + '/.lane/brief.md',
             manifestPath: (placed.worktreePath ?? WORKTREE_PATH) + '/.lane/brief-manifest.json',
             selectedKnowledgeVersions: [],
+            ...(options.briefFixRounds === undefined ? {} : { fixRoundLimit: options.briefFixRounds }),
           },
         };
       }
@@ -361,10 +366,12 @@ function makeHarness(options: HarnessOptions = {}) {
     cancelPreparedAttempt,
     computeDigest: (content) => DIGEST.slice(0, 8) + String(content.length).padStart(56, '0'),
     isProxy: types.isProxy,
+    ...(options.reviewFixRounds === undefined ? {} : { reviewFixRounds: options.reviewFixRounds }),
     ...(options.firstPassRotation === undefined ? {} : { firstPassRotation: options.firstPassRotation }),
     ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
     ...(options.turnedOffSeats === undefined ? {} : { turnedOffSeats: options.turnedOffSeats }),
     ...(options.seatCatalog === undefined ? {} : { seatCatalog: options.seatCatalog }),
+    ...(options.baseBranchCi === undefined ? {} : { baseBranchCi: options.baseBranchCi }),
   });
 
   return {
@@ -503,6 +510,28 @@ describe('StartLaneRunUseCase stored baseBranch (RP1c)', () => {
     expect((await harness.useCase.startLaneRun(requestFixture())).outcome).toBe('started');
     expect(harness.resolveTipCalls.map((call) => call.baseBranch)).toEqual(['chain/example-1']);
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ baseBranch: 'chain/example-1' }));
+  });
+});
+
+describe('StartLaneRunUseCase fix rounds', () => {
+  const limitOf = async (tier: 1 | 2, options: HarnessOptions) => {
+    const harness = makeHarness(options);
+    await harness.useCase.startLaneRun(requestFixture({ tier }));
+    const run = await harness.runRepo.get(RUN_ID);
+    expect(run).not.toBeNull();
+    return Object.hasOwn(run!, 'fixRoundLimit') ? run!.fixRoundLimit : 'absent';
+  };
+  const setting = { tier1: 2, tier2: 1 };
+
+  it('records the setting of the run tier, and nothing at the default', async () => {
+    expect(await limitOf(2, { reviewFixRounds: setting })).toBe(1);
+    expect(await limitOf(1, { reviewFixRounds: setting })).toBe('absent');
+    expect(await limitOf(2, {})).toBe('absent');
+  });
+
+  it('lets the brief override the setting in both directions', async () => {
+    expect(await limitOf(2, { reviewFixRounds: setting, briefFixRounds: 2 })).toBe('absent');
+    expect(await limitOf(1, { reviewFixRounds: setting, briefFixRounds: 1 })).toBe(1);
   });
 });
 
@@ -3377,5 +3406,48 @@ describe('the conductor draws the seat plan from the installation (SEATDRAW-1)',
     expect(drawn.result).toMatchObject({ outcome: 'incomplete', step: 'brief' });
     expect(JSON.stringify(drawn.result)).toContain('shares a model family');
     expect(drawn.harness.worktreeCalls).toHaveLength(0);
+  });
+});
+
+describe('StartLaneRunUseCase on a red base branch', () => {
+  it('holds a new start as base-red before it takes a ticket or a slot or writes anything', async () => {
+    const asked: unknown[] = [];
+    const commit = { commitSeatSelection: vi.fn() };
+    const harness = makeHarness({
+      workOrder: storedWorkOrder({ baseBranch: 'chain/example' }),
+      firstPassRotation: { enabled: true, commit },
+      baseBranchCi: async (request) => {
+        asked.push(request);
+        return 'red';
+      },
+    });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toEqual({ outcome: 'no-capacity', reason: 'base-red' });
+    expect(asked).toEqual([{ repository: 'repo-example-1', baseBranch: 'chain/example' }]);
+    expect(commit.commitSeatSelection).not.toHaveBeenCalled();
+    expect(harness.stepLog).toEqual([]);
+  });
+
+  it.each([
+    ['green', async () => 'green' as const],
+    ['pending', async () => 'pending' as const],
+    ['unknown', async () => 'unknown' as const],
+    ['a failed read', async () => Promise.reject(new Error('forge failure'))],
+  ])('starts on %s', async (_label, baseBranchCi) => {
+    const harness = makeHarness({ baseBranchCi });
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({ outcome: 'started' });
+  });
+
+  it.each([
+    ['holds its reservation', (harness: ReturnType<typeof makeHarness>) => harness.setWorktreeAnswers([{ outcome: 'refused', reason: 'git-refused' }])],
+    ['saved its first attempt', (harness: ReturnType<typeof makeHarness>) => harness.failNextRunCreate()],
+  ])('does not ask for a start that already %s', async (_label, interrupt) => {
+    let state: 'green' | 'red' = 'green';
+    const baseBranchCi = vi.fn(async () => state);
+    const harness = makeHarness({ baseBranchCi });
+    interrupt(harness);
+    expect(await harness.useCase.startLaneRun(requestFixture())).toMatchObject({ outcome: 'incomplete' });
+    state = 'red';
+    expect(await harness.useCase.startLaneRun(requestFixture({ nowIso: LATER }))).toMatchObject({ outcome: 'started' });
+    expect(baseBranchCi).toHaveBeenCalledTimes(1);
   });
 });

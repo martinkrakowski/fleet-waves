@@ -435,6 +435,37 @@ describe('RunConductorPassUseCase killall halt marker (LCY4)', () => {
     expect(advance.calls.slice(1).every((call) => call.request.halted === true)).toBe(true);
   });
 
+  it.each([['conductor'], ['killall']])('a step can read a %s halt that began after its admission', async (marker) => {
+    const fx = stores();
+    await createRun(fx.repo);
+    let state: 'clear' | 'halted' = 'clear';
+    const seen: (boolean | undefined)[] = [];
+    const pass = new RunConductorPassUseCase({
+      isProxy: () => false,
+      driverLease: fx.driverLease,
+      runRepo: fx.repo,
+      runJournal: fx.journal,
+      halt: fx.halt,
+      killallHalt: { read: async () => ({ state }) },
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      advance: {
+        advanceLaneRun: async (request) => {
+          seen.push(request.halted, await request.haltedNow?.());
+          if (marker === 'killall') {
+            state = 'halted';
+          } else {
+            await fx.halt.set({ halted: true, nowIso: NOW });
+          }
+          seen.push(await request.haltedNow?.());
+          return { outcome: 'waiting', reason: 'admission' };
+        },
+      },
+      now: () => NOW,
+    });
+    await pass.runPass({ holderId: HOLDER, nowIso: NOW });
+    expect(seen).toEqual([false, false, true]);
+  });
+
   it('a null killallHalt fails closed as killall-halted', async () => {
     const fx = stores();
     await createRun(fx.repo);

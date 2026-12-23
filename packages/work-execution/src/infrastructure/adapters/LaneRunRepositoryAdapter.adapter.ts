@@ -116,6 +116,7 @@ function copy(record: LaneRunRecord): LaneRunRecord {
     runPolicyRevision: record.runPolicyRevision,
     ...(record.branchName === undefined ? {} : { branchName: record.branchName }),
     ...(record.baseBranch === undefined ? {} : { baseBranch: record.baseBranch }),
+    ...(record.fixRoundLimit === undefined ? {} : { fixRoundLimit: record.fixRoundLimit }),
     ...(record.reviewTransportRetry === undefined
       ? {}
       : {
@@ -157,6 +158,7 @@ function identityChanged(stored: LaneRunRecord, candidate: LaneRunRecord): boole
     stored.runPolicyRevision !== candidate.runPolicyRevision ||
     stored.branchName !== candidate.branchName ||
     stored.baseBranch !== candidate.baseBranch ||
+    stored.fixRoundLimit !== candidate.fixRoundLimit ||
     !isPrefix(stored.attemptIds, candidate.attemptIds)
   );
 }

@@ -57,11 +57,13 @@ import {
 
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
 
+import { baseBranchCiQuestion } from './base-branch-ci.js';
 import { createDryRunFakes } from './conductor-dry-run.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
 import { newUlid } from './ulid.js';
 import type { FleetCliRuntime } from './composition.js';
+import { detachedReviewWiringOf } from './composition/conductor.js';
 
 const CREDIT_FLOOR_MAX_USD = 10_000;
 
@@ -444,6 +446,24 @@ export function escalationWiringOf(installation?: FleetInstallation): {
   };
 }
 
+/**
+ * `policy.conductor.slowSuites` as the live conductor uses it. `ci` needs the two-phase gate, and it cannot work with
+ * merge train candidates: a candidate's first CI run reports no `gate`, which is the result this mode waits for. Either
+ * way the conductor refuses to start instead of waiting on every run.
+ */
+export function slowSuitesInCiOf(policy: { readonly slowSuites: 'local' | 'ci' }, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (policy.slowSuites !== 'ci') {
+    return false;
+  }
+  if (env['FLEET_GATE_PHASES'] !== '1') {
+    throw new Error("policy.conductor.slowSuites 'ci' needs FLEET_GATE_PHASES=1");
+  }
+  if (env['FLEET_TRAIN_TITLE_CODE'] === '1') {
+    throw new Error("policy.conductor.slowSuites 'ci' cannot be used with FLEET_TRAIN_TITLE_CODE=1");
+  }
+  return true;
+}
+
 export function buildLiveConductorDriver(
   runtime: FleetCliRuntime,
   options: { readonly maxActiveRuns: number; readonly passConcurrency?: number; readonly stateDir?: string },
@@ -564,6 +584,7 @@ export function buildLiveConductorDriver(
     evaluateAttemptGate: instrumentPort(conductorGateOf(runtime), passRecorder, { '*': 'gate-poll' }),
     // GATEPHASE: two-phase conducted gate, off unless the operator host sets `FLEET_GATE_PHASES=1`.
     gatePhases: process.env['FLEET_GATE_PHASES'] === '1',
+    slowSuitesInCi: slowSuitesInCiOf(policy),
     runnerForAttempt: execution.runnerForAttempt,
     reviewRequest: conductor.reviewRequest,
     reviewAssessment: conductor.reviewAssessment,
@@ -591,6 +612,7 @@ export function buildLiveConductorDriver(
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
     ciFixRounds: policy.ciFixRounds,
     maxSeatParks: policy.maxSeatParks,
+    ...detachedReviewWiringOf(runtime.installation, options.stateDir),
     forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     // CT-2b: the same adapter answers whether a merged PR head contains the lane head.
     forgeAncestry: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
@@ -613,9 +635,11 @@ export function buildLiveConductorDriver(
     // R7b2b: the park escalation seat and the primary reviewer model; absent policy key passes neither.
     ...escalationWiringOf(runtime.installation),
   });
+  const baseBranchCi = baseBranchCiQuestion(runtime.installation, execution.forgeRead);
   const start = new StartLaneRunUseCase({
     workOrderRepo: execution.workOrderRepository,
     profileRead: conductor.profileRead,
+    ...(baseBranchCi === undefined ? {} : { baseBranchCi }),
     // A start during a credit block would only hold a slot: it is refused as under a halt.
     halt: { read: () => conductor.halt.readForStart(new Date().toISOString()) },
     capacity: admission,
@@ -626,6 +650,7 @@ export function buildLiveConductorDriver(
     runRepo: conductor.laneRunRepository,
     runJournal: passRunJournal,
     newEntryId: conductor.newUlid,
+    reviewFixRounds: policy.reviewFixRounds,
     cancelPreparedAttempt,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
@@ -659,6 +684,7 @@ export function buildLiveConductorDriver(
     executionJournal: execution.executionJournal,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
+    unitSize: runtime.installation?.policy?.unitSize,
     recordHeldRelease: createHeldReleaseRecorder(execution.executionJournal),
   });
   const creditFloor = buildCreditFloorOption();

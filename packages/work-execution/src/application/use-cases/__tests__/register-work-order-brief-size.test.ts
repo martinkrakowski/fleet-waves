@@ -87,6 +87,33 @@ describe('RegisterWorkOrderUseCase owned-path cap (BRIEFSIZE-1)', () => {
     expect(saved[0]?.ownedPaths).toHaveLength(7);
   });
 
+  it('registers a unit over a lower tier budget with a warning, and without one when a reason is given', async () => {
+    const { useCase } = setup({ unitSize: { tier2: { maxOwnedFiles: 3 } } });
+    const WARNING = '4 owned files, over the budget of 3 (installation); cut the unit smaller, or keep it and say why';
+    const owned = (unit: string, count: number) => paths(count).map((path) => `${path}/${unit}`);
+    expect(await useCase.registerWorkOrder(request({ workOrderId: 'wo-1', ownedPaths: owned('a', 4), risk: 'high' }))).toMatchObject({
+      outcome: 'registered', sizeWarnings: [WARNING],
+    });
+    const quiet = [
+      request({ workOrderId: 'wo-2', ownedPaths: owned('b', 3), risk: 'high' }),
+      request({ workOrderId: 'wo-3', ownedPaths: owned('c', 4), risk: 'standard' }),
+      request({ workOrderId: 'wo-4', ownedPaths: owned('d', 4), risk: 'high', splitWaiver: WAIVER }),
+    ];
+    for (const each of quiet) {
+      const result = await useCase.registerWorkOrder(each);
+      expect(result.outcome).toBe('registered');
+      expect(result).not.toHaveProperty('sizeWarnings');
+    }
+  });
+
+  it('lifts the cap to a higher tier budget', async () => {
+    const { useCase } = setup({ unitSize: { tier2: { maxOwnedFiles: 8 } } });
+    expect((await useCase.registerWorkOrder(request({ ownedPaths: paths(8) }))).outcome).toBe('registered');
+    expect(await useCase.registerWorkOrder(request({ workOrderId: 'wo-9', ownedPaths: paths(9) }))).toEqual({
+      outcome: 'refused', reason: 'owned-paths-exceed-cap',
+    });
+  });
+
   it('keeps the trimmed split waiver reason with a held registration', async () => {
     const { useCase, heldWorkOrderRepo } = setup();
     await useCase.registerWorkOrder(

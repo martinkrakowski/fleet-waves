@@ -118,6 +118,8 @@ export type RegisterWorkOrderResult =
   | {
       readonly outcome: 'registered';
       readonly workOrder: WorkOrderRecord;
+      /** Present when the unit is over its tier's size budget and no split waiver was given; it is registered all the same. */
+      readonly sizeWarnings?: readonly string[];
       readonly supersededHeld?: SupersededHeldWorkOrder;
     }
   | {

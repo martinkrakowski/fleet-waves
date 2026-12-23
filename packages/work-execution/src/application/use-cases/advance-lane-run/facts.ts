@@ -28,12 +28,14 @@ import {
   laneRunRecordedSeatAdvance,
   laneRunRefusedStep,
   laneRunSeatEscalated,
+  laneRunStoppedHead,
   laneRunStopsIssued,
   laneRunTimedOut,
 } from '../../../domain/lane-run-step-facts.js';
 import { buildLaneRunStepKey, head12Of } from '../../../domain/lane-run-keys.js';
 import { readBoundedDenseArray, readDataProperty } from '../../../domain/plain-record-reads.js';
-import { DEFAULT_CI_FIX_ROUNDS, LANE_RUN_MAX_ROUND, type LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { attemptStartHead, isStoppedWithReceipt } from '../../../domain/stopped-attempt.js';
+import { DEFAULT_CI_FIX_ROUNDS, LANE_RUN_MAX_ROUND, laneRunFixRoundLimitOf, type LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type {
   LaneRunAttemptFact,
   LaneRunFacts,
@@ -112,43 +114,90 @@ export async function fixAttemptNoProgress(
     return false;
   }
   const startHead = prior.artifacts?.headCommit;
-  const port = ctx.deps.worktreeInspect;
-  const recordedHost = conductedRunnerOf(latest);
-  if (typeof startHead !== 'string' || !NO_PROGRESS_HEAD_PATTERN.test(startHead) || port?.inspectWorktree === undefined || recordedHost === null) {
+  if (typeof startHead !== 'string' || !NO_PROGRESS_HEAD_PATTERN.test(startHead)) {
     return false;
+  }
+  // Progress is a moved HEAD OR any uncommitted work: an edit-only seat never commits (the
+  // conductor commits at collect), so a worktree with tracked or untracked changes is working.
+  // Only a clean tree at the start head reads as no progress; an unreadable list reads unknown.
+  const worktree = await cleanWorktreeHeadOf(ctx, latest);
+  return worktree === startHead;
+}
+
+/**
+ * The commit checked out in the attempt's worktree when the tree is clean (no uncommitted and no untracked
+ * path), else null. Every unknown (an unwired inspect port, a missing recorded host, a throw, a malformed
+ * commit, an unreadable list) reads null. One worktree read.
+ */
+async function cleanWorktreeHeadOf(ctx: AdvanceStepContext, attempt: AttemptRecord): Promise<string | null> {
+  const port = ctx.deps.worktreeInspect;
+  const recordedHost = conductedRunnerOf(attempt);
+  if (port?.inspectWorktree === undefined || recordedHost === null) {
+    return null;
   }
   try {
     const inspection: unknown = await port.inspectWorktree({
-      worktreePath: latest.worktreePath,
-      baseCommit: latest.baseCommit,
+      worktreePath: attempt.worktreePath,
+      baseCommit: attempt.baseCommit,
       expectedArtifactPaths: [],
       recordedHost,
     });
     if (typeof inspection !== 'object' || inspection === null) {
-      return false;
+      return null;
     }
     const isProxy = ctx.deps.isProxy ?? (() => false);
-    const checkedOutRead = readDataProperty(inspection, 'checkedOutCommit', isProxy);
-    const checkedOut = checkedOutRead.ok && checkedOutRead.found ? checkedOutRead.value : undefined;
-    const dirty = (key: string): number | null => {
+    const empty = (key: string): boolean => {
       const prop = readDataProperty(inspection, key, isProxy);
-      if (!prop.ok || !prop.found) {
-        return null;
-      }
-      const list = readBoundedDenseArray(prop.value, 4096);
-      return list === null ? null : list.array.length;
+      return prop.ok && prop.found && readBoundedDenseArray(prop.value, 0) !== null;
     };
-    // Progress is a moved HEAD OR any uncommitted work: an edit-only seat never commits (the
-    // conductor commits at collect), so a worktree with tracked or untracked changes is working.
-    // Only a clean tree at the start head reads as no progress; an unreadable list reads unknown.
-    const tracked = dirty('uncommittedPaths');
-    const untracked = dirty('untrackedPaths');
-    return (
-      typeof checkedOut === 'string' && NO_PROGRESS_HEAD_PATTERN.test(checkedOut) && checkedOut === startHead &&
-      tracked === 0 && untracked === 0
-    );
+    const head = readDataProperty(inspection, 'checkedOutCommit', isProxy);
+    return head.ok && typeof head.value === 'string' && NO_PROGRESS_HEAD_PATTERN.test(head.value) &&
+      empty('uncommittedPaths') && empty('untrackedPaths')
+      ? head.value
+      : null;
   } catch {
-    return false;
+    return null;
+  }
+}
+
+/**
+ * The full id of the new commit a stopped attempt left on a clean worktree, else null. The commit must be
+ * a strict descendant of the head the attempt started from, without a merge from elsewhere: the rule by
+ * which the next seat's dispatch adopts such a head, so no other commit is accepted here. Only an
+ * opencode seat commits for itself; an agy seat's commits are the conductor's. Every unknown reads null.
+ */
+export async function stoppedAttemptAdvancedHead(
+  ctx: AdvanceStepContext,
+  attempt: AttemptRecord,
+  records: readonly (AttemptRecord | null)[],
+): Promise<string | null> {
+  const recordedHost = conductedRunnerOf(attempt);
+  const startHead = attemptStartHead(attempt, records);
+  const port = ctx.deps.worktreeInspect;
+  if (
+    !isStoppedWithReceipt(attempt) || recordedHost?.kind !== 'opencode' ||
+    startHead === null || !NO_PROGRESS_HEAD_PATTERN.test(startHead) || port?.isStrictDescendant === undefined
+  ) {
+    return null;
+  }
+  const head = await cleanWorktreeHeadOf(ctx, attempt);
+  if (head === null || head === startHead) {
+    return null;
+  }
+  try {
+    const answer: unknown = await port.isStrictDescendant({
+      worktreePath: attempt.worktreePath,
+      ancestorCommit: startHead,
+      descendantCommit: head,
+      recordedHost,
+    });
+    if (typeof answer !== 'object' || answer === null) {
+      return null;
+    }
+    const outcome = readDataProperty(answer, 'outcome', ctx.deps.isProxy ?? (() => false));
+    return outcome.ok && outcome.value === 'strict-descendant' ? head : null;
+  } catch {
+    return null;
   }
 }
 
@@ -230,6 +279,7 @@ export async function attemptFactOf(
     seatIndex: latest.seatSelection?.seatIndex ?? 0,
   };
   const timedOut = laneRunTimedOut(entries, record.runId, placementOfRecord.round, placementOfRecord.seatIndex);
+  const stoppedHead = isStoppedWithReceipt(latest) ? laneRunStoppedHead(entries, record.runId, latest.id) : null;
   return {
     attemptId: latest.id,
     round: placementOfRecord.round,
@@ -240,6 +290,7 @@ export async function attemptFactOf(
     stopsIssued: laneRunStopsIssued(entries, record.runId, placementOfRecord.round, placementOfRecord.seatIndex),
     dispatchResult: laneRunAttemptDispatchResult(entries, record.runId, latest.id),
     collection: await collectionFactOf(latest, prior, artifactPort),
+    ...(stoppedHead === null ? {} : { stoppedHead }),
   };
 }
 
@@ -531,7 +582,7 @@ function ciFixFactsOf(
   state: LaneRunStateValue,
   entries: readonly LaneRunJournalEntryRecord[],
 ): { readonly ciFixRound?: true } {
-  return state === 'fixing' && laneRunCiFixRoundsUsed(entries, record.runId) > 0 ? { ciFixRound: true } : {};
+  return state === 'fixing' && laneRunCiFixRoundsUsed(entries, record.runId, laneRunFixRoundLimitOf(record)) > 0 ? { ciFixRound: true } : {};
 }
 
 /**
@@ -551,14 +602,15 @@ async function ciFixAvailableOf(
 ): Promise<{ readonly ciFixAvailable?: true }> {
   const port = ctx.deps.ciFailureDetails;
   const budget = ctx.deps.ciFixRounds ?? DEFAULT_CI_FIX_ROUNDS;
+  const limit = laneRunFixRoundLimitOf(record);
   if (
     port === undefined ||
     state !== 'watching-ci' ||
     ci !== 'failed' ||
     headSha === null ||
-    record.round < LANE_RUN_MAX_ROUND ||
+    record.round < limit ||
     !Number.isSafeInteger(budget) ||
-    laneRunCiFixRoundsUsed(entries, record.runId) >= budget ||
+    laneRunCiFixRoundsUsed(entries, record.runId, limit) >= budget ||
     laneRunCiFailureRecorded(entries, record.runId, record.round, head12)
   ) {
     return {};
