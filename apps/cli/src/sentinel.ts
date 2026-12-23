@@ -75,11 +75,14 @@ import {
   type ForgeReadPort,
   type InvariantProbeReader,
   type InvariantThresholds,
+  type WorkOrderRecord,
   type RunInvariantChecksRequest,
   type RunInvariantChecksResult,
   classifyBaseCi,
+  deadWaitOf,
   DEFAULT_BASE_BRANCH,
   ForgeReadAdapter,
+  WORK_ORDER_STATES,
 } from '@fleet/work-execution';
 
 import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, resolveTelemetryPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
@@ -542,6 +545,183 @@ export async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promis
 
 const UNAVAILABLE_PROBE = { unavailable: true } as const;
 
+const STRANDED_WORK_ORDERS_MAX_ROWS = 64;
+
+export type StrandedWorkOrderCode = 'dead-prerequisite' | 'never-started';
+
+/** One approved work order that nothing will start: its id, the reason, and when its wait began. */
+export interface StrandedWorkOrderRow {
+  readonly workOrderId: string;
+  readonly code: StrandedWorkOrderCode;
+  readonly sinceIso: string;
+}
+
+export interface StrandedWorkOrdersDeps {
+  /** The pass's own run listing, already loaded and shared with the other readers of the pass. */
+  readonly loadRuns: () => Promise<{ readonly listing: { readonly orderIdsWithRun: ReadonlySet<string> } } | null>;
+  readonly workOrderRepo: Pick<WorkOrderRepositoryAdapter, 'listWorkOrdersByProject'>;
+  readonly heldOrderRepo: Pick<HeldWorkOrderRepositoryAdapter, 'listHeldWorkOrders'>;
+}
+
+/** An optional own string field: absent is `undefined`, a present non-string is `null` (unreadable). */
+function optionalOwnString(record: unknown, key: string): string | undefined | null {
+  const value = ownData(record, key);
+  if (value === undefined) return undefined;
+  return typeof value === 'string' ? value : null;
+}
+
+/** A plain copy of an optional own plan reference, `undefined` when absent, `null` when malformed. */
+function readablePlanRef(record: unknown): WorkOrderRecord['planRef'] | null {
+  const planRef = ownData(record, 'planRef');
+  if (planRef === undefined) return undefined;
+  if (typeof planRef !== 'object' || planRef === null || types.isProxy(planRef)) return null;
+  const projectId = ownData(planRef, 'projectId');
+  const planId = ownData(planRef, 'planId');
+  const laneId = ownData(planRef, 'laneId');
+  if (typeof projectId !== 'string' || typeof planId !== 'string' || typeof laneId !== 'string') return null;
+  return { projectId, planId, laneId };
+}
+
+/**
+ * A plain copy of one work order record, made from own data properties only, or null when a field the
+ * dead-wait reading compares or parses is not readable own data of the right type: id, state, project,
+ * task, lane, prerequisite list, creation or update time, plan reference or superseded order. The copy
+ * carries only checked values set explicitly, so no getter of the original runs later.
+ */
+function readableOrder(record: unknown): WorkOrderRecord | null {
+  const id = ownData(record, 'id');
+  const state = ownData(record, 'state');
+  const updatedAtIso = ownData(record, 'updatedAtIso');
+  const prerequisites = denseList(ownData(record, 'prerequisiteWorkOrderIds'), BACKLOG_MAX_RECORDS);
+  if (typeof id !== 'string' || id === '' || typeof state !== 'string' || !isZonedIsoDateTime(updatedAtIso)) return null;
+  const knownState = WORK_ORDER_STATES.find((value) => value === state);
+  if (knownState === undefined) return null;
+  if (prerequisites === null || !prerequisites.every((entry) => typeof entry === 'string')) return null;
+  const projectId = ownData(record, 'projectId');
+  const taskId = ownData(record, 'taskId');
+  const laneId = ownData(record, 'laneId');
+  const createdAtIso = ownData(record, 'createdAtIso');
+  if (typeof projectId !== 'string' || typeof taskId !== 'string' || typeof laneId !== 'string') return null;
+  if (!isZonedIsoDateTime(createdAtIso)) return null;
+  const planRef = readablePlanRef(record);
+  if (planRef === null) return null;
+  const supersedesWorkOrderId = optionalOwnString(record, 'supersedesWorkOrderId');
+  if (supersedesWorkOrderId === null) return null;
+  const copy = {
+    id,
+    projectId,
+    taskId,
+    laneId,
+    state: knownState,
+    prerequisiteWorkOrderIds: prerequisites,
+    createdAtIso,
+    updatedAtIso,
+    ...(planRef === undefined ? {} : { planRef }),
+    ...(supersedesWorkOrderId === undefined ? {} : { supersedesWorkOrderId }),
+  };
+  return copy as unknown as WorkOrderRecord;
+}
+
+/** The readable work orders by id, or null when one record is not readable (never a partial list). */
+function ordersById(records: readonly unknown[]): Map<string, WorkOrderRecord> | null {
+  const byId = new Map<string, WorkOrderRecord>();
+  for (const record of records) {
+    const order = readableOrder(record);
+    if (order === null) return null;
+    byId.set(order.id, order);
+  }
+  return byId;
+}
+
+/** The work order ids the held-order store lists, or null when its answer is not a readable `ok` list. */
+async function heldOrderIds(heldOrderRepo: StrandedWorkOrdersDeps['heldOrderRepo']): Promise<Set<string> | null> {
+  const listed = await heldOrderRepo.listHeldWorkOrders();
+  if (ownData(listed, 'outcome') !== 'ok') return null;
+  const records = denseList(ownData(listed, 'records'), BACKLOG_MAX_RECORDS);
+  if (records === null) return null;
+  const ids = new Set<string>();
+  for (const record of records) {
+    const id = ownData(record, 'workOrderId');
+    if (typeof id !== 'string') return null;
+    ids.add(id);
+  }
+  return ids;
+}
+
+/** The latest update time of the order and its known prerequisites: when the order's wait began. */
+function waitStartIso(order: WorkOrderRecord, byId: ReadonlyMap<string, WorkOrderRecord>): string {
+  let latest = order.updatedAtIso;
+  let latestMs = Date.parse(latest);
+  for (const prerequisiteId of order.prerequisiteWorkOrderIds) {
+    const prerequisite = byId.get(prerequisiteId);
+    if (prerequisite === undefined) continue;
+    const ms = Date.parse(prerequisite.updatedAtIso);
+    if (ms > latestMs) {
+      latest = prerequisite.updatedAtIso;
+      latestMs = ms;
+    }
+  }
+  return latest;
+}
+
+/** True when every prerequisite is known and merged; an order without prerequisites has nothing left to wait for. */
+function everyPrerequisiteMerged(order: WorkOrderRecord, byId: ReadonlyMap<string, WorkOrderRecord>): boolean {
+  for (const prerequisiteId of order.prerequisiteWorkOrderIds) {
+    const prerequisite = byId.get(prerequisiteId);
+    if (prerequisite === undefined || prerequisite.state !== 'merged') return false;
+  }
+  return true;
+}
+
+/** Why one run-less approved order is stranded, or null when something may still start it. */
+function strandedOrderCode(
+  order: WorkOrderRecord,
+  orders: readonly WorkOrderRecord[],
+  byId: ReadonlyMap<string, WorkOrderRecord>,
+  heldIds: ReadonlySet<string>,
+): StrandedWorkOrderCode | null {
+  // A dead wait wins over every other reason: its prerequisite can never end.
+  if (deadWaitOf(order, orders).dead) return 'dead-prerequisite';
+  // A held order waits for an overlap or a slot, which can still free.
+  if (heldIds.has(order.id)) return null;
+  return everyPrerequisiteMerged(order, byId) ? 'never-started' : null;
+}
+
+/** Oldest wait first, then by id in code unit order. */
+function compareStrandedRows(left: StrandedWorkOrderRow, right: StrandedWorkOrderRow): number {
+  const byTime = Date.parse(left.sinceIso) - Date.parse(right.sinceIso);
+  if (byTime !== 0) return byTime;
+  if (left.workOrderId < right.workOrderId) return -1;
+  if (left.workOrderId > right.workOrderId) return 1;
+  return 0;
+}
+
+/**
+ * The approved work orders that no run names and that nothing will start: those whose wait is dead, and those
+ * whose prerequisites all merged while no held record waits. Rows carry an id, a code and the time the wait
+ * started (the latest update among the order and its known prerequisites), oldest first, at most 64 of them.
+ * Read-only; null when a store or a record cannot be read, never an empty list.
+ */
+export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Promise<readonly StrandedWorkOrderRow[] | null> {
+  const snapshot = await deps.loadRuns();
+  if (snapshot === null) return null;
+  const listedOrders = denseList(await deps.workOrderRepo.listWorkOrdersByProject(), BACKLOG_MAX_RECORDS);
+  if (listedOrders === null) return null;
+  const byId = ordersById(listedOrders);
+  if (byId === null) return null;
+  const heldIds = await heldOrderIds(deps.heldOrderRepo);
+  if (heldIds === null) return null;
+  const orders = [...byId.values()];
+  const rows: StrandedWorkOrderRow[] = [];
+  for (const order of orders) {
+    if (order.state !== 'approved' || snapshot.listing.orderIdsWithRun.has(order.id)) continue;
+    const code = strandedOrderCode(order, orders, byId, heldIds);
+    if (code === null) continue;
+    rows.push({ workOrderId: order.id, code, sinceIso: waitStartIso(order, byId) });
+  }
+  return rows.sort(compareStrandedRows).slice(0, STRANDED_WORK_ORDERS_MAX_ROWS);
+}
+
 /**
  * INV17's reading: the default branch's head state under the installation's required checks, read through the
  * forge's read-only CI query. Any gap (no GitHub forge, no required checks, a refused or unknown answer, a timeout
@@ -750,6 +930,17 @@ export function composeSentinelRun(
       await requirePlainJournal(stateDir);
       const readJournalEntries = (): Promise<unknown> => readJournal(runJournal);
       return (await readActiveRunsBacklog({ loadRuns, readJournalEntries, workOrderRepo, heldOrderRepo })) ?? unavailable;
+    } catch {
+      return unavailable;
+    }
+  };
+  // The approved work orders nothing will start, from the pass's shared run listing and the work order and held-order stores.
+  readers.strandedWorkOrders = async () => {
+    if (stateDir === undefined || runRepo === undefined || runJournal === undefined || workOrderRepo === undefined || heldOrderRepo === undefined) {
+      return unavailable;
+    }
+    try {
+      return (await readStrandedWorkOrders({ loadRuns, workOrderRepo, heldOrderRepo })) ?? unavailable;
     } catch {
       return unavailable;
     }
