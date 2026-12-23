@@ -395,6 +395,20 @@ describe("handler scope parity", () => {
     expect(checked).toBeGreaterThan(0);
   });
 
+  it("checks the scope of each runner job route inside its handler", () => {
+    const { entries } = walkRouteFiles(ROUTES_ROOT);
+    const expected: ReadonlyArray<readonly [string, string, string]> = [
+      ["POST", "/v1/runner-jobs", "operate"],
+      ["GET", "/v1/runner-jobs/:jobId", "read"],
+      ["POST", "/v1/runner-jobs/:jobId/cancel", "operate"],
+    ];
+    for (const [method, path, scope] of expected) {
+      const route = entries.find((entry) => entry.method === method && entry.path === path);
+      expect(route, `${method} ${path}`).toBeDefined();
+      expect(extractHandlerScopes(readFileSync(route!.file, "utf8")), `${method} ${path}`).toEqual([scope]);
+    }
+  });
+
   it("rejects a handler scope outside FROZEN_SCOPES", () => {
     const scopes = extractHandlerScopes('const S = "snapshot-push"; holdsScope(token, S)');
     expect(scopes).toEqual(["snapshot-push"]);

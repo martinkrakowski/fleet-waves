@@ -581,6 +581,23 @@ function readAttemptSeatSelection(value: unknown): AttemptSeatSelectionRecord | 
   };
 }
 
+/** The outcome of `readStoredSeatSelection`: a checked copy (null for no selection), or invalid. */
+export type StoredSeatSelectionRead =
+  | { readonly ok: true; readonly selection: AttemptSeatSelectionRecord | null }
+  | { readonly ok: false };
+
+/**
+ * The seat selection of a stored attempt, under the same rules as `readAttemptRecord`, for a store that
+ * keeps the rest of the record as it is. Never throws and never echoes the value.
+ */
+export function readStoredSeatSelection(value: unknown): StoredSeatSelectionRead {
+  try {
+    return { ok: true, selection: readAttemptSeatSelection(value) };
+  } catch {
+    return { ok: false };
+  }
+}
+
 /** The seat override block: null, or a plain data record with declared override fields. */
 function readAttemptSeatOverride(value: unknown): AttemptSeatOverrideRecord | null {
   if (value === null) {

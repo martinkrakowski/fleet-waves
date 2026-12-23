@@ -19,6 +19,12 @@ export interface CollectAttemptArtifactsRequest {
   readonly completionReceipt: CommandCompletionReceipt;
 }
 
+/** The collection of an attempt that was stopped at its limit after it had committed. */
+export interface CollectStoppedAttemptArtifactsRequest extends CollectAttemptArtifactsRequest {
+  /** The full id of the commit the stop recorded; any other collected head is refused. */
+  readonly expectedHeadCommit: string;
+}
+
 export type CollectAttemptArtifactsResult =
   | { readonly outcome: 'collected'; readonly artifacts: CollectedAttemptArtifacts }
   | { readonly outcome: 'refused'; readonly reason: string };
@@ -27,6 +33,14 @@ export interface CollectAttemptArtifactsPort {
   /** Collect artifacts only for an attempt whose runner session ended authoritatively. */
   collectAttemptArtifacts(
     request: CollectAttemptArtifactsRequest,
+  ): Promise<CollectAttemptArtifactsResult>;
+  /**
+   * Collect a cancelled attempt whose stop recorded the authoritative end of its session. For the
+   * conductor only, which first verifies the commit: `collectAttemptArtifacts` still refuses every
+   * cancelled attempt. The attempt is saved `collected`.
+   */
+  collectStoppedAttemptArtifacts?(
+    request: CollectStoppedAttemptArtifactsRequest,
   ): Promise<CollectAttemptArtifactsResult>;
   /**
    * Record the usage of an ended attempt whose collection is refused before

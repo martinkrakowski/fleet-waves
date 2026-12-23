@@ -17,6 +17,8 @@ export type RunnerAuthResult =
 /** Implementations must not throw; the guard also treats a throw or unexpected shape as a refusal. */
 export interface RunnerCredentialPort {
   authenticate(token: string): RunnerAuthResult;
+  /** The runners that hold a credential now; none when that cannot be told. Without it no runner counts as holding one. */
+  runnerIds?(): ReadonlySet<string>;
 }
 
 export type JobTokenAuthResult =

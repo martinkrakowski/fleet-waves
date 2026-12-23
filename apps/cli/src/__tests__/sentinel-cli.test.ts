@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  AdvisoryStoreAdapter,
   DiagnoseInvariantFailureUseCase,
+  ExecutionJournalAdapter,
   FindingsLogJsonlAdapter,
   HeldWorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
@@ -13,7 +15,9 @@ import {
   TelemetryDispositionAdapter,
   WorkOrderRepositoryAdapter,
   computeRegisterWorkOrderRequestDigest,
+  gateJobKeyHash,
   laneRunPremergeKey,
+  latestGateJobKey,
   overlapPathCode,
   type CommandExecutorPort,
   type DiagnoseInvariantFailureRequest,
@@ -25,7 +29,7 @@ import {
 } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
-import { SENTINEL_DEADLINE_MS, driverUnitEnv, gateSlotSettings, readJournalFileEntries, readPendingRuns, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
+import { SENTINEL_DEADLINE_MS, driverUnitEnv, gateSlotSettings, readActiveRunsBacklog, readPendingRuns, requirePlainJournal, sentinelCommand, sentinelHelpRequested, sentinelThresholds } from '../sentinel.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const PROBE_ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' } as const;
@@ -44,6 +48,74 @@ function capture() {
   const out: string[] = [];
   const err: string[] = [];
   return { io: { stdout: (t: string) => void out.push(t), stderr: (t: string) => void err.push(t) }, out, err };
+}
+
+let entrySeq = 0;
+let runSeq = 0;
+
+/** Waits until the process's own command line names the path the gate job's liveness probe looks for. */
+async function waitForCmdline(pid: number, needle: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    try {
+      if (readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').includes(needle)) return;
+    } catch {
+      // The process is not there yet; try again.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('the gate job process did not start');
+}
+
+/** One conduct entry in a run's own journal: the run's state at a given time. */
+async function appendConduct(dir: string, runId: string, state: string, at: string): Promise<void> {
+  entrySeq += 1;
+  const appended = await new LaneRunJournalAdapter({ stateDir: dir }).append({
+    version: 1,
+    entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
+    kind: 'conduct',
+    key: null,
+    runId,
+    recordedAtIso: at,
+    mode: null,
+    expectedRevision: null,
+    mintedId: null,
+    outcome: null,
+    reasonCode: null,
+    detail: null,
+    grantId: null,
+    state,
+  } as never);
+  expect(appended.outcome).toBe('appended');
+}
+
+/** A stored run with its conduct entries; `attemptIds` names the attempts it has dispatched. */
+async function seedRun(
+  dir: string,
+  workOrderId: string,
+  conducts: readonly { state: string; at: string }[],
+  options: { tier?: number; parked?: unknown; attemptIds?: readonly string[] } = {},
+): Promise<string> {
+  runSeq += 1;
+  const runId = `run-01ARZ3NDEKTSV4RRFFQ69GR${String(runSeq).padStart(3, '0')}`;
+  const created = await new LaneRunRepositoryAdapter({ stateDir: dir }).create({
+    version: 1,
+    runId,
+    workOrderId,
+    tier: options.tier ?? 1,
+    seatPlanRef: 'a'.repeat(64),
+    cursors: { 'first-pass': 0, fix: null, review: null },
+    round: 0,
+    attemptIds: [...(options.attemptIds ?? [])],
+    prNumber: null,
+    parked: options.parked ?? null,
+    parkCount: options.parked === undefined ? 0 : 1,
+    lease: null,
+    revision: 1,
+    runPolicyRevision: 'rev-1',
+  } as never);
+  expect(created.outcome).toBe('saved');
+  for (const conduct of conducts) await appendConduct(dir, runId, conduct.state, conduct.at);
+  return runId;
 }
 
 describe('fleet-v2 sentinel invariants', () => {
@@ -255,6 +327,72 @@ describe('fleet-v2 sentinel invariants', () => {
     expect(code).toBe(1);
     expect(c.out.join('').split('\n')[0]).toMatch(/^INV1 (ok|fail) .*waitingForSlot=0/);
   });
+
+  it('cli-sentinel-INV1S2-evidence: the composed pass reports the exempt count on the real path', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-cli-inv1s2-'));
+    const probeDir = mkdtempSync(join(tmpdir(), 'sentinel-cli-inv1s2-probe-'));
+    const home = mkdtempSync(join(tmpdir(), 'sentinel-cli-inv1s2-home-'));
+    dirs.push(stateDir, probeDir, home);
+    const clone = join(probeDir, 'clone');
+    mkdirSync(clone);
+    // The pass reads the wall clock here: the gate job's own times come from the same host clock.
+    const nowMs = Date.now();
+    const minutesBefore = (m: number): string => new Date(nowMs - m * 60_000).toISOString();
+    // A run that has been gating for an hour, on the attempt whose gate job is still running.
+    const attemptId = 'attempt-inv1s2';
+    await seedRun(stateDir, 'wo-inv1s2', [{ state: 'gating', at: minutesBefore(60) }], { attemptIds: [attemptId] });
+    const head = 'a'.repeat(40);
+    const acceptEntry = {
+      id: `${attemptId}:accept:${head}:0`,
+      attemptId,
+      workOrderId: 'wo-inv1s2',
+      action: 'accept' as const,
+      baseCommit: head,
+      recordedAtIso: minutesBefore(61),
+      status: 'completed' as const,
+      sessionId: null,
+      detail: null,
+    };
+    await new ExecutionJournalAdapter({ stateDir }).appendJournalEntry(acceptEntry as never);
+    // The gate job's own directory, named from the hash of its key, with a live process inside it.
+    const key = latestGateJobKey([acceptEntry], attemptId);
+    expect(typeof key).toBe('string');
+    const jobDir = join(home, '.local', 'state', 'fleet-v2', 'gate-jobs', `${gateJobKeyHash(key as string)}-c0`);
+    mkdirSync(jobDir, { recursive: true, mode: 0o700 });
+    const startedAt = Math.floor(nowMs / 1000) - 60;
+    writeFileSync(join(jobDir, 'meta'), `${startedAt} ${startedAt + 3600} -\n`);
+    // The status probe proves the job alive by its own command line, which names its directory.
+    const child = spawn('sh', ['-c', 'while true; do sleep 1; done', jobDir], { stdio: 'ignore' });
+    const pid = child.pid;
+    if (pid === undefined) throw new Error('the gate job process did not start');
+    writeFileSync(join(jobDir, 'pid'), `${pid}\n`);
+    // The gate-job listing reads `$HOME/.local/state/fleet-v2/gate-jobs`: point it at this one, never the real one.
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('XDG_STATE_HOME', '');
+    try {
+      await waitForCmdline(pid, jobDir);
+      const c = capture();
+      const code = await sentinelCommand(['invariants'], c.io, {
+        stateDir,
+        now: () => new Date().toISOString(),
+        env: {
+          FLEET_SENTINEL_GATE_HOST: 'local',
+          FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-driver.service',
+          FLEET_SENTINEL_WORKTREE_CLONE: clone,
+          FLEET_SENTINEL_WORKTREE_LIMIT: '10',
+          FLEET_SENTINEL_WORKTREE_FS: probeDir,
+        },
+      });
+      expect(code).toBe(1);
+      const line = c.out.join('').split('\n')[0] ?? '';
+      // The row is an hour old, so without the exemption it would be a stall; its job is running.
+      expect(line).toMatch(/^INV1 ok /);
+      expect(line).toMatch(/stalled=0 min=5 noJob=0 oldestMin=0 waitingForSlot=0 exempt=1/);
+    } finally {
+      child.kill();
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 describe('sentinel driver-unit probe environment', () => {
@@ -293,57 +431,6 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     createdAtIso: '2026-12-01T00:00:00.000Z',
     updatedAtIso: '2026-12-01T00:00:00.000Z',
   });
-
-  let entrySeq = 0;
-  let runSeq = 0;
-  async function appendConduct(dir: string, runId: string, state: string, at: string): Promise<void> {
-    entrySeq += 1;
-    const appended = await new LaneRunJournalAdapter({ stateDir: dir }).append({
-      version: 1,
-      entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
-      kind: 'conduct',
-      key: null,
-      runId,
-      recordedAtIso: at,
-      mode: null,
-      expectedRevision: null,
-      mintedId: null,
-      outcome: null,
-      reasonCode: null,
-      detail: null,
-      grantId: null,
-      state,
-    } as never);
-    expect(appended.outcome).toBe('appended');
-  }
-  async function seedRun(
-    dir: string,
-    workOrderId: string,
-    conducts: readonly { state: string; at: string }[],
-    options: { tier?: number; parked?: unknown } = {},
-  ): Promise<string> {
-    runSeq += 1;
-    const runId = `run-01ARZ3NDEKTSV4RRFFQ69GR${String(runSeq).padStart(3, '0')}`;
-    const created = await new LaneRunRepositoryAdapter({ stateDir: dir }).create({
-      version: 1,
-      runId,
-      workOrderId,
-      tier: options.tier ?? 1,
-      seatPlanRef: 'a'.repeat(64),
-      cursors: { 'first-pass': 0, fix: null, review: null },
-      round: 0,
-      attemptIds: [],
-      prNumber: null,
-      parked: options.parked ?? null,
-      parkCount: options.parked === undefined ? 0 : 1,
-      lease: null,
-      revision: 1,
-      runPolicyRevision: 'rev-1',
-    } as never);
-    expect(created.outcome).toBe('saved');
-    for (const conduct of conducts) await appendConduct(dir, runId, conduct.state, conduct.at);
-    return runId;
-  }
 
   async function seedPremergeSuccess(dir: string, runId: string, at: string): Promise<void> {
     const key = (laneRunPremergeKey(runId, 0, 'abc123abc123') as { key: string }).key;
@@ -652,9 +739,9 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     expect(r.evidence[0]).toBe('refusal:no-run-journal-timestamp');
   });
 
-  async function seedOrphanJournalEntry(dir: string, at: string): Promise<void> {
+  async function seedOrphanJournalEntry(dir: string, at: string, options: { tailAppend?: boolean } = {}): Promise<void> {
     entrySeq += 1;
-    const appended = await new LaneRunJournalAdapter({ stateDir: dir }).append({
+    const appended = await new LaneRunJournalAdapter({ stateDir: dir, ...options }).append({
       version: 1,
       entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
       kind: 'conduct',
@@ -699,6 +786,76 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     expect(r.verdict).toBe('ok');
     expect(r.evidence).toEqual(['activeRuns=0', 'idleMin=10', 'threshold=60']);
   });
+
+  it('counts an entry that is still in the pending tail of the run journal', async () => {
+    const dir = newDir();
+    await seedOrphanJournalEntry(dir, minutesAgo(300));
+    await seedOrphanJournalEntry(dir, minutesAgo(10), { tailAppend: true });
+    expect(existsSync(join(dir, 'run-journal.json.tail'))).toBe(true);
+    await seedHeld(dir, 'wo-held-tail');
+    expect((await inv14(dir)).evidence).toEqual(['activeRuns=0', 'idleMin=10', 'threshold=60']);
+  });
+
+  it('is unknown when run-journal.json is a link to a readable journal', async () => {
+    const dir = newDir();
+    await seedOrphanJournalEntry(dir, minutesAgo(10));
+    await seedHeld(dir, 'wo-held-link');
+    renameSync(join(dir, 'run-journal.json'), join(dir, 'elsewhere.json'));
+    symlinkSync(join(dir, 'elsewhere.json'), join(dir, 'run-journal.json'));
+    expect(await inv14(dir)).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+  });
+
+  it('refuses a run journal over 256 MB before reading it, and accepts one at the bound or absent', async () => {
+    const dir = newDir();
+    await expect(requirePlainJournal(dir)).resolves.toBeUndefined();
+    writeFileSync(join(dir, 'run-journal.json'), '');
+    truncateSync(join(dir, 'run-journal.json'), 256 * 1024 * 1024);
+    await expect(requirePlainJournal(dir)).resolves.toBeUndefined();
+    truncateSync(join(dir, 'run-journal.json'), 256 * 1024 * 1024 + 1);
+    await expect(requirePlainJournal(dir)).rejects.toThrow('run journal too large');
+  });
+
+  it('is unknown when the pending tail does not extend the snapshot', async () => {
+    const dir = newDir();
+    await seedOrphanJournalEntry(dir, minutesAgo(300));
+    await seedOrphanJournalEntry(dir, minutesAgo(10), { tailAppend: true });
+    await seedHeld(dir, 'wo-held-mismatch');
+    writeFileSync(join(dir, 'run-journal.json'), '[]');
+    expect(await inv14(dir)).toMatchObject({ verdict: 'unknown', evidence: ['refusal:probe-unavailable'] });
+  });
+
+  it('reads the journal once for INV14, INV15 and INV16', async () => {
+    const dir = newDir();
+    await seedRun(dir, 'wo-one-read', [{ state: 'stopped', at: minutesAgo(10) }]);
+    await seedHeld(dir, 'wo-held-one-read');
+    const listAll = vi.spyOn(LaneRunJournalAdapter.prototype, 'listAll');
+    try {
+      const { all } = await inv14(dir);
+      expect(all.filter((row) => ['INV14', 'INV15', 'INV16'].includes(row.id)).map((row) => row.verdict)).toEqual(['ok', 'ok', 'ok']);
+      expect(listAll).toHaveBeenCalledTimes(1);
+    } finally {
+      listAll.mockRestore();
+    }
+  });
+
+  it.each([1, 100_000, 100_001])('finds the newest time anywhere in a run journal of %i entries', async (count) => {
+    const read = (entries: readonly unknown[]) =>
+      readActiveRunsBacklog({
+        loadRuns: async () => ({ listing: { runIds: [], runInfo: [], orderIdsWithRun: new Set() }, journals: new Map() }),
+        readJournalEntries: async () => entries,
+        workOrderRepo: { listWorkOrdersByProject: async () => [] },
+        heldOrderRepo: { listHeldWorkOrders: async () => ({ outcome: 'ok', records: [] }) },
+      });
+    for (const newestAt of new Set([0, count - 1])) {
+      const entries: unknown[] = new Array(count).fill({ recordedAtIso: minutesAgo(300) });
+      entries[newestAt] = { recordedAtIso: minutesAgo(10) };
+      expect(await read(entries)).toMatchObject({ lastActiveRunAtIso: minutesAgo(10) });
+    }
+    // A malformed entry among them still makes the reading unavailable.
+    const malformed: unknown[] = new Array(count).fill({ recordedAtIso: minutesAgo(300) });
+    malformed[0] = { recordedAtIso: 'yesterday' };
+    expect(await read(malformed)).toBeNull();
+  }, 30_000);
 
   it('is unknown with refusal:probe-unavailable when run-journal.json cannot be read as a file, with zero runs and a held backlog', async () => {
     const dir = newDir();
@@ -1300,7 +1457,7 @@ describe('sentinel INV17 default-branch required CI', () => {
     expect(rejected.text).not.toContain('SECRET');
   });
 
-  it('cli-sentinel-inv17-fail-and-doctor-debounce: a red required check fails INV17, and --doctor raises one attention item and one notice, then debounces the repeat', async () => {
+  it('cli-sentinel-inv17-fail-and-doctor-debounce: a red required check fails INV17, and --doctor opens after 3 failures, raises one attention item and one notice, then gates the repeat', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'sentinel-inv17-'));
     dirs.push(dir);
     mkdirSync(join(dir, 'sentinel'), { recursive: true });
@@ -1322,6 +1479,7 @@ describe('sentinel INV17 default-branch required CI', () => {
         },
       },
       findingsLog: new FindingsLogJsonlAdapter({ stateDir: dir, retainMinutes: 30 }),
+      advisoryStore: new AdvisoryStoreAdapter({ stateDir: dir }),
       notifier: {
         notify: async (notification) => {
           notices.push(notification);
@@ -1342,10 +1500,18 @@ describe('sentinel INV17 default-branch required CI', () => {
       return { code, parsed: JSON.parse(c.out.join('')) as { results: { id: string; verdict: string }[]; doctor: { status: string; counts?: Record<string, unknown> } } };
     };
     const first = await pass();
+    const second = await pass();
     expect(first.code).toBe(1);
     expect(first.parsed.results.find((r) => r.id === 'INV17')).toMatchObject({ verdict: 'fail' });
     expect(first.parsed.results.filter((r) => r.verdict === 'fail').map((r) => r.id)).toEqual(['INV17']);
-    expect(first.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 1, debounced: 0 } });
+    expect(first.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 0, debounced: 1 } });
+    expect(second.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 0, debounced: 1 } });
+    expect(attention).toHaveLength(0);
+    expect(notices).toHaveLength(0);
+
+    const third = await pass();
+    expect(third.code).toBe(1);
+    expect(third.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 1, debounced: 0 } });
     expect(attention).toHaveLength(1);
     expect(notices).toHaveLength(1);
     expect(notices[0]).toMatchObject({ invariantId: 'INV17' });
@@ -1354,64 +1520,6 @@ describe('sentinel INV17 default-branch required CI', () => {
     expect(again.parsed.doctor).toMatchObject({ status: 'ran', counts: { diagnosed: 0, debounced: 1 } });
     expect(attention).toHaveLength(1);
     expect(notices).toHaveLength(1);
-  });
-});
-
-describe('sentinel run journal read with a pending tail (CB4)', () => {
-  const dirs: string[] = [];
-  afterEach(() => {
-    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-  });
-  const e = (n: number): { entryId: string } => ({ entryId: `E${String(n).padStart(4, '0')}` });
-  const header = (baseCount: number): string =>
-    `${JSON.stringify({ tailVersion: 1, baseCount, baseLastEntryId: baseCount === 0 ? null : e(baseCount).entryId })}\n`;
-  const lines = (...entries: readonly { entryId: string }[]): string => entries.map((x) => `${JSON.stringify(x)}\n`).join('');
-  function dirWith(snapshot: readonly unknown[] | null, tail: string | null): string {
-    const dir = mkdtempSync(join(tmpdir(), 'sentinel-tail-'));
-    dirs.push(dir);
-    if (snapshot !== null) writeFileSync(join(dir, 'run-journal.json'), JSON.stringify(snapshot));
-    if (tail !== null) writeFileSync(join(dir, 'run-journal.json.tail'), tail);
-    return dir;
-  }
-
-  it('appends the tail to the snapshot it extends', async () => {
-    const dir = dirWith([e(1), e(2)], header(2) + lines(e(3), e(4)));
-    expect(await readJournalFileEntries(dir)).toEqual([e(1), e(2), e(3), e(4)]);
-  });
-
-  it('treats a tail the snapshot already holds as folded, once', async () => {
-    const dir = dirWith([e(1), e(2), e(3), e(4)], header(2) + lines(e(3), e(4)));
-    expect(await readJournalFileEntries(dir)).toEqual([e(1), e(2), e(3), e(4)]);
-  });
-
-  it('refuses a snapshot an older writer extended with other entries, dropping nothing silently', async () => {
-    const dir = dirWith([e(1), e(2), e(9)], header(2) + lines(e(3), e(4)));
-    await expect(readJournalFileEntries(dir)).rejects.toThrow(/does not match/);
-  });
-
-  it('refuses a snapshot whose base entry is not the tail base', async () => {
-    const dir = dirWith([e(1), e(7)], header(2) + lines(e(3)));
-    await expect(readJournalFileEntries(dir)).rejects.toThrow(/does not match/);
-  });
-
-  it('ignores one torn trailing line', async () => {
-    const dir = dirWith([e(1)], header(1) + lines(e(2)) + '{"entryId":"E00');
-    expect(await readJournalFileEntries(dir)).toEqual([e(1), e(2)]);
-  });
-
-  it('refuses a symlinked snapshot or tail with a fixed reason', async () => {
-    const dir = dirWith([e(1)], null);
-    writeFileSync(join(dir, 'elsewhere'), header(1) + lines(e(2)));
-    symlinkSync(join(dir, 'elsewhere'), join(dir, 'run-journal.json.tail'));
-    await expect(readJournalFileEntries(dir)).rejects.toThrow('run journal file is not a plain file');
-    const other = dirWith(null, null);
-    writeFileSync(join(other, 'real.json'), '[]');
-    symlinkSync(join(other, 'real.json'), join(other, 'run-journal.json'));
-    await expect(readJournalFileEntries(other)).rejects.toThrow('run journal file is not a plain file');
-  });
-
-  it('an absent journal is empty', async () => {
-    expect(await readJournalFileEntries(dirWith(null, null))).toEqual([]);
   });
 });
 

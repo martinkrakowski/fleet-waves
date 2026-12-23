@@ -2,7 +2,10 @@
  * CiSuiteResultsAdapter: the whole test suites of one exact head, read from CI's required `gate`.
  *
  * The evidence is the newest `pull_request` run of `.github/workflows/gate.yml` for that head in this
- * repository. The suites pass only when that run is finished and its one job named exactly `gate` succeeded.
+ * repository. The suites pass only when that run is finished, its one job named exactly `gate` succeeded and
+ * every suite job did too. `gate` also succeeds when CI skipped the suites of a documents-only change; then the
+ * files of the pull request are read here as well, and the suites are `not-applicable`, never passed. Suites
+ * left out of any other change are `unavailable`.
  * No run, a running one, a finished one without a `gate` job (a title that withholds it reports another name)
  * and an unreadable answer are `pending`; the caller bounds the wait.
  *
@@ -36,6 +39,12 @@ const TIMEOUT_MS = 30_000;
 const PAGE_SIZE = 100;
 /** Jobs that decide nothing about a suite: the aggregate itself and the report-only audit. */
 const NOT_A_SUITE: ReadonlySet<string> = new Set(['gate', 'audit']);
+/** The jobs `gate` accepts as skipped on a documents-only change; a matrix job is listed as `<name> (…)`. */
+export const CI_SUITE_JOBS = ['build-test', 'tests', 'shell', 'e2e'] as const;
+/** Markdown the workflow never counts as a document: tests or the agent rules read it. */
+export const CI_NOT_DOCUMENTS: readonly string[] = ['AGENTS.md', 'CLAUDE.md', 'docs/runbooks/claude-code-permission-hook.md'];
+/** GitHub's comparison lists at most this many files; a list that long may be cut off. */
+const MAX_COMPARED_FILES = 300;
 const MAX_LOGS = 4;
 const EXCERPT_LINES = 45;
 const JOB_NAME_CHARS = 60;
@@ -44,6 +53,8 @@ interface RunFact {
   readonly id: number;
   readonly attempt: number;
   readonly completed: boolean;
+  /** The base commit of the one pull request this run is for; null when GitHub names none, or several. */
+  readonly baseSha: string | null;
 }
 
 interface JobFact {
@@ -75,6 +86,40 @@ function parseObject(text: string): Record<string, unknown> | null {
   }
 }
 
+function baseShaOf(run: Record<string, unknown>, headSha: string): string | null {
+  const pulls: readonly unknown[] = Array.isArray(run.pull_requests) ? run.pull_requests : [];
+  const pull = pulls[0];
+  if (pulls.length !== 1 || !isRecord(pull) || !isRecord(pull.head) || !isRecord(pull.base) || pull.head.sha !== headSha) {
+    return null;
+  }
+  return typeof pull.base.sha === 'string' && HEAD_PATTERN.test(pull.base.sha) ? pull.base.sha : null;
+}
+
+/** Whether every file of a comparison is a document; null when the list is unreadable, empty or may be cut off. */
+function documentsOnly(text: string): boolean | null {
+  const files = parseObject(text)?.files;
+  if (!Array.isArray(files) || files.length === 0 || files.length >= MAX_COMPARED_FILES) {
+    return null;
+  }
+  const paths: string[] = [];
+  for (const file of files as unknown[]) {
+    if (!isRecord(file) || typeof file.filename !== 'string') {
+      return null;
+    }
+    // A renamed file changed at both of its paths.
+    paths.push(file.filename, ...(typeof file.previous_filename === 'string' ? [file.previous_filename] : []));
+  }
+  return paths.every((path) => path.endsWith('.md') && !CI_NOT_DOCUMENTS.includes(path));
+}
+
+/** What the suite jobs of a run with a green `gate` did: all succeeded, all skipped, or neither. */
+function suiteJobsOf(jobs: readonly JobFact[]): 'succeeded' | 'skipped' | 'neither' {
+  const families = CI_SUITE_JOBS.map((name) => jobs.filter((job) => job.name === name || job.name.startsWith(name + ' (')));
+  const all = (conclusion: string): boolean =>
+    families.every((family) => family.length > 0 && family.every((job) => job.conclusion === conclusion));
+  return all('success') ? 'succeeded' : all('skipped') ? 'skipped' : 'neither';
+}
+
 /** The newest gate run of this head, `null` when there is none, `undefined` when the answer cannot be read. */
 function newestRunOf(text: string, headSha: string, repository: string): RunFact | null | undefined {
   const runs = parseObject(text)?.workflow_runs;
@@ -91,7 +136,7 @@ function newestRunOf(text: string, headSha: string, repository: string): RunFact
       continue;
     }
     if (newest === null || run.id > newest.id) {
-      newest = { id: run.id, attempt: run.run_attempt, completed: run.status === 'completed' };
+      newest = { id: run.id, attempt: run.run_attempt, completed: run.status === 'completed', baseSha: baseShaOf(run, headSha) };
     }
   }
   return newest;
@@ -215,7 +260,21 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
       return { outcome: 'pending', reason: `gate run ${run.id} reports no single gate` };
     }
     if (gates[0]?.conclusion === 'success') {
-      return { outcome: 'evaluated', results: suites.map(() => ({ verdict: 'pass', detail: `gate succeeded in CI run ${run.id}` })) };
+      const suiteJobs = suiteJobsOf(jobs);
+      if (suiteJobs === 'succeeded') {
+        return { outcome: 'evaluated', results: suites.map(() => ({ verdict: 'pass', detail: `gate succeeded in CI run ${run.id}` })) };
+      }
+      if (suiteJobs === 'neither') {
+        return { outcome: 'unavailable', reason: `gate run ${run.id} succeeded without every suite` };
+      }
+      const compared = run.baseSha === null ? null : await gh(`repos/${repository}/compare/${run.baseSha}...${headSha}`);
+      const documents = compared === null ? null : documentsOnly(compared);
+      if (documents === null) {
+        return { outcome: 'pending', reason: `gate run ${run.id} skipped the suites and its changed files could not be read` };
+      }
+      return documents
+        ? { outcome: 'evaluated', results: suites.map(() => ({ verdict: 'not-applicable', detail: `suites not applicable, documents only: skipped in CI run ${run.id}` })) }
+        : { outcome: 'unavailable', reason: `gate run ${run.id} skipped the suites of a change that is not documents only` };
     }
 
     const notPassed = jobs.filter((job) => !NOT_A_SUITE.has(job.name) && job.conclusion !== 'success' && job.conclusion !== 'skipped');
