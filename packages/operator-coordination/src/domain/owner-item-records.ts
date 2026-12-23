@@ -1,9 +1,10 @@
 /**
  * Owner item records are the pure, serializable facts of the `OwnerItem`
  * aggregate (work-board plan §3.3): the owner's to-do on the work board —
- * ids, enums, times and one bounded plain-text subject, never a credential, a
- * secret value or client content. They carry no behaviour, are kept beside —
- * never inside — the owner questions and coordination records, and an owner
+ * ids, enums, times and bounded plain text (a subject, and optionally a
+ * finding, options and a recommendation), never a credential, a secret value
+ * or client content. They carry no behaviour, are kept beside — never inside —
+ * the owner questions and coordination records, and an owner
  * item grants nothing.
  */
 
@@ -43,6 +44,10 @@ export type OwnerItemRefKind = (typeof OWNER_ITEM_REF_KINDS)[number];
 
 export const OWNER_ITEM_LIMITS = Object.freeze({
   subjectChars: 120,   // code points, plan §3.3
+  findingChars: 400,   // code points of one finding
+  options: 6,          // at most this many options per item
+  optionChars: 120,    // code points of one option
+  recommendationChars: 400, // code points of one recommendation
   idBytes: 256,        // itemId, createdBy, done.by, withdrawal.by, work-order/question/run ids, block refs
   repositoryBytes: 200,
   refs: 16,
@@ -106,4 +111,10 @@ export interface OwnerItemRecord {
   readonly withdrawal: OwnerItemWithdrawalRecord | null;
   /** Oldest first; the first entry is `opened` at createdAtIso. */
   readonly history: readonly OwnerItemHistoryEntryRecord[];
+  /** What was found, as single-line plain text; absent when the item records none. */
+  readonly finding?: string;
+  /** The choices the owner may weigh, 1 to 6 distinct single-line plain-text entries; absent when none. */
+  readonly options?: readonly string[];
+  /** The recommended choice, as single-line plain text; absent when the item gives none. */
+  readonly recommendation?: string;
 }

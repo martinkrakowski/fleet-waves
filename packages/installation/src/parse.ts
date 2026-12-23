@@ -113,6 +113,7 @@ import {
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
   isArchiveDestination,
+  isExtraRootPath,
   isConductorOrchestratorTickCloneDir,
   readExtraRoots,
   isArchiveProjectIdList,
@@ -199,7 +200,7 @@ import {
 export { POLICY_KEYS };
 import { readTelemetryPolicyBlock } from './telemetry-policy.js';
 import { readSeatsPolicyBlock } from './seats-policy.js';
-import { isInactiveAt, readSeatAvailability } from './seat-availability.js';
+import { isInactiveAt, readSeatAvailability, SEAT_DAILY_REQUEST_BUDGET_BOUNDS } from './seat-availability.js';
 import { readOrderingPolicyBlock } from './ordering-policy.js';
 
 export type ParseResult =
@@ -2486,6 +2487,7 @@ function parseV2Seats(
     const availability = readSeatAvailability(entry, seatPath, errors, false);
     const reviewApiModel = parseSeatReviewApiModel(entry, seatPath, errors);
     const contextTokens = readConductorMinutes(entry, 'contextTokens', seatPath, SEAT_CONTEXT_TOKENS_BOUNDS, errors);
+    const dailyRequestBudget = readConductorMinutes(entry, 'dailyRequestBudget', seatPath, SEAT_DAILY_REQUEST_BUDGET_BOUNDS, errors);
     if (id !== undefined) {
       if (seenIds.has(id)) {
         repeated = true;
@@ -2514,6 +2516,7 @@ function parseV2Seats(
       ...(availability as Pick<SeatSection, 'state' | 'reason' | 'until'>),
       ...(reviewApiModel !== undefined ? { reviewApiModel } : {}),
       ...(contextTokens !== undefined ? { contextTokens } : {}),
+      ...(dailyRequestBudget !== undefined ? { dailyRequestBudget } : {}),
     });
   }
   if (repeated) {
@@ -3462,7 +3465,63 @@ function parseConductorArchive(
     ...(destination !== undefined ? { destination } : {}),
     ...(retentionDays !== undefined ? { retentionDays } : {}),
     ...(excludeProjects !== undefined ? { excludeProjects } : {}),
+    ...parseLaneArchive(value, errors),
   };
+}
+
+/** The opt-in lane archive keys; their relation to other folders is judged by `refuseUnsafeLaneArchive`. */
+function parseLaneArchive(
+  archive: JsonObject,
+  errors: string[],
+): Pick<ConductorReaperArchivePolicy, 'lanes' | 'laneParkedMinutes'> {
+  const path = 'policy.conductor.reaper.archive';
+  let lanes: string | undefined;
+  if (Object.hasOwn(archive, 'lanes')) {
+    const raw = readOwnDataProperty(archive as Record<string, unknown>, 'lanes');
+    if (isExtraRootPath(raw)) {
+      lanes = raw;
+    } else {
+      errors.push(`${path}.lanes: must be an absolute directory path other than "/", with no empty, "." or ".." segment`);
+    }
+  }
+  const laneParkedMinutes = readConductorReaperNumber(
+    archive,
+    'laneParkedMinutes',
+    path,
+    CONDUCTOR_REAPER_ARCHIVE_BOUNDS.laneParkedMinutes,
+    errors,
+  );
+  if (Object.hasOwn(archive, 'laneParkedMinutes') && !Object.hasOwn(archive, 'lanes')) {
+    errors.push(`${path}.laneParkedMinutes: needs lanes`);
+  }
+  return {
+    ...(lanes !== undefined ? { lanes } : {}),
+    ...(laneParkedMinutes !== undefined ? { laneParkedMinutes } : {}),
+  };
+}
+
+/**
+ * Refuses a lane archive that equals, lies inside or contains a folder the clean-up removes worktrees from, or the
+ * clone of one. Project clones are not in this file: the archive itself checks those, and every link, on the host.
+ */
+function refuseUnsafeLaneArchive(
+  reaper: ConductorReaperPolicy | undefined,
+  hosts: Readonly<Record<string, HostSection>> | undefined,
+  errors: string[],
+): void {
+  const lanes = reaper?.archive?.lanes;
+  if (lanes === undefined) {
+    return;
+  }
+  const folders = [
+    ...Object.values(hosts ?? {}).map((host) => host.worktreeRoot),
+    ...(reaper?.worktrees?.extraRoots ?? []).flatMap((root) => [root.path, root.repository]),
+  ].map((folder) => folder.replace(/\/+$/, ''));
+  if (folders.some((folder) => `${lanes}/`.startsWith(`${folder}/`) || `${folder}/`.startsWith(`${lanes}/`))) {
+    errors.push(
+      'policy.conductor.reaper.archive.lanes: must not be, lie inside or contain a worktreeRoot, an extra root or its repository',
+    );
+  }
 }
 
 function parseConductorReaper(
@@ -3969,6 +4028,7 @@ function parseConductorPolicy(
     : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
+  refuseUnsafeLaneArchive(reaper, hosts, errors);
   const reviewFixRounds = parseConductorReviewFixRounds(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
