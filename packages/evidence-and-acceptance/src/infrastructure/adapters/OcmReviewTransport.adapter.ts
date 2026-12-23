@@ -801,14 +801,13 @@ export const REVIEW_REPLY_CONTRACT: string =
   '```json\n' +
   '{"verdict":"PASS"|"FAIL","findings":[{"severity":"blocker"|"major"|"minor"|"nit","file":"<repo-relative path>","line":<positive int or null>,"summary":"<= 200 chars"}]}\n' +
   '```\n\n' +
-  'Reply-contract rules:\n' +
+  'Rules:\n' +
   '- Put this single ```json block last, with nothing after it and no other ```json block.\n' +
   '- Close it with three backticks on their own line.\n' +
   '- Use "findings":[] when none (at most 100).\n' +
   '- A "FAIL" verdict must list at least one finding of severity "blocker" or "major": write the reason for the failure as such a finding, on the file it concerns, with "line": null when no single line fits. Findings written only in prose do not count.\n' +
   '- Use only these keys: "verdict", "findings", "severity", "file", "line", "summary".\n' +
   '- "file" must be a safe repo-relative path (no leading "/", "-", "~", or "..").\n' +
-  '- "line" must be a positive integer or null.\n' +
   '- "summary" must be one non-empty sentence, at most 200 characters, without secrets.\n' +
   '- Do not emit free-text VERDICT: or FINDING: lines; read only the ```json block.';
 
