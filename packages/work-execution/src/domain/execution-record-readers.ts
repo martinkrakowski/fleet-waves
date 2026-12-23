@@ -34,6 +34,7 @@ import {
   type AttemptSeatPlanRefreshRecord,
   type AttemptSeatSelectionRecord,
   type AttemptUsageRecord,
+  type AgyRunUsageRecord,
   type SessionFinishReason,
   type TerminalErrorClass,
   SESSION_FINISH_REASONS,
@@ -478,6 +479,26 @@ function readTerminalFields(snap: Record<string, unknown>): Partial<AttemptUsage
   return out;
 }
 
+/** A finite, non-negative number, or `null` for anything else. */
+function nonNegativeFiniteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/**
+ * The agy-run start measurement as a fresh record holding only the two declared
+ * numbers. Anything but a plain, not array-like object reads as absent rather
+ * than making the whole attempt malformed.
+ */
+function readAgyRunUsage(value: unknown): AgyRunUsageRecord | undefined {
+  if (!isPlainRecordObject(value) || Object.hasOwn(value, 'length')) {
+    return undefined;
+  }
+  return {
+    tokensTotal: nonNegativeFiniteOrNull(Object.getOwnPropertyDescriptor(value, 'tokensTotal')?.value),
+    wallSeconds: nonNegativeFiniteOrNull(Object.getOwnPropertyDescriptor(value, 'wallSeconds')?.value),
+  };
+}
+
 /** The usage block: null, or a plain data record matching `AttemptUsageRecord`. */
 function readAttemptUsage(value: unknown): AttemptUsageRecord | null {
   if (value === null) {
@@ -488,10 +509,16 @@ function readAttemptUsage(value: unknown): AttemptUsageRecord | null {
     malformed();
   }
   const source = snap.source;
-  if (source !== 'opencode-db' && source !== 'opencode-api' && source !== 'unavailable') {
+  if (
+    source !== 'opencode-db' &&
+    source !== 'opencode-api' &&
+    source !== 'agy-run' &&
+    source !== 'unavailable'
+  ) {
     malformed();
   }
   const runnerMinutes = readOptionalRunnerMinutes(snap.runnerMinutes);
+  const tokensTotal = nonNegativeFiniteOrNull(snap.tokensTotal);
   return {
     source: source as AttemptUsageRecord['source'],
     readAtIso: requiredString(snap, 'readAtIso'),
@@ -501,6 +528,7 @@ function readAttemptUsage(value: unknown): AttemptUsageRecord | null {
     ...(runnerMinutes === undefined ? {} : { runnerMinutes }),
     tokensInput: nullableNonNegativeSafeInt(snap, 'tokensInput'),
     tokensOutput: nullableNonNegativeSafeInt(snap, 'tokensOutput'),
+    ...(tokensTotal === null ? {} : { tokensTotal }),
     tokensReasoning: nullableNonNegativeSafeInt(snap, 'tokensReasoning'),
     tokensCacheRead: nullableNonNegativeSafeInt(snap, 'tokensCacheRead'),
     tokensCacheWrite: nullableNonNegativeSafeInt(snap, 'tokensCacheWrite'),
@@ -663,6 +691,7 @@ interface AttemptOptionalFields {
   dispatchRevision?: number;
   seatOverride?: AttemptSeatOverrideRecord | null;
   usage?: AttemptUsageRecord | null;
+  agyRunUsage?: AgyRunUsageRecord;
   seatPlan?: SeatPlanProps | null;
   seatPlanRefresh?: AttemptSeatPlanRefreshRecord | null;
   seatSelection?: AttemptSeatSelectionRecord | null;
@@ -716,6 +745,10 @@ function assignAttemptRecordFields(snap: Record<string, unknown>): AttemptOption
   }
   if (snap.usage !== undefined) {
     out.usage = readAttemptUsage(snap.usage);
+  }
+  const agyRunUsage = readAgyRunUsage(snap.agyRunUsage);
+  if (agyRunUsage !== undefined) {
+    out.agyRunUsage = agyRunUsage;
   }
   if (snap.seatSelection !== undefined) {
     out.seatSelection = readAttemptSeatSelection(snap.seatSelection);
