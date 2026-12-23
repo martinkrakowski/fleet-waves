@@ -184,14 +184,16 @@ function finalResultOf(entries: readonly LaneRunJournalEntryRecord[], key: strin
 export function laneRunAttemptPlacement(
   entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string,
 ): { readonly round: number; readonly seatIndex: number } | null {
+  let placement: { readonly round: number; readonly seatIndex: number } | null = null;
   for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
     // Only the attempt's own prepare or dispatch intent places it; a stop,
-    // collect or gate intent naming the same id never does.
+    // collect or gate intent naming the same id never does. The latest one
+    // wins: a prepare is keyed again when the attempt records another seat.
     if (entry.mintedId === attemptId && (parsed.step === 'prepare' || parsed.step === 'dispatch')) {
-      return { round: parsed.round, seatIndex: parsed.seatIndex };
+      placement = { round: parsed.round, seatIndex: parsed.seatIndex };
     }
   }
-  return null;
+  return placement;
 }
 
 /**
@@ -1256,7 +1258,6 @@ export function laneRunAttemptCollectRefusalNormalized(
     for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
       if (entry.mintedId === attemptId && (parsed.step === 'prepare' || parsed.step === 'dispatch')) {
         placement = { round: parsed.round, seatIndex: parsed.seatIndex, attemptOrdinal: parsed.attemptOrdinal };
-        break;
       }
     }
     if (placement === null) {
