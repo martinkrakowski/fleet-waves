@@ -792,6 +792,7 @@ interface ReviewInputs {
   readonly latest: AttemptRecord;
   readonly head: string;
   readonly workOrder: WorkOrderRecord;
+  readonly reviewerSeatId: string;
   readonly reviewerModel: string;
   readonly implementerModel: string;
 }
@@ -831,7 +832,14 @@ async function reviewInputsOf(
   }
   return {
     ok: true,
-    inputs: { latest, head: latest.artifacts.headCommit, workOrder, reviewerModel: reviewerSeat.model, implementerModel },
+    inputs: {
+      latest,
+      head: latest.artifacts.headCommit,
+      workOrder,
+      reviewerSeatId: reviewerSeat.id,
+      reviewerModel: reviewerSeat.model,
+      implementerModel,
+    },
   };
 }
 
@@ -913,12 +921,14 @@ export async function performReview(
     const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
     return intentRefusal === null ? finishReviewCleared(decision, 'refused', read.refuse) : refusedResult(intentRefusal);
   }
-  const { latest, head, workOrder, reviewerModel, implementerModel } = read.inputs;
-  if (request.startGate !== undefined) {
-    // The wait sits before the one-way intent, so a crash during the wait spends no key.
-    if (!request.startGate.tryStart(request.runId, request.nowIso).ok) {
-      return { outcome: 'waiting', reason: 'session-stagger' };
-    }
+  const { latest, head, workOrder, reviewerSeatId, reviewerModel, implementerModel } = read.inputs;
+  const reviewJobs = detachedReviewJobsOf(ctx);
+  // The wait sits before the one-way intent, so a crash during the wait spends no key. A detached review asks
+  // after its reservation, so one that waits for a slot takes no start from another session.
+  const staggered = (): boolean =>
+    request.startGate !== undefined && !request.startGate.tryStart(request.runId, request.nowIso).ok;
+  if (reviewJobs === null && staggered()) {
+    return { outcome: 'waiting', reason: 'session-stagger' };
   }
 
   // RV4: pick the review key before any write. A journal read throw is
@@ -1030,7 +1040,13 @@ export async function performReview(
   }
 
   const reviewDecision = key === decision.key ? decision : { ...decision, key };
-  const requestId = 'review-' + ctx.deps.newUlid();
+  const requestId = reviewJobs === null ? 'review-' + ctx.deps.newUlid() : detachedRequestIdOf(ctx, reviewDecision.key);
+  if (reviewJobs !== null) {
+    const wait = await detachedReviewWaitOf(reviewJobs, reviewerSeatId, requestId, staggered);
+    if (wait !== null) {
+      return wait;
+    }
+  }
   const intentRefusal = await appendRunIntent(ctx, request, reviewDecision.key, requestId);
   if (intentRefusal !== null) {
     // A key picked free in this very pass that the journal calls a duplicate means the journal moved under us:
@@ -1112,7 +1128,6 @@ export async function performReview(
     ...(reservedScope !== undefined ? { reservedScope } : {}),
     nowIso: request.nowIso,
   };
-  const reviewJobs = detachedReviewJobsOf(ctx);
   if (reviewJobs !== null) {
     return startDetachedReview(reviewJobs, requestId, reviewRequest);
   }
@@ -1273,6 +1288,34 @@ async function finishUnreachableReview(
 /** The detached review jobs, or null when `policy.conductor.detachedReviews` is off or no port is wired (reviews run inline). */
 function detachedReviewJobsOf(ctx: AdvanceStepContext): ReviewJobPort | null {
   return ctx.deps.detachedReviews === true ? (ctx.deps.reviewJobs ?? null) : null;
+}
+
+/**
+ * The request id of a detached review, derived from its step key: a review that waits for a slot asks again
+ * under the same id on every pass, and a key has one intent, so an id has one too.
+ */
+function detachedRequestIdOf(ctx: AdvanceStepContext, key: string): string {
+  const digest = ctx.deps.computeDigest?.(key) ?? '';
+  return 'review-' + (/^[0-9a-f]{64}$/.test(digest) ? digest.slice(0, 26).toUpperCase() : ctx.deps.newUlid());
+}
+
+/** Null when the review holds a slot and may open its session now; else the wait. A throwing port is a full one. */
+async function detachedReviewWaitOf(
+  jobs: ReviewJobPort,
+  seatKey: string,
+  requestId: string,
+  staggered: () => boolean,
+): Promise<AdvanceLaneRunResult | null> {
+  let reserved = false;
+  try {
+    reserved = (await jobs.reserve({ seatKey, requestId })).outcome === 'reserved';
+  } catch {
+    // As `full`.
+  }
+  if (!reserved) {
+    return { outcome: 'waiting', reason: 'review-pending' };
+  }
+  return staggered() ? { outcome: 'waiting', reason: 'session-stagger' } : null;
 }
 
 /**
