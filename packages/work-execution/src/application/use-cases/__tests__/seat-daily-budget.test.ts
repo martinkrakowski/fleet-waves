@@ -1,7 +1,12 @@
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import { budgetRestingSeats, UNMEASURED_ATTEMPT_REQUESTS } from '../../../domain/seat-daily-budget.js';
+import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { SeatCatalogAdapter } from '../../../infrastructure/adapters/SeatCatalogAdapter.adapter.js';
 import type { PreviewSeatSelectionDependencies } from '../PreviewSeatSelectionUseCase.use-case.js';
 import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
@@ -146,5 +151,50 @@ describe('seat selection with a daily request budget', () => {
     const refused = attempt('fp-1', 100, { stopReason: 'rate-limited' });
     const result = await preview({ dailyRequestBudget: 100 }, [refused], cooldownMinutes);
     expect(result).toMatchObject({ seatIndex: 1, skipped: [{ id: 'fp-1', reason: 'cooling', until }] });
+  });
+});
+
+/** The attempts the file-backed repository reads from an `attempts.json` holding `records`. */
+async function storedAttempts(records: readonly unknown[]): Promise<readonly AttemptRecord[]> {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-seat-budget-test-'));
+  try {
+    await fs.writeFile(path.join(stateDir, 'attempts.json'), JSON.stringify(records), 'utf8');
+    return await new AttemptRepositoryAdapter({ stateDir }).listAllAttempts();
+  } finally {
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
+}
+
+describe('a daily request budget over stored attempts', () => {
+  const stored = (id: string, fields: Record<string, unknown>) => ({
+    id,
+    workOrderId: 'wo-example-1',
+    seatSelection: {
+      role: 'first-pass',
+      seatIndex: 0,
+      seatId: 'fp-1',
+      model: 'model-a',
+      tool: 'opencode',
+      variant: null,
+      agent: null,
+    },
+    stopReason: 'none',
+    updatedAtIso: NOW,
+    ...fields,
+  });
+  // Three records with a broken date or usage count 60 each, the measured one 20.
+  const records = [
+    stored('attempt-1', { createdAtIso: 5, usage: 'broken' }),
+    stored('attempt-2', { createdAtIso: null, usage: { steps: '7' } }),
+    stored('attempt-3', {}),
+    stored('attempt-4', { createdAtIso: NOW, usage: { steps: 20 } }),
+  ];
+
+  it.each([
+    ['rests the seat at the sum of the stored requests', 200, 1],
+    ['keeps the seat one request above that sum', 201, 0],
+  ])('%s', async (_, budget, seatIndex) => {
+    const result = await preview({ dailyRequestBudget: budget }, await storedAttempts(records));
+    expect(result).toMatchObject({ outcome: 'selected', seatIndex });
   });
 });
