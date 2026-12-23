@@ -2,13 +2,13 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunOptions } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { ReviewJob } from '../../../application/ports/out/ReviewJobPort.out-port.js';
+import type { ReviewJob, ReviewJobStartResult } from '../../../application/ports/out/ReviewJobPort.out-port.js';
 import type { ReviewRequest } from '../../../application/ports/out/ReviewRequestPort.out-port.js';
 import {
   DetachedReviewJobAdapter,
@@ -62,6 +62,12 @@ describe('DetachedReviewJobAdapter', () => {
   function adapterWith(cli: string, executor: CommandExecutorPort = new LocalExecutor()): DetachedReviewJobAdapter {
     return new DetachedReviewJobAdapter(executor, { root, cliArgv: [cli, '--state-dir', join(base, 'state')] });
   }
+  /** Reserves a slot as the conductor does, then starts. */
+  async function startReserved(target: DetachedReviewJobAdapter, job: ReviewJob): Promise<ReviewJobStartResult> {
+    const { requestId } = job;
+    expect(await adapterWith('/usr/bin/true').reserve({ seatKey: 'seat-1', requestId })).toEqual({ outcome: 'reserved' });
+    return target.start(job);
+  }
   const dirOf = (id = ID): string => join(root, id);
   const pidOf = (id = ID): number => Number(readFileSync(join(dirOf(id), 'pid'), 'utf8').trim());
   async function started(id = ID): Promise<number> {
@@ -88,7 +94,7 @@ describe('DetachedReviewJobAdapter', () => {
   });
 
   it('starts a detached review job and reports it running', async () => {
-    const result = await adapter.start(jobOf());
+    const result = await startReserved(adapter, jobOf());
     expect(result).toMatchObject({ outcome: 'started' });
     await started();
     expect((await adapter.status({ requestId: ID })).state).toBe('running');
@@ -103,7 +109,7 @@ describe('DetachedReviewJobAdapter', () => {
     const dumper = adapterWith(
       fakeCli('dumper.sh', 'cat > "$7/stdin.copy"; env > "$7/env.dump"; printf "%s\\n" "$@" > "$7/argv.dump"; exec sleep 30'),
     );
-    expect((await dumper.start(jobOf())).outcome).toBe('started');
+    expect((await startReserved(dumper, jobOf())).outcome).toBe('started');
     await started();
     const argvDump = join(dirOf(), 'argv.dump');
     await until(() => (existsSync(argvDump) ? readFileSync(argvDump, 'utf8') : ''), (text) => text.length > 0);
@@ -136,7 +142,7 @@ describe('DetachedReviewJobAdapter', () => {
 
   it('hands a 400 KiB request to the job whole and leaves no request file behind', async () => {
     const request = requestOf({ briefText: 'x'.repeat(400 * 1024) });
-    expect((await adapter.start(jobOf({}, request))).outcome).toBe('started');
+    expect((await startReserved(adapter, jobOf({}, request))).outcome).toBe('started');
     await started();
     const copy = join(dirOf(), 'stdin.copy');
     const text = await until(() => (existsSync(copy) ? readFileSync(copy, 'utf8') : ''), (t) => t.length >= JSON.stringify(request).length);
@@ -145,7 +151,7 @@ describe('DetachedReviewJobAdapter', () => {
   });
 
   it('refuses a second start for the same request id on another head', async () => {
-    expect((await adapter.start(jobOf())).outcome).toBe('started');
+    expect((await startReserved(adapter, jobOf())).outcome).toBe('started');
     await started();
     const other = requestOf({ candidateHeadSha: OTHER_HEAD });
     expect(await adapter.start(jobOf({}, other))).toEqual({ outcome: 'refused', reason: 'job-dir-exists-other-head' });
@@ -155,15 +161,16 @@ describe('DetachedReviewJobAdapter', () => {
   });
 
   it('answers already-running for the same request id, attempt, head and kind', async () => {
-    const first = await adapter.start(jobOf());
+    const first = await startReserved(adapter, jobOf());
     expect(first.outcome).toBe('started');
     await started();
     const second = await adapter.start(jobOf());
     expect(second.outcome).toBe('already-running');
-    expect(readdirSync(root)).toEqual([ID]);
+    expect(readdirSync(root).sort()).toEqual([ID, 'slots']);
   });
 
   it('lets exactly one of two drivers starting the same request run the job', async () => {
+    await adapter.reserve({ seatKey: 'seat-1', requestId: ID });
     const results = await Promise.all([adapter.start(jobOf()), adapter.start(jobOf())]);
     expect(results.map((r) => r.outcome).sort()).toEqual(['already-running', 'started']);
     await started();
@@ -181,22 +188,22 @@ describe('DetachedReviewJobAdapter', () => {
     const finisher = adapterWith(
       fakeCli('finisher.sh', 'cat > /dev/null; echo "no-receipt review-unavailable seat-busy" > "$7/exit.tmp"; mv "$7/exit.tmp" "$7/exit"'),
     );
-    expect((await finisher.start(jobOf())).outcome).toBe('started');
+    expect((await startReserved(finisher, jobOf())).outcome).toBe('started');
     const status = await until(() => finisher.status({ requestId: ID }), (s) => s.state === 'finished');
     expect(status).toMatchObject({ state: 'finished', exit: { kind: 'no-receipt', reason: 'review-unavailable', detail: 'seat-busy' } });
     const sleepingId = 'review-01JB0000000000000000000001';
-    await adapter.start(jobOf({}, requestOf({ requestId: sleepingId })));
+    await startReserved(adapter, jobOf({}, requestOf({ requestId: sleepingId })));
     await started(sleepingId);
     expect((await adapter.status({ requestId: sleepingId })).state).toBe('running');
   });
 
   it('reads died when the process is gone without an exit file', async () => {
     const crasher = adapterWith(fakeCli('crasher.sh', 'cat > /dev/null; exit 3'));
-    expect((await crasher.start(jobOf())).outcome).toBe('started');
+    expect((await startReserved(crasher, jobOf())).outcome).toBe('started');
     const status = await until(() => crasher.status({ requestId: ID }), (s) => s.state === 'died');
     expect(status.state).toBe('died');
     const killedId = 'review-01JB0000000000000000000002';
-    await adapter.start(jobOf({}, requestOf({ requestId: killedId })));
+    await startReserved(adapter, jobOf({}, requestOf({ requestId: killedId })));
     const pid = await started(killedId);
     process.kill(-pid, 'SIGKILL');
     expect((await until(() => adapter.status({ requestId: killedId }), (s) => s.state === 'died')).state).toBe('died');
@@ -224,7 +231,7 @@ describe('DetachedReviewJobAdapter', () => {
     writeJobDir(ID, { start: now - 2000, deadline: now - 10 });
     expect(await adapter.status({ requestId: ID })).toMatchObject({ state: 'timeout' });
     const liveId = 'review-01JB0000000000000000000005';
-    await adapter.start(jobOf({}, requestOf({ requestId: liveId })));
+    await startReserved(adapter, jobOf({}, requestOf({ requestId: liveId })));
     await started(liveId);
     expect((await adapter.status({ requestId: liveId })).state).toBe('running');
     const meta = join(dirOf(liveId), 'meta');
@@ -245,7 +252,7 @@ describe('DetachedReviewJobAdapter', () => {
       run: (argv, options) => new LocalExecutor().run(argv.map((part, i) => (i === 6 ? '2' : part)), options),
     };
     const quick = adapterWith(fakeCli('long.sh', 'cat > /dev/null; exec sleep 30'), shortened);
-    expect((await quick.start(jobOf())).outcome).toBe('started');
+    expect((await startReserved(quick, jobOf())).outcome).toBe('started');
     const pid = await started();
     const gone = (): boolean => {
       try {
@@ -290,7 +297,7 @@ describe('DetachedReviewJobAdapter', () => {
 
   it('reads lost when the job directory is gone', async () => {
     expect(await adapter.status({ requestId: ID })).toEqual({ state: 'lost' });
-    await adapter.start(jobOf());
+    await startReserved(adapter, jobOf());
     await started();
     rmSync(dirOf(), { recursive: true, force: true });
     expect(await adapter.status({ requestId: ID })).toEqual({ state: 'lost' });
@@ -364,10 +371,10 @@ describe('DetachedReviewJobAdapter', () => {
   });
 
   it('accepts the deadline bounds', async () => {
-    expect((await adapter.start(jobOf({ deadlineSeconds: 2100 }))).outcome).toBe('started');
+    expect((await startReserved(adapter, jobOf({ deadlineSeconds: 2100 }))).outcome).toBe('started');
     await started();
     const low = 'review-01JB0000000000000000000010';
-    expect((await adapter.start(jobOf({ deadlineSeconds: 1860 }, requestOf({ requestId: low })))).outcome).toBe('started');
+    expect((await startReserved(adapter, jobOf({ deadlineSeconds: 1860 }, requestOf({ requestId: low })))).outcome).toBe('started');
     await started(low);
     const meta = readFileSync(join(dirOf(), 'meta'), 'utf8').split(' ');
     expect(Number(meta[1]) - Number(meta[0])).toBe(2100);
@@ -395,6 +402,7 @@ describe('DetachedReviewJobAdapter', () => {
   it.each([
     ['NOTOOLS\n', 'no-trusted-timeout'],
     ['ERROR\n', 'job-dir-unwritable'],
+    ['NOTICKET\n', 'no-reservation'],
     ['OTHER\n', 'job-dir-exists-other-head'],
     ['garbage\n', 'job-dir-unwritable'],
     ['RUNNING 1\n', 'job-dir-unwritable'],
@@ -406,6 +414,230 @@ describe('DetachedReviewJobAdapter', () => {
   it('never throws when the executor does', async () => {
     const throwing: CommandExecutorPort = { run: async () => { throw new Error('down'); } };
     expect(await adapterWith('/usr/bin/true', throwing).start(jobOf())).toEqual({ outcome: 'refused', reason: 'job-dir-unwritable' });
+  });
+
+  describe('reservations', () => {
+    const reserve = (requestId: string, seatKey = 'seat-1') => adapter.reserve({ seatKey, requestId });
+    const nth = (n: number): string => `review-01JB00000000000000000001${String(n).padStart(2, '0')}`;
+    const slot = (name: string): string => join(root, 'slots', name);
+    const nowSec = (): number => Math.floor(Date.now() / 1000);
+    const RESERVED = { outcome: 'reserved' };
+    const FULL = { outcome: 'full' };
+    /** Moves the recorded time of a ticket or queue file into the past. */
+    function age(name: string, seconds: number): void {
+      const [, ...rest] = readFileSync(slot(name), 'utf8').split(' ');
+      writeFileSync(slot(name), [String(nowSec() - seconds), ...rest].join(' '));
+    }
+
+    it('refuses the seventh concurrent detached review in total', async () => {
+      for (let n = 0; n < 6; n += 1) {
+        expect(await reserve(nth(n), `seat-${n}`)).toEqual(RESERVED);
+      }
+      expect(await reserve(nth(6), 'seat-6')).toEqual(FULL);
+      // The slots of jobs that run count as the tickets they consumed did.
+      expect((await adapter.start(jobOf({}, requestOf({ requestId: nth(0) })))).outcome).toBe('started');
+      const pid = await started(nth(0));
+      expect(await reserve(nth(6), 'seat-6')).toEqual(FULL);
+      process.kill(-pid, 'SIGKILL');
+      await until(() => adapter.status({ requestId: nth(0) }), (status) => status.state === 'died');
+      expect(await reserve(nth(6), 'seat-6')).toEqual(RESERVED);
+    });
+
+    it('refuses the third concurrent detached review on one seat and still serves another seat', async () => {
+      expect((await startReserved(adapter, jobOf({}, requestOf({ requestId: nth(0) })))).outcome).toBe('started');
+      await started(nth(0));
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      for (const n of [2, 3, 4]) {
+        expect(await reserve(nth(n))).toEqual(FULL);
+      }
+      expect(await reserve(nth(5), 'seat-2')).toEqual(RESERVED);
+    });
+
+    it('grants exactly one of two concurrent reservations for the last slot', async () => {
+      for (let round = 0; round < 5; round += 1) {
+        rmSync(root, { recursive: true, force: true });
+        await reserve(nth(0));
+        const answers = await Promise.all([1, 2, 3, 4].map((n) => reserve(nth(n))));
+        expect(answers.filter((answer) => answer.outcome === 'reserved')).toHaveLength(1);
+      }
+    });
+
+    it('frees a reservation that no job consumed after the ticket time', async () => {
+      await reserve(nth(0));
+      await reserve(nth(1));
+      age(`ticket-${nth(0)}`, 100);
+      expect(await reserve(nth(2))).toEqual(FULL);
+      age(`ticket-${nth(0)}`, 125);
+      expect(await reserve(nth(2))).toEqual(RESERVED);
+      expect(await adapter.start(jobOf({}, requestOf({ requestId: nth(0) })))).toEqual({ outcome: 'refused', reason: 'no-reservation' });
+    });
+
+    it('grants waiting reviews oldest first and never lets a newcomer jump the queue', async () => {
+      await reserve(nth(0));
+      await reserve(nth(1));
+      // Asked in the order 4, 3, 2; the order of the ids is the opposite.
+      for (const [n, waited] of [[4, 90], [3, 60], [2, 30]] as const) {
+        expect(await reserve(nth(n))).toEqual(FULL);
+        age(`queue-${nth(n)}`, waited);
+      }
+      rmSync(slot(`ticket-${nth(0)}`));
+      expect(await reserve(nth(5))).toEqual(FULL);
+      expect(await reserve(nth(2))).toEqual(FULL);
+      expect(await reserve(nth(3))).toEqual(FULL);
+      expect(await reserve(nth(4))).toEqual(RESERVED);
+      expect(existsSync(slot(`queue-${nth(4)}`))).toBe(false);
+      rmSync(slot(`ticket-${nth(1)}`));
+      expect(await reserve(nth(2))).toEqual(FULL);
+      expect(await reserve(nth(3))).toEqual(RESERVED);
+    });
+
+    it('records the place of a waiting review once', async () => {
+      await reserve(nth(0));
+      await reserve(nth(1));
+      await reserve(nth(2));
+      age(`queue-${nth(2)}`, 50);
+      const first = readFileSync(slot(`queue-${nth(2)}`), 'utf8');
+      await reserve(nth(2));
+      expect(readFileSync(slot(`queue-${nth(2)}`), 'utf8')).toBe(first);
+      expect(statSync(slot(`queue-${nth(2)}`)).mode & 0o777).toBe(0o600);
+    });
+
+    it('ignores and removes a queue entry that is too old or whose job has started', async () => {
+      await reserve(nth(0));
+      await reserve(nth(1));
+      await reserve(nth(2));
+      await reserve(nth(3));
+      rmSync(slot(`ticket-${nth(0)}`));
+      expect(await reserve(nth(4))).toEqual(FULL);
+      age(`queue-${nth(2)}`, 7300);
+      writeJobDir(nth(3), { exit: 'receipt - -\n' });
+      expect(await reserve(nth(4))).toEqual(RESERVED);
+      expect(readdirSync(join(root, 'slots')).filter((name) => name.startsWith('queue'))).toEqual([]);
+    });
+
+    it('keeps the reservation of a request that asks again', async () => {
+      expect(await reserve(nth(0))).toEqual(RESERVED);
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      expect(await reserve(nth(0))).toEqual(RESERVED);
+      expect(readdirSync(join(root, 'slots')).filter((name) => name.startsWith('ticket'))).toHaveLength(2);
+    });
+
+    it('treats an unreadable job root as full', async () => {
+      mkdirSync(root, { mode: 0o700 });
+      chmodSync(root, 0o755);
+      expect(await reserve(ID)).toEqual(FULL);
+      rmSync(root, { recursive: true });
+      mkdirSync(join(base, 'real'), { mode: 0o700 });
+      symlinkSync(join(base, 'real'), root);
+      expect(await reserve(ID)).toEqual(FULL);
+      expect(readdirSync(join(base, 'real'))).toEqual([]);
+      rmSync(root);
+      mkdirSync(root, { mode: 0o700 });
+      symlinkSync(join(base, 'real'), join(root, 'slots'));
+      expect(await reserve(ID)).toEqual(FULL);
+      const answers: Awaited<ReturnType<CommandExecutorPort['run']>>[] = [
+        { exitCode: 1, signal: null, stdout: 'RESERVED\n', stderr: '' },
+        { exitCode: null, signal: 'SIGKILL', stdout: 'RESERVED\n', stderr: '' },
+        { exitCode: 0, signal: null, stdout: 'RESERVED', stderr: '' },
+        { exitCode: 0, signal: null, stdout: '', stderr: '' },
+      ];
+      for (const answer of answers) {
+        const stub: CommandExecutorPort = { run: async () => answer };
+        expect(await adapterWith('/usr/bin/true', stub).reserve({ seatKey: 's', requestId: ID })).toEqual(FULL);
+      }
+      const throwing: CommandExecutorPort = { run: async () => { throw new Error('down'); } };
+      expect(await adapterWith('/usr/bin/true', throwing).reserve({ seatKey: 's', requestId: ID })).toEqual(FULL);
+      for (const bad of [{ seatKey: '', requestId: ID }, { seatKey: 's', requestId: '../x' }, null]) {
+        expect(await adapter.reserve(bad as never)).toEqual(FULL);
+      }
+    });
+
+    it('counts what it cannot read as occupied and never deletes it', async () => {
+      await reserve(nth(0), 'seat-0');
+      const broken = ['ticket-x', 'queue-x', `ticket-${nth(20)}`, `queue-${nth(21)}`];
+      writeFileSync(slot(broken[0]!), 'garbage\n');
+      writeFileSync(slot(broken[1]!), `${nowSec() - 9000} abc ${nth(9)}\n`);
+      symlinkSync('/dev/null', slot(broken[2]!));
+      mkdirSync(slot(broken[3]!));
+      expect(await reserve(nth(1), 'seat-1')).toEqual(RESERVED);
+      expect(await reserve(nth(2), 'seat-2')).toEqual(FULL);
+      expect(readdirSync(join(root, 'slots'))).toEqual(expect.arrayContaining(broken));
+    });
+
+    it('counts a job directory without a readable record until its deadline must have passed', async () => {
+      for (let n = 0; n < 6; n += 1) {
+        writeJobDir(nth(n), { meta: n === 0 ? null : 'garbage\n' });
+      }
+      expect(await reserve(ID)).toEqual(FULL);
+      const past = nowSec() - 2400;
+      utimesSync(dirOf(nth(0)), past, past);
+      expect(await reserve(ID)).toEqual(RESERVED);
+    });
+
+    it('does not count jobs that ended', async () => {
+      const now = nowSec();
+      writeJobDir(nth(0), { exit: 'receipt - -\n', pid: '999999' });
+      writeJobDir(nth(1), { pid: '999999' });
+      writeJobDir(nth(2), { start: now - 100 });
+      writeJobDir(nth(3), { start: now - 2200, deadline: now - 100 });
+      writeJobDir(nth(4), { start: now - 5 });
+      writeJobDir(nth(5), { start: now - 5 });
+      for (let n = 10; n < 14; n += 1) {
+        expect(await reserve(nth(n), `seat-${n}`)).toEqual(RESERVED);
+      }
+      // Two jobs inside their start grace and four tickets.
+      expect(await reserve(nth(14), 'seat-14')).toEqual(FULL);
+    });
+
+    it.each([
+      ['an empty', ''],
+      ['a malformed', 'garbage\n'],
+      ['a complete', 'receipt - -\n'],
+    ])('counts a live job beside %s exit record', async (_name, exit) => {
+      expect((await startReserved(adapter, jobOf({}, requestOf({ requestId: nth(0) })))).outcome).toBe('started');
+      const pid = await started(nth(0));
+      writeFileSync(join(dirOf(nth(0)), 'exit'), exit);
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      expect(await reserve(nth(2))).toEqual(FULL);
+      process.kill(-pid, 'SIGKILL');
+      await until(() => existsSync(`/proc/${pid}`), (alive) => !alive);
+      expect(await reserve(nth(2))).toEqual(RESERVED);
+    });
+
+    it('waits for a held lock and takes over one whose holder is gone', async () => {
+      await reserve(nth(0));
+      const hold = (seconds: number): string => slot(`lock/${nowSec() - seconds}-1-${nth(9)}`);
+      const live = hold(5);
+      mkdirSync(live, { recursive: true });
+      expect(await reserve(nth(1))).toEqual(FULL);
+      expect(existsSync(live)).toBe(true);
+      rmSync(live, { recursive: true });
+      const gone = hold(500);
+      mkdirSync(gone);
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      expect(readdirSync(slot('lock'))).toEqual([]);
+      expect(readdirSync(join(root, 'slots')).filter((name) => name.startsWith('.'))).toEqual([]);
+    }, 20_000);
+
+    it('refuses to start a review without a live reservation', async () => {
+      const refused = { outcome: 'refused', reason: 'no-reservation' };
+      expect(await adapter.start(jobOf())).toEqual(refused);
+      expect(existsSync(dirOf())).toBe(false);
+      await reserve(ID);
+      age(`ticket-${ID}`, 125);
+      expect(await adapter.start(jobOf())).toEqual(refused);
+      // A reservation is used once.
+      expect((await startReserved(adapter, jobOf())).outcome).toBe('started');
+      const pid = await started();
+      process.kill(-pid, 'SIGKILL');
+      rmSync(dirOf(), { recursive: true, force: true });
+      expect(await adapter.start(jobOf())).toEqual(refused);
+    });
+
+    it('stores ids, times and a digest of the seat key only', async () => {
+      await reserve(ID, 'seat with a name/and path');
+      expect(readFileSync(slot(`ticket-${ID}`), 'utf8')).toMatch(new RegExp(`^\\d+ [0-9a-f]{16} ${ID}\\n$`));
+    });
   });
 
   /** A job directory as the start script and the job's own process leave it. */
