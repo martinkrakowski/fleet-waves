@@ -546,6 +546,8 @@ export async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promis
 const UNAVAILABLE_PROBE = { unavailable: true } as const;
 
 const STRANDED_WORK_ORDERS_MAX_ROWS = 64;
+/** The most record comparisons one reading spends on dead waits; it keeps the event loop free for the pass deadline. */
+const DEAD_WAIT_MAX_COMPARISONS = 2_000_000;
 
 export type StrandedWorkOrderCode = 'dead-prerequisite' | 'never-started';
 
@@ -561,6 +563,9 @@ export interface StrandedWorkOrdersDeps {
   readonly loadRuns: () => Promise<{ readonly listing: { readonly orderIdsWithRun: ReadonlySet<string> } } | null>;
   readonly workOrderRepo: Pick<WorkOrderRepositoryAdapter, 'listWorkOrdersByProject'>;
   readonly heldOrderRepo: Pick<HeldWorkOrderRepositoryAdapter, 'listHeldWorkOrders'>;
+  /** The conductor's halt marker and credit block: no wait counts the time before the last of them ended. */
+  readonly halt: Pick<ConductorHaltAdapter, 'readForStart' | 'lastCreditBlockIso'>;
+  readonly nowIso: string;
 }
 
 /**
@@ -662,20 +667,104 @@ async function heldOrderIds(heldOrderRepo: StrandedWorkOrdersDeps['heldOrderRepo
   return ids;
 }
 
-/** The latest update time of the order and its known prerequisites: when the order's wait began. */
-function waitStartIso(order: WorkOrderRecord, byId: ReadonlyMap<string, WorkOrderRecord>): string {
-  let latest = order.updatedAtIso;
-  let latestMs = Date.parse(latest);
+/** The later of two readable times; the first one when they are the same instant. */
+function laterIso(left: string, right: string): string {
+  return Date.parse(right) > Date.parse(left) ? right : left;
+}
+
+/**
+ * The start of the current window in which the conductor could start orders: the last change of its halt marker
+ * or the last pass a credit block stopped, whichever is later. While it is halted that is now, so halted time
+ * never counts as waiting. `startIso` is null when it was never stopped; null as a whole when the marker cannot be read.
+ */
+async function activeWindow(halt: StrandedWorkOrdersDeps['halt'], nowIso: string): Promise<{ readonly startIso: string | null } | null> {
+  const state = await halt.readForStart(nowIso);
+  if (state.state === 'unreadable') return null;
+  if (state.state === 'halted') return { startIso: nowIso };
+  const changedAtIso = state.record?.changedAtIso ?? null;
+  const blockedAtIso = await halt.lastCreditBlockIso();
+  if (changedAtIso === null || blockedAtIso === null) return { startIso: changedAtIso ?? blockedAtIso };
+  return { startIso: laterIso(changedAtIso, blockedAtIso) };
+}
+
+/** When the order's wait began: the latest of its own update, its known prerequisites' and the active window's start. */
+function waitStartIso(order: WorkOrderRecord, byId: ReadonlyMap<string, WorkOrderRecord>, windowStartIso: string | null): string {
+  let latest = windowStartIso === null ? order.updatedAtIso : laterIso(order.updatedAtIso, windowStartIso);
   for (const prerequisiteId of order.prerequisiteWorkOrderIds) {
     const prerequisite = byId.get(prerequisiteId);
-    if (prerequisite === undefined) continue;
-    const ms = Date.parse(prerequisite.updatedAtIso);
-    if (ms > latestMs) {
-      latest = prerequisite.updatedAtIso;
-      latestMs = ms;
-    }
+    if (prerequisite !== undefined) latest = laterIso(latest, prerequisite.updatedAtIso);
   }
   return latest;
+}
+
+/** Orders that can succeed one another, directly or through others of the group. */
+interface SuccessionGroup {
+  readonly orders: WorkOrderRecord[];
+  stopped: number;
+}
+
+/**
+ * The succession group of every order, by order id. One order can succeed another only by naming it as superseded
+ * or by sharing its project, task and lane, so an order outside a prerequisite's group never decides its wait.
+ */
+function successionGroups(byId: ReadonlyMap<string, WorkOrderRecord>): ReadonlyMap<string, SuccessionGroup> {
+  const groups = new Map<string, SuccessionGroup>();
+  for (const order of byId.values()) groups.set(order.id, { orders: [order], stopped: order.state === 'stopped' ? 1 : 0 });
+  const join = (leftId: string, rightId: string): void => {
+    const left = groups.get(leftId);
+    const right = groups.get(rightId);
+    if (left === undefined || right === undefined || left === right) return;
+    // The smaller group moves, so one order moves at most log2(n) times.
+    const [kept, moved] = left.orders.length >= right.orders.length ? [left, right] : [right, left];
+    for (const order of moved.orders) {
+      kept.orders.push(order);
+      groups.set(order.id, kept);
+    }
+    kept.stopped += moved.stopped;
+  };
+  const firstOfLineage = new Map<string, string>();
+  for (const order of byId.values()) {
+    const lineage = JSON.stringify([order.projectId, order.taskId, order.laneId]);
+    const first = firstOfLineage.get(lineage);
+    if (first === undefined) firstOfLineage.set(lineage, order.id);
+    else join(first, order.id);
+    if (order.supersedesWorkOrderId !== undefined) join(order.supersedesWorkOrderId, order.id);
+  }
+  return groups;
+}
+
+/**
+ * The waiting orders whose wait `deadWaitOf` calls dead. It is asked about one prerequisite at a time, with that
+ * prerequisite's succession group only, and its answer is kept for every order outside the group: such an order is
+ * never a successor, so the answer does not depend on it. Null when the comparisons would pass the limit.
+ */
+function deadWaitIds(waiting: readonly WorkOrderRecord[], byId: ReadonlyMap<string, WorkOrderRecord>): ReadonlySet<string> | null {
+  const groups = successionGroups(byId);
+  const answers = new Map<string, boolean>();
+  let comparisons = 0;
+  const isDead = (order: WorkOrderRecord, prerequisiteId: string): boolean | null => {
+    const group = groups.get(prerequisiteId);
+    const reusable = group === undefined || groups.get(order.id) !== group;
+    const answer = reusable ? answers.get(prerequisiteId) : undefined;
+    if (answer !== undefined) return answer;
+    // At most one pass over the group for each stopped order in it.
+    comparisons += group === undefined ? 1 : group.orders.length * Math.max(1, group.stopped);
+    if (comparisons > DEAD_WAIT_MAX_COMPARISONS) return null;
+    const { dead } = deadWaitOf({ ...order, prerequisiteWorkOrderIds: [prerequisiteId] }, group?.orders ?? []);
+    if (reusable) answers.set(prerequisiteId, dead);
+    return dead;
+  };
+  const deadIds = new Set<string>();
+  for (const order of waiting) {
+    for (const prerequisiteId of order.prerequisiteWorkOrderIds) {
+      const dead = isDead(order, prerequisiteId);
+      if (dead === null) return null;
+      if (!dead) continue;
+      deadIds.add(order.id);
+      break;
+    }
+  }
+  return deadIds;
 }
 
 /** True when every prerequisite is known and merged; an order without prerequisites has nothing left to wait for. */
@@ -690,12 +779,12 @@ function everyPrerequisiteMerged(order: WorkOrderRecord, byId: ReadonlyMap<strin
 /** Why one run-less approved order is stranded, or null when something may still start it. */
 function strandedOrderCode(
   order: WorkOrderRecord,
-  orders: readonly WorkOrderRecord[],
+  deadIds: ReadonlySet<string>,
   byId: ReadonlyMap<string, WorkOrderRecord>,
   heldIds: ReadonlySet<string>,
 ): StrandedWorkOrderCode | null {
   // A dead wait wins over every other reason: its prerequisite can never end.
-  if (deadWaitOf(order, orders).dead) return 'dead-prerequisite';
+  if (deadIds.has(order.id)) return 'dead-prerequisite';
   // A held order waits for an overlap or a slot, which can still free.
   if (heldIds.has(order.id)) return null;
   return everyPrerequisiteMerged(order, byId) ? 'never-started' : null;
@@ -713,8 +802,9 @@ function compareStrandedRows(left: StrandedWorkOrderRow, right: StrandedWorkOrde
 /**
  * The approved work orders that no run names and that nothing will start: those whose wait is dead, and those
  * whose prerequisites all merged while no held record waits. Rows carry an id, a code and the time the wait
- * started (the latest update among the order and its known prerequisites), oldest first, at most 64 of them.
- * Read-only; null when a store or a record cannot be read, never an empty list.
+ * started (the latest update among the order and its known prerequisites, and never before the conductor's last
+ * halt or credit block ended), oldest first, at most 64 of them. Read-only; null when a store or a record cannot
+ * be read or the dead waits would take too many comparisons, never an empty list.
  */
 export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Promise<readonly StrandedWorkOrderRow[] | null> {
   const snapshot = await deps.loadRuns();
@@ -725,13 +815,16 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
   if (byId === null) return null;
   const heldIds = await heldOrderIds(deps.heldOrderRepo);
   if (heldIds === null) return null;
-  const orders = [...byId.values()];
+  const window = await activeWindow(deps.halt, deps.nowIso);
+  if (window === null) return null;
+  const waiting = [...byId.values()].filter((order) => order.state === 'approved' && !snapshot.listing.orderIdsWithRun.has(order.id));
+  const deadIds = deadWaitIds(waiting, byId);
+  if (deadIds === null) return null;
   const rows: StrandedWorkOrderRow[] = [];
-  for (const order of orders) {
-    if (order.state !== 'approved' || snapshot.listing.orderIdsWithRun.has(order.id)) continue;
-    const code = strandedOrderCode(order, orders, byId, heldIds);
+  for (const order of waiting) {
+    const code = strandedOrderCode(order, deadIds, byId, heldIds);
     if (code === null) continue;
-    rows.push({ workOrderId: order.id, code, sinceIso: waitStartIso(order, byId) });
+    rows.push({ workOrderId: order.id, code, sinceIso: waitStartIso(order, byId, window.startIso) });
   }
   return rows.sort(compareStrandedRows).slice(0, STRANDED_WORK_ORDERS_MAX_ROWS);
 }
@@ -948,13 +1041,14 @@ export function composeSentinelRun(
       return unavailable;
     }
   };
-  // The approved work orders nothing will start, from the pass's shared run listing and the work order and held-order stores.
+  // The approved work orders nothing will start, from the pass's shared run listing, the work order and held-order stores and the halt marker.
   readers.strandedWorkOrders = async () => {
-    if (stateDir === undefined || runRepo === undefined || runJournal === undefined || workOrderRepo === undefined || heldOrderRepo === undefined) {
+    if (runRepo === undefined || runJournal === undefined || workOrderRepo === undefined || heldOrderRepo === undefined || halt === undefined) {
       return unavailable;
     }
     try {
-      return (await readStrandedWorkOrders({ loadRuns, workOrderRepo, heldOrderRepo })) ?? unavailable;
+      const nowIso = new Date(passNowMs()).toISOString();
+      return (await readStrandedWorkOrders({ loadRuns, workOrderRepo, heldOrderRepo, halt, nowIso })) ?? unavailable;
     } catch {
       return unavailable;
     }

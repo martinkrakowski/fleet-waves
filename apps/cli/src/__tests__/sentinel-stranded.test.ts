@@ -1,6 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import { readStrandedWorkOrders, type StrandedWorkOrdersDeps } from '../sentinel.js';
+import { ConductorHaltAdapter, InvariantSnapshotAdapter, WorkOrderRepositoryAdapter, deadWaitOf, type WorkOrderRecord } from '@fleet/work-execution';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { composeSentinelRun, readStrandedWorkOrders, type StrandedWorkOrdersDeps } from '../sentinel.js';
+
+// The real rule, wrapped so a test can count the records it is given.
+vi.mock('@fleet/work-execution', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@fleet/work-execution')>();
+  return { ...actual, deadWaitOf: vi.fn(actual.deadWaitOf) };
+});
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const minutesAgo = (m: number): string => new Date(Date.parse(NOW) - m * 60_000).toISOString();
@@ -30,7 +41,15 @@ interface DepsOptions {
   readonly held?: unknown;
   readonly listOrders?: () => Promise<unknown>;
   readonly loadRuns?: () => Promise<{ readonly listing: { readonly orderIdsWithRun: ReadonlySet<string> } } | null>;
+  /** The halt state a new start reads, and the last pass a credit block stopped. */
+  readonly halt?: unknown;
+  readonly blockedAtIso?: string;
 }
+
+const haltState = (halted: boolean, changedAtIso: string): unknown => ({
+  state: halted ? 'halted' : 'clear',
+  record: { version: 1, halted, changedAtIso },
+});
 
 function deps(orders: readonly unknown[], options: DepsOptions = {}): StrandedWorkOrdersDeps {
   return {
@@ -39,10 +58,19 @@ function deps(orders: readonly unknown[], options: DepsOptions = {}): StrandedWo
     heldOrderRepo: {
       listHeldWorkOrders: async () => options.held ?? { outcome: 'ok', records: [] },
     } as never,
+    halt: {
+      readForStart: async () => options.halt ?? { state: 'clear', record: null },
+      lastCreditBlockIso: async () => options.blockedAtIso ?? null,
+    } as never,
+    nowIso: NOW,
   };
 }
 
 describe('readStrandedWorkOrders', () => {
+  afterEach(() => {
+    vi.mocked(deadWaitOf).mockClear();
+  });
+
   it('reports an approved order whose prerequisite was stopped without a successor', async () => {
     const stopped = order('wo-blocker', { state: 'stopped', updatedAtIso: minutesAgo(30) });
     const waiting = order('wo-waiting', { prerequisiteWorkOrderIds: ['wo-blocker'], updatedAtIso: minutesAgo(90) });
@@ -129,6 +157,7 @@ describe('readStrandedWorkOrders', () => {
     const getterSuperseded = order('wo-x');
     Object.defineProperty(getterSuperseded, 'supersedesWorkOrderId', { enumerable: true, get: () => 'wo-old' });
     const cases: readonly [string, StrandedWorkOrdersDeps][] = [
+      ['halt marker unreadable', deps([readable], { halt: { state: 'unreadable' } })],
       ['no run listing', deps([readable], { loadRuns: async () => null })],
       ['orders not a list', deps([readable], { listOrders: async () => 'not a list' })],
       ['held answer not ok', deps([readable], { held: { outcome: 'unreadable' } })],
@@ -151,4 +180,120 @@ describe('readStrandedWorkOrders', () => {
       expect(await readStrandedWorkOrders(stores), name).toBeNull();
     }
   });
+
+  it('counts the wait from the end of the last halt when that is later', async () => {
+    const day = 24 * 60;
+    const stopped = order('wo-blocker', { state: 'stopped', updatedAtIso: minutesAgo(10 * day) });
+    const dead = order('wo-dead', { prerequisiteWorkOrderIds: ['wo-blocker'], updatedAtIso: minutesAgo(10 * day) });
+    const idle = order('wo-idle', { updatedAtIso: minutesAgo(10 * day) });
+    const recent = order('wo-recent', { updatedAtIso: minutesAgo(60) });
+    // Halted for nine of the ten days: only the last day was waiting.
+    const rows = await readStrandedWorkOrders(deps([stopped, dead, idle, recent], { halt: haltState(false, minutesAgo(day)) }));
+    expect(rows).toEqual([
+      { workOrderId: 'wo-dead', code: 'dead-prerequisite', sinceIso: minutesAgo(day) },
+      { workOrderId: 'wo-idle', code: 'never-started', sinceIso: minutesAgo(day) },
+      { workOrderId: 'wo-recent', code: 'never-started', sinceIso: minutesAgo(60) },
+    ]);
+  });
+
+  it('counts no waiting time while the conductor is halted', async () => {
+    const idle = order('wo-idle', { updatedAtIso: minutesAgo(500) });
+    expect(await readStrandedWorkOrders(deps([idle], { halt: haltState(true, minutesAgo(300)) }))).toEqual([
+      { workOrderId: 'wo-idle', code: 'never-started', sinceIso: NOW },
+    ]);
+  });
+
+  it.each([
+    ['without a halt', undefined, 40],
+    ['after the last halt', haltState(false, minutesAgo(90)), 40],
+    ['before the last halt', haltState(false, minutesAgo(20)), 20],
+  ])('counts the wait from the last credit block or halt, whichever is later: a block %s', async (_name, halt, expected) => {
+    const idle = order('wo-idle', { updatedAtIso: minutesAgo(500) });
+    expect(await readStrandedWorkOrders(deps([idle], { halt, blockedAtIso: minutesAgo(40) }))).toEqual([
+      { workOrderId: 'wo-idle', code: 'never-started', sinceIso: minutesAgo(expected) },
+    ]);
+  });
+
+  it('asks about a shared prerequisite once, with only the orders that can succeed it', async () => {
+    const blockers = Array.from({ length: 128 }, (_, i) => order(`wo-blocker-${i}`, { state: 'stopped' }));
+    // Every blocker but the last has a live successor, so each order needs all 128 answers.
+    const successors = blockers.slice(0, -1).map((blocker, i) => order(`wo-successor-${i}`, { state: 'implementing', taskId: blocker.taskId }));
+    const prerequisiteWorkOrderIds = blockers.map((blocker) => blocker.id);
+    const waiting = Array.from({ length: 3000 }, (_, i) => order(`wo-waiting-${i}`, { prerequisiteWorkOrderIds }));
+    const rows = await readStrandedWorkOrders(deps([...blockers, ...successors, ...waiting]));
+    expect(rows).toHaveLength(64);
+    expect(rows?.every((row) => row.code === 'dead-prerequisite')).toBe(true);
+    const { calls } = vi.mocked(deadWaitOf).mock;
+    expect(calls).toHaveLength(128);
+    expect(calls.reduce((sum, [, given]) => sum + given.length, 0)).toBe(255);
+  }, 30_000);
+
+  it('is unavailable when the dead waits would take too many comparisons', async () => {
+    const lineage = (count: number): Record<string, unknown>[] =>
+      Array.from({ length: count }, (_, i) => order(`wo-retry-${i}`, { state: 'stopped', taskId: 'task-shared', createdAtIso: minutesAgo(9000 - i) }));
+    const last = (count: number): Record<string, unknown> => order('wo-waiting', { prerequisiteWorkOrderIds: [`wo-retry-${count - 1}`] });
+    expect(await readStrandedWorkOrders(deps([...lineage(1400), last(1400)]))).toEqual([
+      { workOrderId: 'wo-waiting', code: 'dead-prerequisite', sinceIso: minutesAgo(60) },
+    ]);
+    vi.mocked(deadWaitOf).mockClear();
+    expect(await readStrandedWorkOrders(deps([...lineage(1500), last(1500)]))).toBeNull();
+    expect(deadWaitOf).not.toHaveBeenCalled();
+  });
+
+  it('finds the same dead waits as the rule asked with every order', async () => {
+    // A fixed pseudo-random sequence: small pools of tasks, plans and states make shared lineages, supersede links and missing ids common.
+    let seed = 7;
+    const pick = (n: number): number => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return Math.floor((seed / 2_147_483_648) * n);
+    };
+    const states = ['approved', 'approved', 'stopped', 'stopped', 'stopped', 'merged', 'implementing'];
+    let deadSeen = 0;
+    let liveSeen = 0;
+    for (let round = 0; round < 200; round += 1) {
+      const orders = Array.from({ length: 12 }, (_, i) =>
+        order(`wo-${i}`, {
+          state: states[pick(states.length)],
+          taskId: `task-${pick(6)}`,
+          createdAtIso: minutesAgo(600 + pick(5)),
+          prerequisiteWorkOrderIds: Array.from({ length: pick(3) }, () => `wo-${pick(13)}`),
+          ...(pick(4) === 0 ? { supersedesWorkOrderId: `wo-${pick(13)}` } : {}),
+          ...(pick(3) === 0 ? { planRef: { projectId: 'proj-1', planId: `plan-${pick(2)}`, laneId: 'lane-1' } } : {}),
+        }),
+      );
+      const records = orders as unknown as WorkOrderRecord[];
+      const approved = records.filter((record) => record.state === 'approved');
+      const expected = approved.filter((record) => deadWaitOf(record, records).dead).map((record) => record.id);
+      const rows = await readStrandedWorkOrders(deps(orders));
+      const found = rows?.filter((row) => row.code === 'dead-prerequisite').map((row) => row.workOrderId);
+      expect(found?.sort(), `round ${round}`).toEqual(expected.sort());
+      deadSeen += expected.length;
+      liveSeen += approved.length - expected.length;
+    }
+    expect(deadSeen).toBeGreaterThan(100);
+    expect(liveSeen).toBeGreaterThan(100);
+  });
+
+  it('reads the halt marker of the state directory in a composed pass', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-stranded-'));
+    const read = vi.spyOn(InvariantSnapshotAdapter.prototype, 'read');
+    try {
+      await new WorkOrderRepositoryAdapter({ stateDir }).saveWorkOrder(order('wo-idle', { updatedAtIso: minutesAgo(500) }) as unknown as WorkOrderRecord);
+      const env = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
+      const marker = new ConductorHaltAdapter({ stateDir });
+      const composed = async (): Promise<unknown> => {
+        await composeSentinelRun({ stateDir, now: () => NOW, env })({ nowIso: NOW, deadlineMs: 20_000 });
+        return ((await read.mock.results.at(-1)?.value) as { snapshot?: { strandedWorkOrders?: unknown } }).snapshot?.strandedWorkOrders;
+      };
+      const row = (sinceIso: string): unknown => ({ workOrderId: 'wo-idle', code: 'never-started', sinceIso });
+      expect(await composed()).toEqual([row(minutesAgo(500))]);
+      await marker.set({ halted: true, nowIso: minutesAgo(300) });
+      expect(await composed()).toEqual([row(NOW)]);
+      await marker.set({ halted: false, nowIso: minutesAgo(30) });
+      expect(await composed()).toEqual([row(minutesAgo(30))]);
+    } finally {
+      read.mockRestore();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
