@@ -9,8 +9,10 @@
 
 import { promises as fs } from 'node:fs';
 import { basename, join } from 'node:path';
-import type {
-  EvidenceAssessmentRecord,
+import {
+  readReviewDiagnostics,
+  type EvidenceAssessmentRecord,
+  type ReviewReceiptRecord,
 } from '../../domain/evidence-records.js';
 import {
   EvidenceAssessmentRevisionConflictError,
@@ -151,15 +153,27 @@ const retainedSnapshots = new Map<string, { bigIdentity: string; settled: boolea
 
 const STATE_FILE = 'assessments.json';
 
+/**
+ * A copy of a stored receipt. The optional `diagnostics` are kept only in the form `ReviewReceipt` accepts
+ * (exactly the declared fields, on an unknown receipt); otherwise the key is left out and the receipt stays.
+ */
+function copyReviewReceipt(receipt: ReviewReceiptRecord): ReviewReceiptRecord {
+  const declared = dropUnknownReceiptKeys(receipt);
+  const { diagnostics: rawDiagnostics, ...rest } = declared;
+  const diagnostics = declared.result === 'unknown' ? readReviewDiagnostics(rawDiagnostics) : null;
+  return {
+    // Kept diagnostics stay at their place among the keys: a receipt as `ReviewReceipt` stores it is written back unchanged.
+    ...(diagnostics === null ? rest : { ...declared, diagnostics }),
+    findings: receipt.findings.map((finding) => ({ ...finding })),
+  };
+}
+
 function copyRecord(record: EvidenceAssessmentRecord): EvidenceAssessmentRecord {
   return {
     ...record,
     requiredChecks: [...record.requiredChecks],
     verificationReceipts: record.verificationReceipts.map((receipt) => ({ ...receipt })),
-    reviewReceipts: record.reviewReceipts.map((receipt) => ({
-      ...dropUnknownReceiptKeys(receipt),
-      findings: receipt.findings.map((finding) => ({ ...finding })),
-    })),
+    reviewReceipts: record.reviewReceipts.map(copyReviewReceipt),
     findingDispositions: record.findingDispositions.map((disposition) => ({ ...disposition })),
     blockers: [...record.blockers],
   };

@@ -1,5 +1,7 @@
 /** The `work-order` command group of the CLI driver; its entries moved verbatim from the command table. */
 
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+
 import {
   CLOSE_WORK_ORDER_STATES,
   WORK_ORDER_RISKS,
@@ -9,7 +11,82 @@ import {
 import { CliUsageError, str, optStr, optNum, strArr, enumOf } from './payload.js';
 import type {
   CommandHandler,
+  Payload,
 } from './payload.js';
+
+const MAX_BRIEF_FILE_BYTES = 65_536;
+
+/** Opened once and read to one byte past the limit, so a file that grows meanwhile is refused, not read whole. */
+function readBriefFile(path: string): string {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    if (fstatSync(fd).isFile()) {
+      const bytes = Buffer.alloc(MAX_BRIEF_FILE_BYTES + 1);
+      let length = 0;
+      for (let read = -1; read !== 0 && length < bytes.length; length += read) {
+        read = readSync(fd, bytes, length, bytes.length - length, null);
+      }
+      if (length <= MAX_BRIEF_FILE_BYTES) {
+        return bytes.toString('utf8', 0, length);
+      }
+    }
+  } catch {
+    // Reported below, without the system's text.
+  } finally {
+    if (fd !== undefined) {
+      closeSync(fd);
+    }
+  }
+  throw new CliUsageError('work-order size --brief must be a readable regular file of at most 64 KiB');
+}
+
+/** Only the numbers or their exact text: a bare flag parses as `true` and must not read as Tier 1. */
+function sizeTier(payload: Payload): 1 | 2 {
+  const tier = payload.tier;
+  if (tier === 1 || tier === '1') {
+    return 1;
+  }
+  if (tier === 2 || tier === '2') {
+    return 2;
+  }
+  throw new CliUsageError('work-order size --tier must be 1 or 2');
+}
+
+function positiveInteger(payload: Payload, key: string, flag: string): number | undefined {
+  if (!Object.hasOwn(payload, key)) {
+    return undefined;
+  }
+  const value = optNum(payload, key);
+  if (value === undefined || !Number.isSafeInteger(value) || value < 1) {
+    throw new CliUsageError(`work-order size ${flag} needs a positive whole number`);
+  }
+  return value;
+}
+
+const SIZE_KEYS: ReadonlySet<string> = new Set(['tier', 'model', 'ownedPaths', 'changedLines', 'brief', 'readTokens']);
+
+/** The number of owned paths: a comma-separated text, or a JSON array of texts. */
+function sizeOwnedFiles(payload: Payload): number {
+  if (!Object.hasOwn(payload, 'ownedPaths')) {
+    return 0;
+  }
+  const value = payload.ownedPaths;
+  const entries: readonly unknown[] = typeof value === 'string' ? value.split(',') : Array.isArray(value) ? value : [];
+  if (entries.length === 0 || entries.some((entry) => typeof entry !== 'string' || entry.trim() === '')) {
+    throw new CliUsageError('work-order size --owned-paths needs one or more paths, separated by commas');
+  }
+  return entries.length;
+}
+
+/** A given text flag must carry a value: a bare flag parses as `true`. */
+function sizeText(payload: Payload, key: string, flag: string): string | undefined {
+  const value = payload[key];
+  if (value !== undefined && (typeof value !== 'string' || value.trim() === '')) {
+    throw new CliUsageError(`work-order size ${flag} needs a value`);
+  }
+  return value;
+}
 
 export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
     register: async (p, rt) => {
@@ -86,6 +163,26 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
         nowIso: optStr(p, 'nowIso'),
       });
     },
+    size: async (p, rt) => {
+      for (const key of Object.keys(p)) {
+        if (!SIZE_KEYS.has(key)) {
+          throw new CliUsageError(`Unknown option for work-order size: ${key}.`);
+        }
+      }
+      const tier = sizeTier(p);
+      const model = sizeText(p, 'model', '--model')?.trim();
+      const brief = sizeText(p, 'brief', '--brief');
+      const changedLines = positiveInteger(p, 'changedLines', '--changed-lines');
+      const readTokens = positiveInteger(p, 'readTokens', '--read-tokens');
+      return rt.execution.recommendUnitSize.recommendUnitSize({
+        tier,
+        ownedFiles: sizeOwnedFiles(p),
+        ...(model === undefined ? {} : { model }),
+        ...(brief === undefined ? {} : { briefMarkdown: readBriefFile(brief) }),
+        ...(changedLines === undefined ? {} : { changedLines }),
+        ...(readTokens === undefined ? {} : { readTokens }),
+      });
+    },
     held: async (p, rt) => {
       if (Object.hasOwn(p, 'projectId')) {
         throw new CliUsageError('work-order held does not accept --project-id');
@@ -96,6 +193,18 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
       return rt.execution.listHeldWorkOrders.listHeldWorkOrders({
         nowIso: optStr(p, 'nowIso'),
       });
+    },
+    'drop-held': async (p, rt) => {
+      // A bare `--work-order-id` parses as `true`: a missing id, not the id "true".
+      if (typeof p.workOrderId !== 'string' || p.workOrderId.trim() === '') {
+        throw new CliUsageError('work-order drop-held requires --work-order-id');
+      }
+      if (p.yes !== true) {
+        throw new CliUsageError(
+          'work-order drop-held needs --yes: it withdraws one held registration, so the conductor will not register it later; it changes no registered work order, run, branch or pull request, and cannot be undone. A release pass already under way can still register or hold the work order again: check "fleet-v2 work-order inspect" and "work-order held" afterwards.',
+        );
+      }
+      return rt.execution.dropHeldWorkOrder.dropHeldWorkOrder({ workOrderId: p.workOrderId });
     },
     inspect: async (p, rt) =>
       rt.execution.inspectWorkOrder.inspectWorkOrder({ workOrderId: str(p, 'workOrderId') }),

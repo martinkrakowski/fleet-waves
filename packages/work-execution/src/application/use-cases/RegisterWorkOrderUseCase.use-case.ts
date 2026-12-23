@@ -1199,6 +1199,10 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     if (!(await this.heldBlockerReleased(record, snapshot.repository))) {
       return 'held';
     }
+    // The list was read once for the whole pass: a record withdrawn or replaced since then is not registered from memory.
+    if (!(await this.heldRecordUnchanged(heldRepo, record))) {
+      return 'held';
+    }
     const result = await this.registerWorkOrder(this.rebuildHeldRequest(record, nowIso));
     if (result.outcome === 'registered') {
       return (await this.heldRecordGone(heldRepo, record.workOrderId)) ? 'released' : 'held';
@@ -1265,6 +1269,15 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
   private async heldRecordGone(heldRepo: HeldWorkOrderRepositoryPort, workOrderId: string): Promise<boolean> {
     try {
       return (await heldRepo.findByWorkOrderId(workOrderId)).outcome === 'not-found';
+    } catch {
+      return false;
+    }
+  }
+
+  private async heldRecordUnchanged(heldRepo: HeldWorkOrderRepositoryPort, record: HeldWorkOrderRecord): Promise<boolean> {
+    try {
+      const current = await heldRepo.findByWorkOrderId(record.workOrderId);
+      return current.outcome === 'found' && current.record.requestDigest === record.requestDigest;
     } catch {
       return false;
     }

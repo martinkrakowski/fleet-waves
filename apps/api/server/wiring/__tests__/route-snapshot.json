@@ -482,6 +482,33 @@
     ]
   },
   {
+    "method": "POST",
+    "path": "/v1/runner-jobs",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/v1/runner-jobs/[jobId]",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "POST",
+    "path": "/v1/runner-jobs/[jobId]/cancel",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
     "method": "GET",
     "path": "/v1/runners",
     "envelope": [

@@ -177,6 +177,15 @@ describe("API Security and Hardening", () => {
       expect(readApiTokenFromFile(path)).toBeNull();
     });
 
+    it("returns null for a file over 16 KiB, whatever follows the token", () => {
+      const path = join(tempDir, "token-large");
+      const content = `${VALID_TOKEN}\n`;
+      writeFileSync(path, content.padEnd(16 * 1024), { mode: 0o600 });
+      expect(readApiTokenFromFile(path)).toBe(VALID_TOKEN);
+      writeFileSync(path, content.padEnd(16 * 1024 + 1), { mode: 0o600 });
+      expect(readApiTokenFromFile(path)).toBeNull();
+    });
+
     it("returns valid token when file is regular mode 0600 with 32+ characters", () => {
       const path = join(tempDir, "token-ok");
       writeFileSync(path, `  ${ANOTHER_VALID_TOKEN}  \nsecond-line\n`, { mode: 0o600 });
