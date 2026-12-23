@@ -50,15 +50,19 @@ Environment=FLEET_INSTALLATION_FILE={{installationFile}}
 Nice=5
 `;
 
+/**
+ * The interval timers start from `OnActiveSec`, never `OnBootSec` with `Persistent=true`: the stamp that
+ * `Persistent` keeps marks the timer as already fired, so a boot offset that has passed when the user
+ * manager starts, or at any later restart, is dropped and the timer stays elapsed with no next trigger.
+ */
 export const DAEMON_TIMER_TEMPLATE = `[Unit]
 Description=Fleet v2 daemon tick timer
 
 [Timer]
 Unit=fleet-v2-daemon.service
-OnBootSec=60s
+OnActiveSec=60s
 OnUnitActiveSec=60s
 AccuracySec=1s
-Persistent=true
 
 [Install]
 WantedBy=timers.target
@@ -95,10 +99,9 @@ Description=Fleet v2 shadow intake timer
 
 [Timer]
 Unit=fleet-v2-shadow-intake.service
-OnBootSec=120s
+OnActiveSec=120s
 OnUnitActiveSec=180s
 AccuracySec=5s
-Persistent=true
 
 [Install]
 WantedBy=timers.target
