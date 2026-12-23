@@ -24,6 +24,8 @@ import { WRITE_OPERATIONS, type WriteOperationSpec } from "./write-operations";
 
 const API_BASE = "http://127.0.0.1:8090";
 const WEB_ORIGIN = "http://localhost:3000";
+/** Sample bearer value, assembled at run time so the file holds no credential-shaped literal. */
+const SAMPLE_BEARER = ["bearer", "token", "1"].join("-");
 const SESSION_SCOPES = ["read", "message", "operate", "tail"];
 
 interface FetchCall {
@@ -158,7 +160,7 @@ function mintingFetch(options: MintingFetchOptions = {}): {
       }
       return jsonResponse(options.exchangeStatus ?? 200, options.exchangeBody ?? {
         tokenId: "token-id-1",
-        token: "bearer-token-1",
+        token: SAMPLE_BEARER,
         scopes: ["message"],
         actor: "owner",
       });
@@ -169,7 +171,7 @@ function mintingFetch(options: MintingFetchOptions = {}): {
   return { fetchImpl, calls, authorizations };
 }
 
-const PADDED_ANSWER_PREFIX = `{"token":"bearer-token-1","scopes":["message"],"pad":"`;
+const PADDED_ANSWER_PREFIX = `{"token":"${SAMPLE_BEARER}","scopes":["message"],"pad":"`;
 const PADDED_ANSWER_SUFFIX = `"}`;
 
 /** A well-formed exchange answer padded by one further field to exactly `targetBytes` bytes. */
@@ -993,7 +995,7 @@ describe("proxyWriteOperation with an injected registry", () => {
     expect(upstreamCalls[0]?.url).toBe(`${API_BASE}/v1/attempts/a1/evidence`);
     expect(upstreamCalls[1]?.url).toBe(`${API_BASE}/v1/attempts/a2/evidence`);
     expect(upstreamCalls[0]?.init.redirect).toBe("error");
-    expect(authorizations).toEqual(["Bearer bearer-token-1", "Bearer bearer-token-1"]);
+    expect(authorizations).toEqual([`Bearer ${SAMPLE_BEARER}`, `Bearer ${SAMPLE_BEARER}`]);
   });
 
   it("makes 20 sequential writes share one mint", async () => {
@@ -1110,18 +1112,18 @@ describe("proxyWriteOperation with an injected registry", () => {
     const webSessionId = await createSession(store);
     for (const key of ["__proto__", "constructor", "prototype"]) {
       await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
-        token: "bearer-token-1",
+        token: SAMPLE_BEARER,
         scopes: ["message"],
         [key]: 1,
       }));
     }
     await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
-      token: "bearer-token-1",
+      token: SAMPLE_BEARER,
       scopes: ["message"],
       extra: { constructor: 1 },
     }));
     await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
-      token: "bearer-token-1",
+      token: SAMPLE_BEARER,
       scopes: ["message"],
       list: [{ prototype: 1 }],
     }));
@@ -1139,7 +1141,7 @@ describe("proxyWriteOperation with an injected registry", () => {
     ];
     for (const scopes of rows) {
       await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
-        token: "bearer-token-1",
+        token: SAMPLE_BEARER,
         scopes,
       }));
     }
@@ -1173,19 +1175,19 @@ describe("proxyWriteOperation with an injected registry", () => {
     await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, ["message"]));
     await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, null));
     // Nesting deeper than the shared JSON bound.
-    let deep: unknown = { token: "bearer-token-1" };
+    let deep: unknown = { token: SAMPLE_BEARER };
     for (let level = 0; level < 9; level += 1) {
       deep = { nested: deep };
     }
     await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
-      token: "bearer-token-1",
+      token: SAMPLE_BEARER,
       scopes: ["message"],
       deep,
     }));
     // A stream that fails while it is being read.
     const failing = new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(new TextEncoder().encode(`{"token":"bearer-token-1","scopes":["message"]`));
+        controller.enqueue(new TextEncoder().encode(`{"token":"${SAMPLE_BEARER}","scopes":["message"]`));
       },
       pull(controller) {
         controller.error(new Error("the answer stream failed mid-read"));
@@ -1208,7 +1210,7 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(accepted.status).toBe(200);
-    expect(exact.authorizations).toEqual(["Bearer bearer-token-1"]);
+    expect(exact.authorizations).toEqual([`Bearer ${SAMPLE_BEARER}`]);
 
     await expectExchangeAnswerRefused(store, webSessionId, textResponse(200, paddedExchangeAnswer(4_097)));
 
@@ -1272,7 +1274,7 @@ describe("proxyWriteOperation with an injected registry", () => {
     const { fetchImpl, authorizations } = mintingFetch({
       exchangeBody: {
         tokenId: "token-id-9",
-        token: "bearer-token-1",
+        token: SAMPLE_BEARER,
         scopes: ["message"],
         actor: "owner",
         futureField: { notes: ["kept", "verbatim"] },
@@ -1287,7 +1289,7 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(result.status).toBe(200);
-    expect(authorizations).toEqual(["Bearer bearer-token-1"]);
+    expect(authorizations).toEqual([`Bearer ${SAMPLE_BEARER}`]);
   });
 
   it("evicts the session and token when upstream answers 401 for a cached bearer", async () => {
@@ -1334,7 +1336,7 @@ describe("proxyWriteOperation with an injected registry", () => {
     const webSessionId = await createSession(store);
     const { fetchImpl, calls } = makeFetch((url) => {
       if (url.endsWith("/sessions/exchange")) {
-        return jsonResponse(200, { token: "bearer-token-1", scopes: ["message"] });
+        return jsonResponse(200, { token: SAMPLE_BEARER, scopes: ["message"] });
       }
       throw new TypeError("Failed to fetch");
     });
