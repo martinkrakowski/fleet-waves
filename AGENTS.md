@@ -160,6 +160,23 @@ runner environment allowlist to smuggle a setting through.
   malformed file, or one that lists the API's own token, stops the API from starting. Never passed to a runner.
   Owner OK 2026-12-22.
 
+- `FLEET_SHADOW_PULL_RUNNERS`, `FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE`, `FLEET_SHADOW_PULL_READ_TOKEN_FILE` — conductor host
+  only. The absolute path of the runner registry, and of the two files (mode 0600, no link in the path) that hold the
+  `operate` and `read` tokens. Without the first one, or without an entry for a host, every lane of that host starts over
+  ssh. Never passed to a runner. Owner OK 2026-12-22.
+
+- `dispatchMode` (runner registry, per host: `ssh`, `shadow` or `pull`; absent means `ssh`) — how the lanes of that host
+  start. `shadow` starts over ssh and sends the runner a copy that starts nothing; `pull` starts through the runner. Read at
+  every start. A registry that cannot be read means `ssh`. Remove the field before an older conductor build is installed.
+  Owner OK 2026-12-22.
+
+- `FLEET_PULL_SHADOW` — host agent only. Set to `1`, the agent answers shadow jobs and starts no lane, also when its config
+  has a `laneLauncher`. Any other value is off. Owner OK 2026-12-22.
+
+- `laneLauncher` (host agent config, no default) — lets the agent start lanes: `runnerScript`, `runnerScriptSha256`,
+  `remotePort`, `allowedModels` and optionally `authFile`. Absent, the agent starts none. An unusable one makes the whole
+  config malformed, and a script that does not match its hash refuses every start. Owner OK 2026-12-22.
+
 - `AGY_BIN` — set in the lane host's own environment (never added to the runner
   environment allow-list) to override the agy binary used by `bin/agy-run`, the agy
   sibling of `bin/ocm-run`. agy lanes dispatch only through that script: the prompt is
