@@ -137,6 +137,7 @@ interface MintingFetchOptions {
   exchangeStatus?: number;
   exchangeBody?: unknown;
   exchangeText?: string;
+  exchangeResponse?: Response;
   upstreamStatus?: number;
   upstreamBody?: unknown;
 }
@@ -149,6 +150,9 @@ function mintingFetch(options: MintingFetchOptions = {}): {
   const authorizations: string[] = [];
   const { fetchImpl, calls } = makeFetch((url, init) => {
     if (url.endsWith("/sessions/exchange")) {
+      if (options.exchangeResponse !== undefined) {
+        return options.exchangeResponse;
+      }
       if (options.exchangeText !== undefined) {
         return textResponse(options.exchangeStatus ?? 200, options.exchangeText);
       }
@@ -163,6 +167,66 @@ function mintingFetch(options: MintingFetchOptions = {}): {
     return jsonResponse(options.upstreamStatus ?? 200, options.upstreamBody ?? { done: true });
   });
   return { fetchImpl, calls, authorizations };
+}
+
+const PADDED_ANSWER_PREFIX = `{"token":"bearer-token-1","scopes":["message"],"pad":"`;
+const PADDED_ANSWER_SUFFIX = `"}`;
+
+/** A well-formed exchange answer padded by one further field to exactly `targetBytes` bytes. */
+function paddedExchangeAnswer(targetBytes: number, padChar = "x"): string {
+  const padBytes = targetBytes - PADDED_ANSWER_PREFIX.length - PADDED_ANSWER_SUFFIX.length;
+  if (padBytes < 0) {
+    throw new Error("the padded answer target is smaller than its fixed parts");
+  }
+  return PADDED_ANSWER_PREFIX + padChar.repeat(padBytes) + PADDED_ANSWER_SUFFIX;
+}
+
+/**
+ * Drive one write whose token exchange answers `exchangeResponse`, and prove
+ * the refusal contract: 502 with the unreadable-answer error, no write sent
+ * upstream, the session kept, and no token cached (the following good write
+ * performs a fresh exchange and succeeds).
+ */
+async function expectExchangeAnswerRefused(
+  store: WebSessionStore,
+  webSessionId: string,
+  exchangeResponse: Response,
+): Promise<void> {
+  const { fetchImpl, authorizations } = mintingFetch({ exchangeResponse });
+  // An earlier refusal check in the same test ends with one good write, which
+  // caches its token: clear it so this check really drives its own exchange.
+  const session = store.get(webSessionId);
+  if (session === null) {
+    throw new Error("the test session disappeared before its refusal check");
+  }
+  session.mintedTokens.clear();
+  const body = { operationId: "append-evidence", params: { attemptId: "a1" } };
+  const result = await proxyWriteOperation({
+    request: writeRequest(webSessionId, body),
+    body,
+    apiBaseUrl: API_BASE,
+    fetchImpl,
+    store,
+    registry: TEST_REGISTRY,
+  });
+  expect(result).toEqual({
+    status: 502,
+    body: { error: "the api boundary token exchange answer was unreadable" },
+  });
+  expect(authorizations).toHaveLength(0);
+  expect(store.get(webSessionId)).not.toBeNull();
+
+  const good = mintingFetch();
+  const after = await proxyWriteOperation({
+    request: writeRequest(webSessionId, body),
+    body,
+    apiBaseUrl: API_BASE,
+    fetchImpl: good.fetchImpl,
+    store,
+    registry: TEST_REGISTRY,
+  });
+  expect(after.status).toBe(200);
+  expect(good.calls.filter((call) => call.url.endsWith("/sessions/exchange"))).toHaveLength(1);
 }
 
 describe("verifySameOriginRequest", () => {
@@ -1041,6 +1105,168 @@ describe("proxyWriteOperation with an injected registry", () => {
     expect(store.get(webSessionId)).not.toBeNull();
   });
 
+  it("refuses a reserved key at any depth of the exchange answer", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
+        token: "bearer-token-1",
+        scopes: ["message"],
+        [key]: 1,
+      }));
+    }
+    await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
+      token: "bearer-token-1",
+      scopes: ["message"],
+      extra: { constructor: 1 },
+    }));
+    await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
+      token: "bearer-token-1",
+      scopes: ["message"],
+      list: [{ prototype: 1 }],
+    }));
+  });
+
+  it("refuses scopes that are not exactly the one asked for", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const rows: unknown[] = [
+      "message",
+      { "0": "message", length: 1 },
+      [],
+      ["verdict"],
+      ["message", "read"],
+    ];
+    for (const scopes of rows) {
+      await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
+        token: "bearer-token-1",
+        scopes,
+      }));
+    }
+  });
+
+  it("refuses an exchange answer without a usable token", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    for (const token of [null, 7, ""]) {
+      await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
+        token,
+        scopes: ["message"],
+      }));
+    }
+    await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, { scopes: ["message"] }));
+  });
+
+  it("refuses an unreadable exchange answer", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+
+    // A body that never arrives.
+    await expectExchangeAnswerRefused(store, webSessionId, new Response(null, { status: 200 }));
+    // A body that arrives empty.
+    await expectExchangeAnswerRefused(store, webSessionId, new Response("", { status: 200 }));
+    // Bytes that are not valid UTF-8.
+    await expectExchangeAnswerRefused(store, webSessionId, new Response(new Uint8Array([0x7b, 0xff, 0x7d]), { status: 200 }));
+    // Text that is not JSON.
+    await expectExchangeAnswerRefused(store, webSessionId, textResponse(200, "not json"));
+    // A top-level array and a top-level null.
+    await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, ["message"]));
+    await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, null));
+    // Nesting deeper than the shared JSON bound.
+    let deep: unknown = { token: "bearer-token-1" };
+    for (let level = 0; level < 9; level += 1) {
+      deep = { nested: deep };
+    }
+    await expectExchangeAnswerRefused(store, webSessionId, jsonResponse(200, {
+      token: "bearer-token-1",
+      scopes: ["message"],
+      deep,
+    }));
+    // A stream that fails while it is being read.
+    const failing = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(`{"token":"bearer-token-1","scopes":["message"]`));
+      },
+      pull(controller) {
+        controller.error(new Error("the answer stream failed mid-read"));
+      },
+    });
+    await expectExchangeAnswerRefused(store, webSessionId, new Response(failing, { status: 200 }));
+  });
+
+  it("accepts an answer of 4,096 bytes and refuses one byte more", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+
+    const exact = mintingFetch({ exchangeText: paddedExchangeAnswer(4_096) });
+    const accepted = await proxyWriteOperation({
+      request: writeRequest(webSessionId, { operationId: "append-evidence", params: { attemptId: "a1" } }),
+      body: { operationId: "append-evidence", params: { attemptId: "a1" } },
+      apiBaseUrl: API_BASE,
+      fetchImpl: exact.fetchImpl,
+      store,
+      registry: TEST_REGISTRY,
+    });
+    expect(accepted.status).toBe(200);
+    expect(exact.authorizations).toEqual(["Bearer bearer-token-1"]);
+
+    await expectExchangeAnswerRefused(store, webSessionId, textResponse(200, paddedExchangeAnswer(4_097)));
+
+    // A multibyte pad whose character count stays under the limit while its
+    // byte count passes it.
+    const multibyte = PADDED_ANSWER_PREFIX + "é".repeat(3_000) + PADDED_ANSWER_SUFFIX;
+    expect(multibyte.length).toBeLessThan(4_096);
+    await expectExchangeAnswerRefused(store, webSessionId, textResponse(200, multibyte));
+  });
+
+  it("stops reading the exchange answer once it passes the limit", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+
+    const chunk = new Uint8Array(1_024).fill(0x78);
+    let pulls = 0;
+    let cancelled = false;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    await expectExchangeAnswerRefused(store, webSessionId, new Response(endless, { status: 200 }));
+    expect(cancelled).toBe(true);
+    // The stream would keep supplying chunks forever; only the few that fit
+    // under the bound were ever pulled.
+    expect(pulls).toBeLessThan(10);
+  });
+
+  it("accepts an exchange answer with further fields", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const { fetchImpl, authorizations } = mintingFetch({
+      exchangeBody: {
+        tokenId: "token-id-9",
+        token: "bearer-token-1",
+        scopes: ["message"],
+        actor: "owner",
+        futureField: { notes: ["kept", "verbatim"] },
+      },
+    });
+    const result = await proxyWriteOperation({
+      request: writeRequest(webSessionId, { operationId: "append-evidence", params: { attemptId: "a1" } }),
+      body: { operationId: "append-evidence", params: { attemptId: "a1" } },
+      apiBaseUrl: API_BASE,
+      fetchImpl,
+      store,
+      registry: TEST_REGISTRY,
+    });
+    expect(result.status).toBe(200);
+    expect(authorizations).toEqual(["Bearer bearer-token-1"]);
+  });
+
   it("evicts the session and token when upstream answers 401 for a cached bearer", async () => {
     const store = new WebSessionStore();
     const webSessionId = await createSession(store);
@@ -1085,7 +1311,7 @@ describe("proxyWriteOperation with an injected registry", () => {
     const webSessionId = await createSession(store);
     const { fetchImpl, calls } = makeFetch((url) => {
       if (url.endsWith("/sessions/exchange")) {
-        return jsonResponse(200, { token: "bearer-token-1" });
+        return jsonResponse(200, { token: "bearer-token-1", scopes: ["message"] });
       }
       throw new TypeError("Failed to fetch");
     });

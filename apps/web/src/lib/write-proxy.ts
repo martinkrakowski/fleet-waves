@@ -35,6 +35,13 @@ export const DEFAULT_WEB_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const MAX_JSON_BODY_BYTES = 65_536;
 const MAX_JSON_DEPTH = 8;
 
+/**
+ * Hard byte bound for one token-exchange answer. The answer is read through a
+ * streaming reader that stops (and refuses) as soon as it passes this many
+ * bytes, never through `response.text()` or `response.json()`.
+ */
+const MAX_EXCHANGE_ANSWER_BYTES = 4_096;
+
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   "__proto__",
   "constructor",
@@ -492,12 +499,89 @@ interface ExchangeTokenSuccessBody {
   readonly token: string;
 }
 
-function isExchangeTokenSuccessBody(value: unknown): value is ExchangeTokenSuccessBody {
+/**
+ * A token-exchange answer is acceptable only when it is a plain object with no
+ * reserved key at any depth, no nesting deeper than the shared JSON bound, a
+ * non-empty string `token`, and a `scopes` array holding exactly the one scope
+ * that was asked for. Further fields are allowed.
+ */
+function isExchangeTokenSuccessBody(value: unknown, scope: WriteOperationScope): value is ExchangeTokenSuccessBody {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return false;
   }
+  if (!hasSafeJsonStructure(value, 1)) {
+    return false;
+  }
   const record = value as Record<string, unknown>;
-  return typeof record.token === "string" && record.token.length > 0;
+  if (typeof record.token !== "string" || record.token.length === 0) {
+    return false;
+  }
+  return Array.isArray(record.scopes) && record.scopes.length === 1 && record.scopes[0] === scope;
+}
+
+/**
+ * Read one token-exchange answer body under a hard byte bound, decoding and
+ * parsing it only after the bytes are in. Never uses `response.text()` or
+ * `response.json()`; the reader is cancelled as soon as the bound is passed.
+ * Returns the parsed value, or null when the body is missing, empty, fails
+ * while it is read, is over the bound, is not valid UTF-8, or is not JSON.
+ */
+async function readBoundedExchangeAnswer(
+  response: Response,
+  maxBytes: number = MAX_EXCHANGE_ANSWER_BYTES,
+): Promise<unknown | null> {
+  const bodyStream = response.body;
+  if (bodyStream === null) {
+    return null;
+  }
+  const reader = bodyStream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  for (;;) {
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch {
+      return null;
+    }
+    if (chunk.done) {
+      break;
+    }
+    totalBytes += chunk.value.byteLength;
+    if (totalBytes > maxBytes) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The refusal does not depend on the cancel succeeding.
+      }
+      return null;
+    }
+    chunks.push(chunk.value);
+  }
+
+  if (totalBytes === 0) {
+    return null;
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(merged);
+  } catch {
+    return null;
+  }
+
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
 }
 
 async function performMint(
@@ -534,11 +618,11 @@ async function performMint(
 
   let parsed: unknown;
   try {
-    parsed = await response.json();
+    parsed = await readBoundedExchangeAnswer(response);
   } catch {
     return { ok: false, status: 502, error: "the api boundary token exchange answer was unreadable" };
   }
-  if (!isExchangeTokenSuccessBody(parsed)) {
+  if (parsed === null || !isExchangeTokenSuccessBody(parsed, scope)) {
     return { ok: false, status: 502, error: "the api boundary token exchange answer was unreadable" };
   }
 
