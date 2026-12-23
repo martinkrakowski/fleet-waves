@@ -19,6 +19,7 @@ import {
   CONDUCTOR_KEYS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
   CONDUCTOR_WORK_ORDERS_KEYS,
+  DISPATCH_POLICY_KEYS,
   UNIT_SIZE_KEYS,
   UNIT_SIZE_TIER_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
@@ -77,6 +78,7 @@ import type {
   ConductorReaperPolicy,
   ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
+  DispatchPolicy,
   UnitSizePolicy,
   UnitSizeTierPolicy,
   ConductorReaperWorktreePolicy,
@@ -272,6 +274,7 @@ function serializePolicy(policy: PolicySection): Record<string, unknown> {
     daemon: (daemon) => serializeByKeys(daemon as MergeDaemonSection, POLICY_DAEMON_KEYS),
     ordering: (ordering) => serializeOrdering(ordering as OrderingPolicySection),
     unitSize: (unitSize) => serializeUnitSize(unitSize as UnitSizePolicy),
+    dispatch: (dispatch) => serializeByKeys(dispatch as DispatchPolicy, DISPATCH_POLICY_KEYS),
   });
 }
 

@@ -15,6 +15,7 @@ import {
   classifyUnreadableReviewAnswer,
   containsReviewSecretShape,
   extractSingleTrailingJsonFence,
+  extractUnclosedTrailingJsonBody,
   isSafeRelativeFilePath,
   readPlainRecord,
   validateReviewAnswerObject,
@@ -318,6 +319,31 @@ describe('validateReviewAnswerObject', () => {
     for (const bad of [throwing, throwingFindings, { verdict: 'PASS', findings: [throwing] }]) {
       expect(validateReviewAnswerObject(bad)).toEqual({ ok: false, reason: 'unparseable-verdict' });
     }
+  });
+});
+
+describe('extractUnclosedTrailingJsonBody', () => {
+  it('returns the body of the only json block when its closing fence is missing or too short', () => {
+    for (const close of ['', '\n', '`', '``\n', '\n`', '\n  ``  \n', '\n    ```']) {
+      expect(extractUnclosedTrailingJsonBody('Notes.\n```json\n{"a":1}' + close), JSON.stringify(close)).toBe('{"a":1}');
+    }
+    expect(extractUnclosedTrailingJsonBody('````json\n{"a":1}\n```')).toBe('{"a":1}');
+  });
+
+  it('returns null for a closed block, no block, and a block that is not a json block opened with backticks', () => {
+    for (const text of ['```json\n{"a":1}\n```', '```json\n{"a":1}```', '{"a":1}', '```ts\n{"a":1}`', '```JSON\n{"a":1}`', '```jsonc\n{"a":1}`', '~~~json\n{"a":1}`']) {
+      expect(extractUnclosedTrailingJsonBody(text), text).toBeNull();
+    }
+  });
+
+  it('returns null when an earlier json block was closed, and ignores an earlier block of another kind', () => {
+    expect(extractUnclosedTrailingJsonBody('```json\n{}\n```\n```json\n{"a":1}`')).toBeNull();
+    expect(extractUnclosedTrailingJsonBody('```ts\nx\n```\n```json\n{"a":1}`')).toBe('{"a":1}');
+  });
+
+  it('returns null for a text over the reply limit and for a value that is not a string', () => {
+    expect(extractUnclosedTrailingJsonBody('```json\n' + 'x'.repeat(MAX_REVIEW_REPLY_LENGTH))).toBeNull();
+    expect(extractUnclosedTrailingJsonBody(null as unknown as string)).toBeNull();
   });
 });
 

@@ -8,6 +8,7 @@
  */
 
 import type { ActionJournalEntryRecord, AttemptRecord } from '../../domain/execution-records.js';
+import { isStoppedWithReceipt } from '../../domain/stopped-attempt.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import type { AttemptOutcomeValue } from '../../domain/value-objects/AttemptOutcome.vo.js';
 import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
@@ -15,6 +16,7 @@ import type {
   CollectAttemptArtifactsPort,
   CollectAttemptArtifactsRequest,
   CollectAttemptArtifactsResult,
+  CollectStoppedAttemptArtifactsRequest,
 } from '../ports/in/CollectAttemptArtifactsPort.in-port.js';
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import {
@@ -149,7 +151,18 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     return result;
   }
 
-  private async collectOrRefuse(request: CollectAttemptArtifactsRequest): Promise<CollectAttemptArtifactsResult> {
+  /** Collect a stopped attempt's own commit; its usage was already recorded by the stop. */
+  async collectStoppedAttemptArtifacts(
+    request: CollectStoppedAttemptArtifactsRequest,
+  ): Promise<CollectAttemptArtifactsResult> {
+    return this.collectOrRefuse(request, request.expectedHeadCommit);
+  }
+
+  /** `stoppedHead` is set only for a stopped attempt: the one commit its collection may record. */
+  private async collectOrRefuse(
+    request: CollectAttemptArtifactsRequest,
+    stoppedHead?: string,
+  ): Promise<CollectAttemptArtifactsResult> {
     if (!this.deps) {
       throw new Error('Not implemented: CollectAttemptArtifactsUseCase');
     }
@@ -173,7 +186,10 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
 
     const receiptMatchesSession =
       !attempt.sessionId || request.completionReceipt.sessionId === attempt.sessionId;
-    const hasEnded = attempt.state === 'ended' || attempt.state === 'collected';
+    const hasEnded =
+      stoppedHead === undefined
+        ? attempt.state === 'ended' || attempt.state === 'collected'
+        : isStoppedWithReceipt(attempt);
     if (!hasEnded || request.completionReceipt.attemptId !== attempt.id || !receiptMatchesSession) {
       return { outcome: 'refused', reason: 'Attempt has not ended with a matching completion receipt' };
     }
@@ -207,6 +223,9 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     });
     if (collected.outcome === 'refused') {
       return { outcome: 'refused', reason: collected.reason };
+    }
+    if (stoppedHead !== undefined && collected.artifacts.headCommit !== stoppedHead) {
+      return { outcome: 'refused', reason: 'The worktree head changed after the stopped attempt was verified' };
     }
 
     // C1: seal the collected files in an atomically written, content-addressed
@@ -262,14 +281,16 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
     } catch (error) {
       if (error instanceof AttemptRevisionConflictError) {
         // Never redo collection: re-read once. If the fresh record is still
-        // `ended`, rebuild the same `collected` transition on top of it with
+        // `ended` (or still the stopped attempt being collected), rebuild the same `collected` transition on top of it with
         // the artifacts and usage already gathered and save once (a second
         // conflict propagates); release and the journal entry still run.
         // Any other fresh state keeps the refusal naming that state; a losing
         // concurrent collection's content-addressed manifest file in `.lane/`
         // is harmless and never overwrites the winner's manifest.
         const fresh = await this.deps.attemptRepo.findAttemptById(attempt.id);
-        if (fresh?.state !== 'ended') {
+        const collectable =
+          stoppedHead === undefined ? fresh?.state === 'ended' : fresh !== null && isStoppedWithReceipt(fresh);
+        if (fresh === null || !collectable) {
           return {
             outcome: 'refused',
             reason: `Attempt ${attempt.id} changed to ${fresh?.state ?? 'unknown'} while collecting artifacts`,

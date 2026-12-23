@@ -93,7 +93,7 @@ describe('ShadowPullRunnerAdapter', () => {
   function decorate(
     inner: ExecutionRunnerPort,
     ledger: ShadowLedgerPort,
-    extra: { lockTimeoutMs?: number } = {},
+    extra: { lockTimeoutMs?: number; onNotRecorded?: (code: string) => void } = {},
   ): ShadowPullRunnerAdapter {
     return new ShadowPullRunnerAdapter({
       mode: 'shadow',
@@ -144,6 +144,25 @@ describe('ShadowPullRunnerAdapter', () => {
     await fs.mkdir(path.dirname(ledgerPath), { recursive: true });
     await fs.writeFile(`${ledgerPath}.lock`, 'not-a-lock-record');
     expect(await decorate(fakeInner(async () => ssh), realLedger({ lockTimeoutMs: 1 })).startSession(REQUEST)).toBe(ssh);
+  });
+
+  it('reports a fixed code for a started session that was not recorded, and none otherwise', async () => {
+    const codes: string[] = [];
+    const onNotRecorded = (code: string): void => {
+      codes.push(code);
+      throw new Error('listener broke');
+    };
+    const start = (ledger: ShadowLedgerPort, lockTimeoutMs = PATIENT_LOCK_TIMEOUT_MS, result: StartRunnerSessionResult = STARTED) =>
+      decorate(fakeInner(async () => result), ledger, { lockTimeoutMs, onNotRecorded }).startSession(REQUEST);
+
+    await expect(start(fakeLedger(() => new Promise(() => undefined)), 1)).resolves.toBe(STARTED);
+    await expect(start(fakeLedger(async () => ({ ok: false, reason: 'write-failed' })))).resolves.toBe(STARTED);
+    await expect(start(fakeLedger(async () => Promise.reject(new Error('disk gone'))))).resolves.toBe(STARTED);
+    expect(codes).toEqual(['start-record-timeout', 'start-record-failed', 'start-record-failed']);
+
+    await start(realLedger());
+    await start(realLedger(), PATIENT_LOCK_TIMEOUT_MS, { outcome: 'refused', reason: 'busy' });
+    expect(codes).toHaveLength(3);
   });
 
   it('ssh not started writes no ledger entry', async () => {

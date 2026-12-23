@@ -13,6 +13,7 @@
 
 import type {
   OwnerQuestionBlockRecord,
+  OwnerQuestionDefaultAnswerRecord,
   OwnerQuestionDoorKind,
   OwnerQuestionOptionRecord,
   OwnerQuestionRecord,
@@ -39,6 +40,8 @@ export interface AskOwnerQuestionRequest {
   readonly linkedRequestId?: string | null;
   readonly blocks?: readonly OwnerQuestionBlockRecord[];
   readonly expiresAt?: string | null;
+  /** The caller's fallback at expiry; absent or null lets the use case fill it in. */
+  readonly defaultAnswer?: OwnerQuestionDefaultAnswerRecord | null;
   /** The caller's idempotency key; a repeat with the same key and the same ask returns the stored question as `exists`. */
   readonly idempotencyKey?: string;
 }

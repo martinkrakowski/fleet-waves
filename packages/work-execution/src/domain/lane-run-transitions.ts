@@ -18,7 +18,7 @@ import type {
   LaneRunTier,
   RunStopRefusalKind,
 } from './lane-run-records.js';
-import { LANE_RUN_MAX_ROUND, RUN_STOP_REFUSAL_KINDS } from './lane-run-records.js';
+import { LANE_RUN_MAX_ROUND, parseLaneRunFixRoundLimit, RUN_STOP_REFUSAL_KINDS } from './lane-run-records.js';
 import { LANE_RUN_STATES, LANE_RUN_TERMINAL_STATES } from './value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { ImplementerSeatRole } from './value-objects/SeatPlan.vo.js';
@@ -671,6 +671,16 @@ function escalationFacts(snapshot: Record<string, unknown>): Record<string, unkn
   return facts;
 }
 
+/** An own data property's value; an accessor reads as `undefined` and is never run. */
+function ownValue(from: unknown, key: string): unknown {
+  return Object.getOwnPropertyDescriptor(from, key)?.value;
+}
+
+/** The run's own fix-round limit; a present one that is not 1 or 2 is `undefined`, malformed as `LaneRun.create` has it. */
+function escalationRoundLimit(record: unknown): number | undefined {
+  return Object.hasOwn(record as object, 'fixRoundLimit') ? parseLaneRunFixRoundLimit(ownValue(record, 'fixRoundLimit')) : LANE_RUN_MAX_ROUND;
+}
+
 /** Whether every optional escalation input that is present has its declared type. */
 function hasValidEscalationOptions(snapshot: Record<string, unknown>): boolean {
   const { escalationSeat, reviewerModel, isProxy } = snapshot;
@@ -793,7 +803,7 @@ function checkDirtyWorktreeEscalation(
  * `stop-refused` → stop-pending; `one-way-door` → one-way-door — and then
  * defers to `decideParkEscalation` for the park shape, the once-per-run
  * history rule and the dirty-worktree fact. A `fix-no-progress` park whose
- * `round` is at `LANE_RUN_MAX_ROUND` is `round-limit-reached` before that
+ * `round` is at the run's fix-round limit is `round-limit-reached` before that
  * decision: conducting to `fixing` would re-park `blocker-after-round-2` and
  * spend the once-per-run marker. The round is read through its own descriptor.
  *
@@ -847,12 +857,12 @@ export function checkParkEscalation(input: {
     if (runRefusal !== undefined) {
       return { ok: false, reason: runRefusal };
     }
-    const parked: unknown = Object.getOwnPropertyDescriptor(snapshot.record, 'parked')?.value;
+    const parked: unknown = ownValue(snapshot.record, 'parked');
     const parkRefusal = escalationParkRefusal(snapshot.state, parked, proxyDetector);
     if (parkRefusal !== undefined) {
       return { ok: false, reason: parkRefusal };
     }
-    const parkedReason: unknown = Object.getOwnPropertyDescriptor(parked, 'reason')?.value;
+    const parkedReason: unknown = ownValue(parked, 'reason');
     const reasonRefusal = escalationReasonRefusal(parkedReason);
     if (reasonRefusal !== undefined) {
       return { ok: false, reason: reasonRefusal };
@@ -864,16 +874,21 @@ export function checkParkEscalation(input: {
     // because the seat decision needs it.
     let round: unknown;
     if (parkedReason === 'fix-no-progress' || seatConfigured) {
-      round = Object.getOwnPropertyDescriptor(snapshot.record, 'round')?.value;
+      round = ownValue(snapshot.record, 'round');
       if (typeof round !== 'number' || !Number.isSafeInteger(round) || round < 0) {
         return { ok: false, reason: 'malformed-input' };
       }
     }
-    const dirtyWorktreeEscalates = parkedReason === 'fix-no-progress' && (round as number) < LANE_RUN_MAX_ROUND;
-    if (seatConfigured && !dirtyWorktreeEscalates) {
+    const limit = escalationRoundLimit(snapshot.record);
+    if (limit === undefined) {
+      return { ok: false, reason: 'malformed-input' };
+    }
+    const dirtyWorktreeEscalates = parkedReason === 'fix-no-progress' && (round as number) < limit;
+    // A run started with a lower fix-round limit ends at that limit and never escalates to the seat.
+    if (seatConfigured && !dirtyWorktreeEscalates && limit >= LANE_RUN_MAX_ROUND) {
       return checkSeatEscalation(snapshot, parked, round, proxyDetector);
     }
-    if (parkedReason === 'fix-no-progress' && (round as number) >= LANE_RUN_MAX_ROUND) {
+    if (parkedReason === 'fix-no-progress' && (round as number) >= limit) {
       return { ok: false, reason: 'round-limit-reached' };
     }
     return checkDirtyWorktreeEscalation(snapshot, parked);

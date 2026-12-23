@@ -1,8 +1,10 @@
-// GET /v1/runners: the age of each runner whose authenticated pull was seen recently. The route
+// GET /v1/runners: the age of each runner whose authenticated pull was seen recently and whose
+// credential is still listed when the answer is made. The route
 // takes no query: any query key is refused with a fixed body that never echoes the key or value.
 // Only runner identifiers and ages are returned.
 import { defineEventHandler, getQuery, setResponseHeader, setResponseStatus } from "h3";
 import { isFleetApiRuntimeConfigured } from "../../wiring/runtime";
+import { getRunnerCredentialPort } from "../../wiring/runner/runner-credentials.js";
 import { getRunnerLivenessStore } from "../../wiring/runner/runner-liveness.js";
 import { envelope, newOperationId } from "../../wiring/work/errors";
 
@@ -20,5 +22,7 @@ export default defineEventHandler((event) => {
     setResponseStatus(event, 400);
     return { error: "Bad Request" };
   }
-  return envelope(operationId, "OK", getRunnerLivenessStore().list());
+  const enrolled = getRunnerCredentialPort()?.runnerIds?.();
+  const runners = getRunnerLivenessStore().list().filter(({ runnerId }) => enrolled?.has(runnerId) === true);
+  return envelope(operationId, "OK", runners);
 });
