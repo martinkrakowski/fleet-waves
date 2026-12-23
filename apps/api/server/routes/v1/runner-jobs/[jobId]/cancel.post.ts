@@ -1,7 +1,8 @@
-// POST /v1/runner-jobs/:jobId/cancel (operate scope): queue a cancel frame for the job.
+// POST /v1/runner-jobs/:jobId/cancel (runner client token, operate scope): queue a cancel frame for the job.
 import { defineEventHandler } from "h3";
 import { holdsScope, presentedToken } from "../../../../wiring/presented-token.js";
 import { applyRunnerJobAnswer, readRunnerJobId, refuseRunnerJob } from "../../../../wiring/runner/runner-job-route.js";
+import { requestRunnerClient } from "../../../../wiring/runner/runner-client-tokens.js";
 import { handleCancelRunnerJob } from "../../../../wiring/runner/runner-jobs.js";
 import { isFleetApiRuntimeConfigured } from "../../../../wiring/runtime";
 import { envelope, newOperationId } from "../../../../wiring/work/errors";
@@ -11,7 +12,7 @@ export default defineEventHandler((event) => {
     return refuseRunnerJob(event, 501);
   }
   const token = presentedToken(event);
-  if (!holdsScope(token, "operate")) {
+  if (requestRunnerClient(event) === null || !holdsScope(token, "operate")) {
     return refuseRunnerJob(event, 403);
   }
   const jobId = readRunnerJobId(event);
