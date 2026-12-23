@@ -20,6 +20,8 @@ import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
+import { withMergeTrainCode } from '../../../domain/merge-train-candidate.js';
+import { mergeTrainPartnerInSight } from './merge-train-partner.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
@@ -38,7 +40,7 @@ export const SLOW_GATE_REJECTION_DETAIL = 'slow-gate';
  */
 export const SLOW_GATE_INFRA_DETAIL = 'slow-gate-infra';
 
-/** How many infrastructure answers of the slow gate at one head may be retried; they never use up the one retry of a real failure. */
+/** How many infrastructure answers of the slow gate at one head are retried without a resume; they never use up the one retry of a real failure. */
 export const SLOW_GATE_INFRA_RETRIES = 2;
 
 type ActDecision = Extract<LaneRunDecision, { kind: 'act' }>;
@@ -75,7 +77,7 @@ export interface AcceptanceFacts {
   /**
    * SLOWGATE: the accept retry ordinal that re-runs the slow gate phase at this head (only the commands that did not pass),
    * or null when none is due: a failure gets one retry unless it names a file the lane owns, an infrastructure answer
-   * gets at most `SLOW_GATE_INFRA_RETRIES`.
+   * gets at most `SLOW_GATE_INFRA_RETRIES`, then one more per resume.
    */
   readonly slowGateRetry: number | null;
   /**
@@ -799,7 +801,8 @@ function packageRootOf(path: string): string {
  * slow-gate rejection or the slow-gate unknown. A real failure is retried once, only when every failing file the gate
  * named lies outside the lane's owned paths and outside the packages those paths belong to; a failure that names no
  * file is retried once too, and one that cannot be read is never retried (it goes to the fix round as before).
- * An infrastructure answer is retried up to `SLOW_GATE_INFRA_RETRIES` times without using up that one retry.
+ * An infrastructure answer is retried up to `SLOW_GATE_INFRA_RETRIES` times without using up that one retry. Once those
+ * are spent the run parks, and a resume since the last answer gives one more run; never past `LANE_RUN_MAX_RETRY`.
  */
 async function slowGateRetryOf(
   ctx: AdvanceStepContext,
@@ -836,22 +839,15 @@ async function slowGateRetryOf(
       latestKind = 'infra';
     }
   }
-  // CI ran a known flake again itself, so a red `gate` is final. After its bounded waits ran out and the run parked, an
-  // operator's resume is worth one more look at CI.
-  const inCi = latestKind !== null && (await suitesInCiOf(ctx, record));
-  if (inCi && latestKind === 'failed') {
-    return null;
-  }
-  if (inCi && infra > SLOW_GATE_INFRA_RETRIES) {
-    return acceptanceRetryOf(entries, record.runId, head12);
-  }
-  if (latestKind === null || failed > 1 || infra > SLOW_GATE_INFRA_RETRIES) {
-    return null;
-  }
   if (latestKind === 'infra') {
-    return infra <= SLOW_GATE_INFRA_RETRIES ? acceptIntentsAtHead : null;
+    // The bounded retries ran out and the run parked: a resume since then is worth one more run.
+    return infra <= SLOW_GATE_INFRA_RETRIES ? acceptIntentsAtHead : acceptanceRetryOf(entries, record.runId, head12);
   }
-  if (failed !== 1 || ctx.deps.executionJournal === undefined || ctx.deps.workOrderRepo === undefined) {
+  if (latestKind === null || failed !== 1 || ctx.deps.executionJournal === undefined || ctx.deps.workOrderRepo === undefined) {
+    return null;
+  }
+  // CI ran a known flake again itself, so a red `gate` is final.
+  if (await suitesInCiOf(ctx, record)) {
     return null;
   }
   try {
@@ -1625,6 +1621,9 @@ async function runPrPushBody(
     }
   }
 
+  // Part of the title at creation, so the `opened` event already carries it; the body keeps the plain title.
+  const trainCandidate = kind === 'push-and-open-pr' && (await mergeTrainPartnerInSight(ctx, record, workOrder.repository));
+
   // The grant's acceptance receipt id is the receipts-only pass read again at
   // the exact head (K6-5): never journalled, idempotent per head; anything
   // else refuses the grant.
@@ -1697,7 +1696,7 @@ async function runPrPushBody(
       expectedHeadSha: headSha,
       authorizationGrantId: grant.grantId,
       authorizedBy: grant.decisionRevision,
-      title: rendered.title,
+      title: trainCandidate ? withMergeTrainCode(rendered.title) : rendered.title,
       body: rendered.body,
       ...recordedBranch,
       baseBranch: resolveLaneRunBaseBranch(record),

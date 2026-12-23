@@ -131,10 +131,24 @@ export interface ChangeKindSummary {
   readonly changesWithoutFigure: number;
 }
 
+/** What the attempts of one model spent per merged change, whoever made the change. */
+export interface ModelCostSummary {
+  /** The last segment of the model id. */
+  readonly model: string;
+  /** Merged changes with at least one spend row of this model. */
+  readonly changes: number;
+  /** Metered USD of this model, over the changes on which no started attempt of any model lacks a figure. */
+  readonly usdPerChange: KnownAverage<number>;
+  /** Tokens of this model, plan and free seats included, over the changes with a complete token count. */
+  readonly tokensPerChange: KnownAverage<TokenCount>;
+}
+
 export interface ChangeCostPeriod {
   readonly startIso: string;
   readonly endIso: string;
   readonly byMaker: Readonly<Record<(typeof CHANGE_MAKERS)[number], ChangeKindSummary>>;
+  /** One entry per model with a spend row on a merged change, sorted by name. */
+  readonly byModel: readonly ModelCostSummary[];
   readonly trainBatches: number;
   /** Metered USD booked in the period, and the part whose unit had not merged by the end of the period. */
   readonly meteredUsd: MeteredTotal;
@@ -282,6 +296,23 @@ function sumTokens(items: readonly TokenCount[]): TokenCount | null {
     : items.reduce((total, item) => ({ fresh: total.fresh + item.fresh, cached: total.cached + item.cached }));
 }
 
+const sumUsd = (items: readonly number[]): number | null =>
+  items.length === 0 ? null : items.reduce((total, one) => total + one, 0);
+
+function averageUsd(known: readonly number[], of: number): KnownAverage<number> {
+  const sum = sumUsd(known);
+  return { average: sum === null ? null : sum / known.length, known: known.length, of };
+}
+
+function averageTokens(known: readonly TokenCount[], of: number): KnownAverage<TokenCount> {
+  const sum = sumTokens(known);
+  return {
+    average: sum && { fresh: Math.round(sum.fresh / known.length), cached: Math.round(sum.cached / known.length) },
+    known: known.length,
+    of,
+  };
+}
+
 /** The tokens of a spend row; `null` when any part of the count is missing. */
 function rowTokens(row: SpendLedgerRow): TokenCount | null {
   const { tokensInput, tokensOutput, tokensReasoning, tokensCacheWrite, tokensCacheRead } = row;
@@ -341,7 +372,7 @@ function laneCostOf(runs: readonly ChangeCostRun[], join: Join): LaneCost | null
       const row = join.spendByAttempt.get(id);
       return row === undefined ? !join.notStarted.has(id) : rowTokens(row) === null;
     }).length,
-    meteredUsd: usd.length === 0 ? null : usd.reduce((total, one) => total + one, 0),
+    meteredUsd: sumUsd(usd),
     tokens: tokensOf(false),
     planTokens: tokensOf(true),
   };
@@ -479,30 +510,46 @@ function rowOf(
 function kindSummary(rows: readonly ChangeCostRow[]): ChangeKindSummary {
   const withLane = rows.filter((row) => row.maker === 'lane' || row.lane !== null);
   const usd = withLane.flatMap(({ lane }) => (lane?.attemptsWithoutFigure === 0 ? lane.meteredUsd ?? [] : []));
-  const tokenAverage = (known: readonly TokenCount[], of: number): KnownAverage<TokenCount> => {
-    const sum = sumTokens(known);
-    return {
-      average: sum && { fresh: Math.round(sum.fresh / known.length), cached: Math.round(sum.cached / known.length) },
-      known: known.length,
-      of,
-    };
-  };
   return {
     changes: rows.length,
     medianHours: median(rows.map((row) => row.hours)),
-    laneUsdPerChange: {
-      average: usd.length === 0 ? null : usd.reduce((total, one) => total + one, 0) / usd.length,
-      known: usd.length,
-      of: withLane.length,
-    },
-    laneTokensPerChange: tokenAverage(
+    laneUsdPerChange: averageUsd(usd, withLane.length),
+    laneTokensPerChange: averageTokens(
       withLane.flatMap(({ lane }) => (lane?.attemptsWithoutTokens === 0 ? lane.tokens ?? [] : [])),
       withLane.length,
     ),
-    helperTokensPerChange: tokenAverage(rows.flatMap((row) => row.helperTokens ?? []), rows.length),
+    helperTokensPerChange: averageTokens(rows.flatMap((row) => row.helperTokens ?? []), rows.length),
     changesWithoutFigure: rows.filter((row) =>
       row.helperTokens === null && row.lane?.meteredUsd == null && row.lane?.planTokens == null).length,
   };
+}
+
+/** What one model spent on one change; `null` when the figure of the change is not complete or there is none. */
+interface ModelShare {
+  readonly usd: number | null;
+  readonly tokens: TokenCount | null;
+}
+
+/** The share of every model with a spend row on an attempt of these runs, which all count towards one change. */
+function modelSharesOf(runs: readonly ChangeCostRun[], join: Join): (readonly [string, ModelShare])[] {
+  const cost = laneCostOf(runs, join);
+  const spend = runs.flatMap(({ run }) => run.attemptIds).flatMap((id) => join.spendByAttempt.get(id) ?? []);
+  const byModel = groupBy(spend.map((row) => [lastSegment(row.model), row] as const));
+  return [...byModel].map(([model, rows]) => [model, {
+    usd: cost?.attemptsWithoutFigure === 0 ? sumUsd(rows.flatMap((row) => meteredUsdOf(row, join) ?? [])) : null,
+    tokens: cost?.attemptsWithoutTokens === 0 ? sumTokens(rows.flatMap((row) => rowTokens(row) ?? [])) : null,
+  }]);
+}
+
+function modelSummaries(runsOfChanges: readonly (readonly ChangeCostRun[])[], join: Join): ModelCostSummary[] {
+  return [...groupBy(runsOfChanges.flatMap((runs) => modelSharesOf(runs, join)))]
+    .sort(([left], [right]) => (left < right ? -1 : 1))
+    .map(([model, shares]) => ({
+      model,
+      changes: shares.length,
+      usdPerChange: averageUsd(shares.flatMap(({ usd }) => usd ?? []), shares.length),
+      tokensPerChange: averageTokens(shares.flatMap(({ tokens }) => tokens ?? []), shares.length),
+    }));
 }
 
 /** Build the report. Every record is already validated: the input by its parser, the rest by its store. */
@@ -544,7 +591,7 @@ export function buildChangeCostReport(request: ChangeCostReportRequest): ChangeC
       // An attempt without a spend row has no booking time, so it counts in the period in which its run started.
       const ids = [...new Set([...attemptIds, ...booked.map((row) => row.attemptId)])].filter(counts);
       return {
-        usd: usd.length === 0 ? null : usd.reduce((total, one) => total + one, 0),
+        usd: sumUsd(usd),
         attemptsWithoutFigure: countMissing(ids, join).unknown,
       };
     };
@@ -563,6 +610,11 @@ export function buildChangeCostReport(request: ChangeCostReportRequest): ChangeC
           helper: kindSummary(ofMaker('helper')),
           hand: kindSummary(ofMaker('hand')),
         },
+        // A train batch only carries changes, so its runs, if any, are not a change of their own.
+        byModel: modelSummaries(
+          rows.filter((row) => row.maker !== 'train').map((row) => runsByChange.get(keyOf(row)) ?? []),
+          join,
+        ),
         trainBatches: ofMaker('train').length,
         meteredUsd: totalOf(() => true),
         meteredUsdWithoutMerge: totalOf((id) => !mergedAttempts.has(id)),

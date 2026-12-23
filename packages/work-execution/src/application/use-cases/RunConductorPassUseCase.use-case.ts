@@ -67,6 +67,152 @@ import { isKillallHalted } from './chain-pass-halt.js';
 import type { IsProxy } from '@fleet/shared';
 import type { KillallHaltMarkerPort } from '../ports/out/KillallHaltMarkerPort.out-port.js';
 
+/**
+ * PASSDECIDE-1: the kinds of awaited port call the pass times inside `decide`.
+ * A closed set of fixed tokens: a kind never carries a run id, a path or any
+ * other free text, so the timing record says which kind of call was slow and
+ * nothing about the run it happened in.
+ */
+export const CONDUCTOR_DECIDE_CALL_KINDS = [
+  'driver-lease',
+  'halt-read',
+  'killall-halt-read',
+  'credit-floor',
+  'run-list',
+  'run-journal-read',
+  'park-resume-request',
+  'runner-preflight',
+  'held-release',
+  'approved-expiry',
+  'attempt-read',
+  'worktree-probe',
+  'run-lease',
+  'resume-apply',
+  'advance-lane-run',
+  'session-stagger',
+  'work-order-read',
+  'stall-attention',
+  'orphan-pull-request-reconcile',
+  'orphan-reservation-reap',
+] as const;
+
+/** One awaited call kind of the `decide` phase. */
+export type ConductorDecideCallKind = (typeof CONDUCTOR_DECIDE_CALL_KINDS)[number];
+
+/**
+ * PASSDECIDE-1: one awaited call kind's timing inside `decide`: how many calls
+ * of that kind the pass awaited, their summed duration and their longest one,
+ * in whole milliseconds.
+ */
+export interface ConductorDecideCallTiming {
+  readonly kind: ConductorDecideCallKind;
+  readonly count: number;
+  readonly totalMs: number;
+  readonly maxMs: number;
+}
+
+/**
+ * PASSDECIDE-1: the per-pass record of the calls the pass awaits inside
+ * `decide`. Every awaited port call is timed with the injected clock; the
+ * record carries each kind's call count, total and longest duration, so a
+ * slow `decide` phase can be read per kind instead of guessed at.
+ *
+ * A clock that throws, or answers a non-finite value or one earlier than the
+ * start, drops that sample: the call still happens, only its measured time is
+ * lost, and a kind whose every sample was dropped carries no time at all. The
+ * timer never throws and never changes a result.
+ *
+ * The durations are the wall time of the awaited call itself, so a call that
+ * contains another phase (the advance, whose gate poll and collect are phases
+ * of their own) is measured over those phases too: the totals of this record
+ * are not a partition of the `decide` phase time. For a deadline-bounded race,
+ * the duration ends when that race settles, so a timeout is recorded at the
+ * deadline even while the underlying call continues in the background.
+ */
+class DecideCallTimer {
+  private readonly byKind = new Map<ConductorDecideCallKind, { count: number; totalMs: number; maxMs: number }>();
+
+  constructor(private readonly clock: () => number) {}
+
+  /** Awaits the call once and records its duration under its kind. */
+  async measure<T>(kind: ConductorDecideCallKind, call: () => Promise<T>): Promise<T> {
+    const started = this.read();
+    try {
+      return await call();
+    } finally {
+      const ended = this.read();
+      if (started !== null && ended !== null && ended >= started) {
+        this.add(kind, ended - started);
+      }
+    }
+  }
+
+  /** The record: one entry per kind that kept a sample, in the fixed kind order. */
+  entries(): readonly ConductorDecideCallTiming[] {
+    const out: ConductorDecideCallTiming[] = [];
+    for (const kind of CONDUCTOR_DECIDE_CALL_KINDS) {
+      const acc = this.byKind.get(kind);
+      if (acc !== undefined) {
+        out.push({ kind, count: acc.count, totalMs: Math.round(acc.totalMs), maxMs: Math.round(acc.maxMs) });
+      }
+    }
+    return out;
+  }
+
+  /** The clock's reading, or null when it throws or is not a finite number. */
+  private read(): number | null {
+    try {
+      const value = this.clock();
+      return typeof value === 'number' && Number.isFinite(value) ? value : null;
+    } catch {
+      // A throwing clock drops the sample; it never fails the pass.
+      return null;
+    }
+  }
+
+  /** Adds one kept sample to its kind. */
+  private add(kind: ConductorDecideCallKind, ms: number): void {
+    const acc = this.byKind.get(kind) ?? { count: 0, totalMs: 0, maxMs: 0 };
+    acc.count += 1;
+    acc.totalMs += ms;
+    acc.maxMs = Math.max(acc.maxMs, ms);
+    this.byKind.set(kind, acc);
+  }
+}
+
+/**
+ * PASSDECIDE-1: the pass result with the `decide` call timings beside the
+ * pass's other facts. The measurements travel with the result as a
+ * non-enumerable property, so existing result comparisons and JSON output
+ * keep seeing the unchanged decision facts.
+ */
+export type RunConductorPassResultWithDecideCalls = RunConductorPassResult & {
+  /**
+   * The calls the pass awaited inside `decide`, per kind. Absent when the pass
+   * was refused before it completed.
+   */
+  readonly decideCalls?: readonly ConductorDecideCallTiming[];
+};
+
+/**
+ * Carries the measurements beside the result without making timing part of
+ * the result's public data: the property is non-enumerable, so existing result
+ * comparisons and JSON output keep seeing the same decision facts, while a
+ * caller that wants the measurements reads the property directly.
+ */
+function withDecideCalls(
+  result: RunConductorPassResult,
+  decideCalls: readonly ConductorDecideCallTiming[],
+): RunConductorPassResultWithDecideCalls {
+  Object.defineProperty(result, 'decideCalls', {
+    value: decideCalls,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return result as RunConductorPassResultWithDecideCalls;
+}
+
 export interface RunConductorPassDependencies {
   readonly driverLease: ConductorDriverLeasePort;
   readonly runRepo: Pick<LaneRunRepositoryPort, 'list' | 'acquireLease' | 'renewLease' | 'releaseLease'>;
@@ -129,6 +275,15 @@ export interface RunConductorPassDependencies {
    * tests a fake. When absent the system clock supplies the time.
    */
   readonly now?: () => string;
+  /**
+   * PASSDECIDE-1: the millisecond clock the pass times its awaited calls
+   * with; production passes real time, tests a fake. When absent the system
+   * millisecond clock supplies the time, keeping measurement reads separate
+   * from the decision clock: an extra read of `now` would change what a
+   * decision sees. A reading that throws, is not a finite number, or answers
+   * an earlier value than the start drops that sample only.
+   */
+  readonly nowMs?: () => number;
   /**
    * The pass sleep, awaited by the session-start gate between a denied start
    * and the run's reserved turn; production passes real time, tests a fake.
@@ -326,6 +481,8 @@ interface AdvanceRunContext {
    * another step. A step already in flight finishes and is reported.
    */
   readonly control: PassControl;
+  /** PASSDECIDE-1: the pass's record of the calls it awaits inside `decide`. */
+  readonly timings: DecideCallTimer;
 }
 
 /** The shared latched stop of one pass's worker pool (KF-34b). */
@@ -497,6 +654,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     journals: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>,
     passNowIso: string,
     attention: ConductorAttentionItem[],
+    timings: DecideCallTimer,
   ): Promise<ReadonlySet<string>> {
     const config = this.deps.phantomGuard;
     const parks = new Set<string>();
@@ -530,7 +688,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         const latestId = record.attemptIds.length === 0 ? undefined : record.attemptIds[record.attemptIds.length - 1];
         if (latestId !== undefined) {
           try {
-            const attempt = await config.attemptRepo.findAttemptById(latestId);
+            const attempt = await timings.measure('attempt-read', async () =>
+              await config.attemptRepo.findAttemptById(latestId),
+            );
             if (attempt === null || typeof attempt !== 'object') {
               readable = false;
             } else if (
@@ -558,10 +718,12 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           const timeout = new Promise<readonly unknown[]>((resolve) => {
             timer = setTimeout(() => resolve([]), phantomProbeDeadlineMs(config.probeDeadlineMs));
           });
-          const probed: unknown = await Promise.race([
-            Promise.resolve(config.worktreeExistence.probeExistence(requests)),
-            timeout,
-          ]);
+          const probed: unknown = await timings.measure('worktree-probe', async () =>
+            await Promise.race([
+              Promise.resolve(config.worktreeExistence.probeExistence(requests)),
+              timeout,
+            ]),
+          );
           answers = Array.isArray(probed) && probed.length === requests.length ? probed : [];
         } catch {
           answers = [];
@@ -631,7 +793,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     return parks;
   }
 
-  async runPass(request: RunConductorPassRequest): Promise<RunConductorPassResult> {
+  async runPass(request: RunConductorPassRequest): Promise<RunConductorPassResultWithDecideCalls> {
     if (!isValidHolderId(request.holderId)) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
@@ -735,8 +897,11 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   private async runPassHolding(
     request: RunConductorPassRequest,
     driverKeeper: ConductorDriverLeaseKeeper,
-  ): Promise<RunConductorPassResult> {
-    const initial = await driverKeeper.renew();
+  ): Promise<RunConductorPassResultWithDecideCalls> {
+    // PASSDECIDE-1: this pass's record of the calls it awaits inside `decide`.
+    // Its own clock keeps the measurement reads out of the decision clock.
+    const timings = new DecideCallTimer(this.deps.nowMs ?? Date.now);
+    const initial = await timings.measure('driver-lease', async () => await driverKeeper.renew());
     if (initial.outcome === 'invalid-clock') {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
@@ -747,20 +912,28 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
 
     // LCY4: the killall halt marker is read at pass start; an absent port
     // reads as not halted, everything else fails closed.
-    const conductorHalted = isConductorHalted(await this.deps.halt.read());
-    const killallHalted = await isKillallHalted(this.deps.killallHalt, this.proxyDetector());
+    const conductorHalted = isConductorHalted(
+      await timings.measure('halt-read', async () => await this.deps.halt.read()),
+    );
+    const killallHalted = await timings.measure('killall-halt-read', async () =>
+      await isKillallHalted(this.deps.killallHalt, this.proxyDetector()),
+    );
     const markerHalted = conductorHalted || killallHalted;
-    const creditHaltedForPass = !markerHalted && (await this.applyCreditFloor(passNowIso));
+    const creditHaltedForPass =
+      !markerHalted &&
+      (await timings.measure('credit-floor', async () => await this.applyCreditFloor(passNowIso)));
     const halted = markerHalted || creditHaltedForPass;
 
-    const runs = await this.deps.runRepo.list();
+    const runs = await timings.measure('run-list', async () => await this.deps.runRepo.list());
     // One grouped journal read for the whole pass (EX-3a): the filtering reads
     // the entries per run from a single store read. The map is kept: the start
     // gate's seed reads the latest session-start intent from it, so the
     // journals are never read twice.
-    const journalEntriesByRun = await journalsForRuns(
-      this.deps.runJournal,
-      runs.map((record) => record.runId),
+    const journalEntriesByRun = await timings.measure('run-journal-read', async () =>
+      await journalsForRuns(
+        this.deps.runJournal,
+        runs.map((record) => record.runId),
+      ),
     );
     const liveRuns = runs.filter((record) => {
       const state = laneRunJournalState(journalEntriesByRun.get(record.runId) ?? [], record.runId);
@@ -769,7 +942,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
 
     const attention: ConductorAttentionItem[] = [];
     if (!halted) {
-      await this.autoEscalateParks(liveRuns, journalEntriesByRun, passNowIso, attention);
+      await this.autoEscalateParks(liveRuns, journalEntriesByRun, passNowIso, attention, timings);
     }
 
     // One gate per pass, seeded with the latest recorded session start among the
@@ -841,11 +1014,11 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       sawKillallHalted: (): boolean => killallHaltedSeen,
     };
     if (!halted) {
-      await this.runBoundedStep(this.deps.preflightRunnerPairs, passNowIso);
+      await this.runBoundedStep('runner-preflight', timings, this.deps.preflightRunnerPairs, passNowIso);
     }
     const phantomRunIds = halted
       ? new Set<string>()
-      : await this.probePhantomRuns(liveRuns, journalEntriesByRun, passNowIso, attention);
+      : await this.probePhantomRuns(liveRuns, journalEntriesByRun, passNowIso, attention, timings);
     const ctx: AdvanceRunContext = {
       request,
       halted,
@@ -855,6 +1028,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       control,
       phantomRunIds,
       creditHaltedForPass,
+      timings,
     };
 
     // KF-34b: the pass's worker pool. `passConcurrency` workers (default 1, the
@@ -931,15 +1105,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           (step) => step.outcome === 'entered' || step.outcome === 'repaired' || step.outcome === 'acted',
         ),
     );
-    await this.reconcileStallAttention();
-    await this.resolveTerminalRunAttention();
-    await this.reconcileOrphanPullRequests();
-    await this.reapOrphanReservations(this.nowIso());
+    await this.reconcileStallAttention(timings);
+    await this.resolveTerminalRunAttention(timings);
+    await this.reconcileOrphanPullRequests(timings);
+    await this.reapOrphanReservations(this.nowIso(), timings);
     if (!control.sawHalted()) {
-      await this.runReleaseHeldWorkOrders(this.nowIso());
-      await this.runExpireApprovedWorkOrders(this.nowIso());
+      await this.runReleaseHeldWorkOrders(this.nowIso(), timings);
+      await this.runExpireApprovedWorkOrders(this.nowIso(), timings);
     }
-    return {
+    const result: RunConductorPassResult = {
       outcome: 'completed',
       halted: control.sawHalted(),
       progressed,
@@ -947,6 +1121,8 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       attention,
       ...(control.sawKillallHalted() ? { reason: 'killall-halted' as const } : {}),
     };
+    // PASSDECIDE-1: the timings travel beside the decision facts, not in them.
+    return withDecideCalls(result, timings.entries());
   }
 
   /**
@@ -961,6 +1137,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     journals: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>,
     passNowIso: string,
     attention: ConductorAttentionItem[],
+    timings: DecideCallTimer,
   ): Promise<void> {
     const config = this.deps.autoEscalate;
     if (config === undefined) {
@@ -1008,12 +1185,14 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         }
         this.autoEscalateTried.add(tried);
         requested += 1;
-        const result = await config.resume.requestResume({
-          runId: record.runId,
-          via: 'web',
-          entryId: config.newUlid(),
-          nowIso: passNowIso,
-        });
+        const result = await timings.measure('park-resume-request', async () =>
+          await config.resume.requestResume({
+            runId: record.runId,
+            via: 'web',
+            entryId: config.newUlid(),
+            nowIso: passNowIso,
+          }),
+        );
         if (result.outcome === 'resume-recorded') {
           attention.push({ runId: record.runId, kind: 'park-auto-escalated' });
         }
@@ -1032,17 +1211,19 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    * or a throw never changes the pass, and the next pass converges. A run
    * whose project cannot be read raises nothing and keeps any open item.
    */
-  private async reconcileStallAttention(): Promise<void> {
+  private async reconcileStallAttention(timings: DecideCallTimer): Promise<void> {
     const port = this.deps.stallAttention;
     const workOrderRepo = this.deps.workOrderRepo;
     if (port === undefined || workOrderRepo === undefined) {
       return;
     }
     try {
-      const records = await this.deps.runRepo.list();
-      const journals = await journalsForRuns(
-        this.deps.runJournal,
-        records.map((record) => record.runId),
+      const records = await timings.measure('run-list', async () => await this.deps.runRepo.list());
+      const journals = await timings.measure('run-journal-read', async () =>
+        await journalsForRuns(
+          this.deps.runJournal,
+          records.map((record) => record.runId),
+        ),
       );
       const stalled = stalledRunsOf({
         records,
@@ -1053,30 +1234,34 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const stalledIds = new Set<string>();
       for (const view of stalled) {
         stalledIds.add(view.runId);
-        const workOrder = await workOrderRepo.findWorkOrderById(view.workOrderId);
+        const workOrder = await timings.measure('work-order-read', async () =>
+          await workOrderRepo.findWorkOrderById(view.workOrderId),
+        );
         if (workOrder === null) {
           continue;
         }
-        await port.raiseStallAttention(
-          'parkClass' in view
-            ? {
-                projectId: workOrder.projectId,
-                workOrderId: view.workOrderId,
-                runId: view.runId,
-                parkClass: view.parkClass,
-                ageMinutes: view.ageMinutes,
-              }
-            : {
-                projectId: workOrder.projectId,
-                workOrderId: view.workOrderId,
-                runId: view.runId,
-                state: view.state,
-                ageMinutes: view.ageMinutes,
-                lastAdvancedAtIso: view.lastAdvancedAtIso,
-              },
+        await timings.measure('stall-attention', async () =>
+          await port.raiseStallAttention(
+            'parkClass' in view
+              ? {
+                  projectId: workOrder.projectId,
+                  workOrderId: view.workOrderId,
+                  runId: view.runId,
+                  parkClass: view.parkClass,
+                  ageMinutes: view.ageMinutes,
+                }
+              : {
+                  projectId: workOrder.projectId,
+                  workOrderId: view.workOrderId,
+                  runId: view.runId,
+                  state: view.state,
+                  ageMinutes: view.ageMinutes,
+                  lastAdvancedAtIso: view.lastAdvancedAtIso,
+                },
+          ),
         );
       }
-      const open = await port.listOpenStallAttention();
+      const open = await timings.measure('stall-attention', async () => await port.listOpenStallAttention());
       if (open.outcome !== 'found') {
         return;
       }
@@ -1087,7 +1272,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const knownRunIds = new Set(records.map((record) => record.runId));
       for (const item of open.items) {
         if (!stalledIds.has(item.runId) && knownRunIds.has(item.runId)) {
-          await port.clearStallAttention(item);
+          await timings.measure('stall-attention', async () => await port.clearStallAttention(item));
         }
       }
     } catch {
@@ -1102,7 +1287,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    * forge never holds the pass. A refusal, a throw or a timeout is swallowed
    * and the next due pass repeats it.
    */
-  private async reconcileOrphanPullRequests(): Promise<void> {
+  private async reconcileOrphanPullRequests(timings: DecideCallTimer): Promise<void> {
     const port = this.deps.orphanPullRequests;
     if (port === undefined) {
       return;
@@ -1112,7 +1297,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const deadline = new Promise<void>((resolve) => {
         timer = setTimeout(resolve, this.deps.orphanReconcileDeadlineMs ?? 30_000);
       });
-      await Promise.race([this.trackStep(port.reconcileOrphanPullRequests()).then(() => undefined), deadline]);
+      await timings.measure('orphan-pull-request-reconcile', async () =>
+        await Promise.race([this.trackStep(port.reconcileOrphanPullRequests()).then(() => undefined), deadline]),
+      );
     } catch {
       // Swallowed on purpose: orphan reconciliation is advisory and the next due pass repeats it.
     } finally {
@@ -1126,16 +1313,21 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    * HLD1b3: run the held work-order release up to the deadline. Every throw (synchronous or
    * not), rejection and timeout is swallowed and the next pass repeats it.
    */
-  private async runReleaseHeldWorkOrders(nowIso: string): Promise<void> {
-    await this.runBoundedStep(this.deps.releaseHeldWorkOrders, nowIso);
+  private async runReleaseHeldWorkOrders(nowIso: string, timings: DecideCallTimer): Promise<void> {
+    await this.runBoundedStep('held-release', timings, this.deps.releaseHeldWorkOrders, nowIso);
   }
 
   /** C2: the approved work-order expiry, bounded and swallowed exactly like the held release. */
-  private async runExpireApprovedWorkOrders(nowIso: string): Promise<void> {
-    await this.runBoundedStep(this.deps.expireApprovedWorkOrders, nowIso);
+  private async runExpireApprovedWorkOrders(nowIso: string, timings: DecideCallTimer): Promise<void> {
+    await this.runBoundedStep('approved-expiry', timings, this.deps.expireApprovedWorkOrders, nowIso);
   }
 
-  private async runBoundedStep(release: ((nowIso: string) => Promise<unknown>) | undefined, nowIso: string): Promise<void> {
+  private async runBoundedStep(
+    kind: ConductorDecideCallKind,
+    timings: DecideCallTimer,
+    release: ((nowIso: string) => Promise<unknown>) | undefined,
+    nowIso: string,
+  ): Promise<void> {
     if (release === undefined) {
       return;
     }
@@ -1147,7 +1339,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const deadline = new Promise<void>((resolve) => {
         timer = setTimeout(resolve, deadlineMs);
       });
-      await Promise.race([this.trackStep(Promise.resolve(release(nowIso))).then(() => undefined), deadline]);
+      await timings.measure(kind, async () =>
+        await Promise.race([this.trackStep(Promise.resolve(release(nowIso))).then(() => undefined), deadline]),
+      );
     } catch {
       // Swallowed on purpose: the release is advisory and the next pass repeats it.
     } finally {
@@ -1163,7 +1357,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    * released; here the pass waits for it only up to the deadline. A refusal, an unknown
    * outcome, a throw or a timeout is swallowed and the next pass repeats it.
    */
-  private async reapOrphanReservations(nowIso: string): Promise<void> {
+  private async reapOrphanReservations(nowIso: string, timings: DecideCallTimer): Promise<void> {
     const port = this.deps.orphanReservations;
     if (port === undefined) {
       return;
@@ -1173,10 +1367,12 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       const deadline = new Promise<void>((resolve) => {
         timer = setTimeout(resolve, this.deps.orphanReservationsDeadlineMs ?? 30_000);
       });
-      await Promise.race([
-        this.trackStep(port.reapOrphanReservations({ dryRun: false, nowIso, releaseUnstartedNoAttempt: true })).then(() => undefined),
-        deadline,
-      ]);
+      await timings.measure('orphan-reservation-reap', async () =>
+        await Promise.race([
+          this.trackStep(port.reapOrphanReservations({ dryRun: false, nowIso, releaseUnstartedNoAttempt: true })).then(() => undefined),
+          deadline,
+        ]),
+      );
     } catch {
       // Swallowed on purpose: the reap is advisory and the next pass repeats it.
     } finally {
@@ -1198,18 +1394,22 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    * stall reconciliation: a refused call, an unreadable store or a throw never
    * changes the pass, and the next pass converges.
    */
-  private async resolveTerminalRunAttention(): Promise<void> {
+  private async resolveTerminalRunAttention(timings: DecideCallTimer): Promise<void> {
     const port = this.deps.stallAttention;
     // Open items already carry their `projectId`, so the work-order repo is not needed here.
     if (port?.listOpenRunAttention === undefined || port.resolveRunAttention === undefined) {
       return;
     }
+    // The two methods are read once, so the timed calls below keep the port as
+    // their receiver and the narrowing of the guard above.
+    const listOpenRunAttention = port.listOpenRunAttention.bind(port);
+    const resolveRunAttention = port.resolveRunAttention.bind(port);
     try {
-      const open = await port.listOpenRunAttention();
+      const open = await timings.measure('stall-attention', async () => await listOpenRunAttention());
       if (open.outcome !== 'found' || open.items.length === 0) {
         return;
       }
-      const records = await this.deps.runRepo.list();
+      const records = await timings.measure('run-list', async () => await this.deps.runRepo.list());
       const knownRunIds = new Set(records.map((record) => record.runId));
       const candidateRunIds: string[] = [];
       for (const item of open.items) {
@@ -1220,7 +1420,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       if (candidateRunIds.length === 0) {
         return;
       }
-      const journals = await journalsForRuns(this.deps.runJournal, candidateRunIds);
+      const journals = await timings.measure('run-journal-read', async () =>
+        await journalsForRuns(this.deps.runJournal, candidateRunIds),
+      );
       const terminalRunIds = new Set<string>();
       for (const runId of candidateRunIds) {
         const state = laneRunJournalState(journals.get(runId) ?? [], runId);
@@ -1233,7 +1435,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       }
       for (const item of open.items) {
         if (terminalRunIds.has(item.runId)) {
-          await port.resolveRunAttention(item);
+          await timings.measure('stall-attention', async () => await resolveRunAttention(item));
         }
       }
     } catch {
@@ -1358,7 +1560,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         };
       }
       const runUntil = leaseUntilIso(runNowIso);
-      const runHeld = await holdConductorLease(record.lease, ctx.request.holderId, runNowIso, runUntil, renewRun, acquireRun);
+      const runHeld = await ctx.timings.measure('run-lease', async () =>
+        await holdConductorLease(record.lease, ctx.request.holderId, runNowIso, runUntil, renewRun, acquireRun),
+      );
       if (ctx.control.isStopped()) {
         return { report: { runId: record.runId, outcome: 'advanced', steps: [] }, attention: [], stop: null };
       }
@@ -1383,14 +1587,20 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         leaseUntilIso: runHeld.lease.leaseUntilIso,
       };
       // While the credit floor holds, a requested resume stays pending: the first pass after the hold applies it.
-      const resumed =
-        ctx.creditHaltedForPass || (await this.isCreditHalt(await this.deps.halt.read()))
-          ? null
-          : await this.deps.resume.applyPendingResume({
+      let resumeHeld = ctx.creditHaltedForPass;
+      if (!resumeHeld) {
+        const haltState = await ctx.timings.measure('halt-read', async () => await this.deps.halt.read());
+        resumeHeld = await ctx.timings.measure('halt-read', async () => await this.isCreditHalt(haltState));
+      }
+      const resumed = resumeHeld
+        ? null
+        : await ctx.timings.measure('resume-apply', async () =>
+            await this.deps.resume.applyPendingResume({
               runId: record.runId,
               lease: { holderId: lease.holderId, fence: lease.fence },
               nowIso: runNowIso,
-            });
+            }),
+          );
       if (ctx.control.isStopped()) {
         return { report: { runId: record.runId, outcome: 'advanced', steps: [] }, attention: [], stop: null };
       }
@@ -1416,7 +1626,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         // Renew the driver lease through the keeper; the keeper reads a fresh time
         // inside its critical section, so the lease never shortens and a refused
         // or other-held renewal ends the pass (reported as this run's stop).
-        const driverRenewed = await ctx.driverKeeper.renew();
+        const driverRenewed = await ctx.timings.measure('driver-lease', async () => await ctx.driverKeeper.renew());
         if (ctx.control.isStopped()) {
           break;
         }
@@ -1434,7 +1644,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         const stepUntil = leaseUntilIso(stepNowIso);
 
         // Renew this run's lease; refused or held by another stops acting on it.
-        const runRenewed = await holdConductorLease(lease, ctx.request.holderId, stepNowIso, stepUntil, renewRun, acquireRun);
+        const runRenewed = await ctx.timings.measure('run-lease', async () =>
+          await holdConductorLease(lease, ctx.request.holderId, stepNowIso, stepUntil, renewRun, acquireRun),
+        );
         if (ctx.control.isStopped()) {
           break;
         }
@@ -1453,30 +1665,37 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         // is read alongside it at every admission and fails closed. Already
         // started operations are not cancelled; they finish and their results
         // are reported.
-        const stepKillallHalted = await isKillallHalted(this.deps.killallHalt, this.proxyDetector());
-        const haltState = await this.deps.halt.read();
+        const stepKillallHalted = await ctx.timings.measure('killall-halt-read', async () =>
+          await isKillallHalted(this.deps.killallHalt, this.proxyDetector()),
+        );
+        const haltState = await ctx.timings.measure('halt-read', async () => await this.deps.halt.read());
         const markerHalted = isConductorHalted(haltState);
         const haltedNow = markerHalted || stepKillallHalted || ctx.creditHaltedForPass;
         // Any halt but the credit floor's own stops everything, also when both are in force.
         const creditHold =
-          haltedNow && !stepKillallHalted && (!markerHalted || (await this.isCreditHalt(haltState)));
+          haltedNow &&
+          !stepKillallHalted &&
+          (!markerHalted ||
+            (await ctx.timings.measure('halt-read', async () => await this.isCreditHalt(haltState))));
         ctx.control.noteHalt(haltedNow);
         ctx.control.noteKillallHalt(stepKillallHalted);
         if (ctx.control.isStopped()) {
           break;
         }
-        const step = await this.deps.advance.advanceLaneRun({
-          runId: record.runId,
-          lease: { holderId: lease.holderId, fence: lease.fence },
-          halted: haltedNow,
-          ...(creditHold ? { creditHold: true } : {}),
-          haltedNow: async () =>
-            isConductorHalted(await this.deps.halt.read()) ||
-            (await isKillallHalted(this.deps.killallHalt, this.proxyDetector())),
-          nowIso: stepNowIso,
-          startGate: ctx.startGate,
-          ...(ctx.phantomRunIds.has(record.runId) ? { worktreePhantom: true } : {}),
-        });
+        const step = await ctx.timings.measure('advance-lane-run', async () =>
+          await this.deps.advance.advanceLaneRun({
+            runId: record.runId,
+            lease: { holderId: lease.holderId, fence: lease.fence },
+            halted: haltedNow,
+            ...(creditHold ? { creditHold: true } : {}),
+            haltedNow: async () =>
+              isConductorHalted(await this.deps.halt.read()) ||
+              (await isKillallHalted(this.deps.killallHalt, this.proxyDetector())),
+            nowIso: stepNowIso,
+            startGate: ctx.startGate,
+            ...(ctx.phantomRunIds.has(record.runId) ? { worktreePhantom: true } : {}),
+          }),
+        );
         steps.push(step);
         if (step.outcome === 'waiting' && step.reason === 'stop-grace-exceeded') {
           attention.push({ runId: record.runId, kind: 'stop-grace-exceeded' });
@@ -1503,7 +1722,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           if (ctx.control.isStopped()) {
             break;
           }
-          await sleep(ctx.startGate.pendingMs(record.runId, this.nowIso()) + 1);
+          await ctx.timings.measure('session-stagger', async () =>
+            await sleep(ctx.startGate.pendingMs(record.runId, this.nowIso()) + 1),
+          );
           if (ctx.control.isStopped()) {
             break;
           }

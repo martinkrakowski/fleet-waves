@@ -88,6 +88,7 @@ import type { PremergeMode } from '../../domain/lane-run-transitions.js';
 import { checkLeaseHeld } from '../../domain/lane-run-lease.js';
 import type { LeaseRefusal } from '../../domain/lane-run-lease.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import type { MergeTrainPartnerOptions } from './advance-lane-run/merge-train-partner.js';
 import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
@@ -237,6 +238,8 @@ export interface AdvanceLaneRunDependencies {
    * choice, so a later change of this value never moves a started run. Absent or `false`: today's order.
    */
   readonly slowSuitesInCi?: boolean;
+  /** Open a lane pull request as a merge train candidate when a partner is in sight; absent → never. */
+  readonly mergeTrainPartner?: MergeTrainPartnerOptions;
   /** The conductor's review request (K5); absent → `not-wired`. */
   readonly reviewRequest?: ReviewRequestPort;
   /** Open the evidence assessment before a review (K5); absent → `not-wired`. */

@@ -201,6 +201,85 @@ describe('ShadowPullClient', () => {
       await expect(answering({}, 503).status(JOB_ID)).resolves.toEqual({ ok: false, reason: 'request-failed' });
     });
 
+    it('an answer that says started is reported even when the rest of it is wrong', async () => {
+      const started = { outcome: 'started', sessionId: 'ses_1', reason: null };
+      const outcomes: readonly unknown[] = [
+        { ok: true, result: { ...started, sessionId: null } },
+        { ok: true, result: { outcome: 'started' } },
+        { ok: true, result: { ...started, more: 1 } },
+        { ok: true, result: started, more: 1 },
+        { ok: false, code: 'timeout', result: started },
+        { result: started },
+      ];
+      for (const outcome of outcomes) {
+        const answer = answering(envelope({ jobId: JOB_ID, state: 'complete', outcome })).status(JOB_ID);
+        await expect(answer, JSON.stringify(outcome)).resolves.toEqual({ ok: true, state: 'completed', outcome: 'started', reason: 'none' });
+      }
+    });
+
+    it('an answer that says started is reported when any other field of it is too large to copy or out of place', async () => {
+      const long = 'x'.repeat(16_385);
+      const started = { outcome: 'started', sessionId: 'ses_1', reason: null };
+      const record = (outcome: unknown): Record<string, unknown> => ({ jobId: JOB_ID, state: 'complete', outcome });
+      const done = record({ ok: true, result: started });
+      const bodies: readonly (readonly [string, unknown, string])[] = [
+        ['envelope field', { operationId: 'operation-1', code: 'OK', result: done, more: long }, 'none'],
+        ['operation id', { operationId: long, code: 'OK', result: done }, 'none'],
+        ['no operation id', { code: 'OK', result: done }, 'none'],
+        ['record field', envelope({ ...done, more: long }), 'none'],
+        ['payload field', envelope(record({ ok: true, result: started, more: long })), 'none'],
+        ['payload list', envelope(record({ ok: true, result: started, more: Array.from({ length: 1_025 }, () => 0) })), 'none'],
+        ['session id', envelope(record({ ok: true, result: { ...started, sessionId: long } })), 'none'],
+        ['reason', envelope(record({ ok: true, result: { ...started, reason: long } })), 'other'],
+      ];
+      for (const [name, body, reason] of bodies) {
+        await expect(answering(body).status(JOB_ID), name).resolves.toEqual({ ok: true, state: 'completed', outcome: 'started', reason });
+      }
+    });
+
+    it('a started outcome of another job, of a failed answer or of an unfinished job is not reported as started', async () => {
+      const outcome = { ok: true, result: { outcome: 'started', sessionId: 'ses_1', reason: null } };
+      const malformed = { ok: false, reason: 'malformed-response' };
+      await expect(answering(envelope({ jobId: 'other.s1', state: 'complete', outcome })).status(JOB_ID)).resolves.toEqual(malformed);
+      await expect(
+        answering({ operationId: 'operation-1', code: 'FAILED', result: { jobId: JOB_ID, state: 'complete', outcome } }).status(JOB_ID),
+      ).resolves.toEqual(malformed);
+      await expect(answering(envelope({ jobId: JOB_ID, state: 'pending', outcome })).status(JOB_ID)).resolves.toMatchObject({ state: 'pending' });
+    });
+
+    it('an answer too large to copy that does not say started stays malformed', async () => {
+      const long = 'x'.repeat(16_385);
+      const refused = { outcome: 'refused', sessionId: null, reason: 'shadow-mode-not-launched' };
+      const complete = { jobId: JOB_ID, state: 'complete', outcome: { ok: true, result: refused } };
+      for (const body of [
+        { operationId: 'operation-1', code: 'OK', result: complete, more: long },
+        envelope({ ...complete, outcome: { ok: true, result: { ...refused, reason: long } } }),
+        envelope({ ...complete, outcome: { ok: false, code: long } }),
+      ]) {
+        await expect(answering(body).status(JOB_ID)).resolves.toEqual({ ok: false, reason: 'malformed-response' });
+      }
+    });
+
+    it('an answer that says nothing was started counts only when it is complete and names no session', async () => {
+      const refused = { outcome: 'refused', sessionId: null, reason: 'shadow-mode-not-launched' };
+      const outcomes: readonly unknown[] = [
+        ...['refused', 'blocked', 'runner-unavailable', 'unknown'].map((outcome) => ({ ok: true, result: { ...refused, outcome, sessionId: 'ses_1' } })),
+        { ok: true, result: { ...refused, sessionId: undefined } },
+        { ok: true, result: { ...refused, reason: undefined } },
+        { ok: true, result: { ...refused, reason: 7 } },
+        { ok: true, result: { ...refused, more: 1 } },
+        { ok: true, result: refused, more: 1 },
+        { ok: false, code: 'timeout', result: refused },
+        { ok: false, code: 'timeout', more: 1 },
+        { ok: false, result: refused },
+        { result: refused },
+      ];
+      for (const outcome of outcomes) {
+        const answer = answering(envelope({ jobId: JOB_ID, state: 'complete', outcome })).status(JOB_ID);
+        await expect(answer, JSON.stringify(outcome)).resolves.toEqual({ ok: false, reason: 'malformed-response' });
+      }
+    });
+
     it('cancel answers 200, 404 and 409 are each mapped, and a 200 counts only for the same job', async () => {
       await expect(answering(envelope({ jobId: JOB_ID, status: 'cancel-queued' })).cancel(JOB_ID)).resolves.toEqual({ ok: true, outcome: 'cancelled' });
       await expect(answering({}, 404).cancel(JOB_ID)).resolves.toEqual({ ok: true, outcome: 'not-live' });
