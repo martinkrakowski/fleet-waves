@@ -46,6 +46,9 @@ import {
   buildReviewSpendLedgerRow,
   defaultOcmRunPath,
   ForgeReadAdapter,
+  noteLockWait,
+  noteStateRead,
+  noteStateWrite,
   SpendLedgerFileAdapter,
 } from '@fleet/work-execution';
 import type { FleetInstallationModel } from '@fleet/installation';
@@ -86,7 +89,15 @@ export function composeEvidence(input: ComposeEvidenceInput) {
 
   // --- evidence-and-acceptance ------------------------------------------------
 
-  const evidenceAssessmentRepository = new EvidenceAssessmentRepositoryAdapter({ stateDir });
+  const evidenceAssessmentRepository = new EvidenceAssessmentRepositoryAdapter({
+    stateDir,
+    // Outside a conductor pass each of these measures nothing.
+    timing: {
+      read: () => noteStateRead('assessments'),
+      write: () => noteStateWrite('assessments'),
+      lockWait: () => noteLockWait('assessments'),
+    },
+  });
   const evidenceArchive = new EvidenceArchiveAdapter({
     archiveDir: stateDir === undefined ? undefined : join(stateDir, 'evidence-archive'),
   });
