@@ -4,10 +4,14 @@
  * composition root.
  */
 import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { types } from 'node:util';
 import { join } from 'node:path';
 
+import { effectiveDispatchMode, MAX_RUNNER_REGISTRY_BYTES, parseRunnerRegistry, type RunnerRegistryEntry } from '@fleet/onboarding';
+
 import { withFileLock, writeJsonAtomically } from '../file-store.js';
+import { createPullStartClient } from '../shadow-pull-client.js';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 import { buildWorktreeRecreate } from './worktree-recreate.js';
@@ -82,6 +86,10 @@ import {
   SeatCatalogAdapter,
   SeatObservationRepositoryAdapter,
   SeatTicketRepositoryAdapter,
+  ShadowLedgerFileAdapter,
+  PullRunnerAdapter,
+  PullStartLedgerFileAdapter,
+  ShadowPullRunnerAdapter,
   SpendLedgerFileAdapter,
   StopAttemptUseCase,
   consumptionId,
@@ -102,6 +110,8 @@ import {
   type ExecutionJournalAdapter,
   type ExecutionRunnerAdapter,
   type ExecutionRunnerHost,
+  type ExecutionRunnerPort,
+  type PullStartClientPort,
   type ExecutorForHost,
   type ExecutorForRecordedHostResult,
   type ForgeActionAdapter,
@@ -143,6 +153,118 @@ import { canonicalLanePlanSidecarJson, readAcceptanceForAttempt } from '@fleet/w
 interface AuthorizationCoordinates {
   readonly attemptId: string;
   readonly expectedHeadSha: string;
+}
+
+/**
+ * The bound on recording one start for the shadow pull, after the real start has answered. The run store alone takes
+ * a few hundred milliseconds to read on a busy installation, more than the adapter's default allows.
+ */
+const SHADOW_PULL_RECORD_TIMEOUT_MS = 1_500;
+
+export interface PullRunnerWiring {
+  /** `FLEET_SHADOW_PULL_RUNNERS`: the owner-placed runner registry; unset or blank keeps every start on ssh. */
+  readonly registryPath: string | undefined;
+  readonly stateDir: string | undefined;
+  readonly hostName: string | undefined;
+  readonly inner: ExecutionRunnerPort;
+  readonly listRuns: () => Promise<
+    readonly { readonly runId: string; readonly workOrderId: string; readonly attemptIds: readonly string[] }[]
+  >;
+  readonly findWorkOrder: (workOrderId: string) => Promise<{ readonly repository: string } | null>;
+  /** The client of pull starts, or null when it is not configured. */
+  readonly pullClient: () => PullStartClientPort | null;
+  /** Told, as a fixed code, that a start was not recorded for the shadow or went over ssh instead of the runner. */
+  readonly onProblem?: (code: string) => void;
+}
+
+/** The registry's entry for a host, or undefined when there is none or the file cannot be read as a registry. */
+function shadowPullRunnerOf(registryPath: string, hostName: string): RunnerRegistryEntry | undefined {
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(registryPath, constants.O_RDONLY | constants.O_NONBLOCK);
+    if (!fstatSync(descriptor).isFile()) return undefined;
+    // One byte more than allowed is asked for, so a file that is too long is seen without reading the rest of it.
+    const buffer = Buffer.alloc(MAX_RUNNER_REGISTRY_BYTES + 1);
+    let length = 0;
+    for (let read = -1; read !== 0 && length < buffer.length; length += read) read = readSync(descriptor, buffer, length, buffer.length - length, null);
+    if (length > MAX_RUNNER_REGISTRY_BYTES) return undefined;
+    const parsed = parseRunnerRegistry(JSON.parse(buffer.toString('utf8', 0, length)));
+    return parsed.ok ? parsed.registry.runners.find((entry) => entry.host === hostName) : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+  }
+}
+
+/** `inner` with every start sent to the runner `pick` names at that moment; everything else stays with `inner`. */
+function startingThrough(inner: ExecutionRunnerPort, pick: () => ExecutionRunnerPort): ExecutionRunnerPort {
+  return {
+    startSession: (request) => pick().startSession(request),
+    describeCapabilities: () => inner.describeCapabilities(),
+    inspectSession: (...args) => inner.inspectSession(...args),
+    stopSession: (...args) => inner.stopSession(...args),
+    describeRunner: inner.describeRunner?.bind(inner),
+    inspectWorktreeRun: inner.inspectWorktreeRun?.bind(inner),
+    abortWorktreeRun: inner.abortWorktreeRun?.bind(inner),
+    listSessions: inner.listSessions?.bind(inner),
+  };
+}
+
+/**
+ * The dispatch runner of one host. The host's registry entry says how its lanes start, and it is read again at every
+ * start, so changing the value back and forth needs no restart: `ssh` is the inner runner alone, `shadow` records each
+ * started session for the shadow pull after the real start has answered, `pull` starts the lane through the runner. A
+ * host without an entry when this is composed keeps the very same runner object, and an entry that cannot be read is ssh.
+ */
+export function composePullRunnerForHost(wiring: PullRunnerWiring): ExecutionRunnerPort {
+  const { registryPath, stateDir, hostName, inner, onProblem } = wiring;
+  if (registryPath === undefined || registryPath.trim() === '') return inner;
+  if (stateDir === undefined || stateDir.trim() === '' || hostName === undefined) return inner;
+  if (shadowPullRunnerOf(registryPath, hostName) === undefined) return inner;
+  // One read of the run store per start, shared by the two values below: it is most of the time the record takes.
+  const runs = new WeakMap<object, ReturnType<PullRunnerWiring['listRuns']>>();
+  const runOf = async (request: { readonly attemptId: string }) => {
+    const listed = runs.get(request) ?? wiring.listRuns();
+    runs.set(request, listed);
+    return (await listed).find((run) => run.attemptIds.includes(request.attemptId));
+  };
+  const repository = async (request: { readonly attemptId: string }) => {
+    const run = await runOf(request);
+    return run === undefined ? null : (await wiring.findWorkOrder(run.workOrderId))?.repository;
+  };
+  const problem = onProblem === undefined ? {} : { onNotRecorded: onProblem, onFallback: onProblem };
+  return startingThrough(inner, () => {
+    const entry = shadowPullRunnerOf(registryPath, hostName);
+    if (entry === undefined) {
+      onProblem?.('pull-registry-unreadable');
+      return inner;
+    }
+    const { runnerId } = entry;
+    switch (effectiveDispatchMode(entry)) {
+      case 'shadow':
+        return new ShadowPullRunnerAdapter({
+          mode: 'shadow',
+          inner,
+          ledger: new ShadowLedgerFileAdapter({ stateDir }),
+          runnerId,
+          runId: async (request) => (await runOf(request))?.runId,
+          repository,
+          lockTimeoutMs: SHADOW_PULL_RECORD_TIMEOUT_MS,
+          ...problem,
+        });
+      case 'pull': {
+        const client = wiring.pullClient();
+        if (client === null) {
+          onProblem?.('pull-client-unavailable');
+          return inner;
+        }
+        return new PullRunnerAdapter({ inner, client, ledger: new PullStartLedgerFileAdapter({ stateDir }), runnerId, repository, ...problem });
+      }
+      default:
+        return inner;
+    }
+  });
 }
 
 export interface ComposeExecutionInput {
@@ -813,7 +935,22 @@ export function composeExecution(input: ComposeExecutionInput) {
       ),
   });
 
+  const shadowPullEnv = options?.env ?? process.env;
+  const shadowPullProblems = new Set<string>();
+  const wrapShadowRunner = (inner: ExecutionRunnerPort, hostName: string | undefined): ExecutionRunnerPort =>
+    composePullRunnerForHost({
+      registryPath: shadowPullEnv.FLEET_SHADOW_PULL_RUNNERS,
+      stateDir,
+      hostName,
+      inner,
+      listRuns: () => laneRunRepo.list(),
+      findWorkOrder: (workOrderId) => workOrderRepository.findWorkOrderById(workOrderId),
+      pullClient: () => createPullStartClient(shadowPullEnv),
+      onProblem: (code) => void shadowPullProblems.add(code),
+    });
+
   const execution = {
+    shadowPullProblems,
     /** C4: the command executor of a named lane-runner host; the runner preflight's CLI check runs through it. */
     executorForHostName,
     freeSeatBar,
@@ -926,7 +1063,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       attemptRepo: attemptRepository,
       journal: executionJournal,
       workspace,
-      runner,
+      runner: wrapShadowRunner(runner, runnerHost?.hostName),
       runnerSelector,
       ...(agyRunner !== undefined ? { agyRunner } : {}),
       // G1: a reservation held on a second lane-runner host dispatches
@@ -934,7 +1071,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       // an unknown host resolves to null and the dispatch refuses.
       runnerForHost: (hostName) => {
         const resolved = runnerForAttempt.runnerForHostName(hostName);
-        return resolved.ok ? resolved.runner : null;
+        return resolved.ok ? wrapShadowRunner(resolved.runner, hostName) : null;
       },
       observation: executionObservation,
       artifactPort: attemptArtifact,

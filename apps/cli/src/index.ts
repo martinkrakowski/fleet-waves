@@ -1383,7 +1383,10 @@ export async function runCli(
         io.stdout(`${RUNNERS_HELP}\n`);
         return 0;
       }
-      return await runnersCommand(restArgv.slice(1), io, runnersOptions ?? {});
+      return await runnersCommand(restArgv.slice(1), io, {
+        ...runnersOptions,
+        ...(stateDir === undefined ? {} : { stateDir: runnersOptions?.stateDir ?? stateDir }),
+      });
     }
     // The daemon group answers help before anything is loaded, and resolves its
     // own runtime so an invalid installation file never reaches the generic
