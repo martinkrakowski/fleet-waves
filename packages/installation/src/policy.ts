@@ -1278,7 +1278,12 @@ export const CONDUCTOR_REAPER_ARCHIVE_BOUNDS: Readonly<
   Record<string, Readonly<{ min: number; max: number }>>
 > = Object.freeze({
   retentionDays: Object.freeze({ min: 1, max: 3650 }),
+  // One minute to seven days: the range a parked release accepts.
+  laneParkedMinutes: Object.freeze({ min: 1, max: 10_080 }),
 });
+
+/** How long a run is parked before its lane is archived and released, when the policy names no time. */
+export const DEFAULT_LANE_PARKED_MINUTES = 120;
 
 /** The bundle destination rule: an absolute directory with no NUL, no `..` segment, at most 4096 characters. */
 export function isArchiveDestination(value: unknown): value is string {
@@ -1501,10 +1506,24 @@ function readConductorArchive(value: unknown): ResolvedConductorReaperArchivePol
     }
     excludeProjects = Object.freeze([...raw]);
   }
+  const lanes = readOwnDataProperty(value, 'lanes');
+  const laneParkedMinutes = readBoundedInteger(
+    readOwnDataProperty(value, 'laneParkedMinutes'),
+    CONDUCTOR_REAPER_ARCHIVE_BOUNDS.laneParkedMinutes,
+  );
+  if (
+    (Object.hasOwn(value, 'lanes') && !isExtraRootPath(lanes)) ||
+    (Object.hasOwn(value, 'laneParkedMinutes') && (laneParkedMinutes === undefined || !Object.hasOwn(value, 'lanes')))
+  ) {
+    return undefined;
+  }
   return Object.freeze({
     destination: typeof destination === 'string' ? destination : null,
     retentionDays: retentionDays ?? 30,
     excludeProjects,
+    ...(typeof lanes === 'string'
+      ? { lanes: Object.freeze({ root: lanes, parkedMinutes: laneParkedMinutes ?? DEFAULT_LANE_PARKED_MINUTES }) }
+      : {}),
   });
 }
 
