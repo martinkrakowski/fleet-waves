@@ -101,7 +101,6 @@ import {
   BOARD_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS,
-  CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX,
@@ -3104,90 +3103,6 @@ function readConductorSlowSuites(record: JsonObject, errors: string[]): Conducto
   return value;
 }
 
-/** The optional escalation triage switch: exactly `off` or `on`. */
-function readConductorEscalationTriage(
-  record: JsonObject,
-  errors: string[],
-): 'off' | 'on' | undefined {
-  if (!Object.hasOwn(record, 'escalationTriage')) {
-    return undefined;
-  }
-  const value = readOwnDataProperty(record as Record<string, unknown>, 'escalationTriage');
-  if (value !== 'off' && value !== 'on') {
-    errors.push('policy.conductor.escalationTriage: must be one of off, on');
-    return undefined;
-  }
-  return value;
-}
-
-/** The optional escalation cost cap: null or a finite USD amount within the inclusive bounds. */
-function readConductorEscalationCostCapUsd(
-  record: JsonObject,
-  errors: string[],
-): number | null | undefined {
-  if (!Object.hasOwn(record, 'escalationCostCapUsd')) {
-    return undefined;
-  }
-  const value = readOwnDataProperty(record as Record<string, unknown>, 'escalationCostCapUsd');
-  if (
-    value !== null &&
-    (typeof value !== 'number' ||
-      !Number.isFinite(value) ||
-      value < CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.min ||
-      value > CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.max)
-  ) {
-    errors.push(
-      'policy.conductor.escalationCostCapUsd: must be a finite number 0.5..50 or null',
-    );
-    return undefined;
-  }
-  return value;
-}
-
-/** The optional auto-landing classes: at most two distinct `tier-1` or `tier-2` entries. */
-function readConductorAutoLandClasses(
-  record: JsonObject,
-  errors: string[],
-): readonly ('tier-1' | 'tier-2')[] | undefined {
-  if (!Object.hasOwn(record, 'autoLandClasses')) {
-    return undefined;
-  }
-  const value = readOwnDataProperty(record as Record<string, unknown>, 'autoLandClasses');
-  if (!Array.isArray(value) || types.isProxy(value) || value.length > 2) {
-    errors.push(
-      'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-    );
-    return undefined;
-  }
-  const classes: ('tier-1' | 'tier-2')[] = [];
-  const seen = new Set<string>();
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-    if (descriptor === undefined || !('value' in descriptor)) {
-      errors.push(
-        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-      );
-      return undefined;
-    }
-    const item = descriptor.value;
-    if (item !== 'tier-1' && item !== 'tier-2') {
-      errors.push(
-        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-      );
-      return undefined;
-    }
-    if (seen.has(item)) {
-      errors.push(
-        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-      );
-      return undefined;
-    }
-    seen.add(item);
-    classes.push(item);
-  }
-  return classes;
-}
-
 function parseConductorRepairs(
   reaper: JsonObject,
   errors: string[],
@@ -3926,9 +3841,6 @@ function parseConductorPolicy(
     ? readRequiredBoolean(value, 'codeReviewBesideBriefCheck', 'policy.conductor.codeReviewBesideBriefCheck', errors)
     : undefined;
   const premergeMode = readConductorPremergeMode(value, errors);
-  const escalationTriage = readConductorEscalationTriage(value, errors);
-  const escalationCostCapUsd = readConductorEscalationCostCapUsd(value, errors);
-  const autoLandClasses = readConductorAutoLandClasses(value, errors);
   const ciFixRounds = readConductorMinutes(
     value,
     'ciFixRounds',
@@ -3973,9 +3885,6 @@ function parseConductorPolicy(
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
     ...(codeReviewBesideBriefCheck !== undefined ? { codeReviewBesideBriefCheck } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
-    ...(escalationTriage !== undefined ? { escalationTriage } : {}),
-    ...(escalationCostCapUsd !== undefined ? { escalationCostCapUsd } : {}),
-    ...(autoLandClasses !== undefined ? { autoLandClasses } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(slowSuites !== undefined ? { slowSuites } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),

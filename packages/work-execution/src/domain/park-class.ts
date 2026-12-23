@@ -6,13 +6,9 @@
  * owned paths), and stored on the park record as `class`. Ids and codes only:
  * never finding text, never a path. Unknown stays unknown: a park the rules do
  * not recognise is `other`, and a record without `class` reads as `other`.
- * The triage answer for the park's findings (POL-TRIAGE) is one more input: it
- * names the class `robustness` for a blocker-after-round-2 park whose blocking
- * findings are robustness-shaped, and `other` for a dispute.
  * Pure: no I/O, never throws.
  */
 
-import type { ParkTriageKind } from './park-triage.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 
 export const LANE_RUN_PARK_CLASSES = [
@@ -61,12 +57,6 @@ export interface ParkClassInput {
   readonly gateFailingFile?: string | null;
   /** The work order's owned paths; null/undefined when the work order could not be read. */
   readonly ownedPaths?: readonly string[] | null;
-  /**
-   * The triage answer for the park's findings (POL-TRIAGE); absent or `unknown`
-   * applies the existing rules unchanged. `robustness` classifies the park as
-   * `robustness`, `dispute` as `other`.
-   */
-  readonly triage?: ParkTriageKind;
 }
 
 /** Whether `file` is one of `owned` or lies under an owned directory (a trailing slash is allowed). */
@@ -91,27 +81,6 @@ function parkClassWithoutFinding(input: ParkClassInput): LaneRunParkClass | unde
   }
   if (reason === 'ambiguous' && qualifier !== null && REVIEW_STEPS.includes(qualifier)) {
     return 'transport-busy';
-  }
-  return undefined;
-}
-
-/**
- * The class the triage answer names for a blocker-after-round-2 park, or
- * `undefined` when it decides nothing.
- */
-function parkClassFromTriage(input: ParkClassInput): LaneRunParkClass | undefined {
-  // The triage answer is about the findings that caused the park, so it is
-  // the more specific answer for a blocker-after-round-2 park: `robustness`
-  // names the class, a `dispute` is no blocker at all. Every other answer
-  // (including an absent one) applies the existing rules unchanged.
-  if (input.reason !== 'blocker-after-round-2') {
-    return undefined;
-  }
-  if (input.triage === 'robustness') {
-    return 'robustness';
-  }
-  if (input.triage === 'dispute') {
-    return 'other';
   }
   return undefined;
 }
