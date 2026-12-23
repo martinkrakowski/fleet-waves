@@ -282,12 +282,15 @@ describe('LaneRunStatusIndexAdapter', () => {
 
   it('reads the index and one run without the lock and answers absent when there is no index', async () => {
     const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
+    const empty = await holdLock(indexPath());
     expect(await adapter.readIndex()).toEqual({ outcome: 'absent' });
     expect(await adapter.readRun(RUN_A)).toEqual({ outcome: 'absent' });
+    empty.release();
+    await empty.done;
     expect(await fs.readdir(tempDir)).toEqual([]);
     expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    const { release, done } = await holdLock(indexPath());
     expect(await adapter.readIndex()).toMatchObject({ outcome: 'read', index: { indexRevision: 1 } });
-
     expect(await adapter.readRun(RUN_A)).toEqual({
       outcome: 'found',
       entry: entryOf(RUN_A, 1),
@@ -301,7 +304,6 @@ describe('LaneRunStatusIndexAdapter', () => {
     });
     expect(await adapter.readRun('not-a-run-id')).toEqual(refusedResult('invalid-run-id'));
 
-    const { release, done } = await holdLock(indexPath());
     const reader = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
     expect(await reader.readIndex()).toMatchObject({ outcome: 'read' });
     expect(await reader.readRun(RUN_A)).toMatchObject({ outcome: 'found' });
