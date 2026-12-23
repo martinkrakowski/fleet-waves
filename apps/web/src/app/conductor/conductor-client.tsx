@@ -19,6 +19,7 @@ import { PassList } from "./components/pass-list";
 import { RunBoard } from "./components/run-board";
 import { ScheduleBoard } from "./components/schedule-board";
 import { SessionStrip } from "./components/session-strip";
+import { WatchPanel } from "./components/watch-panel";
 import styles from "./conductor.module.css";
 
 function haltedBannerTitle(halt: string): string {
@@ -94,11 +95,59 @@ function scheduleList(
   );
 }
 
+/**
+ * The read-only run watch selector of the board. Selecting a run, clearing
+ * the selection and closing the panel are view controls of this browser
+ * tab: no confirmation is asked, no server state changes, and no polling
+ * runs until an operator picks a run. The panel is a separate component so
+ * this stays the only new top-level view function of the board.
+ */
+function watchSection(
+  runs: readonly { readonly runId: string }[],
+  configured: boolean,
+  watchedRunId: string | null,
+  setWatchedRunId: (value: string | null) => void,
+): ReactNode {
+  return (
+    <section aria-label="Run watch" className={styles.runBoardSection}>
+      <h2 className={styles.hostHeading}>Run watch</h2>
+      <div className={styles.tools}>
+        <Select
+          label="Watch run"
+          inline
+          value={watchedRunId ?? ""}
+          onChange={(e) => setWatchedRunId(e.target.value || null)}
+          aria-label="watch run selector"
+        >
+          <option value="">no run selected</option>
+          {runs.map((run) => (
+            <option key={run.runId} value={run.runId}>
+              {run.runId}
+            </option>
+          ))}
+        </Select>
+      </div>
+      <p className={styles.watchMeta}>
+        Selecting a run only starts this browser tab's read-only poll of it;
+        the server log is untouched, and this view is not a server record.
+      </p>
+      {watchedRunId === null ? null : (
+        <WatchPanel
+          runId={watchedRunId}
+          configured={configured}
+          onClose={() => setWatchedRunId(null)}
+        />
+      )}
+    </section>
+  );
+}
+
 export function ConductorClient({ data }: { data: ConductorData }) {
   const router = useRouter();
   const refresh = () => router.refresh();
   useAutoRefresh(data.source, data.fallbackReason);
   const [placementFilter, setPlacementFilter] = useState<PlacementFilter>("all");
+  const [watchedRunId, setWatchedRunId] = useState<string | null>(null);
 
   const schedule = data.view === "listed" ? data.schedule : null;
   const rows = schedule === null ? [] : filterRows(schedule.rows, placementFilter);
@@ -182,6 +231,14 @@ export function ConductorClient({ data }: { data: ConductorData }) {
           : `read ${data.observedAtIso} · ${capNote(schedule)}`}
       </p>
       {body}
+      {data.view === "listed"
+        ? watchSection(
+            data.runs,
+            data.source === "api",
+            watchedRunId,
+            setWatchedRunId,
+          )
+        : null}
     </div>
   );
 }
