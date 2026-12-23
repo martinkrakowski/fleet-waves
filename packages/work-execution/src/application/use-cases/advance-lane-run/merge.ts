@@ -30,6 +30,7 @@ import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
 import { CI_OWED_DETAIL } from '../../../domain/park-causes.js';
 import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
+import { normalizeWorkOrderRepository, recordPullRequestLink } from '../ExecuteAuthorizedForgeActionUseCase.use-case.js';
 
 /** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
 export const SLOW_GATE_REJECTION_DETAIL = 'slow-gate';
@@ -1830,6 +1831,36 @@ function headsAreComparable(
 }
 
 /**
+ * Record the lane of a pull request that an `open-pr` reconcile found. The pull
+ * request was read from the forge port's repository and the link is stored
+ * under the work order's, so both must name the same one. The link is board
+ * data: a failure here never changes the reconcile result.
+ */
+async function linkReconciledPullRequest(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  decision: ReconcileDecision,
+  number: number,
+  linkedAtIso: string,
+): Promise<void> {
+  const { lanePlanRepo, workOrderRepo, forgeRepository } = ctx.deps;
+  if (decision.step !== 'open-pr' || lanePlanRepo === undefined || workOrderRepo === undefined || forgeRepository === undefined) {
+    return;
+  }
+  try {
+    const workOrder = await workOrderRepo.findWorkOrderById(record.workOrderId);
+    const repository = normalizeWorkOrderRepository(workOrder?.repository);
+    const readFrom = normalizeWorkOrderRepository(`${forgeRepository.owner}/${forgeRepository.repo}`);
+    if (workOrder === null || repository === null || repository !== readFrom) {
+      return;
+    }
+    await recordPullRequestLink(lanePlanRepo, workOrder, repository, number, linkedAtIso);
+  } catch {
+    // A missing link is only missing board data.
+  }
+}
+
+/**
  * The open-pr/push reconcile (§3.5): both are one-way, so the reconcile only
  * reads the forge and records — never re-sends the action. The PR is read by
  * number when `record.prNumber` is set, else by the branch name (the last path
@@ -1874,6 +1905,7 @@ export async function reconcilePrPush(
           return { outcome: 'refused', reason: saved.reason };
         }
       }
+      await linkReconciledPullRequest(ctx, record, decision, snapshot.number, request.nowIso);
       const reasonCode = decision.step === 'open-pr' ? 'pr-opened' : 'pushed';
       return appendReconcileResult(ctx, request, decision, 'reconciled', reasonCode);
     }
