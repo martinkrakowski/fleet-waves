@@ -278,6 +278,7 @@ export const V2_SEAT_KEYS: readonly string[] = freezeKeys<SeatSection>()([
   'until',
   'reviewApiModel',
   'contextTokens',
+  'dailyRequestBudget',
 ]);
 
 export const CHAIN_KEYS = freezeKeys<ChainsSection>()([

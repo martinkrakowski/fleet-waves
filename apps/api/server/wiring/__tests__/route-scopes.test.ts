@@ -190,6 +190,12 @@ describe("requiredScope route-table invariants", () => {
     expect(requiredScope("put", "/v1/questions")).toBeNull();
   });
 
+  it("maps only the read for GET /v1/knowledge/candidates", () => {
+    expect(requiredScope("GET", "/v1/knowledge/candidates")).toBe("read");
+    expect(requiredScope("POST", "/v1/knowledge/candidates")).toBeNull();
+    expect(requiredScope("PATCH", "/v1/knowledge/candidates")).toBeNull();
+  });
+
   it("maps the six knowledge mutation routes to operate", () => {
     expect(requiredScope("POST", "/v1/knowledge/k-1/disposition")).toBe("operate");
     expect(requiredScope("POST", "/v1/knowledge/k-1/publish")).toBe("operate");

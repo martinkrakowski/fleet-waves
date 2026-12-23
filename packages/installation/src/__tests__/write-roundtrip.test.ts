@@ -201,6 +201,7 @@ const fullV2File = {
       until: '2000-01-01T00:00:00Z',
       reviewApiModel: 'example-provider/example-api-model',
       contextTokens: 200_000,
+      dailyRequestBudget: 500,
     },
     {
       id: 'escalation',

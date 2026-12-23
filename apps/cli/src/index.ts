@@ -240,6 +240,26 @@ function refuseOversizedJson(raw: string): void {
 }
 
 /**
+ * The payload keys a command accepts, by `group subcommand`. A command without
+ * an entry takes its keys unchecked.
+ */
+const EXACT_PAYLOAD_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  // `projectId` stays listed so that the handler answers it with its own refusal.
+  'work-order held': new Set(['nowIso', 'projectId']),
+  'work-order drop-held': new Set(['workOrderId', 'yes']),
+  'work-order inspect': new Set(['workOrderId']),
+};
+
+/** Refuse a key outside the command's list; the message never echoes the key or a value. */
+function refuseUnknownKeys(command: string, payload: Payload): void {
+  if (!Object.hasOwn(EXACT_PAYLOAD_KEYS, command)) return;
+  const allowed = EXACT_PAYLOAD_KEYS[command];
+  if (Object.keys(payload).some((key) => !allowed.has(key))) {
+    throw new CliUsageError(`${command} was given an option it does not accept`);
+  }
+}
+
+/**
  * Parse remaining tokens into a payload: flags first, `--json` overlay last.
  * Bare positional tokens are a usage error unless `allowPositional` is set,
  * so a mistyped argument never silently disappears.
@@ -251,6 +271,10 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
   const rejectDuplicates = options?.rejectDuplicateFlags === true;
   const flagKeys = new Set<string>();
   const setFlag = (key: string, value: unknown): void => {
+    // Plain assignment of this name makes no own key, so no later key check could see it.
+    if (key === '__proto__') {
+      throw new CliUsageError('A reserved option name is not accepted');
+    }
     if (rejectDuplicates) {
       if (flagKeys.has(key)) {
         throw new CliUsageError(`Option ${key} must not be specified more than once.`);
@@ -1575,6 +1599,7 @@ export async function runCli(
         ? { repeatableKeys: new Set(['ref']) }
         : {}),
     });
+    refuseUnknownKeys(`${group} ${subcommand}`, payload);
     // `owner-items withdraw` is intercepted before the table handler so it
     // can receive the `CliIo` and the injected confirm gate directly.
     if (group === 'owner-items' && subcommand === 'withdraw') {

@@ -218,6 +218,39 @@ export function writeMayHaveHappened(code: BoardActionFailureCode): boolean {
   return UNCERTAIN_CODES.includes(code);
 }
 
+export interface BoardActionBanner {
+  readonly tone: "ok" | "warn" | "danger";
+  readonly text: string;
+}
+
+/**
+ * The banner for one owner-item outcome. A failure that leaves the write
+ * uncertain never claims that nothing was recorded.
+ */
+export function resolveOutcomeBanner(result: BoardActionOutcome): BoardActionBanner {
+  if (result.ok) {
+    return {
+      tone: "ok",
+      text:
+        result.outcome === "resolved"
+          ? "Recorded; the item leaves Waiting."
+          : "Already resolved; nothing was changed.",
+    };
+  }
+  if (writeMayHaveHappened(result.code)) {
+    return {
+      tone: "warn",
+      text:
+        "This may or may not have been recorded (" +
+        result.code +
+        "): " +
+        result.reason +
+        ". Reload the page and check before you try again.",
+    };
+  }
+  return { tone: "danger", text: "Not recorded (" + result.code + "): " + result.reason };
+}
+
 /**
  * Resolve one owner item through the same-origin write proxy. Never throws and
  * never reports success before the typed envelope arrives.
