@@ -8,6 +8,8 @@ export interface LaneDispatchLaunchRequest {
   readonly repository: string;
   /** The real path of the confined worktree. */
   readonly worktree: string;
+  /** The worktree as the request spelled it; it differs from `worktree` when a component of it is a link. */
+  readonly requestedWorktree: string;
   readonly briefRef: string;
   readonly attemptId: string;
   readonly jobId: string;
@@ -107,6 +109,7 @@ export function createLaneDispatchHandler(options: LaneDispatchOptions): LaneDis
         outcome = await launcher.launch({
           repository: request.repository,
           worktree: worktree.realPath,
+          requestedWorktree: request.worktree,
           briefRef: request.briefRef,
           attemptId: request.attemptId,
           jobId: request.jobId,

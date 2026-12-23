@@ -1,0 +1,23 @@
+// GET /v1/runner-jobs/:jobId (read scope): the job's state and, once captured, its outcome.
+import { defineEventHandler } from "h3";
+import { holdsScope, presentedToken } from "../../../wiring/presented-token.js";
+import { applyRunnerJobAnswer, readRunnerJobId, refuseRunnerJob } from "../../../wiring/runner/runner-job-route.js";
+import { handleGetRunnerJobStatus } from "../../../wiring/runner/runner-jobs.js";
+import { isFleetApiRuntimeConfigured } from "../../../wiring/runtime";
+import { envelope, newOperationId } from "../../../wiring/work/errors";
+
+export default defineEventHandler((event) => {
+  if (!isFleetApiRuntimeConfigured()) {
+    return refuseRunnerJob(event, 501);
+  }
+  const token = presentedToken(event);
+  if (!holdsScope(token, "read")) {
+    return refuseRunnerJob(event, 403);
+  }
+  const jobId = readRunnerJobId(event);
+  if (jobId === null) {
+    return refuseRunnerJob(event, 400);
+  }
+  const done = applyRunnerJobAnswer(event, handleGetRunnerJobStatus(jobId));
+  return done.ok ? envelope(newOperationId(), "OK", done.result) : done.refusal;
+});
