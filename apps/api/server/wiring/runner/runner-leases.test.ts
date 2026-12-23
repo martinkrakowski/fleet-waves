@@ -7,16 +7,22 @@ import {
   LeaseStore,
   MAX_QUEUED_BYTES,
   MAX_QUEUED_JOBS,
+  MAX_CANCELLED_JOBS,
   MAX_EPOCH_MARKS,
+  JOB_MEMORY_MS,
   MAX_FRAMES_PER_PULL,
   MAX_QUEUE_AGE_MS,
   MAX_SINK_BYTES_PER_JOB,
   MAX_SINK_BYTES_TOTAL,
   MAX_SINK_CHUNKS_PER_JOB,
+  OUTCOME_ARTIFACT_NAME,
   TOKEN_GRACE_MS,
   readPullVerbs,
+  type BatchFrame,
+  type BatchResult,
   type LeaseSpec,
 } from "./runner-leases.js";
+import { MAX_COMPLETED_OUTCOMES, MAX_OUTCOME_BYTES } from "./runner-limits.js";
 import { createJobTokenVerifier } from "./runner-job-verifier.js";
 
 const A = { runnerId: "runner-a", hostScope: "host-1" };
@@ -31,6 +37,14 @@ const make = (): LeaseStore => {
 const spec = (over: Partial<LeaseSpec> = {}): LeaseSpec => ({
   jobId: "job-1", leaseId: "lease-1", epoch: 1, ttlMs: 60_000, trailing: [{ type: "job", verb: "host.probe", args: {} }], ...over,
 });
+const fillCancelledMemory = (store: LeaseStore): void => {
+  for (let i = 0; i < MAX_CANCELLED_JOBS; i += 1) {
+    const jobId = `cancelled-${i}`;
+    if (!store.enqueue(A, spec({ jobId })).ok || !store.cancel(jobId, "operator")) {
+      throw new Error(`failed to cancel ${jobId}`);
+    }
+  }
+};
 const grantOf = (frames: ReturnType<LeaseStore["take"]>) => {
   const grant = frames?.find((f) => f.type === "lease.grant");
   if (grant?.type !== "lease.grant") throw new Error("no grant");
@@ -51,8 +65,7 @@ describe("LeaseStore cancel", () => {
     store.take(A);
     store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 }));
     expect(store.cancel("job-1", "operator")).toBe(true);
-    const frames = store.take(A)!;
-    expect(frames.map((f) => f.type)).toEqual(["cancel"]);
+    expect(store.take(A)).toMatchObject([{ type: "cancel", reason: "superseded" }, { type: "cancel", reason: "operator" }]);
     expect(store.take(A)).toBeNull();
   });
 });
@@ -88,6 +101,28 @@ describe("LeaseStore cancel tombstone", () => {
     for (let i = 0; i < MAX_FRAMES_PER_PULL; i += 1) store.cancel("job-1", "operator");
     // The frame queue is full: the cancel is refused whole.
     expect(store.cancel("job-1", "operator")).toBe(false);
+  });
+});
+
+describe("LeaseStore cancelled memory cap", () => {
+  it("refuses a new job once the cancelled memory is full", () => {
+    const store = make();
+    expect(store.enqueue(A, spec({ jobId: "accepted-before-full" })).ok).toBe(true);
+    fillCancelledMemory(store);
+
+    expect(store.enqueue(A, spec({ jobId: "accepted-before-full" }))).toEqual({ ok: false, reason: "duplicate" });
+    expect(store.enqueue(A, spec({ jobId: "new-job" }))).toEqual({ ok: false, reason: "queue-full" });
+    expect(store.cancel("accepted-before-full", "operator")).toBe(true);
+  });
+
+  it("never grants a cancelled job after the memory is full", () => {
+    const store = make();
+    fillCancelledMemory(store);
+
+    expect(store.enqueue(A, spec({ jobId: "cancelled-0" }))).toEqual({ ok: false, reason: "cancelled" });
+    expect(store.take(A)).toBeNull();
+    clock += JOB_MEMORY_MS;
+    expect(store.enqueue(A, spec({ jobId: "new-job" })).ok).toBe(true);
   });
 });
 
@@ -163,6 +198,7 @@ describe("LeaseStore leases", () => {
     const first = grantOf(store.take(A));
     expect(store.enqueue(A, spec({ epoch: 1, leaseId: "lease-2" }))).toEqual({ ok: false, reason: "stale-epoch" });
     expect(store.enqueue(A, spec({ epoch: 2, leaseId: "lease-2" })).ok).toBe(true);
+    expect(store.take(A)!.map((f) => f.type)).toEqual(["cancel"]);
     expect(store.verifyToken(first.jobToken, "job-1")).toBe(true);
     const second = grantOf(store.take(A));
     expect(store.verifyToken(first.jobToken, "job-1")).toBe(false);
@@ -369,16 +405,24 @@ describe("LeaseStore leases", () => {
     store.finish("job-1");
     expect(store.enqueue(A, spec({ epoch: 4, leaseId: "lease-3" }))).toEqual({ ok: false, reason: "stale-epoch" });
   });
-  it("keeps refusing old epochs after the mark map evicts (global floor)", () => {
+  it("remembers every granted epoch for a day, refuses new jobs while that memory is full, and then recovers", () => {
     const store = make();
-    for (let i = 0; i <= MAX_EPOCH_MARKS; i += 1) {
+    for (let i = 0; i < MAX_EPOCH_MARKS; i += 1) {
       expect(store.enqueue(A, spec({ jobId: `job-${i}`, trailing: [] })).ok).toBe(true);
       expect(store.take(A)).not.toBeNull();
       store.finish(`job-${i}`);
     }
-    // job-0 was evicted from the map; its old epoch must still be refused, a higher one accepted
     expect(store.enqueue(A, spec({ jobId: "job-0", epoch: 1 }))).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.enqueue(A, spec({ jobId: "new-job" }))).toEqual({ ok: false, reason: "queue-full" });
     expect(store.enqueue(A, spec({ jobId: "job-0", epoch: 2 })).ok).toBe(true);
+    clock += JOB_MEMORY_MS;
+    expect(store.enqueue(A, spec({ jobId: "new-job" })).ok).toBe(true);
+  });
+  it("a high epoch of one job does not hold back another", () => {
+    const store = make();
+    store.enqueue(A, spec({ epoch: Number.MAX_SAFE_INTEGER }));
+    store.take(A);
+    expect(store.enqueue(A, spec({ jobId: "job-2", epoch: 1 })).ok).toBe(true);
   });
   it("answers stale at the total-life cap instead of ok with an unchanged expiry", () => {
     const store = make();
@@ -399,6 +443,289 @@ describe("LeaseStore leases", () => {
     clock += MAX_QUEUE_AGE_MS;
     expect(store.take(A)).toBeNull();
     expect(store.enqueue(A, spec()).ok).toBe(true);
+    // An entry may ask for less, never for more.
+    store.enqueue(A, spec({ jobId: "short", maxQueueAgeMs: 5_000 }));
+    store.enqueue(A, spec({ jobId: "long", maxQueueAgeMs: MAX_QUEUE_AGE_MS * 2 }));
+    clock += 5_000;
+    expect([store.outcomeOf("short").state, store.outcomeOf("long").state]).toEqual(["absent", "pending"]);
+    clock += MAX_QUEUE_AGE_MS;
+    expect(store.outcomeOf("long").state).toBe("absent");
+  });
+  it("tells a live lease to stop when a later epoch is accepted, or accepts nothing", () => {
+    const store = make();
+    store.enqueue(A, spec());
+    store.take(A);
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
+    expect(store.take(A)).toMatchObject([{ type: "cancel", reason: "superseded", leaseId: "lease-1", epoch: 1 }]);
+    expect(grantOf(store.take(A)).epoch).toBe(2);
+    store.script("job-1", Array.from({ length: MAX_FRAMES_PER_PULL }, () => ({ type: "cancel", reason: "operator" }) as const));
+    expect(store.enqueue(A, spec({ leaseId: "lease-3", epoch: 3 }))).toEqual({ ok: false, reason: "queue-full" });
+  });
+  it("grants a later epoch to another runner only after the first runner has its cancel, or its lease has expired", () => {
+    for (const end of ["cancel taken", "lease expired"]) {
+      const store = make();
+      store.enqueue(A, spec());
+      const first = grantOf(store.take(A));
+      expect(store.enqueue(B, spec({ leaseId: "lease-2", epoch: 2 })).ok, end).toBe(true);
+      expect(store.enqueue(B, spec({ jobId: "job-2" })).ok, end).toBe(true);
+      // The other runner pulls first: only a job without an older lease is granted to it.
+      expect(grantOf(store.take(B)).jobId, end).toBe("job-2");
+      expect(store.take(B), end).toBeNull();
+      expect(store.verifyToken(first.jobToken, "job-1"), end).toBe(true);
+      if (end === "cancel taken") {
+        expect(store.take(A)).toMatchObject([{ type: "cancel", reason: "superseded", leaseId: "lease-1", epoch: 1 }]);
+      } else {
+        clock = first.expiresAt;
+      }
+      expect(grantOf(store.take(B)), end).toMatchObject({ jobId: "job-1", leaseId: "lease-2", epoch: 2 });
+      expect(store.verifyToken(first.jobToken, "job-1"), end).toBe(false);
+    }
+  });
+});
+
+describe("LeaseStore completed outcomes", () => {
+  const OUTCOME = { ok: true, result: { protocolVersion: 1 } };
+  const textOf = (bytes: Uint8Array): unknown => JSON.parse(Buffer.from(bytes).toString("utf8"));
+  const completeBytes = (read: ReturnType<LeaseStore["outcomeOf"]>): Uint8Array => {
+    if (read.state !== "complete") throw new Error(`outcome is ${read.state}, not complete`);
+    return read.bytes;
+  };
+  const grantJob = (store: LeaseStore, over: Partial<LeaseSpec> = {}) => {
+    expect(store.enqueue(A, spec({ trailing: [], ...over })).ok).toBe(true);
+    return grantOf(store.take(A))!;
+  };
+  const artifactFrame = (
+    jobId: string,
+    over: { name?: string; offset?: number; text?: string; final?: boolean } = {},
+  ): Extract<BatchFrame, { kind: "chunk" }> => ({
+    kind: "chunk",
+    frame: { jobId, leaseId: "lease-1", epoch: 1 },
+    chunk: {
+      type: "artifact",
+      name: over.name ?? OUTCOME_ARTIFACT_NAME,
+      offset: over.offset ?? 0,
+      final: over.final ?? false,
+      data: new TextEncoder().encode(over.text ?? ""),
+    },
+  });
+  const applyOutcome = (store: LeaseStore, jobId: string, token: string, text: string): BatchResult =>
+    store.applyBatch(jobId, token, [artifactFrame(jobId, { text, final: true })]);
+  const appendOutcome = (store: LeaseStore, jobId: string, text: string, offset = 0, final = true) =>
+    store.append(jobId, "lease-1", 1, {
+      type: "artifact",
+      name: OUTCOME_ARTIFACT_NAME,
+      offset,
+      final,
+      data: new TextEncoder().encode(text),
+    });
+
+  it("outcome.json is readable after finish and after release", () => {
+    const store = make();
+    // a queued, not-yet-granted job is pending, not lost
+    expect(store.enqueue(A, spec({ jobId: "job-q", trailing: [] })).ok).toBe(true);
+    expect(store.outcomeOf("job-q")).toEqual({ state: "pending" });
+    expect(store.take(A)).not.toBeNull();
+    const g = grantJob(store);
+    expect(store.outcomeOf("job-1")).toEqual({ state: "pending" });
+    expect(applyOutcome(store, "job-1", g.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    // capture finished the lease: the token no longer answers
+    expect(store.isLive("job-1", "lease-1", 1)).toBe(false);
+    expect(textOf(completeBytes(store.outcomeOf("job-1")))).toEqual(OUTCOME);
+    // a second job: the outcome sits in the sink unfinished, and release captures it
+    grantJob(store, { jobId: "job-2" });
+    expect(appendOutcome(store, "job-2", JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.revoke("job-2")).toBe(true);
+    expect(store.outcomeOf("job-2").state).toBe("complete");
+    // mutating the returned copy leaves the stored bytes alone
+    const first = completeBytes(store.outcomeOf("job-1"));
+    first[0] = 0x7f;
+    expect(completeBytes(store.outcomeOf("job-1"))[0]).toBe(0x7b);
+    // unknown, empty, null, undefined, non-string and hostile job ids answer absent, never throw
+    for (const bad of ["no-such-job", "", null, undefined, 7, {}, { toString(): string { throw new Error("boom"); } }]) {
+      expect(store.outcomeOf(bad), JSON.stringify(bad)).toEqual({ state: "absent" });
+    }
+  });
+  it("outcome is readable after lease expiry", () => {
+    const store = make();
+    grantJob(store, { ttlMs: 2_000 });
+    expect(appendOutcome(store, "job-1", JSON.stringify(OUTCOME))).toBe("ok");
+    clock += 2_000;
+    expect(store.isLive("job-1", "lease-1", 1)).toBe(false);
+    expect(textOf(completeBytes(store.outcomeOf("job-1")))).toEqual(OUTCOME);
+  });
+  it("outcome map evicts the oldest at 65 entries", () => {
+    const store = make();
+    for (let i = 1; i <= MAX_COMPLETED_OUTCOMES + 1; i += 1) {
+      const jobId = `job-${i}`;
+      const g = grantJob(store, { jobId });
+      expect(applyOutcome(store, jobId, g.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    }
+    expect(store.outcomeOf("job-1")).toEqual({ state: "absent" });
+    for (let i = 2; i <= MAX_COMPLETED_OUTCOMES + 1; i += 1) {
+      expect(store.outcomeOf(`job-${i}`).state, `job-${i}`).toBe("complete");
+    }
+  });
+  it("an outcome over 16 KiB reports too-large, not a truncation", () => {
+    const store = make();
+    const exact = grantJob(store);
+    expect(applyOutcome(store, "job-1", exact.jobToken, "x".repeat(MAX_OUTCOME_BYTES))).toBe("ok");
+    const exactRead = store.outcomeOf("job-1");
+    expect(exactRead.state).toBe("complete");
+    expect(completeBytes(exactRead).byteLength).toBe(MAX_OUTCOME_BYTES);
+    const over = grantJob(store, { jobId: "job-2" });
+    expect(applyOutcome(store, "job-2", over.jobToken, "y".repeat(MAX_OUTCOME_BYTES + 1))).toBe("ok");
+    expect(store.outcomeOf("job-2")).toEqual({ state: "too-large" });
+  });
+  it("incomplete outcome.json is not captured", () => {
+    const incomplete = (apply?: (store: LeaseStore, jobId: string, token: string) => void) => {
+      const store = make();
+      const g = grantJob(store);
+      apply?.(store, "job-1", g.jobToken);
+      expect(store.isLive("job-1", "lease-1", 1)).toBe(true);
+      expect(store.outcomeOf("job-1")).toEqual({ state: "pending" });
+    };
+    // no outcome frames sent at all
+    incomplete();
+    // only a non-outcome artifact, even final, is not captured and does not finish the lease
+    incomplete((store, id, token) => expect(store.applyBatch(id, token, [artifactFrame(id, { name: "log.txt", text: "a", final: true })])).toBe("ok"));
+    // outcome.json without a final chunk
+    incomplete((store, id, token) => expect(store.applyBatch(id, token, [artifactFrame(id, { text: "ab" })])).toBe("ok"));
+    // missing offset 0
+    incomplete((store, id, token) => expect(store.applyBatch(id, token, [artifactFrame(id, { offset: 2, text: "cd", final: true })])).toBe("ok"));
+    // a gap between chunks
+    incomplete((store, id, token) =>
+      expect(store.applyBatch(id, token, [artifactFrame(id, { text: "ab" }), artifactFrame(id, { offset: 3, text: "ef", final: true })])).toBe("ok"),
+    );
+    // an overlapping offset
+    incomplete((store, id, token) =>
+      expect(store.applyBatch(id, token, [artifactFrame(id, { text: "ab", final: true }), artifactFrame(id, { offset: 1, text: "cd", final: true })])).toBe("ok"),
+    );
+    // the final flag on an earlier non-terminal chunk is not the artifact's end
+    incomplete((store, id, token) =>
+      expect(store.applyBatch(id, token, [artifactFrame(id, { text: "ab", final: true }), artifactFrame(id, { offset: 2, text: "cd" })])).toBe("ok"),
+    );
+  });
+  it("finish runs once after capture", () => {
+    const store = make();
+    const g = grantJob(store);
+    expect(applyOutcome(store, "job-1", g.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.finish("job-1")).toBe(false);
+    expect(store.revoke("job-1")).toBe(false);
+    expect(textOf(completeBytes(store.outcomeOf("job-1")))).toEqual(OUTCOME);
+  });
+  it("a higher-epoch retry reports pending, never the previous attempt's outcome", () => {
+    const store = make();
+    const g = grantJob(store);
+    expect(applyOutcome(store, "job-1", g.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.outcomeOf("job-1").state).toBe("complete");
+    // re-enqueue at a higher epoch: the retry is pending and the stale result no longer answers
+    expect(store.enqueue(A, spec({ epoch: 2, trailing: [], ttlMs: 2_000 })).ok).toBe(true);
+    expect(store.outcomeOf("job-1")).toEqual({ state: "pending" });
+    // a retry that never captures a new outcome leaves no stale result behind
+    expect(store.take(A)).not.toBeNull();
+    clock += 2_000;
+    expect(store.outcomeOf("job-1")).toEqual({ state: "absent" });
+    // a refused re-enqueue (equal epoch) leaves the captured outcome intact
+    const g2 = grantJob(store, { jobId: "job-2" });
+    expect(applyOutcome(store, "job-2", g2.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.enqueue(A, spec({ jobId: "job-2", epoch: 1, trailing: [] }))).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.outcomeOf("job-2").state).toBe("complete");
+  });
+  it("never reports an older epoch's outcome after the retry expires", () => {
+    const sequences: ReadonlyArray<readonly [string, (store: LeaseStore, token: string) => void]> = [
+      ["posted while the retry is queued", (store, token) => expect(applyOutcome(store, "job-1", token, JSON.stringify(OUTCOME))).toBe("ok")],
+      ["too large, posted while the retry is queued", (store, token) => expect(applyOutcome(store, "job-1", token, "y".repeat(MAX_OUTCOME_BYTES + 1))).toBe("ok")],
+      ["left in the sink until the retry is granted", (store) => expect(appendOutcome(store, "job-1", JSON.stringify(OUTCOME))).toBe("ok")],
+    ];
+    for (const [name, post] of sequences) {
+      for (const end of ["expiry", "revoke"]) {
+        const store = make();
+        const first = grantJob(store);
+        expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2, trailing: [], ttlMs: 2_000 })).ok).toBe(true);
+        post(store, first.jobToken);
+        expect(store.outcomeOf("job-1"), name).toEqual({ state: "pending" });
+        // The first lease is told to stop before the retry is granted, unless it ended by itself.
+        const next = store.take(A);
+        expect(grantOf(next?.[0]?.type === "cancel" ? store.take(A) : next).epoch).toBe(2);
+        if (end === "expiry") clock += 2_000;
+        else expect(store.revoke("job-1")).toBe(true);
+        expect(store.outcomeOf("job-1"), `${name}, ${end}`).toEqual({ state: "absent" });
+      }
+    }
+  });
+  it("never reports an older epoch's outcome after a queued retry ages out", () => {
+    const store = make();
+    const renewed = (epochToken: string): void => {
+      expect(store.renew({ v: 1, type: "lease.renew", jobId: "job-1", leaseId: "lease-1", epoch: 1, jobToken: epochToken, requestedTtlMs: LEASE_MAX_TTL_MS })).toBe("ok");
+    };
+    const first = grantJob(store, { ttlMs: LEASE_MAX_TTL_MS });
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2, trailing: [] })).ok).toBe(true);
+    clock += MAX_QUEUE_AGE_MS / 2;
+    renewed(first.jobToken);
+    clock += MAX_QUEUE_AGE_MS / 2;
+    // The retry has aged out and the older lease is still live: it stays pending and its late post is not kept.
+    expect(store.isLive("job-1", "lease-1", 1)).toBe(true);
+    expect(store.outcomeOf("job-1")).toEqual({ state: "pending" });
+    expect(applyOutcome(store, "job-1", first.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.outcomeOf("job-1")).toEqual({ state: "absent" });
+  });
+  it("reports the retry's own outcome, and a refused retry leaves the live lease's outcome its own", () => {
+    const store = make();
+    const first = grantJob(store);
+    // Refused submissions of a job do not supersede its live lease.
+    expect(store.enqueue(A, spec({ epoch: 1, trailing: [] }))).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.enqueue(A, spec({ epoch: Number.NaN, trailing: [] }))).toEqual({ ok: false, reason: "invalid" });
+    expect(applyOutcome(store, "job-1", first.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.outcomeOf("job-1").state).toBe("complete");
+    const second = grantJob(store, { epoch: 2 });
+    const post = artifactFrame("job-1", { text: "{}", final: true });
+    expect(store.applyBatch("job-1", second.jobToken, [{ ...post, frame: { ...post.frame, epoch: 2 } }])).toBe("ok");
+    expect(textOf(completeBytes(store.outcomeOf("job-1")))).toEqual({});
+  });
+  it("a cancel of a job with a live lease and a queued retry closes both and reports the live lease's outcome", () => {
+    const store = make();
+    const first = grantJob(store);
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
+    expect(store.cancel("job-1", "operator")).toBe(true);
+    expect(store.take(A)).toMatchObject([{ type: "cancel", epoch: 1, reason: "superseded" }, { type: "cancel", epoch: 1, reason: "operator" }]);
+    expect(applyOutcome(store, "job-1", first.jobToken, JSON.stringify(OUTCOME))).toBe("ok");
+    expect(store.take(A)).toBeNull();
+    expect(textOf(completeBytes(store.outcomeOf("job-1")))).toEqual(OUTCOME);
+    expect(store.enqueue(A, spec({ leaseId: "lease-3", epoch: 3 }))).toEqual({ ok: false, reason: "cancelled" });
+  });
+  it("a cancel that comes after the job aged out or expired changes nothing", () => {
+    const store = make();
+    expect(store.enqueue(A, spec()).ok).toBe(true);
+    clock += MAX_QUEUE_AGE_MS;
+    expect(store.cancel("job-1", "operator")).toBe(false);
+    grantJob(store, { ttlMs: 2_000 });
+    clock += 2_000;
+    expect(store.cancel("job-1", "operator")).toBe(false);
+    expect(store.enqueue(A, spec({ epoch: 2 })).ok).toBe(true);
+  });
+  it("stale epoch and duplicate job refusals unchanged", () => {
+    clock = 1_000_000;
+    counter = 0;
+    const store = new LeaseStore({ now: () => clock, randomToken: () => `token-${(counter += 1)}-${"x".repeat(40)}`, sinkPerJobBytes: 200 });
+    const g = grantJob(store);
+    const outcome = artifactFrame("job-1", { text: "x".repeat(100), final: true });
+    // stale epoch, wrong lease id, unknown bearer, over-ceiling sink: refused with nothing applied and nothing captured
+    expect(store.applyBatch("job-1", g.jobToken, [{ ...outcome, frame: { jobId: "job-1", leaseId: "lease-1", epoch: 2 } }])).toBe("stale");
+    expect(store.applyBatch("job-1", g.jobToken, [{ ...outcome, frame: { jobId: "job-1", leaseId: "lease-9", epoch: 1 } }])).toBe("stale");
+    expect(store.applyBatch("job-1", "w".repeat(40), [outcome])).toBe("unknown");
+    expect(store.applyBatch("job-1", g.jobToken, [outcome])).toBe("full");
+    expect(store.outcomeOf("job-1")).toEqual({ state: "pending" });
+    // a queued job refused as a duplicate stays queued
+    expect(store.enqueue(A, spec({ jobId: "job-2", trailing: [] })).ok).toBe(true);
+    expect(store.enqueue(A, spec({ jobId: "job-2", trailing: [] }))).toEqual({ ok: false, reason: "duplicate" });
+    // equal or lower epochs are refused after finish and after expiry
+    expect(store.finish("job-1")).toBe(true);
+    expect(store.enqueue(A, spec({ jobId: "job-1", epoch: 1, trailing: [] }))).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.enqueue(A, spec({ jobId: "job-1", epoch: 2, trailing: [] })).ok).toBe(true);
+    while (store.take(A) !== null) { /* drain the queued re-grants so they do not disturb the expiry check */ }
+    grantJob(store, { jobId: "job-3", ttlMs: 2_000 });
+    clock += 2_000;
+    expect(store.enqueue(A, spec({ jobId: "job-3", epoch: 1, trailing: [] }))).toEqual({ ok: false, reason: "stale-epoch" });
   });
 });
 
