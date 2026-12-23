@@ -14,7 +14,7 @@ import * as path from 'node:path';
 
 import type { AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
 import { ATTEMPT_RECORD_SCHEMA_VERSION, readAttemptHandoff } from '../../domain/execution-records.js';
-import { readStoredSeatSelection } from '../../domain/execution-record-readers.js';
+import { readStoredAgyRunFields, readStoredSeatSelection } from '../../domain/execution-record-readers.js';
 import {
   AttemptRevisionConflictError,
   type AttemptRepositoryPort,
@@ -227,6 +227,7 @@ export function parseVersionedAttemptStateRecord(raw: unknown): VersionedRecordP
     }
     record = { ...record, seatSelection: seat.selection };
   }
+  record = readStoredAgyRunFields(record);
   return { status: 'ok', record: normalizeRecord(record), schemaVersion: versionCheck.schemaVersion };
 }
 
