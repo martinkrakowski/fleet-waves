@@ -1406,7 +1406,7 @@ describe("mintScopedSessionToken", () => {
     fetchImpl: typeof fetch,
     scope: "read" | "tail" = "tail",
     nowMs?: number,
-  ): Promise<ReturnType<typeof mintScopedSessionToken>> {
+  ): ReturnType<typeof mintScopedSessionToken> {
     return await mintScopedSessionToken({
       webSessionId,
       scope,
