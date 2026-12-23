@@ -98,6 +98,9 @@ describe("buildRegistry", () => {
       "fleet_owner_ask",
       "fleet_owner_answer_wait",
       "fleet_context_propose",
+      "fleet_seat_catalog",
+      "fleet_seat_next",
+      "fleet_seat_assignments",
     ]);
     expect([...registry.resources.map((resource) => resource.name)]).toEqual([
       ...FLEET_RESOURCE_NAMES,
