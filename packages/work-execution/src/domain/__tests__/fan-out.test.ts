@@ -248,3 +248,47 @@ describe('fan-out auto-split plan', () => {
     expect(planAutoSplit(three, neverProxy)).toEqual({ kind: 'split-cycle' });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Hostile input: every refusal below is a typed result, never a throw.
+// ---------------------------------------------------------------------------
+
+describe('auto-split hostile input', () => {
+  const invalid = { kind: 'split-invalid' };
+  const withPart = (patch: Record<string, unknown>) => ({
+    ...validSplit,
+    parts: [{ ...validSplit.parts[0], ...patch }, validSplit.parts[1]],
+  });
+  const withOwnProtoKey = () =>
+    Object.defineProperty({ marker: true }, '__proto__', { value: { injected: true }, enumerable: true });
+
+  it('refuses null, primitives, arrays and over-wide records', () => {
+    const wide = Object.fromEntries(Array.from({ length: 129 }, (_unused, index) => [`k${index}`, 1]));
+    for (const bad of [null, undefined, 5, 'text', true, ['impl_a'], wide]) {
+      expect(planAutoSplit(bad, neverProxy)).toEqual(invalid);
+    }
+  });
+
+  it('refuses split part fields of the wrong type', () => {
+    for (const patch of [{ partId: 1 }, { partId: '' }, { ownedPaths: [5] }, { ownedPaths: 'packages/alpha' }, { landsAfter: 'part_b' }]) {
+      expect(planAutoSplit(withPart(patch), neverProxy)).toEqual(invalid);
+    }
+  });
+
+  it('refuses prototype-polluting keys, also inside a part array', () => {
+    for (const bad of [withOwnProtoKey(), { constructor: {} }, withPart({ extra: [{ prototype: {} }] })]) {
+      expect(planAutoSplit(bad, neverProxy)).toEqual(invalid);
+    }
+  });
+
+  it('refuses a throwing getter and a detected Proxy', () => {
+    const getter = Object.defineProperty({}, 'hostile', {
+      enumerable: true,
+      get: () => {
+        throw new Error('boom');
+      },
+    });
+    expect(planAutoSplit(getter, neverProxy)).toEqual(invalid);
+    expect(planAutoSplit(new Proxy({ ...validSplit }, {}), () => true)).toEqual(invalid);
+  });
+});
