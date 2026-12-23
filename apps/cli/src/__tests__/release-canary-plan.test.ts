@@ -363,6 +363,14 @@ describe('the verdict', () => {
     }
   });
 
+  it('counts a start without a first-pass seat as a failure of the build, although its reason names a seat', () => {
+    // The request always carries a plan with a first-pass seat, so a build that finds none has misread it. A seat that is
+    // only turned off is another refusal, `no-active-seat`, and that one is outside the build.
+    const refusedFor = (reason: string) => canaryVerdict({ ...EMPTY, start: { outcome: 'refused', reason }, run: null });
+    expect(refusedFor('no-first-pass-seat')).toEqual({ result: 'fail', reason: 'start-refused', review: 'none' });
+    expect(refusedFor('no-active-seat')).toEqual({ result: 'unable', reason: 'seat-refused', review: 'none' });
+  });
+
   it('does not pass a contradiction that comes with an otherwise complete set of facts', () => {
     const wrong: readonly Partial<CanaryFacts>[] = [
       { start: { outcome: 'started', reason: 'no-review-route' } },

@@ -209,6 +209,14 @@ describe('DetachedReviewJobAdapter', () => {
     expect((await until(() => adapter.status({ requestId: killedId }), (s) => s.state === 'died')).state).toBe('died');
   });
 
+  it('reads died, with no exit record, when a stop terminates every process of the job', async () => {
+    await startReserved(adapter, jobOf());
+    const pid = await started();
+    process.kill(-pid, 'SIGTERM');
+    expect((await until(() => adapter.status({ requestId: ID }), (s) => s.state !== 'running')).state).toBe('died');
+    expect(existsSync(join(dirOf(), 'exit'))).toBe(false);
+  });
+
   it('reads died when the recorded pid belongs to another process or to none (reboot)', async () => {
     const stranger = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
     const strangerPid = stranger.pid as number;

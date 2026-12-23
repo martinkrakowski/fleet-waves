@@ -155,6 +155,7 @@ import {
   KillallHaltMarkerAdapter,
   InspectLaneRunsUseCase,
   LaneRunJournalAdapter,
+  type LaneArchiveUsage,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
   LabelLaneRunParkUseCase,
@@ -1323,6 +1324,8 @@ export interface FleetCliRuntime {
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;
     /** GCPARK1d: the operator-opt-in release of parked worktrees (conductor worktrees release --yes). */
     readonly releaseParkedWorktrees: ReleaseParkedWorktreesUseCase;
+    /** What the lane archives of each lane host hold; absent when `archive.lanes` is not set. */
+    readonly laneArchiveUsage?: () => Promise<readonly LaneArchiveUsage[]>;
     /** GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans). */
     readonly reapOrphanWorktrees: ReapOrphanWorktreesUseCase;
     /** EX-4: the operator-opt-in orphan-session reap (conductor reap --sessions). */
