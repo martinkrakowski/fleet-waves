@@ -29,6 +29,7 @@ cat > "$T/bin/agy" <<FAKE
 #!/bin/sh
 printf '%s\n' "\$@" > "$T/args.log"
 pwd > "$T/cwd.log"
+echo "\$\$" > "$T/agy.pid"
 case "\$(cat "$T/fake-mode" 2>/dev/null)" in
   sleep) sleep 60; exit 0 ;;
   empty) printf '{"conversation_id":"c1","status":"SUCCESS","response":"","duration_seconds":1.0,"num_turns":1,"usage":{"total_tokens":10}}'; exit 0 ;;
@@ -169,6 +170,19 @@ rc() { cat "$T/rc"; }
 # erun VAR=value ... <script args>: run with extra environment. (Assignments before a function call persist in bash's sh mode, so never write VAR=x run.)
 erun() { env "$@" > "$T/o" 2> "$T/e"; echo $? > "$T/rc"; }
 
+# Waits until the lane started last is really up: the lock names the fake agy itself. A lock that is
+# merely there is too early, because agy-run first writes its own pid into it, before its signal traps
+# are set and before the lane exists. A signal sent then ends the dispatcher and leaves the lock.
+wait_lane() {
+  n=0
+  while [ "$n" -lt 300 ]; do
+    lane=$(cat "$T/agy.pid" 2>/dev/null)
+    [ -n "$lane" ] && [ "$(head -n 1 "$LK" 2>/dev/null)" = "$lane" ] && return 0
+    sleep 0.1; n=$((n + 1))
+  done
+  bad 'the lane did not start within the wait limit'
+}
+
 echo '# guards'
 check 'fake agy is first on PATH' '[ "$(command -v agy)" = "$T/bin/agy" ]'
 check 'script under test exists' '[ -f "$SCRIPT" ]'
@@ -289,8 +303,7 @@ echo '# one lane per worktree'
 echo sleep > "$T/fake-mode"
 "$RUNSH" "$SCRIPT" --dir "$WT" --model m > "$T/bg.o" 2> "$T/bg.e" &
 BG=$!; echo "$BG" >> "$T/pids"
-n=0; while [ ! -s "$LK" ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
-sleep 0.3
+wait_lane
 run --status --dir "$WT"
 check '--status reports a running lane (3) with its pid and out path' '[ "$(rc)" = 3 ] && grep -q "running in $WT (pid [0-9]*, since .*model m)" "$T/o" && grep -q "$OUT" "$T/o"'
 run --dir "$WT" --model m
@@ -308,10 +321,10 @@ run --abort --dir "$WT"
 check '--abort with nothing running is 0' '[ "$(rc)" = 0 ]'
 
 echo '# signals'
+rm -f "$LAST" # the aborted run above also ended with 143
 "$RUNSH" "$SCRIPT" --dir "$WT" --model m > "$T/bg.o" 2> "$T/bg.e" &
 BG=$!; echo "$BG" >> "$T/pids"
-n=0; while [ ! -s "$LK" ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
-sleep 0.3
+wait_lane
 cpid=$(head -n1 "$LK")
 kill -TERM "$BG"; wait "$BG" 2>/dev/null; bgrc=$?
 sleep 0.5
@@ -322,8 +335,7 @@ check 'the lock is released after the stop' '[ ! -f "$LK" ]'
 
 "$RUNSH" "$SCRIPT" --detach --dir "$WT" --model m > "$T/bg.o" 2> "$T/bg.e" &
 BG=$!; echo "$BG" >> "$T/pids"
-n=0; while [ ! -s "$LK" ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
-sleep 0.3
+wait_lane
 cpid=$(head -n1 "$LK")
 kill -TERM "$BG"; wait "$BG" 2>/dev/null
 sleep 0.3
@@ -449,8 +461,7 @@ echo locale > "$T/ps-mode"
 echo sleep > "$T/fake-mode"
 env LC_ALL=de_DE.UTF-8 TZ=Europe/Berlin "$RUNSH" "$SCRIPT" --dir "$WT" --model m > "$T/bg.o" 2> "$T/bg.e" &
 BG=$!; echo "$BG" >> "$T/pids"
-n=0; while { [ ! -s "$LK" ] || [ "$(head -n 1 "$LK" 2>/dev/null)" = "$BG" ]; } && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
-sleep 0.2
+wait_lane
 erun LC_ALL=de_DE.UTF-8 TZ=Europe/Berlin "$RUNSH" "$SCRIPT" --status --dir "$WT"
 check 'a locale-dependent ps writes and reads a matching C/UTC start time (3)' '[ "$(rc)" = 3 ] && [ "$(sed -n 2p "$LK")" = "Thu Jan  1 00:00:00 2026" ]'
 erun LC_ALL=de_DE.UTF-8 TZ=Europe/Berlin "$RUNSH" "$SCRIPT" --abort --dir "$WT"
