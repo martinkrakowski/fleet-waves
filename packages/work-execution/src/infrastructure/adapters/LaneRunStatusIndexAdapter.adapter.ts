@@ -376,7 +376,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     try {
       const handle = await fs.open(
         target,
-        fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+        fsConstants.O_RDWR | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
       );
       return { handle, existed: true };
     } catch (error: unknown) {
@@ -386,7 +386,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
       try {
         const handle = await fs.open(
           target,
-          fsConstants.O_WRONLY |
+          fsConstants.O_RDWR |
             fsConstants.O_APPEND |
             fsConstants.O_CREAT |
             fsConstants.O_EXCL |
@@ -410,6 +410,15 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     const parts: Buffer[] = [];
     if (originalSize === 0) {
       parts.push(Buffer.from(STATUS_EVENTS_HEADER, 'utf8'));
+    } else {
+      const lastByte = Buffer.alloc(1);
+      const read = await handle.read(lastByte, 0, 1, originalSize - 1);
+      if (read.bytesRead !== 1) {
+        throw new Error('the status event log end could not be read');
+      }
+      if (lastByte[0] !== 0x0a) {
+        parts.push(Buffer.from('\n', 'utf8'));
+      }
     }
     for (const event of events) {
       parts.push(Buffer.from(`${JSON.stringify(event)}\n`, 'utf8'));

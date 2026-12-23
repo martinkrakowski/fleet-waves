@@ -205,6 +205,31 @@ describe('LaneRunStatusIndexAdapter', () => {
     expect(await readEvents()).toHaveLength(3);
   });
 
+  it('separates a new event from an existing log line without a trailing newline', async () => {
+    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
+    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    const existing = await fs.readFile(eventsPath(), 'utf8');
+    await fs.writeFile(eventsPath(), existing.replace(/\n$/, ''), { mode: 0o600 });
+
+    const appended = await adapter.appendEvents([stateChanged(RUN_A, 1)]);
+    expect(appended).toEqual({
+      outcome: 'appended',
+      applied: 1,
+      ignored: 0,
+      indexRevision: 2,
+      updatedAtMs: NOW,
+    });
+    const lines = await readEvents();
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toBe('{"version":1}');
+    expect(JSON.parse(lines[1] as string)).toMatchObject({ runId: RUN_A, kind: 'run-created' });
+    expect(JSON.parse(lines[2] as string)).toMatchObject({
+      runId: RUN_A,
+      kind: 'state-changed',
+      revision: 2,
+    });
+  });
+
   it('raises an event\'s revision above the run\'s current revision', async () => {
     const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
     expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
