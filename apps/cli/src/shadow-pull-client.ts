@@ -194,7 +194,9 @@ function completedStatus(value: unknown): ShadowPullStatusResult {
   }
   // Any other answer counts only when it is complete and names no session: otherwise it does not show that nothing was launched.
   const complete = hasExactly(payload, ['ok', 'result']) && payload.ok === true && hasExactly(result, ['outcome', 'reason', 'sessionId']);
-  if (!complete || result.sessionId !== null) return { ok: false, reason: 'malformed-response' };
+  if (!complete || result.sessionId !== null || (result.reason !== null && typeof result.reason !== 'string')) {
+    return { ok: false, reason: 'malformed-response' };
+  }
   switch (result.outcome) {
     case 'refused':
       return { ok: true, state: 'refused', outcome: 'refused', reason: reasonCode(result.reason) };

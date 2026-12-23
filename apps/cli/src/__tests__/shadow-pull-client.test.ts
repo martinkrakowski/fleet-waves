@@ -223,6 +223,7 @@ describe('ShadowPullClient', () => {
         ...['refused', 'blocked', 'runner-unavailable', 'unknown'].map((outcome) => ({ ok: true, result: { ...refused, outcome, sessionId: 'ses_1' } })),
         { ok: true, result: { ...refused, sessionId: undefined } },
         { ok: true, result: { ...refused, reason: undefined } },
+        { ok: true, result: { ...refused, reason: 7 } },
         { ok: true, result: { ...refused, more: 1 } },
         { ok: true, result: refused, more: 1 },
         { ok: false, code: 'timeout', result: refused },
