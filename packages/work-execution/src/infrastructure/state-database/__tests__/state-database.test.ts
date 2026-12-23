@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -243,15 +244,32 @@ describe('state database transactions', () => {
         firstError = error;
       }
     };
-    const afterwards: ((statements: StateStatements) => unknown)[] = [
-      (statements) => statements.run('INSERT INTO dup VALUES (2)'),
-      () => 'returned as if nothing had happened',
-      () => {
-        throw new Error('a later error of the work');
-      },
-      () => Promise.resolve('too late'),
+    const later = new Error('a later error of the work');
+    const elsewhere = new StateDatabaseRefusedError('busy', join(dir, 'elsewhere.db'));
+    const afterwards: [(statements: StateStatements) => unknown, unknown][] = [
+      [(statements) => statements.run('INSERT INTO dup VALUES (2)'), undefined],
+      [() => 'returned as if nothing had happened', undefined],
+      [
+        () => {
+          throw later;
+        },
+        later,
+      ],
+      [
+        () => {
+          throw elsewhere;
+        },
+        elsewhere,
+      ],
+      [
+        () => {
+          throw firstError;
+        },
+        undefined,
+      ],
+      [() => Promise.resolve('too late'), expect.any(TypeError)],
     ];
-    for (const next of afterwards) {
+    for (const [next, laterError] of afterwards) {
       const refusal = expectRefused(
         () =>
           db.write((statements) => {
@@ -263,6 +281,8 @@ describe('state database transactions', () => {
       );
       expect(firstError).toBeInstanceOf(Error);
       expect(refusal.cause).toBe(firstError);
+      if (laterError instanceof Error) expect(refusal.laterError).toBe(laterError);
+      else expect(refusal.laterError).toEqual(laterError);
       expect(rowsOf(db, 'SELECT a FROM dup')).toEqual([{ a: 1 }]);
     }
 
@@ -547,6 +567,16 @@ db.write((statements) => {
     });
     db.write((statements) => statements.run('INSERT INTO parent VALUES (1)'));
 
+    const exec = connection.exec.bind(connection);
+    let commitError: unknown;
+    connection.exec = (sql: string): void => {
+      try {
+        exec(sql);
+      } catch (error) {
+        if (sql === 'COMMIT') commitError = error;
+        throw error;
+      }
+    };
     let caught: unknown;
     try {
       db.write((statements) => {
@@ -556,14 +586,13 @@ db.write((statements) => {
     } catch (error) {
       caught = error;
     }
-    expect(caught).toBeInstanceOf(Error);
-    expect(caught).not.toBe('this result must never come back');
+    expect(commitError).toBeInstanceOf(Error);
+    expect(caught).toBe(commitError);
     expect(rowsOf(db, 'SELECT id FROM child')).toEqual([]);
 
     expect(db.write((statements) => statements.run('INSERT INTO child VALUES (11, 1)')).changes).toBe(1);
     expect(rowsOf(db, 'SELECT id FROM child')).toEqual([{ id: 11 }]);
 
-    const exec = connection.exec.bind(connection);
     connection.exec = (sql: string): void => {
       if (sql === 'ROLLBACK') throw new Error('the rollback failed');
       exec(sql);
@@ -583,5 +612,44 @@ db.write((statements) => {
     const reopened = openDb(filePath);
     expect(rowsOf(reopened, 'SELECT id FROM child')).toEqual([{ id: 11 }]);
     reopened.close();
+  });
+
+  it('refuses a commit that finds the file busy, keeps nothing of it and accepts the next write', () => {
+    const dir = makeDir();
+    const filePath = makeFile(dir);
+    const connection = openStateConnection({ filePath, create: false, busyTimeoutMs: 50 });
+    const db = stateDatabaseOver(connection, filePath);
+    db.write((statements) => {
+      statements.run('CREATE TABLE items (id INTEGER PRIMARY KEY)');
+      statements.run('INSERT INTO items VALUES (1)');
+    });
+
+    // Without the write-ahead log a reader blocks the commit itself, not the start of the write.
+    expect(connection.prepare('PRAGMA journal_mode = DELETE').get()).toEqual({ journal_mode: 'delete' });
+    const reader = new DatabaseSync(filePath);
+    let finished = false;
+    try {
+      reader.exec('BEGIN');
+      expect(reader.prepare('SELECT id FROM items').all()).toEqual([{ id: 1 }]);
+      const refusal = expectRefused(
+        () =>
+          db.write((statements) => {
+            statements.run('INSERT INTO items VALUES (2)');
+            finished = true;
+            return 'this result must never come back';
+          }),
+        'busy',
+        filePath,
+      );
+      expect(refusal.laterError).toBeUndefined();
+    } finally {
+      reader.close();
+    }
+    expect(finished).toBe(true);
+    expect(connection.isTransaction).toBe(false);
+    expect(rowsOf(db, 'SELECT id FROM items')).toEqual([{ id: 1 }]);
+    db.write((statements) => statements.run('INSERT INTO items VALUES (3)'));
+    expect(rowsOf(db, 'SELECT id FROM items ORDER BY id')).toEqual([{ id: 1 }, { id: 3 }]);
+    db.close();
   });
 });
