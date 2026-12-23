@@ -539,6 +539,12 @@ export function classifyFinishReason(finish: unknown): SessionFinishReason | nul
   return 'other';
 }
 
+/** The token total and wall time printed by agy-run when an agy lane started. */
+export interface AgyRunUsageRecord {
+  readonly tokensTotal: number | null;
+  readonly wallSeconds: number | null;
+}
+
 /**
  * Usage measurement for one attempt's opencode session (S3). `costUsd` is
  * what opencode recorded: a free seat records 0 and an unreadable value is
@@ -546,7 +552,7 @@ export function classifyFinishReason(finish: unknown): SessionFinishReason | nul
  * is `null` and `reason` names why.
  */
 export interface AttemptUsageRecord {
-  readonly source: 'opencode-db' | 'opencode-api' | 'unavailable';
+  readonly source: 'opencode-db' | 'opencode-api' | 'agy-run' | 'unavailable';
   readonly readAtIso: string;
   readonly sessionId: string | null;
   readonly steps: number | null;
@@ -559,6 +565,8 @@ export interface AttemptUsageRecord {
   readonly runnerMinutes?: number | null;
   readonly tokensInput: number | null;
   readonly tokensOutput: number | null;
+  /** The agy-run token total; never a copy of `tokensOutput`. */
+  readonly tokensTotal?: number | null;
   readonly tokensReasoning: number | null;
   readonly tokensCacheRead: number | null;
   readonly tokensCacheWrite: number | null;
@@ -699,6 +707,11 @@ export interface AttemptRecord {
    * 'unavailable'`.
    */
   readonly usage?: AttemptUsageRecord | null;
+  /**
+   * The agy-run token total and wall time printed when the lane started, kept
+   * so a later usage read does not need the runner. Absent means not recorded.
+   */
+  readonly agyRunUsage?: AgyRunUsageRecord | null;
   /**
    * Why the attempt stopped (S1). Absent on records written before the
    * field existed; `stopReasonOf` reads that as `unknown`.

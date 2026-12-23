@@ -112,4 +112,55 @@ describe("To-do source wiring", () => {
       expect(source).not.toMatch(/from\s+["']@fleet\/(?!ui)/);
     }
   });
+
+  it("reuses the shared owner-item button behind its gate", () => {
+    expect(view).toContain(
+      'import { ResolveOwnerItemButton } from "../lanes/components/resolve-owner-item-button"',
+    );
+    expect(view).toContain(
+      'import { canResolveOwnerItem, resolveOwnerItemViaProxy } from "../../lib/api/board-actions"',
+    );
+    expect(view).toContain("canResolveOwnerItem(entry) ?");
+    expect(view).toContain("item={entry}");
+    expect(view).toContain("onCompleted={() => router.refresh()}");
+    expect(view).toContain('import { useRouter } from "next/navigation"');
+    expect(view).toContain("const router = useRouter()");
+  });
+
+  it("keeps the success notice above the list, where a refresh cannot remove it", () => {
+    const start = view.indexOf("export function TodoView(");
+    const end = view.indexOf("function TodoContent(");
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const outer = view.slice(start, end);
+    const inner = view.slice(end);
+    expect(outer).toContain("useState<TodoResolvedNotice | null>(null)");
+    expect(outer).toContain('<Banner tone="ok"');
+    expect(outer).toContain("{todoResolvedText(notice)}");
+    expect(outer).toContain("<TodoContent data={data} onResolved={setNotice} />");
+    // The outer view has one return, so every data state keeps the notice.
+    expect(outer.match(/\breturn\b/g)).toHaveLength(1);
+    expect(inner).not.toContain("<Banner");
+    expect(inner).toContain(
+      "<TodoListed list={data.list} onResolved={onResolved} />",
+    );
+  });
+
+  it("sets the notice only on a successful write, with its action and outcome", () => {
+    expect(view).toMatch(
+      /const result = await resolveOwnerItemViaProxy\(id, action\);\s+if \(result\.ok\) \{\s+onResolved\(\{[^}]*action: action\.action,\s+outcome: result\.outcome,\s+\}\);\s+\}\s+return result;/,
+    );
+    expect(view.match(/onResolved\(/g)).toHaveLength(1);
+  });
+
+  it("states the only writes on the page header", () => {
+    expect(view).toMatch(
+      /The only writes here are Mark done and Withdraw on secret, backup and other items, each confirmed first/,
+    );
+  });
+
+  it("keeps the proxy write out of the view", () => {
+    expect(view).not.toMatch(/from\s+["'][^"']*write-proxy/);
+    expect(view).not.toMatch(/from\s+["'][^"']*api-client/);
+  });
 });

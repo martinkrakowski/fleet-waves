@@ -372,6 +372,28 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect(snap.haltMarker).toEqual({ state: 'clear' });
   });
 
+  it('forwards the strandedWorkOrders reader answer under its own key with the remaining budget', async () => {
+    const seen: number[] = [];
+    const answer = [{ workOrderId: 'wo-1', code: 'never-started', sinceIso: '2026-12-02T10:00:00.000Z' }];
+    const { adapter } = build({
+      readers: {
+        strandedWorkOrders: async (ms) => {
+          seen.push(ms);
+          return answer;
+        },
+      },
+    });
+    const snap = await read(adapter, 4000);
+    expect(snap.strandedWorkOrders).toEqual(answer);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBeGreaterThan(0);
+    expect(seen[0]).toBeLessThanOrEqual(4000);
+  });
+
+  it('is unavailable without a stranded work order reader', async () => {
+    expect((await read(build().adapter)).strandedWorkOrders).toEqual(UNAVAILABLE);
+  });
+
   it('forwards the premergePendingRuns and parkedRuns reader answers under their own keys', async () => {
     const pendingAnswer = [{ sinceIso: '2026-12-02T11:00:00.000Z' }];
     const parkedAnswer = [{ parkedSinceIso: '2026-12-02T10:00:00.000Z' }, { parkedSinceIso: '2026-12-02T10:30:00.000Z' }];
@@ -578,7 +600,7 @@ describe('InvariantSnapshotAdapter refusals', () => {
       const snap = await read(adapter, deadline);
       for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
       expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
-      expect(Object.keys(snap)).toHaveLength(19);
+      expect(Object.keys(snap)).toHaveLength(20);
       expect(executor.calls).toHaveLength(0);
     }
   });

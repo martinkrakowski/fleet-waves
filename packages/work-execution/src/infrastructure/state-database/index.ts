@@ -2,3 +2,4 @@
 
 export * from "./node-sqlite.js";
 export * from "./open-state-connection.js";
+export * from "./state-database.js";
