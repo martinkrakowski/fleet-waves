@@ -805,7 +805,7 @@ export const REVIEW_REPLY_CONTRACT: string =
   '- Place this single ```json block at the very end of the reply, with no text after the closing fence and no other ```json block.\n' +
   '- Close it with three backticks on their own line.\n' +
   '- Use "findings":[] when there are no findings (at most 100).\n' +
-  '- A "FAIL" verdict must list at least one finding of severity "blocker" or "major" that gives the reason; findings written only in prose do not count.\n' +
+  '- A "FAIL" verdict must list at least one finding of severity "blocker" or "major": write the reason for the failure as such a finding, on the file it concerns, with "line": null when no single line fits. Findings written only in prose do not count.\n' +
   '- Include exact keys only: "verdict" and "findings", and "severity", "file", "line", "summary" on each finding.\n' +
   '- "file" must be a safe repo-relative path (no leading "/", "-", "~", or "..").\n' +
   '- "line" must be a positive integer or null.\n' +

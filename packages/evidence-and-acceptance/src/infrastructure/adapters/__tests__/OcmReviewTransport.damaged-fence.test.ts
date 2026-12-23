@@ -105,6 +105,8 @@ describe('REVIEW_REPLY_CONTRACT', () => {
     expect(ruleAt).toBeGreaterThanOrEqual(0);
     const rule = lines[ruleAt] ?? '';
     expect(rule).toContain('"FAIL"');
+    // The reason goes on the file it concerns, with a null line when no single line fits.
+    expect(rule).toContain('on the file it concerns, with "line": null when no single line fits.');
     // A reason written only in prose is not a finding the reader can act on.
     expect(rule).toContain('written only in prose do not count.');
     // The rule reads right after the rule that allows an empty findings list.
