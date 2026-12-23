@@ -779,8 +779,12 @@ function isCompleteUnifiedDiff(diff: string): boolean {
   };
   for (let index = 1; index < lines.length; index += 1) {
     const line = lines[index] ?? '';
-    const accepted =
-      state.hunk === null ? consumeDiffStructureLine(line, state) : consumeDiffHunkBodyLine(line, state);
+    const outside = state.hunk === null;
+    const trailingName = index === lines.length - 1 && (line.startsWith('--- ') || line.startsWith('+++ '));
+    if (outside && trailingName) {
+      return false;
+    }
+    const accepted = outside ? consumeDiffStructureLine(line, state) : consumeDiffHunkBodyLine(line, state);
     if (!accepted) {
       return false;
     }

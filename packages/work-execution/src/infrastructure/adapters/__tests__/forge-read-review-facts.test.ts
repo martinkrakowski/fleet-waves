@@ -484,6 +484,7 @@ describe('ForgeReadAdapter review facts and diff', () => {
       ['no line break at the end', DIFF_HEAD + '@@ -1 +1 @@\n-a\n+b'],
       ['ends before its hunk', DIFF_HEAD],
       ['ends after the old name', 'diff --git a/f b/f\n--- a/f\n'],
+      ['ends after a stray new name', 'diff --git a/f b/f\n+++ b/f\n'],
       ['hunk without file names', 'diff --git a/f b/f\n@@ -1 +1 @@\n-a\n+b\n'],
       ['text before the first file', 'x\n' + DIFF_HEAD + '@@ -1 +1 @@\n-a\n+b\n'],
       ['an empty answer', ''],
