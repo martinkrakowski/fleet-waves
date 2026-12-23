@@ -70,6 +70,20 @@ const CLOSED_BY_TEXT: Record<OwnerTodoClosedBy, string> = {
   answer: "clears when the question is answered",
 };
 
+export interface TodoResolvedNotice {
+  readonly subject: string;
+  readonly action: "done" | "withdraw";
+  readonly outcome: "resolved" | "unchanged";
+}
+
+/** The page notice after one successful owner-item write. */
+export function todoResolvedText(notice: TodoResolvedNotice): string {
+  if (notice.outcome === "unchanged") {
+    return "Already resolved, nothing was changed: " + notice.subject;
+  }
+  return (notice.action === "withdraw" ? "Withdrawn: " : "Recorded as done: ") + notice.subject;
+}
+
 export function todoClosedByText(closedBy: OwnerTodoClosedBy): string {
   return CLOSED_BY_TEXT[closedBy];
 }
