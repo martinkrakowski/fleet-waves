@@ -39,6 +39,8 @@ function isSecretShaped(text: string): boolean {
   return SECRET_SHAPED_SUBJECT_PATTERN.test(text);
 }
 
+export { isSecretShaped as isReaperSubjectSecretShaped };
+
 /** The stored finding record's schema version (D6, D-R8): the first version, 1. */
 export const REAPER_FINDING_SCHEMA_VERSION = 1;
 
