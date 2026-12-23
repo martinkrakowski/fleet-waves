@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
 import { RESERVED_SCOPE_RULE, reservedScopeSections } from '../../../domain/review-reserved-scope.js';
+import { INPUT_BOUNDARY_RULE } from '../../../domain/untrusted-input.js';
 import { AGY_REVIEW_ARGV_TEMPLATE, MAX_CLI_PROMPT_BYTES } from '../CliReviewTransport.adapter.js';
 import { MAX_OCM_EMBEDDED_DIFF_BYTES, MAX_OCM_PROMPT_BYTES } from '../OcmReviewTransport.adapter.js';
 import {
@@ -69,11 +70,41 @@ describe.each(TRANSPORTS)('the %s transport', (transport) => {
     expect(result.findings).toMatchObject([{ severity: 'nit', summary: '[reserved] the command registration -> UNIT-2' }]);
   });
 
+  it('tells code review and pre-merge the rule and fences the line as data', async () => {
+    const boundary = 'Input-boundary: yes live, the reservedScope object read by the adapter';
+    for (const kind of ['code-review', 'pre-merge'] as const) {
+      const withParts = { ...SCOPE, inputBoundary: boundary };
+      const withPartsPrompt = (await review(transport, makeConformanceRequest({ kind, reservedScope: withParts }))).prompt;
+      expect(withPartsPrompt).toContain(INPUT_BOUNDARY_RULE);
+      expect(withPartsPrompt).toContain('label="input boundary"');
+      expect(withPartsPrompt).toContain(boundary);
+      expect(withPartsPrompt).toContain('Reserved for other units');
+      const lineOnly = { reservedParts: [], ownedPaths: [], inputBoundary: boundary };
+      const lineOnlyPrompt = (await review(transport, makeConformanceRequest({ kind, reservedScope: lineOnly }))).prompt;
+      expect(lineOnlyPrompt).toContain(INPUT_BOUNDARY_RULE);
+      expect(lineOnlyPrompt).toContain('label="input boundary"');
+      expect(lineOnlyPrompt).toContain(boundary);
+      expect(lineOnlyPrompt).not.toContain('Reserved for other units');
+      const ruleAt = lineOnlyPrompt.indexOf(INPUT_BOUNDARY_RULE);
+      const lineAt = lineOnlyPrompt.indexOf('label="input boundary"');
+      expect(ruleAt).toBeGreaterThanOrEqual(0);
+      expect(ruleAt).toBeLessThan(lineAt);
+    }
+  });
+
   it('leaves the prompt byte for byte as it was when the brief reserves nothing', async () => {
     const without = await review(transport, makeConformanceRequest());
     const empty = await review(transport, makeConformanceRequest({ reservedScope: { reservedParts: [], ownedPaths: ['src/a.ts'] } }));
     expect(empty.prompt).toBe(without.prompt);
     expect(without.prompt).not.toContain('Reserved for other units');
+  });
+
+  it('adds no boundary section to a brief check', async () => {
+    const scope = { ...SCOPE, inputBoundary: 'Input-boundary: no, argv' };
+    const { prompt } = await review(transport, makeConformanceRequest({ kind: 'brief-check', briefText: 'Do it.', reservedScope: scope }));
+    // The brief check reads the rule for the brief itself; the boundary line never arrives as a scope section.
+    expect(prompt).not.toContain('label="input boundary"');
+    expect(prompt).not.toContain('Reserved for other units');
   });
 
   it('adds nothing to a brief-check, which carries the whole brief', async () => {
