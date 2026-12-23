@@ -1665,14 +1665,15 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
    * started: there is nothing to stop. A non-terminal record is the started
    * attempt and gets this start's agy-run numbers, when there are any; a
    * terminal one is reported as unknown, never as started, and is not written.
-   * The numbers never cost the start: a conflict while adding them leaves the
-   * other writer's record as it is.
+   * The numbers never cost the start: a conflict while adding them is retried
+   * once on the fresh record, and a second one leaves that record as it is.
    */
   private async saveUsageOnRecordedSession(
     record: AttemptRecord,
     sessionId: string,
     usage: AttemptRecord['agyRunUsage'],
     nowIso: string,
+    retryOnConflict = true,
   ): Promise<RunningSaveOutcome> {
     if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
       return {
@@ -1699,8 +1700,11 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         throw error;
       }
       const latest = await this.deps!.attemptRepo.findAttemptById(record.id);
-      const current = latest?.sessionId === sessionId ? latest : record;
-      return this.saveUsageOnRecordedSession(current, sessionId, undefined, nowIso);
+      if (latest?.sessionId !== sessionId) {
+        return { kind: 'saved', stored: record };
+      }
+      const usageToRetry = retryOnConflict ? usage : undefined;
+      return this.saveUsageOnRecordedSession(latest, sessionId, usageToRetry, nowIso, false);
     }
   }
 

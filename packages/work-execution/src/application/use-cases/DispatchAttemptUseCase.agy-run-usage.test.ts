@@ -288,6 +288,26 @@ describe('DispatchAttemptUseCase agy-run usage', () => {
     }
   });
 
+  it('a conflict while the numbers are added is retried once and never costs the start', async () => {
+    const adopted: StoreChange = (stored) => ({ ...stored, state: 'running', sessionId: 'session-1', revision: 7 });
+    const updated: StoreChange = (stored) => ({ ...stored, revision: (stored.revision ?? 0) + 1 });
+
+    const retried = await dispatch({ start: () => started(USAGE), conflicts: [adopted, updated] });
+    expect(retried.result).toMatchObject({ outcome: 'started', attempt: { agyRunUsage: USAGE } });
+    expect(retried.saved.map((attempt) => attempt.state)).toEqual(['dispatching', 'running']);
+    expect(retried.saved.at(-1)).toMatchObject({ sessionId: 'session-1', revision: 9, agyRunUsage: USAGE });
+
+    // A second conflict ends the attempt to add them: the other writer's record is reported as it is.
+    const givenUp = await dispatch({ start: () => started(USAGE), conflicts: [adopted, updated, updated] });
+    expect(givenUp.result).toMatchObject({ outcome: 'started', attempt: { revision: 9 } });
+    expect(givenUp.saved.map((attempt) => attempt.state)).toEqual(['dispatching']);
+
+    // A record that moved to another session never gets these numbers.
+    const moved: StoreChange = (stored) => ({ ...stored, sessionId: 'session-2', revision: 8 });
+    const foreign = await dispatch({ start: () => started(USAGE), conflicts: [adopted, moved] });
+    expect(foreign.saved.filter(carriesUsage)).toEqual([]);
+  });
+
   it('a finished record that holds this session is not saved again for the numbers', async () => {
     const adopted: StoreChange = (stored) => ({ ...stored, state: 'running', sessionId: 'session-1' });
     const ended: StoreChange = (stored) => ({ ...stored, state: 'ended', sessionId: 'session-1' });
