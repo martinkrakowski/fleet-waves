@@ -129,6 +129,36 @@ describe('ListWorkOrdersUseCase', () => {
     expect(whole.truncated).toBe(false);
   });
 
+  it('orders ids by code unit, not by locale', async () => {
+    const records = [makeWorkOrder({ id: 'wo-a' }), makeWorkOrder({ id: 'wo-B' })];
+    const { useCase } = makeUseCase({ answer: records });
+
+    const listed = expectListed(await useCase.listWorkOrders({}));
+    expect(listed.workOrders.map((view) => view.id)).toEqual(['wo-B', 'wo-a']);
+  });
+
+  it.each([
+    [{}, ['wo-1', 'wo-2', 'wo-3'], 3],
+    [{ limit: 1 }, ['wo-1'], 3],
+    [{ projectId: 'proj-a' }, ['wo-1', 'wo-2'], 2],
+    [{ state: 'approved' }, ['wo-1', 'wo-3'], 2],
+    [{ projectId: 'proj-a', limit: 1 }, ['wo-1'], 2],
+    [{ state: 'approved', limit: 1 }, ['wo-1'], 2],
+    [{ projectId: 'proj-a', state: 'merged' }, ['wo-2'], 1],
+    [{ projectId: 'proj-a', state: 'approved', limit: '5' }, ['wo-1'], 1],
+  ])('execute lists with the filters %j', async (input, ids, total) => {
+    const records = [
+      makeWorkOrder({ id: 'wo-1', projectId: 'proj-a', state: 'approved' }),
+      makeWorkOrder({ id: 'wo-2', projectId: 'proj-a', state: 'merged' }),
+      makeWorkOrder({ id: 'wo-3', projectId: 'proj-b', state: 'approved' }),
+    ];
+    const { useCase } = makeUseCase({ answer: records });
+
+    const listed = expectListed(await useCase.execute(input));
+    expect(listed.workOrders.map((view) => view.id)).toEqual(ids);
+    expect(listed.total).toBe(total);
+  });
+
   it('returns exactly the nine listed fields', async () => {
     const record = makeWorkOrder({
       repository: 'acme/secret-repo',
@@ -230,6 +260,9 @@ describe('ListWorkOrdersUseCase', () => {
 
   it('reports unknown rather than empty', async () => {
     const minimal = makeWorkOrder();
+    const badId = makeWorkOrder({ id: '' });
+    const longId = makeWorkOrder({ id: 'w'.repeat(257) });
+    const badCreated = makeWorkOrder({ createdAtIso: 'yesterday' });
     const malformedState = makeWorkOrder({ state: 'vapour' as WorkOrderRecord['state'] });
     const badRevision = makeWorkOrder({ revision: -1 });
     const badTime = makeWorkOrder({ updatedAtIso: '2026-10-32T08:00:00.000Z' });
@@ -243,7 +276,7 @@ describe('ListWorkOrdersUseCase', () => {
     const overCap = makeUseCase({ answer: new Array(10001).fill(minimal) });
     expectUnknown(await overCap.useCase.listWorkOrders({}));
 
-    for (const bad of [malformedState, badRevision, badTime]) {
+    for (const bad of [badId, longId, badCreated, malformedState, badRevision, badTime]) {
       const store = makeUseCase({ answer: [makeWorkOrder(), bad] });
       expectUnknown(await store.useCase.listWorkOrders({}));
     }

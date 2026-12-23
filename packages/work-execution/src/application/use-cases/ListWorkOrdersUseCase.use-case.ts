@@ -41,7 +41,7 @@ const WORK_ORDER_STATE_VALUES: readonly string[] = WORK_ORDER_STATES;
 /** The validated request both entry points converge on. */
 interface ValidatedRequest {
   readonly projectId?: string;
-  readonly state?: string;
+  readonly state?: WorkOrderStateValue;
   readonly limit: number;
 }
 
@@ -64,6 +64,32 @@ function normaliseLimit(value: unknown): number | ListWorkOrdersRejectionReason 
   return limit;
 }
 
+/** The request as a trusted plain record carrying only known keys, else null. */
+function snapshotRequest(value: unknown, isProxy: IsProxy): Record<string, unknown> | null {
+  const snapshot = snapshotPlainData(value, isProxy);
+  if (!snapshot.ok) {
+    return null;
+  }
+  const copy = snapshot.value;
+  if (typeof copy !== 'object' || copy === null || Array.isArray(copy)) {
+    return null;
+  }
+  // The snapshot output is trusted (plain, frozen, string keys only), so an
+  // own-key scan over it costs O(K) for K own keys, once per request.
+  if (!Object.keys(copy).every((key) => REQUEST_KEYS.includes(key))) {
+    return null;
+  }
+  return copy as Record<string, unknown>;
+}
+
+function isProjectFilter(value: unknown): value is string | undefined {
+  return value === undefined || (typeof value === 'string' && PLAN_PROJECT_ID_PATTERN.test(value));
+}
+
+function isStateFilter(value: unknown): value is WorkOrderStateValue | undefined {
+  return value === undefined || (typeof value === 'string' && WORK_ORDER_STATE_VALUES.includes(value));
+}
+
 /**
  * Validate a raw request through `snapshotPlainData` first, so no getter or
  * Proxy trap ever runs; an unknown own key is refused before any value is read.
@@ -71,39 +97,30 @@ function normaliseLimit(value: unknown): number | ListWorkOrdersRejectionReason 
  * the snapshot's key limit), then O(1) per validated field.
  */
 function validateRequest(value: unknown, isProxy: IsProxy): ValidatedRequest | ListWorkOrdersRejectionReason {
-  const snapshot = snapshotPlainData(value, isProxy);
-  if (!snapshot.ok) {
+  const record = snapshotRequest(value, isProxy);
+  if (record === null) {
     return 'invalid-request';
   }
-  const copy = snapshot.value;
-  if (typeof copy !== 'object' || copy === null || Array.isArray(copy)) {
-    return 'invalid-request';
+  const { projectId, state } = record;
+  if (!isProjectFilter(projectId)) {
+    return 'invalid-project';
   }
-  // The snapshot output is trusted (plain, frozen, string keys only), so an
-  // own-key scan over it costs O(K) for K own keys, once per request.
-  for (const key of Object.keys(copy)) {
-    if (!REQUEST_KEYS.includes(key)) {
-      return 'invalid-request';
-    }
-  }
-  const record = copy as Record<string, unknown>;
-  const projectId = record.projectId === undefined ? undefined : record.projectId;
-  if (projectId !== undefined) {
-    if (typeof projectId !== 'string' || !PLAN_PROJECT_ID_PATTERN.test(projectId)) {
-      return 'invalid-project';
-    }
-  }
-  const state = record.state === undefined ? undefined : record.state;
-  if (state !== undefined) {
-    if (typeof state !== 'string' || !WORK_ORDER_STATE_VALUES.includes(state)) {
-      return 'invalid-state';
-    }
+  if (!isStateFilter(state)) {
+    return 'invalid-state';
   }
   const limit = normaliseLimit(record.limit);
   if (typeof limit !== 'number') {
     return limit;
   }
   return { projectId, state, limit };
+}
+
+/** Code unit order, the same on every host whatever its locale. */
+function compareText(left: string, right: string): number {
+  if (left === right) {
+    return 0;
+  }
+  return left < right ? -1 : 1;
 }
 
 /** A non-empty string of at most 256 characters. */
@@ -186,11 +203,7 @@ export class ListWorkOrdersUseCase implements ListWorkOrdersPort {
     if (typeof validated !== 'object') {
       return { outcome: 'rejected', reason: validated };
     }
-    return this.listWorkOrders({
-      projectId: validated.projectId,
-      state: validated.state as ListWorkOrdersRequest['state'],
-      limit: validated.limit,
-    });
+    return this.list(validated);
   }
 
   async listWorkOrders(request: ListWorkOrdersRequest): Promise<ListWorkOrdersResult> {
@@ -201,7 +214,13 @@ export class ListWorkOrdersUseCase implements ListWorkOrdersPort {
     if (typeof validated !== 'object') {
       return { outcome: 'rejected', reason: validated };
     }
-    const { projectId, state, limit } = validated;
+    return this.list(validated);
+  }
+
+  private async list({ projectId, state, limit }: ValidatedRequest): Promise<ListWorkOrdersResult> {
+    if (!this.deps) {
+      throw new Error('Not implemented: ListWorkOrdersUseCase');
+    }
     // A throwing repository, a Proxy answer or a throwing detector is unknown.
     let answer: unknown;
     try {
@@ -238,7 +257,7 @@ export class ListWorkOrdersUseCase implements ListWorkOrdersPort {
     // most the record cap.
     views.sort(
       (left, right) =>
-        right.updatedAtIso.localeCompare(left.updatedAtIso) || left.id.localeCompare(right.id),
+        compareText(right.updatedAtIso, left.updatedAtIso) || compareText(left.id, right.id),
     );
     const total = views.length;
     return {
