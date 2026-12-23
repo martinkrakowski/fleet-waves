@@ -34,12 +34,12 @@ const INVALID: BriefScopeResult = Object.freeze({ ok: false, reason: 'invalid-in
 const ALLOWED_EMPTY: BriefScopeResult = Object.freeze({ ok: false, reason: 'allowed-empty' });
 const INSIDE: BriefScopeResult = Object.freeze({ ok: true });
 
-/** A relative path with no backslash, no control character and no `.` or `..` segment. */
+/** A relative path with no drive letter, no backslash, no control character and no `.` or `..` segment. */
 function isTreePath(value: unknown): value is string {
   if (typeof value !== 'string' || value.length === 0 || value.startsWith('/')) {
     return false;
   }
-  if (value.includes('\\') || /\p{Cc}/u.test(value)) {
+  if (/^[A-Za-z]:/.test(value) || value.includes('\\') || /\p{Cc}/u.test(value)) {
     return false;
   }
   return value.split('/').every((segment) => segment !== '.' && segment !== '..');

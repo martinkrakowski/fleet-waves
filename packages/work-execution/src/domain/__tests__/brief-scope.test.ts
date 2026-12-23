@@ -89,6 +89,8 @@ describe('checkBriefScope', () => {
     const badPaths = [
       '',
       '/etc/x',
+      'C:/x',
+      'c:x',
       'src\\x.ts',
       'src/\u0000x',
       'src/x\n',
