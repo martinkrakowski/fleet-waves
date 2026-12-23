@@ -309,6 +309,8 @@ export interface SeatSection {
   readonly reviewApiModel?: string;
   /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
   readonly contextTokens?: number;
+  /** The number of model requests the seat may serve in one UTC day; absent means no budget. */
+  readonly dailyRequestBudget?: number;
 }
 
 /**
@@ -1404,6 +1406,8 @@ export interface SeatModel {
   readonly reviewApiModel?: string;
   /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
   readonly contextTokens?: number;
+  /** The number of model requests the seat may serve in one UTC day; absent means no budget. */
+  readonly dailyRequestBudget?: number;
 }
 
 /**
