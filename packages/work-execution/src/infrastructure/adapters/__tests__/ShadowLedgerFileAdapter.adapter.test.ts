@@ -252,6 +252,27 @@ describe('ShadowLedgerFileAdapter', () => {
     await expect(fs.stat(ledgerPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('an append refuses a ledger removed after it was read and starts no new one', async () => {
+    const adapter = new ShadowLedgerFileAdapter({ stateDir });
+    await adapter.appendPending(pendingInput());
+    const open = fs.open.bind(fs);
+    let removed = false;
+    const spy = vi.spyOn(fs, 'open').mockImplementation(async (target, flags, mode) => {
+      if (target === ledgerPath && typeof flags === 'number' && (flags & fs.constants.O_WRONLY) !== 0) {
+        await fs.rm(ledgerPath);
+        removed = true;
+      }
+      return open(target, flags, mode);
+    });
+    try {
+      expect(await adapter.appendPending(pendingInput('attempt-2'))).toEqual({ ok: false, reason: 'ledger-unreadable' });
+      expect(removed).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+    await expect(fs.stat(ledgerPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('returns lock-timeout when ledger lock cannot be acquired', async () => {
     const adapter = new ShadowLedgerFileAdapter({ stateDir, lockTimeoutMs: 1 });
     await fs.mkdir(path.dirname(ledgerPath), { recursive: true });

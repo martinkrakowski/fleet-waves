@@ -448,10 +448,12 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
       const built = build(loaded.value);
       if (!built.ok) return built;
       try {
-        const stat = await this.writeLine(built.value);
+        const stat = await this.writeLine(built.value, loaded.value.length > 0);
         this.cache = { ...fileIdentity(stat), entries: [...loaded.value, built.value] };
-      } catch {
+      } catch (error: unknown) {
         this.cache = null;
+        // Only a ledger that held entries is opened without creating it: it was removed since it was read.
+        if ((error as { code?: unknown } | null)?.code === 'ENOENT' && loaded.value.length > 0) return refused('ledger-unreadable');
         return { ok: false as const, reason: 'write-failed' as const };
       }
       return built;
@@ -503,35 +505,25 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
       return refused('ledger-unreadable');
     }
     if (bounded.status !== 'ok') return refused('ledger-unreadable');
-    const text = bounded.bytes.toString('utf8');
-    if (text === '') return { ok: true, value: [] };
-    const lines = text.split('\n');
-    const terminated = lines.pop() === '';
-    if (!terminated) return { ok: false, reason: 'ledger-malformed', line: lines.length + 1 };
-    const entries: ShadowLedgerEntry[] = [];
-    for (const [index, line] of lines.entries()) {
-      const entry = parseLine(line);
-      if (entry === null) return { ok: false, reason: 'ledger-malformed', line: index + 1 };
-      if (entry.kind === 'shadow-submitted' && !answersPending(entries, entry)) {
-        return { ok: false, reason: 'ledger-malformed', line: index + 1 };
-      }
-      entries.push(entry);
-    }
-    this.cache = { ...fileIdentity(before), entries };
-    return { ok: true, value: entries };
+    const parsed = parseLedger(bounded.bytes.toString('utf8'));
+    if (parsed.ok) this.cache = { ...fileIdentity(before), entries: parsed.value };
+    return parsed;
   }
 
-  /** Appends one fsynced line and returns the file's identity after the write. */
-  private async writeLine(entry: ShadowLedgerEntry): Promise<Stats> {
-    const created = !(await pathExists(this.ledgerPath));
-    const preSize = created ? 0 : (await fs.stat(this.ledgerPath)).size;
+  /**
+   * Appends one fsynced line and returns the file's identity after the write.
+   * A ledger that held entries is never created again, so a removed one is
+   * refused with ENOENT instead of starting over.
+   */
+  private async writeLine(entry: ShadowLedgerEntry, hadEntries: boolean): Promise<Stats> {
     const handle = await fs.open(
       this.ledgerPath,
-      fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW,
+      fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW | (hadEntries ? 0 : fsConstants.O_CREAT),
       0o600,
     );
     let stat: Stats;
     try {
+      const preSize = (await handle.stat()).size;
       try {
         await handle.writeFile(`${JSON.stringify(entry)}\n`, 'utf8');
         await handle.sync();
@@ -550,7 +542,7 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
     } finally {
       await handle.close();
     }
-    if (created) {
+    if (!hadEntries) {
       const dirHandle = await fs.open(this.dirPath, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
       try {
         await dirHandle.sync();
@@ -560,6 +552,23 @@ export class ShadowLedgerFileAdapter implements ShadowLedgerPort {
     }
     return stat;
   }
+}
+
+function parseLedger(text: string): Locked<readonly ShadowLedgerEntry[]> {
+  if (text === '') return { ok: true, value: [] };
+  const lines = text.split('\n');
+  const terminated = lines.pop() === '';
+  if (!terminated) return { ok: false, reason: 'ledger-malformed', line: lines.length + 1 };
+  const entries: ShadowLedgerEntry[] = [];
+  for (const [index, line] of lines.entries()) {
+    const entry = parseLine(line);
+    if (entry === null) return { ok: false, reason: 'ledger-malformed', line: index + 1 };
+    if (entry.kind === 'shadow-submitted' && !answersPending(entries, entry)) {
+      return { ok: false, reason: 'ledger-malformed', line: index + 1 };
+    }
+    entries.push(entry);
+  }
+  return { ok: true, value: entries };
 }
 
 function parseLine(line: string): ShadowLedgerEntry | null {
