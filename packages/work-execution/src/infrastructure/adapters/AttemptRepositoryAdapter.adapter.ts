@@ -35,7 +35,7 @@ import {
   writeBytesAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
-import { noteStateRead } from './PassPhaseRecorder.adapter.js';
+import { noteStateRead, timeLockWait, timeStateWrite } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `attempts.json` (Q5a, D6). */
 export const ATTEMPT_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('attempts.json', {
@@ -355,7 +355,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     let before: ChangeSignal['before'] = null;
     let written: ChangeSignal['written'] = null;
 
-    await withFileLock(lockPath, async () => {
+    await timeLockWait('attempts', (acquired) => withFileLock(lockPath, async () => {
+      acquired();
       try {
         const stat = await fs.stat(target);
         before = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
@@ -372,14 +373,14 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       if (bytes.length > this.maxBytes) {
         throw new Error(`attempts.json would exceed ${this.maxBytes} bytes: attempt ${record.id} was not saved`);
       }
-      await writeBytesAtomically(target, bytes);
+      await timeStateWrite('attempts', () => writeBytesAtomically(target, bytes));
       try {
         const stat = await fs.stat(target);
         written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
       } catch {
         written = null;
       }
-    });
+    }));
 
     this.signal({
       kind: 'attempt',
