@@ -4287,7 +4287,11 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);
     await seedReviewFailure(harness, [blockerFinding()]);
     expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
-    await admit(harness, (await harness.runRepo.get(RUN_ID))?.attemptIds[1] as string);
+    const run = (await harness.runRepo.get(RUN_ID))!;
+    await admit(harness, run.attemptIds[1] as string);
+    // The round is already raised, so the prepared attempt is the one due for dispatch.
+    const lease = { holderId: HOLDER, fence: 1, nowIso: LATER };
+    expect((await harness.deps.runRepo.save({ ...run, round: 1, revision: run.revision + 1 }, lease)).outcome).toBe('saved');
     const appended = await harness.runJournal.append(
       laneRunConductEntry(harness.deps.newUlid(), RUN_ID, 'fixing', LATER, 'escalation-seat'),
     );
