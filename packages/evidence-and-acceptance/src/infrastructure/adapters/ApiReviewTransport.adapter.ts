@@ -41,7 +41,7 @@ import type {
 } from '../../domain/evidence-records.js';
 import { REVIEW_FINISH_REASONS } from '../../domain/evidence-records.js';
 import { containsReviewSecretShape } from '../../domain/review-answer-schema.js';
-import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
@@ -744,6 +744,9 @@ function buildPrompt(
   );
   if (kindPlan !== undefined) {
     sections.push(kindPlan.kindLine);
+    if (kind === 'brief-check') {
+      sections.push(INPUT_BOUNDARY_RULE);
+    }
   }
   if (request.diffSummary !== undefined && request.diffSummary.trim() !== '') {
     sections.push(`Scope: ${request.diffSummary.trim()}`);

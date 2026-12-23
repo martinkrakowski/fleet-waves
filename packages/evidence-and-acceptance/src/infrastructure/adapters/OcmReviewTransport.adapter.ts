@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 
-import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
@@ -839,9 +839,10 @@ export function reviewChecklist(carriesBrief: boolean): string {
   ].join('\n');
 }
 
-/** The question a brief-check review answers. */
-export const BRIEF_CHECK_QUESTION =
-  'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.';
+/** The question a brief-check review answers, and how it reads the input-boundary line of the brief. */
+export const BRIEF_CHECK_QUESTION: string =
+  'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.\n\n' +
+  INPUT_BOUNDARY_RULE;
 
 /** The checklist of a pre-dispatch brief verification (CO18): the brief is checked against the code, no change exists yet. */
 export const BRIEF_VERIFY_CHECKLIST: string = [

@@ -68,6 +68,10 @@ const SSH_NO_AUTH_HOST = {
   reviewRoute: 'no-auth-file' as const,
 };
 
+/** One repository, renamed: stored work orders name it both ways. */
+const EARLIER_REMOTE = 'https://github.com/martinkrakowski/fleet-v2.git';
+const CURRENT_REMOTE = 'https://github.com/martinkrakowski/fleet-waves.git';
+
 function workOrderFixture(overrides: Partial<WorkOrderRecord> = {}): WorkOrderRecord {
   return {
     id: 'wo-example-1',
@@ -496,6 +500,61 @@ describe('LaneRunAdmissionAdapter reserveFirst (K7-D7)', () => {
       },
     });
     expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it.each([
+    ['the earlier name', 'the current name', EARLIER_REMOTE, CURRENT_REMOTE],
+    ['the current name', 'the earlier name', CURRENT_REMOTE, EARLIER_REMOTE],
+  ])('a run stored under %s blocks a start under %s on the same files', async (_run, _start, runRepository, startRepository) => {
+    const harness = makeHarness({ maxActiveRuns: 2 });
+    await harness.createRun(runRecord('run-01JB0000000000000000000001', ['attempt-example-2'], 'wo-example-2'));
+    harness.workOrders.set(
+      'wo-example-2',
+      workOrderFixture({ id: 'wo-example-2', repository: runRepository, ownedPaths: ['packages/work-execution/src'] }),
+    );
+    await harness.holdReservation('attempt-example-2');
+    harness.workOrders.set(
+      'wo-example-1',
+      workOrderFixture({ id: 'wo-example-1', repository: startRepository, ownedPaths: ['packages/work-execution/src/adapters'] }),
+    );
+    expect(await harness.adapter.reserveFirst(firstReservationRequest({ workOrderId: 'wo-example-1' }))).toEqual({
+      outcome: 'no-capacity',
+      blockedBy: {
+        runIds: ['run-01JB0000000000000000000001'],
+        attemptIds: [],
+        unreadable: [],
+        overlaps: [{ kind: 'run', id: 'run-01JB0000000000000000000001', path: 'packages/work-execution/src/adapters' }],
+      },
+    });
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('an in-flight attempt stored under the other name blocks a start on the same files', async () => {
+    const harness = makeHarness({ maxActiveRuns: 2 });
+    harness.attempts.set('attempt-example-9', attemptFixture('attempt-example-9', { workOrderId: 'wo-example-2' }));
+    await harness.holdReservation('attempt-example-9');
+    harness.workOrders.set('wo-example-2', workOrderFixture({ id: 'wo-example-2', repository: EARLIER_REMOTE, ownedPaths: ['packages/work-execution/src'] }));
+    harness.workOrders.set('wo-example-1', workOrderFixture({ id: 'wo-example-1', repository: CURRENT_REMOTE, ownedPaths: ['packages/work-execution/src'] }));
+    expect(await harness.adapter.reserveFirst(firstReservationRequest({ workOrderId: 'wo-example-1' }))).toMatchObject({
+      outcome: 'no-capacity',
+      blockedBy: { runIds: [], attemptIds: ['attempt-example-9'] },
+    });
+  });
+
+  it('a run of a repository with a similar name does not block a start on the same files', async () => {
+    const harness = makeHarness({ maxActiveRuns: 2 });
+    await harness.createRun(runRecord('run-01JB0000000000000000000001', ['attempt-example-2'], 'wo-example-2'));
+    harness.workOrders.set(
+      'wo-example-2',
+      workOrderFixture({ id: 'wo-example-2', repository: 'https://github.com/martinkrakowski/fleet-v2-extra.git', ownedPaths: ['packages/work-execution/src'] }),
+    );
+    await harness.holdReservation('attempt-example-2');
+    harness.workOrders.set(
+      'wo-example-1',
+      workOrderFixture({ id: 'wo-example-1', repository: CURRENT_REMOTE, ownedPaths: ['packages/work-execution/src'] }),
+    );
+    expect(await harness.adapter.reserveFirst(firstReservationRequest({ workOrderId: 'wo-example-1' }))).toMatchObject({ outcome: 'reserved' });
+    expect(harness.reserveCalls).toHaveLength(1);
   });
 
   it('new: a trailing glob owns its tree', async () => {
@@ -1311,6 +1370,19 @@ describe('LaneRunAdmissionAdapter parked run without a lane slot (CB39)', () => 
     expect((await harness.runRepo.get(RUN_A_ID))?.parked).toBeNull();
   });
 
+  it('a resume waits for a run stored under the repository\'s other name, and is free once that run stops', async () => {
+    const harness = makeHarness({ maxActiveRuns: 4 });
+    await parkedAndReaped(harness);
+    const parkedOrder = harness.workOrders.get(PARKED_WO)!;
+    harness.workOrders.set(PARKED_WO, { ...parkedOrder, repository: EARLIER_REMOTE });
+    harness.workOrders.set('wo-example-3', workOrderFixture({ id: 'wo-example-3', repository: CURRENT_REMOTE, ownedPaths: [...parkedOrder.ownedPaths] }));
+    await harness.createRun(runRecord(RUN_B_ID, ['attempt-example-3'], 'wo-example-3'));
+    expect(await harness.adapter.resumePathsBusy(RUN_A_ID)).toMatchObject({ busy: true });
+
+    await harness.stopRun(RUN_B_ID);
+    expect(await harness.adapter.resumePathsBusy(RUN_A_ID)).toMatchObject({ busy: false });
+  });
+
   it('C1: a resume with free paths re-admits', async () => {
     const harness = makeHarness({ maxActiveRuns: 4 });
     await parkedAndReaped(harness);
@@ -1912,6 +1984,16 @@ describe('laneRunOwnedPathsOverlap (KS5)', () => {
     expect(laneRunOwnedPathsOverlap({ ...sameRepo, ownedPaths: ['packages/a/src/x.ts'] }, { ...sameRepo, ownedPaths: ['packages/a/src/y.ts'] })).toBe(false);
     expect(laneRunOwnedPathsOverlap({ ...sameRepo, ownedPaths: ['packages/a/src'] }, { ...sameRepo, ownedPaths: ['packages/a/test'] })).toBe(false);
     expect(laneRunOwnedPathsOverlap({ ...sameRepo, ownedPaths: ['packages/a/src'] }, { repository: 'repo-other-1', ownedPaths: ['packages/a/src'] })).toBe(false);
+  });
+
+  it('one repository under its earlier and its current name is the same repository for files and packages', () => {
+    const paths = ['packages/a/src'];
+    for (const overlap of [laneRunOwnedPathsOverlap, laneRunPackagesOverlap]) {
+      expect(overlap({ repository: EARLIER_REMOTE, ownedPaths: paths }, { repository: CURRENT_REMOTE, ownedPaths: paths })).toBe(true);
+      expect(overlap({ repository: CURRENT_REMOTE, ownedPaths: paths }, { repository: 'martinkrakowski/fleet-v2', ownedPaths: paths })).toBe(true);
+      expect(overlap({ repository: EARLIER_REMOTE, ownedPaths: paths }, { repository: 'https://github.com/other/fleet-v2.git', ownedPaths: paths })).toBe(false);
+      expect(overlap({ repository: EARLIER_REMOTE, ownedPaths: ['packages/a'] }, { repository: CURRENT_REMOTE, ownedPaths: ['packages/b'] })).toBe(false);
+    }
   });
 
   it('a trailing glob owns its whole tree and a bare tree root overlaps every root under it', () => {
