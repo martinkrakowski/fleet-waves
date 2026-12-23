@@ -1578,11 +1578,15 @@ async function reviewIntentWithinDeadline(ctx: AdvanceStepContext, key: string, 
 }
 
 /**
- * The outcome of a job that ended without recording one: it died, or its deadline passed while nobody read it.
- * A driver stop ends every running job this way and says nothing about the reviewer, so it is an unreachable
- * reviewer: the one retry stays unspent, and the backoff and the busy window bound the repeats.
+ * The outcome of a job that ended without recording one. A driver stop ends every running job (`died`) and
+ * says nothing about the reviewer, so it is an unreachable reviewer: the one retry stays unspent, and the
+ * backoff and the busy window bound the repeats. A job that reached its deadline used a whole review's time,
+ * so it is a timed-out review and spends the retry, as an inline one does.
  */
-const UNRECORDED_JOB_EXIT: ReviewJobExit = { kind: 'no-receipt', reason: 'review-unavailable', detail: 'transport' };
+const UNRECORDED_JOB_EXIT: Readonly<Record<'died' | 'timeout', ReviewJobExit>> = {
+  died: { kind: 'no-receipt', reason: 'review-unavailable', detail: 'transport' },
+  timeout: { kind: 'no-receipt', reason: 'review-unavailable', detail: 'timeout' },
+};
 
 async function readDetachedReview(
   ctx: AdvanceStepContext,
@@ -1620,7 +1624,7 @@ async function readDetachedReview(
     return undecided(last);
   }
   return last.outcome === 'not-found'
-    ? { kind: 'exit', exit: status.state === 'finished' ? status.exit : UNRECORDED_JOB_EXIT }
+    ? { kind: 'exit', exit: status.state === 'finished' ? status.exit : UNRECORDED_JOB_EXIT[status.state] }
     : { kind: 'receipt', found: last };
 }
 

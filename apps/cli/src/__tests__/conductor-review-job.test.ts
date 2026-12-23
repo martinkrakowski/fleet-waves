@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { runSpawnOutcome } from '@fleet/evidence-and-acceptance';
 import type { ReviewRequest, ReviewRequestResult } from '@fleet/work-execution';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -39,10 +40,11 @@ describe('conductor review-job run', () => {
   });
   afterEach(() => rmSync(base, { recursive: true, force: true }));
 
-  function writeMeta(dir: string, over: { id?: string; attempt?: string; head?: string; kind?: string } = {}): void {
+  function writeMeta(dir: string, over: { id?: string; attempt?: string; head?: string; kind?: string; start?: number; deadline?: number; more?: string } = {}): void {
+    const deadline = over.deadline ?? Math.floor(Date.now() / 1000) + 2000;
     writeFileSync(
       join(dir, 'meta'),
-      `100 160 ${over.id ?? ID} ${over.attempt ?? 'attempt-1'} ${over.head ?? HEAD} ${over.kind ?? 'code-review'}\n`,
+      `${over.start ?? deadline - 2100} ${deadline} ${over.id ?? ID} ${over.attempt ?? 'attempt-1'} ${over.head ?? HEAD} ${over.kind ?? 'code-review'}${over.more ?? ''}\n`,
     );
   }
 
@@ -97,6 +99,64 @@ describe('conductor review-job run', () => {
     rmSync(join(job, 'exit'));
     await run({ outcome: 'no-receipt', reason: 'invalid-receipt', detail: REPLY_TEXT });
     expect(exitText()).toBe('no-receipt invalid-receipt -\n');
+  });
+
+  it.each([
+    ['a minute before the deadline', 60, true],
+    ['not before that', 600, false],
+  ])('ends the reviewer it waits for %s', async (_name, secondsLeft, ended) => {
+    writeMeta(job, { deadline: Math.floor(Date.now() / 1000) + secondsLeft });
+    const requestReview = async (): Promise<ReviewRequestResult> => {
+      const reviewer = await runSpawnOutcome('/bin/sleep', ['2.5'], { timeoutMs: 30_000 });
+      return { outcome: 'no-receipt', reason: 'review-unavailable', detail: reviewer.error?.includes('timeout') ? 'timeout' : 'reviewer-ended' };
+    };
+    const runtime = { conductor: { reviewRequest: { requestReview } } } as unknown as FleetCliRuntime;
+    const stdin = JSON.stringify(requestOf());
+    const io: CliIo = { stdout: () => undefined, stderr: () => undefined };
+    expect(await reviewJobRunCommand(argvOf(), io, runtime, {}, { readStdin: async () => stdin })).toBe(0);
+    expect(exitText()).toBe(`no-receipt review-unavailable ${ended ? 'timeout' : 'reviewer-ended'}\n`);
+  });
+
+  it('records each reviewer it starts, with the start time of the process', async () => {
+    const started: string[] = [];
+    const requestReview = async (): Promise<ReviewRequestResult> => {
+      const reviewer = await runSpawnOutcome('/bin/sh', ['-c', 'echo "$$ $(cut -d" " -f22 /proc/$$/stat)"'], {});
+      started.push(reviewer.stdout);
+      return { outcome: 'no-receipt', reason: 'review-unavailable', detail: null };
+    };
+    const runtime = { conductor: { reviewRequest: { requestReview } } } as unknown as FleetCliRuntime;
+    const stdin = JSON.stringify(requestOf());
+    const io: CliIo = { stdout: () => undefined, stderr: () => undefined };
+    expect(await reviewJobRunCommand(argvOf(), io, runtime, {}, { readStdin: async () => stdin })).toBe(0);
+    expect(readFileSync(join(job, 'reviewers'), 'utf8')).toBe(started.join(''));
+    await runSpawnOutcome('/bin/true', [], {});
+    expect(readFileSync(join(job, 'reviewers'), 'utf8')).toBe(started.join(''));
+  });
+
+  it.each(['extra', '__proto__', 'constructor'])('refuses a request with the unknown key %s and never reviews', async (key) => {
+    const stdin = `${JSON.stringify(requestOf()).slice(0, -1)},${JSON.stringify(key)}:1}`;
+    const { code, requestReview } = await run({ outcome: 'receipt' } as never, { stdin });
+    expect(code).toBe(1);
+    expect(requestReview).not.toHaveBeenCalled();
+    expect(exitText()).toBe('error invalid-job -\n');
+  });
+
+  it('refuses a meta record that is too large or whose times no job can have, and never reviews', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const metas: Parameters<typeof writeMeta>[1][] = [
+      { more: ' '.repeat(5000) },
+      { deadline: now + 100_000 },
+      { start: now - 100, deadline: 999_999_999_999 },
+      { start: now - 100, deadline: now + 100 },
+      { start: now + 5000, deadline: now + 7100 },
+    ];
+    for (const meta of metas) {
+      writeMeta(job, meta);
+      const { code, requestReview } = await run({ outcome: 'no-receipt', reason: 'review-unavailable', detail: null });
+      expect(code).toBe(1);
+      expect(requestReview).not.toHaveBeenCalled();
+      expect(existsSync(join(job, 'exit'))).toBe(false);
+    }
   });
 
   it('records a refusal with its fixed reason', async () => {
