@@ -183,16 +183,19 @@ function reasonCode(value: unknown): string {
   return typeof value === 'string' && REASON_CODE_PATTERN.test(value) ? value : 'other';
 }
 
-/** The outcome of a complete job: `{ ok: true, result }` of the dispatch verb, or `{ ok: false, code }`. */
+/** The outcome of a complete job: exactly `{ ok: true, result }` of the dispatch verb, or `{ ok: false, code }`. */
 function completedStatus(value: unknown): ShadowPullStatusResult {
   const payload = fieldsOf(value);
-  if (payload?.ok === false && typeof payload.code === 'string') {
+  const result = fieldsOf(payload?.result);
+  // A shadow job that says it started is an alarm, so this one answer is reported even when the rest of it is wrong.
+  if (result?.outcome === 'started') return { ok: true, state: 'completed', outcome: 'started', reason: reasonCode(result.reason) };
+  if (hasExactly(payload, ['code', 'ok']) && payload.ok === false && typeof payload.code === 'string') {
     return { ok: true, state: 'refused', outcome: 'job-failed', reason: reasonCode(payload.code) };
   }
-  const result = payload?.ok === true ? fieldsOf(payload.result) : null;
-  switch (result?.outcome) {
-    case 'started':
-      return { ok: true, state: 'completed', outcome: 'started', reason: reasonCode(result.reason) };
+  // Any other answer counts only when it is complete and names no session: otherwise it does not show that nothing was launched.
+  const complete = hasExactly(payload, ['ok', 'result']) && payload.ok === true && hasExactly(result, ['outcome', 'reason', 'sessionId']);
+  if (!complete || result.sessionId !== null) return { ok: false, reason: 'malformed-response' };
+  switch (result.outcome) {
     case 'refused':
       return { ok: true, state: 'refused', outcome: 'refused', reason: reasonCode(result.reason) };
     case 'blocked':
