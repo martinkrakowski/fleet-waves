@@ -30,3 +30,4 @@ tests/shell-interpreter.test.sh 2 2
 tests/test-bin-jobs.test.sh 12 12
 tests/test-bin-shard.test.sh 5 5
 tests/e2e-daemon-tick.test.sh 98 98
+tests/gate-workflow-train-code.test.sh 1 1
