@@ -255,12 +255,13 @@ function attentionSummary(
   escalated: boolean,
   text: string,
   nextCheck: DoctorNextCheck,
+  includeChecklist: boolean,
 ): string {
   const head = escalated
     ? `Lane Doctor escalation for ${invariantId}: suggested action none`
     : `Lane Doctor suggestion for ${invariantId}: ${action}`;
   const next = escalated || nextCheck === 'none' ? '' : ` Next check: ${nextCheck}.`;
-  const checklist = !escalated && action === 'DA-inspect-host' ? ` ${INSPECT_HOST_CHECKLIST}` : '';
+  const checklist = includeChecklist && !escalated && action === 'DA-inspect-host' ? ` ${INSPECT_HOST_CHECKLIST}` : '';
   return `${head}.${next}${checklist} ${text}`.slice(0, 600);
 }
 
@@ -748,7 +749,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     const text = `Reason ${reasonCode}.`;
     return {
       invariantId,
-      summary: attentionSummary(invariantId, 'none', true, text, 'none'),
+      summary: attentionSummary(invariantId, 'none', true, text, 'none', false),
       closingRow: {
         invariantId,
         evidenceDigest,
@@ -940,7 +941,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     const text = diagnosis === null ? `Reason ${reasonCode}.` : diagnosis.summary;
     const report: OwedReport = {
       invariantId: result.id,
-      summary: attentionSummary(result.id, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck),
+      summary: attentionSummary(result.id, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck, false),
       closingRow: {
         invariantId: bundle.invariantId,
         evidenceDigest: bundle.evidenceDigest,
@@ -1386,7 +1387,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       workOrderId: null,
       summary:
         repeatSummary ??
-        attentionSummary(bundle.invariantId, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck),
+        attentionSummary(bundle.invariantId, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck, true),
     };
     const raised = await this.call(validated.deadlineIso, () => this.deps.attention.recordAttention(body));
     if (raised.kind === 'invalid-clock') {

@@ -839,6 +839,27 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
     });
   });
 
+  it('the advisory path suggestion carries no checklist', async () => {
+    const answer = {
+      ...GOOD_ANSWER,
+      action: 'DA-inspect-host',
+      nextCheck: 'check-ssh-latency',
+      category: 'slow-pass',
+      summary: 'Slow pass on the lane host.',
+    };
+    const h = advisoryHarness({ answer: { outcome: 'answered', answer }, notifier: 'ok' });
+
+    const out = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV11', 'fail', ['pass-ms=900'])], { verdictHistoryByInvariant: { INV11: ['fail', 'fail', 'fail'] } }),
+    );
+
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1 });
+    expect(h.attention[0].summary).toBe(
+      'Lane Doctor suggestion for INV11: DA-inspect-host. Next check: check-ssh-latency. Slow pass on the lane host.',
+    );
+    expect(h.attention[0].summary).not.toContain(INSPECT_HOST_CHECKLIST);
+  });
+
   it('opens advisory only on 3 consecutive failed verdicts, writes no finding row and sends no notice before opening', async () => {
     const h = advisoryHarness({ notifier: 'ok' });
 
