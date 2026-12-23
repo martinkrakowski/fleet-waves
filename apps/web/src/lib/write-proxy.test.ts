@@ -27,6 +27,16 @@ const API_BASE = "http://127.0.0.1:8090";
 const WEB_ORIGIN = "http://localhost:3000";
 /** Sample bearer value, assembled at run time so the file holds no credential-shaped literal. */
 const SAMPLE_BEARER = ["bearer", "token", "1"].join("-");
+/** Sample API session secret, token shared by concurrent callers, and token that arrives after logout. */
+const SAMPLE_API_SECRET = ["api", "secret", "1"].join("-");
+const SAMPLE_SHARED_BEARER = ["shared", "token"].join("-");
+const SAMPLE_LATE_BEARER = ["late", "token"].join("-");
+
+/** Sample bearer of one scope, different for every scope. */
+function scopedBearer(scope: string): string {
+  return ["bearer", scope].join("-");
+}
+
 const SESSION_SCOPES = ["read", "message", "operate", "tail"];
 
 interface FetchCall {
@@ -65,7 +75,7 @@ async function createSession(
   const { fetchImpl } = makeFetch(() =>
     jsonResponse(200, {
       sessionId: "api-session-1",
-      secret: "api-secret-1",
+      secret: SAMPLE_API_SECRET,
       scopes: options?.scopes ?? SESSION_SCOPES,
       actor: "owner",
     }),
@@ -545,7 +555,7 @@ describe("exchangeLoginCode", () => {
     const { fetchImpl, calls } = makeFetch(() =>
       jsonResponse(200, {
         sessionId: "api-session-1",
-        secret: "api-secret-1",
+        secret: SAMPLE_API_SECRET,
         scopes: SESSION_SCOPES,
         actor: "owner",
       }),
@@ -642,7 +652,7 @@ function loginAt(
 function loginSuccess(): Response {
   return jsonResponse(200, {
     sessionId: "api-session-1",
-    secret: "api-secret-1",
+    secret: SAMPLE_API_SECRET,
     scopes: SESSION_SCOPES,
     actor: "owner",
   });
@@ -991,7 +1001,7 @@ describe("proxyWriteOperation with an injected registry", () => {
     expect(upstreamCalls).toHaveLength(2);
     expect(exchangeCalls[0]?.init.redirect).toBe("error");
     expect(exchangeCalls[0]?.init.headers).toEqual(
-      expect.objectContaining({ "x-fleet-session-exchange": "api-secret-1" }),
+      expect.objectContaining({ "x-fleet-session-exchange": SAMPLE_API_SECRET }),
     );
     expect(upstreamCalls[0]?.url).toBe(`${API_BASE}/v1/attempts/a1/evidence`);
     expect(upstreamCalls[1]?.url).toBe(`${API_BASE}/v1/attempts/a2/evidence`);
@@ -1048,12 +1058,12 @@ describe("proxyWriteOperation with an injected registry", () => {
     );
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(exchangeCalls).toBe(1);
-    releaseExchange(jsonResponse(200, { tokenId: "t", token: "shared-token", scopes: ["message"], actor: "owner" }));
+    releaseExchange(jsonResponse(200, { tokenId: "t", token: SAMPLE_SHARED_BEARER, scopes: ["message"], actor: "owner" }));
     const results = await Promise.all(writes);
     for (const result of results) {
       expect(result.status).toBe(200);
     }
-    expect(authorizations).toEqual(Array.from({ length: 5 }, () => "Bearer shared-token"));
+    expect(authorizations).toEqual(Array.from({ length: 5 }, () => `Bearer ${SAMPLE_SHARED_BEARER}`));
     expect(store.get(webSessionId)).not.toBeNull();
   });
 
@@ -1392,7 +1402,7 @@ describe("mintScopedSessionToken", () => {
       const scope = requested.scopes[0] ?? "read";
       return jsonResponse(options.status ?? 200, {
         tokenId: `token-id-${scope}`,
-        token: `bearer-${scope}`,
+        token: scopedBearer(scope),
         scopes: [scope],
         actor: "owner",
       });
@@ -1425,7 +1435,7 @@ describe("mintScopedSessionToken", () => {
 
     const webSessionId = await createSession(store);
     const live = scopedExchange();
-    expect(await mint(store, webSessionId, live.fetchImpl)).toEqual({ outcome: "minted", token: "bearer-tail" });
+    expect(await mint(store, webSessionId, live.fetchImpl)).toEqual({ outcome: "minted", token: scopedBearer("tail") });
 
     // A scope that is not cached yet, so a missed expiry check would show as a request.
     const expired = scopedExchange();
@@ -1443,7 +1453,7 @@ describe("mintScopedSessionToken", () => {
     expect(lacking.calls).toHaveLength(0);
     expect(store.get(readOnly)).not.toBeNull();
     // The same session still mints the scope it does hold.
-    expect(await mint(store, readOnly, lacking.fetchImpl, "read")).toEqual({ outcome: "minted", token: "bearer-read" });
+    expect(await mint(store, readOnly, lacking.fetchImpl, "read")).toEqual({ outcome: "minted", token: scopedBearer("read") });
 
     // This session holds `message`, so only the read/tail check can refuse it.
     const allScopes = await createSession(store, { code: "login-code-2" });
@@ -1453,7 +1463,7 @@ describe("mintScopedSessionToken", () => {
     ).toEqual({ outcome: "unauthenticated" });
     expect(invalid.calls).toHaveLength(0);
     expect(store.get(allScopes)).not.toBeNull();
-    expect(await mint(store, allScopes, invalid.fetchImpl, "tail")).toEqual({ outcome: "minted", token: "bearer-tail" });
+    expect(await mint(store, allScopes, invalid.fetchImpl, "tail")).toEqual({ outcome: "minted", token: scopedBearer("tail") });
   });
 
   it("drops a dead session", async () => {
@@ -1485,7 +1495,7 @@ describe("mintScopedSessionToken", () => {
     expect(store.get(webSessionId)).not.toBeNull();
 
     const healthy = scopedExchange();
-    expect(await mint(store, webSessionId, healthy.fetchImpl)).toEqual({ outcome: "minted", token: "bearer-tail" });
+    expect(await mint(store, webSessionId, healthy.fetchImpl)).toEqual({ outcome: "minted", token: scopedBearer("tail") });
     expect(healthy.calls).toHaveLength(1);
   });
 
@@ -1532,7 +1542,7 @@ describe("mintScopedSessionToken", () => {
       const healthy = scopedExchange();
       expect(await mint(store, webSessionId, healthy.fetchImpl, "read"), row.name).toEqual({
         outcome: "minted",
-        token: "bearer-read",
+        token: scopedBearer("read"),
       });
     }
   });
@@ -1544,18 +1554,18 @@ describe("mintScopedSessionToken", () => {
 
     const tail = await mint(store, webSessionId, fetchImpl, "tail");
     const read = await mint(store, webSessionId, fetchImpl, "read");
-    expect(tail).toEqual({ outcome: "minted", token: "bearer-tail" });
-    expect(read).toEqual({ outcome: "minted", token: "bearer-read" });
+    expect(tail).toEqual({ outcome: "minted", token: scopedBearer("tail") });
+    expect(read).toEqual({ outcome: "minted", token: scopedBearer("read") });
     expect(read).not.toEqual(tail);
 
     const exchangeCalls = calls.filter((call) => call.url.endsWith("/sessions/exchange"));
     expect(exchangeCalls.map((call) => call.init.body)).toEqual(['{"scopes":["tail"]}', '{"scopes":["read"]}']);
     expect(exchangeCalls[0]?.init.redirect).toBe("error");
     expect(exchangeCalls[0]?.init.headers).toEqual(
-      expect.objectContaining({ "x-fleet-session-exchange": "api-secret-1" }),
+      expect.objectContaining({ "x-fleet-session-exchange": SAMPLE_API_SECRET }),
     );
 
-    expect(await mint(store, webSessionId, fetchImpl, "tail")).toEqual({ outcome: "minted", token: "bearer-tail" });
+    expect(await mint(store, webSessionId, fetchImpl, "tail")).toEqual({ outcome: "minted", token: scopedBearer("tail") });
     expect(calls).toHaveLength(2);
   });
 
@@ -1578,10 +1588,10 @@ describe("mintScopedSessionToken", () => {
     const mints = Array.from({ length: 2 }, () => mint(store, webSessionId, fetchImpl));
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(exchangeCalls).toBe(1);
-    releaseExchange(jsonResponse(200, { tokenId: "t", token: "shared-token", scopes: ["tail"], actor: "owner" }));
+    releaseExchange(jsonResponse(200, { tokenId: "t", token: SAMPLE_SHARED_BEARER, scopes: ["tail"], actor: "owner" }));
     const results = await Promise.all(mints);
     for (const result of results) {
-      expect(result).toEqual({ outcome: "minted", token: "shared-token" });
+      expect(result).toEqual({ outcome: "minted", token: SAMPLE_SHARED_BEARER });
     }
     expect(calls).toHaveLength(1);
     expect(store.get(webSessionId)).not.toBeNull();
@@ -1604,7 +1614,7 @@ describe("mintScopedSessionToken", () => {
       status: 200,
       body: { ok: true, removed: true },
     });
-    releaseExchange(jsonResponse(200, { tokenId: "t", token: "late-token", scopes: ["tail"], actor: "owner" }));
+    releaseExchange(jsonResponse(200, { tokenId: "t", token: SAMPLE_LATE_BEARER, scopes: ["tail"], actor: "owner" }));
     expect(await pending).toEqual({ outcome: "unauthenticated" });
     expect(store.get(webSessionId)).toBeNull();
   });
