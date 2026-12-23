@@ -160,6 +160,13 @@ const TOOL_INPUTS: Record<string, unknown> = {
     dry_run: false,
     preview_digest: previewDigest(CONTEXT_PROPOSE_REQUEST_BODY),
   },
+  fleet_seat_catalog: {},
+  fleet_seat_next: {
+    projectId: "project-1",
+    role: "review",
+    kind: "code-review",
+  },
+  fleet_seat_assignments: { workOrderId: "wo-1" },
 };
 
 /** The exact route each registered tool must call, in `:param` form. */
@@ -180,13 +187,20 @@ const EXPECTED_ROUTES: Record<string, { method: string; path: string }> = {
   fleet_owner_ask: { method: "POST", path: "/v1/questions" },
   fleet_owner_answer_wait: { method: "GET", path: "/v1/questions/:param" },
   fleet_context_propose: { method: "POST", path: "/v1/knowledge/proposals" },
+  fleet_seat_catalog: { method: "GET", path: "/v1/seats" },
+  fleet_seat_next: { method: "GET", path: "/v1/seats/next" },
+  fleet_seat_assignments: {
+    method: "GET",
+    path: "/v1/work-orders/:param/seats",
+  },
 };
 
 /** Concrete id segments used by the minimal tool inputs, for normalization. */
 const CONCRETE_IDS = new Set(["att-1", "wo-1", "q-1", TEST_SHA]);
 
 function toPatternForm(recordedPath: string): string {
-  return `/${recordedPath
+  const pathWithoutQuery = recordedPath.split("?", 1)[0] ?? recordedPath;
+  return `/${pathWithoutQuery
     .split("/")
     .filter((segment) => segment !== "")
     .map((segment) => (CONCRETE_IDS.has(segment) ? ":param" : segment))
@@ -261,6 +275,40 @@ describe("MCP-to-API mutation route parity", () => {
       expect(`${call.method} ${toPatternForm(call.path)}`).toBe(
         `${expected.method} ${expected.path}`,
       );
+    }
+  });
+
+  it("each seat tool calls its one GET route", async () => {
+    const seatClient = recordingClient();
+    const seatRegistry = buildRegistry(seatClient);
+    const cases = [
+      {
+        name: "fleet_seat_catalog",
+        input: {},
+        path: "/v1/seats",
+      },
+      {
+        name: "fleet_seat_next",
+        input: {
+          projectId: "project-1",
+          role: "review",
+          kind: "code-review",
+        },
+        path: "/v1/seats/next?projectId=project-1&role=review&kind=code-review",
+      },
+      {
+        name: "fleet_seat_assignments",
+        input: { workOrderId: "wo-1" },
+        path: "/v1/work-orders/wo-1/seats",
+      },
+    ] as const;
+
+    for (const seatCase of cases) {
+      const before = seatClient.calls.length;
+      await toolNamed(seatRegistry, seatCase.name).handler(seatCase.input);
+      expect(seatClient.calls.slice(before)).toEqual([
+        { method: "GET", path: seatCase.path },
+      ]);
     }
   });
 
