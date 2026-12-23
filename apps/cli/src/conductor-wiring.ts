@@ -622,6 +622,7 @@ export function buildLiveConductorDriver(
     sameModelFamily: (left, right) =>
       isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
     workOrderRepo: execution.workOrderRepository,
+    lanePlanRepo: execution.lanePlanRepository,
     // The fix round re-resolves the project's shellTestRunner gate opt-in from the stored profile.
     profileRead: conductor.profileRead,
     workOrderRelease: execution.workOrderRepository,

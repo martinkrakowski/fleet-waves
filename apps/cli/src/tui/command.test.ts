@@ -302,3 +302,341 @@ describe('tuiCommand interactive screens', () => {
   });
 });
 
+
+interface Timer {
+  readonly run: () => void;
+  readonly delayMs: number;
+  cleared: boolean;
+}
+
+/** What one read route answers: a good list, a refusal, or a reply the test releases later. */
+type Reply = 'good' | 'fail' | 'held';
+
+interface OfflineShell {
+  readonly calls: Array<{ url: string; method: string }>;
+  readonly timers: Timer[];
+  readonly held: Array<(reply: 'good' | 'fail') => void>;
+  readonly route: { questions: Reply; permissions: Reply; runs: 'good' | 'fail'; write: 'good' | 'held' };
+  readonly clock: { now: string };
+  readonly props: () => Props & { stale?: boolean; readAtIso: string };
+  readonly screen: () => string;
+  readonly draws: () => number;
+  readonly act: (action: string) => Promise<void>;
+  readonly key: (input: string, pressed?: { return?: boolean }) => Promise<void>;
+  readonly fire: (index: number) => Promise<void>;
+  readonly finish: () => Promise<number>;
+}
+
+async function offlineShell(runsAtStart: 'good' | 'fail' = 'good'): Promise<OfflineShell> {
+  const calls: OfflineShell['calls'] = [];
+  const timers: Timer[] = [];
+  const held: OfflineShell['held'] = [];
+  const route: OfflineShell['route'] = { questions: 'good', permissions: 'good', runs: runsAtStart, write: 'good' };
+  const clock = { now: NOW };
+  let draws = 0;
+  const good = fetchScript([]);
+  const refused = { status: 503, text: async () => JSON.stringify({ error: 'Unavailable' }) } as unknown as Response;
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    calls.push({ url: String(url), method: String(init.method) });
+    const isWrite = init.method === 'POST';
+    const chosen = isWrite ? route.write : route[String(url).includes('/permissions') ? 'permissions' : 'questions'];
+    const settle = (reply: 'good' | 'fail') => (reply === 'good' ? good(url, init) : Promise.resolve(refused));
+    if (chosen !== 'held') {
+      return settle(chosen);
+    }
+    return new Promise<Response>((resolve) => {
+      held.push((reply) => {
+        void settle(reply).then(resolve);
+      });
+    });
+  }) as unknown as typeof fetch;
+  const base = makeRuntime();
+  const listReal = base.conductor.listLaneRuns;
+  const runtime: FleetCliRuntime = {
+    ...base,
+    conductor: {
+      ...base.conductor,
+      listLaneRuns: {
+        listLaneRuns: async (input: { nowIso: string }) => {
+          if (route.runs === 'fail') {
+            throw new Error('unreadable');
+          }
+          return listReal.listLaneRuns(input);
+        },
+      } as FleetCliRuntime['conductor']['listLaneRuns'],
+    },
+  };
+  const h = recordingRender();
+  const run = tuiCommand(['--thread-id', 'th-1'], captureIo(), runtime, {
+    interactive: true,
+    render: (tree) => {
+      const rendered = h.render(tree);
+      return {
+        ...rendered,
+        rerender: (next) => {
+          draws += 1;
+          rendered.rerender(next);
+        },
+      };
+    },
+    nowIso: () => clock.now,
+    apiUrl: 'http://api.test',
+    token: 'tok',
+    fetchImpl,
+    retryTimers: {
+      setTimer: (callback, delayMs) => {
+        const timer = { run: callback, delayMs, cleared: false };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimer: (timer) => {
+        (timer as Timer).cleared = true;
+      },
+    },
+  });
+  await flush();
+  const props = () => h.latest() as unknown as Props & { stale?: boolean; readAtIso: string };
+  return {
+    calls,
+    timers,
+    held,
+    route,
+    clock,
+    props,
+    screen: () => (props().inputLines ?? props().rows).join('\n'),
+    draws: () => draws,
+    act: async (action) => {
+      props().onAction(action);
+      await flush();
+    },
+    key: async (input, pressed) => {
+      props().onRawInput?.({ input, ...pressed });
+      await flush();
+    },
+    fire: async (index) => {
+      timers[index].run();
+      await flush();
+    },
+    finish: async () => {
+      h.finish();
+      return run;
+    },
+  };
+}
+
+const LATER = '2026-11-03T10:09:00.000Z';
+const KEPT_QUESTION = '  q-1  Pick one';
+const KEPT_PERMISSION = '  r-1  edit  until 2026-11-03T11:00:00.000Z';
+
+/** A shell on the questions screen with one good read behind it. */
+async function onQuestions(): Promise<OfflineShell> {
+  const shell = await offlineShell();
+  await shell.act('next');
+  return shell;
+}
+
+/** The same shell after the questions read stopped answering. */
+async function questionsOffline(): Promise<OfflineShell> {
+  const shell = await onQuestions();
+  shell.route.questions = 'fail';
+  shell.clock.now = LATER;
+  await shell.act('reload');
+  return shell;
+}
+
+async function confirmAnswer(shell: OfflineShell): Promise<void> {
+  await shell.key('', { return: true });
+  await shell.key('a');
+  await shell.key('y');
+}
+
+describe('tuiCommand offline display', () => {
+  it('keeps the last questions with their age and takes no action', async () => {
+    const shell = await onQuestions();
+    await shell.key('', { return: true });
+    shell.route.questions = 'fail';
+    shell.clock.now = LATER;
+    await shell.act('reload');
+    const lines = shell.props().rows;
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^offline, last known 5m ago: .+ \(actions disabled\)$/);
+    expect(lines[1]).toBe(KEPT_QUESTION);
+    expect(shell.props().stale).toBe(true);
+    expect(shell.props().inputLines).toBeUndefined();
+    expect(shell.props().onRawInput).toBeUndefined();
+    await shell.finish();
+  });
+
+  it('never writes on a retry', async () => {
+    const shell = await questionsOffline();
+    const before = shell.calls.length;
+    await shell.fire(0);
+    await shell.fire(1);
+    expect(shell.calls.slice(before).map((call) => call.method)).toEqual(['GET', 'GET']);
+    await shell.finish();
+  });
+
+  it('backs off between retries and caps the delay', async () => {
+    const shell = await questionsOffline();
+    for (let i = 0; i < 9; i += 1) {
+      await shell.fire(i);
+    }
+    expect(shell.timers.map((timer) => timer.delayMs)).toEqual([
+      1000, 2000, 4000, 8000, 16_000, 32_000, 64_000, 120_000, 120_000, 120_000,
+    ]);
+    await shell.finish();
+  });
+
+  it('clears the stale state after a good read', async () => {
+    const shell = await questionsOffline();
+    await shell.fire(0);
+    shell.route.questions = 'good';
+    await shell.act('reload');
+    expect(shell.props().stale).toBeUndefined();
+    expect(shell.screen()).toContain('> q-1');
+    expect(shell.props().onRawInput).toBeDefined();
+    expect(shell.timers[1].cleared).toBe(true);
+    shell.route.questions = 'fail';
+    await shell.act('reload');
+    expect(shell.timers.map((timer) => timer.delayMs)).toEqual([1000, 2000, 1000]);
+    await shell.finish();
+  });
+
+  it('cancels the pending retry on quit and screen change', async () => {
+    const shell = await questionsOffline();
+    shell.route.permissions = 'held';
+    await shell.act('next');
+    expect(shell.timers[0].cleared).toBe(true);
+    shell.held[0]('fail');
+    await flush();
+    expect(shell.timers[1].cleared).toBe(false);
+    await shell.act('quit');
+    expect(shell.timers[1].cleared).toBe(true);
+    await shell.finish();
+  });
+
+  it('cancels the pending retry when the shell exits without the quit key', async () => {
+    const shell = await questionsOffline();
+    await shell.finish();
+    expect(shell.timers[0].cleared).toBe(true);
+  });
+
+  it('ignores a read that ends after a screen change or quit', async () => {
+    const shell = await onQuestions();
+    shell.route.questions = 'held';
+    await shell.act('reload');
+    await shell.act('reload');
+    shell.held[1]('good');
+    await flush();
+    let drawn = shell.draws();
+    shell.held[0]('fail');
+    await flush();
+    expect(shell.draws()).toBe(drawn);
+    expect(shell.screen()).toContain('> q-1');
+    await shell.act('reload');
+    await shell.act('next');
+    drawn = shell.draws();
+    shell.held[2]('fail');
+    await flush();
+    expect(shell.draws()).toBe(drawn);
+    expect(shell.screen()).toContain('> r-1');
+    await shell.act('prev');
+    await shell.act('quit');
+    drawn = shell.draws();
+    shell.held[3]('fail');
+    await flush();
+    expect(shell.draws()).toBe(drawn);
+    expect(shell.timers).toHaveLength(0);
+    await shell.finish();
+  });
+
+  it('starts no retry while a write is running', async () => {
+    const shell = await onQuestions();
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    shell.route.permissions = 'fail';
+    await shell.act('next');
+    const before = shell.calls.length;
+    await shell.fire(0);
+    expect(shell.calls).toHaveLength(before);
+    expect(shell.timers).toHaveLength(1);
+    shell.held[0]('good');
+    await flush();
+    expect(shell.props().rows[0]).toBe('answer recorded');
+    expect(shell.props().rows[1]).toMatch(/^permissions not read: /);
+    expect(shell.timers).toHaveLength(2);
+    await shell.finish();
+  });
+
+  it('keeps the write status above the offline line when the read after a write fails', async () => {
+    const shell = await onQuestions();
+    await shell.key('', { return: true });
+    await shell.key('a');
+    shell.route.questions = 'fail';
+    await shell.key('y');
+    expect(shell.props().rows[0]).toBe('answer recorded');
+    expect(shell.props().rows[1]).toMatch(/^offline, last known just now: /);
+    expect(shell.props().rows[2]).toBe(KEPT_QUESTION);
+    await shell.finish();
+  });
+
+  it('keeps the write status when a re-read replaces the read after a write', async () => {
+    const shell = await onQuestions();
+    await shell.key('', { return: true });
+    await shell.key('a');
+    shell.route.questions = 'held';
+    await shell.key('y');
+    await shell.act('reload');
+    shell.held[1]('good');
+    await flush();
+    expect(shell.screen()).toContain('answer recorded');
+    shell.held[0]('good');
+    await flush();
+    expect(shell.screen()).toContain('answer recorded');
+    await shell.finish();
+  });
+
+  it('keeps the last runs and the last permissions when their read fails', async () => {
+    const shell = await offlineShell();
+    const runs = [...shell.props().rows];
+    shell.route.runs = 'fail';
+    await shell.act('reload');
+    expect(shell.props().rows.slice(1)).toEqual(runs);
+    expect(shell.props().rows[0]).toBe('offline, last known just now: lane runs not read (actions disabled)');
+    expect(shell.props().stale).toBe(true);
+    expect(shell.props().onRawInput).toBeUndefined();
+    await shell.act('prev');
+    shell.route.permissions = 'fail';
+    await shell.act('reload');
+    expect(shell.props().rows[0]).toMatch(/^offline, last known just now: .+ \(actions disabled\)$/);
+    expect(shell.props().rows.slice(1)).toEqual([KEPT_PERMISSION]);
+    expect(shell.props().stale).toBe(true);
+    expect(shell.props().onRawInput).toBeUndefined();
+    await shell.finish();
+  });
+
+  it('says that the age is unknown when the read time cannot be read', async () => {
+    const shell = await offlineShell();
+    shell.clock.now = 'no clock';
+    await shell.act('next');
+    shell.route.questions = 'fail';
+    shell.clock.now = LATER;
+    await shell.act('reload');
+    expect(shell.props().rows[0]).toMatch(/^offline, last known at an unknown time: /);
+    expect(shell.screen()).not.toMatch(/null|NaN/);
+    await shell.finish();
+  });
+
+  it('shows not read when nothing was ever read', async () => {
+    const shell = await offlineShell('fail');
+    expect(shell.props().rows).toEqual(['lane runs not read']);
+    shell.route.questions = 'fail';
+    await shell.act('next');
+    expect(shell.props().rows).toHaveLength(1);
+    expect(shell.props().rows[0]).toMatch(/^questions not read: /);
+    expect(shell.props().stale).toBeUndefined();
+    expect(shell.props().onRawInput).toBeUndefined();
+    expect(shell.timers.map((timer) => timer.cleared)).toEqual([true, false]);
+    await shell.finish();
+  });
+});
