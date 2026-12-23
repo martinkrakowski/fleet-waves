@@ -127,12 +127,16 @@ function deadlineOfTimes(start: string | undefined, deadline: string | undefined
   return valid ? Number(deadline) : null;
 }
 
+/** A real directory of this user, closed to group and other. */
+function isPrivateDirectory(path: string): boolean {
+  const stat = lstatSync(path);
+  return stat.isDirectory() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0 && stat.uid === process.getuid?.();
+}
+
 /** The deadline in the job's meta record, in seconds; null when the directory is not the one argv names. */
 function deadlineOfJobDirectory(args: JobArgs): number | null {
   try {
-    const stat = lstatSync(args.job);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0 || stat.uid !== process.getuid?.()) return null;
-    if (existsSync(join(args.job, 'exit'))) return null;
+    if (!isPrivateDirectory(args.job) || existsSync(join(args.job, 'exit'))) return null;
     const meta = (readMeta(args.job) ?? '').split('\n');
     const fields = (meta[0] ?? '').split(' ');
     const matches =

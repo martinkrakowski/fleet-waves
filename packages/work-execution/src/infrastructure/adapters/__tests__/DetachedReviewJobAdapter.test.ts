@@ -657,6 +657,27 @@ echo "$g ${born}" > "$7/reviewers.tmp"; mv "$7/reviewers.tmp" "$7/reviewers"; ex
       expect(groupAlive(group)).toBe(false);
     });
 
+    it('sends TERM first and lets the reviewer finish its own stop, reading the job as running until then', async () => {
+      const stopped = join(base, 'stopped');
+      const reviewer = fakeCli('trapper.sh', `trap 'sleep 1; echo done > ${stopped}; exit 0' TERM; while :; do sleep 0.1; done`);
+      const group = await deadJobWithReviewer(reviewer);
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect((await until(() => adapter.status({ requestId: nth(0) }), (s) => s.state !== 'running')).state).toBe('died');
+      expect(readFileSync(stopped, 'utf8')).toBe('done\n');
+      expect(groupAlive(group)).toBe(false);
+    });
+
+    it('kills a reviewer that ignores TERM only once the grace is over', async () => {
+      const group = await deadJobWithReviewer(fakeCli('deaf.sh', `trap '' TERM; while :; do sleep 0.1; done`));
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect(groupAlive(group)).toBe(true);
+      writeFileSync(join(dirOf(nth(0)), `term-${group}`), `${nowSec() - 60}\n`);
+      expect((await until(() => adapter.status({ requestId: nth(0) }), (s) => s.state !== 'running')).state).toBe('died');
+      expect(groupAlive(group)).toBe(false);
+    });
+
     it('keeps the slot of a dead job while a group without its leader remains, and does not signal it', async () => {
       const group = await deadJobWithReviewer(`sh -c 'sleep 30 & sleep 0.6'`);
       await until(() => existsSync(`/proc/${group}`), (alive) => !alive);
