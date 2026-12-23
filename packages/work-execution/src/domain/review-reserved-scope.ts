@@ -1,7 +1,8 @@
 /**
  * What a code review or a pre-merge review is told about the brief: the parts
- * the brief reserves for other units, and the files it owns. Nothing else of
- * the brief is passed on, so the review stays independent of it.
+ * the brief reserves for other units, the files it owns, and its one input
+ * boundary line. Nothing else of the brief is passed on, so the review stays
+ * independent of it.
  *
  * The brief marks the parts with one section, `## Deferred`, holding one list
  * item per part (`- <part> -> <unit>`). A brief without the section, or whose
@@ -14,6 +15,13 @@ export interface ReviewReservedScope {
   readonly reservedParts: readonly string[];
   /** The files and folders the brief owns. */
   readonly ownedPaths: readonly string[];
+  /**
+   * The single line of the brief that starts `Input-boundary:` (older:
+   * `Hostile-input-override:`), outside code fences. Absent when the brief
+   * carries no such line, more than one, or one over `MAX_RESERVED_LINE_LENGTH`
+   * characters; it is never truncated.
+   */
+  readonly inputBoundary?: string;
 }
 
 /** The heading that opens the reserved parts; the section ends at the next heading of its level or above. */
@@ -28,6 +36,8 @@ const CODE_FENCE = /^ {0,3}(`{3,}|~{3,})([^]*)$/;
 const SECTION_HEADING = /^#{1,2} /;
 const LIST_ITEM = /^[-*] +(\S.*)$/;
 const NO_PART = /^(?:nothing|none|n\/a)\.?$/i;
+/** The line of a brief that declares what hostile input the change handles. */
+const INPUT_BOUNDARY_LINE = /^(?:Input-boundary|Hostile-input-override):/;
 
 /** At most `max` one-line entries of at most `MAX_RESERVED_LINE_LENGTH` characters; a last entry counts the rest. */
 function bounded(entries: readonly string[], max: number): readonly string[] {
@@ -55,17 +65,26 @@ function openFenceAfter(open: string | null, line: string): string | null {
   return run.startsWith(open) && rest.trim() === '' ? null : open;
 }
 
-/** The list items of the `## Deferred` section, outside code fences; an indented line continues its item. */
-function reservedPartsOf(prose: string): readonly string[] {
-  const parts: string[] = [];
+/**
+ * Every line of the prose outside code fences, with the one fence tracking the
+ * brief readers share: a line inside a fence is never seen as brief content.
+ */
+function linesOutsideFences(prose: string, visit: (line: string) => void): void {
   let openFence: string | null = null;
-  let inSection = false;
   for (const line of prose.split('\n')) {
     const wasOpen = openFence !== null;
     openFence = openFenceAfter(openFence, line);
-    if (wasOpen || openFence !== null) {
-      continue;
+    if (!wasOpen && openFence === null) {
+      visit(line);
     }
+  }
+}
+
+/** The list items of the `## Deferred` section, outside code fences; an indented line continues its item. */
+function reservedPartsOf(prose: string): readonly string[] {
+  const parts: string[] = [];
+  let inSection = false;
+  linesOutsideFences(prose, (line) => {
     if (SECTION_HEADING.test(line)) {
       inSection = line.trimEnd() === RESERVED_PARTS_HEADING;
     } else if (inSection) {
@@ -76,8 +95,31 @@ function reservedPartsOf(prose: string): readonly string[] {
         parts.push(`${parts.pop()} ${line.trim()}`);
       }
     }
-  }
+  });
   return parts.filter((part) => !NO_PART.test(part.trim()));
+}
+
+/**
+ * The one line of the brief that declares the input boundary, outside code
+ * fences. A trailing `\r` belongs to the line ending and is dropped before the
+ * length check and the copy. Two or more such lines, or one over
+ * `MAX_RESERVED_LINE_LENGTH` characters, yield undefined: the line is never
+ * truncated, and a repeated or over-long declaration excuses nothing.
+ */
+function inputBoundaryOf(prose: string): string | undefined {
+  let found: string | undefined;
+  let repeated = false;
+  linesOutsideFences(prose, (line) => {
+    if (!INPUT_BOUNDARY_LINE.test(line)) {
+      return;
+    }
+    if (found !== undefined) {
+      repeated = true;
+      return;
+    }
+    found = line.endsWith('\r') ? line.slice(0, -1) : line;
+  });
+  return repeated || found === undefined || found.length > MAX_RESERVED_LINE_LENGTH ? undefined : found;
 }
 
 /** The extract of a verified brief, or undefined when the brief reserves nothing. */
@@ -86,7 +128,8 @@ export function reviewReservedScopeOf(
   manifest: Readonly<Record<string, unknown>>,
 ): ReviewReservedScope | undefined {
   const parts = reservedPartsOf(prose);
-  if (parts.length === 0) {
+  const inputBoundary = inputBoundaryOf(prose);
+  if (parts.length === 0 && inputBoundary === undefined) {
     return undefined;
   }
   const declared = manifest.ownedPaths;
@@ -94,5 +137,6 @@ export function reviewReservedScopeOf(
   return {
     reservedParts: bounded(parts, MAX_RESERVED_PARTS),
     ownedPaths: bounded(owned, MAX_RESERVED_OWNED_PATHS),
+    ...(inputBoundary !== undefined ? { inputBoundary } : {}),
   };
 }
