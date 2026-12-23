@@ -26,6 +26,16 @@ export const PARK_RELEASE_MAX_MAX_EXAMINED = 4096;
 
 /** The version tag of the `worktree-released` journal detail. */
 export const WORKTREE_RELEASED_DETAIL_VERSION = 'worktree-released/v1';
+/**
+ * The version tags of the two entries around a release that archives first: the intent, written before the worktree's
+ * edits are taken out of it, and the entry that says they were put back. Both carry the fact the release would record.
+ */
+export const WORKTREE_RELEASE_INTENT_VERSION = 'worktree-release-intent/v1';
+export const WORKTREE_RELEASE_UNDONE_VERSION = 'worktree-release-undone/v1';
+type WorktreeReleaseDetailVersion =
+  | typeof WORKTREE_RELEASED_DETAIL_VERSION
+  | typeof WORKTREE_RELEASE_INTENT_VERSION
+  | typeof WORKTREE_RELEASE_UNDONE_VERSION;
 
 /** Why a parked run's worktree was kept. */
 export type WorktreeReleaseRefusalReason =
@@ -46,7 +56,16 @@ export type WorktreeReleaseRefusalReason =
   | 'remote-moved'
   | 'remote-unverified'
   | 'patch-failed'
+  /** The configured lane archive refused, or did not answer: the worktree is still the only copy. */
+  | 'lane-archive-refused'
+  | 'lane-archive-unknown'
   | 'reset-failed'
+  /** The intent of the release could not be journalled: nothing was touched. */
+  | 'release-unrecorded'
+  /** An earlier release was cut short; its edits are back in the worktree, and the next sweep may release it. */
+  | 'release-put-back'
+  /** A release was cut short and the worktree is not in a state it can be put back from: the owner decides. */
+  | 'release-unfinished'
   | 'state-changed'
   | 'remove-refused'
   | 'remove-unknown'
@@ -267,7 +286,10 @@ function factIsValid(fact: WorktreeReleasedFact): boolean {
  * `key=value` fields, each value percent-encoded. `null` when a field is
  * invalid, so a malformed fact is never journalled.
  */
-export function formatWorktreeReleasedDetail(fact: WorktreeReleasedFact): string | null {
+export function formatWorktreeReleasedDetail(
+  fact: WorktreeReleasedFact,
+  version: WorktreeReleaseDetailVersion = WORKTREE_RELEASED_DETAIL_VERSION,
+): string | null {
   if (!factIsValid(fact)) {
     return null;
   }
@@ -280,7 +302,7 @@ export function formatWorktreeReleasedDetail(fact: WorktreeReleasedFact): string
     ['patchPath', fact.patchPath ?? NONE],
     ['releasedAt', fact.releasedAtIso],
   ];
-  return WORKTREE_RELEASED_DETAIL_VERSION + ' ' + fields.map(([k, v]) => k + '=' + encodeURIComponent(v)).join(' ');
+  return version + ' ' + fields.map(([k, v]) => k + '=' + encodeURIComponent(v)).join(' ');
 }
 
 const DETAIL_KEYS = ['runId', 'attemptId', 'worktreePath', 'branchName', 'headSha', 'patchPath', 'releasedAt'] as const;
@@ -290,12 +312,15 @@ const DETAIL_KEYS = ['runId', 'attemptId', 'worktreePath', 'branchName', 'headSh
  * version, with every field present once, in order and valid, is `null`: an
  * unreadable fact is never guessed.
  */
-export function parseWorktreeReleasedDetail(raw: unknown): WorktreeReleasedFact | null {
+export function parseWorktreeReleasedDetail(
+  raw: unknown,
+  version: WorktreeReleaseDetailVersion = WORKTREE_RELEASED_DETAIL_VERSION,
+): WorktreeReleasedFact | null {
   if (typeof raw !== 'string' || raw.length > 20_000) {
     return null;
   }
   const parts = raw.split(' ');
-  if (parts.length !== DETAIL_KEYS.length + 1 || parts[0] !== WORKTREE_RELEASED_DETAIL_VERSION) {
+  if (parts.length !== DETAIL_KEYS.length + 1 || parts[0] !== version) {
     return null;
   }
   const values: string[] = [];
@@ -337,7 +362,9 @@ export type WorktreeRecreateRefusalReason =
   | 'patch-apply-failed'
   | 'install-failed'
   | 'recreate-failed'
-  | 'recreate-intent-unfinished';
+  | 'recreate-intent-unfinished'
+  /** A release of this worktree was begun and has not ended: the next clean-up sweep settles it. */
+  | 'release-unfinished';
 
 /** The version tag of the `worktree-recreate/v1` journal detail (the intent and the completion). */
 export const WORKTREE_RECREATE_DETAIL_VERSION = 'worktree-recreate/v1';
@@ -522,6 +549,43 @@ export function latestWorktreeReleasedFactOf(items: readonly unknown[], runId: u
     }
   }
   return latest === null ? { kind: 'none' } : { kind: 'found', fact: latest };
+}
+
+/**
+ * The newest release of `runId` that was begun and neither recorded nor undone, or null. While there is one, the
+ * worktree may stand without its uncommitted edits (they are in the saved patch and the archive), or be gone with no
+ * fact, so nothing may be run on it. `refused` for a malformed entry or a corrupt detail.
+ */
+export function unfinishedWorktreeReleaseOf(items: readonly unknown[], runId: string): WorktreeReleasedFact | null | 'refused' {
+  const begun = new Map<string, WorktreeReleasedFact>();
+  const ended = new Set<string>();
+  for (const entry of items) {
+    const read = collectDetailOf(entry, ['completed']);
+    if (read.kind === 'malformed') {
+      return 'refused';
+    }
+    if (read.kind === 'skip') {
+      continue;
+    }
+    // The fields after the tag are the release's identity: the three entries of one release share them exactly.
+    const cut = read.detail.indexOf(' ');
+    const version = read.detail.slice(0, cut);
+    const identity = read.detail.slice(cut + 1);
+    if (version === WORKTREE_RELEASED_DETAIL_VERSION || version === WORKTREE_RELEASE_UNDONE_VERSION) {
+      ended.add(identity);
+    } else if (version === WORKTREE_RELEASE_INTENT_VERSION) {
+      const fact = parseWorktreeReleasedDetail(read.detail, WORKTREE_RELEASE_INTENT_VERSION);
+      if (fact === null) {
+        return 'refused';
+      }
+      if (fact.runId === runId) {
+        begun.set(identity, fact);
+      }
+    }
+  }
+  const open = [...begun].filter(([identity]) => !ended.has(identity)).map(([, fact]) => fact);
+  open.sort((a, b) => Date.parse(a.releasedAtIso) - Date.parse(b.releasedAtIso));
+  return open[open.length - 1] ?? null;
 }
 
 export type WorktreeRecreateState = 'none' | 'intent' | 'completed' | 'refused';

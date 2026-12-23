@@ -9,7 +9,7 @@ import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 import { buildWorktreeRecreate } from './worktree-recreate.js';
-import { buildWorktreeRelease } from './worktree-release.js';
+import { buildLaneArchive, buildWorktreeRelease } from './worktree-release.js';
 
 import {
   ActionAuthorizationAdapter,
@@ -531,6 +531,11 @@ export function composeConductor(input: ComposeConductorInput) {
     },
   };
 
+  // The opt-in lane archive: one adapter for the parked release, the reap of stopped runs and the hourly result.
+  const laneArchive = buildLaneArchive(resolveConductorPolicy(installation?.policy).reaper.archive.lanes, {
+    executorForRecordedHost,
+    workspace,
+  });
   const conductor = {
     stallAfterMinutes,
     laneRunRepository,
@@ -639,7 +644,19 @@ export function composeConductor(input: ComposeConductorInput) {
       computeDigest: sha256HexDigest,
       forgeRead,
       ...(input.graceReap !== undefined ? { graceReap: input.graceReap } : {}),
+      laneArchive,
     }),
+    // What the lane archives of every lane host hold, for the hourly result; absent when the archive is off.
+    ...(laneArchive !== null
+      ? {
+          laneArchiveUsage: async () => {
+            const hosts = Object.entries(installation?.hosts ?? {}).filter(
+              ([, spec]) => spec.roles.includes('lane-runner') && spec.runner?.kind !== 'agy',
+            );
+            return Promise.all(hosts.map(([name]) => laneArchive.laneArchiveUsage(recordedHostRecord(installation, name))));
+          },
+        }
+      : {}),
     // GCPARK1d: the operator-opt-in release of parked worktrees (conductor worktrees release --yes).
     releaseParkedWorktrees: buildWorktreeRelease({
       runRepo: laneRunRepository,
@@ -650,6 +667,7 @@ export function composeConductor(input: ComposeConductorInput) {
       profileRead,
       workspace,
       executorForRecordedHost,
+      laneArchive,
     }),
     // GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans).
     reapOrphanWorktrees: new ReapOrphanWorktreesUseCase({

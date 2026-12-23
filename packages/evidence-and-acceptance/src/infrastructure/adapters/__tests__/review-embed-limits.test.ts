@@ -19,7 +19,7 @@ function chain(...seatIds: string[]): { seatId: string }[] {
 }
 
 describe('review embed limits', () => {
-  it('pins the framing reserve at or above what the real prompt builder adds around an empty diff and brief', () => {
+  it('keeps the framing reserve above the real prompt framing with headroom to spare', () => {
     const framing = (kind: 'brief-check' | 'code-review' | 'pre-merge'): number => {
       const request: RunIndependentReviewRequest = {
         attemptId: 'attempt-' + 'a'.repeat(26),
@@ -54,6 +54,7 @@ describe('review embed limits', () => {
       cliFraming('pre-merge'),
     );
     expect(REVIEW_PROMPT_FRAMING_RESERVE_BYTES).toBeGreaterThanOrEqual(measured);
+    expect(REVIEW_PROMPT_FRAMING_RESERVE_BYTES - measured).toBeGreaterThanOrEqual(512);
     expect(REVIEW_PROMPT_FRAMING_RESERVE_BYTES - measured).toBeLessThanOrEqual(4096);
   });
 
