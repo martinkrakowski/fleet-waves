@@ -193,10 +193,10 @@ describe('state database transactions', () => {
       'transaction-ended',
       filePath,
     );
-    expect((refusal as unknown as { cause?: unknown }).cause).toBe(marker);
+    expect(refusal.cause).toBe(marker);
     expect(rowsOf(db, 'SELECT id FROM items')).toEqual([{ id: 1 }]);
 
-    expectRefused(
+    const withoutError = expectRefused(
       () =>
         db.write(() => {
           connection.exec('COMMIT');
@@ -205,7 +205,22 @@ describe('state database transactions', () => {
       'transaction-ended',
       filePath,
     );
+    expect(withoutError.cause).toBeUndefined();
     expect(rowsOf(db, 'SELECT id FROM items')).toEqual([{ id: 1 }]);
+
+    const elsewhere = new StateDatabaseRefusedError('busy', join(dir, 'elsewhere.db'));
+    const fromElsewhere = expectRefused(
+      () =>
+        db.write((statements) => {
+          statements.run('INSERT INTO items VALUES (2)');
+          connection.exec('COMMIT');
+          throw elsewhere;
+        }),
+      'transaction-ended',
+      filePath,
+    );
+    expect(fromElsewhere.cause).toBe(elsewhere);
+    expect(rowsOf(db, 'SELECT id FROM items ORDER BY id')).toEqual([{ id: 1 }, { id: 2 }]);
     connection.close();
   });
 
@@ -220,21 +235,36 @@ describe('state database transactions', () => {
     });
 
     let firstError: unknown;
-    expectRefused(
-      () =>
-        db.write((statements) => {
-          try {
-            statements.run('INSERT OR ROLLBACK INTO dup VALUES (1)');
-          } catch (error) {
-            firstError = error;
-          }
-          expect(firstError).toBeInstanceOf(Error);
-          statements.run('INSERT INTO dup VALUES (2)');
-        }),
-      'transaction-ended',
-      filePath,
-    );
-    expect(rowsOf(db, 'SELECT a FROM dup')).toEqual([{ a: 1 }]);
+    const endTransaction = (statements: StateStatements): void => {
+      firstError = undefined;
+      try {
+        statements.run('INSERT OR ROLLBACK INTO dup VALUES (1)');
+      } catch (error) {
+        firstError = error;
+      }
+    };
+    const afterwards: ((statements: StateStatements) => unknown)[] = [
+      (statements) => statements.run('INSERT INTO dup VALUES (2)'),
+      () => 'returned as if nothing had happened',
+      () => {
+        throw new Error('a later error of the work');
+      },
+      () => Promise.resolve('too late'),
+    ];
+    for (const next of afterwards) {
+      const refusal = expectRefused(
+        () =>
+          db.write((statements) => {
+            endTransaction(statements);
+            return next(statements);
+          }),
+        'transaction-ended',
+        filePath,
+      );
+      expect(firstError).toBeInstanceOf(Error);
+      expect(refusal.cause).toBe(firstError);
+      expect(rowsOf(db, 'SELECT a FROM dup')).toEqual([{ a: 1 }]);
+    }
 
     expect(db.write((statements) => statements.run('INSERT INTO dup VALUES (3)')).changes).toBe(1);
     expect(rowsOf(db, 'SELECT a FROM dup ORDER BY a')).toEqual([{ a: 1 }, { a: 3 }]);
@@ -356,7 +386,7 @@ db.write((statements) => {
     const exit = await new Promise<number | null>((resolve) => {
       child.on('close', (code) => resolve(code));
     });
-    expect(exit).toBe(null);
+    expect(exit).toBeNull();
 
     db.write((statements) => statements.run('INSERT INTO items VALUES (3)'));
     expect(rowsOf(db, 'SELECT id FROM items ORDER BY id')).toEqual([{ id: 1 }, { id: 3 }]);
@@ -400,6 +430,7 @@ db.write((statements) => {
         'write-failed',
         filePath,
       );
+      expect(rowsOf(over, 'SELECT count(*) AS count FROM many')[0]).toMatchObject({ count: 400 });
     } finally {
       full.close();
     }
@@ -469,29 +500,36 @@ db.write((statements) => {
 
     const other = makeFile(dir, 'other.db');
     const nested = openDb(other);
-    let caught: unknown;
-    try {
-      nested.write((statements) => {
-        statements.run('INSERT INTO items VALUES (1)');
-        try {
-          nested.close();
-        } catch (error) {
-          caught = error;
-        }
-        expect(caught).toBeInstanceOf(Error);
-        expect(caught).not.toBeInstanceOf(StateDatabaseRefusedError);
-        expect((caught as { name?: unknown }).name).toBe('Error');
-        expect((caught as { code?: unknown }).code).toBeUndefined();
-        statements.run('INSERT INTO items VALUES (2)');
-        return 'kept';
-      });
-    } catch (error) {
-      caught = error;
-      expect(caught).toBeInstanceOf(Error);
-      return;
+    const closeError = (): unknown => {
+      try {
+        nested.close();
+      } catch (error) {
+        return error;
+      }
+      return undefined;
+    };
+    let insideWrite: unknown;
+    const answer = nested.write((statements) => {
+      statements.run('CREATE TABLE items (id INTEGER PRIMARY KEY)');
+      statements.run('INSERT INTO items VALUES (1)');
+      insideWrite = closeError();
+      statements.run('INSERT INTO items VALUES (2)');
+      return 'kept';
+    });
+    expect(answer).toBe('kept');
+    let insideRead: unknown;
+    const rows = nested.read((statements) => {
+      insideRead = closeError();
+      return statements.all('SELECT id FROM items ORDER BY id');
+    });
+    expect(rows).toEqual([{ id: 1 }, { id: 2 }]);
+    for (const refusedClose of [insideWrite, insideRead]) {
+      expect(refusedClose).toBeInstanceOf(Error);
+      expect(refusedClose).not.toBeInstanceOf(StateDatabaseRefusedError);
+      expect((refusedClose as Error).message).toBe('close cannot run inside a read or write');
     }
-    expect(rowsOf(nested, 'SELECT id FROM items ORDER BY id')).toEqual([{ id: 1 }, { id: 2 }]);
     nested.close();
+    expectRefused(() => nested.read(() => 1), 'closed', other);
   });
 
   it('keeps nothing and returns nothing when the commit fails', () => {
@@ -524,6 +562,26 @@ db.write((statements) => {
 
     expect(db.write((statements) => statements.run('INSERT INTO child VALUES (11, 1)')).changes).toBe(1);
     expect(rowsOf(db, 'SELECT id FROM child')).toEqual([{ id: 11 }]);
-    connection.close();
+
+    const exec = connection.exec.bind(connection);
+    connection.exec = (sql: string): void => {
+      if (sql === 'ROLLBACK') throw new Error('the rollback failed');
+      exec(sql);
+    };
+    const marker = new Error('work gave up');
+    let thrown: unknown;
+    try {
+      db.write((statements) => {
+        statements.run('INSERT INTO child VALUES (12, 1)');
+        throw marker;
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBe(marker);
+    expectRefused(() => db.read(() => 1), 'closed', filePath);
+    const reopened = openDb(filePath);
+    expect(rowsOf(reopened, 'SELECT id FROM child')).toEqual([{ id: 11 }]);
+    reopened.close();
   });
 });

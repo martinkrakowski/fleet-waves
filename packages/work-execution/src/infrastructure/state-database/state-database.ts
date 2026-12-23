@@ -34,7 +34,7 @@ export interface StateDatabase {
 type Kind = 'read' | 'write';
 type Mode = 'idle' | Kind | 'closed';
 
-const WRITE_WORDS: readonly string[] = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE'];
+const WRITE_WORDS: ReadonlySet<string> = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE']);
 const FIRST_WORD = /^\s*([A-Za-z]+)/;
 const USER_VERSION_IN_WRITE = /^\s*PRAGMA\s+user_version\s*(?:=\s*\d+\s*)?$/i;
 const USER_VERSION_IN_READ = /^\s*PRAGMA\s+user_version\s*$/i;
@@ -54,22 +54,14 @@ function toRefusal(error: unknown, fileName: string): unknown {
   return reason === null ? error : refused(reason, fileName);
 }
 
-/**
- * Detects a transaction SQLite has ended on its own: `BEGIN` only succeeds when none is
- * open. The probe transaction it briefly starts is empty, so undoing it saves nothing.
- */
+/** True once SQLite, or a holder of the connection, has ended the transaction. */
 function transactionEnded(connection: DatabaseSync): boolean {
   try {
-    connection.exec('BEGIN');
+    return !connection.isTransaction;
   } catch {
-    return false;
+    // A connection that is no longer open cannot hold a transaction either.
+    return true;
   }
-  try {
-    connection.exec('ROLLBACK');
-  } catch {
-    // The probe wrote nothing; a failed undo leaves nothing behind either.
-  }
-  return true;
 }
 
 function statementAllowed(kind: Kind, sql: string): boolean {
@@ -80,7 +72,7 @@ function statementAllowed(kind: Kind, sql: string): boolean {
     return kind === 'write' ? USER_VERSION_IN_WRITE.test(sql) : USER_VERSION_IN_READ.test(sql);
   }
   if (kind === 'read') return word === 'SELECT';
-  return WRITE_WORDS.includes(word);
+  return WRITE_WORDS.has(word);
 }
 
 /** `prepare` silently ignores text after the first statement, so compare what it kept. */
@@ -91,59 +83,66 @@ function isSingleStatement(sql: string, statement: StatementSync): boolean {
 }
 
 function prepareSingle(connection: DatabaseSync, fileName: string, sql: string): StatementSync {
-  let statement: StatementSync;
-  try {
-    statement = connection.prepare(sql);
-  } catch (error) {
-    throw toRefusal(error, fileName);
-  }
+  const statement = connection.prepare(sql);
   if (!isSingleStatement(sql, statement)) {
     throw refused('statement-not-allowed', fileName);
   }
   return statement;
 }
 
-function makeStatements(connection: DatabaseSync, fileName: string, kind: Kind): {
+interface StatementScope {
   readonly statements: StateStatements;
+  /** The error of the statement that ended the transaction, as `work` received it. */
+  readonly endedBy: () => unknown;
   readonly end: () => void;
-} {
-  let alive = true;
+}
 
-  const gate = (sql: string): StatementSync => {
+function makeStatements(connection: DatabaseSync, fileName: string, kind: Kind): StatementScope {
+  let alive = true;
+  let endedBy: unknown;
+
+  const checkAllowed = (sql: string): void => {
     if (!alive) throw refused('transaction-ended', fileName);
-    if (transactionEnded(connection)) throw refused('transaction-ended', fileName);
+    if (transactionEnded(connection)) throw refused('transaction-ended', fileName, endedBy);
     if (!statementAllowed(kind, sql)) throw refused('statement-not-allowed', fileName);
-    return prepareSingle(connection, fileName, sql);
+  };
+
+  const execute = <T>(sql: string, step: (statement: StatementSync) => T): T => {
+    checkAllowed(sql);
+    try {
+      return step(prepareSingle(connection, fileName, sql));
+    } catch (error) {
+      const failure = toRefusal(error, fileName);
+      if (transactionEnded(connection)) endedBy = failure;
+      throw failure;
+    }
   };
 
   const statements: StateStatements = {
     run(sql: string, ...values: unknown[]): RunResult {
-      const statement = gate(sql);
-      try {
-        return (statement.run as (...bound: unknown[]) => RunResult)(...values);
-      } catch (error) {
-        throw toRefusal(error, fileName);
-      }
+      return execute(sql, (statement) =>
+        (statement.run as (...bound: unknown[]) => RunResult)(...values),
+      );
     },
     get(sql: string, ...values: unknown[]): unknown {
-      const statement = gate(sql);
-      try {
-        return (statement.get as (...bound: unknown[]) => unknown)(...values);
-      } catch (error) {
-        throw toRefusal(error, fileName);
-      }
+      return execute(sql, (statement) =>
+        (statement.get as (...bound: unknown[]) => unknown)(...values),
+      );
     },
     all(sql: string, ...values: unknown[]): unknown[] {
-      const statement = gate(sql);
-      try {
-        return (statement.all as (...bound: unknown[]) => unknown[])(...values);
-      } catch (error) {
-        throw toRefusal(error, fileName);
-      }
+      return execute(sql, (statement) =>
+        (statement.all as (...bound: unknown[]) => unknown[])(...values),
+      );
     },
   };
 
-  return { statements, end: () => { alive = false; } };
+  return {
+    statements,
+    endedBy: () => endedBy,
+    end: () => {
+      alive = false;
+    },
+  };
 }
 
 function isThenable(value: unknown): boolean {
@@ -158,13 +157,12 @@ function isThenable(value: unknown): boolean {
 
 /** Watches a returned promise so its own rejection cannot end the process later. */
 function settlePromise(value: unknown): void {
-  try {
-    Promise.resolve(value).catch(() => {
-      // The work is already refused; its rejection has nowhere left to go.
-    });
-  } catch {
-    // A thenable that breaks while being watched is still only a refusal.
-  }
+  // Resolving inside the executor turns a thenable that throws into a rejection as well.
+  new Promise<unknown>((resolve) => {
+    resolve(value);
+  }).catch(() => {
+    // The work is already refused; its rejection has nowhere left to go.
+  });
 }
 
 /**
@@ -183,7 +181,9 @@ export function stateDatabaseOver(connection: DatabaseSync, fileName: string): S
     }
   };
 
+  /** Does nothing when SQLite already ended the transaction, so the connection stays usable. */
   const rollBack = (): void => {
+    if (transactionEnded(connection)) return;
     try {
       connection.exec('ROLLBACK');
     } catch {
@@ -191,18 +191,24 @@ export function stateDatabaseOver(connection: DatabaseSync, fileName: string): S
     }
   };
 
-  const settleWorkError = (error: unknown): unknown => {
-    if (error instanceof StateDatabaseRefusedError) {
-      if (!transactionEnded(connection)) rollBack();
+  /**
+   * Picks the error to throw for work that failed. Once the transaction has ended, a part
+   * may have been saved, so only a refusal from this transaction's own statements stands.
+   */
+  const settleWorkError = (error: unknown, endedBy: unknown): unknown => {
+    if (!transactionEnded(connection)) {
+      rollBack();
       return error;
     }
-    if (transactionEnded(connection)) return refused('transaction-ended', fileName, error);
-    rollBack();
-    return error;
+    if (error instanceof StateDatabaseRefusedError) {
+      if (error === endedBy) return error;
+      if (error.reason === 'transaction-ended' && error.filePath === fileName) return error;
+    }
+    return refused('transaction-ended', fileName, endedBy ?? error);
   };
 
-  const commitWork = <T>(result: T): T => {
-    if (transactionEnded(connection)) throw refused('transaction-ended', fileName);
+  const commitWork = <T>(result: T, endedBy: unknown): T => {
+    if (transactionEnded(connection)) throw refused('transaction-ended', fileName, endedBy);
     try {
       connection.exec('COMMIT');
     } catch (error) {
@@ -219,21 +225,23 @@ export function stateDatabaseOver(connection: DatabaseSync, fileName: string): S
     } catch (error) {
       throw toRefusal(error, fileName);
     }
-    const { statements, end } = makeStatements(connection, fileName, kind);
+    const { statements, endedBy, end } = makeStatements(connection, fileName, kind);
     let result: T;
     try {
       result = work(statements);
     } catch (error) {
       end();
-      throw settleWorkError(error);
+      throw settleWorkError(error, endedBy());
     }
     end();
     if (isThenable(result)) {
       settlePromise(result);
-      rollBack();
-      throw new TypeError('work must be synchronous and cannot return a promise');
+      throw settleWorkError(
+        new TypeError('work must be synchronous and cannot return a promise'),
+        endedBy(),
+      );
     }
-    return commitWork(result);
+    return commitWork(result, endedBy());
   };
 
   const runTransaction = <T>(kind: Kind, work: (statements: StateStatements) => T): T => {
