@@ -10,7 +10,7 @@
  */
 
 import { postWriteOperation, type PostWriteOperationResult } from "../web-session";
-import { isSafePathParam } from "../write-operations";
+import { isSafeProjectId } from "../write-operations";
 import {
   mapWriteFailure,
   thrownWriteFailure,
@@ -217,7 +217,7 @@ export async function probeProjectViaProxy(
   projectId: string,
   options?: ProjectActionOptions,
 ): Promise<ProjectProbeOutcome> {
-  if (!isSafePathParam(projectId)) {
+  if (!isSafeProjectId(projectId)) {
     return actionFailure("refused", "project id must be a safe path parameter", "no");
   }
   const send: ProxySender = options?.sendProxy ?? postWriteOperation;
@@ -244,7 +244,7 @@ export async function retireProjectViaProxy(
   expectedRevision: number,
   options?: ProjectActionOptions,
 ): Promise<ProjectRetireOutcome> {
-  if (!isSafePathParam(projectId)) {
+  if (!isSafeProjectId(projectId)) {
     return actionFailure("refused", "project id must be a safe path parameter", "no");
   }
   if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {

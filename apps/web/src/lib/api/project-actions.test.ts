@@ -163,7 +163,7 @@ describe("project actions happy paths", () => {
 describe("project actions refusals", () => {
   it("refuses a bad id or revision without sending anything", async () => {
     const sendProxy = vi.fn<ProxySender>();
-    for (const projectId of ["", "..", "a/b", "a b", null, 123]) {
+    for (const projectId of ["", "..", "a/b", "a\\b", "   ", null, 123]) {
       expect(
         await probeProjectViaProxy(projectId as unknown as string, { sendProxy }),
       ).toEqual({
@@ -192,6 +192,16 @@ describe("project actions refusals", () => {
       });
     }
     expect(sendProxy).not.toHaveBeenCalled();
+  });
+
+  it("sends a project id that needs URL encoding to the proxy", async () => {
+    const sendProxy = vi.fn<ProxySender>(() => ok(probeEnvelope([{ result: "pass" }])));
+    await probeProjectViaProxy("my project", { sendProxy });
+    await retireProjectViaProxy("my project", 1, { sendProxy });
+    expect(sendProxy.mock.calls.map(([request]) => request.params)).toEqual([
+      { projectId: "my project" },
+      { projectId: "my project" },
+    ]);
   });
 
   it("a stale revision is refused with the reason of the API", async () => {
