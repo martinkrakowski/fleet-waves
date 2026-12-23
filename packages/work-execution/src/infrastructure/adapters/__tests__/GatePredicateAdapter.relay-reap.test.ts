@@ -84,7 +84,8 @@ interface Hooks {
   listError?: boolean;
   removeExitCode?: number;
   removeError?: boolean;
-  probeOldExitCode?: number;
+  /** What the old-name probe does instead of running: answers this, throws in the call or rejects. */
+  probeOld?: Partial<CommandRunResult> | 'throws' | 'rejects';
   throwOnTestLOf?: (path: string) => boolean;
 }
 
@@ -150,17 +151,33 @@ function gitAnswer(argv: readonly string[]): Partial<CommandRunResult> {
   return {};
 }
 
+function isOldNameProbe(argv: readonly string[]): boolean {
+  return argv[0] === 'test' && argv[1] === '-e' && /\/pf-gate-[0-9a-f]{24}$/.test(argv[2] ?? '');
+}
+
 function makeExecutor(): CommandExecutorPort {
+  const scripted = makeScriptedExecutor();
+  return {
+    // Not async: a scripted throw leaves the call itself, before any promise exists.
+    run(argv, options) {
+      if (hooks.probeOld === 'throws' && isOldNameProbe(argv)) {
+        records.push([...argv]);
+        throw new Error('old-name probe threw');
+      }
+      return scripted.run(argv, options);
+    },
+  };
+}
+
+function makeScriptedExecutor(): CommandExecutorPort {
   return {
     async run(argv) {
       records.push([...argv]);
-      if (argv[0] === 'test' && argv.includes('-e')) {
-        if (
-          hooks.probeOldExitCode !== undefined &&
-          /\/pf-gate-[0-9a-f]{24}$/.test(argv[2] ?? '')
-        ) {
-          return { exitCode: hooks.probeOldExitCode, signal: null, stdout: '', stderr: '' };
+      if (hooks.probeOld !== undefined && isOldNameProbe(argv)) {
+        if (typeof hooks.probeOld === 'string') {
+          throw new Error('old-name probe rejected');
         }
+        return { exitCode: null, signal: null, stdout: '', stderr: '', ...hooks.probeOld };
       }
       if (argv[0] === 'test' && argv.includes('-L')) {
         if (hooks.throwOnTestLOf?.(argv[2] ?? '') === true) {
@@ -266,16 +283,26 @@ describe('relay gate worktree name', () => {
   });
 
   it('refuses when the old-name probe does not complete', async () => {
-    hooks.probeOldExitCode = 2;
-    const adapter = makeAdapter();
+    const incomplete: NonNullable<Hooks['probeOld']>[] = [
+      { exitCode: 2 },
+      { exitCode: null },
+      { exitCode: null, error: 'probe failed', errorCode: 'timeout' },
+      'throws',
+      'rejects',
+    ];
+    for (const probeOld of incomplete) {
+      hooks = { probeOld };
+      records = [];
 
-    expect(await adapter.evaluateGatePredicates(request())).toEqual({
-      outcome: 'unavailable',
-      reason: 'relay worktree probe did not complete',
-    });
-    expect(locks()).toEqual([]);
-    expect(records.some((argv) => argv.includes('worktree') && argv.includes('add'))).toBe(false);
-    expect(readdirSync(worktreeRoot)).toEqual([]);
+      expect(await makeAdapter().evaluateGatePredicates(request())).toEqual({
+        outcome: 'unavailable',
+        reason: 'relay worktree probe did not complete',
+      });
+      // The probe is the last command: no lock, no second probe, no new name.
+      expect(isOldNameProbe(records.at(-1) ?? [])).toBe(true);
+      expect(records.some((argv) => argv[0] === 'ln')).toBe(false);
+      expect(readdirSync(worktreeRoot)).toEqual([]);
+    }
   });
 });
 

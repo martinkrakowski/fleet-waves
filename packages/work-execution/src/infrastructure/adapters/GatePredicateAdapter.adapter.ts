@@ -2029,6 +2029,27 @@ export class GatePredicateAdapter implements GatePredicatePort {
     }
   }
 
+  /**
+   * Whether the key's old-name path exists on the relay host. Null when the
+   * probe did not complete: it threw, rejected or gave no exit code 0 or 1.
+   */
+  private async probeOldWorktreeName(
+    executor: CommandExecutorPort,
+    oldWorktreePath: string,
+  ): Promise<boolean | null> {
+    try {
+      const probe = await executor.run(["test", "-e", oldWorktreePath], {
+        timeoutMs: GIT_TIMEOUT_MS,
+      });
+      if (gitFailed(probe) || (probe.exitCode !== 0 && probe.exitCode !== 1)) {
+        return null;
+      }
+      return probe.exitCode === 0;
+    } catch {
+      return null;
+    }
+  }
+
   /** Evaluate an agy gate on the relay host, using one owned detached worktree. */
   private async evaluateRelay(
     request: EvaluateGatePredicatesRequest,
@@ -2080,21 +2101,17 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // The old-name path of this key, when it exists, keeps being used: a
     // probe that did not complete refuses and never falls through to the new
     // name, and no lock is taken.
-    const oldNameProbe = await executor.run(["test", "-e", oldWorktreePath], {
-      timeoutMs: GIT_TIMEOUT_MS,
-    });
-    if (
-      gitFailed(oldNameProbe) ||
-      oldNameProbe.exitCode === null ||
-      (oldNameProbe.exitCode !== 0 && oldNameProbe.exitCode !== 1)
-    ) {
+    const oldNameExists = await this.probeOldWorktreeName(
+      executor,
+      oldWorktreePath,
+    );
+    if (oldNameExists === null) {
       return {
         outcome: "unavailable",
         reason: "relay worktree probe did not complete",
       };
     }
-    const worktreePath =
-      oldNameProbe.exitCode === 0 ? oldWorktreePath : detachedWorktreePath;
+    const worktreePath = oldNameExists ? oldWorktreePath : detachedWorktreePath;
     const effectiveRequest = this.effectiveRelayRequest(
       request,
       relay,
