@@ -247,6 +247,14 @@ console.log('result ' + result.status);
     );
     expect(readBuiltSchema(newer)).toEqual({ version: 2, names: [] });
 
+    const negative = join(dir, 'negative.db');
+    buildDatabase(negative, [], -1);
+    expectSchemaRefused(
+      () => ensureWorkExecutionSchema(openStateDatabase({ filePath: negative, create: false })),
+      { reason: 'schema-version-unknown' },
+    );
+    expect(readBuiltSchema(negative)).toEqual({ version: -1, names: [] });
+
     const tables = join(dir, 'tables.db');
     buildDatabase(tables, ['CREATE TABLE other (id TEXT)'], 0);
     expectSchemaRefused(
