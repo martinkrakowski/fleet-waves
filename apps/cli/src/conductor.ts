@@ -2083,6 +2083,7 @@ export async function maybeSweepWorktrees(
           nowIso: nowIsoOf(options),
           dryRun: false,
           maxRemovals: WORKTREE_GC_MAX_REMOVALS,
+          leaveParked: reaper.archive.lanes !== undefined,
           renew: () => gate.renew(Date.parse(nowIsoOf(options)), leaseMs),
           renewFor: (ms) => gate.renew(Date.parse(nowIsoOf(options)), ms),
           checkHalt: () => readSweepHaltStatus(runtime.conductor.halt, runtime.conductor.killallHalt, types.isProxy),
@@ -3279,7 +3280,7 @@ const WORKTREE_RELEASE_MAX_EXAMINED = 16;
 
 /**
  * GCPARK1d: `conductor worktrees release [--dry-run] [--yes] [--grace-minutes N]`. Releases the worktrees
- * of runs parked longer than the grace (default 30 minutes): the head is archived and pushed to the run's
+ * of runs parked longer than the grace (default 30 minutes, or the policy's `laneParkedMinutes` with a lane archive): the head is archived and pushed to the run's
  * own branch, uncommitted edits are saved as an exactly-verified patch, then the worktree is removed and a
  * fact is journalled so a resume can recreate it. Without `--yes` it behaves as `--dry-run` and removes
  * nothing. A live run needs a durable state directory and claims the same worktree-schedule lease as
@@ -3338,6 +3339,7 @@ async function worktreesReleaseCommand(
   // A signal asks the use case to stop; the handler only sets a flag. The lease is released only after the use
   // case has settled, so the schedule never shows the lease free while a release is still pushing or removing.
   const useCase = runtime.conductor.releaseParkedWorktrees;
+  graceMinutes ??= resolveConductorPolicy(runtime.installation?.policy).reaper.archive.lanes?.parkedMinutes;
   let releasing: Promise<void> | null = null;
   const releaseOnce = (): Promise<void> =>
     (releasing ??= useCase
