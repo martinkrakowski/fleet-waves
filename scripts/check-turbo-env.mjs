@@ -158,6 +158,8 @@ const RUNTIME_ONLY = new Set([
   "YARN_NM_MODE",
   // The speech runtime dir the spd-say adapter forwards to its child at runtime; never a build input.
   "XDG_RUNTIME_DIR",
+  // The session bus address the CLI's keychain helper process is given at runtime (apps/cli/src/credential-keychain.ts); never a build input.
+  "DBUS_SESSION_BUS_ADDRESS",
   // Operator opt-in for spoken train-health alerts on the operator host; never a build input.
   "FLEET_AUDIBLE_ALERT",
   // Passed through by the release runner's child allowlist; never a build input.
