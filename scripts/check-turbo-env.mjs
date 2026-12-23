@@ -56,7 +56,10 @@ const RUNTIME_ONLY = new Set([
   // Operator-host switch of the two-phase conducted gate, read once when the conductor is composed
   // (apps/cli/src/composition/work-execution.ts, apps/cli/src/conductor-wiring.ts); a runtime setting, not a build or test input.
   "FLEET_GATE_PHASES",
+  // Operator-host switch of the merge train title suffix and the train's state directory, read once when the conductor is
+  // composed (apps/cli/src/conductor-wiring.ts); runtime settings, not build or test inputs.
   "FLEET_TRAIN_TITLE_CODE",
+  "FLEET_TRAIN_STATE",
   // Operator directory of the premerge receipt files `receipt-<pr>` (one directory per repository), read once at the
   // `conductor land adopt` CLI boundary (apps/cli/src/conductor-land.ts); no build or test output depends on it.
   "FLEET_LAND_RECEIPT_DIR",
