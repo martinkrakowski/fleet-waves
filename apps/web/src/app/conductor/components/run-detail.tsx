@@ -10,6 +10,7 @@ import {
   formatSeatsByRole,
 } from "../run-board-view";
 import { RunCard } from "./run-card";
+import { WatchPanel } from "./watch-panel";
 import styles from "../conductor.module.css";
 
 /**
@@ -102,6 +103,7 @@ function listedView(data: RunDetailData & { view: "listed" }) {
         <h2 className={styles.hostHeading}>Run journal</h2>
         {journalList(data)}
       </section>
+      <WatchPanel runId={data.run.runId} configured={data.source === "api"} />
     </>
   );
 }
