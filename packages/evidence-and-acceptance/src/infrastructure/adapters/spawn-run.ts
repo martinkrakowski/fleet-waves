@@ -148,6 +148,29 @@ export function expireOpenSpawnRuns(): void {
   for (const expire of [...openRuns]) expire();
 }
 
+const startObservers = new Set<(pid: number) => void>();
+
+/**
+ * Be told the pid of every child started from now on, synchronously and as it starts; the child leads the
+ * process group of that id. A process that may die before its children records them this way. Returns the
+ * call that stops it; a throwing observer is ignored.
+ */
+export function observeSpawnRunStarts(observer: (pid: number) => void): () => void {
+  startObservers.add(observer);
+  return () => void startObservers.delete(observer);
+}
+
+function announceStart(pid: number | undefined): void {
+  if (pid === undefined) return;
+  for (const observer of startObservers) {
+    try {
+      observer(pid);
+    } catch {
+      // The run goes on: an observer is no part of it.
+    }
+  }
+}
+
 /**
  * Spawn `file` with `args` (no shell), forward `input` on stdin, enforce the
  * wall-clock timeout and the captured-output cap, and resolve with the
@@ -211,6 +234,7 @@ export function runSpawnOutcome(
       });
       return;
     }
+    announceStart(child.pid);
 
     const settle = (outcome: SpawnRunOutcome): void => {
       if (settled) return;

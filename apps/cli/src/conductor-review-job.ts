@@ -4,15 +4,17 @@
  * SHA-256 equals the digest and its id, attempt, head and kind equal the argv and the job's meta, makes the
  * same composed `requestReview` call, and writes `exit` by rename with the outcome kind and fixed codes only
  * (never reply text). Shortly before the job's deadline it ends the reviewer it still waits for, which would
- * outlive the job otherwise, and records that as a timed-out review. It takes no lock beyond `requestReview`'s and never edits the run record or journal.
+ * outlive the job otherwise, and records that as a timed-out review. Each child it starts is written to
+ * `reviewers` (pid and start time), so that one left by a job that died is found and ended. It takes no lock
+ * beyond `requestReview`'s and never edits the run record or journal.
  * Exit codes: 0 an exit was recorded, 1 refused or not recorded, 2 usage error.
  */
 
 import { createHash } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, renameSync, writeSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, writeSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
-import { expireOpenSpawnRuns } from '@fleet/evidence-and-acceptance';
+import { expireOpenSpawnRuns, observeSpawnRunStarts } from '@fleet/evidence-and-acceptance';
 import {
   formatReviewJobExit,
   REVIEW_JOB_DEADLINE_MAX_SECONDS,
@@ -44,6 +46,12 @@ const REVIEWER_END_CHECK_MS = 1_000;
 const META_MAX_BYTES = 4096;
 const SECONDS_PATTERN = /^\d{1,12}$/;
 const KINDS: readonly string[] = ['brief-check', 'brief-verify', 'code-review', 'pre-merge'];
+/** Every key a request may carry; the type makes a new field of the port fail the build here. */
+const REQUEST_KEYS: Readonly<Record<keyof ReviewRequest, true>> = {
+  requestId: true, kind: true, attemptId: true, projectId: true, candidateHeadSha: true, subject: true,
+  policyRevision: true, implementerModel: true, reviewerModel: true, briefText: true, briefManifestRaw: true,
+  briefPackageDigest: true, diffSummary: true, reReview: true, reservedScope: true, nowIso: true,
+};
 
 export interface ReviewJobRunSeams {
   readonly readStdin?: (maxBytes: number) => Promise<string | null>;
@@ -145,7 +153,7 @@ function requestOf(raw: string | null, args: JobArgs): ReviewRequest | null {
     return null;
   }
   const record = snapshotPlainDataRecord(parsed);
-  if (record === null) return null;
+  if (record === null || !Object.keys(parsed as object).every((key) => Object.hasOwn(REQUEST_KEYS, key))) return null;
   const same =
     record.requestId === args.requestId && record.attemptId === args.attemptId &&
     record.candidateHeadSha === args.head && record.kind === args.kind;
@@ -200,18 +208,33 @@ function writeExit(job: string, exit: ReviewJobExit): boolean {
   }
 }
 
-async function requestedOutcome(runtime: FleetCliRuntime, request: ReviewRequest | null, deadlineSec: number): Promise<ReviewJobExit> {
+/** Appends `<pid> <start time>`, the start time as `/proc/<pid>/stat` has it, to the job's `reviewers`. */
+function recordReviewer(job: string, pid: number): void {
+  const stat = readFileSync(`/proc/${String(pid)}/stat`, 'utf8');
+  const born = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
+  const flag = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW;
+  const fd = openSync(join(job, 'reviewers'), flag, 0o600);
+  try {
+    writeSync(fd, `${String(pid)} ${born}\n`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function requestedOutcome(runtime: FleetCliRuntime, request: ReviewRequest | null, job: string, deadlineSec: number): Promise<ReviewJobExit> {
   if (request === null) return { kind: 'error', reason: 'invalid-job', detail: null };
   // Repeated, so that a reviewer started after the first check (a fallback) is ended too.
   const reviewerEnd = setInterval(() => {
     if (Date.now() >= deadlineSec * 1000 - REVIEWER_END_MARGIN_MS) expireOpenSpawnRuns();
   }, REVIEWER_END_CHECK_MS);
+  const stopRecording = observeSpawnRunStarts((pid) => recordReviewer(job, pid));
   try {
     return exitOfResult(await runtime.conductor.reviewRequest.requestReview(request));
   } catch {
     return { kind: 'error', reason: 'threw', detail: null };
   } finally {
     clearInterval(reviewerEnd);
+    stopRecording();
   }
 }
 
@@ -234,7 +257,7 @@ export async function reviewJobRunCommand(
   }
   const raw = await (seams.readStdin ?? readProcessStdin)(REVIEW_JOB_MAX_REQUEST_BYTES);
   const request = requestOf(raw, args);
-  const exit = await requestedOutcome(runtime, request, deadlineSec);
+  const exit = await requestedOutcome(runtime, request, args.job, deadlineSec);
   if (!writeExit(args.job, exit)) {
     io.stderr('conductor review-job run: the outcome could not be recorded\n');
     return 1;

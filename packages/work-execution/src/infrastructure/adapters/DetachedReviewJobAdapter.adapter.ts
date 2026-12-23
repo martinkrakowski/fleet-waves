@@ -10,6 +10,9 @@
  * reaches the job on stdin, staged in a 0600 file that is unlinked when the job opens it; argv carries its
  * SHA-256 so the job detects tampering.
  *
+ * A reviewer leads a process group of its own, so it can outlive its job. The job writes `reviewers` (pid and
+ * start time per line); a job found dead has those groups ended, and is alive for as long as one remains.
+ *
  * `<root>/slots` bounds how many jobs run at once. `ticket-<request id>` is a reservation, moved into the job
  * directory when the job starts; `queue-<request id>` is the place of a review that was refused. Both hold
  * `<seconds> <digest of the seat key> <request id>` and nothing else.
@@ -83,6 +86,11 @@ EOF
 /**
  * `pid_state DIR` sets `state` to alive, dead or none (no pid file). A pid is alive only when its
  * `/proc/<pid>/cmdline` holds the job directory as an argument, so a dead or reused pid never is.
+ *
+ * For a dead job it then reads `reviewers`: a group that remains is killed when its leader has the recorded
+ * start time, and keeps the job alive until it is gone. A leader with another start time is a reused pid,
+ * which the kernel gives out only once the recorded group is empty. A group without its leader cannot be
+ * told apart, so it is waited for and not signalled.
  */
 const PID_STATE = String.raw`pid_state() {
   state=none
@@ -90,7 +98,17 @@ const PID_STATE = String.raw`pid_state() {
   state=dead
   pid=$(head -c 12 -- "$1/pid" 2>/dev/null)
   case $pid in ''|0*|*[!0-9]*|???????????*) return 0;; esac
-  if kill -0 "$pid" 2>/dev/null && [ -r "/proc/$pid/cmdline" ] && tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$1"; then state=alive; fi
+  if kill -0 "$pid" 2>/dev/null && [ -r "/proc/$pid/cmdline" ] && tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$1"; then state=alive; return 0; fi
+  if [ ! -f "$1/reviewers" ] || [ -L "$1/reviewers" ]; then return 0; fi
+  while read -r group born; do
+    case $group in ''|0*|1|*[!0-9]*|???????????*) continue;; esac
+    kill -0 "-$group" 2>/dev/null || continue
+    if [ -r "/proc/$group/stat" ]; then
+      [ "$(sed -n '$s/.*) //p' "/proc/$group/stat" 2>/dev/null | cut -d' ' -f20)" = "$born" ] || continue
+      kill -9 "-$group" 2>/dev/null
+    fi
+    state=alive
+  done < "$1/reviewers"
 }
 `;
 
@@ -144,7 +162,7 @@ fi
 fail OTHER`;
 
 /**
- * Status script (one snapshot; its only write removes a leftover request file of an ended job). Arguments: root, request id. Prints `NOW <sec>`, then `LOST`,
+ * Status script (one snapshot; it writes only to remove a leftover request file of an ended job, and signals only the reviewer a dead job left). Arguments: root, request id. Prints `NOW <sec>`, then `LOST`,
  * `UNKNOWN`, or `META ...` followed by `EXIT ...` or `PID alive|dead|none`.
  */
 const STATUS_SCRIPT = READ_LINE + PID_STATE + String.raw`root=$1; id=$2
