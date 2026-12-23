@@ -132,6 +132,25 @@ function tableLine(row: ChangeCostRow): string {
   return `| ${cells.join(' | ')} |`;
 }
 
+/** What each model cost per merged change; nothing at all when no model is on record. */
+function modelTable({ byModel }: ChangeCostPeriod): readonly string[] {
+  if (byModel.length === 0) {
+    return [];
+  }
+  const columns = ['Model', 'Changes', 'Metered cost per change', 'Tokens per change'];
+  return [
+    'Lanes by model:',
+    '',
+    `| ${columns.join(' | ')} |`,
+    `|${' --- |'.repeat(columns.length)}`,
+    ...byModel.map((one) => {
+      const tokens = averageText(one.tokensPerChange, (value) => tokenCell(value, 'unknown'));
+      return `| ${one.model} | ${one.changes} | ${averageText(one.usdPerChange, usd)} | ${tokens} |`;
+    }),
+    '',
+  ];
+}
+
 export function renderChangeCostMarkdown(report: ChangeCostReport): string {
   const { period } = report;
   const columns = [
@@ -160,6 +179,7 @@ export function renderChangeCostMarkdown(report: ChangeCostReport): string {
     `|${' --- |'.repeat(columns.length)}`,
     ...report.rows.map(tableLine),
     '',
+    ...modelTable(period),
   ].join('\n');
 }
 
