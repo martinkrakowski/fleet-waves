@@ -22,6 +22,8 @@ export interface TuiAppProps {
   readonly onRawInput?: (key: TuiKey) => void;
   /** True while the interactive screen owns the keyboard (text entry, confirmation). */
   readonly capturing?: boolean;
+  /** True while the rows are a last known copy; they are drawn dimmed. */
+  readonly stale?: boolean;
 }
 
 export function TuiApp(props: TuiAppProps) {
@@ -53,7 +55,9 @@ export function TuiApp(props: TuiAppProps) {
   return (
     <Box flexDirection="column">
       {lines.map((line, index) => (
-        <Text key={index}>{line}</Text>
+        <Text key={index} dimColor={props.stale === true && index > 0 && index < lines.length - 1}>
+          {line}
+        </Text>
       ))}
     </Box>
   );
