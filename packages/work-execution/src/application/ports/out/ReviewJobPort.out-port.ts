@@ -22,9 +22,9 @@ import {
 export const REVIEW_JOB_REQUEST_ID_PATTERN = /^review-[0-9A-HJKMNP-TV-Z]{26}$/;
 
 /**
- * The deadline of a job, in whole seconds. The review transport ends itself within 1800 s, but the reviewer
- * process it spawns is detached from the job's process group, so a deadline kill cannot be relied on to end it:
- * the minimum is the transport's bound plus a 60 s margin, which lets the reviewer end before the job is killed.
+ * The deadline of a job, in whole seconds. The reviewer process is detached from the job's process group, so a
+ * deadline kill cannot be relied on to end it: the job itself ends its reviewer 60 s before the deadline and
+ * records the outcome. The minimum leaves one review its full 1800 s.
  */
 export const REVIEW_JOB_DEADLINE_MIN_SECONDS = 1860;
 export const REVIEW_JOB_DEADLINE_MAX_SECONDS = 2100;
@@ -102,7 +102,7 @@ export interface ReviewJobStatusRequest {
   readonly requestId: string;
 }
 
-/** Precedence: `exit` (finished), a live process before the deadline (running), the deadline (timeout), else died; no directory is lost, an unreadable record unknown. */
+/** Precedence: `exit` (finished), a live process (running, past the deadline too), the deadline (timeout), else died; no directory is lost, an unreadable record unknown. */
 export type ReviewJobStatusResult =
   | { readonly state: 'running' | 'timeout' | 'died'; readonly startedAtSec: number; readonly deadlineSec: number }
   | { readonly state: 'finished'; readonly startedAtSec: number; readonly deadlineSec: number; readonly exit: ReviewJobExit }
