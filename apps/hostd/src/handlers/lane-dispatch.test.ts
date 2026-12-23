@@ -74,6 +74,7 @@ describe('lane.dispatch handler', () => {
     expect(request).toEqual({
       repository: 'org/repo',
       worktree: realpathSync(worktree),
+      requestedWorktree: worktree,
       briefRef: '.lane/brief.md',
       attemptId: 'attempt-1',
       jobId: 'job-1',
@@ -85,6 +86,18 @@ describe('lane.dispatch handler', () => {
     });
     expect(Object.keys(request)).not.toContain('argv');
     expect(highestEpochByJob.get('job-1')).toBe(2);
+  });
+
+  it('passes on a worktree requested through a symbolic link with both its real path and the requested spelling', async () => {
+    const { handler, launcher } = setup();
+    const linked = path.join(root, 'linked');
+    await symlink(worktree, linked);
+    try {
+      expect((await handler.handle(args({ worktree: linked }))).ok).toBe(true);
+    } finally {
+      await rm(linked);
+    }
+    expect(launcher.launch.mock.calls[0]?.[0]).toMatchObject({ worktree: realpathSync(worktree), requestedWorktree: linked });
   });
 
   it('refuses when hostd config is not loaded', async () => {
