@@ -634,6 +634,7 @@ describe('conductor reap --worktrees against real git (C2\')', { timeout: 60_000
       profileRead: runtime.conductor.profileRead,
       workspace,
       attemptArtifact,
+      laneArchive: null,
       actionAuthorization,
       // The reap gate requires a runner resolver; this fixture's recorded host
       // has no real runner seat, so the resolver answers idle for any host.
