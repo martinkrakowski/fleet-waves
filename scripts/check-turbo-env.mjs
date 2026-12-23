@@ -56,6 +56,7 @@ const RUNTIME_ONLY = new Set([
   // Operator-host switch of the two-phase conducted gate, read once when the conductor is composed
   // (apps/cli/src/composition/work-execution.ts, apps/cli/src/conductor-wiring.ts); a runtime setting, not a build or test input.
   "FLEET_GATE_PHASES",
+  "FLEET_TRAIN_TITLE_CODE",
   // Operator directory of the premerge receipt files `receipt-<pr>` (one directory per repository), read once at the
   // `conductor land adopt` CLI boundary (apps/cli/src/conductor-land.ts); no build or test output depends on it.
   "FLEET_LAND_RECEIPT_DIR",
@@ -78,12 +79,15 @@ const RUNTIME_ONLY = new Set([
   "FLEET_V2_GATE_LOCK_DIR",
   "FLEET_SENTINEL_DRIVER_UNIT",
   "FLEET_SENTINEL_GATE_HOST",
+  "FLEET_SENTINEL_JOBS_FILE",
   "FLEET_SENTINEL_WORKTREE_CLONE",
   "FLEET_SENTINEL_WORKTREE_FS",
   "FLEET_SENTINEL_WORKTREE_LIMIT",
   // Operator-host path of the runner registry file, read per call by `fleet-v2 runners list` (apps/cli/src/runners.ts);
   // a runtime path, not a build-time turbo input.
   "FLEET_RUNNER_REGISTRY_PATH",
+  // Operator-host path of the shadow pull runner registry file; unset turns the shadow off (apps/cli/src/shadow-pull-client.ts).
+  "FLEET_SHADOW_PULL_RUNNERS",
   // Asserted STRIPPED from a lane child process environment by spawn-run-child-env.test.ts,
   // which sets and restores them on process.env around each case; never read for behaviour.
   "HTTPS_PROXY",
@@ -110,6 +114,8 @@ const RUNTIME_ONLY = new Set([
   "FLEET_API_ALLOWED_ORIGINS",
   "FLEET_API_ALLOW_REMOTE",
   "FLEET_TELEMETRY_ENDPOINT",
+  // Operator-host switch: `process` leaves the driver's own telemetry exporter out (apps/cli/src/composition/telemetry.ts).
+  "FLEET_TELEMETRY_SENDER",
   "FLEET_OCM_RUN_BIN",
   "FLEET_AGY_RUN_BIN",
   "FLEET_RUNNER_AGENT",
@@ -172,6 +178,8 @@ const RUNTIME_ONLY = new Set([
 const CREDENTIAL = new Set([
   // Path to the runner digest file (hashes of runner credentials): read once by the API startup plugin; never a task input.
   "FLEET_RUNNER_DIGEST_FILE",
+  // Path to the runner client digest file (hashes of lasting tokens): read by the API process only; never a task input.
+  "FLEET_RUNNER_CLIENT_DIGEST_FILE",
   // Path to the ntfy publish token for the Lane Doctor (apps/cli/src/sentinel.ts); never a task input.
   "FLEET_DOCTOR_NTFY_TOKEN_FILE",
   "AWS_SECRET_ACCESS_KEY",
@@ -183,11 +191,17 @@ const CREDENTIAL = new Set([
   "OPENROUTER_API_KEY",
   "OPENCODE_AUTH_FILE",
   "FLEET_API_TOKEN_FILE",
+  // Path to the credential of a service that names its callers: read once at API start; never a task input.
+  "FLEET_API_SERVICE_TOKEN_FILE",
   // The setup-mode token file: read once by the API bootstrap at runtime and
   // scrubbed from the environment; never passed into a task.
   "FLEET_SETUP_TOKEN_FILE",
   "FLEET_TELEMETRY_TOKEN_FILE",
   "FLEET_CONDUCTOR_WAKE_TOKEN_FILE",
+  // Path to the shadow pull client's operate-scope token, read for each submit and cancel (apps/cli/src/shadow-pull-client.ts).
+  "FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE",
+  // Path to the shadow pull client's read-scope token, read for each status and runner list (apps/cli/src/shadow-pull-client.ts).
+  "FLEET_SHADOW_PULL_READ_TOKEN_FILE",
   "FLEET_TEST_SECRET",
   "PASSWORD",
   "SSH_AUTH_SOCK",

@@ -27,7 +27,7 @@ import { readPlainObjectWithOptional } from '../record-input.js';
 const DOOR_KINDS: readonly string[] = ['one-way', 'two-way'];
 const STATES: readonly string[] = ['open', 'answered', 'rejected', 'expired', 'acknowledged'];
 const ANSWER_SHAPES: readonly string[] = ['accept', 'reject', 'answer'];
-const ANSWER_VIAS: readonly string[] = ['web', 'cli', 'signed-decision'];
+const ANSWER_VIAS: readonly string[] = ['web', 'cli', 'signed-decision', 'default'];
 const BLOCK_KINDS: readonly string[] = ['plan', 'pr', 'lane', 'work-order'];
 
 const TITLE_MAX_CHARS = 200;
@@ -63,7 +63,7 @@ const MAX_BLOCK_COUNT = Math.floor((RECORD_JSON_MAX_CHARS + 1) / (MIN_BLOCK_JSON
 export const OWNER_QUESTION_ACTOR_PATTERN = /^agent:[A-Za-z0-9._-]{1,128}$/;
 
 /**
- * Every own key a record may carry (18). `readPlainObjectWithOptional` refuses
+ * Every own key a record may carry (19). `readPlainObjectWithOptional` refuses
  * anything else, so the reflective inspection is bounded by this fixed set.
  */
 const ALLOWED_RECORD_KEYS: readonly string[] = [
@@ -80,6 +80,7 @@ const ALLOWED_RECORD_KEYS: readonly string[] = [
   'state',
   'askedAt',
   'expiresAt',
+  'defaultAnswer',
   'answer',
   'acknowledgement',
   'schemaVersion',
@@ -105,6 +106,16 @@ const ALLOWED_OPTION_KEYS: readonly string[] = ['id', 'label', 'consequence'];
 
 /** Every own key a recommendation may carry (2). */
 const ALLOWED_RECOMMENDATION_KEYS: readonly string[] = ['optionId', 'because'];
+
+/** Every own key a default answer may carry (2). */
+const ALLOWED_DEFAULT_ANSWER_KEYS: readonly string[] = ['optionId', 'atExpiry'];
+
+/**
+ * The closed `apply` rule: only a parked run's own question may stop itself.
+ * The prefix and the option are constants here, never caller input.
+ */
+const PARK_QUESTION_ID_PREFIX = 'park-question:';
+const STOP_OPTION_ID = 'stop';
 
 /** Every own key a block may carry (2). */
 const ALLOWED_BLOCK_KEYS: readonly string[] = ['kind', 'ref'];
@@ -219,7 +230,9 @@ function normaliseTimestamp(field: string, value: string): string {
 
 /**
  * Validate who answered. A signed-decision answer is always the owner: an
- * absent actor reads as 'owner' and anything else is refused. Every other
+ * absent actor reads as 'owner' and anything else is refused. A default answer
+ * is always `default-rule`, and `default-rule` is valid on no other route, so a
+ * default is never recorded as the owner's or an agent's answer. Every other
  * answer accepts 'owner' or `agent:<id>`; a missing actor reads as 'owner' at
  * every schema version until FVM2b tightens the writers. The thrown error
  * never echoes the refused value.
@@ -234,6 +247,15 @@ export function validateAnswerActor(
       return 'owner';
     }
     throw new Error('OwnerQuestion signed-decision answer requires actor owner');
+  }
+  if (answeredVia === 'default') {
+    if (actor === 'default-rule') {
+      return 'default-rule';
+    }
+    throw new Error('OwnerQuestion default answer requires actor default-rule');
+  }
+  if (actor === 'default-rule') {
+    throw new Error('OwnerQuestion answer actor default-rule requires answeredVia default');
   }
   if (actor === undefined) {
     // FVM2a: a missing actor reads as 'owner' at every schema version;
@@ -325,6 +347,8 @@ export class OwnerQuestion {
     const linkedRequestId = readLinkedRequestId(safeInput, doorKind);
     const blocks = OwnerQuestion.readBlocks(safeInput.blocks);
     const state = readState(safeInput);
+    const defaultAnswer = OwnerQuestion.readDefaultAnswer(safeInput.defaultAnswer, options);
+    OwnerQuestion.assertAppliedDefaultAllowed(defaultAnswer, questionId, doorKind, linkedRequestId);
     const answer = OwnerQuestion.readAnswer(
       safeInput.answer,
       state,
@@ -333,6 +357,8 @@ export class OwnerQuestion {
       safeInput.revision,
       audience,
       isLegacy,
+      defaultAnswer,
+      expiresAt,
     );
     const acknowledgement = OwnerQuestion.readAcknowledgement(safeInput.acknowledgement, state, answer);
     const idempotencyKey = readIdempotencyKey(safeInput);
@@ -350,6 +376,7 @@ export class OwnerQuestion {
       state,
       askedAt,
       expiresAt,
+      ...(defaultAnswer === undefined ? {} : { defaultAnswer }),
       answer,
       acknowledgement,
       schemaVersion: OWNER_QUESTION_RECORD_VERSION,
@@ -443,6 +470,68 @@ export class OwnerQuestion {
     return { optionId, because };
   }
 
+  /**
+   * Read the optional default answer through its own property descriptors: a
+   * getter never runs, and a non-object, extra or accessor key is refused. Its
+   * option must be one of the question's options and its `atExpiry` one of the
+   * two known values. Absent stays absent. Errors name the field, never the
+   * value.
+   */
+  private static readDefaultAnswer(
+    defaultAnswer: OwnerQuestionRecord['defaultAnswer'],
+    options: readonly OwnerQuestionOptionRecord[],
+  ): OwnerQuestionRecord['defaultAnswer'] {
+    if (defaultAnswer === undefined) {
+      return undefined;
+    }
+    const snap = readPlainObjectWithOptional(defaultAnswer, [], ALLOWED_DEFAULT_ANSWER_KEYS, {
+      refuseOptionalAccessors: true,
+    });
+    if (snap === null) {
+      throw new Error('OwnerQuestion defaultAnswer must be an object');
+    }
+    const safe = snap as unknown as {
+      readonly optionId: unknown;
+      readonly atExpiry: unknown;
+    };
+    if (typeof safe.optionId !== 'string' || safe.optionId.trim().length === 0) {
+      throw new Error('OwnerQuestion defaultAnswer optionId must be a non-empty string');
+    }
+    const optionId = readText('defaultAnswer optionId', safe.optionId, OPTION_ID_MAX_CHARS);
+    if (!options.some((option) => option.id === optionId)) {
+      throw new Error('OwnerQuestion defaultAnswer names an option that is not one of the options');
+    }
+    if (safe.atExpiry !== 'apply' && safe.atExpiry !== 'escalate') {
+      throw new Error('OwnerQuestion defaultAnswer atExpiry is not one of apply, escalate');
+    }
+    return { optionId, atExpiry: safe.atExpiry };
+  }
+
+  /**
+   * The closed `apply` rule: applying a default answer is allowed only for
+   * stopping a parked run's own question, which starts nothing, spends nothing
+   * and deletes nothing. It is a fixed check here, not a value a caller can
+   * widen; `escalate` carries no such rule.
+   */
+  private static assertAppliedDefaultAllowed(
+    defaultAnswer: OwnerQuestionRecord['defaultAnswer'],
+    questionId: string,
+    doorKind: OwnerQuestionRecord['doorKind'],
+    linkedRequestId: string | null,
+  ): void {
+    if (defaultAnswer === undefined || defaultAnswer.atExpiry !== 'apply') {
+      return;
+    }
+    const isParkedTwoWay = doorKind === 'two-way' && linkedRequestId === null;
+    const isStop =
+      questionId.startsWith(PARK_QUESTION_ID_PREFIX) && defaultAnswer.optionId === STOP_OPTION_ID;
+    if (!isParkedTwoWay || !isStop) {
+      throw new Error(
+        'OwnerQuestion defaultAnswer apply is allowed only for stopping a parked run',
+      );
+    }
+  }
+
   private static readBlocks(
     blocks: readonly OwnerQuestionBlockRecord[] | undefined,
   ): readonly OwnerQuestionBlockRecord[] {
@@ -478,6 +567,8 @@ export class OwnerQuestion {
     revision: number,
     audience: OwnerQuestionAudience,
     isLegacy: boolean,
+    defaultAnswer: OwnerQuestionRecord['defaultAnswer'],
+    expiresAt: string | null,
   ): OwnerQuestionAnswerRecord | null {
     if (answer === undefined || answer === null) {
       if (state === 'answered' || state === 'rejected') {
@@ -525,6 +616,9 @@ export class OwnerQuestion {
       throw new Error('OwnerQuestion answer requires a valid answeredAt timestamp');
     }
     const actor = validateAnswerActor(safeAnswer.actor, safeAnswer.answeredVia, isLegacy);
+    if (safeAnswer.answeredVia === 'default') {
+      OwnerQuestion.assertDefaultAnswerRoute(safeAnswer, defaultAnswer, expiresAt);
+    }
     // Domain backstop: an agent answers only where the asker opened the door
     // to any audience, and never through a signed owner decision.
     if (
@@ -573,6 +667,48 @@ export class OwnerQuestion {
       sessionId: sessionId === null ? null : readText('answer sessionId', sessionId, ID_MAX_CHARS),
       actor,
     };
+  }
+
+  /**
+   * The `default` answer route is closed: it records the record's own applied
+   * default answer, with no free text, reason or session, and nothing else.
+   * It can only have fired at expiry, so the question must have an expiry no
+   * later than the recorded answer time. `validateAnswerActor` already refuses
+   * any actor but `default-rule` here.
+   */
+  private static assertDefaultAnswerRoute(
+    answer: {
+      readonly shape: string;
+      readonly optionId: unknown;
+      readonly text: unknown;
+      readonly reason: unknown;
+      readonly sessionId: unknown;
+      readonly answeredAt: string;
+    },
+    defaultAnswer: OwnerQuestionRecord['defaultAnswer'],
+    expiresAt: string | null,
+  ): void {
+    if (defaultAnswer === undefined || defaultAnswer.atExpiry !== 'apply') {
+      throw new Error('OwnerQuestion answer via default requires a defaultAnswer applied at expiry');
+    }
+    if (expiresAt === null || Date.parse(expiresAt) > Date.parse(answer.answeredAt)) {
+      throw new Error(
+        'OwnerQuestion answer via default requires expiresAt at or before answer answeredAt',
+      );
+    }
+    if (answer.shape !== 'answer') {
+      throw new Error('OwnerQuestion answer via default must have shape answer');
+    }
+    if (answer.optionId !== defaultAnswer.optionId) {
+      throw new Error('OwnerQuestion answer via default must name the option of the default answer');
+    }
+    if (
+      (answer.text ?? null) !== null ||
+      (answer.reason ?? null) !== null ||
+      (answer.sessionId ?? null) !== null
+    ) {
+      throw new Error('OwnerQuestion answer via default carries no text, reason or sessionId');
+    }
   }
 
   private static readAcknowledgement(
@@ -626,6 +762,9 @@ export class OwnerQuestion {
       options: Object.freeze(this.record.options.map((option) => ({ ...option }))),
       blocks: Object.freeze(this.record.blocks.map((block) => ({ ...block }))),
       recommendation: { ...this.record.recommendation },
+      ...(this.record.defaultAnswer === undefined
+        ? {}
+        : { defaultAnswer: { ...this.record.defaultAnswer } }),
       answer: this.record.answer === null ? null : { ...this.record.answer },
       acknowledgement:
         this.record.acknowledgement === null ? null : { ...this.record.acknowledgement },
@@ -775,7 +914,11 @@ function askProjection(record: OwnerQuestionRecord): AskProjection {
 }
 
 /**
- * True when two records ask the same thing: askedBy, title, body, options, recommendation, doorKind, linkedRequestId, blocks and expiresAt all equal. Ids, revision, times, state, answer, acknowledgement and the key itself are not compared.
+ * True when two records ask the same thing: askedBy, title, body, options,
+ * recommendation, doorKind, linkedRequestId, blocks and expiresAt all equal.
+ * Ids, revision, times, state, answer, acknowledgement and the key itself are
+ * not compared. `defaultAnswer` is not compared either, so a repeated ask of a
+ * question stored before that field existed still finds it.
  */
 export function sameOwnerQuestionAsk(left: OwnerQuestionRecord, right: OwnerQuestionRecord): boolean {
   return JSON.stringify(askProjection(left)) === JSON.stringify(askProjection(right));

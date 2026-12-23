@@ -518,6 +518,28 @@ describe('brief-check requires the brief text (SEC-4)', () => {
     expect(reviewer.calls[0]?.briefText).toBe('Do the thing.');
   });
 
+  it.each([
+    ['code-review', true],
+    ['pre-merge', true],
+    ['brief-check', false],
+  ] as const)('hands the reserved scope of the brief to a %s: %s', async (kind, handed) => {
+    const reviewer = new StubReviewer();
+    const useCase = new RequestIndependentReviewUseCase({
+      repo: new InMemoryAssessmentRepo([sampleRecord()]),
+      reviewer,
+      archive: new StubArchive(),
+    });
+    const reservedScope = { reservedParts: ['the command registration -> UNIT-2'], ownedPaths: ['src/a.ts'] };
+    await useCase.requestIndependentReview({
+      ...requestFor('code-review', kind === 'brief-check' ? 'Do the thing.' : undefined),
+      kind,
+      requestId: REQUEST_ID,
+      reservedScope,
+    });
+    expect(reviewer.calls).toHaveLength(1);
+    expect(reviewer.calls[0]?.reservedScope).toEqual(handed ? reservedScope : undefined);
+  });
+
   it('still runs a code-review without a briefText', async () => {
     const repo = new InMemoryAssessmentRepo([sampleRecord()]);
     const reviewer = new StubReviewer();
@@ -550,6 +572,11 @@ describe('unknown cause codes on receipts and the chain-name guard (RV2, CO9 #77
     };
   }
 
+  const DIAGNOSTICS = {
+    responseChars: 10, jsonParsed: true, verdictToken: 'FAIL', findingsDeclared: 0, findingsParsed: 0,
+    finishReason: 'stop', truncated: false, inputChars: 99,
+  } as const;
+
   function unknownReviewer(unknownReason: string): StubReviewer {
     const reviewer = new StubReviewer();
     const delegate = reviewer.runIndependentReview.bind(reviewer);
@@ -564,6 +591,7 @@ describe('unknown cause codes on receipts and the chain-name guard (RV2, CO9 #77
         rawOutput: 'the reviewer could not decide',
         completedAtIso: '2026-11-06T00:00:00.000Z',
         unknownReason: unknownReason as never,
+        diagnostics: DIAGNOSTICS,
       };
     };
     return reviewer;
@@ -586,6 +614,7 @@ describe('unknown cause codes on receipts and the chain-name guard (RV2, CO9 #77
 
       const stored = await repo.findAssessmentById('asm-1');
       expect(stored?.reviewReceipts[0]?.unknownReason).toBe(unknownReason);
+      expect(stored?.reviewReceipts[0]?.diagnostics).toEqual(DIAGNOSTICS);
 
       // Replaying the same requestId returns the stored receipt, unknownReason
       // included, without running a second review.

@@ -268,6 +268,44 @@ describe('ForgeReadAdapter.readPullRequest', () => {
     });
   });
 
+  it('reads the full nested shape gh answers for the owner and the merge commit', () => {
+    const open = JSON.stringify({
+      ...JSON.parse(OPEN_FIXTURE),
+      headRepositoryOwner: { id: 'example-id', name: 'Example Owner', login: 'example-owner' },
+    });
+    expect(parsePullRequestView(open, { kind: 'number', number: 259 })).toMatchObject({
+      outcome: 'found',
+      pullRequest: { headRepositoryOwner: 'example-owner' },
+    });
+    expect(parsePullRequestView(MERGED_FIXTURE, { kind: 'number', number: 202 })).toMatchObject({
+      outcome: 'found',
+      pullRequest: { mergeCommitSha: '3fe9fac07688024ae64dc5a3da66010e4418d628' },
+    });
+  });
+
+  it.each([
+    ['a field that was not requested', '"title":"example"'],
+    ['an own __proto__ key', '"__proto__":{"state":"OPEN"}'],
+    ['an own constructor key', '"constructor":{}'],
+  ])('is unavailable when the answer carries %s', (_label, member) => {
+    const payload = `{${member},${OPEN_FIXTURE.slice(1)}`;
+    expect(parsePullRequestView(payload, { kind: 'number', number: 259 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'gh pr view returned an unreadable pull request',
+    });
+  });
+
+  it.each([
+    ['owner', { headRepositoryOwner: { login: 'example-owner', extra: true } }],
+    ['merge commit', { mergeCommit: { oid: '3fe9fac07688024ae64dc5a3da66010e4418d628', extra: true } }],
+  ])('is unavailable when the %s carries an unknown key', (_label, override) => {
+    const payload = JSON.stringify({ ...JSON.parse(MERGED_FIXTURE), ...override });
+    expect(parsePullRequestView(payload, { kind: 'number', number: 202 })).toEqual({
+      outcome: 'unavailable',
+      reason: 'gh pr view returned an unreadable pull request',
+    });
+  });
+
   it('is not-found when gh reports no PR for the branch or the number', async () => {
     const branch = makeRunGh({ exitCode: 1, stdout: '', stderr: BRANCH_NOT_FOUND_STDERR });
     const branchResult = await makeAdapter({ runGh: branch.runGh }).readPullRequest({
@@ -754,17 +792,13 @@ describe('ForgeReadAdapter.readPullRequestChangedFiles', () => {
     expect(calls[0]).toEqual(['pr', 'view', '7', '-R', 'acme/fleet', '--json', 'files,changedFiles']);
   });
 
-  it('enforces 100-file and 4-MiB stdout bounds on PR changed files and verifies changedFiles', async () => {
+  it('enforces the 4-MiB stdout bound on PR changed files and verifies changedFiles', async () => {
     const make = (count: number) => Array.from({ length: count }, (_, index) => `packages/p/file-${index}.ts`);
     const atBound = adapterFor(filesStdout(make(99)));
     const found = await atBound.adapter.readPullRequestChangedFiles({ pullRequestNumber: 1 });
     expect(found.outcome === 'found' && found.files.length).toBe(99);
-    const at100 = adapterFor(filesStdout(make(100)));
-    expect(await at100.adapter.readPullRequestChangedFiles({ pullRequestNumber: 1 })).toEqual({
-      outcome: 'unknown',
-      reason: 'too-many-files',
-    });
-    const overReported = adapterFor(filesStdout(make(50), 150));
+    expect(atBound.calls).toHaveLength(1);
+    const overReported = adapterFor(filesStdout(make(50), 99));
     expect(await overReported.adapter.readPullRequestChangedFiles({ pullRequestNumber: 1 })).toEqual({
       outcome: 'unknown',
       reason: 'too-many-files',
@@ -773,6 +807,87 @@ describe('ForgeReadAdapter.readPullRequestChangedFiles', () => {
     expect(await huge.adapter.readPullRequestChangedFiles({ pullRequestNumber: 1 })).toEqual({
       outcome: 'unknown',
       reason: 'files-too-large',
+    });
+  });
+
+  describe('a pull request of 100 files or more', () => {
+    const page = (count: number, last = 'z/last.ts') =>
+      Array.from({ length: count }, (_, index) =>
+        JSON.stringify({ path: index === count - 1 ? last : `packages/p/file-${index}.ts` }),
+      ).join('\n');
+
+    /** `gh pr view` lists the first 100 files of `count`; the paged listing answers `pages`. */
+    function pagedAdapter(count: number, pages: Partial<GhInvocationResult> | 'hang', timeoutMs?: number) {
+      const calls: (readonly string[])[] = [];
+      const first = Array.from({ length: Math.min(count, 100) }, (_, index) => `packages/p/file-${index}.ts`);
+      const adapter = new ForgeReadAdapter({
+        owner: 'acme',
+        repo: 'fleet',
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        runGh: async (args) => {
+          calls.push(args);
+          if (args[0] === 'pr') {
+            return { exitCode: 0, stdout: filesStdout(first, count), stderr: '' };
+          }
+          return pages === 'hang'
+            ? new Promise<GhInvocationResult>(() => undefined)
+            : { exitCode: 0, stdout: '', stderr: '', ...pages };
+        },
+      });
+      return { adapter, calls };
+    }
+
+    it('is read in full from the paged listing, past the first 100 files', async () => {
+      const { adapter, calls } = pagedAdapter(166, { stdout: page(166) });
+      const result = await adapter.readPullRequestChangedFiles({ pullRequestNumber: 42 });
+      expect(result.outcome === 'found' && result.files.length).toBe(166);
+      expect(result.outcome === 'found' && result.files.includes('z/last.ts')).toBe(true);
+      expect(calls[1]).toEqual([
+        'api',
+        '--paginate',
+        'repos/acme/fleet/pulls/42/files?per_page=100',
+        '--jq',
+        '.[] | {path: .filename}',
+      ]);
+      expect(calls).toHaveLength(2);
+    });
+
+    it('is read in full at exactly 100 files and one below the 3000-file cap', async () => {
+      for (const count of [100, 2999]) {
+        const { adapter } = pagedAdapter(count, { stdout: page(count) });
+        const result = await adapter.readPullRequestChangedFiles({ pullRequestNumber: 42 });
+        expect(result.outcome === 'found' && result.files.length).toBe(count);
+      }
+    });
+
+    it('is unknown at the 3000-file cap of the forge, without reading the pages', async () => {
+      const { adapter, calls } = pagedAdapter(3000, { stdout: page(3000) });
+      expect(await adapter.readPullRequestChangedFiles({ pullRequestNumber: 42 })).toEqual({
+        outcome: 'unknown',
+        reason: 'too-many-files',
+      });
+      expect(calls).toHaveLength(1);
+    });
+
+    it.each([
+      ['a listing shorter than the count', { stdout: page(165) }, 'too-many-files'],
+      ['a listing longer than the count', { stdout: page(167) }, 'too-many-files'],
+      ['an empty listing', { stdout: '' }, 'too-many-files'],
+      ['a line that is not JSON', { stdout: `${page(165)}\n{ not json` }, 'unreadable-files'],
+      ['an unscreened path', { stdout: page(166, '../outside.ts') }, 'unreadable-files'],
+      ['a failed page read', { exitCode: 1, stdout: page(166) }, 'files-failed'],
+      ['an oversized listing', { stdout: `${page(166)}${' '.repeat(4_194_304)}` }, 'files-too-large'],
+    ] as const)('is unknown on %s', async (_name, pages, reason) => {
+      const { adapter } = pagedAdapter(166, pages);
+      expect(await adapter.readPullRequestChangedFiles({ pullRequestNumber: 42 })).toEqual({ outcome: 'unknown', reason });
+    });
+
+    it('is unknown when the paged listing outlives the read deadline', async () => {
+      const { adapter } = pagedAdapter(166, 'hang', 20);
+      expect(await adapter.readPullRequestChangedFiles({ pullRequestNumber: 42 })).toEqual({
+        outcome: 'unknown',
+        reason: 'files-timed-out',
+      });
     });
   });
 

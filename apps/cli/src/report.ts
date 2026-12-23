@@ -24,6 +24,8 @@ import type {
 
 import type { FleetCliRuntime } from './composition.js';
 import type { CliIo } from './index.js';
+import { changeCostCommand } from './report-change-cost.js';
+import { findingVerdictsCommand } from './report-finding-verdicts.js';
 
 export interface ReportCliOptions {
   /** Clock override for tests; production uses the system clock. */
@@ -32,6 +34,8 @@ export interface ReportCliOptions {
 
 export const REPORT_HELP = `Usage: fleet-v2 report weekly
        fleet-v2 report lane-usage [--since <ISO>] [--until <ISO>] [--infra-usd-per-hour <n>] [--infra-rate-source <label>] [--infra-usd-measured <n>] [--infra-minutes <n>]
+       fleet-v2 report change-cost --input <file> [--since <ISO>] [--until <ISO>]
+       fleet-v2 report finding-verdicts [--since <ISO>] [--until <ISO>] [--git-dir <path>]
 
 Weekly run-journal service report (read-only): reads the lane runs, the keyed
 run journal and conductor park notices of the selected state directory and
@@ -43,6 +47,17 @@ and the keyed run journal, filters usage rows to the window (default: the
 trailing 7 days) and prints one JSON document with per-lane and report-level
 infrastructure cost estimates, measured-infrastructure comparisons, merged-lane
 percentiles and a seat breakdown. It writes nothing.
+
+Change cost report (read-only): one row per merged change with its maker, time,
+attempts and cost, five summary lines, and the same report as Markdown in the
+\`markdown\` field. The input file names the merged changes and the usage outside
+the platform; the stores add lane runs and metered spend. The period defaults to
+the trailing 7 days and is compared with the one before. It writes nothing.
+
+Finding verdicts (read-only): one row per reviewer, review kind and finding
+class with the verdict columns of each, and the same table as Markdown in the
+\`markdown\` field. Reviews are selected by completion time (default: the
+trailing 7 days). Without --git-dir a finding that needs git is unreadable.
 
 Exit codes: 0 completed, 1 a source could not be read or the report was refused, 2 usage error.`;
 
@@ -525,6 +540,12 @@ export async function reportCommand(
   }
   if (subcommand === 'lane-usage') {
     return await laneUsageCommand(argv.slice(1), io, runtime, options);
+  }
+  if (subcommand === 'change-cost') {
+    return await changeCostCommand(argv.slice(1), io, runtime, options.now?.() ?? new Date());
+  }
+  if (subcommand === 'finding-verdicts') {
+    return await findingVerdictsCommand(argv.slice(1), io, runtime, { now: options.now?.() ?? new Date() });
   }
   io.stderr(`Unknown report subcommand\n`);
   return 2;

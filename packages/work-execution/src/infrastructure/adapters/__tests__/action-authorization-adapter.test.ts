@@ -1200,3 +1200,86 @@ describe('ActionAuthorizationAdapter control and bidi characters (CO24d)', () =>
     expect(result.outcome).toBe('consumed');
   });
 });
+
+describe('ActionAuthorizationAdapter: the carried-from head of a consume request (U6)', () => {
+  const REVIEWED = 'a'.repeat(40);
+  const POSTED = 'b'.repeat(40);
+
+  function base(): Record<string, unknown> {
+    return {
+      authorizationGrantId: 'grant-carried',
+      actionId: 'action-carried',
+      actionKind: 'post-status',
+      expectedHeadSha: POSTED,
+      attemptId: 'attempt-carried',
+      carriedFromHeadSha: REVIEWED,
+    };
+  }
+
+  async function consume(request: unknown) {
+    const seen: unknown[] = [];
+    const adapter = new ActionAuthorizationAdapter({
+      consumeGrant: async (received) => {
+        seen.push(received);
+        return { outcome: 'consumed', actionId: received.actionId };
+      },
+    });
+    const result = await adapter.consumeActionAuthorization(request as never);
+    return { result, seen };
+  }
+
+  it('hands the delegate a plain copy that names the reviewed head', async () => {
+    const { result, seen } = await consume(base());
+    expect(result).toEqual({ outcome: 'consumed', actionId: 'action-carried' });
+    expect(seen).toEqual([base()]);
+  });
+
+  it('refuses an accessor without running it, a throwing Proxy and a wrong-typed value before the delegate', async () => {
+    let getterRuns = 0;
+    const accessor = base();
+    Object.defineProperty(accessor, 'carriedFromHeadSha', {
+      enumerable: true,
+      get: () => {
+        getterRuns += 1;
+        return REVIEWED;
+      },
+    });
+    const throwing = new Proxy(base(), {
+      getOwnPropertyDescriptor: (target, key) => {
+        if (key === 'carriedFromHeadSha') {
+          throw new Error('trap');
+        }
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    for (const request of [
+      accessor,
+      throwing,
+      { ...base(), carriedFromHeadSha: [REVIEWED] },
+      { ...base(), carriedFromHeadSha: null },
+      { ...base(), carriedFromHeadSha: 'A'.repeat(40) },
+    ]) {
+      const { result, seen } = await consume(request);
+      expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+      expect(seen).toHaveLength(0);
+    }
+    expect(getterRuns).toBe(0);
+  });
+
+  it('reads the value once, so a Proxy that changes its answer cannot pass a head that was not checked', async () => {
+    let reads = 0;
+    const changing = new Proxy(base(), {
+      getOwnPropertyDescriptor: (target, key) => {
+        const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+        if (key !== 'carriedFromHeadSha' || descriptor === undefined) {
+          return descriptor;
+        }
+        reads += 1;
+        return { ...descriptor, value: reads === 1 ? REVIEWED : POSTED };
+      },
+    });
+    const { seen } = await consume(changing);
+    expect(reads).toBe(1);
+    expect(seen).toEqual([base()]);
+  });
+});

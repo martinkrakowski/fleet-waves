@@ -57,11 +57,13 @@ import {
 
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
 
+import { baseBranchCiQuestion } from './base-branch-ci.js';
 import { createDryRunFakes } from './conductor-dry-run.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
 import { newUlid } from './ulid.js';
 import type { FleetCliRuntime } from './composition.js';
+import { detachedReviewWiringOf } from './composition/conductor.js';
 
 const CREDIT_FLOOR_MAX_USD = 10_000;
 
@@ -110,6 +112,24 @@ export function buildCreditFloorOption(
   }
   const transport = proxyCreditTransport(baseUrl);
   return { minUsd, readCredit: (timeoutMs) => readInvariantCredit(transport, timeoutMs) };
+}
+
+/** Resolve every open notice the credit floor raised; a refused resolve throws, so the caller tries again. */
+async function resolveCreditFloorItems(runtime: FleetCliRuntime): Promise<void> {
+  const { listAttentionItems, clearAttentionItem } = runtime.coordination;
+  const { items } = await listAttentionItems.listAttentionItems({ state: 'open' });
+  for (const { item } of items) {
+    if (item.kind.startsWith('credit-floor-')) {
+      const result = await clearAttentionItem.clearAttentionItem(
+        { action: 'resolve', projectId: item.projectId, kind: item.kind, subject: item.subject, reason: 'resolved' },
+        'machine',
+        'fleet-v2-conductor',
+      );
+      if (result.outcome === 'refused') {
+        throw new Error('a credit-floor notice was not resolved');
+      }
+    }
+  }
 }
 
 /**
@@ -426,6 +446,24 @@ export function escalationWiringOf(installation?: FleetInstallation): {
   };
 }
 
+/**
+ * `policy.conductor.slowSuites` as the live conductor uses it. `ci` needs the two-phase gate, and it cannot work with
+ * merge train candidates: a candidate's first CI run reports no `gate`, which is the result this mode waits for. Either
+ * way the conductor refuses to start instead of waiting on every run.
+ */
+export function slowSuitesInCiOf(policy: { readonly slowSuites: 'local' | 'ci' }, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (policy.slowSuites !== 'ci') {
+    return false;
+  }
+  if (env['FLEET_GATE_PHASES'] !== '1') {
+    throw new Error("policy.conductor.slowSuites 'ci' needs FLEET_GATE_PHASES=1");
+  }
+  if (env['FLEET_TRAIN_TITLE_CODE'] === '1') {
+    throw new Error("policy.conductor.slowSuites 'ci' cannot be used with FLEET_TRAIN_TITLE_CODE=1");
+  }
+  return true;
+}
+
 export function buildLiveConductorDriver(
   runtime: FleetCliRuntime,
   options: { readonly maxActiveRuns: number; readonly passConcurrency?: number; readonly stateDir?: string },
@@ -532,6 +570,7 @@ export function buildLiveConductorDriver(
     stopGraceMinutes: policy.stopGraceMinutes,
     fixNoProgressCapMinutes: policy.fixNoProgressCapMinutes,
     reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes,
+    codeReviewBesideBriefCheck: policy.codeReviewBesideBriefCheck,
     perLaneCostCeiling: runtime.installation?.policy?.perLaneCostCeiling,
     dispatchAttempt: execution.dispatchAttempt,
     cancelPreparedAttempt,
@@ -545,6 +584,7 @@ export function buildLiveConductorDriver(
     evaluateAttemptGate: instrumentPort(conductorGateOf(runtime), passRecorder, { '*': 'gate-poll' }),
     // GATEPHASE: two-phase conducted gate, off unless the operator host sets `FLEET_GATE_PHASES=1`.
     gatePhases: process.env['FLEET_GATE_PHASES'] === '1',
+    slowSuitesInCi: slowSuitesInCiOf(policy),
     runnerForAttempt: execution.runnerForAttempt,
     reviewRequest: conductor.reviewRequest,
     reviewAssessment: conductor.reviewAssessment,
@@ -572,6 +612,7 @@ export function buildLiveConductorDriver(
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
     ciFixRounds: policy.ciFixRounds,
     maxSeatParks: policy.maxSeatParks,
+    ...detachedReviewWiringOf(runtime.installation, options.stateDir),
     forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     // CT-2b: the same adapter answers whether a merged PR head contains the lane head.
     forgeAncestry: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
@@ -594,10 +635,13 @@ export function buildLiveConductorDriver(
     // R7b2b: the park escalation seat and the primary reviewer model; absent policy key passes neither.
     ...escalationWiringOf(runtime.installation),
   });
+  const baseBranchCi = baseBranchCiQuestion(runtime.installation, execution.forgeRead);
   const start = new StartLaneRunUseCase({
     workOrderRepo: execution.workOrderRepository,
     profileRead: conductor.profileRead,
-    halt: conductor.halt,
+    ...(baseBranchCi === undefined ? {} : { baseBranchCi }),
+    // A start during a credit block would only hold a slot: it is refused as under a halt.
+    halt: { read: () => conductor.halt.readForStart(new Date().toISOString()) },
     capacity: admission,
     executionJournal: execution.executionJournal,
     workspace: execution.workspace,
@@ -606,6 +650,7 @@ export function buildLiveConductorDriver(
     runRepo: conductor.laneRunRepository,
     runJournal: passRunJournal,
     newEntryId: conductor.newUlid,
+    reviewFixRounds: policy.reviewFixRounds,
     cancelPreparedAttempt,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
@@ -639,6 +684,7 @@ export function buildLiveConductorDriver(
     executionJournal: execution.executionJournal,
     computeDigest: sha256HexDigest,
     isProxy: types.isProxy,
+    unitSize: runtime.installation?.policy?.unitSize,
     recordHeldRelease: createHeldReleaseRecorder(execution.executionJournal),
   });
   const creditFloor = buildCreditFloorOption();
@@ -692,6 +738,7 @@ export function buildLiveConductorDriver(
               unusableReadings: creditFloorUnusableCount(options.stateDir),
               setHalt: conductor.halt,
               recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
+              resolveAttentionItems: () => resolveCreditFloorItems(runtime),
               attentionProjectId,
             },
           }),
@@ -699,7 +746,14 @@ export function buildLiveConductorDriver(
       expireApprovedWorkOrders: async (nowIso) => {
         // The TTL never counts halted time: it runs from the last halt change at the earliest.
         const halt = await conductor.halt.read();
-        const windowStartIso = halt.state === 'clear' ? halt.record?.changedAtIso : undefined;
+        const haltChangedAtIso = halt.state === 'clear' ? halt.record?.changedAtIso : undefined;
+        // Nor time an unreadable credit balance blocked: from the last blocked pass, or from now when that is not known.
+        const blockedAtIso =
+          creditFloor === undefined ? null : await conductor.halt.lastCreditBlockIso().catch(() => nowIso);
+        const windowStartIso =
+          blockedAtIso !== null && (haltChangedAtIso === undefined || Date.parse(blockedAtIso) > Date.parse(haltChangedAtIso))
+            ? blockedAtIso
+            : haltChangedAtIso;
         return new ExpireApprovedWorkOrdersUseCase({
           workOrderRepo: execution.workOrderRepository,
           runRepo: conductor.laneRunRepository,

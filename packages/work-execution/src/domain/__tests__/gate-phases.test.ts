@@ -99,3 +99,22 @@ describe('isCiOrderedGatePhaseCommandList (GATEPHASE1)', () => {
     expect(isCiOrderedGatePhaseCommandList([cmd('yarn', 'typecheck'), cmd('yarn', 'build')])).toBe(false);
   });
 });
+
+describe('planGatePhases with the slow suites taken from CI', () => {
+  const parity = CI_PARITY_GATE_ARGV.map((argv) => ({ argv }));
+
+  it('defers exactly the three suites CI runs whole and keeps the duplication scan local', () => {
+    const plan = planGatePhases(parity, true);
+    expect(plan.kind === 'two-phase' && plan.slow.map((index) => parity[index]!.argv.join(' '))).toEqual(['yarn test', 'yarn test:bin', 'yarn test:e2e']);
+    expect(plan.kind === 'two-phase' && plan.fast.map((index) => parity[index]!.argv.join(' '))).toContain('node scripts/check-duplication.mjs');
+  });
+
+  it('keeps the local half in CI order, so the build still runs first', () => {
+    const plan = planGatePhases(parity, true);
+    expect(isCiOrderedGatePhaseCommandList(plan.kind === 'two-phase' ? plan.fast.map((index) => parity[index]!) : [])).toBe(true);
+  });
+
+  it('keeps a suite with arguments local: CI does not run that command', () => {
+    expect(planGatePhases([cmd('yarn', 'build'), cmd('yarn', 'test', '--filter=x')], true)).toEqual({ kind: 'single' });
+  });
+});

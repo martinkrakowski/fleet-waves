@@ -354,7 +354,7 @@ const SEALED_COLLECTION = { commits: 2, manifest: 'sealed' as const, headUnchang
 
 /** Exhaustive memberships for projection-helper results, asserted per fixture. */
 const GATE_FACTS = ['none', 'pending', 'passed', 'failed', 'unknown', 'congested'] as const;
-const PREMERGE_POSTS = ['none', 'success', 'failure', 'refused'] as const;
+const PREMERGE_POSTS = ['none', 'success', 'failure', 'refused', 'overtaken'] as const;
 const DISPATCH_RESULTS = ['none', 'not-started', 'started'] as const;
 const DECISION_KINDS = [
   'act', 'wait', 'enter', 'park', 'reconcile', 'stop', 'resume',

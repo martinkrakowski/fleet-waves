@@ -3,6 +3,8 @@
  * root inputs; called by the CLI composition root.
  */
 import { randomBytes } from 'node:crypto';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
@@ -20,6 +22,7 @@ import {
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
   ConductorPassTraceAdapter,
+  DetachedReviewJobAdapter,
   ExecutionJournalAdapter,
   GateFailingFileAdapter,
   GateReceiptAdapter,
@@ -28,6 +31,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
+  LocalExecutor,
   LabelLaneRunParkUseCase,
   ListLaneRunsUseCase,
   ListStalledRunsUseCase,
@@ -67,6 +71,7 @@ import {
   type ProjectProfileReadPort,
   type ProjectProfileView,
   type ReconcileAttemptUseCase,
+  type ReviewJobPort,
   type RunnerForAttemptPort,
   withStopAuthorityEvents,
   parkCausesOf,
@@ -163,6 +168,66 @@ function extraRootPaths(installation: FleetInstallation | undefined): readonly s
   } catch {
     return [];
   }
+}
+
+/**
+ * What a detached review job inherits from the conductor's environment, by name: the host basics, the
+ * installation file, and the review and runner settings an inline review reads. The job gets nothing else,
+ * so no credential of the conductor reaches it.
+ */
+export const REVIEW_JOB_ENV_NAMES: readonly string[] = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'LANG',
+  'LC_ALL',
+  'TMPDIR',
+  'SSH_AUTH_SOCK',
+  'FLEET_INSTALLATION_FILE',
+  'FLEET_REVIEW_API_BASE_URL',
+  'FLEET_REVIEW_API_SCHEMA',
+  'FLEET_RUNNER_AGENT',
+  'FLEET_RUNNER_MODEL',
+  'FLEET_RUNNER_VARIANT',
+  'FLEET_WORKTREE_SSH_HOST',
+  'FLEET_OCM_RUN_BIN',
+  'OCM_HOST',
+  'OCM_REMOTE_PORT',
+  // The job saves its receipt in the assessment store, in the layout the conductor writes.
+  'FLEET_ASSESSMENT_DELTA',
+];
+
+export function reviewJobEnvironmentOf(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  return Object.fromEntries(
+    REVIEW_JOB_ENV_NAMES.flatMap((name) => {
+      const value = env[name];
+      return value === undefined ? [] : [[name, value]];
+    }),
+  );
+}
+
+/**
+ * The advance's detached-review dependencies: none unless `policy.conductor.detachedReviews` is on and the
+ * state directory is durable, so reviews run inline. The job runs this build's own CLI on this host.
+ */
+export function detachedReviewWiringOf(
+  installation: FleetInstallation | undefined,
+  stateDir: string | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  executor: CommandExecutorPort = new LocalExecutor(),
+): { readonly detachedReviews?: true; readonly reviewJobs?: ReviewJobPort } {
+  if (!resolveConductorPolicy(installation?.policy).detachedReviews || stateDir === undefined) {
+    return {};
+  }
+  return {
+    detachedReviews: true,
+    reviewJobs: new DetachedReviewJobAdapter(executor, {
+      root: join(stateDir, 'review-jobs'),
+      cliArgv: [process.execPath, fileURLToPath(new URL('../bin.js', import.meta.url)), '--state-dir', stateDir],
+      env: reviewJobEnvironmentOf(env),
+    }),
+  };
 }
 
 export function resolveGraceReapConfig(

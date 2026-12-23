@@ -64,7 +64,9 @@ import { SINGLE_GATE_PHASE_PLAN, gatePhaseIndexes, planGatePhases } from '../../
 import type { GatePhaseRequest } from '../../domain/gate-phases.js';
 import { simpleDeterministicHexDigest } from './PrepareBriefPackageUseCase.use-case.js';
 import { readFrozenManifestAtHostVerified } from './advance-lane-run/frozen-manifest.js';
+import type { CiSuiteResultsPort } from '../ports/out/CiSuiteResultsPort.out-port.js';
 import type {
+  EvaluateGatePredicatesResult,
   GatePredicateCause,
   GatePredicateKind,
   GatePredicatePort,
@@ -131,6 +133,7 @@ const GATE_PREDICATE_VERDICT_TO_STATUS: Record<
   fail: 'refused',
   unknown: 'ambiguous',
   skipped: 'refused',
+  'not-applicable': 'completed',
 };
 
 const GATE_RESULTS_MISMATCH_REASON =
@@ -296,7 +299,8 @@ function resultsMatchExpectedPredicates(
  * commands may have run concurrently, so a later predicate's real outcome
  * never overrides an earlier non-pass): a `fail` there is `failed`, an
  * `unknown` or `skipped` there is `unknown` (a skipped predicate before any
- * failure means the gate did not finish), and all pass is `passed`. When
+ * failure means the gate did not finish), and all pass is `passed`. A command
+ * that does not apply to the change (`not-applicable`) decides nothing. When
  * that first non-pass is a gate-slot congestion (KF-30c), the `unknown`
  * verdict carries `congested: true`.
  */
@@ -313,7 +317,9 @@ function gateVerdictForResults(
       'Gate predicate ' + result.name + ' ' + result.verdict + exitText + ': ' + result.detail
     );
   };
-  const nonPassing = results.filter((result) => result.verdict !== 'pass');
+  const nonPassing = results.filter(
+    (result) => result.verdict !== 'pass' && !(result.kind === 'command' && result.verdict === 'not-applicable'),
+  );
   // A skipped result is neutral: it never hides a real non-pass that sits beside it.
   const first = nonPassing.find((result) => result.verdict !== 'skipped') ?? nonPassing[0];
   if (first === undefined) {
@@ -332,7 +338,7 @@ function isGatePredicateKind(value: unknown): value is GatePredicateKind {
 }
 
 function isGatePredicateVerdict(value: unknown): value is GatePredicateVerdict {
-  return value === 'pass' || value === 'fail' || value === 'unknown' || value === 'skipped';
+  return value === 'pass' || value === 'fail' || value === 'unknown' || value === 'skipped' || value === 'not-applicable';
 }
 
 /**
@@ -739,6 +745,67 @@ export function firstNonPassingGatePredicateOf(
   return null;
 }
 
+/** How long one slow run waits for CI's `gate` at its head before it ends without a verdict. */
+export const CI_SUITE_WAIT_LIMIT_MINUTES = 45;
+
+/**
+ * The slow phase taken from CI, in the shape a local run answers. The commit and diff checks are those of the
+ * fast phase stored at the same head: without a passed fast phase there is no answer. A run that has waited
+ * longer than `CI_SUITE_WAIT_LIMIT_MINUTES` since its journalled intent ends `unavailable`.
+ */
+async function ciSuitePredicates(
+  deps: RequestAttemptAcceptanceDependencies,
+  entries: readonly ActionJournalEntryRecord[],
+  attemptId: string,
+  headSha: string,
+  fastCommands: readonly GateCommand[],
+  suites: readonly GateCommand[],
+  runNumber: number,
+): Promise<EvaluateGatePredicatesResult> {
+  if (deps.ciSuites === undefined) {
+    return { outcome: 'unavailable', reason: 'CI suite results are not wired' };
+  }
+  const fastExpected = expectedGatePredicates(fastCommands);
+  const fastRun = highestStoredGateRun(entries, attemptId, headSha, fastExpected, 0);
+  const fast = readStoredGateOutcome(entries, attemptId, headSha, fastExpected, fastRun);
+  if (fast.kind !== 'completed' || fast.verdict.verdict !== 'passed' || fast.verdict.results === undefined) {
+    return { outcome: 'unavailable', reason: 'the fast phase has no stored pass at this head' };
+  }
+  const [commit, diffCheck] = fast.verdict.results;
+  const read = await deps.ciSuites.readCiSuiteResults({ headSha, suites: suites.map((suite) => suite.argv) });
+  if (read.outcome === 'pending') {
+    const intent = entries.find((entry) => entry.id === gateRunPrefix(attemptId, headSha, runNumber) + '0');
+    const nowMs = Date.parse(deps.now?.() ?? new Date().toISOString());
+    const waitedMs = intent === undefined ? 0 : nowMs - Date.parse(intent.recordedAtIso);
+    // An unreadable time compares false below, so it ends the wait instead of extending it for ever.
+    return waitedMs < CI_SUITE_WAIT_LIMIT_MINUTES * 60_000
+      ? { outcome: 'pending', jobs: [] }
+      : { outcome: 'unavailable', reason: 'CI did not decide within the time limit: ' + read.reason };
+  }
+  if (read.outcome === 'unavailable') {
+    return read;
+  }
+  return {
+    outcome: 'evaluated',
+    results: [
+      commit,
+      diffCheck,
+      ...read.results.map((result, index) => ({
+        name: gateCommandPredicateName(suites[index]?.argv ?? [], index),
+        kind: 'command' as const,
+        verdict: result.verdict,
+        exitCode: result.verdict === 'not-applicable' ? null : result.verdict === 'pass' ? 0 : 1,
+        durationMs: 0,
+        detail: result.detail,
+        ...(result.outputTail === undefined ? {} : { outputTail: result.outputTail }),
+        ...(result.verdict === 'fail'
+          ? { failingFiles: result.failingFiles ?? [], failingFile: result.failingFiles?.[0] ?? null }
+          : {}),
+      })),
+    ],
+  };
+}
+
 type StoredGateOutcome =
   | { readonly kind: 'none' }
   | { readonly kind: 'completed'; readonly verdict: GateVerdict }
@@ -972,6 +1039,8 @@ export interface RequestAttemptAcceptanceDependencies {
    * 'slow'` after it. Absent or `false`: every phase request evaluates the whole gate, as before.
    */
   readonly gatePhases?: boolean;
+  /** CI's results for the whole test suites at one head, for a request that sets `slowInCi`. Absent: such a slow phase is unknown. */
+  readonly ciSuites?: CiSuiteResultsPort;
 }
 
 function validateCollectedHead(
@@ -1205,6 +1274,7 @@ export class RequestAttemptAcceptanceUseCase
       gateRun,
       request.allowPending === true,
       request.phase ?? 'all',
+      request.slowInCi === true,
     );
   }
 
@@ -1247,10 +1317,11 @@ export class RequestAttemptAcceptanceUseCase
     requestedRun: number | 'latest',
     allowPending = false,
     phase: GatePhaseRequest = 'all',
+    slowInCi = false,
   ): Promise<GateVerdict> {
     const scope: { commandIndexes?: readonly number[] } = {};
     const verdict = await this.runGateCore(
-      deps, gatePort, attempt, candidateHeadSha, requestedRun, allowPending, phase, scope,
+      deps, gatePort, attempt, candidateHeadSha, requestedRun, allowPending, phase, scope, slowInCi,
     );
     return scope.commandIndexes !== undefined && (verdict.verdict === 'passed' || verdict.verdict === 'failed')
       ? { ...verdict, commandIndexes: scope.commandIndexes }
@@ -1266,6 +1337,7 @@ export class RequestAttemptAcceptanceUseCase
     allowPending: boolean,
     phase: GatePhaseRequest,
     scope: { commandIndexes?: readonly number[] },
+    slowInCi: boolean,
   ): Promise<GateVerdict> {
     const id = attempt.id;
     if (deps.journal === undefined) {
@@ -1360,17 +1432,17 @@ export class RequestAttemptAcceptanceUseCase
 
     // GATEPHASE: a two-phase gate evaluates one half per call; `all` runs the fast half and then the slow half.
     const allCommands = spec.getCommands();
-    const plan = deps.gatePhases === true ? planGatePhases(allCommands) : SINGLE_GATE_PHASE_PLAN;
+    const plan = deps.gatePhases === true ? planGatePhases(allCommands, slowInCi) : SINGLE_GATE_PHASE_PLAN;
     if (plan.kind === 'single' && phase === 'slow') {
       // Nothing was deferred: the whole gate ran as the fast phase.
       return { verdict: 'passed', results: [], commandIndexes: [] };
     }
     if (plan.kind === 'two-phase' && phase === 'all') {
-      const fast = await this.runGate(deps, gatePort, attempt, candidateHeadSha, requestedRun, allowPending, 'fast');
+      const fast = await this.runGate(deps, gatePort, attempt, candidateHeadSha, requestedRun, allowPending, 'fast', slowInCi);
       if (fast.verdict !== 'passed') {
         return fast;
       }
-      const slow = await this.runGate(deps, gatePort, attempt, candidateHeadSha, 'latest', allowPending, 'slow');
+      const slow = await this.runGate(deps, gatePort, attempt, candidateHeadSha, 'latest', allowPending, 'slow', slowInCi);
       return slow.verdict === 'passed'
         ? gatePassed([...(fast.results ?? []), ...(slow.results ?? [])])
         : slow;
@@ -1613,7 +1685,14 @@ export class RequestAttemptAcceptanceUseCase
         plan.kind === 'two-phase' && phase === 'slow' && effectiveRun >= 1
           ? slowRetrySubsetOf(priorEntries, id, candidateHeadSha, runNumber - 1, expected)
           : null;
-      const gateResult = await gatePort.evaluateGatePredicates({
+      const evaluated: GatePredicatePort =
+        plan.kind === 'two-phase' && phase === 'slow' && slowInCi
+          ? {
+              evaluateGatePredicates: ({ spec: asked }) =>
+                ciSuitePredicates(deps, priorEntries, id, candidateHeadSha, plan.fast.map((index) => allCommands[index]), asked.commands, runNumber),
+            }
+          : gatePort;
+      const gateResult = await evaluated.evaluateGatePredicates({
         ...(allowPending
           ? { jobKey: gateKey, knownJobs: knownJobs ?? [], recordJob }
           : {}),

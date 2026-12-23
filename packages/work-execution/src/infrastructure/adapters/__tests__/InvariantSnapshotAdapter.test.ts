@@ -386,6 +386,12 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect(snap.parkedRuns).toEqual(parkedAnswer);
   });
 
+  it('forwards the scheduledJobs reader answer, and is unavailable without one', async () => {
+    const answer = { jobs: 1, findings: [] };
+    expect((await read(build({ readers: { scheduledJobs: async () => answer } }).adapter)).scheduledJobs).toEqual(answer);
+    expect((await read(build().adapter)).scheduledJobs).toEqual(UNAVAILABLE);
+  });
+
   it('forwards the defaultBranchCi reader answer under its own key', async () => {
     const answer = { baseBranch: 'main', headSha: '0123456789abcdef0123456789abcdef01234567', state: 'red' };
     const snap = await read(build({ readers: { defaultBranchCi: async () => answer } }).adapter);
@@ -572,7 +578,7 @@ describe('InvariantSnapshotAdapter refusals', () => {
       const snap = await read(adapter, deadline);
       for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
       expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
-      expect(Object.keys(snap)).toHaveLength(17);
+      expect(Object.keys(snap)).toHaveLength(19);
       expect(executor.calls).toHaveLength(0);
     }
   });
@@ -691,9 +697,11 @@ describe('InvariantSnapshotAdapter gate jobs located by key hash', () => {
     const stalls = (await stallsOf(gate, keyed(11))) as { jobPresent: boolean }[];
     expect(stalls).toHaveLength(11);
     expect(stalls.every((s) => s.jobPresent)).toBe(true);
-    expect(gate.calls).toHaveLength(2);
+    // The listing, the batched status read and the slot probe: three commands for one gate host.
+    expect(gate.calls).toHaveLength(3);
     expect(gate.calls[0]?.slice(5)).toEqual(keyed(11).map((r) => r.gateKeyHash));
-    expect(gate.calls[1]?.[3]).toBe('fleet-gate-slots');
+    expect(gate.calls[1]?.[3]).toBe('fleet-gate-status');
+    expect(gate.calls[2]?.[3]).toBe('fleet-gate-slots');
   });
 
   it('marks a run whose own job directory is missing as without a job', async () => {
@@ -723,6 +731,170 @@ describe('InvariantSnapshotAdapter gate jobs located by key hash', () => {
   it('is unavailable for a malformed key hash', async () => {
     const gate = new FakeExecutor(() => ok(''));
     expect(await stallsOf(gate, [{ ...keyed(1)[0], gateKeyHash: 'xyz' }])).toEqual(UNAVAILABLE);
+  });
+});
+
+describe('INV1S2 gate progress fields from the read-only job statuses', () => {
+  const HASH = 'a1b2c3d4e5f60718293a4b5c';
+  const MAC = 'f'.repeat(64);
+  /** The job started a minute before the pass and is due an hour later. */
+  const START = Math.floor((NOW_MS - 60_000) / 1000);
+  const DEADLINE = START + 3600;
+  /** The job ended half a minute before the pass. */
+  const ENDED = START + 30;
+  const keyedRun = (hash: string | null = HASH) => ({
+    runId: 'run-0',
+    gatingSinceIso: '2026-12-02T11:00:00.000Z',
+    gateHost: 'gate-1',
+    ...(hash === null ? { gateKeyHash: null } : { gateKeyHash: hash }),
+  });
+
+  /** The gate host answers the listing, the batched status read and the slot probe. */
+  function gateExecutor(statusLines: string): FakeExecutor {
+    return new FakeExecutor((argv) => {
+      if (argv[3] === 'fleet-gate-slots') return ok('held=0');
+      if (argv[3] === 'fleet-gate-list') return ok(`JOB ${HASH}-c0 running ${START} ${DEADLINE} -\n`);
+      if (argv[3] === 'fleet-gate-status') return ok(statusLines);
+      return null;
+    });
+  }
+
+  async function rowsOf(
+    gate: FakeExecutor,
+    runs: unknown,
+  ): Promise<Record<string, unknown>[]> {
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => runs },
+    });
+    const rows = (await read(adapter)).gatingStalls;
+    expect(Array.isArray(rows)).toBe(true);
+    return rows as Record<string, unknown>[];
+  }
+
+  it('INV1S2: the batched job-status read is bounded by the per-probe timeout and the overall deadline', async () => {
+    const runWith = async (deadlineMs: number, perProbeTimeoutMs: number, elapsedMs: number): Promise<void> => {
+      let clock = NOW_MS;
+      const gate = new FakeExecutor((argv) => {
+        if (argv[3] === 'fleet-gate-list') {
+          clock += elapsedMs;
+          return ok(`JOB ${HASH}-c0 running ${START} ${DEADLINE} -\n`);
+        }
+        if (argv[3] === 'fleet-gate-status') {
+          return ok(`J ${HASH}-c0 RUNNING ${START} ${DEADLINE}\nEND 1\n`);
+        }
+        if (argv[3] === 'fleet-gate-slots') return ok('held=0');
+        return null;
+      });
+      const { adapter } = build({
+        hostExecutors: { 'gate-1': gate },
+        readers: { gatingRuns: async () => [keyedRun()] },
+        perProbeTimeoutMs,
+        nowMs: () => clock,
+      });
+
+      await read(adapter, deadlineMs);
+
+      const statusCall = gate.calls.findIndex((argv) => argv[3] === 'fleet-gate-status');
+      expect(statusCall).toBeGreaterThanOrEqual(0);
+      const timeout = (gate.options[statusCall] as { timeoutMs: number }).timeoutMs;
+      expect(timeout).toBeGreaterThan(0);
+      expect(timeout).toBeLessThanOrEqual(Math.min(perProbeTimeoutMs, deadlineMs - elapsedMs));
+    };
+
+    await runWith(100, 500, 40);
+    await runWith(100, 25, 0);
+  });
+
+  it('INV1S2: the adapter reads only a live job as running, and leaves a row plain without a key hash or when the batch is unreadable', async () => {
+    const running = await rowsOf(
+      gateExecutor(`J ${HASH}-c0 RUNNING ${START} ${DEADLINE}\nEND 1\n`),
+      [keyedRun()],
+    );
+    expect(running[0]).toEqual({
+      runId: 'run-0',
+      gatingSinceIso: '2026-12-02T11:00:00.000Z',
+      jobPresent: true,
+      waitingForSlot: false,
+      newestJobState: 'running',
+      newestJobStartedAtIso: new Date(START * 1000).toISOString(),
+    });
+
+    // Every state other than a live process is `other`: a finished job whatever its exit code, a dead one
+    // and a timed-out one.
+    for (const line of [
+      `J ${HASH}-c0 FINISHED ${START} ${DEADLINE} 0 ${ENDED} ${MAC}`,
+      `J ${HASH}-c0 FINISHED ${START} ${DEADLINE} 1 ${ENDED} ${MAC}`,
+      `J ${HASH}-c0 DIED ${START} ${DEADLINE}`,
+      `J ${HASH}-c0 TIMEDOUT ${START} ${DEADLINE}`,
+    ]) {
+      const rows = await rowsOf(gateExecutor(`${line}\nEND 1\n`), [keyedRun()]);
+      expect(rows[0], line).toMatchObject({
+        newestJobState: 'other',
+        newestJobStartedAtIso: new Date(START * 1000).toISOString(),
+      });
+    }
+
+    // A run without a key hash has no job to read: the row stays plain.
+    const withoutHash = await rowsOf(
+      gateExecutor(`J ${HASH}-c0 RUNNING ${START} ${DEADLINE}\nEND 1\n`),
+      [keyedRun(null)],
+    );
+    expect(withoutHash[0]).toEqual({
+      runId: 'run-0',
+      gatingSinceIso: '2026-12-02T11:00:00.000Z',
+      jobPresent: false,
+      waitingForSlot: false,
+    });
+
+    // A refused batch (a malformed answer) leaves every row of that host plain.
+    const refused = await rowsOf(gateExecutor('not a status line\n'), [keyedRun()]);
+    expect(refused[0]).toEqual({
+      runId: 'run-0',
+      gatingSinceIso: '2026-12-02T11:00:00.000Z',
+      jobPresent: true,
+      waitingForSlot: false,
+    });
+  });
+
+  it('INV1S2: the newest job of the row wins, also when it is not the running one, and the batch is read once per host', async () => {
+    const gate = gateExecutor(
+      `J ${HASH}-c0 RUNNING ${START - 600} ${DEADLINE - 600}\nJ ${HASH}-c1 RUNNING ${START} ${DEADLINE}\nEND 2\n`,
+    );
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gate },
+      readers: { gatingRuns: async () => [keyedRun()] },
+    });
+    const rows = (await read(adapter)).gatingStalls as Record<string, unknown>[];
+    expect(rows[0]).toMatchObject({
+      newestJobState: 'running',
+      newestJobStartedAtIso: new Date(START * 1000).toISOString(),
+    });
+    const statusCalls = gate.calls.filter((argv) => argv[3] === 'fleet-gate-status');
+    expect(statusCalls).toHaveLength(1);
+    expect(statusCalls[0]?.slice(5)).toEqual([HASH]);
+
+    const newestFinished = await rowsOf(
+      gateExecutor(
+        `J ${HASH}-c0 RUNNING ${START - 600} ${DEADLINE}\nJ ${HASH}-c1 FINISHED ${START} ${DEADLINE} 0 ${ENDED} ${MAC}\nEND 2\n`,
+      ),
+      [keyedRun()],
+    );
+    expect(newestFinished[0]).toMatchObject({ newestJobState: 'other' });
+  });
+
+  it.each([
+    ['the clean job is listed first', 0, 1],
+    ['the failed job is listed first', 1, 0],
+  ])('INV1S2: two jobs that started in the same second leave the row plain (%s)', async (_name, first, second) => {
+    const line = (index: number, exit: number) => `J ${HASH}-c${index} FINISHED ${START} ${DEADLINE} ${exit} ${ENDED} ${MAC}\n`;
+    const { adapter } = build({
+      hostExecutors: { 'gate-1': gateExecutor(`${line(first, first)}${line(second, second)}END 2\n`) },
+      readers: { gatingRuns: async () => [keyedRun()] },
+    });
+    const rows = (await read(adapter)).gatingStalls as Record<string, unknown>[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).not.toHaveProperty('newestJobState');
   });
 });
 

@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 
-import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
+import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
 import type { FindingSeverity, ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../../domain/evidence-records.js';
@@ -13,6 +14,7 @@ import {
   containsReviewSecretShape,
   classifyUnreadableReviewAnswer,
   extractSingleTrailingJsonFence,
+  extractUnclosedTrailingJsonBody,
   isSafeRelativeFilePath,
   scanUntrustedEchoBlocks,
   validateReviewAnswerObject,
@@ -789,18 +791,21 @@ function extractToolName(record: Record<string, unknown>): string | null {
 // Lane-written text is a prompt-injection surface: any future embedded
 // lane-written text (a full diff, file contents) must go through
 // `wrapUntrusted` with a per-prompt nonce, never pasted in directly.
+// The 200 characters asked for stay below the parser's `MAX_FINDING_SUMMARY_LENGTH`
+// on purpose: a reviewer that runs over a little is still read.
 export const REVIEW_REPLY_CONTRACT: string =
   'When your review is complete, end your reply with exactly ONE fenced ```json block, placed at the very end of your reply:\n\n' +
   '```json\n' +
-  '{"verdict":"PASS"|"FAIL","findings":[{"severity":"blocker"|"major"|"minor"|"nit","file":"<repo-relative path>","line":<positive int or null>,"summary":"<= 300 chars"}]}\n' +
+  '{"verdict":"PASS"|"FAIL","findings":[{"severity":"blocker"|"major"|"minor"|"nit","file":"<repo-relative path>","line":<positive int or null>,"summary":"<= 200 chars"}]}\n' +
   '```\n\n' +
   'Reply-contract rules:\n' +
   '- Place this single ```json block at the very end of the reply, with no text after the closing fence and no other ```json block anywhere in the reply.\n' +
+  '- Close it with three backticks on their own line.\n' +
   '- Use "findings":[] when there are no findings (at most 100 entries).\n' +
   '- Include exact keys only: "verdict" and "findings" at the top level, and "severity", "file", "line", "summary" on each finding.\n' +
   '- "file" must be a safe repo-relative path (no leading "/", "-", "~", or "..").\n' +
   '- "line" must be a positive integer or null.\n' +
-  '- "summary" must be non-empty, at most 300 characters, and free of secrets.\n' +
+  '- "summary" must be one non-empty sentence, at most 200 characters, and free of secrets.\n' +
   '- Do not emit free-text VERDICT: or FINDING: lines: the outcome is read only from the validated ```json block.';
 
 /**
@@ -834,9 +839,10 @@ export function reviewChecklist(carriesBrief: boolean): string {
   ].join('\n');
 }
 
-/** The question a brief-check review answers. */
-export const BRIEF_CHECK_QUESTION =
-  'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.';
+/** The question a brief-check review answers, and how it reads the input-boundary line of the brief. */
+export const BRIEF_CHECK_QUESTION: string =
+  'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.\n\n' +
+  INPUT_BOUNDARY_RULE;
 
 /** The checklist of a pre-dispatch brief verification (CO18): the brief is checked against the code, no change exists yet. */
 export const BRIEF_VERIFY_CHECKLIST: string = [
@@ -1053,6 +1059,7 @@ function buildKindReviewPrompt(
   if (request.kind === 'code-review' && request.reReview !== undefined) {
     sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
   }
+  sections.push(...reservedScopeSections(request, nonce));
   const offeredDiff = plan.diff ? embeddedDiff : null;
 
   let diffEmbedded = false;
@@ -1309,6 +1316,52 @@ export function unreadableMetadata(
   return { unreadableLength: text.length, unreadableSha256: createHash('sha256').update(text, 'utf8').digest('hex') };
 }
 
+/** The outcome of one json answer body, or `null` when it is not a valid answer. */
+function readAnswerJson(jsonText: string): ParsedReviewReply | null {
+  // RV2: `JSON.parse` silently keeps the last value of a duplicate key, so
+  // the exact `jsonText` handed to `JSON.parse` is first scanned for
+  // duplicate object keys at any depth; a duplicate is a malformed answer.
+  const duplicateKeyCheck = checkJsonDuplicateKeys(jsonText);
+  if (!duplicateKeyCheck.ok) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return null;
+  }
+  const validated = validateReviewAnswerObject(parsed);
+  if (!validated.ok) {
+    return null;
+  }
+  const findings: ReviewFindingRecord[] = validated.value.findings.map(
+    (entry, index): ReviewFindingRecord => ({
+      findingId: `review-${index + 1}`,
+      severity: entry.severity,
+      summary: entry.summary.trim(),
+      filePath: entry.file,
+      line: entry.line,
+      state: 'unresolved',
+      dispositionReason: null,
+      dispositionEvidenceRef: null,
+    }),
+  );
+  // Severities decide first, then the verdict: a blocker or major fails even
+  // on a PASS verdict; minors/nits ride a pass even on a FAIL verdict; a
+  // FAIL with zero findings stays unknown.
+  if (findings.some((finding) => finding.severity === 'blocker' || finding.severity === 'major')) {
+    return { result: 'fail', findings };
+  }
+  if (findings.length > 0) {
+    return { result: 'pass', findings };
+  }
+  if (validated.value.verdict === 'PASS') {
+    return { result: 'pass', findings: [] };
+  }
+  return { result: 'unknown', findings: [], unknownReason: 'no-findings-on-fail' };
+}
+
 /**
  * The one shared structured parser (RV5, F153): the outcome comes only from a
  * single schema-valid trailing ```json block outside every echoed untrusted
@@ -1358,50 +1411,13 @@ function parseStructuredReviewReply(text: string, _ignoredVerdictText?: string):
     };
   }
   if (fence.kind === 'invalid') {
-    return unparseable(classifyUnreadableReviewAnswer(text));
+    // A damaged closing fence may block, never pass: only a complete answer
+    // whose own severities make it a `fail` is used, all else stays unread.
+    const body = extractUnclosedTrailingJsonBody(scanned.stripped);
+    const answer = body === null ? null : readAnswerJson(body);
+    return answer?.result === 'fail' ? answer : unparseable(classifyUnreadableReviewAnswer(text));
   }
-  // RV2: `JSON.parse` silently keeps the last value of a duplicate key, so
-  // the exact `fence.jsonText` handed to `JSON.parse` is first scanned for
-  // duplicate object keys at any depth; a duplicate is a malformed answer.
-  const duplicateKeyCheck = checkJsonDuplicateKeys(fence.jsonText);
-  if (!duplicateKeyCheck.ok) {
-    return unparseable(classifyUnreadableReviewAnswer(text));
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(fence.jsonText);
-  } catch {
-    return unparseable(classifyUnreadableReviewAnswer(text));
-  }
-  const validated = validateReviewAnswerObject(parsed);
-  if (!validated.ok) {
-    return unparseable(classifyUnreadableReviewAnswer(text));
-  }
-  const findings: ReviewFindingRecord[] = validated.value.findings.map(
-    (entry, index): ReviewFindingRecord => ({
-      findingId: `review-${index + 1}`,
-      severity: entry.severity,
-      summary: entry.summary.trim(),
-      filePath: entry.file,
-      line: entry.line,
-      state: 'unresolved',
-      dispositionReason: null,
-      dispositionEvidenceRef: null,
-    }),
-  );
-  // Severities decide first, then the verdict: a blocker or major fails even
-  // on a PASS verdict; minors/nits ride a pass even on a FAIL verdict; a
-  // FAIL with zero findings stays unknown.
-  if (findings.some((finding) => finding.severity === 'blocker' || finding.severity === 'major')) {
-    return { result: 'fail', findings };
-  }
-  if (findings.length > 0) {
-    return { result: 'pass', findings };
-  }
-  if (validated.value.verdict === 'PASS') {
-    return { result: 'pass', findings: [] };
-  }
-  return { result: 'unknown', findings: [], unknownReason: 'no-findings-on-fail' };
+  return readAnswerJson(fence.jsonText) ?? unparseable(classifyUnreadableReviewAnswer(text));
 }
 
 /**
@@ -2069,9 +2085,12 @@ export function createOcmReviewTransport(
       }
     }
     let prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff, undefined, fixDiff);
-    // The fix diff is extra context: it never pushes a prompt over the cap.
+    // The fix diff and the reserved scope are extra context: they never push a prompt over the cap.
     if (fixDiff !== null && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
       prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff);
+    }
+    if (request.reservedScope !== undefined && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
+      prompt = buildReviewPrompt({ ...request, reservedScope: undefined }, nonce, diffOutcome.embeddedDiff);
     }
     // The prompt travels as one argv element; Linux caps a single argument at
     // 131,072 bytes, and a larger prompt makes the spawn report E2BIG as a

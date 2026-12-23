@@ -51,6 +51,16 @@ export interface AdvanceLaneRunRequest {
   readonly lease: { readonly holderId: string; readonly fence: number };
   /** The halt marker (§3.7), read by the driver. */
   readonly halted: boolean;
+  /**
+   * With `halted`: the halt comes from the credit floor alone, so attempts that already run are still
+   * stopped at their limits and collected. Absent or false: `halted` stops every action.
+   */
+  readonly creditHold?: boolean;
+  /**
+   * Whether a halt marker is set now, for a step that waited on something slow since `halted` was read: an
+   * acceptance asks right before it records its result. A failed read counts as halted. Absent: only `halted` counts.
+   */
+  readonly haltedNow?: () => Promise<boolean>;
   readonly nowIso: string;
   /** The session-start gate to consult before a dispatch or review intent; when absent nothing is gated. */
   readonly startGate?: SessionStartGate;

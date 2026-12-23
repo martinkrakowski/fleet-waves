@@ -28,6 +28,7 @@ import {
   isSafeSshHost,
   resolveRunnerCapabilityProfile,
   runnerHasHostName,
+  usageRouteForAttempt,
   type AttemptRecord,
   type AttemptRunnerRecord,
   type CommandExecutorPort,
@@ -130,13 +131,6 @@ export interface ComposeExecutionHostsInput {
  */
 export const MAX_BRIEF_ATTEMPT_ID_LENGTH = 'brief:'.length + 200 + 1 + 64;
 
-/**
- * A longer attempt list cannot prove a unique match, so the locator returns
- * null (the same result as two matches). The length is read once and the
- * scan never exceeds that count.
- */
-export const MAX_BRIEF_ATTEMPTS_READ = 4096;
-
 const BRIEF_ATTEMPT_PREFIX = 'brief:';
 const BRIEF_DIGEST_LENGTH = 64;
 
@@ -146,7 +140,7 @@ interface BriefAttemptStore {
 }
 
 interface BriefWorkOrderStore {
-  findWorkOrderById(workOrderId: string): Promise<{ readonly projectId: string } | null>;
+  listWorkOrdersByProject(projectId: string): Promise<readonly { readonly id: string }[]>;
 }
 
 type BriefAttemptIdClass =
@@ -190,23 +184,22 @@ function classifyBriefAttemptId(attemptId: unknown): BriefAttemptIdClass {
  * project is `projectId`. Zero matches and several matches both return null.
  * Taking the first match is order-dependent and forbidden: two attempts of
  * one work order, or two work orders that share a brief digest, must not
- * pick one arbitrarily. A list longer than `MAX_BRIEF_ATTEMPTS_READ` cannot
- * prove uniqueness, so it returns null too. The length is read once and the
- * loop stops at that count. A repository failure is NOT "no attempt": a throw
- * while listing or reading a work order, or a list whose shape the locator
+ * pick one arbitrarily. The whole store is scanned whatever its size. The
+ * project's work orders are listed at most once, on the first attempt with this
+ * digest. A repository failure is NOT "no attempt": a throw
+ * while listing attempts or work orders, or a list whose shape the locator
  * cannot read, propagates as the locator's failure, never as a null that
  * would read as "No attempt is recorded for ...". Only a successfully read
  * store with zero (or several) matches returns null.
  */
 /**
  * Read the attempt list and its length once, refusing a list whose shape the
- * locator cannot read. Over the cap the list cannot prove a unique match, so
- * the result is null (fail closed); a readable list comes back with the
- * length captured exactly once, so the scan never re-reads it.
+ * locator cannot read. The length is captured exactly once, so the scan never
+ * re-reads it.
  */
-async function readBoundedAttemptList(
+async function readAttemptList(
   attemptRepository: BriefAttemptStore,
-): Promise<{ readonly attempts: readonly unknown[]; readonly count: number } | null> {
+): Promise<{ readonly attempts: readonly unknown[]; readonly count: number }> {
   const listed = await attemptRepository.listAllAttempts();
   if (!Array.isArray(listed)) {
     throw new Error('The attempt repository returned a list that cannot be read');
@@ -214,9 +207,6 @@ async function readBoundedAttemptList(
   const count = listed.length;
   if (!Number.isSafeInteger(count) || count < 0) {
     throw new Error('The attempt repository returned a list whose length cannot be read');
-  }
-  if (count > MAX_BRIEF_ATTEMPTS_READ) {
-    return null;
   }
   return { attempts: listed, count };
 }
@@ -240,42 +230,25 @@ function hasBriefDigestAndWorkOrderId(attempt: unknown, digest: string): string 
   return typeof workOrderId === 'string' ? workOrderId : null;
 }
 
-/**
- * The matched entry's work order must belong to `projectId`. A repository
- * failure propagates; an `undefined` record is a store the locator cannot
- * read and throws. A `null` record is simply not that project.
- */
-async function matchesProjectWorkOrder(
-  workOrderId: string,
-  projectId: string,
-  workOrderRepository: BriefWorkOrderStore,
-): Promise<boolean> {
-  const workOrder = await workOrderRepository.findWorkOrderById(workOrderId);
-  if (workOrder === undefined) {
-    throw new Error('The work order repository returned a record that cannot be read');
-  }
-  return workOrder?.projectId === projectId;
-}
-
 async function findUniqueBriefAttempt(
   projectId: string,
   digest: string,
   attemptRepository: BriefAttemptStore,
   workOrderRepository: BriefWorkOrderStore,
 ): Promise<AttemptRecord | null> {
-  const bounded = await readBoundedAttemptList(attemptRepository);
-  if (bounded === null) {
-    return null;
-  }
-  const { attempts: listed, count } = bounded;
+  const { attempts: listed, count } = await readAttemptList(attemptRepository);
   let match: AttemptRecord | null = null;
+  let projectWorkOrderIds: ReadonlySet<string> | undefined;
   for (let index = 0; index < count; index += 1) {
     const attempt = listed[index];
     const workOrderId = hasBriefDigestAndWorkOrderId(attempt, digest);
     if (workOrderId === null) {
       continue;
     }
-    if (!(await matchesProjectWorkOrder(workOrderId, projectId, workOrderRepository))) {
+    projectWorkOrderIds ??= new Set(
+      (await workOrderRepository.listWorkOrdersByProject(projectId)).map((order) => order.id),
+    );
+    if (!projectWorkOrderIds.has(workOrderId)) {
       continue;
     }
     if (match !== null) {
@@ -409,10 +382,9 @@ function buildAgyRunner(
 
 /**
  * KF-15b: the usage read asks the opencode server that ran the session
- * (`ocm-run --usage`) over the route a review of the same attempt dials: the
- * installation host's alias, port and auth file, or the legacy environment
- * route. A route that cannot be built refuses, which the adapter reports as
- * `unavailable` without running anything.
+ * (`ocm-run --usage`) over the route a review of the same attempt dials. The
+ * route rule itself lives in the shared helper; only the missing locator is
+ * decided here.
  */
 function buildOpencodeRouteForAttempt(
   reviewLocatorRef: ComposeExecutionHostsInput['reviewLocatorRef'],
@@ -422,21 +394,7 @@ function buildOpencodeRouteForAttempt(
     if (locator === undefined) {
       return { ok: false, reason: 'no review locator composed' };
     }
-    const route = locator.routeFor(attempt.runner ?? null);
-    if (route.kind === 'none') {
-      return { ok: false, reason: route.reason };
-    }
-    if (route.remotePort === undefined) {
-      return { ok: false, reason: 'no runner port recorded or configured' };
-    }
-    const sshHost = route.remoteHost !== undefined && route.remoteHost !== '' ? route.remoteHost : null;
-    return {
-      ok: true,
-      remotePort: route.remotePort,
-      sshHost,
-      authFile: route.kind === 'installation' && route.authFile !== undefined ? route.authFile : null,
-      transport: sshHost === null ? 'local' : 'ssh',
-    };
+    return usageRouteForAttempt(locator, attempt);
   };
 }
 

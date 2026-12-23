@@ -307,6 +307,8 @@ export interface SeatSection {
   readonly until?: string;
   /** Optional bare provider wire model id used only by the `api` review transport. */
   readonly reviewApiModel?: string;
+  /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
+  readonly contextTokens?: number;
 }
 
 /**
@@ -466,6 +468,8 @@ export interface ConductorReaperPolicy {
 /** How the conductor handles Tier 2 `premerge` status once an independent pre-merge review passes (CO21). */
 export type ConductorPremergeMode = 'human-gate' | 'auto-attest';
 
+export type ConductorSlowSuites = 'local' | 'ci';
+
 /** The configured orchestrator-tick mode. Act is additionally gated by `actEnabled`. */
 export type ConductorOrchestratorTickMode = 'off' | 'shadow' | 'act';
 
@@ -522,6 +526,8 @@ export interface ConductorPolicy {
   readonly fixNoProgressCapMinutes?: number;
   /** CB43: minutes of continuous reviewer busy/transport results before a run parks `review-seat-unavailable`; default 120. */
   readonly reviewSeatUnavailableWindowMinutes?: number;
+  /** Whether a head's code review runs in the same step as its brief check, whatever the brief check says; default false. */
+  readonly codeReviewBesideBriefCheck?: boolean;
   readonly premergeMode?: ConductorPremergeMode;
   /**
    * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
@@ -539,14 +545,46 @@ export interface ConductorPolicy {
    * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
    */
   readonly ciFixRounds?: number;
+  /**
+   * Where a conducted run's slow test suites run: `local` (default) on the lane host before its pull request is
+   * opened, `ci` in the pull request's `gate`, opened as soon as the reviews and the fast gate pass.
+   */
+  readonly slowSuites?: ConductorSlowSuites;
+  /** Fix rounds a run may take after a failed gate, review or CI, by tier; a line in the brief overrides it for one work order. */
+  readonly reviewFixRounds?: ConductorReviewFixRoundsPolicy;
   /** After this many seat-unavailable parks (review or second review) a run escalates instead of re-parking quietly; 1..20, default 3. */
   readonly maxSeatParks?: number;
   /** Hours an approved work order may wait without a run before one attention item is raised (it is not released); 1..168, default 24. */
   readonly waitAttentionHours?: number;
+  /** Whether an ordered gate list runs on its host as one sequence, each command still with its own result; default false. */
+  readonly gateSequence?: boolean;
+  /**
+   * Whether a review runs as a detached job that a later pass accepts from its receipt; default false.
+   * Remove the key before rolling back to a build that does not know it: that build refuses the whole
+   * installation as invalid because of the unknown key. `release rollback` does not check this.
+   * Turning it on changes the conductor revision. Runs already started keep the revision recorded at their
+   * start; approved, unconsumed conductor grants of the old revision are then cancelled by the operator
+   * (`CancelPolicyGrantsUseCase`), and the next grant is issued under the new one.
+   */
+  readonly detachedReviews?: boolean;
   readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
   readonly workOrders?: ConductorWorkOrdersPolicy;
+}
+
+/** The v2 `policy.conductor.reviewFixRounds` block as written; absent fields default. */
+export interface ConductorReviewFixRoundsPolicy {
+  /** 1 or 2, default 2. */
+  readonly tier1?: number;
+  /** 1 or 2, default 2. */
+  readonly tier2?: number;
+}
+
+/** The effective `policy.conductor.reviewFixRounds` block: every field present. */
+export interface ResolvedConductorReviewFixRoundsPolicy {
+  readonly tier1: number;
+  readonly tier2: number;
 }
 
 /** The v2 `policy.conductor.workOrders` block as written (C2); absent fields default. */
@@ -662,6 +700,8 @@ export interface ResolvedConductorPolicy {
   readonly phantomRunGraceMinutes: number;
   readonly fixNoProgressCapMinutes: number;
   readonly reviewSeatUnavailableWindowMinutes: number;
+  /** Whether a head's code review runs in the same step as its brief check (default false). */
+  readonly codeReviewBesideBriefCheck: boolean;
   readonly premergeMode: ConductorPremergeMode;
   /** Whether automatic escalation triage is enabled (default off). */
   readonly escalationTriage: 'off' | 'on';
@@ -671,10 +711,18 @@ export interface ResolvedConductorPolicy {
   readonly autoLandClasses: readonly ('tier-1' | 'tier-2')[];
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
+  /** Where the slow test suites run (default `local`). */
+  readonly slowSuites: ConductorSlowSuites;
+  /** Fix rounds by tier (1..2 each, default 2). */
+  readonly reviewFixRounds: ResolvedConductorReviewFixRoundsPolicy;
   /** The seat-unavailable park cap (1..20, default 3). */
   readonly maxSeatParks: number;
   /** Hours before a waiting approved work order raises an attention item (1..168, default 24). */
   readonly waitAttentionHours: number;
+  /** Whether an ordered gate list runs on its host as one sequence (default false). */
+  readonly gateSequence: boolean;
+  /** Whether a review runs as a detached job that a later pass accepts from its receipt (default false). */
+  readonly detachedReviews: boolean;
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
@@ -1033,6 +1081,29 @@ export interface PolicySection {
   readonly ordering?: OrderingPolicySection;
   /** Absent means off (`DEFAULT_FAN_OUT_POLICY`); read it through `resolveFanOutPolicy`. */
   readonly fanOut?: FanOutPolicy;
+  /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
+  readonly unitSize?: UnitSizePolicy;
+  readonly dispatch?: DispatchPolicy;
+}
+
+/** The optional `policy.dispatch` block as written. */
+export interface DispatchPolicy {
+  /** No new lane starts while a required check of its base branch is red. Absent means off. */
+  readonly holdOnRedBase?: boolean;
+}
+
+/** One tier's work unit size budget as written. */
+export interface UnitSizeTierPolicy {
+  /** Owned files, 1 to 15. */
+  readonly maxOwnedFiles?: number;
+  /** Changed lines, added and removed, 50 to 5000. */
+  readonly maxChangedLines?: number;
+}
+
+/** The optional `policy.unitSize` block as written. */
+export interface UnitSizePolicy {
+  readonly tier1?: UnitSizeTierPolicy;
+  readonly tier2?: UnitSizeTierPolicy;
 }
 
 /** The `policy.fanOut.bestOfN` block as written; absent fields resolve to the defaults. */
@@ -1331,6 +1402,8 @@ export interface SeatModel {
   readonly until?: string;
   /** Optional bare provider wire model id used only by the `api` review transport. */
   readonly reviewApiModel?: string;
+  /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
+  readonly contextTokens?: number;
 }
 
 /**

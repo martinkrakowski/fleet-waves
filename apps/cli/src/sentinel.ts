@@ -1,5 +1,5 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV17.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV17, INV19 and INV23.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
  * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
@@ -12,15 +12,17 @@
  * FLEET_SENTINEL_WORKTREE_CLONE, FLEET_SENTINEL_WORKTREE_LIMIT, FLEET_SENTINEL_WORKTREE_FS (optional),
  * FLEET_SENTINEL_GATE_HOST (optional; `local` or an ssh destination) and FLEET_REVIEW_API_BASE_URL for the
  * provider credit read. FLEET_SENTINEL_STALL_MINUTES (optional, integer 1..10080, default 60) sets INV14's idle
- * window; a set-but-invalid value makes every check `unknown`. A probe without its configuration is `unknown`, never `ok`.
+ * window; a set-but-invalid value makes every check `unknown`. FLEET_SENTINEL_JOBS_FILE is the absolute path of the
+ * operator's list of scheduled jobs (INV23). A probe without its configuration is `unknown`, never `ok`.
  */
-import { constants as fsConstants } from 'node:fs';
-import { mkdir, open } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
-import { AttentionItemRepositoryAdapter, RecordAttentionItemUseCase } from '@fleet/operator-coordination';
+import { AttentionItemRepositoryAdapter, ClearAttentionItemUseCase, RecordAttentionItemUseCase, type AttentionItemClearVia } from '@fleet/operator-coordination';
 import {
+  AdvisoryStoreAdapter,
   AttemptRepositoryAdapter,
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
@@ -38,12 +40,15 @@ import {
   LANE_RUN_TERMINAL_STATES,
   WorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
+  type LaneRunJournalEntryRecord,
   LaneRunRepositoryAdapter,
   LocalExecutor,
   LunaDoctorDiagnosisAdapter,
   RunInvariantChecksUseCase,
   SshExecutor,
+  TelemetryDispositionAdapter,
   createFetchDoctorGenerate,
+  dispositionCounts,
   proxyCreditTransport,
   readInvariantCredit,
   readInvariantRunFacts,
@@ -57,9 +62,12 @@ import {
   parseGateHostCensus,
   ExecutionJournalAdapter,
   readInvariantSeatStats,
+  readRunJournalFenceUsage,
   slowestPhaseOf,
   withBlindFailures,
   withFileLock,
+  raiseScheduledJobItems,
+  readScheduledJobs,
   type CommandExecutorPort,
   type DiagnoseInvariantFailureRequest,
   type DiagnoseInvariantFailureResult,
@@ -74,7 +82,7 @@ import {
   ForgeReadAdapter,
 } from '@fleet/work-execution';
 
-import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
+import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, resolveTelemetryPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
 
 import { runGhSubprocess } from './composition.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
@@ -83,6 +91,7 @@ import type { CliIo } from './index.js';
 export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
   sentinel invariants [--json]            run the invariant checks once, read-only
   sentinel invariants --doctor [--json]   also ask the Lane Doctor about failed checks (suggest only: it records a finding and an attention item and changes nothing)
+                                          and records one attention item for each finding about a scheduled job (INV23)
   sentinel findings [--json]              list the doctor findings of the last 24 hours (newest 200), claim rows that were answered hidden; runs no check
 Exit codes: 0 all checks ok, 1 any check failed or unknown (or the pass was refused), 2 usage error. The doctor never changes the exit code.`;
 
@@ -107,7 +116,7 @@ const SAFE_ISO = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,16}(?:Z|[+-][0-9]{2}:[0-
 /** The look-back and the row cap of `sentinel findings`. */
 const FINDINGS_WINDOW_MS = 24 * 60 * 60_000;
 const FINDINGS_MAX_ITEMS = 200;
-const SAFE_EVIDENCE = /^[A-Za-z0-9=:._\- /]{0,200}$/;
+const SAFE_EVIDENCE = /^[A-Za-z0-9=:._\- /@]{0,200}$/;
 
 export interface SentinelCliOptions {
   readonly stateDir?: string;
@@ -212,8 +221,8 @@ export function gateSlotSettings(
 }
 
 const BACKLOG_MAX_RECORDS = 4096;
+/** Per run, never for the whole journal. */
 const BACKLOG_MAX_JOURNAL_ENTRIES = 100_000;
-const BACKLOG_MAX_JOURNAL_BYTES = 256 * 1024 * 1024;
 
 function ownData(record: unknown, key: string): unknown {
   if (typeof record !== 'object' || record === null || types.isProxy(record)) return undefined;
@@ -248,6 +257,20 @@ async function loadRunSnapshot(stores: RunStores): Promise<RunSnapshot | null> {
   if (listing === null) return null;
   const journals = await readRunJournals(stores.runJournal, listing.runIds);
   return journals === null ? null : { listing, journals };
+}
+
+/** The per-run lists `loadRunSnapshot` needs, taken from one read of the whole journal. */
+function perRunLists(readAll: () => ReturnType<LaneRunJournalAdapter['listAll']>): RunStores['runJournal'] {
+  return {
+    listForRun: async (runId) => (await readAll()).filter((entry) => entry.runId === runId),
+    listForRuns: async (runIds) => {
+      const grouped = new Map<string, LaneRunJournalEntryRecord[]>(runIds.map((runId) => [runId, []]));
+      for (const entry of await readAll()) {
+        if (entry.runId !== null) grouped.get(entry.runId)?.push(entry);
+      }
+      return grouped;
+    },
+  };
 }
 
 interface ActiveRunsBacklogDeps {
@@ -427,14 +450,28 @@ function pendingRunsFrom(snapshot: RunSnapshot | null): PendingRuns | null {
   };
 }
 
-/** The newest `recordedAtIso` over every entry the journal holds, whether or not its run is listed. */
-function latestJournalIso(value: unknown): { iso: string | null } | null {
-  const entries = denseList(value, BACKLOG_MAX_JOURNAL_ENTRIES);
-  if (entries === null) return null;
+const BACKLOG_MAX_JOURNAL_BYTES = 256 * 1024 * 1024;
+
+/** Refuses a run journal that is not a plain file (a link included) or is too large; an absent one is empty. */
+export async function requirePlainJournal(stateDir: string): Promise<void> {
+  const info = await lstat(join(stateDir, 'run-journal.json')).catch((error: unknown) => {
+    if (ownData(error, 'code') === 'ENOENT') return null;
+    throw error;
+  });
+  if (info !== null && !info.isFile()) throw new Error('run journal file is not a plain file');
+  if (info !== null && info.size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal too large');
+}
+
+/**
+ * The newest `recordedAtIso` over every journal entry, whether or not its run is listed. The caller sets that
+ * time and nothing orders it, so no entry is skipped; only the file's size is bounded, never its number of entries.
+ */
+function latestJournalIso(entries: unknown): { iso: string | null } | null {
+  if (!Array.isArray(entries) || types.isProxy(entries)) return null;
   let lastMs = Number.NEGATIVE_INFINITY;
   let lastIso: string | null = null;
-  for (const entry of entries) {
-    const at = ownData(entry, 'recordedAtIso');
+  for (let index = 0; index < entries.length; index += 1) {
+    const at = ownData(ownData(entries, String(index)), 'recordedAtIso');
     if (!isZonedIsoDateTime(at)) return null;
     const atMs = Date.parse(at);
     if (atMs > lastMs) {
@@ -476,92 +513,13 @@ async function countQueuedOrders(
   return queued;
 }
 
-/** Reads a state file without following a symlink, bounded; null when absent. Anything else unusual throws a fixed reason. */
-async function readPlainStateFile(filePath: string): Promise<string | null> {
-  let handle;
-  try {
-    handle = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-  } catch (error: unknown) {
-    const code = typeof error === 'object' && error !== null ? (error as { code?: string }).code : undefined;
-    if (code === 'ENOENT') return null;
-    throw new Error('run journal file is not a plain file');
-  }
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) throw new Error('run journal file is not a plain file');
-    if (info.size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal too large');
-    return await handle.readFile('utf8');
-  } finally {
-    await handle.close();
-  }
-}
-
-/** The entry id of one raw journal entry (own data property only); undefined when it has none. */
-function rawEntryId(entry: unknown): unknown {
-  if (typeof entry !== 'object' || entry === null) return undefined;
-  const descriptor = Object.getOwnPropertyDescriptor(entry, 'entryId');
-  return descriptor !== undefined && !descriptor.get && !descriptor.set ? descriptor.value : undefined;
-}
-
-/** The whole run journal as parsed records; a missing file is an empty journal, anything unreadable throws. */
-export async function readJournalFileEntries(stateDir: string): Promise<unknown> {
-  const target = join(stateDir, 'run-journal.json');
-  // The pending tail is read BEFORE the snapshot (a compaction landing between them then shows as a
-  // snapshot that already holds the tail's entries). Parsing stays as tolerant as it always was.
-  const tail = await readPendingTailEntries(`${target}.tail`);
-  const text = await readPlainStateFile(target);
-  if (text === null) {
-    if (tail !== null && tail.baseCount > 0) throw new Error('run journal tail does not match its snapshot');
-    return tail === null ? [] : tail.entries;
-  }
-  const snapshot: unknown = JSON.parse(text);
-  if (tail === null || !Array.isArray(snapshot)) return snapshot;
-  // The tail binds to the snapshot it extends: its base entry must sit at the base position.
-  const baseOk =
-    tail.baseCount === 0
-      ? tail.baseLastEntryId === null
-      : snapshot.length >= tail.baseCount && rawEntryId(snapshot[tail.baseCount - 1]) === tail.baseLastEntryId;
-  if (!baseOk) throw new Error('run journal tail does not match its snapshot');
-  if (snapshot.length === tail.baseCount) return [...snapshot, ...tail.entries];
-  // Longer: a compaction already folded the tail in, which holds only when every tail entry is there.
-  for (let index = 0; index < tail.entries.length; index += 1) {
-    const expected = rawEntryId(tail.entries[index]);
-    if (expected === undefined || rawEntryId(snapshot[tail.baseCount + index]) !== expected) {
-      throw new Error('run journal tail does not match its snapshot');
-    }
-  }
-  return snapshot;
-}
-
-/** The tail's header base and entries (unvalidated, like the snapshot read); null when there is no tail. */
-async function readPendingTailEntries(tailPath: string): Promise<{
-  readonly baseCount: number;
-  readonly baseLastEntryId: unknown;
-  readonly entries: readonly unknown[];
-} | null> {
-  const text = await readPlainStateFile(tailPath);
-  if (text === null) return null;
-  const complete = text.slice(0, text.lastIndexOf('\n') + 1);
-  if (complete === '') return null; // a creation torn before its header completed holds nothing
-  const lines = complete.slice(0, -1).split('\n');
-  const header: unknown = JSON.parse(lines[0] as string);
-  const read = (key: string): unknown =>
-    typeof header === 'object' && header !== null ? Object.getOwnPropertyDescriptor(header, key)?.value : undefined;
-  const baseCount = read('baseCount');
-  const baseLastEntryId = read('baseLastEntryId');
-  if (typeof baseCount !== 'number' || !Number.isSafeInteger(baseCount) || baseCount < 0) {
-    throw new Error('run journal tail header is not valid');
-  }
-  return { baseCount, baseLastEntryId, entries: lines.slice(1).map((line) => JSON.parse(line) as unknown) };
-}
-
 /**
- * INV14's reading: active runs (live, not parked, not waiting to start), the newest journaled timestamp over
- * every journal entry (not only the listed runs'), and the backlog (parked runs, held work orders, queued
+ * INV14's reading: active runs (live, not parked, not waiting to start), the newest journaled timestamp of the
+ * whole journal (not only the listed runs'), and the backlog (parked runs, held work orders, queued
  * units: a `ready` run, or a live work order with no run).
  * Own data properties only; `null` when any store or record cannot be read.
  */
-async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<ActiveRunsBacklog | null> {
+export async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<ActiveRunsBacklog | null> {
   const snapshot = await deps.loadRuns();
   if (snapshot === null) return null;
   const { listing, journals } = snapshot;
@@ -695,7 +653,7 @@ export function composeSentinelRun(
     },
     // A store that cannot be parsed counts as one corrupt record; a readable one counts none.
     journalIntegrity: async (ms) => {
-      if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined) return unavailable;
+      if (stateDir === undefined || runRepo === undefined || runJournal === undefined || attemptRepo === undefined) return unavailable;
       const [facts, attempts] = await Promise.allSettled([runFacts(ms), attemptRepo.listAllAttempts()]);
       // The run and journal stores answering `unavailable` means integrity could not be assessed: unknown.
       if (facts.status === 'rejected' || 'unavailable' in facts.value) return unavailable;
@@ -709,7 +667,7 @@ export function composeSentinelRun(
           return unavailable;
         }
       }
-      return { corruptCount: 0 };
+      return { corruptCount: 0, fenceMarks: await readRunJournalFenceUsage(stateDir) };
     },
     // INV10: the active runs' recorded worktrees, probed in one batch per host. The probe reaches the hosts
     // through the installation's own host resolution; without an installation the reading is unavailable.
@@ -775,9 +733,11 @@ export function composeSentinelRun(
   // be read, or a record that is malformed, makes the reading unavailable, never an empty backlog.
   // One read of the run and journal stores per pass, shared by INV14, INV15 and INV16 (reset for each request).
   let runsRead: Promise<RunSnapshot | null> | undefined;
+  let journalRead: ReturnType<LaneRunJournalAdapter['listAll']> | undefined;
+  const readJournal = (journal: LaneRunJournalAdapter): ReturnType<LaneRunJournalAdapter['listAll']> => (journalRead ??= journal.listAll());
   const loadRuns = (): Promise<RunSnapshot | null> => {
     if (runRepo === undefined || runJournal === undefined) return Promise.resolve(null);
-    runsRead ??= loadRunSnapshot({ runRepo, runJournal });
+    runsRead ??= loadRunSnapshot({ runRepo, runJournal: perRunLists(() => readJournal(runJournal)) });
     return runsRead;
   };
   const workOrderRepo = stateDir === undefined ? undefined : new WorkOrderRepositoryAdapter({ stateDir, readOnly: true });
@@ -787,7 +747,8 @@ export function composeSentinelRun(
       return unavailable;
     }
     try {
-      const readJournalEntries = (): Promise<unknown> => readJournalFileEntries(stateDir);
+      await requirePlainJournal(stateDir);
+      const readJournalEntries = (): Promise<unknown> => readJournal(runJournal);
       return (await readActiveRunsBacklog({ loadRuns, readJournalEntries, workOrderRepo, heldOrderRepo })) ?? unavailable;
     } catch {
       return unavailable;
@@ -811,6 +772,36 @@ export function composeSentinelRun(
     }
   };
   readers.defaultBranchCi = (ms) => defaultBranchCiReading(options, ms);
+  // INV19: the installation says whether telemetry is exported; the disposition store says whether it is.
+  readers.telemetryExport = async () => {
+    try {
+      const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+      if (loaded.status === 'invalid' || stateDir === undefined) return unavailable;
+      const { enabled } = resolveTelemetryPolicy((loaded.installation as { policy?: unknown }).policy);
+      if (!enabled) return { configured: false, pending: 0, lastExportAtIso: null };
+      const read = await new TelemetryDispositionAdapter({ stateDir, readOnly: true }).read();
+      if (read.outcome !== 'read') return unavailable;
+      return {
+        configured: true,
+        pending: dispositionCounts(read.record).pending,
+        lastExportAtIso: read.record.lastExportAtIso,
+      };
+    } catch {
+      return unavailable;
+    }
+  };
+  readers.scheduledJobs = (ms) =>
+    readScheduledJobs(
+      {
+        listPath: envValue(env, 'FLEET_SENTINEL_JOBS_FILE'),
+        stateDir,
+        local: executor,
+        remote: (host) => new SshExecutor({ host }),
+        localEnv: driverUnitEnv(env),
+        nowIso: options.now ?? (() => new Date().toISOString()),
+      },
+      ms,
+    );
   // INV1 needs the host's gate-slot settings; values `bin/gate-slot` would refuse leave only INV1 unknown.
   const slotSettings = gateSlotSettings(env);
   if (slotSettings === null) readers.gatingRuns = async () => unavailable;
@@ -839,6 +830,7 @@ export function composeSentinelRun(
   });
   return (request) => {
     runsRead = undefined;
+    journalRead = undefined;
     return useCase.runInvariantChecks(request);
   };
 }
@@ -920,6 +912,21 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
   };
 }
 
+function sentinelAttention(stateDir: string): DoctorAttentionAdapter {
+  const itemRepo = new AttentionItemRepositoryAdapter({ stateDir });
+  const clock = { nowIso: () => new Date().toISOString() };
+  const clearAttention = new ClearAttentionItemUseCase({ itemRepo, clock });
+  const recordAttention = new RecordAttentionItemUseCase({
+    itemRepo,
+    clock,
+    ids: { newItemId: () => `att-${Date.now().toString(36)}${randomBytes(4).toString('hex')}` },
+  });
+  return new DoctorAttentionAdapter({
+    recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor),
+    clearAttentionItem: (request, via, actor) => clearAttention.clearAttentionItem(request, via as AttentionItemClearVia, actor),
+  });
+}
+
 /**
  * Composes the suggest-only Lane Doctor pass from the operator environment, or returns a fixed reason
  * code when it is not configured. The diagnosis seat is reached through the host key proxy named by
@@ -951,12 +958,6 @@ export function composeSentinelDoctor(
   // Fail closed: with no list there is nothing to prove the seat is not an implementer.
   if (implementerModels.length === 0) return { ok: false, reason: 'implementer-models-missing' };
   const nowIso = options.now ?? (() => new Date().toISOString());
-  const attentionClock = { nowIso: () => new Date().toISOString() };
-  const recordAttention = new RecordAttentionItemUseCase({
-    itemRepo: new AttentionItemRepositoryAdapter({ stateDir }),
-    clock: attentionClock,
-    ids: { newItemId: () => `att-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}` },
-  });
   const useCase = new DiagnoseInvariantFailureUseCase({
     diagnosis: new LunaDoctorDiagnosisAdapter({
       generate: createFetchDoctorGenerate({ baseURL: api.apiBaseURL, model, schemaEnforcement: api.apiSchemaEnforcement }),
@@ -964,8 +965,10 @@ export function composeSentinelDoctor(
       implementerModels,
       nowMs: () => Date.parse(nowIso()),
     }),
-    attention: new DoctorAttentionAdapter({ recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor) }),
+    attention: sentinelAttention(stateDir),
     findingsLog: new FindingsLogJsonlAdapter({ stateDir, retainMinutes: Math.max(doctorDebounce(options).debounceMinutes ?? 30, sentinelDoctorUnchangedDebounceMinutes(options)) }),
+    // The pass holds the doctor's lock, which is also the store's lock: it must not be taken twice.
+    advisoryStore: new AdvisoryStoreAdapter({ stateDir, lockHeld: true }),
     now: nowIso,
     isProxy: types.isProxy,
     ...(ntfyEndpoint === undefined || ntfyTokenFile === undefined
@@ -1017,7 +1020,8 @@ function summarizeDoctor(result: DiagnoseInvariantFailureResult): DoctorSummary 
   return { status: 'ran', outcome, counts };
 }
 
-function doctorText(summary: DoctorSummary): string {
+function doctorText(summary: DoctorSummary | undefined): string {
+  if (summary === undefined) return '';
   if (summary.status !== 'ran') return `doctor ${summary.status} ${summary.reason}\n`;
   const counts = Object.entries(summary.counts).map(([key, value]) => `${key}=${String(value)}`);
   return `doctor ${summary.outcome} ${counts.join(' ')}\n`;
@@ -1073,6 +1077,24 @@ function doctorableResults(results: RunInvariantChecksResult['results']): NonNul
   return [...all.filter((r) => r.verdict === 'fail'), ...all.filter((r) => r.verdict === 'unknown')];
 }
 
+const ACTIVE_ADVISORY_STATES: ReadonlySet<string> = new Set(['open', 'acknowledged', 'acting']);
+
+/** The checks of this project whose advisory has not recovered yet; null when the store cannot be read. */
+async function activeAdvisoryChecks(stateDir: string | undefined, projectId: string): Promise<ReadonlySet<string> | null> {
+  if (stateDir === undefined || stateDir.trim() === '') return new Set();
+  try {
+    const loaded = await new AdvisoryStoreAdapter({ stateDir, readOnly: true }).load();
+    if (loaded.outcome !== 'loaded') return null;
+    return new Set(
+      loaded.records
+        .filter((record) => record.projectId === projectId && ACTIVE_ADVISORY_STATES.has(record.state))
+        .map((record) => record.invariantId),
+    );
+  } catch {
+    return null;
+  }
+}
+
 async function runDoctor(
   options: SentinelCliOptions,
   results: RunInvariantChecksResult['results'],
@@ -1082,9 +1104,15 @@ async function runDoctor(
 ): Promise<DoctorSummary> {
   try {
     // A check blind for N runs in a row is a failure of kind `probe-unavailable` for the doctor (suggest-only).
-    const doctorResults = withBlindFailures(results ?? [], blind);
+    // A failing INV23 raises its own item per finding (`raiseJobItems`), which a diagnosis would only repeat.
+    // One that is unknown although every reachable host answered only has hosts the list marks as unreachable: no fault to diagnose.
+    const diagnosable = (results ?? []).filter((r) => r.id !== 'INV23' || (r.verdict !== 'fail' && !r.evidence.includes('hostsUnread=0')));
+    const doctorResults = withBlindFailures(diagnosable, blind);
     const failed = doctorResults.some((r) => r.verdict === 'fail');
-    if (!failed) return { status: 'skipped', reason: 'no-failed-check' };
+    // An active advisory recovers only through later passes, so its check is sent also when it is `ok`. An
+    // unreadable store never skips the pass: the doctor reports it.
+    const active = await activeAdvisoryChecks(options.stateDir, doctorProjectId(options));
+    if (!failed && active !== null && active.size === 0) return { status: 'skipped', reason: 'no-failed-check' };
     let run = options.doctor;
     if (run === undefined) {
       const composed = composeSentinelDoctor(options);
@@ -1097,7 +1125,12 @@ async function runDoctor(
       const census = await gateHostCensusExcerpt(options);
       for (const check of censusChecks) excerptsByInvariant[check.id] = [...(excerptsByInvariant[check.id] ?? []), census];
     }
-    const sent = doctorableResults(doctorResults);
+    const asked = doctorableResults(doctorResults);
+    // From the unfiltered results: an INV23 that is well again is left out above, and its advisory must still end.
+    const recovering = (results ?? []).filter(
+      (r) => r.verdict !== 'fail' && (active === null ? r.verdict === 'ok' : active.has(r.id)) && !asked.some((sentResult) => sentResult.id === r.id),
+    );
+    const sent = [...asked, ...recovering];
     const sentIds = new Set<string>(sent.map((r) => r.id));
     const sentExcerpts = Object.fromEntries(Object.entries(excerptsByInvariant).filter(([id]) => sentIds.has(id)));
     const sentHistory = Object.fromEntries(Object.entries(verdictHistory).filter(([id]) => sentIds.has(id)));
@@ -1113,6 +1146,37 @@ async function runDoctor(
     return summarizeDoctor(await run(request));
   } catch {
     return { status: 'refused', reason: 'doctor-failed' };
+  }
+}
+
+interface JobItems {
+  readonly raised: number;
+  readonly failed: number;
+}
+
+function jobItemsText(items: JobItems | undefined): string {
+  return items === undefined ? '' : `job-items raised=${items.raised} failed=${items.failed}\n`;
+}
+
+/** One attention item for each INV23 finding that has none yet; undefined when INV23 did not fail. */
+async function raiseJobItems(options: SentinelCliOptions, results: RunInvariantChecksResult['results'], nowIso: string): Promise<JobItems | undefined> {
+  const { stateDir } = options;
+  if (stateDir === undefined || !(results ?? []).some((r) => r.id === 'INV23' && r.verdict === 'fail')) return undefined;
+  try {
+    const attention = sentinelAttention(stateDir);
+    const projectId = doctorProjectId(options);
+    return await raiseScheduledJobItems(stateDir, nowIso, async (finding) => {
+      const answer = await attention.recordAttention({
+        projectId,
+        kind: `scheduled-job-${createHash('sha256').update(finding).digest('hex').slice(0, 12)}`,
+        subject: { kind: 'project', ref: projectId },
+        workOrderId: null,
+        summary: `Scheduled job: ${finding}. The list of scheduled jobs says what it does and who may change it.`,
+      });
+      return answer.outcome !== 'refused';
+    });
+  } catch {
+    return { raised: 0, failed: 1 };
   }
 }
 
@@ -1135,7 +1199,7 @@ function formatText(result: RunInvariantChecksResult): string {
   return `${lines.join('\n')}\n`;
 }
 
-function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor?: DoctorSummary): string {
+function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor?: DoctorSummary, jobItems?: JobItems): string {
   const results = (result.results ?? []).map((r) => ({
     id: r.id,
     verdict: r.verdict,
@@ -1150,6 +1214,7 @@ function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor
     observedAt,
     ...(blindOf(result).length === 0 ? {} : { blind: blindOf(result).map((b) => ({ id: b.id, consecutive: b.consecutive })) }),
     ...(doctor === undefined ? {} : { doctor }),
+    ...(jobItems === undefined ? {} : { jobItems }),
   })}\n`;
 }
 
@@ -1231,7 +1296,8 @@ export async function sentinelCommand(
     const run = options.run ?? composeSentinelRun(options);
     const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS, thresholds: sentinelThresholds(options), blindAfterRuns: sentinelBlindAfterRuns(options) });
     const doctor = withDoctor && result.outcome === 'ok' ? await runDoctor(options, result.results, nowIso, blindOf(result), result.outcome === 'ok' ? result.verdictHistory : undefined) : undefined;
-    io.stdout(json ? formatJson(result, nowIso, doctor) : formatText(result) + (doctor === undefined ? '' : doctorText(doctor)));
+    const jobItems = withDoctor && result.outcome === 'ok' ? await raiseJobItems(options, result.results, nowIso) : undefined;
+    io.stdout(json ? formatJson(result, nowIso, doctor, jobItems) : formatText(result) + doctorText(doctor) + jobItemsText(jobItems));
     return result.exitCode === 0 ? 0 : 1;
   } catch {
     io.stderr('sentinel invariants could not complete\n');

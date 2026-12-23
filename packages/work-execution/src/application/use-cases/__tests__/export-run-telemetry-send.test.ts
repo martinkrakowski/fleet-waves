@@ -32,7 +32,7 @@ import {
   type TelemetryDispositionWriteRequest,
 } from '../../../domain/run-telemetry-dispositions.js';
 import type { TelemetryDispositionWriteResult } from '../../ports/out/TelemetryDispositionPort.out-port.js';
-import { telemetrySaltFingerprint, type TelemetryHmac } from '../../../domain/run-telemetry-ids.js';
+import { telemetrySaltFingerprint, type SpanDisposition, type TelemetryHmac } from '../../../domain/run-telemetry-ids.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
@@ -229,6 +229,20 @@ class FakeReceipts {
 }
 
 class FakeDispositions {
+  sending = false;
+
+  async exclusiveSender<T>(send: () => Promise<T>): Promise<{ outcome: 'ran'; value: T } | { outcome: 'busy' }> {
+    if (this.sending) {
+      return { outcome: 'busy' };
+    }
+    this.sending = true;
+    try {
+      return { outcome: 'ran', value: await send() };
+    } finally {
+      this.sending = false;
+    }
+  }
+
   writeCalls = 0;
   writeRequests: TelemetryDispositionWriteRequest[] = [];
   /** Scripted results for the next write calls; a throw when scripted so. */
@@ -539,7 +553,8 @@ describe('ExportRunTelemetryUseCase send: killed export (OT2c-2)', () => {
       expect(afterKill.get(span.spanId)).toBe('pending');
     }
 
-    // The second export exports exactly those spans and nothing more.
+    // The second export exports exactly those spans and nothing more. A dead process holds no sender lock.
+    fakes.dispositions.sending = false;
     fakes.telemetry.behavior = 'export';
     const second = asExported(await useCase.execute(makeRequest()));
     expect(second.counts.exported).toBe(2);
@@ -1058,5 +1073,258 @@ describe('ExportRunTelemetryUseCase never rejects on hostile inputs (OT2c-2 Argo
     revoked.revoke();
     const result = await new ExportRunTelemetryUseCase(deps).execute(revoked.proxy);
     expect(asRefused(result).reason).toBe('invalid-request');
+  });
+});
+
+describe('ExportRunTelemetryUseCase send: the backlog', () => {
+  const OLD_RUN = 'run-01JA0000000000000000000000';
+  const ORPHAN_TRACE = 'f'.repeat(32);
+  const ORPHAN_SPAN = 'e'.repeat(16);
+  const backlog = (maxSpans: number, overrides: Record<string, unknown> = {}) =>
+    makeRequest({ selection: { kind: 'backlog', maxSpans }, ...overrides });
+
+  const runRecord = (runId: string): LaneRunRecord => ({
+    version: 1,
+    runId,
+    workOrderId: WORK_ORDER_ID,
+    tier: 1,
+    seatPlanRef: 'a'.repeat(64),
+    cursors: { 'first-pass': 0, fix: null, review: null },
+    round: 0,
+    attemptIds: [],
+    prNumber: null,
+    parked: null,
+    parkCount: 0,
+    lease: null,
+    revision: 1,
+    runPolicyRevision: 'policy-1',
+  });
+
+  /** Two closed dispatch steps, so the open run maps two step spans. */
+  const stepEntries = (runId: string): LaneRunJournalEntryRecord[] => {
+    const base = {
+      version: 1 as const,
+      runId,
+      mode: null,
+      expectedRevision: null,
+      reasonCode: null,
+      detail: null,
+      grantId: null,
+      state: null,
+    };
+    const id = (index: number) => `${runId.slice(4, -1)}${index}`;
+    return [1, 2].flatMap((step): LaneRunJournalEntryRecord[] => {
+      const key = `${runId}/r0/dispatch/0/a${step}`;
+      return [
+        { ...base, key, entryId: id(2 * step - 1), kind: 'intent', recordedAtIso: time(2 * step - 1), mintedId: `example-minted-${step}`, outcome: null },
+        { ...base, key, entryId: id(2 * step), kind: 'result', recordedAtIso: time(2 * step), mintedId: null, outcome: 'completed' },
+      ];
+    });
+  };
+
+  /** Two runs, the newer one first in the store, every span of both pending after a failed send. */
+  async function withPendingRuns() {
+    const { deps, fakes } = makeDeps();
+    for (const runId of [RUN_ID, OLD_RUN]) {
+      fakes.runRepo.withRun(runRecord(runId));
+      fakes.journal.withEntries(runId, stepEntries(runId));
+    }
+    fakes.attemptRepo.withAttempt(makeAttempt(OTHER_HAND_ATTEMPT_ID));
+    fakes.telemetry.behavior = 'error-pending';
+    const spansOf: Record<string, TelemetrySpan[]> = {};
+    for (const runId of [RUN_ID, OLD_RUN]) {
+      await new ExportRunTelemetryUseCase(deps).execute(makeRequest({ selection: { kind: 'run', runId } }));
+      spansOf[runId] = fakes.telemetry.sentSpans.at(-1)!;
+      expect(spansOf[runId]!).toHaveLength(2);
+    }
+    fakes.telemetry.behavior = 'export';
+    fakes.telemetry.sentSpans.length = 0;
+    fakes.dispositions.writeRequests.length = 0;
+    return { deps, fakes, spansOf };
+  }
+  const store = async (fakes: Fakes, traceId: string, spanId: string, disposition: SpanDisposition) =>
+    void (await fakes.dispositions.write({
+      saltFingerprint: telemetrySaltFingerprint(hmac)!,
+      updates: [{ traceId, spanId, disposition }],
+      nowIso: NOW_ISO,
+    }));
+  const ids = (spans: readonly TelemetrySpan[] | undefined) => (spans ?? []).map((span) => span.spanId).sort();
+
+  it('sends the oldest run first within the bound, then the next, then nothing', async () => {
+    const { deps, fakes, spansOf } = await withPendingRuns();
+    const useCase = new ExportRunTelemetryUseCase(deps);
+
+    const first = asExported(await useCase.execute(backlog(1)));
+    expect(ids(fakes.telemetry.sentSpans[0])).toEqual(ids(spansOf[OLD_RUN]));
+    expect(first.backlog).toEqual({ expired: 0, remaining: spansOf[RUN_ID]!.length });
+
+    // A new use case over the same store, as after a restart.
+    const second = asExported(await new ExportRunTelemetryUseCase(deps).execute(backlog(1)));
+    expect(ids(fakes.telemetry.sentSpans[1])).toEqual(ids(spansOf[RUN_ID]));
+    expect(second.backlog).toEqual({ expired: 0, remaining: 0 });
+
+    await useCase.execute(backlog(1));
+    expect(fakes.telemetry.sentSpans).toHaveLength(2);
+  });
+
+  it('takes every trace that fits the bound in one export', async () => {
+    const { deps, fakes, spansOf } = await withPendingRuns();
+    const result = asExported(await new ExportRunTelemetryUseCase(deps).execute(backlog(2048)));
+    expect(ids(fakes.telemetry.sentSpans[0])).toEqual(ids([...spansOf[OLD_RUN]!, ...spansOf[RUN_ID]!]));
+    expect(result.backlog?.remaining).toBe(0);
+  });
+
+  it.each<SpanDisposition>([
+    { state: 'rejected', reason: 'http-4xx' },
+    { state: 'exported', route: 'collector' },
+  ])('does not resend a span that is already %j, even when retryRejected is asked', async (final) => {
+    const { deps, fakes, spansOf } = await withPendingRuns();
+    const [done, ...rest] = spansOf[OLD_RUN]!;
+    await store(fakes, done!.traceId, done!.spanId, final);
+    await new ExportRunTelemetryUseCase(deps).execute(backlog(1, { retryRejected: true }));
+    expect(ids(fakes.telemetry.sentSpans[0])).toEqual(ids(rest));
+    expect(spanTexts(fakes.dispositions.snapshot()).get(done!.spanId)).toBe(final.state === 'rejected' ? 'rejected:http-4xx' : 'exported@collector');
+  });
+
+  it('records a pending span nothing yields any more as expired, once its trace is sent', async () => {
+    const { deps, fakes, spansOf } = await withPendingRuns();
+    const gone = 'd'.repeat(16);
+    await store(fakes, spansOf[OLD_RUN]![0]!.traceId, gone, { state: 'pending' });
+    await store(fakes, ORPHAN_TRACE, ORPHAN_SPAN, { state: 'pending' });
+    const result = asExported(await new ExportRunTelemetryUseCase(deps).execute(backlog(1)));
+    expect(result.backlog).toEqual({ expired: 2, remaining: spansOf[RUN_ID]!.length });
+    const texts = spanTexts(fakes.dispositions.snapshot());
+    expect([texts.get(gone), texts.get(ORPHAN_SPAN)]).toEqual(['expired', 'expired']);
+  });
+
+  it('leaves a span another exporter wrote pending in the meantime', async () => {
+    const { deps, fakes, spansOf } = await withPendingRuns();
+    const added = 'd'.repeat(16);
+    fakes.telemetry.probe = () => {
+      void store(fakes, spansOf[OLD_RUN]![0]!.traceId, added, { state: 'pending' });
+      return null;
+    };
+    const result = asExported(await new ExportRunTelemetryUseCase(deps).execute(backlog(1)));
+    expect(result.backlog).toEqual({ expired: 0, remaining: spansOf[RUN_ID]!.length + 1 });
+    expect(spanTexts(fakes.dispositions.snapshot()).get(added)).toBe('pending');
+  });
+
+  it('expires no span of a trace whose send failed', async () => {
+    const { deps, fakes, spansOf } = await withPendingRuns();
+    const gone = 'd'.repeat(16);
+    await store(fakes, spansOf[OLD_RUN]![0]!.traceId, gone, { state: 'pending' });
+    fakes.telemetry.behavior = 'error-pending';
+    const result = asExported(await new ExportRunTelemetryUseCase(deps).execute(backlog(1)));
+    expect(result.errorKind).toBe('timeout');
+    expect(result.backlog?.expired).toBe(0);
+    expect(spanTexts(fakes.dispositions.snapshot()).get(gone)).toBe('pending');
+  });
+
+  it('leaves the spans of a trace that sampling drops now pending, and sends them once the ratio is back', async () => {
+    const { deps, fakes, spansOf } = await withPendingRuns();
+    const head = (runId: string) => parseInt(spansOf[runId]![0]!.traceId.slice(0, 8), 16) / 0x1_0000_0000;
+    const [kept, dropped] = head(OLD_RUN) < head(RUN_ID) ? [OLD_RUN, RUN_ID] : [RUN_ID, OLD_RUN];
+    const policy = { ...makePolicy(), sampleRatio: head(dropped) };
+    const useCase = new ExportRunTelemetryUseCase(deps);
+
+    const result = asExported(await useCase.execute(backlog(2048, { policy })));
+    expect(ids(fakes.telemetry.sentSpans[0])).toEqual(ids(spansOf[kept]));
+    expect(result.backlog).toEqual({ expired: 0, remaining: 2 });
+    await useCase.execute(backlog(1));
+    expect(ids(fakes.telemetry.sentSpans[1])).toEqual(ids(spansOf[dropped]));
+  });
+
+  it('leaves the spans of a dry run the policy leaves out pending and goes on with the next run', async () => {
+    const { deps, fakes, spansOf } = await withPendingRuns();
+    const useCase = new ExportRunTelemetryUseCase({
+      ...deps,
+      dryRunKindOf: (run) => (run.runId === OLD_RUN ? 'shadow' : null),
+    });
+    const result = asExported(await useCase.execute(backlog(1, { policy: { ...makePolicy(), includeDryRun: false } })));
+    expect(ids(fakes.telemetry.sentSpans[0])).toEqual(ids(spansOf[RUN_ID]));
+    expect(result.backlog).toEqual({ expired: 0, remaining: 2 });
+  });
+
+  it('sends the backlog of hand-run attempts when there is no run, and expires nothing', async () => {
+    const { deps, fakes } = makeDeps();
+    fakes.attemptRepo.withAttempt(makeAttempt(HAND_ATTEMPT_ID));
+    fakes.telemetry.behavior = 'error-pending';
+    await new ExportRunTelemetryUseCase(deps).execute(makeRequest());
+    fakes.telemetry.behavior = 'export';
+    await store(fakes, ORPHAN_TRACE, ORPHAN_SPAN, { state: 'pending' });
+    const result = asExported(await new ExportRunTelemetryUseCase(deps).execute(backlog(2048)));
+    expect(result.counts.exported).toBe(2);
+    expect(result.backlog).toEqual({ expired: 0, remaining: 1 });
+  });
+
+  it('refuses, and expires nothing, when the journal of every chosen run is empty', async () => {
+    const { deps, fakes } = await withPendingRuns();
+    for (const runId of [RUN_ID, OLD_RUN]) {
+      fakes.journal.withEntries(runId, []);
+    }
+    expect(asRefused(await new ExportRunTelemetryUseCase(deps).execute(backlog(2048))).reason).toBe('read-error');
+    expect([...spanTexts(fakes.dispositions.snapshot()).values()]).toEqual(Array(4).fill('pending'));
+  });
+
+  it('refuses, and expires nothing, when the run store is empty', async () => {
+    const { deps, fakes } = makeDeps();
+    await store(fakes, ORPHAN_TRACE, ORPHAN_SPAN, { state: 'pending' });
+    expect(asRefused(await new ExportRunTelemetryUseCase(deps).execute(backlog(1))).reason).toBe('read-error');
+    expect(spanTexts(fakes.dispositions.snapshot()).get(ORPHAN_SPAN)).toBe('pending');
+  });
+
+  it('a dry run writes nothing', async () => {
+    const { deps, fakes } = await withPendingRuns();
+    await store(fakes, ORPHAN_TRACE, ORPHAN_SPAN, { state: 'pending' });
+    const before = fakes.dispositions.snapshot();
+    const result = await new ExportRunTelemetryUseCase(deps).execute(backlog(1, { mode: 'dry-run' }));
+    expect(result.outcome).toBe('dry-run');
+    expect(fakes.dispositions.snapshot()).toEqual(before);
+  });
+
+  it('an unreadable receipt of a conducted attempt does not hold the backlog up', async () => {
+    const { deps, fakes } = await withPendingRuns();
+    fakes.runRepo.withRun({ ...runRecord(OLD_RUN), attemptIds: [ATTEMPT_ID] });
+    fakes.attemptRepo.withAttempt(makeAttempt(ATTEMPT_ID, { artifacts: { headCommit: HEAD_COMMIT } as AttemptRecord['artifacts'] }));
+    fakes.receipts.outcome = 'unavailable';
+    expect(asExported(await new ExportRunTelemetryUseCase(deps).execute(backlog(1))).counts.exported).toBeGreaterThan(0);
+  });
+
+  it.each([0, 2049, 1.5, '5', undefined])('refuses maxSpans %j', async (maxSpans) => {
+    const { deps } = makeDeps();
+    expect(asRefused(await new ExportRunTelemetryUseCase(deps).execute(backlog(maxSpans as number))).reason).toBe('invalid-request');
+  });
+});
+
+describe('ExportRunTelemetryUseCase send: one sender at a time', () => {
+  it('a second export sends and writes nothing while the first one sends, and a dry run still answers', async () => {
+    const { deps, fakes } = makeDeps();
+    fakes.attemptRepo.withAttempt(makeAttempt(HAND_ATTEMPT_ID));
+    const during: ExportRunTelemetryResult[] = [];
+    const send = fakes.telemetry.send.bind(fakes.telemetry);
+    fakes.telemetry.send = async (spans, deadline) => {
+      if (during.length === 0) {
+        const writes = fakes.dispositions.writeCalls;
+        during.push(await new ExportRunTelemetryUseCase(deps).execute(makeRequest()));
+        expect(fakes.dispositions.writeCalls).toBe(writes);
+        during.push(await new ExportRunTelemetryUseCase(deps).execute(makeRequest({ mode: 'dry-run' })));
+      }
+      return send(spans, deadline);
+    };
+    const first = asExported(await new ExportRunTelemetryUseCase(deps).execute(makeRequest()));
+    expect(first.counts.exported).toBe(2);
+    expect(asRefused(during[0]!)).toMatchObject({ reason: 'sender-busy', counts: zeroCounts() });
+    expect(during[1]!.outcome).toBe('dry-run');
+    expect(fakes.telemetry.sendCalls).toBe(1);
+  });
+
+  it('refuses with store-error when the sender lock cannot be taken at all', async () => {
+    const { deps, fakes } = makeDeps();
+    fakes.attemptRepo.withAttempt(makeAttempt(HAND_ATTEMPT_ID));
+    fakes.dispositions.exclusiveSender = async () => {
+      throw new Error('example-lock-failure');
+    };
+    expect(asRefused(await new ExportRunTelemetryUseCase(deps).execute(makeRequest())).reason).toBe('store-error');
+    expect(fakes.telemetry.sendCalls).toBe(0);
   });
 });

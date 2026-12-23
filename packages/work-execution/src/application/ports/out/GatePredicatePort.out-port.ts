@@ -21,7 +21,11 @@ import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import type { AcceptanceSpecProps } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 
 export type GatePredicateKind = 'commit' | 'diff-check' | 'command';
-export type GatePredicateVerdict = 'pass' | 'fail' | 'unknown' | 'skipped';
+/**
+ * `not-applicable` is a command that did not run because it does not apply to the change (CI's suites on a
+ * documents-only change). It holds nothing back, and it is never recorded as a pass.
+ */
+export type GatePredicateVerdict = 'pass' | 'fail' | 'unknown' | 'skipped' | 'not-applicable';
 /**
  * Why a command verdict is `unknown` without being the command's own result,
  * or why a `fail` is a typed host-side classification rather than the
@@ -154,7 +158,8 @@ export interface EvaluateGatePredicatesRequest {
    * adapter does not start the job and answers pending, so a failed append leaves no orphan job whose
    * key was lost; the next call simply starts it. If the record is journalled but the host never creates
    * the job (the process dies or ssh fails between the two), the next call reads it as lost and the gate
-   * decides unknown; a journalled job is never silently restarted. Absent: the record is journalled only after the call.
+   * decides unknown; a journalled job is never silently restarted. A gate sequence has one
+   * record, its supervisor's: once that supervisor is gone, a command of its list that never ran is started. Absent: the record is journalled only after the call.
    */
   readonly recordJob?: (job: GateJobRecord) => Promise<void>;
 }
@@ -173,7 +178,10 @@ export interface GateJobRecord {
 export type EvaluateGatePredicatesResult =
   | { readonly outcome: 'evaluated'; readonly results: readonly GatePredicateResult[] }
   | { readonly outcome: 'unavailable'; readonly reason: string }
-  /** Only for a request carrying `jobKey`: at least one detached job is still running. Nothing is decided yet. */
+  /**
+   * Only for a request carrying `jobKey`: a detached job is still running, or, with an empty list, another
+   * evaluation holds this gate. Nothing is decided yet.
+   */
   | { readonly outcome: 'pending'; readonly jobs: readonly GateJobRecord[] };
 
 export interface GatePredicatePort {

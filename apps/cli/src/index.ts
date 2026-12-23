@@ -409,6 +409,9 @@ function scorecardExitCode(result: Record<string, unknown>, outcome: string, sub
   if (subcommand === 'append') {
     return outcome === 'appended' || outcome === 'already-present' ? 0 : 1;
   }
+  if (subcommand === 'seats') {
+    return outcome === 'reported' ? 0 : 1;
+  }
   if (subcommand === 'compare' && outcome === 'compared') {
     const counts = [result.unknownRowCount, unknownPullRequestCount(result.before), unknownPullRequestCount(result.after)];
     return counts.every((count) => count === 0) ? 0 : 1;
@@ -1100,8 +1103,8 @@ codes only), and moves the cutover record: 'switch' is the one-way door through
 the shadow criteria evidence, and 'retire' closes the record after the 14-day
 rollback window. Run 'fleet-v2 cutover --help'.
 The report group prints read-only JSON reports: 'weekly' is the run-journal
-service report for the trailing 7 days and 'lane-usage' is the lane usage cost
-report over a bounded window. Run 'fleet-v2 report --help'.
+service report for the trailing 7 days, 'lane-usage' is the lane usage cost
+report over a bounded window and 'change-cost' is the cost of each merged change. Run 'fleet-v2 report --help'.
 
 The relaunch group reports what a relaunch would find and, under an owner
 grant, applies it. relaunch inventory lists, per lane host, the registered
@@ -1132,7 +1135,8 @@ sha enables the base-line allowance; any other base value is never a clean
 exit. Run 'fleet-v2 lane diff-check --help'.
 
 Commands:
-  work-order register|inspect|close|stale|rerun
+  work-order register|inspect|close|stale|rerun|held|drop-held
+  work-order size --tier 1|2 [--model <id>] [--owned-paths <a,b>] [--changed-lines <n>] [--brief <file>] [--read-tokens <n>]
   doctor [--probe-seats] [--host <name>] [--json]
   hosts list|add|edit|remove|rename|daemon|show
   seats list|check|free-tier [status|on|off] [--yes] | observe --seat <seatId> --outcome <outcome> (--attempt <id> | --review-request <id>) [--dry-run]
@@ -1152,6 +1156,7 @@ Commands:
   killall [--lift]
   report weekly
   report lane-usage [--since <ISO>] [--until <ISO>] [--infra-usd-per-hour <n>] [--infra-rate-source <label>] [--infra-usd-measured <n>] [--infra-minutes <n>]
+  report change-cost --input <file> [--since <ISO>] [--until <ISO>]
   relaunch inventory [--host <name>]
   relaunch plan [--host <name>] [--max-active-runs <n>] [--dispatch-stagger-ms <ms>] [--deadline <iso>] [--now <iso>]
   relaunch request-grant --plan-digest <64 hex> --policy-revision <revision> [--now <iso>]
@@ -1166,6 +1171,7 @@ Commands:
   cutover retire --expected-revision <n> --operation-id <id> [--now-iso <iso>] [--deadline-iso <iso>]
   scorecard append --run-id <id> [--now-iso <iso>]
   scorecard compare --split <date|iso> [--from <date|iso>] [--to <date|iso>] [--budget-ms <ms>]
+  scorecard seats [--min-sample <n>]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
@@ -1377,7 +1383,10 @@ export async function runCli(
         io.stdout(`${RUNNERS_HELP}\n`);
         return 0;
       }
-      return await runnersCommand(restArgv.slice(1), io, runnersOptions ?? {});
+      return await runnersCommand(restArgv.slice(1), io, {
+        ...runnersOptions,
+        ...(stateDir === undefined ? {} : { stateDir: runnersOptions?.stateDir ?? stateDir }),
+      });
     }
     // The daemon group answers help before anything is loaded, and resolves its
     // own runtime so an invalid installation file never reaches the generic

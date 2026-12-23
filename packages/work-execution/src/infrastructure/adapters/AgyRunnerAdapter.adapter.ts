@@ -168,6 +168,15 @@ export function resolveBundledAgyRunPath(): string {
 const DEFAULT_AGY_RUN_PATH = resolveBundledAgyRunPath();
 
 /**
+ * The script every agy run starts on its lane-runner host: the configured path, then `FLEET_AGY_RUN_BIN`,
+ * then the bundled one. The runner preflight asks the same function, so a pair passes only when its host
+ * has the script a dispatch will start.
+ */
+export function agyRunBinOf(configured: string | undefined): string {
+  return configured ?? (process.env.FLEET_AGY_RUN_BIN?.trim() || DEFAULT_AGY_RUN_PATH);
+}
+
+/**
  * The only shape a model may take on agy-run's argv: at most 128 characters,
  * starting with a letter or digit, and never a `-`, whitespace or any other
  * character that could make it read as a flag or split into several words.
@@ -402,7 +411,7 @@ export interface AgyRunnerAdapterOptions {
   readonly executor: CommandExecutorPort;
   /** The host's declared agy mode. Absent is `edit-only`, the conservative mode (D7). */
   readonly mode?: AgyRunnerMode;
-  /** Path of the agy-run script; the bundled `bin/agy-run` when found, else `agy-run` from PATH. */
+  /** Path of the agy-run script on the lane-runner host; absent, `agyRunBinOf` decides. */
   readonly agyRunBin?: string;
   /**
    * Transport of the executor owning the lane-runner host's subprocesses (D5).
@@ -916,9 +925,8 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     return isSafeAgyWorktreePath(resolved) ? resolved : null;
   }
 
-  /** The reviewed script's path: the option, then `FLEET_AGY_RUN_BIN`, then the bundled one. */
   private binPath(): string {
-    return this.options.agyRunBin ?? (process.env.FLEET_AGY_RUN_BIN?.trim() || DEFAULT_AGY_RUN_PATH);
+    return agyRunBinOf(this.options.agyRunBin);
   }
 
   /**

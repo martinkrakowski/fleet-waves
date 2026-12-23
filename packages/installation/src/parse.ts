@@ -6,6 +6,7 @@ import {
   SECRET_PATTERNS,
   containsSecretShape,
   isValidHostName,
+  parseIsoInstantMs,
 } from '@fleet/shared';
 
 import { AGY_SECURITY_TEXT_VERSION } from './agy-security.js';
@@ -26,8 +27,10 @@ import type {
   ConductorOrchestratorTickScratchEntry,
   ConductorOrchestratorTickTool,
   ConductorPolicy,
+  ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
   ConductorPremergeMode,
+  ConductorSlowSuites,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
@@ -42,6 +45,9 @@ import type {
   DecisionsSectionV2,
   FallbackSeat,
   FanOutPolicy,
+  DispatchPolicy,
+  UnitSizePolicy,
+  UnitSizeTierPolicy,
   FleetInstallation,
   FleetInstallationV2,
   ForgeSection,
@@ -94,6 +100,7 @@ import type {
 import {
   BOARD_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
+  CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS,
@@ -118,6 +125,8 @@ import {
   isValidGithubLogin,
   parseMergeRepositoryKey,
   readFanOutBlock,
+  SEAT_CONTEXT_TOKENS_BOUNDS,
+  UNIT_SIZE_BOUNDS,
   readSentinelPolicyBlock,
 } from './policy.js';
 import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
@@ -139,7 +148,11 @@ import {
   CONDUCTOR_ORCHESTRATOR_TICK_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_ENTRY_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_SCRATCH_KEYS,
+  CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
   CONDUCTOR_WORK_ORDERS_KEYS,
+  DISPATCH_POLICY_KEYS,
+  UNIT_SIZE_KEYS,
+  UNIT_SIZE_TIER_KEYS,
   CONDUCTOR_REAPER_ARCHIVE_KEYS,
   CONDUCTOR_REAPER_DISK_KEYS,
   CONDUCTOR_REAPER_KEYS,
@@ -1242,8 +1255,13 @@ function parseRunnerCapabilities(
 const ISO_TIMESTAMP_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 
+/**
+ * A zoned ISO-8601 timestamp of a real calendar date. `Date.parse` normalizes
+ * an impossible date (`2026-02-30` becomes `2026-03-02`), so the calendar
+ * date is checked as written: `parseIsoInstantMs` refuses it.
+ */
 function isIsoTimestamp(value: string): boolean {
-  return ISO_TIMESTAMP_PATTERN.test(value) && !Number.isNaN(Date.parse(value));
+  return ISO_TIMESTAMP_PATTERN.test(value) && parseIsoInstantMs(value) !== null;
 }
 
 function parseAgyAcknowledgement(
@@ -2468,6 +2486,7 @@ function parseV2Seats(
     }
     const availability = readSeatAvailability(entry, seatPath, errors, false);
     const reviewApiModel = parseSeatReviewApiModel(entry, seatPath, errors);
+    const contextTokens = readConductorMinutes(entry, 'contextTokens', seatPath, SEAT_CONTEXT_TOKENS_BOUNDS, errors);
     if (id !== undefined) {
       if (seenIds.has(id)) {
         repeated = true;
@@ -2495,6 +2514,7 @@ function parseV2Seats(
       ...(health !== undefined ? { health } : {}),
       ...(availability as Pick<SeatSection, 'state' | 'reason' | 'until'>),
       ...(reviewApiModel !== undefined ? { reviewApiModel } : {}),
+      ...(contextTokens !== undefined ? { contextTokens } : {}),
     });
   }
   if (repeated) {
@@ -2708,6 +2728,8 @@ function parseV2Policy(
     }
   }
   const fanOut = parseFanOutPolicy(section, errors);
+  const unitSize = parseUnitSizePolicy(section, errors);
+  const dispatch = parseDispatchPolicy(section, errors);
   return {
     ...(forbiddenRoutes !== undefined ? { forbiddenRoutes } : {}),
     ...(providerBudgets !== undefined ? { providerBudgets } : {}),
@@ -2725,6 +2747,8 @@ function parseV2Policy(
     ...(daemon !== undefined ? { daemon } : {}),
     ...(ordering !== undefined ? { ordering } : {}),
     ...(fanOut !== undefined ? { fanOut } : {}),
+    ...(unitSize !== undefined ? { unitSize } : {}),
+    ...(dispatch !== undefined ? { dispatch } : {}),
   };
 }
 
@@ -2978,6 +3002,56 @@ function readConductorBoolean(
   return value;
 }
 
+/** The optional `policy.dispatch` block. */
+function parseDispatchPolicy(section: JsonObject, errors: string[]): DispatchPolicy | undefined {
+  if (!Object.hasOwn(section, 'dispatch')) {
+    return undefined;
+  }
+  const value = section.dispatch;
+  if (!isJsonObject(value)) {
+    errors.push('policy.dispatch: must be an object');
+    return undefined;
+  }
+  collectUnknownKeys(value, DISPATCH_POLICY_KEYS, 'policy.dispatch', errors);
+  const holdOnRedBase = readConductorBoolean(value, 'holdOnRedBase', 'policy.dispatch', errors, false);
+  return holdOnRedBase === undefined ? {} : { holdOnRedBase };
+}
+
+/** The optional `policy.unitSize` block: a budget per tier, every field optional. */
+function parseUnitSizePolicy(section: JsonObject, errors: string[]): UnitSizePolicy | undefined {
+  if (!Object.hasOwn(section, 'unitSize')) {
+    return undefined;
+  }
+  const value = section.unitSize;
+  if (!isJsonObject(value)) {
+    errors.push('policy.unitSize: must be an object');
+    return undefined;
+  }
+  collectUnknownKeys(value, UNIT_SIZE_KEYS, 'policy.unitSize', errors);
+  const tier1 = parseUnitSizeTier(value, 'tier1', errors);
+  const tier2 = parseUnitSizeTier(value, 'tier2', errors);
+  return { ...(tier1 === undefined ? {} : { tier1 }), ...(tier2 === undefined ? {} : { tier2 }) };
+}
+
+function parseUnitSizeTier(unitSize: JsonObject, tier: 'tier1' | 'tier2', errors: string[]): UnitSizeTierPolicy | undefined {
+  if (!Object.hasOwn(unitSize, tier)) {
+    return undefined;
+  }
+  const path = `policy.unitSize.${tier}`;
+  const value = unitSize[tier];
+  if (!isJsonObject(value)) {
+    errors.push(`${path}: must be an object`);
+    return undefined;
+  }
+  collectUnknownKeys(value, UNIT_SIZE_TIER_KEYS, path, errors);
+  const maxOwnedFiles = readConductorMinutes(value, 'maxOwnedFiles', path, UNIT_SIZE_BOUNDS.maxOwnedFiles, errors);
+  const maxChangedLines = readConductorMinutes(value, 'maxChangedLines', path, UNIT_SIZE_BOUNDS.maxChangedLines, errors);
+  return {
+    ...(maxOwnedFiles === undefined ? {} : { maxOwnedFiles }),
+    ...(maxChangedLines === undefined ? {} : { maxChangedLines }),
+  };
+}
+
 function readConductorMinutes(
   record: JsonObject,
   field: string,
@@ -3011,6 +3085,18 @@ function readConductorPremergeMode(
   const value = record.premergeMode;
   if (value !== 'human-gate' && value !== 'auto-attest') {
     errors.push('policy.conductor.premergeMode: must be one of human-gate, auto-attest');
+    return undefined;
+  }
+  return value;
+}
+
+function readConductorSlowSuites(record: JsonObject, errors: string[]): ConductorSlowSuites | undefined {
+  if (!Object.hasOwn(record, 'slowSuites')) {
+    return undefined;
+  }
+  const value = record.slowSuites;
+  if (value !== 'local' && value !== 'ci') {
+    errors.push('policy.conductor.slowSuites: must be one of local, ci');
     return undefined;
   }
   return value;
@@ -3902,6 +3988,9 @@ function parseConductorPolicy(
     CONDUCTOR_MINUTE_BOUNDS.reviewSeatUnavailableWindowMinutes,
     errors,
   );
+  const codeReviewBesideBriefCheck = Object.hasOwn(value, 'codeReviewBesideBriefCheck')
+    ? readRequiredBoolean(value, 'codeReviewBesideBriefCheck', 'policy.conductor.codeReviewBesideBriefCheck', errors)
+    : undefined;
   const premergeMode = readConductorPremergeMode(value, errors);
   const escalationSeat = readConductorEscalationSeat(value, errors);
   const escalationTriage = readConductorEscalationTriage(value, errors);
@@ -3914,6 +4003,7 @@ function parseConductorPolicy(
     CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
     errors,
   );
+  const slowSuites = readConductorSlowSuites(value, errors);
   const maxSeatParks = readConductorMinutes(
     value,
     'maxSeatParks',
@@ -3928,9 +4018,16 @@ function parseConductorPolicy(
     CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
     errors,
   );
+  const gateSequence = Object.hasOwn(value, 'gateSequence')
+    ? readRequiredBoolean(value, 'gateSequence', 'policy.conductor.gateSequence', errors)
+    : undefined;
+  const detachedReviews = Object.hasOwn(value, 'detachedReviews')
+    ? readRequiredBoolean(value, 'detachedReviews', 'policy.conductor.detachedReviews', errors)
+    : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
   refuseUnsafeLaneArchive(reaper, hosts, errors);
+  const reviewFixRounds = parseConductorReviewFixRounds(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
@@ -3941,18 +4038,39 @@ function parseConductorPolicy(
     ...(phantomRunGraceMinutes !== undefined ? { phantomRunGraceMinutes } : {}),
     ...(fixNoProgressCapMinutes !== undefined ? { fixNoProgressCapMinutes } : {}),
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
+    ...(codeReviewBesideBriefCheck !== undefined ? { codeReviewBesideBriefCheck } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(escalationSeat !== undefined ? { escalationSeat } : {}),
     ...(escalationTriage !== undefined ? { escalationTriage } : {}),
     ...(escalationCostCapUsd !== undefined ? { escalationCostCapUsd } : {}),
     ...(autoLandClasses !== undefined ? { autoLandClasses } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
+    ...(slowSuites !== undefined ? { slowSuites } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
+    ...(gateSequence !== undefined ? { gateSequence } : {}),
+    ...(detachedReviews !== undefined ? { detachedReviews } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
+    ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
   };
+}
+
+function parseConductorReviewFixRounds(conductor: JsonObject, errors: string[]): ConductorReviewFixRoundsPolicy | undefined {
+  if (!Object.hasOwn(conductor, 'reviewFixRounds')) {
+    return undefined;
+  }
+  const path = 'policy.conductor.reviewFixRounds';
+  const value = conductor.reviewFixRounds;
+  if (!isJsonObject(value)) {
+    errors.push(`${path}: must be an object`);
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS, path, errors);
+  const tier1 = readConductorMinutes(value, 'tier1', path, CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS, errors);
+  const tier2 = readConductorMinutes(value, 'tier2', path, CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS, errors);
+  return { ...(tier1 === undefined ? {} : { tier1 }), ...(tier2 === undefined ? {} : { tier2 }) };
 }
 
 function parseConductorWorkOrders(conductor: JsonObject, errors: string[]): ConductorWorkOrdersPolicy | undefined {

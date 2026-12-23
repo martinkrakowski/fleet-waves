@@ -96,7 +96,7 @@ const ITEM_RECORD_REQUIRED_KEYS = ['itemId', 'projectId', 'kind', 'subject', 're
 const QUESTION_RECORD_KEYS = [
   'questionId', 'revision', 'askedBy', 'title', 'body', 'options', 'recommendation', 'doorKind',
   'linkedRequestId', 'blocks', 'state', 'askedAt', 'expiresAt', 'answer', 'acknowledgement',
-  'schemaVersion', 'audience', 'idempotencyKey',
+  'schemaVersion', 'audience', 'idempotencyKey', 'defaultAnswer',
 ] as const;
 /** The fields a mapped question fact needs on the record. */
 const QUESTION_RECORD_REQUIRED_KEYS = ['questionId', 'title', 'state', 'askedAt', 'blocks', 'answer'] as const;

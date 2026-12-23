@@ -788,11 +788,12 @@ function removalActivityExecutor(executor: CommandExecutorPort): CommandExecutor
   };
 }
 
-// `Permission denied` on a cwd link, or a process that exited during the scan (`/proc/<pid>` or its cwd gone).
+// `Permission denied` on a cwd link, or a process that exited during the scan: `/proc/<pid>` or its cwd gone, or any
+// entry of `/proc/<pid>` answering `No such process`, which the kernel says only once the process has ended.
 const CWD_PERMISSION_DENIED_LINE =
-  /^find: [\u2018'`"]?\/proc\/[0-9]+(?:\/cwd[\u2019'`"]?: Permission denied|[\u2019'`"]?: No such file or directory|\/cwd[\u2019'`"]?: No such file or directory)$/;
+  /^find: [\u2018'`"]?\/proc\/[0-9]+(?:\/cwd[\u2019'`"]?: Permission denied|(?:\/cwd)?[\u2019'`"]?: No such file or directory|(?:\/[a-z_]+)?[\u2019'`"]?: No such process)$/;
 
-/** True when every non-empty stderr line is a `Permission denied` on a `/proc/<pid>/cwd` link. */
+/** True when every non-empty stderr line is a `Permission denied` on a `/proc/<pid>/cwd` link or names a process that ended. */
 export function onlyCwdPermissionDenied(stderr: string): boolean {
   const lines = stderr
     .split('\n')

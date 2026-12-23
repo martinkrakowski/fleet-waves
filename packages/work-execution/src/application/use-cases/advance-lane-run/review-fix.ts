@@ -6,18 +6,24 @@ import type { PrepareFixAttemptRequest, PrepareFixAttemptResult } from '../../po
 import type { PrepareBriefPackageResult } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type {
+  FindLatestReceiptOfKindResult,
   FindReviewReceiptResult,
   ReReviewContext,
   ReReviewPriorFinding,
+  ReviewRequest,
   ReviewRequestFinding,
   ReviewRequestKind,
   ReviewRequestResult,
   ReviewVerdict,
 } from '../../ports/out/ReviewRequestPort.out-port.js';
+import { REVIEW_JOB_DEADLINE_MAX_SECONDS } from '../../ports/out/ReviewJobPort.out-port.js';
+import type { ReviewJobExit, ReviewJobPort, ReviewJobStatusResult } from '../../ports/out/ReviewJobPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
 import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
+import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
+import type { FixProofCommands } from '../../../domain/fix-proof-commands.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
@@ -50,6 +56,7 @@ import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../applicat
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
 import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
 import { partitionReReview, resolvedPriorIdsOf } from '../../../domain/re-review-scope.js';
+import { reviewReservedScopeOf, type ReviewReservedScope } from '../../../domain/review-reserved-scope.js';
 import { historyEntryOf, selectReviewSeat } from '../../../domain/seat-selection.js';
 import {
   implementerModelsOfRecords,
@@ -724,6 +731,12 @@ async function recordFollowUpFindings(
  * `review-unknown` (the reviewer gave no verdict) so the decider retries and
  * then parks; with blocking findings the receipt fails as usual. A refused
  * recording keeps the unscoped mapping (fail closed).
+ *
+ * Follow-up dispositions are recorded before the receipt is downgraded to
+ * `review-unknown` / `prior-verdict-missing`: an unrecorded follow-up stays
+ * open in the assessment, so the head is blocked by a finding the reviewer
+ * already answered. A refused or failed recording fails closed to
+ * `review-failed` rather than downgrading the receipt.
  */
 async function reReviewDispositionOf(
   ctx: AdvanceStepContext,
@@ -742,9 +755,25 @@ async function reReviewDispositionOf(
   });
   const failed = { result: 'completed' as const, reasonCode: 'review-failed' as LaneRunResultReasonCode, detail: null };
   if (partition.unresolvedPriorIds.length > 0) {
-    return partition.blocking.length > 0
-      ? failed
-      : { result: 'completed', reasonCode: 'review-unknown', detail: 'prior-verdict-missing' };
+    if (partition.blocking.length > 0) {
+      return failed;
+    }
+    // Record the follow-ups of a receipt that leaves a prior finding
+    // unresolved before downgrading it: an unrecorded follow-up stays open in
+    // the assessment and blocks the head indefinitely. A refused or failed
+    // recording fails closed to `review-failed`.
+    if (partition.followUps.length > 0) {
+      const recorded = await recordFollowUpFindings(
+        ctx,
+        latest.id,
+        head,
+        partition.followUps.map((finding) => finding.findingId),
+      );
+      if (!recorded) {
+        return failed;
+      }
+    }
+    return { result: 'completed', reasonCode: 'review-unknown', detail: 'prior-verdict-missing' };
   }
   // A scoped re-review's verdict comes solely from the deterministic partition:
   // the out-of-path disposition (`reviewScopeDispositionOf`) never runs here.
@@ -763,6 +792,7 @@ interface ReviewInputs {
   readonly latest: AttemptRecord;
   readonly head: string;
   readonly workOrder: WorkOrderRecord;
+  readonly reviewerSeatId: string;
   readonly reviewerModel: string;
   readonly implementerModel: string;
 }
@@ -802,7 +832,14 @@ async function reviewInputsOf(
   }
   return {
     ok: true,
-    inputs: { latest, head: latest.artifacts.headCommit, workOrder, reviewerModel: reviewerSeat.model, implementerModel },
+    inputs: {
+      latest,
+      head: latest.artifacts.headCommit,
+      workOrder,
+      reviewerSeatId: reviewerSeat.id,
+      reviewerModel: reviewerSeat.model,
+      implementerModel,
+    },
   };
 }
 
@@ -884,12 +921,14 @@ export async function performReview(
     const intentRefusal = await appendRunIntent(ctx, request, decision.key, null);
     return intentRefusal === null ? finishReviewCleared(decision, 'refused', read.refuse) : refusedResult(intentRefusal);
   }
-  const { latest, head, workOrder, reviewerModel, implementerModel } = read.inputs;
-  if (request.startGate !== undefined) {
-    // The wait sits before the one-way intent, so a crash during the wait spends no key.
-    if (!request.startGate.tryStart(request.runId, request.nowIso).ok) {
-      return { outcome: 'waiting', reason: 'session-stagger' };
-    }
+  const { latest, head, workOrder, reviewerSeatId, reviewerModel, implementerModel } = read.inputs;
+  const reviewJobs = detachedReviewJobsOf(ctx);
+  // The wait sits before the one-way intent, so a crash during the wait spends no key. A detached review asks
+  // after its reservation, so one that waits for a slot takes no start from another session.
+  const staggered = (): boolean =>
+    request.startGate !== undefined && !request.startGate.tryStart(request.runId, request.nowIso).ok;
+  if (reviewJobs === null && staggered()) {
+    return { outcome: 'waiting', reason: 'session-stagger' };
   }
 
   // RV4: pick the review key before any write. A journal read throw is
@@ -1001,7 +1040,13 @@ export async function performReview(
   }
 
   const reviewDecision = key === decision.key ? decision : { ...decision, key };
-  const requestId = 'review-' + ctx.deps.newUlid();
+  const requestId = reviewJobs === null ? 'review-' + ctx.deps.newUlid() : detachedRequestIdOf(ctx, reviewDecision.key);
+  if (reviewJobs !== null) {
+    const wait = await detachedReviewWaitOf(reviewJobs, reviewerSeatId, requestId, staggered);
+    if (wait !== null) {
+      return wait;
+    }
+  }
   const intentRefusal = await appendRunIntent(ctx, request, reviewDecision.key, requestId);
   if (intentRefusal !== null) {
     // A key picked free in this very pass that the journal calls a duplicate means the journal moved under us:
@@ -1052,6 +1097,14 @@ export async function performReview(
     briefManifestRaw = frozen.manifestRaw;
     briefPackageDigest = latest.briefDigest;
   }
+  // The other two kinds never see the brief: they are told only what it leaves to other units and
+  // what it owns. A fix attempt's text is a handover, so its original brief is read instead; a
+  // handover without one yields no extract.
+  let reservedScope: ReviewReservedScope | undefined;
+  if (decision.step !== 'brief-check' && frozen.kind === 'verified') {
+    const original = latest.kind === 'fix' ? originalBriefOf(frozen.prose) : frozen.prose;
+    reservedScope = original === null ? undefined : reviewReservedScopeOf(original, frozen.manifest);
+  }
   // Owner decision 2026-12-15: a code-review at round >= 1 is scoped.
   const scopeDecision: ReReviewDecision =
     decision.step === 'code-review'
@@ -1061,103 +1114,31 @@ export async function performReview(
   // turn a failure into a pass. The out-of-path disposition runs only under `none`.
   const strictReason = scopeDecision.kind === 'strict' ? scopeDecision.reason : null;
   const reReview: ReReviewScope | undefined = scopeDecision.kind === 'scoped' ? scopeDecision : undefined;
+  const reviewRequest: ReviewRequest = {
+    requestId,
+    kind: decision.step as ReviewRequestKind,
+    attemptId: latest.id,
+    projectId: workOrder.projectId,
+    candidateHeadSha: head,
+    policyRevision: record.runPolicyRevision,
+    implementerModel,
+    reviewerModel,
+    ...(briefText !== undefined ? { briefText, briefManifestRaw, briefPackageDigest } : {}),
+    ...(reReview !== undefined ? { reReview: reReview.context } : {}),
+    ...(reservedScope !== undefined ? { reservedScope } : {}),
+    nowIso: request.nowIso,
+  };
+  if (reviewJobs !== null) {
+    return startDetachedReview(reviewJobs, requestId, reviewRequest);
+  }
   let outcome: ReviewRequestResult;
   try {
-    outcome = await ctx.deps.reviewRequest!.requestReview({
-      requestId,
-      kind: decision.step as ReviewRequestKind,
-      attemptId: latest.id,
-      projectId: workOrder.projectId,
-      candidateHeadSha: head,
-      policyRevision: record.runPolicyRevision,
-      implementerModel,
-      reviewerModel,
-      ...(briefText !== undefined ? { briefText, briefManifestRaw, briefPackageDigest } : {}),
-      ...(reReview !== undefined ? { reReview: reReview.context } : {}),
-      nowIso: request.nowIso,
-    });
+    outcome = await ctx.deps.reviewRequest!.requestReview(reviewRequest);
   } catch {
     return pendingReview(reviewDecision);
   }
-  // AB-TP4B: a seat-busy or transport no-receipt proves the seat was never
-  // reached. The result is journalled `completed` / `seat-busy` (never
-  // `review-no-receipt`), then the retry state is recorded with the capped
-  // backoff — or the run parks directly on the cap. An in-flight start also
-  // records the retry state (it counts toward the cap); it never parks
-  // itself: the state rules park on the next pass.
   if (outcome.outcome === 'no-receipt' && isLaneRunReviewUnreachableDetail(outcome.detail)) {
-    const busyHead12 = head12Of(head);
-    if (busyHead12 === null) {
-      return { outcome: 'waiting', reason: 'facts-inconsistent' };
-    }
-    const busyRefusal = await appendRunResult(ctx, request, reviewDecision.key, 'completed', 'seat-busy', outcome.detail);
-    if (busyRefusal !== null) {
-      return refusedResult(busyRefusal);
-    }
-    // AB-TP4B round 2: an in-flight busy attempt counts toward the retry cap
-    // and records the backoff state too, so a busy start beside the gate can
-    // neither bypass the backoff window nor dodge the four-attempt cap. Only
-    // the final park stays exclusive to the state-driven pass: an in-flight
-    // start reports the busy wait and lets the state's own rules park.
-    const priorRetry = record.reviewTransportRetry;
-    const priorCount =
-      priorRetry !== undefined && priorRetry !== null &&
-      priorRetry.step === decision.step && priorRetry.head12 === busyHead12
-        ? priorRetry.count
-        : 0;
-    const nextCount = priorCount + 1;
-    // CRI C6: a workspace base that is not the run's recorded base cannot heal by waiting. Two
-    // consecutive mismatches on the same head park `stale-base`, so the retry-budget exemption
-    // never loops, whichever transport raised it.
-    if (outcome.detail === 'review-base-mismatch' && nextCount >= LANE_RUN_STALE_BASE_MAX_ATTEMPTS && !inFlight) {
-      return performPark(ctx, record, 'stale-base', null, gathered.facts.state, request);
-    }
-    // CB43: the streak starts at the first busy result of this step and head and
-    // is read from the stored record, so a restart resumes the same schedule. An
-    // older record without a start reads as starting now.
-    const firstBusyAtIso =
-      priorCount > 0 && priorRetry?.firstBusyAtIso !== undefined && Number.isFinite(Date.parse(priorRetry.firstBusyAtIso))
-        ? priorRetry.firstBusyAtIso
-        : request.nowIso;
-    if (
-      !inFlight &&
-      reviewBusyWindowElapsed(
-        firstBusyAtIso,
-        Date.parse(request.nowIso),
-        ctx.deps.reviewSeatUnavailableWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT,
-      )
-    ) {
-      return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
-    }
-    // An in-flight start never parks itself; it records the streak, and the
-    // next state-driven pass applies the window.
-    // PF7: when the seat just journalled unavailable has a next chain entry that
-    // the seat choice now picks, the fall-through is immediate (no backoff wait);
-    // the count still advances, so the run's retry budget is unchanged.
-    const delayMs = (await reviewFallsThroughTo(ctx, record, gathered, decision, busyHead12))
-      ? 0
-      : reviewTransportBusyBackoffMs(nextCount);
-    const nextRetryAtIso = new Date(Date.parse(request.nowIso) + delayMs).toISOString();
-    const saved = await saveOrRefuse(ctx,
-      {
-        ...record,
-        // A review act's step is always one of the three review kinds; the
-        // retry record's narrower step type is satisfied at runtime.
-        reviewTransportRetry: {
-          step: decision.step as LaneRunReviewRetryStep,
-          head12: busyHead12,
-          count: nextCount,
-          nextRetryAtIso,
-          firstBusyAtIso,
-        },
-        revision: record.revision + 1,
-      },
-      request,
-    );
-    if (!saved.ok) {
-      return { outcome: 'refused', reason: saved.reason };
-    }
-    return { outcome: 'waiting', reason: 'review-seat-unavailable' };
+    return finishUnreachableReview(ctx, record, gathered, reviewDecision, request, head, outcome.detail, inFlight);
   }
   // RV3: the receipt's severity outcome decides the journal result, whatever
   // the raw verdict word. A severity-`failed` receipt (an unresolved
@@ -1213,6 +1194,152 @@ export async function performReview(
 }
 
 /**
+ * AB-TP4B: a seat-busy or transport no-receipt proves the seat was never
+ * reached. The result is journalled `completed` / `seat-busy` (never
+ * `review-no-receipt`), then the retry state is recorded with the capped
+ * backoff — or the run parks directly on the cap. An in-flight start also
+ * records the retry state (it counts toward the cap); it never parks
+ * itself: the state rules park on the next pass.
+ */
+async function finishUnreachableReview(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: ActDecision,
+  request: AdvanceLaneRunRequest,
+  head: string,
+  detail: string,
+  inFlight: boolean,
+): Promise<AdvanceLaneRunResult> {
+  const busyHead12 = head12Of(head);
+  if (busyHead12 === null) {
+    return { outcome: 'waiting', reason: 'facts-inconsistent' };
+  }
+  const busyRefusal = await appendRunResult(ctx, request, decision.key, 'completed', 'seat-busy', detail);
+  if (busyRefusal !== null) {
+    return refusedResult(busyRefusal);
+  }
+  // AB-TP4B round 2: an in-flight busy attempt counts toward the retry cap
+  // and records the backoff state too, so a busy start beside the gate can
+  // neither bypass the backoff window nor dodge the four-attempt cap. Only
+  // the final park stays exclusive to the state-driven pass: an in-flight
+  // start reports the busy wait and lets the state's own rules park.
+  const priorRetry = record.reviewTransportRetry;
+  const priorCount =
+    priorRetry !== undefined && priorRetry !== null &&
+    priorRetry.step === decision.step && priorRetry.head12 === busyHead12
+      ? priorRetry.count
+      : 0;
+  const nextCount = priorCount + 1;
+  // CRI C6: a workspace base that is not the run's recorded base cannot heal by waiting. Two
+  // consecutive mismatches on the same head park `stale-base`, so the retry-budget exemption
+  // never loops, whichever transport raised it.
+  if (detail === 'review-base-mismatch' && nextCount >= LANE_RUN_STALE_BASE_MAX_ATTEMPTS && !inFlight) {
+    return performPark(ctx, record, 'stale-base', null, gathered.facts.state, request);
+  }
+  // CB43: the streak starts at the first busy result of this step and head and
+  // is read from the stored record, so a restart resumes the same schedule. An
+  // older record without a start reads as starting now.
+  const firstBusyAtIso =
+    priorCount > 0 && priorRetry?.firstBusyAtIso !== undefined && Number.isFinite(Date.parse(priorRetry.firstBusyAtIso))
+      ? priorRetry.firstBusyAtIso
+      : request.nowIso;
+  if (
+    !inFlight &&
+    reviewBusyWindowElapsed(
+      firstBusyAtIso,
+      Date.parse(request.nowIso),
+      ctx.deps.reviewSeatUnavailableWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT,
+    )
+  ) {
+    return performPark(ctx, record, 'review-seat-unavailable', null, gathered.facts.state, request);
+  }
+  // An in-flight start never parks itself; it records the streak, and the
+  // next state-driven pass applies the window.
+  // PF7: when the seat just journalled unavailable has a next chain entry that
+  // the seat choice now picks, the fall-through is immediate (no backoff wait);
+  // the count still advances, so the run's retry budget is unchanged.
+  const delayMs = (await reviewFallsThroughTo(ctx, record, gathered, decision, busyHead12))
+    ? 0
+    : reviewTransportBusyBackoffMs(nextCount);
+  const nextRetryAtIso = new Date(Date.parse(request.nowIso) + delayMs).toISOString();
+  const saved = await saveOrRefuse(ctx,
+    {
+      ...record,
+      // A review act's step is always one of the three review kinds; the
+      // retry record's narrower step type is satisfied at runtime.
+      reviewTransportRetry: {
+        step: decision.step as LaneRunReviewRetryStep,
+        head12: busyHead12,
+        count: nextCount,
+        nextRetryAtIso,
+        firstBusyAtIso,
+      },
+      revision: record.revision + 1,
+    },
+    request,
+  );
+  if (!saved.ok) {
+    return { outcome: 'refused', reason: saved.reason };
+  }
+  return { outcome: 'waiting', reason: 'review-seat-unavailable' };
+}
+
+/** The detached review jobs, or null when `policy.conductor.detachedReviews` is off or no port is wired (reviews run inline). */
+function detachedReviewJobsOf(ctx: AdvanceStepContext): ReviewJobPort | null {
+  return ctx.deps.detachedReviews === true ? (ctx.deps.reviewJobs ?? null) : null;
+}
+
+/**
+ * The request id of a detached review, derived from its step key: a review that waits for a slot asks again
+ * under the same id on every pass, and a key has one intent, so an id has one too.
+ */
+function detachedRequestIdOf(ctx: AdvanceStepContext, key: string): string {
+  const digest = ctx.deps.computeDigest?.(key) ?? '';
+  return 'review-' + (/^[0-9a-f]{64}$/.test(digest) ? digest.slice(0, 26).toUpperCase() : ctx.deps.newUlid());
+}
+
+/** Null when the review holds a slot and may open its session now; else the wait. A throwing port is a full one. */
+async function detachedReviewWaitOf(
+  jobs: ReviewJobPort,
+  seatKey: string,
+  requestId: string,
+  staggered: () => boolean,
+): Promise<AdvanceLaneRunResult | null> {
+  let reserved = false;
+  try {
+    reserved = (await jobs.reserve({ seatKey, requestId })).outcome === 'reserved';
+  } catch {
+    // As `full`.
+  }
+  if (!reserved) {
+    return { outcome: 'waiting', reason: 'review-pending' };
+  }
+  return staggered() ? { outcome: 'waiting', reason: 'session-stagger' } : null;
+}
+
+/**
+ * Starts the journalled review as a detached job instead of awaiting it. Whatever the port answers, the intent
+ * stays pending and nothing is written: a refused or throwing start leaves no job, which the next pass's
+ * reconcile reads as `lost` and closes like any review without a receipt.
+ */
+async function startDetachedReview(jobs: ReviewJobPort, requestId: string, review: ReviewRequest): Promise<AdvanceLaneRunResult> {
+  try {
+    await jobs.start({
+      requestId,
+      attemptId: review.attemptId,
+      candidateHeadSha: review.candidateHeadSha,
+      kind: review.kind,
+      deadlineSeconds: REVIEW_JOB_DEADLINE_MAX_SECONDS,
+      request: review,
+    });
+  } catch {
+    // Nothing started: as a refusal.
+  }
+  return { outcome: 'waiting', reason: 'review-pending' };
+}
+
+/**
  * PF7: true when, with the seat of `decision` journalled unavailable, the
  * review seat choice now names a different seat of the plan. In `accepting`,
  * a second code review uses the second-review selector, so the same busy seat
@@ -1259,27 +1386,28 @@ async function startReviewInFlight(
   gathered: GatheredLaneRunFacts,
   request: AdvanceLaneRunRequest,
   kind: ReviewKind,
-): Promise<void> {
+  startOf: (request: AdvanceLaneRunRequest) => Promise<AdvanceLaneRunRequest | null> = async (own) => own,
+): Promise<AdvanceLaneRunResult | null> {
   if (
     ctx.deps.reviewRequest === undefined ||
     ctx.deps.reviewAssessment === undefined ||
     ctx.deps.workOrderRepo === undefined
   ) {
-    return;
+    return null;
   }
   const head12 = gathered.facts.head12;
   if (gathered.latestAttempt === null || gathered.latestAttempt.artifacts === null || head12 === null) {
-    return;
+    return null;
   }
   const fact = kind === 'brief-check' ? gathered.facts.briefCheck : gathered.facts.codeReview;
   if (fact.verdict !== 'none') {
-    return;
+    return null;
   }
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
     const seat = reviewSeatOf(ctx, record, kind, entries, gathered.attemptRecords, null, gathered.turnedOffReviewSeats);
     if (!seat.ok) {
-      return;
+      return null;
     }
     const key = buildLaneRunStepKey({
       runId: record.runId,
@@ -1291,7 +1419,7 @@ async function startReviewInFlight(
       retry: null,
     });
     if (!key.ok) {
-      return;
+      return null;
     }
     const decision: ActDecision = {
       kind: 'act',
@@ -1302,18 +1430,79 @@ async function startReviewInFlight(
       head12,
       retry: null,
     };
-    await performReview(ctx, record, gathered, decision, request, true);
+    const started = await startOf(request);
+    return started === null ? null : await performReview(ctx, record, gathered, decision, started, true);
   } catch {
     // A review that cannot start — a journal read, a seat, a key or the
     // request itself — never blocks the gate.
+    return null;
+  }
+}
+
+const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * The session start of the second review of one step. The first review took the run's turn, so the
+ * second waits for its own (the same spacing as every session start) and then goes on without the
+ * gate, because its turn is already spent. Null when the turn is still refused: nothing starts.
+ */
+async function secondReviewStartOf(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunRequest | null> {
+  const { startGate, ...admitted } = request;
+  if (startGate === undefined) {
+    return request;
+  }
+  const asked = startGate.tryStart(request.runId, request.nowIso);
+  if (asked.ok) {
+    return admitted;
+  }
+  await (ctx.deps.sleep ?? defaultSleep)(asked.retryAfterMs);
+  const turnIso = new Date(Date.parse(request.nowIso) + asked.retryAfterMs).toISOString();
+  return startGate.tryStart(request.runId, turnIso).ok ? admitted : null;
+}
+
+/**
+ * `policy.conductor.codeReviewBesideBriefCheck`: once the brief check has a verdict, passed or failed,
+ * the code review of the same head runs in the same step, so one fix brief can carry both reviews'
+ * findings. Off by default: a head that fails its brief check then gets a review it would not have had.
+ * The two run one after the other, never at the same time, because they share the attempt's worktree and
+ * its evidence assessment. A brief check without a verdict starts nothing, and a code review that cannot
+ * start or gives no verdict counts as nothing: its own state asks for it, as without the key.
+ */
+export async function startCodeReviewBesideBriefCheck(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  request: AdvanceLaneRunRequest,
+  briefCheck: AdvanceLaneRunResult | null,
+): Promise<void> {
+  if (
+    ctx.deps.codeReviewBesideBriefCheck !== true ||
+    briefCheck === null ||
+    briefCheck.outcome !== 'acted' ||
+    briefCheck.step !== 'brief-check' ||
+    (briefCheck.reasonCode !== 'review-passed' && briefCheck.reasonCode !== 'review-failed')
+  ) {
+    return;
+  }
+  try {
+    // The brief check may have saved the run record: a busy code review writes its retry state on the stored one.
+    const current = await ctx.deps.runRepo.get(record.runId);
+    if (current !== null) {
+      await startReviewInFlight(ctx, current, gathered, request, 'code-review', (own) => secondReviewStartOf(ctx, own));
+    }
+  } catch {
+    // As above: a review that cannot start here never changes the step's own result.
   }
 }
 
 /**
  * KS6: the brief-check starts beside the gate. It runs on the sealed diff
- * while the gate evaluates. The code-review is NOT started here: it starts
- * from its own state, exactly as today. A brief-check that cannot start here
- * starts later from its own state too.
+ * while the gate evaluates. The code-review starts from its own state, or
+ * right after the brief-check when `codeReviewBesideBriefCheck` is on. A
+ * review that cannot start here starts later from its own state too.
  */
 export async function startReviewsInFlight(
   ctx: AdvanceStepContext,
@@ -1321,7 +1510,157 @@ export async function startReviewsInFlight(
   gathered: GatheredLaneRunFacts,
   request: AdvanceLaneRunRequest,
 ): Promise<void> {
-  await startReviewInFlight(ctx, record, gathered, request, 'brief-check');
+  const briefCheck = await startReviewInFlight(ctx, record, gathered, request, 'brief-check');
+  await startCodeReviewBesideBriefCheck(ctx, record, gathered, request, briefCheck);
+}
+
+type MappedReceipt = Awaited<ReturnType<typeof reviewScopeDispositionOf>>;
+
+/**
+ * The scope disposition of a reconciled receipt. A detached review ends only here, so it gets what
+ * `performReview` gives an inline one: the out-of-path disposition of an unscoped failure, and a pass that
+ * stands when the prior findings exceed the cap (a fixed fact of the earlier heads, so the review was asked
+ * without a scope). Any other strict reason may be new since the request, so its pass is no pass.
+ */
+async function reconciledDispositionOf(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+  latest: AttemptRecord,
+  head: string,
+  receipt: { readonly findings: readonly ReviewRequestFinding[] },
+  mapped: MappedReceipt,
+  scope: ReReviewDecision,
+  detached: boolean,
+): Promise<MappedReceipt> {
+  const failed = mapped.reasonCode === 'review-failed';
+  const passed = mapped.reasonCode === 'review-passed';
+  if (scope.kind === 'scoped') {
+    return failed || passed ? reReviewDispositionOf(ctx, latest, head, receipt, mapped, scope) : mapped;
+  }
+  if (scope.kind === 'none') {
+    return detached && failed ? reviewScopeDispositionOf(ctx, gathered, latest, head, receipt, mapped) : mapped;
+  }
+  const passStands = detached && scope.reason === 'prior-findings-over-cap';
+  if (passed && !passStands) {
+    return { result: 'completed', reasonCode: 'review-unknown', detail: scope.reason };
+  }
+  return mapped.detail === null ? { ...mapped, detail: scope.reason } : mapped;
+}
+
+/** The receipt of one journalled request; a throwing read is `unavailable`. */
+async function reviewReceiptOf(
+  ctx: AdvanceStepContext,
+  attemptId: string,
+  requestId: string,
+  candidateHeadSha: string,
+): Promise<FindReviewReceiptResult> {
+  try {
+    return await ctx.deps.reviewRequest!.findReviewReceipt({ attemptId, requestId, candidateHeadSha });
+  } catch {
+    return { outcome: 'unavailable', reason: 'unreadable' };
+  }
+}
+
+/**
+ * What a detached review without a receipt in evidence means for its pending key: `wait` leaves the intent
+ * pending; `receipt` goes on with that receipt read, as an inline review's reconcile does; `exit` closes the
+ * key from the outcome the job recorded. No answer is a verdict: only a found receipt is.
+ */
+type DetachedReviewReading =
+  | { readonly kind: 'wait' }
+  | { readonly kind: 'receipt'; readonly found: FindReviewReceiptResult }
+  | { readonly kind: 'exit'; readonly exit: ReviewJobExit };
+
+/** Whether the review's intent is younger than a job's deadline; an intent that cannot be dated is not. */
+async function reviewIntentWithinDeadline(ctx: AdvanceStepContext, key: string, nowIso: string): Promise<boolean> {
+  const intent = (await ctx.deps.runJournal.listForKey(key)).find((entry) => entry.kind === 'intent');
+  return Date.parse(nowIso) - Date.parse(intent?.recordedAtIso ?? '') < REVIEW_JOB_DEADLINE_MAX_SECONDS * 1000;
+}
+
+async function readDetachedReview(
+  ctx: AdvanceStepContext,
+  jobs: ReviewJobPort,
+  key: string,
+  requestId: string,
+  first: FindReviewReceiptResult,
+  readReceipt: () => Promise<FindReviewReceiptResult>,
+  nowIso: string,
+): Promise<DetachedReviewReading> {
+  // Not established: wait while the job may still be alive, then go on as today.
+  const undecided = async (found: FindReviewReceiptResult): Promise<DetachedReviewReading> =>
+    (await reviewIntentWithinDeadline(ctx, key, nowIso)) ? { kind: 'wait' } : { kind: 'receipt', found };
+  if (first.outcome === 'unavailable') {
+    return undecided(first);
+  }
+  let status: ReviewJobStatusResult;
+  try {
+    status = await jobs.status({ requestId });
+  } catch {
+    status = { state: 'unknown' };
+  }
+  if (status.state === 'running') {
+    return { kind: 'wait' };
+  }
+  if (status.state === 'unknown') {
+    return undecided(first);
+  }
+  if (status.state === 'lost') {
+    return { kind: 'receipt', found: first };
+  }
+  // The job may have recorded its receipt between the first read and its end: one more read.
+  const last = await readReceipt();
+  if (last.outcome === 'unavailable') {
+    return undecided(last);
+  }
+  return last.outcome === 'not-found' && status.state === 'finished'
+    ? { kind: 'exit', exit: status.exit }
+    : { kind: 'receipt', found: last };
+}
+
+/**
+ * Whether the review of this key was started beside the gate: its intent was journalled while the run was
+ * `gating`. The run may have left that state since, so the current one does not tell.
+ */
+async function reviewStartedBesideGate(ctx: AdvanceStepContext, runId: string, key: string): Promise<boolean> {
+  const entries = await ctx.deps.runJournal.listForRun(runId);
+  const intentAt = entries.findIndex((entry) => entry.kind === 'intent' && entry.key === key);
+  const startedIn = entries.slice(0, intentAt).filter((entry) => entry.kind === 'conduct').at(-1);
+  return startedIn?.state === 'gating';
+}
+
+/** Closes the key of a finished job without a receipt, as `performReview` closes the same outcome inline. */
+async function finishDetachedReviewExit(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  review: Extract<ParsedLaneRunKey, { readonly kind: 'step' }> & { readonly key: string },
+  request: AdvanceLaneRunRequest,
+  head: string,
+  exit: ReviewJobExit,
+): Promise<AdvanceLaneRunResult> {
+  const decision: ActDecision = {
+    kind: 'act',
+    step: review.step,
+    key: review.key,
+    round: review.round,
+    seatIndex: review.seatIndex,
+    head12: review.head12,
+    retry: review.retry,
+  };
+  if (exit.kind === 'no-receipt' && isLaneRunReviewUnreachableDetail(exit.detail)) {
+    // A review started beside the gate never parks the run itself: the state's own review does.
+    const besideGate = await reviewStartedBesideGate(ctx, record.runId, review.key);
+    return finishUnreachableReview(ctx, record, gathered, decision, request, head, exit.detail, besideGate);
+  }
+  if (record.reviewTransportRetry !== undefined && record.reviewTransportRetry !== null) {
+    const cleared = await saveOrRefuse(ctx, { ...record, reviewTransportRetry: null, revision: record.revision + 1 }, request);
+    if (!cleared.ok) {
+      return { outcome: 'refused', reason: cleared.reason };
+    }
+  }
+  return exit.kind === 'refused'
+    ? finishReview(ctx, request, decision, 'refused', 'review-refused', exit.detail)
+    : finishReview(ctx, request, decision, 'completed', 'review-no-receipt', exit.detail);
 }
 
 /**
@@ -1331,6 +1670,8 @@ export async function startReviewsInFlight(
  * a second `requestReview`. A receipt carrying the request id counts; the
  * key closes `review-no-receipt` and the decider issues the one retry key;
  * no minted id or an unavailable receipt stays `ambiguous` for the owner.
+ * With detached reviews on, this is also how every review ends: a job that may
+ * still be alive leaves the intent pending, and nothing is written.
  */
 export async function reconcileReview(
   ctx: AdvanceStepContext,
@@ -1359,15 +1700,22 @@ export async function reconcileReview(
     }
     return { outcome: 'acted', step: decision.step, key: decision.key, result: 'ambiguous', reasonCode: 'review-unknown' };
   }
-  let found: FindReviewReceiptResult;
-  try {
-    found = await ctx.deps.reviewRequest.findReviewReceipt({
-      attemptId: latest.id,
-      requestId,
-      candidateHeadSha: latest.artifacts.headCommit,
-    });
-  } catch {
-    found = { outcome: 'unavailable', reason: 'unreadable' };
+  const headCommit = latest.artifacts.headCommit;
+  const readReceipt = (): Promise<FindReviewReceiptResult> => reviewReceiptOf(ctx, latest.id, requestId, headCommit);
+  let found = await readReceipt();
+  const reviewJobs = detachedReviewJobsOf(ctx);
+  if (reviewJobs !== null && found.outcome !== 'found') {
+    const reading = await readDetachedReview(ctx, reviewJobs, decision.key, requestId, found, readReceipt, request.nowIso);
+    // A force stop never waits for a review, as it never waits for a gate job: the key closes without a verdict.
+    if (reading.kind === 'wait' && gathered.facts.stopMode !== 'force') {
+      return { outcome: 'waiting', reason: 'review-pending' };
+    }
+    if (reading.kind === 'exit') {
+      return finishDetachedReviewExit(ctx, record, gathered, { ...parsed, key: decision.key }, request, headCommit, reading.exit);
+    }
+    if (reading.kind === 'receipt') {
+      found = reading.found;
+    }
   }
   if (found.outcome === 'found') {
     // RV3: the receipt's severity outcome decides the reconciled result,
@@ -1383,20 +1731,12 @@ export async function reconcileReview(
     );
     if (citationDecision.reReview) {
       resolved = { result: 'completed', reasonCode: 'review-unknown', detail: REVIEW_CITATION_INVALID_DETAIL };
-    } else if (decision.step === 'code-review' && parsed.round >= 1) {
-      const scope = await reReviewContextOf(ctx, record.runId, gathered, latest, latest.artifacts.headCommit, parsed.round);
-      if (scope.kind === 'scoped') {
-        if (mappedReceipt.reasonCode === 'review-failed' || mappedReceipt.reasonCode === 'review-passed') {
-          resolved = await reReviewDispositionOf(ctx, latest, latest.artifacts.headCommit, found.receipt, mappedReceipt, scope);
-        }
-      } else if (scope.kind === 'strict') {
-        resolved =
-          mappedReceipt.reasonCode === 'review-passed'
-            ? { result: 'completed', reasonCode: 'review-unknown', detail: scope.reason }
-            : mappedReceipt.detail === null
-              ? { ...mappedReceipt, detail: scope.reason }
-              : mappedReceipt;
-      }
+    } else {
+      const scope: ReReviewDecision =
+        decision.step === 'code-review'
+          ? await reReviewContextOf(ctx, record.runId, gathered, latest, headCommit, parsed.round)
+          : { kind: 'none' };
+      resolved = await reconciledDispositionOf(ctx, gathered, latest, headCommit, found.receipt, mappedReceipt, scope, reviewJobs !== null);
     }
     if (citationDecision.stands && resolved.reasonCode === 'review-failed' && resolved.detail === null) {
       resolved = { ...resolved, detail: REVIEW_CITATION_STANDS_DETAIL };
@@ -1531,6 +1871,12 @@ type FixingSource = {
   readonly acceptHead12: string | null;
   readonly source: 'review' | 'gate';
   readonly reasonCode: string;
+  /** The failure is the latest `pre-merge` receipt at the head, whoever recorded it; no journal key names it. */
+  readonly preMerge?: true;
+};
+
+const PRE_MERGE_FIXING_SOURCE: FixingSource = {
+  key: null, acceptHead12: null, source: 'review', reasonCode: 'review-failed', preMerge: true,
 };
 
 /**
@@ -1547,6 +1893,11 @@ type FixingSourceOfEntryVerdict =
   | { readonly kind: 'skip' }
   | { readonly kind: 'stop' }
   | { readonly kind: 'source'; readonly source: FixingSource };
+
+/** A failed merge hold, or any journalled `pre-merge` result: the entries behind `PRE_MERGE_FIXING_SOURCE`. */
+function isPreMergeFixingEntry(step: string, reasonCode: string | null): boolean {
+  return (step === 'premerge' && reasonCode === 'premerge-failure') || (step === 'pre-merge' && reasonCode !== null);
+}
 
 /**
  * One journal entry's contribution to the fix source: a source object when
@@ -1588,8 +1939,11 @@ function fixingSourceOfEntry(
     // A normalized collect refusal is a gate-shaped source with its bare reason code.
     return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
   }
-  if (parsed.step === 'pre-merge' && entry.reasonCode !== null) {
-    return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
+  if (isPreMergeFixingEntry(parsed.step, entry.reasonCode)) {
+    // The merge hold is read from the latest pre-merge receipt, and a receipt recorded from outside
+    // (`evidence record-review`) can fail a head whose own journalled review passed. So the journalled
+    // reason never names the failure here: `preMergeReviewFindings` reads the receipt itself.
+    return { kind: 'source', source: PRE_MERGE_FIXING_SOURCE };
   }
   if (parsed.step === 'accept' && entry.reasonCode === 'acceptance-rejected' && entry.detail === 'slow-gate') {
     // GATEPHASE: the slow half of the gate failed after the reviews passed. The failing commands are
@@ -1616,8 +1970,9 @@ function fixingSourceOfEntry(
  * Why the run is `fixing`: the LATEST final result entry of this run whose
  * key's step sent it there — a `brief-check`/`code-review` result with reason
  * `review-failed` (a review source), a `gate` result with reason `gate-failed`
- * (a gate source), a K6 `pre-merge` failure or the GB4 keyed `ci` failure (a
- * gate-shaped source with its reason code).
+ * (a gate source), the GB4 keyed `ci` failure (a gate-shaped source with its
+ * reason code), or a failed merge hold or K6 `pre-merge` result (a review
+ * source read from the latest pre-merge receipt).
  * AR1/F61 add the review-blocked acceptance rejection: an `accept` result with
  * reason `acceptance-rejected` and detail `review-findings` (AR1), or a null
  * detail (F61, a pre-AR1 rejection classified from the assessment), hands the
@@ -2105,6 +2460,8 @@ interface FixPrepareContext {
   readonly head: string;
   readonly entries: readonly LaneRunJournalEntryRecord[];
   readonly failure: FixingSource;
+  /** The lane's changed paths at the prior's head, read once per prepare on first use; null when unknown. */
+  readonly changedPaths: () => Promise<readonly string[] | null>;
 }
 
 /** The prior's digest-verified brief read. */
@@ -2211,7 +2568,14 @@ async function fixPreparePriorSourceStep(shared: FixPrepareWired): Promise<FixPr
   if (failure === null) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-failure-source') };
   }
-  return { status: 'ok', value: { round, prior, head, entries, failure } };
+  const { ctx, gathered } = shared;
+  const source = prior;
+  let read: Promise<readonly string[] | null> | null = null;
+  const changedPaths = (): Promise<readonly string[] | null> => {
+    read ??= isArtifactBearing(source) ? changedPathsOf(ctx, gathered, source, source.artifacts.headCommit) : Promise.resolve(null);
+    return read;
+  };
+  return { status: 'ok', value: { round, prior, head, entries, failure, changedPaths } };
 }
 
 /**
@@ -2260,14 +2624,87 @@ async function fixPrepareReviewFindingsStep(
   if (context.failure.source !== 'review' || !isArtifactBearing(context.prior)) {
     return { status: 'ok', value: [] };
   }
-  const changed = await changedPathsOf(shared.ctx, shared.gathered, context.prior, context.prior.artifacts.headCommit);
+  const changed = await context.changedPaths();
+  if (context.failure.preMerge === true) {
+    return preMergeReviewFindings(shared, context.prior, context.entries, changed);
+  }
   if (context.failure.acceptHead12 !== null) {
     return acceptHeadReviewFindings(shared, context.prior, context.entries, context.failure.acceptHead12, changed);
   }
   if (context.failure.key !== null) {
-    return keyedReviewFindings(shared, context.prior, context.failure.key, changed);
+    return keyedReviewFindings(shared, context.prior, context.entries, context.failure.key, changed);
   }
   return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-failure-source') };
+}
+
+/**
+ * The attempt the failed merge hold read its receipt under: the newest same-head attempt that was not
+ * prepared after the failure. A fix attempt that added no commit is newer than the failure it answers and
+ * holds no receipt of it. Null when the failure belongs to another head. Cost: one walk of the journal tail.
+ */
+function preMergeHoldOwnerOf(
+  shared: FixPrepareWired,
+  prior: ArtifactBearingAttempt,
+  entries: readonly LaneRunJournalEntryRecord[],
+): AttemptRecord | null {
+  const preparedLater = new Set<string>();
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    const parsed = parseLaneRunKey(entry.key);
+    if (entry.runId !== shared.record.runId || parsed === null || parsed.kind !== 'step') {
+      continue;
+    }
+    if (entry.kind === 'result' && entry.outcome !== 'ambiguous' && isPreMergeFixingEntry(parsed.step, entry.reasonCode)) {
+      break;
+    }
+    if (entry.kind === 'intent' && parsed.step === 'prepare' && entry.mintedId !== null) {
+      preparedLater.add(entry.mintedId);
+    }
+  }
+  return sameHeadAttemptsOf(prior, shared.gathered.attemptRecords).find((attempt) => !preparedLater.has(attempt.id)) ?? null;
+}
+
+/**
+ * The in-scope blocking findings of the latest pre-merge receipt at the prior's exact head: the receipt
+ * the merge hold failed on, whether the conductor requested it or an operator recorded it. Without a
+ * failed receipt there is nothing to hand over, so the prepare refuses rather than spend a round on a
+ * brief that names no finding; only the escalation round goes on, with the findings its park carried.
+ */
+async function preMergeReviewFindings(
+  shared: FixPrepareWired,
+  prior: ArtifactBearingAttempt,
+  entries: readonly LaneRunJournalEntryRecord[],
+  changed: readonly string[] | null,
+): Promise<FixPrepareStepOutcome<readonly HandoverFinding[]>> {
+  const headCommit = prior.artifacts.headCommit;
+  const owner = preMergeHoldOwnerOf(shared, prior, entries);
+  let found: FindLatestReceiptOfKindResult = { outcome: 'not-found' };
+  if (owner !== null) {
+    try {
+      found = await shared.ports.reviewRequest.findLatestReceiptOfKind({
+        attemptId: owner.id,
+        candidateHeadSha: headCommit,
+        kind: 'pre-merge',
+      });
+    } catch {
+      found = { outcome: 'unavailable', reason: 'unreadable' };
+    }
+  }
+  if (found.outcome !== 'found' || decideConductorReviewOutcome(found.receipt).outcome !== 'failed') {
+    if (escalationParkFindingsOf(shared).length > 0) {
+      return { status: 'ok', value: [] };
+    }
+    const detail = found.outcome === 'unavailable' ? 'prepare-review-receipt-unavailable' : 'prepare-no-review-findings';
+    return { status: 'refused', result: await shared.refuse('prepare-refused', detail) };
+  }
+  const blocking = found.receipt.findings.filter(
+    (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+  );
+  const inScope = await inScopeFindingsOf(shared.ctx, prior, headCommit, blocking, changed);
+  if (inScope.length === 0) {
+    return { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
+  }
+  return { status: 'ok', value: handoverFindingsOf({ findings: inScope }) };
 }
 
 /**
@@ -2328,10 +2765,41 @@ async function acceptHeadReviewFindings(
   return { status: 'ok', value: handoverFindingsOf({ findings: inScope }) };
 }
 
-/** The keyed review source: the receipt behind the failure's minted request id. */
+/**
+ * The in-scope blocking findings of the review kind other than `step`, when its latest result at the
+ * prior's exact head is a failure too. A missing, unread or passed review, or one of another head, adds
+ * nothing: the next review of the head still finds what is left out here.
+ */
+async function otherFailedReviewFindings(
+  shared: FixPrepareWired,
+  prior: ArtifactBearingAttempt,
+  entries: readonly LaneRunJournalEntryRecord[],
+  step: ReviewKind,
+  changed: readonly string[] | null,
+): Promise<readonly ReviewRequestFinding[]> {
+  const head12 = head12Of(prior.artifacts.headCommit);
+  if (head12 === null) {
+    return [];
+  }
+  const other = reviewResultKeysAtHead(entries, shared.record.runId, head12).find((candidate) => candidate.step !== step);
+  if (other === undefined || other.reasonCode !== 'review-failed') {
+    return [];
+  }
+  const receipt = await candidateReceiptOf(shared.ctx, prior, other, shared.gathered.attemptRecords);
+  const blocking = (receipt?.findings ?? []).filter(
+    (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+  );
+  return inScopeFindingsOf(shared.ctx, prior, prior.artifacts.headCommit, blocking, changed);
+}
+
+/**
+ * The keyed review source: the receipt behind the failure's minted request id, and the other review
+ * kind's findings when it failed at the same head too.
+ */
 async function keyedReviewFindings(
   shared: FixPrepareWired,
   prior: ArtifactBearingAttempt,
+  entries: readonly LaneRunJournalEntryRecord[],
   failureKey: string,
   changed: readonly string[] | null,
 ): Promise<FixPrepareStepOutcome<readonly HandoverFinding[]>> {
@@ -2362,10 +2830,13 @@ async function keyedReviewFindings(
     (finding) => finding.severity === 'blocker' || finding.severity === 'major',
   );
   const inScope = await inScopeFindingsOf(shared.ctx, prior, prior.artifacts.headCommit, blocking, changed);
-  if (blocking.length > 0 && inScope.length === 0) {
+  const parsed = parseLaneRunKey(failureKey);
+  const step = parsed !== null && parsed.kind === 'step' && parsed.step === 'brief-check' ? 'brief-check' : 'code-review';
+  const others = await otherFailedReviewFindings(shared, prior, entries, step, changed);
+  if (blocking.length > 0 && inScope.length === 0 && others.length === 0) {
     return { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
   }
-  return { status: 'ok', value: handoverFindingsOf({ findings: inScope }) };
+  return { status: 'ok', value: handoverFindingsOf({ findings: [...inScope, ...others] }) };
 }
 
 /**
@@ -2498,11 +2969,19 @@ const MAX_HANDOVER_UNOWNED_FILES = 100;
 /** What the gate's stored results contribute to the handover. */
 interface FixGateFacts {
   readonly predicates: readonly FixGatePredicate[];
+  /** Every failing file the failed commands named, owned or not. */
+  readonly failingFiles: readonly string[];
   readonly unownedFailingFiles: readonly string[];
   readonly diffRefusalPaths: readonly string[];
 }
 
 type NonPassingGatePredicates = ReturnType<typeof nonPassingGatePredicatesOf>;
+
+/** The manifest's owned paths; an absent or malformed list reads as none. */
+function manifestOwnedPathsOf(manifest: Record<string, unknown>): readonly string[] {
+  const declared: unknown = manifest.ownedPaths;
+  return Array.isArray(declared) && declared.every((path): path is string => typeof path === 'string') ? declared : [];
+}
 
 /**
  * The failing files outside the manifest's owned paths. An absent, empty or
@@ -2513,9 +2992,7 @@ function unownedFailingFilesOf(
   predicates: NonPassingGatePredicates,
   manifest: Record<string, unknown>,
 ): readonly string[] {
-  const declared: unknown = manifest.ownedPaths;
-  const ownedPaths =
-    Array.isArray(declared) && declared.every((path): path is string => typeof path === 'string') ? declared : [];
+  const ownedPaths = manifestOwnedPathsOf(manifest);
   const files = new Set<string>();
   for (const predicate of predicates) {
     for (const file of predicate.failingFiles ?? []) {
@@ -2561,7 +3038,7 @@ async function fixPrepareGatePredicatesStep(
   manifest: Record<string, unknown>,
 ): Promise<FixPrepareStepOutcome<FixGateFacts>> {
   if (failure.source !== 'gate' || !isArtifactBearing(prior)) {
-    return { status: 'ok', value: { predicates: [], unownedFailingFiles: [], diffRefusalPaths: [] } };
+    return { status: 'ok', value: { predicates: [], failingFiles: [], unownedFailingFiles: [], diffRefusalPaths: [] } };
   }
   let journalEntries: Parameters<typeof nonPassingGatePredicatesOf>[0];
   try {
@@ -2598,6 +3075,7 @@ async function fixPrepareGatePredicatesStep(
     status: 'ok',
     value: {
       predicates: resolved,
+      failingFiles: nonPassing.flatMap((predicate) => predicate.failingFiles ?? []),
       unownedFailingFiles: unownedFailingFilesOf(nonPassing, manifest),
       diffRefusalPaths: diffRefusalPathsOf(nonPassing, shared.ctx.deps.isProxy),
     },
@@ -2611,7 +3089,8 @@ async function fixPrepareGatePredicatesStep(
  * run's review keys at the head — final results and pending intents whose
  * receipt may already be recorded — are walked latest first, and the walk
  * stops at the first candidate whose receipt carries at least one in-scope
- * finding. No new refusals: a missing or unreadable receipt, a receipt with
+ * finding. When the other review kind failed at the same head too, its blocking
+ * findings join. No new refusals: a missing or unreadable receipt, a receipt with
  * no findings or a receipt whose findings are all out of scope simply adds
  * nothing — the gate's own deltas still make the brief.
  */
@@ -2622,7 +3101,7 @@ async function fixPrepareGateReviewFindingsStep(
   if (context.failure.source !== 'gate' || !isArtifactBearing(context.prior)) {
     return { status: 'ok', value: [] };
   }
-  const changed = await changedPathsOf(shared.ctx, shared.gathered, context.prior, context.prior.artifacts.headCommit);
+  const changed = await context.changedPaths();
   for (const candidate of reviewKeysAtHead(context.entries, shared.record.runId, context.head)) {
     const found = await candidateReceiptOf(shared.ctx, context.prior, candidate, shared.gathered.attemptRecords);
     if (found === null) {
@@ -2630,7 +3109,8 @@ async function fixPrepareGateReviewFindingsStep(
     }
     const inScope = await inScopeFindingsOf(shared.ctx, context.prior, context.prior.artifacts.headCommit, found.findings, changed);
     if (inScope.length > 0) {
-      return { status: 'ok', value: handoverFindingsOf({ findings: inScope }) };
+      const others = await otherFailedReviewFindings(shared, context.prior, context.entries, candidate.step, changed);
+      return { status: 'ok', value: handoverFindingsOf({ findings: [...inScope, ...others] }) };
     }
   }
   return { status: 'ok', value: [] };
@@ -2666,21 +3146,38 @@ async function fixPrepareCiIssuesStep(
 
 /**
  * Step 14: the frozen acceptance spec's argv, trusted only through the
- * value object; an invalid spec refuses the prepare.
+ * value object; an invalid spec refuses the prepare. The fix lane is told the
+ * fast commands and the unit's own test files only (`fixProofCommandsOf`); the
+ * frozen spec, and so the gate, keeps the whole list. When no test of the unit
+ * can be named, the lane is told the whole list too.
  */
 async function fixPrepareProofCommandsStep(
   shared: FixPrepareWired,
+  context: FixPrepareContext,
   manifest: Record<string, unknown>,
-): Promise<FixPrepareStepOutcome<readonly (readonly string[])[]>> {
+  gate: FixGateFacts,
+  findings: readonly HandoverFinding[],
+): Promise<FixPrepareStepOutcome<FixProofCommands>> {
   // The shell-test-runner opt-in is re-resolved from the stored profile of the run's work order, never the manifest.
   const fixWorkOrder = await shared.ctx.deps.workOrderRepo?.findWorkOrderById(shared.record.workOrderId);
-  const spec = AcceptanceSpec.create(manifest.acceptanceSpec, {
-    shellTestRunner: await resolveShellTestRunner(shared.ctx.deps.profileRead, fixWorkOrder?.projectId),
-  });
+  const shellTestRunner = await resolveShellTestRunner(shared.ctx.deps.profileRead, fixWorkOrder?.projectId);
+  const spec = AcceptanceSpec.create(manifest.acceptanceSpec, { shellTestRunner });
   if (!spec.success || spec.value === undefined) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-acceptance-spec-invalid') };
   }
-  return { status: 'ok', value: spec.value.getCommands().map((command) => command.argv) };
+  const head = context.prior.artifacts?.headCommit;
+  return {
+    status: 'ok',
+    value: fixProofCommandsOf({
+      commands: spec.value.getCommands().map((command) => command.argv),
+      failingFiles: gate.failingFiles,
+      findingFiles: findings.flatMap((finding) => (finding.filePath === null ? [] : [finding.filePath])),
+      ownedPaths: manifestOwnedPathsOf(manifest),
+      changedFiles: await context.changedPaths(),
+      trackedFiles: head === undefined ? null : await trackedPathsOf(shared.ctx, context.prior, head),
+      shellTestRunner,
+    }),
+  };
 }
 
 /**
@@ -2712,7 +3209,7 @@ interface FixRenderInput {
   readonly failure: FixingSource;
   readonly findings: readonly HandoverFinding[];
   readonly gate: FixGateFacts;
-  readonly proofCommands: readonly (readonly string[])[];
+  readonly proof: FixProofCommands;
   readonly originalBrief: string;
 }
 
@@ -2767,13 +3264,14 @@ async function fixRenderHandoverStep(
     branchName,
     head12: input.head,
     source: input.failure.source === 'review' ? 'review' : 'gate',
-    findings: relativeWorktreeFindingsOf(input.findings, input.prior.worktreePath),
+    findings: input.findings,
     gateReasonCodes: input.failure.source === 'review' ? [] : [input.failure.reasonCode],
     gatePredicates: input.gate.predicates,
     unownedFailingFiles: input.gate.unownedFailingFiles,
     diffRefusalPaths: input.gate.diffRefusalPaths,
     isProxy: shared.ctx.deps.isProxy,
-    proofCommands: input.proofCommands,
+    proofCommands: input.proof.commands,
+    suitesLeftToGate: input.proof.suitesLeftToGate,
     originalBrief: input.originalBrief,
     ...(handover ? { uncommittedHandover: true } : {}),
   } satisfies RenderHandoverBriefInput);
@@ -3004,7 +3502,11 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     return gateFindings.result;
   }
   const ciIssues = await fixPrepareCiIssuesStep(wired, context);
-  const proof = await fixPrepareProofCommandsStep(wired, verified.value.manifest);
+  const findings = relativeWorktreeFindingsOf(
+    receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value, ...ciIssues]),
+    context.prior.worktreePath,
+  );
+  const proof = await fixPrepareProofCommandsStep(wired, context, verified.value.manifest, gate.value, findings);
   if (proof.status === 'refused') {
     return proof.result;
   }
@@ -3018,9 +3520,9 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     round: context.round,
     head: context.head,
     failure: context.failure,
-    findings: receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value, ...ciIssues]),
+    findings,
     gate: gate.value,
-    proofCommands: proof.value,
+    proof: proof.value,
     originalBrief: original.value,
   });
   if (rendered.status === 'refused') {

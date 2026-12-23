@@ -58,6 +58,7 @@ import {
   BriefKnowledgeAdapter,
   BuildFactPackUseCase,
   CiFailureDetailsAdapter,
+  CiSuiteResultsAdapter,
   CiStateAdapter,
   CloseWorkOrderUseCase,
   ChainRepositoryAdapter,
@@ -72,8 +73,10 @@ import {
   CommitSeatSelectionUseCase,
   type FreeSeatBarResolver,
   type SeatCatalogPort,
+  DropHeldWorkOrderUseCase,
   ListHeldWorkOrdersUseCase,
   ListStaleWorkOrdersUseCase,
+  RecommendUnitSizeUseCase,
   ConductorForgeGrantAdapter,
   DispatchAttemptUseCase,
   ExecuteAuthorizedForgeActionUseCase,
@@ -196,6 +199,7 @@ import {
   AcceptanceReceiptReadAdapter,
   AppendScorecardUseCase,
   CompareScorecardUseCase,
+  ReportSeatPassRatesUseCase,
   LaneScorecardFileAdapter,
   type GateFailingFileAdapter,
   type ListStalledRunsUseCase,
@@ -212,6 +216,7 @@ import {
   type DetachedGateJobsOptions,
   type HeldWorkOrderRepositoryAdapter,
   type LaneUsageLogFileAdapter,
+  type SpendLedgerPort,
   type ExecutorForRecordedHostResult,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
@@ -1139,6 +1144,8 @@ export interface FleetCliRuntime {
     readonly inspectHeadCiState: InspectHeadCiStateUseCase;
   };
   readonly execution: {
+    /** Fixed codes of real starts the shadow pull did not record; the conductor reports each once. */
+    readonly shadowPullProblems?: ReadonlySet<string>;
     /** WB4a/WB7a: the imported lane-plan store behind the `plan` group. */
     readonly lanePlanRepository: LanePlanRepositoryAdapter;
     readonly workOrderRepository: WorkOrderRepositoryAdapter;
@@ -1146,6 +1153,8 @@ export interface FleetCliRuntime {
     readonly executionJournal: ExecutionJournalAdapter;
     /** P0-5B: the read-only lane usage telemetry log behind the cost report. */
     readonly laneUsageLog: LaneUsageLogFileAdapter;
+    /** The monthly spend ledger, read by the change cost report. */
+    readonly spendLedger: Pick<SpendLedgerPort, 'readMonth'>;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
     readonly workspace: WorkspaceAdapter;
     /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */
@@ -1190,8 +1199,10 @@ export interface FleetCliRuntime {
     readonly closeWorkOrder: CloseWorkOrderUseCase;
     /** KF-36b-2: the read-only stale work-order listing; built beside closeWorkOrder from the same stores. */
     readonly listStaleWorkOrders: ListStaleWorkOrdersUseCase;
+    readonly recommendUnitSize: RecommendUnitSizeUseCase;
     /** PT1ca: the read-only listing of registrations held by overlap admission. */
     readonly listHeldWorkOrders: ListHeldWorkOrdersUseCase;
+    readonly dropHeldWorkOrder: DropHeldWorkOrderUseCase;
     /** HLD1b3: the held registration store, read by the live conductor's per-pass release. */
     readonly heldWorkOrderRepository: HeldWorkOrderRepositoryAdapter;
     readonly inspectAttempt: InspectAttemptUseCase;
@@ -1263,6 +1274,7 @@ export interface FleetCliRuntime {
     readonly scorecard: LaneScorecardFileAdapter;
     readonly appendScorecard: AppendScorecardUseCase;
     readonly compareScorecard: CompareScorecardUseCase;
+    readonly reportSeatPassRates: ReportSeatPassRatesUseCase;
     /** SH8a: the shadow day-writer behind `cutover shadow record-day`; undefined without a durable state directory. */
     readonly recordShadowDay?: RecordShadowDayUseCase;
     /** AT1: the owner attestation writer behind `cutover shadow attest`; undefined without a durable state directory. */
@@ -1758,7 +1770,21 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   });
   const laneRunStoresShared = stateDir === undefined || stateDir.trim().length === 0;
 
+  // The conducted run's own CI read and the slow suites' results share one reviewed gh subprocess and are bound in
+  // forge mode `github` only; unbound, neither ever answers with a pass.
+  const ciForgeRead =
+    forgeMode === 'github' && forgeGithubSection !== undefined
+      ? {
+          owner: forgeGithubSection.owner,
+          repo: forgeGithubSection.repo,
+          runGh:
+            options?.forgeGhRunner ??
+            ((ghArgs: readonly string[], ghTimeoutMs?: number) =>
+              runGhSubprocess(ghArgs, ghBinaryCandidates, undefined, ghTimeoutMs)),
+        }
+      : {};
   const { execution } = composeExecution({
+    ciSuites: new CiSuiteResultsAdapter(ciForgeRead),
     stateDir,
     options,
     ...(gateSettleMs !== undefined ? { gateSettleMs } : {}),
@@ -1827,18 +1853,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     installation: options?.installation,
     // CB41: the CI failure read shares the reviewed gh subprocess of the other forge reads and is bound in
     // forge mode `github` only; otherwise a CI failure after the review rounds are spent parks as before.
-    ciFailureDetails: new CiFailureDetailsAdapter(
-      forgeMode === 'github' && forgeGithubSection !== undefined
-        ? {
-            owner: forgeGithubSection.owner,
-            repo: forgeGithubSection.repo,
-            runGh:
-              options?.forgeGhRunner ??
-              ((ghArgs: readonly string[], ghTimeoutMs?: number) =>
-                runGhSubprocess(ghArgs, ghBinaryCandidates, undefined, ghTimeoutMs)),
-          }
-        : {},
-    ),
+    ciFailureDetails: new CiFailureDetailsAdapter(ciForgeRead),
     workOrderRepository,
     attemptRepository,
     forgeRead,
@@ -1910,6 +1925,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     attemptRepo: attemptRepository,
     executionJournal,
     computeDigest: sha256HexDigest,
+    unitSize: installationModel?.policy?.unitSize,
     // PT1ca fix 3: a hold skipped for an invalid blocker id is recorded as a
     // work-execution attention item, through the same recorder the conductor
     // and the daemon use.
@@ -2344,6 +2360,19 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   const scorecardAttemptRepo = durableCutover ? new AttemptRepositoryAdapter({ stateDir, readOnly: true }) : attemptRepository;
   const scorecardRunJournal = durableCutover ? new LaneRunJournalAdapter({ stateDir, readOnly: true }) : conductor.laneRunJournal;
   const scorecardWorkOrderRepo = durableCutover ? new WorkOrderRepositoryAdapter({ stateDir, readOnly: true }) : workOrderRepository;
+  const seatById = new Map((installationModel?.seats ?? []).map((seat) => [seat.id, seat]));
+  // Read-only stores: an unreadable one is reported and left as it is.
+  const recommendUnitSize = new RecommendUnitSizeUseCase({
+    workOrderRepo: scorecardWorkOrderRepo,
+    attemptRepo: scorecardAttemptRepo,
+    runRepo: scorecardRunRepo,
+    runJournal: scorecardRunJournal,
+    unitSize: installationModel?.policy?.unitSize,
+    seats: (installationModel?.chains?.implementer ?? []).flatMap((step) => {
+      const seat = seatById.get(step.seatId);
+      return seat === undefined || seat.state === 'inactive' || step.state === 'inactive' ? [] : [seat];
+    }),
+  });
   const scorecardReceipts = durableCutover
     ? telemetry.acceptanceReceiptRead
     : new AcceptanceReceiptReadAdapter({ inspector: evidence.inspectAcceptanceEvidence });
@@ -2353,6 +2382,11 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     runJournal: scorecardRunJournal,
     receipts: scorecardReceipts,
     scorecard,
+  });
+  const reportSeatPassRates = new ReportSeatPassRatesUseCase({
+    runRepo: scorecardRunRepo,
+    runJournal: scorecardRunJournal,
+    attemptRepo: scorecardAttemptRepo,
   });
   const compareScorecard = new CompareScorecardUseCase({
     scorecard,
@@ -2599,6 +2633,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       registerWorkOrder,
       closeWorkOrder,
       listStaleWorkOrders,
+      recommendUnitSize,
       inspectMergeReadiness,
       inventoryRelaunch,
       /** CO29a: the immutable relaunch plan store, keyed by canonical plan digest. */
@@ -2612,6 +2647,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       scorecard,
       appendScorecard,
       compareScorecard,
+      reportSeatPassRates,
       preparePullRequestFeedbackFix,
       /** AR3c1: the shared process-tree termination adapter and live relaunch apply. */
       processTreeTermination: execution.processTreeTermination,
