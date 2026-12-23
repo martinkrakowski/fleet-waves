@@ -497,6 +497,45 @@ describe('AnswerOwnerQuestionUseCase', () => {
     expect(repo.records.get('q-two-way')?.answer?.actor).toBe('agent:relay-1');
   });
 
+  const person = `user:acc_${'0123456789abcdef'.repeat(2)}`;
+
+  it("records a signed-in person's answer on an owner-only question", async () => {
+    const { repo, useCase } = setup(twoWayRecord({ audience: 'owner-only' }));
+    const result = await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    expect(result).toMatchObject({ outcome: 'answered', replayed: false });
+    expect(repo.records.get('q-two-way')?.answer?.actor).toBe(person);
+  });
+
+  it('replays the same answer of the same account without a second save', async () => {
+    const { repo, useCase } = setup(twoWayRecord());
+    await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    const again = await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    expect(again).toMatchObject({ outcome: 'answered', replayed: true });
+    expect(repo.saveCalls).toBe(1);
+  });
+
+  it('refuses the identical answer of another account', async () => {
+    const { repo, useCase } = setup(twoWayRecord());
+    await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    const other = await useCase.answerOwnerQuestion(
+      answerRequest({ actor: `user:acc_${'f'.repeat(32)}` }),
+    );
+    expect(other).toEqual({
+      outcome: 'refused',
+      reason: 'this question revision already carries a different answer',
+    });
+    expect(repo.saveCalls).toBe(1);
+  });
+
+  it('refuses a signed-in person on a one-way question', async () => {
+    const { repo, useCase } = setup(oneWayRecord());
+    const result = await useCase.answerOwnerQuestion(
+      answerRequest({ questionId: 'q-one-way', actor: person }),
+    );
+    expect(result.outcome).toBe('refused');
+    expect(repo.saveCalls).toBe(0);
+  });
+
   it('records the owner when no actor was named', async () => {
     const { repo, useCase } = setup(twoWayRecord());
     const result = await useCase.answerOwnerQuestion(answerRequest());

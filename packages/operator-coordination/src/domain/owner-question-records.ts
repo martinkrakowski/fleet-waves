@@ -67,8 +67,8 @@ export interface OwnerQuestionAnswerRecord {
   readonly answeredAt: string;
   readonly sessionId: string | null;
   /**
-   * Who answered: 'owner', `agent:<id>`, or `default-rule` on the default
-   * route. Optional in the TS interface until FVM2b tightens the writers.
+   * Who answered: 'owner', `agent:<id>`, `user:<account id>` on a web answer,
+   * or `default-rule` on the default route. Optional in the TS interface until FVM2b tightens the writers.
    */
   readonly actor?: string;
 }

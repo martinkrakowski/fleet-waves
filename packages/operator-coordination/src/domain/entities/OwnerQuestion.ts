@@ -62,6 +62,9 @@ const MAX_BLOCK_COUNT = Math.floor((RECORD_JSON_MAX_CHARS + 1) / (MIN_BLOCK_JSON
  */
 export const OWNER_QUESTION_ACTOR_PATTERN = /^agent:[A-Za-z0-9._-]{1,128}$/;
 
+/** Who answered, for a signed-in person: `user:` and the opaque account id. */
+export const OWNER_QUESTION_USER_ACTOR_PATTERN = /^user:acc_[0-9a-f]{32}$/;
+
 /**
  * Every own key a record may carry (19). `readPlainObjectWithOptional` refuses
  * anything else, so the reflective inspection is bounded by this fixed set.
@@ -233,8 +236,9 @@ function normaliseTimestamp(field: string, value: string): string {
  * absent actor reads as 'owner' and anything else is refused. A default answer
  * is always `default-rule`, and `default-rule` is valid on no other route, so a
  * default is never recorded as the owner's or an agent's answer. Every other
- * answer accepts 'owner' or `agent:<id>`; a missing actor reads as 'owner' at
- * every schema version until FVM2b tightens the writers. The thrown error
+ * answer accepts 'owner' or `agent:<id>`, and a web answer also
+ * `user:<account id>`; a missing actor reads as 'owner' at every schema
+ * version until FVM2b tightens the writers. The thrown error
  * never echoes the refused value.
  */
 export function validateAnswerActor(
@@ -265,7 +269,9 @@ export function validateAnswerActor(
   }
   if (
     typeof actor !== 'string' ||
-    (actor !== 'owner' && !OWNER_QUESTION_ACTOR_PATTERN.test(actor)) ||
+    (actor !== 'owner' &&
+      !OWNER_QUESTION_ACTOR_PATTERN.test(actor) &&
+      !(answeredVia === 'web' && OWNER_QUESTION_USER_ACTOR_PATTERN.test(actor))) ||
     containsSecretShape(actor)
   ) {
     throw new Error('OwnerQuestion answer actor must be owner or agent:<id>');
