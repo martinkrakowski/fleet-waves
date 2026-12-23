@@ -5,9 +5,10 @@
  * snapshotted and schema-checked before use, oversized texts are refused before
  * parsing, and every failure path is a typed `unavailable` result.
  *
- * This half knows one content policy, `summaries`: no event ever carries file
- * text, and `full` is refused. The long `err` text still reports its dropped
- * head with a gap event, because that decision uses the raw length only.
+ * Under `summaries` (the default) no event carries file text. Under `full`,
+ * `error` and `message` events carry screened text cut to one event's bound.
+ * The long `err` text still reports its dropped head with a gap event, because
+ * that decision uses the raw length only.
  */
 
 import { Buffer } from 'node:buffer';
@@ -28,6 +29,7 @@ import {
 } from '../../domain/plain-record-reads.js';
 import {
   createLaneSessionGapEvent,
+  LANE_SESSION_EVENT_LIMITS,
   parseLaneSessionEvent,
   validateLaneSessionEventStream,
   type LaneSessionEvent,
@@ -47,7 +49,7 @@ export interface AgyRunEventFiles {
 export interface MapAgyRunFilesInput {
   readonly attemptId: string;
   readonly files: AgyRunEventFiles;
-  readonly contentPolicy?: 'summaries';
+  readonly contentPolicy?: 'summaries' | 'full';
   readonly observedAtIso: string;
 }
 
@@ -71,8 +73,8 @@ export type MapAgyRunFilesResult =
 const MAX_OUT_BYTES = 256 * 1024;
 const MAX_LOCK_BYTES = 64 * 1024;
 const MAX_LAST_BYTES = 64 * 1024;
-/** Characters after which `err` reports its dropped head with one gap event. */
-const MAX_ERR_CHARS = 65_536;
+/** One event's text bound, also the raw `err` length after which a gap is reported. */
+const MAX_EVENT_TEXT_CHARS = LANE_SESSION_EVENT_LIMITS.maxStringLength;
 const MAX_SUMMARY_STRING = 512;
 const MAX_DENIED_ACTIONS = 4096;
 const MAX_ATTEMPT_ID_LENGTH = 128;
@@ -99,6 +101,10 @@ const CONTROL_CHAR_PATTERN = new RegExp(
   `[${String.fromCharCode(0)}-${String.fromCharCode(31)}${String.fromCharCode(127)}-${String.fromCharCode(159)}]`,
 );
 const WITHHELD_FIELD = (name: string): string => `[withheld: secret-shaped (${name})]`;
+const WITHHELD_LINE = (name: string): string => `[line withheld: secret-shaped (${name})]`;
+
+/** A private key block marker; the capture says whether it opens or closes a block. */
+const KEY_MARKER_PATTERN = /(BEGIN|END) [A-Z0-9 ]{0,60}PRIVATE KEY/g;
 
 /** Producer's one-line completion record, in exact field order and formats. */
 const LAST_LINE_PATTERN =
@@ -119,6 +125,7 @@ interface ValidInput {
   readonly attemptId: string;
   readonly observedAtIso: string;
   readonly files: AgyRunTexts;
+  readonly contentPolicy: 'summaries' | 'full';
 }
 
 type InputRead =
@@ -221,15 +228,100 @@ function screenSummary(summary: LaneSessionEventSummary): {
   return { summary: cleaned, redacted };
 }
 
-/** Builds and validates one event; it never sets a `text` key. */
+type ScreenedText =
+  | { readonly kind: 'text'; readonly text: string; readonly redacted: boolean }
+  | { readonly kind: 'drop' };
+
+/**
+ * Which lines belong to a private key block: each marker line, everything
+ * through the closing line (or the end of the text when none follows), and,
+ * for a closing line with no opening one, everything since the last marker.
+ */
+function keyBlockLines(lines: readonly string[]): readonly boolean[] {
+  const inBlock: boolean[] = [];
+  let open = false;
+  let afterMarker = 0;
+  lines.forEach((line, index) => {
+    const markers = Array.from(line.matchAll(KEY_MARKER_PATTERN), (match) => match[1]);
+    if (markers.length === 0) {
+      inBlock.push(open);
+      return;
+    }
+    if (!open && markers[0] === 'END') {
+      inBlock.fill(true, afterMarker);
+    }
+    inBlock.push(true);
+    open = markers.at(-1) === 'BEGIN';
+    afterMarker = index + 1;
+  });
+  return inBlock;
+}
+
+/** Replaces secret-shaped lines, and each run of key block lines, by a placeholder. */
+function withholdLines(text: string): { readonly joined: string; readonly redacted: boolean } {
+  const lines = text.split('\n');
+  const inBlock = keyBlockLines(lines);
+  const kept: string[] = [];
+  let redacted = false;
+  lines.forEach((line, index) => {
+    if (inBlock[index]) {
+      redacted = true;
+      if (!inBlock[index - 1]) {
+        kept.push(WITHHELD_LINE('private-key-block'));
+      }
+      return;
+    }
+    const pattern = secretShapeOf(line);
+    redacted = redacted || pattern !== null;
+    kept.push(pattern === null ? line : WITHHELD_LINE(pattern));
+  });
+  return { joined: kept.join('\n'), redacted };
+}
+
+/**
+ * Screens the whole text by line, then tests the joined text and the cut
+ * text as wholes so neither a cross-line match nor a cut-created match survives.
+ * `redacted` reflects the whole text, even if the cut removes a placeholder.
+ */
+function screenTextLines(text: string): ScreenedText {
+  if (text.includes('\u0000')) {
+    return { kind: 'drop' };
+  }
+  const { joined, redacted } = withholdLines(text);
+  if (secretShapeOf(joined) !== null) {
+    return { kind: 'drop' };
+  }
+  const cut = joined.length > MAX_EVENT_TEXT_CHARS
+    ? joined.slice(-MAX_EVENT_TEXT_CHARS)
+    : joined;
+  if (secretShapeOf(cut) !== null) {
+    return { kind: 'drop' };
+  }
+  return { kind: 'text', text: cut, redacted };
+}
+
+/** Builds and validates one event, carrying screened text only under `full`. */
 function buildEvent(
   source: LaneSessionEventSource,
   seq: number,
   kind: LaneSessionEvent['kind'],
   at: string,
   summary: LaneSessionEventSummary,
+  rawText: string | undefined,
+  contentPolicy: 'summaries' | 'full',
 ): LaneSessionEvent | null {
   const screened = screenSummary(summary);
+  let redacted = screened.redacted;
+  let text: string | undefined;
+  if (contentPolicy === 'full' && kind !== 'gap' && rawText !== undefined) {
+    const screenedText = screenTextLines(rawText);
+    if (screenedText.kind === 'drop') {
+      redacted = true;
+    } else {
+      text = screenedText.text;
+      redacted = redacted || screenedText.redacted;
+    }
+  }
   const read = parseLaneSessionEvent(
     {
       schemaVersion: 1,
@@ -238,7 +330,8 @@ function buildEvent(
       at,
       kind,
       summary: screened.summary,
-      redaction: screened.redacted ? 'redacted' : 'none',
+      redaction: redacted ? 'redacted' : 'none',
+      ...(text === undefined ? {} : { text }),
     },
     types.isProxy,
   );
@@ -252,8 +345,10 @@ function pushEvent(
   kind: LaneSessionEvent['kind'],
   at: string,
   summary: LaneSessionEventSummary,
+  rawText: string | undefined,
+  contentPolicy: 'summaries' | 'full',
 ): boolean {
-  const event = buildEvent(source, events.length + 1, kind, at, summary);
+  const event = buildEvent(source, events.length + 1, kind, at, summary, rawText, contentPolicy);
   if (event === null) {
     return false;
   }
@@ -293,9 +388,12 @@ function appendInitialStatus(
   source: LaneSessionEventSource,
   lock: string | null,
   at: string,
+  contentPolicy: 'summaries' | 'full',
 ): boolean {
   const model = lockModel(lock);
-  return pushEvent(events, source, 'status', at, model === undefined ? {} : { model });
+  return pushEvent(
+    events, source, 'status', at, model === undefined ? {} : { model }, undefined, contentPolicy,
+  );
 }
 
 /** One error event for any err text, preceded by a gap when the head was dropped. */
@@ -304,14 +402,15 @@ function appendErrEvents(
   source: LaneSessionEventSource,
   err: string | null,
   at: string,
+  contentPolicy: 'summaries' | 'full',
 ): boolean {
   if (err === null || err === '') {
     return true;
   }
-  if (err.length > MAX_ERR_CHARS && !appendGap(events, source, at)) {
+  if (err.length > MAX_EVENT_TEXT_CHARS && !appendGap(events, source, at)) {
     return false;
   }
-  return pushEvent(events, source, 'error', at, {});
+  return pushEvent(events, source, 'error', at, {}, err, contentPolicy);
 }
 
 type ParsedOut =
@@ -358,36 +457,53 @@ function deniedActionTool(entry: unknown): ActionRead {
   return { kind: 'tool', action };
 }
 
+/** Appends one tool-call event per usable `denied_actions` entry. */
+function appendToolCalls(
+  events: LaneSessionEvent[],
+  source: LaneSessionEventSource,
+  denied: unknown,
+  at: string,
+  contentPolicy: 'summaries' | 'full',
+): StepResult {
+  if (denied === undefined) {
+    return STEP_OK;
+  }
+  const bounded = readBoundedDenseArray(denied, MAX_DENIED_ACTIONS);
+  if (bounded === null) {
+    return INVALID_OUT;
+  }
+  for (const entry of bounded.array) {
+    const tool = deniedActionTool(entry);
+    if (tool.kind === 'invalid') {
+      return INVALID_OUT;
+    }
+    if (tool.kind === 'drop') {
+      continue;
+    }
+    if (!pushEvent(events, source, 'tool-call', at, { tool: tool.action }, undefined, contentPolicy)) {
+      return INVALID_STREAM;
+    }
+  }
+  return STEP_OK;
+}
+
 /** Appends the tool-call and message events of one parsed `out` record. */
 function appendOutRecord(
   events: LaneSessionEvent[],
   source: LaneSessionEventSource,
   record: Record<string, unknown>,
   at: string,
+  contentPolicy: 'summaries' | 'full',
 ): StepResult {
-  const denied = record.denied_actions;
-  if (denied !== undefined) {
-    const bounded = readBoundedDenseArray(denied, MAX_DENIED_ACTIONS);
-    if (bounded === null) {
-      return INVALID_OUT;
-    }
-    for (const entry of bounded.array) {
-      const tool = deniedActionTool(entry);
-      if (tool.kind === 'invalid') {
-        return INVALID_OUT;
-      }
-      if (tool.kind === 'drop') {
-        continue;
-      }
-      if (!pushEvent(events, source, 'tool-call', at, { tool: tool.action })) {
-        return INVALID_STREAM;
-      }
-    }
+  const toolCalls = appendToolCalls(events, source, record.denied_actions, at, contentPolicy);
+  if (!toolCalls.ok) {
+    return toolCalls;
   }
   if (typeof record.response !== 'string') {
     return INVALID_OUT;
   }
-  return pushEvent(events, source, 'message', at, {}) ? STEP_OK : INVALID_STREAM;
+  return pushEvent(events, source, 'message', at, {}, record.response, contentPolicy)
+    ? STEP_OK : INVALID_STREAM;
 }
 
 /** Appends the `out` events; unparsable finished text becomes one gap. */
@@ -397,6 +513,7 @@ function appendOutEvents(
   out: string | null,
   lockPresent: boolean,
   at: string,
+  contentPolicy: 'summaries' | 'full',
 ): StepResult {
   if (out === null || out.trim() === '') {
     return STEP_OK;
@@ -411,7 +528,7 @@ function appendOutEvents(
   if (parsed.kind === 'gap') {
     return appendGap(events, source, at) ? STEP_OK : INVALID_STREAM;
   }
-  return appendOutRecord(events, source, parsed.record, at);
+  return appendOutRecord(events, source, parsed.record, at, contentPolicy);
 }
 
 /** The final non-empty line of `last`, or null. */
@@ -466,6 +583,7 @@ function appendCompletion(
   last: string | null,
   lockPresent: boolean,
   at: string,
+  contentPolicy: 'summaries' | 'full',
 ): boolean {
   if (lockPresent || last === null) {
     return true;
@@ -478,7 +596,9 @@ function appendCompletion(
   if (completion === null) {
     return appendGap(events, source, at);
   }
-  return pushEvent(events, source, 'status', completion.at, completion.summary);
+  return pushEvent(
+    events, source, 'status', completion.at, completion.summary, undefined, contentPolicy,
+  );
 }
 
 /** Reads the four file texts, each a string or null. */
@@ -511,14 +631,15 @@ function readValidInput(record: Record<string, unknown>): InputRead {
   if (!isCanonicalIso(observedAtIso)) {
     return { ok: false, reason: 'invalid-timestamp' };
   }
-  if (record.contentPolicy !== undefined && record.contentPolicy !== 'summaries') {
+  const contentPolicy = record.contentPolicy === undefined ? 'summaries' : record.contentPolicy;
+  if (contentPolicy !== 'summaries' && contentPolicy !== 'full') {
     return { ok: false, reason: 'invalid-content-policy' };
   }
   const files = readFiles(record.files);
   if (files === null) {
     return { ok: false, reason: 'invalid-files' };
   }
-  return { ok: true, input: { attemptId, observedAtIso, files } };
+  return { ok: true, input: { attemptId, observedAtIso, files, contentPolicy } };
 }
 
 /** The first oversized text, in UTF-8 bytes, checked before any parsing. */
@@ -552,24 +673,28 @@ function mapGuarded(input: unknown): MapAgyRunFilesResult {
   if (!read.ok) {
     return unavailable(read.reason);
   }
-  const { attemptId, observedAtIso, files } = read.input;
+  const { attemptId, observedAtIso, files, contentPolicy } = read.input;
   const oversized = firstOversized(files);
   if (oversized !== null) {
     return unavailable(oversized);
   }
   const source: LaneSessionEventSource = Object.freeze({ attemptId, kind: 'runner' });
   const events: LaneSessionEvent[] = [];
-  if (!appendInitialStatus(events, source, files.lock, observedAtIso)) {
+  if (!appendInitialStatus(events, source, files.lock, observedAtIso, contentPolicy)) {
     return unavailable('invalid-stream');
   }
-  if (!appendErrEvents(events, source, files.err, observedAtIso)) {
+  if (!appendErrEvents(events, source, files.err, observedAtIso, contentPolicy)) {
     return unavailable('invalid-stream');
   }
-  const outStep = appendOutEvents(events, source, files.out, files.lock !== null, observedAtIso);
+  const outStep = appendOutEvents(
+    events, source, files.out, files.lock !== null, observedAtIso, contentPolicy,
+  );
   if (!outStep.ok) {
     return unavailable(outStep.reason);
   }
-  if (!appendCompletion(events, source, files.last, files.lock !== null, observedAtIso)) {
+  if (!appendCompletion(
+    events, source, files.last, files.lock !== null, observedAtIso, contentPolicy,
+  )) {
     return unavailable('invalid-stream');
   }
   const validated = validateLaneSessionEventStream(events, types.isProxy, source);
