@@ -6,7 +6,7 @@
  * injected fetch.
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
@@ -214,6 +214,27 @@ describe('runners list', () => {
     expect(doc).toMatchObject({ outcome: 'unknown', reason: 'api-url-invalid' });
     expect(doc.runners.map((r) => r.heartbeatAgeMs)).toEqual([null, null]);
     expect(result.out).not.toContain('secret-token');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('sends the token of the configured file, and nothing when that file is not usable', async () => {
+    const token = 'r'.repeat(43);
+    const file = path.join(realpathSync(dir), 'read-token');
+    const env = { FLEET_SHADOW_PULL_READ_TOKEN_FILE: file };
+    writeFileSync(file, `${token}\n`);
+    chmodSync(file, 0o600);
+    for (const command of ['list', 'doctor']) {
+      const fetchImpl = fetchReturning(reply(ALL_HEARTBEATS));
+      const result = await run([command], options({ fetchImpl, env }));
+      const [, init] = fetchImpl.mock.calls[0] as [string, { headers: Record<string, string> }];
+      expect([result.code, init.headers.authorization]).toEqual([0, `Bearer ${token}`]);
+      expect(result.out + result.err).not.toContain(token);
+    }
+    chmodSync(file, 0o644);
+    const fetchImpl = fetchReturning(reply(ALL_HEARTBEATS));
+    const listed = await run(['list'], options({ fetchImpl, env }));
+    expect([listed.code, listed.out.split('\n')[0]]).toEqual([1, 'outcome: unknown (token-unavailable)']);
+    expect((await run(['doctor'], options({ fetchImpl, env }))).code).toBe(1);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 

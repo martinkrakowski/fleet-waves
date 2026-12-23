@@ -456,7 +456,7 @@ describe('fleet-v2 questions command group', () => {
     expect(thirdBody.rejected).toHaveLength(0);
   });
 
-  it('expire moves only past-due two-way questions and keeps one-way questions open', async () => {
+  it('expire keeps past-due questions overdue and gives an expiry-less question a seven-day expiry', async () => {
     await recordLinkedRequest('req-expiry');
     await cli([
       'questions',
@@ -465,7 +465,7 @@ describe('fleet-v2 questions command group', () => {
       writeQuestionFile('due.json', twoWayQuestion('q-due', { expiresAt: '2020-01-01T00:00:00Z' })),
     ]);
     await cli(['questions', 'ask', '--file', writeQuestionFile('future.json', twoWayQuestion('q-future'))]);
-    // No expiry at all: the question never leaves open through the clock.
+    // No named expiry: the question gets the default seven-day expiry.
     await cli([
       'questions',
       'ask',
@@ -486,19 +486,26 @@ describe('fleet-v2 questions command group', () => {
     const body = jsonOf<{
       outcome: string;
       expired: { questionId: string }[];
+      overdue: { questionId: string }[];
       unchanged: { questionId: string }[];
     }>(expired);
     expect(body.outcome).toBe('expired');
-    expect(body.expired.map((question) => question.questionId)).toEqual(['q-due']);
+    expect(body.expired).toEqual([]);
+    expect(body.overdue.map((question) => question.questionId).sort()).toEqual([
+      'q-due',
+      'q-one-due',
+    ]);
     const unchangedIds = body.unchanged.map((question) => question.questionId);
     expect(unchangedIds).toContain('q-future');
     expect(unchangedIds).toContain('q-none');
-    expect(unchangedIds).toContain('q-one-due');
 
-    const shown = await cli(['questions', 'show', 'q-due']);
-    expect(jsonOf<{ question: { state: string } }>(shown).question.state).toBe('expired');
-    const stillOpen = await cli(['questions', 'show', 'q-one-due']);
-    expect(jsonOf<{ question: { state: string } }>(stillOpen).question.state).toBe('open');
+    const due = await cli(['questions', 'show', 'q-due']);
+    expect(jsonOf<{ question: { state: string } }>(due).question.state).toBe('open');
+    const oneDue = await cli(['questions', 'show', 'q-one-due']);
+    expect(jsonOf<{ question: { state: string } }>(oneDue).question.state).toBe('open');
+    const none = await cli(['questions', 'show', 'q-none']);
+    const noneQuestion = jsonOf<{ question: { expiresAt: string | null } }>(none).question;
+    expect(noneQuestion.expiresAt).not.toBeNull();
   });
 
   it('wait returns when the question is answered while it polls', async () => {

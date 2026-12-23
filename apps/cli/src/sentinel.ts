@@ -20,8 +20,9 @@ import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
-import { AttentionItemRepositoryAdapter, RecordAttentionItemUseCase } from '@fleet/operator-coordination';
+import { AttentionItemRepositoryAdapter, ClearAttentionItemUseCase, RecordAttentionItemUseCase, type AttentionItemClearVia } from '@fleet/operator-coordination';
 import {
+  AdvisoryStoreAdapter,
   AttemptRepositoryAdapter,
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
@@ -912,12 +913,18 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
 }
 
 function sentinelAttention(stateDir: string): DoctorAttentionAdapter {
+  const itemRepo = new AttentionItemRepositoryAdapter({ stateDir });
+  const clock = { nowIso: () => new Date().toISOString() };
+  const clearAttention = new ClearAttentionItemUseCase({ itemRepo, clock });
   const recordAttention = new RecordAttentionItemUseCase({
-    itemRepo: new AttentionItemRepositoryAdapter({ stateDir }),
-    clock: { nowIso: () => new Date().toISOString() },
+    itemRepo,
+    clock,
     ids: { newItemId: () => `att-${Date.now().toString(36)}${randomBytes(4).toString('hex')}` },
   });
-  return new DoctorAttentionAdapter({ recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor) });
+  return new DoctorAttentionAdapter({
+    recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor),
+    clearAttentionItem: (request, via, actor) => clearAttention.clearAttentionItem(request, via as AttentionItemClearVia, actor),
+  });
 }
 
 /**
@@ -960,6 +967,8 @@ export function composeSentinelDoctor(
     }),
     attention: sentinelAttention(stateDir),
     findingsLog: new FindingsLogJsonlAdapter({ stateDir, retainMinutes: Math.max(doctorDebounce(options).debounceMinutes ?? 30, sentinelDoctorUnchangedDebounceMinutes(options)) }),
+    // The pass holds the doctor's lock, which is also the store's lock: it must not be taken twice.
+    advisoryStore: new AdvisoryStoreAdapter({ stateDir, lockHeld: true }),
     now: nowIso,
     isProxy: types.isProxy,
     ...(ntfyEndpoint === undefined || ntfyTokenFile === undefined
@@ -1068,6 +1077,24 @@ function doctorableResults(results: RunInvariantChecksResult['results']): NonNul
   return [...all.filter((r) => r.verdict === 'fail'), ...all.filter((r) => r.verdict === 'unknown')];
 }
 
+const ACTIVE_ADVISORY_STATES: ReadonlySet<string> = new Set(['open', 'acknowledged', 'acting']);
+
+/** The checks of this project whose advisory has not recovered yet; null when the store cannot be read. */
+async function activeAdvisoryChecks(stateDir: string | undefined, projectId: string): Promise<ReadonlySet<string> | null> {
+  if (stateDir === undefined || stateDir.trim() === '') return new Set();
+  try {
+    const loaded = await new AdvisoryStoreAdapter({ stateDir, readOnly: true }).load();
+    if (loaded.outcome !== 'loaded') return null;
+    return new Set(
+      loaded.records
+        .filter((record) => record.projectId === projectId && ACTIVE_ADVISORY_STATES.has(record.state))
+        .map((record) => record.invariantId),
+    );
+  } catch {
+    return null;
+  }
+}
+
 async function runDoctor(
   options: SentinelCliOptions,
   results: RunInvariantChecksResult['results'],
@@ -1082,7 +1109,10 @@ async function runDoctor(
     const diagnosable = (results ?? []).filter((r) => r.id !== 'INV23' || (r.verdict !== 'fail' && !r.evidence.includes('hostsUnread=0')));
     const doctorResults = withBlindFailures(diagnosable, blind);
     const failed = doctorResults.some((r) => r.verdict === 'fail');
-    if (!failed) return { status: 'skipped', reason: 'no-failed-check' };
+    // An active advisory recovers only through later passes, so its check is sent also when it is `ok`. An
+    // unreadable store never skips the pass: the doctor reports it.
+    const active = await activeAdvisoryChecks(options.stateDir, doctorProjectId(options));
+    if (!failed && active !== null && active.size === 0) return { status: 'skipped', reason: 'no-failed-check' };
     let run = options.doctor;
     if (run === undefined) {
       const composed = composeSentinelDoctor(options);
@@ -1095,7 +1125,12 @@ async function runDoctor(
       const census = await gateHostCensusExcerpt(options);
       for (const check of censusChecks) excerptsByInvariant[check.id] = [...(excerptsByInvariant[check.id] ?? []), census];
     }
-    const sent = doctorableResults(doctorResults);
+    const asked = doctorableResults(doctorResults);
+    // From the unfiltered results: an INV23 that is well again is left out above, and its advisory must still end.
+    const recovering = (results ?? []).filter(
+      (r) => r.verdict !== 'fail' && (active === null ? r.verdict === 'ok' : active.has(r.id)) && !asked.some((sentResult) => sentResult.id === r.id),
+    );
+    const sent = [...asked, ...recovering];
     const sentIds = new Set<string>(sent.map((r) => r.id));
     const sentExcerpts = Object.fromEntries(Object.entries(excerptsByInvariant).filter(([id]) => sentIds.has(id)));
     const sentHistory = Object.fromEntries(Object.entries(verdictHistory).filter(([id]) => sentIds.has(id)));

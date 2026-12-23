@@ -17,7 +17,10 @@
  */
 
 import { OwnerQuestion, sameOwnerQuestionAsk } from '../../domain/entities/OwnerQuestion.js';
-import type { OwnerQuestionRecord } from '../../domain/owner-question-records.js';
+import type {
+  OwnerQuestionDefaultAnswerRecord,
+  OwnerQuestionRecord,
+} from '../../domain/owner-question-records.js';
 import type {
   AskOwnerQuestionPort,
   AskOwnerQuestionRequest,
@@ -40,6 +43,58 @@ export interface AskOwnerQuestionDependencies {
 /** The only coordination request kinds a one-way question may reference. */
 const LINKABLE_KINDS: readonly string[] = ['action-decision', 'policy-proposal'];
 
+/** How long a question without an expiry stays open by default. */
+export const OWNER_QUESTION_DEFAULT_TTL_DAYS = 7 as const;
+
+const MILLISECONDS_PER_DAY = 86_400_000;
+
+interface FilledOwnerQuestionFields {
+  readonly defaultAnswer: OwnerQuestionDefaultAnswerRecord;
+  readonly expiresAt: string;
+  readonly expiryWasFilled: boolean;
+}
+
+type ValidatedOwnerQuestion =
+  | {
+      readonly valid: true;
+      readonly question: OwnerQuestion;
+      readonly expiryWasFilled: boolean;
+    }
+  | {
+      readonly valid: false;
+      readonly refusalReason: string;
+    };
+
+/**
+ * Fill the fields an asker may omit. The validated record supplies the
+ * recommendation and asking time; a caller-named default or expiry is kept.
+ */
+function fillOwnerQuestionFields(record: OwnerQuestionRecord): FilledOwnerQuestionFields {
+  const defaultAnswer = record.defaultAnswer ?? {
+    optionId: record.recommendation.optionId,
+    atExpiry: 'escalate',
+  };
+  const expiryWasFilled = record.expiresAt === null;
+  const expiresAt = expiryWasFilled
+    ? new Date(
+        Date.parse(record.askedAt) + OWNER_QUESTION_DEFAULT_TTL_DAYS * MILLISECONDS_PER_DAY,
+      ).toISOString()
+    : record.expiresAt;
+  return { defaultAnswer, expiresAt, expiryWasFilled };
+}
+
+/** Compare an ask whose expiry was filled using the stored expiry. */
+function sameOwnerQuestionAskWithFilledExpiry(
+  stored: OwnerQuestionRecord,
+  candidate: OwnerQuestionRecord,
+  expiryWasFilled: boolean,
+): boolean {
+  if (!expiryWasFilled) {
+    return sameOwnerQuestionAsk(stored, candidate);
+  }
+  return sameOwnerQuestionAsk(stored, { ...candidate, expiresAt: stored.expiresAt });
+}
+
 export class AskOwnerQuestionUseCase implements AskOwnerQuestionPort {
   constructor(private readonly deps?: AskOwnerQuestionDependencies) {}
 
@@ -48,22 +103,44 @@ export class AskOwnerQuestionUseCase implements AskOwnerQuestionPort {
   }
 
   async execute(input: unknown): Promise<AskOwnerQuestionResult> {
-    // Unconfigured is 501 and is checked before any request validation.
+    const validated = this.validate(input);
+    if (!validated.valid) {
+      return {
+        outcome: 'refused',
+        reason: validated.refusalReason,
+      };
+    }
+    const { question, expiryWasFilled } = validated;
+    const candidate = question.toRecord();
+
+    // A keyed ask is find-or-create: a stored holder of the key answers the
+    // retry from the store alone, before any other check.
+    if (candidate.idempotencyKey !== undefined) {
+      const keyed = await this.keyedOutcome(candidate, expiryWasFilled);
+      if (keyed !== null) {
+        return keyed;
+      }
+    }
+
+    const linked = await this.linkedRequestOutcome(question);
+    if (linked !== null) {
+      return linked;
+    }
+
+    return this.save(candidate, expiryWasFilled);
+  }
+
+  /** Validate and fill one ask. A malformed ask is refused without a write. */
+  private validate(input: unknown): ValidatedOwnerQuestion {
     if (!this.deps) {
       throw new Error('Not implemented: AskOwnerQuestionUseCase');
     }
-    // A configured runtime still refuses a missing request object instead of
-    // inventing one; the HTTP boundary always supplies an object body.
     if (typeof input !== 'object' || input === null) {
       throw new Error('Not implemented: AskOwnerQuestionUseCase');
     }
     const request = input as AskOwnerQuestionRequest;
-    const doorKind = request.doorKind ?? 'one-way';
-
-    // The domain validates the shape; the clock alone supplies askedAt.
-    let question: OwnerQuestion;
     try {
-      question = OwnerQuestion.fromRecord({
+      const validatedQuestion = OwnerQuestion.fromRecord({
         questionId: request.questionId,
         revision: 1,
         askedBy: request.askedBy,
@@ -71,52 +148,69 @@ export class AskOwnerQuestionUseCase implements AskOwnerQuestionPort {
         body: request.body,
         options: request.options,
         recommendation: request.recommendation,
-        doorKind,
+        doorKind: request.doorKind ?? 'one-way',
         linkedRequestId: request.linkedRequestId ?? null,
         blocks: request.blocks,
         state: 'open',
         askedAt: this.deps.clock.nowIso(),
         expiresAt: request.expiresAt ?? null,
+        ...(request.defaultAnswer === null || request.defaultAnswer === undefined
+          ? {}
+          : { defaultAnswer: request.defaultAnswer }),
         answer: null,
         acknowledgement: null,
         idempotencyKey: request.idempotencyKey,
       });
+      const filled = fillOwnerQuestionFields(validatedQuestion.toRecord());
+      return {
+        question: OwnerQuestion.fromRecord({
+          ...validatedQuestion.toRecord(),
+          defaultAnswer: filled.defaultAnswer,
+          expiresAt: filled.expiresAt,
+        }),
+        expiryWasFilled: filled.expiryWasFilled,
+        valid: true,
+      };
     } catch (error) {
       return {
-        outcome: 'refused',
-        reason: error instanceof Error ? error.message : String(error),
+        valid: false,
+        refusalReason: error instanceof Error ? error.message : String(error),
       };
     }
+  }
 
-    // A keyed ask is find-or-create: a stored holder of the key answers the
-    // retry from the store alone, before any other check.
-    if (question.toRecord().idempotencyKey !== undefined) {
-      const keyed = await this.keyedOutcome(question.toRecord());
-      if (keyed !== null) {
-        return keyed;
-      }
+  /** Refuse a one-way ask whose linked request is not linkable. */
+  private async linkedRequestOutcome(
+    question: OwnerQuestion,
+  ): Promise<AskOwnerQuestionResult | null> {
+    if (question.getDoorKind() !== 'one-way') {
+      return null;
     }
-
-    if (question.getDoorKind() === 'one-way') {
-      const linkedRequestId = question.getLinkedRequestId();
-      if (linkedRequestId === null) {
-        return { outcome: 'refused', reason: 'a one-way question requires a linkedRequestId' };
-      }
-      const linked = await this.deps.requestRepo.findRequestById(linkedRequestId);
-      if (linked === null || !LINKABLE_KINDS.includes(linked.kind)) {
-        // Never echo the caller-supplied id or kind in the reason.
-        return {
-          outcome: 'refused',
-          reason: 'the linked request was not found or is not an action-decision or policy-proposal',
-        };
-      }
+    const linkedRequestId = question.getLinkedRequestId();
+    if (linkedRequestId === null) {
+      return { outcome: 'refused', reason: 'a one-way question requires a linkedRequestId' };
     }
+    const linked = await this.deps!.requestRepo.findRequestById(linkedRequestId);
+    if (linked === null || !LINKABLE_KINDS.includes(linked.kind)) {
+      return {
+        outcome: 'refused',
+        reason: 'the linked request was not found or is not an action-decision or policy-proposal',
+      };
+    }
+    return null;
+  }
 
+  /** Save one validated ask and resolve typed repository races. */
+  private async save(
+    candidate: OwnerQuestionRecord,
+    expiryWasFilled: boolean,
+  ): Promise<AskOwnerQuestionResult> {
     try {
-      await this.deps.ownerQuestionRepo.save(question.toRecord(), 0);
+      await this.deps!.ownerQuestionRepo.save(candidate, 0);
+      return { outcome: 'asked', question: candidate };
     } catch (error) {
       if (error instanceof OwnerQuestionIdempotencyKeyConflictError) {
-        const keyed = await this.keyedOutcome(question.toRecord());
+        const keyed = await this.keyedOutcome(candidate, expiryWasFilled);
         if (keyed !== null) {
           return keyed;
         }
@@ -126,26 +220,31 @@ export class AskOwnerQuestionUseCase implements AskOwnerQuestionPort {
         };
       }
       if (error instanceof OwnerQuestionRevisionConflictError) {
-        if (question.toRecord().idempotencyKey !== undefined) {
-          const stored = await this.deps.ownerQuestionRepo.get(request.questionId);
-          // `exists` only for the question stored under this very key; the same ask stored without it (or under
-          // another key) is a plain revision conflict.
-          if (
-            stored !== null &&
-            stored.idempotencyKey === question.toRecord().idempotencyKey &&
-            sameOwnerQuestionAsk(stored, question.toRecord())
-          ) {
-            return { outcome: 'exists', question: stored };
-          }
-        }
-        return {
-          outcome: 'refused',
-          reason: 'another writer moved this question first; ask again',
-        };
+        return this.revisionConflictOutcome(candidate, expiryWasFilled);
       }
       throw error;
     }
-    return { outcome: 'asked', question: question.toRecord() };
+  }
+
+  /** Resolve a revision race as `exists` only for the same keyed ask. */
+  private async revisionConflictOutcome(
+    candidate: OwnerQuestionRecord,
+    expiryWasFilled: boolean,
+  ): Promise<AskOwnerQuestionResult> {
+    if (candidate.idempotencyKey !== undefined) {
+      const stored = await this.deps!.ownerQuestionRepo.get(candidate.questionId);
+      if (
+        stored !== null &&
+        stored.idempotencyKey === candidate.idempotencyKey &&
+        sameOwnerQuestionAskWithFilledExpiry(stored, candidate, expiryWasFilled)
+      ) {
+        return { outcome: 'exists', question: stored };
+      }
+    }
+    return {
+      outcome: 'refused',
+      reason: 'another writer moved this question first; ask again',
+    };
   }
 
   /**
@@ -153,14 +252,17 @@ export class AskOwnerQuestionUseCase implements AskOwnerQuestionPort {
    * (same ask) or a fixed refusal (different ask); null when no question
    * holds the key. Never compares by questionId: the key decides.
    */
-  private async keyedOutcome(candidate: OwnerQuestionRecord): Promise<AskOwnerQuestionResult | null> {
+  private async keyedOutcome(
+    candidate: OwnerQuestionRecord,
+    expiryWasFilled: boolean,
+  ): Promise<AskOwnerQuestionResult | null> {
     const holder = candidate.idempotencyKey === undefined
       ? null
       : await this.deps!.ownerQuestionRepo.findByIdempotencyKey(candidate.idempotencyKey);
     if (holder === null) {
       return null;
     }
-    if (sameOwnerQuestionAsk(holder, candidate)) {
+    if (sameOwnerQuestionAskWithFilledExpiry(holder, candidate, expiryWasFilled)) {
       return { outcome: 'exists', question: holder };
     }
     return {

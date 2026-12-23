@@ -33,17 +33,22 @@ describe("To-do source wiring", () => {
     expect(page).not.toContain('"use client"');
   });
 
-  it("keeps the loader on the server and returns the not-configured view", () => {
+  it("keeps the loader on the server and reads through the typed client", () => {
     expect(live).not.toContain('"use client"');
     expect(live).not.toContain("fetch(");
+    expect(live).toContain("fetchTodo");
     expect(live).toContain('view: "not-configured"');
-    expect(live).toContain("GET /v1/todo is not served yet");
+    expect(live).toContain(
+      "api boundary is not configured or GET /v1/todo is not served",
+    );
+    expect(live).toContain("snapshotPlainRecord");
+    expect(live).toContain("snapshotPlainArray");
   });
 
   it("renders the four states, the group titles and the route text", () => {
     expect(view).toContain("No owner to-dos are recorded on this station.");
     expect(view).toMatch(
-      /GET \/v1\/todo is not served yet, so no to-do list was read\. There is\s+no sample to-do list\./,
+      /The API is not configured or GET \/v1\/todo is not served, so no to-do\s+list was read\. There is no sample to-do list\./,
     );
     expect(view).toContain("error · not read");
     expect(view).toContain("not configured · not read");
@@ -51,6 +56,16 @@ describe("To-do source wiring", () => {
     expect(model).toContain("Blocking lanes");
     expect(model).toContain("Yours to do");
     expect(model).toContain("Clears on its own");
+  });
+
+  it("composes the todo reader through the API client module", () => {
+    const reader = read("..", "..", "lib", "api", "todo.ts");
+    const client = read("..", "..", "lib", "api-client.ts");
+    expect(reader).toContain('export const TODO_PATH = "/v1/todo"');
+    expect(reader).toContain("fetchTodo");
+    expect(reader).toContain("createTodoReaders");
+    expect(client).toContain("createTodoReaders");
+    expect(client).toContain("TodoReaders");
   });
 
   it("keeps the production files free of mutating and unsafe surfaces", () => {

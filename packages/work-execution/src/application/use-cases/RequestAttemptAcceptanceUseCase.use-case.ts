@@ -133,6 +133,7 @@ const GATE_PREDICATE_VERDICT_TO_STATUS: Record<
   fail: 'refused',
   unknown: 'ambiguous',
   skipped: 'refused',
+  'not-applicable': 'completed',
 };
 
 const GATE_RESULTS_MISMATCH_REASON =
@@ -298,7 +299,8 @@ function resultsMatchExpectedPredicates(
  * commands may have run concurrently, so a later predicate's real outcome
  * never overrides an earlier non-pass): a `fail` there is `failed`, an
  * `unknown` or `skipped` there is `unknown` (a skipped predicate before any
- * failure means the gate did not finish), and all pass is `passed`. When
+ * failure means the gate did not finish), and all pass is `passed`. A command
+ * that does not apply to the change (`not-applicable`) decides nothing. When
  * that first non-pass is a gate-slot congestion (KF-30c), the `unknown`
  * verdict carries `congested: true`.
  */
@@ -315,7 +317,9 @@ function gateVerdictForResults(
       'Gate predicate ' + result.name + ' ' + result.verdict + exitText + ': ' + result.detail
     );
   };
-  const nonPassing = results.filter((result) => result.verdict !== 'pass');
+  const nonPassing = results.filter(
+    (result) => result.verdict !== 'pass' && !(result.kind === 'command' && result.verdict === 'not-applicable'),
+  );
   // A skipped result is neutral: it never hides a real non-pass that sits beside it.
   const first = nonPassing.find((result) => result.verdict !== 'skipped') ?? nonPassing[0];
   if (first === undefined) {
@@ -334,7 +338,7 @@ function isGatePredicateKind(value: unknown): value is GatePredicateKind {
 }
 
 function isGatePredicateVerdict(value: unknown): value is GatePredicateVerdict {
-  return value === 'pass' || value === 'fail' || value === 'unknown' || value === 'skipped';
+  return value === 'pass' || value === 'fail' || value === 'unknown' || value === 'skipped' || value === 'not-applicable';
 }
 
 /**
@@ -790,13 +794,13 @@ async function ciSuitePredicates(
         name: gateCommandPredicateName(suites[index]?.argv ?? [], index),
         kind: 'command' as const,
         verdict: result.verdict,
-        exitCode: result.verdict === 'pass' ? 0 : 1,
+        exitCode: result.verdict === 'not-applicable' ? null : result.verdict === 'pass' ? 0 : 1,
         durationMs: 0,
         detail: result.detail,
         ...(result.outputTail === undefined ? {} : { outputTail: result.outputTail }),
-        ...(result.verdict === 'pass'
-          ? {}
-          : { failingFiles: result.failingFiles ?? [], failingFile: result.failingFiles?.[0] ?? null }),
+        ...(result.verdict === 'fail'
+          ? { failingFiles: result.failingFiles ?? [], failingFile: result.failingFiles?.[0] ?? null }
+          : {}),
       })),
     ],
   };
