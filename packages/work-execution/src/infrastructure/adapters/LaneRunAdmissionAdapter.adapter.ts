@@ -209,13 +209,18 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     if (routableHosts.length === 0) {
       return { outcome: 'refused', reason: 'no-review-route' };
     }
+    // Only hosts of the seat's own runner kind count from here on: when all of them are down or
+    // quarantined the start waits, whatever other kinds are free. With no such host at all, the
+    // reserve refuses by kind.
+    const kindHosts = routableHosts.filter((host) => host.kind === request.seatTool);
+    const seatHosts = kindHosts.length > 0 ? kindHosts : routableHosts;
     // IH1b: a host whose runner tunnel is down is never offered to the
     // reserve. The exclusion happens here only — `admit` stays unpinned-host
     // agnostic — so a later attempt of a run already pinned to that host is
     // never refused or parked because its tunnel is down. Every candidate
     // host excluded is `no-capacity`: a wait, never a park.
     const isHostUp = this.options.isHostUp;
-    const tunnelUpHosts = isHostUp ? routableHosts.filter((host) => isHostUp(host.name)) : routableHosts;
+    const tunnelUpHosts = isHostUp ? seatHosts.filter((host) => isHostUp(host.name)) : seatHosts;
     // C4: a pair the preflight quarantined is never offered, though it may be up; the pair, not the host.
     const isPairQuarantined = this.options.isPairQuarantined;
     let availableHosts = tunnelUpHosts;

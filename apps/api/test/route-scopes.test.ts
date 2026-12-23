@@ -159,6 +159,14 @@ describe("requiredScope", () => {
     expect(requiredScope("POST", "/v1/runners")).toBeNull();
   });
 
+  it("maps the runner job routes: submit and cancel to operate, status to read", () => {
+    expect(requiredScope("POST", "/v1/runner-jobs")).toBe("operate");
+    expect(requiredScope("POST", "/v1/runner-jobs/:jobId/cancel")).toBe("operate");
+    expect(requiredScope("GET", "/v1/runner-jobs/:jobId")).toBe("read");
+    expect(requiredScope("GET", "/v1/runner-jobs")).toBeNull();
+    expect(requiredScope("POST", "/v1/runner-jobs/:jobId")).toBeNull();
+  });
+
   it("maps /v1/runs/:id/watch GET to read and fails closed on POST", () => {
     expect(requiredScope("GET", "/v1/runs/:id/watch")).toBe("read");
     expect(requiredScope("POST", "/v1/runs/:id/watch")).toBeNull();

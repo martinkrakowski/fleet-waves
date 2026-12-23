@@ -75,6 +75,13 @@ describe('lastStopLeftTimedOutSeat', () => {
     )).toBe(false);
   });
 
+  it('reads through a refused collect of the stopped seat itself, and of no other seat', () => {
+    const refusedOwn = entryOf({ key: COLLECT_KEY, outcome: 'refused', reasonCode: 'collect-refused' });
+    const refusedOther = entryOf({ key: `${RUN_ID}/r1/collect/1/a2`, outcome: 'refused', reasonCode: 'collect-refused' });
+    expect(lastStopLeftTimedOutSeat([stopTimeoutEntry(), refusedOwn], RUN_ID)).toBe(true);
+    expect(lastStopLeftTimedOutSeat([stopTimeoutEntry(), refusedOther], RUN_ID)).toBe(false);
+  });
+
   it('reads false when a collect result follows the stop-timeout', () => {
     expect(lastStopLeftTimedOutSeat(
       [stopTimeoutEntry(), entryOf({ key: COLLECT_KEY, outcome: 'completed' })],

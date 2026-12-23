@@ -225,6 +225,8 @@ async function makeHarness(record: LaneRunRecord, attempts: readonly AttemptReco
 interface ParkedOptions {
   /** 0, 1 or 2. Round 1 needs two attempts; round 2 needs three. */
   readonly round?: number;
+  /** The run's own fix-round limit; absent is the default. */
+  readonly fixRoundLimit?: 1;
   readonly reason?: LaneRunParkReason;
   /** When false, the latest attempt has no recorded host. */
   readonly withHost?: boolean;
@@ -250,6 +252,7 @@ async function parkedHarness(options: ParkedOptions = {}): Promise<Harness> {
   const record = runRecord({
     round,
     attemptIds: ids,
+    ...(options.fixRoundLimit === undefined ? {} : { fixRoundLimit: options.fixRoundLimit }),
     parkCount: parked ? 1 : 0,
     parked: parked ? { ...PARKED_FIX, reason: options.reason ?? 'fix-no-progress' } : null,
   });
@@ -445,6 +448,16 @@ describe('park escalation from a fix-no-progress park', () => {
     expect((await harness.runRepo.get(RUN_ID))?.parked?.reason).toBe('fix-no-progress');
     expect(await escalationResults(harness)).toEqual([]);
     expect(await parkIntents(harness)).toEqual([]);
+  });
+
+  it('stays parked at the lower fix-round limit of the run, with or without an escalation seat', async () => {
+    for (const extra of [{}, { escalationSeat: 'fx-1' }]) {
+      const harness = await parkedHarness({ round: 1, fixRoundLimit: 1 });
+      const wired = withInspect(harness, () => dirtyInspection());
+      expect(await advance({ ...wired.deps, ...extra })).toEqual({ outcome: 'waiting', reason: 'parked' });
+      expect(wired.calls).toEqual([]);
+      expect(await parkIntents(harness)).toEqual([]);
+    }
   });
 
   it('stays parked when the advance is halted', async () => {

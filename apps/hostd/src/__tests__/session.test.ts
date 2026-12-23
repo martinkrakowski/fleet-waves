@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -6,7 +7,7 @@ import { encodeFrame, MAX_FRAME_BYTES, type JsonObject } from '@fleet/hostd-prot
 import { describe, expect, it, vi } from 'vitest';
 import { main, parseArgs } from '../bin.js';
 import { createAuditLog, createFileAuditSink, type AuditSink } from '../audit-log.js';
-import { loadConfig, type ConfigLoadResult } from '../config.js';
+import { loadConfig, MAX_CONFIG_FILE_BYTES, type ConfigLoadResult } from '../config.js';
 import { createHostProbeHandler } from '../handlers/host-probe.js';
 import { runSession, type VerbHandler, type VerbHandlerOutcome } from '../session.js';
 
@@ -426,6 +427,59 @@ describe('hostd stdio session', () => {
     const configPath = path.join(dir, 'dangling.json');
     await writeFile(configPath, JSON.stringify({ worktreeRoots: ['/srv/wt'], auditLogPath: 'logs/audit.jsonl' }));
     expect(await loadConfig(configPath, stateDir)).toEqual({ ok: false, reason: 'malformed' });
+  });
+
+  it('config accepts every key it documents, the rendered repositories included, and refuses any other top-level key', async () => {
+    await mkdir(TMP_ROOT, { recursive: true });
+    const dir = await mkdtemp(path.join(TMP_ROOT, 'hostd-config-keys-'));
+    const stateDir = path.join(dir, 'state');
+    const configPath = path.join(dir, 'config.json');
+    const load = async (text: string): Promise<ConfigLoadResult> => {
+      await writeFile(configPath, text);
+      return loadConfig(configPath, stateDir);
+    };
+    const complete = {
+      worktreeRoots: ['/srv/wt'],
+      auditLogPath: 'audit.jsonl',
+      gateStateDir: path.join(dir, 'gate-jobs'),
+      gateCommands: { 'owner/repo': { test: ['/usr/bin/true'] } },
+      repositories: ['owner/repo'],
+    };
+    expect((await load(JSON.stringify(complete))).ok).toBe(true);
+    // What `fleet-v2 hostd render-config` prints, unchanged.
+    expect((await load(`${JSON.stringify({ worktreeRoots: ['/srv/wt'], repositories: [] }, null, 2)}\n`)).ok).toBe(true);
+    const malformed = { ok: false, reason: 'malformed' };
+    expect(await load(JSON.stringify({ ...complete, gateCommand: {} }))).toEqual(malformed);
+    expect(await load('{"worktreeRoots":["/srv/wt"],"__proto__":{}}')).toEqual(malformed);
+    expect(await load('{"worktreeRoots":["/srv/wt"],"constructor":{}}')).toEqual(malformed);
+    expect(await load(JSON.stringify({ ...complete, repositories: 'owner/repo' }))).toEqual(malformed);
+    expect(await load(JSON.stringify({ ...complete, repositories: [1] }))).toEqual(malformed);
+  });
+
+  it('config reads a file of exactly the size limit and refuses one byte more', async () => {
+    await mkdir(TMP_ROOT, { recursive: true });
+    const dir = await mkdtemp(path.join(TMP_ROOT, 'hostd-config-size-'));
+    const stateDir = path.join(dir, 'state');
+    const configPath = path.join(dir, 'config.json');
+    const text = JSON.stringify({ worktreeRoots: ['/srv/wt'] });
+    await writeFile(configPath, text.padEnd(MAX_CONFIG_FILE_BYTES, ' '));
+    expect((await loadConfig(configPath, stateDir)).ok).toBe(true);
+    await writeFile(configPath, text.padEnd(MAX_CONFIG_FILE_BYTES + 1, ' '));
+    expect(await loadConfig(configPath, stateDir)).toEqual({ ok: false, reason: 'malformed' });
+  });
+
+  it('config refuses anything but a regular file without waiting for it, and follows a link to one', async () => {
+    await mkdir(TMP_ROOT, { recursive: true });
+    const dir = await mkdtemp(path.join(TMP_ROOT, 'hostd-config-type-'));
+    const stateDir = path.join(dir, 'state');
+    const fifo = path.join(dir, 'fifo');
+    execFileSync('mkfifo', [fifo]);
+    expect(await loadConfig(fifo, stateDir)).toEqual({ ok: false, reason: 'unreadable' });
+    expect(await loadConfig(dir, stateDir)).toEqual({ ok: false, reason: 'unreadable' });
+    expect(await loadConfig('/dev/zero', stateDir)).toEqual({ ok: false, reason: 'unreadable' });
+    await writeFile(path.join(dir, 'real.json'), JSON.stringify({ worktreeRoots: ['/srv/wt'] }));
+    await symlink(path.join(dir, 'real.json'), path.join(dir, 'config.json'));
+    expect((await loadConfig(path.join(dir, 'config.json'), stateDir)).ok).toBe(true);
   });
 
   it('an audit log write failure fails closed and refuses the request with internal', async () => {
