@@ -55,6 +55,14 @@ export interface StopAttemptDependencies {
   readonly spendLedger?: Partial<Pick<SpendLedgerPort, 'append'>>;
   /** The trusted Proxy detector; without it the spend ledger row is skipped. */
   readonly isProxy?: IsProxy;
+  /**
+   * Optional. Cancels the start still queued for a `dispatching` attempt that
+   * has a dispatch revision, before its worktree is aborted. Best effort: a
+   * failure never changes the stop. A cancel covers only a start the server
+   * already holds: one submitted after it can still begin, until its queue age
+   * limit (60 s) or until the dispatching process gives up and cancels it.
+   */
+  readonly cancelPendingStart?: (attempt: AttemptRecord) => Promise<void>;
 }
 
 type JournalEntryDraft = Omit<ActionJournalEntryRecord, 'id'>;
@@ -161,6 +169,22 @@ function isSessionLessRefused(record: AttemptRecord): boolean {
   return !record.sessionId && !SESSION_LESS_ABORTABLE_STATES.includes(record.state);
 }
 
+/** The one best-effort cancel of a dispatching attempt's pending start. Never throws. */
+async function cancelPendingStartOf(
+  cancel: StopAttemptDependencies['cancelPendingStart'],
+  attempt: AttemptRecord,
+): Promise<void> {
+  const revision = attempt.dispatchRevision;
+  if (attempt.state !== 'dispatching' || !Number.isSafeInteger(revision) || Number(revision) < 0) {
+    return;
+  }
+  try {
+    await cancel?.(attempt);
+  } catch {
+    // The stop goes on: the queue age limit still ends a start that was not cancelled.
+  }
+}
+
 export class StopAttemptUseCase implements StopAttemptPort {
   constructor(private readonly deps?: StopAttemptDependencies) {}
 
@@ -238,6 +262,7 @@ export class StopAttemptUseCase implements StopAttemptPort {
         sessionId: null,
         detail: 'Stop intent recorded before worktree abort',
       });
+      await cancelPendingStartOf(deps.cancelPendingStart, attempt);
 
       const abortResult = await runner.abortWorktreeRun({
         attemptId: attempt.id,

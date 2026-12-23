@@ -68,6 +68,11 @@ function seatOf(request: StartRunnerSessionRequest): PullStartJob['seat'] | unde
   return { model, ...(agent === undefined ? {} : { agent }), ...(variant === undefined ? {} : { variant }) };
 }
 
+/** The job id of one dispatch's pull start; a cancel of that start names the same job. */
+export function pullStartJobId(attemptId: string, dispatchRevision: number): string {
+  return `${attemptId}.p${dispatchRevision}`;
+}
+
 export class PullRunnerAdapter implements ExecutionRunnerPort {
   describeRunner?: ExecutionRunnerPort['describeRunner'];
   inspectWorktreeRun?: ExecutionRunnerPort['inspectWorktreeRun'];
@@ -128,7 +133,7 @@ export class PullRunnerAdapter implements ExecutionRunnerPort {
     if (repository === undefined) return notReady('pull-no-repository');
     const admission = await this.options.client.admitStart(this.options.runnerId);
     if (!admission.admitted) return notReady(`pull-${admission.reason}`);
-    const jobId = `${attemptId}.p${dispatchRevision}`;
+    const jobId = pullStartJobId(attemptId, dispatchRevision);
     return {
       ok: true,
       job: { jobId, leaseId: `${jobId}.l1`, epoch: 1, attemptId, repository, worktree: worktreePath, briefRef, baseCommit: request.baseCommit, timeoutSeconds: request.timeLimitSeconds, seat },
