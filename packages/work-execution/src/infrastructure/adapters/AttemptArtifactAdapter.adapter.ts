@@ -343,20 +343,17 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     } catch (error) {
       return { outcome: 'refused', reason: error instanceof Error ? error.message : String(error) };
     }
-    let headCommit: string;
-    try {
-      headCommit = (await this.runGit(worktreePath, ['rev-parse', 'HEAD'], executor)).trim();
-    } catch (error) {
-      throw new Error(`Unable to read HEAD commit in ${worktreePath}: ${String(error)}`, {
-        cause: error,
-      });
+    const headCommit = await this.readHead(worktreePath, executor);
+    // `<base>..` with nothing after it means `<base>..HEAD` to git.
+    if (headCommit === '') {
+      return { outcome: 'refused', reason: 'The worktree has no head commit' };
     }
 
     let commitsSinceBase: string[];
     try {
       const stdout = await this.runGit(worktreePath, [
         'rev-list',
-        `${request.baseCommit}..HEAD`,
+        `${request.baseCommit}..${headCommit}`,
       ], executor);
       commitsSinceBase = stdout.split('\n').filter((line) => line.trim() !== '');
     } catch (error) {
@@ -389,10 +386,26 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
       if (exists) collectedArtifactPaths.push(artifactPath);
     }
 
+    // The commit list and the probes belong to the head read first only if it did not move.
+    if ((await this.readHead(worktreePath, executor)) !== headCommit) {
+      return { outcome: 'refused', reason: 'The worktree head changed during the collection' };
+    }
+
     return {
       outcome: 'collected',
       artifacts: { headCommit, commitsSinceBase, collectedArtifactPaths, notes },
     };
+  }
+
+  /** The worktree's current head commit, trimmed; a failed read throws. */
+  private async readHead(worktreePath: string, executor: CommandExecutorPort): Promise<string> {
+    try {
+      return (await this.runGit(worktreePath, ['rev-parse', 'HEAD'], executor)).trim();
+    } catch (error) {
+      throw new Error(`Unable to read HEAD commit in ${worktreePath}: ${String(error)}`, {
+        cause: error,
+      });
+    }
   }
 
   /** Read-only git in the worktree, through the executor, within its budget. */

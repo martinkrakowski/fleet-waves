@@ -16,12 +16,15 @@ import { createTuiDataSource } from './data.js';
 import {
   capturesKeys,
   initialInputState,
+  printable,
   reduceInput,
   renderInputLines,
   type TuiInputEffect,
+  type TuiInputScreen,
   type TuiInputState,
   type TuiKey,
 } from './input.js';
+import { createRetrySchedule, formatLastKnownAge } from './offline.js';
 import { nextScreenId, type TuiAction, type TuiScreen } from './shell.js';
 
 export const TUI_HELP = `Usage: fleet-v2 tui [--thread-id <id>]
@@ -30,6 +33,8 @@ Open the shared fleet-v2 terminal shell. The Runs screen is read in-process
 from the local state stores. The Questions and Permissions screens read and
 submit over /v1 HTTP when FLEET_API_URL is configured, with an explicit
 confirmation before every write; one-way questions stay read-only.
+A screen whose read fails keeps its last known rows, dimmed, with their age and
+no actions, and is read again after a delay.
 
   n   next screen
   p   previous screen
@@ -77,10 +82,52 @@ export interface TuiCommandOptions {
   readonly fetchImpl?: typeof fetch;
   /** Request timeout in ms; default 5000. */
   readonly timeoutMs?: number;
+  /** Timers for the offline retry; default setTimeout and clearTimeout. */
+  readonly retryTimers?: {
+    readonly setTimer: (run: () => void, delayMs: number) => unknown;
+    readonly clearTimer: (timer: unknown) => void;
+  };
 }
 
 const NOT_CONFIGURED_ROWS = ['API not configured (set FLEET_API_URL)'] as const;
 const EXCHANGE_SCOPES = ['read', 'message', 'verdict'] as const;
+
+const DEFAULT_RETRY_TIMERS: NonNullable<TuiCommandOptions['retryTimers']> = {
+  setTimer: (run, delayMs) => setTimeout(run, delayMs),
+  clearTimer: (timer) => {
+    clearTimeout(timer as ReturnType<typeof setTimeout>);
+  },
+};
+
+/** What one read of a screen gave. A `notice` is not a read and not a failure. */
+type ScreenRead =
+  | { readonly kind: 'notice'; readonly rows: readonly string[] }
+  | { readonly kind: 'rows'; readonly rows: readonly string[] }
+  | {
+      readonly kind: 'list';
+      readonly screen: TuiInputScreen;
+      readonly items: Parameters<typeof initialInputState>[1];
+      readonly truncated: boolean;
+    }
+  | { readonly kind: 'failed'; readonly reason: string; readonly line: string };
+
+/** The last good read of one screen. */
+interface LastKnown {
+  readonly lines: readonly string[];
+  readonly readAtIso: string;
+}
+
+/** The list as a good read gave it, with the cursor marker blanked. */
+function keptListLines(screen: TuiInputScreen, items: Parameters<typeof initialInputState>[1]): readonly string[] {
+  return renderInputLines(initialInputState(screen, items)).map((line) =>
+    line.startsWith('> ') ? `  ${line.slice(2)}` : line,
+  );
+}
+
+function offlineLine(kept: LastKnown, reason: string, nowIso: string): string {
+  const age = formatLastKnownAge(kept.readAtIso, Date.parse(nowIso)) ?? 'at an unknown time';
+  return `offline, last known ${age}: ${reason} (actions disabled)`;
+}
 
 type ParsedArgs =
   | { readonly ok: true; readonly threadId: string | null }
@@ -153,6 +200,14 @@ export async function tuiCommand(
   let readAtIso = nowIso();
   let inputState: TuiInputState | null = null;
   let busy = false;
+  let stale = false;
+  let closed = false;
+  // Every read, screen change and quit takes a number; only the latest read is applied.
+  let latestRead = 0;
+  let writeStatus: string | null = null;
+  const lastKnown = new Map<string, LastKnown>();
+  const timers = options?.retryTimers ?? DEFAULT_RETRY_TIMERS;
+  const retries = createRetrySchedule(timers.setTimer, timers.clearTimer);
   let rendered: TuiRendered | null = null;
   let exchangeTried = false;
 
@@ -175,50 +230,102 @@ export async function tuiCommand(
     });
   }
 
-  async function loadScreen(status: string | null = null): Promise<void> {
-    readAtIso = nowIso();
-    inputState = null;
-    if (currentId === 'runs') {
-      rows = await dataSource.listRuns(readAtIso);
-      return;
+  async function readScreen(screenId: string, readIso: string): Promise<ScreenRead> {
+    if (screenId === 'runs') {
+      const runs = await dataSource.listRuns(readIso);
+      // The runs listing words its own failure, so that line is also the reason.
+      return runs.ok ? { kind: 'rows', rows: runs.rows } : { kind: 'failed', reason: runs.rows.join(' '), line: runs.rows.join(' ') };
     }
     if (apiUrl === null) {
-      rows = NOT_CONFIGURED_ROWS;
-      return;
+      return { kind: 'notice', rows: NOT_CONFIGURED_ROWS };
     }
     const api = await client();
-    if (currentId === 'questions') {
+    if (screenId === 'questions') {
       const result = await api.listOpenQuestions();
-      if (!result.ok) {
-        rows = [`questions not read: ${result.reason}`];
-        return;
-      }
-      inputState = initialInputState(
-        'questions',
-        { questions: result.questions },
-        status ?? (result.truncated ? 'list truncated' : null),
-      );
-      return;
+      return result.ok
+        ? { kind: 'list', screen: 'questions', items: { questions: result.questions }, truncated: result.truncated }
+        : { kind: 'failed', reason: result.reason, line: `questions not read: ${result.reason}` };
     }
     if (threadId === null) {
-      rows = ['thread id not set (pass --thread-id <id>)'];
-      return;
+      return { kind: 'notice', rows: ['thread id not set (pass --thread-id <id>)'] };
     }
     const result = await api.listPendingPermissions(threadId);
-    if (!result.ok) {
-      rows = [`permissions not read: ${result.reason}`];
+    return result.ok
+      ? { kind: 'list', screen: 'permissions', items: { permissions: result.requests }, truncated: result.truncated }
+      : { kind: 'failed', reason: result.reason, line: `permissions not read: ${result.reason}` };
+  }
+
+  function showFailure(screenId: string, reason: string, line: string, status: string | null): void {
+    const kept = lastKnown.get(screenId);
+    const shown = kept === undefined ? [line] : [offlineLine(kept, reason, nowIso()), ...kept.lines];
+    rows = status === null ? shown : [printable(status), ...shown];
+    stale = kept !== undefined;
+    retries.failed(retry);
+  }
+
+  function applyRead(screenId: string, read: ScreenRead, readIso: string, status: string | null): void {
+    readAtIso = readIso;
+    stale = false;
+    if (read.kind === 'failed') {
+      showFailure(screenId, read.reason, read.line, status);
       return;
     }
-    inputState = initialInputState(
-      'permissions',
-      { permissions: result.requests },
-      status ?? (result.truncated ? 'list truncated' : null),
-    );
+    retries.cancel();
+    retries.opened();
+    if (read.kind === 'list') {
+      inputState = initialInputState(read.screen, read.items, status ?? (read.truncated ? 'list truncated' : null));
+      lastKnown.set(screenId, { lines: keptListLines(read.screen, read.items), readAtIso: readIso });
+      return;
+    }
+    rows = read.rows;
+    if (read.kind === 'rows') {
+      lastKnown.set(screenId, { lines: read.rows, readAtIso: readIso });
+    }
+  }
+
+  /** Reads the current screen; false when the result was overtaken and dropped. */
+  async function loadScreen(): Promise<boolean> {
+    latestRead += 1;
+    const readNumber = latestRead;
+    const screenId = currentId;
+    const readIso = nowIso();
+    inputState = null;
+    const read = await readScreen(screenId, readIso);
+    if (closed || readNumber !== latestRead) {
+      return false;
+    }
+    const status = writeStatus;
+    writeStatus = null;
+    applyRead(screenId, read, readIso, status);
+    return true;
+  }
+
+  async function reloadAndDraw(): Promise<void> {
+    try {
+      if (await loadScreen()) {
+        draw();
+      }
+    } catch {
+      // A failed read shows the not-read rows; it never exits the shell.
+    }
+  }
+
+  function retry(): void {
+    // While a write runs, the read that ends it decides what comes next.
+    if (!closed && !busy) {
+      void reloadAndDraw();
+    }
+  }
+
+  function close(): void {
+    closed = true;
+    latestRead += 1;
+    retries.cancel();
   }
 
   function draw(): void {
     const screen = screens.find((entry) => entry.id === currentId);
-    if (screen === undefined || rendered === null) {
+    if (closed || screen === undefined || rendered === null) {
       return;
     }
     const state = inputState;
@@ -230,6 +337,7 @@ export async function tuiCommand(
         onAction: (action) => {
           void handleAction(action);
         },
+        ...(stale ? { stale } : {}),
         ...(state === null
           ? {}
           : {
@@ -272,13 +380,16 @@ export async function tuiCommand(
       draw();
       if (stepped.effect !== null) {
         busy = true;
+        let applied = false;
         try {
-          const status = await submit(stepped.effect);
-          await loadScreen(status);
+          writeStatus = await submit(stepped.effect);
+          applied = await loadScreen();
         } finally {
           busy = false;
         }
-        draw();
+        if (applied) {
+          draw();
+        }
       }
     } catch {
       // A failed write shows nothing as sent; it never exits the shell.
@@ -286,20 +397,18 @@ export async function tuiCommand(
   }
 
   async function handleAction(action: TuiAction): Promise<void> {
-    try {
-      if (action === 'quit') {
-        rendered?.unmount();
-        return;
-      }
-      if (action === 'next' || action === 'prev') {
-        currentId = nextScreenId(screens, currentId, action);
-      }
-      if (action !== 'none') {
-        await loadScreen();
-        draw();
-      }
-    } catch {
-      // A failed read shows the not-read rows; it never exits the shell.
+    if (action === 'quit') {
+      close();
+      rendered?.unmount();
+      return;
+    }
+    if (action === 'next' || action === 'prev') {
+      latestRead += 1;
+      retries.cancel();
+      currentId = nextScreenId(screens, currentId, action);
+    }
+    if (action !== 'none') {
+      await reloadAndDraw();
     }
   }
 
@@ -315,6 +424,10 @@ export async function tuiCommand(
     }),
   );
 
-  await rendered.waitUntilExit();
+  try {
+    await rendered.waitUntilExit();
+  } finally {
+    close();
+  }
   return 0;
 }

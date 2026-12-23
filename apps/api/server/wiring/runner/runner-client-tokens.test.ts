@@ -26,6 +26,7 @@ import routeSnapshot from "../__tests__/route-snapshot.json" with { type: "json"
 import { presentedToken } from "../presented-token.js";
 import { configureFleetApiRuntime, isFleetApiRuntimeConfigured } from "../runtime.js";
 import { setServiceCredential } from "../service-caller.js";
+import { configureSessionExchange, getInteractiveSession, mintSessionToken, registerInteractiveSession } from "../session-exchange.js";
 import { getActiveApiToken, setActiveApiToken } from "../token.js";
 import { configureRunnerJobRecords } from "./runner-job-binding.js";
 import { configureRunnerRegistry } from "./runner-jobs.js";
@@ -78,6 +79,7 @@ describe("runner client tokens", () => {
     file = put(bothLines());
     resetLeaseStore();
     resetRunnerAuthRateLimiter();
+    configureSessionExchange();
     configureFleetApiRuntime({});
     setActiveApiToken(bearer);
     configureRunnerRegistry({ resolveRunnerTarget: (repository) => (repository === REPOSITORY ? TARGET : null) });
@@ -103,6 +105,7 @@ describe("runner client tokens", () => {
     configureRunnerFromEnv({});
     configureRunnerJobRecords(null);
     configureRunnerRegistry(null);
+    configureSessionExchange();
     configureFleetApiRuntime(null);
     setActiveApiToken(null);
     setServiceCredential(null);
@@ -166,6 +169,58 @@ describe("runner client tokens", () => {
     expect(await statusOf(read, "GET", "/v1/runners")).toBe(200);
     expect(await statusOf(read, "GET", "/v1/questions")).toBe(403);
     expect(await statusOf(read, "POST", "/v1/runner-jobs")).toBe(403);
+  });
+
+  /** A web session's token holding the operate scope. */
+  const sessionOperate = (): string => {
+    const registered = registerInteractiveSession({ actor: "operator", scopes: ["operate"] });
+    const session = registered === null ? null : getInteractiveSession(registered.sessionId);
+    const minted = session === null ? null : mintSessionToken(session, ["operate"]);
+    if (minted === null) throw new Error("no session token");
+    return minted.token;
+  };
+  /** A submit body the route admits, with its attempt on record, so that only the credential can refuse it. */
+  const admissible = () => {
+    const attempt = {
+      id: "attempt-1", worktreePath: "/worktrees/a", baseCommit: "a".repeat(40), state: "running", dispatchRevision: 1, sessionId: "session-1",
+      briefPackagePath: "/worktrees/a/.lane/brief.md", dispatchedTimeLimitSeconds: 600, runner: { hostName: "host-1", agent: "lane", model: "provider/model-1", variant: null },
+    } as unknown as AttemptRecord;
+    configureRunnerJobRecords({ find: async () => ({ attempt, repository: REPOSITORY }) });
+    return {
+      attemptId: "attempt-1", jobId: "attempt-1.s1", leaseId: "attempt-1.s1.l1", epoch: 1, baseCommit: "a".repeat(40), repository: REPOSITORY,
+      worktree: "/worktrees/a", briefRef: ".lane/brief.md", seat: { agent: "lane", model: "provider/model-1" }, timeoutSeconds: 600,
+    };
+  };
+
+  it("refuses a submit from a session token with the operate scope", async () => {
+    const store = resetLeaseStore();
+    const body = admissible();
+    const session = sessionOperate();
+    expect(await statusWith(session, "/v1/runner-jobs", body)).toBe(403);
+    // Refused before the body is read: a body the route cannot use is a 403 too, not a 400.
+    expect(await statusWith(session, "/v1/runner-jobs", { other: 1 })).toBe(403);
+    expect(store.take(TARGET)).toBeNull();
+    expect(await statusWith(operate, "/v1/runner-jobs", body)).toBe(202);
+  });
+
+  it("refuses a cancel from a session token and leaves the job queued", async () => {
+    const store = resetLeaseStore();
+    expect(await statusWith(operate, "/v1/runner-jobs", admissible())).toBe(202);
+    const session = sessionOperate();
+    expect(await statusWith(session, "/v1/runner-jobs/attempt-1.s1/cancel", {})).toBe(403);
+    // Refused before the job id is looked up: an unknown job is a 403 too, not a 404.
+    expect(await statusWith(session, "/v1/runner-jobs/x/cancel", {})).toBe(403);
+    expect(store.take(TARGET, ["lane.dispatch"])).toMatchObject([{ type: "lease.grant", jobId: "attempt-1.s1" }, { type: "job" }]);
+  });
+
+  it("refuses both writes for a read client token", async () => {
+    const store = resetLeaseStore();
+    const body = admissible();
+    expect(await statusWith(read, "/v1/runner-jobs", body)).toBe(403);
+    expect(store.take(TARGET)).toBeNull();
+    expect(await statusWith(operate, "/v1/runner-jobs", body)).toBe(202);
+    expect(await statusWith(read, "/v1/runner-jobs/attempt-1.s1/cancel", {})).toBe(403);
+    expect(store.take(TARGET, ["lane.dispatch"])).toMatchObject([{ type: "lease.grant", jobId: "attempt-1.s1" }, { type: "job" }]);
   });
 
   it("two tokens per name are valid during a rotation, and a removed line is refused without a restart", async () => {

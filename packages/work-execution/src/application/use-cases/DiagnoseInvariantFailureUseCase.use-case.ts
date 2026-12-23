@@ -29,6 +29,7 @@ import {
   computeEvidenceDigest,
   DEFAULT_DOCTOR_DEBOUNCE_MINUTES,
   DEFAULT_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
+  INSPECT_HOST_CHECKLIST,
   isBlindDrivenEvidence,
   MAX_DOCTOR_DEBOUNCE_MINUTES,
   MAX_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
@@ -254,12 +255,14 @@ function attentionSummary(
   escalated: boolean,
   text: string,
   nextCheck: DoctorNextCheck,
+  includeChecklist: boolean,
 ): string {
   const head = escalated
     ? `Lane Doctor escalation for ${invariantId}: suggested action none`
     : `Lane Doctor suggestion for ${invariantId}: ${action}`;
   const next = escalated || nextCheck === 'none' ? '' : ` Next check: ${nextCheck}.`;
-  return `${head}.${next} ${text}`.slice(0, 600);
+  const checklist = includeChecklist && !escalated && action === 'DA-inspect-host' ? ` ${INSPECT_HOST_CHECKLIST}` : '';
+  return `${head}.${next}${checklist} ${text}`.slice(0, 600);
 }
 
 function advisoryKey(projectId: string, invariantId: InvariantId): string {
@@ -746,7 +749,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     const text = `Reason ${reasonCode}.`;
     return {
       invariantId,
-      summary: attentionSummary(invariantId, 'none', true, text, 'none'),
+      summary: attentionSummary(invariantId, 'none', true, text, 'none', false),
       closingRow: {
         invariantId,
         evidenceDigest,
@@ -938,7 +941,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     const text = diagnosis === null ? `Reason ${reasonCode}.` : diagnosis.summary;
     const report: OwedReport = {
       invariantId: result.id,
-      summary: attentionSummary(result.id, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck),
+      summary: attentionSummary(result.id, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck, false),
       closingRow: {
         invariantId: bundle.invariantId,
         evidenceDigest: bundle.evidenceDigest,
@@ -1384,7 +1387,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       workOrderId: null,
       summary:
         repeatSummary ??
-        attentionSummary(bundle.invariantId, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck),
+        attentionSummary(bundle.invariantId, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck, true),
     };
     const raised = await this.call(validated.deadlineIso, () => this.deps.attention.recordAttention(body));
     if (raised.kind === 'invalid-clock') {

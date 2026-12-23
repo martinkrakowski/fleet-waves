@@ -130,6 +130,19 @@ describe("answers route attribution", () => {
     expect("sessionId" in arg).toBe(false);
   });
 
+  it("never passes an actor from the body", async () => {
+    execute.mockResolvedValue({ outcome: "answered" });
+
+    const res = await postAnswer({ ...answerBody(), actor: "agent:spoofed" });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as EnvelopeBody;
+    expect(body.code).toBe("OK");
+    expect(execute).toHaveBeenCalledTimes(1);
+    const arg = execute.mock.calls[0][0] as Record<string, unknown>;
+    expect("actor" in arg).toBe(false);
+  });
+
   it("returns 400 BAD_REQUEST when the request body is not a JSON object", async () => {
     const res = await postAnswer([1, 2, 3]);
 
