@@ -76,6 +76,16 @@ describe('agy-run usage records', () => {
     expect(read.record.usage?.source).toBe('agy-run');
     expect(read.record.usage?.tokensTotal).toBe(120);
 
+    for (const measurement of [
+      { tokensTotal: null, wallSeconds: null },
+      { tokensTotal: 120, wallSeconds: null },
+      { tokensTotal: null, wallSeconds: 3.5 },
+    ]) {
+      const withNull = readAttemptRecord(makeAttempt({ agyRunUsage: measurement }));
+      expect(withNull.ok).toBe(true);
+      if (withNull.ok) expect(withNull.record.agyRunUsage).toStrictEqual(measurement);
+    }
+
     const invalidTotal = readAttemptRecord(
       makeAttempt({ usage: agyUsage({ tokensTotal: -1 }) }),
     );
