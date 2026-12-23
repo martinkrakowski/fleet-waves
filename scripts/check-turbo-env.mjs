@@ -49,6 +49,8 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // API process switch that lets a named service caller answer a question, read once at start; no build or test output depends on it.
+  "FLEET_API_SERVICE_ANSWERS",
   // Operator-host settings of the conductor worktree gc's grace-period reap (grace hours, bundle directory), read once when the
   // conductor is composed (apps/cli/src/composition/conductor.ts); no build or test output depends on them.
   "FLEET_GC_GRACE_HOURS",

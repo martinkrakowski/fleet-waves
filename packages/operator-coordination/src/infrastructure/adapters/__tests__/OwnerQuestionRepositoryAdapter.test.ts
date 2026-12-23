@@ -92,6 +92,33 @@ describe('OwnerQuestionRepositoryAdapter', () => {
     expect(await fs.readFile(path.join(tempDir, 'owner-questions.json'), 'utf8')).toContain('q-1');
   });
 
+  it("keeps the user actor through save and a new adapter's read", async () => {
+    const actor = `user:acc_${'0123456789abcdef'.repeat(2)}`;
+    const adapter = new OwnerQuestionRepositoryAdapter({ stateDir: tempDir });
+    await adapter.save(
+      questionRecord({
+        doorKind: 'two-way',
+        linkedRequestId: null,
+        state: 'answered',
+        answer: {
+          shape: 'accept',
+          optionId: 'a',
+          text: null,
+          reason: null,
+          questionRevision: 1,
+          answeredVia: 'web',
+          answeredAt: '2026-10-16T11:00:00.000Z',
+          sessionId: null,
+          actor,
+        },
+      }),
+      0,
+    );
+
+    const other = new OwnerQuestionRepositoryAdapter({ stateDir: tempDir });
+    expect((await other.get('q-1'))?.answer?.actor).toBe(actor);
+  });
+
   it('refuses a save whose expected revision does not match the stored revision', async () => {
     const adapter = new OwnerQuestionRepositoryAdapter({ stateDir: tempDir });
     await adapter.save(questionRecord(), 0);
