@@ -10,6 +10,8 @@
  *   installation with exactly one opencode lane-runner host serves every
  *   project on it (there is no other server to choose, so a single-host
  *   installation such as `init`'s own output keeps working).
+ * - An `agy` host serves a project, the platform project included, only when
+ *   the project profile has a clone entry for that host.
  * - An unreadable project (no scope) is served by no host: fail closed.
  */
 
@@ -38,11 +40,38 @@ export function hostServesProject(
   if (scope === null || scope === undefined) {
     return false;
   }
+  if (host.kind === 'agy' && !scope.cloneHosts.includes(host.name)) {
+    return false;
+  }
   if (host.projects === undefined) {
     // The single-host exception is for the one opencode host only; an agy host never gets it.
     return scope.platform || (soleOpencodeHost && host.kind === 'opencode');
   }
   return host.projects.includes(scope.projectId) && scope.cloneHosts.includes(host.name);
+}
+
+/** A root of 512 characters, the separator and the 32 digest characters. */
+const MAX_CONTAINER_PATH_LENGTH = 545;
+const DIGEST_NAME = /^[0-9a-f]{32}$/;
+
+/** Absolute, with no trailing slash and no empty, `.` or `..` segment. */
+function isNormalisedRoot(root: string): boolean {
+  return (
+    root.startsWith('/') &&
+    root
+      .slice(1)
+      .split('/')
+      .every((segment) => segment !== '' && segment !== '.' && segment !== '..')
+  );
+}
+
+/** Whether `worktreePath` is one digest-named directory directly under `root`. */
+export function containerPathMatches(root: string, worktreePath: string): boolean {
+  if (worktreePath.length > MAX_CONTAINER_PATH_LENGTH || !isNormalisedRoot(root)) {
+    return false;
+  }
+  const prefix = `${root}/`;
+  return worktreePath.startsWith(prefix) && DIGEST_NAME.test(worktreePath.slice(prefix.length));
 }
 
 /** The refusal text for a project no host serves; names the project and the field to declare. */
