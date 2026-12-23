@@ -100,6 +100,34 @@ describe('ForgeReadAdapter review facts and diff', () => {
     });
   });
 
+  it('leaves out a cross-repository pull request that carries a reserved key', async () => {
+    const listed = JSON.stringify(reviewFact());
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const fork = `{"isCrossRepository":true,"${key}":{}}`;
+      const adapter = makeAdapter({ runGh: async () => ok(`[${fork},${listed}]`) });
+      const result = await adapter.listOpenPullRequestReviewFacts({});
+      expect({ key, result }).toEqual({ key, result: { outcome: 'listed', pullRequests: [LISTED_FACT] } });
+    }
+  });
+
+  it('refuses the whole list for a reserved key unless isCrossRepository itself is true', async () => {
+    const fields = JSON.stringify(reviewFact({ isCrossRepository: undefined })).slice(1, -1);
+    const nodes: [string, string][] = [
+      ['false', `{${fields},"isCrossRepository":false,"constructor":{}}`],
+      ['missing', `{${fields},"constructor":{}}`],
+      ['the text true', `{${fields},"isCrossRepository":"true","constructor":{}}`],
+      ['true only under __proto__', `{${fields},"__proto__":{"isCrossRepository":true}}`],
+    ];
+    for (const [label, node] of nodes) {
+      const adapter = makeAdapter({ runGh: async () => ok(`[{"isCrossRepository":true},${node}]`) });
+      const result = await adapter.listOpenPullRequestReviewFacts({});
+      expect({ label, result }).toEqual({
+        label,
+        result: { outcome: 'unavailable', reason: 'unreadable-review-facts' },
+      });
+    }
+  });
+
   it('answers unavailable instead of a shorter list', async () => {
     const malformed = makeAdapter({
       runGh: async () => ok(JSON.stringify([reviewFact(), reviewFact({ number: 43, headRefOid: 'short' })])),

@@ -508,14 +508,24 @@ function parseReviewFactChecks(value: unknown): ReviewFactsPart<readonly PullReq
   return { kind: 'ok', value: checks };
 }
 
-/** Parse one pull-request record; a fork is intentionally outside this read. */
+/** True only when the node's own `isCrossRepository` is exactly `true`; no other field is read. */
+function isCrossRepositoryNode(value: unknown): boolean {
+  const node = objectAt(value);
+  return node !== null && ownField(node, 'isCrossRepository') === true;
+}
+
+/**
+ * Parse one pull-request record. A fork is intentionally outside this read, so
+ * it is left out before anything else in it is judged; every other node must
+ * say `isCrossRepository: false` and pass the whole validation.
+ */
 function parseReviewFact(value: unknown): ParsedReviewFact {
-  const record = plainRecordWithoutReservedKeys(value);
-  if (record === null || typeof record.isCrossRepository !== 'boolean') {
-    return { kind: 'fail', reason: 'unreadable-review-facts' };
-  }
-  if (record.isCrossRepository) {
+  if (isCrossRepositoryNode(value)) {
     return { kind: 'cross-repository' };
+  }
+  const record = plainRecordWithoutReservedKeys(value);
+  if (record === null || record.isCrossRepository !== false) {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
   }
   const number = parseSafeInteger(record.number);
   const headSha = parseHex40(record.headRefOid);
@@ -551,12 +561,13 @@ function parseReviewFact(value: unknown): ParsedReviewFact {
 
 /**
  * Parse the complete `gh pr list --json` answer, the forge's own nodes and
- * not a projection of them. A node that carries a reserved key (`__proto__`,
- * `constructor`, `prototype`) is unreadable, so the whole answer is
- * unavailable: the reserved key is never dropped before it is judged. Every
- * same-repository record must be readable and unique. A cross-repository
- * record is deliberately omitted; a malformed record or a list at the forge's
- * page size makes the whole answer unavailable, never a shorter list.
+ * not a projection of them. A cross-repository record is deliberately omitted
+ * and only its `isCrossRepository` is read. Any other node that carries a
+ * reserved key (`__proto__`, `constructor`, `prototype`) is unreadable, so the
+ * whole answer is unavailable: the reserved key is never dropped before it is
+ * judged. Every same-repository record must be readable and unique; a
+ * malformed one or a list at the forge's page size makes the whole answer
+ * unavailable, never a shorter list.
  */
 export function parseOpenPullRequestReviewFacts(stdout: string): ListOpenPullRequestReviewFactsResult {
   let parsed: unknown;
