@@ -123,10 +123,6 @@ export function classifyPark(input: ParkClassInput): LaneRunParkClass {
     if (!FINDING_PARKS.includes(input.reason)) {
       return 'other';
     }
-    const triageClass = parkClassFromTriage(input);
-    if (triageClass !== undefined) {
-      return triageClass;
-    }
     if (isGateOutsideOwned(input)) {
       return 'gate-outside-owned';
     }
