@@ -49,6 +49,7 @@ export * from "./DeclarationRepositoryPort.out-port.js";
 export * from "./DoctorDiagnosisPort.out-port.js";
 export * from "./DoctorNotifierPort.out-port.js";
 export * from "./DrainFactsPort.out-port.js";
+export * from "./DrainMarkerPort.out-port.js";
 export * from "./ExecutionJournalPort.out-port.js";
 export * from "./ExecutionObservationPort.out-port.js";
 export * from "./ExecutionRunnerPort.out-port.js";
