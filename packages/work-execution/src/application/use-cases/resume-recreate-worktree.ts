@@ -32,6 +32,7 @@ import {
   latestWorktreeReleasedFactOf,
   snapshotWorktreeJournal,
   unfinishedWorktreeRecreateOf,
+  unfinishedWorktreeReleaseOf,
   worktreeRecreateStateOfItems,
 } from '../../domain/park-release.js';
 import type { WorktreeRecreateRefusalReason, WorktreeReleasedFact } from '../../domain/park-release.js';
@@ -154,6 +155,12 @@ async function recreate(
   const journal = await readRunJournal(deps, run, limit);
   if (!Array.isArray(journal)) {
     return journal as Refused;
+  }
+  // A release cut short may have left the worktree without its edits: the next clean-up sweep puts them back, or
+  // records the removal it finds done, and only then may anything run on the worktree.
+  const begun = unfinishedWorktreeReleaseOf(journal, run.runId);
+  if (begun !== null) {
+    return refuse(begun === 'refused' ? 'record-malformed' : 'release-unfinished');
   }
   const latest = latestWorktreeReleasedFactOf(journal, run.runId);
   if (latest.kind === 'none') {

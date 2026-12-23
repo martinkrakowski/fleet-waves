@@ -78,6 +78,7 @@ import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
 import type { ForgeAncestryPort } from '../ports/out/ForgeAncestryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { EnqueueMergePort } from '../ports/in/EnqueueMergePort.in-port.js';
+import type { LanePlanRepositoryPort } from '../ports/out/LanePlanRepositoryPort.out-port.js';
 import type { MergeQueueRepositoryPort } from '../ports/out/MergeQueueRepositoryPort.out-port.js';
 import type { LaneRunParkNoticePort } from '../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { GateReceiptPort } from '../ports/out/GateReceiptPort.out-port.js';
@@ -88,6 +89,7 @@ import type { PremergeMode } from '../../domain/lane-run-transitions.js';
 import { checkLeaseHeld } from '../../domain/lane-run-lease.js';
 import type { LeaseRefusal } from '../../domain/lane-run-lease.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import type { MergeTrainPartnerOptions } from './advance-lane-run/merge-train-partner.js';
 import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
@@ -237,6 +239,8 @@ export interface AdvanceLaneRunDependencies {
    * choice, so a later change of this value never moves a started run. Absent or `false`: today's order.
    */
   readonly slowSuitesInCi?: boolean;
+  /** Open a lane pull request as a merge train candidate when a partner is in sight; absent → never. */
+  readonly mergeTrainPartner?: MergeTrainPartnerOptions;
   /** The conductor's review request (K5); absent → `not-wired`. */
   readonly reviewRequest?: ReviewRequestPort;
   /** Open the evidence assessment before a review (K5); absent → `not-wired`. */
@@ -279,6 +283,8 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly mergeQueue?: Pick<MergeQueueRepositoryPort, 'listMergeEntries'> &
     Partial<Pick<MergeQueueRepositoryPort, 'dropMergeEntry'>>;
+  /** Where an `open-pr` settled by a forge read records the pull request's lane; absent → no link. */
+  readonly lanePlanRepo?: LanePlanRepositoryPort;
   /** KS7b: the forge repository the queue keys its entries by; absent → `not-wired merge-enqueue`. */
   readonly forgeRepository?: { readonly owner: string; readonly repo: string };
   /** Raise one attention item / keyed owner question per park (K6-3/7); absent → parks raise nothing. */

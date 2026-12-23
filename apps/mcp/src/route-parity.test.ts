@@ -32,6 +32,16 @@ const ROUTE_SCOPES_PATH = path.resolve(
   "../../../apps/api/server/wiring/route-scopes.ts",
 );
 
+const ROUTE_SCOPES_SOURCE = readFileSync(ROUTE_SCOPES_PATH, "utf8");
+
+/** The scope of every rule line in the source text, found without the parser under test. */
+function ruleLineScopes(source: string): string[] {
+  return Array.from(
+    source.matchAll(/^\s*\["[A-Z]+", "\/v1\/[^"]*", "([a-z]+)"\],?$/gm),
+    (match) => match[1] ?? "",
+  );
+}
+
 interface RecordedCall {
   method: "GET" | "POST";
   path: string;
@@ -150,6 +160,13 @@ const TOOL_INPUTS: Record<string, unknown> = {
     dry_run: false,
     preview_digest: previewDigest(CONTEXT_PROPOSE_REQUEST_BODY),
   },
+  fleet_seat_catalog: {},
+  fleet_seat_next: {
+    projectId: "project-1",
+    role: "review",
+    kind: "code-review",
+  },
+  fleet_seat_assignments: { workOrderId: "wo-1" },
 };
 
 /** The exact route each registered tool must call, in `:param` form. */
@@ -170,13 +187,20 @@ const EXPECTED_ROUTES: Record<string, { method: string; path: string }> = {
   fleet_owner_ask: { method: "POST", path: "/v1/questions" },
   fleet_owner_answer_wait: { method: "GET", path: "/v1/questions/:param" },
   fleet_context_propose: { method: "POST", path: "/v1/knowledge/proposals" },
+  fleet_seat_catalog: { method: "GET", path: "/v1/seats" },
+  fleet_seat_next: { method: "GET", path: "/v1/seats/next" },
+  fleet_seat_assignments: {
+    method: "GET",
+    path: "/v1/work-orders/:param/seats",
+  },
 };
 
 /** Concrete id segments used by the minimal tool inputs, for normalization. */
 const CONCRETE_IDS = new Set(["att-1", "wo-1", "q-1", TEST_SHA]);
 
 function toPatternForm(recordedPath: string): string {
-  return `/${recordedPath
+  const pathWithoutQuery = recordedPath.split("?", 1)[0] ?? recordedPath;
+  return `/${pathWithoutQuery
     .split("/")
     .filter((segment) => segment !== "")
     .map((segment) => (CONCRETE_IDS.has(segment) ? ":param" : segment))
@@ -254,20 +278,60 @@ describe("MCP-to-API mutation route parity", () => {
     }
   });
 
-  const parsed = parseMutationRouteRules(readFileSync(ROUTE_SCOPES_PATH, "utf8"));
+  it("each seat tool calls its one GET route", async () => {
+    const seatClient = recordingClient();
+    const seatRegistry = buildRegistry(seatClient);
+    const cases = [
+      {
+        name: "fleet_seat_catalog",
+        input: {},
+        path: "/v1/seats",
+      },
+      {
+        name: "fleet_seat_next",
+        input: {
+          projectId: "project-1",
+          role: "review",
+          kind: "code-review",
+        },
+        path: "/v1/seats/next?projectId=project-1&role=review&kind=code-review",
+      },
+      {
+        name: "fleet_seat_assignments",
+        input: { workOrderId: "wo-1" },
+        path: "/v1/work-orders/wo-1/seats",
+      },
+    ] as const;
+
+    for (const seatCase of cases) {
+      const before = seatClient.calls.length;
+      await toolNamed(seatRegistry, seatCase.name).handler(seatCase.input);
+      expect(seatClient.calls.slice(before)).toEqual([
+        { method: "GET", path: seatCase.path },
+      ]);
+    }
+  });
+
+  const parsed = parseMutationRouteRules(ROUTE_SCOPES_SOURCE);
   const toolRoutes: RouteKey[] = registry.tools.map((tool) => ({
     method: EXPECTED_ROUTES[tool.name].method,
     path: EXPECTED_ROUTES[tool.name].path,
   }));
 
-  it("parseMutationRouteRules extracts 52 rules with 7 message and 31 operate routes from the live route-scopes file", () => {
+  it("parseMutationRouteRules finds every rule line of the live route-scopes file, in total and per scope", () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) {
       return;
     }
-    expect(parsed.rules.length).toBe(52);
-    expect(parsed.rules.filter((rule) => rule.scope === "message")).toHaveLength(7);
-    expect(parsed.rules.filter((rule) => rule.scope === "operate")).toHaveLength(31);
+    const lines = ruleLineScopes(ROUTE_SCOPES_SOURCE);
+    // The lower bounds are the counts when this was written: a lost route fails, a new one needs no edit.
+    expect(lines.length).toBeGreaterThanOrEqual(52);
+    expect(parsed.rules).toHaveLength(lines.length);
+    for (const [scope, atLeast] of [["message", 7], ["operate", 31]] as const) {
+      const expected = lines.filter((found) => found === scope).length;
+      expect(expected, scope).toBeGreaterThanOrEqual(atLeast);
+      expect(parsed.rules.filter((rule) => rule.scope === scope), scope).toHaveLength(expected);
+    }
   });
 
   it("checkRouteParity passes for the live registry, live rules and the published exclusion list", () => {

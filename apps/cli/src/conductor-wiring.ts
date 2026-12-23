@@ -44,6 +44,7 @@ import {
   RUN_JOURNAL_LOCK_WAIT_MS,
   type LaneRunRepositoryAdapter,
   type KillallHaltMarkerPort,
+  type LegacyTrainStateReadPort,
   type ReserveExecutionCapacityCandidateHost,
   type RunConductorPassPort,
   type StartLaneRunPort,
@@ -414,6 +415,30 @@ export async function raiseRolesWithoutSeat(deps: {
 }
 
 /**
+ * Merge train candidates: off unless the operator host sets `FLEET_TRAIN_TITLE_CODE=1`. The train's queue file is
+ * read from `FLEET_TRAIN_STATE`, the variable the train itself uses; unset, only the runs are looked at.
+ */
+function mergeTrainPartnerWiringOf(
+  legacyTrainState: Pick<LegacyTrainStateReadPort, 'readLegacyTrainState'>,
+): { readonly mergeTrainPartner?: { readonly readQueueLines: () => Promise<readonly string[]> } } {
+  if (process.env['FLEET_TRAIN_TITLE_CODE'] !== '1') {
+    return {};
+  }
+  const stateDir = process.env['FLEET_TRAIN_STATE']?.trim() ?? '';
+  return {
+    mergeTrainPartner: {
+      readQueueLines: async () => {
+        if (!stateDir.startsWith('/')) {
+          return [];
+        }
+        const { queue } = await legacyTrainState.readLegacyTrainState({ stateDir });
+        return queue.status === 'read' ? queue.lines : [];
+      },
+    },
+  };
+}
+
+/**
  * R7b2b: the park-escalation wiring: `policy.conductor.escalationSeat` and the primary
  * reviewer's model. Both are omitted when the key is absent or blank; the seat is also
  * omitted when it names no installation seat or a seat with a blank model (never
@@ -584,6 +609,7 @@ export function buildLiveConductorDriver(
     evaluateAttemptGate: instrumentPort(conductorGateOf(runtime), passRecorder, { '*': 'gate-poll' }),
     // GATEPHASE: two-phase conducted gate, off unless the operator host sets `FLEET_GATE_PHASES=1`.
     gatePhases: process.env['FLEET_GATE_PHASES'] === '1',
+    ...mergeTrainPartnerWiringOf(execution.legacyTrainState),
     slowSuitesInCi: slowSuitesInCiOf(policy),
     runnerForAttempt: execution.runnerForAttempt,
     reviewRequest: conductor.reviewRequest,
@@ -596,6 +622,7 @@ export function buildLiveConductorDriver(
     sameModelFamily: (left, right) =>
       isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
     workOrderRepo: execution.workOrderRepository,
+    lanePlanRepo: execution.lanePlanRepository,
     // The fix round re-resolves the project's shellTestRunner gate opt-in from the stored profile.
     profileRead: conductor.profileRead,
     workOrderRelease: execution.workOrderRepository,

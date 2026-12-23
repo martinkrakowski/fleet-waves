@@ -21,6 +21,7 @@ import { PassPhaseRecorder } from '../PassPhaseRecorder.adapter.js';
 
 const STEP_MS = 10;
 const RUN = 'run-01JB0000000000000000000001';
+const OTHER_RUN = 'run-01JB0000000000000000000002';
 
 /** Every clock read advances 10 ms, so one measured read costs exactly STEP_MS. */
 function steppingClock(): () => number {
@@ -62,15 +63,15 @@ function laneRun(): LaneRunRecord {
   };
 }
 
-function journalEntry(): LaneRunJournalEntryRecord {
+function journalEntry(runId = RUN): LaneRunJournalEntryRecord {
   const built = buildLaneRunStepKey({
-    runId: RUN, round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null, retry: null,
+    runId, round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null, retry: null,
   });
   if (!built.ok) {
     throw new Error(built.error);
   }
   return {
-    version: 1, entryId: '01JB0000000000000000000011', kind: 'intent', key: built.key, runId: RUN,
+    version: 1, entryId: '01JB0000000000000000000011', kind: 'intent', key: built.key, runId,
     recordedAtIso: '2026-10-27T10:00:00.000Z', mode: null, expectedRevision: null,
     mintedId: 'a1B0000000000000000000000A', outcome: null, reasonCode: null, detail: null, grantId: null,
     state: null,
@@ -185,6 +186,41 @@ describe('whole-file state read timing', () => {
     expect(timing?.stateReads).toEqual(once);
     expect(timing?.stateWrites).toEqual(once);
     expect(timing?.lockWaits).toEqual(once);
+  });
+
+  it('a run save counts one read, one write and one lock wait of the run file', async () => {
+    await seed();
+    const { timing } = await new PassPhaseRecorder(steppingClock()).measure(async () => {
+      expect((await new LaneRunRepositoryAdapter({ stateDir: dir }).create({ ...laneRun(), runId: OTHER_RUN })).outcome).toBe('saved');
+    });
+    const once = [{ file: 'lane-runs', count: 1, totalMs: STEP_MS }];
+    expect(timing?.stateReads).toEqual(once);
+    expect(timing?.stateWrites).toEqual(once);
+    expect(timing?.lockWaits).toEqual(once);
+  });
+
+  it.each([
+    ['rewrites the snapshot', false],
+    ['appends to the tail', true],
+  ])('a journal append that %s counts one write and one lock wait of the journal', async (_label, tailAppend) => {
+    await seed();
+    const { timing } = await new PassPhaseRecorder(steppingClock()).measure(async () => {
+      const journal = new LaneRunJournalAdapter({ stateDir: dir, tailAppend });
+      expect((await journal.append({ ...journalEntry(OTHER_RUN), entryId: '01JB0000000000000000000012' })).outcome).toBe('appended');
+    });
+    const once = [{ file: 'run-journal', count: 1, totalMs: STEP_MS }];
+    expect(timing?.stateWrites).toEqual(once);
+    expect(timing?.lockWaits).toEqual(once);
+    expect(await new LaneRunJournalAdapter({ stateDir: dir }).listForRun(OTHER_RUN)).toHaveLength(1);
+  });
+
+  it('a refused journal append counts its lock wait and no write', async () => {
+    await seed();
+    const { timing } = await new PassPhaseRecorder(steppingClock()).measure(async () => {
+      expect((await new LaneRunJournalAdapter({ stateDir: dir }).append(journalEntry())).outcome).not.toBe('appended');
+    });
+    expect(timing?.lockWaits).toEqual([{ file: 'run-journal', count: 1, totalMs: STEP_MS }]);
+    expect('stateWrites' in (timing ?? {})).toBe(false);
   });
 
   it('a writer that waits for a held lock records at least the wait, and one that does not wait far less', async () => {

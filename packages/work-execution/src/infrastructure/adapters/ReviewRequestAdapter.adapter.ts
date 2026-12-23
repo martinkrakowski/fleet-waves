@@ -408,7 +408,12 @@ function readReservedLines(source: unknown, key: string, max: number): string[] 
 
 /**
  * The reserved scope of a request, copied. A malformed one is dropped, not
- * refused: the review then runs without it, which only makes it stricter.
+ * refused: the review then runs without it, which only makes it stricter. The
+ * input boundary line is copied only when it is an own data property holding a
+ * string of at most `MAX_RESERVED_LINE_LENGTH` characters without control
+ * characters (its length is checked once, before any scan); anything else
+ * drops the field and keeps the rest of the scope. Any other own key is
+ * ignored, never copied.
  */
 function readReservedScope(value: unknown): ReviewReservedScope | undefined {
   try {
@@ -418,7 +423,16 @@ function readReservedScope(value: unknown): ReviewReservedScope | undefined {
     // One more than the limit: the last line may count the entries left out.
     const reservedParts = readReservedLines(value, 'reservedParts', MAX_RESERVED_PARTS + 1);
     const ownedPaths = readReservedLines(value, 'ownedPaths', MAX_RESERVED_OWNED_PATHS + 1);
-    return reservedParts === null || ownedPaths === null ? undefined : { reservedParts, ownedPaths };
+    if (reservedParts === null || ownedPaths === null) {
+      return undefined;
+    }
+    const boundaryRead = ownProperty(value, 'inputBoundary');
+    const boundary = boundaryRead === undefined || boundaryRead === 'unreadable' ? undefined : boundaryRead.value;
+    const validBoundary =
+      typeof boundary === 'string' && boundary.length <= MAX_RESERVED_LINE_LENGTH && !/\p{Cc}/u.test(boundary)
+        ? boundary
+        : undefined;
+    return { reservedParts, ownedPaths, ...(validBoundary !== undefined ? { inputBoundary: validBoundary } : {}) };
   } catch {
     return undefined;
   }

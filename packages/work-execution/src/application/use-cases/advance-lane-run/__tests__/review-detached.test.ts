@@ -9,6 +9,8 @@ import { describe, expect, it } from 'vitest';
 import type { AttemptRecord } from '../../../../domain/execution-records.js';
 import { LaneRun } from '../../../../domain/entities/LaneRun.js';
 import { buildLaneRunStepKey, laneRunStopForceKey, laneRunStopKey } from '../../../../domain/lane-run-keys.js';
+import { REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS, reviewTransportBusyBackoffMs } from '../../../../domain/lane-run-decider.js';
+import { LANE_RUN_REVIEW_GENERATION_KEY_BUDGET } from '../../../../domain/lane-run-review-facts.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../../domain/value-objects/LaneRunState.vo.js';
 import { AttemptRepositoryAdapter } from '../../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
@@ -118,6 +120,8 @@ interface HarnessOptions {
   readonly jobs?: boolean;
   /** Round 1: attempt 1 at head A had a failed code review with this many findings; the fix is at head B. */
   readonly priorFindings?: number;
+  /** Minutes of an unreachable reviewer before the run parks; the default window when absent. */
+  readonly windowMinutes?: number;
 }
 
 async function harnessOf(options: HarnessOptions = {}) {
@@ -249,6 +253,7 @@ async function harnessOf(options: HarnessOptions = {}) {
       },
     },
     ...(options.detached === undefined ? {} : { detachedReviews: options.detached }),
+    ...(options.windowMinutes === undefined ? {} : { reviewSeatUnavailableWindowMinutes: options.windowMinutes }),
     ...(options.jobs === false
       ? {}
       : {
@@ -566,23 +571,106 @@ describe('detached reviews', () => {
     });
   });
 
-  it('falls through to no-receipt when the job died, was lost or timed out without a receipt', async () => {
-    const ends: readonly ReviewJobStatusResult[] = [{ state: 'died', ...TIMES }, { state: 'timeout', ...TIMES }, { state: 'lost' }];
-    for (const status of ends) {
+  it('falls through to no-receipt when the job was lost without a receipt', async () => {
+    const harness = await startedHarness();
+    harness.fakes.status = async () => ({ state: 'lost' });
+    expect(await harness.advance()).toEqual({
+      outcome: 'acted',
+      step: 'brief-check',
+      key: keyOf('brief-check'),
+      result: 'completed',
+      reasonCode: 'review-no-receipt',
+    });
+    // The next pass opens the retry key with a new request, as for an inline review.
+    expect(await harness.advance(at(120))).toEqual(PENDING);
+    expect(harness.started).toHaveLength(2);
+    expect(harness.started[1]!.requestId).not.toBe(harness.started[0]!.requestId);
+  });
+
+  describe('a job that ended without recording an outcome, as when the driver was stopped', () => {
+    const died = async (): Promise<ReviewJobStatusResult> => ({ state: 'died', ...TIMES });
+
+    it('closes a died job as an unreachable reviewer and leaves the one retry unspent', async () => {
       const harness = await startedHarness();
-      harness.fakes.status = async () => status;
-      expect(await harness.advance()).toEqual({
-        outcome: 'acted',
-        step: 'brief-check',
-        key: keyOf('brief-check'),
-        result: 'completed',
-        reasonCode: 'review-no-receipt',
-      });
-      // The next pass opens the retry key with a new request, as for an inline review.
-      expect(await harness.advance(at(120))).toEqual(PENDING);
-      expect(harness.started).toHaveLength(2);
-      expect(harness.started[1]!.requestId).not.toBe(harness.started[0]!.requestId);
+      harness.fakes.status = died;
+      expect(await harness.advance()).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+      expect(await resultOf(harness, keyOf('brief-check'))).toEqual({ outcome: 'completed', reasonCode: 'seat-busy', detail: 'transport' });
+      expect((await harness.record()).reviewTransportRetry).toMatchObject({ step: 'brief-check', count: 1, firstBusyAtIso: LATER });
+
+      // The review is asked for again, and its own missing receipt still gets the retry.
+      const none: ReviewJobExit = { kind: 'no-receipt', reason: 'review-unavailable', detail: null };
+      harness.fakes.status = finished(none);
+      expect(await harness.advance(at(300))).toEqual(PENDING);
+      expect(await harness.advance(at(360))).toMatchObject({ reasonCode: 'review-no-receipt' });
+      expect(await harness.advance(at(420))).toEqual(PENDING);
+      expect(new Set(harness.started.map((job) => job.requestId)).size).toBe(3);
+      expect((await harness.record()).parked).toBeNull();
+    });
+
+    it('parks the run once died jobs have filled the unavailable window', async () => {
+      const windowMinutes = 20;
+      const harness = await startedHarness({ windowMinutes });
+      harness.fakes.status = died;
+      // The first ended job is read one minute after NOW, which opens the window.
+      let answer = await harness.advance(at(60));
+      let minute = 1;
+      while (answer.outcome !== 'parked' && minute < 200) {
+        minute += 1;
+        answer = await harness.advance(at(minute * 60));
+      }
+      expect(answer).toMatchObject({ outcome: 'parked', reason: 'review-seat-unavailable' });
+      // The window ended it, not the key budget: it is over, by at most one backoff, and keys are left.
+      expect(minute - 1).toBeGreaterThanOrEqual(windowMinutes);
+      expect(minute - 1).toBeLessThanOrEqual(windowMinutes + REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS / 60_000 + 1);
+      expect(harness.started.length).toBeLessThan(LANE_RUN_REVIEW_GENERATION_KEY_BUDGET);
+    });
+
+    it('starts no further job before the backoff of the last died one is over', async () => {
+      const harness = await startedHarness();
+      harness.fakes.status = died;
+      let now = 60;
+      const delays: number[] = [];
+      for (let jobs = 1; jobs <= 5; jobs += 1) {
+        expect(await harness.advance(at(now))).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+        const retry = (await harness.record()).reviewTransportRetry!;
+        expect(retry.count).toBe(jobs);
+        const delay = (Date.parse(retry.nextRetryAtIso) - Date.parse(at(now))) / 1000;
+        delays.push(delay);
+        await expectNothingWritten(harness, async () => {
+          expect(await harness.advance(at(now + delay - 1))).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+        });
+        expect(harness.started).toHaveLength(jobs);
+        now += delay;
+        expect(await harness.advance(at(now))).toEqual(PENDING);
+        expect(harness.started).toHaveLength(jobs + 1);
+        now += 1;
+      }
+      // The first two ends each move to the other seat at once; from then on the backoff doubles.
+      expect(delays).toEqual([0, 0, 60, 120, 240]);
+      expect(delays.slice(2)).toEqual([3, 4, 5].map((count) => reviewTransportBusyBackoffMs(count) / 1000));
+    });
+  });
+
+  it('spends the retry on a job that reached its deadline and repeats it no more often than inline', async () => {
+    const harness = await startedHarness();
+    harness.fakes.status = async () => ({ state: 'timeout', ...TIMES });
+    expect(await harness.advance()).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'review-no-receipt' });
+    expect(await resultOf(harness, keyOf('brief-check'))).toEqual({ outcome: 'completed', reasonCode: 'review-no-receipt', detail: 'timeout' });
+    expect((await harness.record()).reviewTransportRetry ?? null).toBeNull();
+    for (let minute = 2; minute < 200; minute += 1) {
+      await harness.advance(at(minute * 60));
     }
+    // As often as a timed-out inline review: the retry, then the other seat; the window plays no part.
+    const inline = await harnessOf();
+    inline.fakes.review = async () => ({ outcome: 'no-receipt', reason: 'review-unavailable', detail: 'timeout' });
+    for (let minute = 2; minute < 200; minute += 1) {
+      await inline.advance(at(minute * 60));
+    }
+    const seatsOf = (requests: readonly ReviewRequest[]): string[] => requests.map((request) => request.reviewerModel);
+    expect(seatsOf(harness.started.map((job) => job.request))).toEqual(seatsOf(inline.inline));
+    expect(harness.started).toHaveLength(4);
+    expect((await harness.record()).parked).toEqual((await inline.record()).parked);
+    expect((await harness.record()).parked).not.toBeNull();
   });
 
   it('waits review-pending on an unknown status or unreadable receipt until the intent is older than the deadline', async () => {

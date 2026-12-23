@@ -40,6 +40,7 @@ import { composeKnowledge } from './composition/knowledge.js';
 import { composeEvidence } from './composition/evidence.js';
 import { composeExecutionHosts } from './composition/work-execution-hosts.js';
 import { composeExecution } from './composition/work-execution.js';
+import type { createPullStartClient } from './shadow-pull-client.js';
 import { composeConductor, resolveGraceReapConfig } from './composition/conductor.js';
 import { composeDaemon, type ComposedDaemon } from './composition/daemon.js';
 import { newUlid } from './ulid.js';
@@ -155,6 +156,7 @@ import {
   KillallHaltMarkerAdapter,
   InspectLaneRunsUseCase,
   LaneRunJournalAdapter,
+  type LaneArchiveUsage,
   LaneRunRepositoryAdapter,
   ListConductorPassesUseCase,
   LabelLaneRunParkUseCase,
@@ -374,6 +376,8 @@ export interface FleetCliRuntimeOptions {
   readonly ownerPublicKey?: string;
   /** The one-line deprecation warning is emitted here exactly once. */
   readonly onOwnerKeyWarning?: (message: string) => void;
+  /** The client of pull starts (tests only); production builds it from the environment. */
+  readonly createPullStartClient?: typeof createPullStartClient;
   /** Deterministic subprocess execution for runner tests. */
   readonly runSubprocess?: SubprocessRunner;
   /**
@@ -1323,6 +1327,8 @@ export interface FleetCliRuntime {
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;
     /** GCPARK1d: the operator-opt-in release of parked worktrees (conductor worktrees release --yes). */
     readonly releaseParkedWorktrees: ReleaseParkedWorktreesUseCase;
+    /** What the lane archives of each lane host hold; absent when `archive.lanes` is not set. */
+    readonly laneArchiveUsage?: () => Promise<readonly LaneArchiveUsage[]>;
     /** GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans). */
     readonly reapOrphanWorktrees: ReapOrphanWorktreesUseCase;
     /** EX-4: the operator-opt-in orphan-session reap (conductor reap --sessions). */

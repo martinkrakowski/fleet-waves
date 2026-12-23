@@ -313,7 +313,8 @@ describe("H9b2 reads through the recorded host's executor", () => {
     const calls: string[][] = [];
     hostExecutor.run = async (argv: readonly string[]) => {
       calls.push([...argv]);
-      return { exitCode: 0, signal: null, stdout: "", stderr: "" };
+      const stdout = argv.includes("rev-parse") ? "head111\n" : "";
+      return { exitCode: 0, signal: null, stdout, stderr: "" };
     };
 
     const artifactPort = new AttemptArtifactAdapter(adapterOptions());

@@ -6,6 +6,7 @@ export * from "./authority-event.js";
 export * from "./coordination-records.js";
 export * from "./decision-signing.js";
 export * from "./entities/index.js";
+export * from "./manual-action-records.js";
 export * from "./orchestrator-request-records.js";
 export * from "./orchestrator-session-records.js";
 export * from "./orchestrator-session-retention.js";

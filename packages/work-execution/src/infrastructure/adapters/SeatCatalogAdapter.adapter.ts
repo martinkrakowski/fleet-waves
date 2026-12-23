@@ -47,6 +47,7 @@ const SEAT_SCHEMA: PlainRecordSchema = {
   agent: optionalStr,
   health: optionalStr,
   costClass: optionalStr,
+  dailyRequestBudget: { kind: 'integer', min: 1, max: 1_000_000, optional: true },
 };
 
 const STEP_SCHEMA: PlainRecordSchema = {
@@ -112,6 +113,7 @@ function copiedSeats(snapshot: Record<string, unknown>): SeatCatalog['seats'] | 
     ...(seat['agent'] !== undefined ? { agent: seat['agent'] as string } : {}),
     ...(seat['health'] !== undefined ? { health: seat['health'] as 'healthy' | 'unhealthy' } : {}),
     ...(seat['costClass'] !== undefined ? { costClass: seat['costClass'] as string } : {}),
+    ...(seat['dailyRequestBudget'] !== undefined ? { dailyRequestBudget: seat['dailyRequestBudget'] as number } : {}),
     ...availabilityCopy(seat),
   }));
 }

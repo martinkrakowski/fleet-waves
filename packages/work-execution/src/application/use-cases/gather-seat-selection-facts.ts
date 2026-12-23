@@ -18,6 +18,8 @@
  *   stored counter is corruption; the counter is never rewound or repaired);
  * - cooling: `coolingSeatIds` over every stored attempt and observation under
  *   the installation's `policy.seats`;
+ * - daily budget: a seat whose `budgetRestingSeats` sum of today reached its
+ *   budget is reported as cooling until the next 00:00 UTC;
  * - busy (D6): a seat is busy only when every host whose runner kind equals the
  *   seat's tool is at its `maxLanes`, counting live held reservations; when the
  *   reservations cannot be read or a matching host declares no `maxLanes`, no
@@ -64,6 +66,7 @@ import {
   type SeatHistoryEntry,
   type SeatUnavailability,
 } from '../../domain/seat-selection.js';
+import { budgetRestingSeats } from '../../domain/seat-daily-budget.js';
 import {
   laneRunAttemptPlacement,
   laneRunAttemptPlacedBeforeLastResume,
@@ -666,6 +669,18 @@ function lanePreMergeSeatOf(input: {
   return selected.ok ? { ok: true, seatIndex: selected.seatIndex } : { ok: false };
 }
 
+/** Add the seats whose daily budget is spent; an entry that ends later stays. */
+function addBudgetResting(
+  unavailable: Map<string, SeatUnavailability>,
+  resting: ReadonlyMap<string, SeatUnavailability>,
+): void {
+  for (const [seatId, entry] of resting) {
+    if ((unavailable.get(seatId)?.until ?? '') < (entry.until ?? '')) {
+      unavailable.set(seatId, entry);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The async gathering.
 // ---------------------------------------------------------------------------
@@ -833,6 +848,8 @@ export async function gatherSeatSelectionFacts(
       observationCooldownMinutes: policy.observationCooldownMinutes,
     }),
   );
+
+  addBudgetResting(unavailable, budgetRestingSeats({ seats: catalog.seats ?? [], attempts: allAttempts, nowIso }));
 
   // Busy (D6): every host of the seat's tool at its maxLanes, counting held reservations.
   const roleSeats = plan.getSeats(request.role);

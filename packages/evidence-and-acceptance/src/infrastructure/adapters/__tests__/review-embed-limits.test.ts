@@ -19,7 +19,7 @@ function chain(...seatIds: string[]): { seatId: string }[] {
 }
 
 describe('review embed limits', () => {
-  it('pins the framing reserve at or above what the real prompt builder adds around an empty diff and brief', () => {
+  it('keeps the framing reserve above the real prompt framing with headroom to spare', () => {
     const framing = (kind: 'brief-check' | 'code-review' | 'pre-merge'): number => {
       const request: RunIndependentReviewRequest = {
         attemptId: 'attempt-' + 'a'.repeat(26),
@@ -54,7 +54,21 @@ describe('review embed limits', () => {
       cliFraming('pre-merge'),
     );
     expect(REVIEW_PROMPT_FRAMING_RESERVE_BYTES).toBeGreaterThanOrEqual(measured);
+    expect(REVIEW_PROMPT_FRAMING_RESERVE_BYTES - measured).toBeGreaterThanOrEqual(512);
     expect(REVIEW_PROMPT_FRAMING_RESERVE_BYTES - measured).toBeLessThanOrEqual(4096);
+  });
+
+  it('leaves room for a short brief beside a diff of exactly the embedding limit', () => {
+    const request: RunIndependentReviewRequest = {
+      attemptId: 'attempt-' + 'a'.repeat(26),
+      candidateHeadSha: 'a'.repeat(40),
+      implementerModel: 'vendor/implementer',
+      reviewerModel: 'vendor/reviewer',
+      kind: 'brief-check',
+      briefText: 'x'.repeat(100),
+    };
+    const prompt = buildReviewPrompt(request, 'b'.repeat(32), 'd'.repeat(MAX_OCM_EMBEDDED_DIFF_BYTES));
+    expect(Buffer.byteLength(prompt, 'utf8')).toBeLessThanOrEqual(MAX_OCM_PROMPT_BYTES);
   });
 
   it('classes each seat by its transport, with the transports own caps', () => {

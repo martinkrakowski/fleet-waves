@@ -473,10 +473,11 @@ export type ReviewApiRouteOptions = Pick<
  * Bytes a review prompt carries beyond the diff and the brief (the header,
  * instructions, known-false-positive text and reply contract). Measured from the
  * real prompt builder with an empty diff and an empty brief, for the largest of
- * the diff-embedding kinds, plus headroom for a long attempt id and head; a test
- * pins that the constant is not below that measurement.
+ * the diff-embedding kinds, plus headroom for a long attempt id and head and for
+ * later wording; a test pins that the constant keeps at least 512 bytes above that
+ * measurement.
  */
-export const REVIEW_PROMPT_FRAMING_RESERVE_BYTES = 4096;
+export const REVIEW_PROMPT_FRAMING_RESERVE_BYTES = 5120;
 
 /** What one seat's transport can embed: a diff cap, a whole-prompt cap, or both; null means no such cap. */
 export interface ReviewSeatEmbedLimit {
