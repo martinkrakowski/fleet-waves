@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ShadowLedgerFileAdapter } from '../ShadowLedgerFileAdapter.adapter.js';
 
@@ -188,6 +188,28 @@ describe('ShadowLedgerFileAdapter', () => {
     await fs.writeFile(ledgerPath, good);
     const next = await new ShadowLedgerFileAdapter({ stateDir }).appendPending(pendingInput('attempt-3'));
     expect(next).toMatchObject({ ok: true, entry: { epoch: 3 } });
+  });
+
+  it('a ledger directory that cannot be looked up is unreadable, never empty', async () => {
+    const notADirectory = path.join(stateDir, 'file');
+    await fs.writeFile(notADirectory, '');
+    expect(await new ShadowLedgerFileAdapter({ stateDir: notADirectory }).readEntries()).toEqual({ ok: false, reason: 'ledger-unreadable' });
+    expect(await new ShadowLedgerFileAdapter({ stateDir }).readEntries()).toEqual({ ok: true, entries: [] });
+  });
+
+  it('a ledger removed while it is read is unreadable, never empty', async () => {
+    const adapter = new ShadowLedgerFileAdapter({ stateDir });
+    await adapter.appendPending(pendingInput());
+    const mkdir = fs.mkdir.bind(fs);
+    const spy = vi.spyOn(fs, 'mkdir').mockImplementationOnce(async (...args) => {
+      await fs.rm(path.dirname(ledgerPath), { recursive: true });
+      return mkdir(...args);
+    });
+    try {
+      expect(await adapter.readEntries()).toEqual({ ok: false, reason: 'ledger-unreadable' });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('returns lock-timeout when ledger lock cannot be acquired', async () => {

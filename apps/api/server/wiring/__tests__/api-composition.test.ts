@@ -400,6 +400,33 @@ describe("configured compositions execute real operations", () => {
     expect(reInspected.outcome).toBe("found");
   });
 
+  it("work composition registers under the installation's unit size budget", async () => {
+    const stateDir = await makeTempDir();
+    const operator = createConfiguredOperatorComposition({ stateDir });
+    await operator.registerProjectProfile.execute(PROFILE_REQUEST);
+    const work = createConfiguredWorkComposition(
+      {
+        stateDir,
+        installation: { schemaVersion: 2, policy: { unitSize: { tier2: { maxOwnedFiles: 1 } } } },
+      },
+      {
+        projectProfile: {
+          inspect: async (request) => operator.inspectProjectProfile.execute(request),
+          record: async (request) => operator.recordProjectProbe.execute(request),
+        },
+      },
+    );
+
+    const registered = await work.registerWorkOrder.registerWorkOrder({
+      ...WORK_ORDER_REQUEST,
+      ownedPaths: ["apps/api/a.ts", "apps/api/b.ts"],
+    });
+    expect(registered).toMatchObject({
+      outcome: "registered",
+      sizeWarnings: [expect.stringContaining("over the budget of 1 (installation)")],
+    });
+  });
+
   it("evidence composition records verification, review and acceptance evidence", async () => {
     const stateDir = await makeTempDir();
     const evidence = createConfiguredEvidenceUseCases({ stateDir });

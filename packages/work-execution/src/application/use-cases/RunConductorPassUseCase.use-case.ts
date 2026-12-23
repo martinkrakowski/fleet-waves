@@ -1470,6 +1470,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           lease: { holderId: lease.holderId, fence: lease.fence },
           halted: haltedNow,
           ...(creditHold ? { creditHold: true } : {}),
+          haltedNow: async () =>
+            isConductorHalted(await this.deps.halt.read()) ||
+            (await isKillallHalted(this.deps.killallHalt, this.proxyDetector())),
           nowIso: stepNowIso,
           startGate: ctx.startGate,
           ...(ctx.phantomRunIds.has(record.runId) ? { worktreePhantom: true } : {}),

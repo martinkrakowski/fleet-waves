@@ -131,6 +131,14 @@ export interface InvariantSnapshot {
       readonly jobPresent: boolean;
       /** True when the run's gate is queued for a host gate slot (INV1S). */
       readonly waitingForSlot?: boolean;
+      /**
+       * INV1S2: the state of the row's newest gate job, read from the gate host's job statuses:
+       * `running` (its process is alive) or `other` (it finished, died or timed out). Absent when it could
+       * not be read.
+       */
+      readonly newestJobState?: 'running' | 'other';
+      /** INV1S2: when the newest job started. */
+      readonly newestJobStartedAtIso?: string;
     }[]
   >;
   readonly worktreeCapacity: InvariantProbe<{
@@ -338,11 +346,24 @@ function isNonNegFinite(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
+/**
+ * True when the row's gate is visibly progressing: its newest job is running and started inside the stall
+ * window. A finished, dead or timed-out job never exempts its row, and a row without a job state or a start
+ * time is judged by the age and missing-job rules alone.
+ */
+function isGateExempt(state: unknown, startedAt: unknown, t: Thresholds, nowMs: number): boolean {
+  if (state !== "running" || typeof startedAt !== "string") return false;
+  const ageMs = nowMs - Date.parse(startedAt);
+  // A time in the future is not "ago": it proves nothing about progress.
+  return ageMs >= 0 && ageMs < t.gatingStallMinutes * 60_000;
+}
+
 function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
   if (!Array.isArray(p)) return MALFORMED;
   let stalled = 0;
   let noJob = 0;
   let waiting = 0;
+  let exempt = 0;
   let oldestStalledMs = 0;
   for (const raw of p as unknown[]) {
     if (!isRec(raw)) return MALFORMED;
@@ -351,11 +372,15 @@ function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
     const jobPresent = own(raw, "jobPresent");
     const waitingForSlotPresent = Object.hasOwn(raw, "waitingForSlot");
     const waitingForSlot = own(raw, "waitingForSlot");
+    const jobState = own(raw, "newestJobState");
+    const jobStartedAt = own(raw, "newestJobStartedAtIso");
     if (
       typeof own(raw, "runId") !== "string" ||
       !isZonedIsoDateTime(since) ||
       typeof jobPresent !== "boolean" ||
-      (waitingForSlotPresent && typeof waitingForSlot !== "boolean")
+      (waitingForSlotPresent && typeof waitingForSlot !== "boolean") ||
+      (jobState !== undefined && jobState !== "running" && jobState !== "other") ||
+      (jobStartedAt !== undefined && !isZonedIsoDateTime(jobStartedAt))
     ) {
       return MALFORMED;
     }
@@ -368,6 +393,12 @@ function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
         stalled += 1;
         if (ageMs > oldestStalledMs) oldestStalledMs = ageMs;
       }
+      continue;
+    }
+    // A gate whose newest job is still running is neither a stall nor a missing job: a gate runs several
+    // ordered checks, so its total time in `gating` may pass the window while each check is young.
+    if (isGateExempt(jobState, jobStartedAt, t, nowMs)) {
+      exempt += 1;
       continue;
     }
     if (
@@ -389,6 +420,7 @@ function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
       `noJob=${noJob}`,
       `oldestMin=${oldestMin}`,
       `waitingForSlot=${waiting}`,
+      `exempt=${exempt}`,
     ],
   };
 }

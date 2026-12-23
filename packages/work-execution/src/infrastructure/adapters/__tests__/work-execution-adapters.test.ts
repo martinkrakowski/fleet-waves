@@ -588,6 +588,22 @@ describe('BriefAuthoringAdapter', () => {
     }
   });
 
+  it('takes a hand-written file of exactly 64 KiB and refuses one byte more, or a directory', async () => {
+    const directory = await makeTempDir('fleet-brief-');
+    const briefPath = path.join(directory, 'brief.md');
+    const author = (handWrittenBriefPath: string) =>
+      new BriefAuthoringAdapter().authorBrief({ workOrderId: 'wo-1', laneId: 'lane-1', handWrittenBriefPath });
+    await fs.writeFile(briefPath, 'x'.repeat(65_536), 'utf8');
+    expect(await author(briefPath)).toMatchObject({ outcome: 'authored' });
+    await fs.writeFile(briefPath, 'x'.repeat(65_537), 'utf8');
+    for (const refused of [briefPath, directory]) {
+      expect(await author(refused)).toEqual({
+        outcome: 'unavailable',
+        reason: `Hand-written brief file must be a regular file of at most 64 KiB: ${refused}`,
+      });
+    }
+  });
+
   it('authors reviewed orchestrator prose for a known work order', async () => {
     const adapter = new BriefAuthoringAdapter({
       defaultProseByWorkOrder: { 'wo-1': '# Orchestrator brief' },

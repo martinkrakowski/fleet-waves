@@ -33,9 +33,15 @@
 import { randomBytes, createHash } from 'node:crypto';
 
 import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceResult.vo.js';
-import type { ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../../domain/evidence-records.js';
+import type {
+  ReviewDiagnostics,
+  ReviewFindingRecord,
+  ReviewKind,
+  ReviewUnknownReason,
+} from '../../domain/evidence-records.js';
+import { REVIEW_FINISH_REASONS } from '../../domain/evidence-records.js';
 import { containsReviewSecretShape } from '../../domain/review-answer-schema.js';
-import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
@@ -150,6 +156,13 @@ export interface ApiReviewGenerateResult {
    * being misclassified as an unreachable endpoint (pre-merge finding 5).
    */
   readonly noObject?: boolean;
+  /**
+   * The provider's finish reason when it reported one. Read only as an
+   * allow-listed token; any other value is recorded as `other`.
+   */
+  readonly finishReason?: unknown;
+  /** The length of an answer that yielded no object (`noObject`); a number, never the text. */
+  readonly noObjectChars?: number;
   /**
    * The call declared no tools and ran no process, so nothing could have
    * written. Only the caller that MADE the call can say this, which is why it
@@ -731,6 +744,9 @@ function buildPrompt(
   );
   if (kindPlan !== undefined) {
     sections.push(kindPlan.kindLine);
+    if (kind === 'brief-check') {
+      sections.push(INPUT_BOUNDARY_RULE);
+    }
   }
   if (request.diffSummary !== undefined && request.diffSummary.trim() !== '') {
     sections.push(`Scope: ${request.diffSummary.trim()}`);
@@ -924,6 +940,90 @@ function decodeProviderAnswer(answer: ApiReviewGenerateResult, schemaEnforcement
   return decodeApiVerdict(answer.object);
 }
 
+/** Upper bound on the characters measured from one answer; a longer one is recorded as this many. */
+export const MAX_DIAGNOSTIC_CHARS = 1_000_000;
+
+function boundedCount(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? Math.min(value, MAX_DIAGNOSTIC_CHARS) : 0;
+}
+
+/** The serialised length of the answer. The walk stops at the bound, so a large answer is never copied whole. */
+function measureResponseChars(object: unknown): number {
+  let seen = 0;
+  try {
+    const text = JSON.stringify(object, (key: string, value: unknown): unknown => {
+      seen += key.length + (typeof value === 'string' ? value.length : 1);
+      if (seen > MAX_DIAGNOSTIC_CHARS) {
+        throw new RangeError('answer over the measured bound');
+      }
+      return value;
+    });
+    return boundedCount(text?.length);
+  } catch {
+    return seen > MAX_DIAGNOSTIC_CHARS ? MAX_DIAGNOSTIC_CHARS : 0;
+  }
+}
+
+function verdictTokenOf(object: unknown): ReviewDiagnostics['verdictToken'] {
+  if (object === null || typeof object !== 'object') {
+    return 'NONE';
+  }
+  const read = readOwn(object, 'result');
+  if (read.kind === 'absent') {
+    return 'NONE';
+  }
+  if (read.kind === 'value' && read.value === 'pass') {
+    return 'PASS';
+  }
+  return read.kind === 'value' && read.value === 'fail' ? 'FAIL' : 'OTHER';
+}
+
+function declaredFindingsOf(object: unknown): number | null {
+  try {
+    if (object === null || typeof object !== 'object') {
+      return null;
+    }
+    const read = readOwn(object, 'findings');
+    if (read.kind !== 'value' || !Array.isArray(read.value)) {
+      return null;
+    }
+    return boundedCount(read.value.length);
+  } catch {
+    return null;
+  }
+}
+
+function finishReasonOf(value: unknown): ReviewDiagnostics['finishReason'] {
+  return typeof value === 'string' && (REVIEW_FINISH_REASONS as readonly string[]).includes(value)
+    ? (value as ReviewDiagnostics['finishReason'])
+    : 'other';
+}
+
+/**
+ * REVCAPTURE-1: the bounded facts of one answer that decoded as `unknown`:
+ * numbers, booleans and allow-listed tokens only. No string of the answer, the
+ * prompt or a finding is copied, and a hostile answer yields safe defaults.
+ */
+export function diagnoseApiAnswer(
+  answer: ApiReviewGenerateResult,
+  parsed: ApiParsedVerdict,
+  inputChars: number,
+): ReviewDiagnostics {
+  const noObject = answer.noObject === true;
+  const object: unknown = noObject ? undefined : answer.object;
+  const finishReason = finishReasonOf(answer.finishReason);
+  return {
+    responseChars: noObject ? boundedCount(answer.noObjectChars) : measureResponseChars(object),
+    jsonParsed: !noObject && object !== null && typeof object === 'object',
+    verdictToken: verdictTokenOf(object),
+    findingsDeclared: declaredFindingsOf(object),
+    findingsParsed: parsed.findings.length,
+    finishReason,
+    truncated: finishReason === 'length',
+    inputChars: Number.isSafeInteger(inputChars) && inputChars >= 0 ? inputChars : 0,
+  };
+}
+
 /** Build the receipt copy from the decoded verdict, never from provider text. */
 function serializeRawVerdict(parsed: ApiParsedVerdict): string {
   let rawOutput: string;
@@ -973,6 +1073,7 @@ export function createApiReviewTransport(
     const timeoutMs = options.timeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS;
 
     let answer: ApiReviewGenerateResult;
+    let inputChars = 0;
     const startedMs = Date.now();
     // Clamped: a clock step back must not make the span builder refuse the event.
     const wallSeconds = (): number => Math.max(0, (Date.now() - startedMs) / 1000);
@@ -986,6 +1087,7 @@ export function createApiReviewTransport(
     try {
       const system = kindPlan === undefined ? SYSTEM_PROMPT : kindSystemPrompt(kind);
       const prompt = buildProviderPrompt(request, diff, nonce, kindPlan, kind, fixDiff);
+      inputChars = system.length + prompt.length;
       answer = await callGenerate(generate, system, prompt, timeoutMs);
     } catch (error) {
       const outcome =
@@ -1039,6 +1141,7 @@ export function createApiReviewTransport(
       findings: parsed.findings,
       completedAtIso,
       ...(parsed.unknownReason !== undefined ? { unknownReason: parsed.unknownReason } : {}),
+      ...(parsed.result === 'unknown' ? { diagnostics: diagnoseApiAnswer(answer, parsed, inputChars) } : {}),
     };
   };
 }

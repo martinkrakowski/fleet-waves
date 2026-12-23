@@ -164,7 +164,8 @@ function sharedPrototypesCarryAccessor(): boolean {
 /**
  * CB3: true when the run's latest final stop/dispatch/collect result is a
  * `stop-timeout` stop result — the killed seat left its worktree dirty and no
- * later dispatch or collect has picked the worktree up. The next fix attempt
+ * later dispatch or collect has picked the worktree up (a refused collect of
+ * the stopped seat itself has not). The next fix attempt
  * then receives `allowUncommittedHandover: true` instead of being refused
  * `worktree-uncommitted` and reset.
  *
@@ -245,6 +246,7 @@ export function lastStopLeftTimedOutSeat(
       return false;
     }
   }
+  let refusedCollect: { readonly round: number; readonly seatIndex: number } | null = null;
   for (let index = (length.value as number) - 1; index >= 0; index -= 1) {
     // A descriptor read never invokes a getter and detects a sparse hole.
     const element = ownValue(entries, String(index));
@@ -268,6 +270,9 @@ export function lastStopLeftTimedOutSeat(
       continue;
     }
     if (parsed.step === 'stop') {
+      if (refusedCollect !== null && (refusedCollect.round !== parsed.round || refusedCollect.seatIndex !== parsed.seatIndex)) {
+        return false;
+      }
       const reasonCode = ownValue(entry, 'reasonCode');
       return reasonCode.present && reasonCode.value === 'stop-timeout';
     }
@@ -281,6 +286,10 @@ export function lastStopLeftTimedOutSeat(
       continue;
     }
     if (parsed.step === 'collect') {
+      if (outcome.present && outcome.value === 'refused') {
+        refusedCollect ??= parsed;
+        continue;
+      }
       return false;
     }
   }

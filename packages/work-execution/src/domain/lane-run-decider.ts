@@ -16,7 +16,7 @@ import {
   LANE_RUN_MAX_RETRY,
   parseLaneRunKey,
 } from './lane-run-keys.js';
-import { ciUnreadableExhausted, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
+import { ciUnreadableExhausted, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND, laneRunFixRoundLimitOf } from './lane-run-records.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { IsProxy } from '@fleet/shared';
 import type {
@@ -33,6 +33,7 @@ import {
   laneRunBranchBehindExit,
   laneRunHeadChanged,
   laneRunMergeHold,
+  laneRunRoundsLeft,
   LANE_RUN_DRAIN_STEPS,
   LANE_RUN_HEAD_CHANGE_STATES,
   LANE_RUN_STEP_OF_STATE,
@@ -420,6 +421,12 @@ export interface LaneRunAttemptFact {
    * commit on its worktree. Absent otherwise (an unreadable worktree reads absent, never true).
    */
   readonly fixNoProgress?: true;
+  /**
+   * Only for a cancelled attempt whose own `stop-timeout` recorded the new commit it left on a clean
+   * worktree (`laneRunStoppedHead`), the only one its collection may take. Absent otherwise, and for an
+   * ordinal without a record.
+   */
+  readonly stoppedHead?: string;
   /** Stop intents already journalled for this attempt (the next stop's retry ordinal). */
   readonly stopsIssued: number;
   /**
@@ -584,7 +591,7 @@ export interface LaneRunFacts {
   /** Tier 2 pre-merge receipt for `head12` (D3) (K6). */
   readonly preMerge: 'none' | 'passed' | 'failed' | 'unknown';
   /** KS7a-2: the latest final `premerge` journal result at `head12` (the merging hold's post). */
-  readonly premergePost: 'none' | 'success' | 'failure' | 'refused';
+  readonly premergePost: 'none' | 'success' | 'failure' | 'refused' | 'overtaken';
   /**
    * U6: the verified base-merge carry from the lane head (`headSha`) to the PR
    * head, from the journal or a fresh `qualifyBaseMergeCarry`; absent or null
@@ -901,15 +908,19 @@ function laneRunHeadMoveRefusedPark(facts: LaneRunFacts): LaneRunDecision | null
  * never throws. A `wait` hold posts `pending`, a `released` hold posts
  * `success`, a `fail` hold posts `failure` (or sends the run to a fix round
  * when the failure is already posted); a park hold, a posted result whose
- * side mismatches the hold, and a refused post post nothing and park.
+ * side mismatches the hold, and a refused post post nothing and park. An
+ * `overtaken` post at the reviewed head never hides where the PR head is now:
+ * the head-move rule decides first, and only an unmoved head parks on it (its
+ * key is spent, so nothing is posted again).
  */
 function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): LaneRunDecision | null {
   if (facts.premergePost === 'refused') {
     return { kind: 'park', reason: 'step-refused', qualifier: 'premerge', parkedFrom: facts.state };
   }
-  const hold = laneRunMergeHold(record.tier, facts.preMerge, record.round);
+  const limit = laneRunFixRoundLimitOf(record);
+  const hold = laneRunMergeHold(record.tier, facts.preMerge, record.round, limit);
   if (hold.kind === 'fail' && facts.premergePost === 'failure') {
-    const outcome = afterLaneRunFailure(record.round, 'pre-merge');
+    const outcome = afterLaneRunFailure(record.round, 'pre-merge', limit);
     return outcome.kind === 'enter'
       ? { kind: 'enter', to: outcome.to }
       : { kind: 'park', reason: outcome.reason, qualifier: null, parkedFrom: facts.state };
@@ -939,6 +950,9 @@ function laneRunPremergeDecision(record: LaneRunRecord, facts: LaneRunFacts): La
       return laneRunHeadMoveRefusedPark(facts) ?? { kind: 'wait', reason: 'premerge-pending' };
     }
     postHead12 = facts.pr.head12;
+  }
+  if (facts.premergePost === 'overtaken') {
+    return { kind: 'park', reason: 'step-refused', qualifier: 'premerge', parkedFrom: facts.state };
   }
   if (hold.kind === 'released' && facts.premergePost === 'success') {
     return null;
@@ -1103,8 +1117,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     });
   };
 
+  const fixRoundLimit = laneRunFixRoundLimitOf(record);
+
   const afterFailure = (round: number, cause: LaneRunFailureCause): LaneRunDecision => {
-    const outcome = afterLaneRunFailure(round, cause);
+    const outcome = afterLaneRunFailure(round, cause, fixRoundLimit);
     if (outcome.kind === 'enter') {
       return enter(outcome.to);
     }
@@ -1301,7 +1317,8 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
         : enter('collecting');
     }
     if (attempt.phase === 'cancelled') {
-      return enter('seat-failed');
+      // A seat stopped at its limit after it committed its work is collected and gated, not run again.
+      return attempt.stoppedHead !== undefined ? enter('collecting') : enter('seat-failed');
     }
     if (attempt.phase === 'blocked') {
       return park('ambiguous', 'dispatch');
@@ -1568,12 +1585,11 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       (attempt.phase === 'prepared' ||
         (attempt.phase === 'cancelled' && attempt.dispatchResult !== 'none') ||
         lostDispatchConduct(attempt, record.round));
-    const fixRound = raisedUnrun
-      ? record.round
-      : facts.seatEscalated === true || facts.ciFixRound === true
-        ? LANE_RUN_MAX_ROUND
-        : record.round + 1;
-    if (fixRound > 2) {
+    // An escalation or CI-fix round has its own budget and is placed in the last round, whatever the run's limit.
+    const extraRound = facts.seatEscalated === true || facts.ciFixRound === true;
+    const nextRound = extraRound ? LANE_RUN_MAX_ROUND : record.round + 1;
+    const fixRound = raisedUnrun ? record.round : nextRound;
+    if (!raisedUnrun && !extraRound && !laneRunRoundsLeft(record.round, fixRoundLimit)) {
       return park('blocker-after-round-2', null);
     }
     if (facts.costCeilingReached) {
@@ -1658,7 +1674,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       // AR1: a review-blocked acceptance rejection is terminal at this head;
       // the run goes to a fix round instead of retrying the accept act.
       if (facts.acceptanceRejection === 'review-findings') {
-        const outcome = afterLaneRunFailure(record.round, 'code-review');
+        const outcome = afterLaneRunFailure(record.round, 'code-review', fixRoundLimit);
         if (outcome.kind === 'enter') {
           return enter(outcome.to);
         }
@@ -1808,7 +1824,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     if (facts.ci === 'passed') {
       return enter('merging');
     }
-    const outcome = afterLaneRunFailure(record.round, 'ci');
+    const outcome = afterLaneRunFailure(record.round, 'ci', fixRoundLimit);
     // CB41: a quality-only CI failure after the review rounds are spent gets its own bounded CI-fix round
     // before the park; the `ci` result below is recorded at the last round and sends the run to `fixing`.
     if (outcome.kind === 'park' && facts.ciFixAvailable !== true) {
@@ -1836,6 +1852,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       (facts.preMerge !== 'none' &&
         !(facts.preMerge === 'unknown' && facts.preMergeReview !== undefined)) ||
       facts.premergePost === 'refused' ||
+      facts.premergePost === 'overtaken' ||
       facts.preMergeReviewWired === false
     ) {
       return null;
@@ -1886,7 +1903,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
         // left parks `ci-failed-no-rounds`, the clear reason.
         // With the review rounds spent the CI failure is judged in `watching-ci`, where a quality-only
         // failure may still take its bounded CI-fix round (CB41) and anything else parks as before.
-        if (facts.ci === 'failed' && record.round >= LANE_RUN_MAX_ROUND) {
+        if (facts.ci === 'failed' && !laneRunRoundsLeft(record.round, fixRoundLimit)) {
           return enter('watching-ci');
         }
         return afterFailure(record.round, facts.ci === 'failed' ? 'ci' : 'merge-queue');
@@ -2056,11 +2073,12 @@ export function evaluateGlobalLaneRunGuards(
 
     // G3a: an unread intent without a result is reconciled first, in any state —
     // except under a halt, where a collect or gate reconcile would re-run its act
-    // body (an edit-only commit, a collect, a gate on the lane host; §3.7): the
+    // body (an edit-only commit, a collect, a gate on the lane host, an accept, which runs or reads
+    // the slow suites and can accept the head; §3.7): the
     // halt rules' decision (G4b/G6) applies instead. Prepare, dispatch, stop and
     // cancel reconciles stay as they are under halt (read-only or record-only).
     if (facts.pendingIntent !== null && facts.pendingIntent.reconciliation === 'unread') {
-      if (facts.halted && (facts.pendingIntent.step === 'collect' || facts.pendingIntent.step === 'gate' || facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue')) {
+      if (facts.halted && (facts.pendingIntent.step === 'collect' || facts.pendingIntent.step === 'gate' || facts.pendingIntent.step === 'accept' || facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue')) {
         if (facts.state === 'parked') {
           return wait('parked');
         }
@@ -2417,6 +2435,10 @@ export function evaluateGlobalLaneRunGuards(
       // normalized fix-round refusal goes to the failure path only on a live clean-worktree read.
       if (facts.collectRefusalNormalized === true && facts.worktreeCleanForCollectRetry === true) {
         return afterFailure(record.round, 'gate');
+      }
+      // A stopped seat whose commit could not be collected is a stopped seat: the next one is prepared.
+      if (facts.attempt?.phase === 'cancelled' && facts.attempt.stoppedHead !== undefined) {
+        return enter('seat-failed');
       }
       return park('step-refused', 'collect');
     }

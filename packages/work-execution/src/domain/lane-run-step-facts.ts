@@ -272,6 +272,41 @@ export function laneRunNoProgressSeatIndexes(entries: readonly LaneRunJournalEnt
   return [...found].sort((left, right) => left - right);
 }
 
+/** The digits of a commit id a stop records: a whole SHA-1 id, or the start of a SHA-256 one, which does not fit the token. */
+const STOPPED_HEAD_DIGITS = 40;
+const SEAT_HEAD_ADVANCED_PATTERN = /^head-advanced-([0-9a-f]{40})$/;
+
+/** The detail of a `stop-timeout` result whose stopped seat left the new commit `head` (a full id) on a clean worktree. */
+export function seatHeadAdvancedDetail(head: string): string {
+  return `head-advanced-${head.slice(0, STOPPED_HEAD_DIGITS)}`;
+}
+
+/** True when the full commit id `head` is the one a stop recorded as `stoppedHead`. */
+export function isStoppedHead(head: string, stoppedHead: string): boolean {
+  return head.slice(0, STOPPED_HEAD_DIGITS) === stoppedHead;
+}
+
+/**
+ * The commit the attempt's own `stop-timeout` recorded (`head-advanced-<commit id>`), as the first 40 digits
+ * of its id, else null. Compare it with `isStoppedHead`. The stop key names only a round and a seat, which a later attempt of the run can share, so a stop
+ * counts for the attempt the last prepare or dispatch intent before it placed there.
+ */
+export function laneRunStoppedHead(entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string): string | null {
+  let placed: { readonly round: number; readonly seatIndex: number } | null = null;
+  for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
+    if (parsed.step === 'prepare' || parsed.step === 'dispatch') {
+      placed = entry.mintedId === attemptId ? parsed : null;
+    } else if (parsed.step === 'stop' && placed?.round === parsed.round && placed.seatIndex === parsed.seatIndex && entry.key !== null) {
+      const result = finalResultOf(entries, entry.key);
+      const head = result?.reasonCode === 'stop-timeout' ? SEAT_HEAD_ADVANCED_PATTERN.exec(result.detail ?? '')?.[1] : undefined;
+      if (head !== undefined) {
+        return head;
+      }
+    }
+  }
+  return null;
+}
+
 /** True when a stop of (round, seat) has a final result with reason code 'stop-timeout'. */
 export function laneRunTimedOut(entries: readonly LaneRunJournalEntryRecord[], runId: string, round: number, seatIndex: number): boolean {
   for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
@@ -925,19 +960,21 @@ const PREMERGE_HEAD12_PATTERN = /^[0-9a-f]{12}$/;
  * final result (outcome not `ambiguous`) whose parsed key is kind `premerge`,
  * same `runId` and same `head12` maps `premerge-success` → `success`,
  * `premerge-failure` → `failure`, and `forge-refused` / `grant-refused` (or
- * any other reason code) → `refused`; the last such result wins. An
- * `overtaken` result sits on the old head's key, so filtering by `head12`
- * leaves a new head `'none'`. A null or non-12-hex head12 is `'none'`.
+ * any other reason code) → `refused`; the last such result wins.
+ * `premerge-overtaken` → `overtaken`: the post was settled because the head
+ * moved on, which is not a refusal. It sits on the old head's key, so a new
+ * head reads `'none'`; the reviewed head reads `overtaken` again when a later
+ * move has no carry. A null or non-12-hex head12 is `'none'`.
  */
 export function laneRunPremergePost(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   head12: string | null,
-): 'none' | 'success' | 'failure' | 'refused' {
+): 'none' | 'success' | 'failure' | 'refused' | 'overtaken' {
   if (typeof head12 !== 'string' || !PREMERGE_HEAD12_PATTERN.test(head12)) {
     return 'none';
   }
-  let post: 'none' | 'success' | 'failure' | 'refused' = 'none';
+  let post: 'none' | 'success' | 'failure' | 'refused' | 'overtaken' = 'none';
   for (const entry of entries) {
     if (entry.kind !== 'result' || isNonFinalLaneRunOutcome(entry.outcome) || entry.key === null || entry.runId !== runId) {
       continue;
@@ -953,6 +990,8 @@ export function laneRunPremergePost(
       post = 'success';
     } else if (entry.reasonCode === 'premerge-failure') {
       post = 'failure';
+    } else if (entry.outcome === 'overtaken' && entry.reasonCode === 'premerge-overtaken') {
+      post = 'overtaken';
     } else {
       post = 'refused';
     }
@@ -1309,13 +1348,14 @@ export function laneRunCiFailureRecorded(
 }
 
 /**
- * CB41: how many CI-fix rounds the run has used: the distinct `ci` keys at the last round (round 2 or above)
- * whose final result is `ci-failed`. A CI failure with a review round left is keyed below round 2 and never
- * counts. Bounded by the journal read; a malformed run id reads 0.
+ * CB41: how many CI-fix rounds the run has used: the distinct `ci` keys at the run's last review round
+ * (`limit`) or above whose final result is `ci-failed`. A CI failure with a review round left is keyed below it
+ * and never counts. Bounded by the journal read; a malformed run id reads 0.
  */
 export function laneRunCiFixRoundsUsed(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
+  limit: number = LANE_RUN_MAX_ROUND,
 ): number {
   if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
     return 0;
@@ -1328,7 +1368,7 @@ export function laneRunCiFixRoundsUsed(
     const parsed = parseLaneRunKey(entry.key);
     if (
       parsed !== null && parsed.kind === 'step' && parsed.runId === runId && parsed.step === 'ci' &&
-      entry.reasonCode === 'ci-failed' && parsed.round >= LANE_RUN_MAX_ROUND
+      entry.reasonCode === 'ci-failed' && parsed.round >= limit
     ) {
       keys.add(entry.key);
     }

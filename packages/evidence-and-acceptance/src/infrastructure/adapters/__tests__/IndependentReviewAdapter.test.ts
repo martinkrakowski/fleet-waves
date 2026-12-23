@@ -71,3 +71,21 @@ describe('IndependentReviewAdapter transport propagation (APIRV1a)', () => {
     expect('fallbackCode' in result).toBe(false);
   });
 });
+
+describe('IndependentReviewAdapter diagnostics propagation (REVCAPTURE-1)', () => {
+  const diagnostics = {
+    responseChars: 10, jsonParsed: true, verdictToken: 'FAIL', findingsDeclared: 0, findingsParsed: 0,
+    finishReason: 'stop', truncated: false, inputChars: 99,
+  };
+
+  it('propagates well-formed diagnostics of an unknown review', async () => {
+    expect((await run({ result: 'unknown', unknownReason: 'no-findings-on-fail', diagnostics })).diagnostics).toEqual(diagnostics);
+  });
+
+  it('drops malformed diagnostics, and any on a decided review, and keeps the review', async () => {
+    const malformed = await run({ result: 'unknown', unknownReason: 'empty', diagnostics: { ...diagnostics, note: 'text' } });
+    expect(malformed.result).toBe('unknown');
+    expect('diagnostics' in malformed).toBe(false);
+    expect('diagnostics' in (await run({ diagnostics }))).toBe(false);
+  });
+});

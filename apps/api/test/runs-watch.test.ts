@@ -576,6 +576,57 @@ describe("GET /v1/runs/:id/watch", () => {
     }
   }, 40_000);
 
+  it("gives the callers that a service names half of the places, so that a local caller still gets one", async () => {
+    setActiveApiToken(VALID_TOKEN);
+    configureFleetApiRuntime({ stateDir: tempDir });
+    configurePresentedTokenResolver((event) => ({
+      tokenId: String(event.node.req.headers["x-test-caller"]),
+      scopes: ["read"],
+    }));
+    configureWorkComposition(null);
+    let answer: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const done = { outcome: "ok", exitCode: 0, lines: [], nextCursor: 0, eof: true, redactedCount: 0 } as const;
+    const ask = async (caller: string, run = 0): Promise<number> => {
+      const runId = `run-01JB${String(run).padStart(22, "0")}`;
+      const headers = { authorization: `Bearer ${VALID_TOKEN}`, "x-test-caller": caller };
+      return (await fetch(`${baseUrl}/v1/runs/${runId}/watch`, { headers })).status;
+    };
+    // Later than every earlier test, so that their callers and reads no longer count.
+    const later = Date.now() + 600_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => later);
+    try {
+      // Three callers with 45 reads each: 128 of these reads may be in flight at a time.
+      configureWatchCall(async () => {
+        await held;
+        return done;
+      });
+      const reads: Promise<number>[] = [];
+      for (let index = 0; index < 135; index += 1) {
+        reads.push(ask(`service:reader-${index % 3}`, index));
+      }
+      reads.push(ask("local-reader"));
+      const statuses = await Promise.all(reads);
+      expect(statuses.filter((status) => status === 429)).toHaveLength(7);
+      expect(statuses.at(-1)).toBe(503);
+      answer?.();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      configureWatchCall(async () => done);
+      for (let index = 3; index < 128; index += 1) {
+        expect(await ask(`service:reader-${index}`)).toBe(200);
+      }
+      expect(await ask("service:reader-128")).toBe(429);
+      expect(await ask("service:reader-127")).toBe(200);
+      expect(await ask("another-local-reader")).toBe(200);
+    } finally {
+      clock.mockRestore();
+      answer?.();
+    }
+  }, 40_000);
+
   it("allows one read in flight per caller and run: a second read of the same run is refused while the first has not settled", async () => {
     configureApi("read", "watch-in-flight");
     let calls = 0;
