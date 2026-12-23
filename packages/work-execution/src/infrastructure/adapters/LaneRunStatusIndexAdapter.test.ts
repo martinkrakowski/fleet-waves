@@ -39,33 +39,21 @@ function runCreated(target: string, revision = 1, recordedAtMs = NOW): StatusEve
 }
 
 function stateChanged(target: string, revision = 1, recordedAtMs = NOW): StatusEventRecord {
-  return {
-    version: 1,
-    runId: target,
-    revision,
-    recordedAtMs,
-    kind: 'state-changed',
-    state: 'running',
-    round: null,
-    tier: null,
-    baseBranch: null,
-    stopMode: null,
-    prNumber: null,
-  };
+  const cleared = { round: null, tier: null, baseBranch: null };
+  return { ...runCreated(target, revision, recordedAtMs), ...cleared, kind: 'state-changed', state: 'running' };
 }
 
 function snapshotIndex(runs: readonly StatusSnapshotIndex['runs'][string][]): StatusSnapshotIndex {
-  const byRun: Record<string, StatusSnapshotIndex['runs'][string]> = {};
-  for (const entry of runs) {
-    byRun[entry.runId] = entry;
-  }
-  return {
-    version: 1,
-    indexRevision: 7,
-    updatedAtMs: NOW,
-    runs: byRun,
-    removedRevisions: {},
-  };
+  const byRun = Object.fromEntries(runs.map((entry) => [entry.runId, entry]));
+  return { version: 1, indexRevision: 7, updatedAtMs: NOW, runs: byRun, removedRevisions: {} };
+}
+
+function appendedResult(applied: number, indexRevision: number): Record<string, unknown> {
+  return { outcome: 'appended', applied, ignored: 0, indexRevision, updatedAtMs: NOW };
+}
+
+function refusedResult(reason: string): Record<string, unknown> {
+  return { outcome: 'refused', reason };
 }
 
 function entryOf(target: string, revision: number): StatusSnapshotIndex['runs'][string] {
@@ -158,6 +146,11 @@ describe('LaneRunStatusIndexAdapter', () => {
     JSON.parse(await fs.readFile(indexPath(), 'utf8')) as Record<string, unknown>;
   const runEntry = async (target: string): Promise<Record<string, unknown>> =>
     ((await readIndexFile())['runs'] as Record<string, Record<string, unknown>>)[target];
+  const adapterWithRunA = async (): Promise<LaneRunStatusIndexAdapter> => {
+    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
+    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    return adapter;
+  };
 
   it('refuses a blank state directory at construction', () => {
     expect(() => new LaneRunStatusIndexAdapter({ stateDir: '' })).toThrow(/state directory/);
@@ -168,13 +161,7 @@ describe('LaneRunStatusIndexAdapter', () => {
     const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
 
     const appended = await adapter.appendEvents([runCreated(RUN_A)]);
-    expect(appended).toEqual({
-      outcome: 'appended',
-      applied: 1,
-      ignored: 0,
-      indexRevision: 1,
-      updatedAtMs: NOW,
-    });
+    expect(appended).toEqual(appendedResult(1, 1));
 
     const lines = await readEvents();
     expect(lines[0]).toBe('{"version":1}');
@@ -194,31 +181,18 @@ describe('LaneRunStatusIndexAdapter', () => {
     });
 
     const second = await adapter.appendEvents([stateChanged(RUN_A, 1)]);
-    expect(second).toEqual({
-      outcome: 'appended',
-      applied: 1,
-      ignored: 0,
-      indexRevision: 2,
-      updatedAtMs: NOW,
-    });
+    expect(second).toEqual(appendedResult(1, 2));
     expect(await runEntry(RUN_A)).toMatchObject({ state: 'running', revision: 2 });
     expect(await readEvents()).toHaveLength(3);
   });
 
   it('separates a new event from an existing log line without a trailing newline', async () => {
-    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
-    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    const adapter = await adapterWithRunA();
     const existing = await fs.readFile(eventsPath(), 'utf8');
     await fs.writeFile(eventsPath(), existing.replace(/\n$/, ''), { mode: 0o600 });
 
     const appended = await adapter.appendEvents([stateChanged(RUN_A, 1)]);
-    expect(appended).toEqual({
-      outcome: 'appended',
-      applied: 1,
-      ignored: 0,
-      indexRevision: 2,
-      updatedAtMs: NOW,
-    });
+    expect(appended).toEqual(appendedResult(1, 2));
     const lines = await readEvents();
     expect(lines).toHaveLength(3);
     expect(lines[0]).toBe('{"version":1}');
@@ -231,38 +205,24 @@ describe('LaneRunStatusIndexAdapter', () => {
   });
 
   it('raises an event\'s revision above the run\'s current revision', async () => {
-    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
-    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    const adapter = await adapterWithRunA();
     const raised = await adapter.appendEvents([stateChanged(RUN_A, 1)]);
-    expect(raised).toEqual({
-      outcome: 'appended',
-      applied: 1,
-      ignored: 0,
-      indexRevision: 2,
-      updatedAtMs: NOW,
-    });
+    expect(raised).toEqual(appendedResult(1, 2));
     expect(await runEntry(RUN_A)).toMatchObject({ state: 'running', revision: 2 });
     const pair = await adapter.appendEvents([stateChanged(RUN_A, 1), stateChanged(RUN_A, 1)]);
-    expect(pair).toEqual({
-      outcome: 'appended',
-      applied: 2,
-      ignored: 0,
-      indexRevision: 4,
-      updatedAtMs: NOW,
-    });
+    expect(pair).toEqual(appendedResult(2, 4));
     expect(await runEntry(RUN_A)).toMatchObject({ revision: 4 });
   });
 
   it('restores the event log and index when the index write fails after its rename', async () => {
-    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
-    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    const adapter = await adapterWithRunA();
     const eventsBefore = await fs.readFile(eventsPath());
     const indexBefore = await fs.readFile(indexPath());
 
     failIndexDirectorySync(indexPath());
 
     const refused = await adapter.appendEvents([stateChanged(RUN_A, 1)]);
-    expect(refused).toEqual({ outcome: 'refused', reason: 'write-failed' });
+    expect(refused).toEqual(refusedResult('write-failed'));
     expect(await fs.readFile(eventsPath())).toEqual(eventsBefore);
     expect(await fs.readFile(indexPath())).toEqual(indexBefore);
     expect((await fs.readdir(tempDir)).sort()).toEqual(
@@ -271,8 +231,7 @@ describe('LaneRunStatusIndexAdapter', () => {
   });
 
   it('does not report a clean refusal when the prior index cannot be restored', async () => {
-    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
-    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    const adapter = await adapterWithRunA();
     failIndexDirectorySync(indexPath(), true);
 
     await expect(adapter.appendEvents([stateChanged(RUN_A, 1)])).rejects.toBeInstanceOf(
@@ -288,13 +247,12 @@ describe('LaneRunStatusIndexAdapter', () => {
     failIndexDirectorySync(indexPath());
 
     const refused = await adapter.appendEvents([runCreated(RUN_A)]);
-    expect(refused).toEqual({ outcome: 'refused', reason: 'write-failed' });
+    expect(refused).toEqual(refusedResult('write-failed'));
     expect(await fs.readdir(tempDir)).toEqual([]);
   });
 
   it('restores the event log when its durable append fails', async () => {
-    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
-    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    const adapter = await adapterWithRunA();
     const eventsBefore = await fs.readFile(eventsPath());
     const indexBefore = await fs.readFile(indexPath());
 
@@ -315,7 +273,7 @@ describe('LaneRunStatusIndexAdapter', () => {
     });
 
     const refused = await adapter.appendEvents([stateChanged(RUN_A, 1)]);
-    expect(refused).toEqual({ outcome: 'refused', reason: 'write-failed' });
+    expect(refused).toEqual(refusedResult('write-failed'));
     expect(await fs.readFile(eventsPath())).toEqual(eventsBefore);
     expect(await fs.readFile(indexPath())).toEqual(indexBefore);
   });
@@ -339,10 +297,7 @@ describe('LaneRunStatusIndexAdapter', () => {
       indexRevision: 1,
       updatedAtMs: NOW,
     });
-    expect(await adapter.readRun('not-a-run-id')).toEqual({
-      outcome: 'refused',
-      reason: 'invalid-run-id',
-    });
+    expect(await adapter.readRun('not-a-run-id')).toEqual(refusedResult('invalid-run-id'));
 
     const { release, done } = await holdLock(indexPath());
     const reader = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
@@ -360,10 +315,7 @@ describe('LaneRunStatusIndexAdapter', () => {
     const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
     expect(await adapter.readIndex()).toEqual({ outcome: 'unreadable', reason: 'io-error' });
     expect(await adapter.readRun(RUN_A)).toEqual({ outcome: 'unreadable', reason: 'io-error' });
-    expect(await adapter.appendEvents([runCreated(RUN_A)])).toEqual({
-      outcome: 'refused',
-      reason: 'store-unreadable',
-    });
+    expect(await adapter.appendEvents([runCreated(RUN_A)])).toEqual(refusedResult('store-unreadable'));
     expect(await fs.readFile(target, 'utf8')).toBe(body);
     expect(await fs.readdir(tempDir)).toEqual(['real-index.json', STATUS_INDEX_FILE_NAME]);
     await fs.rm(indexPath());
@@ -404,13 +356,8 @@ describe('LaneRunStatusIndexAdapter', () => {
     const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir, lockTimeoutMs: 50 });
     const { release, done } = await holdLock(indexPath());
 
-    expect(await adapter.appendEvents([runCreated(RUN_A)])).toEqual({
-      outcome: 'refused',
-      reason: 'lock-busy',
-    });
-    expect(
-      await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)])),
-    ).toEqual({ outcome: 'refused', reason: 'lock-busy' });
+    expect(await adapter.appendEvents([runCreated(RUN_A)])).toEqual(refusedResult('lock-busy'));
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)]))).toEqual(refusedResult('lock-busy'));
 
     release();
     await done;
@@ -455,31 +402,18 @@ describe('LaneRunStatusIndexAdapter', () => {
         ],
       ];
       for (const [batch, reason] of rows) {
-        expect(await hostile.appendEvents(batch as never)).toEqual({
-          outcome: 'refused',
-          reason,
-        });
+        expect(await hostile.appendEvents(batch as never)).toEqual(refusedResult(reason));
         expect(await fs.readdir(hostileDir)).toEqual([]);
       }
       expect(getterRan).toBe(false);
 
-      expect(await hostile.readRun('not-a-run-id')).toEqual({
-        outcome: 'refused',
-        reason: 'invalid-run-id',
-      });
+      expect(await hostile.readRun('not-a-run-id')).toEqual(refusedResult('invalid-run-id'));
       const runs: Record<string, unknown> = {};
       for (let index = 0; index < 4097; index += 1) {
         runs[runId(index)] = entryOf(runId(index), 1);
       }
-      expect(
-        await hostile.replaceIndex({
-          version: 1,
-          indexRevision: 1,
-          updatedAtMs: NOW,
-          runs,
-          removedRevisions: {},
-        } as never),
-      ).toEqual({ outcome: 'refused', reason: 'too-large' });
+      const oversized = { version: 1, indexRevision: 1, updatedAtMs: NOW, runs, removedRevisions: {} };
+      expect(await hostile.replaceIndex(oversized as never)).toEqual(refusedResult('too-large'));
       expect(await fs.readdir(hostileDir)).toEqual([]);
     } finally {
       await fs.rm(hostileDir, { recursive: true, force: true }).catch(() => {});
@@ -487,8 +421,7 @@ describe('LaneRunStatusIndexAdapter', () => {
   });
 
   it('replaces the index atomically and leaves the event log as it is', async () => {
-    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
-    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    const adapter = await adapterWithRunA();
     const eventsBefore = await fs.readFile(eventsPath());
 
     const replaced = await adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 3)]));
@@ -504,15 +437,11 @@ describe('LaneRunStatusIndexAdapter', () => {
   });
 
   it('restores the old index when a replace fails after its rename, and throws when it cannot', async () => {
-    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
-    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    const adapter = await adapterWithRunA();
     const indexBefore = await fs.readFile(indexPath());
 
     failIndexDirectorySync(indexPath());
-    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 3)]))).toEqual({
-      outcome: 'refused',
-      reason: 'write-failed',
-    });
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 3)]))).toEqual(refusedResult('write-failed'));
     expect(await fs.readFile(indexPath())).toEqual(indexBefore);
     vi.restoreAllMocks();
     failIndexDirectorySync(indexPath(), true);
@@ -534,10 +463,11 @@ describe('LaneRunStatusIndexAdapter', () => {
       await reader.replaceIndex(snapshotIndex([entryOf(RUN_B, 1)])),
       await reader.replaceIndex(null as never),
     ]) {
-      expect(refused).toEqual({ outcome: 'refused', reason: 'read-only' });
+      expect(refused).toEqual(refusedResult('read-only'));
     }
 
-    expect(await reader.readIndex()).toMatchObject({ outcome: 'read' });    expect(await reader.readRun(RUN_A)).toMatchObject({ outcome: 'found' });
+    expect(await reader.readIndex()).toMatchObject({ outcome: 'read' });
+    expect(await reader.readRun(RUN_A)).toMatchObject({ outcome: 'found' });
     expect(await fs.readFile(indexPath())).toEqual(before);
     expect(await fs.readFile(eventsPath())).toEqual(eventsBefore);
   });
