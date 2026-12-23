@@ -240,8 +240,9 @@ describe('ManageDaemonSchedulerUseCase', () => {
   it('renders the timer unit text', () => {
     const timer = renderDaemonUnits(FACTS).timer;
     expect(timer).toContain('OnUnitActiveSec=60s');
-    expect(timer).toContain('OnBootSec=60s');
-    expect(timer).toContain('Persistent=true');
+    expect(timer).toContain('OnActiveSec=60s');
+    expect(timer).not.toContain('OnBootSec=');
+    expect(timer).not.toContain('Persistent=');
     expect(timer).toContain('Unit=fleet-v2-daemon.service');
     expect(timer).toContain('WantedBy=timers.target');
   });
@@ -533,10 +534,11 @@ describe('ManageDaemonSchedulerUseCase shadow intake (OD7a1)', () => {
     expect(SHADOW_INTAKE_SERVICE_TEMPLATE).toContain(
       'Environment=FLEET_INSTALLATION_FILE={{installationFile}}',
     );
-    expect(SHADOW_INTAKE_TIMER_TEMPLATE).toContain('OnBootSec=120s');
+    expect(SHADOW_INTAKE_TIMER_TEMPLATE).toContain('OnActiveSec=120s');
+    expect(SHADOW_INTAKE_TIMER_TEMPLATE).not.toContain('OnBootSec=');
     expect(SHADOW_INTAKE_TIMER_TEMPLATE).toContain('OnUnitActiveSec=180s');
     expect(SHADOW_INTAKE_TIMER_TEMPLATE).toContain('AccuracySec=5s');
-    expect(SHADOW_INTAKE_TIMER_TEMPLATE).toContain('Persistent=true');
+    expect(SHADOW_INTAKE_TIMER_TEMPLATE).not.toContain('Persistent=');
     expect(SHADOW_INTAKE_TIMER_TEMPLATE).toContain(
       'Unit=fleet-v2-shadow-intake.service',
     );
