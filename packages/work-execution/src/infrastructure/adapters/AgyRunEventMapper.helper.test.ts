@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import { LANE_DIFF_SECRET_PATTERNS, namedSecretPatterns } from '@fleet/shared';
+
 import type { LaneSessionEvent } from '../../domain/value-objects/LaneSessionEvent.vo.js';
 
 import {
@@ -64,6 +66,29 @@ function multibyteAtBytes(bytes: number): string {
   return '€'.repeat(Math.floor(bytes / 3)) + 'x'.repeat(bytes % 3);
 }
 
+const TEXT_ROWS: readonly { readonly field: 'err' | 'response'; readonly kind: 'error' | 'message' }[] = [
+  { field: 'err', kind: 'error' },
+  { field: 'response', kind: 'message' },
+];
+
+function fullFilesFor(field: 'err' | 'response', text: string): Partial<AgyRunEventFiles> {
+  return field === 'err'
+    ? { err: text }
+    : { out: JSON.stringify({ response: text }) };
+}
+
+function textEvent(
+  result: MapAgyRunFilesResult,
+  kind: 'error' | 'message',
+): LaneSessionEvent | undefined {
+  return eventsOf(result).find((event) => event.kind === kind);
+}
+
+function matchesAnySecretShape(text: string): boolean {
+  return [...LANE_DIFF_SECRET_PATTERNS, ...namedSecretPatterns()]
+    .some((pattern) => pattern.regex.test(text));
+}
+
 describe('mapAgyRunFiles', () => {
   it('maps a running lane to a status without an error', () => {
     const events = eventsOf(mapAgyRunFiles(input({}, { lock: lockText(), out: '', err: '' })));
@@ -99,8 +124,8 @@ describe('mapAgyRunFiles', () => {
     expect(finished[1]?.summary).toEqual({ exit: 0, elapsedMs: 5000 });
   });
 
-  it('refuses every content policy other than summaries', () => {
-    for (const contentPolicy of ['full', null, 'raw', 42, ['summaries']]) {
+  it('refuses an unknown content policy', () => {
+    for (const contentPolicy of [null, 'raw', 42, ['summaries']]) {
       expectRefusal(mapAgyRunFiles({ ...input(), contentPolicy }), 'invalid-content-policy');
     }
     expect(kinds(eventsOf(mapAgyRunFiles(input())))).toEqual(['status']);
@@ -342,5 +367,128 @@ describe('mapAgyRunFiles', () => {
     expect(finished.slice(1, 4).map((event) => event.kind))
       .toEqual(running.slice(1, 4).map((event) => event.kind));
     expect(finished[4]?.kind).toBe('status');
+  });
+
+  it('screens the whole text before cutting it', () => {
+    // Assembled at run time so no secret-shaped literal appears in this file.
+    const key = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const text = 'a'.repeat(100) + '\n' + key + '\n' + 'b'.repeat(65_525);
+    expect(key).toHaveLength(20);
+    expect(text.slice(-MAX_ERR_CHARS).startsWith(key.slice(-10))).toBe(true);
+    for (const row of TEXT_ROWS) {
+      const result = mapAgyRunFiles(input({ contentPolicy: 'full' }, fullFilesFor(row.field, text)));
+      expect(result.outcome).toBe('mapped');
+      const event = textEvent(result, row.kind);
+      expect(event?.redaction).toBe('redacted');
+      expect(event?.text).toHaveLength(MAX_ERR_CHARS);
+      const serialized = JSON.stringify(result);
+      expect(serialized).not.toContain(key);
+      expect(serialized).not.toContain(key.slice(-10));
+    }
+  });
+
+  it('drops a text whose match spans a line feed', () => {
+    const across = 'http://localhost:8090\nyarn@4';
+    const cutInside = 'a'.repeat(100) + across + 'b'.repeat(MAX_ERR_CHARS - 7);
+    for (const row of TEXT_ROWS) {
+      for (const text of [across, cutInside]) {
+        const files = { ...fullFilesFor(row.field, text), last: lastLine() };
+        const result = mapAgyRunFiles(input({ contentPolicy: 'full' }, files));
+        const events = eventsOf(result);
+        const event = events.find((entry) => entry.kind === row.kind);
+        expect(event?.text).toBeUndefined();
+        expect(event?.redaction).toBe('redacted');
+        expect(events[0]?.kind).toBe('status');
+        expect(events[events.length - 1]).toMatchObject({ kind: 'status', summary: { exit: 0 } });
+      }
+      // No single line of the sample matches on its own.
+      for (const line of across.split('\n')) {
+        const single = mapAgyRunFiles(input({ contentPolicy: 'full' }, fullFilesFor(row.field, line)));
+        expect(textEvent(single, row.kind)?.text).toBe(line);
+      }
+    }
+  });
+
+  it('drops a text that matches only after the cut', () => {
+    const token = ['eyJ' + 'a'.repeat(20), 'a'.repeat(10), 'a'.repeat(MAX_ERR_CHARS - 35)].join('.');
+    expect(token).toHaveLength(MAX_ERR_CHARS);
+    const text = `x${token}`;
+    expect(matchesAnySecretShape(text)).toBe(false);
+    expect(matchesAnySecretShape(text.slice(-MAX_ERR_CHARS))).toBe(true);
+    for (const row of TEXT_ROWS) {
+      const result = mapAgyRunFiles(input({ contentPolicy: 'full' }, fullFilesFor(row.field, text)));
+      expect(result.outcome).toBe('mapped');
+      const event = textEvent(result, row.kind);
+      expect(event?.text).toBeUndefined();
+      expect(event?.redaction).toBe('redacted');
+    }
+  });
+
+  it('withholds a secret-shaped line by name', () => {
+    // Assembled at run time so no secret-shaped literal appears in this file.
+    const key = ['ghp', `_${'a'.repeat(20)}`].join('');
+    const text = ['first line', `prefix ${key} suffix`, 'last line'].join('\n');
+    const expected = [
+      'first line',
+      '[line withheld: secret-shaped (github-token)]',
+      'last line',
+    ].join('\n');
+    for (const row of TEXT_ROWS) {
+      const result = mapAgyRunFiles(input({ contentPolicy: 'full' }, fullFilesFor(row.field, text)));
+      const event = textEvent(result, row.kind);
+      expect(event?.text).toBe(expected);
+      expect(event?.redaction).toBe('redacted');
+      expect(JSON.stringify(result)).not.toContain(key);
+    }
+  });
+
+  it('drops a text with a NUL character', () => {
+    const text = `first line\n${String.fromCharCode(0)}\nlast line`;
+    for (const row of TEXT_ROWS) {
+      const result = mapAgyRunFiles(input({ contentPolicy: 'full' }, fullFilesFor(row.field, text)));
+      expect(result.outcome).toBe('mapped');
+      const event = textEvent(result, row.kind);
+      expect(event?.text).toBeUndefined();
+      expect(event?.redaction).toBe('redacted');
+    }
+  });
+
+  it('carries the final characters of a long text', () => {
+    const exact = 'c'.repeat(MAX_ERR_CHARS);
+    const long = 'a'.repeat(MAX_ERR_CHARS) + 'b'.repeat(100);
+    for (const row of TEXT_ROWS) {
+      const atBound = mapAgyRunFiles(input({ contentPolicy: 'full' }, fullFilesFor(row.field, exact)));
+      expect(textEvent(atBound, row.kind)?.text).toBe(exact);
+      expect(textEvent(atBound, row.kind)?.redaction).toBe('none');
+      expect(kinds(eventsOf(atBound))).not.toContain('gap');
+
+      const overBound = mapAgyRunFiles(input({ contentPolicy: 'full' }, fullFilesFor(row.field, long)));
+      expect(textEvent(overBound, row.kind)?.text).toBe(long.slice(-MAX_ERR_CHARS));
+      expect(textEvent(overBound, row.kind)?.redaction).toBe('none');
+    }
+  });
+
+  it('gives the same sequence under both policies and text only under full', () => {
+    const err = 'stderr sample text';
+    const response = 'response body sample';
+    const files: Partial<AgyRunEventFiles> = {
+      out: JSON.stringify({ response, denied_actions: [{ action: 'read_file' }] }),
+      err,
+      last: lastLine(),
+    };
+    const summaries = eventsOf(mapAgyRunFiles(input({ contentPolicy: 'summaries' }, files)));
+    const defaulted = eventsOf(mapAgyRunFiles(withoutPolicy(input({}, files))));
+    const full = eventsOf(mapAgyRunFiles(input({ contentPolicy: 'full' }, files)));
+    const sequence = (events: readonly LaneSessionEvent[]): string[] =>
+      events.map((event) => `${event.seq}:${event.kind}`);
+    expect(sequence(summaries)).toEqual(['1:status', '2:error', '3:tool-call', '4:message', '5:status']);
+    expect(sequence(defaulted)).toEqual(sequence(summaries));
+    expect(sequence(full)).toEqual(sequence(summaries));
+    for (const event of [...summaries, ...defaulted]) {
+      expect(event.text).toBeUndefined();
+      expect(event.redaction).toBe('none');
+    }
+    expect(full.map((event) => event.text)).toEqual([undefined, err, undefined, response, undefined]);
+    expect(full.every((event) => event.text !== undefined || event.redaction === 'none')).toBe(true);
   });
 });
