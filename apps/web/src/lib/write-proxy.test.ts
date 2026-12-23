@@ -1243,6 +1243,29 @@ describe("proxyWriteOperation with an injected registry", () => {
     expect(pulls).toBeLessThan(10);
   });
 
+  it("refuses an endless stream of zero-length exchange chunks without holding it open", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+
+    let pulls = 0;
+    let cancelled = false;
+    const empty = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(new Uint8Array(0));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    await expectExchangeAnswerRefused(store, webSessionId, new Response(empty, { status: 200 }));
+    expect(cancelled).toBe(true);
+    // Empty chunks never add bytes, so the read stops after a fixed handful
+    // of them instead of pulling and retaining chunks forever.
+    expect(pulls).toBeLessThan(25);
+  });
+
   it("accepts an exchange answer with further fields", async () => {
     const store = new WebSessionStore();
     const webSessionId = await createSession(store);

@@ -42,6 +42,9 @@ const MAX_JSON_DEPTH = 8;
  */
 const MAX_EXCHANGE_ANSWER_BYTES = 4_096;
 
+/** Cap on byte-free chunks so a stream of empty chunks cannot hold the read open. */
+const MAX_EXCHANGE_ANSWER_EMPTY_CHUNKS = 16;
+
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   "__proto__",
   "constructor",
@@ -537,6 +540,7 @@ async function readBoundedExchangeAnswer(
   const reader = bodyStream.getReader();
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
+  let emptyChunks = 0;
   for (;;) {
     let chunk: ReadableStreamReadResult<Uint8Array>;
     try {
@@ -546,6 +550,18 @@ async function readBoundedExchangeAnswer(
     }
     if (chunk.done) {
       break;
+    }
+    if (chunk.value.byteLength === 0) {
+      emptyChunks += 1;
+      if (emptyChunks > MAX_EXCHANGE_ANSWER_EMPTY_CHUNKS) {
+        try {
+          await reader.cancel();
+        } catch {
+          // The refusal does not depend on the cancel succeeding.
+        }
+        return null;
+      }
+      continue;
     }
     totalBytes += chunk.value.byteLength;
     if (totalBytes > maxBytes) {
