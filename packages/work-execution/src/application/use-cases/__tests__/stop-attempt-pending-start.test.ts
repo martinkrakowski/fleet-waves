@@ -103,6 +103,20 @@ describe('stopping an attempt whose start is pending', () => {
     }
   });
 
+  it('cancels no start for a stored record that the full attempt reader refuses', async () => {
+    const records = [
+      // Only what the repository itself checks, plus the two fields the cancel branches on.
+      { id: 'attempt-1', workOrderId: 'wo-1', state: 'dispatching', dispatchRevision: 3 } as unknown as AttemptRecord,
+      dispatching({ kind: 'unknown' as AttemptRecord['kind'] }),
+      dispatching({ createdAtIso: undefined as unknown as string }),
+    ];
+    for (const record of records) {
+      const { events } = await stopOnce(record, async () => undefined);
+      expect(events).toContain('abort');
+      expect(cancelsIn(events)).toEqual([]);
+    }
+  });
+
   it('answers the same stop when the cancel fails', async () => {
     const without = await stopOnce(dispatching());
     const failures = [

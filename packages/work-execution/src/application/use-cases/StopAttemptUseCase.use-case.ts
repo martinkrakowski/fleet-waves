@@ -8,6 +8,7 @@
  */
 
 import type { ActionJournalEntryRecord, AttemptRecord } from '../../domain/execution-records.js';
+import { readAttemptRecord } from '../../domain/execution-record-readers.js';
 import type { StopAttemptPort, StopAttemptRequest, StopAttemptResult } from '../ports/in/StopAttemptPort.in-port.js';
 import {
   AttemptRevisionConflictError,
@@ -174,12 +175,17 @@ async function cancelPendingStartOf(
   cancel: StopAttemptDependencies['cancelPendingStart'],
   attempt: AttemptRecord,
 ): Promise<void> {
-  const revision = attempt.dispatchRevision;
-  if (attempt.state !== 'dispatching' || !Number.isSafeInteger(revision) || Number(revision) < 0) {
+  // The repository checks only a record's identity strings, so the whole record is read here before it is used.
+  const read = readAttemptRecord(attempt);
+  if (!read.ok) {
+    return;
+  }
+  const revision = read.record.dispatchRevision;
+  if (read.record.state !== 'dispatching' || !Number.isSafeInteger(revision) || Number(revision) < 0) {
     return;
   }
   try {
-    await cancel?.(attempt);
+    await cancel?.(read.record);
   } catch {
     // The stop goes on: the queue age limit still ends a start that was not cancelled.
   }
