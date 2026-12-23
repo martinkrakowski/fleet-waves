@@ -114,6 +114,8 @@ import {
   WorktreeGcGate,
   decisionOfSummary,
   type WorktreeGcDecision,
+  cleanUpMergedRuns,
+  mergedRunIdsOf,
   passReachedTerminal,
   sweepWorktrees,
 } from './conductor-worktree-gc.js';
@@ -1987,6 +1989,9 @@ async function runCommand(
           markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
           reportNewAttention(io, seenAttention, result.attention);
           reportInstallationTrust(io, options);
+          if (!flags.dryRun) {
+            await maybeCleanUpMerged(io, runtime, options, driver.policy.reaper, worktreeGate, result);
+          }
           // A `--once` process ends with its pass and could only end after the sweep: `conductor worktrees gc` on a timer does it.
           if (!flags.once) {
             await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
@@ -2031,6 +2036,33 @@ async function runCommand(
     }
     throw error;
   }
+}
+
+/**
+ * The final clean-up phase of the runs this pass saw merge; it runs after everything the pass has to record is saved.
+ * A pass without a merge does nothing here. Needs the `merged-worktree` repair, the owner's leave to remove merged
+ * worktrees. One stderr line; never throws.
+ */
+export async function maybeCleanUpMerged(
+  io: CliIo,
+  runtime: FleetCliRuntime,
+  options: ConductorCliOptions,
+  reaper: ResolvedConductorReaperPolicy,
+  gate: WorktreeGcGate,
+  result: Extract<RunConductorPassResult, { readonly outcome: 'completed' }>,
+): Promise<void> {
+  const runIds = mergedRunIdsOf(result.runs);
+  if (runIds.length === 0 || !reaper.enabled || !reaper.repairs['merged-worktree']) {
+    return;
+  }
+  const mergedCleanup = await cleanUpMergedRuns({
+    runtime,
+    gate,
+    runIds,
+    nowIso: () => nowIsoOf(options),
+    checkHalt: () => readSweepHaltStatus(runtime.conductor.halt, runtime.conductor.killallHalt, types.isProxy),
+  });
+  io.stderr(`${JSON.stringify({ mergedCleanup })}\n`);
 }
 
 /**

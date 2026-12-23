@@ -2,10 +2,12 @@
 /**
  * SpendBudgetAdapter implements SpendBudgetPort over the spend ledger and an
  * operator-declared budget list. A provider with no configured budget is
- * allowed immediately without calling `ledger.readMonth`. With a budget, the
+ * allowed immediately without calling the ledger. With a budget, the
  * UTC month of `nowIso` selects the ledger file; the month's rows are read
  * inside a `try / catch`, summarised with `summariseSpendMonth` and decided
- * with `decideProviderBudget`. Any thrown error, `unreadable` ledger result,
+ * with `decideProviderBudget`. A ledger that has `hasGap` is asked after the
+ * read, and the rows decided on are those of a second read. Any thrown error,
+ * `unreadable` ledger result, gap answer other than `false`,
  * malformed ledger response, or invalid input returns
  * `{ allowed: false, reason: 'budget-unknown' }`, never `allowed`. The
  * decision never kills running work: a caller applies it at its own dispatch
@@ -81,6 +83,21 @@ function readEnvelopeRows(read: unknown): readonly never[] | null {
   return list as unknown as readonly never[];
 }
 
+/** The string `attemptId` own data of each row; any other row adds none. */
+function attemptIdsOf(rows: readonly unknown[]): string[] {
+  const ids: string[] = [];
+  for (const row of rows) {
+    if (typeof row !== 'object' || row === null || types.isProxy(row)) {
+      continue;
+    }
+    const id = ownData(row, 'attemptId')?.value;
+    if (typeof id === 'string') {
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
 export class SpendBudgetAdapter implements SpendBudgetPort {
   private readonly ledger: SpendLedgerPort;
   private readonly budgets: ReadonlyMap<string, number>;
@@ -120,13 +137,7 @@ export class SpendBudgetAdapter implements SpendBudgetPort {
       if (monthlyUsd === undefined) {
         return { allowed: true };
       }
-      let read: Awaited<ReturnType<SpendLedgerPort['readMonth']>>;
-      try {
-        read = await this.ledger.readMonth(month);
-      } catch {
-        return unknown;
-      }
-      const rows = readEnvelopeRows(read);
+      const rows = await this.readRowsWithoutGap(month);
       if (rows === null) {
         return unknown;
       }
@@ -136,5 +147,34 @@ export class SpendBudgetAdapter implements SpendBudgetPort {
     } catch {
       return unknown;
     }
+  }
+
+  /** The month's rows, or null when the read throws or is not readable. */
+  private async readRows(month: string): Promise<readonly never[] | null> {
+    try {
+      return readEnvelopeRows(await this.ledger.readMonth(month));
+    } catch {
+      return null;
+    }
+  }
+
+  /** The rows to decide on, or null when they cannot be shown to be complete. */
+  private async readRowsWithoutGap(month: string): Promise<readonly never[] | null> {
+    const rows = await this.readRows(month);
+    if (rows === null) {
+      return null;
+    }
+    const ledger = this.ledger;
+    const hasGap = ledger.hasGap;
+    if (hasGap === undefined) {
+      return rows;
+    }
+    if ((await hasGap.call(ledger, month, attemptIdsOf(rows))) !== false) {
+      return null;
+    }
+    // A row can be stored and its marker removed between the first read and the
+    // gap question, so the decision uses a second read. An append that arms
+    // after the markers were listed is later than this check; no lock is taken.
+    return await this.readRows(month);
   }
 }
