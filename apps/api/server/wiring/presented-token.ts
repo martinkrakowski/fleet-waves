@@ -13,6 +13,8 @@ export interface PresentedToken {
   /** The verified actor of a session-minted token; the shared bearer has none. */
   readonly actor?: string;
   readonly sessionId?: string;
+  /** The account id of a named caller that may answer a question; only the answers route reads it. */
+  readonly answerActor?: string;
 }
 
 /** Until T3a: the one shared bearer, presented under a fixed id that is not derived from its value. */
@@ -61,6 +63,7 @@ export function presentedToken(event: H3Event): PresentedToken {
     scopes: [...resolved.scopes],
     ...(resolved.actor !== undefined ? { actor: resolved.actor } : {}),
     ...(resolved.sessionId !== undefined ? { sessionId: resolved.sessionId } : {}),
+    ...(resolved.answerActor !== undefined ? { answerActor: resolved.answerActor } : {}),
   };
 }
 
