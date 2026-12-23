@@ -3358,6 +3358,15 @@ function escalationParkFindingsOf(shared: FixPrepareShared): readonly HandoverFi
   }));
 }
 
+/** The seats the prepare request marks unhealthy: none for an escalation, which names its own seat. */
+function unexpressibleFixSeatsField(
+  shared: FixPrepareWired,
+  escalationSeatId: string | undefined,
+): Pick<PrepareFixAttemptRequest, 'unhealthySeatIds'> {
+  const ids = shared.gathered.inexpressibleSeatIds ?? [];
+  return escalationSeatId === undefined && ids.length > 0 ? { unhealthySeatIds: ids } : {};
+}
+
 /**
  * Steps 18–23: mint the fix attempt id and journal its intent, place the
  * brief package, prepare the fix attempt, save the record and append the
@@ -3430,6 +3439,8 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
     briefPackagePath: briefResult.prepared.prosePath,
     ...(noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
     ...(escalationSeatId === undefined ? {} : { escalationSeatId }),
+    // The use case selects the seat again, so it has to skip the same seats.
+    ...unexpressibleFixSeatsField(shared, escalationSeatId),
   };
   let prepared: PrepareFixAttemptResult;
   try {
