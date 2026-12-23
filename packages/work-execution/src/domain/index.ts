@@ -190,6 +190,7 @@ export * from "./state-compaction.js";
 export * from "./status-projection.js";
 export * from "./stopped-attempt.js";
 export * from "./stranded-remedy.js";
+export * from "./test-change-signals.js";
 export * from "./train-health-announcements.js";
 export * from "./train-health-rules.js";
 export * from "./unit-brief-lint.js";
