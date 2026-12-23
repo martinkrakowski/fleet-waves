@@ -728,7 +728,7 @@ function relayAttemptPathHash(attemptId: string): string {
 
 /** The margin a relay gate sweep keeps past the last journalled deadline before it removes anything. */
 const RELAY_SWEEP_MARGIN_MS = 5 * 60 * 1000;
-/** At most this many worktrees are swept in one call; the rest waits for the next one. */
+/** At most this many candidates are worked on in one call; the rest waits for the next one. */
 const RELAY_SWEEP_MAX_CANDIDATES = 64;
 const RELAY_SWEEP_ATTEMPT_ID_MAX = 256;
 const RELAY_SWEEP_ISO_MAX = 64;
@@ -1817,10 +1817,15 @@ export class GatePredicateAdapter implements GatePredicatePort {
       let removed = 0;
       let locked = 0;
       let failed = 0;
+      // The bound is on the work of one call: a candidate whose lock is held
+      // costs a lock attempt too, so it counts towards it like a removed or a
+      // failed one. The rest waits for the next call.
+      let worked = 0;
       for (const candidate of candidates) {
-        if (removed + failed >= RELAY_SWEEP_MAX_CANDIDATES) {
+        if (worked >= RELAY_SWEEP_MAX_CANDIDATES) {
           break;
         }
+        worked += 1;
         const lock = await acquireRelayGateLock(executor, {
           relayHost: relay.runner.host ?? relay.runner.hostName ?? '',
           worktreePath: candidate.path,

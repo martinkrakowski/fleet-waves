@@ -639,27 +639,38 @@ describe('relay gate worktree sweep', () => {
     expect(readdirSync(worktreeRoot)).toEqual([]);
   });
 
-  it('sweeps later worktrees past 64 locked ones in the same call', async () => {
+  it('counts a locked worktree towards the work bound of one sweep call', async () => {
     const lockedPaths: string[] = [];
+    const freePaths: string[] = [];
     for (let index = 0; index < 64; index += 1) {
       const path = join(worktreeRoot, gateName(ATTEMPT, hexTag(index)));
       mkdirSync(path);
-      symlinkSync(ownerText(), path + '.lock');
-      lockedPaths.push(path);
+      if (index < 32) {
+        symlinkSync(ownerText(), path + '.lock');
+        lockedPaths.push(path);
+      } else {
+        freePaths.push(path);
+      }
     }
     const later = join(worktreeRoot, gateName(ATTEMPT, hexTag(64)));
     mkdirSync(later);
-    hooks.listOutput = [...lockedPaths, later]
+    hooks.listOutput = [...lockedPaths, ...freePaths, later]
       .map((path) => `worktree ${path}\nHEAD ${HEAD}\ndetached\n`)
       .join('\n');
 
+    // A locked candidate is work of this call too: 64 candidates are worked
+    // on, so the 65th one waits for the next call.
     expect(await makeAdapter().reapRelayGateWorktrees(reapRequest())).toEqual({
       outcome: 'swept',
-      removed: 1,
-      locked: 64,
+      removed: 32,
+      locked: 32,
       failed: 0,
     });
-    expect(existsSync(later)).toBe(false);
-    expect(locks()).toHaveLength(64);
+    expect(existsSync(later)).toBe(true);
+    expect(locks()).toHaveLength(32);
+    expect(
+      records.filter((argv) => argv.includes('worktree') && argv.includes('remove')),
+    ).toHaveLength(32);
+    expect(noRmOnAWorktree()).toBe(true);
   });
 });
