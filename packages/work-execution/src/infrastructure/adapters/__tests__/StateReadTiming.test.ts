@@ -13,6 +13,7 @@ import {
   StateFileUnknownVersionError,
   StateFileUnreadableError,
   StateFileUnreadableReadOnlyError,
+  withFileLock,
 } from '../file-store.js';
 import { LaneRunJournalAdapter, resetRunJournalReadCache } from '../LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
@@ -172,6 +173,39 @@ describe('whole-file state read timing', () => {
     expect(inside.attempts.map((a) => a.id)).toEqual(['att-1']);
     expect(inside.journal).toHaveLength(1);
     expect(inside.runs.map((r) => r.runId)).toEqual([RUN]);
+  });
+
+  it('a save counts its locked read as a read only, its write as one write and its lock as one wait', async () => {
+    await seed();
+    const recorder = new PassPhaseRecorder(steppingClock());
+    const { timing } = await recorder.measure(async () => {
+      await new AttemptRepositoryAdapter({ stateDir: dir }).saveAttempt({ ...attempt(), id: 'att-2' });
+    });
+    const once = [{ file: 'attempts', count: 1, totalMs: STEP_MS }];
+    expect(timing?.stateReads).toEqual(once);
+    expect(timing?.stateWrites).toEqual(once);
+    expect(timing?.lockWaits).toEqual(once);
+  });
+
+  it('a writer that waits for a held lock records at least the wait, and one that does not wait far less', async () => {
+    await seed();
+    const attempts = new AttemptRepositoryAdapter({ stateDir: dir });
+    const waitOf = async (id: string): Promise<number> => {
+      const { timing } = await new PassPhaseRecorder().measure(() => attempts.saveAttempt({ ...attempt(), id }));
+      return timing?.lockWaits?.find((entry) => entry.file === 'attempts')?.totalMs ?? -1;
+    };
+    const free = await waitOf('att-free');
+    const HELD_MS = 400;
+    let blocked: Promise<number> | undefined;
+    await withFileLock(path.join(dir, 'attempts.json.lock'), async () => {
+      blocked = waitOf('att-blocked');
+      await new Promise((resolve) => setTimeout(resolve, HELD_MS));
+    });
+    // The writer started a moment after the lock was taken, so allow a small margin.
+    expect(await blocked).toBeGreaterThanOrEqual(HELD_MS - 50);
+    expect(free).toBeGreaterThanOrEqual(0);
+    expect(free).toBeLessThan(HELD_MS - 50);
+    expect((await attempts.listAllAttempts()).map((a) => a.id).sort()).toEqual(['att-1', 'att-blocked', 'att-free']);
   });
 
   describe('records state read timing even when the file fails with unknown-version or unreadable', () => {
