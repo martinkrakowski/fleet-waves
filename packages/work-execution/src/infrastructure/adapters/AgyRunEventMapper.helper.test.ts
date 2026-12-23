@@ -492,4 +492,51 @@ describe('mapAgyRunFiles', () => {
     expect(full.map((event) => event.text)).toEqual([undefined, err, undefined, response, undefined]);
     expect(full.every((event) => event.text !== undefined || event.redaction === 'none')).toBe(true);
   });
+
+  it('withholds a key block as one group of lines', () => {
+    // Markers and body are assembled at run time from dummy data.
+    const header = ['-----BEGIN', 'PRIVATE KEY-----'].join(' ');
+    const footer = ['-----END', 'PRIVATE KEY-----'].join(' ');
+    const body = ['Q'.repeat(64), 'R'.repeat(64)];
+    const held = '[line withheld: secret-shaped (private-key-block)]';
+    const cases: readonly { readonly lines: readonly string[]; readonly expected: readonly string[] }[] = [
+      { lines: ['before', header, ...body, footer, 'after'], expected: ['before', held, 'after'] },
+      { lines: ['before', header, ...body], expected: ['before', held] },
+      { lines: [...body, footer, 'after'], expected: [held, 'after'] },
+      {
+        lines: [header, ...body, footer, 'between', ...body, footer, 'after'],
+        expected: [held, 'after'],
+      },
+      {
+        lines: [...body, `${footer}${header}`, ...body, footer, 'after'],
+        expected: [held, 'after'],
+      },
+    ];
+    for (const row of TEXT_ROWS) {
+      for (const sample of cases) {
+        const files = fullFilesFor(row.field, sample.lines.join('\n'));
+        const event = textEvent(mapAgyRunFiles(input({ contentPolicy: 'full' }, files)), row.kind);
+        expect(event?.text).toBe(sample.expected.join('\n'));
+        expect(event?.redaction).toBe('redacted');
+      }
+    }
+  });
+
+  it('withholds both parts of a key block divided between the two texts', () => {
+    const header = ['-----BEGIN', 'PRIVATE KEY-----'].join(' ');
+    const footer = ['-----END', 'PRIVATE KEY-----'].join(' ');
+    const head = 'Q'.repeat(64);
+    const tail = 'R'.repeat(64);
+    const result = mapAgyRunFiles(input({ contentPolicy: 'full' }, {
+      err: [header, head].join('\n'),
+      out: JSON.stringify({ response: [tail, footer].join('\n') }),
+    }));
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain(head);
+    expect(serialized).not.toContain(tail);
+    for (const row of TEXT_ROWS) {
+      expect(textEvent(result, row.kind)?.text)
+        .toBe('[line withheld: secret-shaped (private-key-block)]');
+    }
+  });
 });

@@ -103,6 +103,9 @@ const CONTROL_CHAR_PATTERN = new RegExp(
 const WITHHELD_FIELD = (name: string): string => `[withheld: secret-shaped (${name})]`;
 const WITHHELD_LINE = (name: string): string => `[line withheld: secret-shaped (${name})]`;
 
+/** A private key block marker; the capture says whether it opens or closes a block. */
+const KEY_MARKER_PATTERN = /(BEGIN|END) [A-Z0-9 ]{0,60}PRIVATE KEY/g;
+
 /** Producer's one-line completion record, in exact field order and formats. */
 const LAST_LINE_PATTERN =
   /^end=(?<end>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) exit=(?<exit>0|[1-9][0-9]*) secs=(?<secs>0|[1-9][0-9]*) tokens=(?<tokens>\?|[0-9]+) denied=(?<denied>0|[1-9][0-9]*) model=(?<model>[^-\s]\S*) mode=(?<mode>accept-edits|auto|plan|full) before=(?<before>none|[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -230,7 +233,53 @@ type ScreenedText =
   | { readonly kind: 'drop' };
 
 /**
- * Screens the whole text line by line, then tests the joined text and the cut
+ * Which lines belong to a private key block: each marker line, everything
+ * through the closing line (or the end of the text when none follows), and,
+ * for a closing line with no opening one, everything since the last marker.
+ */
+function keyBlockLines(lines: readonly string[]): readonly boolean[] {
+  const inBlock: boolean[] = [];
+  let open = false;
+  let afterMarker = 0;
+  lines.forEach((line, index) => {
+    const markers = Array.from(line.matchAll(KEY_MARKER_PATTERN), (match) => match[1]);
+    if (markers.length === 0) {
+      inBlock.push(open);
+      return;
+    }
+    if (!open && markers[0] === 'END') {
+      inBlock.fill(true, afterMarker);
+    }
+    inBlock.push(true);
+    open = markers.at(-1) === 'BEGIN';
+    afterMarker = index + 1;
+  });
+  return inBlock;
+}
+
+/** Replaces secret-shaped lines, and each run of key block lines, by a placeholder. */
+function withholdLines(text: string): { readonly joined: string; readonly redacted: boolean } {
+  const lines = text.split('\n');
+  const inBlock = keyBlockLines(lines);
+  const kept: string[] = [];
+  let redacted = false;
+  lines.forEach((line, index) => {
+    if (inBlock[index]) {
+      redacted = true;
+      if (!inBlock[index - 1]) {
+        kept.push(WITHHELD_LINE('private-key-block'));
+      }
+      return;
+    }
+    const pattern = secretShapeOf(line);
+    redacted = redacted || pattern !== null;
+    kept.push(pattern === null ? line : WITHHELD_LINE(pattern));
+  });
+  return { joined: kept.join('\n'), redacted };
+}
+
+/**
+ * Screens the whole text by line, then tests the joined text and the cut
  * text as wholes so neither a cross-line match nor a cut-created match survives.
  * `redacted` reflects the whole text, even if the cut removes a placeholder.
  */
@@ -238,18 +287,7 @@ function screenTextLines(text: string): ScreenedText {
   if (text.includes('\u0000')) {
     return { kind: 'drop' };
   }
-  let redacted = false;
-  const joined = text
-    .split('\n')
-    .map((line) => {
-      const pattern = secretShapeOf(line);
-      if (pattern === null) {
-        return line;
-      }
-      redacted = true;
-      return WITHHELD_LINE(pattern);
-    })
-    .join('\n');
+  const { joined, redacted } = withholdLines(text);
   if (secretShapeOf(joined) !== null) {
     return { kind: 'drop' };
   }
@@ -419,6 +457,36 @@ function deniedActionTool(entry: unknown): ActionRead {
   return { kind: 'tool', action };
 }
 
+/** Appends one tool-call event per usable `denied_actions` entry. */
+function appendToolCalls(
+  events: LaneSessionEvent[],
+  source: LaneSessionEventSource,
+  denied: unknown,
+  at: string,
+  contentPolicy: 'summaries' | 'full',
+): StepResult {
+  if (denied === undefined) {
+    return STEP_OK;
+  }
+  const bounded = readBoundedDenseArray(denied, MAX_DENIED_ACTIONS);
+  if (bounded === null) {
+    return INVALID_OUT;
+  }
+  for (const entry of bounded.array) {
+    const tool = deniedActionTool(entry);
+    if (tool.kind === 'invalid') {
+      return INVALID_OUT;
+    }
+    if (tool.kind === 'drop') {
+      continue;
+    }
+    if (!pushEvent(events, source, 'tool-call', at, { tool: tool.action }, undefined, contentPolicy)) {
+      return INVALID_STREAM;
+    }
+  }
+  return STEP_OK;
+}
+
 /** Appends the tool-call and message events of one parsed `out` record. */
 function appendOutRecord(
   events: LaneSessionEvent[],
@@ -427,24 +495,9 @@ function appendOutRecord(
   at: string,
   contentPolicy: 'summaries' | 'full',
 ): StepResult {
-  const denied = record.denied_actions;
-  if (denied !== undefined) {
-    const bounded = readBoundedDenseArray(denied, MAX_DENIED_ACTIONS);
-    if (bounded === null) {
-      return INVALID_OUT;
-    }
-    for (const entry of bounded.array) {
-      const tool = deniedActionTool(entry);
-      if (tool.kind === 'invalid') {
-        return INVALID_OUT;
-      }
-      if (tool.kind === 'drop') {
-        continue;
-      }
-      if (!pushEvent(events, source, 'tool-call', at, { tool: tool.action }, undefined, contentPolicy)) {
-        return INVALID_STREAM;
-      }
-    }
+  const toolCalls = appendToolCalls(events, source, record.denied_actions, at, contentPolicy);
+  if (!toolCalls.ok) {
+    return toolCalls;
   }
   if (typeof record.response !== 'string') {
     return INVALID_OUT;
