@@ -147,7 +147,10 @@ const INVALID_INPUT_RESULT: McpToolResult = {
 
 /** Id pattern shared by the attempt, work-order and project tool inputs. */
 const TOOL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const TOOL_ID_SCHEMA = z.string().regex(TOOL_ID_PATTERN);
+const TOOL_ID_SCHEMA = z
+  .string()
+  .regex(TOOL_ID_PATTERN)
+  .refine((id) => !id.includes(".."));
 
 /** Input schemas for the read tools (strict: an extra key such as a path or URL is refused). */
 const COORDINATION_INPUT = z.strictObject({});

@@ -632,7 +632,9 @@ describe("fleet seat read tools", () => {
       ["fleet_seat_next", { projectId: PROJECT_ID, role: "review", round: 101 }],
       ["fleet_seat_next", { projectId: PROJECT_ID, role: "review", round: 1.5 }],
       ["fleet_seat_next", { projectId: PROJECT_ID, role: "review", extra: true }],
+      ["fleet_seat_next", { projectId: "project..example", role: "review" }],
       ["fleet_seat_assignments", {}],
+      ["fleet_seat_assignments", { workOrderId: "wo..example" }],
       ["fleet_seat_assignments", { workOrderId: null }],
       ["fleet_seat_assignments", { workOrderId: WORK_ORDER_ID, extra: true }],
     ];
