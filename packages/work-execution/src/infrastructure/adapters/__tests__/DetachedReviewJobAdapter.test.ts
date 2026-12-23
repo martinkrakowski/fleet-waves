@@ -599,6 +599,18 @@ describe('DetachedReviewJobAdapter', () => {
       expect(await reserve(nth(14), 'seat-14')).toEqual(FULL);
     });
 
+    it('counts a job past its deadline until its process is gone', async () => {
+      expect((await startReserved(adapter, jobOf({}, requestOf({ requestId: nth(0) })))).outcome).toBe('started');
+      const pid = await started(nth(0));
+      const now = nowSec();
+      writeFileSync(join(dirOf(nth(0)), 'meta'), `${now - 2000} ${now - 10} ${nth(0)} attempt-1 ${HEAD} code-review\n`);
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      expect(await reserve(nth(2))).toEqual(FULL);
+      process.kill(-pid, 'SIGKILL');
+      await until(() => existsSync(`/proc/${pid}`), (alive) => !alive);
+      expect(await reserve(nth(2))).toEqual(RESERVED);
+    });
+
     it.each([
       ['an empty', ''],
       ['a malformed', 'garbage\n'],

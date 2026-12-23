@@ -236,9 +236,9 @@ EOF
   case $deadline in ''|0*|*[!0-9]*|?????????????*) return 0;; esac
   pid_state "$1"
   if [ "$state" = none ] && [ "$now" -lt $((start + grace)) ]; then return 0; fi
-  if [ "$state" != alive ] || [ "$now" -ge "$deadline" ]; then held=no; fi
+  if [ "$state" != alive ]; then held=no; fi
 }
-# No job outlives its deadline, so an older directory cannot hold a slot.
+# Every job is killed at its deadline, so a directory two minutes older than that cannot hold a slot.
 jobs=$(find "$root" -mindepth 1 -maxdepth 1 -name 'review-*' -mmin -$((jobsecs / 60 + 2)) 2>/dev/null) || full
 while IFS= read -r dir; do
   [ -n "$dir" ] || continue

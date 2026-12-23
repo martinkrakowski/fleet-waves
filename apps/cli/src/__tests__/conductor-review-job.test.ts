@@ -40,10 +40,11 @@ describe('conductor review-job run', () => {
   });
   afterEach(() => rmSync(base, { recursive: true, force: true }));
 
-  function writeMeta(dir: string, over: { id?: string; attempt?: string; head?: string; kind?: string; deadline?: number } = {}): void {
+  function writeMeta(dir: string, over: { id?: string; attempt?: string; head?: string; kind?: string; start?: number; deadline?: number; more?: string } = {}): void {
+    const deadline = over.deadline ?? Math.floor(Date.now() / 1000) + 2000;
     writeFileSync(
       join(dir, 'meta'),
-      `100 ${over.deadline ?? 160} ${over.id ?? ID} ${over.attempt ?? 'attempt-1'} ${over.head ?? HEAD} ${over.kind ?? 'code-review'}\n`,
+      `${over.start ?? deadline - 2100} ${deadline} ${over.id ?? ID} ${over.attempt ?? 'attempt-1'} ${over.head ?? HEAD} ${over.kind ?? 'code-review'}${over.more ?? ''}\n`,
     );
   }
 
@@ -114,6 +115,24 @@ describe('conductor review-job run', () => {
     const io: CliIo = { stdout: () => undefined, stderr: () => undefined };
     expect(await reviewJobRunCommand(argvOf(), io, runtime, {}, { readStdin: async () => stdin })).toBe(0);
     expect(exitText()).toBe(`no-receipt review-unavailable ${ended ? 'timeout' : 'reviewer-ended'}\n`);
+  });
+
+  it('refuses a meta record that is too large or whose times no job can have, and never reviews', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const metas: Parameters<typeof writeMeta>[1][] = [
+      { more: ' '.repeat(5000) },
+      { deadline: now + 100_000 },
+      { start: now - 100, deadline: 999_999_999_999 },
+      { start: now - 100, deadline: now + 100 },
+      { start: now + 5000, deadline: now + 7100 },
+    ];
+    for (const meta of metas) {
+      writeMeta(job, meta);
+      const { code, requestReview } = await run({ outcome: 'no-receipt', reason: 'review-unavailable', detail: null });
+      expect(code).toBe(1);
+      expect(requestReview).not.toHaveBeenCalled();
+      expect(existsSync(join(job, 'exit'))).toBe(false);
+    }
   });
 
   it('records a refusal with its fixed reason', async () => {
