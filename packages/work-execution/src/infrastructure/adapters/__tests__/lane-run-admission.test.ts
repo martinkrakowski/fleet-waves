@@ -180,6 +180,8 @@ interface AdmissionHarnessOptions {
   readonly admissionSerializer?: AdmissionSerializer;
   /** CB39: persist the run record, run journal and execution journal here, so a second harness over it is a restart. */
   readonly stateDir?: string;
+  /** IH1b: whether a host's tunnel is up. */
+  readonly isHostUp?: (hostName: string) => boolean;
   /** C4: the preflight's quarantine, by (host, kind) pair. */
   readonly isPairQuarantined?: (pair: { readonly host: string; readonly kind: 'opencode' | 'agy' }, nowIso: string) => boolean | Promise<boolean>;
 }
@@ -228,6 +230,7 @@ function makeHarness(options: AdmissionHarnessOptions = {}) {
     maxActiveRuns: options.maxActiveRuns ?? 1,
     ...(options.candidateHosts === undefined ? { candidateHosts: CANDIDATE_HOSTS } : { candidateHosts: options.candidateHosts }),
     ...(options.admissionSerializer === undefined ? {} : { admissionSerializer: options.admissionSerializer }),
+    ...(options.isHostUp === undefined ? {} : { isHostUp: options.isHostUp }),
     ...(options.isPairQuarantined === undefined ? {} : { isPairQuarantined: options.isPairQuarantined }),
     ...(options.noProfileRead
       ? {}
@@ -778,10 +781,28 @@ describe('LaneRunAdmissionAdapter reserveFirst, quarantined pairs (C4)', () => {
     expect(harness.reserveCalls[0]?.candidateHosts).toEqual(CANDIDATE_HOSTS);
   });
 
-  it('an agy start is offered no agy host while the pair is quarantined (the reserve then refuses by kind)', async () => {
-    const harness = makeHarness({ candidateHosts: [...CANDIDATE_HOSTS, AGY_HOST], isPairQuarantined: quarantinedAgy });
+  it.each([
+    ['quarantined', { isPairQuarantined: quarantinedAgy }],
+    ['behind a tunnel that is down', { isHostUp: (hostName: string) => hostName !== 'lane-agy' }],
+  ])('returns no-capacity and calls no reserve when all hosts of the seat tool are %s and another kind is free', async (_label, state) => {
+    const harness = makeHarness({ candidateHosts: [...CANDIDATE_HOSTS, AGY_HOST], ...state });
+    expect(await harness.adapter.reserveFirst(firstReservationRequest({ seatTool: 'agy' }))).toEqual({ outcome: 'no-capacity' });
+    expect(harness.reserveCalls).toHaveLength(0);
+  });
+
+  it('offers only the healthy hosts of the seat tool', async () => {
+    const second = { ...AGY_HOST, name: 'lane-agy-2' };
+    const harness = makeHarness({ candidateHosts: [...CANDIDATE_HOSTS, AGY_HOST, second], isPairQuarantined: quarantinedAgy });
+    harness.setReserveAnswer(async () => ({ outcome: 'no-capacity' }));
     await harness.adapter.reserveFirst(firstReservationRequest({ seatTool: 'agy' }));
-    expect(harness.reserveCalls[0]?.candidateHosts?.map((host) => host.kind)).toEqual(['opencode']);
+    expect(harness.reserveCalls[0]?.candidateHosts).toEqual([second]);
+  });
+
+  it('leaves the refusal to the reserve when no host has the seat tool at all', async () => {
+    const harness = makeHarness({ isPairQuarantined: quarantinedAgy });
+    harness.setReserveAnswer(async () => ({ outcome: 'refused', reason: 'no candidate host of this kind' }));
+    expect(await harness.adapter.reserveFirst(firstReservationRequest({ seatTool: 'agy' }))).toEqual({ outcome: 'refused', reason: 'reserve-refused' });
+    expect(harness.reserveCalls[0]?.candidateHosts).toEqual(CANDIDATE_HOSTS);
   });
 
   it('every candidate quarantined waits no-capacity and the reserve is never called', async () => {
@@ -795,10 +816,10 @@ describe('LaneRunAdmissionAdapter reserveFirst, quarantined pairs (C4)', () => {
     const harness = makeHarness({ candidateHosts: [...CANDIDATE_HOSTS, AGY_HOST], isPairQuarantined: (pair) => quarantined && quarantinedAgy(pair) });
     harness.setReserveAnswer(async () => ({ outcome: 'no-capacity' }));
     await harness.adapter.reserveFirst(firstReservationRequest({ seatTool: 'agy' }));
-    expect(harness.reserveCalls[0]?.candidateHosts?.map((host) => host.name)).toEqual([HOST_NAME]);
+    expect(harness.reserveCalls).toHaveLength(0);
     quarantined = false;
     await harness.adapter.reserveFirst(firstReservationRequest({ seatTool: 'agy' }));
-    expect(harness.reserveCalls[1]?.candidateHosts?.map((host) => host.name)).toEqual([HOST_NAME, 'lane-agy']);
+    expect(harness.reserveCalls[0]?.candidateHosts?.map((host) => host.name)).toEqual(['lane-agy']);
   });
 });
 

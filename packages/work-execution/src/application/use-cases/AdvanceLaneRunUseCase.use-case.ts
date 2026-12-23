@@ -66,6 +66,7 @@ import type { EvidenceArchivePort, ReviewEmbedLimits } from '@fleet/evidence-and
 import type { AttemptDiffFactsPort } from '../ports/out/AttemptDiffFactsPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
 import type { ConductorForgeGrantPort } from '../ports/out/ConductorForgeGrantPort.out-port.js';
+import type { ReviewJobPort } from '../ports/out/ReviewJobPort.out-port.js';
 import type { ReviewRequestPort } from '../ports/out/ReviewRequestPort.out-port.js';
 import type { PrepareFixAttemptPort } from '../ports/in/PrepareFixAttemptPort.in-port.js';
 import type { PrepareBriefPackagePort } from '../ports/in/PrepareBriefPackagePort.in-port.js';
@@ -334,9 +335,11 @@ export interface AdvanceLaneRunDependencies {
   /**
    * GD1: read a fix attempt's worktree clean/dirty state (read-only) so a
    * clean gate-driven fix round may be re-gated once; absent → the fix round
-   * is never clean and keeps today's `fix-no-progress` park.
+   * is never clean and keeps today's `fix-no-progress` park. The ancestry
+   * probe tells whether a stopped seat left a new commit; absent → the
+   * next seat is prepared.
    */
-  readonly worktreeInspect?: Pick<WorkspacePort, 'inspectWorktree'>;
+  readonly worktreeInspect?: Pick<WorkspacePort, 'inspectWorktree' | 'isStrictDescendant'>;
   /**
    * GD2: the evidence archive a fix handover reads a failed gate's archived
    * output tail from (read-only); absent → the handover renders without the
@@ -368,6 +371,10 @@ export interface AdvanceLaneRunDependencies {
   readonly ciFixRounds?: number;
   /** `policy.conductor.maxSeatParks`: after this many seat-unavailable parks a run escalates (owner question, no automatic resume); absent → 3. */
   readonly maxSeatParks?: number;
+  /** `policy.conductor.detachedReviews`: `true` with `reviewJobs` wired runs each review as a detached job; else reviews run inline. */
+  readonly detachedReviews?: boolean;
+  /** Starts a detached review and reads its state; never its verdict, which is only the recorded receipt. */
+  readonly reviewJobs?: ReviewJobPort;
 }
 
 /** The request shape the pure readers take for granted; anything else is a usage error. */
@@ -404,6 +411,10 @@ function requestShapeError(request: AdvanceLaneRunRequest): AdvanceLaneRunRefusa
     }
     const creditHold = read('creditHold');
     if (creditHold !== undefined && typeof creditHold !== 'boolean') {
+      return 'invalid-request';
+    }
+    const haltedNow = read('haltedNow');
+    if (haltedNow !== undefined && typeof haltedNow !== 'function') {
       return 'invalid-request';
     }
     const phantom = read('worktreePhantom');

@@ -35,15 +35,15 @@ function isNonEmptyTrimmed(value: unknown): value is string {
 
 /**
  * The gate verdict → evidence result mapping: `pass` is a passing result,
- * `fail` is the failing one, and `unknown`/`skipped` map to the non-passing
- * value that means not established — never a passing value.
+ * `fail` is the failing one, `not-applicable` keeps its own name, and
+ * `unknown`/`skipped` map to the non-passing value that means not established.
  */
 function resultOf(verdict: GatePredicateVerdict): EvidenceResultValue {
   if (verdict === 'pass') {
     return 'pass';
   }
-  if (verdict === 'fail') {
-    return 'fail';
+  if (verdict === 'fail' || verdict === 'not-applicable') {
+    return verdict;
   }
   return 'unknown';
 }

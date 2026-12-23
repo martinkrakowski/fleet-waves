@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   RequestAttemptAcceptanceUseCase,
   nonPassingGatePredicatesOf,
+  parseStoredPredicateResult,
 } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import type { RequestAttemptAcceptanceDependencies } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
@@ -382,6 +383,21 @@ describe('slow suites taken from CI (slowInCi)', () => {
     expect(nonPassingGatePredicatesOf(journal.entries, 'attempt-1', HEAD)).toMatchObject([
       { name: 'command 1: yarn test', verdict: 'fail', exitCode: 1, failingFiles: ['apps/cli/src/a.test.ts'] },
     ]);
+  });
+
+  it('a suite that does not apply holds nothing back and is stored as such, never as a pass', async () => {
+    const detail = 'suites not applicable, documents only: skipped in CI run 7';
+    const { useCase, journal, asked } = ciSetup([{ outcome: 'evaluated', results: [{ verdict: 'not-applicable', detail }] }]);
+    await useCase.evaluateAttemptGate(inCi('fast'));
+    const command = { name: 'command 1: yarn test', verdict: 'not-applicable', exitCode: null, detail };
+    const first = await useCase.evaluateAttemptGate(inCi('slow'));
+    expect(first).toMatchObject({ verdict: 'passed', commandIndexes: [2], results: [{ verdict: 'pass' }, { verdict: 'pass' }, command] });
+    const stored = journal.entries.filter((entry) => parseStoredPredicateResult(entry)?.name === command.name);
+    expect(stored).toMatchObject([{ status: 'completed' }]);
+    expect(parseStoredPredicateResult(stored[0]!)).toMatchObject(command);
+    // Read back from the journal, it is still the same answer.
+    expect(await useCase.evaluateAttemptGate(inCi('slow'))).toMatchObject({ verdict: 'passed', results: [{}, {}, command] });
+    expect(asked).toHaveLength(1);
   });
 
   it('waits for CI, then ends without a verdict at the time limit, and a retry waits afresh', async () => {

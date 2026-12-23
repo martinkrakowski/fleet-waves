@@ -1,6 +1,9 @@
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
+/** Far above any real config; a larger file is refused before it is parsed. */
+export const MAX_CONFIG_FILE_BYTES = 1_048_576;
 const MAX_WORKTREE_ROOTS = 64;
 const AUDIT_LOG_FILE = 'audit.jsonl';
 const MAX_GATE_REPOSITORIES = 64;
@@ -11,11 +14,33 @@ const MAX_GATE_REPOSITORY_LENGTH = 128;
 const GATE_COMMAND_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const RESERVED_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
+/** What the pull agent needs to start real lanes. Absent, it never starts one. */
+export interface LaneLauncherConfig {
+  readonly runnerScript: string;
+  readonly runnerScriptSha256: string;
+  /** The loopback port of the session server on this host. */
+  readonly remotePort: number;
+  /** Path of the session server's credential file, handed to the runner script by name only. */
+  readonly authFile?: string;
+  readonly allowedModels: readonly string[];
+}
+
+// `repositories` is printed by `fleet-v2 hostd render-config`, so an installed file has it; the agent does not use it.
+const CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'worktreeRoots',
+  'auditLogPath',
+  'gateStateDir',
+  'gateCommands',
+  'laneLauncher',
+  'repositories',
+]);
+
 export interface HostdConfig {
   readonly worktreeRoots: readonly string[];
   readonly auditLogPath: string;
   readonly gateStateDir: string;
   readonly gateCommands?: ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>;
+  readonly laneLauncher?: LaneLauncherConfig;
 }
 
 export type ConfigFailureReason = 'missing' | 'unreadable' | 'malformed';
@@ -110,6 +135,23 @@ function readGateCommands(value: unknown): ReadonlyMap<string, ReadonlyMap<strin
   return gateCommands;
 }
 
+const LANE_LAUNCHER_KEYS: ReadonlySet<string> = new Set(['runnerScript', 'runnerScriptSha256', 'remotePort', 'authFile', 'allowedModels']);
+
+function isAbsoluteFile(value: unknown): value is string {
+  return typeof value === 'string' && path.isAbsolute(value) && path.normalize(value) === value && !value.endsWith('/') && !hasControlCharacter(value);
+}
+
+function readLaneLauncher(value: unknown): LaneLauncherConfig | undefined {
+  if (!isPlainObject(value) || Object.keys(value).some((key) => !LANE_LAUNCHER_KEYS.has(key))) return undefined;
+  const { runnerScript, runnerScriptSha256, remotePort, authFile } = value;
+  if (!isAbsoluteFile(runnerScript) || (authFile !== undefined && !isAbsoluteFile(authFile))) return undefined;
+  if (typeof runnerScriptSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(runnerScriptSha256)) return undefined;
+  if (typeof remotePort !== 'number' || !Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65_535) return undefined;
+  const allowedModels = readGateArgv(value['allowedModels']);
+  if (allowedModels === undefined) return undefined;
+  return { runnerScript, runnerScriptSha256, remotePort, allowedModels, ...(authFile === undefined ? {} : { authFile }) };
+}
+
 async function entryExists(target: string): Promise<boolean> {
   try {
     await lstat(target);
@@ -156,13 +198,13 @@ async function containmentAllows(stateDir: string, auditLogPath: string, worktre
   );
 }
 
-async function gateStateDirOutsideRoots(gateStateDir: string, worktreeRoots: readonly string[]): Promise<boolean> {
+async function realPathOutsideRoots(target: string, worktreeRoots: readonly string[]): Promise<boolean> {
   try {
-    const [realGateStateDir, realRoots] = await Promise.all([
-      realPathOfExistingAncestor(gateStateDir),
+    const [realTarget, realRoots] = await Promise.all([
+      realPathOfExistingAncestor(target),
       Promise.all(worktreeRoots.map((root) => realPathOfExistingAncestor(root))),
     ]);
-    return !realRoots.some((root) => isWithin(root, realGateStateDir));
+    return !realRoots.some((root) => isWithin(root, realTarget));
   } catch {
     return false;
   }
@@ -171,11 +213,24 @@ async function gateStateDirOutsideRoots(gateStateDir: string, worktreeRoots: rea
 async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoadResult> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return MALFORMED;
   const record = value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => !CONFIG_KEYS.has(key))) return MALFORMED;
+  const repositories = record['repositories'];
+  if (repositories !== undefined && !(Array.isArray(repositories) && repositories.every((name) => typeof name === 'string'))) {
+    return MALFORMED;
+  }
   const worktreeRoots = readWorktreeRoots(record['worktreeRoots']);
   if (worktreeRoots === undefined) return MALFORMED;
   const declaredGateCommands = record['gateCommands'];
   const gateCommands = declaredGateCommands === undefined ? undefined : readGateCommands(declaredGateCommands);
   if (declaredGateCommands !== undefined && gateCommands === undefined) return MALFORMED;
+  const declaredLauncher = record['laneLauncher'];
+  const laneLauncher = declaredLauncher === undefined ? undefined : readLaneLauncher(declaredLauncher);
+  if (declaredLauncher !== undefined && laneLauncher === undefined) return MALFORMED;
+  // A lane may write anywhere in its worktree, so neither the script it is started with nor the settings file that
+  // script reads ever lies in one.
+  for (const file of [laneLauncher?.runnerScript, laneLauncher?.authFile]) {
+    if (file !== undefined && !(await realPathOutsideRoots(file, worktreeRoots))) return MALFORMED;
+  }
 
   // `gateStateDir` is the only accepted spelling: no environment variable
   // configures hostd (the gate child's allow-listed variables are copied, never read as settings). When omitted the gate jobs live beside the other
@@ -189,7 +244,7 @@ async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoad
     if (declaredGateStateDir.includes('\0') || !path.isAbsolute(declaredGateStateDir)) return MALFORMED;
     gateStateDir = path.resolve(declaredGateStateDir);
     if (worktreeRoots.some((root) => isWithin(path.resolve(root), gateStateDir))) return MALFORMED;
-    if (!(await gateStateDirOutsideRoots(gateStateDir, worktreeRoots))) return MALFORMED;
+    if (!(await realPathOutsideRoots(gateStateDir, worktreeRoots))) return MALFORMED;
   }
 
   const declaredAuditLog = record['auditLogPath'];
@@ -208,18 +263,48 @@ async function parseConfig(value: unknown, stateDir: string): Promise<ConfigLoad
   // after resolving symlinks in the existing ancestors.
   if (!(await containmentAllows(stateDir, auditLogPath, worktreeRoots))) return MALFORMED;
 
-  if (gateCommands === undefined) return { ok: true, config: { worktreeRoots, auditLogPath, gateStateDir } };
-  return { ok: true, config: { worktreeRoots, auditLogPath, gateStateDir, gateCommands } };
+  return {
+    ok: true,
+    config: {
+      worktreeRoots,
+      auditLogPath,
+      gateStateDir,
+      ...(gateCommands === undefined ? {} : { gateCommands }),
+      ...(laneLauncher === undefined ? {} : { laneLauncher }),
+    },
+  };
+}
+
+/**
+ * Reads the config through one handle, never more than one byte past the limit; undefined when it is larger. A link is
+ * followed, since the operator may install the file as one. O_NONBLOCK keeps a FIFO from blocking the open.
+ */
+async function readConfigText(configPath: string): Promise<string | undefined> {
+  const handle = await open(configPath, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!(await handle.stat()).isFile()) throw new Error('not a regular file');
+    const buffer = Buffer.alloc(MAX_CONFIG_FILE_BYTES + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    return total > MAX_CONFIG_FILE_BYTES ? undefined : buffer.toString('utf8', 0, total);
+  } finally {
+    await handle.close();
+  }
 }
 
 export async function loadConfig(configPath: string, stateDir: string): Promise<ConfigLoadResult> {
   const resolvedStateDir = path.resolve(stateDir);
-  let text: string;
+  let text: string | undefined;
   try {
-    text = await readFile(configPath, 'utf8');
+    text = await readConfigText(configPath);
   } catch (error) {
     return { ok: false, reason: isMissingFile(error) ? 'missing' : 'unreadable' };
   }
+  if (text === undefined) return MALFORMED;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

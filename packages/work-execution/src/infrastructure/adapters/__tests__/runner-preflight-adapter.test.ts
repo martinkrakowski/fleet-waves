@@ -1,9 +1,11 @@
 // C4: the zero-slot probe of one (host, runner) pair: endpoint, CLI and reserve capacity.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { ReserveExecutionCapacityCandidateHost } from '../../../application/ports/in/ReserveExecutionCapacityPort.in-port.js';
 import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
+import type { RunnerSessionRef } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { CapacityReservationRecord } from '../../../domain/execution-records.js';
+import { AgyRunnerAdapter, resolveBundledAgyRunPath } from '../AgyRunnerAdapter.adapter.js';
 import { RunnerPreflightAdapter } from '../RunnerPreflightAdapter.adapter.js';
 
 const base = { transport: 'ssh' as const, sshAlias: 'sol', port: 4096, worktreeRoot: '/wt', maxLanes: 1 };
@@ -21,6 +23,7 @@ function adapter(overrides: {
   exitCode?: number | null;
   reservations?: readonly CapacityReservationRecord[];
   commands?: string[][];
+  agyRunBin?: string | undefined;
 } = {}) {
   const executor: CommandExecutorPort = {
     run: async (argv) => {
@@ -33,7 +36,7 @@ function adapter(overrides: {
     endpointUp: overrides.endpointUp ?? (() => true),
     executionJournal: { listActiveReservations: async () => overrides.reservations ?? [] },
     executorForHost: () => executor,
-    agyRunBin: 'agy-run',
+    agyRunBin: 'agyRunBin' in overrides ? overrides.agyRunBin : 'agy-run',
   });
 }
 
@@ -69,5 +72,32 @@ describe('RunnerPreflightAdapter (C4)', () => {
 
   it('fails an unknown pair', async () => {
     expect(await adapter().probe({ host: 'gone', kind: 'opencode' })).toEqual({ ok: false, check: 'endpoint' });
+  });
+});
+
+describe('the script the preflight checks', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    ['the bundled script by default', undefined, '', resolveBundledAgyRunPath()],
+    ['the bundled script when FLEET_AGY_RUN_BIN is blank', undefined, '  ', resolveBundledAgyRunPath()],
+    ['FLEET_AGY_RUN_BIN when it is set', undefined, ' /srv/bin/agy-run ', '/srv/bin/agy-run'],
+    ['the configured path above FLEET_AGY_RUN_BIN', '/opt/agy-run', '/srv/bin/agy-run', '/opt/agy-run'],
+  ])('is %s, and the runner starts the same one', async (_label, configured, env, expected) => {
+    vi.stubEnv('FLEET_AGY_RUN_BIN', env);
+    const checked: string[][] = [];
+    await adapter({ commands: checked, agyRunBin: configured }).probe({ host: 'sol-agy', kind: 'agy' });
+    expect(checked).toEqual([[expected, '--check']]);
+
+    const started: string[][] = [];
+    const executor: CommandExecutorPort = {
+      run: async (argv) => {
+        started.push([...argv]);
+        return { exitCode: 0, signal: null, stdout: '', stderr: '' };
+      },
+    };
+    const runner = new AgyRunnerAdapter({ executor, transport: 'ssh', ...(configured === undefined ? {} : { agyRunBin: configured }) });
+    await runner.inspectSession({ sessionId: 's1', attemptId: 'a1', worktreePath: '/wt/a', runner: { kind: 'agy' } } as RunnerSessionRef);
+    expect(started).toEqual([[expected, '--status', '--dir', '/wt/a']]);
   });
 });

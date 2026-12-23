@@ -3,6 +3,7 @@
 import type { AnswerOwnerQuestionRequest, ListOwnerQuestionsRequest } from '@fleet/operator-coordination';
 import { optStr, num, enumOf, OWNER_QUESTION_STATES, TERMINAL_WAIT_STATES, ISO_WITH_ZONE, DEFAULT_WAIT_MAX_MS, DEFAULT_WAIT_INTERVAL_MS, questionIdPositional, readQuestionFile, parseDurationOption, sleep, CliUsageError } from './payload.js';
 import type { CommandHandler } from './payload.js';
+import { digestCommand } from './questions-digest.js';
 
 export const questionsCommands: Readonly<Record<string, CommandHandler>> = {
     ask: async (p, rt) => {
@@ -30,6 +31,7 @@ export const questionsCommands: Readonly<Record<string, CommandHandler>> = {
       };
       return rt.coordination.listOwnerQuestions.listOwnerQuestions(request);
     },
+    digest: digestCommand,
     show: async (p, rt) =>
       rt.coordination.readOwnerQuestion.readOwnerQuestion({
         questionId: questionIdPositional(p, 'show'),
