@@ -1165,6 +1165,10 @@ export function composeExecution(input: ComposeExecutionInput) {
     prepareFixAttempt: new PrepareFixAttemptUseCase({
       freeSeatBar,
       attemptRepo: attemptRepository,
+      // The first fix attempt takes a rotation ticket only when the fix role rotates.
+      ...(conductedSeats.rotate.includes('fix')
+        ? { commitSeatSelection, workOrderRepo: workOrderRepository }
+        : {}),
       runRepo: laneRunRepo,
       runJournal: laneRunJournal,
       // GCPARK1c: recreate a released parked worktree before a fix round is saved on it.
