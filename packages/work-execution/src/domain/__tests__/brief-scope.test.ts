@@ -22,6 +22,9 @@ describe('checkBriefScope', () => {
     expect(check(scope(['packages/a', 'packages/a/src/x.ts'], ['docs/guide.md'], ['packages/a', 'docs/']))).toEqual({
       ok: true,
     });
+    expect(
+      check(scope(['packages/a', 'packages/a/src/x.ts', 'packages/b/x.ts'], ['docs/guide.md'], ['packages/a', 'docs/'])),
+    ).toEqual({ ok: false, reason: 'outside-allowed', outside: [{ source: 'owned', path: 'packages/b/x.ts' }] });
     expect(check(scope(numbered(64), numbered(64), ['src', ...numbered(63)]))).toEqual({ ok: true });
     const long = `src/${'a'.repeat(508)}`;
     expect(long).toHaveLength(512);
@@ -62,6 +65,7 @@ describe('checkBriefScope', () => {
     const empty = { ok: false, reason: 'allowed-empty' };
     expect(check(scope(['src/x.ts'], ['src/y.ts'], []))).toEqual(empty);
     expect(check(scope([], [], []))).toEqual(empty);
+    expect(check(scope(['src/x.ts'], ['src/y.ts'], ['src']))).toEqual({ ok: true });
   });
 
   it('refuses traversal, absolute paths and hostile arguments', () => {
