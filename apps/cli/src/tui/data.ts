@@ -10,8 +10,14 @@ import { scheduleText } from '../conductor.js';
 
 export type TuiListRuns = (nowIso: string) => Promise<ListLaneRunsResult>;
 
+/** `ok: false` means the listing was not read; `rows` then says so. */
+export interface TuiRunsRead {
+  readonly ok: boolean;
+  readonly rows: readonly string[];
+}
+
 export interface TuiDataSource {
-  readonly listRuns: (nowIso: string) => Promise<readonly string[]>;
+  readonly listRuns: (nowIso: string) => Promise<TuiRunsRead>;
 }
 
 export function createTuiDataSource(listRuns: TuiListRuns): TuiDataSource {
@@ -20,12 +26,12 @@ export function createTuiDataSource(listRuns: TuiListRuns): TuiDataSource {
       try {
         const result = await listRuns(nowIso);
         if (result.outcome === 'listed') {
-          return scheduleText(result);
+          return { ok: true, rows: scheduleText(result) };
         }
-        return [`lane runs not read: ${result.reason}`];
+        return { ok: false, rows: [`lane runs not read: ${result.reason}`] };
       } catch {
         // A source that cannot be read is reported as not read.
-        return ['lane runs not read'];
+        return { ok: false, rows: ['lane runs not read'] };
       }
     },
   };
