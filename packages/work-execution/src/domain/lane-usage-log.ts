@@ -264,7 +264,10 @@ export function buildLaneUsageLogRow(input: {
       tokensCacheWrite?: unknown;
       costUsd?: unknown;
     } | null;
-    const source = isEnum(usageRecord?.source, ['opencode-db', 'opencode-api', 'unavailable'] as const)
+    const source = isEnum(
+      usageRecord?.source,
+      ['opencode-db', 'opencode-api', 'agy-run', 'unavailable'] as const,
+    )
       ? usageRecord.source
       : 'unavailable';
     const model = isTelemetryModelId(usageRecord?.model) ? (usageRecord?.model as string) : null;
@@ -375,7 +378,7 @@ export function parseLaneUsageLogRow(value: unknown): LaneUsageLogRow | null {
       seatRole !== null && !isEnum(seatRole, SEAT_PLAN_ROLES) ||
       model !== null && !isTelemetryModelId(model) ||
       !isOptionalIdentifier(agent) ||
-      !isEnum(source, ['opencode-db', 'opencode-api', 'unavailable'] as const) ||
+      !isEnum(source, ['opencode-db', 'opencode-api', 'agy-run', 'unavailable'] as const) ||
       // The builder always writes null (usage reasons are prompt/detail text);
       // the parser, and so serialise and append, accept nothing else.
       reason !== null ||
