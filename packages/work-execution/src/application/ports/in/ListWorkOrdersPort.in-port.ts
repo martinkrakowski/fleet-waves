@@ -40,7 +40,7 @@ export interface ListWorkOrdersRequest {
   /** One of WORK_ORDER_STATES when present. */
   readonly state?: WorkOrderStateValue;
   /** Integer or digit string, 1..500; default 100. */
-  readonly limit?: number;
+  readonly limit?: number | string;
 }
 
 export type ListWorkOrdersRejectionReason =

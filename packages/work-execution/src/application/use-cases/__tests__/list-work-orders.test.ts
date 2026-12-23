@@ -224,7 +224,7 @@ describe('ListWorkOrdersUseCase', () => {
       'invalid-limit',
     );
     // A digit-string limit in range is accepted.
-    const listed = expectListed(await useCase.listWorkOrders({ limit: '7' as never }));
+    const listed = expectListed(await useCase.listWorkOrders({ limit: '7' }));
     expect(listed.workOrders).toEqual([]);
   });
 
