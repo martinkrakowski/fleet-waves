@@ -4,9 +4,17 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ShadowLedgerFileAdapter, type ExecutionRunnerPort, type PullStartClientPort, type StartRunnerSessionRequest } from '@fleet/work-execution';
+import {
+  pullStartJobId,
+  ShadowLedgerFileAdapter,
+  type AttemptRecord,
+  type ExecutionRunnerPort,
+  type PullStartClientPort,
+  type StartRunnerSessionRequest,
+} from '@fleet/work-execution';
 
-import { composePullRunnerForHost, type PullRunnerWiring } from '../composition/work-execution.js';
+import { composeCancelPendingStart, composePullRunnerForHost, type PullRunnerWiring } from '../composition/work-execution.js';
+import { createFleetCliRuntime } from '../composition.js';
 
 const REQUEST = {
   attemptId: 'attempt-1',
@@ -192,5 +200,76 @@ describe('shadow pull runner wiring', () => {
     startSession.mockRejectedValue(new Error('ssh failed'));
     await expect(compose().startSession(REQUEST)).rejects.toThrow('ssh failed');
     expect(await entries()).toEqual([]);
+  });
+
+  /** A client that records the jobs it is asked to submit and to cancel, and reaches nothing. */
+  function recordingClient(): { client: PullStartClientPort; submitted: string[]; cancelled: string[] } {
+    const submitted: string[] = [];
+    const cancelled: string[] = [];
+    const client: PullStartClientPort = {
+      admitStart: async () => ({ admitted: true }),
+      submitStart: async (job) => {
+        submitted.push(job.jobId);
+        return { outcome: 'submitted' };
+      },
+      readStart: async () => ({ state: 'ended', outcome: 'started', sessionId: 'ses_pull', reason: null }),
+      cancelStart: async (jobId) => void cancelled.push(jobId),
+    };
+    return { client, submitted, cancelled };
+  }
+
+  const dispatching = {
+    id: 'attempt-1',
+    workOrderId: 'wo-1',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: '/work/tree-1',
+    baseCommit: 'a'.repeat(40),
+    state: 'dispatching',
+    dispatchRevision: 4,
+    outcome: null,
+    briefDigest: 'digest-1',
+    briefPackagePath: '.lane/brief.md',
+    sessionId: null,
+    completionReceipt: null,
+    artifacts: null,
+    createdAtIso: '2026-10-15T08:00:00.000Z',
+    updatedAtIso: '2026-10-15T08:00:00.000Z',
+  } as const satisfies AttemptRecord;
+
+  it('names the job by attempt id and dispatch revision', async () => {
+    registerRunner('pull');
+    const { client, submitted, cancelled } = recordingClient();
+    await compose({ pullClient: () => client }).startSession({ ...REQUEST, dispatchRevision: 7 });
+    await composeCancelPendingStart({}, () => client)({ ...dispatching, dispatchRevision: 7 });
+    expect([pullStartJobId('attempt-1', 7), submitted, cancelled]).toEqual(['attempt-1.p7', ['attempt-1.p7'], ['attempt-1.p7']]);
+  });
+
+  it('does nothing without a configured pull client', async () => {
+    const env = { FLEET_SHADOW_PULL_RUNNERS: registryPath };
+    const createClient = vi.fn((): PullStartClientPort | null => null);
+    await expect(composeCancelPendingStart(env, createClient)(dispatching)).resolves.toBeUndefined();
+    expect(createClient.mock.calls).toEqual([[env]]);
+    // The default factory, on an environment that configures no client.
+    await expect(composeCancelPendingStart({})(dispatching)).resolves.toBeUndefined();
+  });
+
+  it("the composed stop cancels exactly the job of the attempt's dispatch", async () => {
+    const { client, cancelled } = recordingClient();
+    const env = { FLEET_SHADOW_PULL_RUNNERS: registryPath };
+    const createClient = vi.fn(() => client);
+    const runtime = createFleetCliRuntime({
+      stateDir: dir,
+      env,
+      createPullStartClient: createClient,
+      runSubprocess: async () => {
+        throw new Error('no subprocess in this test');
+      },
+    });
+    await runtime.execution.attemptRepository.saveAttempt(dispatching);
+    await runtime.execution.stopAttempt.stopAttempt({ attemptId: 'attempt-1' });
+    expect(cancelled).toEqual(['attempt-1.p4']);
+    expect(createClient.mock.calls).toEqual([[env]]);
   });
 });
