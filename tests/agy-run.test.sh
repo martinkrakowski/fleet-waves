@@ -177,7 +177,7 @@ wait_lane() {
   n=0
   while [ "$n" -lt 300 ]; do
     lane=$(cat "$T/agy.pid" 2>/dev/null)
-    [ -n "$lane" ] && [ "$(head -n 1 "$LK" 2>/dev/null)" = "$lane" ] && return 0
+    [ -n "$lane" ] && [ "$lane" != "$BG" ] && [ "$(head -n 1 "$LK" 2>/dev/null)" = "$lane" ] && return 0
     sleep 0.1; n=$((n + 1))
   done
   bad 'the lane did not start within the wait limit'
