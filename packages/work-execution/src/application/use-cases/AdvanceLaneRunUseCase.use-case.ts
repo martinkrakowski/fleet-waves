@@ -78,6 +78,7 @@ import type { ForgeReadPort } from '../ports/out/ForgeReadPort.out-port.js';
 import type { ForgeAncestryPort } from '../ports/out/ForgeAncestryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { EnqueueMergePort } from '../ports/in/EnqueueMergePort.in-port.js';
+import type { LanePlanRepositoryPort } from '../ports/out/LanePlanRepositoryPort.out-port.js';
 import type { MergeQueueRepositoryPort } from '../ports/out/MergeQueueRepositoryPort.out-port.js';
 import type { LaneRunParkNoticePort } from '../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { GateReceiptPort } from '../ports/out/GateReceiptPort.out-port.js';
@@ -282,6 +283,8 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly mergeQueue?: Pick<MergeQueueRepositoryPort, 'listMergeEntries'> &
     Partial<Pick<MergeQueueRepositoryPort, 'dropMergeEntry'>>;
+  /** Where an `open-pr` settled by a forge read records the pull request's lane; absent → no link. */
+  readonly lanePlanRepo?: LanePlanRepositoryPort;
   /** KS7b: the forge repository the queue keys its entries by; absent → `not-wired merge-enqueue`. */
   readonly forgeRepository?: { readonly owner: string; readonly repo: string };
   /** Raise one attention item / keyed owner question per park (K6-3/7); absent → parks raise nothing. */
