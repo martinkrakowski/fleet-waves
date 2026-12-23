@@ -88,8 +88,29 @@ export function lookupSetupOperation(operation: unknown): SetupOperation | null 
   return SETUP_OPERATIONS[operation as SetupOperationName];
 }
 
+/** Statuses that must carry no body at all; the fetch constructor refuses one. */
+const NULL_BODY_STATUSES: readonly number[] = [101, 103, 204, 205, 304];
+
+/** True when the status may not carry a body. */
+function isNullBodyStatus(status: number): boolean {
+  return NULL_BODY_STATUSES.includes(status);
+}
+
 function unavailableResponse(): Response {
   return setupErrorResponse(502, "setup-api-unavailable");
+}
+
+/**
+ * The fetch constructor refuses a body with a null body status and a status
+ * outside 200-599. An answer that cannot be built is reported as `null`, so
+ * the caller answers a fixed refusal instead of leaving the promise pending.
+ */
+function buildAnswer(status: number, body: BodyInit | null, headers: Headers): Response | null {
+  try {
+    return new Response(body, { status, headers });
+  } catch {
+    return null;
+  }
 }
 
 /** Only the status and content type of the API, plus no-store, leave the proxy. */
@@ -130,8 +151,8 @@ function fail(call: Call): void {
   finish(call, unavailableResponse());
 }
 
-/** Read a bounded non-stream answer as bytes without parsing it. */
-async function collectAnswer(upstream: IncomingMessage, call: Call): Promise<void> {
+/** Read at most 1 MiB of an answer as bytes; null when the cap is passed. */
+async function readBoundedAnswer(upstream: IncomingMessage, call: Call): Promise<Buffer<ArrayBuffer> | null> {
   const chunks: Buffer[] = [];
   let total = 0;
   try {
@@ -140,22 +161,27 @@ async function collectAnswer(upstream: IncomingMessage, call: Call): Promise<voi
       total += buffer.length;
       if (total > MAX_SETUP_PROXY_RESPONSE_BYTES) {
         call.req.destroy();
-        finish(call, unavailableResponse());
-        return;
+        return null;
       }
       chunks.push(buffer);
     }
   } catch {
+    return null;
+  }
+  return Buffer.concat(chunks);
+}
+
+/** Read a bounded non-stream answer as bytes without parsing it. */
+async function collectAnswer(upstream: IncomingMessage, call: Call): Promise<void> {
+  const bytes = await readBoundedAnswer(upstream, call);
+  if (bytes === null) {
     fail(call);
     return;
   }
-  finish(
-    call,
-    new Response(Buffer.concat(chunks), {
-      status: upstream.statusCode ?? 502,
-      headers: answerHeaders(upstream),
-    }),
-  );
+  const status = upstream.statusCode ?? 502;
+  // A null body status keeps the status and carries no body.
+  const body = isNullBodyStatus(status) ? null : bytes;
+  finish(call, buildAnswer(status, body, answerHeaders(upstream)) ?? unavailableResponse());
 }
 
 function startDoctorStream(
@@ -207,7 +233,12 @@ function startDoctorStream(
       call.req.destroy();
     },
   });
-  finish(call, new Response(stream, { status, headers }), true);
+  const answer = buildAnswer(status, stream, headers);
+  if (answer === null) {
+    fail(call);
+    return;
+  }
+  finish(call, answer, true);
 }
 
 /** Stream the doctor answer, resolving only once its first byte is available. */
@@ -224,6 +255,13 @@ function streamAnswer(upstream: IncomingMessage, call: Call): void {
     upstream.removeListener("aborted", onFailure);
   };
 
+  if (isNullBodyStatus(status)) {
+    // A null body status carries no stream: the answer keeps the status.
+    stopEarlyListeners();
+    void collectAnswer(upstream, call);
+    return;
+  }
+
   upstream.once("data", (first: Buffer) => {
     stopEarlyListeners();
     startDoctorStream(upstream, call, first, status, headers);
@@ -231,7 +269,7 @@ function streamAnswer(upstream: IncomingMessage, call: Call): void {
 
   upstream.once("end", () => {
     stopEarlyListeners();
-    finish(call, new Response(null, { status, headers }));
+    finish(call, buildAnswer(status, null, headers) ?? unavailableResponse());
   });
 }
 

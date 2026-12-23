@@ -241,6 +241,34 @@ describe("proxySetupRequest", () => {
     expect(calls.every((entry) => entry.authorization === `Bearer ${SYNTHETIC_TOKEN}`)).toBe(true);
   });
 
+  it("returns an upstream null body status with an empty body instead of hanging", async () => {
+    for (const status of [204, 205, 304]) {
+      handler = (_req, res) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end('{"ok":true}');
+      };
+      const response = await call("state");
+      expect(response.status).toBe(status);
+      expect(response.headers.get("content-type")).toBe("application/json");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.text()).toBe("");
+    }
+  });
+
+  it("returns a doctor answer with a null body status and no stream", async () => {
+    for (const status of [204, 205]) {
+      handler = (_req, res) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end('{"ok":true}');
+      };
+      const response = await call("doctor");
+      expect(response.status).toBe(status);
+      expect(response.headers.get("content-type")).toBe("application/json");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.text()).toBe("");
+    }
+  });
+
   it("reduces a repeated upstream content-type to one string value", async () => {
     handler = (_req, res) => { res.setHeader("content-type", ["application/json", "text/plain"]); res.end('{"ok":true}'); };
     const response = await call("detect");
