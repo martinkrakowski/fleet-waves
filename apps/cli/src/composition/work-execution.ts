@@ -88,6 +88,7 @@ import {
   SeatTicketRepositoryAdapter,
   ShadowLedgerFileAdapter,
   PullRunnerAdapter,
+  pullStartJobId,
   PullStartLedgerFileAdapter,
   ShadowPullRunnerAdapter,
   SpendLedgerFileAdapter,
@@ -265,6 +266,17 @@ export function composePullRunnerForHost(wiring: PullRunnerWiring): ExecutionRun
         return inner;
     }
   });
+}
+
+/** Cancels the pull start of an attempt's current dispatch; does nothing when no pull client is configured. */
+export function composeCancelPendingStart(
+  env: Readonly<Record<string, string | undefined>>,
+  createClient: typeof createPullStartClient = createPullStartClient,
+): (attempt: AttemptRecord) => Promise<void> {
+  return async (attempt) => {
+    if (attempt.dispatchRevision === undefined) return;
+    await createClient(env)?.cancelStart(pullStartJobId(attempt.id, attempt.dispatchRevision));
+  };
 }
 
 export interface ComposeExecutionInput {
@@ -937,6 +949,7 @@ export function composeExecution(input: ComposeExecutionInput) {
 
   const shadowPullEnv = options?.env ?? process.env;
   const shadowPullProblems = new Set<string>();
+  const pullStartClientOf = options?.createPullStartClient ?? createPullStartClient;
   const wrapShadowRunner = (inner: ExecutionRunnerPort, hostName: string | undefined): ExecutionRunnerPort =>
     composePullRunnerForHost({
       registryPath: shadowPullEnv.FLEET_SHADOW_PULL_RUNNERS,
@@ -945,7 +958,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       inner,
       listRuns: () => laneRunRepo.list(),
       findWorkOrder: (workOrderId) => workOrderRepository.findWorkOrderById(workOrderId),
-      pullClient: () => createPullStartClient(shadowPullEnv),
+      pullClient: () => pullStartClientOf(shadowPullEnv),
       onProblem: (code) => void shadowPullProblems.add(code),
     });
 
@@ -1124,6 +1137,7 @@ export function composeExecution(input: ComposeExecutionInput) {
           usageLog: laneUsageLog,
           spendLedger,
           isProxy: types.isProxy,
+          cancelPendingStart: composeCancelPendingStart(shadowPullEnv, pullStartClientOf),
         }),
         authorityEventSink,
         stopAuthorityContext,

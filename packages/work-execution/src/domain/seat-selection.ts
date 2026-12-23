@@ -775,6 +775,8 @@ export interface SeatCatalogSeat {
   readonly health?: string;
   /** `free`, `plan-quota` or `paid` when the installation declares it; absent for a seat mapped from a v1 file. */
   readonly costClass?: string;
+  /** Model requests the seat may use in one UTC day; absent means no budget. A soft limit (see seat-daily-budget). */
+  readonly dailyRequestBudget?: number;
   /** `inactive` turns the seat off in every chain until `until`. */
   readonly state?: string;
   readonly until?: string;

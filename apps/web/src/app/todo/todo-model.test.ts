@@ -18,6 +18,7 @@ import {
   todoRowHref,
   todoRowLabel,
   todoUnreadSources,
+  todoResolvedText,
 } from "./todo-model";
 import type { OwnerTodoEntry, OwnerTodoList } from "./todo-wire";
 
@@ -500,5 +501,26 @@ describe("readTodoListHeader", () => {
     expect(readTodoListHeader({ ...base, parksWithoutItem: NaN }))
       .toMatchObject({ parksWithoutItem: null });
     expect(readTodoListHeader({ ...base, sources: "x" }).complete).toBe(false);
+  });
+});
+
+describe("todoResolvedText", () => {
+  const subject = "the example item";
+
+  it("names the action that was recorded", () => {
+    expect(todoResolvedText({ subject, action: "done", outcome: "resolved" })).toBe(
+      "Recorded as done: the example item",
+    );
+    expect(todoResolvedText({ subject, action: "withdraw", outcome: "resolved" })).toBe(
+      "Withdrawn: the example item",
+    );
+  });
+
+  it("says that an unchanged item was not changed, for both actions", () => {
+    for (const action of ["done", "withdraw"] as const) {
+      expect(todoResolvedText({ subject, action, outcome: "unchanged" })).toBe(
+        "Already resolved, nothing was changed: the example item",
+      );
+    }
   });
 });

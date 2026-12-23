@@ -11,7 +11,8 @@
  * never turns it into a row. Without a `stateDir` the rows are held in
  * memory only, with the same deduplication and budgets. No result carries a
  * path, a file content or an error message, and the adapter never logs or
- * throws.
+ * throws. A marker (`spend-pending.ts`) is written before each append, so
+ * `hasGap` can say that a month may be missing a row.
  */
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
@@ -30,6 +31,12 @@ import type {
   SpendLedgerReadMonthResult,
 } from '../../application/ports/out/SpendLedgerPort.out-port.js';
 import { FileLockTimeoutError, withFileLock, writeBytesAtomically } from './file-store.js';
+import {
+  armSpendPending,
+  disarmSpendPending,
+  hasSpendPending,
+  spendPendingPath,
+} from './spend-pending.js';
 
 /** The store's byte budget: 4 MiB per month file, header included. */
 const SPEND_LEDGER_MAX_FILE_BYTES = 4 * 1024 * 1024;
@@ -116,12 +123,32 @@ interface MemoryMonth {
   bytes: number;
 }
 
+/**
+ * Attempt ids by pending directory path, held when an append was refused and
+ * arming failed twice: no entry could be written, or it exists but a sync
+ * failed both times. Held by this process only: not shared, and gone at
+ * restart. A second process is covered by the write probe of `hasGap` for as
+ * long as the disk refuses writes.
+ */
+const unrecordedGaps = new Map<string, Set<string>>();
+
+function addGap(gaps: Map<string, Set<string>>, key: string, attemptId: string): void {
+  const held = gaps.get(key);
+  if (held === undefined) {
+    gaps.set(key, new Set([attemptId]));
+    return;
+  }
+  held.add(attemptId);
+}
+
 export class SpendLedgerFileAdapter implements SpendLedgerPort {
   private readonly stateDir: string | null;
   private readonly lockTimeoutMs: number;
   private readonly maxRows: number;
   private readonly maxFileBytes: number;
   private readonly memoryMonths = new Map<string, MemoryMonth>();
+  /** Refused attempt ids by month, for a ledger without a state directory. */
+  private readonly memoryGaps = new Map<string, Set<string>>();
 
   constructor(options: SpendLedgerFileAdapterOptions = {}) {
     const { stateDir } = options;
@@ -187,17 +214,69 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
     }
     const validRow = checked.row;
     if (this.stateDir === null) {
-      return this.appendInMemory(validRow);
+      const held = this.appendInMemory(validRow);
+      if (held.outcome === 'refused' && held.reason !== 'invalid-row') {
+        addGap(this.memoryGaps, validRow.month, validRow.attemptId);
+      }
+      return held;
     }
+    const stateDir = this.stateDir;
     const target = this.monthFilePath(validRow.month);
     if (target === null) {
       return { outcome: 'refused', reason: 'invalid-row' };
     }
+    const { month, attemptId } = validRow;
+    // Armed before the month lock: an append waiting for it is already a gap.
+    const armed = await armSpendPending(stateDir, month, attemptId);
+    const result = await this.appendToFile(stateDir, target, validRow);
+    if (result.outcome !== 'refused' || result.reason === 'invalid-row') {
+      await disarmSpendPending(stateDir, month, attemptId);
+    } else if (!armed && !(await armSpendPending(stateDir, month, attemptId))) {
+      addGap(unrecordedGaps, spendPendingPath(stateDir, month), attemptId);
+    }
+    return result;
+  }
+
+  /**
+   * Whether the month may be missing a row of an attempt outside
+   * `settledAttemptIds`. It takes no lock: a caller reads the month first and
+   * asks this second, and after `false` reads the month again, since a row can
+   * be stored and its marker removed between the two.
+   */
+  async hasGap(month: string, settledAttemptIds: readonly string[]): Promise<boolean> {
+    if (typeof month !== 'string' || !MONTH_PATTERN.test(month)) {
+      return true;
+    }
+    try {
+      const settled = Array.isArray(settledAttemptIds)
+        ? settledAttemptIds.filter((id) => typeof id === 'string')
+        : [];
+      const held =
+        this.stateDir === null
+          ? this.memoryGaps.get(month)
+          : unrecordedGaps.get(spendPendingPath(this.stateDir, month));
+      if (held !== undefined) {
+        const known = new Set(settled);
+        if ([...held].some((id) => !known.has(id))) {
+          return true;
+        }
+      }
+      return this.stateDir === null ? false : await hasSpendPending(this.stateDir, month, settled);
+    } catch {
+      return true;
+    }
+  }
+
+  private async appendToFile(
+    stateDir: string,
+    target: string,
+    validRow: SpendLedgerRow,
+  ): Promise<SpendLedgerAppendResult> {
     try {
       return await withFileLock(
         `${target}.lock`,
         async (): Promise<SpendLedgerAppendResult> => {
-          await fs.mkdir(join(this.stateDir as string, DIRECTORY_NAME), { recursive: true });
+          await fs.mkdir(join(stateDir, DIRECTORY_NAME), { recursive: true });
           const line = serializeSpendLedgerRow(validRow);
           if (line === null) {
             return { outcome: 'refused', reason: 'invalid-row' };

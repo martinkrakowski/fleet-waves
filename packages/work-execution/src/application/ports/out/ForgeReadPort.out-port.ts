@@ -107,6 +107,90 @@ export type ListOpenPullRequestHeadsResult =
   | { readonly outcome: 'listed'; readonly pullRequests: readonly OpenPullRequestHeadSummary[] }
   | { readonly outcome: 'unavailable'; readonly reason: string };
 
+// --- Read-only open-PR review facts and diff --------------------------------
+
+/** The forge's maximum open-pull-request listing size. */
+export const MAX_OPEN_PULL_REQUEST_REVIEW_FACTS = 1000;
+
+/** The maximum UTF-8 size of one unified pull-request diff. */
+export const MAX_PULL_REQUEST_DIFF_BYTES = 120_000;
+
+/** One check's normalized conclusion; an in-flight check is `pending`. */
+export type PullRequestCheckConclusion =
+  | 'success'
+  | 'failure'
+  | 'cancelled'
+  | 'skipped'
+  | 'timed-out'
+  | 'action-required'
+  | 'neutral'
+  | 'stale'
+  | 'pending'
+  | 'other';
+
+/** One named check and its conclusion. */
+export interface PullRequestCheckFact {
+  readonly name: string;
+  readonly conclusion: PullRequestCheckConclusion;
+}
+
+/** The review facts of one same-repository open pull request. */
+export interface OpenPullRequestReviewFacts {
+  readonly number: number;
+  readonly headSha: string;
+  readonly baseRef: string;
+  readonly labelNames: readonly string[];
+  readonly checks: readonly PullRequestCheckFact[];
+  readonly draft: boolean;
+}
+
+export interface ListOpenPullRequestReviewFactsRequest {
+  /** Overrides the adapter's configured repository for one read. */
+  readonly repository?: ForgeRepositoryRef;
+  /** Optional per-read timeout cap (ms), as for `ReadPullRequestRequest`. */
+  readonly timeoutMs?: number;
+}
+
+/** Fixed reason codes only: never forge text, a label, a check name or an error message. */
+export type OpenPullRequestReviewFactsUnavailableReason =
+  | 'forge-not-configured'
+  | 'invalid-request'
+  | 'invalid-repository'
+  | 'timed-out'
+  | 'forge-failed'
+  | 'too-large'
+  | 'page-limit'
+  | 'unreadable-review-facts';
+
+/** A partial, oversized or unreadable answer is unavailable, never a shorter list. */
+export type ListOpenPullRequestReviewFactsResult =
+  | { readonly outcome: 'listed'; readonly pullRequests: readonly OpenPullRequestReviewFacts[] }
+  | { readonly outcome: 'unavailable'; readonly reason: OpenPullRequestReviewFactsUnavailableReason };
+
+export interface ReadPullRequestDiffRequest {
+  readonly pullRequestNumber: number;
+  /** Overrides the adapter's configured repository for one read. */
+  readonly repository?: ForgeRepositoryRef;
+  /** Optional per-read timeout cap (ms), as for `ReadPullRequestRequest`. */
+  readonly timeoutMs?: number;
+}
+
+/** Fixed reason codes only: never forge text, a diff fragment or an error message. */
+export type PullRequestDiffUnavailableReason =
+  | 'forge-not-configured'
+  | 'invalid-request'
+  | 'invalid-repository'
+  | 'timed-out'
+  | 'forge-failed'
+  | 'too-large'
+  | 'secret-shape'
+  | 'unreadable-diff';
+
+/** The complete unified diff, or a fixed refusal; a partial diff is never returned. */
+export type ReadPullRequestDiffResult =
+  | { readonly outcome: 'found'; readonly diff: string }
+  | { readonly outcome: 'unavailable'; readonly reason: PullRequestDiffUnavailableReason };
+
 // --- CO20: read-only merged-PR CI cost --------------------------------------
 
 export interface ReadPullRequestCiCostRequest {
@@ -434,6 +518,23 @@ export interface ForgeReadPort {
    * orphan reconciliation instead of breaking the port's other consumers.
    */
   listOpenPullRequestHeads?(request: ListOpenPullRequestHeadsRequest): Promise<ListOpenPullRequestHeadsResult>;
+  /**
+   * List every open pull request of the base repository whose head lives in
+   * that repository, with its number, head commit, base branch, labels, check
+   * conclusions and draft state. Mutates nothing. A partial, oversized or
+   * unreadable answer is unavailable, never a shorter list.
+   */
+  listOpenPullRequestReviewFacts?(
+    request: ListOpenPullRequestReviewFactsRequest,
+  ): Promise<ListOpenPullRequestReviewFactsResult>;
+  /**
+   * Read one pull request's complete unified diff. Mutates nothing. A partial,
+   * oversized, unreadable or secret-shaped diff is unavailable, never a cut or
+   * redacted diff. A cut exactly between two files, two hunks or two metadata
+   * lines cannot be seen in the text; there the forge's exit code is the only
+   * guard.
+   */
+  readPullRequestDiff?(request: ReadPullRequestDiffRequest): Promise<ReadPullRequestDiffResult>;
   /** Whether a transport and a repository are configured. */
   isConfigured(): boolean;
 }

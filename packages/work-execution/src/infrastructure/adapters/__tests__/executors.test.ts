@@ -492,7 +492,8 @@ describe('AttemptArtifactAdapter with a fake executor', () => {
       if (index === 0) return { stdout: 'head111\n' };
       if (index === 1) return { stdout: 'head111\nbase000\n' };
       if (index === 2) return { exitCode: 0 }; // .lane/notes.md exists (notes probe)
-      return { exitCode: 0 }; // .lane/notes.md exists (artifact probe)
+      if (index === 3) return { exitCode: 0 }; // .lane/notes.md exists (artifact probe)
+      return { stdout: 'head111\n' }; // closing rev-parse HEAD
     });
     const adapter = new AttemptArtifactAdapter({ executor: executor });
     const result = await adapter.collectCompletedAttemptArtifacts({
@@ -514,6 +515,81 @@ describe('AttemptArtifactAdapter with a fake executor', () => {
     expect(artifacts?.headCommit).toBe('head111');
     expect(artifacts?.notes).toBe('present');
     expect(artifacts?.collectedArtifactPaths).toEqual(['.lane/notes.md']);
+  });
+
+  const collectionRequest = {
+    attemptId: 'att-1',
+    worktreePath: '/wt',
+    baseCommit: 'base000',
+    expectedArtifactPaths: ['out.txt'],
+    completionReceipt: {
+      attemptId: 'att-1',
+      sessionId: 'sess-1',
+      endedAtIso: '2026-10-16T00:00:00.000Z',
+      authoritative: true,
+      exitStatus: 0,
+      stoppedByRequest: false,
+    },
+  };
+
+  /** Answers each `rev-parse HEAD` in turn; the commit list and probes succeed. */
+  function headSequenceExecutor(...heads: Partial<CommandRunResult>[]) {
+    let headReads = 0;
+    return fakeExecutor((call) => {
+      if (call.argv.includes('rev-parse')) return heads[headReads++] ?? { exitCode: 128 };
+      if (call.argv.includes('rev-list')) return { stdout: 'head111\nmid0000\n' };
+      return {};
+    });
+  }
+
+  it('refuses a collection when the head moved while it ran', async () => {
+    const { executor, calls } = headSequenceExecutor({ stdout: 'head111\n' }, { stdout: 'head222\n' });
+    const adapter = new AttemptArtifactAdapter({ executor });
+    const result = await adapter.collectCompletedAttemptArtifacts(collectionRequest);
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'The worktree head changed during the collection',
+    });
+    // The closing read runs after the last file probe.
+    expect(calls.at(-1)?.argv).toContain('rev-parse');
+    expect(calls.at(-2)?.argv).toEqual(['test', '-e', '/wt/.lane/notes.md']);
+  });
+
+  it('lists commits up to the head it read', async () => {
+    const { executor, calls } = headSequenceExecutor({ stdout: 'head111\n' }, { stdout: 'head111\n' });
+    const adapter = new AttemptArtifactAdapter({ executor });
+    const result = await adapter.collectCompletedAttemptArtifacts(collectionRequest);
+    const listCall = calls.find((call) => call.argv.includes('rev-list'));
+    expect(listCall?.argv.slice(-2)).toEqual(['rev-list', 'base000..head111']);
+    expect(result).toEqual({
+      outcome: 'collected',
+      artifacts: {
+        headCommit: 'head111',
+        commitsSinceBase: ['head111', 'mid0000'],
+        collectedArtifactPaths: ['out.txt', '.lane/notes.md'],
+        notes: 'present',
+      },
+    });
+  });
+
+  it('throws when the closing head read fails', async () => {
+    const { executor } = headSequenceExecutor(
+      { stdout: 'head111\n' },
+      { exitCode: 128, stderr: 'fatal: unreadable' },
+    );
+    const adapter = new AttemptArtifactAdapter({ executor });
+    await expect(adapter.collectCompletedAttemptArtifacts(collectionRequest)).rejects.toThrow(
+      /^Unable to read HEAD commit in \/wt: .*fatal: unreadable/,
+    );
+  });
+
+  it('refuses an empty head before it lists commits', async () => {
+    const { executor, calls } = headSequenceExecutor({ stdout: ' \n' }, { stdout: ' \n' });
+    const adapter = new AttemptArtifactAdapter({ executor });
+    const result = await adapter.collectCompletedAttemptArtifacts(collectionRequest);
+    expect(result).toEqual({ outcome: 'refused', reason: 'The worktree has no head commit' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].argv).toContain('rev-parse');
   });
 });
 

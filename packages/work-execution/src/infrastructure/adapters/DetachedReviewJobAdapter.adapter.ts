@@ -10,6 +10,10 @@
  * reaches the job on stdin, staged in a 0600 file that is unlinked when the job opens it; argv carries its
  * SHA-256 so the job detects tampering.
  *
+ * A reviewer leads a process group of its own, so it can outlive its job. The job writes `reviewers` (pid and
+ * start time per line); a job found dead has those groups sent TERM, then KILL after a grace (`term-<pid>` holds
+ * when TERM was sent), and is alive for as long as one remains.
+ *
  * `<root>/slots` bounds how many jobs run at once. `ticket-<request id>` is a reservation, moved into the job
  * directory when the job starts; `queue-<request id>` is the place of a review that was refused. Both hold
  * `<seconds> <digest of the seat key> <request id>` and nothing else.
@@ -49,6 +53,8 @@ import { REVIEW_NO_RECEIPT_REASONS, REVIEW_REQUEST_REFUSALS } from '../../applic
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
 const START_GRACE_SECONDS = 30;
+/** How long a reviewer left by a dead job has after TERM: `ocm-run` aborts its server-side session in it. */
+const REVIEWER_TERM_GRACE_SECONDS = 15;
 const SECONDS_PATTERN = /^\d{1,12}$/;
 export const REVIEW_JOB_MAX_REQUEST_BYTES = 512 * 1024;
 const KINDS: readonly string[] = REVIEW_KINDS;
@@ -83,14 +89,38 @@ EOF
 /**
  * `pid_state DIR` sets `state` to alive, dead or none (no pid file). A pid is alive only when its
  * `/proc/<pid>/cmdline` holds the job directory as an argument, so a dead or reused pid never is.
+ *
+ * For a dead job it then reads `reviewers`: a group that remains keeps the job alive until it is gone. When its
+ * leader has the recorded start time, the first look sends TERM, and a look after the grace sends KILL. A leader with another start time is a reused pid,
+ * which the kernel gives out only once the recorded group is empty. A group without its leader cannot be
+ * told apart, so it is waited for and not signalled.
  */
-const PID_STATE = String.raw`pid_state() {
+/** `end_group MARKER PGID`: TERM once, noting when in MARKER; KILL once the grace since then is over. */
+const END_GROUP = `end_group() {
+  if (set -C; echo "$now" > "$1") 2>/dev/null; then kill -15 "-$2" 2>/dev/null; return 0; fi
+  since=$(head -c 13 -- "$1" 2>/dev/null)
+  case $since in ''|0*|*[!0-9]*|?????????????*) return 0;; esac
+  if [ $((now - since)) -ge ${String(REVIEWER_TERM_GRACE_SECONDS)} ]; then kill -9 "-$2" 2>/dev/null; fi
+}
+`;
+
+const PID_STATE = END_GROUP + String.raw`pid_state() {
   state=none
   if [ ! -f "$1/pid" ] || [ -L "$1/pid" ]; then return 0; fi
   state=dead
   pid=$(head -c 12 -- "$1/pid" 2>/dev/null)
   case $pid in ''|0*|*[!0-9]*|???????????*) return 0;; esac
-  if kill -0 "$pid" 2>/dev/null && [ -r "/proc/$pid/cmdline" ] && tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$1"; then state=alive; fi
+  if kill -0 "$pid" 2>/dev/null && [ -r "/proc/$pid/cmdline" ] && tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$1"; then state=alive; return 0; fi
+  if [ ! -f "$1/reviewers" ] || [ -L "$1/reviewers" ]; then return 0; fi
+  while read -r group born; do
+    case $group in ''|0*|1|*[!0-9]*|???????????*) continue;; esac
+    kill -0 "-$group" 2>/dev/null || continue
+    if [ -r "/proc/$group/stat" ]; then
+      [ "$(sed -n '$s/.*) //p' "/proc/$group/stat" 2>/dev/null | cut -d' ' -f20)" = "$born" ] || continue
+      end_group "$1/term-$group" "$group"
+    fi
+    state=alive
+  done < "$1/reviewers"
 }
 `;
 
@@ -144,7 +174,7 @@ fi
 fail OTHER`;
 
 /**
- * Status script (one snapshot; its only write removes a leftover request file of an ended job). Arguments: root, request id. Prints `NOW <sec>`, then `LOST`,
+ * Status script (one snapshot; it writes only to remove a leftover request file of an ended job, and signals (noting when) only the reviewer a dead job left). Arguments: root, request id. Prints `NOW <sec>`, then `LOST`,
  * `UNKNOWN`, or `META ...` followed by `EXIT ...` or `PID alive|dead|none`.
  */
 const STATUS_SCRIPT = READ_LINE + PID_STATE + String.raw`root=$1; id=$2
@@ -236,9 +266,9 @@ EOF
   case $deadline in ''|0*|*[!0-9]*|?????????????*) return 0;; esac
   pid_state "$1"
   if [ "$state" = none ] && [ "$now" -lt $((start + grace)) ]; then return 0; fi
-  if [ "$state" != alive ] || [ "$now" -ge "$deadline" ]; then held=no; fi
+  if [ "$state" != alive ]; then held=no; fi
 }
-# No job outlives its deadline, so an older directory cannot hold a slot.
+# Every job is killed at its deadline, so a directory two minutes older than that cannot hold a slot.
 jobs=$(find "$root" -mindepth 1 -maxdepth 1 -name 'review-*' -mmin -$((jobsecs / 60 + 2)) 2>/dev/null) || full
 while IFS= read -r dir; do
   [ -n "$dir" ] || continue
@@ -406,7 +436,8 @@ function parseMeta(line: string | undefined, requestId: string): ParsedMeta | nu
 function stateWithoutExit(meta: ParsedMeta, pid: string, now: number): ReviewJobStatusResult {
   const base = { startedAtSec: meta.startedAtSec, deadlineSec: meta.deadlineSec };
   const starting = pid === 'none' && now < meta.startedAtSec + START_GRACE_SECONDS;
-  if (now < meta.deadlineSec && (pid === 'alive' || starting)) {
+  // A live process past the deadline is about to be killed: until it is gone the review has not ended.
+  if (pid === 'alive' || (now < meta.deadlineSec && starting)) {
     return { state: 'running', ...base };
   }
   return { state: now >= meta.deadlineSec ? 'timeout' : 'died', ...base };

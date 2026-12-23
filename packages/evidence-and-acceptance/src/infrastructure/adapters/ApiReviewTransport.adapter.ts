@@ -256,6 +256,7 @@ const SYSTEM_PROMPT = [
   'Report only defects you can prove from the diff shown. Do not report style preferences.',
   'When the change is sound, answer with result "pass" and an empty findings array.',
   'When you cannot tell, answer with result "unknown" rather than guessing.',
+  'A result "fail" must list at least one finding of severity "blocker" or "major" that gives the reason. When no single file or line fits, write it with filePath null and line null.',
   UNTRUSTED_INPUT_RULE,
 ].join('\n');
 
