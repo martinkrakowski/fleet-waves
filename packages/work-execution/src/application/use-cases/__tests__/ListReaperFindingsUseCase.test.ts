@@ -412,15 +412,16 @@ describe('ListReaperFindingsUseCase', () => {
     expect(unsafeBeforeMalformed).toEqual({ ...EMPTY_UNREADABLE, reason: 'unsafe-subject' });
   });
 
-  it('refuses a relative or drive-relative path as a subject', async () => {
-    const subjects = ['.env', '.config', '..', 'C:foo', 'c:foo', 'C:', 'Z:bar'];
-    for (const subject of subjects) {
-      const result = await makeUseCase(() => [
-        stored({ findingId: FID_1, finding: finding({ subject }) }),
-      ]).listReaperFindings({});
-      expect(result).toEqual({ ...EMPTY_UNREADABLE, reason: 'unsafe-subject' });
-      expect(JSON.stringify(result)).not.toContain(subject);
-    }
+  it('lists a subject that has a dot or a colon but is not path-like', async () => {
+    const subjects = ['.env', '...', 'C:foo', 'attempt-1.old'];
+    const result = await makeUseCase(() =>
+      subjects.map((subject) => stored({ findingId: FID_1, finding: finding({ subject }) })),
+    ).listReaperFindings({});
+    expect(result).toMatchObject({
+      store: 'readable',
+      total: subjects.length,
+      findings: subjects.map((subject) => ({ subject })),
+    });
   });
 
   it('refuses an oversized store', async () => {

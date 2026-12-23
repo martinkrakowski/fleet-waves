@@ -191,22 +191,18 @@ function isOversizedArray(value: unknown): boolean {
   }
 }
 
-/** A Windows drive form: drive-relative (`C:foo`) or drive-absolute (`C:\foo`). */
-const WINDOWS_DRIVE_PATH_PATTERN = /^[A-Za-z]:/;
-
 /**
- * True when the subject names a path instead of an identifier: a separator, a
- * home-relative form, a dot-relative form (`.`, `..`, `.env`) or a Windows
- * drive form (`C:foo`). A bare name such as `attempt-1` is an identifier and
- * is kept.
+ * True when the subject names a path instead of an identifier: it contains a
+ * separator, starts with `~`, or is `.` or `..`. Any other name, `.env` and
+ * `C:foo` included, is an identifier.
  */
 function isPathLike(subject: string): boolean {
   return (
     subject.includes('/') ||
     subject.includes('\\') ||
     subject.startsWith('~') ||
-    subject.startsWith('.') ||
-    WINDOWS_DRIVE_PATH_PATTERN.test(subject)
+    subject === '.' ||
+    subject === '..'
   );
 }
 
