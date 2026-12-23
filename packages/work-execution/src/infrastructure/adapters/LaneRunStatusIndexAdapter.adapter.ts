@@ -1,0 +1,479 @@
+/**
+ * SB4A1: `LaneRunStatusIndexAdapter` implements `LaneRunStatusIndexPort` on
+ * two files in the state directory: `status-events.jsonl` (the event log)
+ * and `status-index.json` (the snapshot index). The index is a projection,
+ * never a source of truth: `lane-runs.json` and `run-journal.json` are, and
+ * neither their locks nor their files are ever taken or touched here.
+ */
+import { constants as fsConstants, promises as fs } from 'node:fs';
+import * as path from 'node:path';
+import { types } from 'node:util';
+
+import type { IsProxy } from '@fleet/shared';
+
+import { STATUS_PROJECTION_VERSION, readStatusSnapshotIndex, reduceStatusEvents } from '../../domain/status-projection.js';
+import type {
+  StatusEventRecord,
+  StatusSnapshotIndex,
+  StatusValidationReason,
+} from '../../domain/status-projection.js';
+import type {
+  LaneRunStatusAppendResult,
+  LaneRunStatusIndexPort,
+  LaneRunStatusIndexReadResult,
+  LaneRunStatusReplaceResult,
+  LaneRunStatusRunReadResult,
+} from '../../application/ports/out/LaneRunStatusIndexPort.out-port.js';
+import { parseLaneRunStatusRunId, parseStatusEventBatch } from '../../application/ports/out/LaneRunStatusIndexPort.out-port.js';
+import { FileLockTimeoutError, STORE_FILE_MAX_BYTES, readBoundedStoreBytes, withFileLock } from './file-store.js';
+import { writeFileDurably } from './journal-segments/manifest.js';
+
+/** The event log's file name inside the state directory. */
+export const STATUS_EVENTS_FILE_NAME = 'status-events.jsonl';
+/** The compact snapshot index's file name inside the state directory. */
+export const STATUS_INDEX_FILE_NAME = 'status-index.json';
+/** The default wait for the projection's own lock. */
+export const STATUS_INDEX_DEFAULT_LOCK_WAIT_MS = 10_000;
+
+/** The header line the event log starts with. */
+const STATUS_EVENTS_HEADER = '{"version":1}\n';
+
+const EMPTY_STATUS_INDEX: StatusSnapshotIndex = Object.freeze({
+  version: STATUS_PROJECTION_VERSION,
+  indexRevision: 0,
+  updatedAtMs: 0,
+  runs: Object.freeze({}),
+  removedRevisions: Object.freeze({}),
+});
+
+export interface LaneRunStatusIndexAdapterOptions {
+  readonly stateDir: string;
+  readonly readOnly?: boolean;
+  readonly lockTimeoutMs?: number;
+  readonly isProxy?: IsProxy;
+}
+
+/** The event log's state before one append, so a refused pair can put it back. */
+interface EventAppendState {
+  readonly target: string;
+  readonly existed: boolean;
+  readonly originalSize: number;
+}
+
+type EventAppendResult =
+  | { readonly ok: true; readonly state: EventAppendState }
+  | { readonly ok: false };
+
+/** One loaded index: the decoded value, whether it was absent, and its exact bytes. */
+type LoadedIndex =
+  | {
+      readonly ok: true;
+      readonly index: StatusSnapshotIndex;
+      readonly absent: boolean;
+      readonly bytes: Buffer | null;
+    }
+  | { readonly ok: false; readonly reason: 'store-unreadable' | StatusValidationReason };
+
+function isENOENT(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
+export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
+  private readonly isProxy: IsProxy;
+  private readonly stateDir: string;
+
+  constructor(private readonly options: LaneRunStatusIndexAdapterOptions) {
+    if (typeof options.stateDir !== 'string' || options.stateDir.trim().length === 0) {
+      throw new Error('LaneRunStatusIndexAdapter requires a state directory');
+    }
+    this.stateDir = options.stateDir;
+    this.isProxy = options.isProxy ?? types.isProxy;
+  }
+
+  /** Appends one validated batch under the projection's lock; every event's revision is raised above the run's current one. */
+  async appendEvents(events: readonly StatusEventRecord[]): Promise<LaneRunStatusAppendResult> {
+    if (this.options.readOnly === true) {
+      return { outcome: 'refused', reason: 'read-only' };
+    }
+    const batch = parseStatusEventBatch(events, this.isProxy);
+    if (!batch.ok) {
+      return { outcome: 'refused', reason: batch.reason };
+    }
+    try {
+      return await withFileLock(
+        `${this.indexPath}.lock`,
+        async () => {
+          const loaded = await this.loadIndex();
+          if (!loaded.ok) {
+            return { outcome: 'refused' as const, reason: loaded.reason };
+          }
+          const stamped = this.stampRevisions(batch.events, loaded.index);
+          const reduced = reduceStatusEvents(stamped, this.isProxy, loaded.index);
+          if (!reduced.ok) {
+            return { outcome: 'refused' as const, reason: reduced.reason };
+          }
+          const eventAppend = await this.appendEventLines(stamped);
+          if (!eventAppend.ok) {
+            return { outcome: 'refused' as const, reason: 'write-failed' as const };
+          }
+          try {
+            await writeFileDurably(this.indexPath, `${JSON.stringify(reduced.value, null, 2)}\n`);
+          } catch (error: unknown) {
+            const indexRestored = await this.indexMatchesPrevious(loaded.bytes).catch(() => false);
+            if (!indexRestored) {
+              throw error;
+            }
+            await this.restoreEventAppend(eventAppend.state);
+            return { outcome: 'refused' as const, reason: 'write-failed' as const };
+          }
+          return {
+            outcome: 'appended' as const,
+            applied: reduced.applied,
+            ignored: reduced.ignored,
+            indexRevision: reduced.value.indexRevision,
+            updatedAtMs: reduced.value.updatedAtMs,
+          };
+        },
+        { timeoutMs: this.options.lockTimeoutMs ?? STATUS_INDEX_DEFAULT_LOCK_WAIT_MS },
+      );
+    } catch (error: unknown) {
+      if (error instanceof FileLockTimeoutError) {
+        return { outcome: 'refused', reason: 'lock-busy' };
+      }
+      throw error;
+    }
+  }
+
+  /** The compact snapshot index, read-only; an unreadable store is never an empty index. */
+  async readIndex(): Promise<LaneRunStatusIndexReadResult> {
+    const loaded = await this.loadIndex();
+    if (!loaded.ok) {
+      return { outcome: 'unreadable', reason: loaded.reason === 'store-unreadable' ? 'io-error' : loaded.reason };
+    }
+    if (loaded.absent) {
+      return { outcome: 'absent' };
+    }
+    return { outcome: 'read', index: loaded.index };
+  }
+
+  /** One run's snapshot entry, read-only; `runId` is decoded once through the port's parser. */
+  async readRun(runId: string): Promise<LaneRunStatusRunReadResult> {
+    const parsed = parseLaneRunStatusRunId(runId, this.isProxy);
+    if (!parsed.ok) {
+      return { outcome: 'refused', reason: parsed.reason };
+    }
+    const loaded = await this.loadIndex();
+    if (!loaded.ok) {
+      return {
+        outcome: 'unreadable',
+        reason: loaded.reason === 'store-unreadable' ? 'io-error' : loaded.reason,
+      };
+    }
+    if (loaded.absent) {
+      return { outcome: 'absent' };
+    }
+    const index = loaded.index;
+    const entry = Object.hasOwn(index.runs, parsed.runId) ? index.runs[parsed.runId] : undefined;
+    if (entry === undefined) {
+      return {
+        outcome: 'not-found',
+        indexRevision: index.indexRevision,
+        updatedAtMs: index.updatedAtMs,
+      };
+    }
+    return {
+      outcome: 'found',
+      entry,
+      indexRevision: index.indexRevision,
+      updatedAtMs: index.updatedAtMs,
+    };
+  }
+
+  /** Atomically replaces the snapshot index on rebuild; a failed write leaves the old index in place. */
+  async replaceIndex(index: StatusSnapshotIndex): Promise<LaneRunStatusReplaceResult> {
+    if (this.options.readOnly === true) {
+      return { outcome: 'refused', reason: 'read-only' };
+    }
+    const read = readStatusSnapshotIndex(index, this.isProxy);
+    if (!read.ok) {
+      return { outcome: 'refused', reason: read.reason };
+    }
+    const value = read.value;
+    try {
+      return await withFileLock(
+        `${this.indexPath}.lock`,
+        async () => {
+          // The old bytes decide whether a failed write is a clean refusal;
+          // an unreadable old index counts as not confirmed.
+          const previousBytes = await this.readPreviousIndexBytes();
+          try {
+            await writeFileDurably(this.indexPath, `${JSON.stringify(value, null, 2)}\n`);
+          } catch (error: unknown) {
+            const indexRestored = await this.indexMatchesPrevious(previousBytes).catch(() => false);
+            if (!indexRestored) {
+              throw error;
+            }
+            return { outcome: 'refused' as const, reason: 'write-failed' as const };
+          }
+          return {
+            outcome: 'replaced' as const,
+            indexRevision: value.indexRevision,
+            updatedAtMs: value.updatedAtMs,
+            runCount: Object.keys(value.runs).length,
+          };
+        },
+        { timeoutMs: this.options.lockTimeoutMs ?? STATUS_INDEX_DEFAULT_LOCK_WAIT_MS },
+      );
+    } catch (error: unknown) {
+      if (error instanceof FileLockTimeoutError) {
+        return { outcome: 'refused', reason: 'lock-busy' };
+      }
+      throw error;
+    }
+  }
+
+  private get eventsPath(): string {
+    return path.join(this.stateDir, STATUS_EVENTS_FILE_NAME);
+  }
+
+  private get indexPath(): string {
+    return path.join(this.stateDir, STATUS_INDEX_FILE_NAME);
+  }
+
+  /** The current index; a missing file is the empty index, an unreadable one is a refusal. */
+  private stampRevisions(
+    events: readonly StatusEventRecord[],
+    base: StatusSnapshotIndex,
+  ): StatusEventRecord[] {
+    const floors = new Map<string, number>();
+    return events.map((event) => {
+      const entry = Object.hasOwn(base.runs, event.runId) ? base.runs[event.runId] : undefined;
+      const tombstone = Object.hasOwn(base.removedRevisions, event.runId)
+        ? base.removedRevisions[event.runId]
+        : undefined;
+      const current = entry?.revision ?? tombstone ?? 0;
+      const floor = floors.get(event.runId) ?? current;
+      const revision = Math.max(event.revision, floor + 1);
+      floors.set(event.runId, revision);
+      return Object.freeze({ ...event, revision });
+    });
+  }
+
+  /** The current index; a missing file is the empty index, an unreadable one is a refusal. */
+  private async loadIndex(): Promise<LoadedIndex> {
+    const bounded = await this.readIndexBytes();
+    if (bounded === null) {
+      return { ok: false, reason: 'store-unreadable' };
+    }
+    if (bounded.status === 'missing') {
+      return { ok: true, index: EMPTY_STATUS_INDEX, absent: true, bytes: null };
+    }
+    if (bounded.status !== 'ok') {
+      return { ok: false, reason: 'store-unreadable' };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bounded.bytes.toString('utf8')) as unknown;
+    } catch {
+      return { ok: false, reason: 'malformed' };
+    }
+    const read = readStatusSnapshotIndex(parsed, this.isProxy);
+    if (!read.ok) {
+      return { ok: false, reason: read.reason };
+    }
+    return { ok: true, index: read.value, absent: false, bytes: bounded.bytes };
+  }
+
+  /** The bounded index bytes; `null` when the file could not be read at all. */
+  private async readIndexBytes(): Promise<Awaited<ReturnType<typeof readBoundedStoreBytes>> | null> {
+    try {
+      return await readBoundedStoreBytes(this.indexPath, STORE_FILE_MAX_BYTES);
+    } catch {
+      // For example no read permission: unreadable, never absent.
+      return null;
+    }
+  }
+
+  /** The index's bytes before a replace; `null` when unreadable, so a failed write is not confirmed. */
+  private async readPreviousIndexBytes(): Promise<Buffer | null> {
+    try {
+      const bounded = await readBoundedStoreBytes(this.indexPath, STORE_FILE_MAX_BYTES);
+      return bounded.status === 'ok' ? bounded.bytes : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Whether the index file still holds the exact bytes it held before a write. */
+  private async indexMatchesPrevious(bytes: Buffer | null): Promise<boolean> {
+    const bounded = await this.readIndexBytes();
+    if (bounded === null) {
+      return false;
+    }
+    if (bytes === null) {
+      return bounded.status === 'missing';
+    }
+    return bounded.status === 'ok' && bounded.bytes.equals(bytes);
+  }
+
+  /**
+   * Appends the event lines and remembers the pre-append size; a failed append
+   * is cut back, and a failed cut-back is propagated, never a clean refusal.
+   */
+  private async appendEventLines(events: readonly StatusEventRecord[]): Promise<EventAppendResult> {
+    const target = this.eventsPath;
+    const opened = await this.openEventLog(target);
+    if (opened === null) {
+      return { ok: false };
+    }
+    const { handle, existed } = opened;
+    let originalSize = 0;
+    let changed = false;
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        throw new Error('the status event log is not a regular file');
+      }
+      if ((stat.mode & 0o077) !== 0) {
+        throw new Error('the status event log is not owner-only');
+      }
+      originalSize = stat.size;
+      changed = true;
+      await this.writeEventLines(handle, events, originalSize);
+      await handle.sync();
+      await handle.close().catch(() => undefined);
+      if (!existed) {
+        await this.syncStateDirectory();
+      }
+      return { ok: true, state: { target, existed, originalSize } };
+    } catch {
+      try {
+        await this.recoverEventAppend({ target, existed, originalSize }, changed);
+      } finally {
+        await handle.close().catch(() => undefined);
+      }
+      return { ok: false };
+    }
+  }
+
+  /** Opens the existing event log, or creates an owner-only one when absent. */
+  private async openEventLog(target: string): Promise<
+    | {
+        readonly handle: Awaited<ReturnType<typeof fs.open>>;
+        readonly existed: boolean;
+      }
+    | null
+  > {
+    try {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+    } catch {
+      return null;
+    }
+    try {
+      const handle = await fs.open(
+        target,
+        fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+      );
+      return { handle, existed: true };
+    } catch (error: unknown) {
+      if (!isENOENT(error)) {
+        return null;
+      }
+      try {
+        const handle = await fs.open(
+          target,
+          fsConstants.O_WRONLY |
+            fsConstants.O_APPEND |
+            fsConstants.O_CREAT |
+            fsConstants.O_EXCL |
+            fsConstants.O_NOFOLLOW |
+            fsConstants.O_NONBLOCK,
+          0o600,
+        );
+        return { handle, existed: false };
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  /** Writes every event byte, including the header for an empty log. */
+  private async writeEventLines(
+    handle: Awaited<ReturnType<typeof fs.open>>,
+    events: readonly StatusEventRecord[],
+    originalSize: number,
+  ): Promise<void> {
+    const parts: Buffer[] = [];
+    if (originalSize === 0) {
+      parts.push(Buffer.from(STATUS_EVENTS_HEADER, 'utf8'));
+    }
+    for (const event of events) {
+      parts.push(Buffer.from(`${JSON.stringify(event)}\n`, 'utf8'));
+    }
+    const payload = Buffer.concat(parts);
+    let written = 0;
+    while (written < payload.length) {
+      const result = await handle.write(payload, written, payload.length - written);
+      if (result.bytesWritten <= 0) {
+        throw new Error('the status event log write made no progress');
+      }
+      written += result.bytesWritten;
+    }
+  }
+
+  /** Puts a failed append back, or removes a log this append created. */
+  private async recoverEventAppend(state: EventAppendState, changed: boolean): Promise<void> {
+    if (changed) {
+      await this.restoreEventAppend(state);
+      return;
+    }
+    if (!state.existed) {
+      await fs.rm(state.target, { force: true });
+      await this.syncStateDirectory();
+    }
+  }
+
+  /** Puts the event log back to its pre-append bytes; a log this append created is removed again. */
+  private async restoreEventAppend(state: EventAppendState): Promise<void> {
+    if (!state.existed) {
+      await fs.rm(state.target, { force: true });
+      await this.syncStateDirectory();
+      return;
+    }
+    const handle = await fs.open(
+      state.target,
+      fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    );
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) {
+        throw new Error('the status event log is not a regular file');
+      }
+      await handle.truncate(state.originalSize);
+      await handle.sync();
+      const restored = await handle.stat();
+      if (restored.size !== state.originalSize) {
+        throw new Error('the status event log restore did not reproduce its prior size');
+      }
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+
+  /** Syncs the directory after the event log is removed again. */
+  private async syncStateDirectory(): Promise<void> {
+    const handle = await fs.open(
+      path.dirname(this.eventsPath),
+      fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW,
+    );
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+}
