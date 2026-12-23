@@ -194,6 +194,7 @@ export function stateDatabaseOver(connection: DatabaseSync, fileName: string): S
   /**
    * Picks the error to throw for work that failed. Once the transaction has ended, a part
    * may have been saved, so only a refusal from this transaction's own statements stands.
+   * The `cause` stays the error that ended the transaction; a different one is kept beside it.
    */
   const settleWorkError = (error: unknown, endedBy: unknown): unknown => {
     if (!transactionEnded(connection)) {
@@ -204,7 +205,11 @@ export function stateDatabaseOver(connection: DatabaseSync, fileName: string): S
       if (error === endedBy) return error;
       if (error.reason === 'transaction-ended' && error.filePath === fileName) return error;
     }
-    return refused('transaction-ended', fileName, endedBy ?? error);
+    const refusal = refused('transaction-ended', fileName, endedBy ?? error);
+    if (endedBy !== undefined && error !== endedBy) {
+      (refusal as { laterError?: unknown }).laterError = error;
+    }
+    return refusal;
   };
 
   const commitWork = <T>(result: T, endedBy: unknown): T => {
