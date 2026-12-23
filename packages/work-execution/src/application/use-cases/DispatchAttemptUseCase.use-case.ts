@@ -1457,7 +1457,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
    * or `reconciling` with no session; a vanished record rebuilds from the
    * pre-conflict record. Anything else is someone else's move: the state is
    * never overwritten — with a null session id the session is recorded on
-   * the fresh record so reconcile can find it, and with a session id already
+   * the fresh record so reconcile can find it, and with another session's id
    * present nothing is saved. Either foreign-state case returns an `unknown`
    * result naming the session id, with a journal entry carrying it so the
    * session is never lost; a non-authoritative `ended` is never written
@@ -1475,22 +1475,8 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     timeLimitSeconds: number,
   ): Promise<RunningSaveOutcome> {
     const deps = this.deps!;
-    const alreadyRecorded = (record: AttemptRecord): RunningSaveOutcome => {
-      // The record already carries the session this dispatch started: nothing
-      // to stop and nothing to save. A non-terminal record is the started
-      // attempt; a terminal one is reported as unknown, never as started.
-      if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
-        return {
-          kind: 'conflict',
-          result: {
-            outcome: 'unknown',
-            attempt: record,
-            reason: `Attempt ${record.id} is in state ${record.state} with session ${sessionId} already recorded`,
-          },
-        };
-      }
-      return { kind: 'saved', stored: record };
-    };
+    const alreadyRecorded = (record: AttemptRecord): Promise<RunningSaveOutcome> =>
+      this.saveUsageOnRecordedSession(record, sessionId, runningAttempt.agyRunUsage, nowIso);
     const handleSecondConflict = async (): Promise<RunningSaveOutcome> => {
       // A second revision conflict while a started session is live must not
       // leave it running and unrecorded: stop it once and journal the id,
@@ -1671,6 +1657,50 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         });
         return savePreservedOrHandleConflict(preserved, reason);
       }
+    }
+  }
+
+  /**
+   * The outcome for a record that already carries the session this dispatch
+   * started: there is nothing to stop. A non-terminal record is the started
+   * attempt and gets this start's agy-run numbers, when there are any; a
+   * terminal one is reported as unknown, never as started, and is not written.
+   * The numbers never cost the start: a conflict while adding them leaves the
+   * other writer's record as it is.
+   */
+  private async saveUsageOnRecordedSession(
+    record: AttemptRecord,
+    sessionId: string,
+    usage: AttemptRecord['agyRunUsage'],
+    nowIso: string,
+  ): Promise<RunningSaveOutcome> {
+    if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
+      return {
+        kind: 'conflict',
+        result: {
+          outcome: 'unknown',
+          attempt: record,
+          reason: `Attempt ${record.id} is in state ${record.state} with session ${sessionId} already recorded`,
+        },
+      };
+    }
+    if (!usage) {
+      return { kind: 'saved', stored: record };
+    }
+    const measured = withStartUsage(
+      { ...record, revision: nextAttemptRevision(record), updatedAtIso: nowIso },
+      usage,
+    );
+    try {
+      await this.deps!.attemptRepo.saveAttempt(measured);
+      return { kind: 'saved', stored: measured };
+    } catch (error) {
+      if (!(error instanceof AttemptRevisionConflictError)) {
+        throw error;
+      }
+      const latest = await this.deps!.attemptRepo.findAttemptById(record.id);
+      const current = latest?.sessionId === sessionId ? latest : record;
+      return this.saveUsageOnRecordedSession(current, sessionId, undefined, nowIso);
     }
   }
 
