@@ -194,3 +194,11 @@ export function isRunnerClientRoute(method: string, requestPath: string): boolea
     ([m, pattern]) => m === method.toUpperCase() && matchesSegmentPattern(normalized, pattern),
   );
 }
+
+/** The one route beyond reading that a caller named by a service reaches. */
+export function isServiceCallerWriteRoute(method: string, requestPath: string): boolean {
+  return (
+    method.toUpperCase() === "POST" &&
+    matchesSegmentPattern(normalizePath(requestPath), "/v1/questions/:id/answers")
+  );
+}
