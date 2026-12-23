@@ -44,7 +44,7 @@ import {
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
-import { noteStateRead } from './PassPhaseRecorder.adapter.js';
+import { noteStateRead, timeLockWait, timeStateWrite } from './PassPhaseRecorder.adapter.js';
 import {
   appendRunJournalTailLine,
   readRunJournalTail,
@@ -264,6 +264,24 @@ async function readUpTo(handle: Awaited<ReturnType<typeof fs.open>>, limit: numb
   }
 }
 
+/** Runs `work` with the journal's lock held; a conductor pass records the wait for it. */
+async function withJournalLock<T>(
+  target: string,
+  work: () => Promise<T>,
+  options?: { readonly timeoutMs: number },
+): Promise<T> {
+  return timeLockWait('run-journal', (acquired) =>
+    withFileLock(
+      `${target}.lock`,
+      async () => {
+        acquired();
+        return work();
+      },
+      options,
+    ),
+  );
+}
+
 /**
  * The snapshot, written as a plain JSON array with one entry per line. The indentation of the other
  * stores is about a fifth of this file, which every reader parses whole.
@@ -346,7 +364,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       // In file mode the whole decide-verify-check-update runs under the
       // store's file lock, so it is atomic against every process.
       await this.warmReadCache(target);
-      return withFileLock(`${target}.lock`, async () => this.appendFenced(target, entry, fence), {
+      return withJournalLock(target, async () => this.appendFenced(target, entry, fence), {
         timeoutMs: this.lockTimeoutMs,
       });
     }
@@ -368,9 +386,8 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       return { outcome: 'appended', entry: copyEntry(stamped) };
     }
 
-    const lockPath = `${target}.lock`;
     await this.warmReadCache(target);
-    return withFileLock(lockPath, async () => {
+    return withJournalLock(target, async () => {
       const view = await this.readMergedForWrite(target);
       if (precondition !== undefined && !precondition(view.entries)) {
         return { outcome: 'refused', reason: 'precondition-failed', detail: null };
@@ -494,7 +511,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
           detail: `unfinished-run-marks-${Object.keys(next.runs).length}`,
         };
       }
-      await writeJsonAtomically(`${target}.fence.json`, next);
+      await timeStateWrite('run-journal', () => writeJsonAtomically(`${target}.fence.json`, next));
     }
     await this.persistAppend(target, view as MergedView, stamped);
     return { outcome: 'appended', entry: copyEntry(stamped) };
@@ -656,10 +673,12 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       const existing = view.tailState === 'applied' ? view.tail : null;
       const snapshotView = view.tailState === 'applied' ? view.entries.slice(0, view.snapshotCount) : view.entries;
       // The snapshot file is untouched, so its cached validation stays valid.
-      await appendRunJournalTailLine(target, existing, snapshotView, JSON.stringify(stamped));
+      await timeStateWrite('run-journal', () =>
+        appendRunJournalTailLine(target, existing, snapshotView, JSON.stringify(stamped)),
+      );
     } else {
       try {
-        await writeSnapshot(target, [...view.entries, stamped]);
+        await timeStateWrite('run-journal', () => writeSnapshot(target, [...view.entries, stamped]));
         if (view.tail !== null) {
           await removeRunJournalTail(target).catch(() => undefined);
         }
@@ -698,7 +717,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     const entries = known ?? (view as MergedView).entries;
     try {
       if (known !== undefined || view?.tailState === 'applied') {
-        await writeSnapshot(target, entries);
+        await timeStateWrite('run-journal', () => writeSnapshot(target, entries));
       }
       await removeRunJournalTail(target);
     } finally {
@@ -724,7 +743,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     // The answer is taken under the journal lock: a "no tail" seen outside it could be overtaken by an
     // append that creates one before the caller proceeds. With no tail the snapshot is still never read,
     // validated or quarantined.
-    return withFileLock(`${target}.lock`, async () =>
+    return withJournalLock(target, async () =>
       (await tailExists(target)) ? this.compactLocked(target) : { outcome: 'none' as const, folded: 0 },
     );
   }
@@ -745,7 +764,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     }
     let entered = false;
     try {
-      return await withFileLock(`${target}.lock`, async () => {
+      return await withJournalLock(target, async () => {
         entered = true;
         try {
           if (await tailExists(target)) {
