@@ -793,20 +793,24 @@ function extractToolName(record: Record<string, unknown>): string | null {
 // `wrapUntrusted` with a per-prompt nonce, never pasted in directly.
 // The 200 characters asked for stay below the parser's `MAX_FINDING_SUMMARY_LENGTH`
 // on purpose: a reviewer that runs over a little is still read.
+// The contract travels in a prompt with a hard byte cap, next to the diff it
+// describes: every word here is paid for by the diff that may be embedded
+// beside it, so a rule never repeats what the line above it already says.
 export const REVIEW_REPLY_CONTRACT: string =
-  'When your review is complete, end your reply with exactly ONE fenced ```json block, placed at the very end of your reply:\n\n' +
+  'When your review is complete, end your reply with exactly ONE fenced ```json block:\n\n' +
   '```json\n' +
   '{"verdict":"PASS"|"FAIL","findings":[{"severity":"blocker"|"major"|"minor"|"nit","file":"<repo-relative path>","line":<positive int or null>,"summary":"<= 200 chars"}]}\n' +
   '```\n\n' +
   'Reply-contract rules:\n' +
-  '- Place this single ```json block at the very end of the reply, with no text after the closing fence and no other ```json block anywhere in the reply.\n' +
+  '- Place this single ```json block at the very end of the reply, with no text after the closing fence and no other ```json block.\n' +
   '- Close it with three backticks on their own line.\n' +
-  '- Use "findings":[] when there are no findings (at most 100 entries).\n' +
-  '- Include exact keys only: "verdict" and "findings" at the top level, and "severity", "file", "line", "summary" on each finding.\n' +
+  '- Use "findings":[] when there are no findings (at most 100).\n' +
+  '- A "FAIL" verdict must list at least one finding of severity "blocker" or "major" that gives the reason; findings written only in prose do not count.\n' +
+  '- Include exact keys only: "verdict" and "findings", and "severity", "file", "line", "summary" on each finding.\n' +
   '- "file" must be a safe repo-relative path (no leading "/", "-", "~", or "..").\n' +
   '- "line" must be a positive integer or null.\n' +
   '- "summary" must be one non-empty sentence, at most 200 characters, and free of secrets.\n' +
-  '- Do not emit free-text VERDICT: or FINDING: lines: the outcome is read only from the validated ```json block.';
+  '- Do not emit free-text VERDICT: or FINDING: lines: the outcome is read only from the ```json block.';
 
 /**
  * What a review whose prompt carries no brief is told about the brief. It is
