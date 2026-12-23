@@ -14,7 +14,7 @@ import * as path from 'node:path';
 
 import type { AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
 import { ATTEMPT_RECORD_SCHEMA_VERSION, readAttemptHandoff } from '../../domain/execution-records.js';
-import { readStoredSeatSelection } from '../../domain/execution-record-readers.js';
+import { readStoredAgyRunFields, readStoredSeatSelection } from '../../domain/execution-record-readers.js';
 import {
   AttemptRevisionConflictError,
   type AttemptRepositoryPort,
@@ -35,7 +35,7 @@ import {
   writeBytesAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
-import { noteStateRead } from './PassPhaseRecorder.adapter.js';
+import { noteStateRead, timeLockWait, timeStateWrite } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `attempts.json` (Q5a, D6). */
 export const ATTEMPT_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('attempts.json', {
@@ -227,6 +227,7 @@ export function parseVersionedAttemptStateRecord(raw: unknown): VersionedRecordP
     }
     record = { ...record, seatSelection: seat.selection };
   }
+  record = readStoredAgyRunFields(record);
   return { status: 'ok', record: normalizeRecord(record), schemaVersion: versionCheck.schemaVersion };
 }
 
@@ -355,7 +356,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     let before: ChangeSignal['before'] = null;
     let written: ChangeSignal['written'] = null;
 
-    await withFileLock(lockPath, async () => {
+    await timeLockWait('attempts', (acquired) => withFileLock(lockPath, async () => {
+      acquired();
       try {
         const stat = await fs.stat(target);
         before = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
@@ -372,14 +374,14 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       if (bytes.length > this.maxBytes) {
         throw new Error(`attempts.json would exceed ${this.maxBytes} bytes: attempt ${record.id} was not saved`);
       }
-      await writeBytesAtomically(target, bytes);
+      await timeStateWrite('attempts', () => writeBytesAtomically(target, bytes));
       try {
         const stat = await fs.stat(target);
         written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
       } catch {
         written = null;
       }
-    });
+    }));
 
     this.signal({
       kind: 'attempt',

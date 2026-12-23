@@ -150,7 +150,11 @@ export interface WorktreeGcSummary {
     readonly skipped: number;
     readonly journalFailed: number;
     readonly journalFailedRuns: readonly { readonly runId: string; readonly branchName: string | null; readonly patchPath: string | null }[];
+    /** Why worktrees were kept, by reason code: counts only. */
+    readonly refusedByCode?: Readonly<Record<string, number>>;
   } | { readonly outcome: 'refused' | 'unknown'; readonly reason: string } | null;
+  /** What the lane archives hold over every lane host that answered; absent when the lane archive is off. */
+  readonly laneArchives?: { readonly archives: number; readonly bytes: number; readonly hostsUnknown: number };
   /**
    * The detached gate-job directory sweep: counts only. `null` when it did not run (deadline, lease lost);
    * `unknown` carries a code. A dry run counts what it would remove.
@@ -226,6 +230,11 @@ export interface WorktreeGcInput {
   readonly releaseHeartbeatMs?: number;
   /** True for every batch after the first of a manual sweep: the release and extra-root passes run once per command. */
   readonly skipParkedRelease?: boolean;
+  /**
+   * True for the driver's own sweep while the lane archive is on: archiving parked lanes takes seconds each, so it is
+   * left to the hourly job and never lengthens a pass.
+   */
+  readonly leaveParked?: boolean;
   /** The extra-root pass's host (git, /proc, filesystem); tests only; production uses the real one. */
   readonly extraRootHost?: ExtraRootHost;
   /** Epoch ms after which no new project or removal batch starts; absent: no limit. */
@@ -482,11 +491,17 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     reaper.repairs['park-release'] === true &&
     !(runWorktrees.outcome === 'unknown' && runWorktrees.reason.startsWith('sweep-threw')) &&
     input.skipParkedRelease !== true &&
+    input.leaveParked !== true &&
     (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
     (input.renew === undefined || (await input.renew()))
   ) {
-    parkedRelease = await sweepParkedRelease(runtime, nowIso, dryRun, input.hold, input.renewFor, input.releaseHeartbeatMs ?? RELEASE_HEARTBEAT_MS);
+    parkedRelease = await sweepParkedRelease(runtime, nowIso, dryRun, input.hold, input.renewFor, input.releaseHeartbeatMs ?? RELEASE_HEARTBEAT_MS, reaper.archive.lanes?.parkedMinutes);
   }
+  // Read-only, and last of the passes that touch the archive, so the hourly result shows what this sweep added.
+  const laneArchives =
+    input.skipParkedRelease === true || input.leaveParked === true || (input.deadlineAtMs !== undefined && Date.now() >= input.deadlineAtMs)
+      ? undefined
+      : await readLaneArchives(runtime, input.hold);
   // The gate-job directories: a separate, bounded call that never shares the worktree removal bound.
   let gateJobs: WorktreeGcSummary['gateJobs'] = null;
   // Only with the reaper enabled (it is the opt-in for removals that reach hosts): a disabled installation, and every
@@ -523,6 +538,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     gateJobs,
     ...(extraRoots === null ? {} : { extraRoots }),
     ...(parkedRelease === null ? {} : { parkedRelease }),
+    ...(laneArchives === undefined ? {} : { laneArchives }),
     retrySoon,
     refusedRunIds,
     ...(refusedOutcomes !== undefined ? { refusedOutcomes, alertedRefusals: alertedRefusals ?? [] } : {}),
@@ -705,6 +721,12 @@ async function raiseRefusalAttention(
  */
 export const PARKED_RELEASE_MAX_PER_SWEEP = 1;
 export const PARKED_RELEASE_MAX_EXAMINED = 16;
+/**
+ * The same two bounds with the lane archive on, when only the hourly job releases. A released run stays parked and is
+ * examined again every time, so a small bound would soon be used up by runs that have nothing left to release.
+ */
+export const PARKED_ARCHIVE_MAX_PER_SWEEP = 8;
+export const PARKED_ARCHIVE_MAX_EXAMINED = 256;
 export const PARKED_RELEASE_START_WINDOW_MS = 5 * 60_000;
 /** The longest the sweep waits for the use case (it keeps running past this and the gate holds it): two hours. */
 export const PARKED_RELEASE_MAX_WAIT_MS = 2 * 60 * 60_000;
@@ -720,6 +742,8 @@ async function sweepParkedRelease(
   hold: ((underlying: Promise<unknown>) => void) | undefined,
   renewFor: ((leaseMs: number) => Promise<boolean>) | undefined,
   heartbeatMs: number,
+  /** The policy's wait when the lane archive is on; undefined when it is off. */
+  graceMinutes: number | undefined,
 ): Promise<NonNullable<WorktreeGcSummary['parkedRelease']> | null> {
   const port = (runtime.conductor as {
     readonly releaseParkedWorktrees?: { readonly releaseParkedWorktrees?: unknown; readonly requestStop?: () => void };
@@ -743,8 +767,9 @@ async function sweepParkedRelease(
     const running = runtime.conductor.releaseParkedWorktrees.releaseParkedWorktrees({
       dryRun,
       nowIso,
-      maxReleases: PARKED_RELEASE_MAX_PER_SWEEP,
-      maxExamined: PARKED_RELEASE_MAX_EXAMINED,
+      ...(graceMinutes === undefined
+        ? { maxReleases: PARKED_RELEASE_MAX_PER_SWEEP, maxExamined: PARKED_RELEASE_MAX_EXAMINED }
+        : { maxReleases: PARKED_ARCHIVE_MAX_PER_SWEEP, maxExamined: PARKED_ARCHIVE_MAX_EXAMINED, graceMinutes }),
       deadlineAtMs: Date.now() + PARKED_RELEASE_START_WINDOW_MS,
     });
     // The heartbeat lasts as long as the use case runs, even when the sweep stops waiting for it.
@@ -768,10 +793,35 @@ async function sweepParkedRelease(
         branchName: entry.branchName ?? null,
         patchPath: entry.patchPath ?? null,
       })),
+      ...(result.refused.length > 0 ? { refusedByCode: countRefusals(result.refused) } : {}),
     };
   } catch (error) {
     return { outcome: 'unknown', reason: `release-threw:${sweepErrorCode(error)}` };
   }
+}
+
+/** The size of the lane archives, summed over the lane hosts; undefined when the archive is off. Never throws. */
+async function readLaneArchives(
+  runtime: FleetCliRuntime,
+  hold: ((underlying: Promise<unknown>) => void) | undefined,
+): Promise<WorktreeGcSummary['laneArchives']> {
+  const read = runtime.conductor.laneArchiveUsage;
+  if (read === undefined) {
+    return undefined;
+  }
+  const hosts = await withTimeout(read(), WORKTREE_GC_CALL_TIMEOUT_MS * 2, hold).catch(() => null);
+  let archives = 0;
+  let bytes = 0;
+  let hostsUnknown = hosts === null ? 1 : 0;
+  for (const host of hosts ?? []) {
+    if (host.outcome === 'measured') {
+      archives += host.archives;
+      bytes += host.bytes;
+    } else {
+      hostsUnknown += 1;
+    }
+  }
+  return { archives, bytes, hostsUnknown };
 }
 
 async function sweepOrphanWorktrees(
@@ -1561,6 +1611,7 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
     ...mergedExtraRoots(total.extraRoots, next.extraRoots),
     gateJobs: next.gateJobs ?? total.gateJobs ?? null,
     ...mergedParkedRelease(total.parkedRelease, next.parkedRelease),
+    ...((next.laneArchives ?? total.laneArchives) === undefined ? {} : { laneArchives: next.laneArchives ?? total.laneArchives }),
     retrySoon: next.retrySoon || parkedReleaseNeedsRetry(total.parkedRelease),
     refusedRunIds: [...new Set([...total.refusedRunIds, ...next.refusedRunIds])].slice(0, 4096),
     ...(total.refusedOutcomes !== undefined || next.refusedOutcomes !== undefined
@@ -1614,6 +1665,7 @@ function mergedParkedRelease(
       skipped: a.skipped + b.skipped,
       journalFailed: a.journalFailed + b.journalFailed,
       journalFailedRuns: [...a.journalFailedRuns, ...b.journalFailedRuns].slice(0, 8),
+      ...(a.refusedByCode !== undefined || b.refusedByCode !== undefined ? { refusedByCode: addCounts(a.refusedByCode, b.refusedByCode) } : {}),
     },
   };
 }

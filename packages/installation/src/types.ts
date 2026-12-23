@@ -309,6 +309,8 @@ export interface SeatSection {
   readonly reviewApiModel?: string;
   /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
   readonly contextTokens?: number;
+  /** The number of model requests the seat may serve in one UTC day; absent means no budget. */
+  readonly dailyRequestBudget?: number;
 }
 
 /**
@@ -438,6 +440,14 @@ export interface ConductorReaperArchivePolicy {
   readonly retentionDays?: number;
   /** Project ids (as the bundle names them) left out of the nightly bundle; default none. */
   readonly excludeProjects?: readonly string[];
+  /**
+   * Opt-in lane archive: the absolute folder, on each lane's own host, a parked or stopped lane's full state is saved
+   * and proven in before its worktree is released. Absent: no lane archive. Never `/`, and never a host's
+   * `worktreeRoot`, an extra root or its clone, nor a folder inside or around one.
+   */
+  readonly lanes?: string;
+  /** How long a run must be parked before it is archived and released (minutes, default 120); needs `lanes`. */
+  readonly laneParkedMinutes?: number;
 }
 
 /** The v2 `policy.conductor.reaper` section as written; only `enabled` is required. */
@@ -644,6 +654,8 @@ export interface ResolvedConductorReaperArchivePolicy {
   readonly destination: string | null;
   readonly retentionDays: number;
   readonly excludeProjects: readonly string[];
+  /** Present only when the lane archive is switched on. */
+  readonly lanes?: { readonly root: string; readonly parkedMinutes: number };
 }
 
 /** The effective reaper policy: every field present. */
@@ -1394,6 +1406,8 @@ export interface SeatModel {
   readonly reviewApiModel?: string;
   /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
   readonly contextTokens?: number;
+  /** The number of model requests the seat may serve in one UTC day; absent means no budget. */
+  readonly dailyRequestBudget?: number;
 }
 
 /**

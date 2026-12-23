@@ -20,6 +20,7 @@
  * excluded attempt never counts against itself.
  */
 
+import { sameRepository } from '@fleet/shared';
 import type { CapacityReservationRecord, RunnerKind } from '../../domain/execution-records.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -859,7 +860,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     thisOrder: { readonly repository: string; readonly ownedPaths: readonly string[] },
     other: { readonly repository: string; readonly ownedPaths: readonly string[] },
   ): string | null {
-    if (thisOrder.repository !== other.repository) {
+    if (!sameRepository(thisOrder.repository, other.repository)) {
       return null;
     }
     const whole = LaneRunAdmissionAdapter.WHOLE_WORK_ORDER;

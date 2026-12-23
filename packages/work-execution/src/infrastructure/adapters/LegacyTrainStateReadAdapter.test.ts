@@ -86,6 +86,16 @@ describe('LegacyTrainStateReadAdapter', () => {
     expect(result.batch).toEqual({ status: 'absent' });
   });
 
+  it('reads a queue file of exactly one mebibyte and reports a larger one unreadable', async () => {
+    const dir = await makeTempDir();
+    const adapter = new LegacyTrainStateReadAdapter();
+
+    await fs.writeFile(join(dir, 'queue'), 'x'.repeat(1_048_576));
+    expect((await adapter.readLegacyTrainState({ stateDir: dir })).queue.status).toBe('read');
+    await fs.writeFile(join(dir, 'queue'), 'x'.repeat(1_048_577));
+    expect((await adapter.readLegacyTrainState({ stateDir: dir })).queue).toEqual({ status: 'unreadable' });
+  });
+
   it('ignores non-tsv files in the chains directory', async () => {
     const dir = await makeTempDir();
     await fs.mkdir(join(dir, 'chains'));

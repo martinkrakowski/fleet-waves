@@ -22,6 +22,9 @@ export interface LegacyTrainStateReadAdapterOptions {
   readonly eventsMaxBytes?: number;
 }
 
+/** The queue, parked, batch and chain files hold one short line per pull request; a larger one is `unreadable`. */
+const SOURCE_FILE_MAX_BYTES = 1_048_576;
+
 /** A configured file name may not escape the state directory it belongs to. */
 const SAFE_FILE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -227,10 +230,15 @@ export class LegacyTrainStateReadAdapter implements LegacyTrainStateReadPort {
     }
     try {
       const stats = await handle.stat();
-      if (!stats.isFile()) {
+      if (!stats.isFile() || stats.size > SOURCE_FILE_MAX_BYTES) {
         return { status: 'unreadable' };
       }
-      return { status: 'read', lines: Object.freeze(splitLines((await readHandleBytes(handle)).toString('utf8'))) };
+      // Bounded again while reading: the writer may append after the size check.
+      const buffer = await readHandleBytes(handle, SOURCE_FILE_MAX_BYTES + 1);
+      if (buffer.length > SOURCE_FILE_MAX_BYTES) {
+        return { status: 'unreadable' };
+      }
+      return { status: 'read', lines: Object.freeze(splitLines(buffer.toString('utf8'))) };
     } catch {
       return { status: 'unreadable' };
     } finally {
