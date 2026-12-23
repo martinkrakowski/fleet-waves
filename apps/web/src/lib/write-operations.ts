@@ -192,8 +192,8 @@ export function isSafePathParam(value: unknown): value is string {
 
 /**
  * A project id is free text of 1..128 characters that is sent percent-encoded.
- * "/", "\\", "." and "..", control characters, blank values and unpaired
- * surrogates are refused.
+ * "/", "\\", "?", "." and "..", control characters, blank values and unpaired
+ * surrogates are refused. The API server cuts the path at a decoded "?".
  */
 export function isSafeProjectId(value: unknown): value is string {
   if (typeof value !== "string" || value.length > MAX_PATH_PARAM_LENGTH) {
@@ -203,7 +203,7 @@ export function isSafeProjectId(value: unknown): value is string {
     return false;
   }
   // \p{Cs} matches only unpaired surrogates under the "u" flag.
-  return !/[/\\\p{Cc}\p{Cs}]/u.test(value);
+  return !/[/\\?\p{Cc}\p{Cs}]/u.test(value);
 }
 
 const PROJECT_TARGET_PATH_PATTERN = /^\/v1\/projects\/([^/]+)\/(?:probe|retire)$/;

@@ -61,15 +61,15 @@ describe("WRITE_OPERATIONS", () => {
   it("encodes a project id as one path segment and keeps traversal refused", () => {
     for (const suffix of ["probe", "retire"]) {
       const { buildPath } = WRITE_OPERATIONS[`${suffix}Project`];
-      for (const projectId of ["my project", "50% ?#", "%2e%2e", "a..b", "é".repeat(128)]) {
+      for (const projectId of ["my project", "50% #", "%2e%2e", "a..b", "é".repeat(128)]) {
         const path = buildPath({ projectId });
         expect(path).toBe(`/v1/projects/${encodeURIComponent(projectId)}/${suffix}`);
         expect(isSafeTargetPath(path)).toBe(true);
       }
-      for (const projectId of [".", "..", "../x", "a\\b", "  ", "a\n", "\ud800", "a".repeat(129)]) {
+      for (const projectId of [".", "..", "../x", "a\\b", "a?b", "?", "  ", "a\n", "\ud800", "a".repeat(129)]) {
         expect(buildPath({ projectId })).toBeNull();
       }
-      for (const segment of [".", "..", "%2e%2e", "%2E%2E", "..%2Fx", "a%5Cb", "a b", "a?b", "%"]) {
+      for (const segment of [".", "..", "%2e%2e", "%2E%2E", "..%2Fx", "a%5Cb", "a%3Fb", "a b", "a?b", "%"]) {
         expect(isSafeTargetPath(`/v1/projects/${segment}/${suffix}`)).toBe(false);
       }
     }
