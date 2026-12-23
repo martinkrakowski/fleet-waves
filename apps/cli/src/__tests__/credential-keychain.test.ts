@@ -372,6 +372,22 @@ describe('credential keychain', () => {
     expect(String((await run(echo, [], marker))?.stdout)).toBe(marker);
   }, 60_000);
 
+  it('the default run stops a helper after ten seconds and not before', async () => {
+    const file = script('setInterval(() => {}, 1000);');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let result: HelperResult | undefined;
+      const running = createHelperRun()(file, [], '').then((value) => (result = value));
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(result).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(result).toBeNull();
+      await running;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('refuses an unsafe account or secret before starting a process', async () => {
     const { keychain, calls } = scripted('darwin', []);
     const accounts = [
