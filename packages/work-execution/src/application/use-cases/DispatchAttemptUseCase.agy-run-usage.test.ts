@@ -1,0 +1,279 @@
+import { describe, expect, it } from 'vitest';
+
+import type {
+  DispatchAttemptRequest,
+  DispatchAttemptResult,
+} from '../ports/in/DispatchAttemptPort.in-port.js';
+import type { StartRunnerSessionResult } from '../ports/out/ExecutionRunnerPort.out-port.js';
+import { AttemptRevisionConflictError } from '../ports/out/AttemptRepositoryPort.out-port.js';
+import type { AttemptRecord } from '../../domain/execution-records.js';
+import {
+  DispatchAttemptUseCase,
+  type DispatchAttemptDependencies,
+} from './DispatchAttemptUseCase.use-case.js';
+
+const BASE_COMMIT = 'a'.repeat(40);
+const NOW_ISO = '2026-12-19T00:00:00.000Z';
+const BRIEF_DIGEST = 'brief-digest';
+const USAGE = { tokensTotal: 42, wallSeconds: 1.5 } as const;
+const EARLIER_USAGE = { tokensTotal: 99, wallSeconds: 9 } as const;
+
+type SeatKind = 'agy' | 'opencode';
+
+const MODELS: Record<SeatKind, string> = {
+  agy: 'gemini-3.1-pro',
+  opencode: 'opencode/example-model',
+};
+
+function manifestFor(kind: SeatKind): string {
+  const model = MODELS[kind];
+  return JSON.stringify({
+    modelAssignment: { model, seatTool: kind },
+    seatPlan: {
+      version: 1,
+      'first-pass': [{ id: 'first-1', model, tool: kind }],
+      fix: [{ id: 'fix-1', model, tool: kind }],
+      review: [],
+    },
+  });
+}
+
+const REQUEST: DispatchAttemptRequest = {
+  attemptId: 'att-1',
+  workOrderId: 'wo-1',
+  worktreePath: '/lanes/att-1',
+  briefPackagePath: '.lane/brief.md',
+  briefDigest: BRIEF_DIGEST,
+  baseCommit: BASE_COMMIT,
+  stepLimit: 40,
+  timeLimitSeconds: 60,
+  nowIso: NOW_ISO,
+};
+
+function runnerRecord(kind: SeatKind) {
+  const remotePort = kind === 'agy' ? null : 4096;
+  return { kind, remotePort, host: null, agent: null, model: MODELS[kind], variant: null };
+}
+
+/** An attempt that was started before and is dispatched again. */
+function earlierAttempt(agyRunUsage: AttemptRecord['agyRunUsage']): AttemptRecord {
+  return {
+    id: 'att-1',
+    workOrderId: 'wo-1',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: '/lanes/att-1',
+    baseCommit: BASE_COMMIT,
+    state: 'intent-recorded',
+    revision: 0,
+    outcome: null,
+    briefDigest: BRIEF_DIGEST,
+    briefPackagePath: '.lane/brief.md',
+    sessionId: null,
+    completionReceipt: null,
+    artifacts: null,
+    runner: runnerRecord('agy'),
+    agyRunUsage,
+    createdAtIso: NOW_ISO,
+    updatedAtIso: NOW_ISO,
+  };
+}
+
+interface Scenario {
+  readonly start: () => StartRunnerSessionResult;
+  readonly kind?: SeatKind;
+  readonly existing?: AttemptRecord | null;
+  /** What the store holds when the first `running` save meets a conflict; absent means no conflict. */
+  readonly afterConflict?: (dispatching: AttemptRecord) => AttemptRecord | null;
+}
+
+interface Dispatched {
+  readonly result: DispatchAttemptResult;
+  readonly saved: readonly AttemptRecord[];
+  readonly journal: readonly unknown[];
+}
+
+async function dispatch(scenario: Scenario): Promise<Dispatched> {
+  const kind = scenario.kind ?? 'agy';
+  const saved: AttemptRecord[] = [];
+  const journal: unknown[] = [];
+  let stored: AttemptRecord | null = scenario.existing ?? null;
+  let conflictPending = scenario.afterConflict !== undefined;
+
+  const runner = {
+    describeRunner: () => runnerRecord(kind),
+    describeCapabilities: () => ({
+      filesystemScope: 'scoped-worktree',
+      networkEgressRestricted: true,
+      cpuAndMemoryLimited: true,
+      processTreeTermination: true,
+      authoritativeCompletion: true,
+      artifactPersistence: true,
+    }),
+    startSession: async () => scenario.start(),
+  };
+
+  const deps = {
+    workOrderRepo: {
+      findWorkOrderById: async () => ({ id: 'wo-1', projectId: 'project-1', state: 'ready' }),
+    },
+    attemptRepo: {
+      findAttemptById: async () => stored,
+      saveAttempt: async (attempt: AttemptRecord) => {
+        if (conflictPending && attempt.state === 'running') {
+          conflictPending = false;
+          stored = scenario.afterConflict!(stored!);
+          throw new AttemptRevisionConflictError(attempt.id, 0, 1);
+        }
+        saved.push(attempt);
+        stored = attempt;
+      },
+    },
+    journal: {
+      listActiveReservations: async () => [
+        {
+          id: 'res-1',
+          attemptId: 'att-1',
+          hostId: 'host-1',
+          slotIndex: 0,
+          held: true,
+          seatTool: kind,
+          hostName: null,
+          worktreePath: '/lanes/att-1',
+          createdAtIso: NOW_ISO,
+          releasedAtIso: null,
+        },
+      ],
+      listJournalEntriesForAttempt: async () => [],
+      appendJournalEntry: async (entry: unknown) => {
+        journal.push(entry);
+      },
+      releaseCapacityReservation: async () => true,
+    },
+    workspace: {
+      inspectWorktree: async () => ({
+        matchesBaseCommit: true,
+        checkedOutCommit: BASE_COMMIT,
+        uncommittedPaths: [],
+        untrackedPaths: [],
+        residueFromEarlierAttempts: [],
+      }),
+      readWorktreeFile: async (_worktreePath: string, relativePath: string) =>
+        relativePath.endsWith('.json') ? manifestFor(kind) : 'frozen brief prose',
+    },
+    runner,
+    agyRunner: runner,
+    computeDigest: () => BRIEF_DIGEST,
+  } as unknown as DispatchAttemptDependencies;
+
+  const result = await new DispatchAttemptUseCase(deps).dispatchAttempt(REQUEST);
+  return { result, saved, journal };
+}
+
+const started = (usage?: AttemptRecord['agyRunUsage']): StartRunnerSessionResult => ({
+  outcome: 'started',
+  sessionId: 'session-1',
+  ...(usage ? { usage } : {}),
+});
+
+const carriesUsage = (attempt: AttemptRecord): boolean => Object.hasOwn(attempt, 'agyRunUsage');
+
+describe('DispatchAttemptUseCase agy-run usage', () => {
+  it('a started agy dispatch stores agyRunUsage on the running attempt', async () => {
+    for (const usage of [USAGE, { tokensTotal: null, wallSeconds: null }, { tokensTotal: 0, wallSeconds: null }]) {
+      const { result, saved, journal } = await dispatch({ start: () => started(usage) });
+
+      expect(result.outcome).toBe('started');
+      expect(saved.map((attempt) => [attempt.state, attempt.agyRunUsage])).toStrictEqual([
+        ['dispatching', undefined],
+        ['running', usage],
+      ]);
+      // The journal names the session only.
+      expect(journal.at(-1)).toMatchObject({ status: 'completed', detail: 'Session started: session-1' });
+      expect(JSON.stringify(journal)).not.toMatch(/usage|tokensTotal|wallSeconds/i);
+    }
+  });
+
+  it('a non-started agy result does not store agyRunUsage', async () => {
+    const starts: readonly (readonly [string, () => StartRunnerSessionResult])[] = [
+      ['cancelled', () => ({ outcome: 'refused', reason: 'no' })],
+      ['cancelled', () => ({ outcome: 'runner-unavailable', reason: 'no' })],
+      ['blocked', () => ({ outcome: 'blocked', reason: 'no' })],
+      ['reconciling', () => ({ outcome: 'unknown', reason: 'no' })],
+      [
+        'reconciling',
+        () => {
+          throw new Error('no');
+        },
+      ],
+    ];
+    const earlier = [null, earlierAttempt(EARLIER_USAGE), earlierAttempt(null)];
+
+    for (const [finalState, start] of starts) {
+      for (const existing of earlier) {
+        const { saved } = await dispatch({ start, existing });
+        expect(saved.map((attempt) => attempt.state)).toEqual(['dispatching', finalState]);
+        expect(saved.filter(carriesUsage)).toEqual([]);
+      }
+    }
+  });
+
+  it('a re-dispatch stores the numbers of its own start only', async () => {
+    const replaced = await dispatch({
+      start: () => started(USAGE),
+      existing: earlierAttempt(EARLIER_USAGE),
+    });
+    expect(replaced.saved.map((attempt) => attempt.agyRunUsage)).toEqual([undefined, USAGE]);
+
+    const without = await dispatch({ start: () => started(), existing: earlierAttempt(EARLIER_USAGE) });
+    expect(without.result.outcome).toBe('started');
+    expect(without.saved.map((attempt) => attempt.state)).toEqual(['dispatching', 'running']);
+    expect(without.saved.filter(carriesUsage)).toEqual([]);
+  });
+
+  it('a running save rebuilt after a conflict holds the numbers of this start only', async () => {
+    const conflicts: readonly ((dispatching: AttemptRecord) => AttemptRecord | null)[] = [
+      (dispatching) => ({ ...dispatching, revision: 5 }),
+      (dispatching) => ({ ...dispatching, state: 'reconciling', agyRunUsage: EARLIER_USAGE }),
+      () => null,
+    ];
+    for (const afterConflict of conflicts) {
+      const { result, saved } = await dispatch({ start: () => started(USAGE), afterConflict });
+      expect(result.outcome).toBe('started');
+      expect(saved.at(-1)).toMatchObject({ state: 'running', sessionId: 'session-1' });
+      expect(saved.at(-1)?.agyRunUsage).toEqual(USAGE);
+
+      const without = await dispatch({ start: () => started(), afterConflict });
+      expect(without.saved.at(-1)?.state).toBe('running');
+      expect(without.saved.filter(carriesUsage)).toEqual([]);
+    }
+  });
+
+  it('a session recorded on a record another writer moved holds the numbers of this start only', async () => {
+    const afterConflict = (dispatching: AttemptRecord): AttemptRecord => ({
+      ...dispatching,
+      state: 'blocked',
+      agyRunUsage: EARLIER_USAGE,
+    });
+    const { result, saved } = await dispatch({ start: () => started(USAGE), afterConflict });
+    expect(result.outcome).toBe('unknown');
+    expect(saved.at(-1)).toMatchObject({ state: 'blocked', sessionId: 'session-1' });
+    expect(saved.at(-1)?.agyRunUsage).toEqual(USAGE);
+
+    const without = await dispatch({ start: () => started(), afterConflict });
+    expect(without.saved.at(-1)).toMatchObject({ state: 'blocked', sessionId: 'session-1' });
+    expect(without.saved.filter(carriesUsage)).toEqual([]);
+  });
+
+  it('an opencode start saves a running attempt without the agyRunUsage key', async () => {
+    const { result, saved } = await dispatch({ kind: 'opencode', start: () => started() });
+
+    expect(result).toMatchObject({ outcome: 'started' });
+    const [dispatching, running] = saved;
+    expect(JSON.stringify(running)).toBe(
+      JSON.stringify({ ...dispatching, revision: 1, state: 'running', sessionId: 'session-1' }),
+    );
+    expect(saved.filter(carriesUsage)).toEqual([]);
+  });
+});

@@ -281,6 +281,19 @@ async function appendJournalEntry(
   return entry;
 }
 
+/**
+ * `record` with the agy-run numbers of the start it now records, and never the
+ * ones it held before. A start that returned none leaves the key absent.
+ */
+function withStartUsage(
+  record: AttemptRecord,
+  usage: AttemptRecord['agyRunUsage'],
+): AttemptRecord {
+  const { agyRunUsage: _earlierUsage, ...rest } = record;
+  void _earlierUsage;
+  return usage ? { ...rest, agyRunUsage: usage } : rest;
+}
+
 export class DispatchAttemptUseCase implements DispatchAttemptPort {
   constructor(private readonly deps?: DispatchAttemptDependencies) {}
 
@@ -960,10 +973,14 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     const {
       dispatchedTimeLimitSeconds: _staleDispatchedTimeLimitSeconds,
       adoptedHeadCommit: _staleAdoptedHeadCommit,
+      agyRunUsage: _staleAgyRunUsage,
       ...previousAttemptBase
     } = existingAttempt ?? ({} as AttemptRecord);
     void _staleDispatchedTimeLimitSeconds;
     void _staleAdoptedHeadCommit;
+    // The agy-run numbers belong to one start, so an earlier start's never
+    // reach this one's record, whatever its outcome.
+    void _staleAgyRunUsage;
     // SN2: the adopted head is recorded so collection treats it as the
     // expected head; a re-dispatch that adopts nothing leaves it absent.
     const adoptedHeadField = adoptedHead !== null ? { adoptedHeadCommit: adoptedHead } : {};
@@ -1050,14 +1067,17 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       const runnerValue = startResult.runner
         ? { ...startResult.runner, ...(seatPolicyFlag !== undefined ? { useFreeSeats: seatPolicyFlag } : {}) }
         : dispatchingAttempt.runner ?? null;
-      const runningAttempt: AttemptRecord = {
-        ...dispatchingAttempt,
-        revision: nextAttemptRevision(dispatchingAttempt),
-        state: 'running',
-        sessionId: startResult.sessionId,
-        runner: runnerValue,
-        updatedAtIso: nowIso,
-      };
+      const runningAttempt = withStartUsage(
+        {
+          ...dispatchingAttempt,
+          revision: nextAttemptRevision(dispatchingAttempt),
+          state: 'running',
+          sessionId: startResult.sessionId,
+          runner: runnerValue,
+          updatedAtIso: nowIso,
+        },
+        startResult.usage,
+      );
       // The started session must never be lost: journal the completed start
       // BEFORE the running save so a conflict or crash still records the id.
       // If that journal write fails, the running save still proceeds, so the
@@ -1555,14 +1575,17 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         (fresh.state === 'reconciling' && fresh.sessionId === null)
       ) {
         const base = fresh ?? runningAttempt;
-        const rebuilt: AttemptRecord = {
-          ...base,
-          revision: nextAttemptRevision(base),
-          state: 'running',
-          sessionId,
-          runner: runnerValue,
-          updatedAtIso: nowIso,
-        };
+        const rebuilt = withStartUsage(
+          {
+            ...base,
+            revision: nextAttemptRevision(base),
+            state: 'running',
+            sessionId,
+            runner: runnerValue,
+            updatedAtIso: nowIso,
+          },
+          runningAttempt.agyRunUsage,
+        );
         return saveRebuiltOrHandleConflict(rebuilt);
       }
       if (fresh.sessionId === sessionId) {
@@ -1622,16 +1645,19 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         // limit cannot disagree on this save.
         const { dispatchedTimeLimitSeconds: _staleDispatchedTimeLimitSeconds, ...freshBase } = fresh;
         void _staleDispatchedTimeLimitSeconds;
-        const preserved: AttemptRecord = {
-          ...freshBase,
-          sessionId,
-          runner: runnerValue,
-          ...(Number.isSafeInteger(timeLimitSeconds) && timeLimitSeconds > 0
-            ? { dispatchedTimeLimitSeconds: timeLimitSeconds }
-            : {}),
-          revision: nextAttemptRevision(fresh),
-          updatedAtIso: nowIso,
-        };
+        const preserved = withStartUsage(
+          {
+            ...freshBase,
+            sessionId,
+            runner: runnerValue,
+            ...(Number.isSafeInteger(timeLimitSeconds) && timeLimitSeconds > 0
+              ? { dispatchedTimeLimitSeconds: timeLimitSeconds }
+              : {}),
+            revision: nextAttemptRevision(fresh),
+            updatedAtIso: nowIso,
+          },
+          runningAttempt.agyRunUsage,
+        );
         const reason = `Attempt ${runningAttempt.id} is in state ${fresh.state} while dispatching; session ${sessionId} recorded on it`;
         await appendJournalEntry(deps.journal, {
           attemptId: runningAttempt.id,
