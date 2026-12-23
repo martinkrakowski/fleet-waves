@@ -431,6 +431,26 @@ describe('ListReaperFindingsUseCase', () => {
     expect(result).toEqual({ ...EMPTY_UNREADABLE, reason: 'oversized' });
   });
 
+  it('lists a store of exactly the record cap and refuses one more without reading an element', async () => {
+    const records: unknown[] = Array.from({ length: 1000 }, (_, index) =>
+      stored({ findingId: FID_1, finding: finding({ subject: `attempt-${index}` }) }),
+    );
+    const atCap = await makeUseCase(() => records).listReaperFindings({ limit: 1 });
+    expect(atCap).toMatchObject({ store: 'readable', total: 1000, truncated: true });
+
+    let getterRan = false;
+    Object.defineProperty(records, 1000, {
+      enumerable: true,
+      get: () => {
+        getterRan = true;
+        return stored();
+      },
+    });
+    const overCap = await makeUseCase(() => records).listReaperFindings({ limit: 1 });
+    expect(overCap).toEqual({ ...EMPTY_UNREADABLE, reason: 'oversized' });
+    expect(getterRan).toBe(false);
+  });
+
   it('refuses a hostile request without running caller code', async () => {
     const cases: unknown[] = [
       null,

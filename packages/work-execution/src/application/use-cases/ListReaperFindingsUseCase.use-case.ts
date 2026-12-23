@@ -12,7 +12,7 @@
  * message is echoed.
  */
 
-import { snapshotPlainData } from '@fleet/shared';
+import { readOwnStringDataProperties, snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 
 import {
@@ -167,37 +167,25 @@ function reasonOfThrown(error: unknown, isProxy: IsProxy): 'unknown-version' | '
     if (error === null || (typeof error !== 'object' && typeof error !== 'function')) {
       return 'unreadable';
     }
-    const descriptor = Object.getOwnPropertyDescriptor(error, 'reason');
-    if (
-      descriptor === undefined ||
-      descriptor.get !== undefined ||
-      descriptor.set !== undefined ||
-      !('value' in descriptor)
-    ) {
+    // The shared reader never runs an accessor: it refuses one instead.
+    const read = readOwnStringDataProperties(error, ['reason']);
+    if (!read.ok) {
       return 'unreadable';
     }
-    return descriptor.value === 'unknown-version' ? 'unknown-version' : 'unreadable';
+    return read.properties['reason']?.value === 'unknown-version' ? 'unknown-version' : 'unreadable';
   } catch {
     return 'unreadable';
   }
 }
 
-function isOversizedPlainArray(value: unknown): boolean {
+/**
+ * True for an array longer than the record cap. The caller has already refused
+ * a Proxy, and the `length` of a real array is always its own data property,
+ * so the plain read runs no getter and no trap.
+ */
+function isOversizedArray(value: unknown): boolean {
   try {
-    if (!Array.isArray(value)) {
-      return false;
-    }
-    const descriptor = Object.getOwnPropertyDescriptor(value, 'length');
-    if (
-      descriptor === undefined ||
-      descriptor.get !== undefined ||
-      descriptor.set !== undefined ||
-      typeof descriptor.value !== 'number'
-    ) {
-      return false;
-    }
-    const length = descriptor.value;
-    return Number.isSafeInteger(length) && length > MAX_STORED_RECORDS;
+    return Array.isArray(value) && value.length > MAX_STORED_RECORDS;
   } catch {
     return false;
   }
@@ -261,7 +249,7 @@ function decodeRecords(answer: unknown, isProxy: IsProxy): Outcome<readonly Deco
   if (checkNotProxy(answer, isProxy) !== 'no-proxy') {
     return failure('malformed');
   }
-  if (isOversizedPlainArray(answer)) {
+  if (isOversizedArray(answer)) {
     return failure('oversized');
   }
   const bounded = readBoundedDenseArray(answer, MAX_STORED_RECORDS);
