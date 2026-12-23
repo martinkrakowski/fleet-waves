@@ -51,6 +51,16 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   "prototype",
 ]);
 
+/**
+ * A scope a live read or tail relay may ask a web session to mint: the login
+ * already grants both. Write-operation scopes (`WriteOperationScope`) stay
+ * separate and unchanged.
+ */
+export type ScopedTokenScope = "read" | "tail";
+
+/** Every scope under which a session may hold one cached minted bearer. */
+export type MintCacheKey = WriteOperationScope | ScopedTokenScope;
+
 export interface WebSessionEntry {
   readonly webSessionId: string;
   readonly apiSessionId: string;
@@ -58,8 +68,8 @@ export interface WebSessionEntry {
   readonly scopes: readonly string[];
   readonly actor: string;
   readonly createdAtMs: number;
-  readonly mintedTokens: Map<WriteOperationScope, string>;
-  readonly inFlightMints: Map<WriteOperationScope, Promise<MintOutcome>>;
+  readonly mintedTokens: Map<MintCacheKey, string>;
+  readonly inFlightMints: Map<MintCacheKey, Promise<MintOutcome>>;
 }
 
 /**
@@ -477,8 +487,8 @@ async function loginIntoReservedSlot(
     scopes: parsed.scopes,
     actor: parsed.actor,
     createdAtMs: nowMs,
-    mintedTokens: new Map<WriteOperationScope, string>(),
-    inFlightMints: new Map<WriteOperationScope, Promise<MintOutcome>>(),
+    mintedTokens: new Map<MintCacheKey, string>(),
+    inFlightMints: new Map<MintCacheKey, Promise<MintOutcome>>(),
   });
 
   return { status: 200, body: { webSessionId, scopes: parsed.scopes, actor: parsed.actor } };
@@ -508,7 +518,7 @@ interface ExchangeTokenSuccessBody {
  * non-empty string `token`, and a `scopes` array holding exactly the one scope
  * that was asked for. Further fields are allowed.
  */
-function isExchangeTokenSuccessBody(value: unknown, scope: WriteOperationScope): value is ExchangeTokenSuccessBody {
+function isExchangeTokenSuccessBody(value: unknown, scope: MintCacheKey): value is ExchangeTokenSuccessBody {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return false;
   }
@@ -602,7 +612,7 @@ async function readBoundedExchangeAnswer(
 
 async function performMint(
   session: WebSessionEntry,
-  scope: WriteOperationScope,
+  scope: MintCacheKey,
   apiBaseUrl: string,
   fetchImpl: typeof fetch,
   store: WebSessionStore,
@@ -648,7 +658,7 @@ async function performMint(
 
 async function mintBearerToken(
   session: WebSessionEntry,
-  scope: WriteOperationScope,
+  scope: MintCacheKey,
   apiBaseUrl: string,
   fetchImpl: typeof fetch,
   store: WebSessionStore,
@@ -666,6 +676,64 @@ async function mintBearerToken(
   });
   session.inFlightMints.set(scope, mintPromise);
   return mintPromise;
+}
+
+export interface MintScopedSessionTokenInput {
+  readonly webSessionId: string;
+  readonly scope: ScopedTokenScope;
+  readonly apiBaseUrl: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly store?: WebSessionStore;
+  readonly nowMs?: number;
+}
+
+export type ScopedSessionTokenMint =
+  | { readonly outcome: "minted"; readonly token: string }
+  | { readonly outcome: "unauthenticated" }
+  | { readonly outcome: "unavailable" };
+
+/**
+ * Mint one `read`- or `tail`-scoped bearer token from a live web session, for
+ * the live relays. Reuses the single-flight mint and the dead-session
+ * eviction shared with write operations, so concurrent callers for the same
+ * (session, scope) share one exchange. The minted token stays on the server:
+ * no result of this function is ever handed to a browser.
+ *
+ * `unauthenticated`: the session is missing or expired, the scope is not one
+ * of `read`/`tail`, the session does not hold the scope (asking would burn a
+ * 403 and the session with it), or the exchange answered 403 and the session
+ * was dropped. `unavailable`: the exchange failed, or its answer was
+ * unreadable, oversized, or not exactly for the scope asked.
+ */
+export async function mintScopedSessionToken(input: MintScopedSessionTokenInput): Promise<ScopedSessionTokenMint> {
+  const store = input.store ?? getDefaultWebSessionStore();
+  const fetchImpl = input.fetchImpl ?? globalThis.fetch.bind(globalThis);
+
+  if (input.scope !== "read" && input.scope !== "tail") {
+    return { outcome: "unauthenticated" };
+  }
+  const session = store.get(input.webSessionId, input.nowMs ?? Date.now());
+  if (session === null) {
+    return { outcome: "unauthenticated" };
+  }
+  if (!session.scopes.includes(input.scope)) {
+    // Asking the API anyway would answer 403, and a 403 drops the session.
+    return { outcome: "unauthenticated" };
+  }
+
+  const mint = await mintBearerToken(session, input.scope, input.apiBaseUrl, fetchImpl, store);
+  // The session may have been logged out (or expired) while the exchange was
+  // pending; never hand out a bearer for a session that is no longer live.
+  if (store.get(input.webSessionId, input.nowMs ?? Date.now()) !== session) {
+    return { outcome: "unauthenticated" };
+  }
+  if (mint.ok) {
+    return { outcome: "minted", token: mint.token };
+  }
+  if (mint.status === 403) {
+    return { outcome: "unauthenticated" };
+  }
+  return { outcome: "unavailable" };
 }
 
 function isStringToStringRecord(value: unknown): value is Record<string, string> {
