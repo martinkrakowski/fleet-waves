@@ -16,20 +16,17 @@ import {
   readTodoFilter,
   todoAgeText,
   todoClosedByText,
+  todoResolvedText,
   todoRowHref,
   todoProjectOptions,
   todoRowLabel,
   readTodoListHeader,
   todoViewModel,
   type TodoFilter,
+  type TodoResolvedNotice,
 } from "./todo-model";
 import type { OwnerTodoList } from "./todo-wire";
 import classes from "./todo.module.css";
-
-interface ResolvedNotice {
-  readonly subject: string;
-  readonly outcome: "resolved" | "unchanged";
-}
 
 /**
  * The success notice is kept here, above the list: the refresh after a
@@ -37,15 +34,12 @@ interface ResolvedNotice {
  * empty state. The next successful write replaces the notice.
  */
 export function TodoView({ data }: { data: TodoData }) {
-  const [notice, setNotice] = useState<ResolvedNotice | null>(null);
+  const [notice, setNotice] = useState<TodoResolvedNotice | null>(null);
   return (
     <div className={classes.page}>
       {notice !== null ? (
         <Banner tone="ok" className={classes.notice}>
-          {notice.outcome === "resolved"
-            ? "Recorded as resolved: "
-            : "Already resolved, nothing was changed: "}
-          {notice.subject}
+          {todoResolvedText(notice)}
         </Banner>
       ) : null}
       <TodoContent data={data} onResolved={setNotice} />
@@ -54,7 +48,7 @@ export function TodoView({ data }: { data: TodoData }) {
 }
 
 interface ResolvedProps {
-  readonly onResolved: (notice: ResolvedNotice) => void;
+  readonly onResolved: (notice: TodoResolvedNotice) => void;
 }
 
 function TodoContent({
@@ -255,6 +249,7 @@ function TodoListed({
                             if (result.ok) {
                               onResolved({
                                 subject: entry.subject ?? "owner item",
+                                action: action.action,
                                 outcome: result.outcome,
                               });
                             }

@@ -134,8 +134,9 @@ describe("To-do source wiring", () => {
     expect(end).toBeGreaterThan(start);
     const outer = view.slice(start, end);
     const inner = view.slice(end);
-    expect(outer).toContain("useState<ResolvedNotice | null>(null)");
+    expect(outer).toContain("useState<TodoResolvedNotice | null>(null)");
     expect(outer).toContain('<Banner tone="ok"');
+    expect(outer).toContain("{todoResolvedText(notice)}");
     expect(outer).toContain("<TodoContent data={data} onResolved={setNotice} />");
     // The outer view has one return, so every data state keeps the notice.
     expect(outer.match(/\breturn\b/g)).toHaveLength(1);
@@ -145,14 +146,11 @@ describe("To-do source wiring", () => {
     );
   });
 
-  it("sets the notice only on a successful write and tells recorded from unchanged", () => {
+  it("sets the notice only on a successful write, with its action and outcome", () => {
     expect(view).toMatch(
-      /const result = await resolveOwnerItemViaProxy\(id, action\);\s+if \(result\.ok\) \{\s+onResolved\(\{[^}]*outcome: result\.outcome,\s+\}\);\s+\}\s+return result;/,
+      /const result = await resolveOwnerItemViaProxy\(id, action\);\s+if \(result\.ok\) \{\s+onResolved\(\{[^}]*action: action\.action,\s+outcome: result\.outcome,\s+\}\);\s+\}\s+return result;/,
     );
     expect(view.match(/onResolved\(/g)).toHaveLength(1);
-    expect(view).toMatch(
-      /notice\.outcome === "resolved"\s+\? "Recorded as resolved: "\s+: "Already resolved, nothing was changed: "/,
-    );
   });
 
   it("states the only writes on the page header", () => {
