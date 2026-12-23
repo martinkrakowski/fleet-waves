@@ -200,7 +200,7 @@ import {
 export { POLICY_KEYS };
 import { readTelemetryPolicyBlock } from './telemetry-policy.js';
 import { readSeatsPolicyBlock } from './seats-policy.js';
-import { isInactiveAt, readSeatAvailability } from './seat-availability.js';
+import { isInactiveAt, readSeatAvailability, SEAT_DAILY_REQUEST_BUDGET_BOUNDS } from './seat-availability.js';
 import { readOrderingPolicyBlock } from './ordering-policy.js';
 
 export type ParseResult =
@@ -2487,6 +2487,7 @@ function parseV2Seats(
     const availability = readSeatAvailability(entry, seatPath, errors, false);
     const reviewApiModel = parseSeatReviewApiModel(entry, seatPath, errors);
     const contextTokens = readConductorMinutes(entry, 'contextTokens', seatPath, SEAT_CONTEXT_TOKENS_BOUNDS, errors);
+    const dailyRequestBudget = readConductorMinutes(entry, 'dailyRequestBudget', seatPath, SEAT_DAILY_REQUEST_BUDGET_BOUNDS, errors);
     if (id !== undefined) {
       if (seenIds.has(id)) {
         repeated = true;
@@ -2515,6 +2516,7 @@ function parseV2Seats(
       ...(availability as Pick<SeatSection, 'state' | 'reason' | 'until'>),
       ...(reviewApiModel !== undefined ? { reviewApiModel } : {}),
       ...(contextTokens !== undefined ? { contextTokens } : {}),
+      ...(dailyRequestBudget !== undefined ? { dailyRequestBudget } : {}),
     });
   }
   if (repeated) {

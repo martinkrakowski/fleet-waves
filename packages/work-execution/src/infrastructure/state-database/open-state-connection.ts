@@ -30,6 +30,8 @@ export type StateDatabaseReason =
 export class StateDatabaseRefusedError extends Error {
   readonly reason: StateDatabaseReason;
   readonly filePath: string;
+  /** The error work threw after its transaction had ended for another reason, which is the `cause`. */
+  declare readonly laterError?: unknown;
 
   constructor(reason: StateDatabaseReason, filePath: string) {
     super(`State database ${basename(filePath)} refused (${reason})`);
