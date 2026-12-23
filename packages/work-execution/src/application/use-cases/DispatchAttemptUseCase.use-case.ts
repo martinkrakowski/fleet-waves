@@ -1028,6 +1028,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     try {
       startResult = await runner.startSession({
         attemptId: request.attemptId,
+        ...(dispatchingAttempt.dispatchRevision === undefined ? {} : { dispatchRevision: dispatchingAttempt.dispatchRevision }),
         worktreePath: request.worktreePath,
         briefPackagePath: request.briefPackagePath,
         baseCommit: request.baseCommit,

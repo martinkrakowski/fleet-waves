@@ -1168,6 +1168,9 @@ export const DEFAULT_CONDUCTOR_CI_FIX_ROUNDS = 1;
 export const CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS = Object.freeze({ min: 1, max: 2 });
 export const DEFAULT_CONDUCTOR_REVIEW_FIX_ROUNDS = 2;
 
+/** Inclusive bounds of a seat's `contextTokens`. */
+export const SEAT_CONTEXT_TOKENS_BOUNDS = Object.freeze({ min: 1_000, max: 10_000_000 });
+
 /** Inclusive bounds of one `policy.unitSize` tier. */
 export const UNIT_SIZE_BOUNDS = Object.freeze({
   maxOwnedFiles: Object.freeze({ min: 1, max: 15 }),
@@ -1943,6 +1946,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     escalationCostCapUsd: DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD,
     autoLandClasses: freshDefaultConductorAutoLandClasses(),
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
+    slowSuites: 'local',
     reviewFixRounds: freshDefaultConductorReviewFixRounds(),
     maxSeatParks: DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
@@ -2015,6 +2019,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   }
   const premergeMode = readResolvedConductorPremergeMode(block);
   if (premergeMode === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const slowSuites = Object.hasOwn(block, 'slowSuites') ? readOwnDataProperty(block, 'slowSuites') : 'local';
+  if (slowSuites !== 'local' && slowSuites !== 'ci') {
     return freshDefaultConductorPolicy();
   }
   const escalationTriageRead = ownDataReadSafe(block, 'escalationTriage');
@@ -2193,6 +2201,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     escalationCostCapUsd,
     autoLandClasses,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
+    slowSuites,
     reviewFixRounds,
     maxSeatParks: maxSeatParks ?? DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: waitAttentionHours ?? DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,

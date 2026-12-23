@@ -10,7 +10,7 @@
  */
 
 import { Buffer } from 'node:buffer';
-import { types } from 'node:util';
+import { stat } from 'node:fs/promises';
 
 import {
   checkRunnerRegistry,
@@ -20,30 +20,28 @@ import {
   type RunnerRegistryEntry,
   type RunnerRegistryResult,
 } from '@fleet/onboarding';
+import { ShadowLedgerFileAdapter } from '@fleet/work-execution';
 
 import { formatDoctorLine, type CliIo } from './index.js';
+import { parseRunnerHeartbeatEnvelope, type RunnerHeartbeatResult } from './runner-heartbeats.js';
+import { readShadowPullToken } from './shadow-pull-client.js';
+import { reportShadowPull, type ShadowPullReport } from './shadow-pull-report.js';
 
-export const RUNNERS_HELP = `Usage: fleet-v2 runners list [--json] | fleet-v2 runners doctor [--json]
+export { parseRunnerHeartbeatEnvelope, type RunnerHeartbeat, type RunnerHeartbeatFailure, type RunnerHeartbeatResult } from './runner-heartbeats.js';
+
+export const RUNNERS_HELP = `Usage: fleet-v2 runners list [--json] | fleet-v2 runners doctor [--json] | fleet-v2 runners shadow [--json]
   runners list [--json]     list the registered runners with the age of their last pull (read-only)
   runners doctor [--json]   run the runner registry health checks, one line per check (read-only)
-Environment: FLEET_RUNNER_REGISTRY_PATH (absolute registry file), FLEET_API_URL (http or https base URL).
+  runners shadow [--json]   report the shadow pull's evidence per runner, from the state directory (read-only)
+Environment: FLEET_RUNNER_REGISTRY_PATH (absolute registry file), FLEET_API_URL (http or https base URL),
+FLEET_SHADOW_PULL_READ_TOKEN_FILE (optional: absolute 0600 file with the read token sent to the API).
 Exit codes: 0 every check passed, 1 refused, unknown or failed check, 2 usage error. The credential-mode
 check is never probed here, stays UNKNOWN and is excluded from the verdict.`;
 
 export const RUNNERS_FETCH_TIMEOUT_MS = 5000;
 export const RUNNERS_MAX_RESPONSE_BYTES = 262_144;
-const MAX_HEARTBEAT_ENTRIES = 256;
 const MAX_TIMER_MS = 2_147_483_647;
-const RUNNER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HELP_TOKENS: readonly string[] = ['help', '--help', '-h'];
-
-export type RunnerHeartbeat = { readonly runnerId: string; readonly ageMs: number };
-
-export type RunnerHeartbeatFailure = 'unreachable' | 'http-error' | 'invalid-response';
-
-export type RunnerHeartbeatResult =
-  | { readonly ok: true; readonly heartbeats: readonly RunnerHeartbeat[] }
-  | { readonly ok: false; readonly reason: RunnerHeartbeatFailure };
 
 export interface RunnersFetchResponse {
   readonly status: number;
@@ -64,8 +62,10 @@ export interface RunnersCliOptions {
   readonly fetchImpl?: RunnersFetch;
   /** Request budget in milliseconds; default 5000. */
   readonly timeoutMs?: number;
-  /** In-memory bearer token supplied by the host's wiring; never read from the environment or disk. */
+  /** Replaces the token read from the file `FLEET_SHADOW_PULL_READ_TOKEN_FILE` names (tests only). */
   readonly token?: string;
+  /** The state directory whose shadow ledger `runners shadow` reads. */
+  readonly stateDir?: string;
 }
 
 export interface RunnerHeartbeatDeps {
@@ -81,59 +81,12 @@ export function runnersHelpRequested(argv: readonly string[]): boolean {
     const first: unknown = argv[0];
     if (typeof first !== 'string') return false;
     if (HELP_TOKENS.includes(first)) return true;
-    if (first === 'list' || first === 'doctor') {
+    if (first === 'list' || first === 'doctor' || first === 'shadow') {
       return argv.length === 2 && (argv[1] === '--help' || argv[1] === '-h');
     }
     return false;
   } catch {
     return false;
-  }
-}
-
-function ownData(record: object, key: string): { readonly present: boolean; readonly value?: unknown } {
-  try {
-    const descriptor = Object.getOwnPropertyDescriptor(record, key);
-    if (descriptor === undefined || !('value' in descriptor)) return { present: false };
-    return { present: true, value: descriptor.value };
-  } catch {
-    return { present: false };
-  }
-}
-
-function isPlainRecord(value: unknown): value is object {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) && !types.isProxy(value);
-}
-
-/** Parses the decoded `GET /v1/runners` envelope without invoking a getter or a proxy trap. Never throws. */
-export function parseRunnerHeartbeatEnvelope(raw: unknown): RunnerHeartbeatResult {
-  const invalid: RunnerHeartbeatResult = { ok: false, reason: 'invalid-response' };
-  try {
-    if (!isPlainRecord(raw)) return invalid;
-    const code = ownData(raw, 'code');
-    if (!code.present || code.value !== 'OK') return invalid;
-    const result = ownData(raw, 'result');
-    if (!result.present) return invalid;
-    const list = result.value;
-    if (!Array.isArray(list) || types.isProxy(list)) return invalid;
-    const length = ownData(list, 'length');
-    if (!length.present || typeof length.value !== 'number' || !Number.isSafeInteger(length.value)) return invalid;
-    if (length.value < 0 || length.value > MAX_HEARTBEAT_ENTRIES) return invalid;
-    const heartbeats: RunnerHeartbeat[] = [];
-    const seen = new Set<string>();
-    for (let index = 0; index < length.value; index += 1) {
-      const slot = ownData(list, String(index));
-      if (!slot.present || !isPlainRecord(slot.value)) return invalid;
-      const runnerId = ownData(slot.value, 'runnerId');
-      const ageMs = ownData(slot.value, 'ageMs');
-      if (!runnerId.present || typeof runnerId.value !== 'string' || !RUNNER_ID_PATTERN.test(runnerId.value)) return invalid;
-      if (!ageMs.present || typeof ageMs.value !== 'number' || !Number.isFinite(ageMs.value) || ageMs.value < 0) return invalid;
-      if (seen.has(runnerId.value)) return invalid;
-      seen.add(runnerId.value);
-      heartbeats.push({ runnerId: runnerId.value, ageMs: ageMs.value });
-    }
-    return { ok: true, heartbeats };
-  } catch {
-    return invalid;
   }
 }
 
@@ -252,6 +205,13 @@ export async function fetchRunnerHeartbeats(baseUrl: string, deps: RunnerHeartbe
   }
 }
 
+/** The token to send, undefined when none is configured, null when the configured file is not usable. */
+function tokenOf(options: RunnersCliOptions, env: Readonly<Record<string, string | undefined>>): string | undefined | null {
+  if (typeof options.token === 'string' && options.token.length > 0) return options.token;
+  const file = env.FLEET_SHADOW_PULL_READ_TOKEN_FILE;
+  return file === undefined || file === '' ? undefined : readShadowPullToken(file);
+}
+
 type ListOutcome = 'ok' | 'unknown' | 'refused';
 
 interface ListedRunner {
@@ -304,7 +264,8 @@ async function buildReport(options: RunnersCliOptions): Promise<ListReport> {
   const entries = registry.registry.runners;
   const unknown = (reason: string): ListReport => ({ outcome: 'unknown', reason, runners: listed(entries, new Map()) });
 
-  const token = typeof options.token === 'string' && options.token.length > 0 ? options.token : undefined;
+  const token = tokenOf(options, env);
+  if (token === null) return unknown('token-unavailable');
   const endpoint = resolveRunnersEndpoint(env.FLEET_API_URL, token !== undefined);
   if (!endpoint.ok) return unknown(endpoint.reason);
   const apiUrl = (env.FLEET_API_URL as string).trim();
@@ -366,14 +327,13 @@ async function buildDoctorReport(options: RunnersCliOptions): Promise<DoctorRepo
   }
 
   // One fetch, one clock reading taken after it; when it fails, or
-  // FLEET_API_URL is missing or invalid, no heartbeat probe is offered and
+  // FLEET_API_URL or the token file is missing or invalid, no heartbeat probe is offered and
   // every heartbeat line is UNKNOWN.
   let heartbeatMs: RunnerDoctorProbes['runnerHeartbeatMs'] | undefined;
   let doctorOptions: { readonly nowMs: () => number } | undefined;
   if (registryResult.ok) {
-    const token = typeof options.token === 'string' && options.token.length > 0 ? options.token : undefined;
-    const endpoint = resolveRunnersEndpoint(env.FLEET_API_URL, token !== undefined);
-    if (endpoint.ok) {
+    const token = tokenOf(options, env);
+    if (token !== null && resolveRunnersEndpoint(env.FLEET_API_URL, token !== undefined).ok) {
       const fetched = await fetchRunnerHeartbeats((env.FLEET_API_URL as string).trim(), {
         ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
         ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
@@ -405,6 +365,32 @@ function renderDoctor(lines: readonly DoctorLine[], json: boolean): string {
   return `${lines.map((doctorLine) => (json ? JSON.stringify(doctorLine) : formatDoctorLine(doctorLine))).join('\n')}\n`;
 }
 
+async function buildShadowReport(options: RunnersCliOptions): Promise<readonly ShadowPullReport[] | string> {
+  const registryPath = (options.env ?? process.env).FLEET_RUNNER_REGISTRY_PATH;
+  if (registryPath === undefined || registryPath.trim() === '') return 'registry-path-missing';
+  if (options.stateDir === undefined || options.stateDir.trim() === '') return 'state-dir-missing';
+  if (!(await stat(options.stateDir).then((found) => found.isDirectory(), () => false))) return 'state-dir-missing';
+  const registry = await readRunnerRegistryFile(registryPath);
+  if (!registry.ok) return registry.reason;
+  const read = await new ShadowLedgerFileAdapter({ stateDir: options.stateDir }).readEntries();
+  if (!read.ok) return read.reason;
+  return registry.registry.runners.map(({ runnerId }) => reportShadowPull(read.entries, runnerId, Date.now()));
+}
+
+async function shadowCommand(io: CliIo, options: RunnersCliOptions, json: boolean): Promise<number> {
+  const built = await buildShadowReport(options);
+  if (typeof built === 'string') {
+    io.stdout(json ? `${JSON.stringify({ outcome: 'refused', reason: built })}\n` : `refused ${built}\n`);
+    return 1;
+  }
+  const lines = built.map(({ runnerId, outcome, healthyPasses, requiredPasses, alarms, endedBy, skipped }) => {
+    const reasons = Object.entries(skipped).map(([reason, count]) => `${reason}:${count}`).join(',');
+    return `${runnerId} ${outcome} healthy=${healthyPasses}/${requiredPasses} alarms=${alarms} ended-by=${endedBy ?? 'none'} skipped=${reasons === '' ? 'none' : reasons}`;
+  });
+  io.stdout(json ? `${JSON.stringify({ outcome: 'read', runners: built }, null, 2)}\n` : `${lines.join('\n')}\n`);
+  return built.length > 0 && built.every(({ outcome }) => outcome === 'enough') ? 0 : 1;
+}
+
 export async function runnersCommand(
   argv: readonly string[],
   io: CliIo,
@@ -414,7 +400,7 @@ export async function runnersCommand(
     io.stdout(`${RUNNERS_HELP}\n`);
     return 0;
   }
-  if (argv[0] !== 'list' && argv[0] !== 'doctor') return usage(io);
+  if (argv[0] !== 'list' && argv[0] !== 'doctor' && argv[0] !== 'shadow') return usage(io);
   const flags = argv.slice(1);
   if (flags.length > 1 || (flags.length === 1 && flags[0] !== '--json')) return usage(io);
   const json = flags.length === 1;
@@ -423,6 +409,7 @@ export async function runnersCommand(
     io.stdout(renderDoctor(report.lines, json));
     return report.exitCode;
   }
+  if (argv[0] === 'shadow') return await shadowCommand(io, options, json);
   const report = await buildReport(options);
   io.stdout(render(report, json));
   return report.outcome === 'ok' ? 0 : 1;

@@ -36,11 +36,10 @@ Verified facts in `fleet-v2` at `origin/main`:
   1. `packages/shared/src/plain-record.ts` (exported from `packages/shared/src/index.ts`): `readPlainRecord`, `PlainFieldSchema`, `PlainRecordSchema`, `PlainRecordFailureReason`, `PlainRecordRead`, `MAX_SCHEMA_FIELDS` (`64`), `MAX_DEPTH` (`8`).
   2. `packages/work-execution/src/domain/plain-record-reads.ts`: `readExactPlainRecord`, `readPlainRecordWithOptionalKeys`, `snapshotPlainDataRecord`, `readBoundedDenseArray` (`BoundedDenseArray`), and `isCalendarDateTime` (using `isPlainRecordObject` from `packages/work-execution/src/domain/record-schema-version.ts`).
   3. `packages/operator-coordination/src/domain/record-input.ts`: `describeRejectedValue`, `readPlainObject`, `readPlainObjectLoose`, `plainArrayCopy`, `readPlainObjectWithOptional`.
-- **Five `file-store.ts` copies:** Identical-pattern file-locking, atomic-write, quarantine, and JSON-reading helpers exist in five contexts:
+- **Four `file-store.ts` copies:** Identical-pattern file-locking, atomic-write, quarantine, and JSON-reading helpers exist in four contexts:
   - `packages/brief-knowledge/src/infrastructure/adapters/file-store.ts`
   - `packages/evidence-and-acceptance/src/infrastructure/adapters/file-store.ts`
   - `packages/operator-coordination/src/infrastructure/adapters/file-store.ts`
-  - `packages/tenancy/src/infrastructure/adapters/file-store.ts`
   - `packages/work-execution/src/infrastructure/adapters/file-store.ts`
 - **Manifest-generated ESLint configuration:** `.architecture/manifest.yaml` (`monorepo.workspaceDefaults.eslint.template`) generates every workspace `eslint.config.js` when `yarn sync` (`hexagen sync`) runs. Adding an ESLint `no-restricted-syntax` ban is therefore **manifest-template + `yarn sync` orchestrator prep**, not a per-package manual edit.
 - **Arch linter configuration:** `.architecture/invariants/linter-config.yaml` configures `@hexagen-monaco/arch-linter` with `global_whitelist: ["@fleet/shared", "@fleet/shared/**"]` and enforces ADR-0054 (domain layers may not import npm packages).
@@ -90,7 +89,7 @@ Bounds default to the kernel's DEFAULT_PLAIN_DATA_LIMITS. Generated code (per po
 | HIB2 | Codec engine (`Validated<T>`, `CodecSchema`, `createCodec`, `DecodeResult`, `DecodeRefusalReason`) with exact-key and reserved-key refusal, unit tests, `fast-check` property tests, `describe.each(ADVERSARIAL_CORPUS)` coverage, and exports. **Orchestrator prep:** add `fast-check` as a `devDependency` of `@fleet/shared` (`packages/shared/package.json` and `yarn.lock` are protected). | `packages/shared/src/codec.ts`, `packages/shared/src/__tests__/codec.test.ts`, `packages/shared/src/__tests__/codec.property.test.ts`, `packages/shared/src/index.ts` | Tier 2 | HIB1 | Yes |
 | HIB3 | Pure hostile-input ratchet counter over supplied file texts (`getOwnPropertyDescriptor`, `Reflect.ownKeys`, `getPrototypeOf`, `Proxy`, `structuredClone`, `JSON.parse` in domain and application paths) + `compareToBaseline`, tests, and baseline JSON (warn-only). **Orchestrator prep (protected/generated, listed `SKIPPED` in lane brief):** add `no-restricted-syntax` (`warn`) to `.architecture/manifest.yaml` `workspaceDefaults.eslint.template` + `yarn sync`; `scripts/check-hostile-input-ratchet.mjs`; CI wiring; `.architecture/invariants/linter-config.yaml`. | `packages/shared/src/hostile-input-ratchet.ts`, `packages/shared/src/__tests__/hostile-input-ratchet.test.ts`, `.architecture/invariants/hostile-input-baseline.json` | Tier 1 | none | Yes |
 | HIB4 | Pilot on `AdvanceLaneRunPort` (`packages/work-execution`): declare port schema in `.architecture/manifest.yaml`, regenerate via Hexagen, decode at `apps/cli`, delete in-use-case guards and per-use-case Proxy tests (D5). Note: `AdvanceLaneRunRequest` carries a function-valued optional `startGate?: SessionStartGate` (a capability, not data) — the codec decodes data fields and the capability is passed separately. **NOT briefed yet.** | `packages/work-execution` (`AdvanceLaneRunPort` + generated codec/tests), `.architecture/manifest.yaml`, `apps/cli` | Tier 2 | hexagen-monaco H5 release (exact-pinned), HIB2 | Yes |
-| HIB5 | One bounded decoded JSON reader (`decoded-json-read.ts`) and tests: bounded byte read, `JSON.parse` isolated here only, reserved-key refusal, and schema decode for the five `file-store.ts` readers to call. | `packages/shared/src/decoded-json-read.ts`, `packages/shared/src/__tests__/decoded-json-read.test.ts`, `packages/shared/src/index.ts` | Tier 2 | HIB2 | Yes |
+| HIB5 | One bounded decoded JSON reader (`decoded-json-read.ts`) and tests: bounded byte read, `JSON.parse` isolated here only, reserved-key refusal, and schema decode for the four `file-store.ts` readers to call. | `packages/shared/src/decoded-json-read.ts`, `packages/shared/src/__tests__/decoded-json-read.test.ts`, `packages/shared/src/index.ts` | Tier 2 | HIB2 | Yes |
 
 ### Migration backlog (not briefed yet)
 
@@ -100,7 +99,6 @@ All backlog units `DEPENDS HIB4` unless stated otherwise.
 - **HIB6a** (`brief-knowledge`): swap `packages/brief-knowledge/src/infrastructure/adapters/file-store.ts` JSON reads to `decoded-json-read.ts`.
 - **HIB6b** (`evidence-and-acceptance`): swap `packages/evidence-and-acceptance/src/infrastructure/adapters/file-store.ts` JSON reads to `decoded-json-read.ts`.
 - **HIB6c** (`operator-coordination`): swap `packages/operator-coordination/src/infrastructure/adapters/file-store.ts` JSON reads to `decoded-json-read.ts`.
-- **HIB6d** (`tenancy`): swap `packages/tenancy/src/infrastructure/adapters/file-store.ts` JSON reads to `decoded-json-read.ts`.
 - **HIB6e** (`work-execution`): swap `packages/work-execution/src/infrastructure/adapters/file-store.ts` JSON reads to `decoded-json-read.ts`.
 
 #### `work-execution` use cases (71 use cases, 9 units)
@@ -121,10 +119,9 @@ All backlog units `DEPENDS HIB4` unless stated otherwise.
 - **HIB8d** (orchestrator sessions, requests, and attention): migrate orchestrator-session, request-reconciliation, attention-item, and tool-permission use cases.
 - **HIB8e** (observations, relays, and policy grants): migrate observation publication, relay, outstanding-coordination, and policy-grant use cases.
 
-#### Other bounded contexts (3 units)
+#### Other bounded contexts (2 units)
 - **HIB9** (`brief-knowledge`, 9 use cases): declare port schemas in manifest, regenerate, and retire per-use-case guards/Proxy tests.
 - **HIB10** (`evidence-and-acceptance`, 9 use cases): declare port schemas in manifest, regenerate, and retire per-use-case guards/Proxy tests.
-- **HIB11** (`tenancy`): migrate `tenancy` port boundaries and retire any remaining hand-rolled guards.
 
 #### Composition-root decode (3 units)
 - **HIB12a** (`apps/cli`): decode CLI arguments and stdin/file payloads at the `apps/cli` boundary using generated port codecs.
@@ -166,9 +163,9 @@ All backlog units `DEPENDS HIB4` unless stated otherwise.
 
 - **Capability-bearing port requests (`AdvanceLaneRunPort`):** `AdvanceLaneRunRequest` includes `startGate?: SessionStartGate`, which contains functions. Forcing it through a data codec would fail `unsupported-type`; splitting data from capability changes the port call shape at `apps/cli` and tests.
 - **Cross-repo pin with `hexagen-monaco`:** `HIB4` and all generated-codec backlog units depend on an exact-pinned `hexagen-monaco` H5 release targeting the Section 3.x contract; any API drift between `HIB2` and `hexagen-monaco` H2–H4 stalls generation.
-- **`file-store.ts` behavioural parity:** The five `file-store.ts` copies carry subtle lock-timeout, quarantine, and error-redaction behaviour; `HIB6a`–`HIB6e` must preserve quarantine and lock semantics while swapping JSON parsing to `decoded-json-read.ts`.
+- **`file-store.ts` behavioural parity:** The four `file-store.ts` copies carry subtle lock-timeout, quarantine, and error-redaction behaviour; `HIB6a`–`HIB6c` and `HIB6e` must preserve quarantine and lock semantics while swapping JSON parsing to `decoded-json-read.ts`.
 - **Ratchet churn during active lanes:** If parallel lanes land new domain/application code before `HIB3` orchestrator prep lands, the baseline in `.architecture/invariants/hostile-input-baseline.json` must be refreshed once at merge.
-- **Long migration tail (27 backlog units):** Leaving ESLint in `warn` mode too long risks normalizing warnings; the count ratchet mitigates this by failing CI on any increase.
+- **Long migration tail (25 backlog units):** Leaving ESLint in `warn` mode too long risks normalizing warnings; the count ratchet mitigates this by failing CI on any increase.
 
 ---
 
@@ -180,8 +177,8 @@ All backlog units `DEPENDS HIB4` unless stated otherwise.
 4. **Generator release:** `hexagen-monaco` `H5` release, exact-pinned in `fleet-v2`.
 5. **Pilot:** `HIB4` (`AdvanceLaneRunPort`) after `HIB2` and the pinned `hexagen-monaco` `H5` release.
 6. **Migration backlog by bounded context:**
-   - `HIB6a`–`HIB6e` (`file-store.ts` swaps) after `HIB5`.
-   - `HIB7a`–`HIB7i` (`work-execution`), `HIB8a`–`HIB8e` (`operator-coordination`), `HIB9` (`brief-knowledge`), `HIB10` (`evidence-and-acceptance`), `HIB11` (`tenancy`), and `HIB12a`–`HIB12c` (composition roots) after `HIB4`.
+   - `HIB6a`–`HIB6c` and `HIB6e` (`file-store.ts` swaps) after `HIB5`.
+   - `HIB7a`–`HIB7i` (`work-execution`), `HIB8a`–`HIB8e` (`operator-coordination`), `HIB9` (`brief-knowledge`), `HIB10` (`evidence-and-acceptance`), and `HIB12a`–`HIB12c` (composition roots) after `HIB4`.
 7. **Closing:** `HIB13` (warn-to-error flip) after all migrations, then `HIB14` (delete old reader families and private helpers).
 
 ---
@@ -197,7 +194,7 @@ All backlog units `DEPENDS HIB4` unless stated otherwise.
 ## Assumptions
 
 - `hexagen-monaco` H1–H5 can target the exact `@fleet/shared` exports and `CodecSchema` union defined in Section 3.x without needing additional schema kinds (such as discriminated unions) for the pilot.
-- Every inbound port's request type in `work-execution`, `operator-coordination`, `brief-knowledge`, `evidence-and-acceptance`, and `tenancy` can be expressed using `CodecSchema`, or split cleanly when carrying a capability.
+- Every inbound port's request type in `work-execution`, `operator-coordination`, `brief-knowledge`, and `evidence-and-acceptance` can be expressed using `CodecSchema`, or split cleanly when carrying a capability.
 - `types.isProxy` from `node:util` is available in all target Node.js runtimes used by `apps/cli`, `apps/api`, `apps/mcp`, and Vitest.
 - `apps/mcp` exists or will be wired as a composition root alongside `apps/cli` and `apps/api` before `HIB12c`.
 
@@ -208,4 +205,4 @@ All backlog units `DEPENDS HIB4` unless stated otherwise.
 1. **Capabilities on inbound ports (`AdvanceLaneRunRequest.startGate`):** Should `AdvanceLaneRunPort.advanceLaneRun` take `(request: Validated<AdvanceLaneRunData>, capabilities?: { startGate?: SessionStartGate })` as two parameters, or should `startGate` move into use-case construction/wiring so the port request is 100% pure data?
 2. **Discriminated unions in `CodecSchema`:** Section 3.x defines `object` (`exact: true`), `array`, `string`, `integer`, `number`, `boolean`, `enum`, `literal`, and `nullable`, with no `union`/`oneOf` kind. Are there inbound ports among the 130+ use cases that require tagged unions, or will `optional` fields + `enum` tags suffice?
 3. **Warn-to-error timing (`D-HIB6`):** Should `no-restricted-syntax` flip to `error` per bounded context as each context finishes migrating (using file-glob overrides in `eslint.config.js`), rather than waiting for all 27 backlog units to finish?
-4. **Subprocess and HTTP outbound adapters:** `HIB5` and `HIB6a`–`HIB6e` cover the five `file-store.ts` adapters. Should outbound HTTP/subprocess JSON decoders (e.g., Waves/GitHub/runner JSON responses) be scheduled right after `HIB5` alongside `HIB6`, rather than waiting behind `HIB4`?
+4. **Subprocess and HTTP outbound adapters:** `HIB5` and `HIB6a`–`HIB6c` and `HIB6e` cover the four `file-store.ts` adapters. Should outbound HTTP/subprocess JSON decoders (e.g., Waves/GitHub/runner JSON responses) be scheduled right after `HIB5` alongside `HIB6`, rather than waiting behind `HIB4`?

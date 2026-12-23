@@ -13,11 +13,8 @@ dispatch, host administration, real data migration or deployment authority.
 ## Licence boundary
 
 The runner agent (`apps/hostd`) and the job protocol (`packages/hostd-protocol`)
-are licensed under `Apache-2.0`. The packages `packages/tenancy`,
-`packages/billing` and `packages/cloud-runtime` are not covered by the root
-licence: each declares `UNLICENSED` and is proprietary. Only the remaining
-packages and apps fall under the root licence (`FSL-1.1-ALv2`), so do not rely on
-it for those three packages.
+are licensed under `Apache-2.0`. The remaining packages and apps fall under the
+root licence (`FSL-1.1-ALv2`).
 
 ## Cell model
 
@@ -43,17 +40,8 @@ stays acyclic:
 - No core context imports `tenancy`, `billing` or `cloud-runtime`.
 - No context gains a vendor dependency.
 
-What the manifest already declares:
-
-- `tenancy` (supporting, `depends_on: []`) owns organisation, project, membership,
-  tenant data key and forge installation entities. It has an organisation
-  repository port, a membership repository port, a forge installation repository
-  port, and KMS, admission gate and tenant key ports.
-- `billing` (supporting, `depends_on: []`) is a scaffold. It owns usage metering
-  and plan structure records and declares no entities, ports or adapters yet.
-- `cloud-runtime` (supporting, `depends_on: []`) holds hosted infrastructure
-  adapters. Its declared outbound ports are `InstallationTokenBrokerPort` and
-  `KmsSignerPort`.
+`tenancy`, `billing` and `cloud-runtime` are names in this design only. The
+manifest declares none of them, and no package implements them.
 
 ## Identity and API scopes
 
@@ -84,8 +72,7 @@ document does not define route wiring or token encoding.
 
 The forge App installation boundary sits beside the existing forge ports:
 `ForgeReadPort`, `ForgeActionPort`, `ForgeEvidencePort`, `ForgeMergeReadPort`,
-`ForgeRulesetReadPort`, `MergeForgeActionPort`, and `cloud-runtime`'s
-`InstallationTokenBrokerPort`.
+`ForgeRulesetReadPort` and `MergeForgeActionPort`.
 
 App credentials and short-lived installation tokens stay out of domain code and
 out of sandboxes. The installation token broker issues tokens per request, within
@@ -99,8 +86,7 @@ adapters sit later behind exactly the same repository ports, so no use case
 changes when storage changes. Those ports include `WorkOrderRepositoryPort`,
 `AttemptRepositoryPort`, `LaneRunRepositoryPort`, `LanePlanRepositoryPort`,
 `EvidenceAssessmentRepositoryPort`, `KnowledgeEntryRepositoryPort`,
-`ProjectProfileRepositoryPort`, `OrganizationRepositoryPort`,
-`MembershipRepositoryPort`, `ForgeInstallationRepositoryPort`, and related stores.
+`ProjectProfileRepositoryPort`, and related stores.
 
 ## Pull-runner transport
 
