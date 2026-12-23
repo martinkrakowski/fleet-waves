@@ -5,8 +5,15 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EvidenceAssessmentRecord } from '../../domain/evidence-records.js';
-import { EvidenceAssessmentRepositoryAdapter } from './EvidenceAssessmentRepositoryAdapter.adapter.js';
-import { StateFileUnreadableError } from './file-store.js';
+import {
+  ASSESSMENT_DELTA_COMPACTION_FAILED,
+  ASSESSMENT_SNAPSHOT_MAX_BYTES,
+  AssessmentDeltaFullError,
+  AssessmentSnapshotTooLargeError,
+  EvidenceAssessmentRepositoryAdapter,
+} from './EvidenceAssessmentRepositoryAdapter.adapter.js';
+import { StateFileUnreadableError, writeJsonAtomically } from './file-store.js';
+import { KEYED_DELTA_MAX_BYTES, keyedDeltaPath } from './keyed-delta.js';
 
 describe('EvidenceAssessmentRepositoryAdapter cross-process safe persistence', () => {
   let tempDir: string;
@@ -303,13 +310,16 @@ describe('EvidenceAssessmentRepositoryAdapter parsed-snapshot reuse', () => {
     vi.setSystemTime(Date.now() + 60_000);
     expect((await adapter.findAssessmentById('a1'))?.revision).toBe(1);
     const probe = await fs.open(file, 'r');
-    const handleReads = vi.spyOn(Object.getPrototypeOf(probe) as { readFile: () => Promise<Buffer> }, 'readFile');
+    const proto = Object.getPrototypeOf(probe) as { read: () => Promise<unknown>; readFile: () => Promise<Buffer> };
+    const handleReads = [vi.spyOn(proto, 'read'), vi.spyOn(proto, 'readFile')];
     await probe.close();
     for (let i = 0; i < 3; i += 1) {
       await adapter.findAssessmentById('a1');
     }
-    expect(handleReads).not.toHaveBeenCalled();
-    handleReads.mockRestore();
+    for (const spy of handleReads) {
+      expect(spy).not.toHaveBeenCalled();
+      spy.mockRestore();
+    }
     await other.saveAssessment(rec('a1', 2));
     expect((await adapter.findAssessmentById('a1'))?.revision).toBe(2);
   });
@@ -463,5 +473,249 @@ describe('EvidenceAssessmentRepositoryAdapter stored review diagnostics', () => 
     await adapter.saveAssessment(record);
     const found = await adapter.findAssessmentById('assessment-1');
     expect(found?.reviewReceipts[0]).toStrictEqual(receipt({}));
+  });
+});
+
+describe('EvidenceAssessmentRepositoryAdapter snapshot size limit', () => {
+  let dir: string;
+  let snapshot: string;
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-assessment-limit-'));
+    snapshot = path.join(dir, 'assessments.json');
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  const rec = (id: string, revision: number, blockers: string[] = []): EvidenceAssessmentRecord => ({
+    id,
+    projectId: 'proj-1',
+    attemptId: `att-${id}`,
+    candidateHeadSha: `head-${id}`,
+    policyRevision: 'pol-1',
+    implementerModel: 'provider-b/model-implementer',
+    requiredChecks: ['test'],
+    state: 'pending',
+    verificationReceipts: [],
+    reviewReceipts: [],
+    findingDispositions: [],
+    acceptanceReceiptId: null,
+    blockers,
+    revision,
+    updatedAtIso: '2026-12-13T10:00:00.000Z',
+  });
+
+  const limited = (snapshotMaxBytes: number, deltaAppend = false): EvidenceAssessmentRepositoryAdapter =>
+    new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend, snapshotMaxBytes });
+
+  const serialised = (records: readonly EvidenceAssessmentRecord[]): string => `${JSON.stringify(records, null, 2)}\n`;
+
+  async function seed(records: readonly EvidenceAssessmentRecord[]): Promise<Buffer> {
+    await fs.writeFile(snapshot, serialised(records), 'utf8');
+    return fs.readFile(snapshot);
+  }
+
+  interface Handle {
+    read(...args: unknown[]): Promise<{ bytesRead: number }>;
+    readFile(...args: unknown[]): Promise<Buffer>;
+    stat(options?: { bigint?: boolean }): Promise<unknown>;
+  }
+
+  /** Counts the reads of every handle opened on the snapshot; `afterBigintStat` runs once its size is known. */
+  function watchSnapshotHandles(afterBigintStat: () => Promise<void> = async () => {}): {
+    opened: number;
+    reads: number;
+    bytes: number;
+  } {
+    const seen = { opened: 0, reads: 0, bytes: 0 };
+    const open = fs.open.bind(fs);
+    vi.spyOn(fs, 'open').mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+      const handle = await open(...args);
+      if (String(args[0]) !== snapshot) return handle;
+      seen.opened += 1;
+      const target = handle as unknown as Handle;
+      const read = target.read.bind(target);
+      const readFile = target.readFile.bind(target);
+      const stat = target.stat.bind(target);
+      target.read = async (...readArgs) => {
+        const result = await read(...readArgs);
+        seen.reads += 1;
+        seen.bytes += result.bytesRead;
+        return result;
+      };
+      target.readFile = async (...readArgs) => {
+        const buffer = await readFile(...readArgs);
+        seen.reads += 1;
+        seen.bytes += buffer.length;
+        return buffer;
+      };
+      target.stat = async (options) => {
+        const result = await stat(options);
+        if (options?.bigint === true) await afterBigintStat();
+        return result;
+      };
+      return handle;
+    }) as typeof fs.open);
+    return seen;
+  }
+
+  it('refuses an oversized snapshot without reading, copying or changing it', async () => {
+    const before = await seed([rec('a1', 1)]);
+    const seen = watchSnapshotHandles();
+    const adapter = limited(before.length - 1);
+
+    await expect(adapter.findAssessmentById('a1')).rejects.toBeInstanceOf(AssessmentSnapshotTooLargeError);
+    await expect(adapter.findAssessmentByHead('head-a1')).rejects.toBeInstanceOf(AssessmentSnapshotTooLargeError);
+    await expect(adapter.saveAssessment(rec('a1', 2))).rejects.toBeInstanceOf(AssessmentSnapshotTooLargeError);
+
+    expect(seen.opened).toBe(3);
+    expect(seen.reads).toBe(0);
+    expect(await fs.readFile(snapshot)).toEqual(before);
+    expect(await fs.readdir(dir)).toEqual(['assessments.json']);
+  });
+
+  it('refuses a save that would write a snapshot over the limit', async () => {
+    const before = await seed([rec('a1', 1)]);
+    const next = rec('a2', 1, ['\u00e9'.repeat(100)]);
+    const bytes = Buffer.byteLength(serialised([rec('a1', 1), next]), 'utf8');
+
+    // One byte short of what the save would write; the character count alone is well under it.
+    await expect(limited(bytes - 1).saveAssessment(next)).rejects.toBeInstanceOf(AssessmentSnapshotTooLargeError);
+
+    expect(await fs.readFile(snapshot)).toEqual(before);
+    expect(await fs.readdir(dir)).toEqual(['assessments.json']);
+  });
+
+  it('writes a snapshot exactly at the limit', async () => {
+    await seed([rec('a1', 1)]);
+    const next = rec('a2', 1, ['\u00e9'.repeat(100)]);
+    const expected = serialised([rec('a1', 1), next]);
+
+    await limited(Buffer.byteLength(expected, 'utf8')).saveAssessment(next);
+
+    expect(await fs.readFile(snapshot, 'utf8')).toBe(expected);
+  });
+
+  it('refuses a snapshot that grew past the limit after its size was read', async () => {
+    const before = await seed([rec('a1', 1)]);
+    const limit = before.length + 10;
+    const growth = ' '.repeat(100_000);
+    const seen = watchSnapshotHandles(() => fs.appendFile(snapshot, growth));
+
+    await expect(limited(limit).findAssessmentById('a1')).rejects.toBeInstanceOf(AssessmentSnapshotTooLargeError);
+
+    expect(seen.bytes).toBe(limit + 1);
+    expect(await fs.readdir(dir)).toEqual(['assessments.json']);
+    expect((await fs.stat(snapshot)).size).toBe(before.length + growth.length);
+  });
+
+  it('reads all of a snapshot that grew after its size was read but stayed within the limit', async () => {
+    await seed([rec('a1', 1)]);
+    const tail = JSON.stringify([rec('a1', 1), rec('a2', 1)]);
+    let grown = false;
+    watchSnapshotHandles(async () => {
+      if (grown) return;
+      grown = true;
+      await fs.writeFile(snapshot, tail.padEnd(5_000), 'utf8');
+    });
+
+    expect((await limited(10_000).findAssessmentById('a2'))?.id).toBe('a2');
+  });
+
+  it('reports the snapshot limit when a full delta falls back to a snapshot', async () => {
+    const before = await seed([rec('a1', 1)]);
+    const stat = await fs.stat(snapshot);
+    const delta = keyedDeltaPath(snapshot);
+    const lines = [JSON.stringify({ deltaVersion: 1, base: { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs } })];
+    for (let i = 0; i < 37; i += 1) {
+      lines.push(JSON.stringify(rec(`big-${i}`, 1, ['y'.repeat(900_000)])));
+    }
+    await fs.writeFile(delta, `${lines.join('\n')}\n`);
+    const full = (await fs.stat(delta)).size;
+    expect(full).toBeLessThan(KEYED_DELTA_MAX_BYTES);
+
+    const refusal: unknown = await limited(64 * 1024, true)
+      .saveAssessment(rec('a1', 2, ['z'.repeat(900_000)]))
+      .then(
+        () => null,
+        (error: unknown) => error,
+      );
+
+    expect(refusal).toBeInstanceOf(AssessmentSnapshotTooLargeError);
+    expect(refusal).not.toBeInstanceOf(AssessmentDeltaFullError);
+    expect((await fs.stat(delta)).size).toBe(full);
+    expect(await fs.readFile(snapshot)).toEqual(before);
+  }, 60_000);
+
+  it.each([false, true])('keeps an already folded delta when a save is refused for the limit (appends: %s)', async (deltaAppend) => {
+    const before = await seed([rec('a1', 1)]);
+    const delta = keyedDeltaPath(snapshot);
+    // Written against another snapshot, but every record of it is held by this one.
+    const header = JSON.stringify({ deltaVersion: 1, base: { ino: 1, size: 1, mtimeMs: 1 } });
+    await fs.writeFile(delta, `${header}\n${JSON.stringify(rec('a1', 1))}\n`);
+    const folded = await fs.readFile(delta);
+    // A line over the delta's cap sends an appending save to the snapshot too.
+    const size = deltaAppend ? KEYED_DELTA_MAX_BYTES : 100;
+
+    await expect(limited(before.length, deltaAppend).saveAssessment(rec('a2', 1, ['w'.repeat(size)]))).rejects.toBeInstanceOf(
+      AssessmentSnapshotTooLargeError,
+    );
+
+    expect(await fs.readFile(delta)).toEqual(folded);
+    expect(await fs.readFile(snapshot)).toEqual(before);
+  }, 60_000);
+
+  it('keeps an appended save and counts the compaction that hit the limit', async () => {
+    const before = await seed([rec('a1', 1)]);
+    const adapter = limited(64 * 1024, true);
+
+    for (let revision = 2; revision <= 6; revision += 1) {
+      await adapter.saveAssessment(rec('a1', revision, ['x'.repeat(900_000)]));
+    }
+
+    expect(adapter.compactionFailures).toBeGreaterThan(0);
+    expect(adapter.lastCompactionFailure).toBe(ASSESSMENT_DELTA_COMPACTION_FAILED);
+    expect((await adapter.findAssessmentById('a1'))?.revision).toBe(6);
+    expect(await fs.readFile(snapshot)).toEqual(before);
+  }, 60_000);
+
+  it('reads a snapshot exactly at the limit', async () => {
+    const before = await seed([rec('a1', 1)]);
+
+    expect(await limited(before.length).findAssessmentById('a1')).toEqual(rec('a1', 1));
+  });
+
+  it('writes the same snapshot bytes as before', async () => {
+    const records = [rec('a1', 1, ['\u00e9 "quoted"\n']), rec('a2', 1)];
+    const adapter = limited(64 * 1024);
+    for (const record of records) {
+      await adapter.saveAssessment(record);
+    }
+    const reference = path.join(dir, 'reference.json');
+    await writeJsonAtomically(reference, records);
+
+    expect(await fs.readFile(snapshot)).toEqual(await fs.readFile(reference));
+  });
+
+  it('quarantines a small snapshot that does not parse, as before', async () => {
+    await fs.writeFile(snapshot, '{ not valid json', 'utf8');
+
+    await expect(limited(1024).findAssessmentById('a1')).rejects.toBeInstanceOf(StateFileUnreadableError);
+
+    expect(await fs.readdir(path.join(dir, 'quarantine'))).toHaveLength(1);
+    expect(await fs.readFile(snapshot, 'utf8')).toBe('{ not valid json');
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])('uses the default limit for %s', async (limit) => {
+    await seed([rec('a1', 1)]);
+    expect((await limited(limit).findAssessmentById('a1'))?.id).toBe('a1');
+
+    // A sparse file one byte over the default: refused from its size alone.
+    await fs.truncate(snapshot, ASSESSMENT_SNAPSHOT_MAX_BYTES + 1);
+    const seen = watchSnapshotHandles();
+    await expect(limited(limit).findAssessmentById('a1')).rejects.toBeInstanceOf(AssessmentSnapshotTooLargeError);
+    expect(seen.reads).toBe(0);
   });
 });
