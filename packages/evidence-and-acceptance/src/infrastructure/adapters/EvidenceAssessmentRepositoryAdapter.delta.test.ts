@@ -493,4 +493,59 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
     await adapter.saveAssessment(record('a-0', 3));
     expect((await new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true }).findAssessmentById('a-0'))?.revision).toBe(3);
   }, 60_000);
+
+  describe('timing', () => {
+    /** Counts what started and what ended, and in which order. */
+    function recording() {
+      const events: string[] = [];
+      const member = (name: string) => () => {
+        events.push(`${name}+`);
+        return () => {
+          events.push(`${name}-`);
+        };
+      };
+      return { events, timing: { read: member('read'), write: member('write'), lockWait: member('lock') } };
+    }
+
+    it('reports a save as one lock wait, then its read, then its write, each ended before the next', async () => {
+      const { events, timing } = recording();
+      const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false, timing });
+      await adapter.saveAssessment(record('a-0', 1));
+      expect(events).toEqual(['lock+', 'lock-', 'read+', 'read-', 'write+', 'write-']);
+      events.length = 0;
+      await adapter.findAssessmentById('a-0');
+      expect(events).toEqual(['read+', 'read-']);
+    });
+
+    it('reports a delta append as one write', async () => {
+      await seed(5);
+      const { events, timing } = recording();
+      await new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: true, timing }).saveAssessment(record('a-0', 2));
+      expect(await keyedDeltaExists(snapshot)).toBe(true);
+      expect(events.filter((event) => event.startsWith('write'))).toEqual(['write+', 'write-']);
+      expect(events.slice(0, 2)).toEqual(['lock+', 'lock-']);
+    });
+
+    it('ends the write of a save that fails, and the save still fails with its own error', async () => {
+      const { events, timing } = recording();
+      const adapter = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, deltaAppend: false, timing });
+      vi.spyOn(fs, 'rename').mockRejectedValue(new Error('disk full'));
+      await expect(adapter.saveAssessment(record('a-0', 1))).rejects.toThrow('disk full');
+      expect(events.slice(-2)).toEqual(['write+', 'write-']);
+    });
+
+    it('a timing callback that throws changes no save and no read', async () => {
+      const refuse = () => {
+        throw new Error('timing');
+      };
+      for (const member of [refuse, () => refuse]) {
+        const adapter = new EvidenceAssessmentRepositoryAdapter({
+          stateDir: dir, timing: { read: member, write: member, lockWait: member },
+        });
+        const id = member === refuse ? 'a-start' : 'a-end';
+        await adapter.saveAssessment(record(id, 1));
+        expect((await adapter.findAssessmentById(id))?.revision).toBe(1);
+      }
+    });
+  });
 });
