@@ -123,7 +123,7 @@ describe('DiagnoseInvariantFailureUseCase', () => {
 
   it('accepts a request carrying every invariant result, every one failing', async () => {
     const h = harness({ notifier: 'ok' });
-    const ids = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17', 'INV19', 'INV23'];
+    const ids = [...INVARIANT_IDS];
     const out = await h.useCase.diagnoseInvariantFailures(request(ids.map((id) => result(id, 'fail'))));
     expect(out).toMatchObject({ outcome: 'completed', diagnosed: 1, escalated: ids.length - 1 });
     expect(h.bundles.map((b) => (b as { invariantId: string }).invariantId)).toEqual(ids);
@@ -131,9 +131,9 @@ describe('DiagnoseInvariantFailureUseCase', () => {
 
   it('refuses a request carrying more results than there are invariants, with no port call', async () => {
     const h = harness({ notifier: 'ok' });
-    const eighteen = [...INVARIANT_IDS, INVARIANT_IDS[0]].map((id) => result(id, 'fail'));
-    expect(eighteen).toHaveLength(INVARIANT_IDS.length + 1);
-    const out = await h.useCase.diagnoseInvariantFailures(request(eighteen));
+    const tooMany = [...INVARIANT_IDS, INVARIANT_IDS[0]].map((id) => result(id, 'fail'));
+    expect(tooMany).toHaveLength(INVARIANT_IDS.length + 1);
+    const out = await h.useCase.diagnoseInvariantFailures(request(tooMany));
     expect(out).toEqual({ outcome: 'refused', exitCode: 1, reasonCode: 'invalid-request' });
     expect(h.calls).toEqual([]);
   });

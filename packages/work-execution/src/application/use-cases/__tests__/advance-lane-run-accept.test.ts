@@ -6,6 +6,8 @@
  * Every store is in-memory; no forge, no CI, no subprocess, no network.
  */
 
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import type { AttemptRecord, CollectedAttemptArtifacts } from '../../../domain/execution-records.js';
@@ -13,6 +15,7 @@ import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
+import { parkCausesOf } from '../../../domain/park-causes.js';
 import type {
   AcceptanceAssessmentRequest,
   AcceptanceAssessmentResult,
@@ -1455,20 +1458,24 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(requests).toHaveLength(5);
   });
 
-  it('resumes after the infrastructure retries run the slow gate up to the last accept key, then only park', async () => {
+  it('resumes after the infrastructure retries run the slow gate up to the last accept key, then only park, and the park cause says which', async () => {
     const harness = await acceptingHarness();
     const requests = await scriptedSlowGate(harness, new Array<SlowAnswer>(12).fill('unknown'), { stored: 'unknown' });
     for (let run = 0; run < 3; run += 1) {
       await advance(harness);
     }
     expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
+    const resumeHelps = async () =>
+      parkCausesOf(await harness.runJournal.listForRun(RUN_ID), RUN_ID, 0, types.isProxy).causes[0]?.resumeHelps;
     // Runs 3 to 9: one per resume, the last under `/retry9`.
     for (let run = 3; run <= 9; run += 1) {
+      expect(await resumeHelps()).toBe(true);
       await resumeAccepting(harness, LATER);
       expect(await advance(harness)).toMatchObject({ step: 'accept', detail: 'slow-gate-infra' });
       expect(requests.at(-1)).toMatchObject({ gateRun: run });
       expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
     }
+    expect(await resumeHelps()).toBe(false);
     await resumeAccepting(harness, LATER);
     expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous', qualifier: 'accept' });
     expect(requests).toHaveLength(10);
