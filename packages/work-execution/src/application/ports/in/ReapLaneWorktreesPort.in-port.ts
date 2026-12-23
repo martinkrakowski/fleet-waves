@@ -24,6 +24,12 @@ export interface ReapLaneWorktreesRequest {
    * reap.
    */
   readonly archiveUncollected?: boolean;
+  /**
+   * The final clean-up of runs that have just merged: records an intent before a merged run's worktree is touched and
+   * the result after, as facts beside the merge. When the intent cannot be written nothing is removed. Without this
+   * flag a pass only writes the result of a clean-up it finds begun.
+   */
+  readonly recordCleanup?: boolean;
   /** Clock override for tests; absent falls back to the system clock. */
   readonly nowIso?: string;
   /**
