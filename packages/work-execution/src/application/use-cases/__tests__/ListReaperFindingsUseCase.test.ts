@@ -598,10 +598,9 @@ describe('ListReaperFindingsUseCase', () => {
 
   it('never runs a then accessor on the store answer', async () => {
     let promiseGetterRan = false;
-    class StorePromise extends Promise<unknown> {}
-    const promised = new StorePromise((resolve) => {
-      resolve([stored({ findingId: FID_1, finding: finding({ subject: 'attempt-1' }) })]);
-    });
+    const promised = Promise.resolve([
+      stored({ findingId: FID_1, finding: finding({ subject: 'attempt-1' }) }),
+    ]);
     Object.defineProperty(promised, 'then', {
       configurable: true,
       get: () => {
@@ -651,6 +650,62 @@ describe('ListReaperFindingsUseCase', () => {
     const answeredResult = await answeredUseCase.listReaperFindings({});
     expect(answerGetterRan).toBe(false);
     expect(answeredResult).toEqual({ ...EMPTY_UNREADABLE, reason: 'malformed' });
+  });
+
+  it('never runs a constructor or species accessor of the store promise', async () => {
+    let ran = 0;
+    const accessor = {
+      configurable: true,
+      get: (): PromiseConstructor => {
+        ran += 1;
+        return Promise;
+      },
+    };
+
+    const ownConstructor = Promise.resolve([stored()]);
+    Object.defineProperty(ownConstructor, 'constructor', accessor);
+
+    const otherPrototype = Promise.resolve([stored()]);
+    Object.setPrototypeOf(otherPrototype, Object.create(Promise.prototype, { constructor: accessor }));
+
+    class SpeciesPromise extends Promise<unknown> {}
+    const subclass = new SpeciesPromise((resolve) => {
+      resolve([stored()]);
+    });
+    Object.defineProperty(SpeciesPromise, Symbol.species, accessor);
+
+    for (const promised of [ownConstructor, otherPrototype, subclass]) {
+      const useCase = new ListReaperFindingsUseCase({
+        findings: { listOpenFindings: () => promised as never },
+        isProxy: types.isProxy,
+      });
+      const result = await useCase.listReaperFindings({});
+      expect(ran).toBe(0);
+      expect(result).toEqual({ ...EMPTY_UNREADABLE, reason: 'malformed' });
+    }
+  });
+
+  it('answers unreadable for an object that only has the promise prototype', async () => {
+    const useCase = new ListReaperFindingsUseCase({
+      findings: { listOpenFindings: () => Object.create(Promise.prototype) as never },
+      isProxy: types.isProxy,
+    });
+    expect(await useCase.listReaperFindings({})).toEqual({
+      ...EMPTY_UNREADABLE,
+      reason: 'unreadable',
+    });
+  });
+
+  it('refuses a sighting time that is not a zoned ISO instant', async () => {
+    for (const time of ['/var/data/notes 2020', 'December 1, 2026', '2026-02-30T00:00:00.000Z']) {
+      for (const field of ['firstSightingIso', 'lastSightingIso']) {
+        const answer = [stored({ finding: finding({ [field]: time }) })];
+        expect(await makeUseCase(() => answer).listReaperFindings({})).toEqual({
+          ...EMPTY_UNREADABLE,
+          reason: 'malformed',
+        });
+      }
+    }
   });
 
   it('rejects a bad limit', async () => {

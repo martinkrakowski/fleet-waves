@@ -3,16 +3,16 @@
  * findings. The request is snapshotted before any field is read; the store
  * answer and every record and finding it contains are screened with the
  * injected Proxy detector and snapshotted before any field is read, so no
- * getter or Proxy trap runs. The store's promise is unwrapped through the
- * intrinsic `then`, so a `then` accessor on the store's own value never runs
- * either. A store failure, a hostile answer, an oversized answer, a finding of
- * an unknown schema version, a malformed record or a screened subject is
- * reported unreadable with a fixed reason code and never as an empty readable
+ * getter or Proxy trap runs. Only a plain native promise is unwrapped, through
+ * the intrinsic `then`, so no `then` or `constructor` accessor of the store's
+ * own value runs either. A store failure, a hostile answer, an
+ * oversized answer, a finding of an unknown schema version, a malformed record
+ * or sighting time, or a screened subject is reported unreadable with a fixed reason code and never as an empty readable
  * list. The result carries only the listed fields; no path, secret or store
  * message is echoed.
  */
 
-import { readOwnStringDataProperties, snapshotPlainData } from '@fleet/shared';
+import { parseIsoInstantMs, readOwnStringDataProperties, snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 
 import {
@@ -23,7 +23,7 @@ import {
 import type { ReaperFindingKind } from '../../domain/lane-run-keys.js';
 import { isReaperSubjectSecretShaped, REAPER_FINDING_SCHEMA_VERSION } from '../../domain/reaper-findings.js';
 import type { ReaperFindingAction } from '../../domain/reaper-findings.js';
-import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
+import { readBoundedDenseArray, readDataProperty, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type { ReaperFindingRepositoryPort } from '../ports/out/ReaperFindingRepositoryPort.out-port.js';
 import type {
   ListReaperFindingsPort,
@@ -60,22 +60,23 @@ function checkNotProxy(value: unknown, isProxy: IsProxy): ProxyCheck {
   }
 }
 
-/** The store's settled answer: the value it answered with, or the error it failed with. */
+/** The store's answer: the value it answered with, or the error it failed with. */
 type StoreAnswer =
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly error: unknown };
 
 /**
- * True when the store answered with a promise of this realm. `instanceof`
- * walks the prototype chain internally, so no getter and no trap runs; a
- * hostile value never reaches it (the injected detector refused it first).
+ * True when the store answered with a promise that the intrinsic `then` can
+ * take without running any accessor: the `constructor` it reads resolves,
+ * through data properties only, to the intrinsic `Promise`. A subclass or a
+ * replaced `constructor` is not accepted.
  */
-function isPromiseValue(value: unknown): value is Promise<unknown> {
-  try {
-    return value instanceof Promise;
-  } catch {
+function isPlainPromise(value: unknown, isProxy: IsProxy): value is Promise<unknown> {
+  if (typeof value !== 'object' || value === null) {
     return false;
   }
+  const read = readDataProperty(value, 'constructor', isProxy);
+  return read.ok && read.value === Promise;
 }
 
 /**
@@ -84,24 +85,32 @@ function isPromiseValue(value: unknown): value is Promise<unknown> {
  * would run that accessor before the answer was ever validated. The intrinsic
  * `Promise.prototype.then` is called on the promise itself and never reads
  * that property, and the settled value is handed over inside a plain wrapper
- * so the promise machinery reads no `then` on the value either.
+ * so the promise machinery reads no `then` on the value either. An object that
+ * only inherits from `Promise.prototype` makes the intrinsic throw, which is answered as a
+ * store failure.
  */
 function unwrapStorePromise(pending: Promise<unknown>): Promise<StoreAnswer> {
   return new Promise<StoreAnswer>((resolve) => {
-    try {
-      Promise.prototype.then.call(
-        pending,
-        (value: unknown) => {
-          resolve({ ok: true, value });
-        },
-        (error: unknown) => {
-          resolve({ ok: false, error });
-        },
-      );
-    } catch (error: unknown) {
-      resolve({ ok: false, error });
-    }
-  });
+    void Promise.prototype.then.call(
+      pending,
+      (value: unknown) => {
+        resolve({ ok: true, value });
+      },
+      (error: unknown) => {
+        resolve({ ok: false, error });
+      },
+    );
+  }).catch((error: unknown): StoreAnswer => ({ ok: false, error }));
+}
+
+/** Calls the store once; its return value stays unread until it is screened. */
+function callStore(findings: ListReaperFindingsDependencies['findings']): StoreAnswer {
+  const list: () => unknown = () => findings.listOpenFindings();
+  try {
+    return { ok: true, value: list() };
+  } catch (error: unknown) {
+    return { ok: false, error };
+  }
 }
 
 function safeSnapshotRecord(value: unknown): Record<string, unknown> | null {
@@ -222,7 +231,7 @@ function parseSighting(value: unknown): string | null | typeof INVALID_SIGHTING 
   if (value === undefined || value === null) {
     return null;
   }
-  if (typeof value !== 'string' || Number.isNaN(Date.parse(value))) {
+  if (typeof value !== 'string' || parseIsoInstantMs(value) === null) {
     return INVALID_SIGHTING;
   }
   return value;
@@ -346,17 +355,16 @@ async function listFindings(
   deps: ListReaperFindingsDependencies,
   limit: number,
 ): Promise<ListReaperFindingsResult> {
-  let pending: unknown;
-  try {
-    pending = deps.findings.listOpenFindings();
-  } catch (error: unknown) {
-    return unreadable(reasonOfThrown(error, deps.isProxy));
+  const called = callStore(deps.findings);
+  if (!called.ok) {
+    return unreadable(reasonOfThrown(called.error, deps.isProxy));
   }
+  const pending = called.value;
   if (checkNotProxy(pending, deps.isProxy) !== 'no-proxy') {
     return unreadable('malformed');
   }
   let answer: unknown;
-  if (isPromiseValue(pending)) {
+  if (isPlainPromise(pending, deps.isProxy)) {
     const settled = await unwrapStorePromise(pending);
     if (!settled.ok) {
       return unreadable(reasonOfThrown(settled.error, deps.isProxy));
