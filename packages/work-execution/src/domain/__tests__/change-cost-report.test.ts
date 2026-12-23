@@ -152,6 +152,87 @@ describe('buildChangeCostReport', () => {
     expect(report.period.meteredUsd).toEqual({ usd: 1, attemptsWithoutFigure: 0 });
   });
 
+  it('averages each model\'s metered cost over the merged changes it worked on', () => {
+    const lanes = [['a1', 'a2', 'a3'], ['b1'], ['c1']].map((attemptIds, index) =>
+      lane(`unit-${index}`, '2026-12-16T00:00:00Z', attemptIds, { prNumber: index + 1 }));
+    const report = build(
+      {
+        changes: [
+          ...lanes.slice(0, 2).map(({ run }, index) => change(index + 1, run.branchName!, '2026-12-17T00:00:00Z')),
+          change(3, lanes[2]!.run.branchName!, '2026-12-12T00:00:00Z'),
+        ],
+      },
+      lanes,
+      [spend('a1', 2, { model: 'p/q/model-b' }), spend('a2', 3), spend('a3', 4), spend('b1', 1), spend('c1', 40)],
+    );
+    expect(report.period.byModel).toEqual([
+      {
+        model: 'model-a', changes: 2, usdPerChange: { average: 4, known: 2, of: 2 },
+        tokensPerChange: { average: { fresh: 165, cached: 1500 }, known: 2, of: 2 },
+      },
+      {
+        model: 'model-b', changes: 1, usdPerChange: { average: 2, known: 1, of: 1 },
+        tokensPerChange: { average: { fresh: 110, cached: 1000 }, known: 1, of: 1 },
+      },
+    ]);
+    // A change of the period before is counted there and nowhere else.
+    expect(report.before.byModel).toMatchObject([{ model: 'model-a', changes: 1, usdPerChange: { average: 40, known: 1, of: 1 } }]);
+  });
+
+  it('counts the failed runs of a unit towards the model that ran them', () => {
+    const report = build(
+      { changes: [change(7, 'helper/CAP-1', '2026-12-18T00:00:00Z')], usage: [helper([7], 'exact')] },
+      [lane('cap-1', '2026-12-14T00:00:00Z', ['a1', 'a2']), lane('cap-1', '2026-12-19T00:00:00Z', ['a3'])],
+      [spend('a1', 1), spend('a2', 2), spend('a3', 5, { model: 'p/model-late' })],
+    );
+    expect(report.rows[0]).toMatchObject({ maker: 'helper', models: [] });
+    // The run that started after the merge belongs to no change, so its model has no entry.
+    expect(report.period.byModel).toMatchObject([{ model: 'model-a', changes: 1, usdPerChange: { average: 3, known: 1, of: 1 } }]);
+    expect(report.period.byModel).toHaveLength(1);
+  });
+
+  it('leaves a change with a missing figure out of the per-model average', () => {
+    const lanes = ['a', 'b', 'c'].map((unit, index) =>
+      lane(unit, '2026-12-16T00:00:00Z', [`${unit}1`, `${unit}2`], { prNumber: index + 1 }));
+    const report = build(
+      { changes: lanes.map(({ run }, index) => change(index + 1, run.branchName!, '2026-12-17T00:00:00Z')) },
+      lanes,
+      // The first is complete, the second lacks a row, the third lacks the cost and part of the token count of another model.
+      [
+        spend('a1', 6), spend('a2', 4), spend('b1', 1),
+        spend('c1', 1), spend('c2', null, { model: 'p/model-b', tokensOutput: null }),
+      ],
+    );
+    expect(report.period.byModel).toEqual([
+      {
+        model: 'model-a', changes: 3, usdPerChange: { average: 10, known: 1, of: 3 },
+        tokensPerChange: { average: { fresh: 220, cached: 2000 }, known: 1, of: 3 },
+      },
+      {
+        model: 'model-b', changes: 1, usdPerChange: { average: null, known: 0, of: 1 },
+        tokensPerChange: { average: null, known: 0, of: 1 },
+      },
+    ]);
+  });
+
+  it('shows no metered average for a model on a plan seat', () => {
+    const merged = lane('u', '2026-12-16T00:00:00Z', ['a1', 'a2', 'a3'], { prNumber: 9 });
+    const report = build(
+      { changes: [change(9, merged.run.branchName!, '2026-12-17T00:00:00Z')], planSeats: ['plan-seat', 'free-seat'] },
+      [merged],
+      [
+        spend('a1', 1), spend('a2', 50, { seatId: 'plan-seat', model: 'p/model-plan' }),
+        spend('a3', 0, { seatId: 'free-seat', model: 'p/model-free' }),
+      ],
+    );
+    const tokensPerChange = { average: { fresh: 110, cached: 1000 }, known: 1, of: 1 };
+    expect(report.period.byModel).toEqual([
+      { model: 'model-a', changes: 1, usdPerChange: { average: 1, known: 1, of: 1 }, tokensPerChange },
+      { model: 'model-free', changes: 1, usdPerChange: { average: null, known: 0, of: 1 }, tokensPerChange },
+      { model: 'model-plan', changes: 1, usdPerChange: { average: null, known: 0, of: 1 }, tokensPerChange },
+    ]);
+  });
+
   it('splits a helper over its changes and puts the others outside the table', () => {
     const report = build({
       changes: [change(1, 'helper/a', '2026-12-16T00:00:00Z'), change(2, 'b', '2026-12-16T00:00:00Z')],
