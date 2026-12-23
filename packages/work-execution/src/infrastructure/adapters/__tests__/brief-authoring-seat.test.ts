@@ -15,7 +15,7 @@ import { BriefAuthoringAdapter } from '../BriefAuthoringAdapter.adapter.js';
 
 const COMMIT = 'c'.repeat(40);
 const SESSION_KEY = `brief-author/wo-1/lane-1@${COMMIT.slice(0, 12)}`;
-const STEM = `brief-author__wo-1__lane-1@${COMMIT.slice(0, 12)}`;
+const STEM = `brief-author__4-wo-1__6-lane-1@${COMMIT.slice(0, 12)}`;
 const RETRY_KEY = `${SESSION_KEY}/retry`;
 const RETRY_STEM = `${STEM}__retry`;
 const RETRY_FIELDS = { sessionKey: RETRY_KEY, retry: true as const, prompt: 'RETRY PROMPT' };
@@ -576,4 +576,130 @@ describe('BriefAuthoringAdapter seat session', () => {
       expect(await fs.readFile(path.join(s.briefsDir, `${STEM}.answer.md`), 'utf8')).toBe('FIRST');
     },
   );
+});
+
+describe('BriefAuthoringAdapter session request', () => {
+  const REFUSED = { outcome: 'unavailable', reason: 'session-command-invalid' } as const;
+
+  const keyFor = (workOrderId: string, laneId: string): string =>
+    `brief-author/${workOrderId}/${laneId}@${COMMIT.slice(0, 12)}`;
+
+  const withIds = (request: BriefAuthorSessionRequest, workOrderId: string, laneId: string): BriefAuthorSessionRequest =>
+    ({ ...request, workOrderId, laneId, sessionKey: keyFor(workOrderId, laneId) });
+
+  it('two id pairs that used to share a stem get two sessions', async () => {
+    const s = await setup();
+    const adapter = adapterFor(s.executor);
+    const one = withIds(s.request, 'a__b', 'c');
+    const two = withIds(s.request, 'a', 'b__c');
+    s.executor.seat = { exitCode: 0, signal: null, stdout: 'ONE', stderr: '' };
+    expect(await adapter.authorBriefSession(one)).toEqual({ outcome: 'answered', answer: 'ONE' });
+    s.executor.seat = { exitCode: 0, signal: null, stdout: 'TWO', stderr: '' };
+    expect(await adapter.authorBriefSession(two)).toEqual({ outcome: 'answered', answer: 'TWO' });
+    expect(s.executor.seatCalls).toHaveLength(2);
+    const answers = (await fs.readdir(s.briefsDir)).filter((name) => name.endsWith('.answer.md')).sort();
+    expect(answers).toEqual([
+      `brief-author__1-a__4-b__c@${COMMIT.slice(0, 12)}.answer.md`,
+      `brief-author__4-a__b__1-c@${COMMIT.slice(0, 12)}.answer.md`,
+    ]);
+  });
+
+  it('a hostile or malformed session request is refused and nothing is written', async () => {
+    const s = await setup();
+    const valid = s.request;
+    let getterReads = 0;
+    let trapCalls = 0;
+    const withGetter = (read: () => string): object => Object.defineProperty({ ...valid }, 'prompt', {
+      enumerable: true,
+      get: () => {
+        getterReads += 1;
+        return read();
+      },
+    });
+    const count = <T>(value: T): T => {
+      trapCalls += 1;
+      return value;
+    };
+    const proxy = new Proxy({ ...valid }, {
+      get: (target, key, receiver) => count(Reflect.get(target, key, receiver) as unknown),
+      has: (target, key) => count(Reflect.has(target, key)),
+      ownKeys: (target) => count(Reflect.ownKeys(target)),
+      getOwnPropertyDescriptor: (target, key) => count(Reflect.getOwnPropertyDescriptor(target, key)),
+      getPrototypeOf: (target) => count(Reflect.getPrototypeOf(target)),
+    });
+    const polluted = (key: string): object =>
+      Object.defineProperty({ ...valid }, key, { enumerable: true, value: 'x' });
+    const sparse: unknown[] = [];
+    sparse[1] = 'x';
+    const rows: ReadonlyArray<readonly [string, unknown]> = [
+      ['null', null],
+      ['undefined', undefined],
+      ['a string', 'request'],
+      ['an array', []],
+      ['a sparse array', sparse],
+      ['a sparse array field', { ...valid, prompt: sparse }],
+      ['an array-like request', { length: 1_000_000_000_000 }],
+      ['an array-like field', { ...valid, prompt: { length: 1_000_000_000_000 } }],
+      ['a numeric work order id', { ...valid, workOrderId: 1 }],
+      ['a numeric base commit', { ...valid, baseCommit: 1 }],
+      ['a numeric prompt', { ...valid, prompt: 1 }],
+      ['a numeric variant', { ...valid, variant: 1 }],
+      ['a numeric agent', { ...valid, agent: 1 }],
+      ['a string timeout', { ...valid, timeoutMs: '5' }],
+      ['a getter', withGetter(() => 'FACT PACK PROMPT')],
+      ['a throwing getter', withGetter(() => {
+        throw new Error('getter ran');
+      })],
+      ['a proxy', proxy],
+      ['an unknown key', { ...valid, extra: 'x' }],
+      ['__proto__', polluted('__proto__')],
+      ['constructor', polluted('constructor')],
+      ['prototype', polluted('prototype')],
+      ['a relative checkout path', { ...valid, checkoutPath: path.relative(process.cwd(), s.checkout) }],
+      ['a work order id with a slash', withIds(valid, 'wo/1', 'lane-1')],
+      ['a lane id with a space', withIds(valid, 'wo-1', 'lane 1')],
+      ['a lane id that starts with a dot', withIds(valid, 'wo-1', '.lane')],
+      ['a work order id with a trailing newline', withIds(valid, 'wo-1\n', 'lane-1')],
+      ['a lane id with a trailing newline', withIds(valid, 'wo-1', 'lane-1\n')],
+      ['a work order id of 65 characters', withIds(valid, 'w'.repeat(65), 'lane-1')],
+    ];
+    const adapter = adapterFor(s.executor);
+    for (const [name, request] of rows) {
+      const result = await adapter.authorBriefSession(request as BriefAuthorSessionRequest);
+      expect(result, name).toEqual(REFUSED);
+      expect(await fs.readdir(s.root), name).toEqual(['checkout']);
+    }
+    expect(s.executor.calls).toHaveLength(0);
+    expect(getterReads).toBe(0);
+    expect(trapCalls).toBe(0);
+  });
+
+  it('a request changed after the call starts is used as it was first read', async () => {
+    const s = await setup();
+    const live: Record<string, unknown> = { ...s.request };
+    const pending = adapterFor(s.executor).authorBriefSession(live as unknown as BriefAuthorSessionRequest);
+    Object.assign(live, {
+      checkoutPath: path.join(s.root, 'absent'), briefsDir: path.join(s.root, 'other'),
+      baseCommit: 'd'.repeat(40), prompt: 'CHANGED', model: 'changed-model',
+    });
+    expect(await pending).toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
+    expect(s.executor.calls.map((call) => call.options?.cwd)).toEqual([s.checkout, s.checkout]);
+    expect(s.executor.seatCalls[0]?.argv).toContain('author-model');
+    expect(await fs.readFile(path.join(s.briefsDir, `${STEM}.prompt.md`), 'utf8')).toBe('FACT PACK PROMPT');
+    expect((await fs.readdir(s.root)).sort()).toEqual(['briefs', 'checkout']);
+  });
+
+  it('a stem over the length cap is refused and one at the cap is used', async () => {
+    const s = await setup();
+    const adapter = adapterFor(s.executor);
+    const workOrderId = 'w'.repeat(64);
+    expect(await adapter.authorBriefSession(withIds(s.request, workOrderId, 'l'.repeat(22)))).toEqual(REFUSED);
+    expect(s.executor.calls).toHaveLength(0);
+    expect(await fs.readdir(s.root)).toEqual(['checkout']);
+    const atCap = await adapter.authorBriefSession(withIds(s.request, workOrderId, 'l'.repeat(21)));
+    expect(atCap).toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
+    const stem = `brief-author__64-${workOrderId}__21-${'l'.repeat(21)}@${COMMIT.slice(0, 12)}`;
+    expect(stem).toHaveLength(120);
+    expect(await fs.readFile(path.join(s.briefsDir, `${stem}.answer.md`), 'utf8')).toBe(s.executor.seat.stdout);
+  });
 });
