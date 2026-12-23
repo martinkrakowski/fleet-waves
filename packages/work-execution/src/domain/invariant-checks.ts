@@ -80,12 +80,6 @@ export interface InvariantThresholds {
   readonly missingJobGraceMinutes: number;
   /** A gate queued for a host slot counts as stalled only after this many minutes of waiting. */
   readonly slotWaitMaxMinutes: number;
-  /**
-   * INV1S2: a gate whose newest job finished clean is exempt only while the driver has passed fewer than
-   * this many times since that job ended. Three passes without a new job means the driver stopped moving
-   * the gate forward, which is INV7's finding, not a progressing gate.
-   */
-  readonly gateExemptMinPasses: number;
   /** INV10: an active run that records no worktree counts as a phantom only after this many minutes in its state. */
   readonly phantomRunGraceMinutes: number;
   /** INV11: the median duration (seconds) of the last `slowPassWindow` passes above which the check fails. */
@@ -118,7 +112,6 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   seatMinSample: 10,
   missingJobGraceMinutes: 2,
   slotWaitMaxMinutes: 60,
-  gateExemptMinPasses: 3,
   phantomRunGraceMinutes: PHANTOM_GRACE_MINUTES_DEFAULT,
   slowPassP50Seconds: 120,
   slowPassMaxSeconds: 900,
@@ -140,14 +133,12 @@ export interface InvariantSnapshot {
       readonly waitingForSlot?: boolean;
       /**
        * INV1S2: the state of the row's newest gate job, read from the gate host's job statuses:
-       * `running` (a job is alive), `finished-ok` (it finished with exit code 0) or `other` (it died,
-       * timed out or failed). Absent when the row could not be read at all.
+       * `running` (its process is alive) or `other` (it finished, died or timed out). Absent when it could
+       * not be read.
        */
-      readonly newestJobState?: 'running' | 'finished-ok' | 'other';
-      /** INV1S2: when the newest job started (a running job) or ended (a finished one). */
-      readonly newestJobAtIso?: string;
-      /** INV1S2: how many driver passes happened after that job ended (after it started while it runs). */
-      readonly driverPassesSince?: number;
+      readonly newestJobState?: 'running' | 'other';
+      /** INV1S2: when the newest job started. */
+      readonly newestJobStartedAtIso?: string;
     }[]
   >;
   readonly worktreeCapacity: InvariantProbe<{
@@ -355,37 +346,16 @@ function isNonNegFinite(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v) && v >= 0;
 }
 
-/** The state of a row's newest gate job: alive, finished clean, or anything else. */
-type GateJobState = 'running' | 'finished-ok' | 'other';
-
-function isGateJobState(value: unknown): value is GateJobState {
-  return value === 'running' || value === 'finished-ok' || value === 'other';
-}
-
 /**
  * True when the row's gate is visibly progressing: its newest job is running and started inside the stall
- * window, or it finished clean inside that window and the driver has passed fewer than
- * `gateExemptMinPasses` times since it ended (the gate is waiting for the next ordered check).
- *
- * A row whose reading is incomplete cannot be judged and stays plain: no job state, no time, or no pass
- * count. A job that died, timed out or failed is never exempt, and neither is a job that ended long ago
- * or after three driver passes without a new job (that is a driver that stopped passing: INV7).
+ * window. A finished, dead or timed-out job never exempts its row, and a row without a job state or a start
+ * time is judged by the age and missing-job rules alone.
  */
-function isGateExempt(
-  state: GateJobState | undefined,
-  at: string | undefined,
-  passes: number | undefined,
-  t: Thresholds,
-  nowMs: number,
-): boolean {
-  if (state === undefined || at === undefined) return false;
-  const ageMs = nowMs - Date.parse(at);
+function isGateExempt(state: unknown, startedAt: unknown, t: Thresholds, nowMs: number): boolean {
+  if (state !== "running" || typeof startedAt !== "string") return false;
+  const ageMs = nowMs - Date.parse(startedAt);
   // A time in the future is not "ago": it proves nothing about progress.
-  if (ageMs < 0 || ageMs >= t.gatingStallMinutes * 60_000) return false;
-  if (state === "running") return true;
-  if (state !== "finished-ok") return false;
-  if (passes === undefined) return false;
-  return passes < t.gateExemptMinPasses;
+  return ageMs >= 0 && ageMs < t.gatingStallMinutes * 60_000;
 }
 
 function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
@@ -403,16 +373,14 @@ function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
     const waitingForSlotPresent = Object.hasOwn(raw, "waitingForSlot");
     const waitingForSlot = own(raw, "waitingForSlot");
     const jobState = own(raw, "newestJobState");
-    const jobAt = own(raw, "newestJobAtIso");
-    const passesSince = own(raw, "driverPassesSince");
+    const jobStartedAt = own(raw, "newestJobStartedAtIso");
     if (
       typeof own(raw, "runId") !== "string" ||
       !isZonedIsoDateTime(since) ||
       typeof jobPresent !== "boolean" ||
       (waitingForSlotPresent && typeof waitingForSlot !== "boolean") ||
-      (jobState !== undefined && !isGateJobState(jobState)) ||
-      (jobAt !== undefined && !isZonedIsoDateTime(jobAt)) ||
-      (passesSince !== undefined && !isNonNegInt(passesSince))
+      (jobState !== undefined && jobState !== "running" && jobState !== "other") ||
+      (jobStartedAt !== undefined && !isZonedIsoDateTime(jobStartedAt))
     ) {
       return MALFORMED;
     }
@@ -427,15 +395,9 @@ function inv1(p: unknown, t: Thresholds, nowMs: number): Outcome {
       }
       continue;
     }
-    // A gate that is visibly progressing is not a stall and not a missing job: its ordered checks
-    // start one per driver pass, so a long gate is normal while the driver keeps moving it forward.
-    if (isGateExempt(
-      jobState === undefined ? undefined : (jobState as GateJobState),
-      jobAt === undefined ? undefined : (jobAt as string),
-      passesSince === undefined ? undefined : (passesSince as number),
-      t,
-      nowMs,
-    )) {
+    // A gate whose newest job is still running is neither a stall nor a missing job: a gate runs several
+    // ordered checks, so its total time in `gating` may pass the window while each check is young.
+    if (isGateExempt(jobState, jobStartedAt, t, nowMs)) {
       exempt += 1;
       continue;
     }
@@ -1065,7 +1027,6 @@ function readThresholds(raw: unknown): Thresholds | null {
   const seatMinSample = int(pick("seatMinSample"), 10, 1, 1000);
   const missingJobGrace = int(pick("missingJobGraceMinutes"), 2, 0, 60);
   const slotWaitMaxMinutes = int(pick("slotWaitMaxMinutes"), 60, 1, 1440);
-  const gateExemptMinPasses = int(pick("gateExemptMinPasses"), 3, 0, 1000);
   const phantomGrace = int(
     pick("phantomRunGraceMinutes"),
     PHANTOM_GRACE_MINUTES_DEFAULT,
@@ -1085,7 +1046,6 @@ function readThresholds(raw: unknown): Thresholds | null {
     seatMinSample === null ||
     missingJobGrace === null ||
     slotWaitMaxMinutes === null ||
-    gateExemptMinPasses === null ||
     phantomGrace === null ||
     slowPassP50Seconds === null ||
     slowPassMaxSeconds === null ||
@@ -1128,7 +1088,6 @@ function readThresholds(raw: unknown): Thresholds | null {
     seatMinSample,
     missingJobGraceMinutes: missingJobGrace,
     slotWaitMaxMinutes,
-    gateExemptMinPasses,
     phantomRunGraceMinutes: phantomGrace,
     slowPassP50Seconds,
     slowPassMaxSeconds,

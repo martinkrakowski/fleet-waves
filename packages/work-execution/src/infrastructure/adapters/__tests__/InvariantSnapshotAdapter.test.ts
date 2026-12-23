@@ -762,11 +762,10 @@ describe('INV1S2 gate progress fields from the read-only job statuses', () => {
   async function rowsOf(
     gate: FakeExecutor,
     runs: unknown,
-    passTimes: unknown = ['2026-12-02T11:59:30.000Z'],
   ): Promise<Record<string, unknown>[]> {
     const { adapter } = build({
       hostExecutors: { 'gate-1': gate },
-      readers: { gatingRuns: async () => runs, passTimes: async () => passTimes },
+      readers: { gatingRuns: async () => runs },
     });
     const rows = (await read(adapter)).gatingStalls;
     expect(Array.isArray(rows)).toBe(true);
@@ -789,7 +788,7 @@ describe('INV1S2 gate progress fields from the read-only job statuses', () => {
       });
       const { adapter } = build({
         hostExecutors: { 'gate-1': gate },
-        readers: { gatingRuns: async () => [keyedRun()], passTimes: async () => [] },
+        readers: { gatingRuns: async () => [keyedRun()] },
         perProbeTimeoutMs,
         nowMs: () => clock,
       });
@@ -807,48 +806,34 @@ describe('INV1S2 gate progress fields from the read-only job statuses', () => {
     await runWith(100, 25, 0);
   });
 
-  it('INV1S2: the adapter derives the three fields from readStatuses and the pass ring, leaves a row without a key hash plain, and leaves every row plain when the batch or the ring is unreadable', async () => {
-    // A running job: the row is exempt because the gate is visibly progressing.
+  it('INV1S2: the adapter reads only a live job as running, and leaves a row plain without a key hash or when the batch is unreadable', async () => {
     const running = await rowsOf(
       gateExecutor(`J ${HASH}-c0 RUNNING ${START} ${DEADLINE}\nEND 1\n`),
       [keyedRun()],
     );
-    expect(running[0]).toMatchObject({
+    expect(running[0]).toEqual({
+      runId: 'run-0',
+      gatingSinceIso: '2026-12-02T11:00:00.000Z',
       jobPresent: true,
       waitingForSlot: false,
       newestJobState: 'running',
-      newestJobAtIso: new Date(START * 1000).toISOString(),
-      driverPassesSince: 1,
+      newestJobStartedAtIso: new Date(START * 1000).toISOString(),
     });
 
-    // A job that finished clean: the row carries the end time and the passes since that end.
-    const finished = await rowsOf(
-      gateExecutor(`J ${HASH}-c0 FINISHED ${START} ${DEADLINE} 0 ${ENDED} ${MAC}\nEND 1\n`),
-      [keyedRun()],
-      ['2026-12-02T11:59:10.000Z', '2026-12-02T11:59:40.000Z'],
-    );
-    expect(finished[0]).toMatchObject({
-      newestJobState: 'finished-ok',
-      newestJobAtIso: new Date(ENDED * 1000).toISOString(),
-      driverPassesSince: 1,
-    });
-
-    // A job that failed is never progressing.
-    const failed = await rowsOf(
-      gateExecutor(`J ${HASH}-c0 FINISHED ${START} ${DEADLINE} 1 ${ENDED} ${MAC}\nEND 1\n`),
-      [keyedRun()],
-    );
-    expect(failed[0]).toMatchObject({ newestJobState: 'other' });
-
-    // A job without a live process died: its own state is `other`, never a progressing gate.
-    const died = await rowsOf(
-      gateExecutor(`J ${HASH}-c0 DIED ${START} ${DEADLINE}\nEND 1\n`),
-      [keyedRun()],
-    );
-    expect(died[0]).toMatchObject({
-      newestJobState: 'other',
-      newestJobAtIso: new Date(START * 1000).toISOString(),
-    });
+    // Every state other than a live process is `other`: a finished job whatever its exit code, a dead one
+    // and a timed-out one.
+    for (const line of [
+      `J ${HASH}-c0 FINISHED ${START} ${DEADLINE} 0 ${ENDED} ${MAC}`,
+      `J ${HASH}-c0 FINISHED ${START} ${DEADLINE} 1 ${ENDED} ${MAC}`,
+      `J ${HASH}-c0 DIED ${START} ${DEADLINE}`,
+      `J ${HASH}-c0 TIMEDOUT ${START} ${DEADLINE}`,
+    ]) {
+      const rows = await rowsOf(gateExecutor(`${line}\nEND 1\n`), [keyedRun()]);
+      expect(rows[0], line).toMatchObject({
+        newestJobState: 'other',
+        newestJobStartedAtIso: new Date(START * 1000).toISOString(),
+      });
+    }
 
     // A run without a key hash has no job to read: the row stays plain.
     const withoutHash = await rowsOf(
@@ -870,38 +855,32 @@ describe('INV1S2 gate progress fields from the read-only job statuses', () => {
       jobPresent: true,
       waitingForSlot: false,
     });
-
-    // An unreadable pass ring leaves every row plain too.
-    const noRing = await rowsOf(
-      gateExecutor(`J ${HASH}-c0 RUNNING ${START} ${DEADLINE}\nEND 1\n`),
-      [keyedRun()],
-      { unavailable: true },
-    );
-    expect(noRing[0]).toEqual({
-      runId: 'run-0',
-      gatingSinceIso: '2026-12-02T11:00:00.000Z',
-      jobPresent: true,
-      waitingForSlot: false,
-    });
   });
 
-  it('INV1S2: the newest job of the row wins, and the batch is read once per host', async () => {
+  it('INV1S2: the newest job of the row wins, also when it is not the running one, and the batch is read once per host', async () => {
     const gate = gateExecutor(
       `J ${HASH}-c0 RUNNING ${START - 600} ${DEADLINE - 600}\nJ ${HASH}-c1 RUNNING ${START} ${DEADLINE}\nEND 2\n`,
     );
     const { adapter } = build({
       hostExecutors: { 'gate-1': gate },
-      readers: { gatingRuns: async () => [keyedRun()], passTimes: async () => [] },
+      readers: { gatingRuns: async () => [keyedRun()] },
     });
     const rows = (await read(adapter)).gatingStalls as Record<string, unknown>[];
     expect(rows[0]).toMatchObject({
       newestJobState: 'running',
-      newestJobAtIso: new Date(START * 1000).toISOString(),
-      driverPassesSince: 0,
+      newestJobStartedAtIso: new Date(START * 1000).toISOString(),
     });
     const statusCalls = gate.calls.filter((argv) => argv[3] === 'fleet-gate-status');
     expect(statusCalls).toHaveLength(1);
     expect(statusCalls[0]?.slice(5)).toEqual([HASH]);
+
+    const newestFinished = await rowsOf(
+      gateExecutor(
+        `J ${HASH}-c0 RUNNING ${START - 600} ${DEADLINE}\nJ ${HASH}-c1 FINISHED ${START} ${DEADLINE} 0 ${ENDED} ${MAC}\nEND 2\n`,
+      ),
+      [keyedRun()],
+    );
+    expect(newestFinished[0]).toMatchObject({ newestJobState: 'other' });
   });
 
   it.each([
@@ -911,7 +890,7 @@ describe('INV1S2 gate progress fields from the read-only job statuses', () => {
     const line = (index: number, exit: number) => `J ${HASH}-c${index} FINISHED ${START} ${DEADLINE} ${exit} ${ENDED} ${MAC}\n`;
     const { adapter } = build({
       hostExecutors: { 'gate-1': gateExecutor(`${line(first, first)}${line(second, second)}END 2\n`) },
-      readers: { gatingRuns: async () => [keyedRun()], passTimes: async () => [] },
+      readers: { gatingRuns: async () => [keyedRun()] },
     });
     const rows = (await read(adapter)).gatingStalls as Record<string, unknown>[];
     expect(rows).toHaveLength(1);

@@ -238,28 +238,17 @@ describe("INV1 gating stalls", () => {
     expect(r.evidence).toEqual(["refusal:hostile-input"]);
   });
 
-  it("INV1S2: the 04:35Z shape (five gating rows over 30 minutes old, each with a running job started under 30 minutes ago or a clean finish under 30 minutes ago and fewer than 3 passes) is ok with exempt=5", () => {
-    // The 04:35Z reading: five gates older than the 30 minute window (64 and 74 minutes), four of them
-    // without a job in the listing. Each one is visibly progressing, so none of them is a stall.
-    const rows = [
-      ...Array.from({ length: 3 }, (_, i) => ({
-        ...entry(`running-${i}`, 64, false),
-        newestJobState: "running",
-        newestJobAtIso: minutesAgo(5),
-        driverPassesSince: 0,
-      })),
-      ...Array.from({ length: 2 }, (_, i) => ({
-        ...entry(`finished-${i}`, 74, false),
-        newestJobState: "finished-ok",
-        newestJobAtIso: minutesAgo(4),
-        driverPassesSince: 2,
-      })),
-    ];
-    const r = inv1(rows, { gatingStallMinCount: 5 });
+  it("INV1S2: five gating rows over 30 minutes old, each with a running job started under 30 minutes ago, are ok with exempt=5", () => {
+    const rows = Array.from({ length: 5 }, (_, i) => ({
+      ...entry(`running-${i}`, i < 3 ? 64 : 74, i % 2 === 0),
+      newestJobState: "running",
+      newestJobStartedAtIso: minutesAgo(5),
+    }));
+    const r = inv1(rows, { gatingStallMinCount: 1 });
     expect(r.verdict).toBe("ok");
     expect(r.evidence).toEqual([
       "stalled=0",
-      "min=5",
+      "min=1",
       "noJob=0",
       "oldestMin=0",
       "waitingForSlot=0",
@@ -267,71 +256,17 @@ describe("INV1 gating stalls", () => {
     ]);
   });
 
-  it("INV1S2: a row whose newest job finished clean 30 minutes ago or more is stalled", () => {
-    const row = {
-      ...entry("finished-old", 64, true),
-      newestJobState: "finished-ok",
-      newestJobAtIso: minutesAgo(30),
-      driverPassesSince: 0,
-    };
-    const r = inv1([row], { gatingStallMinCount: 1 });
-    expect(r.verdict).toBe("fail");
-    expect(r.evidence).toEqual([
-      "stalled=1",
-      "min=1",
-      "noJob=0",
-      "oldestMin=64",
-      "waitingForSlot=0",
-      "exempt=0",
-    ]);
-  });
-
-  it("INV1S2: a row whose newest job finished clean with 3 driver passes since and no new job is stalled", () => {
-    const row = {
-      ...entry("finished-three-passes", 64, true),
-      newestJobState: "finished-ok",
-      newestJobAtIso: minutesAgo(5),
-      driverPassesSince: 3,
-    };
-    const r = inv1([row], { gatingStallMinCount: 1 });
-    expect(r.verdict).toBe("fail");
-    expect(r.evidence).toEqual([
-      "stalled=1",
-      "min=1",
-      "noJob=0",
-      "oldestMin=64",
-      "waitingForSlot=0",
-      "exempt=0",
-    ]);
-    // Two passes are still a moving driver; the third one is the limit.
-    const two = inv1([{ ...row, driverPassesSince: 2 }], { gatingStallMinCount: 1 });
-    expect(two.verdict).toBe("ok");
-    expect(two.evidence).toContain("exempt=1");
-  });
-
-  it("INV1S2: a row whose newest job died, was lost or finished with a non-zero exit is stalled past the age rule", () => {
-    // A job without a live process reads `died`, a swept directory reads `lost` and a non-zero exit reads
-    // `other`: the host's own states, all of which the domain knows as `other`.
-    const died = {
-      ...entry("died", 64, false),
-      newestJobState: "other",
-      newestJobAtIso: minutesAgo(5),
-      driverPassesSince: 0,
-    };
-    const failed = {
-      ...entry("failed", 64, false),
-      newestJobState: "other",
-      newestJobAtIso: minutesAgo(5),
-      driverPassesSince: 0,
-    };
-    // A lost record has no job at all: the row carries no reading and is judged as today.
+  it("INV1S2: a row whose newest job is not running, or is unknown, is stalled past the age rule", () => {
+    // Finished (whatever its exit code), died and timed out all read `other`; a swept job has no reading.
+    const other = { ...entry("other", 64, true), newestJobState: "other", newestJobStartedAtIso: minutesAgo(5) };
+    const otherWithoutJob = { ...other, runId: "other-no-job", jobPresent: false };
     const lost = entry("lost", 64, false);
-    const r = inv1([died, failed, lost], { gatingStallMinCount: 1 });
+    const r = inv1([other, otherWithoutJob, lost], { gatingStallMinCount: 1 });
     expect(r.verdict).toBe("fail");
     expect(r.evidence).toEqual([
       "stalled=3",
       "min=1",
-      "noJob=3",
+      "noJob=2",
       "oldestMin=64",
       "waitingForSlot=0",
       "exempt=0",
@@ -342,8 +277,7 @@ describe("INV1 gating stalls", () => {
     const row = {
       ...entry("running-old", 64, true),
       newestJobState: "running",
-      newestJobAtIso: minutesAgo(30),
-      driverPassesSince: 0,
+      newestJobStartedAtIso: minutesAgo(30),
     };
     const r = inv1([row], { gatingStallMinCount: 1 });
     expect(r.verdict).toBe("fail");
@@ -356,12 +290,12 @@ describe("INV1 gating stalls", () => {
       "exempt=0",
     ]);
     // One millisecond inside the window is still progressing.
-    const fresh = inv1([{ ...row, newestJobAtIso: minutesAgo(30, -1) }], { gatingStallMinCount: 1 });
+    const fresh = inv1([{ ...row, newestJobStartedAtIso: minutesAgo(30, -1) }], { gatingStallMinCount: 1 });
     expect(fresh.verdict).toBe("ok");
     expect(fresh.evidence).toContain("exempt=1");
   });
 
-  it("INV1S2: a row without the three fields is judged as today", () => {
+  it("INV1S2: a row without a job state or a usable start time is judged by age", () => {
     const plain = inv1([entry("plain", 64, false)], { gatingStallMinCount: 1 });
     expect(plain.verdict).toBe("fail");
     expect(plain.evidence).toEqual([
@@ -372,33 +306,32 @@ describe("INV1 gating stalls", () => {
       "waitingForSlot=0",
       "exempt=0",
     ]);
-    // A reading that cannot be completed is no reading: no time, or no pass count for a finished job.
+    // A reading that cannot be completed is no reading: a running job without a start time.
     const noTime = inv1(
       [{ ...entry("no-time", 64, true), newestJobState: "running" }],
       { gatingStallMinCount: 1 },
     );
     expect(noTime.verdict).toBe("fail");
     expect(noTime.evidence).toContain("exempt=0");
-    const noPasses = inv1(
-      [{ ...entry("no-passes", 64, true), newestJobState: "finished-ok", newestJobAtIso: minutesAgo(2) }],
+    // A start time in the future proves nothing either.
+    const future = inv1(
+      [{ ...entry("future", 64, true), newestJobState: "running", newestJobStartedAtIso: minutesAgo(-1) }],
       { gatingStallMinCount: 1 },
     );
-    expect(noPasses.verdict).toBe("fail");
-    expect(noPasses.evidence).toContain("exempt=0");
+    expect(future.verdict).toBe("fail");
+    expect(future.evidence).toContain("exempt=0");
   });
 
-  it("INV1S2: a wrongly typed field, a malformed time or a negative pass count is unknown, never ok", () => {
+  it("INV1S2: a wrongly typed field or a malformed time is unknown, never ok", () => {
     const base = entry("a", 64, true);
     const bad: unknown[] = [
       { ...base, newestJobState: "RUNNING" },
       { ...base, newestJobState: 1 },
       { ...base, newestJobState: null },
-      { ...base, newestJobAtIso: "yesterday" },
-      { ...base, newestJobAtIso: "2026-12-02T11:00:00" },
-      { ...base, newestJobAtIso: 5 },
-      { ...base, driverPassesSince: -1 },
-      { ...base, driverPassesSince: 1.5 },
-      { ...base, driverPassesSince: "2" },
+      { ...base, newestJobState: "finished-ok" },
+      { ...base, newestJobStartedAtIso: "yesterday" },
+      { ...base, newestJobStartedAtIso: "2026-12-02T11:00:00" },
+      { ...base, newestJobStartedAtIso: 5 },
     ];
     for (const probe of bad) {
       const r = inv1([probe]);

@@ -52,11 +52,10 @@ interface GateHostJobStates {
   readonly newestByHash: ReadonlyMap<string, BatchJobStatus>;
 }
 
-/** The three fields that say whether a row's gate is visibly progressing; none of them when it cannot be judged. */
+/** What a row says about its newest gate job; nothing at all when that job cannot be judged. */
 interface GateProgressFields {
-  readonly newestJobState?: 'running' | 'finished-ok' | 'other';
-  readonly newestJobAtIso?: string;
-  readonly driverPassesSince?: number;
+  readonly newestJobState?: 'running' | 'other';
+  readonly newestJobStartedAtIso?: string;
 }
 
 /** One run currently in its gating stage, as the run probe reports it. */
@@ -126,12 +125,6 @@ export interface InvariantSnapshotAdapterOptions {
     /** INV10: the active runs' worktree placement and existence (see `readInvariantActiveRunWorktrees`). */
     readonly activeRunWorktrees?: InvariantProbeReader;
     readonly passTimings?: InvariantProbeReader;
-    /**
-     * INV1S2: the driver pass times (zoned ISO strings, oldest first), so a gate that is visibly
-     * progressing can be told from one whose driver stopped passing. An absent or unreadable reader
-     * leaves every row plain (judged as today), never a count of zero stalls.
-     */
-    readonly passTimes?: InvariantProbeReader;
     readonly seatChains?: InvariantProbeReader;
     readonly worktreeGc?: InvariantProbeReader;
     readonly activeRunsBacklog?: InvariantProbeReader;
@@ -163,8 +156,6 @@ const MAX_GATING_RUNS = 512;
 const MAX_ROOTS = 32;
 /** The most key hashes one batched status read accepts; a host with more keeps its rows plain. */
 const MAX_STATUS_HASHES = 128;
-/** The most driver pass times one pass reads; more is an unreadable ring, never a truncated one. */
-const MAX_PASS_TIMES = 512;
 const KIB_PER_GIB = 1024 * 1024;
 
 /**
@@ -372,7 +363,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'passTimes', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -617,9 +608,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
       if (held === null) return UNAVAILABLE;
       heldByHost.set(host, held);
     }
-    // INV1S2: the driver's pass times, read once per pass. An unreadable ring leaves every row plain.
-    const passTimes = runs.length === 0 ? [] : parsePassTimes(await injected('passTimes'));
-    return pairGatingRuns(runs, jobsByHost, heldByHost, o.gateSlotCount, statesByHost, passTimes) ?? UNAVAILABLE;
+    return pairGatingRuns(runs, jobsByHost, heldByHost, o.gateSlotCount, statesByHost) ?? UNAVAILABLE;
   }
 
   /**
@@ -815,58 +804,24 @@ function parseGatingRuns(reading: unknown): readonly InvariantGatingRun[] | null
 }
 
 /**
- * The driver pass times in milliseconds, oldest first; null when the ring cannot be read. Only own data
- * properties of a real array are read: a hole, a getter, a wrong primitive or a proxy leaves every row
- * plain (judged as today), never a count of zero stalls.
- */
-function parsePassTimes(answer: unknown): readonly number[] | null {
-  try {
-    if (!Array.isArray(answer) || types.isProxy(answer) || answer.length > MAX_PASS_TIMES) return null;
-    const times: number[] = [];
-    for (let index = 0; index < answer.length; index += 1) {
-      const entry: unknown = Object.getOwnPropertyDescriptor(answer, index)?.value;
-      if (!isZonedIsoDateTime(entry)) return null;
-      times.push(Date.parse(entry));
-    }
-    return times;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The three fields that say whether the row's gate is visibly progressing, and nothing at all when the
- * row cannot be judged: a run without a key hash (it stored no gate key, so no job of it can exist), a
- * run whose newest job could not be read (the directory was swept, or the listing is of another host),
- * or an unreadable pass ring.
+ * The state and start time of the row's newest gate job, and nothing at all when the row cannot be judged:
+ * a run without a key hash (it stored no gate key), or one whose newest job could not be read (the directory
+ * was swept, or the listing is of another host). Only `RUNNING`, which the host proves by a live process,
+ * reads as running; every other state is `other`.
  */
 function gateProgressFields(
   run: InvariantGatingRun,
   statesByHost: ReadonlyMap<string, GateHostJobStates>,
-  passTimes: readonly number[] | null,
 ): GateProgressFields {
-  if (passTimes === null) return {};
   if (typeof run.gateKeyHash !== 'string') return {};
   const status = statesByHost.get(run.gateHost)?.newestByHash.get(run.gateKeyHash);
   if (status === undefined) return {};
-  const state =
-    status.state === 'RUNNING'
-      ? 'running'
-      : status.state === 'FINISHED' && status.exitCode === 0
-        ? 'finished-ok'
-        : 'other';
-  // A finished job is dated by its end; a running, dead or timed-out job by its start.
-  const atMs =
-    status.state === 'FINISHED' && status.endedSec !== null ? status.endedSec * 1000 : status.startSec * 1000;
+  const startedMs = status.startSec * 1000;
   // A time outside the representable range proves nothing; the row stays plain.
-  if (!Number.isFinite(atMs) || Math.abs(atMs) > 8.64e15) return {};
-  const atIso = new Date(atMs).toISOString();
-  if (!isZonedIsoDateTime(atIso)) return {};
-  let passes = 0;
-  for (const time of passTimes) {
-    if (time > atMs) passes += 1;
-  }
-  return { newestJobState: state, newestJobAtIso: atIso, driverPassesSince: passes };
+  if (!Number.isFinite(startedMs) || Math.abs(startedMs) > 8.64e15) return {};
+  const startedAtIso = new Date(startedMs).toISOString();
+  if (!isZonedIsoDateTime(startedAtIso)) return {};
+  return { newestJobState: status.state === 'RUNNING' ? 'running' : 'other', newestJobStartedAtIso: startedAtIso };
 }
 
 /**
@@ -877,7 +832,7 @@ function gateProgressFields(
  * host whose gate slots are all held is queued for a slot, not missing it.
  *
  * INV1S2: each row also carries what its newest job's read-only status says, so the check can tell a gate
- * that is visibly progressing from one that is stuck. A row whose status or pass count cannot be read stays
+ * whose newest job is still running from one that is stuck. A row whose status cannot be read stays
  * plain: it is judged exactly as before.
  */
 function pairGatingRuns(
@@ -886,24 +841,21 @@ function pairGatingRuns(
   heldByHost: ReadonlyMap<string, number>,
   gateSlotCount: number,
   statesByHost: ReadonlyMap<string, GateHostJobStates>,
-  passTimes: readonly number[] | null,
 ): readonly {
   readonly runId: string;
   readonly gatingSinceIso: string;
   readonly jobPresent: boolean;
   readonly waitingForSlot: boolean;
-  readonly newestJobState?: 'running' | 'finished-ok' | 'other';
-  readonly newestJobAtIso?: string;
-  readonly driverPassesSince?: number;
+  readonly newestJobState?: 'running' | 'other';
+  readonly newestJobStartedAtIso?: string;
 }[] | null {
   const rows: {
     runId: string;
     gatingSinceIso: string;
     jobPresent: boolean;
     waitingForSlot: boolean;
-    newestJobState?: 'running' | 'finished-ok' | 'other';
-    newestJobAtIso?: string;
-    driverPassesSince?: number;
+    newestJobState?: 'running' | 'other';
+    newestJobStartedAtIso?: string;
   }[] = [];
   const push = (run: InvariantGatingRun, jobPresent: boolean): void => {
     const waitingForSlot = !jobPresent && (heldByHost.get(run.gateHost) ?? 0) >= gateSlotCount;
@@ -912,7 +864,7 @@ function pairGatingRuns(
       gatingSinceIso: run.gatingSinceIso,
       jobPresent,
       waitingForSlot,
-      ...gateProgressFields(run, statesByHost, passTimes),
+      ...gateProgressFields(run, statesByHost),
     });
   };
   for (const run of runs) {
