@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { ReviewFindingRecord } from '../../../domain/evidence-records.js';
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
-import { BRIEF_INPUT_RULE, UNTRUSTED_INPUT_RULE } from '../../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE } from '../../../domain/untrusted-input.js';
 import { LINE_CONTINUES_MARKER, LINE_CONTINUED_MARKER, MAX_REVIEW_LINE_CHARS } from '../../../domain/review-input.js';
 import { REVIEW_KINDS } from '../../../domain/evidence-records.js';
 import { MAX_REVIEW_REPLY_LENGTH, MAX_STRUCTURED_FINDINGS } from '../../../domain/review-answer-schema.js';
@@ -2728,7 +2728,8 @@ describe('OcmReviewTransport', () => {
         `<<<UNTRUSTED nonce=${nonce} label="brief">>>\n` +
         `${BRIEF}\n` +
         `<<<END UNTRUSTED nonce=${nonce}>>>\n\n` +
-        'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.';
+        'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.' +
+        `\n\n${INPUT_BOUNDARY_RULE}`;
       expect(prompt).toBe(`${expected}\n\n${KIND_PROMPT_TOOLS_ONLY}\n${REVIEW_REPLY_CONTRACT}`);
     });
 

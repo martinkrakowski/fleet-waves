@@ -11,7 +11,7 @@ import {
   requireApiKindPlan,
 } from './ApiReviewTransport.adapter.js';
 import type { ApiReviewGenerate, ApiReviewGenerateResult, ApiReviewTelemetryEvent } from './ApiReviewTransport.adapter.js';
-import { BRIEF_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { REVIEW_KINDS } from '../../domain/evidence-records.js';
 import { IndependentReviewAdapter } from './IndependentReviewAdapter.adapter.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
@@ -1097,11 +1097,11 @@ describe('CO18a4: explicit review kinds, brief-verify refused', () => {
     }
   });
 
-  it('a brief-check prompt is byte-for-byte unchanged', async () => {
+  it('a brief-check prompt ends with its kind line and the input-boundary rule', async () => {
     const { run, prompts } = counted();
     await run({ ...request, kind: 'brief-check', briefText: 'do the thing' });
     expect(prompts[0]).toBe(
-      [DIFF_BLOCK, BRIEF_INPUT_RULE, wrapUntrusted({ label: 'brief', text: 'do the thing', nonce: NONCE }), ...METADATA, 'Review kind: brief-check'].join('\n\n'),
+      [DIFF_BLOCK, BRIEF_INPUT_RULE, wrapUntrusted({ label: 'brief', text: 'do the thing', nonce: NONCE }), ...METADATA, 'Review kind: brief-check', INPUT_BOUNDARY_RULE].join('\n\n'),
     );
   });
 
