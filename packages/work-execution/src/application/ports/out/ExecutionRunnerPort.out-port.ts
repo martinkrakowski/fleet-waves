@@ -65,6 +65,11 @@ export interface StartRunnerSessionRequest {
    * needs it to link the pending ledger entry to its run.
    */
   readonly runId?: string;
+  /**
+   * The attempt's `dispatchRevision` for this start: with the attempt id it names one start and no other. Absent for
+   * callers that keep no attempt record.
+   */
+  readonly dispatchRevision?: number;
   readonly worktreePath: string;
   readonly briefPackagePath: string;
   readonly baseCommit: string;
