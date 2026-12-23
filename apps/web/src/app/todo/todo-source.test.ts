@@ -112,4 +112,29 @@ describe("To-do source wiring", () => {
       expect(source).not.toMatch(/from\s+["']@fleet\/(?!ui)/);
     }
   });
+
+  it("reuses the shared owner-item button behind its gate", () => {
+    expect(view).toContain(
+      'import { ResolveOwnerItemButton } from "../lanes/components/resolve-owner-item-button"',
+    );
+    expect(view).toContain(
+      'import { canResolveOwnerItem } from "../../lib/api/board-actions"',
+    );
+    expect(view).toContain("canResolveOwnerItem(entry) ?");
+    expect(view).toContain("item={entry}");
+    expect(view).toContain("onCompleted={() => router.refresh()}");
+    expect(view).toContain('import { useRouter } from "next/navigation"');
+    expect(view).toContain("const router = useRouter()");
+  });
+
+  it("states the only writes on the page header", () => {
+    expect(view).toMatch(
+      /The only writes here are Mark done and Withdraw on secret, backup and other items, each confirmed first/,
+    );
+  });
+
+  it("keeps the proxy write out of the view", () => {
+    expect(view).not.toMatch(/from\s+["'][^"']*write-proxy/);
+    expect(view).not.toMatch(/from\s+["'][^"']*api-client/);
+  });
 });

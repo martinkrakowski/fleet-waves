@@ -2,8 +2,11 @@
 
 import { useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { Badge, EmptyState, PageHeader, RouteChip } from "@fleet/ui";
+import { canResolveOwnerItem } from "../../lib/api/board-actions";
 import { TODO_SIGNAL_KINDS, useChangeSignals } from "../lanes/use-change-signals";
+import { ResolveOwnerItemButton } from "../lanes/components/resolve-owner-item-button";
 import type { TodoData } from "./live";
 import {
   DEFAULT_TODO_FILTER,
@@ -67,6 +70,7 @@ function TodoListed({
   list,
 }: Readonly<{ list: OwnerTodoList }>) {
   useChangeSignals({ kinds: TODO_SIGNAL_KINDS, enabled: true });
+  const router = useRouter();
   const [filter, setFilter] = useState<TodoFilter>(DEFAULT_TODO_FILTER);
   const header = readTodoListHeader(list);
   const vm = todoViewModel(header.entries, filter);
@@ -80,7 +84,7 @@ function TodoListed({
     <div className={classes.page}>
       <PageHeader
         title="To-do"
-        description="What is waiting on the owner, read from GET /v1/todo. Read-only: nothing here merges, decides, approves or grants anything."
+        description="What is waiting on the owner, read from GET /v1/todo. The only writes here are Mark done and Withdraw on secret, backup and other items, each confirmed first; nothing here merges, decides, approves or grants anything."
         actions={
           <RouteChip>
             live · GET /v1/todo · {header.rowCount} rows
@@ -205,6 +209,14 @@ function TodoListed({
                             {command}
                           </code>
                         ))}
+                      </div>
+                    ) : null}
+                    {canResolveOwnerItem(entry) ? (
+                      <div className={classes.rowActions}>
+                        <ResolveOwnerItemButton
+                          item={entry}
+                          onCompleted={() => router.refresh()}
+                        />
                       </div>
                     ) : null}
                   </li>
