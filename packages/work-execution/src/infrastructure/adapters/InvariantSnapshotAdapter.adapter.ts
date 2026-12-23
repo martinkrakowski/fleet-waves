@@ -7,7 +7,8 @@
  * `{ unavailable: true }` — never `0`, never an empty list, never healthy.
  *
  * Probes it runs itself: gate jobs and host slot occupancy per gate host
- * (INV1), worktree count (INV2), free disk per root (INV3), driver restarts (INV6). The remaining
+ * (INV1), the read-only status of each gate job of those hosts (INV1S2), worktree count (INV2),
+ * free disk per root (INV3), driver restarts (INV6). The remaining
  * fields (gating runs, credit, seat error counts, lease, halt marker, journal
  * integrity, active-run worktrees) are read through injected readers; an absent reader is
  * `{ unavailable: true }`.
@@ -17,7 +18,8 @@
  * command result and reader answer is checked for shape before use. Nothing
  * raw (stdout, stderr, paths of failed commands) is ever returned.
  *
- * Cost bound: at most 4 + (3 x gate hosts with gating runs) + (disk roots) commands per read,
+ * Cost bound: at most 4 + (3 x gate hosts with gating runs) + (disk roots) commands per read
+ * (the job listing, the batched job-status read and the slot probe of each gate host),
  * each with a timeout of at most `perProbeTimeoutMs` and an output cap of
  * `maxBufferBytes`; parsing is linear in that capped output. A gate host with no
  * gating runs gets no gate command at all.
@@ -25,12 +27,13 @@
 
 import { types } from 'node:util';
 import type { InvariantSnapshot } from '../../domain/invariant-checks.js';
+import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type {
   InvariantSnapshotPort,
   InvariantSnapshotProbeResult,
 } from '../../application/ports/out/InvariantSnapshotPort.out-port.js';
-import { DetachedGateJobs, type DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
+import { DetachedGateJobs, type BatchJobStatus, type DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
 
 const UNAVAILABLE = Object.freeze({ unavailable: true as const });
 type Unavailable = typeof UNAVAILABLE;
@@ -39,6 +42,20 @@ type Unavailable = typeof UNAVAILABLE;
 interface GateHostJobs {
   readonly runIds: readonly (string | null)[];
   readonly refs: readonly string[];
+}
+
+/**
+ * The newest job status of each key hash on one gate host, read once per host from the batched
+ * read-only status script. An empty map means nothing could be read: every row of that host stays plain.
+ */
+interface GateHostJobStates {
+  readonly newestByHash: ReadonlyMap<string, BatchJobStatus>;
+}
+
+/** What a row says about its newest gate job; nothing at all when that job cannot be judged. */
+interface GateProgressFields {
+  readonly newestJobState?: 'running' | 'other';
+  readonly newestJobStartedAtIso?: string;
 }
 
 /** One run currently in its gating stage, as the run probe reports it. */
@@ -137,6 +154,8 @@ const DEFAULT_GATE_SLOT_COUNT = 8;
 const MAX_GATE_SLOT_COUNT = 64;
 const MAX_GATING_RUNS = 512;
 const MAX_ROOTS = 32;
+/** The most key hashes one batched status read accepts; a host with more keeps its rows plain. */
+const MAX_STATUS_HASHES = 128;
 const KIB_PER_GIB = 1024 * 1024;
 
 /**
@@ -514,6 +533,37 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
     return match === null ? null : Number(match[1]);
   }
 
+  /**
+   * Bounds the batched detached-gate status read by both the per-probe budget and the time left in
+   * the overall sentinel read. The helper asks for its own fixed timeout, so the bound must be
+   * applied at this boundary rather than left to that caller.
+   */
+  private boundedExecutor(
+    executor: CommandExecutorPort,
+    o: ResolvedOptions,
+    remainingMs: () => number,
+  ): CommandExecutorPort {
+    return {
+      run: async (argv, options) => {
+        const left = remainingMs();
+        if (!(left >= 1)) {
+          return {
+            exitCode: null,
+            signal: null,
+            stdout: '',
+            stderr: '',
+            error: 'timeout',
+            errorCode: 'timeout',
+          };
+        }
+        return executor.run(argv, {
+          ...options,
+          timeoutMs: Math.max(1, Math.min(o.perProbeTimeoutMs, left, options?.timeoutMs ?? left)),
+        });
+      },
+    };
+  }
+
   private async gatingStalls(
     o: ResolvedOptions,
     remainingMs: number,
@@ -529,6 +579,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
     if (runs === null) return UNAVAILABLE;
     const jobsByHost = new Map<string, GateHostJobs>();
     const heldByHost = new Map<string, number>();
+    const statesByHost = new Map<string, GateHostJobStates>();
     for (const host of new Set(runs.map((run) => run.gateHost))) {
       const executor = o.hostExecutors.get(host);
       if (executor === undefined) return UNAVAILABLE;
@@ -539,7 +590,8 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
       const keyHashes = [...new Set(hostRuns.flatMap((run) => (typeof run.gateKeyHash === 'string' ? [run.gateKeyHash] : [])))];
       const listRemaining = probeRemaining();
       if (!(listRemaining > 0)) return UNAVAILABLE;
-      const listed = await new DetachedGateJobs(executor, o.gateJobs).listJobs({
+      const gateJobs = new DetachedGateJobs(executor, o.gateJobs);
+      const listed = await gateJobs.listJobs({
         timeoutMs: Math.min(o.perProbeTimeoutMs, listRemaining),
         maxBufferBytes: o.maxBufferBytes,
         ...(byHash ? { keyHashes } : {}),
@@ -547,13 +599,53 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
       if (!listed.ok) return UNAVAILABLE;
       const live = listed.jobs.filter((job) => job.state === 'running' || job.state === 'finished');
       jobsByHost.set(host, { runIds: live.map((job) => job.runId), refs: live.map((job) => job.jobRef) });
+      // INV1S2: the read-only statuses of this host's own job directories, one batched read. A refused
+      // batch leaves every row of this host plain (judged as today), never a count of zero stalls.
+      statesByHost.set(host, await this.gateJobStates(executor, o, keyHashes, probeRemaining));
       const slotRemaining = probeRemaining();
       if (!(slotRemaining > 0)) return UNAVAILABLE;
       const held = await this.gateSlotHeld(executor, o, slotRemaining);
       if (held === null) return UNAVAILABLE;
       heldByHost.set(host, held);
     }
-    return pairGatingRuns(runs, jobsByHost, heldByHost, o.gateSlotCount) ?? UNAVAILABLE;
+    return pairGatingRuns(runs, jobsByHost, heldByHost, o.gateSlotCount, statesByHost) ?? UNAVAILABLE;
+  }
+
+  /**
+   * The newest job status of each key hash on one gate host, read in ONE batched read-only script run.
+   * A refused batch, a host with more hashes than the batch accepts, or an empty hash list leaves the
+   * host's rows plain: nothing is known about any job there. Never throws.
+   */
+  private async gateJobStates(
+    executor: CommandExecutorPort,
+    o: ResolvedOptions,
+    keyHashes: readonly string[],
+    remainingMs: () => number,
+  ): Promise<GateHostJobStates> {
+    const empty: GateHostJobStates = { newestByHash: new Map() };
+    if (keyHashes.length === 0 || keyHashes.length > MAX_STATUS_HASHES) return empty;
+    try {
+      const gateJobs = new DetachedGateJobs(this.boundedExecutor(executor, o, remainingMs), o.gateJobs);
+      const read = await gateJobs.readStatuses(keyHashes);
+      if (!read.ok) return empty;
+      const newestByHash = new Map<string, BatchJobStatus>();
+      const tied = new Set<string>();
+      for (const status of read.statuses.values()) {
+        const hash = status.jobRef.slice(0, 24);
+        const seen = newestByHash.get(hash);
+        if (seen === undefined || status.startSec > seen.startSec) {
+          newestByHash.set(hash, status);
+          tied.delete(hash);
+        } else if (status.startSec === seen.startSec) {
+          tied.add(hash);
+        }
+      }
+      // Start times are whole seconds: which of two equal ones is newer is not known, so the row stays plain.
+      for (const hash of tied) newestByHash.delete(hash);
+      return { newestByHash };
+    } catch {
+      return empty;
+    }
   }
 
   private async worktrees(o: ResolvedOptions, remainingMs: number): Promise<unknown> {
@@ -712,22 +804,68 @@ function parseGatingRuns(reading: unknown): readonly InvariantGatingRun[] | null
 }
 
 /**
+ * The state and start time of the row's newest gate job, and nothing at all when the row cannot be judged:
+ * a run without a key hash (it stored no gate key), or one whose newest job could not be read (the directory
+ * was swept, or the listing is of another host). Only `RUNNING`, which the host proves by a live process,
+ * reads as running; every other state is `other`.
+ */
+function gateProgressFields(
+  run: InvariantGatingRun,
+  statesByHost: ReadonlyMap<string, GateHostJobStates>,
+): GateProgressFields {
+  if (typeof run.gateKeyHash !== 'string') return {};
+  const status = statesByHost.get(run.gateHost)?.newestByHash.get(run.gateKeyHash);
+  if (status === undefined) return {};
+  const startedMs = status.startSec * 1000;
+  // A time outside the representable range proves nothing; the row stays plain.
+  if (!Number.isFinite(startedMs) || Math.abs(startedMs) > 8.64e15) return {};
+  const startedAtIso = new Date(startedMs).toISOString();
+  if (!isZonedIsoDateTime(startedAtIso)) return {};
+  return { newestJobState: status.state === 'RUNNING' ? 'running' : 'other', newestJobStartedAtIso: startedAtIso };
+}
+
+/**
  * The `{ runId, gatingSinceIso, jobPresent }` rows, or null when presence cannot be established. A run with a
  * known gate run id is present when its host lists a job with that id. A run without one has no identity to
  * match: it is certainly without a job when its host lists no job at all, and otherwise ambiguous, which makes
  * the whole reading unavailable rather than letting an unrelated job stand in for it. A run without a job on a
  * host whose gate slots are all held is queued for a slot, not missing it.
+ *
+ * INV1S2: each row also carries what its newest job's read-only status says, so the check can tell a gate
+ * whose newest job is still running from one that is stuck. A row whose status cannot be read stays
+ * plain: it is judged exactly as before.
  */
 function pairGatingRuns(
   runs: readonly InvariantGatingRun[],
   jobsByHost: ReadonlyMap<string, GateHostJobs>,
   heldByHost: ReadonlyMap<string, number>,
   gateSlotCount: number,
-): readonly { runId: string; gatingSinceIso: string; jobPresent: boolean; waitingForSlot: boolean }[] | null {
-  const rows: { runId: string; gatingSinceIso: string; jobPresent: boolean; waitingForSlot: boolean }[] = [];
+  statesByHost: ReadonlyMap<string, GateHostJobStates>,
+): readonly {
+  readonly runId: string;
+  readonly gatingSinceIso: string;
+  readonly jobPresent: boolean;
+  readonly waitingForSlot: boolean;
+  readonly newestJobState?: 'running' | 'other';
+  readonly newestJobStartedAtIso?: string;
+}[] | null {
+  const rows: {
+    runId: string;
+    gatingSinceIso: string;
+    jobPresent: boolean;
+    waitingForSlot: boolean;
+    newestJobState?: 'running' | 'other';
+    newestJobStartedAtIso?: string;
+  }[] = [];
   const push = (run: InvariantGatingRun, jobPresent: boolean): void => {
     const waitingForSlot = !jobPresent && (heldByHost.get(run.gateHost) ?? 0) >= gateSlotCount;
-    rows.push({ runId: run.runId, gatingSinceIso: run.gatingSinceIso, jobPresent, waitingForSlot });
+    rows.push({
+      runId: run.runId,
+      gatingSinceIso: run.gatingSinceIso,
+      jobPresent,
+      waitingForSlot,
+      ...gateProgressFields(run, statesByHost),
+    });
   };
   for (const run of runs) {
     const hostJobs = jobsByHost.get(run.gateHost) ?? { runIds: [], refs: [] };
