@@ -51,13 +51,22 @@ export interface ConductorPassPhaseTiming {
   readonly shadowMismatches?: number;
   /** Wall-time summary of those calls; sums per-call wall time (overlapping calls can exceed the phase ms); absent when none recorded. */
   readonly remoteCallMs?: RemoteCallDurationSummary;
+  /**
+   * Wall time of whole-file state reads in this phase, summed over concurrent work; absent when none or not
+   * recorded. Each figure is rounded on its own, so the phases can differ from the per-file totals by a few ms.
+   */
+  readonly stateReadMs?: number;
+  /** Wall time of state writes in this phase, summed the same way; absent when none or not recorded. */
+  readonly stateWriteMs?: number;
+  /** Wall time writers in this phase waited for a store lock, summed the same way; absent when none or not recorded. */
+  readonly lockWaitMs?: number;
 }
 
-/** The whole-file state reads a pass measures. */
-export const CONDUCTOR_STATE_READ_FILES = ['attempts', 'run-journal', 'lane-runs'] as const;
+/** The state files whose reads, writes and lock waits a pass measures. */
+export const CONDUCTOR_STATE_READ_FILES = ['attempts', 'run-journal', 'lane-runs', 'assessments'] as const;
 export type ConductorStateReadFile = (typeof CONDUCTOR_STATE_READ_FILES)[number];
 
-/** Whole-file reads of one state file during a pass: how many, and their summed wall time (milliseconds, rounded). */
+/** Reads, writes or lock waits of one state file during a pass: how many, and their summed wall time (milliseconds, rounded). */
 export interface ConductorStateReadTiming {
   readonly file: ConductorStateReadFile;
   readonly count: number;
@@ -70,6 +79,10 @@ export interface ConductorPassTiming {
   readonly phases: readonly ConductorPassPhaseTiming[];
   /** Whole-file state reads made during the pass, one entry per file read at least once; absent when none or not recorded. */
   readonly stateReads?: readonly ConductorStateReadTiming[];
+  /** State writes made during the pass, one entry per file written at least once; absent when none or not recorded. */
+  readonly stateWrites?: readonly ConductorStateReadTiming[];
+  /** Store lock acquisitions made during the pass and the time they waited, one entry per file; absent when none or not recorded. */
+  readonly lockWaits?: readonly ConductorStateReadTiming[];
   /** Gate-poll source timings, one entry per source in `CONDUCTOR_GATE_POLL_SOURCES` order; omitted when absent or empty. */
   readonly gatePollSources?: readonly ConductorGatePollSourceTiming[];
 }
@@ -191,7 +204,7 @@ function recordWithoutGatePollSources(raw: unknown): Record<string, unknown> | n
 const STATE_READ_KEYS: readonly string[] = ['file', 'count', 'totalMs'];
 
 /**
- * Validates a snapshotted state-read list: an array of at most one entry per
+ * Validates a snapshotted state-read, state-write or lock-wait list: an array of at most one entry per
  * file token, each exactly `{ file, count, totalMs }`. `round` rounds the
  * numeric fields first (live readings); anything invalid is undefined.
  */
@@ -232,6 +245,31 @@ interface PhaseReading {
   readonly verbFallbacks?: number;
   readonly shadowMismatches?: number;
   readonly remoteCallMs?: RemoteCallDurationSummary;
+  readonly stateReadMs?: number;
+  readonly stateWriteMs?: number;
+  readonly lockWaitMs?: number;
+}
+
+interface StateCostFields {
+  readonly stateReadMs?: number;
+  readonly stateWriteMs?: number;
+  readonly lockWaitMs?: number;
+}
+
+/** The state-cost fields of one phase, live (rounded) or stored; an absent or malformed field is left out on its own. */
+function stateCostFieldsOf(phase: Readonly<Record<string, unknown>> | StateCostFields | undefined, round: boolean): StateCostFields {
+  const one = (value: unknown): number | undefined => {
+    const count = round && typeof value === 'number' ? Math.round(value) : value;
+    return isCount(count) ? count : undefined;
+  };
+  const stateReadMs = one(phase?.stateReadMs);
+  const stateWriteMs = one(phase?.stateWriteMs);
+  const lockWaitMs = one(phase?.lockWaitMs);
+  return {
+    ...(stateReadMs === undefined ? {} : { stateReadMs }),
+    ...(stateWriteMs === undefined ? {} : { stateWriteMs }),
+    ...(lockWaitMs === undefined ? {} : { lockWaitMs }),
+  };
 }
 
 interface VerbCounts {
@@ -286,7 +324,7 @@ function passStartOf(
   return { snapped, total: Math.round(durationMs) };
 }
 
-interface PhaseFields extends VerbCounts {
+interface PhaseFields extends VerbCounts, StateCostFields {
   readonly ms: number;
   readonly remoteCalls: number;
   readonly remoteCallMs?: RemoteCallDurationSummary;
@@ -295,7 +333,7 @@ interface PhaseFields extends VerbCounts {
 /**
  * Validates one non-decide phase reading in today's read order: ms,
  * remoteCalls, the verb counts, then remoteCallMs. Null refuses; a malformed
- * remoteCallMs is only dropped.
+ * remoteCallMs or state-cost field is only dropped.
  */
 function livePhaseFieldsOf(reading: PhaseReading | undefined): PhaseFields | null {
   const ms = reading === undefined ? 0 : Math.max(0, Math.round(reading.ms));
@@ -308,7 +346,13 @@ function livePhaseFieldsOf(reading: PhaseReading | undefined): PhaseFields | nul
     return null;
   }
   const remoteCallMs = reading?.remoteCallMs === undefined ? undefined : roundedRemoteCallMs(reading.remoteCallMs);
-  return { ms, remoteCalls: calls, ...verbs, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) };
+  return {
+    ms,
+    remoteCalls: calls,
+    ...verbs,
+    ...(remoteCallMs === undefined ? {} : { remoteCallMs }),
+    ...stateCostFieldsOf(reading, true),
+  };
 }
 
 /**
@@ -331,6 +375,7 @@ function decidePhaseTimingOf(
     remoteCalls: reading === undefined ? 0 : Math.max(0, Math.round(reading.remoteCalls)),
     ...verbs,
     ...(remoteCallMs === undefined ? {} : { remoteCallMs }),
+    ...stateCostFieldsOf(reading, true),
   };
 }
 
@@ -384,17 +429,45 @@ function liveStateReadsOf(
   return reads;
 }
 
-/** The returned record: stateReads and gatePollSources are omitted when absent or empty. */
+/** The live state writes and lock waits of a pass, one entry per file. */
+export interface ConductorStateCosts {
+  readonly stateWrites?: readonly ConductorStateReadTiming[];
+  readonly lockWaits?: readonly ConductorStateReadTiming[];
+}
+
+/** The write and lock-wait lists of a record; a list that is absent, empty or unreadable is left out on its own. */
+function stateCostListsOf(writes: unknown, waits: unknown, round: boolean): ConductorStateCosts {
+  const stateWrites = readStateReads(writes, round);
+  const lockWaits = readStateReads(waits, round);
+  return {
+    ...(stateWrites === undefined || stateWrites.length === 0 ? {} : { stateWrites }),
+    ...(lockWaits === undefined || lockWaits.length === 0 ? {} : { lockWaits }),
+  };
+}
+
+/** Snapshots the live costs once, before any member is read; unreadable costs are left out and never cost the timing. */
+function liveStateCostsOf(costs: ConductorStateCosts | undefined, isProxy: IsProxy): ConductorStateCosts {
+  const snap = snapshotPlainData(costs, isProxy);
+  if (!snap.ok || typeof snap.value !== 'object' || snap.value === null) {
+    return {};
+  }
+  const { stateWrites, lockWaits } = snap.value as Readonly<Record<string, unknown>>;
+  return stateCostListsOf(stateWrites, lockWaits, true);
+}
+
+/** The returned record: the optional lists are omitted when absent or empty. */
 function passTimingRecordOf(
   total: number,
   phases: readonly ConductorPassPhaseTiming[],
   readStates: readonly ConductorStateReadTiming[] | undefined,
   gatePollSources: readonly ConductorGatePollSourceTiming[] | undefined,
+  stateCosts: ConductorStateCosts,
 ): ConductorPassTiming {
   return {
     durationMs: total,
     phases,
     ...(readStates === undefined || readStates.length === 0 ? {} : { stateReads: readStates }),
+    ...stateCosts,
     ...(gatePollSources === undefined || gatePollSources.length === 0 ? {} : { gatePollSources }),
   };
 }
@@ -409,6 +482,7 @@ export function conductorPassTimingOf(
   stateReads?: readonly ConductorStateReadTiming[],
   isProxy: IsProxy = () => false,
   gatePollSources?: readonly ConductorGatePollSourceTiming[],
+  stateCosts?: ConductorStateCosts,
 ): ConductorPassTiming | null {
   try {
     const start = passStartOf(readings, durationMs, isProxy);
@@ -443,7 +517,7 @@ export function conductorPassTimingOf(
     if (readStates === null) {
       return null;
     }
-    return passTimingRecordOf(total, phases, readStates, gatePollSourcesFinal);
+    return passTimingRecordOf(total, phases, readStates, gatePollSourcesFinal, liveStateCostsOf(stateCosts, isProxy));
   } catch {
     return null;
   }
@@ -476,7 +550,7 @@ function readStoredTiming(record: Record<string, unknown>): ConductorPassTiming 
     }
     const [verbCalls = 0, verbFallbacks = 0, shadowMismatches = 0] = storedVerbs;
     const remoteCallMs = readRemoteCallMs(phase.remoteCallMs);
-    phases.push({ phase: phase.phase, ms: phase.ms, remoteCalls: phase.remoteCalls, verbCalls, verbFallbacks, shadowMismatches, ...(remoteCallMs === undefined ? {} : { remoteCallMs }) });
+    phases.push({ phase: phase.phase, ms: phase.ms, remoteCalls: phase.remoteCalls, verbCalls, verbFallbacks, shadowMismatches, ...(remoteCallMs === undefined ? {} : { remoteCallMs }), ...stateCostFieldsOf(phase, false) });
   }
   // An unreadable stateReads costs only itself: the phase timing is still valid.
   const stateReads = record.stateReads === undefined ? undefined : readStateReads(record.stateReads, false);
@@ -488,6 +562,7 @@ function readStoredTiming(record: Record<string, unknown>): ConductorPassTiming 
     durationMs: record.durationMs,
     phases,
     ...(stateReads === undefined || stateReads.length === 0 ? {} : { stateReads }),
+    ...stateCostListsOf(record.stateWrites, record.lockWaits, false),
     ...(gatePollSources === undefined || gatePollSources.length === 0 ? {} : { gatePollSources }),
   };
 }

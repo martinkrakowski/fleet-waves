@@ -114,3 +114,5 @@ export type {
   EnumSchema,
   Validated,
 } from './codec.js';
+
+export { repositoryKey, sameRepository } from './repository-alias.js';
