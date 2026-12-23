@@ -29,6 +29,14 @@ export const REVIEW_JOB_REQUEST_ID_PATTERN = /^review-[0-9A-HJKMNP-TV-Z]{26}$/;
 export const REVIEW_JOB_DEADLINE_MIN_SECONDS = 1860;
 export const REVIEW_JOB_DEADLINE_MAX_SECONDS = 2100;
 
+/** How many detached reviews may run at once, in total and on one reviewer seat. */
+export const DETACHED_REVIEW_MAX_TOTAL = 6;
+export const DETACHED_REVIEW_MAX_PER_SEAT = 2;
+/** How long a reservation that no job consumed holds its slot, in seconds. */
+export const DETACHED_REVIEW_TICKET_SECONDS = 120;
+/** How long a waiting review keeps its place, in seconds since it was first refused. */
+export const DETACHED_REVIEW_QUEUE_MAX_AGE_SECONDS = 7200;
+
 /** The outcome kind of `requestReview`; an unknown outcome or a throw is `error`. */
 export const REVIEW_JOB_EXIT_KINDS = ['receipt', 'no-receipt', 'refused', 'error'] as const;
 export type ReviewJobExitKind = (typeof REVIEW_JOB_EXIT_KINDS)[number];
@@ -68,6 +76,8 @@ export type ReviewJobRefusal =
   | 'invalid-job'
   | 'deadline-out-of-range'
   | 'no-trusted-timeout'
+  /** No live reservation of this request id. */
+  | 'no-reservation'
   | 'job-dir-unwritable'
   /** The job directory exists for another head, attempt or kind, or its record cannot be read. */
   | 'job-dir-exists-other-head';
@@ -77,6 +87,16 @@ export type ReviewJobStartResult =
   /** The same request id, attempt, head and kind already has its job directory (running or ended). */
   | { readonly outcome: 'already-running'; readonly startedAtSec: number; readonly deadlineSec: number }
   | { readonly outcome: 'refused'; readonly reason: ReviewJobRefusal };
+
+export interface ReviewJobReserveRequest {
+  /** The reviewer seat's id. */
+  readonly seatKey: string;
+  /** The request id `start` is called with; a review that waits asks again with the same one. */
+  readonly requestId: string;
+}
+
+/** `full`: a bound is reached, an older review waits for the slot, or the count could not be established. */
+export type ReviewJobReserveResult = { readonly outcome: 'reserved' } | { readonly outcome: 'full' };
 
 export interface ReviewJobStatusRequest {
   readonly requestId: string;
@@ -90,7 +110,9 @@ export type ReviewJobStatusResult =
   | { readonly state: 'unknown' };
 
 export interface ReviewJobPort {
-  /** Start one detached review job; never throws, every refusal is a typed value. */
+  /** Reserve a slot for one review, oldest waiting review first; never throws, any doubt is `full`. */
+  reserve(request: ReviewJobReserveRequest): Promise<ReviewJobReserveResult>;
+  /** Start one detached review job, consuming its reservation; never throws, every refusal is a typed value. */
   start(job: ReviewJob): Promise<ReviewJobStartResult>;
   /** Read the state of one job; reads its own record only, never throws, never a receipt or a verdict. */
   status(request: ReviewJobStatusRequest): Promise<ReviewJobStatusResult>;
