@@ -53,6 +53,7 @@ export * from "./DoctorAttentionAdapter.adapter.js";
 export * from "./DoctorFindingRecord.helper.js";
 export * from "./DoctorNtfyAdapter.adapter.js";
 export * from "./DrainFactsAdapter.adapter.js";
+export * from "./DrainMarkerAdapter.adapter.js";
 export * from "./ExecutionJournalAdapter.adapter.js";
 export * from "./ExecutionObservationAdapter.adapter.js";
 export * from "./ExecutionRunnerAdapter.adapter.js";
