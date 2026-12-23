@@ -227,6 +227,19 @@ function setFlagValue(
 }
 
 /**
+ * The largest `--json` text accepted, in UTF-8 bytes: the Linux limit for one
+ * argument, so no shell call can pass more.
+ */
+const MAX_JSON_PAYLOAD_BYTES = 131_072;
+
+/** Refuse an oversized `--json` text before anything reads it; the message never echoes it. */
+function refuseOversizedJson(raw: string): void {
+  if (Buffer.byteLength(raw, 'utf8') > MAX_JSON_PAYLOAD_BYTES) {
+    throw new CliUsageError(`--json payload is larger than ${MAX_JSON_PAYLOAD_BYTES} bytes`);
+  }
+}
+
+/**
  * Parse remaining tokens into a payload: flags first, `--json` overlay last.
  * Bare positional tokens are a usage error unless `allowPositional` is set,
  * so a mistyped argument never silently disappears.
@@ -253,6 +266,7 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
       if (raw === undefined) {
         throw new CliUsageError('--json requires a JSON payload argument');
       }
+      refuseOversizedJson(raw);
       if (rejectDuplicates && jsonPayload !== undefined) {
         throw new CliUsageError('Option --json must not be specified more than once.');
       }

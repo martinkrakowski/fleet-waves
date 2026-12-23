@@ -20,6 +20,8 @@ import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
+import { withMergeTrainCode } from '../../../domain/merge-train-candidate.js';
+import { mergeTrainPartnerInSight } from './merge-train-partner.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
@@ -1619,6 +1621,9 @@ async function runPrPushBody(
     }
   }
 
+  // Part of the title at creation, so the `opened` event already carries it; the body keeps the plain title.
+  const trainCandidate = kind === 'push-and-open-pr' && (await mergeTrainPartnerInSight(ctx, record, workOrder.repository));
+
   // The grant's acceptance receipt id is the receipts-only pass read again at
   // the exact head (K6-5): never journalled, idempotent per head; anything
   // else refuses the grant.
@@ -1691,7 +1696,7 @@ async function runPrPushBody(
       expectedHeadSha: headSha,
       authorizationGrantId: grant.grantId,
       authorizedBy: grant.decisionRevision,
-      title: rendered.title,
+      title: trainCandidate ? withMergeTrainCode(rendered.title) : rendered.title,
       body: rendered.body,
       ...recordedBranch,
       baseBranch: resolveLaneRunBaseBranch(record),

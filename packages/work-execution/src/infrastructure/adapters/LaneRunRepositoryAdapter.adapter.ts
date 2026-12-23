@@ -64,7 +64,7 @@ import {
   writeBytesAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
-import { noteStateRead } from './PassPhaseRecorder.adapter.js';
+import { noteStateRead, timeLockWait, timeStateWrite } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `lane-runs.json` (Q5a, D6). */
 export const LANE_RUN_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('lane-runs.json', {
@@ -369,7 +369,8 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
       }
       return result;
     }
-    return withFileLock(`${target}.lock`, async () => {
+    return timeLockWait('lane-runs', (acquired) => withFileLock(`${target}.lock`, async () => {
+      acquired();
       const records = await this.readRecordsFromDisk(target);
       const stored = records.get(runId);
       const result = decide(stored);
@@ -380,12 +381,12 @@ export class LaneRunRepositoryAdapter implements LaneRunRepositoryPort {
           .sort((left, right) => left.runId.localeCompare(right.runId))
           .map(copy);
         const bytes = Buffer.from(`${JSON.stringify(list, null, 2)}\n`, 'utf8');
-        await writeBytesAtomically(target, bytes);
+        await timeStateWrite('lane-runs', () => writeBytesAtomically(target, bytes));
         this.diskCache = { bytes, records: new Map(records) };
         return { outcome: 'saved', record: copy(saved) };
       }
       return result;
-    });
+    }));
   }
 
   private get statePath(): string | null {
