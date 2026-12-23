@@ -290,7 +290,7 @@ describe('stateReads in the pass timing', () => {
   const isHostileProxy = (target: unknown) => (value: unknown): boolean => value === target;
 
   it('lists the file tokens in their fixed order', () => {
-    expect([...CONDUCTOR_STATE_READ_FILES]).toEqual(['attempts', 'run-journal', 'lane-runs']);
+    expect([...CONDUCTOR_STATE_READ_FILES]).toEqual(['attempts', 'run-journal', 'lane-runs', 'assessments']);
   });
 
   it('carries stateReads, rounded to non-negative integers, and keeps the phases', () => {
@@ -753,5 +753,94 @@ describe('verb transport counts', () => {
     expect(timing?.phases.find((p) => p.phase === 'decide')).toMatchObject({ verbCalls: 5, verbFallbacks: 1, shadowMismatches: 2 });
     expect(timing?.phases.find((p) => p.phase === 'collect')).toMatchObject({ verbCalls: 3, verbFallbacks: 0, shadowMismatches: 4 });
     expect(readConductorPassTiming(JSON.parse(JSON.stringify(timing)))).toEqual(timing);
+  });
+});
+
+describe('state writes, lock waits and per-phase state time', () => {
+  const WRITES = [{ file: 'attempts', count: 2, totalMs: 30 }] as const;
+  const WAITS = [{ file: 'attempts', count: 2, totalMs: 7 }, { file: 'assessments', count: 1, totalMs: 4 }] as const;
+  const READINGS = { 'gate-poll': { ms: 100, remoteCalls: 1, stateReadMs: 11, stateWriteMs: 30, lockWaitMs: 11 } };
+  const full = conductorPassTimingOf(200, READINGS, undefined, undefined, undefined, { stateWrites: WRITES, lockWaits: WAITS })!;
+  const bare = conductorPassTimingOf(200, { 'gate-poll': { ms: 100, remoteCalls: 1 } })!;
+  const plain = (value: unknown): Record<string, unknown> => JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
+
+  it('round-trips both lists and the per-phase fields, and reads a record without them', () => {
+    expect(full.stateWrites).toEqual(WRITES);
+    expect(full.lockWaits).toEqual(WAITS);
+    expect(full.phases.find((p) => p.phase === 'gate-poll')).toMatchObject({ stateReadMs: 11, stateWriteMs: 30, lockWaitMs: 11 });
+    expect(readConductorPassTiming(plain(full))).toEqual(full);
+    expect(readConductorPassTiming(plain(bare))).toEqual(bare);
+    for (const key of ['stateWrites', 'lockWaits']) {
+      expect(key in bare).toBe(false);
+    }
+    expect('stateWriteMs' in bare.phases[1]!).toBe(false);
+  });
+
+  it('rounds live values and carries the per-phase fields on the decide phase too', () => {
+    const timing = conductorPassTimingOf(50, { decide: { ms: 0, remoteCalls: 0, stateReadMs: 1.6, lockWaitMs: 2.4 } }, undefined, undefined, undefined, {
+      stateWrites: [{ file: 'lane-runs', count: 1, totalMs: 3.7 }],
+    })!;
+    expect(timing.phases[0]).toMatchObject({ phase: 'decide', stateReadMs: 2, lockWaitMs: 2 });
+    expect('stateWriteMs' in timing.phases[0]!).toBe(false);
+    expect(timing.stateWrites).toEqual([{ file: 'lane-runs', count: 1, totalMs: 4 }]);
+  });
+
+  it.each([
+    ['a number', 1],
+    ['null', null],
+    ['an array-like object with an enormous length', { length: 1e9 }],
+    ['an unknown file token', [{ file: 'sessions', count: 1, totalMs: 1 }]],
+    ['a duplicate file token', [WRITES[0], WRITES[0]]],
+    ['a negative count', [{ file: 'attempts', count: -1, totalMs: 1 }]],
+    ['a string total', [{ file: 'attempts', count: 1, totalMs: '1' }]],
+    ['an extra key', [{ file: 'attempts', count: 1, totalMs: 1, extra: 1 }]],
+    ['an own __proto__ key', [JSON.parse('{"file":"attempts","count":1,"totalMs":1,"__proto__":{"polluted":true}}')]],
+  ])('a stored stateWrites that is %s is dropped alone; the lock waits and phases stay', (_name, stateWrites) => {
+    const onlyWaits = conductorPassTimingOf(200, READINGS, undefined, undefined, undefined, { lockWaits: WAITS });
+    const onlyWrites = conductorPassTimingOf(200, READINGS, undefined, undefined, undefined, { stateWrites: WRITES });
+    expect(readConductorPassTiming({ ...plain(full), stateWrites })).toStrictEqual(onlyWaits);
+    expect(readConductorPassTiming({ ...plain(full), lockWaits: stateWrites })).toStrictEqual(onlyWrites);
+    expect((Object.prototype as unknown as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it.each([
+    ['a string', '5'],
+    ['a negative number', -1],
+    ['a fraction', 1.5],
+    ['an over-limit number', 1_000_000_001],
+    ['null', null],
+  ])('a stored per-phase field that is %s is dropped alone', (_name, value) => {
+    const record = plain(full) as { phases: Record<string, unknown>[] };
+    record.phases[1]!.stateWriteMs = value;
+    const read = readConductorPassTiming(record)!;
+    expect('stateWriteMs' in read.phases[1]!).toBe(false);
+    expect(read.phases[1]).toMatchObject({ phase: 'gate-poll', ms: 100, stateReadMs: 11, lockWaitMs: 11 });
+    expect(read.stateWrites).toEqual(WRITES);
+  });
+
+  it('building drops costs that hold a Proxy, a getter or a sparse list, runs neither trap nor getter, and keeps the timing', () => {
+    let ran = 0;
+    const count = (): undefined => { ran += 1; return undefined; };
+    const listProxy = new Proxy([WRITES[0]], { get: count, ownKeys: () => { ran += 1; return []; } });
+    const costsProxy = new Proxy({ stateWrites: WRITES }, { get: count, ownKeys: () => { ran += 1; return []; } });
+    for (const costs of [
+      costsProxy,
+      { get stateWrites() { return count(); } },
+      { stateWrites: listProxy, lockWaits: WAITS },
+      { stateWrites: [{ file: 'attempts', get count() { return count(); }, totalMs: 1 }], lockWaits: WAITS },
+      { stateWrites: new Array(1), lockWaits: WAITS },
+      null,
+    ]) {
+      const timing = conductorPassTimingOf(200, READINGS, undefined, (v) => v === listProxy || v === costsProxy, undefined, costs as never);
+      expect(timing).toStrictEqual(conductorPassTimingOf(200, READINGS));
+    }
+    expect(ran).toBe(0);
+  });
+
+  it('building drops a live list with an unknown file alone', () => {
+    const costs = { stateWrites: [{ file: 'sessions', count: 1, totalMs: 1 }], lockWaits: WAITS } as never;
+    expect(conductorPassTimingOf(200, READINGS, undefined, undefined, undefined, costs)).toStrictEqual(
+      conductorPassTimingOf(200, READINGS, undefined, undefined, undefined, { lockWaits: WAITS }),
+    );
   });
 });

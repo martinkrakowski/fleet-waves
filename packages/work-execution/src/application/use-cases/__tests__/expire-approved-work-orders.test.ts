@@ -240,6 +240,16 @@ describe('ExpireApprovedWorkOrdersUseCase (C2)', () => {
     expect(await useCase(c, attention, { maxActiveRuns: 2 }).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: ['wo-cap'] });
   });
 
+  it('an order waits, and does not expire, behind live work on the same files stored under the repository\'s other name', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-wait', { repository: 'https://github.com/martinkrakowski/fleet-waves.git' }));
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-live', {
+      repository: 'https://github.com/martinkrakowski/fleet-v2.git', state: 'implementing', updatedAtIso: PAST,
+    }));
+    await s.runRepo.create(runFor('wo-live'));
+    expect(await useCase(s, vi.fn(raised)).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+  });
+
   it('a lost compare-and-set leaves no attention item and no journal entry', async () => {
     const s = stores();
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
