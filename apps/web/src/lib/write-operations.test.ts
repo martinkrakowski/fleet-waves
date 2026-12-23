@@ -16,7 +16,7 @@ import {
 } from "./write-operations";
 
 describe("WRITE_OPERATIONS", () => {
-  it("is a frozen map whose entries are the existing operate actions plus createApiToken, rotateApiToken, revokeApiToken and answerOwnerQuestion", () => {
+  it("is a frozen map whose entries declare their fixed method and scope", () => {
     expect(Object.keys(WRITE_OPERATIONS)).toEqual([
       "reconcile",
       "stop",
@@ -30,11 +30,31 @@ describe("WRITE_OPERATIONS", () => {
       "rotateApiToken",
       "revokeApiToken",
       "answerOwnerQuestion",
+      "probeProject",
+      "retireProject",
     ]);
     expect(Object.isFrozen(WRITE_OPERATIONS)).toBe(true);
     for (const [id, spec] of Object.entries(WRITE_OPERATIONS)) {
       expect(spec.method).toBe("POST");
       expect(spec.scope).toBe(id === "answerOwnerQuestion" ? "message" : "operate");
+    }
+  });
+
+  it("maps probeProject and retireProject to their fixed paths", () => {
+    const probe = WRITE_OPERATIONS["probeProject"];
+    const retire = WRITE_OPERATIONS["retireProject"];
+    expect(probe.method).toBe("POST");
+    expect(probe.scope).toBe("operate");
+    expect(retire.method).toBe("POST");
+    expect(retire.scope).toBe("operate");
+    expect(probe.buildPath({ projectId: "project-1" })).toBe("/v1/projects/project-1/probe");
+    expect(retire.buildPath({ projectId: "project-1" })).toBe("/v1/projects/project-1/retire");
+    for (const buildPath of [probe.buildPath, retire.buildPath]) {
+      expect(buildPath({})).toBeNull();
+      expect(buildPath({ projectId: "" })).toBeNull();
+      expect(buildPath({ projectId: ".." })).toBeNull();
+      expect(buildPath({ projectId: "a/b" })).toBeNull();
+      expect(buildPath({ projectId: null as unknown as string })).toBeNull();
     }
   });
 

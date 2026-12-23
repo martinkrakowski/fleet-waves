@@ -50,6 +50,21 @@ function findingOperationPath(suffix: string) {
 }
 
 /**
+ * Build the path builder for the project-scoped operation. The only path
+ * parameter is the project id; an absent or unsafe id yields null so the
+ * proxy refuses the write.
+ */
+function projectOperationPath(suffix: string) {
+  return (params: Readonly<Record<string, string>>): string | null => {
+    const projectId = params["projectId"];
+    if (!isSafePathParam(projectId)) {
+      return null;
+    }
+    return `/v1/projects/${projectId}/${suffix}`;
+  };
+}
+
+/**
  * The production registry. `W5a` owns the three attempt actions and `W8b`
  * owns the finding-disposition action; the remaining consumer units (W5b,
  * W7b, TD7, WB13b, KA5) add their own entries later. There is no path
@@ -132,6 +147,18 @@ export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Ob
     scope: "message",
     buildPath: (params) =>
       isSafePathParam(params["id"]) ? `/v1/questions/${params["id"]}/answers` : null,
+  },
+  probeProject: {
+    id: "probeProject",
+    method: "POST",
+    scope: "operate",
+    buildPath: projectOperationPath("probe"),
+  },
+  retireProject: {
+    id: "retireProject",
+    method: "POST",
+    scope: "operate",
+    buildPath: projectOperationPath("retire"),
   },
 });
 
