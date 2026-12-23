@@ -3,6 +3,7 @@
  * the real lease store behind them. Nothing between the client's fetch and the store is replaced, so a header, a
  * scope or a middleware rule that would stop the client in production stops it here.
  */
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -26,6 +27,7 @@ import { configureSessionExchange, getInteractiveSession, mintSessionToken, regi
 import { setActiveApiToken } from "../token.js";
 import { configureRunnerCredentialPort } from "./runner-credentials.js";
 import { configureRunnerJobRecords } from "./runner-job-binding.js";
+import { configureRunnerFromEnv, RUNNER_CLIENT_DIGEST_FILE_ENV } from "./runner-operator-config.js";
 import { configureRunnerRegistry } from "./runner-jobs.js";
 import { OUTCOME_ARTIFACT_NAME, resetLeaseStore, type LeaseStore } from "./runner-leases.js";
 import { getRunnerLivenessStore } from "./runner-liveness.js";
@@ -33,6 +35,8 @@ import { getRunnerLivenessStore } from "./runner-liveness.js";
 const REPOSITORY = "https://example.test/owner/repository.git";
 const TARGET = { runnerId: "runner-1", hostScope: "scope-1" };
 const SHARED = "S".repeat(43);
+const newToken = (): string => randomBytes(32).toString("base64url");
+const digestOf = (token: string): string => createHash("sha256").update(token).digest("hex");
 const JOB_ID = "attempt-1.s1";
 const JOB: ShadowPendingEntry = {
   kind: "shadow-pending", attemptId: "attempt-1", runId: "run-1", jobId: JOB_ID, leaseId: `${JOB_ID}.l1`, epoch: 1, runnerId: "runner-1",
@@ -52,6 +56,8 @@ describe("the CLI client against the API over HTTP", () => {
   let url = "";
   let server: Server;
   let store: LeaseStore;
+  let operateToken = "";
+  let readToken = "";
 
   beforeEach(async () => {
     configureRunnerJobRecords({ find: async (id) => (id === ATTEMPT.id ? { attempt: ATTEMPT, repository: REPOSITORY } : null) });
@@ -60,6 +66,10 @@ describe("the CLI client against the API over HTTP", () => {
     configureSessionExchange();
     configureFleetApiRuntime({});
     setActiveApiToken(SHARED);
+    [operateToken, readToken] = [newToken(), newToken()];
+    const clients = join(dir, "clients");
+    writeFileSync(clients, `jobs operate ${digestOf(operateToken)}\nstatus read ${digestOf(readToken)}\n`, { mode: 0o600 });
+    expect(configureRunnerFromEnv({ [RUNNER_CLIENT_DIGEST_FILE_ENV]: clients })).toEqual({ ok: true });
     configureRunnerRegistry({ resolveRunnerTarget: (repository) => (repository === REPOSITORY ? TARGET : null) });
     const app = createApp();
     for (const middleware of [setupGuard, runnerGuard, security]) app.use(middleware);
@@ -77,7 +87,7 @@ describe("the CLI client against the API over HTTP", () => {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     configureRunnerRegistry(null);
-    configureRunnerCredentialPort(null);
+    configureRunnerFromEnv({});
     configureRunnerJobRecords(null);
     configureSessionExchange();
     configureFleetApiRuntime(null);
@@ -86,14 +96,15 @@ describe("the CLI client against the API over HTTP", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function sessionToken(scope: string): string {
-    const registered = registerInteractiveSession({ actor: "operator", scopes: [scope] });
+  /** A web session's token holding the operate scope. */
+  function sessionToken(): string {
+    const registered = registerInteractiveSession({ actor: "operator", scopes: ["operate"] });
     const session = registered === null ? null : getInteractiveSession(registered.sessionId);
-    const minted = session === null ? null : mintSessionToken(session, [scope]);
+    const minted = session === null ? null : mintSessionToken(session, ["operate"]);
     if (minted === null) throw new Error("no session token");
     return minted.token;
   }
-  function client(operate = sessionToken("operate"), read = sessionToken("read")): ShadowPullClient {
+  function client(operate = operateToken, read = readToken): ShadowPullClient {
     const file = (name: string, token: string): string => {
       const path = join(dir, name);
       writeFileSync(path, `${token}\n`, { mode: 0o600 });
@@ -154,7 +165,7 @@ describe("the CLI client against the API over HTTP", () => {
   });
 
   it("each scope is needed for its own calls", async () => {
-    const swapped = client(sessionToken("read"), sessionToken("operate"));
+    const swapped = client(readToken, operateToken);
     await expect(swapped.submit(JOB)).resolves.toEqual({ outcome: "refused", reason: "unavailable" });
     await expect(swapped.cancel(JOB_ID)).resolves.toEqual({ ok: false, reason: "request-failed" });
     await expect(swapped.status(JOB_ID)).resolves.toEqual({ ok: false, reason: "request-failed" });
@@ -163,7 +174,7 @@ describe("the CLI client against the API over HTTP", () => {
   });
 
   it("an unconfigured API answers 501 to all three calls, whatever the token, and queues nothing", async () => {
-    const tokens = [sessionToken("operate"), SHARED, "U".repeat(43)];
+    const tokens = [operateToken, sessionToken(), SHARED, "U".repeat(43)];
     configureFleetApiRuntime(null);
     const requests: ReadonlyArray<readonly [string, string]> = [
       ["POST", "/v1/runner-jobs"],
