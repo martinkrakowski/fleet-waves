@@ -392,6 +392,56 @@ export function reviewBusyWindowElapsed(
   return Number.isFinite(first) && nowMs - first >= windowMinutes * 60_000;
 }
 
+function reviewRetryCountIsValid(count: unknown): boolean {
+  return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0;
+}
+
+function reviewRetryTimeIsValid(value: unknown): value is string {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value));
+}
+
+/**
+ * The hold for a busy second-review seat. Only a code-review retry for the
+ * current head applies; malformed retry state fails closed. An absent first
+ * busy time skips the window park, so only the next-retry wait applies.
+ */
+function secondReviewSeatBackoffDecision(
+  retryState: unknown,
+  head12: string | null,
+  now: number,
+  windowMinutes: number,
+): LaneRunDecision | null {
+  if (retryState === undefined || retryState === null) {
+    return null;
+  }
+  if (!isPlainRecordObject(retryState)) {
+    return WAIT_FACTS_INCONSISTENT;
+  }
+  const retryStep = ownProp(retryState, 'step');
+  const retryHead12 = ownProp(retryState, 'head12');
+  if (retryStep !== 'code-review' || retryHead12 !== head12) {
+    return null;
+  }
+  const count = ownProp(retryState, 'count');
+  const nextRetryAtIso = ownProp(retryState, 'nextRetryAtIso');
+  if (!reviewRetryCountIsValid(count) || !reviewRetryTimeIsValid(nextRetryAtIso)) {
+    return WAIT_FACTS_INCONSISTENT;
+  }
+  const firstBusyAtIso = ownProp(retryState, 'firstBusyAtIso');
+  if (firstBusyAtIso !== undefined) {
+    if (typeof firstBusyAtIso !== 'string' || Number.isNaN(Date.parse(firstBusyAtIso))) {
+      return WAIT_FACTS_INCONSISTENT;
+    }
+    if (reviewBusyWindowElapsed(firstBusyAtIso, now, windowMinutes)) {
+      return { kind: 'park', reason: 'review-seat-unavailable', qualifier: null, parkedFrom: 'accepting' };
+    }
+  }
+  if (now < Date.parse(nextRetryAtIso)) {
+    return { kind: 'wait', reason: 'review-seat-unavailable' };
+  }
+  return null;
+}
+
 /** A seat the caller chose with selectSeat / selectReviewSeat (S1a), or none eligible. */
 /**
  * `escalation: true` marks a missing seat as the escalation seat's own problem (free-barred, no longer
@@ -1715,6 +1765,15 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
         }
         const second = facts.secondReviewSeat;
         if (second !== undefined && second.ok) {
+          const held = secondReviewSeatBackoffDecision(
+            ownProp(record, 'reviewTransportRetry'),
+            facts.head12,
+            now,
+            facts.reviewBusyWindowMinutes ?? REVIEW_SEAT_UNAVAILABLE_WINDOW_MINUTES_DEFAULT,
+          );
+          if (held !== null) {
+            return held;
+          }
           return act({
             step: 'code-review',
             round: record.round,
