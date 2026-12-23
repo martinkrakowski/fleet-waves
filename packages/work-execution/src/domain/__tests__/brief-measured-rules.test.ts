@@ -99,8 +99,10 @@ describe('checkMeasuredBriefRules', () => {
       [`yarn workspace @fleet/work-execution test ${suffix}`, TEST_PATH],
       [`yarn  workspace @fleet/work-execution test --bail other.test.ts ${suffix}`, TEST_PATH],
       ['vitest run sample.test.ts', TEST_PATH],
+      [`vitest run x ${TEST_PATH}`, TEST_PATH],
       ...['sh', 'dash', 'bash', 'zsh'].map((shell) => [`${shell} ${SHELL_PATH}`, SHELL_PATH] as const),
       [`sh -e ${SHELL_PATH}`, SHELL_PATH],
+      [`sh x ${SHELL_PATH}`, SHELL_PATH],
     ];
     for (const [command, path] of accepted) {
       expect(gate(command, path), command).toEqual(PASSED);
@@ -113,6 +115,10 @@ describe('checkMeasuredBriefRules', () => {
       ...["'", '"', '`', '\\', '$', ';', '|', '&', '<', '>', '\n', '\t'].map(
         (mark) => [`vitest run ${TEST_PATH} ${mark}`, TEST_PATH] as const,
       ),
+      // A path in a comment is not run; the same commands without the comment are accepted above.
+      [`vitest run x # ${TEST_PATH}`, TEST_PATH],
+      [`vitest run x #${TEST_PATH}`, TEST_PATH],
+      [`sh x # ${SHELL_PATH}`, SHELL_PATH],
       // A path that is only a substring, in either direction.
       [`vitest run ${TEST_PATH}x`, TEST_PATH],
       [`vitest run x/${TEST_PATH}`, TEST_PATH],

@@ -72,8 +72,8 @@ const SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
 const INVALID: MeasuredBriefRulesResult = Object.freeze({ ok: false, reason: 'invalid-input' });
 
 const PLAIN_ID = /^[A-Za-z0-9._-]+$/;
-/** Shell syntax, or white space other than a space: such a command is never read as running a named test. */
-const NOT_A_PLAIN_COMMAND = /['"`\\$;|&<>]|[^\S ]/;
+/** Shell syntax or a comment mark, or white space other than a space: such a command is never read as running a named test. */
+const NOT_A_PLAIN_COMMAND = /['"`\\$;|&<>#]|[^\S ]/;
 const SHELLS: readonly string[] = ['sh', 'dash', 'bash', 'zsh'];
 
 interface OwnedFile {
