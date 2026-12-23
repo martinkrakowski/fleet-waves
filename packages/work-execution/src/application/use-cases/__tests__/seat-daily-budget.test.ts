@@ -57,7 +57,7 @@ describe('budgetRestingSeats', () => {
     expect(restingIds(100, attempts)).toEqual(['a']);
   });
 
-  it.each(['not-a-time', '', undefined, null])('counts an attempt with an unreadable date as today (%s)', (createdAtIso) => {
+  it.each(['not-a-time', '', 'broken 1', '2026-10-26', '2026-02-30T10:00:00Z', undefined, null])('counts an attempt with an unreadable date as today (%s)', (createdAtIso) => {
     expect(restingIds(100, [attempt('a', 100, { createdAtIso })])).toEqual(['a']);
   });
 
@@ -185,7 +185,7 @@ describe('a daily request budget over stored attempts', () => {
   // Three records with a broken date or usage count 60 each, the measured one 20.
   const records = [
     stored('attempt-1', { createdAtIso: 5, usage: 'broken' }),
-    stored('attempt-2', { createdAtIso: null, usage: { steps: '7' } }),
+    stored('attempt-2', { createdAtIso: 'broken 1', usage: { steps: '7' } }),
     stored('attempt-3', {}),
     stored('attempt-4', { createdAtIso: NOW, usage: { steps: 20 } }),
   ];

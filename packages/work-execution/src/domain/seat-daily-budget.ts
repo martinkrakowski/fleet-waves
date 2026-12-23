@@ -7,16 +7,18 @@
  * moment do not see each other, so a day can end above the budget.
  */
 
+import { parseIsoInstantMs } from '@fleet/shared';
+
 import type { AttemptRecord } from './execution-records.js';
 import type { SeatCatalogSeat, SeatUnavailability } from './seat-selection.js';
 
 /** What an attempt counts while it has no measured step count. */
 export const UNMEASURED_ATTEMPT_REQUESTS = 60;
 
-/** The UTC date of an instant, or null when it is not a time. */
+/** The UTC date of a zoned ISO-8601 instant, or null for anything else. */
 function utcDayOf(iso: unknown): string | null {
-  const time = typeof iso === 'string' ? new Date(iso) : null;
-  return time === null || Number.isNaN(time.getTime()) ? null : time.toISOString().slice(0, 10);
+  const time = parseIsoInstantMs(iso);
+  return time === null ? null : new Date(time).toISOString().slice(0, 10);
 }
 
 function requestsOf(attempt: AttemptRecord): number {
