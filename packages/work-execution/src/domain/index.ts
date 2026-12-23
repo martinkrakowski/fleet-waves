@@ -158,6 +158,7 @@ export * from "./runner-preflight.js";
 export * from "./scheduled-jobs.js";
 export * from "./scoped-halt.js";
 export * from "./seat-availability.js";
+export * from "./seat-daily-budget.js";
 export * from "./seat-key-mode.js";
 export * from "./seat-pass-rates.js";
 export * from "./seat-plan-refresh.js";
