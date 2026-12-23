@@ -23,6 +23,7 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { gateJobKeyHash } from '../DetachedGateJobs.helper.js';
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
 import type {
   EvaluateGatePredicatesRequest,
@@ -194,6 +195,7 @@ function makeScriptedExecutor(): CommandExecutorPort {
 
 interface AdapterOptions {
   readonly nowMs?: () => number;
+  readonly detached?: boolean;
   readonly relayResolution?: 'ok' | 'refused';
   readonly trusted?: { readonly bareRoots: readonly string[]; readonly worktreeRoots: readonly string[] };
 }
@@ -208,6 +210,13 @@ function makeAdapter(options: AdapterOptions = {}): GatePredicateAdapter {
     laneDiffCheckFor: () => ({ checkLaneDiff: async () => ({ outcome: 'clean' }) }),
     nowMs: options.nowMs ?? (() => Date.now()),
     trustedRelayRoots: options.trusted ?? { bareRoots: [base], worktreeRoots: [base] },
+    ...(options.detached === true
+      ? {
+          detachedGateJobs: true,
+          detachedGateJobOptions: { root: '/state/gate-jobs' },
+          gateSettleMs: 0,
+        }
+      : {}),
   });
 }
 
@@ -270,9 +279,26 @@ describe('relay gate worktree name', () => {
   it('keeps using the old-name worktree of a pending key', async () => {
     const oldPath = join(worktreeRoot, oldGateName('job-1'));
     mkdirSync(oldPath);
-    const adapter = makeAdapter();
 
-    const outcome = await adapter.evaluateGatePredicates(request());
+    // The journalled job still runs: the pending answer keeps the old-name
+    // worktree, adds no new one and leaves no lock.
+    const knownJobs = [
+      {
+        jobRef: gateJobKeyHash('job-1') + '-c0',
+        host: 'relay-host',
+        startedAtIso: '2026-12-18T00:00:00.000Z',
+        deadlineIso: '2099-12-18T00:00:00.000Z',
+        key: 'd'.repeat(64),
+      },
+    ];
+    const pending = await makeAdapter({ detached: true }).evaluateGatePredicates(request({ knownJobs }));
+    expect(pending.outcome).toBe('pending');
+    expect(records.some((argv) => argv.includes(oldPath) && argv.includes('rev-parse'))).toBe(true);
+    expect(records.some((argv) => argv.includes('worktree') && (argv.includes('add') || argv.includes('remove')))).toBe(false);
+    expect(readdirSync(worktreeRoot)).toEqual([oldGateName('job-1')]);
+
+    records = [];
+    const outcome = await makeAdapter().evaluateGatePredicates(request());
     expect(outcome.outcome).toBe('evaluated');
     expect(records.some((argv) => argv.includes('worktree') && argv.includes('add'))).toBe(false);
     expect(records.some((argv) => argv.includes(oldPath) && argv.includes('rev-parse'))).toBe(true);
