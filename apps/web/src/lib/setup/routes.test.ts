@@ -117,7 +117,13 @@ describe("setup session and proxy routes", () => {
         const body = raw.toString("utf8");
         if (req.url === "/setup/write" && body === '{"refuse":true}') {
           res.writeHead(403, { "content-type": "application/json", "set-cookie": "leak=1", "x-upstream": "internal" });
-          res.end('{"error":"upstream refusal"}');
+          res.end(JSON.stringify({ error: "upstream refusal", echo: SYNTHETIC_TOKEN }));
+          return;
+        }
+        if (req.url === "/setup/doctor" && body === '{"echo":true}') {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.write(`{"detail":"${SYNTHETIC_TOKEN.slice(0, 7)}`);
+          res.end(`${SYNTHETIC_TOKEN.slice(7)}"}`);
           return;
         }
         if (req.url === "/setup/state" && raw.length > 0) {
@@ -436,11 +442,29 @@ describe("setup session and proxy routes", () => {
     expect(response.headers.get("set-cookie")).toBeNull();
     expect(response.headers.get("x-upstream")).toBeNull();
     const text = await response.text();
+    expect(text).toContain("upstream refusal");
+    expect(text).toContain("[redacted]");
     expect(text).not.toContain(SYNTHETIC_TOKEN);
     expect(headerText(response).toLowerCase()).not.toContain(SYNTHETIC_TOKEN.toLowerCase());
     expect(calls).toEqual([
       { method: "POST", path: "/setup/write", authorization: `Bearer ${SYNTHETIC_TOKEN}` },
     ]);
+  });
+
+  it("redacts the token from a streamed doctor answer", async () => {
+    await openSession();
+    const response = await proxyPost(
+      request("/settings/proxy/doctor", {
+        method: "POST",
+        headers: sessionHeaders(),
+        body: '{"echo":true}',
+      }),
+      context("doctor"),
+    );
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(text).toContain("[redacted]");
+    expect(text).not.toContain(SYNTHETIC_TOKEN);
   });
 
   it("exchanges the token once, without a cookie, and refuses a second exchange", async () => {

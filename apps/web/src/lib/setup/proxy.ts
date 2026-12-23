@@ -113,14 +113,86 @@ function buildAnswer(status: number, body: BodyInit | null, headers: Headers): R
   }
 }
 
+const REDACTED_TOKEN = "[redacted]";
+
+/** Replace every literal token occurrence so no answer can echo it. */
+function redactText(token: string, text: string): string {
+  if (token.length === 0) {
+    return text;
+  }
+  return text.split(token).join(REDACTED_TOKEN);
+}
+
+/** Replace every literal token occurrence in a buffered body. */
+function redactBody(token: string, body: Buffer): Uint8Array<ArrayBuffer> {
+  const needle = Buffer.from(token, "utf8");
+  if (needle.length === 0) {
+    return new Uint8Array(body);
+  }
+  const replacement = Buffer.from(REDACTED_TOKEN, "utf8");
+  const parts: Buffer[] = [];
+  let start = 0;
+  let index = body.indexOf(needle, start);
+  while (index !== -1) {
+    parts.push(body.subarray(start, index), replacement);
+    start = index + needle.length;
+    index = body.indexOf(needle, start);
+  }
+  if (parts.length === 0) {
+    return new Uint8Array(body);
+  }
+  parts.push(body.subarray(start));
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+/** Redact a streamed body, keeping a short tail so a split token is caught. */
+function createStreamRedactor(token: string): {
+  readonly push: (chunk: Buffer) => Buffer;
+  readonly flush: () => Buffer;
+} {
+  const needle = Buffer.from(token, "utf8");
+  if (needle.length === 0) {
+    return {
+      push: (chunk) => chunk,
+      flush: () => Buffer.alloc(0),
+    };
+  }
+  const replacement = Buffer.from(REDACTED_TOKEN, "utf8");
+  let pending: Buffer = Buffer.alloc(0);
+  return {
+    push(chunk) {
+      const data = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+      const parts: Buffer[] = [];
+      let start = 0;
+      let index = data.indexOf(needle, start);
+      while (index !== -1) {
+        parts.push(data.subarray(start, index), replacement);
+        start = index + needle.length;
+        index = data.indexOf(needle, start);
+      }
+      const tailStart = Math.max(start, data.length - (needle.length - 1));
+      if (tailStart > start) {
+        parts.push(data.subarray(start, tailStart));
+      }
+      pending = data.subarray(tailStart);
+      return parts.length === 0 ? Buffer.alloc(0) : Buffer.concat(parts);
+    },
+    flush() {
+      const rest = pending;
+      pending = Buffer.alloc(0);
+      return rest;
+    },
+  };
+}
+
 /** Only the status and content type of the API, plus no-store, leave the proxy. */
-function answerHeaders(upstream: IncomingMessage): Headers {
+function answerHeaders(upstream: IncomingMessage, token: string): Headers {
   const headers = new Headers();
   headers.set("cache-control", "no-store");
   const raw = upstream.headers["content-type"];
   const value = Array.isArray(raw) ? raw[0] : raw;
   if (typeof value === "string" && value.length > 0) {
-    headers.set("content-type", value);
+    headers.set("content-type", redactText(token, value));
   }
   return headers;
 }
@@ -172,7 +244,7 @@ async function readBoundedAnswer(upstream: IncomingMessage, call: Call): Promise
 }
 
 /** Read a bounded non-stream answer as bytes without parsing it. */
-async function collectAnswer(upstream: IncomingMessage, call: Call): Promise<void> {
+async function collectAnswer(upstream: IncomingMessage, call: Call, token: string): Promise<void> {
   const bytes = await readBoundedAnswer(upstream, call);
   if (bytes === null) {
     fail(call);
@@ -180,19 +252,21 @@ async function collectAnswer(upstream: IncomingMessage, call: Call): Promise<voi
   }
   const status = upstream.statusCode ?? 502;
   // A null body status keeps the status and carries no body.
-  const body = isNullBodyStatus(status) ? null : bytes;
-  finish(call, buildAnswer(status, body, answerHeaders(upstream)) ?? unavailableResponse());
+  const body = isNullBodyStatus(status) ? null : redactBody(token, bytes);
+  finish(call, buildAnswer(status, body, answerHeaders(upstream, token)) ?? unavailableResponse());
 }
 
 function startDoctorStream(
   upstream: IncomingMessage,
   call: Call,
+  token: string,
   first: Buffer | null,
   status: number,
   headers: Headers,
 ): void {
   let total = 0;
   let failed = false;
+  const redactor = createStreamRedactor(token);
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       const stop = (): void => {
@@ -213,11 +287,18 @@ function startDoctorStream(
           stop();
           return;
         }
-        controller.enqueue(new Uint8Array(chunk));
+        const safe = redactor.push(chunk);
+        if (safe.length > 0) {
+          controller.enqueue(new Uint8Array(safe));
+        }
       };
       upstream.on("data", onChunk);
       upstream.on("end", () => {
         if (!failed) {
+          const rest = redactor.flush();
+          if (rest.length > 0) {
+            controller.enqueue(new Uint8Array(rest));
+          }
           controller.close();
         }
       });
@@ -242,8 +323,8 @@ function startDoctorStream(
 }
 
 /** Stream the doctor answer, resolving only once its first byte is available. */
-function streamAnswer(upstream: IncomingMessage, call: Call): void {
-  const headers = answerHeaders(upstream);
+function streamAnswer(upstream: IncomingMessage, call: Call, token: string): void {
+  const headers = answerHeaders(upstream, token);
   const status = upstream.statusCode ?? 502;
   const onFailure = (): void => fail(call);
   upstream.once("error", onFailure);
@@ -258,13 +339,13 @@ function streamAnswer(upstream: IncomingMessage, call: Call): void {
   if (isNullBodyStatus(status)) {
     // A null body status carries no stream: the answer keeps the status.
     stopEarlyListeners();
-    void collectAnswer(upstream, call);
+    void collectAnswer(upstream, call, token);
     return;
   }
 
   upstream.once("data", (first: Buffer) => {
     stopEarlyListeners();
-    startDoctorStream(upstream, call, first, status, headers);
+    startDoctorStream(upstream, call, token, first, status, headers);
   });
 
   upstream.once("end", () => {
@@ -295,9 +376,9 @@ function callSetupApi(
     const call: Call = { req, resolve, timeout: undefined, settled: false };
     req.on("response", (upstream) => {
       if (operation.stream) {
-        streamAnswer(upstream, call);
+        streamAnswer(upstream, call, options.token);
       } else {
-        void collectAnswer(upstream, call);
+        void collectAnswer(upstream, call, options.token);
       }
     });
     req.on("error", () => fail(call));
