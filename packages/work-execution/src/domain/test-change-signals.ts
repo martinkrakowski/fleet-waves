@@ -50,7 +50,7 @@ const SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
 
 const INVALID: TestChangeResult = Object.freeze({ ok: false, reason: 'invalid-input' });
 
-const STATUSES: readonly unknown[] = ['added', 'modified', 'deleted', 'renamed'];
+const STATUSES: ReadonlySet<unknown> = new Set(['added', 'modified', 'deleted', 'renamed']);
 const GUARDED_NAME = /^[A-Za-z_$][A-Za-z0-9_$]{0,127}$/;
 
 interface ChangedLine {
@@ -117,7 +117,7 @@ function readLine(value: unknown): ChangedLine | null {
 
 function readFile(value: unknown): ChangedFile | null {
   const record = asExactRecord(value, ['path', 'status', 'removed', 'added']);
-  if (record === null || !STATUSES.includes(record.status)) {
+  if (record === null || !STATUSES.has(record.status)) {
     return null;
   }
   const path = readPath(record.path);
@@ -154,7 +154,8 @@ const holdsAssertion = holdsAny(['expect(', 'assert']);
 const holdsExactMatcher = holdsAny(['.toBe(', '.toEqual(', '.toStrictEqual(', '.toThrow(']);
 const holdsWeakMatcher = holdsAny(['.toBeTruthy(', '.toBeDefined(', '.toBeFalsy(', 'expect.anything(']);
 const holdsSkipMember = holdsAny(['.skip(', '.skipIf(', '.todo(', '.only(']);
-const holdsLoop = holdsAny(['for (']);
+const LOOP = 'for (';
+const holdsLoop = holdsAny([LOOP]);
 
 // The boundary keeps `exit(` out.
 const SKIPPED_TEST = /\bxit\(/;
@@ -170,7 +171,7 @@ function linesWhere(lines: readonly ChangedLine[], test: LineTest): number[] {
 function largestIn(text: string, pattern: RegExp): number | null {
   let largest: number | null = null;
   for (const match of text.matchAll(pattern)) {
-    const value = Number((match[1] ?? '').replace(/_/g, ''));
+    const value = Number((match[1] ?? '').replaceAll('_', ''));
     largest = largest === null ? value : Math.max(largest, value);
   }
   return largest;
@@ -178,10 +179,38 @@ function largestIn(text: string, pattern: RegExp): number | null {
 
 function largestOf(lines: readonly ChangedLine[], pattern: RegExp): number | null {
   const found = lines.map(({ text }) => largestIn(text, pattern)).filter((value) => value !== null);
-  return found.length === 0 ? null : found.reduce((left, right) => Math.max(left, right));
+  return found.length === 0 ? null : found.reduce((left, right) => Math.max(left, right), 0);
 }
 
-/** The first removed line `test` accepts when it accepts more removed lines than added ones. */
+/** The index of the `close` that ends the pair opened just before `from`, or the end of the text when none does. */
+function closingIndex(text: string, from: number, open: string, close: string): number {
+  let depth = 1;
+  for (let index = from; index < text.length; index += 1) {
+    if (text[index] === open) {
+      depth += 1;
+    } else if (text[index] === close) {
+      depth -= 1;
+    }
+    if (depth === 0) {
+      return index;
+    }
+  }
+  return text.length;
+}
+
+/** The text inside each pair that `opener` opens; the search goes on after each pair, so the text is read once. */
+function enclosedParts(text: string, opener: string, close: string): readonly string[] {
+  const parts: string[] = [];
+  let start = text.indexOf(opener);
+  while (start !== -1) {
+    const from = start + opener.length;
+    const end = closingIndex(text, from, opener.slice(-1), close);
+    parts.push(text.slice(from, end));
+    start = text.indexOf(opener, end);
+  }
+  return parts;
+}
+
 function assertionRemoved(file: ChangedFile): number[] {
   const removed = linesWhere(file.removed, holdsAssertion);
   const added = linesWhere(file.added, holdsAssertion);
@@ -218,9 +247,10 @@ function concurrencyReduced(file: ChangedFile): number[] {
 }
 
 function iterationsReduced(file: ChangedFile): number[] {
-  const loops = (lines: readonly ChangedLine[]): readonly ChangedLine[] => lines.filter(({ text }) => holdsLoop(text));
-  const before = largestOf(loops(file.removed), LOOP_BOUND);
-  const after = largestOf(loops(file.added), LOOP_BOUND);
+  const headers = (lines: readonly ChangedLine[]): readonly ChangedLine[] =>
+    lines.flatMap(({ line, text }) => enclosedParts(text, LOOP, ')').map((part) => ({ line, text: part })));
+  const before = largestOf(headers(file.removed), LOOP_BOUND);
+  const after = largestOf(headers(file.added), LOOP_BOUND);
   return before !== null && after !== null && before > after ? linesWhere(file.added, holdsLoop).slice(0, 1) : [];
 }
 
@@ -230,33 +260,9 @@ const STRING_KEY = /\['([\w$]+)'\]|\["([\w$]+)"\]/g;
 // An assigned member chain, and the parenthesis when it is called. A comparison is not an assignment.
 const ASSIGNED_CHAIN = /(?<![=!<>])=\s*([\w$#.?!]+)(\s*\()?/g;
 
-/** The index of the brace that closes the one before `from`, or the end of the text when the line ends first. */
-function closingBrace(text: string, from: number): number {
-  let depth = 1;
-  for (let index = from; index < text.length; index += 1) {
-    if (text[index] === '{') {
-      depth += 1;
-    } else if (text[index] === '}') {
-      depth -= 1;
-    }
-    if (depth === 0) {
-      return index;
-    }
-  }
-  return text.length;
-}
-
 function isDestructured(text: string, guarded: ReadonlySet<string>): boolean {
-  let start = text.indexOf(DESTRUCTURING);
-  while (start !== -1) {
-    const from = start + DESTRUCTURING.length;
-    const end = closingBrace(text, from);
-    if ((text.slice(from, end).match(IDENTIFIER) ?? []).some((name) => guarded.has(name))) {
-      return true;
-    }
-    start = text.indexOf(DESTRUCTURING, end);
-  }
-  return false;
+  return enclosedParts(text, DESTRUCTURING, '}').some((part) =>
+    (part.match(IDENTIFIER) ?? []).some((name) => guarded.has(name)));
 }
 
 function isReachedByKey(text: string, guarded: ReadonlySet<string>): boolean {

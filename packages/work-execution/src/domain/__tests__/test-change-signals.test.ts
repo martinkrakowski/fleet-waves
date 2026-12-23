@@ -116,6 +116,8 @@ describe('detectTestChangeSignals', () => {
       ['counts occurrences, not lines', ['f(Promise.all(a), Promise.all(b));'], ['f(Promise.all(a), b);'], ['1:concurrency-reduced']],
       ['moved', ['await Promise.all(calls);'], ['  await Promise.all(calls);'], []],
       ['fewer iterations', ['for (let i = 0; i < 1_000; i += 1) {'], ['const n = 1;', 'for (let i = 0; i < 10; i += 1) {'], ['102:iterations-reduced']],
+      ['bound of the header only', ['for (let i = 0; i < 100; i += 1) {'], ['for (let i = f(0); i < 10; i += 1) if (ready < 1000) run();'], ['101:iterations-reduced']],
+      ['two loops on one line', ['for (let i = 0; i < 100; i += 1) {'], ['for (const a of b) for (let i = 0; i < 100; i += 1) {'], []],
       ['more iterations', ['for (let i = 0; i < 99; i += 1) {'], ['for (let i = 0; i < 100; i += 1) {'], []],
       ['same iterations', ['for (let i = 0; i < 100; i += 1) {'], ['for (let j = 0; j < 100; j += 1) {'], []],
       ['loop only removed', ['for (let i = 0; i < 100; i += 1) {'], ['if (i < 10) {'], []],
