@@ -1,4 +1,6 @@
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import * as fs from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
@@ -23,7 +25,13 @@ vi.mock('node:fs', async (importOriginal) => {
     openSync: vi.fn(real.openSync),
     mkdirSync: vi.fn(real.mkdirSync),
     createWriteStream: vi.fn(real.createWriteStream),
+    accessSync: vi.fn(real.accessSync),
+    statSync: vi.fn(real.statSync),
   };
+});
+vi.mock('node:child_process', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:child_process')>();
+  return { ...real, spawn: vi.fn(real.spawn) };
 });
 vi.mock('node:fs/promises', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs/promises')>();
@@ -47,6 +55,7 @@ const INVALID = { ok: false, reason: 'invalid-input' };
 const FAILED = { ok: false, reason: 'keychain-error' };
 const NOT_FOUND = { ok: false, reason: 'not-found' };
 const UNAVAILABLE = { ok: false, reason: 'keychain-unavailable' };
+const NOT_REMOVED = { ok: false, reason: 'not-removed' };
 
 function answer(code: number, stdout: string | Buffer = '', stderr = ''): HelperResult {
   return { code, stdout: Buffer.from(stdout), stderr: Buffer.from(stderr) };
@@ -117,7 +126,7 @@ describe('credential keychain', () => {
       const checked: string[] = [];
       const started: string[] = [];
       const answers = [answer(0), answer(0, secret), answer(0, secret), answer(0), answer(44)];
-      if (platform === 'linux') answers[4] = answer(1);
+      if (platform === 'linux') answers[4] = answer(0);
       const keychain = createCredentialKeychain({
         platform,
         isExecutable: (file) => checked.push(file) > 0,
@@ -209,7 +218,8 @@ describe('credential keychain', () => {
       await new Promise((resolve) => setImmediate(resolve));
       if (args[0] === 'store') entry = stdin;
       if (args[0] === 'clear') entry = undefined;
-      if (args[0] !== 'lookup') return answer(0);
+      if (args[0] === 'search') return answer(0, entry ?? '');
+    if (args[0] !== 'lookup') return answer(0);
       return entry === undefined ? answer(1) : answer(0, entry);
     };
     const open = () => createCredentialKeychain({ platform: 'linux', run, isExecutable: () => true });
@@ -269,16 +279,17 @@ describe('credential keychain', () => {
       const removing = scripted('linux', [noisy]);
       expect(await removing.keychain.remove(ACCOUNT)).toEqual(FAILED);
       expect(removing.calls).toHaveLength(1);
-      const readingBack = scripted('linux', [answer(0), noisy]);
-      expect(await readingBack.keychain.remove(ACCOUNT)).toEqual(FAILED);
+      const verifying = scripted('linux', [answer(0), noisy]);
+      expect(await verifying.keychain.remove(ACCOUNT)).toEqual(NOT_REMOVED);
     }
   });
 
   it('remove fails when the entry can still be read', async () => {
     for (const { platform } of PLATFORMS) {
-      for (const readBack of [answer(0, newSecret()), answer(0, 'short'), answer(2), null]) {
+      const listed = [answer(0, newSecret()), answer(0, 'short'), answer(0, '', 'locked'), answer(1), answer(2), null];
+      for (const readBack of listed) {
         const { keychain, calls } = scripted(platform, [answer(0), readBack]);
-        expect(await keychain.remove(ACCOUNT)).toEqual(FAILED);
+        expect(await keychain.remove(ACCOUNT)).toEqual(NOT_REMOVED);
         expect(calls).toHaveLength(2);
       }
     }
@@ -289,7 +300,7 @@ describe('credential keychain', () => {
       const reading = scripted(platform, [noEntry()]);
       expect(await reading.keychain.read(ACCOUNT)).toEqual(NOT_FOUND);
       for (const removal of [noEntry(), answer(0)]) {
-        const removing = scripted(platform, [removal, noEntry()]);
+        const removing = scripted(platform, [removal, platform === 'linux' ? answer(0) : noEntry()]);
         expect(await removing.keychain.remove(ACCOUNT)).toEqual({ ok: true });
         expect(removing.calls).toHaveLength(2);
       }
@@ -386,6 +397,53 @@ describe('credential keychain', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('remove does not claim success while a locked entry is still listed', async () => {
+    // Stands in for secret-tool with a locked entry: clear and lookup are silent, search lists it.
+    const file = script(`
+      if (process.argv[2] !== 'search') process.exit(1);
+      process.stdout.write('[/item/1]\\n');
+      process.stderr.write('attribute.service = fleet-v2\\n');
+    `);
+    const real = createHelperRun({ source: {} });
+    const keychain = createCredentialKeychain({
+      platform: 'linux',
+      isExecutable: () => true,
+      run: (_file, args, stdin) => real(file, args, stdin),
+    });
+    expect(await keychain.remove(ACCOUNT)).toEqual(NOT_REMOVED);
+  });
+
+  it('the default run answers null for a child that has no streams', async () => {
+    vi.mocked(spawn).mockImplementationOnce(() => {
+      const child = new EventEmitter();
+      process.nextTick(() => child.emit('error', new Error('spawn EMFILE')));
+      return child as unknown as ReturnType<typeof spawn>;
+    });
+    await expect(createHelperRun({ source: {} })('/unused', [], '')).resolves.toBeNull();
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
+  it('the default check needs an executable regular file at the helper path', async () => {
+    const run = vi.fn<HelperRun>(async () => answer(0, 'a'.repeat(32)));
+    const keychain = createCredentialKeychain({ platform: 'linux', run });
+    const stats = (isFile: boolean) => (() => ({ isFile: () => isFile })) as unknown as typeof fs.statSync;
+
+    vi.mocked(fs.accessSync).mockImplementationOnce(() => {
+      throw new Error('EACCES');
+    });
+    expect(await keychain.read(ACCOUNT)).toEqual(UNAVAILABLE);
+    expect(fs.accessSync).toHaveBeenLastCalledWith('/usr/bin/secret-tool', fs.constants.X_OK);
+
+    vi.mocked(fs.accessSync).mockImplementationOnce(() => undefined);
+    vi.mocked(fs.statSync).mockImplementationOnce(stats(false));
+    expect(await keychain.read(ACCOUNT)).toEqual(UNAVAILABLE);
+    expect(run).not.toHaveBeenCalled();
+
+    vi.mocked(fs.accessSync).mockImplementationOnce(() => undefined);
+    vi.mocked(fs.statSync).mockImplementationOnce(stats(true));
+    expect(await keychain.read(ACCOUNT)).toEqual({ ok: true, secret: 'a'.repeat(32) });
   });
 
   it('refuses an unsafe account or secret before starting a process', async () => {

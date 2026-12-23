@@ -27,7 +27,8 @@ export type HelperRun = (file: string, args: readonly string[], stdin: string) =
 
 export type KeychainRefusal = {
   readonly ok: false;
-  readonly reason: 'invalid-input' | 'keychain-unavailable' | 'keychain-error' | 'not-found';
+  /** `not-removed`: the entry may still be stored. */
+  readonly reason: 'invalid-input' | 'keychain-unavailable' | 'keychain-error' | 'not-found' | 'not-removed';
 };
 
 export interface CredentialKeychain {
@@ -47,6 +48,9 @@ interface Helper {
   read(account: string): HelperCommand;
   remove(account: string): HelperCommand;
   isNoEntry(result: NonNullable<HelperResult>): boolean;
+  /** The call made after a removal, and the only answer that shows no entry is left. */
+  verify(account: string): HelperCommand;
+  isGone(result: NonNullable<HelperResult>): boolean;
 }
 
 const MAC_HELPER: Helper = {
@@ -59,6 +63,8 @@ const MAC_HELPER: Helper = {
   read: (account) => ({ args: ['find-generic-password', '-s', SERVICE, '-a', account, '-w'], stdin: '' }),
   remove: (account) => ({ args: ['delete-generic-password', '-s', SERVICE, '-a', account], stdin: '' }),
   isNoEntry: (result) => result.code === 44,
+  verify: (account) => MAC_HELPER.read(account),
+  isGone: (result) => result.code === 44,
 };
 
 const LINUX_HELPER: Helper = {
@@ -71,6 +77,9 @@ const LINUX_HELPER: Helper = {
   remove: (account) => ({ args: ['clear', 'service', SERVICE, 'account', account], stdin: '' }),
   // The same code is used when the keychain cannot be reached, which also prints.
   isNoEntry: (result) => result.code === 1 && result.stdout.length === 0 && result.stderr.length === 0,
+  // A lookup is silent for a locked entry too; a search without unlocking still lists it.
+  verify: (account) => ({ args: ['search', '--all', 'service', SERVICE, 'account', account], stdin: '' }),
+  isGone: (result) => result.code === 0 && result.stdout.length === 0 && result.stderr.length === 0,
 };
 
 function helperFor(platform: string): Helper | undefined {
@@ -111,6 +120,13 @@ export function createHelperRun(options: HelperRunOptions = {}): HelperRun {
         child.stderr.destroy();
         finish(null);
       };
+      // Listened for first: a helper that could not be started reports it here.
+      child.on('error', () => resolve(null));
+      // With no descriptors left the child has no streams at all.
+      if (!child.stdin || !child.stdout || !child.stderr) {
+        resolve(null);
+        return;
+      }
       const timer = setTimeout(stop, timeoutMs);
       const collect = (into: Buffer[]) => (chunk: Buffer): void => {
         total += chunk.length;
@@ -237,9 +253,9 @@ export function createCredentialKeychain(deps: CredentialKeychainDeps = {}): Cre
     const removed = await call(found.file, found.remove(account));
     if ('ok' in removed) return removed;
     if (removed.code !== 0 && !found.isNoEntry(removed)) return refused('keychain-error');
-    const left = await lookup(found, account);
-    if (left.ok) return refused('keychain-error');
-    return left.reason === 'not-found' ? { ok: true } : left;
+    const left = await call(found.file, found.verify(account));
+    if ('ok' in left || !found.isGone(left)) return refused('not-removed');
+    return { ok: true };
   }
 
   return {
