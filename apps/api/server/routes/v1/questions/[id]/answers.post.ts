@@ -14,12 +14,15 @@ export default defineEventHandler(async (event) => {
   const operationId = newOperationId();
   try {
     const body = await readObjectBody(event);
-    // Any 'signed-decision' or 'web' answeredVia, and any sessionId in a body,
-    // are never accepted: attribution is derived exclusively from the presented
+    // Any 'signed-decision' or 'web' answeredVia, any sessionId in a body,
+    // and any actor: attribution is derived exclusively from the presented
     // token. A session-minted token records the web surface and its session;
-    // everything else, the shared bearer included, is the CLI surface.
+    // everything else, the shared bearer included, is the CLI surface. No
+    // route sets an agent identity yet, so a body actor never reaches the
+    // use case.
     delete body.answeredVia;
     delete body.sessionId;
+    delete body.actor;
     const token = presentedToken(event);
     const tokenSessionId = token.sessionId;
     const attribution =
