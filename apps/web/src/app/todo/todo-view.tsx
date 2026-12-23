@@ -4,7 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Badge, Banner, EmptyState, PageHeader, RouteChip } from "@fleet/ui";
-import { canResolveOwnerItem } from "../../lib/api/board-actions";
+import { canResolveOwnerItem, resolveOwnerItemViaProxy } from "../../lib/api/board-actions";
 import { TODO_SIGNAL_KINDS, useChangeSignals } from "../lanes/use-change-signals";
 import { ResolveOwnerItemButton } from "../lanes/components/resolve-owner-item-button";
 import type { TodoData } from "./live";
@@ -26,27 +26,35 @@ import {
 import type { OwnerTodoList } from "./todo-wire";
 import classes from "./todo.module.css";
 
+interface ResolvedNotice {
+  readonly subject: string;
+  readonly outcome: "resolved" | "unchanged";
+}
+
 /**
  * The success notice is kept here, above the list: the refresh after a
- * recorded write removes the row, and may replace the whole list by the empty
- * state. The next recorded write replaces the notice.
+ * successful write removes the row, and may replace the whole list by the
+ * empty state. The next successful write replaces the notice.
  */
 export function TodoView({ data }: { data: TodoData }) {
-  const [resolvedSubject, setResolvedSubject] = useState<string | null>(null);
+  const [notice, setNotice] = useState<ResolvedNotice | null>(null);
   return (
     <div className={classes.page}>
-      {resolvedSubject !== null ? (
+      {notice !== null ? (
         <Banner tone="ok" className={classes.notice}>
-          Recorded as resolved: {resolvedSubject}
+          {notice.outcome === "resolved"
+            ? "Recorded as resolved: "
+            : "Already resolved, nothing was changed: "}
+          {notice.subject}
         </Banner>
       ) : null}
-      <TodoContent data={data} onResolved={setResolvedSubject} />
+      <TodoContent data={data} onResolved={setNotice} />
     </div>
   );
 }
 
 interface ResolvedProps {
-  readonly onResolved: (subject: string) => void;
+  readonly onResolved: (notice: ResolvedNotice) => void;
 }
 
 function TodoContent({
@@ -242,10 +250,17 @@ function TodoListed({
                       <div className={classes.rowActions}>
                         <ResolveOwnerItemButton
                           item={entry}
-                          onCompleted={() => {
-                            onResolved(entry.subject ?? "owner item");
-                            router.refresh();
+                          onResolve={async (id, action) => {
+                            const result = await resolveOwnerItemViaProxy(id, action);
+                            if (result.ok) {
+                              onResolved({
+                                subject: entry.subject ?? "owner item",
+                                outcome: result.outcome,
+                              });
+                            }
+                            return result;
                           }}
+                          onCompleted={() => router.refresh()}
                         />
                       </div>
                     ) : null}

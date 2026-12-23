@@ -118,13 +118,11 @@ describe("To-do source wiring", () => {
       'import { ResolveOwnerItemButton } from "../lanes/components/resolve-owner-item-button"',
     );
     expect(view).toContain(
-      'import { canResolveOwnerItem } from "../../lib/api/board-actions"',
+      'import { canResolveOwnerItem, resolveOwnerItemViaProxy } from "../../lib/api/board-actions"',
     );
     expect(view).toContain("canResolveOwnerItem(entry) ?");
     expect(view).toContain("item={entry}");
-    expect(view).toMatch(
-      /onCompleted=\{\(\) => \{\s+onResolved\([^;]+;\s+router\.refresh\(\);\s+\}\}/,
-    );
+    expect(view).toContain("onCompleted={() => router.refresh()}");
     expect(view).toContain('import { useRouter } from "next/navigation"');
     expect(view).toContain("const router = useRouter()");
   });
@@ -136,16 +134,24 @@ describe("To-do source wiring", () => {
     expect(end).toBeGreaterThan(start);
     const outer = view.slice(start, end);
     const inner = view.slice(end);
-    expect(outer).toContain("useState<string | null>(null)");
-    expect(outer).toMatch(/<Banner tone="ok"[^>]*>\s+Recorded as resolved: \{resolvedSubject\}/);
-    expect(outer).toContain(
-      "<TodoContent data={data} onResolved={setResolvedSubject} />",
-    );
+    expect(outer).toContain("useState<ResolvedNotice | null>(null)");
+    expect(outer).toContain('<Banner tone="ok"');
+    expect(outer).toContain("<TodoContent data={data} onResolved={setNotice} />");
     // The outer view has one return, so every data state keeps the notice.
     expect(outer.match(/\breturn\b/g)).toHaveLength(1);
     expect(inner).not.toContain("<Banner");
     expect(inner).toContain(
       "<TodoListed list={data.list} onResolved={onResolved} />",
+    );
+  });
+
+  it("sets the notice only on a successful write and tells recorded from unchanged", () => {
+    expect(view).toMatch(
+      /const result = await resolveOwnerItemViaProxy\(id, action\);\s+if \(result\.ok\) \{\s+onResolved\(\{[^}]*outcome: result\.outcome,\s+\}\);\s+\}\s+return result;/,
+    );
+    expect(view.match(/onResolved\(/g)).toHaveLength(1);
+    expect(view).toMatch(
+      /notice\.outcome === "resolved"\s+\? "Recorded as resolved: "\s+: "Already resolved, nothing was changed: "/,
     );
   });
 
