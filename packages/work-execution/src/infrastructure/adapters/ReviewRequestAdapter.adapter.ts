@@ -60,6 +60,12 @@ import type {
 import type { AttemptRepositoryPort } from '../../application/ports/out/AttemptRepositoryPort.out-port.js';
 import { parseChainName } from '../../domain/chain-records.js';
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../domain/lane-run-journal.js';
+import {
+  MAX_RESERVED_LINE_LENGTH,
+  MAX_RESERVED_OWNED_PATHS,
+  MAX_RESERVED_PARTS,
+  type ReviewReservedScope,
+} from '../../domain/review-reserved-scope.js';
 import { screenTransportText } from '../../domain/review-transport-screen.js';
 import { computeBriefPackageDigest } from '../../domain/value-objects/BriefPackage.vo.js';
 import { sha256HexDigest } from './AttemptArtifactAdapter.adapter.js';
@@ -385,6 +391,52 @@ const FOLLOW_UP_REASON = 'new finding outside the re-review scope; recorded as a
 
 const MAX_RE_REVIEW_FINDINGS = 50;
 const MAX_RE_REVIEW_SUMMARY_LENGTH = 2000;
+
+/** A copy of a list of at most `max` one-line entries within the extract's own limits; null for anything else. */
+function readReservedLines(source: unknown, key: string, max: number): string[] | null {
+  const read = ownProperty(source, key);
+  if (read === undefined || read === 'unreadable' || !Array.isArray(read.value) || read.value.length > max) {
+    return null;
+  }
+  const lines: unknown[] = Array.from(read.value);
+  return lines.every(
+    (line): line is string => typeof line === 'string' && line.length <= MAX_RESERVED_LINE_LENGTH && !/\p{Cc}/u.test(line),
+  )
+    ? lines
+    : null;
+}
+
+/**
+ * The reserved scope of a request, copied. A malformed one is dropped, not
+ * refused: the review then runs without it, which only makes it stricter. The
+ * input boundary line is copied only when it is an own data property holding a
+ * string of at most `MAX_RESERVED_LINE_LENGTH` characters without control
+ * characters (its length is checked once, before any scan); anything else
+ * drops the field and keeps the rest of the scope. Any other own key is
+ * ignored, never copied.
+ */
+function readReservedScope(value: unknown): ReviewReservedScope | undefined {
+  try {
+    if (!isPlainObject(value)) {
+      return undefined;
+    }
+    // One more than the limit: the last line may count the entries left out.
+    const reservedParts = readReservedLines(value, 'reservedParts', MAX_RESERVED_PARTS + 1);
+    const ownedPaths = readReservedLines(value, 'ownedPaths', MAX_RESERVED_OWNED_PATHS + 1);
+    if (reservedParts === null || ownedPaths === null) {
+      return undefined;
+    }
+    const boundaryRead = ownProperty(value, 'inputBoundary');
+    const boundary = boundaryRead === undefined || boundaryRead === 'unreadable' ? undefined : boundaryRead.value;
+    const validBoundary =
+      typeof boundary === 'string' && boundary.length <= MAX_RESERVED_LINE_LENGTH && !/\p{Cc}/u.test(boundary)
+        ? boundary
+        : undefined;
+    return { reservedParts, ownedPaths, ...(validBoundary !== undefined ? { inputBoundary: validBoundary } : {}) };
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * The validated re-review context of a request, copied through own data
@@ -1644,10 +1696,11 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (subject.kind === 'chain') {
       return this.requestChainReview(request, subject.chain);
     }
-    const optional = snapshotOptionalFields(request, ['briefText', 'briefManifestRaw', 'briefPackageDigest', 'reReview', 'nowIso']);
+    const optional = snapshotOptionalFields(request, ['briefText', 'briefManifestRaw', 'briefPackageDigest', 'reReview', 'reservedScope', 'nowIso']);
     const briefText = optional?.briefText;
     const nowIso = optional?.nowIso;
     const reReview = readReReview(optional?.reReview);
+    const reservedScope = readReservedScope(optional?.reservedScope);
     // BL04 (fix round 3): the required request fields are snapshotted once
     // through own data properties before anything re-reads the request; the
     // snapshot is validated in place of the request, so a Proxy that changes
@@ -1706,6 +1759,8 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
         ...(kind === 'brief-check' && briefText !== undefined ? { briefText: briefText as string } : {}),
         // The re-review scope reaches only a code-review's reviewer.
         ...(kind === 'code-review' && reReview !== undefined ? { reReview } : {}),
+        // A brief-check reads the whole brief, so the extract is for the other two kinds.
+        ...(kind !== 'brief-check' && reservedScope !== undefined ? { reservedScope } : {}),
         ...(nowIso !== undefined ? { nowIso } : {}),
       },
       { requestId: requestSnapshot.requestId as string, candidateHeadSha },

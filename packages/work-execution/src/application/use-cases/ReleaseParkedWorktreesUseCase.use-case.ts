@@ -28,8 +28,9 @@
  * untracked files too, and before anything is touched the worktree's full state
  * is archived and proven, together with the proof that HEAD plus that patch
  * gives exactly this state (what a resume rebuilds); a refusal or no answer
- * keeps the worktree. A `worktree-release-intent` is journalled, then exactly
- * the patch's edits are taken out of the worktree, so a file written in the
+ * keeps the worktree. A `worktree-release-intent` is journalled, the parked
+ * state and a requested stop are read once more (either ends the release with
+ * nothing touched), then exactly the patch's edits are taken out of the worktree, so a file written in the
  * meantime survives and keeps it. When a later step refuses, the edits are put
  * back; when the sweep dies in between, the next one puts them back, or records
  * the removal it finds done, and until then no resume runs on the worktree.
@@ -101,9 +102,7 @@ export interface ReleaseParkedWorktreesDependencies {
   readonly runJournal: Pick<LaneRunJournalPort, 'listForRun'>;
   readonly attemptRepo: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>;
   readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'>;
-  /** `listJournalEntriesForAttempt` is needed only with a lane archive. */
-  readonly executionJournal: Pick<ExecutionJournalPort, 'listActiveReservations' | 'appendJournalEntry'> &
-    Partial<Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>>;
+  readonly executionJournal: Pick<ExecutionJournalPort, 'listActiveReservations' | 'appendJournalEntry' | 'listJournalEntriesForAttempt'>;
   readonly profileRead?: ProjectProfileReadPort;
   readonly workspace?: ParkReleaseWorkspace;
   readonly remote?: ParkedWorktreeRemotePort;
@@ -217,7 +216,7 @@ export class ReleaseParkedWorktreesUseCase {
 
   /**
    * Ask the sweep to stop: no further run is started, and a run not yet past its last non-destructive step
-   * (before the patch is saved and the worktree reset) ends `stopped` with the tree untouched. A run already
+   * (before the worktree's edits are taken out) ends `stopped` with the tree untouched. A run already
    * past that point finishes its removal and journal entry, so a stop never leaves a half-released run. Final
    * for this instance: the flag is never cleared.
    */
@@ -517,11 +516,12 @@ export class ReleaseParkedWorktreesUseCase {
       return refuse('not-configured');
     }
     const archiving = this.deps.laneArchive !== null;
-    if (archiving && (this.deps.savedEdits === undefined || this.deps.executionJournal.listJournalEntriesForAttempt === undefined)) {
+    if (archiving && this.deps.savedEdits === undefined) {
       return refuse('not-configured');
     }
     const first = await this.inspect(context);
-    if (archiving && !dryRun) {
+    // With the archive switched off again too: a release begun while it was on may have left the worktree without its edits.
+    if (!dryRun) {
       const earlier = await this.settleEarlierRelease(context, first);
       if (earlier !== null) {
         return earlier;
@@ -614,6 +614,12 @@ export class ReleaseParkedWorktreesUseCase {
     if (!(await this.journalFact(context, fact, WORKTREE_RELEASE_INTENT_VERSION))) {
       return refuse('release-unrecorded');
     }
+    // Saving and archiving take minutes, so the run and the stop are read again. After the intent, not before it: a
+    // resume that reads the journal from here on is refused, and one that has already left the park shows in these reads.
+    const late = !(await this.stillParked(context)) ? 'state-changed' : this.stopRequested ? 'stopped' : null;
+    if (late !== null) {
+      return refuse((await this.journalFact(context, fact, WORKTREE_RELEASE_UNDONE_VERSION)) ? late : 'release-unfinished');
+    }
     const uncleared = await this.clearEdits(context, fact.patchPath, true);
     if (uncleared?.kind === 'refused' && uncleared.reason === 'state-changed') {
       // The worktree moved past the saved patch, so git took nothing out of it: there is nothing to put back.
@@ -701,11 +707,12 @@ export class ReleaseParkedWorktreesUseCase {
 
   /**
    * Settle a release an earlier sweep began and did not end: a worktree that is gone gets its missing fact, one that
-   * stands gets its edits back. Null when there is none.
+   * stands gets its edits back. Without `savedEdits` (no lane archive now) edits that are out stay out, and the release
+   * stays unfinished. Null when there is none.
    */
   private async settleEarlierRelease(context: RunContext, now: Inspection): Promise<Verdict | null> {
     const { executionJournal } = this.deps;
-    const listed = await this.call(async () => executionJournal.listJournalEntriesForAttempt?.(context.attempt.id));
+    const listed = await this.call(async () => executionJournal.listJournalEntriesForAttempt(context.attempt.id));
     const items = listed.ok ? snapshotWorktreeJournal(listed.value, this.deps.isProxy) : null;
     if (items === null) {
       return refuse('store-unreadable');

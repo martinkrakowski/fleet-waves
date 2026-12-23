@@ -452,7 +452,7 @@ function canonicalTimestampIso(now: (() => string) | undefined): string | null {
  * stripped, and the result must satisfy the shared pull-request repository
  * rules. Anything else is null (unknown stays unknown).
  */
-function normalizeWorkOrderRepository(raw: unknown): string | null {
+export function normalizeWorkOrderRepository(raw: unknown): string | null {
   if (typeof raw !== "string") {
     return null;
   }
@@ -488,6 +488,82 @@ function workOrderLane(workOrder: WorkOrderRecord): {
     planId: null,
     laneId: workOrder.laneId,
   };
+}
+
+/**
+ * Record the pull request's one lane (WB5b). A work order with a plan
+ * resolves any lane alias to the plan's current lane id; a work order
+ * without a plan links its own project lane with a null plan id. When the
+ * PR is already linked to a different lane, the conflict is persisted for
+ * the board and the caller goes on with its own record.
+ */
+export async function recordPullRequestLink(
+  lanePlanRepo: LanePlanRepositoryPort,
+  workOrder: WorkOrderRecord,
+  repository: string,
+  number: number,
+  linkedAtIso: string,
+): Promise<void> {
+  const lane = workOrderLane(workOrder);
+  const resolveLaneId = await laneAliasResolver(
+    lanePlanRepo,
+    lane.projectId,
+    lane.planId,
+  );
+  const laneId = resolveLaneId(lane.laneId);
+  const created = PullRequestLink.create({
+    version: 1,
+    repository,
+    number,
+    projectId: lane.projectId,
+    planId: lane.planId,
+    laneId,
+    source: "fleet-forge-action",
+    linkedAtIso,
+  });
+  if (!created.success) {
+    // The lane identity could not form a valid link; the caller's own record
+    // is still written, so this never blocks it.
+    return;
+  }
+  const saved = await lanePlanRepo.savePullRequestLink(
+    created.value.toRecord(),
+  );
+  if (!(saved.outcome === "refused" && saved.code === "pr-already-linked")) {
+    return;
+  }
+  const existing = await lanePlanRepo.findPullRequestLink(repository, number);
+  if (existing === null) {
+    // The refusal could not be corroborated by a stored link; nothing is
+    // invented and no conflict is recorded.
+    return;
+  }
+  const sameLane =
+    existing.projectId === lane.projectId &&
+    existing.planId === lane.planId &&
+    resolveLaneId(existing.laneId) === laneId;
+  if (sameLane) {
+    // The stored link names the same plan lane only under an alias the
+    // plan confirms; a different lane of the same plan is a conflict.
+    return;
+  }
+  const conflictRecord: PullRequestLinkConflictRecord = {
+    schemaVersion: 1,
+    repository,
+    number,
+    linkedLane: {
+      projectId: existing.projectId,
+      planId: existing.planId,
+      laneId: existing.laneId,
+    },
+    refusedLane: {
+      projectId: lane.projectId,
+      planId: lane.planId,
+      laneId,
+    },
+    recordedAtIso: linkedAtIso,
+  };
+  await lanePlanRepo.savePullRequestLinkConflict?.(conflictRecord);
 }
 
 export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedForgeActionPort {
@@ -826,6 +902,10 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
         actionKind: request.kind,
         expectedHeadSha: request.expectedHeadSha,
         attemptId: request.attemptId,
+        ...(request.kind === "post-status" &&
+        request.carriedFromHeadSha !== undefined
+          ? { carriedFromHeadSha: request.carriedFromHeadSha }
+          : {}),
       });
     if (authorization.outcome !== "consumed") {
       await this.appendJournal(
@@ -885,6 +965,10 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
         // The status body is forwarded only for post-status.
         ...(request.kind === "post-status" && request.status !== undefined
           ? { status: request.status }
+          : {}),
+        ...(request.kind === "post-status" &&
+        request.carriedFromHeadSha !== undefined
+          ? { carriedFromHeadSha: request.carriedFromHeadSha }
           : {}),
         // The structurally pre-resolved PR number (WB5b) is forwarded when known.
         ...(preResolvedPrNumber !== undefined
@@ -946,8 +1030,8 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
         resolvedPrNumber !== undefined
       ) {
         try {
-          await this.recordPullRequestLink(
-            deps,
+          await recordPullRequestLink(
+            deps.lanePlanRepo,
             workOrder,
             normalizedRepository,
             resolvedPrNumber,
@@ -1529,86 +1613,6 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
       return { reason: "legacy-pr-lookup-head-mismatch" };
     }
     return { number: only.number };
-  }
-
-  /**
-   * Record the pull request's one lane (WB5b). A work order with a plan
-   * resolves any lane alias to the plan's current lane id; a work order
-   * without a plan links its own project lane with a null plan id. When the
-   * PR is already linked to a different lane, the conflict is persisted for
-   * the board and the caller still writes the merge record.
-   */
-  private async recordPullRequestLink(
-    deps: ExecuteAuthorizedForgeActionDependencies,
-    workOrder: WorkOrderRecord,
-    repository: string,
-    number: number,
-    linkedAtIso: string,
-  ): Promise<void> {
-    const lanePlanRepo = deps.lanePlanRepo;
-    if (lanePlanRepo === undefined) {
-      return;
-    }
-    const lane = workOrderLane(workOrder);
-    const resolveLaneId = await laneAliasResolver(
-      lanePlanRepo,
-      lane.projectId,
-      lane.planId,
-    );
-    const laneId = resolveLaneId(lane.laneId);
-    const created = PullRequestLink.create({
-      version: 1,
-      repository,
-      number,
-      projectId: lane.projectId,
-      planId: lane.planId,
-      laneId,
-      source: "fleet-forge-action",
-      linkedAtIso,
-    });
-    if (!created.success) {
-      // The lane identity could not form a valid link; the merge fact is
-      // still recorded downstream, so this never blocks the merge itself.
-      return;
-    }
-    const saved = await lanePlanRepo.savePullRequestLink(
-      created.value.toRecord(),
-    );
-    if (!(saved.outcome === "refused" && saved.code === "pr-already-linked")) {
-      return;
-    }
-    const existing = await lanePlanRepo.findPullRequestLink(repository, number);
-    if (existing === null) {
-      // The refusal could not be corroborated by a stored link; nothing is
-      // invented and no conflict is recorded.
-      return;
-    }
-    const sameLane =
-      existing.projectId === lane.projectId &&
-      existing.planId === lane.planId &&
-      resolveLaneId(existing.laneId) === laneId;
-    if (sameLane) {
-      // The stored link names the same plan lane only under an alias the
-      // plan confirms; a different lane of the same plan is a conflict.
-      return;
-    }
-    const conflictRecord: PullRequestLinkConflictRecord = {
-      schemaVersion: 1,
-      repository,
-      number,
-      linkedLane: {
-        projectId: existing.projectId,
-        planId: existing.planId,
-        laneId: existing.laneId,
-      },
-      refusedLane: {
-        projectId: lane.projectId,
-        planId: lane.planId,
-        laneId,
-      },
-      recordedAtIso: linkedAtIso,
-    };
-    await lanePlanRepo.savePullRequestLinkConflict?.(conflictRecord);
   }
 
   /**

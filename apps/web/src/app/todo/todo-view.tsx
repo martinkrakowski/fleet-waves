@@ -2,8 +2,11 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Badge, EmptyState, PageHeader, RouteChip } from "@fleet/ui";
+import { useRouter } from "next/navigation";
+import { Badge, Banner, EmptyState, PageHeader, RouteChip } from "@fleet/ui";
+import { canResolveOwnerItem, resolveOwnerItemViaProxy } from "../../lib/api/board-actions";
 import { TODO_SIGNAL_KINDS, useChangeSignals } from "../lanes/use-change-signals";
+import { ResolveOwnerItemButton } from "../lanes/components/resolve-owner-item-button";
 import type { TodoData } from "./live";
 import {
   DEFAULT_TODO_FILTER,
@@ -13,17 +16,45 @@ import {
   readTodoFilter,
   todoAgeText,
   todoClosedByText,
+  todoResolvedText,
   todoRowHref,
   todoProjectOptions,
   todoRowLabel,
   readTodoListHeader,
   todoViewModel,
   type TodoFilter,
+  type TodoResolvedNotice,
 } from "./todo-model";
 import type { OwnerTodoList } from "./todo-wire";
 import classes from "./todo.module.css";
 
+/**
+ * The success notice is kept here, above the list: the refresh after a
+ * successful write removes the row, and may replace the whole list by the
+ * empty state. The next successful write replaces the notice.
+ */
 export function TodoView({ data }: { data: TodoData }) {
+  const [notice, setNotice] = useState<TodoResolvedNotice | null>(null);
+  return (
+    <div className={classes.page}>
+      {notice !== null ? (
+        <Banner tone="ok" className={classes.notice}>
+          {todoResolvedText(notice)}
+        </Banner>
+      ) : null}
+      <TodoContent data={data} onResolved={setNotice} />
+    </div>
+  );
+}
+
+interface ResolvedProps {
+  readonly onResolved: (notice: TodoResolvedNotice) => void;
+}
+
+function TodoContent({
+  data,
+  onResolved,
+}: Readonly<{ data: TodoData }> & ResolvedProps) {
   if (data.view === "empty") {
     return (
       <div className={classes.page}>
@@ -50,23 +81,25 @@ export function TodoView({ data }: { data: TodoData }) {
     return (
       <div className={classes.page}>
         <p className={classes.muted}>
-          GET /v1/todo is not served yet, so no to-do list was read. There is
-          no sample to-do list.
+          The API is not configured or GET /v1/todo is not served, so no to-do
+          list was read. There is no sample to-do list.
         </p>
         <RouteChip variant="gap">not configured · not read</RouteChip>
       </div>
     );
   }
 
-  return <TodoListed list={data.list} />;
+  return <TodoListed list={data.list} onResolved={onResolved} />;
 }
 
 const FILTER_ALL = "all";
 
 function TodoListed({
   list,
-}: Readonly<{ list: OwnerTodoList }>) {
+  onResolved,
+}: Readonly<{ list: OwnerTodoList }> & ResolvedProps) {
   useChangeSignals({ kinds: TODO_SIGNAL_KINDS, enabled: true });
+  const router = useRouter();
   const [filter, setFilter] = useState<TodoFilter>(DEFAULT_TODO_FILTER);
   const header = readTodoListHeader(list);
   const vm = todoViewModel(header.entries, filter);
@@ -80,7 +113,7 @@ function TodoListed({
     <div className={classes.page}>
       <PageHeader
         title="To-do"
-        description="What is waiting on the owner, read from GET /v1/todo. Read-only: nothing here merges, decides, approves or grants anything."
+        description="What is waiting on the owner, read from GET /v1/todo. The only writes here are Mark done and Withdraw on secret, backup and other items, each confirmed first; nothing here merges, decides, approves or grants anything."
         actions={
           <RouteChip>
             live · GET /v1/todo · {header.rowCount} rows
@@ -205,6 +238,25 @@ function TodoListed({
                             {command}
                           </code>
                         ))}
+                      </div>
+                    ) : null}
+                    {canResolveOwnerItem(entry) ? (
+                      <div className={classes.rowActions}>
+                        <ResolveOwnerItemButton
+                          item={entry}
+                          onResolve={async (id, action) => {
+                            const result = await resolveOwnerItemViaProxy(id, action);
+                            if (result.ok) {
+                              onResolved({
+                                subject: entry.subject ?? "owner item",
+                                action: action.action,
+                                outcome: result.outcome,
+                              });
+                            }
+                            return result;
+                          }}
+                          onCompleted={() => router.refresh()}
+                        />
                       </div>
                     ) : null}
                   </li>

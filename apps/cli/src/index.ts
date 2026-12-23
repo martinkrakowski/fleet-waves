@@ -227,6 +227,39 @@ function setFlagValue(
 }
 
 /**
+ * The largest `--json` text accepted, in UTF-8 bytes: the Linux limit for one
+ * argument, so no shell call can pass more.
+ */
+const MAX_JSON_PAYLOAD_BYTES = 131_072;
+
+/** Refuse an oversized `--json` text before anything reads it; the message never echoes it. */
+function refuseOversizedJson(raw: string): void {
+  if (Buffer.byteLength(raw, 'utf8') > MAX_JSON_PAYLOAD_BYTES) {
+    throw new CliUsageError(`--json payload is larger than ${MAX_JSON_PAYLOAD_BYTES} bytes`);
+  }
+}
+
+/**
+ * The payload keys a command accepts, by `group subcommand`. A command without
+ * an entry takes its keys unchecked.
+ */
+const EXACT_PAYLOAD_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  // `projectId` stays listed so that the handler answers it with its own refusal.
+  'work-order held': new Set(['nowIso', 'projectId']),
+  'work-order drop-held': new Set(['workOrderId', 'yes']),
+  'work-order inspect': new Set(['workOrderId']),
+};
+
+/** Refuse a key outside the command's list; the message never echoes the key or a value. */
+function refuseUnknownKeys(command: string, payload: Payload): void {
+  if (!Object.hasOwn(EXACT_PAYLOAD_KEYS, command)) return;
+  const allowed = EXACT_PAYLOAD_KEYS[command];
+  if (Object.keys(payload).some((key) => !allowed.has(key))) {
+    throw new CliUsageError(`${command} was given an option it does not accept`);
+  }
+}
+
+/**
  * Parse remaining tokens into a payload: flags first, `--json` overlay last.
  * Bare positional tokens are a usage error unless `allowPositional` is set,
  * so a mistyped argument never silently disappears.
@@ -238,6 +271,10 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
   const rejectDuplicates = options?.rejectDuplicateFlags === true;
   const flagKeys = new Set<string>();
   const setFlag = (key: string, value: unknown): void => {
+    // Plain assignment of this name makes no own key, so no later key check could see it.
+    if (key === '__proto__') {
+      throw new CliUsageError('A reserved option name is not accepted');
+    }
     if (rejectDuplicates) {
       if (flagKeys.has(key)) {
         throw new CliUsageError(`Option ${key} must not be specified more than once.`);
@@ -253,6 +290,7 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
       if (raw === undefined) {
         throw new CliUsageError('--json requires a JSON payload argument');
       }
+      refuseOversizedJson(raw);
       if (rejectDuplicates && jsonPayload !== undefined) {
         throw new CliUsageError('Option --json must not be specified more than once.');
       }
@@ -408,6 +446,9 @@ function unknownPullRequestCount(period: unknown): unknown {
 function scorecardExitCode(result: Record<string, unknown>, outcome: string, subcommand?: string): number {
   if (subcommand === 'append') {
     return outcome === 'appended' || outcome === 'already-present' ? 0 : 1;
+  }
+  if (subcommand === 'seats') {
+    return outcome === 'reported' ? 0 : 1;
   }
   if (subcommand === 'compare' && outcome === 'compared') {
     const counts = [result.unknownRowCount, unknownPullRequestCount(result.before), unknownPullRequestCount(result.after)];
@@ -1100,8 +1141,8 @@ codes only), and moves the cutover record: 'switch' is the one-way door through
 the shadow criteria evidence, and 'retire' closes the record after the 14-day
 rollback window. Run 'fleet-v2 cutover --help'.
 The report group prints read-only JSON reports: 'weekly' is the run-journal
-service report for the trailing 7 days and 'lane-usage' is the lane usage cost
-report over a bounded window. Run 'fleet-v2 report --help'.
+service report for the trailing 7 days, 'lane-usage' is the lane usage cost
+report over a bounded window and 'change-cost' is the cost of each merged change. Run 'fleet-v2 report --help'.
 
 The relaunch group reports what a relaunch would find and, under an owner
 grant, applies it. relaunch inventory lists, per lane host, the registered
@@ -1132,7 +1173,8 @@ sha enables the base-line allowance; any other base value is never a clean
 exit. Run 'fleet-v2 lane diff-check --help'.
 
 Commands:
-  work-order register|inspect|close|stale|rerun
+  work-order register|inspect|close|stale|rerun|held|drop-held
+  work-order size --tier 1|2 [--model <id>] [--owned-paths <a,b>] [--changed-lines <n>] [--brief <file>] [--read-tokens <n>]
   doctor [--probe-seats] [--host <name>] [--json]
   hosts list|add|edit|remove|rename|daemon|show
   seats list|check|free-tier [status|on|off] [--yes] | observe --seat <seatId> --outcome <outcome> (--attempt <id> | --review-request <id>) [--dry-run]
@@ -1152,6 +1194,7 @@ Commands:
   killall [--lift]
   report weekly
   report lane-usage [--since <ISO>] [--until <ISO>] [--infra-usd-per-hour <n>] [--infra-rate-source <label>] [--infra-usd-measured <n>] [--infra-minutes <n>]
+  report change-cost --input <file> [--since <ISO>] [--until <ISO>]
   relaunch inventory [--host <name>]
   relaunch plan [--host <name>] [--max-active-runs <n>] [--dispatch-stagger-ms <ms>] [--deadline <iso>] [--now <iso>]
   relaunch request-grant --plan-digest <64 hex> --policy-revision <revision> [--now <iso>]
@@ -1166,6 +1209,7 @@ Commands:
   cutover retire --expected-revision <n> --operation-id <id> [--now-iso <iso>] [--deadline-iso <iso>]
   scorecard append --run-id <id> [--now-iso <iso>]
   scorecard compare --split <date|iso> [--from <date|iso>] [--to <date|iso>] [--budget-ms <ms>]
+  scorecard seats [--min-sample <n>]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
@@ -1377,7 +1421,10 @@ export async function runCli(
         io.stdout(`${RUNNERS_HELP}\n`);
         return 0;
       }
-      return await runnersCommand(restArgv.slice(1), io, runnersOptions ?? {});
+      return await runnersCommand(restArgv.slice(1), io, {
+        ...runnersOptions,
+        ...(stateDir === undefined ? {} : { stateDir: runnersOptions?.stateDir ?? stateDir }),
+      });
     }
     // The daemon group answers help before anything is loaded, and resolves its
     // own runtime so an invalid installation file never reaches the generic
@@ -1552,6 +1599,7 @@ export async function runCli(
         ? { repeatableKeys: new Set(['ref']) }
         : {}),
     });
+    refuseUnknownKeys(`${group} ${subcommand}`, payload);
     // `owner-items withdraw` is intercepted before the table handler so it
     // can receive the `CliIo` and the injected confirm gate directly.
     if (group === 'owner-items' && subcommand === 'withdraw') {

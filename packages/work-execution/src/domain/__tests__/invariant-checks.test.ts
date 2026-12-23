@@ -37,6 +37,8 @@ function healthy(): Record<string, unknown> {
     premergePendingRuns: [],
     parkedRuns: [],
     defaultBranchCi: { baseBranch: "main", headSha: HEAD, state: "green" },
+    telemetryExport: { configured: false, pending: 0, lastExportAtIso: null },
+    scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
   };
 }
 
@@ -236,6 +238,123 @@ describe("INV1 gating stalls", () => {
     expect(r.evidence).toEqual(["refusal:hostile-input"]);
   });
 
+  it("INV1S2: five gating rows over 30 minutes old, each with a running job started under 30 minutes ago, are ok with exempt=5", () => {
+    const rows = Array.from({ length: 5 }, (_, i) => ({
+      ...entry(`running-${i}`, i < 3 ? 64 : 74, i % 2 === 0),
+      newestJobState: "running",
+      newestJobStartedAtIso: minutesAgo(5),
+    }));
+    const r = inv1(rows, { gatingStallMinCount: 1 });
+    expect(r.verdict).toBe("ok");
+    expect(r.evidence).toEqual([
+      "stalled=0",
+      "min=1",
+      "noJob=0",
+      "oldestMin=0",
+      "waitingForSlot=0",
+      "exempt=5",
+    ]);
+  });
+
+  it("INV1S2: a row whose newest job is not running, or is unknown, is stalled past the age rule", () => {
+    // Finished (whatever its exit code), died and timed out all read `other`; a swept job has no reading.
+    const other = { ...entry("other", 64, true), newestJobState: "other", newestJobStartedAtIso: minutesAgo(5) };
+    const otherWithoutJob = { ...other, runId: "other-no-job", jobPresent: false };
+    const lost = entry("lost", 64, false);
+    const r = inv1([other, otherWithoutJob, lost], { gatingStallMinCount: 1 });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual([
+      "stalled=3",
+      "min=1",
+      "noJob=2",
+      "oldestMin=64",
+      "waitingForSlot=0",
+      "exempt=0",
+    ]);
+  });
+
+  it("INV1S2: a running job started 30 minutes ago or more does not exempt its row", () => {
+    const row = {
+      ...entry("running-old", 64, true),
+      newestJobState: "running",
+      newestJobStartedAtIso: minutesAgo(30),
+    };
+    const r = inv1([row], { gatingStallMinCount: 1 });
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence).toEqual([
+      "stalled=1",
+      "min=1",
+      "noJob=0",
+      "oldestMin=64",
+      "waitingForSlot=0",
+      "exempt=0",
+    ]);
+    // One millisecond inside the window is still progressing.
+    const fresh = inv1([{ ...row, newestJobStartedAtIso: minutesAgo(30, -1) }], { gatingStallMinCount: 1 });
+    expect(fresh.verdict).toBe("ok");
+    expect(fresh.evidence).toContain("exempt=1");
+  });
+
+  it("INV1S2: a row without a job state or a usable start time is judged by age", () => {
+    const plain = inv1([entry("plain", 64, false)], { gatingStallMinCount: 1 });
+    expect(plain.verdict).toBe("fail");
+    expect(plain.evidence).toEqual([
+      "stalled=1",
+      "min=1",
+      "noJob=1",
+      "oldestMin=64",
+      "waitingForSlot=0",
+      "exempt=0",
+    ]);
+    // A reading that cannot be completed is no reading: a running job without a start time.
+    const noTime = inv1(
+      [{ ...entry("no-time", 64, true), newestJobState: "running" }],
+      { gatingStallMinCount: 1 },
+    );
+    expect(noTime.verdict).toBe("fail");
+    expect(noTime.evidence).toContain("exempt=0");
+    // A start time in the future proves nothing either.
+    const future = inv1(
+      [{ ...entry("future", 64, true), newestJobState: "running", newestJobStartedAtIso: minutesAgo(-1) }],
+      { gatingStallMinCount: 1 },
+    );
+    expect(future.verdict).toBe("fail");
+    expect(future.evidence).toContain("exempt=0");
+  });
+
+  it("INV1S2: a wrongly typed field or a malformed time is unknown, never ok", () => {
+    const base = entry("a", 64, true);
+    const bad: unknown[] = [
+      { ...base, newestJobState: "RUNNING" },
+      { ...base, newestJobState: 1 },
+      { ...base, newestJobState: null },
+      { ...base, newestJobState: "finished-ok" },
+      { ...base, newestJobStartedAtIso: "yesterday" },
+      { ...base, newestJobStartedAtIso: "2026-12-02T11:00:00" },
+      { ...base, newestJobStartedAtIso: 5 },
+    ];
+    for (const probe of bad) {
+      const r = inv1([probe]);
+      expect(r.verdict, JSON.stringify(probe)).toBe("unknown");
+      expect(r.evidence, JSON.stringify(probe)).toEqual(["refusal:malformed-field"]);
+    }
+    // A getter is never run: the bounded snapshot refuses the row and the whole check is unknown.
+    let ran = false;
+    const throwing = [
+      {
+        ...base,
+        get newestJobState(): string {
+          ran = true;
+          throw new Error("boom");
+        },
+      },
+    ];
+    const refused = inv1(throwing);
+    expect(refused.verdict).toBe("unknown");
+    expect(refused.evidence).toEqual(["refusal:hostile-input"]);
+    expect(ran).toBe(false);
+  });
+
   it("is unknown when unavailable", () => {
     expect(verdictOf("INV1", { gatingStalls: UNAVAILABLE })).toBe("unknown");
     expect(run({ gatingStalls: UNAVAILABLE }).find((r) => r.id === "INV1")).toMatchObject({
@@ -263,28 +382,29 @@ describe("INV1 gating stalls", () => {
       entry("f", 40, false),
     ]);
     expect(r.verdict).toBe("ok");
-    expect(r.evidence).toEqual(["stalled=4", "min=5", "noJob=2", "oldestMin=45", "waitingForSlot=0"]);
+    expect(r.evidence).toEqual(["stalled=4", "min=5", "noJob=2", "oldestMin=45", "waitingForSlot=0", "exempt=0"]);
   });
 
   it("does not let an unstalled entry set oldestMin or noJob", () => {
     const r = inv1([entry("a", 3, false), entry("b", 29, true), entry("c", 1, false)]);
-    expect(r.evidence).toEqual(["stalled=1", "min=5", "noJob=1", "oldestMin=3", "waitingForSlot=0"]);
+    expect(r.evidence).toEqual(["stalled=1", "min=5", "noJob=1", "oldestMin=3", "waitingForSlot=0", "exempt=0"]);
   });
 
   it("floors oldestMin to whole minutes", () => {
     const r = inv1([entry("a", 31, true, 59_999)], { gatingStallMinCount: 1 });
     expect(r.verdict).toBe("fail");
-    expect(r.evidence).toEqual(["stalled=1", "min=1", "noJob=0", "oldestMin=31", "waitingForSlot=0"]);
+    expect(r.evidence).toEqual(["stalled=1", "min=1", "noJob=0", "oldestMin=31", "waitingForSlot=0", "exempt=0"]);
   });
 
   it("reports noJob=0 and oldestMin=0 when nothing is stalled", () => {
-    expect(inv1([]).evidence).toEqual(["stalled=0", "min=5", "noJob=0", "oldestMin=0", "waitingForSlot=0"]);
+    expect(inv1([]).evidence).toEqual(["stalled=0", "min=5", "noJob=0", "oldestMin=0", "waitingForSlot=0", "exempt=0"]);
     expect(inv1([entry("a", 29, true), entry("b", 1, false)]).evidence).toEqual([
       "stalled=0",
       "min=5",
       "noJob=0",
       "oldestMin=0",
       "waitingForSlot=0",
+      "exempt=0",
     ]);
   });
 
@@ -293,7 +413,7 @@ describe("INV1 gating stalls", () => {
       gatingStallMinCount: 3,
     });
     expect(r.verdict).toBe("fail");
-    expect(r.evidence).toEqual(["stalled=3", "min=3", "noJob=2", "oldestMin=60", "waitingForSlot=0"]);
+    expect(r.evidence).toEqual(["stalled=3", "min=3", "noJob=2", "oldestMin=60", "waitingForSlot=0", "exempt=0"]);
   });
 
   it("INV1 returns unknown with refusal:malformed-field for malformed gatingStalls entries", () => {
@@ -652,6 +772,21 @@ describe("INV9 journal integrity", () => {
     expect(verdictOf("INV9", { journalIntegrity: UNAVAILABLE })).toBe(
       "unknown",
     );
+  });
+  it("fails once the fence-mark file is three quarters full", () => {
+    const inv9 = (usedBytes: unknown, corruptCount = 0) =>
+      run({ journalIntegrity: { corruptCount, fenceMarks: { usedBytes, maxBytes: 65536 } } }).find((r) => r.id === "INV9")!;
+    expect(inv9(49_151)).toMatchObject({ verdict: "ok", evidence: ["corrupt=0", "fenceMarksPercent=74"] });
+    expect(inv9(49_152)).toMatchObject({
+      verdict: "fail",
+      evidence: ["corrupt=0", "check=fence-marks-near-limit", "fenceMarksPercent=75"],
+    });
+    expect(inv9(0, 1)).toMatchObject({ verdict: "fail", evidence: ["corrupt=1", "fenceMarksPercent=0"] });
+  });
+  it("is unknown for a malformed fence-mark reading", () => {
+    for (const fenceMarks of [null, "x", {}, { usedBytes: -1, maxBytes: 65536 }, { usedBytes: 1, maxBytes: 0 }]) {
+      expect(verdictOf("INV9", { journalIntegrity: { corruptCount: 0, fenceMarks } })).toBe("unknown");
+    }
   });
 });
 
@@ -1775,5 +1910,79 @@ describe("INV17 default-branch required CI", () => {
       expect(r.filter((x) => x.id !== "INV17").every((x) => x.verdict === "ok")).toBe(true);
     }
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+});
+
+describe("INV19 run telemetry export", () => {
+  const at = (minutesAgo: number) => new Date(Date.parse(NOW) - minutesAgo * 60_000).toISOString();
+  const inv19 = (probe: unknown, thresholds?: object) => run({ telemetryExport: probe }, thresholds).find((r) => r.id === "INV19")!;
+
+  it.each([
+    [{ configured: false, pending: 9, lastExportAtIso: null }, "ok", ["state=not-configured"]],
+    [{ configured: true, pending: 0, lastExportAtIso: null }, "ok", ["state=nothing-to-send"]],
+    [{ configured: true, pending: 9, lastExportAtIso: at(59) }, "ok", ["state=sending", "pending=9", "lastExportMin=59", "thresholdMin=60"]],
+    [{ configured: true, pending: 9, lastExportAtIso: at(60) }, "fail", ["state=failing", "pending=9", "lastExportMin=60", "thresholdMin=60"]],
+    [{ configured: true, pending: 1, lastExportAtIso: null }, "fail", ["state=failing", "pending=1", "lastExportMin=never", "thresholdMin=60"]],
+  ])("reads %j as %s", (probe, verdict, evidence) => {
+    expect(inv19(probe)).toMatchObject({ verdict, evidence });
+  });
+
+  it("is unknown for a last export in the future, past the minute a running pass may be behind", () => {
+    const probe = (minutesAgo: number) => ({ configured: true, pending: 1, lastExportAtIso: at(minutesAgo) });
+    expect(inv19(probe(-1)).verdict).toBe("ok");
+    expect(inv19(probe(-2))).toMatchObject({ verdict: "unknown", evidence: ["refusal:future-export-timestamp"] });
+  });
+
+  it("honours the threshold and refuses one out of range", () => {
+    const probe = { configured: true, pending: 1, lastExportAtIso: at(60) };
+    expect(inv19(probe, { telemetryStallMinutes: 61 }).verdict).toBe("ok");
+    expect(inv19(probe, { telemetryStallMinutes: 0 }).verdict).toBe("unknown");
+  });
+
+  it.each([
+    null,
+    {},
+    { configured: "yes", pending: 1, lastExportAtIso: null },
+    { configured: true, pending: -1, lastExportAtIso: null },
+    { configured: true, pending: 1, lastExportAtIso: "yesterday" },
+    { configured: true, pending: 1, lastExportAtIso: null, extra: 1 },
+  ])("is unknown for the malformed probe %j", (probe) => {
+    expect(inv19(probe)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
+  });
+});
+
+describe("INV23 scheduled jobs", () => {
+  const base = { jobs: 3, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] };
+  const inv23 = (probe: unknown) => run({ scheduledJobs: probe }).find((r) => r.id === "INV23")!;
+  const findings = ["a", "b", "c", "d", "e"].map((name) => `failing host-a/${name}.timer`);
+
+  it("is ok with no finding once every listed host was read", () => {
+    expect(inv23(base)).toMatchObject({ verdict: "ok", evidence: ["findings=0", "jobs=3 settling=0", "hostsUnread=0", "hostsNotChecked=0"] });
+  });
+  it("is unknown and names the hosts that are only listed, but a finding elsewhere still fails", () => {
+    const listed = { ...base, hostsNotChecked: ["host-b", "host-c"] };
+    expect(inv23(listed)).toMatchObject({
+      verdict: "unknown",
+      evidence: ["findings=0", "jobs=3 settling=0", "hostsUnread=0", "hostsNotChecked=2 host-b host-c"],
+    });
+    expect(inv23({ ...listed, findingCount: 1, findings: findings.slice(0, 1) }).verdict).toBe("fail");
+    const many = Array.from({ length: 16 }, (_, i) => `${"h".repeat(30)}${i}`);
+    expect(inv23({ ...listed, hostsNotChecked: many }).evidence.every((line) => line.length <= 200)).toBe(true);
+  });
+  it("fails on a finding, shows four and counts all", () => {
+    expect(inv23({ ...base, findingCount: 5, findings })).toMatchObject({
+      verdict: "fail",
+      evidence: ["findings=5", "jobs=3 settling=0", "hostsUnread=0", "hostsNotChecked=0", ...findings.slice(0, 4)],
+    });
+  });
+  it("is unknown and never ok while a host is unread, but a finding elsewhere still fails", () => {
+    expect(inv23({ ...base, hostsUnread: 1 }).verdict).toBe("unknown");
+    expect(inv23({ ...base, hostsUnread: 1, findingCount: 1, findings: findings.slice(0, 1) }).verdict).toBe("fail");
+  });
+  it.each([
+    [{ unavailable: true }], [null], [{ ...base, jobs: 0 }], [{ ...base, jobs: "3" }], [{ ...base, findings: [1], findingCount: 1 }],
+    [{ ...base, findingCount: 2 }], [{ ...base, findings: ["x"] }], [{ ...base, hostsUnread: undefined }], [{ ...base, hostsNotChecked: 1 }], [{ ...base, hostsNotChecked: [1] }],
+  ])("is unknown for %j", (probe) => {
+    expect(inv23(probe).verdict).toBe("unknown");
   });
 });

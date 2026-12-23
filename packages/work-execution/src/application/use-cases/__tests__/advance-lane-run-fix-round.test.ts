@@ -20,7 +20,7 @@ import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-r
 import type { AdvanceLaneRunRequest } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
-import { buildLaneRunStepKey, laneRunResumeKey } from "../../../domain/lane-run-keys.js";
+import { buildLaneRunStepKey, laneRunPremergeKey, laneRunResumeKey } from "../../../domain/lane-run-keys.js";
 import { checkLaneRunResume } from "../../../domain/lane-run-transitions.js";
 import {
   laneRunConductEntry,
@@ -60,7 +60,7 @@ import type {
   PrepareBriefPackageResult,
 } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
-import { ORIGINAL_BRIEF_MARKER, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
+import { ORIGINAL_BRIEF_MARKER, originalBriefOf, renderHandoverBrief, SUITES_LEFT_TO_GATE_NOTE } from '../../../domain/lane-run-handover.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type {
   DispatchAttemptRequest,
@@ -1960,6 +1960,91 @@ describe('AdvanceLaneRunUseCase fix-round prepare (K5-5)', () => {
     // Round 1 carries the original prose after the marker.
     expect(prose.indexOf(ORIGINAL_BRIEF_MARKER)).toBeGreaterThan(-1);
     expect(originalBriefOf(prose)).toBe(DEFAULT_PROSE);
+  });
+
+  it('s2) after a slow suite failed, the lane is told the fast commands and the failing test file, and the frozen spec stays whole', async () => {
+    const commands = [['yarn', 'build'], ['yarn', 'lint'], ['yarn', 'test'], ['yarn', 'test:e2e']].map((argv) => ({ argv }));
+    const manifest = JSON.stringify({
+      ...(JSON.parse(FULL_MANIFEST_JSON) as Record<string, unknown>),
+      acceptanceSpec: { commitRequired: true, diffCheck: true, commands },
+    });
+    const harness = await makeHarness(runRecord(), [
+      { ...collectedAttempt(), briefDigest: simpleDeterministicHexDigest(DEFAULT_PROSE + '\n' + manifest) },
+    ]);
+    harness.setManifest(manifest);
+    harness.setChangedPaths(['packages/example/src/changed.test.ts', 'packages/example/src/deleted.test.ts']);
+    (harness.deps.artifactPort as { readTrackedPaths: () => Promise<readonly string[]> }).readTrackedPaths = async () => [
+      'packages/example/src/changed.test.ts',
+      'packages/other/src/broken.test.ts',
+    ];
+    const built = buildLaneRunStepKey({ runId: RUN_ID, round: 0, step: 'accept', seatIndex: 0, attemptOrdinal: null, head12: HEAD12_A, retry: null });
+    if (!built.ok) {
+      throw new Error('fixture accept key must build');
+    }
+    const key = built.key;
+    await appendIntent(harness, key, null, NOW);
+    await appendResult(harness, key, 'completed', 'acceptance-rejected', NOW, 'slow-gate');
+    await conduct(harness, 'fixing', NOW);
+    await harness.executionJournal.appendJournalEntry({
+      id: 'attempt-example-1:accept:' + COMMIT_A + '/g10:4',
+      attemptId: 'attempt-example-1',
+      workOrderId: 'wo-example-1',
+      action: 'accept',
+      baseCommit: COMMIT_A,
+      recordedAtIso: NOW,
+      status: 'completed',
+      sessionId: null,
+      detail: JSON.stringify({
+        predicate: 'command 3: yarn test',
+        kind: 'command',
+        verdict: 'fail',
+        exitCode: 1,
+        durationMs: 10,
+        detail: 'exit code 1',
+        failingFiles: ['packages/other/src/broken.test.ts'],
+      }),
+    });
+
+    expect(await advance(harness)).toMatchObject({ step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+
+    const request = harness.briefRequests[0]!;
+    const proof = request.proseMarkdown!.split('Proof commands (each must exit 0):\n```\n')[1]!.split('\n```')[0]!.split('\n');
+    expect(proof).toEqual([
+      'yarn build',
+      'yarn lint',
+      'yarn --cwd packages/other test src/broken.test.ts',
+      'yarn --cwd packages/example test src/changed.test.ts',
+    ]);
+    expect(request.proseMarkdown).toContain('[gate] command 3: yarn test — fail, exit 1');
+    expect(request.proseMarkdown).toContain(SUITES_LEFT_TO_GATE_NOTE);
+    // The gate reads the frozen spec: every suite is still in it.
+    expect(request.acceptanceSpec).toEqual({ commitRequired: true, diffCheck: true, commands });
+  });
+
+  it.each([
+    ['opted in', true, ['yarn build', 'sh tests/tool.test.sh']],
+    ['not opted in', false, ['yarn build', 'yarn test']],
+  ])('s3) a shell test of a project that is %s to the shell test runner', async (_label, shellTestRunner, expected) => {
+    const commands = [['yarn', 'build'], ['yarn', 'test']].map((argv) => ({ argv }));
+    const manifest = JSON.stringify({
+      ...(JSON.parse(FULL_MANIFEST_JSON) as Record<string, unknown>),
+      acceptanceSpec: { commitRequired: true, diffCheck: true, commands },
+    });
+    const harness = await makeHarness(runRecord(), [
+      { ...collectedAttempt(), briefDigest: simpleDeterministicHexDigest(DEFAULT_PROSE + '\n' + manifest) },
+    ]);
+    harness.setManifest(manifest);
+    harness.setChangedPaths(['src/ex.ts', 'tests/tool.test.sh']);
+    (harness.deps.artifactPort as { readTrackedPaths: () => Promise<readonly string[]> }).readTrackedPaths = async () => ['src/ex.ts', 'tests/tool.test.sh'];
+    (harness.deps as { profileRead?: unknown }).profileRead = {
+      readProjectProfile: async () => ({ status: 'active', shellTestRunner }),
+    };
+    await seedReviewFailure(harness, [blockerFinding()]);
+
+    expect(await advance(harness)).toMatchObject({ step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    const prose = harness.briefRequests[0]!.proseMarkdown!;
+    expect(prose.split('Proof commands (each must exit 0):\n```\n')[1]!.split('\n```')[0]!.split('\n')).toEqual(expected);
+    expect(prose.includes(SUITES_LEFT_TO_GATE_NOTE)).toBe(shellTestRunner);
   });
 
   it('t) a review failure also carries the proof commands and the original brief', async () => {
@@ -4362,10 +4447,11 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
   async function spentRoundsHarness(
     details: HeadCiFailureDetails | null,
     wiring: { readonly ciFixRounds?: number } = {},
+    run: Partial<LaneRunRecord> = { round: 2, attemptIds: ROUND_TWO_ATTEMPTS },
   ): Promise<{ readonly harness: Harness; readonly detailReads: string[] }> {
     const first = collectedAttempt();
     const harness = await makeHarness(
-      runRecord({ round: 2, prNumber: 7, attemptIds: ROUND_TWO_ATTEMPTS }),
+      runRecord({ prNumber: 7, ...run }),
       [first, { ...first, id: 'attempt-example-2' }, { ...first, id: 'attempt-example-3' }],
     );
     const accept = acceptKeyAt(HEAD12_A);
@@ -4383,6 +4469,23 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     Object.assign(harness.deps, { ciFailureDetails: port, ...wiring });
     return { harness, detailReads };
   }
+
+  it('a run started with one fix round gets the CI-fix round after that round', async () => {
+    const { harness } = await spentRoundsHarness(SONAR_ISSUES, {}, {
+      round: 1, fixRoundLimit: 1, attemptIds: ROUND_TWO_ATTEMPTS.slice(0, 2),
+    });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'ci', key: ciKeyAtRound(1), reasonCode: 'ci-failed' });
+    const prepared = await advance(harness);
+    expect(prepared).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    expect((prepared as { key: string }).key).toMatch(/\/r2\/prepare\/\d+\/a3$/);
+  });
+
+  it('a run started with one fix round and no CI-fix round parks at its first CI failure after it', async () => {
+    const { harness } = await spentRoundsHarness(SONAR_ISSUES, { ciFixRounds: 0 }, {
+      round: 1, fixRoundLimit: 1, attemptIds: ROUND_TWO_ATTEMPTS.slice(0, 2),
+    });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ci-failed-no-rounds' });
+  });
 
   it('a quality-only failure with the rounds spent gets one CI-fix round whose brief lists the issues', async () => {
     const { harness } = await spentRoundsHarness(SONAR_ISSUES);
@@ -4537,5 +4640,316 @@ describe('CB53: each fix seat is tried at most once per round, and transient exh
     const parked = (await harness.runRepo.get(RUN_ID))!;
     expect(checkLaneRunResume({ record: parked, state: 'parked', stopMode: null, expectedRevision: parked.revision, seatEscalated: false }))
       .toEqual({ ok: false, reason: 'fix-seats-exhausted' });
+  });
+});
+
+describe('AdvanceLaneRunUseCase fix-round prepare with two failed reviews of one head', () => {
+  const briefFinding: ReviewRequestFinding = { findingId: 'finding-1', severity: 'major', summary: 'misses a requirement', filePath: 'src/ex.ts', line: 9 };
+  const BRIEF_FIX = '[major] src/ex.ts:9 — misses a requirement';
+  const CODE_FIX = '[blocker] src/ex.ts:4 — blocks the acceptance check';
+
+  interface SeededReview {
+    readonly step: 'brief-check' | 'code-review';
+    readonly reasonCode: 'review-failed' | 'review-passed';
+    readonly findings: readonly ReviewRequestFinding[];
+    readonly head12?: string;
+    readonly receipt?: 'absent';
+  }
+
+  /** Journals the reviews in order, each with its own receipt, then enters `fixing`. */
+  async function seedReviews(harness: Harness, reviews: readonly SeededReview[]): Promise<void> {
+    const byRequest = new Map<string, SeededReview>();
+    for (const review of reviews) {
+      const key = reviewKey(review.step, 0, review.head12 ?? HEAD12_A);
+      const requestId = 'review-' + harness.deps.newUlid();
+      await appendIntent(harness, key, requestId, NOW);
+      await appendResult(harness, key, 'completed', review.reasonCode, NOW);
+      byRequest.set(requestId, review);
+    }
+    await conduct(harness, 'fixing', NOW);
+    harness.setFindReceiptAnswer(async (request) => {
+      const review = byRequest.get(request.requestId);
+      if (review === undefined || review.receipt === 'absent') {
+        return { outcome: 'not-found' };
+      }
+      return {
+        outcome: 'found',
+        receipt: {
+          receiptId: 'rcpt-' + request.requestId,
+          requestId: request.requestId,
+          kind: review.step,
+          reviewerModel: 'review-model-1',
+          candidateHeadSha: COMMIT_A,
+          verdict: review.reasonCode === 'review-failed' ? 'failed' : 'passed',
+          findings: review.findings,
+        },
+      };
+    });
+  }
+
+  const briefFailed: SeededReview = { step: 'brief-check', reasonCode: 'review-failed', findings: [briefFinding] };
+  const codeFailed: SeededReview = { step: 'code-review', reasonCode: 'review-failed', findings: [blockerFinding()] };
+
+  async function numberedFixesOf(harness: Harness): Promise<readonly string[] | undefined> {
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 2), result: 'completed', reasonCode: 'prepared',
+    });
+    expect(harness.fixRequests).toHaveLength(1);
+    return harness.fixRequests[0]?.numberedFixes;
+  }
+
+  it('one brief of round 1 names the findings of both', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [briefFailed, codeFailed]);
+
+    expect(await numberedFixesOf(harness)).toEqual([CODE_FIX, BRIEF_FIX]);
+    const prose = harness.briefRequests[0]!.proseMarkdown;
+    expect(prose).toContain(BRIEF_FIX);
+    expect(prose).toContain(CODE_FIX);
+  });
+
+  it('the order of the two reviews does not matter: the brief lists by severity', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [codeFailed, briefFailed]);
+
+    expect(await numberedFixesOf(harness)).toEqual([CODE_FIX, BRIEF_FIX]);
+  });
+
+  it('a minor finding of the other review does not stand in for blocking ones that are out of scope', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    const minor: ReviewRequestFinding = { findingId: 'finding-7', severity: 'minor', summary: 'a small remark', filePath: 'src/ex.ts', line: 30 };
+    const outside = { filePath: 'src/other.ts' };
+    await seedReviews(harness, [
+      { ...briefFailed, findings: [{ ...briefFinding, ...outside }, minor] },
+      { ...codeFailed, findings: [{ ...blockerFinding(), ...outside }] },
+    ]);
+    harness.setChangedPaths(['src/ex.ts']);
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'refused', reasonCode: 'no-in-scope-findings' });
+    expect(harness.fixRequests).toHaveLength(0);
+  });
+
+  it('a passed review of the same head adds nothing', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [briefFailed, { ...codeFailed, reasonCode: 'review-passed' }]);
+
+    expect(await numberedFixesOf(harness)).toEqual([BRIEF_FIX]);
+  });
+
+  it('a failed review of another head adds nothing', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [{ ...codeFailed, head12: 'e'.repeat(12) }, briefFailed]);
+
+    expect(await numberedFixesOf(harness)).toEqual([BRIEF_FIX]);
+  });
+
+  it('an unreadable receipt of the other review adds nothing and refuses nothing', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [{ ...briefFailed, receipt: 'absent' }, codeFailed]);
+
+    expect(await numberedFixesOf(harness)).toEqual([CODE_FIX]);
+  });
+
+  it('the other review still makes a brief when every finding of the latest one is out of scope', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [briefFailed, { ...codeFailed, findings: [{ ...blockerFinding(), filePath: 'src/other.ts' }] }]);
+    harness.setChangedPaths(['src/ex.ts']);
+
+    expect(await numberedFixesOf(harness)).toEqual([BRIEF_FIX]);
+  });
+
+  it('two failed reviews with nothing in scope refuse no-in-scope-findings', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [briefFailed, codeFailed]);
+    harness.setChangedPaths(['src/unrelated.ts']);
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'refused', reasonCode: 'no-in-scope-findings' });
+    expect(harness.fixRequests).toHaveLength(0);
+  });
+
+  it('a gate failure of the head carries both reviews beside the failed command', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [briefFailed, codeFailed]);
+    await seedGateFailure(harness);
+    await harness.executionJournal.appendJournalEntry({
+      id: 'attempt-example-1:accept:' + COMMIT_A + ':0',
+      attemptId: 'attempt-example-1',
+      workOrderId: 'wo-example-1',
+      action: 'accept',
+      baseCommit: COMMIT_A,
+      recordedAtIso: NOW,
+      status: 'completed',
+      sessionId: null,
+      detail: JSON.stringify({ predicate: 'command 1', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 10, detail: 'text' }),
+    });
+
+    expect(await numberedFixesOf(harness)).toEqual([CODE_FIX, BRIEF_FIX, '[gate] command 1 — fail, exit 1']);
+  });
+});
+
+describe('AdvanceLaneRunUseCase fix-round prepare from a failed pre-merge receipt', () => {
+  type PreMergeReceipt = Extract<FindLatestReceiptOfKindResult, { readonly outcome: 'found' }>['receipt'];
+  const major: ReviewRequestFinding = { findingId: 'finding-1', severity: 'major', summary: 'drops a field', filePath: 'src/ex.ts', line: 9 };
+  const minor: ReviewRequestFinding = { findingId: 'finding-2', severity: 'minor', summary: 'a small remark', filePath: 'src/ex.ts', line: 30 };
+  const MAJOR_FIX = '[major] src/ex.ts:9 — drops a field';
+
+  const stepKey = (step: 'pre-merge' | 'premerge'): string => {
+    const built = step === 'premerge'
+      ? laneRunPremergeKey(RUN_ID, 0, HEAD12_A)
+      : buildLaneRunStepKey({ runId: RUN_ID, round: 0, step, seatIndex: 0, attemptOrdinal: null, head12: HEAD12_A, retry: null });
+    if (!built.ok) {
+      throw new Error('fixture must build a ' + step + ' key');
+    }
+    return built.key;
+  };
+
+  /** A receipt an operator recorded with `evidence record-review`: the conductor never minted its request id. */
+  const recorded = (findings: readonly ReviewRequestFinding[], verdict: 'passed' | 'failed' = 'failed'): PreMergeReceipt => ({
+    receiptId: 'rcpt-recorded',
+    requestId: 'review-recorded-by-hand',
+    kind: 'pre-merge',
+    reviewerModel: 'review-model-1',
+    candidateHeadSha: COMMIT_A,
+    verdict,
+    findings,
+  });
+
+  /** The conductor's own pre-merge review ended `reviewReason`; the hold then failed on `receiptOf`'s receipt. */
+  async function seedFailedHold(
+    harness: Harness,
+    reviewReason: 'review-passed' | 'review-failed',
+    receiptOf: (attemptId: string) => PreMergeReceipt | null,
+    options: { readonly post?: boolean } = {},
+  ): Promise<void> {
+    await appendIntent(harness, stepKey('pre-merge'), 'review-' + harness.deps.newUlid(), NOW);
+    await appendResult(harness, stepKey('pre-merge'), 'completed', reviewReason, NOW);
+    if (options.post !== false) {
+      await appendIntent(harness, stepKey('premerge'), 'forge-' + harness.deps.newUlid(), NOW);
+      await appendResult(harness, stepKey('premerge'), 'completed', 'premerge-failure', NOW);
+    }
+    await conduct(harness, 'fixing', NOW);
+    harness.setFindLatestReceiptAnswer(async (request) => {
+      const receipt = request.kind === 'pre-merge' && request.candidateHeadSha === COMMIT_A ? receiptOf(request.attemptId) : null;
+      return receipt === null ? { outcome: 'not-found' } : { outcome: 'found', receipt };
+    });
+  }
+
+  async function expectRefused(harness: Harness, expected: Record<string, unknown>): Promise<void> {
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'refused', ...expected });
+    expect(harness.fixRequests).toHaveLength(0);
+    expect(harness.briefRequests).toHaveLength(0);
+  }
+
+  it('a recorded failure after the conductor\'s own pre-merge review passed reaches the brief, and nothing says review-passed', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedFailedHold(harness, 'review-passed', () => recorded([major, minor]));
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([[MAJOR_FIX]]);
+    const prose = harness.briefRequests[0]!.proseMarkdown;
+    expect(prose).toContain('1. ' + MAJOR_FIX);
+    expect(prose).not.toContain('review-passed');
+  });
+
+  it('a failure of the conductor\'s own pre-merge review hands its findings over too, with or without the posted status', async () => {
+    for (const post of [true, false]) {
+      const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+      await seedFailedHold(harness, 'review-failed', () => recorded([major]), { post });
+
+      expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+      expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([[MAJOR_FIX]]);
+    }
+  });
+
+  it('after a fix attempt that added no commit, the next brief carries the receipt of the attempt the hold failed on', async () => {
+    const roundOne = renderHandoverBrief({
+      runId: RUN_ID, round: 1, branchName: 'wt', head12: HEAD12_A, source: 'review', findings: [major],
+      gateReasonCodes: [], gatePredicates: [], proofCommands: [['corepack', 'yarn', 'build']], originalBrief: DEFAULT_PROSE,
+    });
+    if (!roundOne.ok) {
+      throw new Error('fixture must render a round-1 handover');
+    }
+    const first = collectedAttempt();
+    const noCommit: AttemptRecord = {
+      ...buildFixAttempt({ fixAttemptId: 'attempt-example-2', workOrderId: 'wo-example-1', priorAttemptId: first.id, numberedFixes: [] }, 0),
+      state: 'collected',
+      briefDigest: simpleDeterministicHexDigest(roundOne.text + '\n' + FULL_MANIFEST_JSON),
+      artifacts: first.artifacts,
+    };
+    const harness = await makeHarness(runRecord({ round: 1, attemptIds: [first.id, noCommit.id] }), [first, noCommit]);
+    harness.setProse(roundOne.text);
+    await seedFailedHold(harness, 'review-passed', (attemptId) => (attemptId === first.id ? recorded([major]) : null));
+    await appendIntent(harness, prepareKey(1, 0, 2), noCommit.id, LATER);
+    await appendResult(harness, prepareKey(1, 0, 2), 'completed', 'prepared', LATER);
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([[MAJOR_FIX]]);
+  });
+
+  it('when the hold failed under the newest attempt, an older attempt\'s receipt never stands in for a missing one', async () => {
+    const first = collectedAttempt();
+    const second: AttemptRecord = { ...first, id: 'attempt-example-2' };
+    const harness = await makeHarness({ ...runRecord(), attemptIds: [first.id, second.id] }, [first, second]);
+    await appendIntent(harness, prepareKey(1, 0, 2), second.id, NOW);
+    await appendResult(harness, prepareKey(1, 0, 2), 'completed', 'prepared', NOW);
+    await seedFailedHold(harness, 'review-passed', (attemptId) => (attemptId === first.id ? recorded([major]) : null));
+
+    await expectRefused(harness, { reasonCode: 'prepare-refused', detail: 'prepare-no-review-findings' });
+  });
+
+  it('refuses instead of sending a lane with nothing to fix when no failed receipt is found', async () => {
+    for (const receipt of [null, recorded([], 'passed'), recorded([minor]), recorded([])]) {
+      const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+      await seedFailedHold(harness, 'review-passed', () => receipt);
+      await expectRefused(harness, { reasonCode: 'prepare-refused', detail: 'prepare-no-review-findings' });
+    }
+  });
+
+  it('refuses when the receipt cannot be read, and never falls back to an older attempt\'s receipt', async () => {
+    const first = collectedAttempt();
+    const second: AttemptRecord = { ...first, id: 'attempt-example-2' };
+    for (const unreadable of ['answer', 'throw'] as const) {
+      const harness = await makeHarness({ ...runRecord(), attemptIds: [first.id, second.id] }, [first, second]);
+      await seedFailedHold(harness, 'review-passed', () => recorded([major]));
+      harness.setFindLatestReceiptAnswer(async (request) => {
+        if (request.attemptId === first.id) {
+          return { outcome: 'found', receipt: recorded([major]) };
+        }
+        if (unreadable === 'throw') {
+          throw new Error('store unreadable');
+        }
+        return { outcome: 'unavailable', reason: 'unreadable' };
+      });
+      await expectRefused(harness, { reasonCode: 'prepare-refused', detail: 'prepare-review-receipt-unavailable' });
+    }
+  });
+
+  it('hands over the in-scope findings only, and refuses when none is in scope', async () => {
+    const outside: ReviewRequestFinding = { ...major, findingId: 'finding-3', filePath: 'src/other.ts' };
+    const mixed = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedFailedHold(mixed, 'review-passed', () => recorded([outside, major]));
+    mixed.setChangedPaths(['src/ex.ts']);
+    expect(await advance(mixed)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+    expect(mixed.fixRequests.map((request) => request.numberedFixes)).toEqual([[MAJOR_FIX]]);
+
+    const none = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedFailedHold(none, 'review-passed', () => recorded([outside]));
+    none.setChangedPaths(['src/ex.ts']);
+    await expectRefused(none, { reasonCode: 'no-in-scope-findings' });
+  });
+
+  it('the escalation round still prepares from its park\'s findings when the receipt is gone', async () => {
+    const attemptIds = ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'];
+    const parked = { findingId: major.findingId, severity: 'major' as const, summary: major.summary, filePath: major.filePath, line: major.line };
+    const harness = await makeHarness(
+      runRecord({ round: 2, attemptIds, seatEscalation: { seat: 'fx-2', freshSession: true, findings: [parked] } }),
+      [collectedAttempt()],
+    );
+    await seedFailedHold(harness, 'review-failed', () => null);
+    await harness.runJournal.append(laneRunConductEntry(harness.deps.newUlid(), RUN_ID, 'fixing', LATER, 'escalation-seat'));
+    Object.assign(harness.deps, { escalationSeat: 'fx-2' });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([[MAJOR_FIX]]);
   });
 });

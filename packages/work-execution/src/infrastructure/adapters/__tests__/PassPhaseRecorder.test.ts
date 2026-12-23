@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { conductorPassTimingOf } from '../../../domain/conductor-pass-timing.js';
 import { PassMetrics, PASS_METRICS_FILE_NAME } from '../PassMetrics.helper.js';
-import { PassPhaseRecorder, inCurrentPhase, inGatePollSource, instrumentPort, noteRemoteCall, noteShadowMismatch, noteStateRead, noteVerbCall, noteVerbFallback } from '../PassPhaseRecorder.adapter.js';
+import { PassPhaseRecorder, inCurrentPhase, inGatePollSource, instrumentPort, noteLockWait, noteRemoteCall, noteShadowMismatch, noteStateRead, noteStateWrite, noteVerbCall, noteVerbFallback, timeLockWait, timeStateWrite } from '../PassPhaseRecorder.adapter.js';
 
 function fakeClock(): { now: () => number; advance: (ms: number) => void } {
   let t = 0;
@@ -379,6 +379,99 @@ describe('noteStateRead', () => {
       { file: 'attempts', count: 1, totalMs: 0 },
       { file: 'lane-runs', count: 2, totalMs: 0 },
     ]);
+  });
+});
+
+describe('state writes, lock waits and per-phase state time', () => {
+  it('per-phase stateReadMs, stateWriteMs and lockWaitMs sum to the pass totals', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const spend = (note: (file: 'attempts' | 'lane-runs') => () => void, file: 'attempts' | 'lane-runs', ms: number): void => {
+      const finish = note(file);
+      clock.advance(ms);
+      finish();
+    };
+    const { timing } = await recorder.measure(async () => {
+      spend(noteStateRead, 'attempts', 1);
+      await recorder.inPhase('gate-poll', async () => {
+        spend(noteLockWait, 'attempts', 20);
+        spend(noteStateRead, 'attempts', 3);
+        spend(noteStateWrite, 'attempts', 50);
+      });
+      await recorder.inPhase('collect', async () => {
+        spend(noteLockWait, 'lane-runs', 4);
+        spend(noteStateWrite, 'lane-runs', 6);
+      });
+    });
+    const phase = (name: string) => timing?.phases.find((p) => p.phase === name);
+    expect(phase('decide')).toMatchObject({ stateReadMs: 1 });
+    expect(phase('gate-poll')).toMatchObject({ stateReadMs: 3, stateWriteMs: 50, lockWaitMs: 20 });
+    expect(phase('collect')).toMatchObject({ stateWriteMs: 6, lockWaitMs: 4 });
+    expect('stateReadMs' in (phase('collect') ?? {})).toBe(false);
+    const total = (list: readonly { totalMs: number }[] | undefined) => (list ?? []).reduce((sum, entry) => sum + entry.totalMs, 0);
+    const perPhase = (key: 'stateReadMs' | 'stateWriteMs' | 'lockWaitMs') =>
+      (timing?.phases ?? []).reduce((sum, p) => sum + (p[key] ?? 0), 0);
+    expect(timing?.stateReads).toEqual([{ file: 'attempts', count: 2, totalMs: 4 }]);
+    expect(perPhase('stateReadMs')).toBe(total(timing?.stateReads));
+    expect(timing?.stateWrites).toEqual([{ file: 'attempts', count: 1, totalMs: 50 }, { file: 'lane-runs', count: 1, totalMs: 6 }]);
+    expect(perPhase('stateWriteMs')).toBe(total(timing?.stateWrites));
+    expect(timing?.lockWaits).toEqual([{ file: 'attempts', count: 1, totalMs: 20 }, { file: 'lane-runs', count: 1, totalMs: 4 }]);
+    expect(perPhase('lockWaitMs')).toBe(total(timing?.lockWaits));
+  });
+
+  it('timeLockWait stops at acquisition, and counts the whole wait when the lock was never taken', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    const { result, timing } = await recorder.measure(async () => {
+      const value = await timeLockWait('attempts', async (acquired) => {
+        clock.advance(5);
+        acquired();
+        clock.advance(100);
+        return 'done';
+      });
+      await expect(timeLockWait('lane-runs', async () => {
+        clock.advance(8);
+        throw new Error('lock timeout');
+      })).rejects.toThrow('lock timeout');
+      return value;
+    });
+    expect(result).toBe('done');
+    expect(timing?.lockWaits).toEqual([{ file: 'attempts', count: 1, totalMs: 5 }, { file: 'lane-runs', count: 1, totalMs: 8 }]);
+  });
+
+  it('timeStateWrite keeps the result and the error, inside a pass, outside one and with a throwing clock', async () => {
+    let reads = 0;
+    const brokenLater = new PassPhaseRecorder(() => {
+      reads += 1;
+      if (reads === 3) {
+        throw new Error('clock');
+      }
+      return 0;
+    });
+    const { result, timing } = await brokenLater.measure(() => timeStateWrite('attempts', async () => 7));
+    expect(result).toBe(7);
+    expect('stateWrites' in (timing ?? {})).toBe(false);
+    await expect(timeStateWrite('attempts', async () => 8)).resolves.toBe(8);
+    const clock = fakeClock();
+    const failing = await new PassPhaseRecorder(clock.now).measure(async () => {
+      await expect(timeStateWrite('attempts', async () => {
+        clock.advance(2);
+        throw new Error('disk full');
+      })).rejects.toThrow('disk full');
+    });
+    expect(failing.timing?.stateWrites).toEqual([{ file: 'attempts', count: 1, totalMs: 2 }]);
+  });
+
+  it('starts every pass from zero writes and lock waits', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    await recorder.measure(async () => {
+      noteStateWrite('attempts')();
+      noteLockWait('attempts')();
+    });
+    const { timing } = await recorder.measure(async () => undefined);
+    expect('stateWrites' in (timing ?? {})).toBe(false);
+    expect('lockWaits' in (timing ?? {})).toBe(false);
   });
 });
 

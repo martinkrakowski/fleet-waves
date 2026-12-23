@@ -26,6 +26,9 @@ export type BoardActionOutcome =
   | { readonly ok: true; readonly outcome: "resolved" | "unchanged"; readonly revision: number }
   | { readonly ok: false; readonly code: BoardActionFailureCode; readonly reason: string };
 
+/** The `ok: false` member of `BoardActionOutcome`, shared by every write helper. */
+export type WriteActionFailure = Extract<BoardActionOutcome, { readonly ok: false }>;
+
 export type ProxySender = (options: PostWriteOperationOptions) => Promise<PostWriteOperationResult>;
 
 export type ResolvableOwnerItemKind = "secret" | "backup" | "other";
@@ -89,7 +92,7 @@ export function withdrawConfirmBody(
   };
 }
 
-function refusal(code: BoardActionFailureCode, reason: string): BoardActionOutcome {
+function refusal(code: BoardActionFailureCode, reason: string): WriteActionFailure {
   return { ok: false, code, reason };
 }
 
@@ -148,7 +151,14 @@ function mapSuccessBody(body: unknown): BoardActionOutcome {
   return { ok: true, outcome, revision };
 }
 
-function mapFailure(result: Extract<PostWriteOperationResult, { ok: false }>): BoardActionOutcome {
+/**
+ * Map one failed proxy result to the shared write failure outcome. The single
+ * copy of the failure mapping: every write helper reuses this instead of
+ * keeping its own status table.
+ */
+export function mapWriteFailure(
+  result: Extract<PostWriteOperationResult, { ok: false }>,
+): WriteActionFailure {
   const status = result.status;
   const reason = envelopeReason(result.body) ?? result.error;
   if (status === null) {
@@ -179,6 +189,66 @@ function mapFailure(result: Extract<PostWriteOperationResult, { ok: false }>): B
     return refusal("unavailable", reason);
   }
   return refusal("malformed", reason);
+}
+
+/**
+ * Build the failure outcome for a thrown send: a timeout stays a timeout and
+ * everything else is a network failure. Both mean the write may have happened.
+ */
+export function thrownWriteFailure(error: unknown): WriteActionFailure {
+  return thrownCode(error) === "timeout"
+    ? refusal("timeout", "the request timed out")
+    : refusal("network", "the request failed");
+}
+
+/** Codes whose failure leaves whether the write happened unknown. */
+const UNCERTAIN_CODES: readonly BoardActionFailureCode[] = [
+  "timeout",
+  "network",
+  "unavailable",
+  "malformed",
+];
+
+/**
+ * True only for the failure codes that mean the proxy may or may not have
+ * recorded the write (a timeout, a network failure, an unavailable API or an
+ * unreadable answer). Every other code is a refusal that sent nothing through.
+ */
+export function writeMayHaveHappened(code: BoardActionFailureCode): boolean {
+  return UNCERTAIN_CODES.includes(code);
+}
+
+export interface BoardActionBanner {
+  readonly tone: "ok" | "warn" | "danger";
+  readonly text: string;
+}
+
+/**
+ * The banner for one owner-item outcome. A failure that leaves the write
+ * uncertain never claims that nothing was recorded.
+ */
+export function resolveOutcomeBanner(result: BoardActionOutcome): BoardActionBanner {
+  if (result.ok) {
+    return {
+      tone: "ok",
+      text:
+        result.outcome === "resolved"
+          ? "Recorded; the item leaves Waiting."
+          : "Already resolved; nothing was changed.",
+    };
+  }
+  if (writeMayHaveHappened(result.code)) {
+    return {
+      tone: "warn",
+      text:
+        "This may or may not have been recorded (" +
+        result.code +
+        "): " +
+        result.reason +
+        ". Reload the page and check before you try again.",
+    };
+  }
+  return { tone: "danger", text: "Not recorded (" + result.code + "): " + result.reason };
 }
 
 /**
@@ -216,9 +286,7 @@ export async function resolveOwnerItemViaProxy(
       timeoutMs: options?.timeoutMs,
     });
   } catch (error) {
-    return thrownCode(error) === "timeout"
-      ? refusal("timeout", "the request timed out")
-      : refusal("network", "the request failed");
+    return thrownWriteFailure(error);
   }
   if (!isRecord(result)) {
     return refusal("malformed", "the proxy answer was not recognised");
@@ -226,5 +294,5 @@ export async function resolveOwnerItemViaProxy(
   if (result.ok === true) {
     return mapSuccessBody(result.body);
   }
-  return mapFailure(result);
+  return mapWriteFailure(result);
 }

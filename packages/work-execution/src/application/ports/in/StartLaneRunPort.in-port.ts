@@ -58,7 +58,7 @@ export type StartLaneRunResult =
   | {
       readonly outcome: 'no-capacity';
       /** Closed code for why admission refused; absent when the use case cannot name one. */
-      readonly reason?: 'dependency-pending' | 'path-overlap';
+      readonly reason?: 'dependency-pending' | 'path-overlap' | 'base-red';
       readonly blockedBy?: LaneRunAdmissionBlockers;
     }
   /**

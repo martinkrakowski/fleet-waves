@@ -7,15 +7,18 @@ import {
   AllowedSeatAdapter,
   AttemptArtifactAdapter,
   AttemptRepositoryAdapter,
+  AttemptReviewLocator,
   BriefAuthoringAdapter,
   BriefKnowledgeAdapter,
   ExecutionJournalAdapter,
   ExecutionObservationAdapter,
   LanePlanRepositoryAdapter,
   LaneStreamTailAdapter,
+  LaneUsageLogFileAdapter,
   MergeRecordRepositoryAdapter,
   ExecutionRunnerAdapter,
   ForgeActionAdapter,
+  OpencodeApiUsageAdapter,
   ConductorHaltAdapter,
   ConductorDriverLeaseAdapter,
   ConductorPassTraceAdapter,
@@ -33,6 +36,7 @@ import {
   SeatCatalogAdapter,
   SeatObservationRepositoryAdapter,
   SeatTicketRepositoryAdapter,
+  SpendLedgerFileAdapter,
   WorkOrderRepositoryAdapter,
   WorkspaceAdapter,
   ExecutorForHost,
@@ -42,6 +46,7 @@ import {
   resolveRoleExecutors,
   resolveRunnerCapabilityProfile,
   sha256HexDigest,
+  usageRouteForAttempt,
   type AcceptanceAssessmentDelegate,
   type AcceptanceEvidenceDelegate,
   type CancelPreparedAttemptRequest,
@@ -628,6 +633,25 @@ export function createConfiguredWorkComposition(
     resolveAttempt: async (attemptId) =>
       await attemptRepo.findAttemptById(attemptId),
   });
+  // SPEND-1C: a stopped or collected attempt's usage is read over the same
+  // opencode route a review of that attempt dials; the route rule is the
+  // shared helper the CLI uses too. The telemetry stores live on the same
+  // state directory as every other store (in memory without one).
+  const attemptReviewLocator = new AttemptReviewLocator({
+    findAttempt: (id) => attemptRepo.findAttemptById(id),
+    executorForHost,
+    hosts: options?.installation?.hosts,
+    legacyRoute: {
+      ...(runnerRemotePort !== undefined ? { remotePort: runnerRemotePort } : {}),
+      ...(runnerRemoteHost !== undefined ? { remoteHost: runnerRemoteHost } : {}),
+    },
+  });
+  const opencodeUsage = new OpencodeApiUsageAdapter({
+    ocmRunBin,
+    routeForAttempt: (attempt) => usageRouteForAttempt(attemptReviewLocator, attempt),
+  });
+  const laneUsageLog = new LaneUsageLogFileAdapter({ stateDir });
+  const spendLedger = new SpendLedgerFileAdapter({ stateDir });
   // Free-seat policy (plan F3/F5): the adapter reads the installation's seat
   // catalogue and policy as a structural subset. A seat mapped from a v1 file
   // carries no cost class, so it stays out of the catalogue: with the flag
@@ -763,7 +787,11 @@ export function createConfiguredWorkComposition(
       workOrderRepo,
       profileRead,
     }),
-    registerWorkOrder: new RegisterWorkOrderUseCase({ workOrderRepo, profileRead }),
+    registerWorkOrder: new RegisterWorkOrderUseCase({
+      workOrderRepo,
+      profileRead,
+      unitSize: installationModel?.policy?.unitSize,
+    }),
     inspectWorkOrder: new InspectWorkOrderUseCase({ workOrderRepo, attemptRepo, journal }),
     inspectAttempt: new InspectAttemptUseCase({ attemptRepo, runnerForAttempt }),
     attemptExecutorFor: (attempt) => {
@@ -883,6 +911,14 @@ export function createConfiguredWorkComposition(
           journal,
           runner,
           runnerForAttempt,
+          // SPEND-1C: the same four ports the CLI gives its stop, so a stop
+          // through the API records usage and spend too. The adapter keeps
+          // its default read limit: a read cut short would leave no ledger
+          // row, and the attempt is already stopped here.
+          usage: opencodeUsage,
+          usageLog: laneUsageLog,
+          spendLedger,
+          isProxy: types.isProxy,
         }),
         // The durable state directory backs the audit journal; a disposable
         // API keeps an in-memory journal for its process lifetime.
@@ -928,6 +964,12 @@ export function createConfiguredWorkComposition(
       artifactPort,
       briefKnowledge,
       runnerForAttempt,
+      // SPEND-1C: the same four ports the CLI gives its collection, so a
+      // collection through the API records usage and spend too.
+      usage: opencodeUsage,
+      usageLog: laneUsageLog,
+      spendLedger,
+      isProxy: types.isProxy,
     }),
     prepareFixAttempt: guardedPrepareFixAttempt,
     requestAttemptAcceptance: new RequestAttemptAcceptanceUseCase({

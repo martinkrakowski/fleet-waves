@@ -27,8 +27,8 @@
     "format": "prettier --write \"**/*.{ts,tsx,json,yaml,md}\""
   },
   "devDependencies": {
-    "@hexagen-monaco/arch-linter": "0.17.4",
-    "@hexagen-monaco/sync": "0.17.4",
+    "@hexagen-monaco/arch-linter": "0.19.0",
+    "@hexagen-monaco/sync": "0.19.0",
     "@vitest/coverage-v8": "^4.1.0",
     "eslint": "^9.0.0",
     "prettier": "^3.0.0",
@@ -41,5 +41,10 @@
     "cross-spawn@npm:^7.0.5": "7.1.0",
     "cross-spawn@npm:^7.0.6": "7.1.0",
     "vite@npm:^6.0.0 || ^7.0.0 || ^8.0.0": "8.3.7"
+  },
+  "dependenciesMeta": {
+    "esbuild": {
+      "built": true
+    }
   }
 }

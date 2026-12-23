@@ -50,9 +50,24 @@ function findingOperationPath(suffix: string) {
 }
 
 /**
+ * Build the path builder for the project-scoped operation. The only path
+ * parameter is the project id, percent-encoded as one segment; an absent or
+ * unsafe id yields null so the proxy refuses the write.
+ */
+function projectOperationPath(suffix: string) {
+  return (params: Readonly<Record<string, string>>): string | null => {
+    const projectId = params["projectId"];
+    if (!isSafeProjectId(projectId)) {
+      return null;
+    }
+    return `/v1/projects/${encodeURIComponent(projectId)}/${suffix}`;
+  };
+}
+
+/**
  * The production registry. `W5a` owns the three attempt actions and `W8b`
  * owns the finding-disposition action; the remaining consumer units (W5b,
- * W7b, Q5-2, TD7, WB13b, KA5) add their own entries later. There is no path
+ * W7b, TD7, WB13b, KA5) add their own entries later. There is no path
  * passthrough: only these ids are forwardable.
  */
 export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Object.freeze({
@@ -126,6 +141,25 @@ export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Ob
     buildPath: (params) =>
       isSafePathParam(params["id"]) ? `/v1/tokens/${params["id"]}/revoke` : null,
   },
+  answerOwnerQuestion: {
+    id: "answerOwnerQuestion",
+    method: "POST",
+    scope: "message",
+    buildPath: (params) =>
+      isSafePathParam(params["id"]) ? `/v1/questions/${params["id"]}/answers` : null,
+  },
+  probeProject: {
+    id: "probeProject",
+    method: "POST",
+    scope: "operate",
+    buildPath: projectOperationPath("probe"),
+  },
+  retireProject: {
+    id: "retireProject",
+    method: "POST",
+    scope: "operate",
+    buildPath: projectOperationPath("retire"),
+  },
 });
 
 /** Keys that must never be looked up on a registry or params record. */
@@ -156,6 +190,34 @@ export function isSafePathParam(value: unknown): value is string {
   return value !== "." && value !== "..";
 }
 
+/**
+ * A project id is free text of 1..128 characters that is sent percent-encoded.
+ * "/", "\\", "?", "." and "..", control characters, blank values and unpaired
+ * surrogates are refused. The API server cuts the path at a decoded "?".
+ */
+export function isSafeProjectId(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > MAX_PATH_PARAM_LENGTH) {
+    return false;
+  }
+  if (value.trim() === "" || value === "." || value === "..") {
+    return false;
+  }
+  // \p{Cs} matches only unpaired surrogates under the "u" flag.
+  return !/[/\\?\p{Cc}\p{Cs}]/u.test(value);
+}
+
+const PROJECT_TARGET_PATH_PATTERN = /^\/v1\/projects\/([^/]+)\/(?:probe|retire)$/;
+
+/** True when `segment` is exactly the encoding of a safe project id. */
+function isEncodedProjectId(segment: string): boolean {
+  try {
+    const projectId = decodeURIComponent(segment);
+    return isSafeProjectId(projectId) && encodeURIComponent(projectId) === segment;
+  } catch {
+    return false;
+  }
+}
+
 const TARGET_PATH_PATTERN = /^\/v1\/[A-Za-z0-9._/-]+$/;
 const MAX_TARGET_PATH_LENGTH = 512;
 
@@ -163,11 +225,16 @@ const MAX_TARGET_PATH_LENGTH = 512;
  * A target path is safe when it is a string of at most 512 characters matching
  * `/^\/v1\/[A-Za-z0-9._/-]+$/`, has no ".." anywhere, has no "." segment, no
  * empty segment (no "//" and no trailing "/"), and every "/"-delimited segment
- * after "/v1/" passes `isSafePathParam`.
+ * after "/v1/" passes `isSafePathParam`. The project probe and retire paths are
+ * the exception: their id segment must be the exact encoding of a safe project id.
  */
 export function isSafeTargetPath(path: unknown): path is string {
   if (typeof path !== "string") {
     return false;
+  }
+  const project = PROJECT_TARGET_PATH_PATTERN.exec(path);
+  if (project !== null) {
+    return isEncodedProjectId(project[1]!);
   }
   if (path.length === 0 || path.length > MAX_TARGET_PATH_LENGTH) {
     return false;

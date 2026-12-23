@@ -1,5 +1,5 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV17.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV17, INV19 and INV23.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
  * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
@@ -12,15 +12,17 @@
  * FLEET_SENTINEL_WORKTREE_CLONE, FLEET_SENTINEL_WORKTREE_LIMIT, FLEET_SENTINEL_WORKTREE_FS (optional),
  * FLEET_SENTINEL_GATE_HOST (optional; `local` or an ssh destination) and FLEET_REVIEW_API_BASE_URL for the
  * provider credit read. FLEET_SENTINEL_STALL_MINUTES (optional, integer 1..10080, default 60) sets INV14's idle
- * window; a set-but-invalid value makes every check `unknown`. A probe without its configuration is `unknown`, never `ok`.
+ * window; a set-but-invalid value makes every check `unknown`. FLEET_SENTINEL_JOBS_FILE is the absolute path of the
+ * operator's list of scheduled jobs (INV23). A probe without its configuration is `unknown`, never `ok`.
  */
-import { constants as fsConstants } from 'node:fs';
-import { mkdir, open } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { resolveApiReviewSettings } from '@fleet/evidence-and-acceptance';
-import { AttentionItemRepositoryAdapter, RecordAttentionItemUseCase } from '@fleet/operator-coordination';
+import { AttentionItemRepositoryAdapter, ClearAttentionItemUseCase, RecordAttentionItemUseCase, type AttentionItemClearVia } from '@fleet/operator-coordination';
 import {
+  AdvisoryStoreAdapter,
   AttemptRepositoryAdapter,
   ConductorDriverLeaseAdapter,
   ConductorHaltAdapter,
@@ -38,12 +40,15 @@ import {
   LANE_RUN_TERMINAL_STATES,
   WorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
+  type LaneRunJournalEntryRecord,
   LaneRunRepositoryAdapter,
   LocalExecutor,
   LunaDoctorDiagnosisAdapter,
   RunInvariantChecksUseCase,
   SshExecutor,
+  TelemetryDispositionAdapter,
   createFetchDoctorGenerate,
+  dispositionCounts,
   proxyCreditTransport,
   readInvariantCredit,
   readInvariantRunFacts,
@@ -57,9 +62,12 @@ import {
   parseGateHostCensus,
   ExecutionJournalAdapter,
   readInvariantSeatStats,
+  readRunJournalFenceUsage,
   slowestPhaseOf,
   withBlindFailures,
   withFileLock,
+  raiseScheduledJobItems,
+  readScheduledJobs,
   type CommandExecutorPort,
   type DiagnoseInvariantFailureRequest,
   type DiagnoseInvariantFailureResult,
@@ -67,14 +75,17 @@ import {
   type ForgeReadPort,
   type InvariantProbeReader,
   type InvariantThresholds,
+  type WorkOrderRecord,
   type RunInvariantChecksRequest,
   type RunInvariantChecksResult,
   classifyBaseCi,
+  deadWaitOf,
   DEFAULT_BASE_BRANCH,
   ForgeReadAdapter,
+  WORK_ORDER_STATES,
 } from '@fleet/work-execution';
 
-import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
+import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, resolveTelemetryPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
 
 import { runGhSubprocess } from './composition.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
@@ -83,6 +94,7 @@ import type { CliIo } from './index.js';
 export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
   sentinel invariants [--json]            run the invariant checks once, read-only
   sentinel invariants --doctor [--json]   also ask the Lane Doctor about failed checks (suggest only: it records a finding and an attention item and changes nothing)
+                                          and records one attention item for each finding about a scheduled job (INV23)
   sentinel findings [--json]              list the doctor findings of the last 24 hours (newest 200), claim rows that were answered hidden; runs no check
 Exit codes: 0 all checks ok, 1 any check failed or unknown (or the pass was refused), 2 usage error. The doctor never changes the exit code.`;
 
@@ -107,7 +119,7 @@ const SAFE_ISO = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,16}(?:Z|[+-][0-9]{2}:[0-
 /** The look-back and the row cap of `sentinel findings`. */
 const FINDINGS_WINDOW_MS = 24 * 60 * 60_000;
 const FINDINGS_MAX_ITEMS = 200;
-const SAFE_EVIDENCE = /^[A-Za-z0-9=:._\- /]{0,200}$/;
+const SAFE_EVIDENCE = /^[A-Za-z0-9=:._\- /@]{0,200}$/;
 
 export interface SentinelCliOptions {
   readonly stateDir?: string;
@@ -212,8 +224,8 @@ export function gateSlotSettings(
 }
 
 const BACKLOG_MAX_RECORDS = 4096;
+/** Per run, never for the whole journal. */
 const BACKLOG_MAX_JOURNAL_ENTRIES = 100_000;
-const BACKLOG_MAX_JOURNAL_BYTES = 256 * 1024 * 1024;
 
 function ownData(record: unknown, key: string): unknown {
   if (typeof record !== 'object' || record === null || types.isProxy(record)) return undefined;
@@ -248,6 +260,20 @@ async function loadRunSnapshot(stores: RunStores): Promise<RunSnapshot | null> {
   if (listing === null) return null;
   const journals = await readRunJournals(stores.runJournal, listing.runIds);
   return journals === null ? null : { listing, journals };
+}
+
+/** The per-run lists `loadRunSnapshot` needs, taken from one read of the whole journal. */
+function perRunLists(readAll: () => ReturnType<LaneRunJournalAdapter['listAll']>): RunStores['runJournal'] {
+  return {
+    listForRun: async (runId) => (await readAll()).filter((entry) => entry.runId === runId),
+    listForRuns: async (runIds) => {
+      const grouped = new Map<string, LaneRunJournalEntryRecord[]>(runIds.map((runId) => [runId, []]));
+      for (const entry of await readAll()) {
+        if (entry.runId !== null) grouped.get(entry.runId)?.push(entry);
+      }
+      return grouped;
+    },
+  };
 }
 
 interface ActiveRunsBacklogDeps {
@@ -427,14 +453,28 @@ function pendingRunsFrom(snapshot: RunSnapshot | null): PendingRuns | null {
   };
 }
 
-/** The newest `recordedAtIso` over every entry the journal holds, whether or not its run is listed. */
-function latestJournalIso(value: unknown): { iso: string | null } | null {
-  const entries = denseList(value, BACKLOG_MAX_JOURNAL_ENTRIES);
-  if (entries === null) return null;
+const BACKLOG_MAX_JOURNAL_BYTES = 256 * 1024 * 1024;
+
+/** Refuses a run journal that is not a plain file (a link included) or is too large; an absent one is empty. */
+export async function requirePlainJournal(stateDir: string): Promise<void> {
+  const info = await lstat(join(stateDir, 'run-journal.json')).catch((error: unknown) => {
+    if (ownData(error, 'code') === 'ENOENT') return null;
+    throw error;
+  });
+  if (info !== null && !info.isFile()) throw new Error('run journal file is not a plain file');
+  if (info !== null && info.size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal too large');
+}
+
+/**
+ * The newest `recordedAtIso` over every journal entry, whether or not its run is listed. The caller sets that
+ * time and nothing orders it, so no entry is skipped; only the file's size is bounded, never its number of entries.
+ */
+function latestJournalIso(entries: unknown): { iso: string | null } | null {
+  if (!Array.isArray(entries) || types.isProxy(entries)) return null;
   let lastMs = Number.NEGATIVE_INFINITY;
   let lastIso: string | null = null;
-  for (const entry of entries) {
-    const at = ownData(entry, 'recordedAtIso');
+  for (let index = 0; index < entries.length; index += 1) {
+    const at = ownData(ownData(entries, String(index)), 'recordedAtIso');
     if (!isZonedIsoDateTime(at)) return null;
     const atMs = Date.parse(at);
     if (atMs > lastMs) {
@@ -476,92 +516,13 @@ async function countQueuedOrders(
   return queued;
 }
 
-/** Reads a state file without following a symlink, bounded; null when absent. Anything else unusual throws a fixed reason. */
-async function readPlainStateFile(filePath: string): Promise<string | null> {
-  let handle;
-  try {
-    handle = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-  } catch (error: unknown) {
-    const code = typeof error === 'object' && error !== null ? (error as { code?: string }).code : undefined;
-    if (code === 'ENOENT') return null;
-    throw new Error('run journal file is not a plain file');
-  }
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) throw new Error('run journal file is not a plain file');
-    if (info.size > BACKLOG_MAX_JOURNAL_BYTES) throw new Error('run journal too large');
-    return await handle.readFile('utf8');
-  } finally {
-    await handle.close();
-  }
-}
-
-/** The entry id of one raw journal entry (own data property only); undefined when it has none. */
-function rawEntryId(entry: unknown): unknown {
-  if (typeof entry !== 'object' || entry === null) return undefined;
-  const descriptor = Object.getOwnPropertyDescriptor(entry, 'entryId');
-  return descriptor !== undefined && !descriptor.get && !descriptor.set ? descriptor.value : undefined;
-}
-
-/** The whole run journal as parsed records; a missing file is an empty journal, anything unreadable throws. */
-export async function readJournalFileEntries(stateDir: string): Promise<unknown> {
-  const target = join(stateDir, 'run-journal.json');
-  // The pending tail is read BEFORE the snapshot (a compaction landing between them then shows as a
-  // snapshot that already holds the tail's entries). Parsing stays as tolerant as it always was.
-  const tail = await readPendingTailEntries(`${target}.tail`);
-  const text = await readPlainStateFile(target);
-  if (text === null) {
-    if (tail !== null && tail.baseCount > 0) throw new Error('run journal tail does not match its snapshot');
-    return tail === null ? [] : tail.entries;
-  }
-  const snapshot: unknown = JSON.parse(text);
-  if (tail === null || !Array.isArray(snapshot)) return snapshot;
-  // The tail binds to the snapshot it extends: its base entry must sit at the base position.
-  const baseOk =
-    tail.baseCount === 0
-      ? tail.baseLastEntryId === null
-      : snapshot.length >= tail.baseCount && rawEntryId(snapshot[tail.baseCount - 1]) === tail.baseLastEntryId;
-  if (!baseOk) throw new Error('run journal tail does not match its snapshot');
-  if (snapshot.length === tail.baseCount) return [...snapshot, ...tail.entries];
-  // Longer: a compaction already folded the tail in, which holds only when every tail entry is there.
-  for (let index = 0; index < tail.entries.length; index += 1) {
-    const expected = rawEntryId(tail.entries[index]);
-    if (expected === undefined || rawEntryId(snapshot[tail.baseCount + index]) !== expected) {
-      throw new Error('run journal tail does not match its snapshot');
-    }
-  }
-  return snapshot;
-}
-
-/** The tail's header base and entries (unvalidated, like the snapshot read); null when there is no tail. */
-async function readPendingTailEntries(tailPath: string): Promise<{
-  readonly baseCount: number;
-  readonly baseLastEntryId: unknown;
-  readonly entries: readonly unknown[];
-} | null> {
-  const text = await readPlainStateFile(tailPath);
-  if (text === null) return null;
-  const complete = text.slice(0, text.lastIndexOf('\n') + 1);
-  if (complete === '') return null; // a creation torn before its header completed holds nothing
-  const lines = complete.slice(0, -1).split('\n');
-  const header: unknown = JSON.parse(lines[0] as string);
-  const read = (key: string): unknown =>
-    typeof header === 'object' && header !== null ? Object.getOwnPropertyDescriptor(header, key)?.value : undefined;
-  const baseCount = read('baseCount');
-  const baseLastEntryId = read('baseLastEntryId');
-  if (typeof baseCount !== 'number' || !Number.isSafeInteger(baseCount) || baseCount < 0) {
-    throw new Error('run journal tail header is not valid');
-  }
-  return { baseCount, baseLastEntryId, entries: lines.slice(1).map((line) => JSON.parse(line) as unknown) };
-}
-
 /**
- * INV14's reading: active runs (live, not parked, not waiting to start), the newest journaled timestamp over
- * every journal entry (not only the listed runs'), and the backlog (parked runs, held work orders, queued
+ * INV14's reading: active runs (live, not parked, not waiting to start), the newest journaled timestamp of the
+ * whole journal (not only the listed runs'), and the backlog (parked runs, held work orders, queued
  * units: a `ready` run, or a live work order with no run).
  * Own data properties only; `null` when any store or record cannot be read.
  */
-async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<ActiveRunsBacklog | null> {
+export async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<ActiveRunsBacklog | null> {
   const snapshot = await deps.loadRuns();
   if (snapshot === null) return null;
   const { listing, journals } = snapshot;
@@ -583,6 +544,290 @@ async function readActiveRunsBacklog(deps: ActiveRunsBacklogDeps): Promise<Activ
 }
 
 const UNAVAILABLE_PROBE = { unavailable: true } as const;
+
+const STRANDED_WORK_ORDERS_MAX_ROWS = 64;
+/** The most record comparisons one reading spends on dead waits; it keeps the event loop free for the pass deadline. */
+const DEAD_WAIT_MAX_COMPARISONS = 2_000_000;
+
+export type StrandedWorkOrderCode = 'dead-prerequisite' | 'never-started';
+
+/** One approved work order that nothing will start: its id, the reason, and when its wait began. */
+export interface StrandedWorkOrderRow {
+  readonly workOrderId: string;
+  readonly code: StrandedWorkOrderCode;
+  readonly sinceIso: string;
+}
+
+export interface StrandedWorkOrdersDeps {
+  /** The pass's own run listing, already loaded and shared with the other readers of the pass. */
+  readonly loadRuns: () => Promise<{ readonly listing: { readonly orderIdsWithRun: ReadonlySet<string> } } | null>;
+  readonly workOrderRepo: Pick<WorkOrderRepositoryAdapter, 'listWorkOrdersByProject'>;
+  readonly heldOrderRepo: Pick<HeldWorkOrderRepositoryAdapter, 'listHeldWorkOrders'>;
+  /** The conductor's halt marker and credit block: no wait counts the time before the last of them ended. */
+  readonly halt: Pick<ConductorHaltAdapter, 'readForStart' | 'lastCreditBlockIso'>;
+  readonly nowIso: string;
+}
+
+/**
+ * An optional own field of a record: `undefined` when the property is absent, `null` when it is present but
+ * not readable own data. An accessor is never run and never read as a value, so a field behind one is
+ * unknown, not absent: reading it as absent would hide the successor a plan reference or a superseded id
+ * names, and report a dead wait instead of an unreadable record.
+ */
+function optionalOwnData(record: unknown, key: string): unknown {
+  if (typeof record !== 'object' || record === null || types.isProxy(record)) return null;
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  if (descriptor === undefined) return undefined;
+  return 'value' in descriptor ? descriptor.value : null;
+}
+
+/** An optional own string field: absent is `undefined`, a present non-string is `null` (unreadable). */
+function optionalOwnString(record: unknown, key: string): string | undefined | null {
+  const value = optionalOwnData(record, key);
+  if (value === undefined) return undefined;
+  return typeof value === 'string' ? value : null;
+}
+
+/** A plain copy of an optional own plan reference, `undefined` when absent, `null` when malformed. */
+function readablePlanRef(record: unknown): WorkOrderRecord['planRef'] | null {
+  const planRef = optionalOwnData(record, 'planRef');
+  if (planRef === undefined) return undefined;
+  if (typeof planRef !== 'object' || planRef === null || types.isProxy(planRef)) return null;
+  const projectId = ownData(planRef, 'projectId');
+  const planId = ownData(planRef, 'planId');
+  const laneId = ownData(planRef, 'laneId');
+  if (typeof projectId !== 'string' || typeof planId !== 'string' || typeof laneId !== 'string') return null;
+  return { projectId, planId, laneId };
+}
+
+/**
+ * A plain copy of one work order record, made from own data properties only, or null when a field the
+ * dead-wait reading compares or parses is not readable own data of the right type: id, state, project,
+ * task, lane, prerequisite list, creation or update time, plan reference or superseded order. The copy
+ * carries only checked values set explicitly, so no getter of the original runs later, and an optional
+ * field behind an accessor is unreadable, never absent.
+ */
+function readableOrder(record: unknown): WorkOrderRecord | null {
+  const id = ownData(record, 'id');
+  const state = ownData(record, 'state');
+  const updatedAtIso = ownData(record, 'updatedAtIso');
+  const prerequisites = denseList(ownData(record, 'prerequisiteWorkOrderIds'), BACKLOG_MAX_RECORDS);
+  if (typeof id !== 'string' || id === '' || typeof state !== 'string' || !isZonedIsoDateTime(updatedAtIso)) return null;
+  const knownState = WORK_ORDER_STATES.find((value) => value === state);
+  if (knownState === undefined) return null;
+  if (prerequisites === null || !prerequisites.every((entry) => typeof entry === 'string')) return null;
+  const projectId = ownData(record, 'projectId');
+  const taskId = ownData(record, 'taskId');
+  const laneId = ownData(record, 'laneId');
+  const createdAtIso = ownData(record, 'createdAtIso');
+  if (typeof projectId !== 'string' || typeof taskId !== 'string' || typeof laneId !== 'string') return null;
+  if (!isZonedIsoDateTime(createdAtIso)) return null;
+  const planRef = readablePlanRef(record);
+  if (planRef === null) return null;
+  const supersedesWorkOrderId = optionalOwnString(record, 'supersedesWorkOrderId');
+  if (supersedesWorkOrderId === null) return null;
+  const copy = {
+    id,
+    projectId,
+    taskId,
+    laneId,
+    state: knownState,
+    prerequisiteWorkOrderIds: prerequisites,
+    createdAtIso,
+    updatedAtIso,
+    ...(planRef === undefined ? {} : { planRef }),
+    ...(supersedesWorkOrderId === undefined ? {} : { supersedesWorkOrderId }),
+  };
+  return copy as unknown as WorkOrderRecord;
+}
+
+/** The readable work orders by id, or null when one record is not readable (never a partial list). */
+function ordersById(records: readonly unknown[]): Map<string, WorkOrderRecord> | null {
+  const byId = new Map<string, WorkOrderRecord>();
+  for (const record of records) {
+    const order = readableOrder(record);
+    if (order === null) return null;
+    byId.set(order.id, order);
+  }
+  return byId;
+}
+
+/** The work order ids the held-order store lists, or null when its answer is not a readable `ok` list. */
+async function heldOrderIds(heldOrderRepo: StrandedWorkOrdersDeps['heldOrderRepo']): Promise<Set<string> | null> {
+  const listed = await heldOrderRepo.listHeldWorkOrders();
+  if (ownData(listed, 'outcome') !== 'ok') return null;
+  const records = denseList(ownData(listed, 'records'), BACKLOG_MAX_RECORDS);
+  if (records === null) return null;
+  const ids = new Set<string>();
+  for (const record of records) {
+    const id = ownData(record, 'workOrderId');
+    if (typeof id !== 'string') return null;
+    ids.add(id);
+  }
+  return ids;
+}
+
+/** The later of two readable times; the first one when they are the same instant. */
+function laterIso(left: string, right: string): string {
+  return Date.parse(right) > Date.parse(left) ? right : left;
+}
+
+/**
+ * The start of the current window in which the conductor could start orders: the last change of its halt marker
+ * or the last pass a credit block stopped, whichever is later. While it is halted that is now, so halted time
+ * never counts as waiting. `startIso` is null when it was never stopped; null as a whole when the marker cannot be read.
+ */
+async function activeWindow(halt: StrandedWorkOrdersDeps['halt'], nowIso: string): Promise<{ readonly startIso: string | null } | null> {
+  const state = await halt.readForStart(nowIso);
+  if (state.state === 'unreadable') return null;
+  if (state.state === 'halted') return { startIso: nowIso };
+  const changedAtIso = state.record?.changedAtIso ?? null;
+  const blockedAtIso = await halt.lastCreditBlockIso();
+  if (changedAtIso === null || blockedAtIso === null) return { startIso: changedAtIso ?? blockedAtIso };
+  return { startIso: laterIso(changedAtIso, blockedAtIso) };
+}
+
+/** When the order's wait began: the latest of its own update, its known prerequisites' and the active window's start. */
+function waitStartIso(order: WorkOrderRecord, byId: ReadonlyMap<string, WorkOrderRecord>, windowStartIso: string | null): string {
+  let latest = windowStartIso === null ? order.updatedAtIso : laterIso(order.updatedAtIso, windowStartIso);
+  for (const prerequisiteId of order.prerequisiteWorkOrderIds) {
+    const prerequisite = byId.get(prerequisiteId);
+    if (prerequisite !== undefined) latest = laterIso(latest, prerequisite.updatedAtIso);
+  }
+  return latest;
+}
+
+/** Orders that can succeed one another, directly or through others of the group. */
+interface SuccessionGroup {
+  readonly orders: WorkOrderRecord[];
+  stopped: number;
+}
+
+/**
+ * The succession group of every order, by order id. One order can succeed another only by naming it as superseded
+ * or by sharing its project, task and lane, so an order outside a prerequisite's group never decides its wait.
+ */
+function successionGroups(byId: ReadonlyMap<string, WorkOrderRecord>): ReadonlyMap<string, SuccessionGroup> {
+  const groups = new Map<string, SuccessionGroup>();
+  for (const order of byId.values()) groups.set(order.id, { orders: [order], stopped: order.state === 'stopped' ? 1 : 0 });
+  const join = (leftId: string, rightId: string): void => {
+    const left = groups.get(leftId);
+    const right = groups.get(rightId);
+    if (left === undefined || right === undefined || left === right) return;
+    // The smaller group moves, so one order moves at most log2(n) times.
+    const [kept, moved] = left.orders.length >= right.orders.length ? [left, right] : [right, left];
+    for (const order of moved.orders) {
+      kept.orders.push(order);
+      groups.set(order.id, kept);
+    }
+    kept.stopped += moved.stopped;
+  };
+  const firstOfLineage = new Map<string, string>();
+  for (const order of byId.values()) {
+    const lineage = JSON.stringify([order.projectId, order.taskId, order.laneId]);
+    const first = firstOfLineage.get(lineage);
+    if (first === undefined) firstOfLineage.set(lineage, order.id);
+    else join(first, order.id);
+    if (order.supersedesWorkOrderId !== undefined) join(order.supersedesWorkOrderId, order.id);
+  }
+  return groups;
+}
+
+/**
+ * The waiting orders whose wait `deadWaitOf` calls dead. It is asked about one prerequisite at a time, with that
+ * prerequisite's succession group only, and its answer is kept for every order outside the group: such an order is
+ * never a successor, so the answer does not depend on it. Null when the comparisons would pass the limit.
+ */
+function deadWaitIds(waiting: readonly WorkOrderRecord[], byId: ReadonlyMap<string, WorkOrderRecord>): ReadonlySet<string> | null {
+  const groups = successionGroups(byId);
+  const answers = new Map<string, boolean>();
+  let comparisons = 0;
+  const isDead = (order: WorkOrderRecord, prerequisiteId: string): boolean | null => {
+    const group = groups.get(prerequisiteId);
+    const reusable = group === undefined || groups.get(order.id) !== group;
+    const answer = reusable ? answers.get(prerequisiteId) : undefined;
+    if (answer !== undefined) return answer;
+    // One pass over the group to find the prerequisite, and at most one more for each stopped order in it.
+    comparisons += group === undefined ? 1 : group.orders.length * (1 + group.stopped);
+    if (comparisons > DEAD_WAIT_MAX_COMPARISONS) return null;
+    const { dead } = deadWaitOf({ ...order, prerequisiteWorkOrderIds: [prerequisiteId] }, group?.orders ?? []);
+    if (reusable) answers.set(prerequisiteId, dead);
+    return dead;
+  };
+  const deadIds = new Set<string>();
+  for (const order of waiting) {
+    for (const prerequisiteId of order.prerequisiteWorkOrderIds) {
+      const dead = isDead(order, prerequisiteId);
+      if (dead === null) return null;
+      if (!dead) continue;
+      deadIds.add(order.id);
+      break;
+    }
+  }
+  return deadIds;
+}
+
+/** True when every prerequisite is known and merged; an order without prerequisites has nothing left to wait for. */
+function everyPrerequisiteMerged(order: WorkOrderRecord, byId: ReadonlyMap<string, WorkOrderRecord>): boolean {
+  for (const prerequisiteId of order.prerequisiteWorkOrderIds) {
+    const prerequisite = byId.get(prerequisiteId);
+    if (prerequisite === undefined || prerequisite.state !== 'merged') return false;
+  }
+  return true;
+}
+
+/** Why one run-less approved order is stranded, or null when something may still start it. */
+function strandedOrderCode(
+  order: WorkOrderRecord,
+  deadIds: ReadonlySet<string>,
+  byId: ReadonlyMap<string, WorkOrderRecord>,
+  heldIds: ReadonlySet<string>,
+): StrandedWorkOrderCode | null {
+  // A dead wait wins over every other reason: its prerequisite can never end.
+  if (deadIds.has(order.id)) return 'dead-prerequisite';
+  // A held order waits for an overlap or a slot, which can still free.
+  if (heldIds.has(order.id)) return null;
+  return everyPrerequisiteMerged(order, byId) ? 'never-started' : null;
+}
+
+/** Oldest wait first, then by id in code unit order. */
+function compareStrandedRows(left: StrandedWorkOrderRow, right: StrandedWorkOrderRow): number {
+  const byTime = Date.parse(left.sinceIso) - Date.parse(right.sinceIso);
+  if (byTime !== 0) return byTime;
+  if (left.workOrderId < right.workOrderId) return -1;
+  if (left.workOrderId > right.workOrderId) return 1;
+  return 0;
+}
+
+/**
+ * The approved work orders that no run names and that nothing will start: those whose wait is dead, and those
+ * whose prerequisites all merged while no held record waits. Rows carry an id, a code and the time the wait
+ * started (the latest update among the order and its known prerequisites, and never before the conductor's last
+ * halt or credit block ended), oldest first, at most 64 of them. Read-only; null when a store or a record cannot
+ * be read or the dead waits would take too many comparisons, never an empty list.
+ */
+export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Promise<readonly StrandedWorkOrderRow[] | null> {
+  const snapshot = await deps.loadRuns();
+  if (snapshot === null) return null;
+  const listedOrders = denseList(await deps.workOrderRepo.listWorkOrdersByProject(), BACKLOG_MAX_RECORDS);
+  if (listedOrders === null) return null;
+  const byId = ordersById(listedOrders);
+  if (byId === null) return null;
+  const heldIds = await heldOrderIds(deps.heldOrderRepo);
+  if (heldIds === null) return null;
+  const window = await activeWindow(deps.halt, deps.nowIso);
+  if (window === null) return null;
+  const waiting = [...byId.values()].filter((order) => order.state === 'approved' && !snapshot.listing.orderIdsWithRun.has(order.id));
+  const deadIds = deadWaitIds(waiting, byId);
+  if (deadIds === null) return null;
+  const rows: StrandedWorkOrderRow[] = [];
+  for (const order of waiting) {
+    const code = strandedOrderCode(order, deadIds, byId, heldIds);
+    if (code === null) continue;
+    rows.push({ workOrderId: order.id, code, sinceIso: waitStartIso(order, byId, window.startIso) });
+  }
+  return rows.sort(compareStrandedRows).slice(0, STRANDED_WORK_ORDERS_MAX_ROWS);
+}
 
 /**
  * INV17's reading: the default branch's head state under the installation's required checks, read through the
@@ -695,7 +940,7 @@ export function composeSentinelRun(
     },
     // A store that cannot be parsed counts as one corrupt record; a readable one counts none.
     journalIntegrity: async (ms) => {
-      if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined) return unavailable;
+      if (stateDir === undefined || runRepo === undefined || runJournal === undefined || attemptRepo === undefined) return unavailable;
       const [facts, attempts] = await Promise.allSettled([runFacts(ms), attemptRepo.listAllAttempts()]);
       // The run and journal stores answering `unavailable` means integrity could not be assessed: unknown.
       if (facts.status === 'rejected' || 'unavailable' in facts.value) return unavailable;
@@ -709,7 +954,7 @@ export function composeSentinelRun(
           return unavailable;
         }
       }
-      return { corruptCount: 0 };
+      return { corruptCount: 0, fenceMarks: await readRunJournalFenceUsage(stateDir) };
     },
     // INV10: the active runs' recorded worktrees, probed in one batch per host. The probe reaches the hosts
     // through the installation's own host resolution; without an installation the reading is unavailable.
@@ -775,9 +1020,11 @@ export function composeSentinelRun(
   // be read, or a record that is malformed, makes the reading unavailable, never an empty backlog.
   // One read of the run and journal stores per pass, shared by INV14, INV15 and INV16 (reset for each request).
   let runsRead: Promise<RunSnapshot | null> | undefined;
+  let journalRead: ReturnType<LaneRunJournalAdapter['listAll']> | undefined;
+  const readJournal = (journal: LaneRunJournalAdapter): ReturnType<LaneRunJournalAdapter['listAll']> => (journalRead ??= journal.listAll());
   const loadRuns = (): Promise<RunSnapshot | null> => {
     if (runRepo === undefined || runJournal === undefined) return Promise.resolve(null);
-    runsRead ??= loadRunSnapshot({ runRepo, runJournal });
+    runsRead ??= loadRunSnapshot({ runRepo, runJournal: perRunLists(() => readJournal(runJournal)) });
     return runsRead;
   };
   const workOrderRepo = stateDir === undefined ? undefined : new WorkOrderRepositoryAdapter({ stateDir, readOnly: true });
@@ -787,8 +1034,21 @@ export function composeSentinelRun(
       return unavailable;
     }
     try {
-      const readJournalEntries = (): Promise<unknown> => readJournalFileEntries(stateDir);
+      await requirePlainJournal(stateDir);
+      const readJournalEntries = (): Promise<unknown> => readJournal(runJournal);
       return (await readActiveRunsBacklog({ loadRuns, readJournalEntries, workOrderRepo, heldOrderRepo })) ?? unavailable;
+    } catch {
+      return unavailable;
+    }
+  };
+  // The approved work orders nothing will start, from the pass's shared run listing, the work order and held-order stores and the halt marker.
+  readers.strandedWorkOrders = async () => {
+    if (runRepo === undefined || runJournal === undefined || workOrderRepo === undefined || heldOrderRepo === undefined || halt === undefined) {
+      return unavailable;
+    }
+    try {
+      const nowIso = new Date(passNowMs()).toISOString();
+      return (await readStrandedWorkOrders({ loadRuns, workOrderRepo, heldOrderRepo, halt, nowIso })) ?? unavailable;
     } catch {
       return unavailable;
     }
@@ -811,6 +1071,36 @@ export function composeSentinelRun(
     }
   };
   readers.defaultBranchCi = (ms) => defaultBranchCiReading(options, ms);
+  // INV19: the installation says whether telemetry is exported; the disposition store says whether it is.
+  readers.telemetryExport = async () => {
+    try {
+      const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
+      if (loaded.status === 'invalid' || stateDir === undefined) return unavailable;
+      const { enabled } = resolveTelemetryPolicy((loaded.installation as { policy?: unknown }).policy);
+      if (!enabled) return { configured: false, pending: 0, lastExportAtIso: null };
+      const read = await new TelemetryDispositionAdapter({ stateDir, readOnly: true }).read();
+      if (read.outcome !== 'read') return unavailable;
+      return {
+        configured: true,
+        pending: dispositionCounts(read.record).pending,
+        lastExportAtIso: read.record.lastExportAtIso,
+      };
+    } catch {
+      return unavailable;
+    }
+  };
+  readers.scheduledJobs = (ms) =>
+    readScheduledJobs(
+      {
+        listPath: envValue(env, 'FLEET_SENTINEL_JOBS_FILE'),
+        stateDir,
+        local: executor,
+        remote: (host) => new SshExecutor({ host }),
+        localEnv: driverUnitEnv(env),
+        nowIso: options.now ?? (() => new Date().toISOString()),
+      },
+      ms,
+    );
   // INV1 needs the host's gate-slot settings; values `bin/gate-slot` would refuse leave only INV1 unknown.
   const slotSettings = gateSlotSettings(env);
   if (slotSettings === null) readers.gatingRuns = async () => unavailable;
@@ -839,6 +1129,7 @@ export function composeSentinelRun(
   });
   return (request) => {
     runsRead = undefined;
+    journalRead = undefined;
     return useCase.runInvariantChecks(request);
   };
 }
@@ -920,6 +1211,21 @@ export function sentinelThresholds(options: SentinelCliOptions): Partial<Invaria
   };
 }
 
+function sentinelAttention(stateDir: string): DoctorAttentionAdapter {
+  const itemRepo = new AttentionItemRepositoryAdapter({ stateDir });
+  const clock = { nowIso: () => new Date().toISOString() };
+  const clearAttention = new ClearAttentionItemUseCase({ itemRepo, clock });
+  const recordAttention = new RecordAttentionItemUseCase({
+    itemRepo,
+    clock,
+    ids: { newItemId: () => `att-${Date.now().toString(36)}${randomBytes(4).toString('hex')}` },
+  });
+  return new DoctorAttentionAdapter({
+    recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor),
+    clearAttentionItem: (request, via, actor) => clearAttention.clearAttentionItem(request, via as AttentionItemClearVia, actor),
+  });
+}
+
 /**
  * Composes the suggest-only Lane Doctor pass from the operator environment, or returns a fixed reason
  * code when it is not configured. The diagnosis seat is reached through the host key proxy named by
@@ -951,12 +1257,6 @@ export function composeSentinelDoctor(
   // Fail closed: with no list there is nothing to prove the seat is not an implementer.
   if (implementerModels.length === 0) return { ok: false, reason: 'implementer-models-missing' };
   const nowIso = options.now ?? (() => new Date().toISOString());
-  const attentionClock = { nowIso: () => new Date().toISOString() };
-  const recordAttention = new RecordAttentionItemUseCase({
-    itemRepo: new AttentionItemRepositoryAdapter({ stateDir }),
-    clock: attentionClock,
-    ids: { newItemId: () => `att-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}` },
-  });
   const useCase = new DiagnoseInvariantFailureUseCase({
     diagnosis: new LunaDoctorDiagnosisAdapter({
       generate: createFetchDoctorGenerate({ baseURL: api.apiBaseURL, model, schemaEnforcement: api.apiSchemaEnforcement }),
@@ -964,8 +1264,10 @@ export function composeSentinelDoctor(
       implementerModels,
       nowMs: () => Date.parse(nowIso()),
     }),
-    attention: new DoctorAttentionAdapter({ recordAttentionItem: (body, actor) => recordAttention.recordAttentionItem(body, actor) }),
+    attention: sentinelAttention(stateDir),
     findingsLog: new FindingsLogJsonlAdapter({ stateDir, retainMinutes: Math.max(doctorDebounce(options).debounceMinutes ?? 30, sentinelDoctorUnchangedDebounceMinutes(options)) }),
+    // The pass holds the doctor's lock, which is also the store's lock: it must not be taken twice.
+    advisoryStore: new AdvisoryStoreAdapter({ stateDir, lockHeld: true }),
     now: nowIso,
     isProxy: types.isProxy,
     ...(ntfyEndpoint === undefined || ntfyTokenFile === undefined
@@ -1017,7 +1319,8 @@ function summarizeDoctor(result: DiagnoseInvariantFailureResult): DoctorSummary 
   return { status: 'ran', outcome, counts };
 }
 
-function doctorText(summary: DoctorSummary): string {
+function doctorText(summary: DoctorSummary | undefined): string {
+  if (summary === undefined) return '';
   if (summary.status !== 'ran') return `doctor ${summary.status} ${summary.reason}\n`;
   const counts = Object.entries(summary.counts).map(([key, value]) => `${key}=${String(value)}`);
   return `doctor ${summary.outcome} ${counts.join(' ')}\n`;
@@ -1073,6 +1376,24 @@ function doctorableResults(results: RunInvariantChecksResult['results']): NonNul
   return [...all.filter((r) => r.verdict === 'fail'), ...all.filter((r) => r.verdict === 'unknown')];
 }
 
+const ACTIVE_ADVISORY_STATES: ReadonlySet<string> = new Set(['open', 'acknowledged', 'acting']);
+
+/** The checks of this project whose advisory has not recovered yet; null when the store cannot be read. */
+async function activeAdvisoryChecks(stateDir: string | undefined, projectId: string): Promise<ReadonlySet<string> | null> {
+  if (stateDir === undefined || stateDir.trim() === '') return new Set();
+  try {
+    const loaded = await new AdvisoryStoreAdapter({ stateDir, readOnly: true }).load();
+    if (loaded.outcome !== 'loaded') return null;
+    return new Set(
+      loaded.records
+        .filter((record) => record.projectId === projectId && ACTIVE_ADVISORY_STATES.has(record.state))
+        .map((record) => record.invariantId),
+    );
+  } catch {
+    return null;
+  }
+}
+
 async function runDoctor(
   options: SentinelCliOptions,
   results: RunInvariantChecksResult['results'],
@@ -1082,9 +1403,15 @@ async function runDoctor(
 ): Promise<DoctorSummary> {
   try {
     // A check blind for N runs in a row is a failure of kind `probe-unavailable` for the doctor (suggest-only).
-    const doctorResults = withBlindFailures(results ?? [], blind);
+    // A failing INV23 raises its own item per finding (`raiseJobItems`), which a diagnosis would only repeat.
+    // One that is unknown although every reachable host answered only has hosts the list marks as unreachable: no fault to diagnose.
+    const diagnosable = (results ?? []).filter((r) => r.id !== 'INV23' || (r.verdict !== 'fail' && !r.evidence.includes('hostsUnread=0')));
+    const doctorResults = withBlindFailures(diagnosable, blind);
     const failed = doctorResults.some((r) => r.verdict === 'fail');
-    if (!failed) return { status: 'skipped', reason: 'no-failed-check' };
+    // An active advisory recovers only through later passes, so its check is sent also when it is `ok`. An
+    // unreadable store never skips the pass: the doctor reports it.
+    const active = await activeAdvisoryChecks(options.stateDir, doctorProjectId(options));
+    if (!failed && active !== null && active.size === 0) return { status: 'skipped', reason: 'no-failed-check' };
     let run = options.doctor;
     if (run === undefined) {
       const composed = composeSentinelDoctor(options);
@@ -1097,7 +1424,12 @@ async function runDoctor(
       const census = await gateHostCensusExcerpt(options);
       for (const check of censusChecks) excerptsByInvariant[check.id] = [...(excerptsByInvariant[check.id] ?? []), census];
     }
-    const sent = doctorableResults(doctorResults);
+    const asked = doctorableResults(doctorResults);
+    // From the unfiltered results: an INV23 that is well again is left out above, and its advisory must still end.
+    const recovering = (results ?? []).filter(
+      (r) => r.verdict !== 'fail' && (active === null ? r.verdict === 'ok' : active.has(r.id)) && !asked.some((sentResult) => sentResult.id === r.id),
+    );
+    const sent = [...asked, ...recovering];
     const sentIds = new Set<string>(sent.map((r) => r.id));
     const sentExcerpts = Object.fromEntries(Object.entries(excerptsByInvariant).filter(([id]) => sentIds.has(id)));
     const sentHistory = Object.fromEntries(Object.entries(verdictHistory).filter(([id]) => sentIds.has(id)));
@@ -1113,6 +1445,37 @@ async function runDoctor(
     return summarizeDoctor(await run(request));
   } catch {
     return { status: 'refused', reason: 'doctor-failed' };
+  }
+}
+
+interface JobItems {
+  readonly raised: number;
+  readonly failed: number;
+}
+
+function jobItemsText(items: JobItems | undefined): string {
+  return items === undefined ? '' : `job-items raised=${items.raised} failed=${items.failed}\n`;
+}
+
+/** One attention item for each INV23 finding that has none yet; undefined when INV23 did not fail. */
+async function raiseJobItems(options: SentinelCliOptions, results: RunInvariantChecksResult['results'], nowIso: string): Promise<JobItems | undefined> {
+  const { stateDir } = options;
+  if (stateDir === undefined || !(results ?? []).some((r) => r.id === 'INV23' && r.verdict === 'fail')) return undefined;
+  try {
+    const attention = sentinelAttention(stateDir);
+    const projectId = doctorProjectId(options);
+    return await raiseScheduledJobItems(stateDir, nowIso, async (finding) => {
+      const answer = await attention.recordAttention({
+        projectId,
+        kind: `scheduled-job-${createHash('sha256').update(finding).digest('hex').slice(0, 12)}`,
+        subject: { kind: 'project', ref: projectId },
+        workOrderId: null,
+        summary: `Scheduled job: ${finding}. The list of scheduled jobs says what it does and who may change it.`,
+      });
+      return answer.outcome !== 'refused';
+    });
+  } catch {
+    return { raised: 0, failed: 1 };
   }
 }
 
@@ -1135,7 +1498,7 @@ function formatText(result: RunInvariantChecksResult): string {
   return `${lines.join('\n')}\n`;
 }
 
-function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor?: DoctorSummary): string {
+function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor?: DoctorSummary, jobItems?: JobItems): string {
   const results = (result.results ?? []).map((r) => ({
     id: r.id,
     verdict: r.verdict,
@@ -1150,6 +1513,7 @@ function formatJson(result: RunInvariantChecksResult, observedAt: string, doctor
     observedAt,
     ...(blindOf(result).length === 0 ? {} : { blind: blindOf(result).map((b) => ({ id: b.id, consecutive: b.consecutive })) }),
     ...(doctor === undefined ? {} : { doctor }),
+    ...(jobItems === undefined ? {} : { jobItems }),
   })}\n`;
 }
 
@@ -1231,7 +1595,8 @@ export async function sentinelCommand(
     const run = options.run ?? composeSentinelRun(options);
     const result = await run({ nowIso, deadlineMs: SENTINEL_DEADLINE_MS, thresholds: sentinelThresholds(options), blindAfterRuns: sentinelBlindAfterRuns(options) });
     const doctor = withDoctor && result.outcome === 'ok' ? await runDoctor(options, result.results, nowIso, blindOf(result), result.outcome === 'ok' ? result.verdictHistory : undefined) : undefined;
-    io.stdout(json ? formatJson(result, nowIso, doctor) : formatText(result) + (doctor === undefined ? '' : doctorText(doctor)));
+    const jobItems = withDoctor && result.outcome === 'ok' ? await raiseJobItems(options, result.results, nowIso) : undefined;
+    io.stdout(json ? formatJson(result, nowIso, doctor, jobItems) : formatText(result) + doctorText(doctor) + jobItemsText(jobItems));
     return result.exitCode === 0 ? 0 : 1;
   } catch {
     io.stderr('sentinel invariants could not complete\n');

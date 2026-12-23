@@ -14,6 +14,7 @@ import * as path from 'node:path';
 
 import type { AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
 import { ATTEMPT_RECORD_SCHEMA_VERSION, readAttemptHandoff } from '../../domain/execution-records.js';
+import { readStoredAgyRunFields, readStoredSeatSelection } from '../../domain/execution-record-readers.js';
 import {
   AttemptRevisionConflictError,
   type AttemptRepositoryPort,
@@ -24,20 +25,30 @@ import {
   assertStoreWritable,
   assertValidSchemaVersionPolicy,
   inspectVersionedRecordListBytes,
+  readBoundedStoreBytes,
   readStoreRecordSchemaVersion,
   rejectUnreadableStateFile,
   StateFileUnknownVersionError,
+  StateFileUnreadableError,
+  StateFileUnreadableReadOnlyError,
   withFileLock,
-  writeJsonAtomically,
+  writeBytesAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
-import { noteStateRead } from './PassPhaseRecorder.adapter.js';
+import { noteStateRead, timeLockWait, timeStateWrite } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `attempts.json` (Q5a, D6). */
 export const ATTEMPT_STORE_VERSION_POLICY = assertValidSchemaVersionPolicy('attempts.json', {
   writerVersion: ATTEMPT_RECORD_SCHEMA_VERSION,
   acceptedVersions: [1],
 });
+
+/**
+ * The most bytes of `attempts.json` this store reads or writes (256 MiB, the run journal's own limit). The file
+ * grows with every attempt, so the limit stands far above its normal size. `fleet-v2 state compact` shrinks it, but
+ * only while it is at most 64 MiB.
+ */
+export const ATTEMPT_STORE_MAX_BYTES = 256 * 1024 * 1024;
 
 export interface AttemptRepositoryAdapterOptions {
   /** Directory for file-backed JSON persistence; in-memory only when omitted. */
@@ -49,6 +60,8 @@ export interface AttemptRepositoryAdapterOptions {
    * (`StateFileUnreadableReadOnlyError`), and every write throws `ReadOnlyStateStoreError`.
    */
   readonly readOnly?: boolean;
+  /** The most bytes of `attempts.json` to read or write; defaults to `ATTEMPT_STORE_MAX_BYTES`. */
+  readonly maxBytes?: number;
 }
 
 /** Identity established at dispatch time; lifecycle fields may change, these may not. */
@@ -142,6 +155,28 @@ function validateHandoffForSave(record: AttemptRecord): AttemptRecord {
   return { ...record, handoff: read.handoff };
 }
 
+/**
+ * The same rule for the seat selection: it is judged on its JSON form, and a value the next read would refuse
+ * is never saved.
+ */
+function validateSeatSelectionForSave(record: AttemptRecord): AttemptRecord {
+  const selection = record.seatSelection;
+  if (selection === undefined || selection === null) {
+    return record;
+  }
+  let candidate: unknown;
+  try {
+    candidate = JSON.parse(JSON.stringify(selection));
+  } catch {
+    throw new Error(`Invalid seat selection on attempt ${record.id}: the record was not saved`);
+  }
+  const read = readStoredSeatSelection(candidate);
+  if (!read.ok) {
+    throw new Error(`Invalid seat selection on attempt ${record.id}: the record was not saved`);
+  }
+  return { ...record, seatSelection: read.selection };
+}
+
 function normalizeRecord(record: AttemptRecord): AttemptRecord {
   return copyHandoff(normalizeRecordBody(record));
 }
@@ -185,6 +220,14 @@ export function parseVersionedAttemptStateRecord(raw: unknown): VersionedRecordP
     }
     record = { ...raw, handoff: handoff.kind === 'valid' ? handoff.handoff : null };
   }
+  if (raw.seatSelection !== undefined) {
+    const seat = readStoredSeatSelection(raw.seatSelection);
+    if (!seat.ok) {
+      return { status: 'invalid' };
+    }
+    record = { ...record, seatSelection: seat.selection };
+  }
+  record = readStoredAgyRunFields(record);
   return { status: 'ok', record: normalizeRecord(record), schemaVersion: versionCheck.schemaVersion };
 }
 
@@ -252,10 +295,12 @@ function detach(snapshot: ParsedSnapshot, record: AttemptRecord): AttemptRecord 
 export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   private readonly inMemoryRecords = new Map<string, AttemptRecord>();
   private readonly changeSignal: ChangeSignalPort;
+  private readonly maxBytes: number;
   private signalEmitFailuresCount = 0;
 
   constructor(private readonly options?: AttemptRepositoryAdapterOptions) {
     this.changeSignal = options?.changeSignal ?? new NoopChangeSignalAdapter();
+    this.maxBytes = options?.maxBytes ?? ATTEMPT_STORE_MAX_BYTES;
   }
 
   get signalEmitFailures(): number {
@@ -272,7 +317,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
 
   async saveAttempt(input: AttemptRecord): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'AttemptRepositoryAdapter');
-    const record = validateHandoffForSave(input);
+    const record = validateSeatSelectionForSave(validateHandoffForSave(input));
     const stateDir = this.options?.stateDir;
     const guardExisting = (existing: AttemptRecord): void => {
       // Immutable identity fields are guarded first: a stale revision must
@@ -311,7 +356,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     let before: ChangeSignal['before'] = null;
     let written: ChangeSignal['written'] = null;
 
-    await withFileLock(lockPath, async () => {
+    await timeLockWait('attempts', (acquired) => withFileLock(lockPath, async () => {
+      acquired();
       try {
         const stat = await fs.stat(target);
         before = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
@@ -324,14 +370,18 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
         guardExisting(existing);
       }
       records.set(record.id, normalizeRecord(record));
-      await writeJsonAtomically(target, [...records.values()]);
+      const bytes = Buffer.from(`${JSON.stringify([...records.values()], null, 2)}\n`, 'utf8');
+      if (bytes.length > this.maxBytes) {
+        throw new Error(`attempts.json would exceed ${this.maxBytes} bytes: attempt ${record.id} was not saved`);
+      }
+      await timeStateWrite('attempts', () => writeBytesAtomically(target, bytes));
       try {
         const stat = await fs.stat(target);
         written = { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino };
       } catch {
         written = null;
       }
-    });
+    }));
 
     this.signal({
       kind: 'attempt',
@@ -384,6 +434,14 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     );
   }
 
+  /** A file that was not read at all: no quarantine copy is made of it, and nothing overwrites it. */
+  private refuseUnread(target: string, detail: string): never {
+    if (this.options?.readOnly === true) {
+      throw new StateFileUnreadableReadOnlyError(target, detail);
+    }
+    throw new StateFileUnreadableError(target, null, detail, undefined, undefined, false);
+  }
+
   /** `exact`: always read the file and compare its bytes (the read under the write lock). */
   private async readRecordsFromDisk(target: string, mode: 'cached' | 'exact' = 'cached'): Promise<ParsedSnapshot> {
     const map = new Map<string, AttemptRecord>();
@@ -401,7 +459,17 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
         if (mode === 'cached' && trusted?.settled === true && trusted.identity !== undefined && sameIdentity(trusted.identity, identity)) {
           return trusted;
         }
-        buffer = await fs.readFile(target);
+        const read = await readBoundedStoreBytes(target, this.maxBytes);
+        if (read.status === 'missing') {
+          return { bytes: Buffer.alloc(0), records: map, texts: new Map() };
+        }
+        if (read.status !== 'ok') {
+          return this.refuseUnread(
+            target,
+            read.status === 'too-large' ? `exceeds ${this.maxBytes} bytes` : 'not a regular file',
+          );
+        }
+        buffer = read.bytes;
       } catch (error: unknown) {
         if (
           typeof error === 'object' &&

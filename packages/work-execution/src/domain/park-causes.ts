@@ -16,7 +16,7 @@ import type { IsProxy } from '@fleet/shared';
 
 import { LANE_RUN_KEY_STEPS } from './lane-run-records.js';
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
-import { parseLaneRunKey } from './lane-run-keys.js';
+import { LANE_RUN_MAX_RETRY, parseLaneRunKey } from './lane-run-keys.js';
 import { escalationRefusalOf } from './park-label.js';
 import { readBoundedDenseArray } from './plain-record-reads.js';
 
@@ -50,6 +50,12 @@ export const PARK_CAUSE_REASON_CODES: readonly string[] = [
   'diff-too-large', 'ci-failed',
 ];
 
+/**
+ * The `acceptance-rejected` detail of a head that passed everything except the test suites it takes from CI. It is not
+ * accepted: it goes to its pull request, and the acceptance is asked again there.
+ */
+export const CI_OWED_DETAIL = 'ci-owed';
+
 /** `completed` results that still name a failure; every other `completed` result is a success and is never a cause. */
 const COMPLETED_FAILURE_CODES: readonly string[] = [
   'review-failed', 'gate-failed', 'acceptance-rejected', 'diff-too-large',
@@ -80,8 +86,6 @@ const DETAIL_TOKENS: readonly string[] = [
   'attempt-missing', 'not-ended', 'no-allowed-prefixes', 'brief-changed', 'diff-findings',
   'head-moved', 'detached-head', 'ref-moved', 'outside-allowed-paths', 'merge-state-present',
   'staged-content-findings',
-  // the unit fix cap (`evaluateUnitFixCap`)
-  'unit-fix-cap-reached', 'unit-escalation-cap-reached',
   ...PARK_CAUSE_PROVIDER_CODES,
 ];
 
@@ -186,19 +190,24 @@ function detailOf(detail: string | null): string | null {
   return DETAIL_TOKENS.includes(detail) || NEXT_SEAT_TOKEN.test(detail) ? detail : null;
 }
 
-function causeOf(step: string, reasonCode: string | null, detail: string | null): ParkCause {
+/** `retriesSpent`: the step has no run left at the head, so a resume only parks the run again. */
+function causeOf(step: string, reasonCode: string | null, detail: string | null, retriesSpent: boolean): ParkCause {
   const code = reasonCode !== null && PARK_CAUSE_REASON_CODES.includes(reasonCode) ? reasonCode : 'other';
   const token = code === 'other' ? null : detailOf(detail);
   // A detail that names a refusal overrides the reason code's own reading; an unknown code never helps.
   const helps = token !== null && DETAIL_NO_RESUME.includes(token) ? false : RESUME_HELPS_CODES.includes(code);
   const transientToken = token === 'rate-limit' || token === 'slow-gate-infra';
-  return Object.freeze({ step, reasonCode: code, detail: token, resumeHelps: helps || transientToken });
+  return Object.freeze({ step, reasonCode: code, detail: token, resumeHelps: !retriesSpent && (helps || transientToken) });
 }
 
 /** Whether this result is a non-success the park view should name. */
 function isFailureResult(entry: Entry): boolean {
   if (entry.outcome === 'refused' || entry.outcome === 'ambiguous') {
     return true;
+  }
+  // Not a failure: everything but the suites CI runs passed, and the head went on to its pull request.
+  if (entry.reasonCode === 'acceptance-rejected' && entry.detail === CI_OWED_DETAIL) {
+    return false;
   }
   return entry.outcome === 'completed' && entry.reasonCode !== null && COMPLETED_FAILURE_CODES.includes(entry.reasonCode);
 }
@@ -247,6 +256,18 @@ function latestSuccessByStepHead(entries: readonly Entry[], runId: string): Map<
   return latest;
 }
 
+/** The heads whose accept keys are used up: no resume starts another accept there (`LANE_RUN_MAX_RETRY`, as the accept step counts it). */
+function headsWithSpentAccepts(entries: readonly Entry[], runId: string): ReadonlySet<string> {
+  const intents = new Map<string, number>();
+  for (const entry of entries) {
+    const parsed = entry.kind === 'intent' && entry.runId === runId ? parseLaneRunKey(entry.key) : null;
+    if (parsed !== null && parsed.kind === 'step' && parsed.step === 'accept' && parsed.head12 !== null) {
+      intents.set(parsed.head12, (intents.get(parsed.head12) ?? 0) + 1);
+    }
+  }
+  return new Set([...intents].filter(([, count]) => count > LANE_RUN_MAX_RETRY).map(([head12]) => `accept@${head12}`));
+}
+
 /** The provider code journalled by the next result of the run, when that result is a provider refusal record. */
 function providerDetailAfter(entries: readonly Entry[], index: number, runId: string): string | null {
   for (let next = index + 1; next < entries.length; next += 1) {
@@ -266,6 +287,7 @@ function causesOf(entries: readonly Entry[], runId: string, round: number): Park
     }
   }
   const cured = latestSuccessByStepHead(entries, runId);
+  const spentAccepts = headsWithSpentAccepts(entries, runId);
   const minRound = Math.max(0, round - 1);
   const newest: ParkCause[] = [];
   for (const [index, entry] of entries.entries()) {
@@ -282,7 +304,8 @@ function causesOf(entries: readonly Entry[], runId: string, round: number): Park
       const identity = stepHeadOf(entry.key);
       const curedLater = identity !== null && (cured.get(identity) ?? -1) > index;
       if (step !== null && !closed && !curedLater) {
-        cause = causeOf(step, entry.reasonCode, providerDetailAfter(entries, index, runId) ?? entry.detail);
+        const retriesSpent = identity !== null && spentAccepts.has(identity);
+        cause = causeOf(step, entry.reasonCode, providerDetailAfter(entries, index, runId) ?? entry.detail, retriesSpent);
       }
     }
     if (cause !== null) {

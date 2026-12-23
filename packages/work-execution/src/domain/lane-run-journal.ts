@@ -692,6 +692,8 @@ export const LANE_RUN_JOURNAL_REFUSALS = [
   'stop-already-forced', 'duplicate-key', 'result-without-intent', 'result-after-final',
   // FT2: a fenced append whose token is stale, malformed or unverifiable.
   'stale-fence',
+  // A fenced append whose token is good, but the store has no room left for the marks of unfinished runs.
+  'fence-mark-full',
   // CRI C8: an append whose caller-supplied precondition did not hold on the journal under the guard.
   'precondition-failed',
 ] as const;

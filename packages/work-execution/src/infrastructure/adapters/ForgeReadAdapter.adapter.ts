@@ -16,7 +16,14 @@ import type {
   ListMergedPullRequestsSinceResult,
   ListOpenPullRequestHeadsRequest,
   ListOpenPullRequestHeadsResult,
+  ListOpenPullRequestReviewFactsRequest,
+  ListOpenPullRequestReviewFactsResult,
   OpenPullRequestHeadSummary,
+  OpenPullRequestReviewFacts,
+  PullRequestCheckConclusion,
+  PullRequestCheckFact,
+  ReadPullRequestDiffRequest,
+  ReadPullRequestDiffResult,
   ListOpenPullRequestsByBaseRequest,
   ListOpenPullRequestsByBaseResult,
   MergedPullRequestSinceSummary,
@@ -54,6 +61,8 @@ import {
   DEFAULT_MERGED_PULL_REQUESTS_SINCE_LIMIT,
   MAX_MERGED_PULL_REQUESTS,
   MAX_MERGED_PULL_REQUESTS_SINCE,
+  MAX_OPEN_PULL_REQUEST_REVIEW_FACTS,
+  MAX_PULL_REQUEST_DIFF_BYTES,
 } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
@@ -87,6 +96,9 @@ export interface ForgeReadAdapterOptions {
 /** Always ask for state and head: `--json number` alone is answered without the forge. */
 export const PULL_REQUEST_VIEW_FIELDS =
   'number,state,headRefOid,headRefName,baseRefName,mergedAt,closedAt,mergeCommit,mergeStateStatus,isCrossRepository,headRepositoryOwner';
+
+/** The only keys one `gh pr view` answer may carry: exactly the fields asked for. */
+const PULL_REQUEST_VIEW_KEYS: readonly string[] = PULL_REQUEST_VIEW_FIELDS.split(',');
 
 const HEX_40 = /^[0-9a-f]{40}$/;
 const ALL_DIGITS = /^\d+$/;
@@ -159,24 +171,21 @@ function parseTimestamp(value: unknown): string | null | undefined {
 /** Returns `undefined` when invalid, `null` when no merge commit. */
 function parseMergeCommit(value: unknown): string | null | undefined {
   if (value === null) return null;
-  if (typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const oid = (value as Record<string, unknown>).oid;
+  const oid = readExactPlainRecord(value, ['oid'])?.oid;
   return typeof oid === 'string' && HEX_40.test(oid) ? oid : undefined;
 }
 
 /**
  * The head repository's owner login from one `gh pr view` record: GitHub
- * answers an owner object carrying `login`; a plain string is also accepted.
+ * answers an owner object carrying `login`, and at most `id` and `name` beside
+ * it; a plain string is also accepted.
  * `null` when absent or unreadable — never assumed same-repository.
  */
 function parseHeadRepositoryOwner(value: unknown): string | null {
   if (typeof value === 'string') {
     return value.length > 0 ? value : null;
   }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return null;
-  }
-  const login = (value as Record<string, unknown>).login;
+  const login = readPlainRecordWithOptionalKeys(value, ['login'], ['id', 'name'])?.login;
   return typeof login === 'string' && login.length > 0 ? login : null;
 }
 
@@ -188,10 +197,12 @@ export function parsePullRequestView(stdout: string, ref: PullRequestRef): ReadP
   } catch {
     return UNAVAILABLE_UNREADABLE;
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  // A key outside the requested fields is unreadable. An absent one is judged
+  // by its own field check below.
+  const record = readPlainRecordWithOptionalKeys(parsed, [], PULL_REQUEST_VIEW_KEYS);
+  if (record === null) {
     return UNAVAILABLE_UNREADABLE;
   }
-  const record = parsed as Record<string, unknown>;
   const number = parseSafeInteger(record.number);
   const state = parseState(record.state);
   const headSha = parseHex40(record.headRefOid);
@@ -335,6 +346,600 @@ export function parseOpenPullRequestHeads(stdout: string): ListOpenPullRequestHe
     }
   }
   return { outcome: 'listed', pullRequests };
+}
+
+// --- Open-pull-request review facts and unified diff ------------------------
+
+export { MAX_OPEN_PULL_REQUEST_REVIEW_FACTS, MAX_PULL_REQUEST_DIFF_BYTES };
+
+/**
+ * The exact fields requested from `gh pr list`; no title, body or author is
+ * read. The answer is judged in this process and is never projected by a
+ * filter outside it: such a projection drops the reserved keys of a pull
+ * request, a label or a check before the validation can refuse them, and the
+ * answer then reads as complete when the forge never sent it that way.
+ */
+export const OPEN_PULL_REQUEST_REVIEW_FACTS_JSON_FIELDS =
+  'number,headRefOid,baseRefName,labels,statusCheckRollup,isDraft,isCrossRepository';
+
+/** GitHub answers a label or check connection in pages of 100: that many may be cut. */
+export const MAX_REVIEW_FACT_PAGE_ITEMS = 100;
+
+/** The media type that makes the pull-request API answer with a unified diff. */
+export const PULL_REQUEST_DIFF_ACCEPT = 'application/vnd.github.v3.diff';
+
+const REVIEW_FACT_NAME_MAX_LENGTH = 256;
+/** Control, format, lone surrogate and line/paragraph separator characters. */
+const REVIEW_FACT_NAME_FORBIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u;
+
+type ReviewFactsParseFailure = 'page-limit' | 'unreadable-review-facts';
+
+type ParsedReviewFact =
+  | { readonly kind: 'fact'; readonly fact: OpenPullRequestReviewFacts }
+  | { readonly kind: 'cross-repository' }
+  | { readonly kind: 'fail'; readonly reason: ReviewFactsParseFailure };
+
+type ReviewFactsPart<T> =
+  | { readonly kind: 'ok'; readonly value: T }
+  | { readonly kind: 'fail'; readonly reason: ReviewFactsParseFailure };
+
+function reviewFactsUnavailable(reason: ReviewFactsParseFailure): ListOpenPullRequestReviewFactsResult {
+  return { outcome: 'unavailable', reason };
+}
+
+/** A label name, check name or base branch: 1 to 256 UTF-16 units of screened text. */
+function isSafeReviewFactName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= REVIEW_FACT_NAME_MAX_LENGTH &&
+    !REVIEW_FACT_NAME_FORBIDDEN.test(value) &&
+    !isSecretShapedText(value)
+  );
+}
+
+/** The conclusion of a completed check run; null when the forge's value is malformed. */
+function completedCheckConclusion(value: unknown): PullRequestCheckConclusion | null {
+  if (value === 'SUCCESS') return 'success';
+  if (value === 'FAILURE' || value === 'STARTUP_FAILURE') return 'failure';
+  if (value === 'CANCELLED') return 'cancelled';
+  if (value === 'SKIPPED') return 'skipped';
+  if (value === 'TIMED_OUT') return 'timed-out';
+  if (value === 'ACTION_REQUIRED') return 'action-required';
+  if (value === 'NEUTRAL') return 'neutral';
+  if (value === 'STALE') return 'stale';
+  if (value === null || typeof value === 'string') return 'other';
+  return null;
+}
+
+/**
+ * The conclusion of a check run: a completed run by its conclusion, a known
+ * in-flight status with no conclusion as pending, anything else unreadable.
+ */
+function checkRunConclusion(status: unknown, conclusion: unknown): PullRequestCheckConclusion | null {
+  if (status === 'COMPLETED') {
+    return completedCheckConclusion(conclusion);
+  }
+  if (typeof status === 'string' && IN_FLIGHT_CHECK_STATUSES.has(status) && (conclusion === null || conclusion === '')) {
+    return 'pending';
+  }
+  return null;
+}
+
+/** The conclusion of a legacy commit status context; null when malformed. */
+function statusContextConclusion(value: unknown): PullRequestCheckConclusion | null {
+  if (value === 'SUCCESS') return 'success';
+  if (value === 'FAILURE' || value === 'ERROR') return 'failure';
+  if (value === 'PENDING' || value === 'EXPECTED') return 'pending';
+  if (typeof value === 'string') return 'other';
+  return null;
+}
+
+/** Parse the label names of one pull request; a duplicate name is unreadable. */
+function parseReviewFactLabels(value: unknown): ReviewFactsPart<readonly string[]> {
+  if (!Array.isArray(value)) {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
+  }
+  if (value.length >= MAX_REVIEW_FACT_PAGE_ITEMS) {
+    return { kind: 'fail', reason: 'page-limit' };
+  }
+  const names: string[] = [];
+  for (const entry of value) {
+    const label = plainRecordWithoutReservedKeys(entry);
+    if (label === null || !isSafeReviewFactName(label.name)) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    if (names.includes(label.name)) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    names.push(label.name);
+  }
+  return { kind: 'ok', value: names };
+}
+
+/** Parse one check run or status context into a name and a normalized conclusion. */
+function parseReviewFactCheck(value: unknown): ReviewFactsPart<PullRequestCheckFact> {
+  const check = plainRecordWithoutReservedKeys(value);
+  if (check === null) {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
+  }
+  if (check.__typename === 'CheckRun') {
+    if (!isSafeReviewFactName(check.name)) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    const conclusion = checkRunConclusion(check.status, check.conclusion);
+    if (conclusion === null) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    return { kind: 'ok', value: { name: check.name, conclusion } };
+  }
+  if (check.__typename === 'StatusContext') {
+    if (!isSafeReviewFactName(check.context)) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    const conclusion = statusContextConclusion(check.state);
+    if (conclusion === null) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    return { kind: 'ok', value: { name: check.context, conclusion } };
+  }
+  return { kind: 'fail', reason: 'unreadable-review-facts' };
+}
+
+/** Parse the check rollup of one pull request; a duplicate check name is unreadable. */
+function parseReviewFactChecks(value: unknown): ReviewFactsPart<readonly PullRequestCheckFact[]> {
+  if (!Array.isArray(value)) {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
+  }
+  if (value.length >= MAX_REVIEW_FACT_PAGE_ITEMS) {
+    return { kind: 'fail', reason: 'page-limit' };
+  }
+  const checks: PullRequestCheckFact[] = [];
+  for (const entry of value) {
+    const parsed = parseReviewFactCheck(entry);
+    if (parsed.kind === 'fail') {
+      return parsed;
+    }
+    if (checks.some((check) => check.name === parsed.value.name)) {
+      return { kind: 'fail', reason: 'unreadable-review-facts' };
+    }
+    checks.push(parsed.value);
+  }
+  return { kind: 'ok', value: checks };
+}
+
+/** True only when the node's own `isCrossRepository` is exactly `true`; no other field is read. */
+function isCrossRepositoryNode(value: unknown): boolean {
+  const node = objectAt(value);
+  return node !== null && ownField(node, 'isCrossRepository') === true;
+}
+
+/**
+ * Parse one pull-request record. A fork is intentionally outside this read, so
+ * it is left out before anything else in it is judged; every other node must
+ * say `isCrossRepository: false` and pass the whole validation.
+ */
+function parseReviewFact(value: unknown): ParsedReviewFact {
+  if (isCrossRepositoryNode(value)) {
+    return { kind: 'cross-repository' };
+  }
+  const record = plainRecordWithoutReservedKeys(value);
+  if (record === null || record.isCrossRepository !== false) {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
+  }
+  const number = parseSafeInteger(record.number);
+  const headSha = parseHex40(record.headRefOid);
+  if (
+    number === null ||
+    number > MAX_PULL_REQUEST_NUMBER ||
+    headSha === null ||
+    !isSafeReviewFactName(record.baseRefName) ||
+    typeof record.isDraft !== 'boolean'
+  ) {
+    return { kind: 'fail', reason: 'unreadable-review-facts' };
+  }
+  const labels = parseReviewFactLabels(record.labels);
+  if (labels.kind === 'fail') {
+    return labels;
+  }
+  const checks = parseReviewFactChecks(record.statusCheckRollup);
+  if (checks.kind === 'fail') {
+    return checks;
+  }
+  return {
+    kind: 'fact',
+    fact: {
+      number,
+      headSha,
+      baseRef: record.baseRefName,
+      labelNames: labels.value,
+      checks: checks.value,
+      draft: record.isDraft,
+    },
+  };
+}
+
+/**
+ * Parse the complete `gh pr list --json` answer, the forge's own nodes and
+ * not a projection of them. A cross-repository record is deliberately omitted
+ * and only its `isCrossRepository` is read. Any other node that carries a
+ * reserved key (`__proto__`, `constructor`, `prototype`) is unreadable, so the
+ * whole answer is unavailable: the reserved key is never dropped before it is
+ * judged. Every same-repository record must be readable and unique; a
+ * malformed one or a list at the forge's page size makes the whole answer
+ * unavailable, never a shorter list.
+ */
+export function parseOpenPullRequestReviewFacts(stdout: string): ListOpenPullRequestReviewFactsResult {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return reviewFactsUnavailable('unreadable-review-facts');
+  }
+  if (!Array.isArray(parsed)) {
+    return reviewFactsUnavailable('unreadable-review-facts');
+  }
+  if (parsed.length >= MAX_OPEN_PULL_REQUEST_REVIEW_FACTS) {
+    return reviewFactsUnavailable('page-limit');
+  }
+  const seen = new Set<number>();
+  const pullRequests: OpenPullRequestReviewFacts[] = [];
+  for (const value of parsed) {
+    const fact = parseReviewFact(value);
+    if (fact.kind === 'fail') {
+      return reviewFactsUnavailable(fact.reason);
+    }
+    if (fact.kind === 'cross-repository') {
+      continue;
+    }
+    if (seen.has(fact.fact.number)) {
+      return reviewFactsUnavailable('unreadable-review-facts');
+    }
+    seen.add(fact.fact.number);
+    pullRequests.push(fact.fact);
+  }
+  return { outcome: 'listed', pullRequests };
+}
+
+/** One open hunk's remaining old and new line counts. */
+interface DiffHunkCounts {
+  readonly oldRemaining: number;
+  readonly newRemaining: number;
+}
+
+/** A hunk header: `@@ -old,count +new,count @@`, 1..9 digit values, optional trailing context. */
+const DIFF_HUNK_HEADER = /^@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@(?: |$)/;
+
+const DIFF_NO_NEWLINE_MARKER = '\\ No newline at end of file';
+
+/**
+ * Parse a unified-diff hunk header into its declared old and new line counts;
+ * null when the header is malformed or announces no line at all.
+ */
+function parseDiffHunkCounts(line: string): DiffHunkCounts | null {
+  const match = DIFF_HUNK_HEADER.exec(line);
+  if (match === null) {
+    return null;
+  }
+  const oldCount = match[2] === undefined ? 1 : Number(match[2]);
+  const newCount = match[4] === undefined ? 1 : Number(match[4]);
+  if (oldCount === 0 && newCount === 0) {
+    return null;
+  }
+  return { oldRemaining: oldCount, newRemaining: newCount };
+}
+
+/** One consumed hunk body line: the remaining counts and whether it used any. */
+interface DiffHunkLine {
+  readonly counts: DiffHunkCounts;
+  readonly counted: boolean;
+}
+
+/**
+ * Consume one hunk body line against the counts the header declared. The
+ * first character decides: a space uses one old and one new line, `-` one old
+ * line, `+` one new line (also for `--- old` and `+++ new` inside a hunk). The
+ * no-newline marker uses no line. Null when the line cannot fit.
+ */
+function consumeDiffHunkLine(line: string, counts: DiffHunkCounts): DiffHunkLine | null {
+  if (line === DIFF_NO_NEWLINE_MARKER) {
+    return { counts, counted: false };
+  }
+  const first = line.charAt(0);
+  if (first === ' ') {
+    if (counts.oldRemaining < 1 || counts.newRemaining < 1) {
+      return null;
+    }
+    return {
+      counts: { oldRemaining: counts.oldRemaining - 1, newRemaining: counts.newRemaining - 1 },
+      counted: true,
+    };
+  }
+  if (first === '-') {
+    if (counts.oldRemaining < 1) {
+      return null;
+    }
+    return { counts: { oldRemaining: counts.oldRemaining - 1, newRemaining: counts.newRemaining }, counted: true };
+  }
+  if (first === '+') {
+    if (counts.newRemaining < 1) {
+      return null;
+    }
+    return { counts: { oldRemaining: counts.oldRemaining, newRemaining: counts.newRemaining - 1 }, counted: true };
+  }
+  return null;
+}
+
+/** The state one walk over the diff keeps between lines. */
+interface DiffWalkState {
+  /** The open hunk's remaining counts, or null outside a hunk. */
+  hunk: DiffHunkCounts | null;
+  /** The previous line was counted inside the open hunk, so a marker may follow. */
+  lastCounted: boolean;
+  /** A hunk just ended: one marker, another hunk, a new file or the end may follow. */
+  afterHunk: boolean;
+  /** The one marker after a finished hunk was already seen. */
+  markerSeen: boolean;
+  /** The previous line started with `--- `, so `+++ ` must follow. */
+  afterOldName: boolean;
+  /** The previous line started with `+++ ` after `--- `, so a hunk header must follow. */
+  afterNewName: boolean;
+}
+
+/** Open a hunk at a validated header line. */
+function openDiffHunk(line: string, state: DiffWalkState): boolean {
+  const counts = parseDiffHunkCounts(line);
+  if (counts === null) {
+    return false;
+  }
+  state.hunk = counts;
+  state.lastCounted = false;
+  state.afterHunk = false;
+  state.markerSeen = false;
+  state.afterOldName = false;
+  state.afterNewName = false;
+  return true;
+}
+
+/** Consume one line inside an open hunk; false when it overruns the counts. */
+function consumeDiffHunkBodyLine(line: string, state: DiffWalkState): boolean {
+  const hunk = state.hunk;
+  if (hunk === null) {
+    return false;
+  }
+  if (line === DIFF_NO_NEWLINE_MARKER && !state.lastCounted) {
+    return false;
+  }
+  const consumed = consumeDiffHunkLine(line, hunk);
+  if (consumed === null) {
+    return false;
+  }
+  state.hunk = consumed.counts;
+  state.lastCounted = consumed.counted;
+  if (consumed.counts.oldRemaining === 0 && consumed.counts.newRemaining === 0) {
+    state.hunk = null;
+    state.afterHunk = true;
+    state.markerSeen = false;
+  }
+  return true;
+}
+
+/**
+ * Consume one line outside an open hunk. Only a line starting with `@@`,
+ * `--- ` or `+++ ` is judged: a hunk header must follow `+++ ` (or a finished
+ * hunk), `--- ` must be followed by `+++ `, and after a finished hunk only one
+ * marker, another hunk, a new file section or the end may follow. Every other
+ * metadata line, a rename, a binary marker or a path with a space passes.
+ */
+function consumeDiffStructureLine(line: string, state: DiffWalkState): boolean {
+  if (state.afterOldName) {
+    if (!line.startsWith('+++ ')) {
+      return false;
+    }
+    state.afterOldName = false;
+    state.afterNewName = true;
+    return true;
+  }
+  if (state.afterNewName) {
+    return openDiffHunk(line, state);
+  }
+  if (line.startsWith('@@')) {
+    return state.afterHunk && openDiffHunk(line, state);
+  }
+  if (state.afterHunk) {
+    if (line === DIFF_NO_NEWLINE_MARKER && !state.markerSeen) {
+      state.markerSeen = true;
+      return true;
+    }
+    if (line.startsWith('diff --git ')) {
+      state.afterHunk = false;
+      state.markerSeen = false;
+      return true;
+    }
+    return false;
+  }
+  if (line.startsWith('diff --git ')) {
+    return true;
+  }
+  if (line.startsWith('--- ')) {
+    state.afterOldName = true;
+    return true;
+  }
+  return line !== DIFF_NO_NEWLINE_MARKER;
+}
+
+/**
+ * Whether the payload is a structurally complete unified diff: it starts with
+ * a file section and ends with a line break, every hunk carries exactly the
+ * old and new line counts its header declares, and every file section ends
+ * cleanly. A cut exactly between two files, two hunks or two metadata lines
+ * cannot be seen in the text; there the forge's exit code is the only guard.
+ */
+function isCompleteUnifiedDiff(diff: string): boolean {
+  if (!diff.startsWith('diff --git ') || !diff.endsWith('\n')) {
+    return false;
+  }
+  const lines = diff.slice(0, -1).split('\n');
+  const state: DiffWalkState = {
+    hunk: null,
+    lastCounted: false,
+    afterHunk: false,
+    markerSeen: false,
+    afterOldName: false,
+    afterNewName: false,
+  };
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    const outside = state.hunk === null;
+    const trailingName = index === lines.length - 1 && (line.startsWith('--- ') || line.startsWith('+++ '));
+    if (outside && trailingName) {
+      return false;
+    }
+    const accepted = outside ? consumeDiffStructureLine(line, state) : consumeDiffHunkBodyLine(line, state);
+    if (!accepted) {
+      return false;
+    }
+  }
+  return state.hunk === null && !state.afterOldName && !state.afterNewName;
+}
+
+/**
+ * Parse the GitHub diff media type's payload. Only a structurally complete
+ * unified patch is found; any other non-empty payload is unreadable, never a
+ * guessed or cut diff. A cut exactly between two files, two hunks or two
+ * metadata lines cannot be seen in the text: the forge's exit code is the
+ * only guard there.
+ */
+export function parsePullRequestDiff(diff: string): ReadPullRequestDiffResult {
+  if (typeof diff !== 'string' || diff.length === 0 || !isCompleteUnifiedDiff(diff)) {
+    return { outcome: 'unavailable', reason: 'unreadable-diff' };
+  }
+  return { outcome: 'found', diff };
+}
+
+/**
+ * One request snapshot: plain data carrying only the allowed keys, read once
+ * through the shared plain-data screen. The request comes from our own use
+ * case, never from outside, so this existing screen is the whole boundary.
+ */
+function readReviewFactRequest(
+  request: unknown,
+  required: readonly string[],
+  optional: readonly string[],
+): Record<string, unknown> | null {
+  const record = snapshotPlainDataRecord(request);
+  if (record === null) {
+    return null;
+  }
+  const allowed = [...required, ...optional];
+  if (Object.keys(record).some((key) => !allowed.includes(key))) {
+    return null;
+  }
+  for (const key of required) {
+    if (!Object.hasOwn(record, key)) {
+      return null;
+    }
+  }
+  return record;
+}
+
+/** A request timeout read from plain data; never guessed and never clamped. */
+function readReviewFactTimeout(value: unknown):
+  | { readonly kind: 'ok'; readonly timeoutMs: number | undefined }
+  | { readonly kind: 'invalid' }
+  | { readonly kind: 'timed-out' } {
+  if (value === undefined) {
+    return { kind: 'ok', timeoutMs: undefined };
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return { kind: 'invalid' };
+  }
+  if (value <= 0) {
+    return { kind: 'timed-out' };
+  }
+  return { kind: 'ok', timeoutMs: value };
+}
+
+/** One repository override read without running a getter or accepting an extra key. */
+function readReviewFactRepository(value: unknown): { readonly owner: string; readonly repo: string } | null {
+  const record = readExactPlainRecord(value, ['owner', 'repo']);
+  if (record === null || !isValidRepository(record)) {
+    return null;
+  }
+  return { owner: record.owner, repo: record.repo };
+}
+
+type ReviewFactRepositoryResult =
+  | { readonly kind: 'ok'; readonly repository: { readonly owner: string; readonly repo: string } }
+  | { readonly kind: 'invalid-repository' }
+  | { readonly kind: 'forge-not-configured' };
+
+/** Resolve the request's repository override or the adapter's configured one. */
+function resolveReviewFactRepository(
+  request: Record<string, unknown>,
+  owner: string | undefined,
+  repo: string | undefined,
+): ReviewFactRepositoryResult {
+  if (request.repository === undefined) {
+    const configured = { owner, repo };
+    if (!isValidRepository(configured)) {
+      return { kind: 'forge-not-configured' };
+    }
+    return { kind: 'ok', repository: { owner: configured.owner, repo: configured.repo } };
+  }
+  const override = readReviewFactRepository(request.repository);
+  if (override === null) {
+    return { kind: 'invalid-repository' };
+  }
+  return { kind: 'ok', repository: override };
+}
+
+type ReviewFactTargetResult =
+  | {
+      readonly kind: 'ok';
+      readonly repository: { readonly owner: string; readonly repo: string };
+      readonly timeoutMs: number | undefined;
+    }
+  | {
+      readonly kind: 'refused';
+      readonly reason: 'invalid-request' | 'invalid-repository' | 'timed-out' | 'forge-not-configured';
+    };
+
+/** Resolve the common timeout and repository target of one review-facts read. */
+function readReviewFactTarget(
+  request: Record<string, unknown>,
+  owner: string | undefined,
+  repo: string | undefined,
+): ReviewFactTargetResult {
+  const timeout = readReviewFactTimeout(request.timeoutMs);
+  if (timeout.kind === 'invalid') {
+    return { kind: 'refused', reason: 'invalid-request' };
+  }
+  if (timeout.kind === 'timed-out') {
+    return { kind: 'refused', reason: 'timed-out' };
+  }
+  const resolved = resolveReviewFactRepository(request, owner, repo);
+  if (resolved.kind === 'invalid-repository') {
+    return { kind: 'refused', reason: 'invalid-repository' };
+  }
+  if (resolved.kind === 'forge-not-configured') {
+    return { kind: 'refused', reason: 'forge-not-configured' };
+  }
+  return { kind: 'ok', repository: resolved.repository, timeoutMs: timeout.timeoutMs };
+}
+
+/** Screen and parse one complete diff payload without ever returning forge text in a refusal. */
+function readBoundedPullRequestDiff(stdout: unknown): ReadPullRequestDiffResult {
+  if (typeof stdout !== 'string' || stdout.length === 0) {
+    return { outcome: 'unavailable', reason: 'unreadable-diff' };
+  }
+  if (Buffer.byteLength(stdout, 'utf8') > MAX_PULL_REQUEST_DIFF_BYTES) {
+    return { outcome: 'unavailable', reason: 'too-large' };
+  }
+  if (isSecretShapedText(stdout)) {
+    return { outcome: 'unavailable', reason: 'secret-shape' };
+  }
+  return parsePullRequestDiff(stdout);
 }
 
 const UNAVAILABLE_UNREADABLE_LIST: ListOpenPullRequestsByBaseResult = {
@@ -1294,6 +1899,12 @@ function commitContextPageDecision(
 /** Stdout above four mebibytes is not parsed; the changed-file read is unknown. */
 export const MAX_PULL_REQUEST_FILES_STDOUT_BYTES = 4_194_304;
 
+/** `gh pr view --json files` lists at most this many files; a longer list is read page by page. */
+const PULL_REQUEST_VIEW_LISTED_FILES = 100;
+
+/** One `{ path }` line per changed file, from every page. */
+const PULL_REQUEST_FILES_JQ = '.[] | {path: .filename}';
+
 const CHANGED_FILES_REQUEST_KEYS: readonly string[] = ['pullRequestNumber', 'repository', 'timeoutMs'];
 
 function unknownChangedFiles(reason: PullRequestChangedFilesUnknownReason): ReadPullRequestChangedFilesResult {
@@ -1304,17 +1915,25 @@ function compareCodeUnits(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+/** The view lists its first files only: the pull request changes this many, to be read page by page. */
+interface PagedChangedFiles {
+  readonly outcome: 'paged';
+  readonly changedFiles: number;
+}
+
 /**
  * Pure parse of one `gh pr view --json files,changedFiles` stdout: a plain
- * object whose `files` is a dense array of fewer than 100 `{ path }` entries,
- * every path already screened and exactly as the forge named it, and
- * `changedFiles` is a non-negative integer equal to `files.length`.
+ * object whose `files` is a dense array of `{ path }` entries, every path
+ * already screened and exactly as the forge named it, and `changedFiles` is a
+ * non-negative integer equal to `files.length`. From 100 files on the view is
+ * cut short, so the answer is `paged` and the caller reads every page.
  * When `changedFiles` is missing or not a non-negative integer, or
  * `changedFiles !== files.length` (an inconsistent forge count is unknown,
- * in either direction), or `files.length >= 100`, the read is `unknown`;
- * the result is deduplicated and sorted in code-unit order.
+ * in either direction), or the pull request reaches
+ * `MAX_PULL_REQUEST_CHANGED_FILES`, the read is `unknown`; the result is
+ * deduplicated and sorted in code-unit order.
  */
-export function parsePullRequestChangedFiles(stdout: string): ReadPullRequestChangedFilesResult {
+export function parsePullRequestChangedFiles(stdout: string): ReadPullRequestChangedFilesResult | PagedChangedFiles {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -1330,7 +1949,37 @@ export function parsePullRequestChangedFiles(stdout: string): ReadPullRequestCha
   if (typeof changedFiles !== 'number' || !Number.isSafeInteger(changedFiles) || changedFiles < 0) {
     return unknownChangedFiles('unreadable-files');
   }
-  if (changedFiles !== files.length || files.length >= MAX_PULL_REQUEST_CHANGED_FILES) {
+  if (changedFiles >= MAX_PULL_REQUEST_CHANGED_FILES) {
+    return unknownChangedFiles('too-many-files');
+  }
+  if (changedFiles >= PULL_REQUEST_VIEW_LISTED_FILES) {
+    return { outcome: 'paged', changedFiles };
+  }
+  return screenChangedFiles(files, changedFiles);
+}
+
+/**
+ * Pure parse of the paginated files listing: one `{ path }` object per line,
+ * exactly `changedFiles` lines. One line that is not JSON makes the whole read
+ * unknown, never a shorter list.
+ */
+export function parsePullRequestFilePages(stdout: string, changedFiles: number): ReadPullRequestChangedFilesResult {
+  const files: unknown[] = [];
+  try {
+    for (const line of stdout.split('\n')) {
+      if (line.trim().length > 0) {
+        files.push(JSON.parse(line));
+      }
+    }
+  } catch {
+    return unknownChangedFiles('unreadable-files');
+  }
+  return screenChangedFiles(files, changedFiles);
+}
+
+/** Every entry screened and the count equal to the forge's own, or `unknown`. */
+function screenChangedFiles(files: readonly unknown[], changedFiles: number): ReadPullRequestChangedFilesResult {
+  if (changedFiles !== files.length) {
     return unknownChangedFiles('too-many-files');
   }
   const paths = new Set<string>();
@@ -1972,6 +2621,116 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
   }
 
   /**
+   * The read-only open-PR review-facts listing: one bounded `gh pr list`
+   * read. The answer is judged here, in this process: the forge's own filter
+   * never projects it, because a projection drops the reserved keys of a node
+   * before the validation can refuse them. The forge's labels and check
+   * contexts are page-limited; a list at either limit, a malformed record or a
+   * failed read is unavailable, never a shorter list. Fork heads are
+   * deliberately outside this read.
+   */
+  async listOpenPullRequestReviewFacts(
+    request: ListOpenPullRequestReviewFactsRequest,
+  ): Promise<ListOpenPullRequestReviewFactsResult> {
+    try {
+      const raw = readReviewFactRequest(request, [], ['repository', 'timeoutMs']);
+      if (raw === null) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const target = readReviewFactTarget(raw, this.owner, this.repo);
+      if (target.kind === 'refused') {
+        return { outcome: 'unavailable', reason: target.reason };
+      }
+      const repository = target.repository;
+      if (this.runGh === undefined) {
+        return { outcome: 'unavailable', reason: 'forge-not-configured' };
+      }
+      const args = [
+        'pr',
+        'list',
+        '--repo',
+        `${repository.owner}/${repository.repo}`,
+        '--state',
+        'open',
+        '--limit',
+        String(MAX_OPEN_PULL_REQUEST_REVIEW_FACTS),
+        '--json',
+        OPEN_PULL_REQUEST_REVIEW_FACTS_JSON_FIELDS,
+      ];
+      const raced = await this.runGhWithinDeadline(args, target.timeoutMs);
+      if (raced.kind === 'timed-out') {
+        return { outcome: 'unavailable', reason: 'timed-out' };
+      }
+      if (raced.kind === 'failed' || raced.gh.exitCode !== 0) {
+        return { outcome: 'unavailable', reason: 'forge-failed' };
+      }
+      const stdout = raced.gh.stdout;
+      if (typeof stdout !== 'string') {
+        return { outcome: 'unavailable', reason: 'unreadable-review-facts' };
+      }
+      if (Buffer.byteLength(stdout, 'utf8') > READ_MAX_STDOUT_BYTES) {
+        return { outcome: 'unavailable', reason: 'too-large' };
+      }
+      return parseOpenPullRequestReviewFacts(stdout);
+    } catch {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+  }
+
+  /**
+   * The read-only unified-diff read: one bounded GitHub API read with the
+   * diff media type. An oversized, failed, unreadable or secret-shaped answer
+   * is unavailable; a partial diff is never returned. A cut exactly between
+   * two files, two hunks or two metadata lines cannot be seen in the text:
+   * there the forge's exit code is the only guard.
+   */
+  async readPullRequestDiff(request: ReadPullRequestDiffRequest): Promise<ReadPullRequestDiffResult> {
+    try {
+      const raw = readReviewFactRequest(
+        request,
+        ['pullRequestNumber'],
+        ['repository', 'timeoutMs'],
+      );
+      if (raw === null) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const pullRequestNumber = raw.pullRequestNumber;
+      if (
+        typeof pullRequestNumber !== 'number' ||
+        !Number.isSafeInteger(pullRequestNumber) ||
+        pullRequestNumber < 1 ||
+        pullRequestNumber > MAX_PULL_REQUEST_NUMBER
+      ) {
+        return { outcome: 'unavailable', reason: 'invalid-request' };
+      }
+      const target = readReviewFactTarget(raw, this.owner, this.repo);
+      if (target.kind === 'refused') {
+        return { outcome: 'unavailable', reason: target.reason };
+      }
+      const repository = target.repository;
+      if (this.runGh === undefined) {
+        return { outcome: 'unavailable', reason: 'forge-not-configured' };
+      }
+      const args = [
+        'api',
+        '-H',
+        `Accept: ${PULL_REQUEST_DIFF_ACCEPT}`,
+        `repos/${repository.owner}/${repository.repo}/pulls/${pullRequestNumber}`,
+      ];
+      const raced = await this.runGhWithinDeadline(args, target.timeoutMs);
+      if (raced.kind === 'timed-out') {
+        return { outcome: 'unavailable', reason: 'timed-out' };
+      }
+      if (raced.kind === 'failed' || raced.gh.exitCode !== 0) {
+        return { outcome: 'unavailable', reason: 'forge-failed' };
+      }
+      return readBoundedPullRequestDiff(raced.gh.stdout);
+    } catch {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+  }
+
+  /**
    * The read-only merged-PR listing (PV6-1): one fully paginated read-only
    * GraphQL query per call, `-f` for every variable, never a mutating flag.
    * The whole answer is bounded (`MAX_MERGED_PULL_REQUESTS` pull requests
@@ -2490,27 +3249,53 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       if (!isValidRepository(repository)) {
         return unknownChangedFiles('invalid-repository');
       }
-      const raced = await this.runGhWithinDeadline(
-        ['pr', 'view', String(pullRequestNumber), '-R', `${String(repository.owner)}/${String(repository.repo)}`, '--json', 'files,changedFiles'],
+      const slug = `${String(repository.owner)}/${String(repository.repo)}`;
+      const deadlineMs = this.readDeadlineMs(timeoutMs);
+      const view = await this.readFilesStdout(
+        ['pr', 'view', String(pullRequestNumber), '-R', slug, '--json', 'files,changedFiles'],
         timeoutMs,
       );
-      if (raced.kind === 'timed-out') {
+      if (typeof view !== 'string') {
+        return view;
+      }
+      const listed = parsePullRequestChangedFiles(view);
+      if (listed.outcome !== 'paged') {
+        return listed;
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (!(remainingMs > 0)) {
         return unknownChangedFiles('files-timed-out');
       }
-      if (raced.kind === 'failed' || raced.gh.exitCode !== 0) {
-        return unknownChangedFiles('files-failed');
-      }
-      const stdout: unknown = raced.gh.stdout;
-      if (typeof stdout !== 'string') {
-        return unknownChangedFiles('unreadable-files');
-      }
-      if (Buffer.byteLength(stdout, 'utf8') > MAX_PULL_REQUEST_FILES_STDOUT_BYTES) {
-        return unknownChangedFiles('files-too-large');
-      }
-      return parsePullRequestChangedFiles(stdout);
+      const pages = await this.readFilesStdout(
+        ['api', '--paginate', `repos/${slug}/pulls/${pullRequestNumber}/files?per_page=100`, '--jq', PULL_REQUEST_FILES_JQ],
+        remainingMs,
+      );
+      return typeof pages === 'string' ? parsePullRequestFilePages(pages, listed.changedFiles) : pages;
     } catch {
       return unknownChangedFiles('invalid-request');
     }
+  }
+
+  /** The bounded stdout of one changed-files read, or the reason it is unknown. */
+  private async readFilesStdout(
+    args: readonly string[],
+    timeoutMs: number,
+  ): Promise<string | ReadPullRequestChangedFilesResult> {
+    const raced = await this.runGhWithinDeadline(args, timeoutMs);
+    if (raced.kind === 'timed-out') {
+      return unknownChangedFiles('files-timed-out');
+    }
+    if (raced.kind === 'failed' || raced.gh.exitCode !== 0) {
+      return unknownChangedFiles('files-failed');
+    }
+    const stdout: unknown = raced.gh.stdout;
+    if (typeof stdout !== 'string') {
+      return unknownChangedFiles('unreadable-files');
+    }
+    if (Buffer.byteLength(stdout, 'utf8') > MAX_PULL_REQUEST_FILES_STDOUT_BYTES) {
+      return unknownChangedFiles('files-too-large');
+    }
+    return stdout;
   }
 
   /** Absolute deadline for one paginated read: `min(adapter timeout, timeoutMs)` from now. */

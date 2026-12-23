@@ -20,12 +20,17 @@ import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
+import { withMergeTrainCode } from '../../../domain/merge-train-candidate.js';
+import { mergeTrainPartnerInSight } from './merge-train-partner.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
-import { PHASED_GATE_PASS_DETAIL, recordGateReceipts } from './collect-gate.js';
+import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
+import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
+import { CI_OWED_DETAIL } from '../../../domain/park-causes.js';
 import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
+import { normalizeWorkOrderRepository, recordPullRequestLink } from '../ExecuteAuthorizedForgeActionUseCase.use-case.js';
 
 /** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
 export const SLOW_GATE_REJECTION_DETAIL = 'slow-gate';
@@ -36,7 +41,7 @@ export const SLOW_GATE_REJECTION_DETAIL = 'slow-gate';
  */
 export const SLOW_GATE_INFRA_DETAIL = 'slow-gate-infra';
 
-/** How many infrastructure answers of the slow gate at one head may be retried; they never use up the one retry of a real failure. */
+/** How many infrastructure answers of the slow gate at one head are retried without a resume; they never use up the one retry of a real failure. */
 export const SLOW_GATE_INFRA_RETRIES = 2;
 
 type ActDecision = Extract<LaneRunDecision, { kind: 'act' }>;
@@ -60,7 +65,9 @@ export interface AcceptanceFacts {
   /** KF-23: the accept retry ordinal at `head12`, or null when no retry is due. */
   readonly acceptanceRetry: number | null;
   /** AR1: why the head's acceptance was rejected; `review-findings` only for the review-blocked rejection. */
-  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'other';
+  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'other';
+  /** The accept retry ordinal of a `ci-owed` head that is on its pull request; null until then and otherwise. */
+  readonly ciOwedAccept: number | null;
   /**
    * CB21: the accept retry ordinal for a re-assessment of a head rejected only
    * because it needs a second review, or null when none is due. It is due when
@@ -71,7 +78,7 @@ export interface AcceptanceFacts {
   /**
    * SLOWGATE: the accept retry ordinal that re-runs the slow gate phase at this head (only the commands that did not pass),
    * or null when none is due: a failure gets one retry unless it names a file the lane owns, an infrastructure answer
-   * gets at most `SLOW_GATE_INFRA_RETRIES`.
+   * gets at most `SLOW_GATE_INFRA_RETRIES`, then one more per resume.
    */
   readonly slowGateRetry: number | null;
   /**
@@ -291,7 +298,7 @@ function acceptanceRejectionOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   head12: string | null,
-): 'none' | 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'unclassified' {
+): 'none' | 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'unclassified' {
   if (head12 === null) {
     return 'none';
   }
@@ -315,6 +322,9 @@ function acceptanceRejectionOf(
   }
   if (final.detail === 'second-review-required') {
     return 'second-review-required';
+  }
+  if (final.detail === CI_OWED_DETAIL) {
+    return 'ci-owed';
   }
   if (final.detail === SLOW_GATE_REJECTION_DETAIL) {
     return 'slow-gate';
@@ -422,7 +432,28 @@ async function classifyRejectionFromAssessment(
   return needsSecondReview ? 'second-review-required' : 'other';
 }
 
-/** The head12 of the LATEST `accepted` accept result's key over all heads; null without one. */
+/**
+ * Whether the head left for its pull request before its suites ran (a `ci-owed` accept result) and has reached
+ * `watching-ci` since, which the run enters only with an open pull request at the head.
+ */
+function onPullRequestBeforeAcceptance(entries: readonly LaneRunJournalEntryRecord[], runId: string, head12: string | null): boolean {
+  const owedAt = entries.findIndex((entry) => {
+    if (entry.kind !== 'result' || entry.runId !== runId || entry.key === null || entry.detail !== CI_OWED_DETAIL) {
+      return false;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    return parsed !== null && parsed.kind === 'step' && parsed.step === 'accept' && parsed.head12 === head12;
+  });
+  return (
+    owedAt !== -1 &&
+    entries.slice(owedAt + 1).some((entry) => entry.kind === 'conduct' && entry.runId === runId && entry.state === 'watching-ci')
+  );
+}
+
+/**
+ * The head12 the run may leave `accepting` with: that of the LATEST `accepted` or `ci-owed` accept result over all heads;
+ * null without one. A `ci-owed` head is not accepted; it may only reach its pull request.
+ */
 function acceptedHead12Of(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
@@ -434,7 +465,7 @@ function acceptedHead12Of(
       entry.runId !== runId ||
       entry.key === null ||
       entry.outcome === 'ambiguous' ||
-      entry.reasonCode !== 'accepted'
+      (entry.reasonCode !== 'accepted' && entry.detail !== CI_OWED_DETAIL)
     ) {
       continue;
     }
@@ -771,7 +802,8 @@ function packageRootOf(path: string): string {
  * slow-gate rejection or the slow-gate unknown. A real failure is retried once, only when every failing file the gate
  * named lies outside the lane's owned paths and outside the packages those paths belong to; a failure that names no
  * file is retried once too, and one that cannot be read is never retried (it goes to the fix round as before).
- * An infrastructure answer is retried up to `SLOW_GATE_INFRA_RETRIES` times without using up that one retry.
+ * An infrastructure answer is retried up to `SLOW_GATE_INFRA_RETRIES` times without using up that one retry. Once those
+ * are spent the run parks, and a resume since the last answer gives one more run; never past `LANE_RUN_MAX_RETRY`.
  */
 async function slowGateRetryOf(
   ctx: AdvanceStepContext,
@@ -808,13 +840,15 @@ async function slowGateRetryOf(
       latestKind = 'infra';
     }
   }
-  if (latestKind === null || failed > 1 || infra > SLOW_GATE_INFRA_RETRIES) {
+  if (latestKind === 'infra') {
+    // The bounded retries ran out and the run parked: a resume since then is worth one more run.
+    return infra <= SLOW_GATE_INFRA_RETRIES ? acceptIntentsAtHead : acceptanceRetryOf(entries, record.runId, head12);
+  }
+  if (latestKind === null || failed !== 1 || ctx.deps.executionJournal === undefined || ctx.deps.workOrderRepo === undefined) {
     return null;
   }
-  if (latestKind === 'infra') {
-    return infra <= SLOW_GATE_INFRA_RETRIES ? acceptIntentsAtHead : null;
-  }
-  if (failed !== 1 || ctx.deps.executionJournal === undefined || ctx.deps.workOrderRepo === undefined) {
+  // CI ran a known flake again itself, so a red `gate` is final.
+  if (await suitesInCiOf(ctx, record)) {
     return null;
   }
   try {
@@ -859,7 +893,7 @@ export async function acceptanceFactsOf(
   // never while halted. Every failed read parks as today (`other`).
   const rejectionRead = acceptanceRejectionOf(entries, record.runId, head12);
   let acceptanceRejection: AcceptanceFacts['acceptanceRejection'] = 'other';
-  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate' || rejectionRead === 'slow-gate-infra') {
+  if (rejectionRead === 'review-findings' || rejectionRead === 'second-review-required' || rejectionRead === 'slow-gate' || rejectionRead === 'slow-gate-infra' || rejectionRead === 'ci-owed') {
     acceptanceRejection = rejectionRead;
   } else if (
     rejectionRead === 'unclassified' &&
@@ -878,6 +912,12 @@ export async function acceptanceFactsOf(
     state === 'accepting' && !halted && ctx.deps.gatePhases === true && latest !== null && latest.artifacts !== null &&
     acceptance === 'rejected' && (acceptanceRejection === 'slow-gate' || acceptanceRejection === 'slow-gate-infra')
       ? await slowGateRetryOf(ctx, record, entries, latest, head12)
+      : null;
+  const acceptIntents = head12 === null ? 0 : acceptIntentsOf(entries, record.runId, head12).acceptIntentsAtHead;
+  const ciOwedAccept =
+    state === 'accepting' && acceptanceRejection === 'ci-owed' && acceptIntents <= LANE_RUN_MAX_RETRY &&
+    onPullRequestBeforeAcceptance(entries, record.runId, head12)
+      ? acceptIntents
       : null;
   const acceptUnknownRetry =
     state === 'accepting' && !halted && acceptance === 'unknown' ? acceptUnknownRetryOf(entries, record.runId, head12) : null;
@@ -954,7 +994,7 @@ export async function acceptanceFactsOf(
     pr = await confirmedMergedPrOf(ctx, record, latest, ctx.deps.forgeRead);
   }
   const merge = mergeFactsOf(acceptance, ctx.deps.autoMergeEnabled);
-  return { acceptance, acceptanceRetry, acceptanceRejection, secondReviewReassess, slowGateRetry, acceptUnknownRetry, acceptedHead12, preMerge, ci, pr, merge };
+  return { acceptance, acceptanceRetry, acceptanceRejection, ciOwedAccept, secondReviewReassess, slowGateRetry, acceptUnknownRetry, acceptedHead12, preMerge, ci, pr, merge };
 }
 
 /**
@@ -1017,9 +1057,23 @@ async function runAcceptBody(
   let result: 'completed' | 'ambiguous';
   let reasonCode: LaneRunResultReasonCode;
   let detail: string | null = null;
+  // A run that takes its suites from CI needs its pull request first: until the head is on it, everything else is
+  // assessed here and the suites' checks are left open. Nothing is accepted by that.
+  const inCi = ctx.deps.gatePhases === true && (await suitesInCiOf(ctx, record));
+  let owed: readonly string[] = [];
+  if (inCi && !onPullRequestBeforeAcceptance(await ctx.deps.runJournal.listForRun(record.runId), record.runId, head12Of(headSha))) {
+    const checks = await checksOwedToCi(ctx, latest);
+    if (checks === null) {
+      const refusal = await appendRunResult(ctx, request, key, 'ambiguous', 'acceptance-unknown');
+      return refusal !== null
+        ? refusedResult(refusal)
+        : { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'acceptance-unknown' };
+    }
+    owed = checks;
+  }
   // GATEPHASE: the slow half of a two-phase gate runs here, after the reviews passed and before the
   // assessment. A gate that is not two-phase has nothing left to run and passes at once.
-  const slow = await runSlowGatePhase(ctx, record, latest, request, key);
+  const slow = owed.length > 0 ? 'passed' : await runSlowGatePhase(ctx, record, latest, request, key, inCi);
   if (slow === 'pending') {
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
@@ -1045,11 +1099,13 @@ async function runAcceptBody(
       workOrderId: record.workOrderId,
       candidateHeadSha: headSha,
       policyRevision: record.runPolicyRevision,
+      ...(owed.length > 0 ? { deferredChecks: owed } : {}),
     });
     if (outcome.outcome === 'passed') {
       if (outcome.assessedHeadSha === headSha) {
         result = 'completed';
-        reasonCode = 'accepted';
+        reasonCode = owed.length > 0 ? 'acceptance-rejected' : 'accepted';
+        detail = owed.length > 0 ? CI_OWED_DETAIL : null;
       } else {
         result = 'ambiguous';
         reasonCode = 'acceptance-unknown';
@@ -1069,11 +1125,39 @@ async function runAcceptBody(
     // OUTCOME from the port (not a throw) keeps the ambiguous result below.
     return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'acceptance-unknown' };
   }
+  // The suites and the assessment took time. Under a halt that began since, the intent stays open and is
+  // reconciled when the halt ends.
+  if (await haltBegan(request)) {
+    return { outcome: 'waiting', reason: 'halted' };
+  }
   const resultRefusal = await appendRunResult(ctx, request, key, result, reasonCode, detail);
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result, reasonCode, ...(detail !== null ? { detail } : {}) };
+}
+
+async function haltBegan(request: AdvanceLaneRunRequest): Promise<boolean> {
+  try {
+    return (await request.haltedNow?.()) ?? false;
+  } catch {
+    return true;
+  }
+}
+
+/** The acceptance checks of the frozen brief whose commands are suites CI runs; null when the brief cannot be read. */
+async function checksOwedToCi(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<readonly string[] | null> {
+  const manifest = await readVerifiedFrozenManifest(latest, ctx.deps.artifactPort, ctx.deps.computeDigest);
+  const checks = manifestAcceptanceChecks(manifest);
+  const spec = manifest?.acceptanceSpec as { readonly commands?: unknown } | null | undefined;
+  const commands = spec?.commands;
+  if (checks === null || !Array.isArray(commands) || commands.length !== checks.length) {
+    return null;
+  }
+  return checks.filter((_, index) => {
+    const argv = (commands[index] as { readonly argv?: unknown } | null)?.argv;
+    return Array.isArray(argv) && isCiCoveredSuite(argv);
+  });
 }
 
 /** Whether the run's gate at this head passed with only its fast phase (the `phased` gate-passed detail). */
@@ -1123,6 +1207,7 @@ async function runSlowGatePhase(
   latest: AttemptRecord,
   request: AdvanceLaneRunRequest,
   key: string,
+  inCi: boolean,
 ): Promise<'passed' | 'failed' | 'pending' | 'infra' | 'unknown'> {
   const gate = ctx.deps.evaluateAttemptGate;
   if (latest.artifacts === null) {
@@ -1144,6 +1229,7 @@ async function runSlowGatePhase(
       candidateHeadSha: latest.artifacts.headCommit,
       ...(gateRun === undefined ? {} : { gateRun }),
       phase: 'slow',
+      ...(inCi ? { slowInCi: true as const } : {}),
       allowPending: true,
     });
     if (verdict.verdict === 'pending') {
@@ -1470,6 +1556,8 @@ async function runPrPushBody(
     return { outcome: 'not-wired', step: decision.step };
   }
   const headSha = latest.artifacts.headCommit;
+  const beforeSuites = gathered.facts.acceptance === 'rejected' && gathered.facts.acceptanceRejection === 'ci-owed';
+  const gate = beforeSuites ? 'fast-passed' : 'passed';
 
   // CB-D2 (CB2): open-pr opens against the run's recorded base branch; the
   // same string names the base on the result's detail. Push-to-pr carries no
@@ -1509,7 +1597,7 @@ async function runPrPushBody(
       tier: record.tier,
       runId: record.runId,
       rounds: record.round,
-      gate: 'passed',
+      gate,
       reviews: [],
       frozen,
       ...(carriedMinors.length > 0 ? { carriedMinors } : {}),
@@ -1524,7 +1612,7 @@ async function runPrPushBody(
         tier: record.tier,
         runId: record.runId,
         rounds: record.round,
-        gate: 'passed',
+        gate,
         reviews: [],
         frozen,
       });
@@ -1534,16 +1622,21 @@ async function runPrPushBody(
     }
   }
 
+  // Part of the title at creation, so the `opened` event already carries it; the body keeps the plain title.
+  const trainCandidate = kind === 'push-and-open-pr' && (await mergeTrainPartnerInSight(ctx, record, workOrder.repository));
+
   // The grant's acceptance receipt id is the receipts-only pass read again at
   // the exact head (K6-5): never journalled, idempotent per head; anything
   // else refuses the grant.
   let receiptId: string | null = null;
   try {
+    const owed = beforeSuites ? await checksOwedToCi(ctx, latest) : null;
     const assessment = await acceptanceAssessment.assessHeadReceipts({
       attemptId: latest.id,
       workOrderId: record.workOrderId,
       candidateHeadSha: headSha,
       policyRevision: record.runPolicyRevision,
+      ...(owed === null ? {} : { deferredChecks: owed }),
     });
     if (assessment.outcome === 'passed' && assessment.assessedHeadSha === headSha) {
       receiptId = assessment.receiptsId;
@@ -1604,7 +1697,7 @@ async function runPrPushBody(
       expectedHeadSha: headSha,
       authorizationGrantId: grant.grantId,
       authorizedBy: grant.decisionRevision,
-      title: rendered.title,
+      title: trainCandidate ? withMergeTrainCode(rendered.title) : rendered.title,
       body: rendered.body,
       ...recordedBranch,
       baseBranch: resolveLaneRunBaseBranch(record),
@@ -1738,6 +1831,36 @@ function headsAreComparable(
 }
 
 /**
+ * Record the lane of a pull request that an `open-pr` reconcile found. The pull
+ * request was read from the forge port's repository and the link is stored
+ * under the work order's, so both must name the same one. The link is board
+ * data: a failure here never changes the reconcile result.
+ */
+async function linkReconciledPullRequest(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  decision: ReconcileDecision,
+  number: number,
+  linkedAtIso: string,
+): Promise<void> {
+  const { lanePlanRepo, workOrderRepo, forgeRepository } = ctx.deps;
+  if (decision.step !== 'open-pr' || lanePlanRepo === undefined || workOrderRepo === undefined || forgeRepository === undefined) {
+    return;
+  }
+  try {
+    const workOrder = await workOrderRepo.findWorkOrderById(record.workOrderId);
+    const repository = normalizeWorkOrderRepository(workOrder?.repository);
+    const readFrom = normalizeWorkOrderRepository(`${forgeRepository.owner}/${forgeRepository.repo}`);
+    if (workOrder === null || repository === null || repository !== readFrom) {
+      return;
+    }
+    await recordPullRequestLink(lanePlanRepo, workOrder, repository, number, linkedAtIso);
+  } catch {
+    // A missing link is only missing board data.
+  }
+}
+
+/**
  * The open-pr/push reconcile (§3.5): both are one-way, so the reconcile only
  * reads the forge and records — never re-sends the action. The PR is read by
  * number when `record.prNumber` is set, else by the branch name (the last path
@@ -1782,6 +1905,7 @@ export async function reconcilePrPush(
           return { outcome: 'refused', reason: saved.reason };
         }
       }
+      await linkReconciledPullRequest(ctx, record, decision, snapshot.number, request.nowIso);
       const reasonCode = decision.step === 'open-pr' ? 'pr-opened' : 'pushed';
       return appendReconcileResult(ctx, request, decision, 'reconciled', reasonCode);
     }

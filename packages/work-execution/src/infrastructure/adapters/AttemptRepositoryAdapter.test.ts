@@ -9,8 +9,8 @@ import {
   AttemptRevisionConflictError,
   nextAttemptRevision,
 } from '../../application/ports/out/AttemptRepositoryPort.out-port.js';
-import { AttemptRepositoryAdapter } from './AttemptRepositoryAdapter.adapter.js';
-import { StateFileUnreadableError } from './file-store.js';
+import { ATTEMPT_STORE_MAX_BYTES, AttemptRepositoryAdapter } from './AttemptRepositoryAdapter.adapter.js';
+import { StateFileUnreadableError, StateFileUnreadableReadOnlyError } from './file-store.js';
 
 describe('AttemptRepositoryAdapter cross-process safe persistence', () => {
   let tempDir: string;
@@ -531,7 +531,7 @@ describe('AttemptRepositoryAdapter parsed-snapshot reuse', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(Date.now() + 60_000);
     expect((await adapter.findAttemptById('att-c1'))?.state).toBe('running');
-    const read = vi.spyOn(fs, 'readFile');
+    const read = vi.spyOn(fs, 'open');
     for (let i = 0; i < 3; i += 1) {
       await adapter.findAttemptById('att-c1');
     }
@@ -545,7 +545,7 @@ describe('AttemptRepositoryAdapter parsed-snapshot reuse', () => {
     const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
     await adapter.saveAttempt(base);
     await adapter.findAttemptById('att-c1');
-    const read = vi.spyOn(fs, 'readFile');
+    const read = vi.spyOn(fs, 'open');
     await adapter.findAttemptById('att-c1');
     expect(read).toHaveBeenCalled();
   });
@@ -697,5 +697,193 @@ describe('AttemptRepositoryAdapter handoff validation on save', () => {
     const reloaded = await new AttemptRepositoryAdapter({ stateDir: tempDir }).findAttemptById('att-r');
     expect(reloaded?.state).toBe('ended');
     expect(reloaded?.handoff?.laneHost.hostName).toBeNull();
+  });
+});
+
+describe('AttemptRepositoryAdapter store limits and stored seat selection', () => {
+  let tempDir: string;
+  const target = () => path.join(tempDir, 'attempts.json');
+  const quarantined = () => fs.readdir(path.join(tempDir, 'quarantine')).catch(() => []);
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-attempt-limits-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const seat = { role: 'fix', seatIndex: 2, seatId: 'seat-a', model: 'vendor/model', tool: null, variant: null, agent: null };
+
+  const makeAttempt = (overrides: Record<string, unknown> = {}): AttemptRecord =>
+    ({
+      id: 'att-l',
+      workOrderId: 'wo-l',
+      kind: 'initial',
+      fixNumber: 0,
+      priorAttemptId: null,
+      worktreePath: '/tmp/wt-l',
+      baseCommit: 'c',
+      state: 'running',
+      outcome: null,
+      briefDigest: 'd',
+      briefPackagePath: null,
+      sessionId: 's',
+      completionReceipt: null,
+      artifacts: null,
+      createdAtIso: '2026-10-15T10:00:00.000Z',
+      updatedAtIso: '2026-10-15T10:00:00.000Z',
+      ...overrides,
+    }) as unknown as AttemptRecord;
+
+  const invalidSeats: readonly unknown[] = [
+    'seat-a',
+    7,
+    [],
+    {},
+    { ...seat, role: 'owner' },
+    { ...seat, seatIndex: -1 },
+    { ...seat, seatIndex: '2' },
+    { ...seat, seatId: '' },
+    { ...seat, model: 3 },
+    { ...seat, tool: undefined },
+    { ...seat, ticket: -1 },
+    { ...seat, availableCount: 0 },
+  ];
+
+  it('refuses a file over the default limit without reading, copying or overwriting it', async () => {
+    await fs.writeFile(target(), '');
+    await fs.truncate(target(), ATTEMPT_STORE_MAX_BYTES + 1);
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await expect(adapter.listAllAttempts()).rejects.toMatchObject({
+      name: 'StateFileUnreadableError',
+      quarantinePath: null,
+      detail: `exceeds ${ATTEMPT_STORE_MAX_BYTES} bytes`,
+    });
+    await expect(adapter.saveAttempt(makeAttempt())).rejects.toBeInstanceOf(StateFileUnreadableError);
+    await expect(new AttemptRepositoryAdapter({ stateDir: tempDir, readOnly: true }).listAllAttempts()).rejects.toBeInstanceOf(
+      StateFileUnreadableReadOnlyError,
+    );
+    expect((await fs.stat(target())).size).toBe(ATTEMPT_STORE_MAX_BYTES + 1);
+    expect(await quarantined()).toEqual([]);
+  });
+
+  it('reads a file of exactly the limit and refuses one byte more', async () => {
+    const bytes = Buffer.from(JSON.stringify([makeAttempt()]), 'utf8');
+    await fs.writeFile(target(), bytes);
+    const exact = new AttemptRepositoryAdapter({ stateDir: tempDir, maxBytes: bytes.length });
+    expect((await exact.listAllAttempts()).map((record) => record.id)).toEqual(['att-l']);
+    await fs.appendFile(target(), '\n');
+    await expect(exact.listAllAttempts()).rejects.toMatchObject({ detail: `exceeds ${bytes.length} bytes` });
+  });
+
+  it('refuses a save that would grow the file past the limit and leaves the file as it was', async () => {
+    await new AttemptRepositoryAdapter({ stateDir: tempDir }).saveAttempt(makeAttempt());
+    const before = await fs.readFile(target());
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir, maxBytes: before.length });
+    await expect(adapter.saveAttempt(makeAttempt({ id: 'att-m' }))).rejects.toThrow(/att-m was not saved/);
+    expect(await fs.readFile(target())).toEqual(before);
+    expect((await adapter.listAllAttempts()).map((record) => record.id)).toEqual(['att-l']);
+  });
+
+  it('refuses a store file that is a symbolic link', async () => {
+    const elsewhere = path.join(tempDir, 'elsewhere.json');
+    await fs.writeFile(elsewhere, JSON.stringify([makeAttempt()]), 'utf8');
+    await fs.symlink(elsewhere, target());
+    await expect(new AttemptRepositoryAdapter({ stateDir: tempDir }).listAllAttempts()).rejects.toMatchObject({
+      detail: 'not a regular file',
+    });
+    expect(await quarantined()).toEqual([]);
+  });
+
+  it('refuses a malformed stored seat selection and keeps valid, null and absent ones', async () => {
+    for (const seatSelection of invalidSeats) {
+      await fs.writeFile(target(), JSON.stringify([makeAttempt({ seatSelection })]), 'utf8');
+      await expect(new AttemptRepositoryAdapter({ stateDir: tempDir }).listAllAttempts()).rejects.toBeInstanceOf(
+        StateFileUnreadableError,
+      );
+    }
+    const rotated = { ...seat, ticket: 4, availableCount: 3 };
+    const stored = [
+      makeAttempt({ id: 'att-1', seatSelection: seat }),
+      makeAttempt({ id: 'att-2', seatSelection: rotated }),
+      makeAttempt({ id: 'att-3', seatSelection: null }),
+      makeAttempt({ id: 'att-4' }),
+    ];
+    await fs.writeFile(target(), JSON.stringify(stored), 'utf8');
+    const loaded = await new AttemptRepositoryAdapter({ stateDir: tempDir }).listAllAttempts();
+    expect(new Map(loaded.map((record) => [record.id, record.seatSelection]))).toEqual(
+      new Map<string, unknown>([['att-1', seat], ['att-2', rotated], ['att-3', null], ['att-4', undefined]]),
+    );
+  });
+
+  it('never saves a seat selection the next read would refuse', async () => {
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+    await adapter.saveAttempt(makeAttempt({ seatSelection: seat }));
+    const before = await fs.readFile(target());
+    for (const seatSelection of invalidSeats) {
+      await expect(adapter.saveAttempt(makeAttempt({ id: 'att-bad', seatSelection }))).rejects.toThrow(/Invalid seat selection/);
+    }
+    expect(await fs.readFile(target())).toEqual(before);
+    expect((await new AttemptRepositoryAdapter({ stateDir: tempDir }).listAllAttempts())[0]?.seatSelection).toEqual(seat);
+  });
+
+  const usageWith = (tokensTotal: unknown) => ({ source: 'agy-run', sessionId: 'ses-1', tokensTotal });
+
+  async function loadStored(text: string): Promise<Map<string, AttemptRecord>> {
+    await fs.writeFile(target(), text, 'utf8');
+    const loaded = await new AttemptRepositoryAdapter({ stateDir: tempDir }).listAllAttempts();
+    return new Map(loaded.map((record) => [record.id, record]));
+  }
+
+  it('keeps a good stored agy-run measurement and drops a malformed one', async () => {
+    const stored = [
+      { ...makeAttempt({ id: 'good' }), agyRunUsage: { tokensTotal: 120, wallSeconds: 3.5, extra: 1 } },
+      { ...makeAttempt({ id: 'numbers' }), agyRunUsage: { tokensTotal: -1, wallSeconds: 'x' } },
+      { ...makeAttempt({ id: 'text' }), agyRunUsage: 'agy' },
+      { ...makeAttempt({ id: 'list' }), agyRunUsage: [1, 2] },
+      { ...makeAttempt({ id: 'null' }), agyRunUsage: null },
+    ];
+    const loaded = await loadStored(JSON.stringify(stored));
+
+    expect(loaded.size).toBe(5);
+    expect(loaded.get('good')?.agyRunUsage).toStrictEqual({ tokensTotal: 120, wallSeconds: 3.5 });
+    expect(loaded.get('numbers')?.agyRunUsage).toStrictEqual({ tokensTotal: null, wallSeconds: null });
+    for (const id of ['text', 'list', 'null']) {
+      expect(loaded.get(id)).not.toHaveProperty('agyRunUsage');
+    }
+  });
+
+  it('keeps a good stored usage tokensTotal and drops a malformed one', async () => {
+    const stored = [
+      { ...makeAttempt({ id: 'good' }), usage: usageWith(120) },
+      { ...makeAttempt({ id: 'negative' }), usage: usageWith(-1) },
+      { ...makeAttempt({ id: 'text' }), usage: usageWith('120') },
+      { ...makeAttempt({ id: 'null' }), usage: usageWith(null) },
+      { ...makeAttempt({ id: 'infinite' }), usage: usageWith('INFINITE') },
+    ];
+    // `1e999` is valid JSON text that parses to a number that is not finite.
+    const loaded = await loadStored(JSON.stringify(stored).replace('"INFINITE"', '1e999'));
+
+    expect(loaded.size).toBe(5);
+    expect(loaded.get('good')?.usage).toStrictEqual(usageWith(120));
+    for (const id of ['negative', 'text', 'null', 'infinite']) {
+      expect(loaded.get(id)?.usage).toStrictEqual({ source: 'agy-run', sessionId: 'ses-1' });
+    }
+  });
+
+  it('reads an attempt without the agy-run fields back as it was stored', async () => {
+    const stored = [
+      { ...makeAttempt({ id: 'bare' }), schemaVersion: 1, revision: 0 },
+      {
+        ...makeAttempt({ id: 'other' }),
+        schemaVersion: 1,
+        revision: 0,
+        usage: { source: 'unlisted-source', sessionId: 'ses-1' },
+      },
+    ];
+    const loaded = await loadStored(JSON.stringify(stored));
+
+    expect([loaded.get('bare'), loaded.get('other')]).toStrictEqual(stored);
   });
 });

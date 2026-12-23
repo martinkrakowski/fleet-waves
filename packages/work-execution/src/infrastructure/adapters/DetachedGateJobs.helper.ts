@@ -231,6 +231,8 @@ done`;
  *
  * An unreadable `/proc/<pid>/cmdline` is never a positive liveness match: the job then reports `DIED`, so
  * the caller falls through to the per-job `poll` instead of trusting an unverified `RUNNING`.
+ * An `exit` entry that is there but cannot be read as a record (empty, cut off, no permission, not a regular
+ * file, a dangling symbolic link) reports `DIED` too, whatever its process does, unless the job is timed out.
  */
 const STATUS_SCRIPT = String.raw`root=$1; shift
 if [ -z "$root" ]; then
@@ -260,6 +262,8 @@ for dir in "$root"/$prefix-*/; do
     echo "J $id FINISHED $start $deadline $code $ended $mac"
   elif [ -f "$dir/timed-out" ] || [ "$now" -ge "$deadline" ]; then
     echo "J $id TIMEDOUT $start $deadline"
+  elif [ -e "$dir/exit" ] || [ -L "$dir/exit" ]; then
+    echo "J $id DIED $start $deadline"
   else
     pid=$(cat "$dir/pid" 2>/dev/null)
     if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi
@@ -718,19 +722,17 @@ export class DetachedGateJobs {
   ) {}
 
   /**
-   * Starts one shadow comparison without waiting for it. A comparison beyond the in-flight budget is skipped.
-   * Never throws and returns nothing: the ssh answer never depends on the verb.
+   * Runs one shadow comparison; callers do not wait for it. A comparison beyond the in-flight budget is skipped.
+   * Never rejects and answers nothing: the ssh answer never depends on the verb.
    */
-  private runShadow(start: () => Promise<void>): void {
+  private async runShadow(start: () => Promise<void>): Promise<void> {
     if (this.shadowInFlight >= MAX_SHADOW_IN_FLIGHT) return;
     this.shadowInFlight += 1;
     try {
-      void start()
-        .catch(() => undefined)
-        .finally(() => {
-          this.shadowInFlight -= 1;
-        });
+      await start();
     } catch {
+      // a failed comparison is only lost
+    } finally {
       this.shadowInFlight -= 1;
     }
   }
@@ -768,7 +770,7 @@ export class DetachedGateJobs {
         return await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
       }
       const viaSsh = await this.listOverSsh(hashes, timeoutMs, maxBufferBytes);
-      this.runShadow(async () => {
+      void this.runShadow(async () => {
         const outcome = await listGateJobsOverVerb(verbs, prefixes);
         if (!sameListing(viaSsh, outcome.kind === 'ok' ? { ok: true, jobs: outcome.jobs } : { ok: false })) {
           noteShadowMismatch();
@@ -984,7 +986,7 @@ export class DetachedGateJobs {
       if (verbs.mode === 'on') return await this.answerPollFromVerb(request, await pollGateJobOverVerb(verbs, request.jobRef));
       // Shadow: the ssh answer is read first and is returned; a stalled agent only loses its comparison.
       const viaSsh = await this.pollOverSsh(request);
-      this.runShadow(async () => {
+      void this.runShadow(async () => {
         const outcome = await pollGateJobOverVerb(verbs, request.jobRef);
         if (verbPollClass(outcome) !== sshPollClass(viaSsh)) noteShadowMismatch();
       });

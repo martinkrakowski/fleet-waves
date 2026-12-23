@@ -27,6 +27,12 @@ export const DOCTOR_ACTION_MENU = ['DA-resume', 'DA-gc', 'DA-orphan-label', 'DA-
 export type DoctorSuggestedAction = (typeof DOCTOR_ACTION_MENU)[number];
 
 /**
+ * Fixed static checklist shown beside a `DA-inspect-host` suggestion: what a person looks at on the
+ * lane host. No host name, path, command line or credential, and nothing here is executed.
+ */
+export const INSPECT_HOST_CHECKLIST = "Check disk space, memory and swap, the lane server's health, stale locks and clock drift.";
+
+/**
  * What each action is, in the doctor's own words and in the order of the menu. The text is shown to the
  * diagnosis seat; the preconditions are what a later executor must re-check, never what the seat asserts.
  */
@@ -63,7 +69,7 @@ export const DOCTOR_ACTION_GLOSSARY: Readonly<Record<DoctorSuggestedAction, { re
  * failure usually means. The seat is told this so it does not guess what an id stands for.
  */
 export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.freeze({
-  INV1: 'Checks runs sitting in the gating phase too long (or with no gate job); a run whose gate is queued for a host gate slot is not counted as stalled; fails when too many are stalled, usually a wedged gate, a lost job or a full host.',
+  INV1: 'Checks runs sitting in the gating phase too long (or with no gate job); a run whose gate is queued for a host gate slot is not counted as stalled, and a run whose newest gate job is running and started inside the stall window is exempt; fails when too many are stalled, usually a wedged gate, a lost job or a full host; a finished, dead or lost job is never exempt.',
   INV2: 'Checks worktree capacity against active runs; fails when the free margin is below the required one, usually leaked or unreaped worktrees.',
   INV3: 'Checks free disk on each configured root; fails when a root is below its minimum, usually build artefacts or worktrees filling the volume.',
   INV4: 'Checks the paid-seat credit balance; fails when it is below the minimum, which only a person can top up.',
@@ -71,7 +77,7 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV6: 'Checks driver restarts inside the window; fails when there are too many, usually a crash loop or a duplicate supervisor.',
   INV7: 'Checks the driver lease while runs are active; fails when the lease is absent, or has lapsed longer than expected between passes, usually a dead or duplicated driver.',
   INV8: 'Checks the halt marker; fails when it cannot be read, usually a damaged or permission-broken state file (a deliberate halt is not a failure).',
-  INV9: 'Checks journal integrity; fails when any record is corrupt, usually a truncated write or a manual edit.',
+  INV9: 'Checks journal integrity; fails when any record is corrupt, usually a truncated write or a manual edit, or when the fence-mark file of the run journal is three quarters full, usually too many unfinished runs.',
   INV10: 'Checks that each active run (running, gating, collecting, fixing) has its worktree on its recorded host; fails when one is missing, or never recorded past the grace window, usually a reaped or never-created worktree under a run that is still marked active.',
   INV11: 'Checks conductor pass duration; fails when the median of the recent passes, or any one of them, is over its limit; the evidence names the slowest phase and its remote call count, usually per-call ssh probes or a slow forge.',
   INV12: 'Checks that every configured seat chain still has usable seats; fails when a chain names a seat that does not exist, is marked unhealthy or has no declared tool, and is an error when no seat in the chain is usable, usually a retired seat left in the installation file.',
@@ -80,6 +86,8 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV15: 'Checks the Tier 2 runs waiting on the pre-merge review; fails when one has waited longer than the configured minutes, usually a pre-merge seat that never answered or a receipt that was never read.',
   INV16: 'Checks the parked runs; fails when more runs than the configured maximum have been parked longer than the configured minutes, usually runs left parked with no one rescuing them.',
   INV17: 'Checks the base branch head commit against its required checks on the forge; fails when a required check is red, usually a broken commit on the default branch, and is unknown when the forge cannot answer.',
+  INV19: 'Checks the run telemetry export; fails when spans are pending and none was exported for the configured minutes, usually a sender timer that is off, a wrong endpoint or token, or a collector that is down.',
+  INV23: 'Checks the scheduled jobs of the hosts against the list the operator keeps; fails when a job keeps failing, only skips, is on or off against the list, runs without being listed or needs a job that is off, and is unknown when the list cannot be read or a listed host was not checked.',
 });
 
 /** What a failure of each check may be answered with. Anything else becomes an escalation. */
@@ -101,6 +109,8 @@ export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly Do
   INV15: Object.freeze(['none'] as const),
   INV16: Object.freeze(['none'] as const),
   INV17: Object.freeze(['none'] as const),
+  INV19: Object.freeze(['none'] as const),
+  INV23: Object.freeze(['none'] as const),
 });
 
 /** The evidence marker the sentinel puts on a check that has been blind (unknown) for many runs. */

@@ -1,11 +1,15 @@
 // Unit tests for the pure parity-exclusion helpers. Nothing here touches a
-// live server, a file or a subprocess: every helper under test is in-memory.
+// live server or a subprocess: every helper under test is in-memory. The only
+// file read is the helpers' own source, to count the shipped exclusion lines.
 //
 // Scope note: these tests assert only the hostile-input refusals listed for
 // each helper. They deliberately do NOT claim getter/Proxy refusal coverage
 // for `checkRouteParity`, do not claim that throwing Proxy traps are
 // converted to typed refusals, and do not claim rejection of entries with
 // custom prototypes.
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   checkRouteParity,
@@ -21,6 +25,16 @@ import {
   type RouteKey,
   validateExclusions,
 } from "./parity-exclusions.js";
+
+const EXCLUSIONS_SOURCE_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "parity-exclusions.ts",
+);
+
+/** How many `excluded(` entry lines the source text holds. */
+function exclusionLineCount(source: string): number {
+  return source.match(/^\s*excluded\(/gm)?.length ?? 0;
+}
 
 function makeRule(
   method: string,
@@ -272,10 +286,11 @@ describe("validateExclusions", () => {
 });
 
 describe("PARITY_EXCLUSIONS", () => {
-  it("actually-asserts the shipped list is non-empty with exactly its documented entry count", () => {
-    // Fails if the list were emptied or an entry were dropped.
-    expect(PARITY_EXCLUSIONS.length).toBeGreaterThan(0);
-    expect(PARITY_EXCLUSIONS.length).toBe(34);
+  it("the shipped exclusion list has one entry per line of its source and is not empty", () => {
+    const lines = exclusionLineCount(readFileSync(EXCLUSIONS_SOURCE_PATH, "utf8"));
+    // The lower bound is the count when this was written: a lost entry fails, a new one needs no edit.
+    expect(lines).toBeGreaterThanOrEqual(36);
+    expect(PARITY_EXCLUSIONS).toHaveLength(lines);
   });
 
   it("actually-asserts every shipped entry validates, keeps a reason naming its follow-up unit, and yields unique route keys", () => {

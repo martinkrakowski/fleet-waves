@@ -53,6 +53,7 @@ import type {
 import { sshHostOf } from './HostdExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
 import { extractFailingFiles } from './GateFailingFile.helper.js';
+import { acquireRelayGateLock } from './RelayGateLock.helper.js';
 import {
   DECLARED_VALUE_MAX_BYTES as BATCH_DECLARED_VALUE_MAX_BYTES,
   HOST_ROUND_TAGS,
@@ -69,7 +70,7 @@ import {
   worktreeRoundArgv,
 } from './WorktreeProbeBatch.helper.js';
 import type { ProbeRecord } from './WorktreeProbeBatch.helper.js';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import { types } from 'node:util';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, readPlainRecord, snapshotPlainData } from '@fleet/shared';
@@ -98,6 +99,8 @@ import {
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { DetachedGateJobs, gateJobKeyHash, type BatchJobStatusResult, type DetachedPollRequest, type DetachedPollResult } from './DetachedGateJobs.helper.js';
 import type { DetachedGateJobsOptions } from './DetachedGateJobs.helper.js';
+import { SEQUENCE_DEADLINE_SLACK_SECONDS, sequenceSupervisorRef } from './GateSequence.helper.js';
+import { hostVerbsOf } from './HostVerbs.helper.js';
 import type { GateJobRecord } from '../../application/ports/out/GatePredicatePort.out-port.js';
 
 /**
@@ -153,6 +156,11 @@ export interface GatePredicateAdapterOptions {
    * reads. Default 180000. A non-finite value or one below 1000 falls back to the default.
    */
   readonly gatePassBudgetMs?: number;
+  /**
+   * GATESEQ: hand an ordered command list to the host as one sequence, so the commands follow each other without a
+   * call in between. Default false. A sequence that was already started is read whatever this says.
+   */
+  readonly gateSequence?: boolean;
   /** The sleep of the settle; default a `setTimeout` promise. Tests inject a fake clock. */
   readonly gateSleep?: (ms: number) => Promise<void>;
 }
@@ -317,6 +325,8 @@ interface DetachedGateContext {
   /** Identifies THIS gate run in each job's meta: an existing directory of the same run is re-attached, a foreign one refused. */
   readonly runId: string;
   readonly known: ReadonlyMap<string, GateJobRecord>;
+  /** GATESEQ: the journalled record of this run's host-side sequence, when one was started. */
+  readonly sequence?: GateJobRecord;
   /** Journals a job record before its job is started; a rejection means the job is not started. */
   readonly recordJob?: (job: GateJobRecord) => Promise<void>;
   /** Jobs reported running by this call; a non-empty list or `queued` makes the answer `pending`. */
@@ -340,6 +350,18 @@ interface DetachedGateContext {
   readonly passDeadlineMs: number;
   /** Settle chains (start, sleep, read) begun by this call; capped at `MAX_SETTLE_STARTS_PER_PASS`. */
   settleStarts: number;
+}
+
+/** GATESEQ: how long a supervisor that shows no process yet still counts as starting. */
+const SEQUENCE_START_GRACE_MS = 10_000;
+
+/**
+ * GATESEQ: the record of one command of a sequence. Only the supervisor's record is journalled before the start; each
+ * command's key is derived from its key, so one durable write covers the whole list and no command's key can be lost.
+ * The supervisor's own key is never sent to the host.
+ */
+function sequenceCommandRecord(sequence: GateJobRecord, jobRef: string): GateJobRecord {
+  return { ...sequence, jobRef, key: createHmac('sha256', sequence.key).update('gate-sequence:' + jobRef).digest('hex') };
 }
 
 /** A detached job still running (or waiting for a start slot): the caller reports `pending`. */
@@ -1375,6 +1397,57 @@ function readKnownJob(entry: unknown): GateJobRecord | null {
   return { jobRef, host, startedAtIso, deadlineIso, key };
 }
 
+/** The request's job key, or undefined when it carries no usable one. */
+function readJobKey(request: object): string | undefined {
+  const key = ownDataProperty(request, 'jobKey');
+  if (!key.present || typeof key.value !== 'string' || key.value.length === 0 || key.value.length > 512) {
+    return undefined;
+  }
+  return key.value;
+}
+
+/** The request's journalled job records by ref; unusable entries are dropped. */
+function readKnownJobs(request: object): Map<string, GateJobRecord> {
+  const known = new Map<string, GateJobRecord>();
+  const field = ownDataProperty(request, 'knownJobs');
+  if (field.present && isDenseDataArray(field.value, 64)) {
+    for (const entry of field.value) {
+      const record = readKnownJob(entry);
+      if (record !== null) {
+        known.set(record.jobRef, record);
+      }
+    }
+  }
+  return known;
+}
+
+/** Whether a job of this gate key is journalled. */
+function hasJournalledJob(request: object): boolean {
+  const jobKey = readJobKey(request);
+  if (jobKey === undefined) {
+    return false;
+  }
+  const prefix = gateJobKeyHash(jobKey) + '-';
+  return [...readKnownJobs(request).keys()].some((jobRef) => jobRef.startsWith(prefix));
+}
+
+/** The answer for a key this evaluation could not lock. */
+function refusedByRelayLock(
+  state: 'held' | 'stale' | 'unreadable',
+  jobKey: string | undefined,
+): EvaluateGatePredicatesResult {
+  if (state === 'stale') {
+    return { outcome: 'unavailable', reason: 'relay gate lock stale' };
+  }
+  if (state === 'unreadable') {
+    return { outcome: 'unavailable', reason: 'relay gate lock is not readable' };
+  }
+  if (jobKey === undefined) {
+    return { outcome: 'unavailable', reason: 'relay gate is being evaluated by another process' };
+  }
+  return { outcome: 'pending', jobs: [] };
+}
+
 function usableRequestLists(request: unknown): OptionalPathLists | null {
   if (request === null || typeof request !== 'object') {
     return null;
@@ -1510,6 +1583,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
   private readonly detachedGateJobOptions: DetachedGateJobsOptions;
   private readonly gateSettleMs: number;
   private readonly gatePassBudgetMs: number;
+  private readonly gateSequence: boolean;
   private readonly gateSleep: (ms: number) => Promise<void>;
   /** One budget per host, shared by every lane gated through this adapter. */
   private readonly budgets = new Map<string, GateSlotBudget>();
@@ -1539,6 +1613,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     this.trustedRelayRoots = options.trustedRelayRoots;
     this.detachedGateJobs = options.detachedGateJobs === true;
     this.detachedGateJobOptions = options.detachedGateJobOptions ?? {};
+    this.gateSequence = options.gateSequence === true;
     const settle = options.gateSettleMs === undefined ? DEFAULT_GATE_SETTLE_MS : options.gateSettleMs;
     this.gateSettleMs =
       typeof settle === 'number' && Number.isFinite(settle) && settle >= 0
@@ -1767,6 +1842,44 @@ export class GatePredicateAdapter implements GatePredicatePort {
       };
     }
 
+    const jobKey = readJobKey(request);
+    const lock = await acquireRelayGateLock(executor, {
+      relayHost: relay.runner.host ?? relay.runner.hostName ?? "",
+      worktreePath: detachedWorktreePath,
+      nowMs: this.nowMs,
+      timeoutMs: GIT_TIMEOUT_MS,
+    });
+    if (lock.state !== "owned") {
+      return refusedByRelayLock(lock.state, jobKey);
+    }
+    try {
+      const refusal = await this.claimRelayWorktree(
+        executor,
+        relay,
+        request,
+        detachedWorktreePath,
+      );
+      if (refusal !== null) {
+        return refusal;
+      }
+      return await this.evaluateInRelayWorktree(
+        effectiveRequest,
+        resolved,
+        relay,
+        detachedWorktreePath,
+      );
+    } finally {
+      await lock.release();
+    }
+  }
+
+  /** Adopts or creates the key's worktree; a refusal leaves the path untouched. */
+  private async claimRelayWorktree(
+    executor: CommandExecutorPort,
+    relay: GateRelayTarget,
+    request: EvaluateGatePredicatesRequest,
+    detachedWorktreePath: string,
+  ): Promise<EvaluateGatePredicatesResult | null> {
     const probe = await executor.run(["test", "-e", detachedWorktreePath], {
       timeoutMs: GIT_TIMEOUT_MS,
     });
@@ -1780,79 +1893,127 @@ export class GatePredicateAdapter implements GatePredicatePort {
         reason: "relay worktree probe did not complete",
       };
     }
-
-    let ownsWorktree = false;
-    if (probe.exitCode === 0) {
-      const listed = await executor.run(
-        hardenedGitArgv(relay.barePath, ["worktree", "list", "--porcelain"]),
-        { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: 1024 * 1024 },
+    if (probe.exitCode === 1) {
+      return await this.addRelayWorktree(
+        executor,
+        relay,
+        request.candidateHeadSha,
+        detachedWorktreePath,
       );
-      if (
-        gitFailed(listed) ||
-        listed.exitCode !== 0 ||
-        !porcelainHasDetachedWorktree(listed.stdout, detachedWorktreePath)
-      ) {
-        return {
-          outcome: "unavailable",
-          reason: "relay gate worktree path conflict",
-        };
-      }
-      const head = await executor.run(
-        hardenedGitArgv(detachedWorktreePath, [
-          "rev-parse",
-          "--verify",
-          "--quiet",
-          "HEAD",
-        ]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (
-        gitFailed(head) ||
-        head.exitCode !== 0 ||
-        head.stdout.trim() !== request.candidateHeadSha
-      ) {
-        return {
-          outcome: "unavailable",
-          reason: "relay gate worktree path conflict",
-        };
-      }
-      const branch = await executor.run(
-        hardenedGitArgv(detachedWorktreePath, [
-          "symbolic-ref",
-          "--quiet",
-          "HEAD",
-        ]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (gitFailed(branch) || branch.exitCode !== 1) {
-        return {
-          outcome: "unavailable",
-          reason: "relay gate worktree path conflict",
-        };
-      }
-      ownsWorktree = true;
-    } else {
-      const added = await executor.run(
-        hardenedGitArgv(relay.barePath, [
-          "worktree",
-          "add",
-          "--detach",
-          detachedWorktreePath,
-          request.candidateHeadSha,
-        ]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (gitFailed(added) || added.exitCode !== 0) {
-        // A failed add never establishes ownership of the destination. It is
-        // left untouched, including when another process won the path race.
-        return {
-          outcome: "unavailable",
-          reason: "could not create relay gate worktree",
-        };
-      }
-      ownsWorktree = true;
     }
+    if (
+      !(await this.isAdoptableRelayWorktree(
+        executor,
+        relay,
+        request,
+        detachedWorktreePath,
+      ))
+    ) {
+      return {
+        outcome: "unavailable",
+        reason: "relay gate worktree path conflict",
+      };
+    }
+    return null;
+  }
 
+  /**
+   * Registered, detached and at the candidate. With no journalled job of this
+   * gate the tree must also be clean, which proves the checkout is complete; a
+   * running job may change the tree, so it is not read then.
+   */
+  private async isAdoptableRelayWorktree(
+    executor: CommandExecutorPort,
+    relay: GateRelayTarget,
+    request: EvaluateGatePredicatesRequest,
+    detachedWorktreePath: string,
+  ): Promise<boolean> {
+    const listed = await executor.run(
+      hardenedGitArgv(relay.barePath, ["worktree", "list", "--porcelain"]),
+      { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: 1024 * 1024 },
+    );
+    if (
+      gitFailed(listed) ||
+      listed.exitCode !== 0 ||
+      !porcelainHasDetachedWorktree(listed.stdout, detachedWorktreePath)
+    ) {
+      return false;
+    }
+    const head = await executor.run(
+      hardenedGitArgv(detachedWorktreePath, [
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "HEAD",
+      ]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (
+      gitFailed(head) ||
+      head.exitCode !== 0 ||
+      head.stdout.trim() !== request.candidateHeadSha
+    ) {
+      return false;
+    }
+    const branch = await executor.run(
+      hardenedGitArgv(detachedWorktreePath, [
+        "symbolic-ref",
+        "--quiet",
+        "HEAD",
+      ]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (gitFailed(branch) || branch.exitCode !== 1) {
+      return false;
+    }
+    if (hasJournalledJob(request)) {
+      return true;
+    }
+    const status = await executor.run(
+      hardenedGitArgv(detachedWorktreePath, [
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+      ]),
+      { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: 1024 * 1024 },
+    );
+    return !gitFailed(status) && status.exitCode === 0 && status.stdout === "";
+  }
+
+  private async addRelayWorktree(
+    executor: CommandExecutorPort,
+    relay: GateRelayTarget,
+    candidateHeadSha: string,
+    detachedWorktreePath: string,
+  ): Promise<EvaluateGatePredicatesResult | null> {
+    const added = await executor.run(
+      hardenedGitArgv(relay.barePath, [
+        "worktree",
+        "add",
+        "--detach",
+        detachedWorktreePath,
+        candidateHeadSha,
+      ]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (gitFailed(added) || added.exitCode !== 0) {
+      // A failed add never establishes ownership of the destination. It is
+      // left untouched, including when another process won the path race.
+      return {
+        outcome: "unavailable",
+        reason: "could not create relay gate worktree",
+      };
+    }
+    return null;
+  }
+
+  /** Runs the gate in the claimed worktree and reaps it unless jobs still use it. */
+  private async evaluateInRelayWorktree(
+    effectiveRequest: EvaluateGatePredicatesRequest,
+    resolved: Extract<ExecutorForRecordedHostResult, { readonly ok: true }>,
+    relay: GateRelayTarget,
+    detachedWorktreePath: string,
+  ): Promise<EvaluateGatePredicatesResult> {
     let result: EvaluateGatePredicatesResult | undefined;
     let keepForPending = false;
     let removalFailed = false;
@@ -1860,9 +2021,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
       result = await this.evaluateGuarded(effectiveRequest, resolved);
       keepForPending = result.outcome === "pending";
     } finally {
-      if (ownsWorktree && !keepForPending) {
+      if (!keepForPending) {
         removalFailed = !(await this.reapDetachedWorktree(
-          executor,
+          resolved.executor,
           relay,
           detachedWorktreePath,
         ));
@@ -1935,6 +2096,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // diff check is hundreds of ssh round trips and was repeated on every conductor pass). Once no job
     // is running, the full evaluation below runs the predicates once, as before.
     const early = this.detachedContextFor(executor, request, budget);
+    // GATESEQ: a live sequence decides nothing yet; one status read answers for all of its commands.
+    if (early !== undefined && (await this.sequenceStillRuns(early))) {
+      return { outcome: 'pending', jobs: [...early.running] };
+    }
     // H52: an ordered (sequential) command set starts its jobs one at a time, so "all started" is
     // rarely true mid-gate. In that mode a still-running journalled job blocks every later command, so
     // the poll alone decides pending; the predicates run once no job runs.
@@ -2081,6 +2246,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
     const batch = await this.batchStatusesFor(detached);
     for (const known of detached.known.values()) {
       const status = batch.ok ? batch.statuses.get(known.jobRef) : undefined;
+      // GATESEQ: the ended supervisor, and a command it never started, are nothing to wait for.
+      if (detached.sequence !== undefined && (known === detached.sequence || (batch.ok && status === undefined))) {
+        continue;
+      }
       if (
         batch.ok &&
         status !== undefined &&
@@ -2104,6 +2273,43 @@ export class GatePredicateAdapter implements GatePredicatePort {
         detached.running.push(known);
       }
     }
+  }
+
+  /**
+   * GATESEQ: whether this run's supervisor still runs; then it, and the command it is at, are reported running. A
+   * supervisor that ended for any reason (all passed, one failed, killed, host rebooted), or that never started, is
+   * not running: the commands are then read one by one and any that never ran is started on its own, in order. An
+   * unreadable host is waited for until the deadline plus a grace. No answer here is ever a result.
+   */
+  private async sequenceStillRuns(detached: DetachedGateContext): Promise<boolean> {
+    const sequence = detached.sequence;
+    if (sequence === undefined) {
+      return false;
+    }
+    const batch = await this.batchStatusesFor(detached);
+    const status = batch.ok ? batch.statuses.get(sequence.jobRef) : undefined;
+    let runs: boolean;
+    if (batch.ok && status === undefined) {
+      runs = false;
+    } else if (status?.state === 'DIED') {
+      runs = this.nowMs() < status.startSec * 1000 + SEQUENCE_START_GRACE_MS;
+    } else if (status?.state === 'RUNNING' && this.nowMs() <= status.deadlineSec * 1000) {
+      runs = true;
+    } else {
+      const polled = await this.pollKnownOnce(detached, sequence);
+      runs =
+        polled.state === 'running' ||
+        (polled.state === 'unreachable' && this.nowMs() <= Date.parse(sequence.deadlineIso) + UNREACHABLE_GRACE_MS);
+    }
+    if (runs) {
+      detached.running.push(sequence);
+      for (const known of detached.known.values()) {
+        if (known !== sequence && batch.ok && batch.statuses.get(known.jobRef)?.state === 'RUNNING') {
+          detached.running.push(known);
+        }
+      }
+    }
+    return runs;
   }
 
   /** One per-job `read` poll of a journalled job, answered from the pass's memo when this pass already polled it. Never throws. */
@@ -2144,25 +2350,24 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (!this.detachedGateJobs) {
       return undefined;
     }
-    const key = ownDataProperty(request, 'jobKey');
-    if (!key.present || typeof key.value !== 'string' || key.value.length === 0 || key.value.length > 512) {
+    const jobKey = readJobKey(request);
+    if (jobKey === undefined) {
       return undefined;
     }
-    const known = new Map<string, GateJobRecord>();
-    const knownField = ownDataProperty(request, 'knownJobs');
-    if (knownField.present && isDenseDataArray(knownField.value, 64)) {
-      for (const entry of knownField.value) {
-        const record = readKnownJob(entry);
-        if (record !== null) {
-          known.set(record.jobRef, record);
-        }
-      }
-    }
+    const known = readKnownJobs(request);
     const recordJobField = ownDataProperty(request, 'recordJob');
     const recordJob =
       recordJobField.present && typeof recordJobField.value === 'function'
         ? (recordJobField.value as (job: GateJobRecord) => Promise<void>)
         : undefined;
+    const keyHash = gateJobKeyHash(jobKey);
+    const sequence = known.get(sequenceSupervisorRef(keyHash));
+    if (sequence !== undefined) {
+      for (let index = 0; index < request.spec.commands.length; index += 1) {
+        const jobRef = keyHash + '-c' + String(index);
+        known.set(jobRef, sequenceCommandRecord(sequence, jobRef));
+      }
+    }
     const runner = request.runner;
     const host =
       typeof runner?.host === 'string' && runner.host.length > 0
@@ -2172,10 +2377,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
           : 'local';
     return {
       jobs: new DetachedGateJobs(executor, this.detachedGateJobOptions),
-      keyHash: gateJobKeyHash(key.value),
-      runId: createHash('sha256').update('gate-run:' + key.value).digest('hex'),
+      keyHash,
+      runId: createHash('sha256').update('gate-run:' + jobKey).digest('hex'),
       host,
       known,
+      ...(sequence === undefined ? {} : { sequence }),
       ...(recordJob === undefined ? {} : { recordJob }),
       running: [],
       queued: false,
@@ -2287,6 +2493,9 @@ export class GatePredicateAdapter implements GatePredicatePort {
         return JOB_PENDING;
       }
     }
+    // GATESEQ: once the supervisor is gone, a command of its list is asked for with an idempotent start: a directory of
+    // this run is only read, and a command that never ran is started now, under the key its record already has.
+    const inSequence = known !== undefined && detached.sequence !== undefined && /^c\d{1,2}$/.test(role);
     const key = known?.key ?? randomBytes(32).toString('hex');
     // The record (with its key) is journalled BEFORE the job starts: if that fails the job is never started,
     // so no finished result can exist whose key was lost, and the next call starts it afresh.
@@ -2318,13 +2527,13 @@ export class GatePredicateAdapter implements GatePredicatePort {
       maxOutputBytes: options.maxBufferBytes,
       ...(known === undefined ? { verbStart: { worktree: worktreePath, command: role } } : {}),
     };
-    let polled = known !== undefined
+    let polled = known !== undefined && !inSequence
       ? await this.pollKnownOnce(detached, known)
       : await detached.jobs.poll(startRequest);
-    // GATESETTLE: only a job started by this call settles (a known job never does), and never the install.
+    // GATESETTLE: only a job started by this call settles (a known job outside a sequence never does), and never the install.
     // The settle holds this gate-slot budget turn for at most `gateSettleMs` plus the bounded read; a long
     // command costs at most one settle wait, at its start.
-    if (polled.state === 'running' && known === undefined && role !== 'install') {
+    if (polled.state === 'running' && (known === undefined || inSequence) && role !== 'install') {
       const settled = await this.settleRead(detached, startRequest);
       if (settled !== null && settled.state === 'done') {
         polled = settled;
@@ -2426,6 +2635,13 @@ export class GatePredicateAdapter implements GatePredicatePort {
         ),
       );
     }
+    if (
+      gateReason === null &&
+      ciRunState.detached !== undefined &&
+      (await this.startSequence(executor, request, gateSlot, budget, contextOnce, environmentReady, ciRunState.detached))
+    ) {
+      return commands.map((command, index) => unknownResult(commandName(command, index), 'command', 'gate job still running', 0));
+    }
     // One slot, or the ordered CI-parity set: the sequential gate of old. The
     // first non-pass stops the run and every later command is reported skipped
     // and never executed.
@@ -2439,6 +2655,80 @@ export class GatePredicateAdapter implements GatePredicatePort {
       );
     }
     return results;
+  }
+
+  /**
+   * GATESEQ: hands the ordered commands that need a run to the host as one sequence. True when it was handed over (or
+   * its record could not be journalled) and the gate is pending; false when the commands go one by one, as without a
+   * sequence: switched off, a job of this run already exists, fewer than two commands need a run, the environment is
+   * not ready, or the host starts jobs through its agent. A command with a reusable receipt is left out, and the list
+   * ends before the e2e command, whose limit depends on the measured build time. A refused or lost start needs no
+   * handling here: the next call finds no supervisor and runs the commands one by one.
+   */
+  private async startSequence(
+    executor: CommandExecutorPort,
+    request: EvaluateGatePredicatesRequest,
+    gateSlot: GateSlotConfiguration | undefined,
+    budget: GateSlotBudget,
+    contextOnce: () => Promise<ReceiptContext | null>,
+    environmentReady: () => Promise<EnvironmentReadiness>,
+    detached: DetachedGateContext,
+  ): Promise<boolean> {
+    if (
+      !this.gateSequence ||
+      detached.recordJob === undefined ||
+      [...detached.known.keys()].some((jobRef) => !jobRef.endsWith('-install')) ||
+      hostVerbsOf(executor)?.mode === 'on'
+    ) {
+      return false;
+    }
+    const wanted: { readonly command: GateCommand; readonly index: number }[] = [];
+    for (const [index, command] of request.spec.commands.entries()) {
+      if (invokesPackageScript(command.argv, 'test:e2e')) {
+        break;
+      }
+      const key = await this.reusableReceiptKey(command, commandName(command, index), contextOnce);
+      if (this.receiptReuse === undefined || key === null || (await this.findReceipt(this.receiptReuse, key, command)) === null) {
+        wanted.push({ command, index });
+      }
+    }
+    if (wanted.length < 2) {
+      return false;
+    }
+    const environment = await environmentReady();
+    if ('pending' in environment || !environment.ready) {
+      return false;
+    }
+    const timeoutSeconds = Math.ceil(this.commandTimeoutMs / 1000);
+    const nowMs = this.nowMs();
+    const sequence: GateJobRecord = {
+      jobRef: sequenceSupervisorRef(detached.keyHash),
+      host: detached.host,
+      startedAtIso: new Date(nowMs).toISOString(),
+      deadlineIso: new Date(nowMs + (wanted.length * timeoutSeconds + SEQUENCE_DEADLINE_SLACK_SECONDS) * 1000).toISOString(),
+      key: randomBytes(32).toString('hex'),
+    };
+    try {
+      await detached.recordJob(sequence);
+    } catch {
+      detached.queued = true;
+      return true;
+    }
+    const commands = wanted.map(({ command, index }) => {
+      const { jobRef, key } = sequenceCommandRecord(sequence, detached.keyHash + '-c' + String(index));
+      return { ref: jobRef, timeoutSeconds, argv: this.hostArgv(request.worktreePath, command, gateSlot, request.baseCommit), key };
+    });
+    await budget.run(() =>
+      detached.jobs.startSequence({
+        keyHash: detached.keyHash,
+        runId: detached.runId,
+        headSha: request.candidateHeadSha,
+        worktree: request.worktreePath,
+        commands,
+      }),
+    );
+    detached.running.push(sequence);
+    return true;
   }
 
   /** The tree hash, toolchain versions and declared environment digest, or null when reuse is not wired. Never throws. */
@@ -2530,11 +2820,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           : unknownResult(name, 'command', 'command did not complete', this.nowMs() - started);
       };
       const wiring = this.receiptReuse;
-      // Unit GATE1: a command with CI-declared environment or the e2e
-      // prerequisite and budget checks always runs; a reused receipt would
-      // return before `runCommand` applies them.
-      const mustRun = ciEnvPrefix(command).length > 0 || isBaseScopedGateCommand(command.argv);
-      const key = wiring === undefined || mustRun ? null : await this.receiptKeyFor(command, name, contextOnce);
+      const key = await this.reusableReceiptKey(command, name, contextOnce);
       if (wiring === undefined || key === null) {
         return await execute();
       }
@@ -2570,6 +2856,19 @@ export class GatePredicateAdapter implements GatePredicatePort {
     } catch {
       return unknownResult(name, 'command', 'command did not complete', this.nowMs() - started);
     }
+  }
+
+  /** The receipt key of a command whose receipt may be reused; null when reuse is not wired or the command must run. */
+  private async reusableReceiptKey(
+    command: GateCommand,
+    name: string,
+    contextOnce: () => Promise<ReceiptContext | null>,
+  ): Promise<GateReceiptKey | null> {
+    // Unit GATE1: a command with CI-declared environment or the e2e
+    // prerequisite and budget checks always runs; a reused receipt would
+    // return before `runCommand` applies them.
+    const mustRun = ciEnvPrefix(command).length > 0 || isBaseScopedGateCommand(command.argv);
+    return this.receiptReuse === undefined || mustRun ? null : this.receiptKeyFor(command, name, contextOnce);
   }
 
   /** The command's receipt key, or null when any component is unreadable (a miss: the command just runs). */
@@ -3001,6 +3300,34 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return this.diffUnknown(started, 'diff check error: ' + result.reason);
   }
 
+  /** The argv one gate command runs with on its host: in the worktree, behind the gate slot, with CI's environment. */
+  private hostArgv(
+    worktreePath: string,
+    command: GateCommand,
+    gateSlot: GateSlotConfiguration | undefined,
+    baseCommit: string,
+  ): string[] {
+    // KF-30b: with a declared gate slot the command is prefixed so it takes
+    // one of the host-wide flock slots through the trusted, host-installed
+    // wrapper — never the worktree's own `bin/gate-slot`. The slot wait may
+    // use at most a third of the command budget, capped at 600 s and never
+    // below 1 s.
+    const waitSeconds = Math.max(
+      1,
+      Math.min(
+        GATE_SLOT_MAX_WAIT_SECONDS,
+        Math.floor(this.commandTimeoutMs / GATE_SLOT_WAIT_DIVISOR_MS),
+      ),
+    );
+    return worktreeCommandArgv(
+      worktreePath,
+      gateSlot,
+      [...ciEnvPrefix(command), ...command.argv, ...baseScopedArgs(command, baseCommit)],
+      waitSeconds,
+      isShellTestRunnerArgv(command.argv) ? command.argv[1] : undefined,
+    );
+  }
+
   /** The highest retry attempt already journalled for a command; at most GATE_SLOT_RETRY_MAX lookups. */
   private currentAttempt(detached: DetachedGateContext, index: number): number {
     let n = 0;
@@ -3052,25 +3379,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
       effectiveTimeoutMs = Math.min(this.commandTimeoutMs, remaining);
     }
-    // KF-30b: with a declared gate slot the command is prefixed so it takes
-    // one of the host-wide flock slots through the trusted, host-installed
-    // wrapper — never the worktree's own `bin/gate-slot`. The slot wait may
-    // use at most a third of the command budget, capped at 600 s and never
-    // below 1 s.
-    const waitSeconds = Math.max(
-      1,
-      Math.min(
-        GATE_SLOT_MAX_WAIT_SECONDS,
-        Math.floor(this.commandTimeoutMs / GATE_SLOT_WAIT_DIVISOR_MS),
-      ),
-    );
-    const argv = worktreeCommandArgv(
-      worktreePath,
-      gateSlot,
-      [...ciEnvPrefix(command), ...command.argv, ...baseScopedArgs(command, baseCommit)],
-      waitSeconds,
-      isShellTestRunnerArgv(command.argv) ? command.argv[1] : undefined,
-    );
+    const argv = this.hostArgv(worktreePath, command, gateSlot, baseCommit);
     // KF-30b: with a declared gate slot, exit 75 whose LAST stderr line (after
     // one trailing newline) is the fixed `gate-slot` line is host congestion,
     // not the command's own verdict — earlier stderr lines (ssh warnings) do

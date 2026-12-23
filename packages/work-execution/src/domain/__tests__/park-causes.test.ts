@@ -3,7 +3,7 @@ import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import type { LaneRunJournalEntryRecord } from '../lane-run-journal.js';
-import { buildLaneRunStepKey, laneRunParkLabelKey } from '../lane-run-keys.js';
+import { buildLaneRunStepKey, LANE_RUN_MAX_RETRY, laneRunParkLabelKey } from '../lane-run-keys.js';
 import type { LaneRunKeyStep } from '../lane-run-records.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../lane-run-step-facts.js';
@@ -95,12 +95,9 @@ describe('parkCausesOf', () => {
     expect(parkCausesOf(orphan, RUN, 2, isProxy).causes).toEqual([]);
   });
 
-  it.each(['unit-fix-cap-reached', 'unit-escalation-cap-reached'])('names a fix refused with %s', (detail) => {
-    const entries = [...result(stepKey(2, 'prepare'), 'refused', 'prepare-refused', detail), parked()];
-
-    expect(parkCausesOf(entries, RUN, 2, isProxy).causes).toEqual([
-      { step: 'prepare', reasonCode: 'prepare-refused', detail, resumeHelps: false },
-    ]);
+  it('a head that went to its pull request with its suites owed to CI is not a cause', () => {
+    const entries = [...result(stepKey(2, 'accept'), 'completed', 'acceptance-rejected', 'ci-owed'), parked()];
+    expect(parkCausesOf(entries, RUN, 2, isProxy).causes).toEqual([]);
   });
 
   it('keeps the three newest causes and maps an unknown code to other', () => {
@@ -149,6 +146,45 @@ describe('parkCausesOf', () => {
     expect(parkCausesOf(entries.slice(0, 2), RUN, 2, isProxy).causes).toEqual([
       { step: 'gate', reasonCode: 'gate-unknown', detail: null, resumeHelps: true },
     ]);
+  });
+
+  /** The first `runs` accepts at `head12`, each under its own key and each ended with `outcome`, `reasonCode` and `detail`. */
+  function accepts(
+    runs: number,
+    head12: string,
+    [outcome, reasonCode, detail]: readonly [LaneRunJournalOutcome, LaneRunResultReasonCode, string | null],
+    runId = RUN,
+  ): LaneRunJournalEntryRecord[] {
+    return Array.from({ length: runs }, (_, run) => {
+      const built = buildLaneRunStepKey({ runId, round: 2, step: 'accept', seatIndex: 0, attemptOrdinal: null, head12, retry: run === 0 ? null : run });
+      if (!built.ok) throw new Error('fixture key ' + built.error);
+      return [
+        laneRunIntentEntry(id(), runId, built.key, null, NOW),
+        laneRunResultEntry(id(), runId, built.key, outcome, reasonCode, NOW, detail),
+      ];
+    }).flat();
+  }
+  const INFRA = ['completed', 'acceptance-rejected', 'slow-gate-infra'] as const;
+
+  it.each([
+    ['a slow gate without a verdict', INFRA],
+    ['an assessment without a verdict', ['ambiguous', 'acceptance-unknown', null] as const],
+  ])('says a resume helps after %s while an accept key is left, and not once the last one is used', (_name, answer) => {
+    const helps = (runs: number) => parkCausesOf([...accepts(runs, 'abcdef012345', answer), parked()], RUN, 2, isProxy).causes.map((cause) => cause.resumeHelps);
+    expect(helps(1)).toEqual([true]);
+    expect(helps(LANE_RUN_MAX_RETRY)).toEqual([true, true, true]);
+    expect(helps(LANE_RUN_MAX_RETRY + 1)).toEqual([false, false, false]);
+  });
+
+  it('counts the used accept keys of the cause\'s own head and run only', () => {
+    const spent = LANE_RUN_MAX_RETRY + 1;
+    const otherHead = [...accepts(spent, 'aaaaaaaaaaaa', INFRA), ...accepts(1, 'bbbbbbbbbbbb', INFRA)];
+    expect(parkCausesOf(otherHead, RUN, 2, isProxy).causes.map((cause) => cause.resumeHelps)).toEqual([true, false, false]);
+    const otherRun = [...accepts(spent, 'aaaaaaaaaaaa', INFRA, 'run-01JB0000000000000000000001'), ...accepts(1, 'aaaaaaaaaaaa', INFRA)];
+    expect(parkCausesOf(otherRun, RUN, 2, isProxy).causes.map((cause) => cause.resumeHelps)).toEqual([true]);
+    // Another step at that head keeps its own reading.
+    const gate = [...accepts(spent, 'abcdef012345', INFRA), ...result(stepKey(2, 'gate'), 'completed', 'gate-failed')];
+    expect(parkCausesOf(gate, RUN, 2, isProxy).causes.map((cause) => `${cause.step}/${cause.resumeHelps}`)).toEqual(['gate/true', 'accept/false', 'accept/false']);
   });
 
   // Each kind of cause goes through the same window (round-1 to round) and the same cure filter.

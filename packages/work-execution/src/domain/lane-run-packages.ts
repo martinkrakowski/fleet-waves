@@ -6,6 +6,8 @@
  * shares a package of the same repository.
  */
 
+import { sameRepository } from '@fleet/shared';
+
 /** The first path segment, trimmed; blank and `..` segments are skipped. */
 function firstSegmentOf(ownedPath: string): string | null {
   if (typeof ownedPath !== 'string') {
@@ -66,7 +68,7 @@ export function laneRunPackagesOverlap(
   a: { readonly repository: string; readonly ownedPaths: readonly string[] },
   b: { readonly repository: string; readonly ownedPaths: readonly string[] },
 ): boolean {
-  if (a.repository !== b.repository) {
+  if (!sameRepository(a.repository, b.repository)) {
     return false;
   }
   const bKeys = laneRunPackageKeys(b.ownedPaths);
@@ -147,16 +149,8 @@ export function isSharedAppendPath(ownedPath: string): boolean {
  */
 const SYNC_GENERATED_BARRELS: ReadonlyMap<string, readonly string[]> = new Map<string, readonly string[]>([
   [
-    'packages/billing',
-    ['src/domain/index.ts', 'src/index.ts'],
-  ],
-  [
     'packages/brief-knowledge',
     ['src/application/index.ts', 'src/application/ports/in/index.ts', 'src/application/ports/index.ts', 'src/application/ports/out/index.ts', 'src/application/services/index.ts', 'src/application/use-cases/index.ts', 'src/domain/entities/index.ts', 'src/domain/index.ts', 'src/domain/value-objects/index.ts', 'src/index.ts', 'src/infrastructure/adapters/index.ts', 'src/infrastructure/index.ts'],
-  ],
-  [
-    'packages/cloud-runtime',
-    ['src/application/index.ts', 'src/application/ports/index.ts', 'src/application/ports/out/index.ts', 'src/domain/index.ts', 'src/index.ts'],
   ],
   [
     'packages/evidence-and-acceptance',
@@ -168,10 +162,6 @@ const SYNC_GENERATED_BARRELS: ReadonlyMap<string, readonly string[]> = new Map<s
   ],
   [
     'packages/operator-coordination',
-    ['src/application/index.ts', 'src/application/ports/in/index.ts', 'src/application/ports/index.ts', 'src/application/ports/out/index.ts', 'src/application/use-cases/index.ts', 'src/domain/entities/index.ts', 'src/domain/index.ts', 'src/domain/value-objects/index.ts', 'src/index.ts', 'src/infrastructure/adapters/index.ts', 'src/infrastructure/index.ts'],
-  ],
-  [
-    'packages/tenancy',
     ['src/application/index.ts', 'src/application/ports/in/index.ts', 'src/application/ports/index.ts', 'src/application/ports/out/index.ts', 'src/application/use-cases/index.ts', 'src/domain/entities/index.ts', 'src/domain/index.ts', 'src/domain/value-objects/index.ts', 'src/index.ts', 'src/infrastructure/adapters/index.ts', 'src/infrastructure/index.ts'],
   ],
   [
@@ -217,7 +207,7 @@ export function laneRunOwnedPathsOverlap(
   a: { readonly repository: string; readonly ownedPaths: readonly string[] },
   b: { readonly repository: string; readonly ownedPaths: readonly string[] },
 ): boolean {
-  if (a.repository !== b.repository) {
+  if (!sameRepository(a.repository, b.repository)) {
     return false;
   }
   if (a.ownedPaths.some(hasDotSegment) || b.ownedPaths.some(hasDotSegment)) {

@@ -88,7 +88,7 @@ describe('LaneRunParkNoticeAdapter', () => {
           kind: 'conductor-park',
           subject: { kind: 'run', ref: 'run-42' },
           workOrderId: 'wo-7',
-          summary: 'The conductor parked run-42 with reason blocker-after-round-2.',
+          summary: 'The conductor parked run-42 with reason blocker-after-round-2; no fix round left, cut the unit smaller.',
         },
         'conductor',
       );
@@ -235,9 +235,9 @@ describe('LaneRunParkNoticeAdapter', () => {
               'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason owner-merge. Automatic merge is off for this run, so the owner merges by hand. Choose resume or stop.',
           },
           'blocker-after-round-2': {
-            title: 'Lane run parked: blocker after round 2 (blocker-after-round-2)',
+            title: 'Lane run parked: no fix round left (blocker-after-round-2)',
             body:
-              'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason blocker-after-round-2. The run still carries a blocker after its second fix round. Choose resume or stop.',
+              'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason blocker-after-round-2. The run used its fix rounds and still has open findings. Cut the unit smaller: start the next brief from the open findings and causes below. Choose resume or stop.',
           },
           'seat-plan-exhausted': {
             title: 'Lane run parked: seat plan exhausted (seat-plan-exhausted)',
@@ -291,7 +291,7 @@ describe('LaneRunParkNoticeAdapter', () => {
       await adapter.askParkQuestion(BLOCKER_REQUEST);
       const ask = askOwnerQuestion.mock.calls[0]?.[0] as { body: string };
       expect(ask.body).toBe(
-        'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason blocker-after-round-2. The run still carries a blocker after its second fix round. Choose resume or stop.',
+        'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason blocker-after-round-2. The run used its fix rounds and still has open findings. Cut the unit smaller: start the next brief from the open findings and causes below. Choose resume or stop.',
       );
     });
 

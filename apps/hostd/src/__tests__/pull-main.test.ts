@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { encodeJobFrame, encodeLeaseGrantFrame } from '@fleet/hostd-protocol';
@@ -307,7 +307,7 @@ describe('runPullAgent shadow lane.dispatch', () => {
   };
 
   /** Runs one granted job and reports the advertised verbs and the audited end of the job. */
-  async function runOneJob(verb: string, extra: Partial<PullAgentOptions>) {
+  async function runOneJob(verb: string, extra: Partial<PullAgentOptions>, laneArgs: typeof LANE_ARGS = LANE_ARGS) {
     const now = Date.now();
     const grant = encodeLeaseGrantFrame({ jobId: 'job-1', leaseId: 'lease-1', epoch: 1, expiresAt: now + 60_000, jobToken: JOB_TOKEN });
     const job = encodeJobFrame({
@@ -315,7 +315,7 @@ describe('runPullAgent shadow lane.dispatch', () => {
       leaseId: 'lease-1',
       epoch: 1,
       verb,
-      args: verb === 'lane.dispatch' ? LANE_ARGS : {},
+      args: verb === 'lane.dispatch' ? laneArgs : {},
       expiresAt: now + 60_000,
     });
     const { client, requests } = recordingClient((request, n) => {
@@ -371,6 +371,33 @@ describe('runPullAgent shadow lane.dispatch', () => {
     const run = await runOneJob('lane.dispatch', { env: { FLEET_PULL_SHADOW: '1' } });
     expect(run.verbs).toContain('lane.dispatch');
     expect(run.result).toBe('not-registered');
+  });
+
+  it('a laneLauncher in the config offers lane.dispatch without the flag', async () => {
+    const withLauncher = path.join(dir, 'launcher.json');
+    const laneLauncher = { runnerScript: path.join(dir, 'runner'), runnerScriptSha256: '0'.repeat(64), remotePort: 4166, allowedModels: ['provider/model-1'] };
+    await writeFile(withLauncher, JSON.stringify({ worktreeRoots: [], laneLauncher }));
+    const run = await runOneJob('lane.dispatch', { env: {}, configPath: withLauncher, registeredRepositories: new Set(['org/repo']) });
+    expect(run.verbs).toEqual([...READ_VERBS, 'lane.dispatch']);
+    expect(run.result).toBe('path-refused');
+  });
+
+  it('with the flag on, a start job goes to the shadow launcher even when the config has a laneLauncher', async () => {
+    const root = path.join(await realpath(dir), 'lanes');
+    const worktree = path.join(root, 'a');
+    await mkdir(path.join(worktree, '.lane'), { recursive: true });
+    await writeFile(path.join(worktree, '.lane', 'brief.md'), 'brief');
+    const both = path.join(dir, 'both.json');
+    const laneLauncher = { runnerScript: path.join(dir, 'runner'), runnerScriptSha256: '0'.repeat(64), remotePort: 4166, allowedModels: ['provider/model-1'] };
+    await writeFile(both, JSON.stringify({ worktreeRoots: [root], laneLauncher }));
+    const launch = vi.fn(async () => ({ outcome: 'refused' as const, sessionId: null, reason: 'shadow-mode-not-launched' }));
+    const extra = { configPath: both, shadowLauncher: { launch }, registeredRepositories: new Set(['org/repo']) };
+    const startJob = { ...LANE_ARGS, worktree, jobId: 'attempt-1.p1' };
+
+    await runOneJob('lane.dispatch', { ...extra, env: {} }, startJob);
+    expect(launch).not.toHaveBeenCalled();
+    await runOneJob('lane.dispatch', { ...extra, env: { FLEET_PULL_SHADOW: '1' } }, startJob);
+    expect(launch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ jobId: 'attempt-1.p1', worktree }));
   });
 
   it('stdio bin handler map has no lane.dispatch', () => {

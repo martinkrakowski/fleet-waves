@@ -790,7 +790,31 @@ interface StoredMeta {
   readonly sha256: Readonly<Record<string, unknown>>;
 }
 
-/** The fields of a `meta.json` an archive is judged by; null when they are not all there. */
+const isSafeId = (value: unknown): boolean => typeof value === 'string' && SAFE_ID.test(value);
+const isObjectId = (value: unknown): boolean => typeof value === 'string' && OBJECT_ID.test(value);
+const isRecord = (value: unknown): boolean => typeof value === 'object' && value !== null && !Array.isArray(value);
+/**
+ * Every key this adapter writes into `meta.json`, with the shape its value has. The ids and the time are those of the
+ * attempt that made the archive, so only their shape is judged: a later attempt may find the same state archived.
+ */
+const META_SHAPE: Readonly<Record<string, (value: unknown) => boolean>> = {
+  version: (value) => value === 1,
+  runId: isSafeId,
+  workOrderId: isSafeId,
+  attemptId: isSafeId,
+  parkedReason: (value) => value === null || (typeof value === 'string' && SAFE_REASON.test(value)),
+  baseCommit: isObjectId,
+  headCommit: isObjectId,
+  treeId: isObjectId,
+  brief: isRecord,
+  leftOut: isRecord,
+  sha256: isRecord,
+  secretShaped: (value) => typeof value === 'boolean',
+  sourceFolder: (value) => typeof value === 'string' && isAbsoluteNormalisedPath(value),
+  savedAtIso: (value) => typeof value === 'string' && Number.isFinite(Date.parse(value)),
+};
+
+/** A stored `meta.json`; null unless it holds exactly the keys this adapter writes, each in its shape. */
 function readMeta(text: string): StoredMeta | null {
   let raw: unknown;
   try {
@@ -801,9 +825,10 @@ function readMeta(text: string): StoredMeta | null {
   if (typeof raw !== 'object' || raw === null) {
     return null;
   }
-  const { runId, baseCommit, headCommit, treeId, brief, leftOut, secretShaped, sha256 } = raw as Record<string, unknown>;
-  if (typeof sha256 !== 'object' || sha256 === null || typeof baseCommit !== 'string' || !OBJECT_ID.test(baseCommit)) {
+  const meta = raw as Record<string, unknown>;
+  const shape = Object.entries(META_SHAPE);
+  if (Object.keys(meta).length !== shape.length || shape.some(([key, fits]) => !Object.hasOwn(meta, key) || !fits(meta[key]))) {
     return null;
   }
-  return { runId, baseCommit, headCommit, treeId, brief, leftOut, secretShaped: secretShaped !== false, sha256: sha256 as Record<string, unknown> };
+  return raw as StoredMeta;
 }

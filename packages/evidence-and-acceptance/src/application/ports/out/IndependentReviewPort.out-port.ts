@@ -9,11 +9,13 @@ import type {
   ReviewFallbackCode,
   ReviewFallbackSource,
   ReviewFindingRecord,
+  ReviewDiagnostics,
   ReviewKind,
   ReviewTransport,
   ReviewUnknownReason,
 } from '../../../domain/evidence-records.js';
 import type { ReReviewContext } from '../../../domain/review-rereview.js';
+import type { ReviewReservedScope } from '../../../domain/review-reserved-scope.js';
 
 export interface RunIndependentReviewRequest {
   readonly attemptId: string;
@@ -27,6 +29,8 @@ export interface RunIndependentReviewRequest {
   readonly briefText?: string;
   /** A code-review of a head after a fix round: the previous round's findings and the fix-diff base. */
   readonly reReview?: ReReviewContext;
+  /** Only for a `code-review` or a `pre-merge`: the parts the frozen brief leaves to other units, and the files it owns. */
+  readonly reservedScope?: ReviewReservedScope;
 }
 
 /**
@@ -72,6 +76,8 @@ export type RunIndependentReviewResult =
       /** CB35: length and sha256 of an unreadable answer; metadata only, never text. */
       readonly unreadableLength?: number;
       readonly unreadableSha256?: string;
+      /** REVCAPTURE-1: bounded numbers, booleans and tokens on why an answer was unusable; never text. */
+      readonly diagnostics?: ReviewDiagnostics;
       /** Which transport produced the review; absent when the transport did not say (for example a cli seat). */
       readonly transport?: ReviewTransport;
       /** Set with `fallbackCode` only on an opencode review reached after an api failure. */

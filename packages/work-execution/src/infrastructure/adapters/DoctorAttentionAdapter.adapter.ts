@@ -37,6 +37,7 @@ const SUMMARY_MAX = 1024;
 const SUCCESS = ['raised', 'refreshed', 'reopened'] as const;
 const CLEAR_SUCCESS = ['cleared', 'unchanged', 'not-found'] as const;
 const REASON_CODE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const OTHER_KINDS = /^(?:scheduled-job-[0-9a-f]{12}|landing-review-stale-[0-9a-f]{12}-[1-9][0-9]{0,8})$/;
 // eslint-disable-next-line no-control-regex -- detecting control characters is the point
 const HAS_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
@@ -142,7 +143,7 @@ export class DoctorAttentionAdapter implements AttentionRecordPort {
     if (typeof projectId !== 'string' || !PROJECT_ID_PATTERN.test(projectId) || containsSecretShape(projectId)) {
       return 'invalid-input';
     }
-    if (typeof kind !== 'string' || !/^(?:invariant-doctor-inv(?:[1-9]|1[0-7])|landing-review-stale-[0-9a-f]{12}-[1-9][0-9]{0,8})$/.test(kind) || workOrderId !== null) {
+    if (typeof kind !== 'string' || (!isDoctorClearAttentionKind(kind) && !OTHER_KINDS.test(kind)) || workOrderId !== null) {
       return 'invalid-input';
     }
     if (typeof subject !== 'object' || subject === null || Array.isArray(subject)) {

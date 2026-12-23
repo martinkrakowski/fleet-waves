@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import {
+  MAX_COMPLETED_OUTCOMES,
+  MAX_OUTCOME_BYTES,
   RUNNER_AUTH_MAX_FAILURES,
   RUNNER_AUTH_WINDOW_MS,
   RUNNER_RATE_LIMIT_MAX_KEYS,
@@ -285,5 +287,12 @@ describe("declared body size", () => {
     expect(declaredBodyTooLarge(withLength("65536"))).toBe(false);
     expect(declaredBodyTooLarge(withLength("0"))).toBe(false);
     expect(declaredBodyTooLarge(withLength(undefined))).toBe(false);
+  });
+});
+
+describe("completed-outcome capture bounds", () => {
+  it("pins the entry and byte caps", () => {
+    expect(MAX_COMPLETED_OUTCOMES).toBe(64);
+    expect(MAX_OUTCOME_BYTES).toBe(16_384);
   });
 });

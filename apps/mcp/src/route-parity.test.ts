@@ -32,6 +32,16 @@ const ROUTE_SCOPES_PATH = path.resolve(
   "../../../apps/api/server/wiring/route-scopes.ts",
 );
 
+const ROUTE_SCOPES_SOURCE = readFileSync(ROUTE_SCOPES_PATH, "utf8");
+
+/** The scope of every rule line in the source text, found without the parser under test. */
+function ruleLineScopes(source: string): string[] {
+  return Array.from(
+    source.matchAll(/^\s*\["[A-Z]+", "\/v1\/[^"]*", "([a-z]+)"\],?$/gm),
+    (match) => match[1] ?? "",
+  );
+}
+
 interface RecordedCall {
   method: "GET" | "POST";
   path: string;
@@ -254,20 +264,26 @@ describe("MCP-to-API mutation route parity", () => {
     }
   });
 
-  const parsed = parseMutationRouteRules(readFileSync(ROUTE_SCOPES_PATH, "utf8"));
+  const parsed = parseMutationRouteRules(ROUTE_SCOPES_SOURCE);
   const toolRoutes: RouteKey[] = registry.tools.map((tool) => ({
     method: EXPECTED_ROUTES[tool.name].method,
     path: EXPECTED_ROUTES[tool.name].path,
   }));
 
-  it("parseMutationRouteRules extracts 50 rules with 7 message and 29 operate routes from the live route-scopes file", () => {
+  it("parseMutationRouteRules finds every rule line of the live route-scopes file, in total and per scope", () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) {
       return;
     }
-    expect(parsed.rules.length).toBe(50);
-    expect(parsed.rules.filter((rule) => rule.scope === "message")).toHaveLength(7);
-    expect(parsed.rules.filter((rule) => rule.scope === "operate")).toHaveLength(29);
+    const lines = ruleLineScopes(ROUTE_SCOPES_SOURCE);
+    // The lower bounds are the counts when this was written: a lost route fails, a new one needs no edit.
+    expect(lines.length).toBeGreaterThanOrEqual(52);
+    expect(parsed.rules).toHaveLength(lines.length);
+    for (const [scope, atLeast] of [["message", 7], ["operate", 31]] as const) {
+      const expected = lines.filter((found) => found === scope).length;
+      expect(expected, scope).toBeGreaterThanOrEqual(atLeast);
+      expect(parsed.rules.filter((rule) => rule.scope === scope), scope).toHaveLength(expected);
+    }
   });
 
   it("checkRouteParity passes for the live registry, live rules and the published exclusion list", () => {

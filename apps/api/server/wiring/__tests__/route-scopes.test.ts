@@ -190,6 +190,12 @@ describe("requiredScope route-table invariants", () => {
     expect(requiredScope("put", "/v1/questions")).toBeNull();
   });
 
+  it("maps only the read for GET /v1/knowledge/candidates", () => {
+    expect(requiredScope("GET", "/v1/knowledge/candidates")).toBe("read");
+    expect(requiredScope("POST", "/v1/knowledge/candidates")).toBeNull();
+    expect(requiredScope("PATCH", "/v1/knowledge/candidates")).toBeNull();
+  });
+
   it("maps the six knowledge mutation routes to operate", () => {
     expect(requiredScope("POST", "/v1/knowledge/k-1/disposition")).toBe("operate");
     expect(requiredScope("POST", "/v1/knowledge/k-1/publish")).toBe("operate");
@@ -393,6 +399,20 @@ describe("handler scope parity", () => {
       expect(handlerScopeProblems(route.method, route.path, scopes)).toEqual([]);
     }
     expect(checked).toBeGreaterThan(0);
+  });
+
+  it("checks the scope of each runner job route inside its handler", () => {
+    const { entries } = walkRouteFiles(ROUTES_ROOT);
+    const expected: ReadonlyArray<readonly [string, string, string]> = [
+      ["POST", "/v1/runner-jobs", "operate"],
+      ["GET", "/v1/runner-jobs/:jobId", "read"],
+      ["POST", "/v1/runner-jobs/:jobId/cancel", "operate"],
+    ];
+    for (const [method, path, scope] of expected) {
+      const route = entries.find((entry) => entry.method === method && entry.path === path);
+      expect(route, `${method} ${path}`).toBeDefined();
+      expect(extractHandlerScopes(readFileSync(route!.file, "utf8")), `${method} ${path}`).toEqual([scope]);
+    }
   });
 
   it("rejects a handler scope outside FROZEN_SCOPES", () => {

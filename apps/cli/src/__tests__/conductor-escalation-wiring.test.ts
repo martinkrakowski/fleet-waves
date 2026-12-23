@@ -55,20 +55,23 @@ beforeEach(() => {
 interface EscalationDeps {
   readonly escalationSeat?: unknown;
   readonly reviewerModel?: unknown;
+  readonly codeReviewBesideBriefCheck?: unknown;
+  readonly detachedReviews?: unknown;
+  readonly reviewJobs?: unknown;
 }
 
 /**
  * The runtime is built over a valid base installation (composition validates it and refuses
  * the unresolvable shapes under test); the wiring then reads the installation under test.
  */
-function liveAdvanceDeps(shape: Record<string, unknown>): EscalationDeps {
+function liveAdvanceDeps(shape: Record<string, unknown>, stateDir?: string): EscalationDeps {
   const base = { schemaVersion: 2, hosts: HOSTS, forge: { mode: 'none' } };
   const runtime = createFleetCliRuntime({
     installation: base as unknown as FleetInstallation,
     loadInstallationForAutoMerge: () => ({ status: 'invalid' as const, file: 'fleet.example.yaml', errors: [] }),
   });
   const installation = { ...base, ...shape } as unknown as FleetInstallation;
-  buildLiveConductorDriver({ ...runtime, installation }, { maxActiveRuns: 1 });
+  buildLiveConductorDriver({ ...runtime, installation }, { maxActiveRuns: 1, ...(stateDir === undefined ? {} : { stateDir }) });
   expect(advanceDeps).toHaveLength(1);
   return advanceDeps[0] as EscalationDeps;
 }
@@ -76,6 +79,29 @@ function liveAdvanceDeps(shape: Record<string, unknown>): EscalationDeps {
 function policyOf(escalationSeat?: string): Record<string, unknown> {
   return { conductor: { enabled: true, ...(escalationSeat === undefined ? {} : { escalationSeat }) } };
 }
+
+describe('policy.conductor.codeReviewBesideBriefCheck wiring', () => {
+  it.each([
+    ['no policy', {}, false],
+    ['the key absent', { policy: policyOf() }, false],
+    ['the key off', { policy: { conductor: { enabled: true, codeReviewBesideBriefCheck: false } } }, false],
+    ['the key on', { policy: { conductor: { enabled: true, codeReviewBesideBriefCheck: true } } }, true],
+  ])('%s reaches AdvanceLaneRunUseCase', (_label, shape, expected) => {
+    expect(liveAdvanceDeps(shape).codeReviewBesideBriefCheck).toBe(expected);
+  });
+});
+
+describe('policy.conductor.detachedReviews wiring', () => {
+  it.each([
+    ['the key absent', {}, false],
+    ['the key off', { detachedReviews: false }, false],
+    ['the key on', { detachedReviews: true }, true],
+  ])('%s decides whether AdvanceLaneRunUseCase gets the job port', (_label, key, expected) => {
+    const deps = liveAdvanceDeps({ policy: { conductor: { enabled: true, ...key } } }, '/srv/fleet-example/state');
+    expect(deps.detachedReviews === true).toBe(expected);
+    expect(deps.reviewJobs !== undefined).toBe(expected);
+  });
+});
 
 describe('live conductor escalation wiring (R7b2b)', () => {
   it('wires configured escalationSeat and reviewerModel into AdvanceLaneRunUseCase', () => {

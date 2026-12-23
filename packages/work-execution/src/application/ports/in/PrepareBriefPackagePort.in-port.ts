@@ -7,6 +7,7 @@
  */
 
 import type { RunnerKind } from '../../../domain/execution-records.js';
+import type { LaneRunFixRoundLimit } from '../../../domain/lane-run-records.js';
 import type { AcceptanceSpecProps } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { SeatPlanProps } from '../../../domain/value-objects/SeatPlan.vo.js';
 
@@ -134,6 +135,8 @@ export interface PreparedBriefPackage {
   readonly prosePath: string;
   readonly manifestPath: string;
   readonly selectedKnowledgeVersions: readonly SelectedKnowledgeVersion[];
+  /** The brief header's own `Fix-rounds:` line; absent when the brief has none. */
+  readonly fixRoundLimit?: LaneRunFixRoundLimit;
 }
 
 export type PrepareBriefPackageResult =

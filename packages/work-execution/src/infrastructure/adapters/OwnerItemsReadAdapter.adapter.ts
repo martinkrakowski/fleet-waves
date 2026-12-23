@@ -84,10 +84,17 @@ const QUESTION_STATES = ['open', 'answered', 'rejected', 'expired', 'acknowledge
 const BLOCK_KINDS = ['plan', 'pr', 'lane', 'work-order'] as const;
 const ANSWER_SHAPES = ['accept', 'reject', 'answer'] as const;
 
-/** The owner item record's own keys (the supplier's serializable snapshot). */
+/**
+ * The owner item record's own keys (the supplier's serializable snapshot).
+ * `finding`, `options` and `recommendation` are the supplier's optional tail:
+ * they are allowed, never required, and are deliberately not put on the board
+ * fact. Without them here, one item carrying a finding would make the whole
+ * to-do list unavailable.
+ */
 const ITEM_RECORD_KEYS = [
   'version', 'itemId', 'projectId', 'kind', 'subject', 'refs', 'blocks', 'createdAtIso',
   'createdBy', 'state', 'resolution', 'withdrawal', 'history',
+  'finding', 'options', 'recommendation',
 ] as const;
 /** The fields a mapped item fact needs on the record; the rest are read by nobody here. */
 const ITEM_RECORD_REQUIRED_KEYS = ['itemId', 'projectId', 'kind', 'subject', 'refs', 'blocks', 'createdAtIso', 'state'] as const;
@@ -96,7 +103,7 @@ const ITEM_RECORD_REQUIRED_KEYS = ['itemId', 'projectId', 'kind', 'subject', 're
 const QUESTION_RECORD_KEYS = [
   'questionId', 'revision', 'askedBy', 'title', 'body', 'options', 'recommendation', 'doorKind',
   'linkedRequestId', 'blocks', 'state', 'askedAt', 'expiresAt', 'answer', 'acknowledgement',
-  'schemaVersion', 'audience', 'idempotencyKey',
+  'schemaVersion', 'audience', 'idempotencyKey', 'defaultAnswer',
 ] as const;
 /** The fields a mapped question fact needs on the record. */
 const QUESTION_RECORD_REQUIRED_KEYS = ['questionId', 'title', 'state', 'askedAt', 'blocks', 'answer'] as const;

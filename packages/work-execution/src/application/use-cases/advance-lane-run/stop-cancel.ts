@@ -3,7 +3,7 @@ import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in
 import type { StopAttemptResult } from '../../ports/in/StopAttemptPort.in-port.js';
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
-import { LANE_RUN_INTENT_ABANDONED_REASON_CODE, SEAT_NO_PROGRESS_DETAIL } from '../../../domain/lane-run-step-facts.js';
+import { LANE_RUN_INTENT_ABANDONED_REASON_CODE, SEAT_NO_PROGRESS_DETAIL, seatHeadAdvancedDetail } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import { isNonFinalLaneRunOutcome } from '../../../domain/lane-run-journal.js';
 import type { LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
@@ -11,7 +11,7 @@ import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { laneRunStopEffect } from '../../../domain/lane-run-transitions.js';
 import type { RunStopEffect, RunStopOutcome } from '../../../domain/lane-run-transitions.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
-import { refreshGatheredJournalFacts, stoppedFixAttemptNoProgress } from './facts.js';
+import { refreshGatheredJournalFacts, stoppedAttemptAdvancedHead, stoppedFixAttemptNoProgress } from './facts.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendConduct, appendRunIntent, appendRunResult, performPark, refusedResult, releaseWorkOrderAtEnd } from './step-context.js';
 import { conductedRunnerOf } from './conducted-host.js';
@@ -178,6 +178,33 @@ export async function runStopOutcomeOf(
 }
 
 /**
+ * The detail of a `stop-timeout` result, read from the worktree after the stop: `seat-no-progress` for a
+ * fix seat ended at the no-progress cap (CB42), `head-advanced-<commit id>` for a seat that left a new
+ * commit on a clean worktree, so the run collects that commit instead of running the next seat, else null. An operator's
+ * stop, a confirmed merge and a conductor that cannot collect a stopped attempt never record the second.
+ */
+export async function stopTimeoutDetailOf(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+  stopped: AttemptRecord | null,
+  request: AdvanceLaneRunRequest,
+): Promise<string | null> {
+  if (await stoppedFixAttemptNoProgress(ctx, gathered, request.runId, request.nowIso)) {
+    return SEAT_NO_PROGRESS_DETAIL;
+  }
+  if (
+    stopped === null ||
+    gathered.facts.stopMode !== null ||
+    gathered.facts.pr?.mergedConfirmed === true ||
+    ctx.deps.collectAttemptArtifacts?.collectStoppedAttemptArtifacts === undefined
+  ) {
+    return null;
+  }
+  const head = await stoppedAttemptAdvancedHead(ctx, stopped, gathered.attemptRecords);
+  return head === null ? null : seatHeadAdvancedDetail(head);
+}
+
+/**
  * The `act stop` decision (K4-6): stop the latest running attempt through
  * `StopAttemptPort`. A timeout (no force) journals `stop-timeout` when the
  * stop terminated or cancelled, `stop-unconfirmed` when still-running or
@@ -226,10 +253,9 @@ export async function performStop(ctx: AdvanceStepContext,
     // dirty-worktree handover and the next-seat walk are exactly a timed-out seat's) whose
     // detail names it `seat-no-progress`.
     // The label is re-derived from the worktree after the stop, never trusted from the earlier read.
-    const noProgress = await stoppedFixAttemptNoProgress(ctx, gathered, request.runId, request.nowIso);
-    const resultRefusal = await appendRunResult(
-      ctx, request, decision.key, 'completed', 'stop-timeout', noProgress ? SEAT_NO_PROGRESS_DETAIL : null,
-    );
+    const stopped = await ctx.deps.attemptRepo.findAttemptById(latest.id);
+    const detail = await stopTimeoutDetailOf(ctx, gathered, stopped, request);
+    const resultRefusal = await appendRunResult(ctx, request, decision.key, 'completed', 'stop-timeout', detail);
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
     }

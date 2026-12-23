@@ -12,6 +12,7 @@ import { describe, expect, it } from 'vitest';
 import type { AttemptRecord, CollectedAttemptArtifacts, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
+import { withMergeTrainCode } from '../../../domain/merge-train-candidate.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { buildLaneRunStepKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
@@ -521,8 +522,9 @@ async function appendResult(
   outcome: Parameters<typeof laneRunResultEntry>[3],
   reasonCode: Parameters<typeof laneRunResultEntry>[4],
   recordedAtIso: string,
+  detail: string | null = null,
 ): Promise<void> {
-  const entry = laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, outcome, reasonCode, recordedAtIso);
+  const entry = laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, outcome, reasonCode, recordedAtIso, detail);
   const appended = await harness.runJournal.append(entry);
   expect(appended.outcome).toBe('appended');
 }
@@ -626,6 +628,34 @@ describe('AdvanceLaneRunUseCase open-pr act (K6-6)', () => {
     expect(RECEIPT_ID.startsWith('rcp-')).toBe(true);
     expect(harness.portCalls).toContain('receipts');
     expect(harness.portCalls).not.toContain('acceptance');
+  });
+
+  it('a head whose suites are owed to CI opens its pull request: the grant leaves those checks open and the body says so', async () => {
+    const manifest = {
+      ...DEFAULT_MANIFEST,
+      acceptanceSpec: { commands: [{ argv: ['yarn', 'build'] }, { argv: ['yarn', 'test'] }] },
+      acceptanceChecks: ['build', 'test'],
+    };
+    const raw = JSON.stringify(manifest);
+    const harness = await makeHarness(runRecord(), [collectedAttempt({ briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + raw) })]);
+    const requests: unknown[] = [];
+    const { acceptanceAssessment, artifactPort } = harness.deps;
+    Object.assign(harness.deps, {
+      artifactPort: { ...artifactPort, readBriefManifest: async () => raw },
+      acceptanceAssessment: {
+        ...acceptanceAssessment,
+        assessHeadReceipts: async (request: unknown) => {
+          requests.push(request);
+          return { outcome: 'passed', receiptsId: RECEIPT_ID, assessedHeadSha: COMMIT };
+        },
+      },
+    });
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'ci-owed');
+    await conduct(harness, 'opening-pr', NOW);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'open-pr', reasonCode: 'pr-opened' });
+    expect(requests).toMatchObject([{ candidateHeadSha: COMMIT, deferredChecks: ['test'] }]);
+    expect(JSON.stringify(harness.forgeRequests[0])).toContain('fast gate passed, test suites run in this');
   });
 
   it('test 2: missing frozen prNotes refuses forge-refused with no grant and no forge call, then the next advance parks step-refused open-pr', async () => {
@@ -1157,6 +1187,123 @@ describe('AdvanceLaneRunUseCase recorded branch (KF-5b)', () => {
         (request) => request.ref.kind === 'branch' && request.ref.branchName === 'wt-example-1',
       ),
     ).toBe(true);
+  });
+});
+
+describe('AdvanceLaneRunUseCase merge train suffix', () => {
+  const SELF = { branchName: `fleet/${RUN_ID}` };
+  const PLAIN = 'Fleet work order wo-example-1';
+  const OTHER_RUN = 'run-01JB0000000000000000000001';
+  const QUEUED = `12 ${MOVED_COMMIT} main`;
+
+  interface Partner {
+    readonly record?: Record<string, unknown>;
+    readonly state?: Parameters<typeof laneRunConductEntry>[2];
+    readonly repository?: string;
+  }
+
+  async function openedTitle(input: {
+    readonly self?: Record<string, unknown>;
+    readonly partner?: Partner;
+    readonly queue?: () => Promise<readonly string[]>;
+    readonly wired?: boolean;
+    readonly listRuns?: () => Promise<readonly LaneRunRecord[]>;
+    readonly suitesInCi?: boolean;
+  }): Promise<string | undefined> {
+    const harness = await openingPrHarness({}, runRecord({ ...SELF, ...input.self }));
+    if (input.suitesInCi !== undefined) {
+      const gate = stepKey({ round: 0, step: 'gate' as never, seatIndex: 0, attemptOrdinal: null, head12: HEAD12 });
+      await appendIntent(harness, gate, input.suitesInCi ? 'suites-in-ci' : null, NOW);
+      await appendResult(harness, gate, 'completed', 'gate-passed', NOW);
+    }
+    if (input.partner !== undefined) {
+      const { record, state } = input.partner;
+      const created = await harness.runRepo.create(runRecord({ runId: OTHER_RUN, workOrderId: 'wo-example-2', ...record }));
+      expect(created.outcome).toBe('saved');
+      if (state !== undefined) {
+        const appended = await harness.runJournal.append(laneRunConductEntry(harness.deps.newUlid(), OTHER_RUN, state, NOW));
+        expect(appended.outcome).toBe('appended');
+      }
+    }
+    const findWorkOrderById = harness.deps.workOrderRepo!.findWorkOrderById;
+    const deps: AdvanceLaneRunDependencies = {
+      ...harness.deps,
+      workOrderRepo: {
+        findWorkOrderById: async (id) => {
+          const order = await findWorkOrderById(id);
+          return order !== null && id === 'wo-example-2' ? { ...order, repository: input.partner?.repository ?? order.repository } : order;
+        },
+      },
+      ...(input.listRuns === undefined
+        ? {}
+        : { runRepo: new Proxy(harness.runRepo, { get: (target, key) => (key === 'list' ? input.listRuns : bound(target, key)) }) }),
+      ...(input.wired === false ? {} : { mergeTrainPartner: { readQueueLines: input.queue ?? (async () => []), timeoutMs: 50 } }),
+    };
+    await advance({ ...harness, deps });
+    expect(harness.forgeRequests).toHaveLength(1);
+    expect(harness.forgeRequests[0]!.body).not.toContain('[train]');
+    return harness.forgeRequests[0]!.title;
+  }
+
+  function bound(target: object, key: string | symbol): unknown {
+    const value: unknown = Reflect.get(target, key, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  }
+
+  it.each(['accepting', 'awaiting-premerge', 'opening-pr', 'pushing', 'watching-ci', 'merging'] as const)(
+    'adds the exact suffix when another run is %s',
+    async (state) => {
+      expect(await openedTitle({ partner: { state } })).toBe(`${PLAIN} [train]`);
+    },
+  );
+
+  it.each(['ready', 'running', 'gating', 'code-review', 'fixing', 'merged', 'stopped'] as const)(
+    'adds nothing when the only other run is %s',
+    async (state) => {
+      expect(await openedTitle({ partner: { state } })).toBe(PLAIN);
+    },
+  );
+
+  it('counts a run parked for the merge, and no other park', async () => {
+    const parked = (reason: string) => ({ reason, qualifier: null, parkedFrom: 'merging', questionId: null });
+    expect(await openedTitle({ partner: { state: 'parked', record: { parked: parked('owner-merge'), parkCount: 1 } } })).toBe(`${PLAIN} [train]`);
+    expect(await openedTitle({ partner: { state: 'parked', record: { parked: parked('one-way-door'), parkCount: 1 } } })).toBe(PLAIN);
+  });
+
+  it('counts a pull request for main in the train queue, and no other line', async () => {
+    expect(await openedTitle({ queue: async () => [QUEUED] })).toBe(`${PLAIN} [train]`);
+    expect(await openedTitle({ queue: async () => [`12 ${MOVED_COMMIT} chain/x`, 'garbage', ''] })).toBe(PLAIN);
+  });
+
+  it('adds nothing alone, unwired, for another repository or for another base', async () => {
+    expect(await openedTitle({})).toBe(PLAIN);
+    expect(await openedTitle({ wired: false, partner: { state: 'merging' } })).toBe(PLAIN);
+    expect(await openedTitle({ partner: { state: 'merging', repository: 'other-repo' } })).toBe(PLAIN);
+    expect(await openedTitle({ partner: { state: 'merging', record: { baseBranch: 'chain/x' } } })).toBe(PLAIN);
+    expect(await openedTitle({ self: { baseBranch: 'chain/x' }, queue: async () => [QUEUED] })).toBe(PLAIN);
+    expect(await openedTitle({ self: { branchName: 'feat/x' }, queue: async () => [QUEUED] })).toBe(PLAIN);
+  });
+
+  it('adds nothing to a run that takes its test suites from its own pull request', async () => {
+    expect(await openedTitle({ suitesInCi: true, queue: async () => [QUEUED] })).toBe(PLAIN);
+    expect(await openedTitle({ suitesInCi: false, queue: async () => [QUEUED] })).toBe(`${PLAIN} [train]`);
+  });
+
+  it('adds nothing when the check fails or is slow, and still opens the pull request', async () => {
+    const never = () => new Promise<never>(() => undefined);
+    expect(await openedTitle({ partner: { state: 'merging' }, listRuns: async () => Promise.reject(new Error('unreadable')) })).toBe(PLAIN);
+    expect(await openedTitle({ partner: { state: 'merging' }, listRuns: never })).toBe(PLAIN);
+    expect(await openedTitle({ partner: { state: 'merging' }, queue: never })).toBe(PLAIN);
+  });
+
+  it('an unreadable queue still lets the runs answer', async () => {
+    expect(await openedTitle({ partner: { state: 'merging' }, queue: async () => Promise.reject(new Error('x')) })).toBe(`${PLAIN} [train]`);
+  });
+
+  it('never doubles the suffix and never exceeds the forge title limit', () => {
+    expect(withMergeTrainCode('A title [train]')).toBe('A title [train]');
+    expect(withMergeTrainCode('x'.repeat(248))).toBe(`${'x'.repeat(248)} [train]`);
+    expect(withMergeTrainCode('x'.repeat(249))).toBe('x'.repeat(249));
   });
 });
 

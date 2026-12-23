@@ -95,6 +95,7 @@ import {
   type RegisterConductorOrchestratorResult,
   retireConductorOrchestrator,
 } from './conductor-orchestrator.js';
+import { createShadowPullObserver, type ShadowPullObserver } from './shadow-pull-observer.js';
 import { openChangeWakeReader, resolveWakeConfig, type ChangeWakeReader } from './conductor-wake.js';
 import { premergeCommand } from './conductor-premerge-attest.js';
 import { landCommand } from './conductor-land.js';
@@ -155,6 +156,8 @@ export interface ConductorCliOptions {
   readonly tunnel?: RunnerTunnelPort;
   /** An injected change-feed reader (tests); null means "no reader". */
   readonly wakeReader?: ChangeWakeReader | null;
+  /** An injected shadow pull observer (tests); null means "no observer". */
+  readonly shadowObserver?: Pick<ShadowPullObserver, 'observe'> | null;
   /**
    * PF4: re-reads the installation's trust state once per pass. `untrusted` (the file was refused as
    * writable by group or other, or failed another trust check) is surfaced as an attention line on
@@ -1038,7 +1041,7 @@ function boundText(text: string, max: number): string {
 }
 
 /** The closed set of admission refusal reasons a `no-capacity` answer may carry on stdout. */
-const ADMISSION_REASON_CODES = ['dependency-pending', 'path-overlap'] as const;
+const ADMISSION_REASON_CODES = ['dependency-pending', 'path-overlap', 'base-red'] as const;
 type AdmissionReasonCode = (typeof ADMISSION_REASON_CODES)[number];
 
 function admissionReasonCode(value: unknown): AdmissionReasonCode | undefined {
@@ -1669,6 +1672,38 @@ async function resolveWakeReader(
   }
 }
 
+/** The shadow pull observer of a live run, or null when it is off or cannot be composed. */
+function openShadowObserver(
+  options: ConductorCliOptions,
+  stateDir: string,
+): Pick<ShadowPullObserver, 'observe'> | null {
+  if (options.shadowObserver !== undefined) return options.shadowObserver;
+  try {
+    return createShadowPullObserver({ stateDir, env: process.env });
+  } catch {
+    return null;
+  }
+}
+
+/** One bounded shadow observation; each new problem code is reported once per process and nothing reaches the pass. */
+async function observeShadowPull(
+  io: CliIo,
+  observer: Pick<ShadowPullObserver, 'observe'> | null,
+  recordProblems: ReadonlySet<string>,
+  seenCodes: Set<string>,
+): Promise<void> {
+  if (observer === null) return;
+  try {
+    for (const code of [...recordProblems, ...(await observer.observe())]) {
+      if (seenCodes.has(code)) continue;
+      seenCodes.add(code);
+      io.stderr(`${JSON.stringify({ shadowPull: code })}\n`);
+    }
+  } catch {
+    // the shadow never affects the pass
+  }
+}
+
 /**
  * `conductor run --live`: the driver. One pass at a time under the state
  * directory's driver lease, polling with back-off from 30 seconds to 2 minutes,
@@ -1872,11 +1907,14 @@ async function runCommand(
       };
       // A new pass starts unrecorded: whatever throws after a pass has its outcome (post-record
       // handling, lease release, tunnel release) must not add a second outcome for it.
+      const shadowObserver = openShadowObserver(options, options.stateDir);
+      const seenShadowCodes = new Set<string>();
       const trackedDriver: ConductorDriver = {
         ...driver,
         pass: {
           runPass: async (request) => {
             passOutcomeRecorded = false;
+            await observeShadowPull(io, shadowObserver, runtime.execution?.shadowPullProblems ?? new Set(), seenShadowCodes);
             return await driver.pass.runPass(request);
           },
           releaseLeases: (request) => driver.pass.releaseLeases(request),
@@ -1954,7 +1992,10 @@ async function runCommand(
           if (!flags.dryRun) {
             await maybeCleanUpMerged(io, runtime, options, driver.policy.reaper, worktreeGate, result);
           }
-          await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
+          // A `--once` process ends with its pass and could only end after the sweep: `conductor worktrees gc` on a timer does it.
+          if (!flags.once) {
+            await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
+          }
           maybeBundleArchive(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, archiveGate);
           return { stop: false };
         },
@@ -2029,7 +2070,7 @@ export async function maybeCleanUpMerged(
  * (ten minutes after a pass saw a run reach a terminal state), bounded to
  * `WORKTREE_GC_MAX_REMOVALS` removals and a deadline, never overlapping, and
  * never allowed to fail the pass: the outcome is one stderr line and a failed
- * or capped sweep is retried by the gate.
+ * or capped sweep is retried by the gate. Only a looping driver calls it: `run --once` starts no sweep.
  */
 export async function maybeSweepWorktrees(
   mode: 'live' | 'dry-run',
@@ -3126,7 +3167,7 @@ async function reapCommand(
 
 /**
  * `conductor worktrees gc [--dry-run]` and `bundle` (H18): one worktree sweep, the same one
- * the driver schedules hourly. It removes the clean worktree of every terminal
+ * a looping driver schedules hourly; where the driver runs `run --once`, a timer has to run this command. It removes the clean worktree of every terminal
  * run (branches kept) and runs the reaper's idle-worktree pass when
  * `policy.conductor.reaper.enabled` is on. A dry run removes and repairs
  * nothing. Prints one JSON summary of counts. Exit 0 unless the sweep refused,

@@ -8,7 +8,7 @@
  * a forge, or reaches the network.
  */
 
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -44,6 +44,7 @@ import {
   sanitizeAdmissionBlockersForOutput,
 } from '../conductor.js';
 import type { ChangeWakeReader } from '../conductor-wake.js';
+import { WORKTREE_GC_STATE_FILE } from '../conductor-worktree-gc-state.js';
 import { buildLiveConductorDriver, laneRunnerCandidateHosts, type ConductorDriver } from '../conductor-wiring.js';
 import { RunnerTunnelAdapter, type TunnelChild } from '../runner-tunnel.js';
 import { seedProfile } from './capability-grant-fixture.js';
@@ -412,6 +413,40 @@ describe('conductor run live loop (K7-7)', () => {
     expect(parseDocument(result.stdout)).toMatchObject({ pass: 1, outcome: 'completed' });
   });
 
+  /** One live run whose first pass saw a run merge, and the worktree sweep's first call, recorded. */
+  async function runAfterMerge(extra: readonly string[]): Promise<{ result: RunResult; sweeps: number; scheduled: boolean }> {
+    const dir = tempStateDir();
+    const runtime = runtimeOf(dir);
+    const sweep = vi
+      .spyOn(runtime.conductor.reapLaneWorktrees, 'reapLaneWorktrees')
+      .mockResolvedValue({ outcome: 'reaped', dryRun: false, removed: [], alreadyRemoved: [], refused: [], skipped: [], journalFailed: [] });
+    const controller = new AbortController();
+    const result = await runConductor(runtime, ['run', '--live', ...extra], {
+      stateDir: dir,
+      buildDriver: () => makeFakeDriver({ enabled: true, passes: [forgePass([{ outcome: 'entered', runId: RUN_ID, state: 'merged' } as never])] }).driver,
+      stopSignal: controller.signal,
+      sleep: recorderSleep([], 1, controller),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return { result, sweeps: sweep.mock.calls.length, scheduled: existsSync(join(dir, WORKTREE_GC_STATE_FILE)) };
+  }
+
+  it('--once starts no worktree sweep after a run merged, so the process ends with its pass', async () => {
+    const { result, sweeps, scheduled } = await runAfterMerge(['--once']);
+    expect(result.code).toBe(0);
+    expect(sweeps).toBe(0);
+    // It does not claim the hourly schedule either: `conductor worktrees gc` finds the lease free.
+    expect(scheduled).toBe(false);
+    expect(result.stderr.join('')).not.toContain('worktreeGc');
+  });
+
+  it('a looping driver still starts the worktree sweep after a run merged', async () => {
+    const { result, sweeps, scheduled } = await runAfterMerge([]);
+    expect(result.code).toBe(0);
+    expect(sweeps).toBe(1);
+    expect(scheduled).toBe(true);
+  });
+
   it('prints one installation-untrusted attention line per pass while the file is refused as untrusted (PF4)', async () => {
     const dir = tempStateDir();
     const fake = makeFakeDriver({ enabled: true, passes: [completedPass(), completedPass()] });
@@ -441,6 +476,71 @@ describe('conductor run live loop (K7-7)', () => {
       expect(result.code).toBe(0);
       expect(result.stdout.join('')).not.toContain('installation-untrusted');
     }
+  });
+
+  describe('shadow pull observer', () => {
+    async function runTwoPasses(shadowObserver: ConductorCliOptions['shadowObserver'], recordProblems?: ReadonlySet<string>) {
+      const dir = tempStateDir();
+      const fake = makeFakeDriver({ enabled: true, passes: [completedPass(), completedPass()] });
+      const controller = new AbortController();
+      const runtime = runtimeOf(dir);
+      if (recordProblems !== undefined) Object.assign(runtime.execution, { shadowPullProblems: recordProblems });
+      const result = await runConductor(runtime, ['run', '--live'], {
+        stateDir: dir,
+        buildDriver: () => fake.driver,
+        stopSignal: controller.signal,
+        sleep: recorderSleep([], 2, controller),
+        shadowObserver,
+      });
+      return { fake, result };
+    }
+
+    it('observes before each live pass and reports each problem code once', async () => {
+      const passesSeen: number[] = [];
+      const plain = await runTwoPasses(null);
+      const observed = await runTwoPasses({
+        observe: async () => {
+          passesSeen.push(passesSeen.length);
+          return ['status-timeout', 'ledger-malformed'];
+        },
+      });
+      expect(passesSeen).toEqual([0, 1]);
+      expect(observed.fake.passCalls).toHaveLength(2);
+      expect(observed.result.code).toBe(plain.result.code);
+      expect(observed.result.stdout).toEqual(plain.result.stdout);
+      expect(observed.result.stderr.filter((line) => line.includes('shadowPull'))).toEqual([
+        '{"shadowPull":"status-timeout"}\n',
+        '{"shadowPull":"ledger-malformed"}\n',
+      ]);
+      expect(plain.result.stderr.join('')).not.toContain('shadowPull');
+    });
+
+    it('reports a start that was not recorded once', async () => {
+      const { result } = await runTwoPasses({ observe: async () => [] }, new Set(['start-record-timeout']));
+      expect(result.stderr.filter((line) => line.includes('shadowPull'))).toEqual(['{"shadowPull":"start-record-timeout"}\n']);
+    });
+
+    it('observer failure never fails the pass', async () => {
+      const { fake, result } = await runTwoPasses({
+        observe: async () => {
+          throw new Error('observer broke');
+        },
+      });
+      expect(fake.passCalls).toHaveLength(2);
+      expect(result.code).toBe(0);
+      expect(result.stderr.join('')).not.toContain('observer broke');
+    });
+
+    it('a dry run never observes', async () => {
+      const dir = tempStateDir();
+      const observe = vi.fn(async () => []);
+      const result = await runConductor(runtimeOf(dir), ['run', '--dry-run', '--once'], {
+        stateDir: dir,
+        shadowObserver: { observe },
+      });
+      expect(result.code).toBe(0);
+      expect(observe).not.toHaveBeenCalled();
+    });
   });
 
   it('polls with back-off to the 2-minute cap and releases on the stop signal', async () => {
@@ -1929,6 +2029,18 @@ describe('admission blockers in start and run output (AB-CB10)', () => {
       blockedBy: { runIds: [], attemptIds: [], pendingDependencies: ['wo-prereq-1'] },
     });
     expect(result.stderr.join('')).toContain('pending dependencies: wo-prereq-1');
+  });
+
+  it('start names a red base branch as the reason on stdout', async () => {
+    const dir = tempStateDir();
+    const briefPath = writeBriefRequest(dir, briefFixture());
+    const fake = makeFakeDriver({ enabled: true, startResult: { outcome: 'no-capacity', reason: 'base-red' } });
+    const result = await runConductor(runtimeOf(dir), ['start', '--brief-request', briefPath, '--tier', '2'], {
+      stateDir: dir,
+      buildDriver: () => fake.driver,
+    });
+    expect(result.code).toBe(1);
+    expect(parseDocument(result.stdout)).toEqual({ outcome: 'no-capacity', reason: 'base-red' });
   });
 
   it('start omits an unrecognised, non-string or accessor admission reason', async () => {

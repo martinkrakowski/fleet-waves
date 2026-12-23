@@ -42,8 +42,10 @@ const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/projects/:id",
   "/v1/orchestrators",
   "/v1/heads/:sha/evidence",
+  "/v1/knowledge/candidates",
   "/v1/todo",
   "/v1/runners",
+  "/v1/runner-jobs/:jobId",
 ];
 
 /** Method and pattern -> scope for every mutation (non-GET) route under /v1. */
@@ -100,6 +102,16 @@ const MUTATION_ROUTE_RULES: ReadonlyArray<readonly [string, string, string]> = [
   ["PATCH", "/v1/projects/:id", "operate"],
   // The brief preview is a dry run: it computes and stores nothing.
   ["POST", "/v1/briefs/preview", "read"],
+  ["POST", "/v1/runner-jobs", "operate"],
+  ["POST", "/v1/runner-jobs/:jobId/cancel", "operate"],
+];
+
+/** The only routes a runner client token reaches; its scope then decides between them. */
+const RUNNER_CLIENT_ROUTES: ReadonlyArray<readonly [string, string]> = [
+  ["GET", "/v1/runners"],
+  ["GET", "/v1/runner-jobs/:jobId"],
+  ["POST", "/v1/runner-jobs"],
+  ["POST", "/v1/runner-jobs/:jobId/cancel"],
 ];
 
 function isV1Path(path: string): boolean {
@@ -174,4 +186,11 @@ export function requiredScope(method: string, requestPath: string): string | nul
     }
   }
   return null;
+}
+
+export function isRunnerClientRoute(method: string, requestPath: string): boolean {
+  const normalized = normalizePath(requestPath);
+  return RUNNER_CLIENT_ROUTES.some(
+    ([m, pattern]) => m === method.toUpperCase() && matchesSegmentPattern(normalized, pattern),
+  );
 }

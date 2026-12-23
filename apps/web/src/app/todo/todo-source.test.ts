@@ -33,17 +33,22 @@ describe("To-do source wiring", () => {
     expect(page).not.toContain('"use client"');
   });
 
-  it("keeps the loader on the server and returns the not-configured view", () => {
+  it("keeps the loader on the server and reads through the typed client", () => {
     expect(live).not.toContain('"use client"');
     expect(live).not.toContain("fetch(");
+    expect(live).toContain("fetchTodo");
     expect(live).toContain('view: "not-configured"');
-    expect(live).toContain("GET /v1/todo is not served yet");
+    expect(live).toContain(
+      "api boundary is not configured or GET /v1/todo is not served",
+    );
+    expect(live).toContain("snapshotPlainRecord");
+    expect(live).toContain("snapshotPlainArray");
   });
 
   it("renders the four states, the group titles and the route text", () => {
     expect(view).toContain("No owner to-dos are recorded on this station.");
     expect(view).toMatch(
-      /GET \/v1\/todo is not served yet, so no to-do list was read\. There is\s+no sample to-do list\./,
+      /The API is not configured or GET \/v1\/todo is not served, so no to-do\s+list was read\. There is no sample to-do list\./,
     );
     expect(view).toContain("error · not read");
     expect(view).toContain("not configured · not read");
@@ -51,6 +56,16 @@ describe("To-do source wiring", () => {
     expect(model).toContain("Blocking lanes");
     expect(model).toContain("Yours to do");
     expect(model).toContain("Clears on its own");
+  });
+
+  it("composes the todo reader through the API client module", () => {
+    const reader = read("..", "..", "lib", "api", "todo.ts");
+    const client = read("..", "..", "lib", "api-client.ts");
+    expect(reader).toContain('export const TODO_PATH = "/v1/todo"');
+    expect(reader).toContain("fetchTodo");
+    expect(reader).toContain("createTodoReaders");
+    expect(client).toContain("createTodoReaders");
+    expect(client).toContain("TodoReaders");
   });
 
   it("keeps the production files free of mutating and unsafe surfaces", () => {
@@ -96,5 +111,56 @@ describe("To-do source wiring", () => {
       expect(source).not.toMatch(/from\s+["']@fleet\/work-execution/);
       expect(source).not.toMatch(/from\s+["']@fleet\/(?!ui)/);
     }
+  });
+
+  it("reuses the shared owner-item button behind its gate", () => {
+    expect(view).toContain(
+      'import { ResolveOwnerItemButton } from "../lanes/components/resolve-owner-item-button"',
+    );
+    expect(view).toContain(
+      'import { canResolveOwnerItem, resolveOwnerItemViaProxy } from "../../lib/api/board-actions"',
+    );
+    expect(view).toContain("canResolveOwnerItem(entry) ?");
+    expect(view).toContain("item={entry}");
+    expect(view).toContain("onCompleted={() => router.refresh()}");
+    expect(view).toContain('import { useRouter } from "next/navigation"');
+    expect(view).toContain("const router = useRouter()");
+  });
+
+  it("keeps the success notice above the list, where a refresh cannot remove it", () => {
+    const start = view.indexOf("export function TodoView(");
+    const end = view.indexOf("function TodoContent(");
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const outer = view.slice(start, end);
+    const inner = view.slice(end);
+    expect(outer).toContain("useState<TodoResolvedNotice | null>(null)");
+    expect(outer).toContain('<Banner tone="ok"');
+    expect(outer).toContain("{todoResolvedText(notice)}");
+    expect(outer).toContain("<TodoContent data={data} onResolved={setNotice} />");
+    // The outer view has one return, so every data state keeps the notice.
+    expect(outer.match(/\breturn\b/g)).toHaveLength(1);
+    expect(inner).not.toContain("<Banner");
+    expect(inner).toContain(
+      "<TodoListed list={data.list} onResolved={onResolved} />",
+    );
+  });
+
+  it("sets the notice only on a successful write, with its action and outcome", () => {
+    expect(view).toMatch(
+      /const result = await resolveOwnerItemViaProxy\(id, action\);\s+if \(result\.ok\) \{\s+onResolved\(\{[^}]*action: action\.action,\s+outcome: result\.outcome,\s+\}\);\s+\}\s+return result;/,
+    );
+    expect(view.match(/onResolved\(/g)).toHaveLength(1);
+  });
+
+  it("states the only writes on the page header", () => {
+    expect(view).toMatch(
+      /The only writes here are Mark done and Withdraw on secret, backup and other items, each confirmed first/,
+    );
+  });
+
+  it("keeps the proxy write out of the view", () => {
+    expect(view).not.toMatch(/from\s+["'][^"']*write-proxy/);
+    expect(view).not.toMatch(/from\s+["'][^"']*api-client/);
   });
 });

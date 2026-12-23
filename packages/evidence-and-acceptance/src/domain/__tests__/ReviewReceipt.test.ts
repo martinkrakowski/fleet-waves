@@ -359,3 +359,39 @@ describe('ReviewReceipt unreadable-answer metadata (CB35)', () => {
     expect(ReviewReceipt.create(withRaw({ unreadableSha256: sha })).success).toBe(false);
   });
 });
+
+describe('ReviewReceipt diagnostics (REVCAPTURE-1)', () => {
+  const good = {
+    responseChars: 10, jsonParsed: true, verdictToken: 'FAIL', findingsDeclared: 0, findingsParsed: 0,
+    finishReason: 'stop', truncated: false, inputChars: 99,
+  };
+  const unknown = (diagnostics: unknown): ReviewReceiptRecord =>
+    withRaw({ result: 'unknown', findings: [], unknownReason: 'no-findings-on-fail', diagnostics });
+
+  it('stores well-formed diagnostics on an unknown receipt', () => {
+    const created = ReviewReceipt.create(unknown(good));
+    expect(created.success).toBe(true);
+    expect(created.value?.toRecord().diagnostics).toEqual(good);
+  });
+
+  it('is optional: a receipt without it is unchanged', () => {
+    const created = ReviewReceipt.create(withRaw({ result: 'unknown', findings: [], unknownReason: 'empty' }));
+    expect(created.success).toBe(true);
+    expect('diagnostics' in (created.value?.toRecord() ?? {})).toBe(false);
+  });
+
+  it.each([
+    ['an extra text key', { ...good, note: 'Bearer abc' }],
+    ['a string count', { ...good, responseChars: '10' }],
+    ['a bad token', { ...good, verdictToken: 'maybe' }],
+    ['a bad finish reason', { ...good, finishReason: 'free text' }],
+    ['a negative count', { ...good, inputChars: -1 }],
+    ['a non-object', 'text'],
+  ])('refuses %s', (_name, value) => {
+    expect(ReviewReceipt.create(unknown(value)).success).toBe(false);
+  });
+
+  it('refuses diagnostics on a non-unknown receipt', () => {
+    expect(ReviewReceipt.create(withRaw({ result: 'pass', findings: [], diagnostics: good })).success).toBe(false);
+  });
+});

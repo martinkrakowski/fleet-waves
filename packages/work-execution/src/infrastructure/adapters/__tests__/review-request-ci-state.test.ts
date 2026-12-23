@@ -172,6 +172,90 @@ const EXPECTED_SUMMARY = {
 };
 
 describe('ReviewRequestAdapter.requestReview', () => {
+  describe('reserved scope of the frozen brief', () => {
+    const SCOPE = { reservedParts: ['the command registration -> UNIT-2'], ownedPaths: ['src/a.ts'] };
+    const BOUNDARY = 'Input-boundary: yes live, the reservedScope object read by the adapter';
+    const WITH_BOUNDARY = { ...SCOPE, inputBoundary: BOUNDARY };
+    async function forwarded(kind: 'brief-check' | 'code-review' | 'pre-merge', reservedScope: unknown) {
+      const { calls, requestIndependentReview } = makeRequestReviewFake({ outcome: 'reviewed', receipt: makeReceipt() });
+      await new ReviewRequestAdapter({ requestIndependentReview }).requestReview(
+        makeReviewRequest({ kind, reservedScope: reservedScope as never }),
+      );
+      expect(calls).toHaveLength(1);
+      return calls[0]!;
+    }
+
+    it('reaches a code-review and a pre-merge review, and never a brief-check', async () => {
+      expect((await forwarded('code-review', SCOPE)).reservedScope).toEqual(SCOPE);
+      expect((await forwarded('pre-merge', SCOPE)).reservedScope).toEqual(SCOPE);
+      expect(await forwarded('brief-check', SCOPE)).not.toHaveProperty('reservedScope');
+    });
+
+    it.each([
+      ['not an object', 'x'],
+      ['a missing list', { reservedParts: ['a'] }],
+      ['too many parts', { ...SCOPE, reservedParts: Array.from({ length: 12 }, () => 'a') }],
+      ['too many paths', { ...SCOPE, ownedPaths: Array.from({ length: 22 }, () => 'a') }],
+      ['a line over the limit', { ...SCOPE, reservedParts: ['x'.repeat(201)] }],
+      ['a line break', { ...SCOPE, reservedParts: ['a\nb'] }],
+      ['an entry that is not text', { ...SCOPE, ownedPaths: [7] }],
+    ])('is dropped when malformed (%s), and the review still runs', async (_name, bad) => {
+      expect(await forwarded('code-review', bad)).not.toHaveProperty('reservedScope');
+    });
+
+    it('copies a bounded plain input boundary line, and no other own key', async () => {
+      const request = await forwarded('code-review', { ...WITH_BOUNDARY, injected: 'never copied' });
+      expect(request.reservedScope).toEqual(WITH_BOUNDARY);
+      expect(Object.keys(request.reservedScope ?? {})).toEqual(['reservedParts', 'ownedPaths', 'inputBoundary']);
+    });
+
+    it('drops a malformed input boundary and keeps the rest of the scope', async () => {
+      const dropped: readonly (readonly [string, unknown])[] = [
+        ['null', { ...WITH_BOUNDARY, inputBoundary: null }],
+        ['undefined', { ...WITH_BOUNDARY, inputBoundary: undefined }],
+        ['a wrong primitive', { ...WITH_BOUNDARY, inputBoundary: 7 }],
+        ['a record', { ...WITH_BOUNDARY, inputBoundary: { length: 2 } }],
+        ['an array-like object', { ...WITH_BOUNDARY, inputBoundary: { 0: 'a', 1: 'b', length: 2 } }],
+        ['an array with a hole', { ...WITH_BOUNDARY, inputBoundary: (() => { const holey: unknown[] = ['a']; holey[2] = 'c'; return holey; })() }],
+        ['an over-long string', { ...WITH_BOUNDARY, inputBoundary: 'x'.repeat(1_000_000) }],
+        ['a control character', { ...WITH_BOUNDARY, inputBoundary: 'a\u0007b' }],
+      ];
+      for (const [, bad] of dropped) {
+        expect((await forwarded('code-review', bad)).reservedScope).toEqual(SCOPE);
+      }
+      // A throwing getter is never invoked: the field is dropped, the rest stays.
+      let getterRan = false;
+      const withGetter = { ...WITH_BOUNDARY } as Record<string, unknown>;
+      delete withGetter.inputBoundary;
+      Object.defineProperty(withGetter, 'inputBoundary', {
+        enumerable: true,
+        get: () => {
+          getterRan = true;
+          return BOUNDARY;
+        },
+      });
+      expect((await forwarded('code-review', withGetter)).reservedScope).toEqual(SCOPE);
+      expect(getterRan).toBe(false);
+      // A proxy whose descriptor trap throws for the field drops only the field.
+      const proxied = new Proxy({ ...WITH_BOUNDARY }, {
+        getOwnPropertyDescriptor: (target, key) => {
+          if (key === 'inputBoundary') {
+            throw new Error('descriptor trap');
+          }
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      });
+      expect((await forwarded('code-review', proxied)).reservedScope).toEqual(SCOPE);
+      // A prototype-polluting own key of the scope object is ignored, never copied.
+      const polluted = Object.create(null);
+      Object.assign(polluted, WITH_BOUNDARY);
+      polluted['__proto__'] = 'Input-boundary: no, never trusted';
+      const pollutedRequest = await forwarded('code-review', polluted);
+      expect(pollutedRequest.reservedScope).toEqual(WITH_BOUNDARY);
+      expect(Object.keys(pollutedRequest.reservedScope ?? {})).toEqual(['reservedParts', 'ownedPaths', 'inputBoundary']);
+    });
+  });
+
   describe('re-review context (owner decision 2026-12-15)', () => {
     const REREVIEW = {
       fixBaseSha: 'b'.repeat(40),

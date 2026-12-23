@@ -239,6 +239,8 @@ function copySeat(seat: SeatSection): SeatModel {
     ...(seat.reviewApiModel !== undefined
       ? { reviewApiModel: seat.reviewApiModel }
       : {}),
+    ...(seat.contextTokens !== undefined ? { contextTokens: seat.contextTokens } : {}),
+    ...(seat.dailyRequestBudget !== undefined ? { dailyRequestBudget: seat.dailyRequestBudget } : {}),
   };
 }
 

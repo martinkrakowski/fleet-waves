@@ -11,7 +11,7 @@ import {
   requireApiKindPlan,
 } from './ApiReviewTransport.adapter.js';
 import type { ApiReviewGenerate, ApiReviewGenerateResult, ApiReviewTelemetryEvent } from './ApiReviewTransport.adapter.js';
-import { BRIEF_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { REVIEW_KINDS } from '../../domain/evidence-records.js';
 import { IndependentReviewAdapter } from './IndependentReviewAdapter.adapter.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
@@ -206,6 +206,26 @@ describe('createApiReviewTransport: configuration is declared, never inferred', 
   });
 });
 
+describe('createApiReviewTransport: diagnostics of an unusable answer (REVCAPTURE-1)', () => {
+  it('reports them on an unknown answer, with the size of the prompt that was sent', async () => {
+    let sent = 0;
+    const run = transport(async (input) => {
+      sent = input.system.length + input.prompt.length;
+      return { object: undefined, noObject: true, noObjectChars: 689, readOnly: true };
+    });
+    const review = await run(request);
+    expect(review.diagnostics).toEqual({
+      responseChars: 689, jsonParsed: false, verdictToken: 'NONE', findingsDeclared: null, findingsParsed: 0,
+      finishReason: 'other', truncated: false, inputChars: sent,
+    });
+    expect(sent).toBeGreaterThan(0);
+  });
+
+  it('leaves them out of a usable answer', async () => {
+    expect('diagnostics' in (await transport(answers({ result: 'pass', findings: [] }))(request))).toBe(false);
+  });
+});
+
 describe('createApiReviewTransport: the head and the diff are checked before the call', () => {
   it('refuses when the head moved under the review', async () => {
     let called = false;
@@ -367,6 +387,26 @@ describe('createApiReviewTransport: the completed result', () => {
     await run(request);
     expect(seenSystem).toMatch(/read-only/);
     expect(seenSystem).toMatch(/no command/);
+  });
+
+  it('the system text asks for a finding with a failing result', async () => {
+    const systems: string[] = [];
+    const run = transport(async (input) => {
+      systems.push(input.system);
+      return { object: { result: 'pass', findings: [] } };
+    });
+    // A manual review and a conductor review: both carry the rule.
+    await run(request);
+    await run({ ...request, kind: 'code-review' });
+    expect(systems).toHaveLength(2);
+    for (const system of systems) {
+      expect(system).toContain(
+        'A result "fail" must list at least one finding of severity "blocker" or "major" that gives the reason.',
+      );
+      expect(system).toContain('When no single file or line fits, write it with filePath null and line null.');
+      // The rule reads after the line that tells the reviewer to answer "unknown".
+      expect(system.indexOf('result "fail" must list')).toBeGreaterThan(system.indexOf('result "unknown"'));
+    }
   });
 });
 
@@ -1077,11 +1117,11 @@ describe('CO18a4: explicit review kinds, brief-verify refused', () => {
     }
   });
 
-  it('a brief-check prompt is byte-for-byte unchanged', async () => {
+  it('a brief-check prompt ends with its kind line and the input-boundary rule', async () => {
     const { run, prompts } = counted();
     await run({ ...request, kind: 'brief-check', briefText: 'do the thing' });
     expect(prompts[0]).toBe(
-      [DIFF_BLOCK, BRIEF_INPUT_RULE, wrapUntrusted({ label: 'brief', text: 'do the thing', nonce: NONCE }), ...METADATA, 'Review kind: brief-check'].join('\n\n'),
+      [DIFF_BLOCK, BRIEF_INPUT_RULE, wrapUntrusted({ label: 'brief', text: 'do the thing', nonce: NONCE }), ...METADATA, 'Review kind: brief-check', INPUT_BOUNDARY_RULE].join('\n\n'),
     );
   });
 

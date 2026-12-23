@@ -242,6 +242,28 @@ describe('findings reported again as [unresolved]', () => {
     },
   );
 
+  it.each(['The finding p-1 is not [resolved] yet', '*[resolved] p-1', '    [resolved] p-1'])(
+    '%j does not start with the tag, so p-1 stays open',
+    (summary) => {
+      expect(partitionReReview({ ...base, findings: [f('nit', summary, 'src/a.ts')] }).unresolvedPriorIds).toEqual(['p-1']);
+    },
+  );
+
+  it.each(['   [resolved] p-1', '[resolved]  p-1'])('%j is still an exact verdict', (summary) => {
+    expect(partitionReReview({ ...base, findings: [f('nit', summary, 'src/a.ts')] }).unresolvedPriorIds).toEqual([]);
+  });
+
+  it('a tag that names nothing does not clear a prior finding with an empty id', () => {
+    const prior = [{ findingId: '', filePath: 'src/a.ts' }];
+    expect(partitionReReview({ ...base, prior, findings: [f('nit', '[resolved] ', 'src/a.ts')] }).unresolvedPriorIds).toEqual(['']);
+  });
+
+  it('a finding whose summary is no text resolves nothing and still blocks', () => {
+    const result = partitionReReview({ ...base, findings: [f('blocker', undefined as unknown as string, 'src/a.ts')] });
+    expect(result.unresolvedPriorIds).toEqual(['p-1']);
+    expect(result.blocking).toHaveLength(1);
+  });
+
   it('a verdict that could name two known ids clears neither, and reopens both', () => {
     const prior = ['p-1', 'p-1 b'].map((findingId) => ({ findingId, filePath: 'src/a.ts' }));
     const run = (findings: ReturnType<typeof f>[]) => partitionReReview({ ...base, prior, findings }).unresolvedPriorIds;

@@ -1,0 +1,752 @@
+/**
+ * `policy.conductor.detachedReviews`: a review started as a detached job and closed by a later pass from its
+ * recorded receipt. The real use case runs over in-memory stores; only the review port and the job port are
+ * fakes. A second harness with the switch off shows what the inline path does with the same outcome.
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { AttemptRecord } from '../../../../domain/execution-records.js';
+import { LaneRun } from '../../../../domain/entities/LaneRun.js';
+import { buildLaneRunStepKey, laneRunStopForceKey, laneRunStopKey } from '../../../../domain/lane-run-keys.js';
+import { REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS } from '../../../../domain/lane-run-decider.js';
+import { LANE_RUN_REVIEW_GENERATION_KEY_BUDGET } from '../../../../domain/lane-run-review-facts.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../../domain/lane-run-step-facts.js';
+import type { LaneRunStateValue } from '../../../../domain/value-objects/LaneRunState.vo.js';
+import { AttemptRepositoryAdapter } from '../../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
+import { sha256HexDigest } from '../../../../infrastructure/adapters/AttemptArtifactAdapter.adapter.js';
+import { ExecutionJournalAdapter } from '../../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
+import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import {
+  REVIEW_JOB_DEADLINE_MAX_SECONDS,
+  REVIEW_JOB_REQUEST_ID_PATTERN,
+  type ReviewJob,
+  type ReviewJobExit,
+  type ReviewJobReserveRequest,
+  type ReviewJobReserveResult,
+  type ReviewJobStartResult,
+  type ReviewJobStatusResult,
+} from '../../../ports/out/ReviewJobPort.out-port.js';
+import type {
+  FindReviewReceiptRequest,
+  FindReviewReceiptResult,
+  RecordOutOfScopeRequest,
+  ReviewRequest,
+  ReviewRequestFinding,
+  ReviewRequestResult,
+} from '../../../ports/out/ReviewRequestPort.out-port.js';
+import type { SessionStartGate } from '../../../ports/in/AdvanceLaneRunPort.in-port.js';
+import { AdvanceLaneRunUseCase, type AdvanceLaneRunDependencies } from '../../AdvanceLaneRunUseCase.use-case.js';
+
+const RUN_ID = 'run-01JB0000000000000000000000';
+const NOW = '2026-10-27T10:00:00.000Z';
+const LATER = '2026-10-27T10:01:00.000Z';
+const HOLDER = 'driver';
+const HEAD_A = 'a'.repeat(40);
+const HEAD_B = 'b'.repeat(40);
+const BASE = 'd'.repeat(40);
+const PROSE = '# brief\n';
+const MANIFEST = JSON.stringify({ acceptanceChecks: ['check-1'] });
+const TIMES = { startedAtSec: 1, deadlineSec: 1 + REVIEW_JOB_DEADLINE_MAX_SECONDS };
+
+const at = (seconds: number): string => new Date(Date.parse(NOW) + seconds * 1000).toISOString();
+
+type ReviewStep = 'brief-check' | 'code-review' | 'pre-merge';
+
+function keyOf(step: ReviewStep | 'accept' | 'gate', options: { round?: number; seatIndex?: number; head?: string; retry?: number } = {}): string {
+  const built = buildLaneRunStepKey({
+    runId: RUN_ID,
+    round: options.round ?? 0,
+    step,
+    seatIndex: options.seatIndex ?? 0,
+    attemptOrdinal: null,
+    head12: (options.head ?? HEAD_A).slice(0, 12),
+    retry: options.retry ?? null,
+  });
+  if (!built.ok) {
+    throw new Error('fixture must build a key');
+  }
+  return built.key;
+}
+
+function attemptAt(id: string, head: string): AttemptRecord {
+  const first = id === 'attempt-1';
+  return {
+    id,
+    workOrderId: 'wo-1',
+    kind: first ? 'initial' : 'fix',
+    fixNumber: first ? 0 : 1,
+    priorAttemptId: first ? null : 'attempt-1',
+    worktreePath: '/tmp/opencode/wo-1/wt-1',
+    baseCommit: BASE,
+    state: 'collected',
+    outcome: null,
+    briefDigest: sha256HexDigest(`${PROSE}\n${MANIFEST}`),
+    briefPackagePath: '.lane/brief-package',
+    sessionId: null,
+    completionReceipt: {
+      attemptId: id,
+      sessionId: 'session-1',
+      endedAtIso: NOW,
+      authoritative: true,
+      exitStatus: 0,
+      stoppedByRequest: false,
+    },
+    artifacts: { headCommit: head, commitsSinceBase: [head], collectedArtifactPaths: [], notes: 'present' },
+    runner: { kind: 'opencode', remotePort: 4166, host: 'lane-alias', hostName: 'lane-host', agent: null, model: null, variant: null },
+    seatPlan: {
+      version: 1,
+      'first-pass': [{ id: 'fp-1', model: 'model-1', tool: 'opencode' }],
+      fix: [{ id: 'fx-1', model: 'model-1', tool: 'opencode' }],
+      review: [
+        { id: 'rev-1', model: 'review-model-1', tool: 'opencode' },
+        { id: 'rev-2', model: 'review-model-2', tool: 'opencode' },
+      ],
+    },
+    seatSelection: { role: 'first-pass', seatIndex: 0, seatId: 'fp-1', model: 'model-1', tool: 'opencode', variant: null, agent: null },
+    stopReason: 'none',
+    createdAtIso: NOW,
+    updatedAtIso: NOW,
+  };
+}
+
+type Verdict = 'passed' | 'failed' | 'unknown';
+
+interface HarnessOptions {
+  readonly state?: LaneRunStateValue;
+  /** `policy.conductor.detachedReviews`; the job port is wired unless `jobs` is false. */
+  readonly detached?: boolean;
+  readonly jobs?: boolean;
+  /** Round 1: attempt 1 at head A had a failed code review with this many findings; the fix is at head B. */
+  readonly priorFindings?: number;
+  /** Minutes of an unreachable reviewer before the run parks; the default window when absent. */
+  readonly windowMinutes?: number;
+}
+
+async function harnessOf(options: HarnessOptions = {}) {
+  const round = options.priorFindings === undefined ? 0 : 1;
+  const attempts = round === 0 ? [attemptAt('attempt-1', HEAD_A)] : [attemptAt('attempt-1', HEAD_A), attemptAt('attempt-2', HEAD_B)];
+  const head = round === 0 ? HEAD_A : HEAD_B;
+  const runRepo = new LaneRunRepositoryAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+  const attemptRepo = new AttemptRepositoryAdapter();
+  let minted = 0;
+  const newUlid = (): string => `01JB00000000000000000000${String(minted++).padStart(2, '0')}`;
+  const created = LaneRun.create({
+    version: 1,
+    runId: RUN_ID,
+    workOrderId: 'wo-1',
+    tier: 2,
+    seatPlanRef: 'a'.repeat(64),
+    cursors: { 'first-pass': 0, fix: null, review: null },
+    round,
+    attemptIds: attempts.map((attempt) => attempt.id),
+    prNumber: null,
+    parked: null,
+    parkCount: 0,
+    lease: null,
+    revision: 1,
+    runPolicyRevision: 'policy-1',
+  });
+  if (!created.success) {
+    throw new Error('fixture must be a valid run');
+  }
+  await runRepo.create(created.value.toRecord());
+  await runRepo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: 0, leaseUntilIso: at(9 * 60), nowIso: NOW });
+  for (const attempt of attempts) {
+    await attemptRepo.saveAttempt(attempt);
+  }
+  const journal = async (entry: Parameters<typeof runJournal.append>[0]): Promise<void> => {
+    expect((await runJournal.append(entry)).outcome).toBe('appended');
+  };
+  const inline: ReviewRequest[] = [];
+  const started: ReviewJob[] = [];
+  const statusReads: string[] = [];
+  const reserved: ReviewJobReserveRequest[] = [];
+  const assessed: string[] = [];
+  const outOfScope: RecordOutOfScopeRequest[] = [];
+  const fakes = {
+    reserve: async (): Promise<ReviewJobReserveResult> => ({ outcome: 'reserved' }),
+    start: async (_job: ReviewJob): Promise<ReviewJobStartResult> => ({ outcome: 'started', ...TIMES }),
+    status: async (): Promise<ReviewJobStatusResult> => ({ state: 'running', ...TIMES }),
+    /** Each receipt read takes the next answer; the last one stays. */
+    receipts: [async () => ({ outcome: 'not-found' })] as ((request: FindReviewReceiptRequest) => Promise<FindReviewReceiptResult>)[],
+    review: async (_request: ReviewRequest): Promise<ReviewRequestResult> => ({ outcome: 'unknown', reason: 'delegate-failed' }),
+  };
+  const deps: AdvanceLaneRunDependencies = {
+    runRepo,
+    runJournal,
+    attemptRepo,
+    executionJournal: new ExecutionJournalAdapter(),
+    artifactPort: {
+      readTrackedPaths: async () => ['src/a.ts', 'src/other.ts'],
+      readChangedPaths: async () => ['src/a.ts'],
+      readBriefManifest: async () => MANIFEST,
+      readBriefFile: async () => PROSE,
+      verifyArtifactManifest: async () => ({ outcome: 'sealed' }) as never,
+    },
+    reconcileAttempt: {
+      reconcileAttempt: async () => ({
+        outcome: 'active',
+        attempt: attempts[attempts.length - 1]!,
+        status: {
+          runnerReachable: 'reachable',
+          workspacePreparation: 'prepared',
+          workerCommand: 'active',
+          completionReceipt: null,
+          artifactsCollected: false,
+        },
+      }),
+    },
+    admission: { admit: async () => ({ outcome: 'admitted' }) },
+    newUlid,
+    computeDigest: sha256HexDigest,
+    sameModelFamily: (left, right) => left === right,
+    reviewAssessment: {
+      openReviewAssessment: async ({ attemptId }) => {
+        assessed.push(attemptId);
+        return { outcome: 'open' };
+      },
+    },
+    workOrderRepo: {
+      findWorkOrderById: async () => ({
+        id: 'wo-1',
+        projectId: 'project-1',
+        taskId: 'task-1',
+        laneId: 'lane-1',
+        repository: 'example/repo',
+        baseCommit: BASE,
+        ownedPaths: [],
+        policyRevision: 'policy-1',
+        prerequisiteWorkOrderIds: [],
+        state: 'reviewing',
+        revision: 1,
+        createdAtIso: NOW,
+        updatedAtIso: NOW,
+      }),
+    },
+    reviewRequest: {
+      requestReview: async (request) => {
+        inline.push(request);
+        return fakes.review(request);
+      },
+      findReviewReceipt: async (request) => (fakes.receipts.length > 1 ? fakes.receipts.shift()! : fakes.receipts[0]!)(request),
+      findLatestReceiptOfKind: async (request) =>
+        options.priorFindings !== undefined && request.candidateHeadSha === HEAD_A && request.attemptId === 'attempt-1'
+          ? {
+              outcome: 'found',
+              receipt: {
+                receiptId: 'rcpt-prior',
+                requestId: 'review-prior',
+                kind: 'code-review',
+                reviewerModel: 'review-model-1',
+                candidateHeadSha: HEAD_A,
+                verdict: 'failed',
+                findings: Array.from({ length: options.priorFindings }, (_unused, index) => finding('src/a.ts', `rcpt-prior:f-${index}`)),
+              },
+            }
+          : { outcome: 'not-found' },
+      recordOutOfScope: async (request) => {
+        outOfScope.push(request);
+        return { outcome: 'recorded' };
+      },
+    },
+    ...(options.detached === undefined ? {} : { detachedReviews: options.detached }),
+    ...(options.windowMinutes === undefined ? {} : { reviewSeatUnavailableWindowMinutes: options.windowMinutes }),
+    ...(options.jobs === false
+      ? {}
+      : {
+          reviewJobs: {
+            reserve: async (request) => {
+              reserved.push(request);
+              return fakes.reserve();
+            },
+            start: async (job) => {
+              started.push(job);
+              return fakes.start(job);
+            },
+            status: async ({ requestId }) => {
+              statusReads.push(requestId);
+              return fakes.status();
+            },
+          },
+        }),
+  };
+  const state = options.state ?? (round === 0 ? 'brief-check' : 'code-review');
+  await journal(laneRunConductEntry(newUlid(), RUN_ID, state, NOW));
+  if (state === 'awaiting-premerge') {
+    await journal(laneRunIntentEntry(newUlid(), RUN_ID, keyOf('accept'), null, NOW));
+    await journal(laneRunResultEntry(newUlid(), RUN_ID, keyOf('accept'), 'completed', 'accepted', NOW));
+  }
+  return {
+    deps,
+    fakes,
+    head,
+    inline,
+    started,
+    statusReads,
+    reserved,
+    assessed,
+    outOfScope,
+    entries: () => runJournal.listForRun(RUN_ID),
+    record: async () => (await runRepo.get(RUN_ID))!,
+    saveRecord: async (patch: object) => {
+      const current = (await runRepo.get(RUN_ID))!;
+      expect((await runRepo.save({ ...current, ...patch, revision: current.revision + 1 } as never, { holderId: HOLDER, fence: 1, nowIso: NOW } as never)).outcome).toBe('saved');
+    },
+    intent: async (key: string, requestId: string, recordedAtIso = NOW) =>
+      journal(laneRunIntentEntry(newUlid(), RUN_ID, key, requestId, recordedAtIso)),
+    enter: async (state: LaneRunStateValue) => journal(laneRunConductEntry(newUlid(), RUN_ID, state, NOW)),
+    requestStop: async (mode: 'force' | 'graceful') => {
+      const built = mode === 'force' ? laneRunStopForceKey(RUN_ID, 'cli') : laneRunStopKey(RUN_ID, 'cli');
+      if (!built.ok) {
+        throw new Error('fixture must build a stop key');
+      }
+      await journal({ ...laneRunIntentEntry(newUlid(), RUN_ID, built.key, null, NOW), mode, expectedRevision: 1 });
+    },
+    advance: async (nowIso = LATER, startGate?: SessionStartGate) => {
+      const held = (await runRepo.get(RUN_ID))!.lease!;
+      const until = new Date(Date.parse(nowIso) + 5 * 60_000).toISOString();
+      if (Date.parse(held.leaseUntilIso) <= Date.parse(nowIso)) {
+        await runRepo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: held.fence, leaseUntilIso: until, nowIso });
+      }
+      const { fence } = (await runRepo.get(RUN_ID))!.lease!;
+      return new AdvanceLaneRunUseCase(deps).advanceLaneRun({ runId: RUN_ID, lease: { holderId: HOLDER, fence }, halted: false, nowIso, ...(startGate === undefined ? {} : { startGate }) });
+    },
+  };
+}
+
+type Harness = Awaited<ReturnType<typeof harnessOf>>;
+
+function finding(filePath: string, findingId = 'rcpt-1:f-1', summary = 'a defect'): ReviewRequestFinding {
+  return { findingId, severity: 'major', summary, filePath, line: 1 };
+}
+
+function receiptAnswer(step: ReviewStep, verdict: Verdict, findings: readonly ReviewRequestFinding[] = []) {
+  return async (request: { requestId: string; candidateHeadSha: string }) => ({
+    outcome: 'found' as const,
+    receipt: {
+      receiptId: 'rcpt-1',
+      requestId: request.requestId,
+      kind: step,
+      reviewerModel: 'review-model-1',
+      candidateHeadSha: request.candidateHeadSha,
+      verdict,
+      findings,
+    },
+  });
+}
+
+const NOT_FOUND = async (): Promise<FindReviewReceiptResult> => ({ outcome: 'not-found' });
+const UNAVAILABLE = async (): Promise<FindReviewReceiptResult> => ({ outcome: 'unavailable', reason: 'unreadable' });
+const finished = (exit: ReviewJobExit) => async (): Promise<ReviewJobStatusResult> => ({ state: 'finished', ...TIMES, exit });
+const PENDING = { outcome: 'waiting', reason: 'review-pending' };
+
+/** A detached review of the brief check has been started and its intent is pending. */
+async function startedHarness(options: HarnessOptions = {}): Promise<Harness> {
+  const harness = await harnessOf({ detached: true, ...options });
+  expect(await harness.advance(NOW)).toEqual(PENDING);
+  expect(harness.started).toHaveLength(1);
+  return harness;
+}
+
+async function expectNothingWritten(harness: Harness, act: () => Promise<unknown>): Promise<void> {
+  // The lease is the pass's own and may change hands; everything else of the run must not.
+  const stored = async () => [await harness.entries(), { ...(await harness.record()), lease: null }];
+  const before = await stored();
+  await act();
+  expect(await stored()).toEqual(before);
+}
+
+/** The final result of the review key, as journalled. */
+async function resultOf(harness: Harness, key: string) {
+  const results = (await harness.entries()).filter((entry) => entry.kind === 'result' && entry.key === key);
+  expect(results).toHaveLength(1);
+  const { outcome, reasonCode, detail } = results[0]!;
+  return { outcome, reasonCode, detail };
+}
+
+describe('detached reviews', () => {
+  it('runs the review inline when detached reviews are off', async () => {
+    for (const options of [{}, { detached: false }, { detached: true, jobs: false }]) {
+      const harness = await harnessOf(options);
+      harness.fakes.review = async (request) => {
+        const { receipt } = await receiptAnswer('brief-check', 'passed')(request);
+        return { outcome: 'receipt', receipt };
+      };
+      expect(await harness.advance()).toMatchObject({ outcome: 'acted', reasonCode: 'review-passed' });
+      expect(harness.inline).toHaveLength(1);
+      expect(harness.started).toEqual([]);
+    }
+    // A pending intent closes at once, and no job is asked about.
+    const crashed = await harnessOf({ detached: false });
+    await crashed.intent(keyOf('brief-check'), 'review-1');
+    expect(await crashed.advance()).toMatchObject({ outcome: 'acted', reasonCode: 'review-no-receipt' });
+    expect(crashed.statusReads).toEqual([]);
+  });
+
+  it('starts one detached job and waits review-pending when on', async () => {
+    const harness = await startedHarness();
+    const other = await harnessOf();
+    await other.advance(NOW);
+    expect(harness.inline).toEqual([]);
+    // The job gets the very request the inline path makes, under an id of its own.
+    const { requestId } = harness.started[0]!;
+    expect(requestId).toMatch(REVIEW_JOB_REQUEST_ID_PATTERN);
+    const request = { ...other.inline[0]!, requestId };
+    expect(harness.started[0]).toEqual({
+      requestId: request.requestId,
+      attemptId: 'attempt-1',
+      candidateHeadSha: HEAD_A,
+      kind: 'brief-check',
+      deadlineSeconds: 2100,
+      request,
+    });
+    const last = (await harness.entries()).at(-1);
+    expect(last).toMatchObject({ kind: 'intent', key: keyOf('brief-check'), mintedId: request.requestId });
+  });
+
+  it('writes nothing while the job is running and no receipt exists', async () => {
+    const harness = await startedHarness();
+    await expectNothingWritten(harness, async () => {
+      expect(await harness.advance(at(60))).toEqual(PENDING);
+      expect(await harness.advance(at(REVIEW_JOB_DEADLINE_MAX_SECONDS + 60))).toEqual(PENDING);
+    });
+    expect(harness.statusReads).toEqual([harness.started[0]!.requestId, harness.started[0]!.requestId]);
+  });
+
+  it('never starts a second job for one intent', async () => {
+    const harness = await startedHarness();
+    await harness.advance(at(60));
+    await harness.advance(at(120));
+    expect(harness.started).toHaveLength(1);
+    expect(harness.inline).toEqual([]);
+  });
+
+  describe('closes the key from the receipt as the inline path does, including the round-0 out-of-path disposition', () => {
+    const cases: readonly [string, ReviewStep, HarnessOptions, Verdict, readonly ReviewRequestFinding[], string, string | null][] = [
+      ['a pass', 'brief-check', {}, 'passed', [], 'review-passed', null],
+      ['a failure', 'brief-check', {}, 'failed', [finding('src/a.ts')], 'review-failed', null],
+      ['a failure without findings', 'brief-check', {}, 'failed', [], 'review-unknown', 'unparseable-verdict'],
+      ['an out-of-path brief check', 'brief-check', {}, 'failed', [finding('src/other.ts')], 'review-passed', 'out-of-scope-findings'],
+      ['an out-of-path code review', 'code-review', { state: 'code-review' }, 'failed', [finding('src/other.ts')], 'review-passed', 'out-of-scope-findings'],
+      ['an out-of-path pre-merge review', 'pre-merge', { state: 'awaiting-premerge' }, 'failed', [finding('src/other.ts')], 'review-passed', 'out-of-scope-findings'],
+      ['a scoped re-review', 'code-review', { priorFindings: 1 }, 'passed', [], 'review-unknown', 'prior-verdict-missing'],
+      ['a pass over the prior-finding cap', 'code-review', { priorFindings: 51 }, 'passed', [], 'review-passed', 'prior-findings-over-cap'],
+      ['a failure over the prior-finding cap', 'code-review', { priorFindings: 51 }, 'failed', [finding('src/other.ts')], 'review-failed', 'prior-findings-over-cap'],
+    ];
+    it.each(cases)('%s', async (_label, step, options, verdict, findings, reasonCode, detail) => {
+      const inline = await harnessOf(options);
+      inline.fakes.review = async (request) => ({ outcome: 'receipt', receipt: (await receiptAnswer(step, verdict, findings)(request)).receipt });
+      await inline.advance(NOW);
+      const key = (await inline.entries()).filter((entry) => entry.kind === 'intent').at(-1)!.key!;
+
+      const harness = await startedHarness(options);
+      await harness.saveRecord({
+        reviewTransportRetry: { step, head12: harness.head.slice(0, 12), count: 1, nextRetryAtIso: NOW, firstBusyAtIso: NOW },
+      });
+      harness.fakes.receipts = [receiptAnswer(step, verdict, findings)];
+      await harness.advance();
+
+      const closed = await resultOf(harness, key);
+      expect(closed).toEqual(await resultOf(inline, key));
+      expect(closed).toEqual({ outcome: 'completed', reasonCode, detail });
+      expect(harness.outOfScope).toEqual(inline.outOfScope);
+      expect((await harness.record()).reviewTransportRetry ?? null).toBeNull();
+      expect(harness.statusReads).toEqual([]);
+    });
+
+    it('leaves a reconciled out-of-path failure as it is when detached reviews are off', async () => {
+      const harness = await harnessOf({ detached: false });
+      await harness.intent(keyOf('brief-check'), 'review-1');
+      harness.fakes.receipts = [receiptAnswer('brief-check', 'failed', [finding('src/other.ts')])];
+      expect(await harness.advance()).toMatchObject({ reasonCode: 'review-failed' });
+      expect(harness.outOfScope).toEqual([]);
+    });
+  });
+
+  it('reads the receipt once more when the job ended after the first read', async () => {
+    const ends: readonly (() => Promise<ReviewJobStatusResult>)[] = [
+      finished({ kind: 'receipt', reason: null, detail: null }),
+      async () => ({ state: 'died', ...TIMES }),
+      async () => ({ state: 'timeout', ...TIMES }),
+    ];
+    for (const status of ends) {
+      const harness = await startedHarness();
+      harness.fakes.receipts = [NOT_FOUND, receiptAnswer('brief-check', 'passed')];
+      harness.fakes.status = status;
+      expect(await harness.advance()).toMatchObject({ result: 'reconciled', reasonCode: 'review-passed' });
+    }
+  });
+
+  it('never accepts a receipt for a different head', async () => {
+    const harness = await harnessOf({ detached: true, priorFindings: 1 });
+    await harness.advance(NOW);
+    const reads: FindReviewReceiptRequest[] = [];
+    // Evidence holds a pass of this request at head A only; the run is at head B.
+    harness.fakes.receipts = [
+      async (request) => {
+        reads.push(request);
+        return request.candidateHeadSha === HEAD_A
+          ? receiptAnswer('code-review', 'passed')(request)
+          : { outcome: 'unavailable', reason: 'receipt-mismatch' };
+      },
+    ];
+    harness.fakes.status = finished({ kind: 'receipt', reason: null, detail: null });
+    expect(await harness.advance()).toEqual(PENDING);
+    expect(reads).toEqual([{ attemptId: 'attempt-2', requestId: harness.started[0]!.requestId, candidateHeadSha: HEAD_B }]);
+    // An intent of the earlier head is never closed from anything.
+    const moved = await harnessOf({ detached: true, priorFindings: 1 });
+    await moved.intent(keyOf('code-review', { head: HEAD_A }), 'review-1');
+    moved.fakes.receipts = [receiptAnswer('code-review', 'passed')];
+    await expectNothingWritten(moved, async () => {
+      expect(await moved.advance()).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    });
+  });
+
+  it('a finished job without a receipt never passes the review', async () => {
+    const harness = await startedHarness();
+    harness.fakes.status = finished({ kind: 'receipt', reason: null, detail: null });
+    await harness.advance();
+    expect(await resultOf(harness, keyOf('brief-check'))).toEqual({ outcome: 'completed', reasonCode: 'review-no-receipt', detail: null });
+  });
+
+  describe('maps a finished job exit like the inline path: seat-busy, review-refused or review-no-receipt', () => {
+    const cases: readonly [string, ReviewJobExit, ReviewRequestResult, object][] = [
+      [
+        'seat-busy',
+        { kind: 'no-receipt', reason: 'review-unavailable', detail: 'transport' },
+        { outcome: 'no-receipt', reason: 'review-unavailable', detail: 'transport' },
+        { outcome: 'completed', reasonCode: 'seat-busy', detail: 'transport' },
+      ],
+      [
+        'review-refused',
+        { kind: 'refused', reason: 'seat-refused', detail: 'seat-off' },
+        { outcome: 'refused', reason: 'seat-refused', detail: 'seat-off' },
+        { outcome: 'refused', reasonCode: 'review-refused', detail: 'seat-off' },
+      ],
+      [
+        'review-no-receipt',
+        { kind: 'no-receipt', reason: 'review-unavailable', detail: 'timeout' },
+        { outcome: 'no-receipt', reason: 'review-unavailable', detail: 'timeout' },
+        { outcome: 'completed', reasonCode: 'review-no-receipt', detail: 'timeout' },
+      ],
+    ];
+    it.each(cases)('%s', async (_label, exit, inlineResult, expected) => {
+      const retry = { step: 'brief-check', head12: HEAD_A.slice(0, 12), count: 1, nextRetryAtIso: NOW, firstBusyAtIso: NOW };
+      const inline = await harnessOf();
+      inline.fakes.review = async () => inlineResult;
+      await inline.saveRecord({ reviewTransportRetry: retry });
+      const inlineAnswer = await inline.advance();
+
+      const harness = await startedHarness();
+      await harness.saveRecord({ reviewTransportRetry: retry });
+      harness.fakes.status = finished(exit);
+      expect(await harness.advance()).toEqual(inlineAnswer);
+      expect(await resultOf(harness, keyOf('brief-check'))).toEqual(expected);
+      expect(await resultOf(inline, keyOf('brief-check'))).toEqual(expected);
+      expect((await harness.record()).reviewTransportRetry).toEqual((await inline.record()).reviewTransportRetry);
+    });
+
+    it('parks a second base mismatch from its own state, and never from beside the gate', async () => {
+      const exit: ReviewJobExit = { kind: 'no-receipt', reason: 'review-unavailable', detail: 'review-base-mismatch' };
+      const retry = { step: 'brief-check', head12: HEAD_A.slice(0, 12), count: 1, nextRetryAtIso: NOW, firstBusyAtIso: NOW };
+      const cases = [
+        { startedIn: 'brief-check', endedIn: 'brief-check', outcome: 'parked' },
+        { startedIn: 'gating', endedIn: 'gating', outcome: 'waiting' },
+        // The gate ended first: the review keeps its origin.
+        { startedIn: 'gating', endedIn: 'brief-check', outcome: 'waiting' },
+      ] as const;
+      for (const { startedIn, endedIn, outcome } of cases) {
+        const harness = await harnessOf({ detached: true, state: startedIn });
+        await harness.intent(keyOf('brief-check'), 'review-1');
+        if (endedIn !== startedIn) {
+          await harness.enter(endedIn);
+        }
+        await harness.saveRecord({ reviewTransportRetry: retry });
+        harness.fakes.status = finished(exit);
+        expect(await harness.advance()).toMatchObject({ outcome });
+      }
+    });
+  });
+
+  it('falls through to no-receipt when the job was lost without a receipt', async () => {
+    const harness = await startedHarness();
+    harness.fakes.status = async () => ({ state: 'lost' });
+    expect(await harness.advance()).toEqual({
+      outcome: 'acted',
+      step: 'brief-check',
+      key: keyOf('brief-check'),
+      result: 'completed',
+      reasonCode: 'review-no-receipt',
+    });
+    // The next pass opens the retry key with a new request, as for an inline review.
+    expect(await harness.advance(at(120))).toEqual(PENDING);
+    expect(harness.started).toHaveLength(2);
+    expect(harness.started[1]!.requestId).not.toBe(harness.started[0]!.requestId);
+  });
+
+  describe('a job that ended without recording an outcome, as when the driver was stopped', () => {
+    // A job killed by a stop reads `died`, or `timeout` when it is read only after its deadline.
+    const states = ['died', 'timeout'] as const;
+
+    it.each(states)('closes a %s job as an unreachable reviewer and leaves the one retry unspent', async (state) => {
+      const harness = await startedHarness();
+      harness.fakes.status = async () => ({ state, ...TIMES });
+      expect(await harness.advance()).toEqual({ outcome: 'waiting', reason: 'review-seat-unavailable' });
+      expect(await resultOf(harness, keyOf('brief-check'))).toEqual({ outcome: 'completed', reasonCode: 'seat-busy', detail: 'transport' });
+      expect((await harness.record()).reviewTransportRetry).toMatchObject({ step: 'brief-check', count: 1, firstBusyAtIso: LATER });
+
+      // The review is asked for again, and its own missing receipt still gets the retry.
+      const none: ReviewJobExit = { kind: 'no-receipt', reason: 'review-unavailable', detail: null };
+      harness.fakes.status = finished(none);
+      expect(await harness.advance(at(300))).toEqual(PENDING);
+      expect(await harness.advance(at(360))).toMatchObject({ reasonCode: 'review-no-receipt' });
+      expect(await harness.advance(at(420))).toEqual(PENDING);
+      expect(new Set(harness.started.map((job) => job.requestId)).size).toBe(3);
+      expect((await harness.record()).parked).toBeNull();
+    });
+
+    it.each(states)('parks the run once %s jobs have filled the unavailable window', async (state) => {
+      const windowMinutes = 20;
+      const harness = await startedHarness({ windowMinutes });
+      harness.fakes.status = async () => ({ state, ...TIMES });
+      // The first ended job is read one minute after NOW, which opens the window.
+      let answer = await harness.advance(at(60));
+      let minute = 1;
+      while (answer.outcome !== 'parked' && minute < 200) {
+        minute += 1;
+        answer = await harness.advance(at(minute * 60));
+      }
+      expect(answer).toMatchObject({ outcome: 'parked', reason: 'review-seat-unavailable' });
+      // The window ended it, not the key budget: it is over, by at most one backoff, and keys are left.
+      expect(minute - 1).toBeGreaterThanOrEqual(windowMinutes);
+      expect(minute - 1).toBeLessThanOrEqual(windowMinutes + REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS / 60_000 + 1);
+      expect(harness.started.length).toBeLessThan(LANE_RUN_REVIEW_GENERATION_KEY_BUDGET);
+    });
+  });
+
+  it('waits review-pending on an unknown status or unreadable receipt until the intent is older than the deadline', async () => {
+    const unknown = async (): Promise<ReviewJobStatusResult> => ({ state: 'unknown' });
+    const cases = [
+      { receipts: [NOT_FOUND], status: unknown, closes: { outcome: 'completed', reasonCode: 'review-no-receipt', detail: null } },
+      { receipts: [UNAVAILABLE], status: unknown, closes: { outcome: 'ambiguous', reasonCode: 'review-unknown', detail: null } },
+      {
+        receipts: [NOT_FOUND, UNAVAILABLE],
+        status: finished({ kind: 'receipt', reason: null, detail: null }),
+        closes: { outcome: 'ambiguous', reasonCode: 'review-unknown', detail: null },
+      },
+    ];
+    for (const { receipts, status, closes } of cases) {
+      const harness = await startedHarness();
+      harness.fakes.status = status;
+      harness.fakes.receipts = [...receipts];
+      await expectNothingWritten(harness, async () => {
+        expect(await harness.advance(at(60))).toEqual(PENDING);
+      });
+      harness.fakes.receipts = [...receipts];
+      expect(await harness.advance(at(REVIEW_JOB_DEADLINE_MAX_SECONDS - 1))).toEqual(PENDING);
+      harness.fakes.receipts = [...receipts];
+      await harness.advance(at(REVIEW_JOB_DEADLINE_MAX_SECONDS));
+      expect(await resultOf(harness, keyOf('brief-check'))).toEqual(closes);
+    }
+  });
+
+  it('leaves the intent pending when start or status throws', async () => {
+    const refusals: readonly (() => Promise<ReviewJobStartResult>)[] = [
+      async () => ({ outcome: 'refused', reason: 'job-dir-unwritable' }),
+      async () => {
+        throw new Error('no executor');
+      },
+    ];
+    for (const start of refusals) {
+      const harness = await harnessOf({ detached: true });
+      harness.fakes.start = start;
+      expect(await harness.advance(NOW)).toEqual(PENDING);
+      const entries = await harness.entries();
+      expect(entries.at(-1)).toMatchObject({ kind: 'intent', key: keyOf('brief-check') });
+      expect(entries.filter((entry) => entry.kind === 'result')).toEqual([]);
+      harness.fakes.status = async () => {
+        throw new Error('no executor');
+      };
+      await expectNothingWritten(harness, async () => {
+        expect(await harness.advance()).toEqual(PENDING);
+      });
+    }
+  });
+
+  it('reconciles a pre-merge review intent through the detached branch', async () => {
+    const harness = await startedHarness({ state: 'awaiting-premerge' });
+    expect(harness.started[0]).toMatchObject({ kind: 'pre-merge' });
+    await expectNothingWritten(harness, async () => {
+      expect(await harness.advance()).toEqual(PENDING);
+    });
+    harness.fakes.receipts = [receiptAnswer('pre-merge', 'passed')];
+    expect(await harness.advance()).toMatchObject({ step: 'pre-merge', result: 'reconciled', reasonCode: 'review-passed' });
+  });
+
+  it('waits review-pending without journalling or spending a retry key when the bound is reached', async () => {
+    const answers: readonly (() => Promise<ReviewJobReserveResult>)[] = [
+      async () => ({ outcome: 'full' }),
+      async () => {
+        throw new Error('no executor');
+      },
+    ];
+    for (const reserve of answers) {
+      const harness = await harnessOf({ detached: true });
+      harness.fakes.reserve = reserve;
+      await expectNothingWritten(harness, async () => {
+        expect(await harness.advance(NOW)).toEqual(PENDING);
+        expect(await harness.advance(at(60))).toEqual(PENDING);
+      });
+      expect(harness.assessed).toEqual([]);
+      expect(harness.started).toEqual([]);
+      // It asks again under the same id, for the seat it was given, and starts under that id.
+      harness.fakes.reserve = async () => ({ outcome: 'reserved' });
+      expect(await harness.advance(at(120))).toEqual(PENDING);
+      const { requestId } = harness.started[0]!;
+      expect(harness.reserved).toEqual(Array.from({ length: 3 }, () => ({ seatKey: 'rev-1', requestId })));
+      expect((await harness.entries()).at(-1)).toMatchObject({ kind: 'intent', key: keyOf('brief-check'), mintedId: requestId });
+    }
+  });
+
+  it('takes no session start while it waits for a slot, and writes nothing when the start has to wait', async () => {
+    const harness = await harnessOf({ detached: true });
+    let asked = 0;
+    let open = false;
+    const gate: SessionStartGate = {
+      tryStart: () => {
+        asked += 1;
+        return open ? { ok: true } : { ok: false, retryAfterMs: 1000 };
+      },
+    };
+    await expectNothingWritten(harness, async () => {
+      harness.fakes.reserve = async () => ({ outcome: 'full' });
+      expect(await harness.advance(NOW, gate)).toEqual(PENDING);
+      expect(asked).toBe(0);
+      harness.fakes.reserve = async () => ({ outcome: 'reserved' });
+      expect(await harness.advance(NOW, gate)).toEqual({ outcome: 'waiting', reason: 'session-stagger' });
+    });
+    open = true;
+    expect(await harness.advance(NOW, gate)).toEqual(PENDING);
+    expect(harness.started).toHaveLength(1);
+    expect(asked).toBe(2);
+  });
+
+  it('asks for no slot when detached reviews are off', async () => {
+    const harness = await harnessOf();
+    await harness.advance();
+    expect(harness.inline).toHaveLength(1);
+    expect(harness.reserved).toEqual([]);
+  });
+
+  it('a force stop does not wait for a running review, a graceful one does', async () => {
+    const forced = await startedHarness();
+    await forced.requestStop('force');
+    expect(await forced.advance()).toMatchObject({ outcome: 'acted', reasonCode: 'review-no-receipt' });
+    const graceful = await startedHarness();
+    await graceful.requestStop('graceful');
+    expect(await graceful.advance()).toEqual(PENDING);
+  });
+});

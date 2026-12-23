@@ -32,6 +32,13 @@ import {
 } from '../../domain/execution-records.js';
 import type { ActionJournalEntryRecord, PlanRef, WorkOrderRecord } from '../../domain/execution-records.js';
 import {
+  DEFAULT_UNIT_SIZE_BUDGET,
+  resolveUnitSizeBudget,
+  unitSizeTierOfRisk,
+  unitSizeWarnings,
+} from '../../domain/unit-size-budget.js';
+import type { UnitSizeSetting } from '../../domain/unit-size-budget.js';
+import {
   MIN_SUPERSEDABLE_AGE_MINUTES,
   isSupersedableRunlessOrder,
   workOrderIdsNamedByRuns,
@@ -129,6 +136,8 @@ export interface RegisterWorkOrderDependencies {
   readonly attemptRepo?: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>;
   readonly executionJournal?: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'> &
     Partial<Pick<ExecutionJournalPort, 'listActiveReservations'>>;
+  /** `policy.unitSize`; a registration over its tier's budget still registers, with a warning. */
+  readonly unitSize?: UnitSizeSetting;
   /** The request digest function; defaults to the pure SHA-256 of the domain. */
   readonly computeDigest?: (text: string) => string;
   /** Milliseconds clock for the overlap-check budget; defaults to `Date.now`. */
@@ -254,8 +263,9 @@ const OWNED_PATHS_EXCEED_CAP: RegisterWorkOrderResult = {
 /**
  * The owned-file cap of one brief: a work order owns at most this many
  * normalized owned paths. More than that needs an explicit split waiver.
+ * `policy.unitSize` raises the cap when it allows more; a lower budget warns.
  */
-export const DEFAULT_MAX_OWNED_FILES_PER_BRIEF = 6;
+export const DEFAULT_MAX_OWNED_FILES_PER_BRIEF = DEFAULT_UNIT_SIZE_BUDGET.maxOwnedFiles;
 
 /**
  * The owned-path cap: a registration that owns more files than the cap is
@@ -267,11 +277,12 @@ export const DEFAULT_MAX_OWNED_FILES_PER_BRIEF = 6;
 function enforceOwnedPathCap(
   paths: readonly string[],
   waiver: string | undefined,
+  cap: number,
 ): RegisterWorkOrderResult | undefined {
   if (waiver !== undefined) {
     return undefined;
   }
-  return paths.length > DEFAULT_MAX_OWNED_FILES_PER_BRIEF ? OWNED_PATHS_EXCEED_CAP : undefined;
+  return paths.length > cap ? OWNED_PATHS_EXCEED_CAP : undefined;
 }
 
 /** An invalid request refusal names its first failing field, never the value or its cause. */
@@ -714,10 +725,6 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     if (!waiverRead.ok) {
       return invalidRequest('splitWaiver');
     }
-    const capRefusal = enforceOwnedPathCap(normalizedOwnedPaths, waiverRead.waiver);
-    if (capRefusal !== undefined) {
-      return capRefusal;
-    }
 
     // Plan A5: an absent label is high risk; any other value is refused, never guessed.
     const risk =
@@ -725,6 +732,16 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     if (risk === undefined) {
       return invalidRequest('risk');
     }
+
+    const sizeBudget = resolveUnitSizeBudget(unitSizeTierOfRisk(risk), deps.unitSize);
+    const cap = Math.max(DEFAULT_MAX_OWNED_FILES_PER_BRIEF, sizeBudget.maxOwnedFiles);
+    const capRefusal = enforceOwnedPathCap(normalizedOwnedPaths, waiverRead.waiver, cap);
+    if (capRefusal !== undefined) {
+      return capRefusal;
+    }
+    // A split waiver is the developer's reason for the size, so it also answers the warning.
+    const warnings = waiverRead.waiver === undefined ? unitSizeWarnings(sizeBudget, { ownedFiles: normalizedOwnedPaths.length }) : [];
+    const sizeNotice = warnings.length === 0 ? {} : { sizeWarnings: warnings };
 
     // CB1: the base branch is decided before any store access; an unparsable
     // value is rejected with its reason code and nothing is written.
@@ -1020,7 +1037,7 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
             blockerId: clearing.blockerId,
           });
           if (!journalled) {
-            return { outcome: 'registered', workOrder: record };
+            return { outcome: 'registered', workOrder: record, ...sizeNotice };
           }
           const deleted = await deps.heldWorkOrderRepo.deleteHeldWorkOrder(
             request.workOrderId,
@@ -1036,10 +1053,11 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       return {
         outcome: 'registered',
         workOrder: record,
+        ...sizeNotice,
         ...(supersededHeld !== undefined ? { supersededHeld } : {}),
       };
     }
-    return { outcome: 'registered', workOrder: record };
+    return { outcome: 'registered', workOrder: record, ...sizeNotice };
   }
 
   /**
@@ -1181,6 +1199,10 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     if (!(await this.heldBlockerReleased(record, snapshot.repository))) {
       return 'held';
     }
+    // The list was read once for the whole pass: a record withdrawn or replaced since then is not registered from memory.
+    if (!(await this.heldRecordUnchanged(heldRepo, record))) {
+      return 'held';
+    }
     const result = await this.registerWorkOrder(this.rebuildHeldRequest(record, nowIso));
     if (result.outcome === 'registered') {
       return (await this.heldRecordGone(heldRepo, record.workOrderId)) ? 'released' : 'held';
@@ -1247,6 +1269,15 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
   private async heldRecordGone(heldRepo: HeldWorkOrderRepositoryPort, workOrderId: string): Promise<boolean> {
     try {
       return (await heldRepo.findByWorkOrderId(workOrderId)).outcome === 'not-found';
+    } catch {
+      return false;
+    }
+  }
+
+  private async heldRecordUnchanged(heldRepo: HeldWorkOrderRepositoryPort, record: HeldWorkOrderRecord): Promise<boolean> {
+    try {
+      const current = await heldRepo.findByWorkOrderId(record.workOrderId);
+      return current.outcome === 'found' && current.record.requestDigest === record.requestDigest;
     } catch {
       return false;
     }
