@@ -184,6 +184,30 @@ export type EvaluateGatePredicatesResult =
    */
   | { readonly outcome: 'pending'; readonly jobs: readonly GateJobRecord[] };
 
+/**
+ * The sweep of one attempt's kept relay gate worktrees, after its gate was
+ * given up. The worktrees carry the attempt's name hash, never its id, so the
+ * sweep removes only this attempt's trees and only once no journalled job of
+ * the attempt may still be running in one.
+ */
+export interface ReapRelayGateWorktreesRequest {
+  readonly attemptId: string;
+  readonly relay: GateRelayTarget;
+  /** The latest deadline of the attempt's journalled gate jobs; null when it has none. */
+  readonly jobsEndByIso: string | null;
+}
+
+export type ReapRelayGateWorktreesResult =
+  | { readonly outcome: 'swept'; readonly removed: number; readonly locked: number; readonly failed: number }
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-request' | 'jobs-may-run' }
+  | { readonly outcome: 'unavailable'; readonly reason: string };
+
 export interface GatePredicatePort {
   evaluateGatePredicates(request: EvaluateGatePredicatesRequest): Promise<EvaluateGatePredicatesResult>;
+  /**
+   * Removes the relay gate worktrees one attempt left behind and counts the
+   * ones it could not remove. Optional until the caller that gives up a gate
+   * wires it; the adapter has implemented it from the start.
+   */
+  reapRelayGateWorktrees?(request: ReapRelayGateWorktreesRequest): Promise<ReapRelayGateWorktreesResult>;
 }

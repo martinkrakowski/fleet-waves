@@ -120,8 +120,9 @@ function request(extra: Record<string, unknown> = {}): EvaluateGatePredicatesReq
 }
 
 function worktreePath(jobKey = 'job-1'): string {
+  const attempt = createHash('sha256').update('attempt-1').digest('hex').slice(0, 24);
   const suffix = createHash('sha256').update('attempt-1\0' + HEAD + '\0' + jobKey).digest('hex').slice(0, 24);
-  return join(worktreeRoot, 'pf-gate-' + suffix);
+  return join(worktreeRoot, 'pf-gate-' + attempt + '-' + suffix);
 }
 
 const lockPath = (): string => worktreePath() + '.lock';

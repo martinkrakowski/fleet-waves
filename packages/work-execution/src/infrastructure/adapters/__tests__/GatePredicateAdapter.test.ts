@@ -226,7 +226,15 @@ function relayHappyScript(options: RelayScriptOptions = {}): {
         if (options.probeError === true) {
           return { exitCode: null, error: "probe failed", errorCode: "spawn-error" };
         }
-        return { exitCode: options.probeExitCode ?? (state.exists ? 0 : 1) };
+        if (options.probeExitCode !== undefined) {
+          return { exitCode: options.probeExitCode };
+        }
+        // An old-name path never exists in this fake, so a worktree it added
+        // is never taken for one kept under the old name.
+        if (/\/pf-gate-[0-9a-f]{24}$/.test(argv[2] ?? "")) {
+          return { exitCode: 1 };
+        }
+        return { exitCode: state.exists ? 0 : 1 };
       }
     }
     if (argv.includes("cat-file")) {
@@ -318,6 +326,10 @@ function relayRequest(
 }
 
 function expectedDetachedPath(request: EvaluateGatePredicatesRequest): string {
+  const attempt = createHash("sha256")
+    .update(request.attemptId)
+    .digest("hex")
+    .slice(0, 24);
   const suffix = createHash("sha256")
     .update(
       request.attemptId +
@@ -328,7 +340,7 @@ function expectedDetachedPath(request: EvaluateGatePredicatesRequest): string {
     )
     .digest("hex")
     .slice(0, 24);
-  return `${RELAY_WORKTREE_ROOT}/pf-gate-${suffix}`;
+  return `${RELAY_WORKTREE_ROOT}/pf-gate-${attempt}-${suffix}`;
 }
 
 interface RelayHarnessOptions {
@@ -2231,7 +2243,7 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     );
     const detachedWorktreePath = state.detachedPath;
     expect(detachedWorktreePath).toMatch(
-      /^\/srv\/gates\/pf-gate-[0-9a-f]{24}$/,
+      /^\/srv\/gates\/pf-gate-[0-9a-f]{24}-[0-9a-f]{24}$/,
     );
     if (detachedWorktreePath === undefined) {
       throw new Error("expected a detached relay worktree path");
@@ -2384,13 +2396,20 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     expect(
       executor.argvRecords.filter((argv) => argv.includes("symbolic-ref")),
     ).toHaveLength(1);
+    const oldName = `${RELAY_WORKTREE_ROOT}/pf-gate-${createHash("sha256")
+      .update("attempt-1\0" + HEAD + "\0relay-job")
+      .digest("hex")
+      .slice(0, 24)}`;
     const existenceProbes = executor.argvRecords.filter(
       (argv) => argv[0] === "test" && argv.includes("-e"),
     );
-    expect(existenceProbes).toHaveLength(2);
-    expect(new Set(existenceProbes.map((argv) => argv[2]))).toEqual(
-      new Set([state.detachedPath]),
-    );
+    expect(existenceProbes).toHaveLength(4);
+    expect(existenceProbes.map((argv) => argv[2])).toEqual([
+      oldName,
+      state.detachedPath,
+      oldName,
+      state.detachedPath,
+    ]);
   });
 
   it("relay gate refuses malformed, getter-backed, or Proxy relay inputs before any command runs", async () => {
