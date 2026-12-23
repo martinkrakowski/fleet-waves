@@ -1438,6 +1438,57 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(requests).toHaveLength(3);
   });
 
+  it('after the infrastructure retries are spent, each resume runs the slow gate once more, and its pass is accepted', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['unknown', 'unknown', 'unknown', 'unknown', 'passed'], { stored: 'unknown' });
+    for (let run = 0; run < 3; run += 1) {
+      expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate-infra' });
+    }
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous', qualifier: 'accept' });
+    await resumeAccepting(harness, LATER);
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate-infra' });
+    // One run per resume: without a new resume the run parks again.
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous', qualifier: 'accept' });
+    expect(requests).toHaveLength(4);
+    await resumeAccepting(harness, LATER);
+    expect(await advance(harness)).toMatchObject({ step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(5);
+  });
+
+  it('resumes after the infrastructure retries run the slow gate up to the last accept key, then only park', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, new Array<SlowAnswer>(12).fill('unknown'), { stored: 'unknown' });
+    for (let run = 0; run < 3; run += 1) {
+      await advance(harness);
+    }
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
+    // Runs 3 to 9: one per resume, the last under `/retry9`.
+    for (let run = 3; run <= 9; run += 1) {
+      await resumeAccepting(harness, LATER);
+      expect(await advance(harness)).toMatchObject({ step: 'accept', detail: 'slow-gate-infra' });
+      expect(requests.at(-1)).toMatchObject({ gateRun: run });
+      expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
+    }
+    await resumeAccepting(harness, LATER);
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous', qualifier: 'accept' });
+    expect(requests).toHaveLength(10);
+  });
+
+  it('a real failure first seen after a resume still gets its one retry, and a second one goes to the fix round', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['unknown', 'unknown', 'unknown', 'failed', 'failed', 'passed'], { files: ['packages/other/src/x.test.ts'], stored: 'none' });
+    for (let run = 0; run < 3; run += 1) {
+      expect(await advance(harness)).toMatchObject({ detail: 'slow-gate-infra' });
+    }
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous' });
+    await storeSlowPredicate(harness, 3, 'fail', ['packages/other/src/x.test.ts']);
+    await resumeAccepting(harness, LATER);
+    expect(await advance(harness)).toMatchObject({ step: 'accept', detail: 'slow-gate' });
+    expect(await advance(harness)).toMatchObject({ step: 'accept', detail: 'slow-gate' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(5);
+  });
+
   it('a definite failure beside a killed command wins over the unknown verdict: owned files go to the fix round, the ownership check is not skipped', async () => {
     // The gate answers `unknown` when a killed command comes before the failed one in declared order, while the
     // run's journal holds the definite failure.
