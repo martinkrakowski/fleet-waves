@@ -19,6 +19,8 @@ const RECORD: Readonly<Record<string, unknown>> = {
 };
 
 const MALFORMED: readonly Readonly<Record<string, unknown>>[] = [
+  { projectId: 7 },
+  { projectId: null },
   { taskId: 7 },
   { laneId: null },
   { planRef: null },
