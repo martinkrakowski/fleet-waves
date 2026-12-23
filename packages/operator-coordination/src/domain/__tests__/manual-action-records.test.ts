@@ -126,6 +126,12 @@ describe('manual action record', () => {
       record({ recordedAtIso: 1_770_000_000 }),
       record({ kind: 'merge' }),
       record({ ruleStatus: 'open' }),
+      // A trailing line terminator is not part of any of these forms.
+      ...['\n', '\r', '\u2028', '\u2029'].flatMap((end) => [
+        record({ id: `action-1${end}` }),
+        record({ reasonCode: `gate-red${end}` }),
+        record({ recordedAtIso: `2026-03-10T12:00:00Z${end}` }),
+      ]),
     ];
     expect(parse(record({ id: 'a'.repeat(128), reasonCode: 'a'.repeat(64) })).ok).toBe(true);
     for (const [index, input] of bad.entries()) {
