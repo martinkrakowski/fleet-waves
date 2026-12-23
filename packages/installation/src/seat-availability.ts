@@ -4,6 +4,7 @@ import type { SeatState } from './types.js';
 
 export const SEAT_PRIORITY_BOUNDS = Object.freeze({ min: 0, max: 1000 });
 export const SEAT_WEIGHT_BOUNDS = Object.freeze({ min: 1, max: 100 });
+export const SEAT_DAILY_REQUEST_BUDGET_BOUNDS = Object.freeze({ min: 1, max: 1_000_000 });
 
 const REASON = /^[A-Za-z0-9 ._:/-]{1,120}$/;
 

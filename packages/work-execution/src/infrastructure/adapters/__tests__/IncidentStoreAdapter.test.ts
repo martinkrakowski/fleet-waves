@@ -29,16 +29,37 @@ function makeRecord(overrides: Partial<IncidentStoreRecord> = {}): IncidentStore
   };
 }
 
-async function waitForFile(path: string): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    try {
-      await fs.stat(path);
-      return;
-    } catch {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-  }
-  throw new Error('timed out waiting for the file lock');
+/** A lock wait no loaded host reaches: a test that queues for the lock must not depend on how fast the disk syncs. */
+const PATIENT_LOCK_TIMEOUT_MS = 60_000;
+const PATIENT_TEST_TIMEOUT_MS = 90_000;
+
+function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  let resolve: () => void = () => undefined;
+  const promise = new Promise<void>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+/** Resolves once the lock is held, so the caller never races the acquisition. */
+async function holdLock(lockPath: string): Promise<{ readonly release: () => Promise<void> }> {
+  const acquired = deferred();
+  const released = deferred();
+  const held = withFileLock(
+    lockPath,
+    async () => {
+      acquired.resolve();
+      await released.promise;
+    },
+    { timeoutMs: 2_000 },
+  );
+  await Promise.race([acquired.promise, held]);
+  return {
+    release: async () => {
+      released.resolve();
+      await held;
+    },
+  };
 }
 
 describe('IncidentStoreAdapter', () => {
@@ -77,13 +98,13 @@ describe('IncidentStoreAdapter', () => {
 
   it('concurrent append preserves every record under doctor.lock without interleaving, across rotations', async () => {
     const probe = JSON.stringify(makeRecord({ summary: 'concurrent-00', detail: 'detail-00' })).length + 1;
-    const adapter = new IncidentStoreAdapter({ stateDir, lockTimeoutMs: 5_000, maxFileBytes: probe * 3 + 8 });
+    const adapter = new IncidentStoreAdapter({ stateDir, lockTimeoutMs: PATIENT_LOCK_TIMEOUT_MS, maxFileBytes: probe * 3 + 8 });
     const records = Array.from({ length: 20 }, (_, index) =>
       makeRecord({ summary: `concurrent-${String(index).padStart(2, '0')}`, detail: `detail-${String(index).padStart(2, '0')}` }),
     );
 
     const results = await Promise.all(records.map((record) => adapter.appendIncident(record)));
-    expect(results.every((result) => result.outcome === 'appended')).toBe(true);
+    expect(results).toEqual(records.map(() => ({ outcome: 'appended' })));
 
     const names = await fs.readdir(sentinelDir);
     const sealed = names.filter((name) => /^incidents\.jsonl\.\d+$/.test(name));
@@ -105,26 +126,31 @@ describe('IncidentStoreAdapter', () => {
         expect(() => JSON.parse(line) as unknown).not.toThrow();
       }
     }
-  });
+  }, PATIENT_TEST_TIMEOUT_MS);
 
   it('an append succeeds while a list is still reading a slow sealed segment', async () => {
     const probe = JSON.stringify(makeRecord({ summary: 'row-0' })).length + 1;
-    const adapter = new IncidentStoreAdapter({ stateDir, maxFileBytes: probe + 8, lockTimeoutMs: 60 });
+    const adapter = new IncidentStoreAdapter({ stateDir, maxFileBytes: probe + 8, lockTimeoutMs: 1_000 });
     for (let index = 0; index < 4; index += 1) {
       await expect(adapter.appendIncident(makeRecord({ summary: `row-${index}` }))).resolves.toEqual({ outcome: 'appended' });
     }
     const original = fs.open.bind(fs);
     let slowReads = 0;
+    const reading = deferred();
+    const finishReading = deferred();
     const spy = vi.spyOn(fs, 'open').mockImplementation((async (...args: Parameters<typeof fs.open>) => {
       if (/incidents\.jsonl\.\d+$/.test(String(args[0]))) {
         slowReads += 1;
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        reading.resolve();
+        await finishReading.promise;
       }
       return await (original as (...a: unknown[]) => Promise<unknown>)(...args);
     }) as unknown as typeof fs.open);
     const listing = adapter.listIncidents({});
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    // the segment read stays open until the append has answered: a list that kept the lock would refuse it with lock-timeout
+    await Promise.race([reading.promise, listing]);
     const appended = await adapter.appendIncident(makeRecord({ summary: 'row-4' }));
+    finishReading.resolve();
     const listed = await listing;
     spy.mockRestore();
     expect(appended).toEqual({ outcome: 'appended' });
@@ -136,26 +162,16 @@ describe('IncidentStoreAdapter', () => {
     const adapter = new IncidentStoreAdapter({ stateDir, lockTimeoutMs: 20 });
     await adapter.appendIncident(makeRecord({ summary: 'one' }));
     const lockPath = join(sentinelDir, 'doctor.lock');
-    let release: (() => void) | undefined;
-    const held = withFileLock(
-      lockPath,
-      async () =>
-        await new Promise<void>((resolve) => {
-          release = resolve;
-        }),
-      { timeoutMs: 2_000 },
-    );
-    await waitForFile(lockPath);
+    const held = await holdLock(lockPath);
     await expect(adapter.listIncidents({})).resolves.toEqual({ outcome: 'unreadable', reasonCode: 'store-unreadable' });
-    release?.();
-    await held;
+    await held.release();
     const after = await adapter.listIncidents({});
     expect(after.outcome === 'listed' && after.incidents.length).toBe(1);
   });
 
   it('a rotation between the directory read and the active read cannot produce an incomplete list', async () => {
     const probe = JSON.stringify(makeRecord({ summary: 'row-0' })).length + 1;
-    const adapter = new IncidentStoreAdapter({ stateDir, maxFileBytes: probe * 2 + 8, lockTimeoutMs: 2_000 });
+    const adapter = new IncidentStoreAdapter({ stateDir, maxFileBytes: probe * 2 + 8, lockTimeoutMs: PATIENT_LOCK_TIMEOUT_MS });
     await adapter.appendIncident(makeRecord({ summary: 'row-0' }));
     await adapter.appendIncident(makeRecord({ summary: 'row-1' }));
     const original = fs.readdir.bind(fs);
@@ -554,24 +570,14 @@ describe('IncidentStoreAdapter', () => {
   it('returns lock-timeout when doctor.lock is held past lockTimeoutMs', async () => {
     const adapter = new IncidentStoreAdapter({ stateDir, lockTimeoutMs: 20 });
     const lockPath = join(sentinelDir, 'doctor.lock');
-    let release: (() => void) | undefined;
-    const held = withFileLock(
-      lockPath,
-      async () =>
-        await new Promise<void>((resolve) => {
-          release = resolve;
-        }),
-      { timeoutMs: 2_000 },
-    );
-    await waitForFile(lockPath);
+    const held = await holdLock(lockPath);
 
     await expect(adapter.appendIncident(makeRecord())).resolves.toEqual({
       outcome: 'refused',
       reasonCode: 'lock-timeout',
     });
 
-    release?.();
-    await held;
+    await held.release();
   });
 
   it('refuses symlinks and unreadable segment or index files', async () => {
