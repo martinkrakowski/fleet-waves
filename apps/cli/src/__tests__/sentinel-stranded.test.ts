@@ -108,8 +108,26 @@ describe('readStrandedWorkOrders', () => {
     expect(rows?.some((row) => row.workOrderId === 'wo-62')).toBe(false);
   });
 
+  it('is unavailable when a prerequisite carries a getter-backed plan reference', async () => {
+    // The plan reference cannot be read, so the successor it would name cannot be told apart: the wait is
+    // unknown, never a dead prerequisite.
+    const blocked = Object.defineProperty(order('wo-blocked', { state: 'stopped', taskId: 'task-shared' }), 'planRef', {
+      enumerable: true,
+      get: () => ({ projectId: 'proj-1', planId: 'plan-1', laneId: 'lane-1' }),
+    });
+    const successor = order('wo-successor', {
+      state: 'implementing',
+      taskId: 'task-shared',
+      planRef: { projectId: 'proj-1', planId: 'plan-1', laneId: 'lane-1' },
+    });
+    const waiting = order('wo-waiting', { prerequisiteWorkOrderIds: ['wo-blocked'] });
+    expect(await readStrandedWorkOrders(deps([blocked, successor, waiting]))).toBeNull();
+  });
+
   it('is unavailable when a store cannot be read or an order record is malformed', async () => {
     const readable = order('wo-ok');
+    const getterSuperseded = order('wo-x');
+    Object.defineProperty(getterSuperseded, 'supersedesWorkOrderId', { enumerable: true, get: () => 'wo-old' });
     const cases: readonly [string, StrandedWorkOrdersDeps][] = [
       ['no run listing', deps([readable], { loadRuns: async () => null })],
       ['orders not a list', deps([readable], { listOrders: async () => 'not a list' })],
@@ -123,6 +141,7 @@ describe('readStrandedWorkOrders', () => {
       ['a stopped prerequisite with a missing lane', deps([order('wo-x', { prerequisiteWorkOrderIds: ['wo-stop'] }), order('wo-stop', { state: 'stopped', laneId: undefined })])],
       ['a stopped prerequisite with a non-string task', deps([order('wo-x', { prerequisiteWorkOrderIds: ['wo-stop'] }), order('wo-stop', { state: 'stopped', taskId: 3 })])],
       ['a successor with a non-string superseded id', deps([order('wo-x', { supersedesWorkOrderId: 5 })])],
+      ['a successor with a getter-backed superseded id', deps([getterSuperseded])],
       ['an order with a non-string project', deps([order('wo-x', { projectId: null })])],
       ['an order with an unreadable creation time', deps([order('wo-x', { createdAtIso: 'today' })])],
       ['an order with a malformed plan reference', deps([order('wo-x', { planRef: { projectId: 'proj-1', planId: 'plan-1', laneId: 7 } })])],

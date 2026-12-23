@@ -563,16 +563,29 @@ export interface StrandedWorkOrdersDeps {
   readonly heldOrderRepo: Pick<HeldWorkOrderRepositoryAdapter, 'listHeldWorkOrders'>;
 }
 
+/**
+ * An optional own field of a record: `undefined` when the property is absent, `null` when it is present but
+ * not readable own data. An accessor is never run and never read as a value, so a field behind one is
+ * unknown, not absent: reading it as absent would hide the successor a plan reference or a superseded id
+ * names, and report a dead wait instead of an unreadable record.
+ */
+function optionalOwnData(record: unknown, key: string): unknown {
+  if (typeof record !== 'object' || record === null || types.isProxy(record)) return null;
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  if (descriptor === undefined) return undefined;
+  return 'value' in descriptor ? descriptor.value : null;
+}
+
 /** An optional own string field: absent is `undefined`, a present non-string is `null` (unreadable). */
 function optionalOwnString(record: unknown, key: string): string | undefined | null {
-  const value = ownData(record, key);
+  const value = optionalOwnData(record, key);
   if (value === undefined) return undefined;
   return typeof value === 'string' ? value : null;
 }
 
 /** A plain copy of an optional own plan reference, `undefined` when absent, `null` when malformed. */
 function readablePlanRef(record: unknown): WorkOrderRecord['planRef'] | null {
-  const planRef = ownData(record, 'planRef');
+  const planRef = optionalOwnData(record, 'planRef');
   if (planRef === undefined) return undefined;
   if (typeof planRef !== 'object' || planRef === null || types.isProxy(planRef)) return null;
   const projectId = ownData(planRef, 'projectId');
@@ -586,7 +599,8 @@ function readablePlanRef(record: unknown): WorkOrderRecord['planRef'] | null {
  * A plain copy of one work order record, made from own data properties only, or null when a field the
  * dead-wait reading compares or parses is not readable own data of the right type: id, state, project,
  * task, lane, prerequisite list, creation or update time, plan reference or superseded order. The copy
- * carries only checked values set explicitly, so no getter of the original runs later.
+ * carries only checked values set explicitly, so no getter of the original runs later, and an optional
+ * field behind an accessor is unreadable, never absent.
  */
 function readableOrder(record: unknown): WorkOrderRecord | null {
   const id = ownData(record, 'id');
