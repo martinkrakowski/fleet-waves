@@ -1784,17 +1784,11 @@ export class GatePredicateAdapter implements GatePredicatePort {
       ) {
         return { outcome: 'refused', reason: 'jobs-may-run' };
       }
-      if (!relayTargetIsTrusted(relay, this.trustedRelayRoots)) {
-        return { outcome: 'unavailable', reason: 'relay target is not trusted' };
+      const ready = await this.resolveTrustedRelayExecutor(relay);
+      if (!ready.ok) {
+        return { outcome: 'unavailable', reason: ready.reason };
       }
-      const resolved = this.executorForRecordedHost(relay.runner);
-      if (!resolved.ok) {
-        return { outcome: 'unavailable', reason: boundedDetail(resolved.reason) };
-      }
-      const executor = resolved.executor;
-      if (!(await this.relayPathsHaveNoLinks(executor, relay))) {
-        return { outcome: 'unavailable', reason: 'relay target is not trusted' };
-      }
+      const executor = ready.resolved.executor;
       const listed = await executor.run(
         hardenedGitArgv(relay.barePath, ['worktree', 'list', '--porcelain']),
         { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: RELAY_WORKTREE_LIST_MAX_BYTES },
@@ -1814,18 +1808,19 @@ export class GatePredicateAdapter implements GatePredicatePort {
       // swept, compared as a whole against the exact pattern.
       const attemptPrefix =
         relay.worktreeRoot + '/pf-gate-' + relayAttemptPathHash(attemptId) + '-';
-      const candidates = worktrees
-        .filter(
-          (entry) =>
-            entry.detached &&
-            entry.path.startsWith(attemptPrefix) &&
-            /^[0-9a-f]{24}$/.test(entry.path.slice(attemptPrefix.length)),
-        )
-        .slice(0, RELAY_SWEEP_MAX_CANDIDATES);
+      const candidates = worktrees.filter(
+        (entry) =>
+          entry.detached &&
+          entry.path.startsWith(attemptPrefix) &&
+          /^[0-9a-f]{24}$/.test(entry.path.slice(attemptPrefix.length)),
+      );
       let removed = 0;
       let locked = 0;
       let failed = 0;
       for (const candidate of candidates) {
+        if (removed + failed >= RELAY_SWEEP_MAX_CANDIDATES) {
+          break;
+        }
         const lock = await acquireRelayGateLock(executor, {
           relayHost: relay.runner.host ?? relay.runner.hostName ?? '',
           worktreePath: candidate.path,
@@ -1944,6 +1939,33 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return !gitFailed(root) && root.exitCode === 0;
   }
 
+  /**
+   * Resolves a trusted relay target to the executor of its host, checking the
+   * target and its path links first. Both the gate evaluation and the sweep
+   * refuse on the same reasons before any host command.
+   */
+  private async resolveTrustedRelayExecutor(
+    relay: GateRelayTarget,
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly resolved: Extract<ExecutorForRecordedHostResult, { readonly ok: true }>;
+      }
+    | { readonly ok: false; readonly reason: string }
+  > {
+    if (!relayTargetIsTrusted(relay, this.trustedRelayRoots)) {
+      return { ok: false, reason: "relay target is not trusted" };
+    }
+    const resolved = this.executorForRecordedHost(relay.runner);
+    if (!resolved.ok) {
+      return { ok: false, reason: boundedDetail(resolved.reason) };
+    }
+    if (!(await this.relayPathsHaveNoLinks(resolved.executor, relay))) {
+      return { ok: false, reason: "relay target is not trusted" };
+    }
+    return { ok: true, resolved };
+  }
+
   /** Whether an exact path belongs to the relay's private detached-worktree namespace: either name form. */
   private isOwnedRelayWorktreePath(
     relay: GateRelayTarget,
@@ -2013,17 +2035,12 @@ export class GatePredicateAdapter implements GatePredicatePort {
     ) {
       return this.invalidRelayCommitResults(request);
     }
-    if (!relayTargetIsTrusted(relay, this.trustedRelayRoots)) {
-      return { outcome: "unavailable", reason: "relay target is not trusted" };
+    const ready = await this.resolveTrustedRelayExecutor(relay);
+    if (!ready.ok) {
+      return { outcome: "unavailable", reason: ready.reason };
     }
-    const resolved = this.executorForRecordedHost(relay.runner);
-    if (!resolved.ok) {
-      return { outcome: "unavailable", reason: boundedDetail(resolved.reason) };
-    }
+    const resolved = ready.resolved;
     const executor = resolved.executor;
-    if (!(await this.relayPathsHaveNoLinks(executor, relay))) {
-      return { outcome: "unavailable", reason: "relay target is not trusted" };
-    }
 
     const keySuffix = createHash("sha256")
       .update(

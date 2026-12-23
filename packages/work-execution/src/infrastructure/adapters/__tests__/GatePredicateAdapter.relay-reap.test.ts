@@ -638,4 +638,28 @@ describe('relay gate worktree sweep', () => {
     expect(second).toEqual({ outcome: 'swept', removed: 6, locked: 0, failed: 0 });
     expect(readdirSync(worktreeRoot)).toEqual([]);
   });
+
+  it('sweeps later worktrees past 64 locked ones in the same call', async () => {
+    const lockedPaths: string[] = [];
+    for (let index = 0; index < 64; index += 1) {
+      const path = join(worktreeRoot, gateName(ATTEMPT, hexTag(index)));
+      mkdirSync(path);
+      symlinkSync(ownerText(), path + '.lock');
+      lockedPaths.push(path);
+    }
+    const later = join(worktreeRoot, gateName(ATTEMPT, hexTag(64)));
+    mkdirSync(later);
+    hooks.listOutput = [...lockedPaths, later]
+      .map((path) => `worktree ${path}\nHEAD ${HEAD}\ndetached\n`)
+      .join('\n');
+
+    expect(await makeAdapter().reapRelayGateWorktrees(reapRequest())).toEqual({
+      outcome: 'swept',
+      removed: 1,
+      locked: 64,
+      failed: 0,
+    });
+    expect(existsSync(later)).toBe(false);
+    expect(locks()).toHaveLength(64);
+  });
 });
