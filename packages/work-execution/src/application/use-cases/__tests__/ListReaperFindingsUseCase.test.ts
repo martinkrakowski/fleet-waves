@@ -357,6 +357,29 @@ describe('ListReaperFindingsUseCase', () => {
     expect(proxyTrapsRan).toBe(0);
   });
 
+  it('refuses a finding of an unknown schema version', async () => {
+    const unknownVersion = await makeUseCase(() => [
+      stored({ findingId: FID_1, finding: finding({ schemaVersion: 2 }) }),
+    ]).listReaperFindings({});
+    expect(unknownVersion).toEqual({ ...EMPTY_UNREADABLE, reason: 'unknown-version' });
+
+    const beyondLimit = await makeUseCase(() => [
+      stored({ findingId: FID_1, finding: finding({ subject: 'attempt-1' }) }),
+      stored({ findingId: FID_2, finding: finding({ schemaVersion: 2 }) }),
+    ]).listReaperFindings({ limit: 1 });
+    expect(beyondLimit).toEqual({ ...EMPTY_UNREADABLE, reason: 'unknown-version' });
+
+    const missingVersion = await makeUseCase(() => [
+      stored({ findingId: FID_1, finding: finding({ schemaVersion: undefined }) }),
+    ]).listReaperFindings({});
+    expect(missingVersion).toEqual({ ...EMPTY_UNREADABLE, reason: 'malformed' });
+
+    const unreadableVersion = await makeUseCase(() => [
+      stored({ findingId: FID_1, finding: finding({ schemaVersion: 'one' }) }),
+    ]).listReaperFindings({});
+    expect(unreadableVersion).toEqual({ ...EMPTY_UNREADABLE, reason: 'malformed' });
+  });
+
   it('never passes a path or secret through', async () => {
     const subjects = [
       'a/b',
@@ -387,6 +410,17 @@ describe('ListReaperFindingsUseCase', () => {
       stored({ findingId: FID_2, finding: finding({ subject: 'a/b' }) }),
     ]).listReaperFindings({});
     expect(unsafeBeforeMalformed).toEqual({ ...EMPTY_UNREADABLE, reason: 'unsafe-subject' });
+  });
+
+  it('refuses a relative or drive-relative path as a subject', async () => {
+    const subjects = ['.env', '.config', '..', 'C:foo', 'c:foo', 'C:', 'Z:bar'];
+    for (const subject of subjects) {
+      const result = await makeUseCase(() => [
+        stored({ findingId: FID_1, finding: finding({ subject }) }),
+      ]).listReaperFindings({});
+      expect(result).toEqual({ ...EMPTY_UNREADABLE, reason: 'unsafe-subject' });
+      expect(JSON.stringify(result)).not.toContain(subject);
+    }
   });
 
   it('refuses an oversized store', async () => {
@@ -539,6 +573,63 @@ describe('ListReaperFindingsUseCase', () => {
     ]).listReaperFindings({});
     expect(findingAccessorResult).toEqual({ ...EMPTY_UNREADABLE, reason: 'malformed' });
     expect(findingAccessorRan).toBe(false);
+  });
+
+  it('never runs a then accessor on the store answer', async () => {
+    let promiseGetterRan = false;
+    class StorePromise extends Promise<unknown> {}
+    const promised = new StorePromise((resolve) => {
+      resolve([stored({ findingId: FID_1, finding: finding({ subject: 'attempt-1' }) })]);
+    });
+    Object.defineProperty(promised, 'then', {
+      configurable: true,
+      get: () => {
+        promiseGetterRan = true;
+        return undefined;
+      },
+    });
+    const promisedUseCase = new ListReaperFindingsUseCase({
+      findings: { listOpenFindings: () => promised as never },
+      isProxy: types.isProxy,
+    });
+    const promisedResult = await promisedUseCase.listReaperFindings({});
+    expect(promiseGetterRan).toBe(false);
+    expect(promisedResult).toEqual({
+      outcome: 'listed',
+      store: 'readable',
+      findings: [
+        {
+          findingId: FID_1,
+          kind: 'orphan-session',
+          subject: 'attempt-1',
+          action: 'report',
+          state: 'open',
+          sightings: 2,
+          firstSightingIso: '2026-12-01T00:00:00.000Z',
+          lastSightingIso: '2026-12-02T00:00:00.000Z',
+          revision: 3,
+        },
+      ],
+      total: 1,
+      truncated: false,
+    });
+
+    let answerGetterRan = false;
+    const answered = [stored({ findingId: FID_1, finding: finding({ subject: 'attempt-1' }) })];
+    Object.defineProperty(answered, 'then', {
+      configurable: true,
+      get: () => {
+        answerGetterRan = true;
+        return undefined;
+      },
+    });
+    const answeredUseCase = new ListReaperFindingsUseCase({
+      findings: { listOpenFindings: () => answered as never },
+      isProxy: types.isProxy,
+    });
+    const answeredResult = await answeredUseCase.listReaperFindings({});
+    expect(answerGetterRan).toBe(false);
+    expect(answeredResult).toEqual({ ...EMPTY_UNREADABLE, reason: 'malformed' });
   });
 
   it('rejects a bad limit', async () => {

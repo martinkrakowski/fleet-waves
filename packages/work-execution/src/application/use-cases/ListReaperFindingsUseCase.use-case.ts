@@ -3,10 +3,13 @@
  * findings. The request is snapshotted before any field is read; the store
  * answer and every record and finding it contains are screened with the
  * injected Proxy detector and snapshotted before any field is read, so no
- * getter or Proxy trap runs. A store failure, a hostile answer, an oversized
- * answer, a malformed record or a screened subject is reported unreadable with
- * a fixed reason code and never as an empty readable list. The result carries
- * only the listed fields; no path, secret or store message is echoed.
+ * getter or Proxy trap runs. The store's promise is unwrapped through the
+ * intrinsic `then`, so a `then` accessor on the store's own value never runs
+ * either. A store failure, a hostile answer, an oversized answer, a finding of
+ * an unknown schema version, a malformed record or a screened subject is
+ * reported unreadable with a fixed reason code and never as an empty readable
+ * list. The result carries only the listed fields; no path, secret or store
+ * message is echoed.
  */
 
 import { snapshotPlainData } from '@fleet/shared';
@@ -18,7 +21,7 @@ import {
   REQUEST_ID_PATTERN,
 } from '../../domain/lane-run-keys.js';
 import type { ReaperFindingKind } from '../../domain/lane-run-keys.js';
-import { isReaperSubjectSecretShaped } from '../../domain/reaper-findings.js';
+import { isReaperSubjectSecretShaped, REAPER_FINDING_SCHEMA_VERSION } from '../../domain/reaper-findings.js';
 import type { ReaperFindingAction } from '../../domain/reaper-findings.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type { ReaperFindingRepositoryPort } from '../ports/out/ReaperFindingRepositoryPort.out-port.js';
@@ -55,6 +58,50 @@ function checkNotProxy(value: unknown, isProxy: IsProxy): ProxyCheck {
   } catch {
     return 'refused';
   }
+}
+
+/** The store's settled answer: the value it answered with, or the error it failed with. */
+type StoreAnswer =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: unknown };
+
+/**
+ * True when the store answered with a promise of this realm. `instanceof`
+ * walks the prototype chain internally, so no getter and no trap runs; a
+ * hostile value never reaches it (the injected detector refused it first).
+ */
+function isPromiseValue(value: unknown): value is Promise<unknown> {
+  try {
+    return value instanceof Promise;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Unwraps the store's promise without reading any `then` property: awaiting a
+ * value reads `then` and calls it, so a promise carrying a `then` accessor
+ * would run that accessor before the answer was ever validated. The intrinsic
+ * `Promise.prototype.then` is called on the promise itself and never reads
+ * that property, and the settled value is handed over inside a plain wrapper
+ * so the promise machinery reads no `then` on the value either.
+ */
+function unwrapStorePromise(pending: Promise<unknown>): Promise<StoreAnswer> {
+  return new Promise<StoreAnswer>((resolve) => {
+    try {
+      Promise.prototype.then.call(
+        pending,
+        (value: unknown) => {
+          resolve({ ok: true, value });
+        },
+        (error: unknown) => {
+          resolve({ ok: false, error });
+        },
+      );
+    } catch (error: unknown) {
+      resolve({ ok: false, error });
+    }
+  });
 }
 
 function safeSnapshotRecord(value: unknown): Record<string, unknown> | null {
@@ -156,13 +203,22 @@ function isOversizedPlainArray(value: unknown): boolean {
   }
 }
 
+/** A Windows drive form: drive-relative (`C:foo`) or drive-absolute (`C:\foo`). */
+const WINDOWS_DRIVE_PATH_PATTERN = /^[A-Za-z]:/;
+
+/**
+ * True when the subject names a path instead of an identifier: a separator, a
+ * home-relative form, a dot-relative form (`.`, `..`, `.env`) or a Windows
+ * drive form (`C:foo`). A bare name such as `attempt-1` is an identifier and
+ * is kept.
+ */
 function isPathLike(subject: string): boolean {
   return (
     subject.includes('/') ||
     subject.includes('\\') ||
     subject.startsWith('~') ||
-    subject === '.' ||
-    subject === '..'
+    subject.startsWith('.') ||
+    WINDOWS_DRIVE_PATH_PATTERN.test(subject)
   );
 }
 
@@ -253,6 +309,16 @@ function screenSubjects(decoded: readonly DecodedRecord[]): Outcome<null> {
 function buildListed(decoded: readonly DecodedRecord[]): Outcome<readonly ListedReaperFinding[]> {
   const listed: ListedReaperFinding[] = [];
   for (const { record, finding } of decoded) {
+    // The stored finding names its own schema version: a version this code does
+    // not know is reported as an unknown version, never decoded as if it were
+    // the current one, and a missing or unreadable version is malformed.
+    const schemaVersion = finding['schemaVersion'];
+    if (typeof schemaVersion !== 'number' || !Number.isSafeInteger(schemaVersion)) {
+      return failure('malformed');
+    }
+    if (schemaVersion !== REAPER_FINDING_SCHEMA_VERSION) {
+      return failure('unknown-version');
+    }
     const findingId = record['findingId'];
     const revision = record['revision'];
     const state = record['state'];
@@ -306,10 +372,16 @@ async function listFindings(
     return unreadable('malformed');
   }
   let answer: unknown;
-  try {
-    answer = await pending;
-  } catch (error: unknown) {
-    return unreadable(reasonOfThrown(error, deps.isProxy));
+  if (isPromiseValue(pending)) {
+    const settled = await unwrapStorePromise(pending);
+    if (!settled.ok) {
+      return unreadable(reasonOfThrown(settled.error, deps.isProxy));
+    }
+    answer = settled.value;
+  } else {
+    // A store that answers with the value itself is never awaited: awaiting a
+    // value reads its `then` property, which would run a `then` accessor.
+    answer = pending;
   }
   const decoded = decodeRecords(answer, deps.isProxy);
   if (!decoded.ok) {
