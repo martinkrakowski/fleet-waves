@@ -165,6 +165,23 @@ function refused(reason: KeychainRefusal['reason']): KeychainRefusal {
   return { ok: false, reason };
 }
 
+const pending = new Map<string, Promise<unknown>>();
+
+/**
+ * Runs one change of an account's entry after the earlier ones in this process,
+ * so the read-back of one never sees, or removes, what another wrote.
+ */
+function inTurn<T>(account: string, work: () => Promise<T>): Promise<T> {
+  const turn = (pending.get(account) ?? Promise.resolve()).then(work);
+  const settled: Promise<void> = turn
+    .catch(() => undefined)
+    .then(() => {
+      if (pending.get(account) === settled) pending.delete(account);
+    });
+  pending.set(account, settled);
+  return turn;
+}
+
 export interface CredentialKeychainDeps {
   readonly platform?: string;
   readonly run?: HelperRun;
@@ -201,18 +218,35 @@ export function createCredentialKeychain(deps: CredentialKeychainDeps = {}): Cre
     return { ok: true, value: result.stdout.toString('latin1').replace(/\n$/, '') };
   }
 
+  async function write(
+    found: Helper,
+    account: string,
+    secret: string,
+  ): Promise<{ readonly ok: true } | KeychainRefusal> {
+    const written = await call(found.file, found.store(account, secret));
+    if ('ok' in written) return written;
+    if (written.code !== 0) return refused('keychain-error');
+    const stored = await lookup(found, account);
+    if (!stored.ok) return refused('keychain-error');
+    if (stored.value === secret) return { ok: true };
+    await call(found.file, found.remove(account));
+    return refused('keychain-error');
+  }
+
+  async function erase(found: Helper, account: string): Promise<{ readonly ok: true } | KeychainRefusal> {
+    const removed = await call(found.file, found.remove(account));
+    if ('ok' in removed) return removed;
+    if (removed.code !== 0 && !found.isNoEntry(removed)) return refused('keychain-error');
+    const left = await lookup(found, account);
+    if (left.ok) return refused('keychain-error');
+    return left.reason === 'not-found' ? { ok: true } : left;
+  }
+
   return {
     async store(account, secret) {
       if (!isAccount(account) || !isSecret(secret)) return refused('invalid-input');
       if (helper === undefined) return refused('keychain-unavailable');
-      const written = await call(helper.file, helper.store(account, secret));
-      if ('ok' in written) return written;
-      if (written.code !== 0) return refused('keychain-error');
-      const stored = await lookup(helper, account);
-      if (!stored.ok) return refused('keychain-error');
-      if (stored.value === secret) return { ok: true };
-      await call(helper.file, helper.remove(account));
-      return refused('keychain-error');
+      return inTurn(account, () => write(helper, account, secret));
     },
 
     async read(account) {
@@ -226,12 +260,7 @@ export function createCredentialKeychain(deps: CredentialKeychainDeps = {}): Cre
     async remove(account) {
       if (!isAccount(account)) return refused('invalid-input');
       if (helper === undefined) return refused('keychain-unavailable');
-      const removed = await call(helper.file, helper.remove(account));
-      if ('ok' in removed) return removed;
-      if (removed.code !== 0 && !helper.isNoEntry(removed)) return refused('keychain-error');
-      const left = await lookup(helper, account);
-      if (left.ok) return refused('keychain-error');
-      return left.reason === 'not-found' ? { ok: true } : left;
+      return inTurn(account, () => erase(helper, account));
     },
   };
 }

@@ -203,6 +203,25 @@ describe('credential keychain', () => {
     }
   });
 
+  it('changes of one account run one after the other and keep the later token', async () => {
+    let entry: string | undefined;
+    const run: HelperRun = async (_file, args, stdin) => {
+      await new Promise((resolve) => setImmediate(resolve));
+      if (args[0] === 'store') entry = stdin;
+      if (args[0] === 'clear') entry = undefined;
+      if (args[0] !== 'lookup') return answer(0);
+      return entry === undefined ? answer(1) : answer(0, entry);
+    };
+    const open = () => createCredentialKeychain({ platform: 'linux', run, isExecutable: () => true });
+    const later = newSecret();
+    const stored = await Promise.all([open().store(ACCOUNT, newSecret()), open().store(ACCOUNT, later)]);
+    expect(stored).toEqual([{ ok: true }, { ok: true }]);
+    expect(entry).toBe(later);
+    const mixed = await Promise.all([open().store(ACCOUNT, newSecret()), open().remove(ACCOUNT)]);
+    expect(mixed).toEqual([{ ok: true }, { ok: true }]);
+    expect(entry).toBeUndefined();
+  });
+
   it('rejects live object arguments without reading or coercing them', async () => {
     const touched = vi.fn();
     const trap = (): never => {
