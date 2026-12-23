@@ -1,12 +1,13 @@
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createApp, defineEventHandler, toWebHandler } from "h3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { configureFleetApiRuntime } from "../runtime";
 import { bootstrapFleetApiFromEnv, startFleetApi } from "../../plugins/runtime";
 import { configureTrustedTlsProxies } from "../runner/runner-limits";
-import { matchesServiceCredential, setServiceCredential } from "../service-caller";
+import { matchesServiceCredential, resolveServiceCaller, setServiceCredential } from "../service-caller";
 import { getActiveApiToken, setActiveApiToken } from "../token";
 
 describe("API runtime installation bootstrap", () => {
@@ -138,6 +139,29 @@ describe("startFleetApi ordering", () => {
       expect(matchesServiceCredential(SERVICE_TOKEN)).toBe(false);
       expect(getActiveApiToken()).not.toBeNull();
     }
+  });
+  it("has service answers off unless the setting is exactly 1", async () => {
+    const account = `acc_${"0123456789abcdef".repeat(2)}`;
+    const app = createApp();
+    app.use(defineEventHandler((event) => ({ caller: resolveServiceCaller(event) })));
+    const handle = toWebHandler(app);
+    const caller = async () => {
+      const headers = {
+        authorization: `Bearer ${SERVICE_TOKEN}`,
+        "x-fleet-actor": account,
+        "x-fleet-scopes": "message",
+      };
+      return ((await (await handle(new Request("http://localhost/", { headers }))).json()) as { caller: unknown }).caller;
+    };
+    const service = withService("service", SERVICE_TOKEN);
+    expect(startFleetApi({ ...service, FLEET_API_SERVICE_ANSWERS: "1" })).toEqual({ ok: true });
+    expect(await caller()).toMatchObject({ answerActor: account, scopes: ["message"] });
+    for (const setting of [undefined, "", "0", "true", "1 "]) {
+      expect(startFleetApi({ ...service, FLEET_API_SERVICE_ANSWERS: setting })).toEqual({ ok: true });
+      expect(await caller(), String(setting)).toBeNull();
+    }
+    expect(startFleetApi({ ...ok(tempDir, tokenFile), FLEET_API_SERVICE_ANSWERS: "1" })).toEqual({ ok: true });
+    expect(await caller()).toBeNull();
   });
   it("does not start with a faulty service credential, and says neither path nor value", () => {
     const shared = `${"t".repeat(40)}\n`;

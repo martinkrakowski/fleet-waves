@@ -1,7 +1,16 @@
-import { createApp, defineEventHandler, toWebHandler } from "h3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import "../server/wiring/__tests__/nitro-globals.js";
+
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createApp, createRouter, defineEventHandler, toNodeListener, toWebHandler } from "h3";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import securityMiddleware from "../server/middleware/security.js";
+import answersPostHandler from "../server/routes/v1/questions/[id]/answers.post.js";
+import {
+  configureOperatorComposition,
+  getOperatorComposition,
+} from "../server/wiring/operator/composition.js";
 import { presentedToken } from "../server/wiring/presented-token.js";
 import { configureFleetApiRuntime } from "../server/wiring/runtime.js";
 import { setServiceCredential } from "../server/wiring/service-caller.js";
@@ -149,5 +158,92 @@ describe("a caller named by a service", () => {
     expect((await ask(SHARED, {}, "/other")).status).toBe(200);
     expect((await ask(SERVICE, CALLER, "/other")).status).toBe(401);
     expect((await ask(SERVICE, CALLER, SESSION_EXCHANGE_PATH, "POST")).status).toBe(403);
+  });
+});
+
+describe("a caller named by a service, with answers on", () => {
+  const ACCOUNT = `acc_${"0123456789abcdef".repeat(2)}`;
+  const ANSWERER = { "x-fleet-actor": ACCOUNT, "x-fleet-scopes": "message" };
+  const ANSWERS = "/v1/questions/q/answers";
+  const forbidden = { status: 403, body: { error: "Forbidden: scope required" } };
+
+  beforeEach(() => {
+    setServiceCredential(SERVICE, true);
+  });
+
+  it("presents answerActor for a message caller with an account id", async () => {
+    expect(await ask(SERVICE, ANSWERER, ANSWERS, "POST")).toEqual({
+      status: 200,
+      body: {
+        presented: { tokenId: `service:${ACCOUNT}`, scopes: ["message"], answerActor: ACCOUNT },
+      },
+    });
+  });
+
+  it("refuses message with a name that is not an account id", async () => {
+    for (const name of ["ada", "ada@example.com", `user:${ACCOUNT}`, ACCOUNT.toUpperCase(), `acc_${"A".repeat(32)}`, `${ACCOUNT}0`, ACCOUNT.slice(0, -1)]) {
+      const headers = { ...ANSWERER, "x-fleet-actor": name };
+      const response = await send(SERVICE, headers, ANSWERS, "POST");
+      expect({ status: response.status, body: await response.json() }, name).toEqual(REFUSED);
+      expect(response.headers.get("x-fleet-actor"), name).toBeNull();
+    }
+  });
+
+  it("lets a message caller reach the answers route only", async () => {
+    expect((await ask(SERVICE, ANSWERER, ANSWERS, "POST")).status).toBe(200);
+    for (const path of [
+      "/v1/questions",
+      "/v1/questions/q/acknowledgement",
+      "/v1/questions/sync",
+      "/v1/questions/expire",
+      "/v1/relays",
+      "/v1/relays/r/acknowledgement",
+    ]) {
+      expect(await ask(SERVICE, ANSWERER, path, "POST"), path).toEqual(forbidden);
+    }
+    expect(await ask(SERVICE, ANSWERER, "/v1/questions")).toEqual(forbidden);
+  });
+
+  it("gives a read caller with an account id no answerActor and no write", async () => {
+    const reader = { ...ANSWERER, "x-fleet-scopes": "read" };
+    expect(await ask(SERVICE, reader)).toEqual({
+      status: 200,
+      body: { presented: { tokenId: `service:${ACCOUNT}`, scopes: ["read"] } },
+    });
+    expect(await ask(SERVICE, reader, ANSWERS, "POST")).toEqual(forbidden);
+  });
+
+  it("refuses message while answers are off, even with an account id", async () => {
+    setServiceCredential(SERVICE);
+    expect(await ask(SERVICE, ANSWERER, ANSWERS, "POST")).toEqual(REFUSED);
+  });
+
+  it("hands the use case the account actor through the security middleware and the route", async () => {
+    configureOperatorComposition(null);
+    const execute = vi
+      .spyOn(getOperatorComposition().answerOwnerQuestion, "execute")
+      .mockResolvedValue({ outcome: "refused", reason: "stop here" });
+    const app = createApp();
+    app.use(securityMiddleware);
+    app.use(createRouter().post("/v1/questions/:id/answers", answersPostHandler).handler);
+    // A real listener: the route reads the body from the Node request.
+    const server = createServer(toNodeListener(app));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const response = await fetch(`http://127.0.0.1:${port}${ANSWERS}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${SERVICE}`, "content-type": "application/json", ...ANSWERER },
+        body: JSON.stringify({ questionRevision: 1, shape: "accept", actor: "owner" }),
+      });
+      expect(response.status).toBe(422);
+      expect(execute.mock.calls).toEqual([
+        [{ questionId: "q", questionRevision: 1, shape: "accept", answeredVia: "web", actor: `user:${ACCOUNT}` }],
+      ]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      execute.mockRestore();
+      configureOperatorComposition(null);
+    }
   });
 });

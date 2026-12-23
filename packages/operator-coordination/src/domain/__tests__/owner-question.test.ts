@@ -768,6 +768,44 @@ describe('OwnerQuestion record version, audience and answer actor', () => {
     });
   });
 
+  describe('a signed-in person as answer actor', () => {
+    const user = `user:acc_${'0123456789abcdef'.repeat(2)}`;
+
+    it('accepts user:acc_ with 32 lowercase hex on a web answer, at either audience', () => {
+      for (const audience of ['owner-only', 'any'] as const) {
+        const stored = OwnerQuestion.fromRecord(
+          answeredRecord({ schemaVersion: 2, audience, answer: answeredAnswer({ actor: user }) }),
+        ).toRecord();
+        expect(stored.answer?.actor).toBe(user);
+      }
+    });
+
+    it('refuses a user actor with cli, signed-decision or default', () => {
+      for (const answeredVia of ['cli', 'signed-decision', 'default']) {
+        expect(() => validateAnswerActor(user, answeredVia, false), answeredVia).toThrow(
+          'OwnerQuestion',
+        );
+      }
+    });
+
+    it('refuses user: with a login, an e-mail address, capitals, 31 or 33 digits or a line end', () => {
+      const bad = [
+        'user:ada',
+        'user:ada@example.com',
+        user.toUpperCase(),
+        `user:acc_${'A'.repeat(32)}`,
+        `user:acc_${'a'.repeat(31)}`,
+        `user:acc_${'a'.repeat(33)}`,
+        `${user}\n`,
+      ];
+      for (const actor of bad) {
+        expect(() => validateAnswerActor(actor, 'web', false), actor).toThrow(
+          'OwnerQuestion answer actor must be owner or agent:<id>',
+        );
+      }
+    });
+  });
+
   describe('validateAnswerActor', () => {
     it('maps signed-decision answers to owner and refuses every other actor', () => {
       expect(validateAnswerActor(undefined, 'signed-decision', false)).toBe('owner');
