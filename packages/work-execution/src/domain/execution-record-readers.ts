@@ -499,6 +499,38 @@ function readAgyRunUsage(value: unknown): AgyRunUsageRecord | undefined {
   };
 }
 
+/** `record` with a stored `agyRunUsage` read as `readAttemptRecord` reads it. */
+function withStoredAgyRunUsage(record: AttemptRecord): AttemptRecord {
+  if (record.agyRunUsage === undefined) {
+    return record;
+  }
+  const { agyRunUsage, ...rest } = record;
+  const read = readAgyRunUsage(agyRunUsage);
+  return read === undefined ? rest : { ...rest, agyRunUsage: read };
+}
+
+/** `record` without a stored `usage.tokensTotal` that is not a finite, non-negative number. */
+function withStoredTokensTotal(record: AttemptRecord): AttemptRecord {
+  const usage: unknown = record.usage;
+  if (!isPlainRecordObject(usage) || !Object.hasOwn(usage, 'tokensTotal')) {
+    return record;
+  }
+  if (nonNegativeFiniteOrNull(usage.tokensTotal) !== null) {
+    return record;
+  }
+  const copy = { ...usage };
+  delete copy.tokensTotal;
+  return { ...record, usage: copy as unknown as AttemptUsageRecord };
+}
+
+/**
+ * The agy-run fields of a stored attempt, for a store that keeps the rest of the record as it is: a
+ * malformed value is dropped, never a reason to refuse the record. Nothing else is checked.
+ */
+export function readStoredAgyRunFields(record: AttemptRecord): AttemptRecord {
+  return withStoredTokensTotal(withStoredAgyRunUsage(record));
+}
+
 /** The usage block: null, or a plain data record matching `AttemptUsageRecord`. */
 function readAttemptUsage(value: unknown): AttemptUsageRecord | null {
   if (value === null) {
