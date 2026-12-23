@@ -40,6 +40,28 @@ export interface WorkOrderRepositoryAdapterOptions {
   readonly readOnly?: boolean;
 }
 
+const isString = (value: unknown): boolean => typeof value === 'string';
+
+function isPlanRef(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const ref = value as Record<string, unknown>;
+  return isString(ref.projectId) && isString(ref.planId) && isString(ref.laneId);
+}
+
+/**
+ * The fields the expiry pass reads to follow successors, each with the type its value has when the key is there.
+ * An unparseable timestamp text passes: the expiry rule itself never releases on one.
+ */
+const SUCCESSOR_FIELD_RULES: readonly (readonly [string, (value: unknown) => boolean])[] = [
+  ['taskId', isString],
+  ['laneId', isString],
+  ['planRef', isPlanRef],
+  ['supersedesWorkOrderId', isString],
+  ['prerequisiteWorkOrderIds', (value) => Array.isArray(value) && value.every(isString)],
+  ['createdAtIso', isString],
+  ['updatedAtIso', isString],
+];
+
 function isWorkOrderRecord(value: unknown): value is WorkOrderRecord {
   if (typeof value !== 'object' || value === null) return false;
   const candidate = value as Record<string, unknown>;
@@ -49,7 +71,7 @@ function isWorkOrderRecord(value: unknown): value is WorkOrderRecord {
   if (Object.hasOwn(candidate, 'baseBranch') && !isSafeWorkOrderBranchName(candidate.baseBranch)) {
     return false;
   }
-  return true;
+  return SUCCESSOR_FIELD_RULES.every(([key, holds]) => !Object.hasOwn(candidate, key) || holds(candidate[key]));
 }
 
 /** The reader's record parser, shared with `fleet-v2 state check`. */

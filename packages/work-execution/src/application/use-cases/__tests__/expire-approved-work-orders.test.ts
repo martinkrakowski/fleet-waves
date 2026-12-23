@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
-import { expiredApprovedWorkOrders, hasDeadPrerequisite } from '../../../domain/work-order-expiry.js';
+import { deadWaitOf, expiredApprovedWorkOrders, hasDeadPrerequisite } from '../../../domain/work-order-expiry.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -523,5 +523,109 @@ describe('dead-wait grace and successors', () => {
     const skewed = workOrder('wo-pre-2', { createdAtIso: CREATED });
     expect(hasDeadPrerequisite(dep, [dep, pre, skewed])).toBe(false);
     expect(hasDeadPrerequisite(dep, [dep, pre, { ...skewed, state: 'stopped' }])).toBe(true);
+  });
+});
+
+describe('dead waits follow stopped successors', () => {
+  const EARLY = '2026-12-15T09:00:00.000Z';
+  const STOP = '2026-12-15T11:30:00.000Z';
+  const BAD = 'not-a-date';
+  const dep = workOrder('wo-dep', { prerequisiteWorkOrderIds: ['wo-pre'], ownedPaths: ['a.ts'], taskId: 'task-d' });
+  const stopped = (id: string, overrides: Partial<WorkOrderRecord> = {}) =>
+    workOrder(id, { state: 'stopped', ownedPaths: [`${id}.ts`], ...overrides });
+  const link = (id: string, supersedes: string, overrides: Partial<WorkOrderRecord> = {}) =>
+    stopped(id, { taskId: `task-${id}`, supersedesWorkOrderId: supersedes, ...overrides });
+
+  async function release(orders: readonly WorkOrderRecord[], nowIso: string) {
+    const s = stores();
+    for (const order of orders) {
+      await s.workOrderRepo.saveWorkOrder(order);
+    }
+    return useCase(s, vi.fn(raised)).expireApprovedWorkOrders(nowIso);
+  }
+
+  it('releases a dependent when the prerequisite and every successor are stopped', async () => {
+    const orders = [dep, stopped('wo-pre'), stopped('wo-pre-2', { createdAtIso: LATER }), link('wo-pre-3', 'wo-pre')];
+
+    expect(await release(orders, PAST)).toEqual({ outcome: 'completed', expired: ['wo-dep'] });
+  });
+
+  it('keeps a dependent while a live or merged successor exists', () => {
+    const pre = stopped('wo-pre');
+    const live = workOrder('wo-live', { state: 'implementing' });
+    const merged = workOrder('wo-merged', { state: 'merged', createdAtIso: LATER });
+    const older = workOrder('wo-older', { state: 'merged', createdAtIso: EARLY });
+
+    expect(hasDeadPrerequisite(dep, [dep, pre, live])).toBe(false);
+    expect(hasDeadPrerequisite(dep, [dep, pre, merged])).toBe(false);
+    expect(hasDeadPrerequisite(dep, [dep, pre, older])).toBe(true);
+  });
+
+  it('follows a chain of superseding orders and ends on a cycle', { timeout: 2000 }, () => {
+    const chain = [dep, stopped('wo-pre'), link('wo-b', 'wo-pre'), link('wo-c', 'wo-b')];
+    const live = link('wo-d', 'wo-c', { state: 'implementing' });
+    const looped = [dep, stopped('wo-pre', { supersedesWorkOrderId: 'wo-c' }), link('wo-b', 'wo-pre'), link('wo-c', 'wo-b')];
+    // A walk that never ends would read the store without limit; fail it instead of hanging.
+    let reads = 0;
+    looped[Symbol.iterator] = function* bounded(this: WorkOrderRecord[]) {
+      reads += 1;
+      if (reads > 50) {
+        throw new Error('unbounded walk');
+      }
+      for (let index = 0; index < this.length; index += 1) {
+        yield this[index] as WorkOrderRecord;
+      }
+      return undefined;
+    };
+
+    expect(hasDeadPrerequisite(dep, chain)).toBe(true);
+    expect(hasDeadPrerequisite(dep, looped)).toBe(true);
+    expect(hasDeadPrerequisite(dep, [...chain, live])).toBe(false);
+  });
+
+  it('counts the time to live from the latest stop in the chain', async () => {
+    const orders = [
+      dep,
+      stopped('wo-pre'),
+      stopped('wo-pre-2', { createdAtIso: LATER, updatedAtIso: CREATED }),
+      link('wo-next', 'wo-pre-2', { updatedAtIso: STOP }),
+    ];
+
+    expect(deadWaitOf(dep, orders)).toEqual({ dead: true, stoppedAtIso: STOP });
+    expect(await release(orders, PAST)).toEqual({ outcome: 'completed', expired: [] });
+    expect(await release(orders, '2026-12-15T13:30:00.000Z')).toEqual({ outcome: 'completed', expired: ['wo-dep'] });
+  });
+
+  it('never releases on an unreadable stop time wherever it stands', async () => {
+    const two = { ...dep, prerequisiteWorkOrderIds: ['wo-pre', 'wo-other-pre'] };
+    const other = (updatedAtIso: string) => stopped('wo-other-pre', { taskId: 'task-o', updatedAtIso });
+    const next = (id: string, updatedAtIso: string) => link(id, 'wo-pre', { updatedAtIso });
+    const cases = (time: string): Record<string, readonly WorkOrderRecord[]> => ({
+      firstPrerequisite: [two, stopped('wo-pre', { updatedAtIso: time }), other(STOP)],
+      lastPrerequisite: [two, stopped('wo-pre', { updatedAtIso: STOP }), other(time)],
+      firstSuccessor: [dep, stopped('wo-pre'), next('wo-a', time), next('wo-b', STOP)],
+      lastSuccessor: [dep, stopped('wo-pre'), next('wo-a', STOP), next('wo-b', time)],
+      ownTimeBeforeSuccessor: [dep, stopped('wo-pre', { updatedAtIso: time }), next('wo-a', STOP)],
+    });
+
+    for (const [name, orders] of Object.entries(cases(BAD))) {
+      const [dependent] = orders as [WorkOrderRecord];
+      expect(deadWaitOf(dependent, orders), name).toEqual({ dead: true, stoppedAtIso: BAD });
+      expect(await release(orders, DAY_LATER), name).toEqual({ outcome: 'completed', expired: [] });
+    }
+    for (const [name, orders] of Object.entries(cases(CREATED))) {
+      expect(await release(orders, DAY_LATER), name).toEqual({ outcome: 'completed', expired: ['wo-dep'] });
+    }
+    const absent = [dep, stopped('wo-pre', { updatedAtIso: undefined as never })];
+    expect(expiredApprovedWorkOrders([dep], new Set(), DAY_LATER, 120, deadWaitOf(dep, absent).stoppedAtIso)).toEqual([]);
+  });
+
+  it('follows the chain through a stopped retry of the same lane and task', () => {
+    const orders = [dep, stopped('wo-pre'), stopped('wo-pre-2', { createdAtIso: LATER })];
+    const takeover = workOrder('wo-take', { state: 'implementing', taskId: 'task-9', supersedesWorkOrderId: 'wo-pre-2' });
+    const unrelated = workOrder('wo-else', { state: 'implementing', taskId: 'task-9' });
+
+    expect(hasDeadPrerequisite(dep, [...orders, takeover])).toBe(false);
+    expect(hasDeadPrerequisite(dep, [dep, stopped('wo-pre'), unrelated])).toBe(true);
   });
 });
