@@ -113,6 +113,28 @@ function callStore(findings: ListReaperFindingsDependencies['findings']): StoreA
   }
 }
 
+/**
+ * A refused store value may be a promise that later rejects, and a rejection
+ * with no handler ends the process. This attaches one without awaiting it. On a
+ * value known not to be a Proxy, an own `constructor` data property is set
+ * first, so the intrinsic `then` reads no accessor and no species of the
+ * store's own; where that property cannot be set, nothing is attached. When the
+ * detector cannot answer, the intrinsic is called as is: it refuses a Proxy or
+ * a non-promise before reading anything. Arrays are never promises and stay
+ * untouched, because they are still decoded.
+ */
+function ignoreRefusedRejection(value: unknown, isProxy: IsProxy): void {
+  if (checkNotProxy(value, isProxy) === 'no-proxy') {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      return;
+    }
+    if (!Reflect.defineProperty(value, 'constructor', { value: Promise, configurable: true })) {
+      return;
+    }
+  }
+  void unwrapStorePromise(value as Promise<unknown>);
+}
+
 function safeSnapshotRecord(value: unknown): Record<string, unknown> | null {
   try {
     return snapshotPlainDataRecord(value);
@@ -361,6 +383,7 @@ async function listFindings(
   }
   const pending = called.value;
   if (checkNotProxy(pending, deps.isProxy) !== 'no-proxy') {
+    ignoreRefusedRejection(pending, deps.isProxy);
     return unreadable('malformed');
   }
   let answer: unknown;
@@ -373,6 +396,7 @@ async function listFindings(
   } else {
     // A store that answers with the value itself is never awaited: awaiting a
     // value reads its `then` property, which would run a `then` accessor.
+    ignoreRefusedRejection(pending, deps.isProxy);
     answer = pending;
   }
   const decoded = decodeRecords(answer, deps.isProxy);

@@ -685,6 +685,55 @@ describe('ListReaperFindingsUseCase', () => {
     }
   });
 
+  it('handles the rejection of a store promise it refuses', async () => {
+    let ran = 0;
+    const accessor = {
+      configurable: true,
+      get: (): PromiseConstructor => {
+        ran += 1;
+        return Promise;
+      },
+    };
+    class SubclassPromise extends Promise<unknown> {}
+    const failed = (): Promise<unknown> => Promise.reject(new Error('store failed'));
+    const refused: readonly (() => Promise<unknown>)[] = [
+      () => new SubclassPromise((_resolve, reject) => reject(new Error('store failed'))),
+      () => Object.defineProperty(failed(), 'constructor', accessor),
+      () => Object.setPrototypeOf(failed(), Object.create(Promise.prototype, { constructor: accessor })),
+    ];
+
+    for (const listOpenFindings of refused) {
+      const useCase = new ListReaperFindingsUseCase({
+        findings: { listOpenFindings: listOpenFindings as never },
+        isProxy: types.isProxy,
+      });
+      expect(await useCase.listReaperFindings({})).toEqual({
+        ...EMPTY_UNREADABLE,
+        reason: 'malformed',
+      });
+    }
+    // An unhandled rejection is reported after the microtasks and fails the run.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(ran).toBe(0);
+  });
+
+  it('handles a rejecting store promise when the detector throws', async () => {
+    const useCase = new ListReaperFindingsUseCase({
+      findings: { listOpenFindings: () => Promise.reject(new Error('store failed')) },
+      isProxy: (value: unknown): boolean => {
+        if (value instanceof Promise) {
+          throw new Error('detector failed');
+        }
+        return types.isProxy(value);
+      },
+    });
+    expect(await useCase.listReaperFindings({})).toEqual({
+      ...EMPTY_UNREADABLE,
+      reason: 'malformed',
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
   it('answers unreadable for an object that only has the promise prototype', async () => {
     const useCase = new ListReaperFindingsUseCase({
       findings: { listOpenFindings: () => Object.create(Promise.prototype) as never },
