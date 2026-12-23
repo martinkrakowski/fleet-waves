@@ -58,6 +58,19 @@ describe('review embed limits', () => {
     expect(REVIEW_PROMPT_FRAMING_RESERVE_BYTES - measured).toBeLessThanOrEqual(4096);
   });
 
+  it('leaves room for a short brief beside a diff of exactly the embedding limit', () => {
+    const request: RunIndependentReviewRequest = {
+      attemptId: 'attempt-' + 'a'.repeat(26),
+      candidateHeadSha: 'a'.repeat(40),
+      implementerModel: 'vendor/implementer',
+      reviewerModel: 'vendor/reviewer',
+      kind: 'brief-check',
+      briefText: 'x'.repeat(100),
+    };
+    const prompt = buildReviewPrompt(request, 'b'.repeat(32), 'd'.repeat(MAX_OCM_EMBEDDED_DIFF_BYTES));
+    expect(Buffer.byteLength(prompt, 'utf8')).toBeLessThanOrEqual(MAX_OCM_PROMPT_BYTES);
+  });
+
   it('classes each seat by its transport, with the transports own caps', () => {
     const seats = [
       seat('ocm', 'opencode'),

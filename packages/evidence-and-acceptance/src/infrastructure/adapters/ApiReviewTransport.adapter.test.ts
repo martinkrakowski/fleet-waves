@@ -388,6 +388,26 @@ describe('createApiReviewTransport: the completed result', () => {
     expect(seenSystem).toMatch(/read-only/);
     expect(seenSystem).toMatch(/no command/);
   });
+
+  it('the system text asks for a finding with a failing result', async () => {
+    const systems: string[] = [];
+    const run = transport(async (input) => {
+      systems.push(input.system);
+      return { object: { result: 'pass', findings: [] } };
+    });
+    // A manual review and a conductor review: both carry the rule.
+    await run(request);
+    await run({ ...request, kind: 'code-review' });
+    expect(systems).toHaveLength(2);
+    for (const system of systems) {
+      expect(system).toContain(
+        'A result "fail" must list at least one finding of severity "blocker" or "major" that gives the reason.',
+      );
+      expect(system).toContain('When no single file or line fits, write it with filePath null and line null.');
+      // The rule reads after the line that tells the reviewer to answer "unknown".
+      expect(system.indexOf('result "fail" must list')).toBeGreaterThan(system.indexOf('result "unknown"'));
+    }
+  });
 });
 
 describe('review round 1: the defects both reviewers found', () => {
