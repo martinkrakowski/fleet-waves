@@ -63,6 +63,7 @@ import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-
 import { types } from 'node:util';
 import { newUlid } from './ulid.js';
 import type { FleetCliRuntime } from './composition.js';
+import { detachedReviewWiringOf } from './composition/conductor.js';
 
 const CREDIT_FLOOR_MAX_USD = 10_000;
 
@@ -611,6 +612,7 @@ export function buildLiveConductorDriver(
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
     ciFixRounds: policy.ciFixRounds,
     maxSeatParks: policy.maxSeatParks,
+    ...detachedReviewWiringOf(runtime.installation, options.stateDir),
     forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
     // CT-2b: the same adapter answers whether a merged PR head contains the lane head.
     forgeAncestry: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),
