@@ -649,6 +649,24 @@ describe('EvidenceAssessmentRepositoryAdapter snapshot size limit', () => {
     expect(await fs.readFile(snapshot)).toEqual(before);
   }, 60_000);
 
+  it.each([false, true])('keeps an already folded delta when a save is refused for the limit (appends: %s)', async (deltaAppend) => {
+    const before = await seed([rec('a1', 1)]);
+    const delta = keyedDeltaPath(snapshot);
+    // Written against another snapshot, but every record of it is held by this one.
+    const header = JSON.stringify({ deltaVersion: 1, base: { ino: 1, size: 1, mtimeMs: 1 } });
+    await fs.writeFile(delta, `${header}\n${JSON.stringify(rec('a1', 1))}\n`);
+    const folded = await fs.readFile(delta);
+    // A line over the delta's cap sends an appending save to the snapshot too.
+    const size = deltaAppend ? KEYED_DELTA_MAX_BYTES : 100;
+
+    await expect(limited(before.length, deltaAppend).saveAssessment(rec('a2', 1, ['w'.repeat(size)]))).rejects.toBeInstanceOf(
+      AssessmentSnapshotTooLargeError,
+    );
+
+    expect(await fs.readFile(delta)).toEqual(folded);
+    expect(await fs.readFile(snapshot)).toEqual(before);
+  }, 60_000);
+
   it('keeps an appended save and counts the compaction that hit the limit', async () => {
     const before = await seed([rec('a1', 1)]);
     const adapter = limited(64 * 1024, true);

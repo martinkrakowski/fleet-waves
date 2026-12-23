@@ -296,10 +296,6 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
 
     await this.withStoreLock(stateFilePath, async () => {
       const view = await this.readMerged(stateFilePath, 'exact');
-      if (view.state === 'consumed') {
-        // A compaction landed but its unlink did not: the delta holds nothing the snapshot lacks.
-        await removeKeyedDelta(stateFilePath);
-      }
       const existing = view.map.get(record.id);
       if (existing !== undefined && record.revision <= existing.revision) {
         throw new EvidenceAssessmentRevisionConflictError(
@@ -336,6 +332,11 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
           this.noteCleanupFailed();
         }
         return;
+      }
+      if (view.state === 'consumed') {
+        // A compaction landed but its unlink did not: the delta holds nothing the snapshot lacks. It is removed
+        // only here, before the append; a snapshot write removes it after its commit, so a refusal keeps it.
+        await removeKeyedDelta(stateFilePath);
       }
       const sizeAfter = await this.timedWrite(() => appendKeyedDeltaLine(stateFilePath, liveDelta, view.identity, line));
       // Acknowledged. A compaction failure from here on never changes the outcome.
