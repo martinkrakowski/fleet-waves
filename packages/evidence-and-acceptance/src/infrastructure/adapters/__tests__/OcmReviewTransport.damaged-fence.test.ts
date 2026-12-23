@@ -13,6 +13,8 @@ const finding = (severity: string, summary = 'Reads past the end of the list.'):
 });
 const answer = (verdict: string, findings: readonly unknown[]): string => JSON.stringify({ verdict, findings });
 const damaged = (json: string, close: string): string => `${FENCE}json\n${json}${close}`;
+/** The same block, closed the way the contract asks for it. */
+const closed = (json: string): string => damaged(json, `\n${FENCE}`);
 
 const DAMAGED_CLOSES: ReadonlyArray<readonly [string, string]> = [
   ['one glued backtick', '`\n'],
@@ -25,6 +27,14 @@ const PARSERS = [
   ['parseReviewReplyStrict', parseReviewReplyStrict],
 ] as const;
 const UNREAD = { result: 'unknown', findings: [], unknownReason: 'unparseable-verdict-truncated' };
+
+/**
+ * The one rule line of the reply contract that tells the reviewer what a
+ * failing verdict needs, found by its text; `null` when the contract has none.
+ */
+function findingRule(contract: string): string | null {
+  return contract.split('\n').find((entry) => entry.includes('must list at least one finding')) ?? null;
+}
 
 describe.each(PARSERS)('%s, a reply whose closing fence is damaged', (_name, parse) => {
   it.each(DAMAGED_CLOSES)('reads a failing answer closed by %s as fail with its findings', (_label, close) => {
@@ -87,6 +97,63 @@ describe('REVIEW_REPLY_CONTRACT', () => {
 
   it('says how the block is closed', () => {
     expect(REVIEW_REPLY_CONTRACT).toContain('Close it with three backticks on their own line.');
+  });
+
+  it('tells the reviewer that a failing verdict needs a finding in the block', () => {
+    const lines = REVIEW_REPLY_CONTRACT.split('\n');
+    const ruleAt = lines.findIndex((entry) => entry.includes('must list at least one finding'));
+    expect(ruleAt).toBeGreaterThanOrEqual(0);
+    const rule = lines[ruleAt] ?? '';
+    expect(rule).toContain('"FAIL"');
+    // The reason goes on the file it concerns, with a null line when no single line fits.
+    expect(rule).toContain('on the file it concerns, with "line": null when no single line fits.');
+    // A reason written only in prose is not a finding the reader can act on.
+    expect(rule).toContain('written only in prose do not count.');
+    // The rule reads right after the rule that allows an empty findings list.
+    expect(lines[ruleAt - 1] ?? '').toContain('"findings":[]');
+  });
+
+  it('the finding rule asks for a blocker or major finding', () => {
+    const rule = findingRule(REVIEW_REPLY_CONTRACT);
+    expect(rule).not.toBeNull();
+    expect(rule ?? '').toContain('of severity "blocker" or "major"');
+    // A minor or a nit is not the reason for a failure.
+    expect(rule ?? '').not.toContain('"minor"');
+    expect(rule ?? '').not.toContain('"nit"');
+  });
+
+  it('the finding rule never suggests a passing verdict', () => {
+    const rule = findingRule(REVIEW_REPLY_CONTRACT);
+    expect(rule).not.toBeNull();
+    // The rule names the failing verdict only; it never tells the reviewer to pass.
+    expect(rule ?? '').toContain('"FAIL"');
+    expect(rule ?? '').not.toMatch(/pass/i);
+  });
+});
+
+describe('a closed reply with a failing verdict', () => {
+  it('reads a failing reply as fail only with a blocker or major finding', () => {
+    for (const parse of [parseReviewReply, parseReviewReplyStrict]) {
+      for (const severity of ['blocker', 'major'] as const) {
+        const parsed = parse(closed(answer('FAIL', [finding(severity)])));
+        expect(parsed.result, `${parse.name} ${severity}`).toBe('fail');
+        expect(parsed.findings.map((entry) => entry.severity), `${parse.name} ${severity}`).toEqual([severity]);
+      }
+      for (const severity of ['minor', 'nit'] as const) {
+        const parsed = parse(closed(answer('FAIL', [finding(severity)])));
+        expect(parsed.result, `${parse.name} ${severity}`).toBe('pass');
+        expect(parsed.findings.map((entry) => entry.severity), `${parse.name} ${severity}`).toEqual([severity]);
+        expect(parsed.findings[0]?.state, `${parse.name} ${severity}`).toBe('unresolved');
+      }
+    }
+  });
+
+  it('still reads a failing reply without a finding as unknown', () => {
+    for (const parse of [parseReviewReply, parseReviewReplyStrict]) {
+      const parsed = parse(closed(answer('FAIL', [])));
+      expect(parsed, parse.name).toEqual({ result: 'unknown', findings: [], unknownReason: 'no-findings-on-fail' });
+      expect(parsed.result, parse.name).not.toBe('pass');
+    }
   });
 });
 
