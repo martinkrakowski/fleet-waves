@@ -74,6 +74,7 @@ jobs:
               fi
               # The suffix grants nothing: it only withholds `gate`, so a title anyone can edit is enough. Anything
               # but the exact suffix on a lane branch of this repository, first attempt, is a full run.
+              # A documents-only change has no suites to put off: it reports `gate` at once, suffix or not.
               if [ "$docs_only" = false ] && [ "$ATTEMPT" = 1 ] && [ "$SAME_REPO" = true ]; then
                 case "$HEAD_REF" in
                   fleet/run-*) case "$TITLE" in *' [train]') withheld=true ;; esac ;;

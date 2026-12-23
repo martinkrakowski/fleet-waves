@@ -104,7 +104,8 @@ check 'the suffix workflow listens to edits' "$(cat "$T/code-types")" edited
 check 'and reports no required check'        "$(cat "$T/code-names")" start-full-gate
 check 'no title is spliced into a script'    "$(cat "$T/title-in-run")" false
 
-# start <old title> <new title> <run line> <any withheld job>: whether the suffix workflow asked for the re-run.
+# start <old title> <new title> <run line> <jobs>: <jobs> is the answer itself, or the API's JSON for the
+# real filter. Prints the exit code and the runs the suffix workflow asked to re-run.
 mkdir -p "$T/bin"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/sleep"
 cat > "$T/bin/gh" <<'G'
 #!/bin/sh
@@ -112,7 +113,7 @@ case "$1 $2" in
   "run list") if [ -n "${LATER:-}" ] && [ -e "$CALLS.listed" ]; then echo "$LATER"; else echo "$RUN"; fi; : > "$CALLS.listed" ;;
   "run rerun") echo "$3" >> "$CALLS"; [ -z "${REFUSE:-}" ] || { REFUSE=; exit 1; } ;;
   "api "*/pulls/*) echo "${CURRENT:-abc}" ;;
-  "api "*) echo "$JOB" ;;
+  "api "*) case "$JOB" in '{'*) while [ "$1" != --jq ]; do shift; done; printf '%s' "$JOB" | jq -r "$2" ;; *) echo "$JOB" ;; esac ;;
 esac
 G
 chmod +x "$T/bin/gh" "$T/bin/sleep"
@@ -126,6 +127,15 @@ check 'another title edit starts nothing'            "$(start 'a' 'b' '7 complet
 check 'an edit that keeps the suffix starts nothing' "$(start 'a [train]' 'b [train]' '7 completed' true)" '0:'
 check 'adding the suffix starts nothing'             "$(start 'a' 'a [train]' '7 completed' true)" '0:'
 check 'a head that had its full run is left alone'   "$(start 'a [train]' 'a' '7 completed' false)" '0:'
+if command -v jq >/dev/null 2>&1; then
+  joblist() { printf '{"jobs":[{"name":"changes","conclusion":"%s"},{"name":"sync","conclusion":"%s"},{"name":"%s","conclusion":"%s"}]}' "$1" "$2" "$3" "$4"; }
+  check 'the filter: a withheld run is re-run'          "$(start 'a [train]' 'a' '7 completed' "$(joblist success success gate-withheld success)")" '0:7 '
+  check 'the filter: a green full run is left alone'    "$(start 'a [train]' 'a' '7 completed' "$(joblist success success gate success)")" '0:'
+  check 'the filter: a red full run is left alone'      "$(start 'a [train]' 'a' '7 completed' "$(joblist success failure gate failure)")" '0:'
+  check 'the filter: a failed classification is re-run' "$(start 'a [train]' 'a' '7 completed' "$(joblist failure success gate failure)")" '0:7 '
+else
+  echo 'skip the job filter checks: jq is not installed'
+fi
 LATER='7 completed'; export LATER
 check 'a full run in progress is awaited, not repeated' "$(start 'a [train]' 'a' '7 in_progress' false)" '0:'
 check 'a withheld run in progress is awaited, then re-run' "$(start 'a [train]' 'a' '7 in_progress' true)" '0:7 '

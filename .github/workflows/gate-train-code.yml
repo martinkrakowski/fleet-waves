@@ -42,8 +42,10 @@ jobs:
             read -r id status <<< "$run"
             if [ -z "$id" ]; then sleep 15; continue; fi
             if [ "$status" != completed ]; then sleep 15; continue; fi
-            withheld=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" --jq 'any(.jobs[]; .name == "gate-withheld")') || { sleep 15; continue; }
-            if [ "$withheld" != true ]; then echo "this head already had a full run"; exit 0; fi
+            # A run whose `changes` job did not succeed skipped the suites as well, though it reports a failed `gate`.
+            partial=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" \
+              --jq 'any(.jobs[]; .name == "gate-withheld" or (.name == "changes" and .conclusion != "success"))') || { sleep 15; continue; }
+            if [ "$partial" != true ]; then echo "this head already had a full run"; exit 0; fi
             # A head pushed since the edit has its own run. One pushed from here on is safe too: a re-run never
             # shares a concurrency group with it (gate.yml).
             current=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .head.sha) || { sleep 15; continue; }
