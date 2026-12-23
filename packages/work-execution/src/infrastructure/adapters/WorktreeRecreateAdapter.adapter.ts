@@ -47,6 +47,12 @@ type Refused = { readonly outcome: 'refused'; readonly reason: string };
 const unknown = (reason: string): Unknown => ({ outcome: 'unknown', reason });
 const refused = (reason: string): Refused => ({ outcome: 'refused', reason });
 
+interface SavedPatchRequest {
+  readonly worktreePath: string;
+  readonly patchPath: string;
+  readonly recordedHost: AttemptRunnerRecord;
+}
+
 export interface WorktreeRecreateAdapterOptions {
   readonly executorForRecordedHost: (recorded: AttemptRunnerRecord) => ExecutorForRecordedHostResult;
 }
@@ -318,11 +324,25 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
     return top.exitCode === 0 && top.stdout.trim() === physical ? null : refused('not-a-worktree-toplevel');
   }
 
-  async applySavedPatch(request: {
-    readonly worktreePath: string;
-    readonly patchPath: string;
-    readonly recordedHost: AttemptRunnerRecord;
-  }): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
+  async applySavedPatch(request: SavedPatchRequest): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
+    return this.runSavedPatch(request, 'apply');
+  }
+
+  /**
+   * Take exactly the edits of a saved patch out of the worktree, new files included. git checks every file against the
+   * patch first and changes nothing when one differs, so an edit or a file the patch does not hold is never lost. The
+   * index is then set to HEAD (no file is written), so staged edits do not linger in it.
+   */
+  async revertSavedPatch(request: SavedPatchRequest): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
+    return this.runSavedPatch(request, 'revert');
+  }
+
+  private async runSavedPatch(
+    request: SavedPatchRequest,
+    direction: 'apply' | 'revert',
+  ): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
+    const forward = direction === 'apply' ? [] : ['-R'];
+    const backward = direction === 'apply' ? ['-R'] : [];
     try {
       const { worktreePath, patchPath } = request;
       if (
@@ -354,25 +374,36 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
         executor.run(pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, 'apply', ...args, '--', patchPath]), {
           timeoutMs: GIT_TIMEOUT_MS,
         });
-      const check = await git(['--check']);
+      const check = await git(['--check', ...forward]);
       if (check.exitCode === null || check.error !== undefined) {
         return unknown('apply-check-unanswered');
       }
       if (check.exitCode !== 0) {
         return refused('patch-does-not-apply');
       }
-      const applied = await git([]);
+      const applied = await git(forward);
       if (applied.exitCode === null || applied.error !== undefined) {
         return unknown('apply-unanswered');
       }
       if (applied.exitCode !== 0) {
         return refused('git-refused');
       }
-      const reverse = await git(['--check', '-R']);
+      const reverse = await git(['--check', ...backward]);
       if (reverse.exitCode === null || reverse.error !== undefined) {
         return unknown('verify-unanswered');
       }
-      return reverse.exitCode === 0 ? { outcome: 'applied' } : refused('patch-not-applied');
+      if (reverse.exitCode !== 0) {
+        return refused('patch-not-applied');
+      }
+      if (direction === 'revert') {
+        const unstaged = await executor.run(pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, 'reset', '--mixed', '-q']), {
+          timeoutMs: GIT_TIMEOUT_MS,
+        });
+        if (unstaged.exitCode !== 0 || unstaged.error !== undefined) {
+          return unknown('index-not-reset');
+        }
+      }
+      return { outcome: 'applied' };
     } catch {
       return unknown('apply-failed');
     }
