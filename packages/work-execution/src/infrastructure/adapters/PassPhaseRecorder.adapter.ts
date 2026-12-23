@@ -36,7 +36,19 @@ interface PhaseAccumulator {
   callDurationSumMs: number;
   callDurationMaxMs: number;
   callDurationSamples: number[];
+  stateReadMs: number;
+  stateWriteMs: number;
+  lockWaitMs: number;
 }
+
+/** What a state-file adapter measures: a whole-file read, a write, or the wait for the store's lock. */
+type StateCost = 'read' | 'write' | 'lock-wait';
+
+const STATE_COST_PHASE_FIELD = {
+  read: 'stateReadMs',
+  write: 'stateWriteMs',
+  'lock-wait': 'lockWaitMs',
+} as const satisfies Record<StateCost, keyof PhaseAccumulator>;
 
 const EMPTY_ACCUMULATOR: () => PhaseAccumulator = () => ({
   ms: 0,
@@ -47,6 +59,9 @@ const EMPTY_ACCUMULATOR: () => PhaseAccumulator = () => ({
   callDurationSumMs: 0,
   callDurationMaxMs: 0,
   callDurationSamples: [],
+  stateReadMs: 0,
+  stateWriteMs: 0,
+  lockWaitMs: 0,
 });
 
 interface PassStore {
@@ -155,6 +170,46 @@ export function noteShadowMismatch(): void {
  * adds its wall time to that file's count and total. Never throws.
  */
 export function noteStateRead(file: ConductorStateReadFile): () => void {
+  return noteStateCost('read', file);
+}
+
+/** The same for one write of a state file (the atomic write or the append alone, never the read before it). */
+export function noteStateWrite(file: ConductorStateReadFile): () => void {
+  return noteStateCost('write', file);
+}
+
+/** The same for one acquisition of a store lock: finish it when the lock is held, or when the wait failed. */
+export function noteLockWait(file: ConductorStateReadFile): () => void {
+  return noteStateCost('lock-wait', file);
+}
+
+/** Runs one state write and records its wall time, also when it fails; the result or the error is `write`'s own. */
+export async function timeStateWrite<T>(file: ConductorStateReadFile, write: () => Promise<T>): Promise<T> {
+  const finish = noteStateWrite(file);
+  try {
+    return await write();
+  } finally {
+    finish();
+  }
+}
+
+/**
+ * Runs `locked`, which takes the store's lock and calls `acquired` first thing while holding it, and records
+ * the wait up to that call. A lock that was never taken counts the whole failed wait.
+ */
+export async function timeLockWait<T>(
+  file: ConductorStateReadFile,
+  locked: (acquired: () => void) => Promise<T>,
+): Promise<T> {
+  const finish = noteLockWait(file);
+  try {
+    return await locked(finish);
+  } finally {
+    finish();
+  }
+}
+
+function noteStateCost(cost: StateCost, file: ConductorStateReadFile): () => void {
   try {
     const store = context.getStore();
     if (store === undefined) {
@@ -168,9 +223,9 @@ export function noteStateRead(file: ConductorStateReadFile): () => void {
       }
       finished = true;
       try {
-        store.recorder.addStateRead(file, Math.max(0, store.recorder.nowMs() - startedAtMs));
+        store.recorder.addStateCost(cost, file, store.phase, Math.max(0, store.recorder.nowMs() - startedAtMs));
       } catch {
-        // Telemetry never affects the read.
+        // Telemetry never affects the state access.
       }
     };
   } catch {
@@ -180,7 +235,11 @@ export function noteStateRead(file: ConductorStateReadFile): () => void {
 
 export class PassPhaseRecorder {
   private readonly phases = new Map<ConductorPassPhase, PhaseAccumulator>();
-  private readonly stateReads = new Map<ConductorStateReadFile, { count: number; totalMs: number }>();
+  private readonly stateCosts: Readonly<Record<StateCost, Map<ConductorStateReadFile, { count: number; totalMs: number }>>> = {
+    read: new Map(),
+    write: new Map(),
+    'lock-wait': new Map(),
+  };
   private startedAtMs = 0;
 
   constructor(private readonly clockMs: () => number = () => performance.now()) {}
@@ -188,7 +247,9 @@ export class PassPhaseRecorder {
   /** Runs one pass inside this recorder's context and returns its result with the pass timing. */
   async measure<T>(pass: () => Promise<T>): Promise<{ readonly result: T; readonly timing: ConductorPassTiming | null }> {
     this.phases.clear();
-    this.stateReads.clear();
+    for (const byFile of Object.values(this.stateCosts)) {
+      byFile.clear();
+    }
     // A reused recorder must not carry a previous pass's gate-poll source
     // calls or timings into this pass's record.
     this.gatePollSourcesAccumulation.clear();
@@ -253,11 +314,28 @@ export class PassPhaseRecorder {
     this.phases.set(phase, current);
   }
 
-  addStateRead(file: ConductorStateReadFile, durationMs: number): void {
-    const current = this.stateReads.get(file) ?? { count: 0, totalMs: 0 };
+  /** Adds one finished read, write or lock wait to its file's totals and to the phase it ran in. */
+  addStateCost(cost: StateCost, file: ConductorStateReadFile, phase: ConductorPassPhase, durationMs: number): void {
+    const byFile = this.stateCosts[cost];
+    const current = byFile.get(file) ?? { count: 0, totalMs: 0 };
     current.count += 1;
     current.totalMs += durationMs;
-    this.stateReads.set(file, current);
+    byFile.set(file, current);
+    const accumulator = this.phases.get(phase) ?? EMPTY_ACCUMULATOR();
+    accumulator[STATE_COST_PHASE_FIELD[cost]] += durationMs;
+    this.phases.set(phase, accumulator);
+  }
+
+  /** One entry per file with at least one such access, in file token order. */
+  private stateCostList(cost: StateCost): ConductorStateReadTiming[] {
+    const list: ConductorStateReadTiming[] = [];
+    for (const file of CONDUCTOR_STATE_READ_FILES) {
+      const entry = this.stateCosts[cost].get(file);
+      if (entry !== undefined && entry.count > 0) {
+        list.push({ file, count: entry.count, totalMs: entry.totalMs });
+      }
+    }
+    return list;
   }
 
   private gatePollSourcesAccumulation = new Map<ConductorGatePollSource, { remoteCalls: number; ms: number }>();
@@ -275,13 +353,6 @@ export class PassPhaseRecorder {
   }
 
   timing(): ConductorPassTiming | null {
-    const stateReads: ConductorStateReadTiming[] = [];
-    for (const file of CONDUCTOR_STATE_READ_FILES) {
-      const read = this.stateReads.get(file);
-      if (read !== undefined && read.count > 0) {
-        stateReads.push({ file, count: read.count, totalMs: read.totalMs });
-      }
-    }
     const readings: Partial<Record<ConductorPassPhase, PhaseAccumulator>> = {};
     for (const [phase, value] of this.phases) {
       readings[phase] = value;
@@ -310,6 +381,9 @@ export class PassPhaseRecorder {
                 verbCalls: acc.verbCalls,
                 verbFallbacks: acc.verbFallbacks,
                 shadowMismatches: acc.shadowMismatches,
+                ...(acc.stateReadMs > 0 ? { stateReadMs: acc.stateReadMs } : {}),
+                ...(acc.stateWriteMs > 0 ? { stateWriteMs: acc.stateWriteMs } : {}),
+                ...(acc.lockWaitMs > 0 ? { lockWaitMs: acc.lockWaitMs } : {}),
                 ...(acc.callDurationSamples.length === 0
                   ? {}
                   : {
@@ -323,7 +397,14 @@ export class PassPhaseRecorder {
         ]),
       ),
     };
-    return conductorPassTimingOf(this.clockMs() - this.startedAtMs, phaseReadings, stateReads, types.isProxy, gatePollSources);
+    return conductorPassTimingOf(
+      this.clockMs() - this.startedAtMs,
+      phaseReadings,
+      this.stateCostList('read'),
+      types.isProxy,
+      gatePollSources,
+      { stateWrites: this.stateCostList('write'), lockWaits: this.stateCostList('lock-wait') },
+    );
   }
 
   private bump(phase: ConductorPassPhase, field: 'verbCalls' | 'verbFallbacks' | 'shadowMismatches'): void {
