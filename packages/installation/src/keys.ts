@@ -278,6 +278,7 @@ export const V2_SEAT_KEYS: readonly string[] = freezeKeys<SeatSection>()([
   'until',
   'reviewApiModel',
   'contextTokens',
+  'dailyRequestBudget',
 ]);
 
 export const CHAIN_KEYS = freezeKeys<ChainsSection>()([
@@ -554,7 +555,13 @@ export const CONDUCTOR_REAPER_EXTRA_ROOT_KEYS: readonly string[] = ['path', 'rep
 export const CONDUCTOR_REAPER_EXTRA_ROOT_FORGE_KEYS: readonly string[] = ['owner', 'repo'];
 
 export const CONDUCTOR_REAPER_ARCHIVE_KEYS: readonly string[] =
-  freezeKeys<ConductorReaperArchivePolicy>()(['destination', 'retentionDays', 'excludeProjects']);
+  freezeKeys<ConductorReaperArchivePolicy>()([
+    'destination',
+    'retentionDays',
+    'excludeProjects',
+    'lanes',
+    'laneParkedMinutes',
+  ]);
 
 export const CONDUCTOR_REAPER_DISK_KEYS: readonly string[] =
   freezeKeys<ConductorReaperDiskPolicy>()(['minFreePercent', 'clearFreePercent']);

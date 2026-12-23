@@ -37,6 +37,7 @@ import type {
 import {
   ForgeActionAdapter,
   LaneRun,
+  PassPhaseRecorder,
   buildArtifactManifest,
   computeBriefPackageDigest,
   laneRunConductEntry,
@@ -212,6 +213,32 @@ describe('apps/cli composition', () => {
       expect(forgeDeps?.mergeRecordRepo).toBeDefined();
       expect(forgeDeps?.lanePlanRepo).toBeDefined();
     });
+  });
+
+  it('a pass records the reads, writes and lock waits of the assessment store', async () => {
+    const rt = pinnedRuntime({ stateDir: fixtureStateDir });
+    const { timing } = await new PassPhaseRecorder().measure(() =>
+      rt.evidence.evidenceAssessmentRepository.saveAssessment({
+        id: 'assessment-timed',
+        projectId: 'proj-cli-test',
+        attemptId: 'att-timed',
+        candidateHeadSha: makeHeadH(),
+        policyRevision: 'pol-1',
+        implementerModel: 'implementer-mod',
+        requiredChecks: [],
+        state: 'pending',
+        verificationReceipts: [],
+        reviewReceipts: [],
+        findingDispositions: [],
+        acceptanceReceiptId: null,
+        blockers: [],
+        revision: 1,
+        updatedAtIso: '2026-12-22T10:00:00.000Z',
+      }),
+    );
+    for (const list of [timing?.stateReads, timing?.stateWrites, timing?.lockWaits]) {
+      expect(list).toEqual([expect.objectContaining({ file: 'assessments', count: 1 })]);
+    }
   });
 
   describe('H7: end-to-end grant action scope check at consumption', () => {

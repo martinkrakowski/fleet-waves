@@ -231,6 +231,8 @@ done`;
  *
  * An unreadable `/proc/<pid>/cmdline` is never a positive liveness match: the job then reports `DIED`, so
  * the caller falls through to the per-job `poll` instead of trusting an unverified `RUNNING`.
+ * An `exit` entry that is there but cannot be read as a record (empty, cut off, no permission, not a regular
+ * file, a dangling symbolic link) reports `DIED` too, whatever its process does, unless the job is timed out.
  */
 const STATUS_SCRIPT = String.raw`root=$1; shift
 if [ -z "$root" ]; then
@@ -260,6 +262,8 @@ for dir in "$root"/$prefix-*/; do
     echo "J $id FINISHED $start $deadline $code $ended $mac"
   elif [ -f "$dir/timed-out" ] || [ "$now" -ge "$deadline" ]; then
     echo "J $id TIMEDOUT $start $deadline"
+  elif [ -e "$dir/exit" ] || [ -L "$dir/exit" ]; then
+    echo "J $id DIED $start $deadline"
   else
     pid=$(cat "$dir/pid" 2>/dev/null)
     if alive; then echo "J $id RUNNING $start $deadline"; else echo "J $id DIED $start $deadline"; fi

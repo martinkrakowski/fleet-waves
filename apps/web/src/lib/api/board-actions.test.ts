@@ -7,6 +7,8 @@ import {
   resolveOwnerItemViaProxy,
   withdrawConfirmBody,
   type ProxySender,
+  resolveOutcomeBanner,
+  type BoardActionFailureCode,
 } from "./board-actions";
 
 const ok = (body: unknown): ReturnType<ProxySender> =>
@@ -259,5 +261,36 @@ describe("confirm bodies", () => {
     expect(withdrawConfirmBody("other", null, "").does).toBe(
       "withdraws other: owner item; the item leaves Waiting",
     );
+  });
+});
+
+describe("resolveOutcomeBanner", () => {
+  const failure = (code: BoardActionFailureCode) =>
+    resolveOutcomeBanner({ ok: false, code, reason: "example reason" });
+
+  it("does not claim that an uncertain write was not recorded", () => {
+    for (const code of ["timeout", "network", "unavailable", "malformed"] as const) {
+      expect(failure(code)).toEqual({
+        tone: "warn",
+        text: `This may or may not have been recorded (${code}): example reason. Reload the page and check before you try again.`,
+      });
+    }
+  });
+
+  it("says a refused write was not recorded", () => {
+    for (const code of ["refused", "forbidden", "not-found", "not-implemented", "rate-limited"] as const) {
+      expect(failure(code)).toEqual({ tone: "danger", text: `Not recorded (${code}): example reason` });
+    }
+  });
+
+  it("tells a recorded write from an unchanged one", () => {
+    expect(resolveOutcomeBanner({ ok: true, outcome: "resolved", revision: 2 })).toEqual({
+      tone: "ok",
+      text: "Recorded; the item leaves Waiting.",
+    });
+    expect(resolveOutcomeBanner({ ok: true, outcome: "unchanged", revision: 2 })).toEqual({
+      tone: "ok",
+      text: "Already resolved; nothing was changed.",
+    });
   });
 });

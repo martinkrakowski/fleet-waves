@@ -663,6 +663,10 @@ describe('isPlatformRepository (GATE1)', () => {
     'https://github.com/martinkrakowski/fleet-waves.git/',
     'ssh://git@github.com/martinkrakowski/fleet-waves.git',
     'git@github.com:martinkrakowski/fleet-v2.git',
+    'https://GitHub.com/MartinKrakowski/Fleet-V2.git',
+    'git@github.com:MartinKrakowski/Fleet-Waves.git',
+    'martinkrakowski/fleet-v2',
+    'martinkrakowski/fleet-waves',
   ])('accepts %s', (url) => {
     expect(isPlatformRepository(url)).toBe(true);
   });
@@ -675,6 +679,8 @@ describe('isPlatformRepository (GATE1)', () => {
     'https://github.com/martinkrakowski/not-fleet-v2.git',
     'https://evil.example/https://github.com/martinkrakowski/fleet-v2.git',
     'git@gitlab.com:martinkrakowski/fleet-v2.git',
+    'someone-else/fleet-waves',
+    'https://user@github.com/martinkrakowski/fleet-v2.git',
     'repo-example-1',
     '',
   ])('rejects %s', (url) => {
