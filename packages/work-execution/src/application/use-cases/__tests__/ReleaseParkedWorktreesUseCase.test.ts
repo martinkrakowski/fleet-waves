@@ -19,7 +19,7 @@ import type {
 } from '../../../domain/execution-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
-import { parseWorktreeReleasedDetail } from '../../../domain/park-release.js';
+import { WORKTREE_RELEASE_INTENT_VERSION, formatWorktreeReleasedDetail, parseWorktreeReleasedDetail } from '../../../domain/park-release.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type {
   InspectWorktreeForRemovalResult,
@@ -396,6 +396,15 @@ describe('ReleaseParkedWorktreesUseCase', () => {
 
     const WITH_ARCHIVE = ['inspect', 'archive', 'push', 'ls-remote'];
     const versions = (journal: readonly ActionJournalEntryRecord[]) => journal.map((entry) => entry.detail?.split(' ')[0]);
+    /** The open intent of a release an earlier sweep did not end. */
+    const begun = (): ActionJournalEntryRecord => ({
+      id: 'begun', attemptId: ATTEMPT, workOrderId: WORK_ORDER, action: 'collect', baseCommit: 'b'.repeat(40), recordedAtIso: PARKED_AT,
+      status: 'completed', sessionId: null,
+      detail: formatWorktreeReleasedDetail(
+        { runId: RUN, attemptId: ATTEMPT, worktreePath: WORKTREE, branchName: BRANCH, headSha: HEAD, patchPath: PATCH, releasedAtIso: PARKED_AT },
+        WORKTREE_RELEASE_INTENT_VERSION,
+      ),
+    });
     /** Dirty on the first inspection, clean afterwards. */
     const thenClean = (tracked: number, untracked: number) => {
       let inspected = 0;
@@ -457,6 +466,56 @@ describe('ReleaseParkedWorktreesUseCase', () => {
         expect(calls).toContain('apply');
         expect(versions(journal).at(-1)).toBe(last);
       }
+    });
+
+    const UNTOUCHED = [...WITH_ARCHIVE, 'preserve', 'verify', 'lane-archive', 'verify-exact', 'journal', 'journal'];
+
+    it('touches nothing when the run is resumed while it is being archived, and journals the release as undone', async () => {
+      let resumed = false;
+      const { useCase, calls, journal } = setup({
+        laneArchive: () => { resumed = true; return archived(); },
+        inspect: thenClean(1, 1),
+        getRun: async () => (resumed ? runRecord({ parked: null, revision: 2 }) : runRecord()),
+      });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'state-changed' }] });
+      expect(calls).toEqual(UNTOUCHED);
+      expect(versions(journal)).toEqual(['worktree-release-intent/v1', 'worktree-release-undone/v1']);
+    });
+
+    it('touches nothing when a stop is asked for while the lane is being archived, and journals the release as undone', async () => {
+      const lane = setup({ laneArchive: () => { lane.useCase.requestStop(); return archived(); }, inspect: thenClean(1, 1) });
+      expect(await lane.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'stopped' }] });
+      expect(lane.calls).toEqual(UNTOUCHED);
+      expect(versions(lane.journal)).toEqual(['worktree-release-intent/v1', 'worktree-release-undone/v1']);
+    });
+
+    it('says the release is unfinished when a late stop cannot be journalled as undone, and still touches nothing', async () => {
+      let appended = 0;
+      const lane = setup({
+        laneArchive: () => { lane.useCase.requestStop(); return archived(); },
+        inspect: thenClean(1, 1),
+        append: async () => { if ((appended += 1) > 1) throw new Error('store'); },
+      });
+      expect(await lane.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ refused: [{ runId: RUN, reason: 'release-unfinished' }] });
+      expect(lane.calls).toEqual(UNTOUCHED);
+      expect(versions(lane.journal)).toEqual(['worktree-release-intent/v1']);
+    });
+
+    it.each([
+      ['its edits still in the worktree', status(1, 1), true, 'release-put-back', ['inspect', 'verify', 'journal'], ['worktree-release-undone/v1']],
+      ['its edits out of the worktree', status(0, 0), false, 'release-unfinished', ['inspect', 'verify'], []],
+    ])('with the archive switched off again, refuses an unfinished release with %s', async (_label, seen, there, reason, expected, journalled) => {
+      const { useCase, calls, journal } = setup({ inspect: () => seen, verify: () => there, journalled: [begun()] });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason }] });
+      expect(calls).toEqual(expected);
+      expect(versions(journal)).toEqual(journalled);
+    });
+
+    it('with the archive switched off again, records the removal an unfinished release had already done', async () => {
+      const { useCase, calls, journal } = setup({ inspect: () => ({ outcome: 'refused', reason: 'not-a-linked-worktree' }), journalled: [begun()] });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [{ runId: RUN, patchPath: PATCH }], refused: [] });
+      expect(calls).toEqual(['inspect', 'journal']);
+      expect(versions(journal)).toEqual(['worktree-released/v1']);
     });
 
     it('is not configured without the means to put edits back, and touches nothing', async () => {

@@ -790,7 +790,7 @@ interface StoredMeta {
   readonly sha256: Readonly<Record<string, unknown>>;
 }
 
-const isText = (value: unknown): boolean => typeof value === 'string' && value !== '';
+const isSafeId = (value: unknown): boolean => typeof value === 'string' && SAFE_ID.test(value);
 const isObjectId = (value: unknown): boolean => typeof value === 'string' && OBJECT_ID.test(value);
 const isRecord = (value: unknown): boolean => typeof value === 'object' && value !== null && !Array.isArray(value);
 /**
@@ -799,9 +799,9 @@ const isRecord = (value: unknown): boolean => typeof value === 'object' && value
  */
 const META_SHAPE: Readonly<Record<string, (value: unknown) => boolean>> = {
   version: (value) => value === 1,
-  runId: isText,
-  workOrderId: isText,
-  attemptId: isText,
+  runId: isSafeId,
+  workOrderId: isSafeId,
+  attemptId: isSafeId,
   parkedReason: (value) => value === null || (typeof value === 'string' && SAFE_REASON.test(value)),
   baseCommit: isObjectId,
   headCommit: isObjectId,

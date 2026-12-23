@@ -248,6 +248,8 @@ describe('LaneArchiveAdapter', { timeout: 60_000 }, () => {
       ['a known key gives way to an unknown one', (_l, at) => reseal(at, (meta) => { delete meta['attemptId']; meta['extra'] = 'x'; })],
       ['it has another version', (_l, at) => reseal(at, (meta) => { meta['version'] = 2; })],
       ['a value has another shape', (_l, at) => reseal(at, (meta) => { meta['sourceFolder'] = 'relative/folder'; })],
+      ['its attempt id is not an id', (_l, at) => reseal(at, (meta) => { meta['attemptId'] = '../attempt'; })],
+      ['its work order id is not an id', (_l, at) => reseal(at, (meta) => { meta['workOrderId'] = 'wo 1'; })],
       ['the secret flag is not a boolean', (_l, at) => reseal(at, (meta) => { meta['secretShaped'] = 'no'; })],
       ['it leaves the bundle out', (_l, at) => reseal(at, (meta) => {
         const kept = Object.entries(meta['sha256'] as object).filter(([name]) => !name.endsWith('.bundle'));
