@@ -137,7 +137,7 @@ function reasonOfThrown(error: unknown, isProxy: IsProxy): 'unknown-version' | '
 
 function isOversizedPlainArray(value: unknown): boolean {
   try {
-    if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) {
+    if (!Array.isArray(value)) {
       return false;
     }
     const descriptor = Object.getOwnPropertyDescriptor(value, 'length');

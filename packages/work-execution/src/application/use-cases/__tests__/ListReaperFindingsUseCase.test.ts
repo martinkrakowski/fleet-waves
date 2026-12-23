@@ -364,8 +364,8 @@ describe('ListReaperFindingsUseCase', () => {
       '~home',
       '.',
       '..',
-      'ghp_secretvalue1234567890',
-      'sk-ant-secretvalue12345',
+      'glpat-abcdef123456',
+      'xoxb-short',
     ];
     for (const subject of subjects) {
       const result = await makeUseCase(() => [
