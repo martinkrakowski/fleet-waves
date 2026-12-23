@@ -13,6 +13,9 @@ import {
   projectProjectList,
   projectQuestion,
   projectQuestionResult,
+  projectSeatAssignments,
+  projectSeatCatalog,
+  projectSeatNext,
   projectUsageSum,
   projectWorkOrder,
   MAX_PROJECTION_ATTEMPTS,
@@ -948,5 +951,379 @@ describe("fan-out cost projections", () => {
     expect(unreadableUsage.measured).toBe(0);
     expect(unreadableUsage.notMeasured).toBe(1);
     expect(unreadableUsage.measuredUsd).toBeNull();
+  });
+});
+
+describe("seat projections", () => {
+  const ARRAY_LIKE = { length: 1_000_000_000 };
+
+  it("seat projections never throw on a malformed result", () => {
+    for (const malformed of [null, [], "not a result", ARRAY_LIKE]) {
+      expect(() => projectSeatCatalog(malformed)).not.toThrow();
+      expect(() => projectSeatNext(malformed)).not.toThrow();
+      expect(() => projectSeatAssignments(malformed)).not.toThrow();
+      expect(projectSeatCatalog(malformed).outcome).toBe("unknown");
+      expect(projectSeatNext(malformed).outcome).toBe("unknown");
+      expect(projectSeatAssignments(malformed).outcome).toBe("unknown");
+    }
+
+    const catalog = projectSeatCatalog({
+      outcome: "ok",
+      unhealthySeatIds: ARRAY_LIKE,
+      policy: { rotate: ARRAY_LIKE },
+      catalog: {
+        seats: ARRAY_LIKE,
+        chains: {
+          implementer: ARRAY_LIKE,
+          fix: ARRAY_LIKE,
+          reviewer: ARRAY_LIKE,
+        },
+      },
+    });
+    expect(catalog.unhealthySeatIds).toEqual([]);
+    expect(catalog.policy?.rotate).toEqual([]);
+    expect(catalog.seats).toEqual([]);
+    expect(catalog.chains?.implementer).toEqual([]);
+    expect(catalog.chains?.fix).toEqual([]);
+    expect(catalog.chains?.reviewer).toEqual([]);
+
+    const next = projectSeatNext({
+      outcome: "selected",
+      seat: { on: ARRAY_LIKE },
+      fallbackChain: ARRAY_LIKE,
+      skipped: ARRAY_LIKE,
+    });
+    expect(next.seat?.on).toEqual([]);
+    expect(next.fallbackChain).toEqual([]);
+    expect(next.skipped).toEqual([]);
+
+    const assignments = projectSeatAssignments({
+      outcome: "found",
+      implementers: ARRAY_LIKE,
+      reviews: ARRAY_LIKE,
+    });
+    expect(assignments.implementers).toEqual([]);
+    expect(assignments.reviews).toEqual([]);
+
+    const wrongTypes = projectSeatNext({
+      outcome: 7,
+      asOfIso: 9,
+      input: [],
+      seat: "not a seat",
+      ticket: 5,
+      fallbackChain: [null, "not a seat"],
+      skipped: [null],
+    });
+    expect(wrongTypes.outcome).toBe("unknown");
+    expect(wrongTypes.asOfIso).toBeNull();
+    expect(wrongTypes.input).toBeNull();
+    expect(wrongTypes.seat).toBeNull();
+    expect(wrongTypes.ticket).toBeNull();
+    expect(wrongTypes.fallbackChain).toEqual([]);
+    expect(wrongTypes.skipped).toEqual([]);
+  });
+
+  it("seat projections drop every unlisted field", () => {
+    const catalog = projectSeatCatalog({
+      outcome: "ok",
+      reason: "catalog-code",
+      unhealthySeatIds: ["seat-1"],
+      policy: {
+        rotate: ["first-pass", "review"],
+        cooldownMinutes: 30,
+        observationCooldownMinutes: 10,
+        hostName: "marker-host",
+      },
+      catalog: {
+        plan: { name: "marker-plan" },
+        seats: [
+          {
+            id: "seat-1",
+            tool: "opencode",
+            model: "provider/model",
+            variant: "variant-1",
+            agent: "lane",
+            costClass: "free",
+            health: "healthy",
+            state: "active",
+            until: "2026-12-24T00:00:00.000Z",
+            reason: "marker reason text",
+            hostName: "marker-host",
+          },
+        ],
+        chains: {
+          implementer: [
+            {
+              seatId: "seat-1",
+              triggers: ["failure"],
+              hostName: "marker-host",
+            },
+          ],
+          fix: [],
+          reviewer: [{ seatId: "seat-1", triggers: [], path: "marker-path" }],
+        },
+        hostName: "marker-host",
+      },
+      hostName: "marker-host",
+    });
+    expect(catalog).toEqual({
+      outcome: "ok",
+      reason: "catalog-code",
+      unhealthySeatIds: ["seat-1"],
+      policy: {
+        rotate: ["first-pass", "review"],
+        cooldownMinutes: 30,
+        observationCooldownMinutes: 10,
+      },
+      seats: [
+        {
+          id: "seat-1",
+          tool: "opencode",
+          model: "provider/model",
+          variant: "variant-1",
+          agent: "lane",
+          costClass: "free",
+          health: "healthy",
+          state: "active",
+          until: "2026-12-24T00:00:00.000Z",
+        },
+      ],
+      chains: {
+        implementer: [{ seatId: "seat-1", triggers: ["failure"] }],
+        fix: [],
+        reviewer: [{ seatId: "seat-1", triggers: [] }],
+      },
+    });
+
+    const next = projectSeatNext({
+      outcome: "pinned",
+      asOfIso: "2026-12-23T00:00:00.000Z",
+      input: {
+        projectId: "project-1",
+        role: "review",
+        kind: "code-review",
+        workOrderId: "wo-1",
+        attemptId: "attempt-1",
+        round: 1,
+        nowIso: "2026-12-23T00:00:00.000Z",
+        hostName: "marker-host",
+      },
+      reason: "seat-code",
+      pinReason: "recorded-fail",
+      seatIndex: 1,
+      seat: {
+        id: "seat-1",
+        model: "provider/model",
+        tool: "opencode",
+        variant: "variant-1",
+        agent: "lane",
+        on: ["failure"],
+        costClass: "paid",
+        billing: "metered",
+        billingMismatch: {
+          costClass: "free",
+          billing: "plan",
+          hostName: "marker-host",
+        },
+        hostName: "marker-host",
+      },
+      fallbackChain: [
+        {
+          id: "seat-2",
+          model: "provider/other",
+          tool: "opencode",
+          variant: null,
+          agent: null,
+          on: [],
+          costClass: null,
+          billing: "unknown",
+          billingMismatch: null,
+          hostName: "marker-host",
+        },
+      ],
+      skipped: [
+        {
+          id: "seat-3",
+          reason: "cooling",
+          until: "2026-12-24T00:00:00.000Z",
+          observationId: "observation-1",
+          hostName: "marker-host",
+        },
+      ],
+      ticket: {
+        read: 2,
+        revision: 3,
+        advisory: true,
+        hostName: "marker-host",
+      },
+      busyUnknown: true,
+      startingSeatLine: "seat-line",
+      hostName: "marker-host",
+    });
+    expect(next).toEqual({
+      outcome: "pinned",
+      asOfIso: "2026-12-23T00:00:00.000Z",
+      input: {
+        projectId: "project-1",
+        role: "review",
+        kind: "code-review",
+        workOrderId: "wo-1",
+        attemptId: "attempt-1",
+        round: 1,
+        nowIso: "2026-12-23T00:00:00.000Z",
+      },
+      reason: "seat-code",
+      pinReason: "recorded-fail",
+      seatIndex: 1,
+      seat: {
+        id: "seat-1",
+        model: "provider/model",
+        tool: "opencode",
+        variant: "variant-1",
+        agent: "lane",
+        on: ["failure"],
+        costClass: "paid",
+        billing: "metered",
+        billingMismatch: { costClass: "free", billing: "plan" },
+      },
+      fallbackChain: [
+        {
+          id: "seat-2",
+          model: "provider/other",
+          tool: "opencode",
+          variant: null,
+          agent: null,
+          on: [],
+          costClass: null,
+          billing: "unknown",
+          billingMismatch: null,
+        },
+      ],
+      skipped: [
+        {
+          id: "seat-3",
+          reason: "cooling",
+          until: "2026-12-24T00:00:00.000Z",
+          observationId: "observation-1",
+        },
+      ],
+      ticket: { read: 2, revision: 3, advisory: true },
+      busyUnknown: true,
+      startingSeatLine: "seat-line",
+    });
+
+    const assignments = projectSeatAssignments({
+      outcome: "found",
+      workOrderId: "wo-1",
+      projectId: "project-1",
+      familyRuleHolds: false,
+      implementers: [
+        {
+          attemptId: "attempt-1",
+          role: "first-pass",
+          round: 0,
+          seatId: "seat-1",
+          tool: "opencode",
+          model: "provider/model",
+          variant: "variant-1",
+          agent: "lane",
+          familyCheck: "pass",
+          billing: {
+            status: "known",
+            billing: "metered",
+            costClass: "paid",
+            hostName: "marker-host",
+          },
+          cooling: {
+            reason: "cooling",
+            until: "2026-12-24T00:00:00.000Z",
+            observationId: "observation-1",
+            hostName: "marker-host",
+          },
+          hostName: "marker-host",
+        },
+      ],
+      reviews: [
+        {
+          attemptId: "attempt-1",
+          candidateHeadSha: "0123456789abcdef0123456789abcdef01234567",
+          kind: "code-review",
+          seatId: "seat-2",
+          model: "provider/reviewer",
+          receiptId: "receipt-1",
+          requestId: "request-1",
+          verdict: "passed",
+          familyCheck: "unknown",
+          hostName: "marker-host",
+        },
+      ],
+      hostName: "marker-host",
+    });
+    expect(assignments).toEqual({
+      outcome: "found",
+      workOrderId: "wo-1",
+      projectId: "project-1",
+      familyRuleHolds: false,
+      implementers: [
+        {
+          attemptId: "attempt-1",
+          role: "first-pass",
+          round: 0,
+          seatId: "seat-1",
+          tool: "opencode",
+          model: "provider/model",
+          variant: "variant-1",
+          agent: "lane",
+          familyCheck: "pass",
+          billing: {
+            status: "known",
+            billing: "metered",
+            costClass: "paid",
+          },
+          cooling: {
+            reason: "cooling",
+            until: "2026-12-24T00:00:00.000Z",
+            observationId: "observation-1",
+          },
+        },
+      ],
+      reviews: [
+        {
+          attemptId: "attempt-1",
+          candidateHeadSha: "0123456789abcdef0123456789abcdef01234567",
+          kind: "code-review",
+          seatId: "seat-2",
+          model: "provider/reviewer",
+          receiptId: "receipt-1",
+          requestId: "request-1",
+          verdict: "passed",
+          familyCheck: "unknown",
+        },
+      ],
+    });
+  });
+
+  it("a seat reason passes only as a code", () => {
+    expect(
+      projectSeatCatalog({ outcome: "unknown", reason: "seat available" }).reason,
+    ).toBeNull();
+    expect(
+      projectSeatCatalog({ outcome: "unknown", reason: "a".repeat(65) }).reason,
+    ).toBeNull();
+    expect(
+      projectSeatCatalog({ outcome: "unknown", reason: "Seat_Available" }).reason,
+    ).toBeNull();
+    expect(
+      projectSeatCatalog({ outcome: "unknown", reason: "seat-available" }).reason,
+    ).toBe("seat-available");
+    expect(
+      projectSeatNext({ outcome: "refused", reason: "seat available" }).reason,
+    ).toBeNull();
+    expect(
+      projectSeatNext({ outcome: "refused", reason: "a".repeat(65) }).reason,
+    ).toBeNull();
+    expect(
+      projectSeatNext({ outcome: "refused", reason: "seat-available" }).reason,
+    ).toBe("seat-available");
   });
 });
