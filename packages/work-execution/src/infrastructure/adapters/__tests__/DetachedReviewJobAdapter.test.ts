@@ -234,7 +234,7 @@ describe('DetachedReviewJobAdapter', () => {
     }
   });
 
-  it('reads timeout once the deadline has passed', async () => {
+  it('reads timeout once the deadline has passed and the process is gone', async () => {
     const now = Math.floor(Date.now() / 1000);
     writeJobDir(ID, { start: now - 2000, deadline: now - 10 });
     expect(await adapter.status({ requestId: ID })).toMatchObject({ state: 'timeout' });
@@ -244,7 +244,9 @@ describe('DetachedReviewJobAdapter', () => {
     expect((await adapter.status({ requestId: liveId })).state).toBe('running');
     const meta = join(dirOf(liveId), 'meta');
     writeFileSync(meta, `${now - 2000} ${now - 10} ${liveId} attempt-1 ${HEAD} code-review\n`);
-    expect((await adapter.status({ requestId: liveId })).state).toBe('timeout');
+    expect((await adapter.status({ requestId: liveId })).state).toBe('running');
+    process.kill(-pidOf(liveId), 'SIGKILL');
+    expect((await until(() => adapter.status({ requestId: liveId }), (s) => s.state !== 'running')).state).toBe('timeout');
   });
 
   it('reads died when no pid file appeared within the start grace, running within it', async () => {
@@ -597,6 +599,18 @@ describe('DetachedReviewJobAdapter', () => {
       expect(await reserve(nth(14), 'seat-14')).toEqual(FULL);
     });
 
+    it('counts a job past its deadline until its process is gone', async () => {
+      expect((await startReserved(adapter, jobOf({}, requestOf({ requestId: nth(0) })))).outcome).toBe('started');
+      const pid = await started(nth(0));
+      const now = nowSec();
+      writeFileSync(join(dirOf(nth(0)), 'meta'), `${now - 2000} ${now - 10} ${nth(0)} attempt-1 ${HEAD} code-review\n`);
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      expect(await reserve(nth(2))).toEqual(FULL);
+      process.kill(-pid, 'SIGKILL');
+      await until(() => existsSync(`/proc/${pid}`), (alive) => !alive);
+      expect(await reserve(nth(2))).toEqual(RESERVED);
+    });
+
     it.each([
       ['an empty', ''],
       ['a malformed', 'garbage\n'],
@@ -610,6 +624,79 @@ describe('DetachedReviewJobAdapter', () => {
       process.kill(-pid, 'SIGKILL');
       await until(() => existsSync(`/proc/${pid}`), (alive) => !alive);
       expect(await reserve(nth(2))).toEqual(RESERVED);
+    });
+
+    /** A job that starts `reviewer` in a session of its own, records it as the job verb does, and is then killed alone. */
+    async function deadJobWithReviewer(reviewer: string, born = '$(cut -d" " -f22 /proc/$g/stat)'): Promise<number> {
+      const cli = fakeCli('reviewing.sh', `cat > /dev/null; setsid ${reviewer} </dev/null >/dev/null 2>&1 & g=$!; sleep 0.3
+echo "$g ${born}" > "$7/reviewers.tmp"; mv "$7/reviewers.tmp" "$7/reviewers"; exec sleep 30`);
+      expect((await startReserved(adapterWith(cli), jobOf({}, requestOf({ requestId: nth(0) })))).outcome).toBe('started');
+      const pid = await started(nth(0));
+      const record = join(dirOf(nth(0)), 'reviewers');
+      await until(() => existsSync(record), (ok) => ok);
+      const group = Number(readFileSync(record, 'utf8').split(' ')[0]);
+      pids.push(group);
+      process.kill(-pid, 'SIGKILL');
+      await until(() => existsSync(`/proc/${pid}`), (alive) => !alive);
+      return group;
+    }
+    const groupAlive = (group: number): boolean => {
+      try {
+        process.kill(-group, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    it('ends the reviewer a dead job left, and only then reads the job as died', async () => {
+      const group = await deadJobWithReviewer('sleep 30');
+      expect(groupAlive(group)).toBe(true);
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect((await until(() => adapter.status({ requestId: nth(0) }), (s) => s.state !== 'running')).state).toBe('died');
+      expect(groupAlive(group)).toBe(false);
+    });
+
+    it('sends TERM first and lets the reviewer finish its own stop, reading the job as running until then', async () => {
+      const stopped = join(base, 'stopped');
+      const reviewer = fakeCli('trapper.sh', `trap 'sleep 1; echo done > ${stopped}; exit 0' TERM; while :; do sleep 0.1; done`);
+      const group = await deadJobWithReviewer(reviewer);
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect((await until(() => adapter.status({ requestId: nth(0) }), (s) => s.state !== 'running')).state).toBe('died');
+      expect(readFileSync(stopped, 'utf8')).toBe('done\n');
+      expect(groupAlive(group)).toBe(false);
+    });
+
+    it('kills a reviewer that ignores TERM only once the grace is over', async () => {
+      const group = await deadJobWithReviewer(fakeCli('deaf.sh', `trap '' TERM; while :; do sleep 0.1; done`));
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect(groupAlive(group)).toBe(true);
+      writeFileSync(join(dirOf(nth(0)), `term-${group}`), `${nowSec() - 60}\n`);
+      expect((await until(() => adapter.status({ requestId: nth(0) }), (s) => s.state !== 'running')).state).toBe('died');
+      expect(groupAlive(group)).toBe(false);
+    });
+
+    it('keeps the slot of a dead job while a group without its leader remains, and does not signal it', async () => {
+      const group = await deadJobWithReviewer(`sh -c 'sleep 30 & sleep 0.6'`);
+      await until(() => existsSync(`/proc/${group}`), (alive) => !alive);
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      expect(await reserve(nth(2))).toEqual(FULL);
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('running');
+      expect(groupAlive(group)).toBe(true);
+      process.kill(-group, 'SIGKILL');
+      await until(() => groupAlive(group), (alive) => !alive);
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('died');
+      expect(await reserve(nth(2))).toEqual(RESERVED);
+    });
+
+    it('neither signals nor counts a recorded pid that now belongs to another process', async () => {
+      const group = await deadJobWithReviewer('sleep 30', '1');
+      expect((await adapter.status({ requestId: nth(0) })).state).toBe('died');
+      expect(await reserve(nth(1))).toEqual(RESERVED);
+      expect(await reserve(nth(2))).toEqual(RESERVED);
+      expect(groupAlive(group)).toBe(true);
     });
 
     it('waits for a held lock and takes over one whose holder is gone', async () => {
