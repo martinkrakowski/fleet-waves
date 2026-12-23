@@ -10,6 +10,8 @@ import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/Attem
 import { SeatCatalogAdapter } from '../../../infrastructure/adapters/SeatCatalogAdapter.adapter.js';
 import type { PreviewSeatSelectionDependencies } from '../PreviewSeatSelectionUseCase.use-case.js';
 import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
+import { SeatBarUnreadableError } from '../free-seat-eligibility.js';
+import { seatBarResolver } from '../seat-bar.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const MIDNIGHT = '2026-10-28T00:00:00.000Z';
@@ -49,6 +51,24 @@ describe('budgetRestingSeats', () => {
     expect(restingIds(100, attempts)).toEqual([]);
     const atDayStart = attempt('a', 1, { createdAtIso: '2026-10-27T00:00:00.000Z' });
     expect(restingIds(100, [...attempts, atDayStart])).toEqual(['a']);
+  });
+
+  const YESTERDAY = '2026-10-26T12:00:00.000Z';
+
+  it.each([
+    ['an unreadable creation date and an earlier update', { createdAtIso: 'broken 1', updatedAtIso: YESTERDAY }],
+    ['two unreadable dates', { createdAtIso: 'broken 1', updatedAtIso: undefined }],
+    ['two dates far ahead', { createdAtIso: '2030-01-01T00:00:00Z', updatedAtIso: '2030-01-01T00:00:00Z' }],
+    ['a creation date far ahead and an earlier update', { createdAtIso: '2030-01-01T00:00:00Z', updatedAtIso: YESTERDAY }],
+  ])('does not count an attempt with %s', (_, dates) => {
+    expect(restingIds(1, [attempt('a', 100, dates)])).toEqual([]);
+  });
+
+  it.each([
+    ['up to 24 hours ahead', '2026-10-28T10:00:00.000Z'],
+    ['more than 24 hours ahead, updated today', '2030-01-01T00:00:00Z'],
+  ])('counts an attempt created %s as today', (_, createdAtIso) => {
+    expect(restingIds(100, [attempt('a', 100, { createdAtIso })])).toEqual(['a']);
   });
 
   it('rests no seat for an unreadable clock', () => {
@@ -196,5 +216,48 @@ describe('a daily request budget over stored attempts', () => {
   ])('%s', async (_, budget, seatIndex) => {
     const result = await preview({ dailyRequestBudget: budget }, await storedAttempts(records));
     expect(result).toMatchObject({ outcome: 'selected', seatIndex });
+  });
+});
+
+/** The bar over seats `a` and `b`, both in every chain, with a budget of 100 on each seat named in `budgeted`. */
+function bar(budgeted: readonly string[], attempts: () => Promise<AttemptRecord[]>, restMinutes = 0) {
+  const chain = [{ seatId: 'a' }, { seatId: 'b' }];
+  const seats = ['a', 'b'].map((id) => catalogSeat(id, budgeted.includes(id) ? { dailyRequestBudget: 100 } : {}));
+  return seatBarResolver({
+    freeSeatBar: async () => [],
+    seatCatalog: new SeatCatalogAdapter({ seats, chains: { implementer: chain, fix: chain, reviewer: chain } }),
+    attempts: { listAllAttempts: attempts },
+    restMinutes,
+    nowIso: () => NOW,
+  });
+}
+
+describe('the seat bar with a daily request budget', () => {
+  it.each(['implementer', 'fix', 'reviewer'] as const)('bars a seat whose budget is spent (%s)', async (role) => {
+    await expect(bar(['a'], async () => [attempt('a', 100)])('wo', role)).resolves.toEqual(['a']);
+  });
+
+  it('gives the seats of a role whose every seat has spent its budget', async () => {
+    const attempts = async () => [attempt('a', 100), attempt('b', 100)];
+    await expect(bar(['a', 'b'], attempts)('wo', 'fix')).resolves.toEqual([]);
+  });
+
+  it('keeps a cooling seat barred when the other seat has spent its budget', async () => {
+    const attempts = async () => [attempt('a', 1, { stopReason: 'rate-limited' }), attempt('b', 100)];
+    await expect(bar(['b'], attempts, 60)('wo', 'fix')).resolves.toEqual(['a']);
+  });
+
+  it('reads no attempts when nothing rests a seat', async () => {
+    const attempts = async (): Promise<AttemptRecord[]> => {
+      throw new Error('read');
+    };
+    await expect(bar([], attempts)('wo', 'fix')).resolves.toEqual([]);
+  });
+
+  it('gives no seat when a budget is declared and the attempts cannot be read', async () => {
+    const attempts = async (): Promise<AttemptRecord[]> => {
+      throw new Error('read');
+    };
+    await expect(bar(['a'], attempts)('wo', 'fix')).rejects.toThrow(SeatBarUnreadableError);
   });
 });
