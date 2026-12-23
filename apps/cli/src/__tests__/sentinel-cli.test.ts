@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AdvisoryStoreAdapter,
   DiagnoseInvariantFailureUseCase,
+  ExecutionJournalAdapter,
   FindingsLogJsonlAdapter,
   HeldWorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
@@ -14,7 +15,9 @@ import {
   TelemetryDispositionAdapter,
   WorkOrderRepositoryAdapter,
   computeRegisterWorkOrderRequestDigest,
+  gateJobKeyHash,
   laneRunPremergeKey,
+  latestGateJobKey,
   overlapPathCode,
   type CommandExecutorPort,
   type DiagnoseInvariantFailureRequest,
@@ -45,6 +48,74 @@ function capture() {
   const out: string[] = [];
   const err: string[] = [];
   return { io: { stdout: (t: string) => void out.push(t), stderr: (t: string) => void err.push(t) }, out, err };
+}
+
+let entrySeq = 0;
+let runSeq = 0;
+
+/** Waits until the process's own command line names the path the gate job's liveness probe looks for. */
+async function waitForCmdline(pid: number, needle: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    try {
+      if (readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').includes(needle)) return;
+    } catch {
+      // The process is not there yet; try again.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('the gate job process did not start');
+}
+
+/** One conduct entry in a run's own journal: the run's state at a given time. */
+async function appendConduct(dir: string, runId: string, state: string, at: string): Promise<void> {
+  entrySeq += 1;
+  const appended = await new LaneRunJournalAdapter({ stateDir: dir }).append({
+    version: 1,
+    entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
+    kind: 'conduct',
+    key: null,
+    runId,
+    recordedAtIso: at,
+    mode: null,
+    expectedRevision: null,
+    mintedId: null,
+    outcome: null,
+    reasonCode: null,
+    detail: null,
+    grantId: null,
+    state,
+  } as never);
+  expect(appended.outcome).toBe('appended');
+}
+
+/** A stored run with its conduct entries; `attemptIds` names the attempts it has dispatched. */
+async function seedRun(
+  dir: string,
+  workOrderId: string,
+  conducts: readonly { state: string; at: string }[],
+  options: { tier?: number; parked?: unknown; attemptIds?: readonly string[] } = {},
+): Promise<string> {
+  runSeq += 1;
+  const runId = `run-01ARZ3NDEKTSV4RRFFQ69GR${String(runSeq).padStart(3, '0')}`;
+  const created = await new LaneRunRepositoryAdapter({ stateDir: dir }).create({
+    version: 1,
+    runId,
+    workOrderId,
+    tier: options.tier ?? 1,
+    seatPlanRef: 'a'.repeat(64),
+    cursors: { 'first-pass': 0, fix: null, review: null },
+    round: 0,
+    attemptIds: [...(options.attemptIds ?? [])],
+    prNumber: null,
+    parked: options.parked ?? null,
+    parkCount: options.parked === undefined ? 0 : 1,
+    lease: null,
+    revision: 1,
+    runPolicyRevision: 'rev-1',
+  } as never);
+  expect(created.outcome).toBe('saved');
+  for (const conduct of conducts) await appendConduct(dir, runId, conduct.state, conduct.at);
+  return runId;
 }
 
 describe('fleet-v2 sentinel invariants', () => {
@@ -256,6 +327,72 @@ describe('fleet-v2 sentinel invariants', () => {
     expect(code).toBe(1);
     expect(c.out.join('').split('\n')[0]).toMatch(/^INV1 (ok|fail) .*waitingForSlot=0/);
   });
+
+  it('cli-sentinel-INV1S2-evidence: the composed pass reports the exempt count on the real path', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-cli-inv1s2-'));
+    const probeDir = mkdtempSync(join(tmpdir(), 'sentinel-cli-inv1s2-probe-'));
+    const home = mkdtempSync(join(tmpdir(), 'sentinel-cli-inv1s2-home-'));
+    dirs.push(stateDir, probeDir, home);
+    const clone = join(probeDir, 'clone');
+    mkdirSync(clone);
+    // The pass reads the wall clock here: the gate job's own times come from the same host clock.
+    const nowMs = Date.now();
+    const minutesBefore = (m: number): string => new Date(nowMs - m * 60_000).toISOString();
+    // A run that has been gating for an hour, on the attempt whose gate job is still running.
+    const attemptId = 'attempt-inv1s2';
+    await seedRun(stateDir, 'wo-inv1s2', [{ state: 'gating', at: minutesBefore(60) }], { attemptIds: [attemptId] });
+    const head = 'a'.repeat(40);
+    const acceptEntry = {
+      id: `${attemptId}:accept:${head}:0`,
+      attemptId,
+      workOrderId: 'wo-inv1s2',
+      action: 'accept' as const,
+      baseCommit: head,
+      recordedAtIso: minutesBefore(61),
+      status: 'completed' as const,
+      sessionId: null,
+      detail: null,
+    };
+    await new ExecutionJournalAdapter({ stateDir }).appendJournalEntry(acceptEntry as never);
+    // The gate job's own directory, named from the hash of its key, with a live process inside it.
+    const key = latestGateJobKey([acceptEntry], attemptId);
+    expect(typeof key).toBe('string');
+    const jobDir = join(home, '.local', 'state', 'fleet-v2', 'gate-jobs', `${gateJobKeyHash(key as string)}-c0`);
+    mkdirSync(jobDir, { recursive: true, mode: 0o700 });
+    const startedAt = Math.floor(nowMs / 1000) - 60;
+    writeFileSync(join(jobDir, 'meta'), `${startedAt} ${startedAt + 3600} -\n`);
+    // The status probe proves the job alive by its own command line, which names its directory.
+    const child = spawn('sh', ['-c', 'while true; do sleep 1; done', jobDir], { stdio: 'ignore' });
+    const pid = child.pid;
+    if (pid === undefined) throw new Error('the gate job process did not start');
+    writeFileSync(join(jobDir, 'pid'), `${pid}\n`);
+    // The gate-job listing reads `$HOME/.local/state/fleet-v2/gate-jobs`: point it at this one, never the real one.
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('XDG_STATE_HOME', '');
+    try {
+      await waitForCmdline(pid, jobDir);
+      const c = capture();
+      const code = await sentinelCommand(['invariants'], c.io, {
+        stateDir,
+        now: () => new Date().toISOString(),
+        env: {
+          FLEET_SENTINEL_GATE_HOST: 'local',
+          FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-driver.service',
+          FLEET_SENTINEL_WORKTREE_CLONE: clone,
+          FLEET_SENTINEL_WORKTREE_LIMIT: '10',
+          FLEET_SENTINEL_WORKTREE_FS: probeDir,
+        },
+      });
+      expect(code).toBe(1);
+      const line = c.out.join('').split('\n')[0] ?? '';
+      // The row is an hour old, so without the exemption it would be a stall; its job is running.
+      expect(line).toMatch(/^INV1 ok /);
+      expect(line).toMatch(/stalled=0 min=5 noJob=0 oldestMin=0 waitingForSlot=0 exempt=1/);
+    } finally {
+      child.kill();
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 describe('sentinel driver-unit probe environment', () => {
@@ -294,57 +431,6 @@ describe('sentinel INV14 to INV16 over real read-only stores', () => {
     createdAtIso: '2026-12-01T00:00:00.000Z',
     updatedAtIso: '2026-12-01T00:00:00.000Z',
   });
-
-  let entrySeq = 0;
-  let runSeq = 0;
-  async function appendConduct(dir: string, runId: string, state: string, at: string): Promise<void> {
-    entrySeq += 1;
-    const appended = await new LaneRunJournalAdapter({ stateDir: dir }).append({
-      version: 1,
-      entryId: `01ARZ3NDEKTSV4RRFFQ69G5F${String(entrySeq).padStart(2, '0')}`,
-      kind: 'conduct',
-      key: null,
-      runId,
-      recordedAtIso: at,
-      mode: null,
-      expectedRevision: null,
-      mintedId: null,
-      outcome: null,
-      reasonCode: null,
-      detail: null,
-      grantId: null,
-      state,
-    } as never);
-    expect(appended.outcome).toBe('appended');
-  }
-  async function seedRun(
-    dir: string,
-    workOrderId: string,
-    conducts: readonly { state: string; at: string }[],
-    options: { tier?: number; parked?: unknown } = {},
-  ): Promise<string> {
-    runSeq += 1;
-    const runId = `run-01ARZ3NDEKTSV4RRFFQ69GR${String(runSeq).padStart(3, '0')}`;
-    const created = await new LaneRunRepositoryAdapter({ stateDir: dir }).create({
-      version: 1,
-      runId,
-      workOrderId,
-      tier: options.tier ?? 1,
-      seatPlanRef: 'a'.repeat(64),
-      cursors: { 'first-pass': 0, fix: null, review: null },
-      round: 0,
-      attemptIds: [],
-      prNumber: null,
-      parked: options.parked ?? null,
-      parkCount: options.parked === undefined ? 0 : 1,
-      lease: null,
-      revision: 1,
-      runPolicyRevision: 'rev-1',
-    } as never);
-    expect(created.outcome).toBe('saved');
-    for (const conduct of conducts) await appendConduct(dir, runId, conduct.state, conduct.at);
-    return runId;
-  }
 
   async function seedPremergeSuccess(dir: string, runId: string, at: string): Promise<void> {
     const key = (laneRunPremergeKey(runId, 0, 'abc123abc123') as { key: string }).key;
