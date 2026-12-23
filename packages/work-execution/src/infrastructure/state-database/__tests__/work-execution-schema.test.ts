@@ -490,6 +490,36 @@ schema.ensureWorkExecutionSchema(db);
     db.close();
   });
 
+  it('bounds all four schema text columns when reading them from the database', () => {
+    const filePath = join(makeDir(), 'state.db');
+    const db = openStateDatabase({ filePath, create: true });
+    const queries: string[] = [];
+    const wrapped: StateDatabase = {
+      read: (work) =>
+        db.read((statements) =>
+          work({
+            run: (sql, ...values) => statements.run(sql, ...values),
+            get: (sql, ...values) => statements.get(sql, ...values),
+            all: (sql, ...values) => {
+              queries.push(sql.replace(/\s+/g, ' '));
+              return statements.all(sql, ...values);
+            },
+          }),
+        ),
+      write: (work) => db.write(work),
+      close: () => db.close(),
+    };
+
+    expect(ensureWorkExecutionSchema(wrapped)).toEqual({ status: 'created', version: 1 });
+    expect(queries.length).toBeGreaterThan(0);
+    for (const query of queries) {
+      for (const column of ['type', 'name', 'tbl_name', 'sql']) {
+        expect(query).toContain(`substr(${column}, 1, 4001) AS ${column}`);
+      }
+    }
+    db.close();
+  });
+
   it('the tables refuse a missing id, a wrong type and an unknown mode, and accept an attempt without a state', () => {
     const filePath = join(makeDir(), 'state.db');
     const db = openStateDatabase({ filePath, create: true });

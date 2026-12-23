@@ -87,7 +87,8 @@ const EXPECTED_BY_NAME: ReadonlyMap<string, WorkExecutionSchemaObject> = new Map
 const SCHEMA_VERSION_1 = 1;
 
 const SCHEMA_ROWS_SQL =
-  'SELECT type, name, tbl_name, substr(sql, 1, 4001) AS sql FROM sqlite_schema ' +
+  'SELECT substr(type, 1, 4001) AS type, substr(name, 1, 4001) AS name, ' +
+  'substr(tbl_name, 1, 4001) AS tbl_name, substr(sql, 1, 4001) AS sql FROM sqlite_schema ' +
   "WHERE substr(name, 1, 7) <> 'sqlite_' LIMIT 5";
 const READ_USER_VERSION_SQL = 'PRAGMA user_version';
 const WRITE_USER_VERSION_SQL = 'PRAGMA user_version = 1';
