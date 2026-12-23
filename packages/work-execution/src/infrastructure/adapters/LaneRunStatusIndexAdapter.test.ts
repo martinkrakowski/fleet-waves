@@ -148,7 +148,7 @@ describe('LaneRunStatusIndexAdapter', () => {
     ((await readIndexFile())['runs'] as Record<string, Record<string, unknown>>)[target];
   const adapterWithRunA = async (): Promise<LaneRunStatusIndexAdapter> => {
     const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
-    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ outcome: 'appended' });
+    expect(await adapter.appendEvents([runCreated(RUN_A)])).toEqual(appendedResult(1, 1));
     return adapter;
   };
 
@@ -160,8 +160,10 @@ describe('LaneRunStatusIndexAdapter', () => {
   it('appends status events to status-events.jsonl and atomically updates status-index.json under file lock', async () => {
     const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
 
+    const opened = vi.spyOn(fs, 'open');
     const appended = await adapter.appendEvents([runCreated(RUN_A)]);
     expect(appended).toEqual(appendedResult(1, 1));
+    expect(opened).toHaveBeenCalledWith(`${indexPath()}.lock`, 'wx');
 
     const lines = await readEvents();
     expect(lines[0]).toBe('{"version":1}');
@@ -394,6 +396,8 @@ describe('LaneRunStatusIndexAdapter', () => {
         [[new Proxy({}, {})], 'hostile-input'],
         [[polluting], 'hostile-input'],
         [{ length: 1_000_000_000 }, 'malformed'],
+        // few elements, but more nodes in all than one batch snapshot may hold
+        [Array.from({ length: 20 }, () => Array.from({ length: 1_000 }, () => 0)), 'too-large'],
         [
           Array.from({ length: STATUS_REDUCE_MAX_EVENTS_PER_CHUNK + 1 }, (_unused, index) =>
             runCreated(runId(index)),
