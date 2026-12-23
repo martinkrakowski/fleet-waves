@@ -389,7 +389,8 @@ function setupFinding(facts: CanaryFacts): Finding {
 
 function startFinding(start: CanaryFacts['start']): Finding {
   if (start === null) return 'facts-missing';
-  if (start.outcome === 'started') return null;
+  // Only a start that did not happen has a reason.
+  if (start.outcome === 'started') return start.reason === null ? null : 'facts-contradict';
   if (start.outcome === 'no-capacity') return 'no-free-slot';
   if (start.outcome === 'refused') return SEAT_REFUSALS.has(start.reason) ? 'seat-refused' : 'start-refused';
   return start.outcome === 'incomplete' ? 'start-refused' : 'facts-contradict';

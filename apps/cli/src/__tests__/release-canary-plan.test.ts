@@ -365,6 +365,7 @@ describe('the verdict', () => {
 
   it('does not pass a contradiction that comes with an otherwise complete set of facts', () => {
     const wrong: readonly Partial<CanaryFacts>[] = [
+      { start: { outcome: 'started', reason: 'no-review-route' } },
       { commits: 0 },
       { laneSessionActive: true },
       { headSha: 'short', reviews: [review('pass', 'code-review', 'short')] },
