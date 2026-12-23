@@ -19,6 +19,9 @@
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
+import { types } from 'node:util';
+
+import { snapshotPlainData } from '@fleet/shared';
 
 import type {
   AuthoredBriefRequest,
@@ -57,6 +60,16 @@ const GIT_TIMEOUT_MS = 30_000;
 const MAX_PROMPT_BYTES = 300_000;
 const MAX_STEM_LENGTH = 120;
 const RETRY_STEM_SUFFIX = '__retry';
+/** The ids go into file names as written, so anything else is refused, never rewritten. */
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/;
+/** A session request is a flat record; the longest string it may hold is the prompt. */
+const REQUEST_LIMITS = { maxDepth: 1, maxKeys: 16, maxStringLength: MAX_PROMPT_BYTES } as const;
+const REQUIRED_REQUEST_KEYS = [
+  'sessionKey', 'workOrderId', 'laneId', 'baseCommit', 'checkoutPath', 'briefsDir', 'prompt', 'model',
+] as const;
+const REQUEST_KEYS: ReadonlySet<string> = new Set<keyof BriefAuthorSessionRequest>([
+  ...REQUIRED_REQUEST_KEYS, 'retry', 'variant', 'agent', 'timeoutMs',
+]);
 const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/;
 const PLACEHOLDER_PATTERN = /\{([^{}]*)\}/g;
 const ALLOWED_PLACEHOLDERS: ReadonlySet<string> = new Set([
@@ -87,10 +100,6 @@ function hasControlCharacter(value: string): boolean {
     }
   }
   return false;
-}
-
-function safeSegment(value: string): string {
-  return value.replace(/[^A-Za-z0-9._@-]/g, '_');
 }
 
 /** Substitute placeholders into the template; null when the template or a value is unsafe. */
@@ -133,21 +142,47 @@ function resolveTimeout(requested: number | undefined): number {
   return Math.min(requested, MAX_TIMEOUT_MS);
 }
 
-/** The safe file stem for a valid request, or null; the key must match the ids and commit. */
+function isAbsentOr(value: unknown, type: 'string' | 'number'): boolean {
+  return value === undefined || typeof value === type;
+}
+
+/**
+ * The one read of the live request: a frozen plain copy with known keys and
+ * primitive types only, or null. Nothing afterwards looks at the original.
+ */
+function readSessionRequest(live: unknown): BriefAuthorSessionRequest | null {
+  const snapshot = snapshotPlainData(live, types.isProxy, REQUEST_LIMITS);
+  if (!snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null) {
+    return null;
+  }
+  const copy = snapshot.value as Readonly<Record<string, unknown>>;
+  const valid = Object.keys(copy).every((key) => REQUEST_KEYS.has(key))
+    && REQUIRED_REQUEST_KEYS.every((key) => isNonEmpty(copy[key]))
+    && isAbsentOr(copy.variant, 'string')
+    && isAbsentOr(copy.agent, 'string')
+    && isAbsentOr(copy.timeoutMs, 'number');
+  return valid ? (copy as unknown as BriefAuthorSessionRequest) : null;
+}
+
+/**
+ * The file stem for a valid request, or null; the key must match the ids and commit.
+ * Each id is prefixed with its length, so two id pairs never give the same stem.
+ */
 function sessionStem(request: BriefAuthorSessionRequest): string | null {
-  const { sessionKey, workOrderId, laneId, baseCommit, checkoutPath, briefsDir, prompt, model } = request;
+  const { sessionKey, workOrderId, laneId, baseCommit, checkoutPath, briefsDir, prompt } = request;
   const canonical = `brief-author/${workOrderId}/${laneId}@${baseCommit.slice(0, 12)}`;
   const retry = request.retry;
   const keyMatches = retry === undefined
     ? sessionKey === canonical
     : retry === true && sessionKey === `${canonical}/retry`;
-  if (![sessionKey, workOrderId, laneId, checkoutPath, briefsDir, prompt, model].every(isNonEmpty)
-    || !COMMIT_PATTERN.test(baseCommit) || !path.isAbsolute(briefsDir)
+  if (![workOrderId, laneId].every((id) => ID_PATTERN.test(id))
+    || !COMMIT_PATTERN.test(baseCommit)
+    || ![checkoutPath, briefsDir].every((directory) => path.isAbsolute(directory))
     || Buffer.byteLength(prompt, 'utf8') > MAX_PROMPT_BYTES
     || !keyMatches) {
     return null;
   }
-  const stem = `brief-author__${safeSegment(workOrderId)}__${safeSegment(laneId)}@${baseCommit.slice(0, 12)}`;
+  const stem = `brief-author__${workOrderId.length}-${workOrderId}__${laneId.length}-${laneId}@${baseCommit.slice(0, 12)}`;
   return stem.length > MAX_STEM_LENGTH ? null : stem;
 }
 
@@ -429,12 +464,13 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
    * A recorded answer that cannot be read back rejects: the use case reports
    * that as an unknown outcome, never as an empty brief.
    */
-  async authorBriefSession(request: BriefAuthorSessionRequest): Promise<BriefAuthorSessionResult> {
-    const baseStem = sessionStem(request);
+  async authorBriefSession(live: BriefAuthorSessionRequest): Promise<BriefAuthorSessionResult> {
+    const request = readSessionRequest(live);
+    const baseStem = request === null ? null : sessionStem(request);
     // A symlink anywhere along briefsDir (the leaf or any parent) redirects every
     // read and write outside the intended directory; refuse before touching the
     // filesystem through the link.
-    if (baseStem === null || await pathCrossesSymbolicLink(request.briefsDir)) {
+    if (request === null || baseStem === null || await pathCrossesSymbolicLink(request.briefsDir)) {
       return unavailable('session-command-invalid');
     }
     const retry = request.retry === true;
