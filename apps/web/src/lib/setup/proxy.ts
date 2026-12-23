@@ -34,8 +34,8 @@ export type SetupOperation = {
   readonly stream: boolean;
 };
 
-/** The only six paths the web server may ever forward. */
-export const SETUP_OPERATIONS: Readonly<Record<SetupOperationName, SetupOperation>> = Object.freeze({
+/** The only six paths the web server may ever forward, each entry frozen too. */
+const SETUP_OPERATION_ENTRIES: Record<SetupOperationName, SetupOperation> = {
   state: { method: "GET", path: "/setup/state", timeoutMs: SETUP_PROXY_TIMEOUT_MS, stream: false },
   detect: { method: "POST", path: "/setup/detect", timeoutMs: SETUP_PROXY_TIMEOUT_MS, stream: false },
   recommend: {
@@ -57,7 +57,12 @@ export const SETUP_OPERATIONS: Readonly<Record<SetupOperationName, SetupOperatio
     timeoutMs: SETUP_DOCTOR_TIMEOUT_MS,
     stream: true,
   },
-});
+};
+for (const operation of Object.values(SETUP_OPERATION_ENTRIES)) {
+  Object.freeze(operation);
+}
+export const SETUP_OPERATIONS: Readonly<Record<SetupOperationName, SetupOperation>> =
+  Object.freeze(SETUP_OPERATION_ENTRIES);
 
 export type ProxySetupOptions = {
   readonly operation: string;

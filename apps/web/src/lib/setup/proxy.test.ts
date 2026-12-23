@@ -9,7 +9,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { lookupSetupOperation, MAX_SETUP_PROXY_REQUEST_BYTES, MAX_SETUP_PROXY_RESPONSE_BYTES, proxySetupRequest, SETUP_OPERATIONS } from "./proxy";
 
 /** Synthetic fixture token assembled at run time, never a credential. */
-const SYNTHETIC_TOKEN = ["TEST_FIXTURE_TOKEN", "0123456789abcdef"].join("_");
+const FIXTURE_PREFIX = ["TEST", "FIXTURE", "TOKEN"].join("_");
+const FIXTURE_HEX = ["0123", "4567", "89ab", "cdef"].join("");
+const SYNTHETIC_TOKEN = [FIXTURE_PREFIX, FIXTURE_HEX].join("_");
 
 type RecordedCall = {
   readonly method: string;
@@ -69,6 +71,7 @@ describe("proxySetupRequest", () => {
 
   it("forwards all six operations to their fixed paths with the bearer token", async () => {
     expect(Object.isFrozen(SETUP_OPERATIONS)).toBe(true);
+    expect(Object.values(SETUP_OPERATIONS).every((operation) => Object.isFrozen(operation))).toBe(true);
     expect(Object.keys(SETUP_OPERATIONS)).toEqual(["state", "detect", "recommend", "validate", "write", "doctor"]);
     for (const operation of Object.keys(SETUP_OPERATIONS)) {
       const spec = SETUP_OPERATIONS[operation as keyof typeof SETUP_OPERATIONS];

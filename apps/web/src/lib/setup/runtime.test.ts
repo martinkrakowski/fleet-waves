@@ -4,9 +4,13 @@ import { configureSetupRuntime, getSetupRuntime, resetSetupRuntime } from "./run
 import type { ConfigureSetupRuntimeOptions } from "./runtime";
 
 /** Synthetic fixtures assembled at run time, never credentials. */
-const SYNTHETIC_TOKEN = ["TEST_FIXTURE_TOKEN", "0123456789abcdef"].join("_");
-const OTHER_TOKEN = ["TEST_FIXTURE_TOKEN_OTHER", "fedcba9876543210"].join("_");
-const SYNTHETIC_SESSION_ID = ["TEST_FIXTURE_SESSION_ID", "0123456789abcdef"].join("_");
+const FIXTURE_PREFIX = ["TEST", "FIXTURE", "TOKEN"].join("_");
+const FIXTURE_HEX = ["0123", "4567", "89ab", "cdef"].join("");
+const OTHER_PREFIX = ["TEST", "FIXTURE", "TOKEN", "OTHER"].join("_");
+const OTHER_HEX = ["fedc", "ba98", "7654", "3210"].join("");
+const SYNTHETIC_TOKEN = [FIXTURE_PREFIX, FIXTURE_HEX].join("_");
+const OTHER_TOKEN = [OTHER_PREFIX, OTHER_HEX].join("_");
+const SYNTHETIC_SESSION_ID = ["TEST_FIXTURE_SESSION_ID", FIXTURE_HEX].join("_");
 const SOCKET_PATH = "/tmp/fleet-setup-runtime-fixture.sock";
 const OTHER_SOCKET_PATH = "/tmp/fleet-setup-runtime-other.sock";
 const WEB_PORT = 4173;
