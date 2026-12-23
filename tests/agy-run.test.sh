@@ -181,6 +181,7 @@ wait_lane() {
     sleep 0.1; n=$((n + 1))
   done
   bad 'the lane did not start within the wait limit'
+  exit 1 # every later check would act on a lane that is not there
 }
 
 echo '# guards'
