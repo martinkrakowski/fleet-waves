@@ -12,6 +12,7 @@ import {
   ownerItemQuestionKey,
   OwnerItem,
 } from '../entities/OwnerItem.js';
+import type { OwnerItemResult } from '../entities/OwnerItem.js';
 import type { OwnerItemRecord } from '../owner-item-records.js';
 
 /**
@@ -466,6 +467,232 @@ describe('OwnerItem open and create', () => {
       expect(OwnerItem.open(input, NOW).success).toBe(false);
     }
     expect(OwnerItem.create({ ...baseRecord(), refs: 'refs' }).success).toBe(false);
+  });
+});
+
+describe('OwnerItem optional finding, options and recommendation', () => {
+  const OPTIONAL_FIELDS = {
+    finding: 'the check was dropped',
+    options: ['fix it', 'revert it'],
+    recommendation: 'fix it',
+  };
+
+  const OPTIONS_MESSAGE = 'OwnerItem options must be 1 to 6 distinct single-line plain text entries of at most 120 characters';
+
+  function expectRefused(result: OwnerItemResult, message: string): void {
+    expect(result.success).toBe(false);
+    if (result.success) {
+      return;
+    }
+    expect(result.code).toBe('invalid');
+    expect(result.error.message).toBe(message);
+  }
+
+  it('round-trips an item with a finding, options and a recommendation', () => {
+    const record = opened({ kind: 'other', subject: 'review the change', ...OPTIONAL_FIELDS }).toRecord();
+    expect(record.finding).toBe(OPTIONAL_FIELDS.finding);
+    expect(record.options).toEqual(OPTIONAL_FIELDS.options);
+    expect(record.recommendation).toBe(OPTIONAL_FIELDS.recommendation);
+    const roundTrip = OwnerItem.create(JSON.parse(JSON.stringify(record)));
+    expect(roundTrip.success).toBe(true);
+    if (roundTrip.success) {
+      expect(roundTrip.value.toRecord()).toEqual(record);
+    }
+  });
+
+  it('an item without the optional fields is written back unchanged', () => {
+    const record = baseRecord();
+    const result = OwnerItem.create(record);
+    expect(result.success).toBe(true);
+    if (!result.success) {
+      return;
+    }
+    const written = result.value.toRecord();
+    expect(Object.keys(written)).toEqual([
+      'version',
+      'itemId',
+      'projectId',
+      'kind',
+      'subject',
+      'refs',
+      'blocks',
+      'createdAtIso',
+      'createdBy',
+      'state',
+      'resolution',
+      'withdrawal',
+      'history',
+    ]);
+    expect(JSON.stringify(written)).toBe(JSON.stringify(record));
+    expect(Object.hasOwn(written, 'finding')).toBe(false);
+    expect(Object.hasOwn(written, 'options')).toBe(false);
+    expect(Object.hasOwn(written, 'recommendation')).toBe(false);
+  });
+
+  it('keeps the optional fields through a close and a reopen', () => {
+    const item = opened(OPTIONAL_FIELDS);
+    const closed = item.observePullRequest({
+      repository: 'example-org/example-repo',
+      number: 251,
+      state: 'closed',
+      source: 'forge-observation',
+      observedAtIso: '2026-10-27T10:05:00.000Z',
+    });
+    expect(closed.success).toBe(true);
+    if (!closed.success) {
+      return;
+    }
+    expect(closed.value.toRecord().finding).toBe(OPTIONAL_FIELDS.finding);
+    expect(closed.value.toRecord().options).toEqual(OPTIONAL_FIELDS.options);
+    expect(closed.value.toRecord().recommendation).toBe(OPTIONAL_FIELDS.recommendation);
+    const reopened = closed.value.observePullRequest({
+      repository: 'example-org/example-repo',
+      number: 251,
+      state: 'open',
+      source: 'forge-observation',
+      observedAtIso: '2026-10-27T10:06:00.000Z',
+    });
+    expect(reopened.success).toBe(true);
+    if (!reopened.success) {
+      return;
+    }
+    expect(reopened.value.toRecord().finding).toBe(OPTIONAL_FIELDS.finding);
+    expect(reopened.value.toRecord().options).toEqual(OPTIONAL_FIELDS.options);
+    expect(reopened.value.toRecord().recommendation).toBe(OPTIONAL_FIELDS.recommendation);
+  });
+
+  it('refuses secret-shaped text in a finding, an option and a recommendation without echoing it', () => {
+    const secret = fakeSecretShape();
+    const cases = [
+      { fields: { finding: secret }, message: 'OwnerItem finding contains a secret-shaped value and was refused' },
+      { fields: { options: ['fix it', secret] }, message: 'OwnerItem option contains a secret-shaped value and was refused' },
+      { fields: { recommendation: secret }, message: 'OwnerItem recommendation contains a secret-shaped value and was refused' },
+    ];
+    for (const { fields, message } of cases) {
+      expectRefused(OwnerItem.create({ ...baseRecord(), ...fields }), message);
+    }
+  });
+
+  it('refuses an array hole in options', () => {
+    const holed = ['first'];
+    holed.length = 2;
+    expectRefused(
+      OwnerItem.create({ ...baseRecord(), options: holed }),
+      'OwnerItem option must be single-line plain text of at most 120 characters',
+    );
+  });
+
+  it('accepts a finding and a recommendation of 400 code points and refuses one more', () => {
+    for (const field of ['finding', 'recommendation'] as const) {
+      expect(OwnerItem.create({ ...baseRecord(), [field]: '😀'.repeat(400) }).success).toBe(true);
+      expectRefused(
+        OwnerItem.create({ ...baseRecord(), [field]: '😀'.repeat(401) }),
+        `OwnerItem ${field} must be single-line plain text of at most 400 characters`,
+      );
+    }
+  });
+
+  it('accepts 6 options of 120 code points and refuses a seventh or a 121-code-point option', () => {
+    const six = Array.from({ length: 6 }, (_, index) => '😀'.repeat(119) + String(index));
+    expect(OwnerItem.create({ ...baseRecord(), options: six }).success).toBe(true);
+    expectRefused(OwnerItem.create({ ...baseRecord(), options: [...six, 'one more'] }), OPTIONS_MESSAGE);
+    expectRefused(
+      OwnerItem.create({ ...baseRecord(), options: ['a'.repeat(121)] }),
+      'OwnerItem option must be single-line plain text of at most 120 characters',
+    );
+  });
+
+  it('refuses two equal options', () => {
+    expectRefused(
+      OwnerItem.create({ ...baseRecord(), options: ['same', 'same'] }),
+      'OwnerItem options must be different from each other',
+    );
+  });
+
+  const hugeOptions: unknown[] = [];
+  hugeOptions.length = 1e9;
+
+  const hostileOptions: Array<{ name: string; value: unknown }> = [
+    { name: 'null', value: null },
+    { name: 'undefined', value: undefined },
+    { name: 'a number', value: 42 },
+    { name: 'a string', value: 'not-an-array' },
+    { name: 'an empty array', value: [] },
+    { name: 'an array-like object', value: { 0: 'a', length: 1 } },
+    { name: 'an enormous length', value: hugeOptions },
+  ];
+
+  it.each(hostileOptions)('refuses $name in options', ({ value }) => {
+    expectRefused(OwnerItem.create({ ...baseRecord(), options: value }), OPTIONS_MESSAGE);
+  });
+
+  it('refuses a non-plain object as the record', () => {
+    const record = Object.assign(Object.create({ inherited: 1 }), baseRecord());
+    expectRefused(OwnerItem.create(record), 'OwnerItem requires a record with exactly its fields');
+  });
+
+  it('refuses an extra key beside the optional fields', () => {
+    expectRefused(
+      OwnerItem.create({ ...baseRecord(), finding: 'the check was dropped', surprise: 1 }),
+      'OwnerItem requires a record with exactly its fields',
+    );
+  });
+
+  const hostileTexts: Array<{ name: string; value: unknown }> = [
+    { name: 'null', value: null },
+    { name: 'undefined', value: undefined },
+    { name: 'a number', value: 42 },
+    { name: 'an object', value: {} },
+    { name: 'an empty string', value: '' },
+    { name: 'a blank string', value: '   ' },
+    { name: 'a newline', value: 'line one\nline two' },
+    { name: 'a bidi control', value: 'prefix\u202E' },
+  ];
+
+  describe.each(['finding', 'recommendation'] as const)('%s text', (field) => {
+    it.each(hostileTexts)('refuses $name', ({ value }) => {
+      expectRefused(
+        OwnerItem.create({ ...baseRecord(), [field]: value }),
+        `OwnerItem ${field} must be single-line plain text of at most 400 characters`,
+      );
+    });
+  });
+
+  it.each(hostileTexts)('refuses $name as an option', ({ value }) => {
+    expectRefused(
+      OwnerItem.create({ ...baseRecord(), options: ['fix it', value] }),
+      'OwnerItem option must be single-line plain text of at most 120 characters',
+    );
+  });
+
+  it('refuses an invalid finding when opening an item', () => {
+    expectRefused(
+      OwnerItem.open({ ...OPEN_MERGE, finding: '' }, NOW),
+      'OwnerItem finding must be single-line plain text of at most 400 characters',
+    );
+  });
+
+  it('refuses an unknown key when opening an item', () => {
+    expectRefused(
+      OwnerItem.open({ ...OPEN_MERGE, ...OPTIONAL_FIELDS, surprise: 1 }, NOW),
+      'OwnerItem open requires exactly its fields',
+    );
+  });
+
+  it('returns options as a frozen copy that a caller cannot use to change the item', () => {
+    const options = ['fix it', 'revert it'];
+    const item = opened({ options });
+    options[0] = 'changed';
+    expect(item.toRecord().options).toEqual(['fix it', 'revert it']);
+    expect(Object.isFrozen(item.toRecord().options)).toBe(true);
+  });
+
+  it('refuses the prototype-polluting keys beside the optional fields', () => {
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const record = { ...baseRecord() };
+      Object.defineProperty(record, key, { value: 'polluted', enumerable: true, configurable: true });
+      expectRefused(OwnerItem.create(record), 'OwnerItem requires a record with exactly its fields');
+    }
   });
 });
 

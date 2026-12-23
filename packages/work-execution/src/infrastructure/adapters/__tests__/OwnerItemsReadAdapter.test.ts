@@ -179,6 +179,26 @@ describe('OwnerItemsReadAdapter happy paths', () => {
     ]);
   });
 
+  it('reads an item that carries a finding, options and a recommendation as the same board fact', async () => {
+    const record = ownerItemRecord({
+      finding: 'the check was dropped',
+      options: ['fix it', 'revert it'],
+      recommendation: 'fix it',
+    });
+    const { delegate } = recorder(() => listedResponse([entry(record)]), () => questionsResponse([]));
+    expect(await adapter(delegate).readOwnerItems()).toEqual({
+      outcome: 'read',
+      readAtIso: READ_AT,
+      items: [MAPPED_ITEM],
+    });
+  });
+
+  it('still returns unavailable on an unknown key beside the optional fields', async () => {
+    const record = ownerItemRecord({ finding: 'the check was dropped', surprise: 1 });
+    const { delegate } = recorder(() => listedResponse([entry(record)]), () => questionsResponse([]));
+    expect(await adapter(delegate).readOwnerItems()).toEqual(UNAVAILABLE);
+  });
+
   it('calls listOwnerQuestions with an empty request and maps records to board facts', async () => {
     const { delegate, calls } = recorder(() => listedResponse([]), () => questionsResponse([questionRecord()]));
     const outcome: OwnerQuestionsReadOutcome = await adapter(delegate).readQuestions();

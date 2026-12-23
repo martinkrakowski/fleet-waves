@@ -337,6 +337,7 @@ function harness(options: {
   listActiveReservations?: () => Promise<unknown>;
   listAll?: () => Promise<unknown>;
   graceReap?: ReapLaneWorktreesDependencies['graceReap'];
+  laneArchive?: ReapLaneWorktreesDependencies['laneArchive'];
   forgeRead?: unknown;
 } = {}): Harness {  const workOrders = new Map((options.workOrders ?? [makeWorkOrder('wo-a')]).map((r) => [r.id, r]));
   const attempts = options.attempts ?? [];
@@ -437,6 +438,7 @@ function harness(options: {
       : {}),
     ...(options.graceReap !== undefined ? { graceReap: options.graceReap } : {}),
     ...(options.forgeRead !== undefined ? { forgeRead: options.forgeRead } : {}),
+    laneArchive: 'laneArchive' in options ? options.laneArchive : null,
   } as ReapLaneWorktreesDependencies);
   return {
     useCase,
@@ -3411,5 +3413,89 @@ describe('the grace-period reap of a clean, terminal, never-published run', () =
     expect((await reap(off, { dryRun: false, nowIso: at(500) })).refused).toEqual([{ runId: RUN_1, reason: 'unpublished-work-recent' }]);
     expect(bundleCalls).toEqual([]);
     expect(off.removeCalls()).toHaveLength(0);
+  });
+
+  describe('with a lane archive', () => {
+    const archived = { outcome: 'archived', location: '/a/b', treeId: COMMIT, existing: false, secretShaped: false } as const;
+    const withArchive = (answer: () => unknown, state: 'merged' | 'stopped' = 'stopped', extra: Parameters<typeof build>[0] = {}) => {
+      const asked: unknown[] = [];
+      const built = build(
+        {
+          laneArchive: {
+            archiveLane: async (request) => {
+              asked.push(request);
+              built.h.workspace!.order.push('lane-archive');
+              return answer() as never;
+            },
+          },
+          ...extra,
+        },
+        state,
+      );
+      return { ...built, asked };
+    };
+
+    it('saves a stopped run in full between the bundle and the removal, and says so in the journal', async () => {
+      const { h, asked } = withArchive(() => archived);
+      expect((await reap(h, { dryRun: false, nowIso: at(73) })).removed.map((entry) => entry.runId)).toEqual([RUN_1]);
+      expect(h.workspace!.order).toEqual(['archive', 'bundle', 'lane-archive', 'remove']);
+      expect(asked).toEqual([
+        expect.objectContaining({ runId: RUN_1, attemptId: 'attempt-1', worktreePath: '/tmp/wt-a', expectedHead: COMMIT, parkedReason: null, recordedHost: RECORDED_HOST }),
+      ]);
+      expect(JSON.stringify(h.journal)).toContain('; lane archived');
+    });
+
+    it('keeps a stopped worktree when it was not told whether to archive', async () => {
+      const { h } = build({ laneArchive: undefined });
+      expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'not-configured' }]);
+      expect(h.removeCalls()).toHaveLength(0);
+    });
+
+    it('passes a relative brief path on as recorded', async () => {
+      const { h, asked } = withArchive(() => archived, 'stopped', {
+        attempts: [attemptFixture('wo-a', 'attempt-1', { worktreePath: '/tmp/wt-a', artifacts: sealedArtifacts(), briefPackagePath: '.lane/brief.md' })],
+      });
+      await reap(h, { dryRun: false, nowIso: at(73) });
+      expect(asked).toMatchObject([{ briefPath: '.lane/brief.md' }]);
+    });
+
+    it.each([
+      ['refuses', () => ({ outcome: 'refused', reason: 'nested-repository' }), 'lane-archive-refused'],
+      ['does not answer', () => ({ outcome: 'unknown', step: 'diff' }), 'lane-archive-unknown'],
+      ['answers something else', () => null, 'lane-archive-unknown'],
+      ['throws', () => { throw new Error('x'); }, 'lane-archive-unknown'],
+    ])('keeps the worktree when the archive %s', async (_label, answer, reason) => {
+      const { h } = withArchive(answer);
+      expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason }]);
+      expect(h.removeCalls()).toHaveLength(0);
+    });
+
+    it.each([
+      ['archives', () => archived],
+      ['refuses', () => ({ outcome: 'refused', reason: 'nested-repository' })],
+    ])('a stopped worktree with uncommitted files is kept as it is when the archive %s: nothing is saved, cleaned or removed', async (_label, answer) => {
+      const { h } = withArchive(answer, 'stopped', {
+        inspect: () => ({ outcome: 'inspected', facts: cleanFacts({ status: { tracked: 1, untracked: 1, unmerged: 0 } }) }),
+      });
+      const { order } = h.workspace!;
+      const step = (name: string, result: unknown) => async () => { order.push(name); return result; };
+      Object.assign(h.workspace!, {
+        preserveWorktreeEdits: step('save', { outcome: 'preserved', patchPath: '/tmp/x.patch', patchBytes: 9 }),
+        verifySavedPatch: step('verify', true),
+        resetWorktreeToHead: step('reset', { outcome: 'reset', headCommit: COMMIT }),
+        removeUntrackedFiles: step('clean', { outcome: 'removed' }),
+      });
+      expect((await reap(h, { dryRun: false, nowIso: at(73) })).refused).toEqual([{ runId: RUN_1, reason: 'dirty' }]);
+      expect(order).toEqual([]);
+    });
+
+    it('writes no archive for a merged run or on a dry run', async () => {
+      const merged = withArchive(() => archived, 'merged');
+      merged.h.workspace!.archive = () => ({ outcome: 'published' });
+      expect((await reap(merged.h, { dryRun: false, nowIso: at(0), archiveUncollected: true })).removed).toHaveLength(1);
+      const dry = withArchive(() => archived);
+      expect((await reap(dry.h, { dryRun: true, nowIso: at(73) })).removed).toHaveLength(1);
+      expect([...merged.asked, ...dry.asked]).toEqual([]);
+    });
   });
 });
