@@ -133,7 +133,7 @@ function judgeSchema(version: number, rows: readonly unknown[]): 'current' | 'em
   for (const row of rows) {
     const record = schemaRowOf(row);
     const name = record?.name;
-    if (typeof name !== 'string' || !EXPECTED_BY_NAME.has(name)) {
+    if (typeof name !== 'string' || !EXPECTED_BY_NAME.has(name) || found.has(name)) {
       throw refuse('schema-differs');
     }
     found.set(name, record as SchemaRow);

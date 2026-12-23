@@ -338,6 +338,17 @@ console.log('result ' + result.status);
         expect: { reason: 'schema-differs', without: ['attempt_tr'] },
       },
       {
+        name: 'a trigger sharing an index name, stored before it',
+        statements: [
+          storeState,
+          attempt,
+          'CREATE TRIGGER attempt_work_order AFTER INSERT ON attempt BEGIN SELECT 1; END',
+          workOrderIndex,
+          updatedAtIndex,
+        ],
+        expect: { reason: 'schema-differs' },
+      },
+      {
         name: 'an extra table named like a reserved key',
         statements: [...ALL_OBJECTS, 'CREATE TABLE sqlitexfoo (id TEXT) STRICT'],
         expect: { reason: 'schema-differs', without: ['sqlitexfoo'] },
