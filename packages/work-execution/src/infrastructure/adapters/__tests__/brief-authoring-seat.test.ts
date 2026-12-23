@@ -659,6 +659,8 @@ describe('BriefAuthoringAdapter session request', () => {
       ['a work order id with a slash', withIds(valid, 'wo/1', 'lane-1')],
       ['a lane id with a space', withIds(valid, 'wo-1', 'lane 1')],
       ['a lane id that starts with a dot', withIds(valid, 'wo-1', '.lane')],
+      ['a work order id with a trailing newline', withIds(valid, 'wo-1\n', 'lane-1')],
+      ['a lane id with a trailing newline', withIds(valid, 'wo-1', 'lane-1\n')],
       ['a work order id of 65 characters', withIds(valid, 'w'.repeat(65), 'lane-1')],
     ];
     const adapter = adapterFor(s.executor);
