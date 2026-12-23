@@ -281,7 +281,8 @@ describe('state database transactions', () => {
       );
       expect(firstError).toBeInstanceOf(Error);
       expect(refusal.cause).toBe(firstError);
-      if (laterError instanceof Error) expect(refusal.laterError).toBe(laterError);
+      if (laterError === undefined) expect(refusal).not.toHaveProperty('laterError');
+      else if (laterError instanceof Error) expect(refusal.laterError).toBe(laterError);
       else expect(refusal.laterError).toEqual(laterError);
       expect(rowsOf(db, 'SELECT a FROM dup')).toEqual([{ a: 1 }]);
     }
@@ -641,7 +642,7 @@ db.write((statements) => {
         'busy',
         filePath,
       );
-      expect(refusal.laterError).toBeUndefined();
+      expect(refusal).not.toHaveProperty('laterError');
     } finally {
       reader.close();
     }
