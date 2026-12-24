@@ -36,9 +36,6 @@ import type {
   DaemonShadowSection,
   DecisionConsumers,
   FallbackSeat,
-  FanOutAutoSplitPolicy,
-  FanOutBestOfNPolicy,
-  FanOutPolicy,
   DispatchPolicy,
   UnitSizePolicy,
   UnitSizeTierPolicy,
@@ -397,7 +394,6 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'sentinel',
   'merge',
   'daemon',
-  'fanOut',
   'unitSize',
   'dispatch',
 ]);
@@ -613,23 +609,3 @@ export const DISPATCH_POLICY_KEYS: readonly string[] = freezeKeys<DispatchPolicy
 /** The optional `policy.unitSize` block. */
 export const UNIT_SIZE_KEYS: readonly string[] = freezeKeys<UnitSizePolicy>()(['tier1', 'tier2']);
 export const UNIT_SIZE_TIER_KEYS: readonly string[] = freezeKeys<UnitSizeTierPolicy>()(['maxOwnedFiles', 'maxChangedLines']);
-
-/** The optional `policy.fanOut` block (FANOUT-1). */
-export const FAN_OUT_KEYS: readonly string[] = freezeKeys<FanOutPolicy>()([
-  'mode',
-  'bestOfN',
-  'autoSplit',
-]);
-
-export const FAN_OUT_BEST_OF_N_KEYS: readonly string[] = freezeKeys<FanOutBestOfNPolicy>()([
-  'enabled',
-  'n',
-  'tiers',
-  'budgetUsd',
-]);
-
-export const FAN_OUT_AUTO_SPLIT_KEYS: readonly string[] = freezeKeys<FanOutAutoSplitPolicy>()([
-  'enabled',
-  'maxSubLanes',
-  'tiers',
-]);

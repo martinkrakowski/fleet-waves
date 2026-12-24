@@ -1030,8 +1030,6 @@ export interface PolicySection {
   readonly merge?: MergePolicySection;
   /** Absent means the D-DT9 defaults 60 / 45 / 20; read it through `resolveMergePolicy`. */
   readonly daemon?: MergeDaemonSection;
-  /** Absent means off (`DEFAULT_FAN_OUT_POLICY`); read it through `resolveFanOutPolicy`. */
-  readonly fanOut?: FanOutPolicy;
   /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
   readonly unitSize?: UnitSizePolicy;
   readonly dispatch?: DispatchPolicy;
@@ -1055,50 +1053,6 @@ export interface UnitSizeTierPolicy {
 export interface UnitSizePolicy {
   readonly tier1?: UnitSizeTierPolicy;
   readonly tier2?: UnitSizeTierPolicy;
-}
-
-/** The `policy.fanOut.bestOfN` block as written; absent fields resolve to the defaults. */
-export interface FanOutBestOfNPolicy {
-  readonly enabled: boolean;
-  readonly n?: 2 | 3;
-  readonly tiers?: readonly (1 | 2)[];
-  readonly budgetUsd?: number;
-}
-
-/** The `policy.fanOut.autoSplit` block as written; absent fields resolve to the defaults. */
-export interface FanOutAutoSplitPolicy {
-  readonly enabled: boolean;
-  readonly maxSubLanes?: 2 | 3;
-  readonly tiers?: readonly (1 | 2)[];
-}
-
-/** The optional `policy.fanOut` block as written. Absent means off. */
-export interface FanOutPolicy {
-  readonly mode: 'off' | 'on';
-  readonly bestOfN?: FanOutBestOfNPolicy;
-  readonly autoSplit?: FanOutAutoSplitPolicy;
-}
-
-/** The `policy.fanOut.bestOfN` child with every field filled. */
-export interface ResolvedFanOutBestOfN {
-  readonly enabled: boolean;
-  readonly n: 2 | 3;
-  readonly tiers: readonly (1 | 2)[];
-  readonly budgetUsd?: number;
-}
-
-/** The `policy.fanOut.autoSplit` child with every field filled. */
-export interface ResolvedFanOutAutoSplit {
-  readonly enabled: boolean;
-  readonly maxSubLanes: 2 | 3;
-  readonly tiers: readonly (1 | 2)[];
-}
-
-/** The effective fan-out policy: every field present (`resolveFanOutPolicy`). */
-export interface ResolvedFanOutPolicy {
-  readonly mode: 'off' | 'on';
-  readonly bestOfN: ResolvedFanOutBestOfN;
-  readonly autoSplit: ResolvedFanOutAutoSplit;
 }
 
 /** The v2 `shelf` section with the local provider (D1, default). */
