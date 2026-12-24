@@ -587,6 +587,15 @@ describe('batched receipt inputs over a real worktree (PF1)', () => {
     }
   });
 
+  it('reads no lock digest from a pipe, and the round still ends', async () => {
+    const wt = makeWorktree();
+    rmSync(join(wt, 'yarn.lock'));
+    execFileSync('mkfifo', [join(wt, 'yarn.lock')]);
+    const { one } = await round(wt, undefined, 5_000);
+    expect(one('LK')?.rc).toBe(1);
+    expect(one('LK')?.text).toBe('');
+  });
+
   it('reads no declared names from a linked turbo.json', async () => {
     const wt = makeWorktree();
     linkAside(join(wt, 'turbo.json'));
