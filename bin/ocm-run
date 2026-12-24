@@ -45,7 +45,7 @@
 #      OCM_WAIT_CONFIRM (seconds before the second read that confirms "nothing runs", default 5);
 #      OCM_START_MAX (seconds --detach waits for the session to become visible, default 60);
 #      OCM_RETRY_SLEEP (seconds before the single "database is locked" retry, default 20;
-#      --detach counts it inside OCM_START_MAX and requires a non-negative whole number).
+#      a whole number from 0 to 99999, and --detach counts it inside OCM_START_MAX).
 #      OPENCODE_SERVER_USERNAME (default opencode) and OPENCODE_SERVER_PASSWORD (or
 #      OPENCODE_AUTH_FILE, default ~/.config/opencode/server-auth.env) for v2 basic auth.
 # Server calls used:
@@ -944,6 +944,21 @@ ocm_create_session() {
   rc=0
 }
 
+# The detached log in a local worktree is written only to an absent or plain file in a real
+# .lane folder, never through a link: what is there came from a lane, and is judged by type
+# alone. Asked before every launch.
+ocm_detach_log_plain() {
+  [ -n "$ocm_logdir" ] || return 0
+  if [ -h "$ocm_logdir" ] || [ ! -d "$ocm_logdir" ]; then
+    echo "ocm-run: $ocm_logdir is not a real folder; not writing the detached log" >&2
+    return 1
+  fi
+  if [ -h "$ocm_log" ] || { [ -e "$ocm_log" ] && [ ! -f "$ocm_log" ]; }; then
+    echo "ocm-run: $ocm_log is not a plain file; not writing the detached log" >&2
+    return 1
+  fi
+}
+
 # Launch opencode disowned in its own process session (setsid when available, else nohup
 # plus &), stdin /dev/null, stdout and stderr to $ocm_log. The lane keeps running after
 # this process exits; ocm_launched marks that handoff.
@@ -968,8 +983,8 @@ ocm_launch_detached() {
 
 # --detach on a v2 server: create the session (or take the resumed one), launch opencode
 # disowned, and return at once; ocm_detach_run polls for the session. The detached log
-# is <dir>/.lane/ocm-run.<id>.log when <dir> exists locally (.lane is created if missing),
-# otherwise a file under ${TMPDIR:-/tmp}.
+# is <dir>/.lane/ocm-run.<id>.log when <dir> exists locally (.lane is created if missing;
+# ocm_detach_log_plain says what may already be there), otherwise a file under ${TMPDIR:-/tmp}.
 ocm_detach_launch() {
   ocm_create_session "$@"
   [ "$rc" = 0 ] || return
@@ -989,6 +1004,7 @@ ocm_detach_launch() {
       return
     fi
   fi
+  ocm_logdir=''
   if [ -d "$dir" ]; then
     ocm_logdir="$dir/.lane"
     mkdir -p "$ocm_logdir" 2>/dev/null || {
@@ -1005,6 +1021,10 @@ ocm_detach_launch() {
       return
     }
   fi
+  ocm_detach_log_plain || {
+    rc=1
+    return
+  }
   if [ "$has_session" = 1 ]; then
     ocm_launch_detached run --server "$url" "$@"
   else
@@ -1095,10 +1115,6 @@ ocm_detach_run() {
     '' | *[!0-9]* | 0?* | ??????*) echo "ocm-run: OCM_START_MAX must be a whole number of seconds (0 to 99999)" >&2; exit 2 ;;
   esac
   ocm_retried=0
-  retry_sleep=${OCM_RETRY_SLEEP:-20}
-  case "$retry_sleep" in
-    '' | *[!0-9]* | 0?* | ??????*) echo "ocm-run: OCM_RETRY_SLEEP must be a whole number of seconds (0 to 99999)" >&2; exit 2 ;;
-  esac
   ocm_detach_launch "$@"
   [ "$rc" = 0 ] || { ocm_detach_cleanup; exit "$rc"; }
   while :; do
@@ -1138,6 +1154,10 @@ $ocm_sid
       # Stop the first client before the relaunch overwrites ocm_cpid: a client that
       # is still alive would otherwise be left running with no pid left to stop it.
       ocm_detach_kill_client
+      ocm_detach_log_plain || {
+        ocm_detach_cleanup
+        exit 1
+      }
       # The retry reuses the SAME session id: do not create a second one, relaunch
       # the client with -s <same id>.
       if [ "$has_session" = 1 ]; then
@@ -1151,6 +1171,13 @@ $ocm_sid
   done
 }
 
+# Checked for the attached and the detached run alike, before anything is launched: a bad
+# value handed to sleep would make the retry start at once.
+retry_sleep=${OCM_RETRY_SLEEP:-20}
+case "$retry_sleep" in
+  '' | *[!0-9]* | 0?* | ??????*) echo "ocm-run: OCM_RETRY_SLEEP must be a whole number of seconds (0 to 99999)" >&2; exit 2 ;;
+esac
+
 start=$(date +%s)
 if [ "$api" = v2 ] && [ "$detach" = 1 ]; then
   ocm_detach_run "$@"
@@ -1159,7 +1186,7 @@ ocm_launch "$@"
 if [ "$rc" -ne 0 ] && [ $(( $(date +%s) - start )) -lt 10 ] && grep -q "database is locked" "$errf"; then
   cat "$errf" >&2
   echo "ocm-run: opencode database was locked at launch; retrying once in 20 s" >&2
-  sleep "${OCM_RETRY_SLEEP:-20}" &
+  sleep "$retry_sleep" &
   wait "$!"
   ocm_launch "$@"
 fi

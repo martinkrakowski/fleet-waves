@@ -125,6 +125,10 @@ describe('park class on the record (PT1a)', () => {
     }
   });
 
+  it('still reads the robustness class an older build stored', () => {
+    expect(parseParkClass('robustness')).toBe('robustness');
+  });
+
   it('an old park record without class loads and reads as other', () => {
     const old = { reason: 'step-refused', qualifier: 'prepare', parkedFrom: 'fixing', questionId: null };
     const loaded = LaneRun.create({ ...BASE_RUN, parked: old });
@@ -160,58 +164,6 @@ describe('park class on the record (PT1a)', () => {
       },
     };
     expect(parkClassOf(getter)).toBe('other');
-  });
-});
-
-describe('classifyPark with a triage answer (POL-TRIAGE)', () => {
-  it('classifies a blocker-after-round-2 park with a robustness triage as robustness', () => {
-    expect(
-      classifyPark({
-        reason: 'blocker-after-round-2',
-        qualifier: null,
-        parkedFrom: 'code-review',
-        findingSeverities: ['blocker'],
-        triage: 'robustness',
-      }),
-    ).toBe('robustness');
-    expect(parseParkClass('robustness')).toBe('robustness');
-  });
-
-  it('classifies a dispute as other and leaves every other triage to the existing rules', () => {
-    const input = {
-      reason: 'blocker-after-round-2' as const,
-      qualifier: null,
-      parkedFrom: 'code-review' as const,
-      findingSeverities: ['blocker'],
-    };
-    expect(classifyPark({ ...input, triage: 'dispute' })).toBe('other');
-    expect(classifyPark({ ...input, triage: 'true-blocker' })).toBe('blocker');
-    expect(classifyPark({ ...input, triage: 'unknown' })).toBe('blocker');
-    expect(classifyPark(input)).toBe('blocker');
-    // An answer that is not one of the four changes nothing.
-    expect(classifyPark({ ...input, triage: 'robust' as never })).toBe('blocker');
-    // Only a blocker-after-round-2 park is classified by the triage.
-    expect(
-      classifyPark({
-        reason: 'acceptance-rejected',
-        qualifier: null,
-        parkedFrom: 'accepting',
-        findingSeverities: ['blocker'],
-        triage: 'robustness',
-      }),
-    ).toBe('blocker');
-  });
-
-  it('never throws on a hostile triage', () => {
-    const hostile = {
-      reason: 'blocker-after-round-2',
-      qualifier: null,
-      parkedFrom: 'code-review',
-      get triage(): string {
-        throw new Error('boom');
-      },
-    } as unknown as Parameters<typeof classifyPark>[0];
-    expect(classifyPark(hostile)).toBe('other');
   });
 });
 

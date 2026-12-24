@@ -185,7 +185,7 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect(askOwnerQuestion).not.toHaveBeenCalled();
     });
 
-    it.each(['one-way-door', 'owner-merge', 'blocker-after-round-2', 'seat-plan-exhausted', 'escalation-seat-unavailable', 'fix-no-progress', 'ambiguous'] as const)(
+    it.each(['one-way-door', 'owner-merge', 'blocker-after-round-2', 'seat-plan-exhausted', 'escalation-seat-unavailable', 'fix-seats-exhausted', 'fix-no-progress', 'ambiguous'] as const)(
       'asks the fixed question for %s with the keyed idempotency key',
       async (reason) => {
         const askOwnerQuestion = vi.fn(async (_request: unknown) => ({ outcome: 'asked', question: { questionId: 'q-1' } }));
@@ -200,14 +200,18 @@ describe('LaneRunParkNoticeAdapter', () => {
         expect(ask.questionId).toBe(`park-question:${REQUEST.key}`);
         expect(ask.linkedRequestId).toBeNull();
         expect(ask.doorKind).toBe(reason === 'one-way-door' ? 'one-way' : 'two-way');
-        if (reason === 'fix-no-progress') {
-          // A resume would re-collect the same head and park again: stop is the only option.
+        if (reason === 'fix-no-progress' || reason === 'fix-seats-exhausted') {
+          // The run cannot continue: resume is not offered.
           expect(ask.options).toEqual([
             { id: 'stop', label: 'Stop the run', consequence: 'The lane run stops; its work order is released once no slot or other run still holds it, and the lane is re-run under a new work order.' },
+            { id: 'leave', label: 'Leave the run parked', consequence: 'Nothing changes; the work order stays held until the run is stopped.' },
           ]);
           expect(ask.recommendation).toEqual({
             optionId: 'stop',
-            because: 'A resume re-collects the same unchanged head and parks again.',
+            because:
+              reason === 'fix-no-progress'
+                ? 'A resume re-collects the same unchanged head and parks again.'
+                : 'Every fix seat in the plan was tried this round; a resume would fail at once.',
           });
         } else {
           expect(ask.options).toEqual([
@@ -248,6 +252,11 @@ describe('LaneRunParkNoticeAdapter', () => {
             title: 'Lane run parked: escalation seat unavailable (escalation-seat-unavailable)',
             body:
               'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason escalation-seat-unavailable. The escalation seat is free-barred, unconfigured or not in the seat plan. Fix the seat configuration, then resume: a resume returns the run to fixing. Or stop the run.',
+          },
+          'fix-seats-exhausted': {
+            title: 'Lane run parked: fix seats exhausted (fix-seats-exhausted)',
+            body:
+              'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason fix-seats-exhausted. Every fix seat in the plan has been tried this round (a seat that made no progress is not tried again). A resume would fail at once: rescue the branch or stop the run.',
           },
           'fix-no-progress': {
             title: 'Lane run parked: fix made no progress (fix-no-progress)',

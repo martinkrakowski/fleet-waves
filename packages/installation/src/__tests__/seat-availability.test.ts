@@ -135,12 +135,6 @@ describe('seat availability fields', () => {
     expect(errorsOf(fixture({}, seat))).toContain(path);
   });
 
-  it('accepts an escalation seat that is inactive and out of the fix chain', () => {
-    const policy = { policy: { conductor: { enabled: true, escalationSeat: 'a' } } };
-    expect(errorsOf(fixture({}, {}, policy))).toContain('escalation-seat-not-in-fix-chain');
-    expect(errorsOf(fixture({}, { state: 'inactive' }, policy))).toBe('');
-  });
-
   it('counts an inactive seat as unusable only while it is inactive', () => {
     const chainOf = (step: Record<string, unknown>, nowIso: string) => {
       const derived = deriveInstallationModel(parsed(fixture(step)));

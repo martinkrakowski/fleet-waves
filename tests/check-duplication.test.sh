@@ -445,5 +445,33 @@ node "$SCRIPT" --root "$R" --base "$base_o" --max-percent 50 >/dev/null 2>&1
 node "$SCRIPT" --root "$R" --base "$base_o" --max-percent abc >/dev/null 2>&1
 [ $? -eq 2 ] && ok 'a non-numeric --max-percent exits 2' || bad 'a non-numeric --max-percent exits 2'
 
+# Settings of the checked tree: the marker script records any run of it.
+R=$T/monitor
+new_repo "$R"
+fixture base >"$R/packages/a/src/one.ts"
+git -C "$R" add -A >/dev/null && git -C "$R" commit -qm base
+base_m=$(git -C "$R" rev-parse HEAD)
+fixture copy >"$R/packages/b/src/two.ts"
+printf '#!/bin/sh\n: >"%s"\n' "$T/monitor-ran" >"$T/monitor.sh"
+chmod +x "$T/monitor.sh"
+git -C "$R" config core.fsmonitor "$T/monitor.sh"
+check "$R" "$base_m"
+if [ $rc -eq 1 ] && [ ! -e "$T/monitor-ran" ]; then ok 'a filesystem monitor setting in the tree is not used'; else bad "a filesystem monitor setting in the tree is not used (rc $rc: $stdout)"; fi
+
+R=$T/driver
+new_repo "$R"
+fixture base >"$R/packages/a/src/one.ts"
+printf 'export const seed = 1;\n' >"$R/packages/b/src/two.ts"
+git -C "$R" add -A >/dev/null && git -C "$R" commit -qm base
+base_d=$(git -C "$R" rev-parse HEAD)
+fixture copy >"$R/packages/b/src/two.ts"
+printf '#!/bin/sh\n: >"%s"\n' "$T/driver-ran" >"$T/driver.sh"
+chmod +x "$T/driver.sh"
+printf '*.ts diff=marker\n' >"$R/.git/info/attributes"
+git -C "$R" config diff.marker.textconv "$T/driver.sh"
+git -C "$R" config diff.marker.command "$T/driver.sh"
+check "$R" "$base_d"
+if [ $rc -eq 1 ] && [ ! -e "$T/driver-ran" ]; then ok 'a diff driver in the tree is not used'; else bad "a diff driver in the tree is not used (rc $rc: $stdout)"; fi
+
 [ "$fails" -eq 0 ] && echo 'check-duplication: all tests passed' || echo "check-duplication: $fails failure(s)"
 [ "$fails" -eq 0 ]

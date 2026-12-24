@@ -6,7 +6,13 @@
  * `globalThis` store is reset around the store-persistence tests.
  */
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createServer, type Server, type ServerResponse } from "node:http";
+import { getEventListeners } from "node:events";
+import type { AddressInfo } from "node:net";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parseActionResponse } from "../app/attempt/attempt-actions";
 import {
   DEFAULT_WEB_SESSION_TTL_MS,
   MAX_WEB_SESSIONS,
@@ -224,7 +230,7 @@ async function expectExchangeAnswerRefused(
   });
   expect(result).toEqual({
     status: 502,
-    body: { error: "the api boundary token exchange answer was unreadable" },
+    body: { error: "the api boundary token exchange answer was unreadable", sent: false },
   });
   expect(authorizations).toHaveLength(0);
   expect(store.get(webSessionId)).not.toBeNull();
@@ -786,6 +792,11 @@ describe("upstream answer limits", () => {
     }
   });
 
+  it("keeps the upstream status for a write answer without a body", async () => {
+    const answered = await writeAnsweredWith(new Response(null, { status: 204 }));
+    expect(answered).toEqual({ status: 204, body: UNREADABLE_WRITE });
+  });
+
   it("passes a large write answer within the limit through", async () => {
     const result = await writeAnsweredWith(textResponse(201, stringAnswer(WRITE_LIMIT)));
     expect(result.status).toBe(201);
@@ -1209,6 +1220,7 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(result.status).toBe(403);
+    expect(result.body).toMatchObject({ sent: false });
     expect(store.get(webSessionId)).toBeNull();
 
     const after = makeFetch(() => jsonResponse(200, {}));
@@ -1242,6 +1254,7 @@ describe("proxyWriteOperation with an injected registry", () => {
         registry: TEST_REGISTRY,
       });
       expect(result.status).toBe(502);
+      expect(result.body).toMatchObject({ sent: false });
       expect(calls.filter((call) => !call.url.endsWith("/sessions/exchange"))).toHaveLength(0);
     }
     expect(store.get(webSessionId)).not.toBeNull();
@@ -1456,6 +1469,8 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(second.status).toBe(401);
+    // The write left the proxy, so nothing may claim otherwise.
+    expect(second.body).not.toHaveProperty("sent");
     expect(store.get(webSessionId)).toBeNull();
 
     const after = makeFetch(() => jsonResponse(200, {}));
@@ -1489,8 +1504,32 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(result).toEqual({ status: 502, body: { error: "Failed to fetch" } });
+    expect(result.body).not.toHaveProperty("sent");
     expect(calls).toHaveLength(2);
     expect(store.get(webSessionId)).not.toBeNull();
+  });
+
+  it("drops an own sent field from a relayed answer object and nothing else", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const body = { operationId: "append-evidence", params: { attemptId: "a1" } };
+    for (const [upstreamBody, relayed] of [
+      [{ sent: false, error: "nope" }, { error: "nope" }],
+      [{ sent: true, result: { sent: false } }, { result: { sent: false } }],
+      [[{ sent: false }], [{ sent: false }]],
+      ["sent", "sent"],
+    ]) {
+      const { fetchImpl } = mintingFetch({ upstreamStatus: 500, upstreamBody });
+      const result = await proxyWriteOperation({
+        request: writeRequest(webSessionId, body),
+        body,
+        apiBaseUrl: API_BASE,
+        fetchImpl,
+        store,
+        registry: TEST_REGISTRY,
+      });
+      expect(result).toStrictEqual({ status: 500, body: relayed });
+    }
   });
 
   it("forwards the upstream status and body verbatim", async () => {
@@ -1817,5 +1856,301 @@ describe("the default globalThis store", () => {
     const retry = await createSession(store, { code: "code-retry" });
     expect(store.get(retry)).not.toBeNull();
     expect(store.size).toBe(MAX_WEB_SESSIONS);
+  });
+});
+
+describe("upstream time limits", () => {
+  /** Short, for a call that is meant to run out; the other limit keeps its default. */
+  const LIMIT_MS = 100;
+  const BODY = { operationId: "append-evidence", params: { attemptId: "a1" } };
+  const LOGIN_LATE = {
+    status: 504,
+    body: { error: "the api boundary did not answer the web login in time; the login code may be spent" },
+  };
+  const EXCHANGE_LATE = {
+    status: 504,
+    body: { error: "the api boundary did not answer the token exchange in time", sent: false },
+  };
+  const WRITE_LATE = {
+    status: 504,
+    body: { error: "the api boundary did not answer in time; the action may have been carried out" },
+  };
+
+  type Kind = "login" | "exchange" | "write";
+  type Answer = (response: ServerResponse) => void;
+
+  const silent: Answer = () => {};
+  /** Headers, then a body that drips and never ends. */
+  const unfinished =
+    (status = 200): Answer =>
+    (response) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.write('{"pad":"');
+      const drip = setInterval(() => response.write("x"), 10);
+      response.on("close", () => clearInterval(drip));
+    };
+  const finished =
+    (status: number, body: unknown): Answer =>
+    (response) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(JSON.stringify(body));
+    };
+  const token = finished(200, { token: SAMPLE_BEARER, scopes: ["message"] });
+  const login = finished(200, {
+    sessionId: "api-session-1",
+    secret: SAMPLE_API_SECRET,
+    scopes: SESSION_SCOPES,
+    actor: "owner",
+  });
+
+  const servers: Server[] = [];
+
+  afterEach(() => {
+    for (const server of servers.splice(0)) {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  /** A loopback API; `closed` settles when an answer or its connection has closed. */
+  async function upstream(answers: Partial<Record<Kind, Answer>>) {
+    const seen: Record<Kind, number> = { login: 0, exchange: 0, write: 0 };
+    const closed: Promise<unknown>[] = [];
+    const server = createServer((request, response) => {
+      const kind: Kind =
+        request.url === "/sessions/login" ? "login" : request.url === "/sessions/exchange" ? "exchange" : "write";
+      seen[kind] += 1;
+      closed.push(new Promise((resolve) => response.on("close", resolve)));
+      (answers[kind] ?? silent)(response);
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const apiBaseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return { apiBaseUrl, answers, seen, closed };
+  }
+
+  async function sessionIn(store = new WebSessionStore()) {
+    return { store, webSessionId: await createSession(store) };
+  }
+
+  function write(
+    session: { store: WebSessionStore; webSessionId: string },
+    apiBaseUrl: string,
+    extra: { limits?: { sessionMs?: number; writeMs?: number }; fetchImpl?: typeof fetch } = {},
+  ) {
+    return proxyWriteOperation({
+      request: writeRequest(session.webSessionId, BODY),
+      body: BODY,
+      apiBaseUrl,
+      store: session.store,
+      registry: TEST_REGISTRY,
+      ...extra,
+    });
+  }
+
+  function logIn(store: WebSessionStore, apiBaseUrl: string, sessionMs?: number) {
+    return exchangeLoginCode({ body: { code: "c" }, apiBaseUrl, store, limits: { sessionMs } });
+  }
+
+  /** Headers and the start of a body, then nothing. */
+  const stalled: Answer = (response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.write('{"pad":"');
+  };
+
+  // Memory is collected throughout: a limit must hold without luck.
+  it.each([
+    ["no headers", silent],
+    ["a stalled body", stalled],
+    ["an endless body", unfinished()],
+  ])("ends each call that gets %s and closes the connection", async (_name, answer) => {
+    setFlagsFromString("--expose-gc");
+    const collecting = setInterval(runInNewContext("gc") as () => void, 10);
+    try {
+      const late = await upstream({ login: answer, exchange: answer, write: answer });
+      const store = new WebSessionStore();
+      expect(await logIn(store, late.apiBaseUrl, 300)).toEqual(LOGIN_LATE);
+      expect(store.size).toBe(0);
+
+      const session = await sessionIn(store);
+      expect(await write(session, late.apiBaseUrl, { limits: { sessionMs: 300 } })).toEqual(EXCHANGE_LATE);
+      late.answers.exchange = token;
+      expect(await write(session, late.apiBaseUrl, { limits: { writeMs: 300 } })).toEqual(WRITE_LATE);
+      expect(late.seen).toEqual({ login: 1, exchange: 2, write: 1 });
+      await Promise.all(late.closed);
+    } finally {
+      clearInterval(collecting);
+    }
+  });
+
+  it("ends a body whose limit had passed before it was read", async () => {
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      await new Promise((resolve) => (init!.signal!.onabort = resolve));
+      return new Response(new ReadableStream());
+    };
+    expect(await write(await sessionIn(), API_BASE, { fetchImpl, limits: { sessionMs: 10 } })).toEqual(EXCHANGE_LATE);
+  });
+
+  it("stops listening to a limit once the body is read or has failed", async () => {
+    const failing = () =>
+      new Response(new ReadableStream({ pull: (controller) => controller.error(new Error("cut")) }));
+    const cancelled = () => new Response("{}", { headers: { "content-length": "2000000" } });
+    for (const answer of [() => jsonResponse(200, { done: true }), failing, cancelled]) {
+      const signals: AbortSignal[] = [];
+      const minting = mintingFetch();
+      const fetchImpl: typeof fetch = async (input, init) => {
+        signals.push(init!.signal!);
+        return String(input).endsWith("/sessions/exchange") ? minting.fetchImpl(input, init) : answer();
+      };
+      const session = await sessionIn();
+      await write(session, API_BASE, { fetchImpl });
+      expect(signals.map((signal) => getEventListeners(signal, "abort"))).toEqual([[], []]);
+    }
+  });
+
+  it("frees the slot of every login that ran out of time", async () => {
+    const late = await upstream({});
+    const store = new WebSessionStore();
+    const results = await Promise.all(
+      Array.from({ length: MAX_WEB_SESSIONS }, () => logIn(store, late.apiBaseUrl, LIMIT_MS)),
+    );
+    expect(results).toEqual(Array.from({ length: MAX_WEB_SESSIONS }, () => LOGIN_LATE));
+    for (let index = 0; index < MAX_WEB_SESSIONS; index += 1) {
+      await createSession(store);
+    }
+    expect(store.size).toBe(MAX_WEB_SESSIONS);
+  });
+
+  it("gives every waiting write the late exchange and asks again for the next one", async () => {
+    const api = await upstream({ write: finished(200, { done: true }) });
+    const session = await sessionIn();
+    const limits = { sessionMs: LIMIT_MS };
+    const waiting = [write(session, api.apiBaseUrl, { limits }), write(session, api.apiBaseUrl, { limits })];
+    expect(await Promise.all(waiting)).toEqual([EXCHANGE_LATE, EXCHANGE_LATE]);
+    expect(api.seen).toEqual({ login: 0, exchange: 1, write: 0 });
+
+    api.answers.exchange = token;
+    expect(await write(session, api.apiBaseUrl)).toEqual({ status: 200, body: { done: true } });
+    expect(api.seen).toEqual({ login: 0, exchange: 2, write: 1 });
+  });
+
+  it("answers unavailable for a relay token whose exchange ran out of time", async () => {
+    const late = await upstream({});
+    const session = await sessionIn();
+    const minted = await mintScopedSessionToken({
+      ...session,
+      scope: "read",
+      apiBaseUrl: late.apiBaseUrl,
+      limits: { sessionMs: LIMIT_MS },
+    });
+    expect(minted).toEqual({ outcome: "unavailable" });
+    await Promise.all(late.closed);
+  });
+
+  it("reads late answers as unsent for the exchange and unknown for the write", async () => {
+    const api = await upstream({});
+    const session = await sessionIn();
+    const outcomeOf = async (limits: { sessionMs?: number; writeMs?: number }) => {
+      const result = await write(session, api.apiBaseUrl, { limits });
+      return parseActionResponse("stop", result.status, JSON.parse(JSON.stringify(result.body)));
+    };
+
+    expect(await outcomeOf({ sessionMs: LIMIT_MS })).toEqual({ status: "error", reason: EXCHANGE_LATE.body.error });
+    api.answers.exchange = token;
+    expect(await outcomeOf({ writeMs: LIMIT_MS })).toEqual({ status: "unknown", reason: WRITE_LATE.body.error });
+  });
+
+  const refusals = (
+    [
+      ["a refused login", "login", 403, 403, { error: "Forbidden: the web login code was refused" }],
+      ["a failed login", "login", 500, 502, { error: "the api boundary refused the web login" }],
+      ["a refused exchange", "exchange", 403, 403, { error: "Forbidden: the web session is no longer alive", sent: false }],
+      ["a failed exchange", "exchange", 500, 502, { error: "the api boundary refused the token exchange", sent: false }],
+      ["a write with a dead token", "write", 401, 401, { error: "Unauthorized: the api boundary refused the session token" }],
+    ] as const
+  ).map(([name, at, status, answered, body]) => ({ name, at, status, result: { status: answered, body } }));
+
+  async function refusedAt(at: Kind, apiBaseUrl: string, fetchImpl?: typeof fetch) {
+    if (at === "login") {
+      return exchangeLoginCode({ body: { code: "c" }, apiBaseUrl, store: new WebSessionStore(), fetchImpl });
+    }
+    return write(await sessionIn(), apiBaseUrl, { fetchImpl });
+  }
+
+  it.each(refusals)("closes the unread answer of $name", async ({ at, status, result }) => {
+    for (const answer of [unfinished(status), finished(status, { error: "no" })]) {
+      const api = await upstream({ exchange: token, [at]: answer });
+      expect(await refusedAt(at, api.apiBaseUrl)).toEqual(result);
+      if (api.seen[at] !== 1) {
+        throw new Error("the refusing call was not made exactly once");
+      }
+      // The refusing call is the last one made.
+      await api.closed.at(-1);
+    }
+  });
+
+  const badCancels: ReadonlyArray<[string, () => Promise<void>]> = [
+    [
+      "throws",
+      () => {
+        throw new Error("cancel");
+      },
+    ],
+    ["rejects", () => Promise.reject(new Error("cancel"))],
+    ["never settles", () => new Promise<void>(() => {})],
+  ];
+
+  it.each(badCancels)("gives the same answers when a cancel %s", async (_name, cancel) => {
+    for (const { at, status, result } of refusals) {
+      const unread = { status, ok: false, body: { cancel } } as unknown as Response;
+      const { fetchImpl } = makeFetch((url) =>
+        at === "write" && url.endsWith("/sessions/exchange")
+          ? jsonResponse(200, { token: SAMPLE_BEARER, scopes: ["message"] })
+          : unread,
+      );
+      expect(await refusedAt(at, API_BASE, fetchImpl)).toEqual(result);
+    }
+    // An exchange answer over the byte bound, then one of empty chunks only.
+    for (const bytes of [8_192, 0]) {
+      const stream = new ReadableStream<Uint8Array>({
+        pull: (controller) => controller.enqueue(new Uint8Array(bytes)),
+        cancel,
+      });
+      const { fetchImpl } = makeFetch(() => new Response(stream));
+      expect(await write(await sessionIn(), API_BASE, { fetchImpl })).toEqual({
+        status: 502,
+        body: { error: "the api boundary token exchange answer was unreadable", sent: false },
+      });
+    }
+  });
+
+  it("keeps an answer read within the limit after the limit has passed", async () => {
+    const api = await upstream({ login, exchange: token, write: finished(200, { done: true }) });
+    const signals: AbortSignal[] = [];
+    const fetchImpl: typeof fetch = (input, init) => {
+      signals.push(init?.signal as AbortSignal);
+      return fetch(input, init);
+    };
+    const store = new WebSessionStore();
+    const limits = { sessionMs: 1_000, writeMs: 1_000 };
+    const loggedIn = await exchangeLoginCode({ body: { code: "c" }, apiBaseUrl: api.apiBaseUrl, store, fetchImpl, limits });
+    const { webSessionId } = loggedIn.body as { webSessionId: string };
+    const written = await write({ store, webSessionId }, api.apiBaseUrl, { fetchImpl, limits });
+
+    expect(signals).toHaveLength(3);
+    await Promise.all(
+      signals.map((signal) => new Promise((resolve) => (signal.aborted ? resolve(null) : (signal.onabort = resolve)))),
+    );
+    expect(loggedIn.status).toBe(200);
+    expect(written).toEqual({ status: 200, body: { done: true } });
+    expect(store.get(webSessionId)).not.toBeNull();
+  });
+
+  it("gives login and exchange ten seconds and a write 130", async () => {
+    const asked = vi.spyOn(AbortSignal, "timeout");
+    const session = await sessionIn();
+    await write(session, API_BASE, { fetchImpl: mintingFetch().fetchImpl });
+    expect(asked.mock.calls).toEqual([[10_000], [10_000], [130_000]]);
+    asked.mockRestore();
   });
 });

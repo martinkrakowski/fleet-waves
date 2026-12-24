@@ -532,17 +532,6 @@ export interface ConductorPolicy {
   readonly codeReviewBesideBriefCheck?: boolean;
   readonly premergeMode?: ConductorPremergeMode;
   /**
-   * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
-   * feature is off. Its seat's model must differ from every reviewer seat's model.
-   */
-  readonly escalationSeat?: string;
-  /** Whether automatic escalation triage is enabled; absent means off. */
-  readonly escalationTriage?: 'off' | 'on';
-  /** Maximum escalation spend in USD; absent or null means no cap. */
-  readonly escalationCostCapUsd?: number | null;
-  /** Automatic landing classes, at most two distinct entries; absent means none. */
-  readonly autoLandClasses?: readonly ('tier-1' | 'tier-2')[];
-  /**
    * CB41: how many CI-fix rounds a run gets when its required CI fails only on non-test quality
    * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
    */
@@ -705,12 +694,6 @@ export interface ResolvedConductorPolicy {
   /** Whether a head's code review runs in the same step as its brief check (default false). */
   readonly codeReviewBesideBriefCheck: boolean;
   readonly premergeMode: ConductorPremergeMode;
-  /** Whether automatic escalation triage is enabled (default off). */
-  readonly escalationTriage: 'off' | 'on';
-  /** Maximum escalation spend in USD (default null, no cap). */
-  readonly escalationCostCapUsd: number | null;
-  /** Automatic landing classes (default empty). */
-  readonly autoLandClasses: readonly ('tier-1' | 'tier-2')[];
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
   /** Where the slow test suites run (default `local`). */

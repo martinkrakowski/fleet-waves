@@ -55,6 +55,8 @@ export type PostWriteOperationResult =
       readonly error: string;
       /** The proxy's parsed answer body, when one was readable. */
       readonly body?: unknown;
+      /** Set only when nothing left this tab. Absent means "not known". */
+      readonly sent?: false;
     };
 
 export interface BootstrapWebSessionOptions {
@@ -279,7 +281,7 @@ export async function postWriteOperation(
 ): Promise<PostWriteOperationResult> {
   const webSessionId = readStoredWebSessionId(options.storage);
   if (webSessionId === null) {
-    return { ok: false, status: null, error: "no web session is stored in this tab" };
+    return { ok: false, status: null, error: "no web session is stored in this tab", sent: false };
   }
 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);

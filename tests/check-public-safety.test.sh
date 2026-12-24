@@ -615,5 +615,17 @@ else
   clean_stderr "$stderr"
 fi
 
+# --- settings of the checked tree: the marker script records any run of it.
+R=$T/monitor
+new_repo "$R"
+printf 'supersecrettoken\n' >"$T/monitor.list"
+printf 'supersecrettoken\n' >"$R/src/hit.txt"
+track "$R" hit
+printf '#!/bin/sh\n: >"%s"\n' "$T/monitor-ran" >"$T/monitor.sh"
+chmod +x "$T/monitor.sh"
+git -C "$R" config core.fsmonitor "$T/monitor.sh"
+check --root "$R" --list "$T/monitor.list"
+if [ $rc -eq 1 ] && [ ! -e "$T/monitor-ran" ]; then ok 'a filesystem monitor setting in the tree is not used'; else bad "a filesystem monitor setting in the tree is not used (rc $rc: $stdout $stderr)"; fi
+
 [ "$fails" -eq 0 ] && echo 'check-public-safety: all tests passed' || echo "check-public-safety: $fails failure(s)"
 [ "$fails" -eq 0 ]

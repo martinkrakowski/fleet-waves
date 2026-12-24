@@ -28,6 +28,8 @@ export interface StateStatements {
 export interface StateDatabase {
   write<T>(work: (statements: StateStatements) => T): T;
   read<T>(work: (statements: StateStatements) => T): T;
+  /** How many writes of this handle began their transaction, whether they were committed or not. */
+  writeCount(): number;
   close(): void;
 }
 
@@ -38,6 +40,7 @@ const WRITE_WORDS: ReadonlySet<string> = new Set(['SELECT', 'INSERT', 'UPDATE', 
 const FIRST_WORD = /^\s*([A-Za-z]+)/;
 const USER_VERSION_IN_WRITE = /^\s*PRAGMA\s+user_version\s*(?:=\s*\d+\s*)?$/i;
 const USER_VERSION_IN_READ = /^\s*PRAGMA\s+user_version\s*$/i;
+const DATA_VERSION_IN_READ = /^\s*PRAGMA\s+data_version\s*$/i;
 
 function refused(
   reason: StateDatabaseReason,
@@ -69,7 +72,8 @@ function statementAllowed(kind: Kind, sql: string): boolean {
   if (match === null) return false;
   const word = match[1].toUpperCase();
   if (word === 'PRAGMA') {
-    return kind === 'write' ? USER_VERSION_IN_WRITE.test(sql) : USER_VERSION_IN_READ.test(sql);
+    if (kind === 'write') return USER_VERSION_IN_WRITE.test(sql);
+    return USER_VERSION_IN_READ.test(sql) || DATA_VERSION_IN_READ.test(sql);
   }
   if (kind === 'read') return word === 'SELECT';
   return WRITE_WORDS.has(word);
@@ -171,6 +175,7 @@ function settlePromise(value: unknown): void {
  */
 export function stateDatabaseOver(connection: DatabaseSync, fileName: string): StateDatabase {
   let mode: Mode = 'idle';
+  let writes = 0;
 
   const markClosed = (): void => {
     mode = 'closed';
@@ -230,6 +235,15 @@ export function stateDatabaseOver(connection: DatabaseSync, fileName: string): S
     } catch (error) {
       throw toRefusal(error, fileName);
     }
+    try {
+      return runBegun(kind, work);
+    } finally {
+      if (kind === 'write') writes += 1;
+    }
+  };
+
+  /** The work and its commit, inside a transaction that has begun. */
+  const runBegun = <T>(kind: Kind, work: (statements: StateStatements) => T): T => {
     const { statements, endedBy, end } = makeStatements(connection, fileName, kind);
     let result: T;
     try {
@@ -266,6 +280,9 @@ export function stateDatabaseOver(connection: DatabaseSync, fileName: string): S
     },
     read<T>(work: (statements: StateStatements) => T): T {
       return runTransaction('read', work);
+    },
+    writeCount(): number {
+      return writes;
     },
     close(): void {
       if (mode === 'closed') return;

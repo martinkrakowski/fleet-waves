@@ -284,7 +284,7 @@ function repositoryError(repository: string): string | null {
   return null;
 }
 
-function timestampErrorValue(value: string): string | null {
+export function timestampErrorValue(value: string): string | null {
   if (typeof value !== 'string') {
     return 'invalid';
   }
@@ -854,6 +854,19 @@ export function isOwnerItemGating(record: OwnerItemRecord): boolean {
     return false;
   }
   return record.blocks.some((block) => block.kind === 'lane' || block.kind === 'work-order');
+}
+
+/**
+ * When a closed or withdrawn record left the open list; null for an open one.
+ * A record that `OwnerItem.create` accepts always carries this time.
+ */
+export function ownerItemLeftAtIso(record: OwnerItemRecord): string | null {
+  if (record.state === 'open') return null;
+  if (record.state === 'withdrawn') return record.withdrawal?.atIso ?? null;
+  const resolution = record.resolution;
+  if (resolution === null) return null;
+  if ('observedAtIso' in resolution) return resolution.observedAtIso;
+  return 'answeredAtIso' in resolution ? resolution.answeredAtIso : resolution.atIso;
 }
 
 /** The `lane` and `work-order` blocks of a gating item (input order); empty for a non-gating or non-open item. */

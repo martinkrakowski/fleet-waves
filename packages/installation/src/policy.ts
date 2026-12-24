@@ -717,18 +717,6 @@ export const UNIT_SIZE_BOUNDS = Object.freeze({
   maxChangedLines: Object.freeze({ min: 50, max: 5000 }),
 });
 
-/** Default of `policy.conductor.escalationTriage`: automatic escalation triage is off. */
-export const DEFAULT_CONDUCTOR_ESCALATION_TRIAGE = 'off' as const;
-
-/** Inclusive bounds of `policy.conductor.escalationCostCapUsd`, in USD. */
-export const CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS = Object.freeze({ min: 0.5, max: 50 });
-
-/** Default of `policy.conductor.escalationCostCapUsd`: no escalation cost cap. */
-export const DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD = null;
-
-/** Default of `policy.conductor.autoLandClasses`: no automatic landing classes. */
-export const DEFAULT_CONDUCTOR_AUTO_LAND_CLASSES: readonly ('tier-1' | 'tier-2')[] = Object.freeze([]);
-
 /** Inclusive bounds and default of `policy.conductor.maxSeatParks`: seat-unavailable parks of one run before it escalates. */
 export const CONDUCTOR_MAX_SEAT_PARKS_BOUNDS = Object.freeze({ min: 1, max: 20 });
 export const DEFAULT_CONDUCTOR_MAX_SEAT_PARKS = 3;
@@ -1439,37 +1427,6 @@ function readResolvedConductorOrchestratorTick(
   });
 }
 
-function freshDefaultConductorAutoLandClasses(): readonly ('tier-1' | 'tier-2')[] {
-  return Object.freeze([...DEFAULT_CONDUCTOR_AUTO_LAND_CLASSES]);
-}
-
-/** The valid auto-landing classes, read from own data properties; a hole, accessor or Proxy is invalid. */
-function readResolvedConductorAutoLandClasses(
-  value: unknown,
-): readonly ('tier-1' | 'tier-2')[] | undefined {
-  if (!Array.isArray(value) || types.isProxy(value) || value.length > 2) {
-    return undefined;
-  }
-  const classes: ('tier-1' | 'tier-2')[] = [];
-  const seen = new Set<string>();
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-    if (descriptor === undefined || !('value' in descriptor)) {
-      return undefined;
-    }
-    const item = descriptor.value;
-    if (item !== 'tier-1' && item !== 'tier-2') {
-      return undefined;
-    }
-    if (seen.has(item)) {
-      return undefined;
-    }
-    seen.add(item);
-    classes.push(item);
-  }
-  return Object.freeze(classes);
-}
-
 function freshDefaultConductorReviewFixRounds(): ResolvedConductorReviewFixRoundsPolicy {
   return Object.freeze({ tier1: DEFAULT_CONDUCTOR_REVIEW_FIX_ROUNDS, tier2: DEFAULT_CONDUCTOR_REVIEW_FIX_ROUNDS });
 }
@@ -1501,9 +1458,6 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     reviewSeatUnavailableWindowMinutes: 120,
     codeReviewBesideBriefCheck: false,
     premergeMode: 'human-gate',
-    escalationTriage: DEFAULT_CONDUCTOR_ESCALATION_TRIAGE,
-    escalationCostCapUsd: DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD,
-    autoLandClasses: freshDefaultConductorAutoLandClasses(),
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     slowSuites: 'local',
     reviewFixRounds: freshDefaultConductorReviewFixRounds(),
@@ -1583,49 +1537,6 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   const slowSuites = Object.hasOwn(block, 'slowSuites') ? readOwnDataProperty(block, 'slowSuites') : 'local';
   if (slowSuites !== 'local' && slowSuites !== 'ci') {
     return freshDefaultConductorPolicy();
-  }
-  const escalationTriageRead = ownDataReadSafe(block, 'escalationTriage');
-  if (escalationTriageRead.kind === 'accessor' || escalationTriageRead.kind === 'unreadable') {
-    return freshDefaultConductorPolicy();
-  }
-  let escalationTriage: 'off' | 'on' = DEFAULT_CONDUCTOR_ESCALATION_TRIAGE;
-  if (escalationTriageRead.kind === 'value') {
-    if (escalationTriageRead.value !== 'off' && escalationTriageRead.value !== 'on') {
-      return freshDefaultConductorPolicy();
-    }
-    escalationTriage = escalationTriageRead.value;
-  }
-  const escalationCostCapUsdRead = ownDataReadSafe(block, 'escalationCostCapUsd');
-  if (escalationCostCapUsdRead.kind === 'accessor' || escalationCostCapUsdRead.kind === 'unreadable') {
-    return freshDefaultConductorPolicy();
-  }
-  let escalationCostCapUsd: number | null = DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD;
-  if (escalationCostCapUsdRead.kind === 'value') {
-    const value = escalationCostCapUsdRead.value;
-    if (value === null) {
-      escalationCostCapUsd = null;
-    } else if (
-      typeof value === 'number' &&
-      Number.isFinite(value) &&
-      value >= CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.min &&
-      value <= CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.max
-    ) {
-      escalationCostCapUsd = value;
-    } else {
-      return freshDefaultConductorPolicy();
-    }
-  }
-  const autoLandClassesRead = ownDataReadSafe(block, 'autoLandClasses');
-  if (autoLandClassesRead.kind === 'accessor' || autoLandClassesRead.kind === 'unreadable') {
-    return freshDefaultConductorPolicy();
-  }
-  let autoLandClasses = freshDefaultConductorAutoLandClasses();
-  if (autoLandClassesRead.kind === 'value') {
-    const classes = readResolvedConductorAutoLandClasses(autoLandClassesRead.value);
-    if (classes === undefined) {
-      return freshDefaultConductorPolicy();
-    }
-    autoLandClasses = classes;
   }
   const ciFixRounds = readBoundedInteger(
     readOwnDataProperty(block, 'ciFixRounds'),
@@ -1756,9 +1667,6 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     codeReviewBesideBriefCheck: codeReviewBesideBriefCheck === true,
     premergeMode,
-    escalationTriage,
-    escalationCostCapUsd,
-    autoLandClasses,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     slowSuites,
     reviewFixRounds,
