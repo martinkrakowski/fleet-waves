@@ -177,7 +177,7 @@ describe("requiredScope", () => {
     expect(requiredScope("GET", "/v1/briefs/preview")).toBeNull();
   });
 
-  it("freezes the seven scopes including tail", () => {
+  it("freezes the eight scopes including tail and halt", () => {
     expect(FROZEN_SCOPES).toEqual([
       "read",
       "message",
@@ -186,6 +186,7 @@ describe("requiredScope", () => {
       "operate",
       "orchestrate",
       "tail",
+      "halt",
     ]);
   });
 

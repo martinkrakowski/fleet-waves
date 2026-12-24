@@ -8,6 +8,7 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/bin/ocm-run",
         "$TURBO_ROOT$/bin/agy-run",
+        "$TURBO_ROOT$/vitest.config.ts",
         "$TURBO_ROOT$/installation.example/**",
         "$TURBO_ROOT$/apps/cli/src/**",
         "$TURBO_ROOT$/apps/web/src/**",

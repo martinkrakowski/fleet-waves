@@ -824,7 +824,13 @@ describe("web session expiry", () => {
         registry: TEST_REGISTRY,
         nowMs,
       });
-    expect((await write(5_999)).status).toBe(200);
+    // One millisecond before expiry: the clock stands still, so no time passes during the exchange.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    try {
+      expect((await write(5_999)).status).toBe(200);
+    } finally {
+      clock.mockRestore();
+    }
     const callsBeforeExpiry = calls.length;
     expect(await write(6_000)).toEqual({
       status: 401,
@@ -1545,6 +1551,101 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(result).toEqual({ status: 422, body: { error: "nope" } });
+  });
+});
+
+describe("proxyWriteOperation after the token exchange", () => {
+  const body = { operationId: "append-evidence", params: { attemptId: "a1" } };
+  const notEstablished = { status: 401, body: { error: "Unauthorized: the web session is not established" } };
+
+  /** A fetch whose token exchange first runs `during`, so the store can change while it is pending. */
+  function exchangeThat(during: () => void): { fetchImpl: typeof fetch; calls: FetchCall[] } {
+    return makeFetch((url) => {
+      if (!url.endsWith("/sessions/exchange")) {
+        return jsonResponse(200, { done: true });
+      }
+      during();
+      return jsonResponse(200, { token: SAMPLE_BEARER, scopes: ["message"] });
+    });
+  }
+
+  function write(store: WebSessionStore, webSessionId: string, fetchImpl: typeof fetch, nowMs?: number) {
+    return proxyWriteOperation({
+      request: writeRequest(webSessionId, body),
+      body,
+      apiBaseUrl: API_BASE,
+      fetchImpl,
+      store,
+      registry: TEST_REGISTRY,
+      nowMs,
+    });
+  }
+
+  it("forwards no write for a session logged out during the exchange", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const { fetchImpl, calls } = exchangeThat(() => {
+      logoutWebSessionOnServer({ request: writeRequest(webSessionId, {}), store });
+    });
+    expect(await write(store, webSessionId, fetchImpl)).toEqual(notEstablished);
+    expect(calls.map((call) => call.url)).toEqual([`${API_BASE}/sessions/exchange`]);
+    expect(store.size).toBe(0);
+  });
+
+  it.each([
+    { label: "with no passed time", passTime: false },
+    { label: "with a passed time", passTime: true },
+  ])("forwards no write for a session that expires during the exchange, $label", async ({ passTime }) => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const startMs = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(startMs);
+    try {
+      const { fetchImpl, calls } = exchangeThat(() => {
+        clock.mockReturnValue(startMs + DEFAULT_WEB_SESSION_TTL_MS);
+      });
+      expect(await write(store, webSessionId, fetchImpl, passTime ? startMs : undefined)).toEqual(notEstablished);
+      expect(calls.map((call) => call.url)).toEqual([`${API_BASE}/sessions/exchange`]);
+      expect(store.size).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("forwards no write when the stored session is another one", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const first = store.get(webSessionId);
+    if (first === null) {
+      throw new Error("test session setup failed");
+    }
+    const other = { ...first, mintedTokens: new Map(), inFlightMints: new Map() };
+    const { fetchImpl, calls } = exchangeThat(() => {
+      store.delete(webSessionId);
+      store.set(other);
+    });
+    expect(await write(store, webSessionId, fetchImpl)).toEqual(notEstablished);
+    expect(calls.map((call) => call.url)).toEqual([`${API_BASE}/sessions/exchange`]);
+    expect(store.get(webSessionId)).toBe(other);
+  });
+
+  it("forwards the write when the session is still live after the exchange", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const startMs = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(startMs);
+    try {
+      const { fetchImpl, calls } = exchangeThat(() => {
+        clock.mockReturnValue(startMs + 1_000);
+      });
+      expect(await write(store, webSessionId, fetchImpl, startMs)).toEqual({ status: 200, body: { done: true } });
+      expect(calls.map((call) => call.url)).toEqual([
+        `${API_BASE}/sessions/exchange`,
+        `${API_BASE}/v1/attempts/a1/evidence`,
+      ]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
 
