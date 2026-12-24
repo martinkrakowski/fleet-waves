@@ -3,6 +3,7 @@
 // refusals come back as the recommender's `no-valid-catalogue` outcome.
 import type { H3Event } from "h3";
 import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
+import { boundSetupRecommendation } from "@fleet/onboarding";
 import { recommendSeats } from "@fleet/tooling";
 import type { AllowedRouteRule, DetectedTool, ModelInfoList, RecommendPolicy } from "@fleet/tooling";
 
@@ -36,7 +37,7 @@ export default defineEventHandler(async (event: H3Event) => {
   ) {
     return badRequest(event, 'agyMode must be "edit-only" or "full"');
   }
-  return recommendSeats({
+  const recommended = recommendSeats({
     tools: body.tools as readonly DetectedTool[],
     models: body.models as Readonly<Partial<Record<string, ModelInfoList>>>,
     policy: (body.policy ?? {}) as RecommendPolicy,
@@ -45,4 +46,5 @@ export default defineEventHandler(async (event: H3Event) => {
     // lane-runner host declares it, which is what the recommender ranks for.
     allAgyHostsFull: body.agyMode === "full",
   });
+  return boundSetupRecommendation(recommended);
 });
