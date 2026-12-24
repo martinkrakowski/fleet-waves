@@ -24,6 +24,7 @@ import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHan
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
 import type { FixProofCommands } from '../../../domain/fix-proof-commands.js';
+import { isOutsideMinorPreMergeFail } from '../../../domain/pre-merge-outcome.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
@@ -2677,7 +2678,8 @@ function preMergeHoldOwnerOf(
 
 /**
  * The in-scope blocking findings of the latest pre-merge receipt at the prior's exact head: the receipt
- * the merge hold failed on, whether the conductor requested it or an operator recorded it. Without a
+ * the merge hold failed on, whether the conductor requested it or an operator recorded it. An outside
+ * minor-only fail hands over its minor and nit findings instead, all of them when no minor is in scope. Without a
  * failed receipt there is nothing to hand over, so the prepare refuses rather than spend a round on a
  * brief that names no finding.
  */
@@ -2701,14 +2703,20 @@ async function preMergeReviewFindings(
       found = { outcome: 'unavailable', reason: 'unreadable' };
     }
   }
-  if (found.outcome !== 'found' || decideConductorReviewOutcome(found.receipt).outcome !== 'failed') {
+  const outsideMinor = found.outcome === 'found' && isOutsideMinorPreMergeFail(found.receipt, shared.record.runId, entries);
+  if (found.outcome !== 'found' || (!outsideMinor && decideConductorReviewOutcome(found.receipt).outcome !== 'failed')) {
     const detail = found.outcome === 'unavailable' ? 'prepare-review-receipt-unavailable' : 'prepare-no-review-findings';
     return { status: 'refused', result: await shared.refuse('prepare-refused', detail) };
   }
-  const blocking = found.receipt.findings.filter(
-    (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+  const toFix = found.receipt.findings.filter(
+    (finding) => outsideMinor || finding.severity === 'blocker' || finding.severity === 'major',
   );
-  const inScope = await inScopeFindingsOf(shared.ctx, prior, headCommit, blocking, changed);
+  let inScope = await inScopeFindingsOf(shared.ctx, prior, headCommit, toFix, changed);
+  // An outside fail asked for this round: when the changed-path scope leaves nothing, hand over what was
+  // recorded rather than park a run whose findings never blocked.
+  if (outsideMinor && !inScope.some((finding) => finding.severity === 'minor')) {
+    inScope = toFix.filter((finding) => finding.state !== 'out-of-scope');
+  }
   if (inScope.length === 0) {
     return { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
   }

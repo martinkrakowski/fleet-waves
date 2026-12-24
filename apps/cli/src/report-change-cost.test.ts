@@ -87,6 +87,15 @@ const INPUT = {
 };
 
 describe('report change-cost', () => {
+  it('refuses an input file over the byte limit', async () => {
+    const path = join(folder, 'large.json');
+    writeFileSync(path, JSON.stringify(INPUT) + ' '.repeat(16 * 1024 * 1024));
+    const { code, out, months } = await run(['--input', path]);
+    expect(code).toBe(1);
+    expect(JSON.parse(out)).toEqual({ outcome: 'refused', reason: 'input-too-large' });
+    expect(months).toEqual([]);
+  });
+
   it('prints the rows, the five lines and the table', async () => {
     const { code, out, months } = await run(['--input', inputFile(INPUT)]);
     expect(code).toBe(0);

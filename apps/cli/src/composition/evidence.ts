@@ -91,6 +91,9 @@ export function composeEvidence(input: ComposeEvidenceInput) {
 
   const evidenceAssessmentRepository = new EvidenceAssessmentRepositoryAdapter({
     stateDir,
+    onSnapshotNearLimit: (bytes, maxBytes) => {
+      process.stderr.write(`warning: assessments snapshot is ${bytes} of ${maxBytes} bytes; past the limit it is refused\n`);
+    },
     // Outside a conductor pass each of these measures nothing.
     timing: {
       read: () => noteStateRead('assessments'),

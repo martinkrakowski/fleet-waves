@@ -712,7 +712,9 @@ export async function mintScopedSessionToken(input: MintScopedSessionTokenInput)
   if (input.scope !== "read" && input.scope !== "tail") {
     return { outcome: "unauthenticated" };
   }
-  const session = store.get(input.webSessionId, input.nowMs ?? Date.now());
+  const startedMs = Date.now();
+  const checkedMs = input.nowMs ?? startedMs;
+  const session = store.get(input.webSessionId, checkedMs);
   if (session === null) {
     return { outcome: "unauthenticated" };
   }
@@ -724,7 +726,8 @@ export async function mintScopedSessionToken(input: MintScopedSessionTokenInput)
   const mint = await mintBearerToken(session, input.scope, input.apiBaseUrl, fetchImpl, store);
   // The session may have been logged out (or expired) while the exchange was
   // pending; never hand out a bearer for a session that is no longer live.
-  if (store.get(input.webSessionId, input.nowMs ?? Date.now()) !== session) {
+  // A passed `nowMs` is moved on by the time the exchange took.
+  if (store.get(input.webSessionId, checkedMs + (Date.now() - startedMs)) !== session) {
     return { outcome: "unauthenticated" };
   }
   if (mint.ok) {
