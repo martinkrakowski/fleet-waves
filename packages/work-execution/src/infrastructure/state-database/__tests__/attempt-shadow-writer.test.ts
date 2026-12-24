@@ -297,7 +297,7 @@ describe('the attempt shadow writer', () => {
 
   it('reports an error that is no named refusal as unknown, without its message', () => {
     const dir = stateDir();
-    const handle = makeDatabase(dir, 'shadow');
+    makeDatabase(dir, 'shadow');
     expect(writeAttemptShadow(dir, record('a-1'))).toEqual({ kind: 'written' });
     // The kept handle does not look at the schema again, so the write itself fails inside SQLite.
     const other = new DatabaseSync(databaseFile(dir));
