@@ -238,6 +238,26 @@ describe('readGateRepeatFailures', () => {
     }
   });
 
+  it('answers unavailable when an attempt with a collected head has no journal entries', async () => {
+    const entry = accept('a1', minutesAgo(1), { files: ['a.test.ts'] });
+    const runs = [laneRun('run-1', ['a1', 'a2'])];
+    expect(await readGateRepeatFailures(deps(runs, [attempt('a1'), attempt('a2')], [entry]))).toBeNull();
+    expect(await readGateRepeatFailures(deps(runs, [attempt('a1'), attempt('a2')], []))).toBeNull();
+    expect(await readGateRepeatFailures(deps(runs, [attempt('a1'), attempt('a2', { artifacts: null })], [entry]))).toHaveLength(1);
+  });
+
+  it('reads a listed journal once and never per attempt', async () => {
+    const entries = ['a1', 'b1'].map((id) => accept(id, minutesAgo(1), { files: ['a.test.ts'] }));
+    const listAll = vi.fn(async () => ({ outcome: 'listed' as const, entries }));
+    const perAttempt = vi.fn(async () => entries);
+    const given = deps([laneRun('run-a', ['a1']), laneRun('run-b', ['b1'])], [attempt('a1'), attempt('b1')], entries, {
+      actionJournal: { listAllJournalEntries: listAll, listJournalEntriesForAttempt: perAttempt },
+    });
+    expect(await readGateRepeatFailures(given)).toHaveLength(2);
+    expect(listAll).toHaveBeenCalledTimes(1);
+    expect(perAttempt).not.toHaveBeenCalled();
+  });
+
   it('skips an attempt with no collected head', async () => {
     const entries = ['a1', 'a2'].map((id) => accept(id, minutesAgo(1), { files: [`${id}.test.ts`] }));
     const found = await signaturesOf(deps([laneRun('run-1', ['a1', 'a2'])], [attempt('a1', { artifacts: null }), attempt('a2')], entries));
@@ -326,6 +346,8 @@ describe('the composed gate failure reading', () => {
       expect(rows.map((row) => row.runId)).toEqual([first, second]);
       expect(rows[0]!.signature).toBe(rows[1]!.signature);
       expect(rows.map((row) => row.failedAtIso)).toEqual([minutesAgo(2), minutesAgo(2)]);
+      rmSync(join(stateDir, 'journal.json'));
+      expect((await snapshot()).gateRepeatFailures).toEqual({ unavailable: true });
       writeFileSync(join(stateDir, 'attempts.json'), 'not json');
       expect((await snapshot()).gateRepeatFailures).toEqual({ unavailable: true });
     });

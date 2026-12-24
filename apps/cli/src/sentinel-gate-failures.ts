@@ -196,7 +196,8 @@ async function runFailures(
     if (head === null) return null;
     if (head === undefined) continue;
     const entries = await entriesFor(attemptId);
-    if (entries === null) return null;
+    // A collected head always has journal entries; none means the journal is not the whole record.
+    if (entries === null || entries.length === 0) return null;
     const failedAt = latestAcceptMs(entries);
     if (failedAt === null) return null;
     if (failedAt === undefined || !inWindow(failedAt.ms, nowMs)) continue;
