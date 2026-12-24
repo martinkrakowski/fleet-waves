@@ -10,7 +10,10 @@ import { parseInstallation } from '@fleet/installation';
 
 import type { HostDraft, HostDraftInput } from '../draft.js';
 import { draftHost } from '../draft.js';
-import { validateHostDraft } from '../validate.js';
+import {
+  checkWritableInstallation,
+  validateHostDraft,
+} from '../validate.js';
 
 /** One host holding both roles, with a runner: a valid v2 file by itself. */
 const currentFile = {
@@ -231,5 +234,51 @@ describe('validateHostDraft', () => {
       'hosts.lanehost.sshAlias: must match ^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9.-]+$ and must not start with "-", so it can never be read as an ssh option',
     ]);
     expect(JSON.stringify(result.errors)).not.toContain('-oProxyCommand');
+  });
+});
+
+describe('checkWritableInstallation', () => {
+  it('returns the parsed installation of a writable candidate', () => {
+    const parsed = parseInstallation(currentFile);
+    expect(parsed.ok).toBe(true);
+    expect(checkWritableInstallation(currentFile)).toEqual(parsed);
+  });
+
+  it('returns the loader errors of a refused candidate', () => {
+    const candidate = { schemaVersion: 2, hosts: {} };
+    const parsed = parseInstallation(candidate);
+    expect(parsed.ok).toBe(false);
+    expect(checkWritableInstallation(candidate)).toEqual(parsed);
+  });
+
+  it('refuses a candidate the loader reads as schema version 1', () => {
+    expect(parseInstallation({ schemaVersion: 1 }).ok).toBe(true);
+    expect(checkWritableInstallation({ schemaVersion: 1 })).toEqual({
+      ok: false,
+      errors: ['installation: the candidate is not a schema version 2 file'],
+    });
+  });
+
+  it('refuses a candidate the model check rejects', () => {
+    const candidate = {
+      ...currentFile,
+      seats: [
+        {
+          id: 'free-impl',
+          tool: 'opencode',
+          model: 'provider-b/free-model',
+          roles: ['implementer'],
+          costClass: 'free',
+        },
+      ],
+      chains: { implementer: [{ seatId: 'free-impl' }] },
+    };
+    expect(parseInstallation(candidate).ok).toBe(true);
+    expect(checkWritableInstallation(candidate)).toEqual({
+      ok: false,
+      errors: [
+        'chains.implementer: the free seat "free-impl" must not be the only seat of the role',
+      ],
+    });
   });
 });

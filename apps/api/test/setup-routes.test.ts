@@ -257,6 +257,94 @@ describe("API /setup routes", () => {
     });
   });
 
+  describe("POST /setup/validate answers for a write", () => {
+    const BASE = JSON.parse(VALID_INSTALLATION) as Record<string, unknown>;
+    const SALT = "0123456789abcdef".repeat(4);
+    const NEW_SALT = "fedcba9876543210".repeat(4);
+    const MASKED = '"salt": "[salt not shown]"';
+
+    function withSalt(salt: string | undefined): Record<string, unknown> {
+      if (salt === undefined) return BASE;
+      return { ...BASE, policy: { telemetry: { enabled: true, salt } } };
+    }
+
+    async function validate(candidate: unknown) {
+      const result = (await post("/setup/validate", { candidate })) as {
+        status: number;
+        body: {
+          ok: boolean;
+          errors: string[];
+          currentHash: string;
+          diff: { removed: string[]; added: string[] };
+        };
+      };
+      expect(result.status).toBe(200);
+      return result.body;
+    }
+
+    it.each([
+      ["added", undefined, SALT, 0, 1],
+      ["removed", SALT, undefined, 1, 0],
+      ["changed", SALT, NEW_SALT, 1, 1],
+      ["unchanged", SALT, SALT, 0, 0],
+    ])("shows no salt value when the salt is %s", async (_label, from, to, removed, added) => {
+      writeFileSync(installationFile, `${JSON.stringify(withSalt(from), null, 2)}\n`);
+      const body = await validate(withSalt(to));
+      const masked = (lines: string[]) => lines.filter((line) => line.includes(MASKED)).length;
+      expect(masked(body.diff.removed)).toBe(removed);
+      expect(masked(body.diff.added)).toBe(added);
+      const text = JSON.stringify(body);
+      expect(text).not.toContain(SALT);
+      expect(text).not.toContain(NEW_SALT);
+    });
+
+    it.each([
+      [
+        "a policy violation",
+        {
+          ...BASE,
+          seats: [
+            {
+              id: "free-impl",
+              tool: "opencode",
+              model: "provider-b/free-model",
+              roles: ["implementer"],
+              costClass: "free",
+            },
+          ],
+          chains: { implementer: [{ seatId: "free-impl" }] },
+        },
+      ],
+      ["a schema version 1 candidate", { schemaVersion: 1 }],
+    ])("gives the errors of the write for %s", async (_label, candidate) => {
+      const checked = await validate(candidate);
+      const written = await post("/setup/write", { candidate, expectedHash: "absent" });
+      expect(written.status).toBe(422);
+      expect(checked.ok).toBe(false);
+      expect(checked.errors.length).toBeGreaterThan(0);
+      expect(checked.errors).toEqual((written.body as { errors: string[] }).errors);
+    });
+
+    it("shows no line of a current file that is not JSON, and a write replaces it", async () => {
+      writeFileSync(installationFile, `{\n  "salt": "${SALT}",\n  not-json-here\n`);
+      const body = await validate(BASE);
+      expect(body.ok).toBe(true);
+      expect(body.diff.removed).toEqual([
+        "(the current file is not readable JSON: 3 line(s) not shown; a write replaces them)",
+      ]);
+      expect(body.diff.added.length).toBeGreaterThan(0);
+      const text = JSON.stringify(body);
+      expect(text).not.toContain(SALT);
+      expect(text).not.toContain("not-json-here");
+      const written = await post("/setup/write", {
+        candidate: BASE,
+        expectedHash: body.currentHash,
+      });
+      expect(written.body).toMatchObject({ status: "written" });
+      expect(readFileSync(installationFile, "utf8")).not.toContain("not-json-here");
+    });
+  });
+
   describe("POST /setup/write", () => {
     const CANDIDATE = JSON.parse(VALID_INSTALLATION);
 
