@@ -38,6 +38,7 @@ function healthySnapshot(): Record<string, unknown> {
     telemetryExport: { configured: false, pending: 0, lastExportAtIso: null },
     gateRepeatFailures: [],
     scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
+    strandedWorkOrders: [],
   };
 }
 

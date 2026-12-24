@@ -21,8 +21,10 @@ import type {
   DoctorFindingRecord,
   FindingsLogPort,
   ListFindingsResult,
+  UnknownCheckFindingRecord,
 } from '../../application/ports/out/FindingsLogPort.out-port.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { INVARIANT_IDS, isUnknownInvariantId } from '../../domain/invariant-checks.js';
 import { FINDING_OPTIONAL_KEYS, FINDING_RECORD_KEYS, parseFindingRecord } from './DoctorFindingRecord.helper.js';
 import { FileLockTimeoutError, withFileLock } from './file-store.js';
 
@@ -54,7 +56,7 @@ type FileBytes =
   | { readonly kind: 'bytes'; readonly bytes: Buffer };
 
 type Parsed =
-  | { readonly ok: true; readonly rows: readonly DoctorFindingRecord[]; readonly endsWithLineFeed: boolean }
+  | { readonly ok: true; readonly rows: readonly UnknownCheckFindingRecord[]; readonly endsWithLineFeed: boolean }
   | { readonly ok: false };
 
 function errorCode(error: unknown): string | undefined {
@@ -67,6 +69,19 @@ function serialize(record: DoctorFindingRecord): string {
     ordered[key] = (record as unknown as Record<string, unknown>)[key] ?? null;
   }
   return JSON.stringify(ordered);
+}
+
+/**
+ * One stored row. A row of an unknown check passes the same rules, on a copy that carries a known id, and
+ * gets its own id back.
+ */
+function parseStoredRow(value: unknown): UnknownCheckFindingRecord | null {
+  const row = typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+  if (row === null || !isUnknownInvariantId(row.invariantId)) {
+    return parseFindingRecord(value);
+  }
+  const checked = parseFindingRecord({ ...row, invariantId: INVARIANT_IDS[0] });
+  return checked === null ? null : { ...checked, invariantId: row.invariantId as string };
 }
 
 export class FindingsLogJsonlAdapter implements FindingsLogPort {
@@ -101,12 +116,12 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
         return { outcome: 'unreadable', reasonCode: 'invalid-input' };
       }
       const sinceMs = Date.parse(value.sinceIso);
-      let rows: readonly DoctorFindingRecord[];
+      let rows: readonly UnknownCheckFindingRecord[];
       if (this.target === null) {
         rows = [...this.memoryPrevious, ...this.memory];
       } else {
         // The previous (rotated) file is read too, so a rotation never hides a recent finding.
-        const all: DoctorFindingRecord[] = [];
+        const all: UnknownCheckFindingRecord[] = [];
         for (const path of [`${this.target}.1`, this.target]) {
           const file = await this.readBounded(path);
           if (file.kind === 'too-large') {
@@ -123,7 +138,10 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
         }
         rows = all;
       }
-      return { outcome: 'listed', findings: rows.filter((row) => Date.parse(row.recordedAtIso) >= sinceMs) };
+      const recent = rows.filter((row) => Date.parse(row.recordedAtIso) >= sinceMs);
+      const unknown = recent.filter((row) => isUnknownInvariantId(row.invariantId));
+      const findings = recent.filter((row) => !isUnknownInvariantId(row.invariantId)) as DoctorFindingRecord[];
+      return { outcome: 'listed', findings, ...(unknown.length === 0 ? {} : { unknownCheckFindings: unknown }) };
     } catch {
       return { outcome: 'unreadable', reasonCode: 'store-unreadable' };
     }
@@ -237,7 +255,7 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
     }
   }
 
-  private newestMs(rows: readonly DoctorFindingRecord[]): number {
+  private newestMs(rows: readonly UnknownCheckFindingRecord[]): number {
     let newest = Number.NEGATIVE_INFINITY;
     for (const row of rows) {
       newest = Math.max(newest, Date.parse(row.recordedAtIso));
@@ -247,7 +265,7 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
 
   private parse(bytes: Buffer): Parsed {
     const text = bytes.toString('utf8');
-    const rows: DoctorFindingRecord[] = [];
+    const rows: UnknownCheckFindingRecord[] = [];
     const lines = text.split('\n');
     const endsWithLineFeed = text.length === 0 || text.endsWith('\n');
     for (let index = 0; index < lines.length; index += 1) {
@@ -261,7 +279,7 @@ export class FindingsLogJsonlAdapter implements FindingsLogPort {
       } catch {
         return { ok: false };
       }
-      const checked = parseFindingRecord(value);
+      const checked = parseStoredRow(value);
       if (checked === null) {
         return { ok: false };
       }
