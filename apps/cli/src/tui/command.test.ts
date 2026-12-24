@@ -736,6 +736,18 @@ describe('tuiCommand sign-in after an offline start', () => {
     await shell.finish();
   });
 
+  it('names no unknown outcome when only the exchange request failed', async () => {
+    const shell = await signInShell();
+    await shell.act('next');
+    for (const key of [{ input: '', return: true }, { input: 'a' }, { input: 'y' }]) {
+      shell.props().onRawInput?.(key);
+      await flush();
+    }
+    expect(shell.props().rows.join('\n')).not.toContain('outcome unknown');
+    expect(shell.calls.filter((c) => !c.url.endsWith('/sessions/exchange'))).toEqual([]);
+    await shell.finish();
+  });
+
   it('sends the secret once when the body of a 403 answer is cut off', async () => {
     const shell = await signInShell();
     shell.exchange.mode = 'cut';
@@ -773,5 +785,66 @@ describe('tuiCommand sign-in after an offline start', () => {
     expect(shell.exchanges()).toBe(1);
     expect(shell.props().inputLines?.join('\n')).toContain('q-1');
     await shell.finish();
+  });
+});
+
+/** A shell whose reads succeed and whose writes get the given status. */
+async function writeShell(status: number, screen: 'next' | 'prev') {
+  const calls: Array<{ url: string; method: string; body: unknown }> = [];
+  const good = fetchScript(calls);
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    if (init.method !== 'POST') {
+      return good(url, init);
+    }
+    calls.push({ url: String(url), method: 'POST', body: null });
+    return new Response(JSON.stringify({ code: 'REFUSED', result: null }), { status });
+  }) as unknown as typeof fetch;
+  const h = recordingRender();
+  const run = tuiCommand(['--thread-id', 'th-1'], captureIo(), makeRuntime(), {
+    interactive: true, render: h.render, nowIso: () => NOW, apiUrl: 'http://api.test', token: 'tok', fetchImpl,
+  });
+  await flush();
+  const props = () => h.latest() as unknown as Props;
+  props().onAction(screen);
+  await flush();
+  const press = async (keys: ReadonlyArray<{ input: string; return?: boolean }>) => {
+    for (const key of keys) {
+      props().onRawInput?.(key);
+      await flush();
+    }
+  };
+  return {
+    calls,
+    press,
+    text: () => (props().inputLines ?? props().rows).join('\n'),
+    finish: async () => {
+      h.finish();
+      await run;
+    },
+  };
+}
+
+describe('tuiCommand after a write that failed', () => {
+  const writes = [
+    { name: 'answer', screen: 'next', key: 'a', suffix: '/answers', read: '/v1/questions?state=open' },
+    { name: 'verdict', screen: 'prev', key: 'd', suffix: '/verdict', read: '/permissions?state=pending' },
+  ] as const;
+
+  describe.each(writes)('for one $name', ({ screen, key, suffix, read }) => {
+    it.each([
+      [500, 'outcome unknown: server-error; check the list before you try again'],
+      [403, 'refused: forbidden'],
+    ])('shows the text for status %i, posts once and reads the list again', async (status, text) => {
+      const shell = await writeShell(status, screen);
+      await shell.press([{ input: '', return: true }, { input: key }, { input: 'y' }]);
+      expect(shell.text().split('\n')).toContain(text);
+      const writesSent = shell.calls.filter((c) => c.method === 'POST');
+      expect(writesSent).toHaveLength(1);
+      expect(writesSent[0].url.endsWith(suffix)).toBe(true);
+      const after = shell.calls.slice(shell.calls.indexOf(writesSent[0]) + 1);
+      expect(after.map((c) => c.method)).toEqual(['GET']);
+      expect(after[0].url.endsWith(read)).toBe(true);
+      await shell.finish();
+    });
   });
 });
