@@ -75,6 +75,11 @@ describe("work-order head evidence wiring", () => {
     expect(control.split("postWriteOperation(").length - 1).toBe(1);
   });
 
+  it("the disposition dialog is busy while its write runs", () => {
+    const dialog = control.slice(control.indexOf("<AlertBox"), control.indexOf("</AlertBox>"));
+    expect(dialog).toMatch(/\sbusy=\{submitting\}\s/);
+  });
+
   it("maps evidence without carrying provenance or location fields", () => {
     expect(map).not.toContain("filePath:");
     expect(map).not.toContain("hostId:");

@@ -25,7 +25,8 @@ import type {
 } from '../ports/in/ReadReaperSummaryPort.in-port.js';
 
 const MAX_FINDINGS = 1000;
-const MAX_JOURNAL_ENTRIES = 50_000;
+const MAX_WINDOW_ENTRIES = 50_000;
+const MAX_JOURNAL_ENTRIES = 1_000_000;
 const REAPER_KEY_PREFIX = 'reaper/';
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -180,18 +181,35 @@ function countOpen(found: readonly Record<string, unknown>[], isProxy: IsProxy):
   return { ok: true, value: { openMergedWorktreeCount, openDiskPressureCount } };
 }
 
-interface JournalEntry {
-  readonly key: string;
-  readonly findingKind: string;
-  readonly completed: boolean;
+/** A journal entry inside the window, with its time already read. */
+interface TimedRecord {
+  readonly record: Record<string, unknown>;
   readonly recordedAtMs: number;
 }
 
+/** What a result entry says about the removal under its key. */
+type Removal = 'removed' | 'unresolved' | 'none';
+
+interface JournalEntry {
+  readonly key: string;
+  readonly findingKind: string;
+  /** Null for an entry that is no result. */
+  readonly removal: Removal | null;
+}
+
+/** `reconciled` without a reason is a removal that was found done afterwards. */
+function removalOf(outcome: unknown, reasonCode: string | null): Removal {
+  if (outcome === 'ambiguous') {
+    return 'unresolved';
+  }
+  const found = outcome === 'reconciled' && reasonCode === null;
+  return outcome === 'completed' || found ? 'removed' : 'none';
+}
+
 function decodeEntry(record: Record<string, unknown>): JournalEntry | null {
-  const { kind, key, outcome } = record;
-  const recordedAtMs = parseIsoInstantMs(record['recordedAtIso']);
+  const { kind, key, outcome, reasonCode } = record;
   const parsed = parseLaneRunKey(key);
-  if (recordedAtMs === null || parsed?.kind !== 'reaper') {
+  if (parsed?.kind !== 'reaper' || (reasonCode !== null && typeof reasonCode !== 'string')) {
     return null;
   }
   if (!(LANE_RUN_JOURNAL_ENTRY_KINDS as readonly unknown[]).includes(kind)) {
@@ -203,24 +221,70 @@ function decodeEntry(record: Record<string, unknown>): JournalEntry | null {
   return {
     key: key as string,
     findingKind: parsed.findingKind,
-    completed: kind === 'result' && outcome === 'completed',
-    recordedAtMs,
+    removal: kind === 'result' ? removalOf(outcome, reasonCode) : null,
   };
 }
 
-function countRemovals(entries: readonly Record<string, unknown>[], nowMs: number): Read<number> {
-  const removed = new Set<string>();
-  for (const record of entries) {
+/**
+ * The entries of a journal answer whose time lies inside the window. Every
+ * entry is copied and its time read; nothing else of an older one is kept.
+ */
+function windowRecords(answer: unknown, nowMs: number, isProxy: IsProxy): Read<readonly TimedRecord[]> {
+  if (!isNotProxy(answer, isProxy)) {
+    return MALFORMED;
+  }
+  if (isOversized(answer, MAX_JOURNAL_ENTRIES)) {
+    return OVERSIZED;
+  }
+  const bounded = readBoundedDenseArray(answer, MAX_JOURNAL_ENTRIES);
+  if (bounded === null) {
+    return MALFORMED;
+  }
+  const inside: TimedRecord[] = [];
+  for (const item of bounded.array) {
+    const record = plainRecord(item, isProxy);
+    const recordedAtMs = record === null ? null : parseIsoInstantMs(record['recordedAtIso']);
+    if (record === null || recordedAtMs === null) {
+      return MALFORMED;
+    }
+    if (recordedAtMs < nowMs - WINDOW_MS || recordedAtMs > nowMs) {
+      continue;
+    }
+    if (inside.length === MAX_WINDOW_ENTRIES) {
+      return OVERSIZED;
+    }
+    inside.push({ record, recordedAtMs });
+  }
+  return { ok: true, value: inside };
+}
+
+type RemovedCounts = Extract<ReadReaperSummaryResult, { store: 'readable' }>['summary']['removed24h'];
+
+/** Each merged-worktree key counts once, by its newest result; at the same time the later entry. */
+function countRemovals(entries: readonly TimedRecord[]): Read<RemovedCounts> {
+  const newest = new Map<string, { readonly removal: Removal; readonly recordedAtMs: number }>();
+  for (const { record, recordedAtMs } of entries) {
     const entry = decodeEntry(record);
     if (entry === null) {
       return MALFORMED;
     }
-    const inWindow = entry.recordedAtMs >= nowMs - WINDOW_MS && entry.recordedAtMs <= nowMs;
-    if (inWindow && entry.completed && entry.findingKind === 'merged-worktree') {
-      removed.add(entry.key);
+    const { key, findingKind, removal } = entry;
+    if (removal === null || findingKind !== 'merged-worktree') {
+      continue;
+    }
+    const held = newest.get(key);
+    if (held === undefined || recordedAtMs >= held.recordedAtMs) {
+      newest.set(key, { removal, recordedAtMs });
     }
   }
-  return { ok: true, value: removed.size };
+  const results = [...newest.values()];
+  return {
+    ok: true,
+    value: {
+      count: results.filter((result) => result.removal === 'removed').length,
+      unresolvedCount: results.filter((result) => result.removal === 'unresolved').length,
+    },
+  };
 }
 
 async function readOpenCounts(deps: ReadReaperSummaryDependencies): Promise<Read<OpenCounts>> {
@@ -232,7 +296,7 @@ async function readOpenCounts(deps: ReadReaperSummaryDependencies): Promise<Read
   return found.ok ? countOpen(found.value, deps.isProxy) : found;
 }
 
-async function readRemovals(deps: ReadReaperSummaryDependencies, nowMs: number): Promise<Read<number>> {
+async function readRemovals(deps: ReadReaperSummaryDependencies, nowMs: number): Promise<Read<RemovedCounts>> {
   const { journal } = deps;
   if (typeof journal.listForKeyPrefix !== 'function') {
     return UNREADABLE;
@@ -241,8 +305,8 @@ async function readRemovals(deps: ReadReaperSummaryDependencies, nowMs: number):
   if (!answer.ok) {
     return answer;
   }
-  const entries = records(answer.value, MAX_JOURNAL_ENTRIES, deps.isProxy);
-  return entries.ok ? countRemovals(entries.value, nowMs) : entries;
+  const entries = windowRecords(answer.value, nowMs, deps.isProxy);
+  return entries.ok ? countRemovals(entries.value) : entries;
 }
 
 function unreadable(reason: ReadReaperSummaryStoreReason): ReadReaperSummaryResult {
@@ -288,7 +352,7 @@ export class ReadReaperSummaryUseCase implements ReadReaperSummaryPort {
     return {
       outcome: 'read',
       store: 'readable',
-      summary: { ...open.value, removed24h: { count: removals.value } },
+      summary: { ...open.value, removed24h: removals.value },
     };
   }
 

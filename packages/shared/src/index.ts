@@ -5,6 +5,7 @@ export {
   findSecretShapeLines,
   namedSecretPatterns,
   LANE_DIFF_SECRET_PATTERNS,
+  normaliseForScreen,
 } from './secret-patterns.js';
 
 export type { NamedSecretPattern } from './secret-patterns.js';
