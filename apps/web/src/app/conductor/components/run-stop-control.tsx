@@ -69,10 +69,9 @@ function StopButton({
     try {
       const outcome = await submitRunStop(row.runId, mode, row.revision);
       setResult(outcomeText(outcome));
+      setOpen(false);
       if (outcome.status === "ok" || outcome.status === "already-requested") {
-        setOpen(false);
         onCompleted();
-        return;
       }
     } finally {
       setSubmitting(false);
@@ -103,6 +102,7 @@ function StopButton({
         tone="danger"
         title={mode === "force" ? "Stop the run now?" : "Stop the run?"}
         confirmLabel={label}
+        busy={submitting}
         confirmDisabled={submitting}
         onConfirm={() => {
           void confirmStop();

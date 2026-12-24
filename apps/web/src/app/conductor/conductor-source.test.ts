@@ -126,6 +126,34 @@ describe("Conductor source wiring", () => {
     expect(board).toContain("RunStopControl");
   });
 
+  it("halt and stop dialogs are busy while their write runs", () => {
+    for (const source of [halt, runStop]) {
+      const dialog = source.slice(source.indexOf("<AlertBox"), source.indexOf("</AlertBox>"));
+      expect(dialog).toMatch(/\sbusy=\{submitting\}\s/);
+    }
+  });
+
+  it("halt and stop dialogs close on every answer and refresh only after a recorded one", () => {
+    const confirmFunction = (source: string, name: string) => {
+      const start = source.indexOf(`async function ${name}(`);
+      expect(start).toBeGreaterThan(-1);
+      return source.slice(start, source.indexOf("return (", start));
+    };
+    const haltConfirm = confirmFunction(halt, "confirmHalt");
+    const stopConfirm = confirmFunction(runStop, "confirmStop");
+
+    expect(haltConfirm).toMatch(
+      /setResult\(outcomeText\(outcome\)\);\s*setOpen\(false\);\s*if \(outcome\.status === "ok"\) \{\s*onCompleted\(\);\s*\}/,
+    );
+    expect(stopConfirm).toMatch(
+      /setResult\(outcomeText\(outcome\)\);\s*setOpen\(false\);\s*if \(outcome\.status === "ok" \|\| outcome\.status === "already-requested"\) \{\s*onCompleted\(\);\s*\}/,
+    );
+    for (const body of [haltConfirm, stopConfirm]) {
+      expect(body.split("onCompleted()")).toHaveLength(2);
+      expect(body.split("setOpen(false)")).toHaveLength(2);
+    }
+  });
+
   it("keeps the run board components free of actions", () => {
     const runCard = read("components", "run-card.tsx");
     const runDetail = read("components", "run-detail.tsx");
@@ -287,6 +315,8 @@ describe("Conductor source wiring", () => {
       "map-passes.ts",
       "timeline-scale.ts",
       "map-runs.ts",
+      "map-runs-fields.ts",
+      "map-run-journal.ts",
       "run-board-view.ts",
       "live.ts",
       "conductor-client.tsx",

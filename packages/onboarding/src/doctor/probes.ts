@@ -77,8 +77,8 @@ export interface DoctorProbes {
    * `undefined` when the file is missing or unreadable as a stat.
    */
   fileMode(host: string, path: string): Promise<number | undefined>;
-  /** Whether the host's worktree root is writable by the lane user. */
-  worktreeRootWritable(host: string): Promise<boolean>;
+  /** Whether the host's `worktreeRoot` is a directory the lane user can write. */
+  worktreeRootWritable(host: string, worktreeRoot: string): Promise<boolean>;
   /**
    * The resolved bundled `ocm-run` binary with its sha256, or `undefined`
    * when it cannot be resolved or read.

@@ -23,7 +23,11 @@ import type {
   ChangeSignal,
   ChangeSignalPort,
 } from '../../../application/ports/out/ChangeSignalPort.out-port.js';
-import { StateFileUnreadableError } from '../file-store.js';
+import {
+  ReadOnlyStateStoreError,
+  StateFileUnreadableError,
+  StateFileUnreadableReadOnlyError,
+} from '../file-store.js';
 import {
   OwnerItemRepositoryAdapter,
   parseOwnerItemStateRecord,
@@ -415,5 +419,32 @@ describe('OwnerItemRepositoryAdapter', () => {
     await expect(adapter.save(openItem(), Number.MAX_SAFE_INTEGER)).rejects.toThrow(
       /expected revision must be a non-negative integer/,
     );
+  });
+
+  it('read-only: reports a damaged file as unreadable and copies, moves and locks nothing', async () => {
+    const file = path.join(tempDir, 'owner-items.json');
+    await fs.writeFile(file, '{ not json', 'utf8');
+    const reader = new OwnerItemRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+    await expect(reader.list()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(reader.get('oi-example-1')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(reader.findByKey('any')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(await fs.readFile(file, 'utf8')).toBe('{ not json');
+    expect(await fs.readdir(tempDir)).toEqual(['owner-items.json']);
+  });
+
+  it('read-only: refuses a save and creates nothing, with or without a state directory', async () => {
+    for (const options of [{ stateDir: tempDir, readOnly: true }, { readOnly: true }]) {
+      const reader = new OwnerItemRepositoryAdapter(options);
+      await expect(reader.save(openItem(), 0)).rejects.toBeInstanceOf(ReadOnlyStateStoreError);
+    }
+    expect(await fs.readdir(tempDir)).toEqual([]);
+  });
+
+  it('read-only: reads what a writer stored, and a missing file as empty', async () => {
+    const reader = new OwnerItemRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+    expect(await reader.list()).toEqual([]);
+    expect(await fs.readdir(tempDir)).toEqual([]);
+    await new OwnerItemRepositoryAdapter({ stateDir: tempDir }).save(openItem(), 0);
+    expect(await reader.list()).toHaveLength(1);
   });
 });

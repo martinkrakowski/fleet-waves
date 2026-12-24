@@ -70,18 +70,26 @@ export function createProcessGroup(ports: ProcessGroupPorts = {}): ProcessGroup 
     for (const pid of live) if (!groupAlive(pid)) live.delete(pid);
   };
 
-  const killAll = (): void => {
-    try {
-      for (const pid of live) {
-        try {
-          sendSignal(-pid, 'SIGKILL');
-        } catch (error) {
-          if (!isErrno(error, 'ESRCH')) throw error;
-        }
+  /**
+   * Signals every group once and forgets them all, returning the errors other than "already gone". A number is never
+   * kept after a failure: by a later call it could name a different group.
+   */
+  const signalGroups = (): unknown[] => {
+    const errors: unknown[] = [];
+    for (const pid of live) {
+      try {
+        sendSignal(-pid, 'SIGKILL');
+      } catch (error) {
+        if (!isErrno(error, 'ESRCH')) errors.push(error);
       }
-    } finally {
-      live.clear();
     }
+    live.clear();
+    return errors;
+  };
+
+  const killAll = (): void => {
+    const errors = signalGroups();
+    if (errors.length > 0) throw errors[0];
   };
 
   const run = (file: string, args: readonly string[], options: RunOptions): Promise<RunResult> =>
@@ -125,13 +133,14 @@ export function createProcessGroup(ports: ProcessGroupPorts = {}): ProcessGroup 
         }
         if (keep < chunk.length) {
           truncated = true;
-          killAll();
+          // Not `killAll`: an event handler has no caller to catch what it throws.
+          signalGroups();
         }
       };
 
       const timer = setTimeout(() => {
         timedOut = true;
-        killAll();
+        signalGroups();
       }, options.timeoutMs);
       child.stdout?.on('data', forward('stdout'));
       child.stderr?.on('data', forward('stderr'));

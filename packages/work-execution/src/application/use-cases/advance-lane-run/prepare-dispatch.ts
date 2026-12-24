@@ -359,36 +359,15 @@ export function fixSeatForDispatch(
 }
 
 /**
- * R7b2a: the escalation round (the run's journal holds the escalation conduct) dispatches ONLY on
- * the configured escalation seat, and only as a fresh session. A seat that is not the configured one
- * (or not the one the escalation decision recorded), an attempt that carries no fix seat, or a
- * non-null `sessionId` is refused with the fixed details `seat-not-in-plan` / `seat-not-expressible`;
- * `dispatchAttempt` is never called. Any other round passes through unchanged. O(1).
+ * A run journalled as escalated to a named seat (written by older builds) has no seat to run on:
+ * its fix attempt is refused with `seat-not-in-plan` and never dispatched. Any other round, or a
+ * seat already refused, passes through unchanged. O(1).
  */
-function escalationGuardedSeat(
-  ctx: AdvanceStepContext,
-  record: LaneRunRecord,
-  facts: LaneRunFacts,
-  latest: AttemptRecord,
-  fixSeat: FixSeatForDispatch,
-): FixSeatForDispatch {
+function escalationGuardedSeat(facts: LaneRunFacts, fixSeat: FixSeatForDispatch): FixSeatForDispatch {
   if (facts.seatEscalated !== true || fixSeat.kind === 'refused') {
     return fixSeat;
   }
-  const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
-  const recorded = record.seatEscalation?.seat;
-  if (
-    fixSeat.kind !== 'seat' ||
-    configured === '' ||
-    fixSeat.seat.seatId !== configured ||
-    (recorded !== undefined && recorded !== configured)
-  ) {
-    return { kind: 'refused', detail: 'seat-not-in-plan' };
-  }
-  if (latest.sessionId !== null) {
-    return { kind: 'refused', detail: 'seat-not-expressible' };
-  }
-  return fixSeat;
+  return { kind: 'refused', detail: 'seat-not-in-plan' };
 }
 
 function isWorktreePathValid(worktreePath: unknown): worktreePath is string {
@@ -795,7 +774,7 @@ export async function performDispatch(ctx: AdvanceStepContext,
   // dispatches then (inputs are unreadable); the wait below applies to a fix attempt on any seat
   // tool, and the park after the budget is `dispatch-inputs-unreadable`, never `seat-not-expressible`.
   const fixSeat = escalationGuardedSeat(
-    ctx, record, facts, latest,
+    facts,
     classified.kind === 'manifest-unreadable' ? fixSeatPlanCheck(latest) : fixSeatForDispatch(latest, manifest, ctx.deps.isProxy),
   );
   // RSTPARK1a: a read that threw or returned null (an ssh exit 255 does) is
