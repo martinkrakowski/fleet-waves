@@ -4784,12 +4784,11 @@ describe('CB53: each fix seat is tried at most once per round, and transient exh
     ['without a ticket', true],
   ])('a reconcile of an attempt %s adds no second key', async (_name, withoutTicket) => {
     const harness = await seedFixRound(SEAT_PLAN);
-    if (withoutTicket) {
-      harness.setFixAnswer(async (request) => {
-        const attempt = buildFixAttempt(request, 1);
-        return { outcome: 'prepared', attempt: { ...attempt, seatSelection: { ...attempt.seatSelection!, ticket: undefined } } };
-      });
-    }
+    harness.setFixAnswer(async (request) => {
+      // The keyed seat is seat 0; without a ticket the attempt records seat 1.
+      const attempt = buildFixAttempt(request, withoutTicket ? 1 : 0);
+      return { outcome: 'prepared', attempt: { ...attempt, seatSelection: { ...attempt.seatSelection!, ticket: withoutTicket ? undefined : 1 } } };
+    });
     const attemptId = await stopBeforeRecordSave(harness);
 
     expect(await reconcileOriginalPrepare(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 2), reasonCode: 'prepared' });
