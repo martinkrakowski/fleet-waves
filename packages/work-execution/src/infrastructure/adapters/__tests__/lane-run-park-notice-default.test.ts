@@ -33,7 +33,7 @@ import {
 import { LaneRunJournalAdapter } from '../LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
 
-const APPLIED = ['blocker-after-round-2', 'seat-plan-exhausted', 'escalation-seat-unavailable'] as const;
+const APPLIED = ['blocker-after-round-2', 'seat-plan-exhausted'] as const;
 
 const ASKED_AT = '2026-10-27T10:00:00.000Z';
 const BEFORE_EXPIRY = '2026-11-03T09:59:00.000Z';
@@ -62,16 +62,26 @@ describe('the default a park question carries', () => {
       const ask = await askedWith(reason);
       expect(ask.defaultAnswer, reason).toEqual({ optionId: 'stop', atExpiry: 'apply' });
       expect(ask, reason).not.toHaveProperty('expiresAt');
-      // The park on a removed escalation seat cannot be resumed, so it recommends and words stop differently.
-      const canResume = reason !== 'escalation-seat-unavailable';
-      expect(ask.recommendation, reason).toMatchObject({ optionId: canResume ? 'resume' : 'stop' });
+      expect(ask.recommendation, reason).toMatchObject({ optionId: 'resume' });
       expect(ask.options, reason).toContainEqual({
         id: 'stop',
         label: 'Stop the run',
-        consequence: canResume
-          ? 'The lane run stops and stays parked.'
-          : 'The lane run stops; its work order is released once no slot or other run still holds it, and the lane is re-run under a new work order.',
+        consequence: 'The lane run stops and stays parked.',
       });
+    }
+  });
+
+  it('applies a default only where the stop option leaves the run parked', async () => {
+    const applied: Record<string, unknown>[] = [];
+    for (const reason of PARK_QUESTION_REASONS) {
+      const ask = await askedWith(reason);
+      if ((ask.defaultAnswer as { atExpiry: string }).atExpiry === 'apply') {
+        applied.push(ask);
+      }
+    }
+    expect(applied).toHaveLength(2);
+    for (const ask of applied) {
+      expect(ask.options).toContainEqual(expect.objectContaining({ id: 'stop', consequence: 'The lane run stops and stays parked.' }));
     }
   });
 
@@ -84,7 +94,7 @@ describe('the default a park question carries', () => {
     },
   );
 
-  it.each(['fix-seats-exhausted', 'fix-no-progress'])(
+  it.each(['fix-seats-exhausted', 'fix-no-progress', 'escalation-seat-unavailable'])(
     'escalates a reason whose stop option releases the work order',
     async (reason) => {
       const ask = await askedWith(reason);
@@ -210,6 +220,7 @@ describe('a park question nobody answers', () => {
   it.each([
     ['owner-merge', null],
     ['ambiguous', 'code-review'],
+    ['escalation-seat-unavailable', null],
   ])('leaves an escalated %s question open and the run parked', async (reason, qualifier) => {
     const store = questionStore();
     const run = await parkedRun(String(reason), store.adapter, qualifier);
@@ -217,7 +228,9 @@ describe('a park question nobody answers', () => {
     const parked = await run.view();
 
     nowIso = AFTER_EXPIRY;
-    expect((await store.expire.execute()).overdue).toHaveLength(1);
+    const swept = await store.expire.execute();
+    expect(swept.defaulted).toEqual([]);
+    expect(swept.overdue).toHaveLength(1);
     expect((await store.ownerQuestionRepo.get(QUESTION_ID))?.state).toBe('open');
     expect(await run.advance()).toEqual({ outcome: 'waiting', reason: 'parked' });
     expect(await run.view()).toEqual(parked);
