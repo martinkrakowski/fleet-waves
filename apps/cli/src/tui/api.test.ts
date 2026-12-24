@@ -1,3 +1,6 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -53,6 +56,28 @@ describe('createTuiApiClient', () => {
     expect(calls[0].url).toBe(`${BASE}/v1/questions?state=open`);
     expect(calls[0].url).not.toContain(TOKEN);
     expect((calls[0].init.headers as Record<string, string>).authorization).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it('the terminal client follows no redirect', async () => {
+    const paths: string[] = [];
+    const server = createServer((request, response) => {
+      paths.push(request.url ?? '');
+      if (request.url === '/elsewhere') {
+        response.writeHead(200).end(JSON.stringify(okQuestions([])));
+        return;
+      }
+      response.writeHead(302, { location: '/elsewhere' }).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const api = createTuiApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: TOKEN });
+      expect(await api.listOpenQuestions()).toEqual({ ok: false, reason: 'network-error' });
+      expect(paths).toEqual(['/v1/questions?state=open']);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 
   it('refuses when baseUrl is empty', async () => {
