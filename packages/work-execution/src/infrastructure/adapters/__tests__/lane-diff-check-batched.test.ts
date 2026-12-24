@@ -71,13 +71,17 @@ class CountingExecutor implements CommandExecutorPort {
   }
 }
 
-async function both(repo: string, trusted = true): Promise<{ batched: LaneDiffCheckResult; perCall: LaneDiffCheckResult }> {
+async function both(
+  repo: string,
+  trusted = true,
+  allowedPathPrefixes: readonly string[] = PREFIXES,
+): Promise<{ batched: LaneDiffCheckResult; perCall: LaneDiffCheckResult }> {
   const batched = new LaneDiffCheckAdapter(new LocalExecutor(), { strategy: "batched" });
   const perCall = new LaneDiffCheckAdapter(new LocalExecutor(), { strategy: "per-call" });
   const run = (adapter: LaneDiffCheckAdapter): Promise<LaneDiffCheckResult> =>
     trusted
-      ? adapter.checkLaneDiff({ worktreePath: repo, baseCommit: baseOf(repo), allowedPathPrefixes: PREFIXES })
-      : adapter.checkLaneDiffBaselineOff({ worktreePath: repo, allowedPathPrefixes: PREFIXES });
+      ? adapter.checkLaneDiff({ worktreePath: repo, baseCommit: baseOf(repo), allowedPathPrefixes })
+      : adapter.checkLaneDiffBaselineOff({ worktreePath: repo, allowedPathPrefixes });
   return { batched: await run(batched), perCall: await run(perCall) };
 }
 
@@ -194,6 +198,74 @@ describe("batched lane diff check equals the per-call reference (H53)", { timeou
     put(repo, "packages/x/src/sib.ts ", `const t = "${tok}";\n`);
     const { batched } = await both(repo);
     expect(batched.outcome).toBe("findings");
+  });
+
+  const stageNamed = ["0:a.ts", "1:-dash a.ts", "2:a spaced.ts", "3:-a.ts"];
+  const stagedThenCleaned = (repo: string, name: string): void => {
+    put(repo, name, `const t = "${tok}";\n`);
+    sh(repo, "git", "add", "--", `./${name}`);
+    put(repo, name, "export const clean = 1;\n");
+  };
+
+  it("a staged line in a file named with a leading stage number is found, not read as its sibling", async () => {
+    for (const name of stageNamed) {
+      const sibling = name.slice(2);
+      const repo = makeRepo();
+      put(repo, sibling, "export const clean = 1;\n");
+      sh(repo, "git", "add", "--", `./${sibling}`);
+      stagedThenCleaned(repo, name);
+      for (const trusted of [true, false]) {
+        const { batched, perCall } = await both(repo, trusted, [name, sibling]);
+        expect(batched).toEqual(perCall);
+        expect(perCall).toMatchObject({ outcome: "findings" });
+        expect(perCall.outcome === "findings" && perCall.findings.map((f) => f.path)).toEqual([name]);
+      }
+    }
+  });
+
+  it("a file named with a leading stage number and no sibling is checked, not an error", async () => {
+    for (const name of stageNamed) {
+      const repo = makeRepo();
+      put(repo, name, "export const clean = 1;\n");
+      sh(repo, "git", "add", "--", `./${name}`);
+      const untouched = await both(repo, true, [name]);
+      expect(untouched.batched).toEqual(untouched.perCall);
+      expect(untouched.perCall).toMatchObject({ outcome: "clean" });
+      stagedThenCleaned(repo, name);
+      const { batched, perCall } = await both(repo, true, [name]);
+      expect(batched).toEqual(perCall);
+      expect(perCall.outcome === "findings" && perCall.findings.map((f) => f.path)).toEqual([name]);
+    }
+  });
+
+  it("a stage-numbered name containing a newline is refused as an unsupported path", async () => {
+    const repo = makeRepo();
+    stagedThenCleaned(repo, "0:a\nb.ts");
+    const { batched, perCall } = await both(repo, true, ["0:a\nb.ts"]);
+    expect(batched).toEqual(perCall);
+    expect(perCall).toEqual({ outcome: "error", reason: "unsupported-path-characters" });
+  });
+
+  it("an unmerged path is an error in both forms", async () => {
+    const repo = makeRepo();
+    const commit = (content: string): void => {
+      put(repo, "packages/x/src/a.ts", content);
+      sh(repo, "git", "-c", "commit.gpgsign=false", "commit", "-q", "-a", "-m", "c");
+    };
+    sh(repo, "git", "checkout", "-q", "-b", "ours");
+    commit("export const a = 2;\n");
+    sh(repo, "git", "checkout", "-q", "-b", "theirs", "base");
+    commit("export const a = 3;\n");
+    expect(() => sh(repo, "git", "merge", "-q", "ours")).toThrow();
+    expect(sh(repo, "git", "status", "--porcelain")).toBe("UU packages/x/src/a.ts\n");
+    const { batched, perCall } = await both(repo);
+    expect(batched).toEqual(perCall);
+    expect(perCall).toMatchObject({ outcome: "error" });
+    put(repo, "packages/x/src/a.ts", "export const a = 4;\n");
+    sh(repo, "git", "add", "packages/x/src/a.ts");
+    const resolved = await both(repo);
+    expect(resolved.batched).toEqual(resolved.perCall);
+    expect(resolved.perCall).toMatchObject({ outcome: "clean" });
   });
 
   it("a base that is not a commit or not an ancestor excuses nothing, as per-call", async () => {
