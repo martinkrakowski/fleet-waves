@@ -13,6 +13,7 @@ import * as path from 'node:path';
 import { boundDoctorDetail, type DoctorLine } from '@fleet/onboarding';
 import {
   WORK_EXECUTION_STATE_FILES,
+  backupStateDatabase,
   ConductorDriverLeaseAdapter,
   LaneRunJournalAdapter,
   isLeaseLapsed,
@@ -31,6 +32,7 @@ import {
   type CapacityReservationRecord,
   type JournalMigrationResult,
   type RestoreStateFileOutcome,
+  type StateBackupResult,
   type StateFileCheck,
   type StateFileDescriptor,
   type StateFileReadResult,
@@ -60,7 +62,7 @@ export const STATE_FILE_DESCRIPTORS: readonly StateFileDescriptor[] = [
   ...OPERATOR_COORDINATION_STATE_FILES,
 ];
 
-export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state lock-clear <lock or guard path> --yes --sole-writer
+export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state backup | state lock-clear <lock or guard path> --yes --sole-writer
 
 Read-only check of every JSON state store under the state directory
 (--state-dir or FLEET_STATE_DIR): one line per store file (ok, missing,
@@ -98,6 +100,10 @@ compact-assessments folds the assessments store's pending delta (assessments.jso
 assessments.json under the store's lock, leaving the single-file layout that older builds read. Run it before
 installing an older build; the release swap and rollback commands run it for you and refuse if it fails.
 Exit codes: 0 folded or nothing pending; 1 failed.
+
+backup copies work-execution.db into <state dir>/backups while the conductor runs, checks the copy and keeps
+the newest seven; it prints one line. An unfinished copy (.partial) is counted and never removed. Exit
+codes: 0 backed up or no database; 1 refused; 2 usage.
 
 migrate-journal converts the legacy journal.json array into the segmented
 journal: journal/ holds sealed and active segments and MANIFEST.json, and
@@ -962,6 +968,41 @@ export async function stateDoctorLine(stateDir: string): Promise<DoctorLine> {
   }
 }
 
+function backupLine(result: Extract<StateBackupResult, { outcome: 'backed-up' }>): string {
+  const parts = [
+    `state backup: backed-up ${result.name}`,
+    `${result.records} records`,
+    result.retentionSkipped
+      ? 'old copies not removed (backup folder unreadable or holds too many entries)'
+      : `${result.removed} old copies removed`,
+  ];
+  if (result.notRemoved > 0) parts.push(`${result.notRemoved} could not be removed`);
+  if (result.unfinished > 0) {
+    parts.push(`${result.unfinished} unfinished ${result.unfinished === 1 ? 'copy' : 'copies'} left`);
+  }
+  return `${parts.join(', ')}\n`;
+}
+
+async function stateBackup(argv: readonly string[], io: CliIo, stateDir: string): Promise<number> {
+  if (argv.length > 0) {
+    io.stderr(`state backup takes no arguments\n${STATE_HELP}\n`);
+    return 2;
+  }
+  let result: StateBackupResult;
+  try {
+    result = await backupStateDatabase({ stateDir, nowIso: new Date().toISOString() });
+  } catch {
+    io.stderr('state backup failed\n');
+    return 1;
+  }
+  if (result.outcome === 'refused') {
+    io.stderr(`state backup: refused (${result.reason})\n`);
+    return 1;
+  }
+  io.stdout(result.outcome === 'no-database' ? 'state backup: no-database\n' : backupLine(result));
+  return 0;
+}
+
 /** `fleet-v2 state <subcommand>` dispatch. */
 export async function stateCommand(
   argv: readonly string[],
@@ -986,6 +1027,7 @@ export async function stateCommand(
     subcommand !== 'migrate-journal' &&
     subcommand !== 'compact-run-journal' &&
     subcommand !== 'compact-assessments' &&
+    subcommand !== 'backup' &&
     subcommand !== 'lock-clear'
   ) {
     io.stderr(`Unknown state subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${STATE_HELP}\n`);
@@ -1007,6 +1049,9 @@ export async function stateCommand(
       ...(options.lockClearHooks !== undefined ? { hooks: options.lockClearHooks } : {}),
       defaultConfirm: confirmFromStdin,
     });
+  }
+  if (subcommand === 'backup') {
+    return stateBackup(argv.slice(1), io, options.stateDir);
   }
   if (subcommand === 'compact-run-journal') {
     if (argv.length > 1) {

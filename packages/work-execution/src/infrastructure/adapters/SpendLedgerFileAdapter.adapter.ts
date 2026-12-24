@@ -12,11 +12,14 @@
  * memory only, with the same deduplication and budgets. No result carries a
  * path, a file content or an error message, and the adapter never logs or
  * throws. A marker (`spend-pending.ts`) is written before each append, so
- * `hasGap` can say that a month may be missing a row.
+ * `hasGap` can say that a month may be missing a row. A refused append is
+ * tried again a bounded number of times, and `listPending` and `clearPending`
+ * let an operator see and remove the markers that remain.
  */
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { types } from 'node:util';
 
 import {
@@ -27,6 +30,9 @@ import {
 } from '../../domain/spend-ledger.js';
 import type {
   SpendLedgerAppendResult,
+  SpendLedgerClearPendingOptions,
+  SpendLedgerClearPendingResult,
+  SpendLedgerListPendingResult,
   SpendLedgerPort,
   SpendLedgerReadMonthResult,
 } from '../../application/ports/out/SpendLedgerPort.out-port.js';
@@ -35,7 +41,13 @@ import {
   armSpendPending,
   disarmSpendPending,
   hasSpendPending,
+  listSpendPendingNames,
+  recordSpendClear,
+  removeSpendPending,
+  SPEND_MARKER_PATTERN,
+  spendPendingMarker,
   spendPendingPath,
+  syncDirectory,
 } from './spend-pending.js';
 
 /** The store's byte budget: 4 MiB per month file, header included. */
@@ -51,6 +63,9 @@ export interface SpendLedgerFileAdapterOptions {
   readonly maxFileBytes?: number;
 }
 
+/** Tries of one append before it is refused. */
+const APPEND_TRIES = 3;
+const APPEND_RETRY_DELAY_MS = 50;
 const DIRECTORY_NAME = 'telemetry';
 const HEADER_LINE = '{"schemaVersion":1}';
 const HEADER_BYTES = Buffer.byteLength(`${HEADER_LINE}\n`, 'utf8');
@@ -125,8 +140,8 @@ interface MemoryMonth {
 
 /**
  * Attempt ids by pending directory path, held when an append was refused and
- * arming failed twice: no entry could be written, or it exists but a sync
- * failed both times. Held by this process only: not shared, and gone at
+ * could not be armed afterwards: no entry could be written, or it exists but
+ * a sync failed. Held by this process only: not shared, and gone at
  * restart. A second process is covered by the write probe of `hasGap` for as
  * long as the disk refuses writes.
  */
@@ -227,14 +242,75 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
     }
     const { month, attemptId } = validRow;
     // Armed before the month lock: an append waiting for it is already a gap.
-    const armed = await armSpendPending(stateDir, month, attemptId);
-    const result = await this.appendToFile(stateDir, target, validRow);
+    await armSpendPending(stateDir, month, attemptId);
+    const result = await this.appendWithRetry(stateDir, target, validRow);
     if (result.outcome !== 'refused' || result.reason === 'invalid-row') {
       await disarmSpendPending(stateDir, month, attemptId);
-    } else if (!armed && !(await armSpendPending(stateDir, month, attemptId))) {
+    } else if (!(await armSpendPending(stateDir, month, attemptId))) {
       addGap(unrecordedGaps, spendPendingPath(stateDir, month), attemptId);
     }
     return result;
+  }
+
+  async listPending(month: string): Promise<SpendLedgerListPendingResult> {
+    if (typeof month !== 'string' || !MONTH_PATTERN.test(month)) {
+      return { outcome: 'refused', reason: 'invalid-month' };
+    }
+    if (this.stateDir === null) {
+      return { outcome: 'refused', reason: 'no-state-directory' };
+    }
+    try {
+      const { markers, otherEntries, truncated } = await listSpendPendingNames(this.stateDir, month);
+      // Read after the listing: an append in between then shows as recorded.
+      const stored = await this.storedMarkers(month);
+      const entries = markers.map((marker) => ({ marker, recorded: stored === null ? null : stored.has(marker) }));
+      return { outcome: 'listed', entries, otherEntries, truncated };
+    } catch {
+      return { outcome: 'refused', reason: 'store-unreadable' };
+    }
+  }
+
+  /** The markers of the month's stored rows; `null` when the month cannot be read. */
+  private async storedMarkers(month: string): Promise<ReadonlySet<string> | null> {
+    const read = await this.readMonth(month);
+    return read.outcome === 'read' ? new Set(read.rows.map((row) => spendPendingMarker(row.attemptId))) : null;
+  }
+
+  async clearPending(
+    month: string,
+    marker: string,
+    options: SpendLedgerClearPendingOptions = {},
+  ): Promise<SpendLedgerClearPendingResult> {
+    if (typeof month !== 'string' || !MONTH_PATTERN.test(month)) {
+      return { outcome: 'refused', reason: 'invalid-month' };
+    }
+    if (typeof marker !== 'string' || !SPEND_MARKER_PATTERN.test(marker)) {
+      return { outcome: 'refused', reason: 'invalid-marker' };
+    }
+    if (this.stateDir === null) {
+      return { outcome: 'refused', reason: 'no-state-directory' };
+    }
+    try {
+      const stateDir = this.stateDir;
+      const removed = await removeSpendPending(stateDir, month, marker, async () => {
+        const stored = await this.storedMarkers(month);
+        const recorded = stored === null ? null : stored.has(marker);
+        if (recorded !== true && options.allowUnrecorded !== true) {
+          return false;
+        }
+        await recordSpendClear(stateDir, month, { marker, recorded, clearedAtIso: new Date().toISOString() });
+        return true;
+      });
+      if (removed === 'kept') {
+        return { outcome: 'refused', reason: 'unrecorded-row' };
+      }
+      if (removed === 'recent') {
+        return { outcome: 'refused', reason: 'recent-marker' };
+      }
+      return { outcome: removed === 'removed' ? 'cleared' : 'not-found' };
+    } catch {
+      return { outcome: 'refused', reason: 'store-unreadable' };
+    }
   }
 
   /**
@@ -265,6 +341,26 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
     } catch {
       return true;
     }
+  }
+
+  /** A lock or store refusal may pass; each try takes the lock and reads the month again. */
+  private async appendWithRetry(
+    stateDir: string,
+    target: string,
+    validRow: SpendLedgerRow,
+  ): Promise<SpendLedgerAppendResult> {
+    let result = await this.appendToFile(stateDir, target, validRow);
+    for (
+      let tries = 1;
+      tries < APPEND_TRIES &&
+      result.outcome === 'refused' &&
+      (result.reason === 'lock-timeout' || result.reason === 'store-unreadable');
+      tries += 1
+    ) {
+      await delay(APPEND_RETRY_DELAY_MS);
+      result = await this.appendToFile(stateDir, target, validRow);
+    }
+    return result;
   }
 
   private async appendToFile(
@@ -302,6 +398,8 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
             return { outcome: 'refused', reason: 'store-unreadable' };
           }
           if (parsed.rows.some((stored) => stored.attemptId === validRow.attemptId)) {
+            // An earlier write may have renamed the file and then failed to sync it.
+            await syncDirectory(join(stateDir, DIRECTORY_NAME));
             return { outcome: 'duplicate' };
           }
           const separator = parsed.endsWithLineFeed ? Buffer.alloc(0) : Buffer.from('\n', 'utf8');

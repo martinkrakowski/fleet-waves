@@ -74,7 +74,7 @@ case "$(cat "__DIR__/fake-mode")" in
   exhausted_us) echo "resource_exhausted" >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
   noroute) echo "404 No endpoints found for example-provider/example-model." >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
   lateclass) for i in 1 2 3 4 5 6 7 8 9 10; do echo "AGY_ERROR: attempt $i nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn" >&2; done; echo "quota exceeded 429" >&2; echo "agy-run: ended after 3 s with exit 1 (model gemini-3.1-pro, mode edit-only, HEAD before: abc123, out: /tmp/lane-out)" >&2; exit 1 ;;
-  *) printf '{"conversation_id":"c-conv-1","status":"SUCCESS","response":"Changed a.ts","duration_seconds":1.0,"num_turns":1,"usage":{"total_tokens":6}}'; exit 0 ;;
+  *) printf '{"conversation_id":"c-conv-1","status":"SUCCESS","response":"Changed a.ts","duration_seconds":1.0,"num_turns":1,"usage":{"total_tokens":6,"wall_seconds":1.5}}'; exit 0 ;;
 esac
 `;
 
@@ -769,6 +769,7 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     expect(result).toEqual({
       outcome: 'started',
       sessionId: 'c-conv-1',
+      usage: { tokensTotal: 6, wallSeconds: 1.5 },
       runner: {
         kind: 'agy',
         remotePort: null,
@@ -784,9 +785,101 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     expect(parseAgyRunResult('{"status":"SUCCESS","response":"done"}')).toEqual({
       conversationId: null,
       response: 'done',
+      usage: { tokensTotal: null, wallSeconds: null },
     });
     expect(parseAgyRunResult('not json at all')).toBeNull();
     expect(parseAgyRunResult('')).toBeNull();
+  });
+
+  it('parseAgyRunResult reads finite non-negative usage and rejects missing, null, negative, NaN, and string numbers', () => {
+    // Each row is the text after "response": what agy-run printed, and the two numbers kept from it.
+    const rows: readonly (readonly [string, number | null, number | null])[] = [
+      ['"usage":{"total_tokens":12,"wall_seconds":3.5}', 12, 3.5],
+      ['"usage":{"total_tokens":0,"wall_seconds":0}', 0, 0],
+      ['"usage":{"total_tokens":7,"wallSeconds":4.5}', 7, 4.5],
+      ['"usage":{"total_tokens":7,"wall_seconds":2.5,"wallSeconds":9}', 7, 2.5],
+      // The second spelling is read only when the first is absent, not when it is unusable.
+      ['"usage":{"total_tokens":7,"wall_seconds":-1,"wallSeconds":9}', 7, null],
+      ['"usage":{"total_tokens":7,"wall_seconds":null,"wallSeconds":9}', 7, null],
+      ['"duration_seconds":1', null, null],
+      ['"usage":null', null, null],
+      ['"usage":"12"', null, null],
+      ['"usage":12', null, null],
+      ['"usage":{}', null, null],
+      ['"usage":{"total_tokens":5}', 5, null],
+      ['"usage":{"wall_seconds":5}', null, 5],
+      ['"usage":{"total_tokens":null,"wall_seconds":null}', null, null],
+      ['"usage":{"total_tokens":-1,"wall_seconds":2}', null, 2],
+      ['"usage":{"total_tokens":2,"wall_seconds":-0.5}', 2, null],
+      ['"usage":{"total_tokens":"12","wall_seconds":"3.5"}', null, null],
+      ['"usage":{"total_tokens":"NaN","wall_seconds":2}', null, 2],
+      ['"usage":{"total_tokens":true,"wall_seconds":false}', null, null],
+      // A literal too large for a double parses as Infinity.
+      ['"usage":{"total_tokens":1e999,"wall_seconds":1e999}', null, null],
+    ];
+    for (const [text, tokensTotal, wallSeconds] of rows) {
+      expect(parseAgyRunResult(`{"conversation_id":"c-1","response":"done",${text}}`), text).toEqual({
+        conversationId: 'c-1',
+        response: 'done',
+        usage: { tokensTotal, wallSeconds },
+      });
+    }
+    // A bare NaN is not JSON, so the output keeps its answer for text that does not parse.
+    expect(parseAgyRunResult('{"response":"done","usage":{"total_tokens":NaN}}')).toBeNull();
+  });
+
+  it('parseAgyRunResult rejects array-like usage and ignores reserved keys', () => {
+    const usageOf = (usage: string): unknown =>
+      parseAgyRunResult(`{"response":"done","denied_actions":[{"action":"command"}],"usage":${usage}}`)
+        ?.usage;
+    const none = { tokensTotal: null, wallSeconds: null };
+    for (const refused of [
+      '[6,1.5]',
+      '[{"total_tokens":6,"wall_seconds":1.5}]',
+      '{"length":4294967295,"total_tokens":6,"wall_seconds":1.5}',
+      '{"total_tokens":[6],"wall_seconds":[1.5]}',
+      '{"total_tokens":{"length":1,"0":6},"wall_seconds":{"valueOf":1.5}}',
+      '{"__proto__":{"total_tokens":6,"wall_seconds":1.5}}',
+      '{"constructor":{"total_tokens":6},"prototype":{"wall_seconds":1.5}}',
+    ]) {
+      expect(usageOf(refused), refused).toStrictEqual(none);
+    }
+
+    // Other keys are ignored whatever they hold, and none of them reaches the result.
+    const read = usageOf(
+      '{"__proto__":{"total_tokens":99},"constructor":1,"prototype":[2],"by_model":[{"total_tokens":3}],"note":"text","total_tokens":6,"wall_seconds":1.5}',
+    ) as object;
+    expect(read).toStrictEqual({ tokensTotal: 6, wallSeconds: 1.5 });
+    expect(Reflect.ownKeys(read)).toEqual(['tokensTotal', 'wallSeconds']);
+    expect(Object.getPrototypeOf(read)).toBe(Object.prototype);
+  });
+
+  it('a clean agy start carries usage on the started result', async () => {
+    const start = async (stdout: string) =>
+      new AgyRunnerAdapter({
+        executor: { run: async () => ({ exitCode: 0, signal: null, stdout, stderr: '' }) },
+        agyRunBin: '/opt/agy-run',
+      }).startSession(makeStartRequest());
+
+    expect(
+      await start('{"conversation_id":"c-9","response":"ok","usage":{"total_tokens":42,"wall_seconds":7}}'),
+    ).toEqual({
+      outcome: 'started',
+      sessionId: 'c-9',
+      usage: { tokensTotal: 42, wallSeconds: 7 },
+      runner: agyRecord(),
+    });
+    // Unusable numbers never change the start itself.
+    expect(await start('{"conversation_id":"c-9","response":"ok","usage":null}')).toEqual({
+      outcome: 'started',
+      sessionId: 'c-9',
+      usage: { tokensTotal: null, wallSeconds: null },
+      runner: agyRecord(),
+    });
+    // A run without a response is not a start, so its numbers are not returned.
+    const refused = await start('{"conversation_id":"c-9","response":"","usage":{"total_tokens":42}}');
+    expect(refused.outcome).toBe('refused');
+    expect(refused).not.toHaveProperty('usage');
   });
 
   it('reports a running lane as active through agy-run --status', async () => {
