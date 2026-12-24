@@ -153,6 +153,39 @@ async function safely<T>(probe: () => Promise<T>): Promise<T | undefined> {
   }
 }
 
+/** The most probe hosts that are asked at the same time. */
+const MAX_HOSTS_AT_ONCE = 4;
+
+/**
+ * Run `run` over every entry and give the results back in the order of the
+ * entries. Entries of one probe host run in turn; at most four probe hosts
+ * run at once. `run` must not reject: its probes go through `safely`.
+ */
+async function sideBySide<T, R>(
+  entries: readonly T[],
+  probeHostOfEntry: (entry: T) => string,
+  run: (entry: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(entries.length);
+  const byHost = new Map<string, number[]>();
+  entries.forEach((entry, index) => {
+    const probeHost = probeHostOfEntry(entry);
+    byHost.set(probeHost, [...(byHost.get(probeHost) ?? []), index]);
+  });
+  const waiting = [...byHost.values()];
+  const worker = async (): Promise<void> => {
+    for (let turn = waiting.shift(); turn !== undefined; turn = waiting.shift()) {
+      for (const index of turn) {
+        results[index] = await run(entries[index]);
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(MAX_HOSTS_AT_ONCE, waiting.length) }, worker),
+  );
+  return results;
+}
+
 function line(
   scope: DoctorLine['scope'],
   subject: string,
@@ -168,6 +201,11 @@ function line(
 /** The host string probes address: the ssh alias for ssh hosts, `local` otherwise. */
 function probeHostOf(name: string, host: HostModel): string {
   return host.transport === 'ssh' ? (host.sshAlias ?? name) : 'local';
+}
+
+/** The probe host of one `[name, host]` entry of the installation. */
+function entryProbeHost([name, host]: readonly [string, HostModel]): string {
+  return probeHostOf(name, host);
 }
 
 /** What a detail prints in place of an ssh alias the transport refuses. */
@@ -581,19 +619,17 @@ async function loginShellStates(
   model: FleetInstallationModel,
   probes: DoctorProbes,
 ): Promise<ReadonlyMap<string, unknown>> {
-  const states = new Map<string, unknown>();
-  for (const [name, host] of Object.entries(model.hosts)) {
-    if (host.transport !== 'ssh') {
-      continue;
-    }
-    const probeHost = probeHostOf(name, host);
+  const remote = Object.entries(model.hosts).filter(([, host]) => host.transport === 'ssh');
+  const answers = await sideBySide(remote, entryProbeHost, async (entry) => {
     const state: unknown = await safely(async () => {
       const probe = probes.loginShell;
-      return typeof probe === 'function' ? await probe.call(probes, probeHost) : NO_SHELL_PROBE;
+      return typeof probe === 'function'
+        ? await probe.call(probes, entryProbeHost(entry))
+        : NO_SHELL_PROBE;
     });
-    states.set(name, state);
-  }
-  return states;
+    return [entry[0], state] as const;
+  });
+  return new Map<string, unknown>(answers);
 }
 
 /** Status and detail of the login-shell line; the answer is only compared with `===`. */
@@ -852,11 +888,12 @@ async function hostLines(
   probes: DoctorProbes,
   shells: ReadonlyMap<string, unknown>,
 ): Promise<DoctorLine[]> {
-  const lines: DoctorLine[] = [];
-  for (const [name, host] of Object.entries(model.hosts)) {
-    lines.push(...(await singleHostLines(name, host, probes, shells)));
-  }
-  return lines;
+  const perHost = await sideBySide(
+    Object.entries(model.hosts),
+    entryProbeHost,
+    ([name, host]) => singleHostLines(name, host, probes, shells),
+  );
+  return perHost.flat();
 }
 
 async function toolVersionLine(
@@ -886,19 +923,24 @@ async function toolLines(
   probes: DoctorProbes,
   shells: ReadonlyMap<string, unknown>,
 ): Promise<DoctorLine[]> {
-  const lines: DoctorLine[] = [];
-  for (const [name, host] of Object.entries(model.hosts)) {
-    const probeHost = probeHostOf(name, host);
-    for (const toolId of model.tools ?? []) {
-      const subject = `${name}/${toolId}`;
-      lines.push(
-        shells.get(name) === 'mangled'
-          ? line('tool', subject, 'version', 'UNKNOWN', NOT_PROBED_DETAIL)
-          : await toolVersionLine(subject, probeHost, toolId as ToolId, probes),
-      );
-    }
-  }
-  return lines;
+  const perHost = await sideBySide(
+    Object.entries(model.hosts),
+    entryProbeHost,
+    async ([name, host]) => {
+      const probeHost = probeHostOf(name, host);
+      const lines: DoctorLine[] = [];
+      for (const toolId of model.tools ?? []) {
+        const subject = `${name}/${toolId}`;
+        lines.push(
+          shells.get(name) === 'mangled'
+            ? line('tool', subject, 'version', 'UNKNOWN', NOT_PROBED_DETAIL)
+            : await toolVersionLine(subject, probeHost, toolId as ToolId, probes),
+        );
+      }
+      return lines;
+    },
+  );
+  return perHost.flat();
 }
 
 function collectCredentialPaths(
@@ -1113,6 +1155,29 @@ function opencodeServers(model: FleetInstallationModel): DoctorServer[] {
   return servers;
 }
 
+/** One server's line and the model ids it lists. */
+async function singleServerLine(
+  server: DoctorServer,
+  probes: DoctorProbes,
+  shells: ReadonlyMap<string, unknown>,
+): Promise<{ line: DoctorLine; models: readonly string[] }> {
+  const answered = (status: DoctorStatus, detail: string, models: readonly string[] = []) => ({
+    line: line('host', server.name, 'server-answers', status, detail),
+    models,
+  });
+  if (shells.get(server.name) === 'mangled') {
+    return answered('UNKNOWN', NOT_PROBED_DETAIL);
+  }
+  // The answer is read inside `safely` too, so an unreadable one stays on this host.
+  const read = await safely(async () => {
+    const outcome = await probes.serverProbe(server.probeHost, server.port);
+    return answered(seatOutcomeStatus(outcome.outcome), outcome.reason, [
+      ...(outcome.models ?? []),
+    ]);
+  });
+  return read ?? answered('UNKNOWN', 'the server probe failed');
+}
+
 /**
  * One `server-answers` line per opencode server, probed on the host that
  * runs it, plus the union of the model ids the servers list. A server on a
@@ -1123,36 +1188,15 @@ async function serverLines(
   probes: DoctorProbes,
   shells: ReadonlyMap<string, unknown>,
 ): Promise<{ lines: DoctorLine[]; models: readonly string[] }> {
-  const lines: DoctorLine[] = [];
-  const models = new Set<string>();
-  for (const server of opencodeServers(model)) {
-    if (shells.get(server.name) === 'mangled') {
-      lines.push(line('host', server.name, 'server-answers', 'UNKNOWN', NOT_PROBED_DETAIL));
-      continue;
-    }
-    const outcome = await safely(() =>
-      probes.serverProbe(server.probeHost, server.port),
-    );
-    if (outcome === undefined) {
-      lines.push(
-        line('host', server.name, 'server-answers', 'UNKNOWN', 'the server probe failed'),
-      );
-      continue;
-    }
-    lines.push(
-      line(
-        'host',
-        server.name,
-        'server-answers',
-        outcome.outcome === 'pass' ? 'PASS' : outcome.outcome === 'fail' ? 'FAIL' : 'UNKNOWN',
-        outcome.reason,
-      ),
-    );
-    for (const modelId of outcome.models ?? []) {
-      models.add(modelId);
-    }
-  }
-  return { lines, models: [...models] };
+  const answers = await sideBySide(
+    opencodeServers(model),
+    (server) => server.probeHost,
+    (server) => singleServerLine(server, probes, shells),
+  );
+  return {
+    lines: answers.map((answer) => answer.line),
+    models: [...new Set(answers.flatMap((answer) => answer.models))],
+  };
 }
 
 /**
@@ -1304,9 +1348,11 @@ async function resolveServerChecks(
  * servers' answers, configured tools, credential files, the bundled runner
  * binary, the reviewed gh binary, the pinned build's freshness, then seats.
  * Each yielded line is one
- * check; the generator awaits probes sequentially so output order is
- * stable. The login-shell canary of every ssh host is probed before
- * anything else. The server answers are computed before the `model-listed` line is
+ * check. The login-shell, host, server and tool stages run one after the
+ * other; inside a stage up to four probe hosts are asked side by side, one
+ * probe at a time on each, and the lines keep the order of the installation.
+ * Every other probe runs in turn. The login-shell canary of every ssh host
+ * is answered before anything else is probed. The server answers are computed before the `model-listed` line is
  * yielded (that line needs the union of the servers' model ids), but the
  * host lines are yielded before the server lines so every `host` line stays
  * together. When `options.probeServers` is `false`, server probing and the

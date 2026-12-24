@@ -50,7 +50,6 @@ import {
   TelemetryDispositionAdapter,
   createFetchDoctorGenerate,
   dispositionCounts,
-  proxyCreditTransport,
   readInvariantCredit,
   readInvariantRunFacts,
   readInvariantActiveRunWorktrees,
@@ -89,6 +88,7 @@ import {
 import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, resolveTelemetryPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
 
 import { runGhSubprocess } from './composition/subprocess.js';
+import { creditTransportFrom } from './credit-proxy.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
 import { denseList, ownData, readGateRepeatFailures } from './sentinel-gate-failures.js';
 import type { CliIo } from './index.js';
@@ -964,7 +964,7 @@ export function composeSentinelRun(
         ms,
       );
     },
-    creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? (envValue(env, 'FLEET_REVIEW_API_BASE_URL') === undefined ? undefined : proxyCreditTransport(envValue(env, 'FLEET_REVIEW_API_BASE_URL') as string)), ms),
+    creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? creditTransportFrom(env), ms),
     seatStats: async (ms) => (attemptRepo === undefined ? unavailable : readInvariantSeatStats(attemptRepo, nowMs(), 60, ms)),
     // INV11: the timed passes of the conductor-passes ring, oldest first; an unreadable ring is unknown, never a pass.
     passTimings: async () => {
