@@ -3,7 +3,11 @@
 // enabled tools to detect; the engine observes everything else itself.
 import type { H3Event } from "h3";
 import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
-import { createNodeDoctorExecutor, detectInitEnvironment } from "@fleet/onboarding";
+import {
+  boundSetupDetection,
+  createNodeDoctorExecutor,
+  detectInitEnvironment,
+} from "@fleet/onboarding";
 
 import { readObjectBody } from "../../wiring/http-input";
 import { MAX_SETUP_BODY_BYTES } from "../../wiring/setup-mode";
@@ -26,5 +30,5 @@ export default defineEventHandler(async (event: H3Event) => {
     }
     enabledTools = body.enabledTools as readonly string[];
   }
-  return await detectInitEnvironment(createNodeDoctorExecutor(), enabledTools);
+  return boundSetupDetection(await detectInitEnvironment(createNodeDoctorExecutor(), enabledTools));
 });

@@ -8,6 +8,7 @@ import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
 import { positionedErrors, resolveInstallationFile } from "@fleet/installation";
 import {
   TELEMETRY_SALT_SETTING,
+  boundSetupLines,
   draftFromCurrent,
   readInstallationFile,
 } from "@fleet/onboarding";
@@ -49,13 +50,14 @@ export default defineEventHandler(async (event: H3Event) => {
       hash: "unknown",
       profile: null,
       valid: false,
-      errors: [`installation file unreadable: ${current.reason}`],
+      errors: boundSetupLines([`installation file unreadable: ${current.reason}`]),
     };
   }
   const draft = draftFromCurrent(current.value);
   if (draft.kind === "refused") {
     setResponseStatus(event, 422);
-    return { hash: current.hash, kind: draft.kind, errors: positionedErrors(current.value, draft.errors) };
+    const errors = boundSetupLines(positionedErrors(current.value, draft.errors));
+    return { hash: current.hash, kind: draft.kind, errors };
   }
   return { hash: current.hash, ...draft, ...withholdSalt(draft.candidate) };
 });

@@ -6,6 +6,8 @@ import { defineEventHandler, setResponseStatus } from "h3";
 import { statSync } from "node:fs";
 import { loadInstallation, positionedErrors, resolveInstallationFile } from "@fleet/installation";
 import {
+  boundSetupDoctorLine,
+  boundSetupLines,
   createNodeDoctorProbes,
   readInstallationFile,
   runDoctor,
@@ -79,7 +81,7 @@ export default defineEventHandler(async (event: H3Event) => {
   const { loadResult, errors } = await loadWithPositions();
   if (loadResult.status === "invalid") {
     setResponseStatus(event, 422);
-    return { ok: false, errors };
+    return { ok: false, errors: boundSetupLines(errors) };
   }
 
   const res = event.node.res;
@@ -107,7 +109,7 @@ export default defineEventHandler(async (event: H3Event) => {
       if (res.destroyed) {
         break;
       }
-      res.write(`${JSON.stringify(line)}\n`);
+      res.write(`${JSON.stringify(boundSetupDoctorLine(line))}\n`);
     }
   } catch {
     // An interrupted report must not look complete: drop the connection instead
