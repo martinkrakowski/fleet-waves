@@ -8,7 +8,12 @@
  * shared bearer (D9).
  */
 
-import { lstatSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+
+/** A token file larger than this is not read. */
+const MAX_TOKEN_FILE_BYTES = 4096;
+/** A feed line longer than this, in characters, ends the reader. */
+const MAX_LINE_CHARS = 65_536;
 
 export interface WakeSignal {
   readonly kind: string;
@@ -48,11 +53,37 @@ export interface ChangeWakeReader {
 }
 
 /**
+ * Read a small private regular file through one handle: what is checked is what
+ * is read. A link is refused, and opening never waits on a pipe. Returns null
+ * for anything else; may throw when the file cannot be opened or read.
+ */
+function readPrivateFile(filePath: string): string | null {
+  const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stats = fstatSync(fd);
+    // Must have no group/other mode bits: (mode & 0o077) === 0
+    if (!stats.isFile() || (stats.mode & 0o077) !== 0 || stats.size > MAX_TOKEN_FILE_BYTES) {
+      return null;
+    }
+    const bytes = Buffer.alloc(MAX_TOKEN_FILE_BYTES);
+    let length = 0;
+    let count: number;
+    do {
+      count = readSync(fd, bytes, length, bytes.length - length, null);
+      length += count;
+    } while (count > 0 && length < bytes.length);
+    return bytes.toString('utf8', 0, length);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * Read the wake token from a file, with the same checks as
  * `readApiTokenFromFile` in apps/mcp/src/client.ts (copied, not imported —
  * apps/cli and apps/mcp are separate composition roots). The file must be an
- * absolute path to a regular file (not a symlink) with no group/other
- * permission bits; the token is the first line, trimmed, at least 32
+ * absolute path to a regular file (not a symlink) of at most 4096 bytes with no
+ * group/other permission bits; the token is the first line, trimmed, at least 32
  * characters long and composed only of `A-Z a-z 0-9 _ -`. Returns null on any
  * failure.
  */
@@ -66,15 +97,10 @@ export function readWakeToken(filePath: string): string | null {
     return null;
   }
   try {
-    const stats = lstatSync(filePath);
-    if (!stats.isFile() || stats.isSymbolicLink()) {
+    const content = readPrivateFile(filePath);
+    if (content === null) {
       return null;
     }
-    // Must have no group/other mode bits: (mode & 0o077) === 0
-    if ((stats.mode & 0o077) !== 0) {
-      return null;
-    }
-    const content = readFileSync(filePath, 'utf8');
     const firstLine = content.split(/\r?\n/)[0]?.trim() ?? '';
     if (!/^[A-Za-z0-9_-]{32,}$/.test(firstLine)) {
       return null;
@@ -168,10 +194,13 @@ class ChangeWakeReaderImpl implements ChangeWakeReader {
   private readonly waiters = new Set<Waiter>();
   private signal: WakeSignal | null = null;
   private state: 'open' | 'ended' | 'closed' = 'open';
+  private readonly release: () => void;
 
-  constructor(body: ReadableStream<Uint8Array>, fetchAbort: AbortController) {
+  /** `release` lets go of what the opener holds for this reader; it runs when the reader closes or ends. */
+  constructor(body: ReadableStream<Uint8Array>, fetchAbort: AbortController, release: () => void) {
     this.reader = body.getReader();
     this.fetchAbort = fetchAbort;
+    this.release = release;
   }
 
   /** Starts the read loop (kept out of the constructor: no async work while constructing). */
@@ -222,6 +251,7 @@ class ChangeWakeReaderImpl implements ChangeWakeReader {
       return;
     }
     this.state = 'closed';
+    this.release();
     this.fetchAbort.abort();
     // cancel() reports failure through its promise, never a synchronous throw
     void this.reader.cancel().catch(() => undefined);
@@ -258,6 +288,19 @@ class ChangeWakeReaderImpl implements ChangeWakeReader {
     this.signal = sig;
   }
 
+  /** Handles every whole line in `text` and returns the rest, or null when a line is over the limit. */
+  private takeLines(text: string): string | null {
+    let rest = text;
+    let newline = rest.indexOf('\n');
+    while (newline !== -1 && newline <= MAX_LINE_CHARS) {
+      this.handleLine(rest.slice(0, newline));
+      rest = rest.slice(newline + 1);
+      newline = rest.indexOf('\n');
+    }
+    // A line break still found here closes an overlong line.
+    return newline === -1 && rest.length <= MAX_LINE_CHARS ? rest : null;
+  }
+
   private async pump(): Promise<void> {
     let buffer = '';
     try {
@@ -266,14 +309,13 @@ class ChangeWakeReaderImpl implements ChangeWakeReader {
         if (done) {
           break;
         }
-        buffer += this.decoder.decode(value, { stream: true });
-        let newline = buffer.indexOf('\n');
-        while (newline !== -1) {
-          const line = buffer.slice(0, newline);
-          buffer = buffer.slice(newline + 1);
-          this.handleLine(line);
-          newline = buffer.indexOf('\n');
+        const rest = this.takeLines(buffer + this.decoder.decode(value, { stream: true }));
+        if (rest === null) {
+          buffer = '';
+          void this.reader.cancel().catch(() => undefined);
+          break;
         }
+        buffer = rest;
       }
       if (buffer.length > 0) {
         this.handleLine(buffer);
@@ -283,8 +325,18 @@ class ChangeWakeReaderImpl implements ChangeWakeReader {
     }
     if (this.state === 'open') {
       this.state = 'ended';
+      this.release();
       this.settleWaiters(false);
     }
+  }
+}
+
+/** Cancels the body of an answer that will not be read, without waiting for it. */
+function discardBody(body: ReadableStream<Uint8Array> | null): void {
+  try {
+    void body?.cancel?.().catch(() => undefined);
+  } catch {
+    // nothing to let go of
   }
 }
 
@@ -307,16 +359,17 @@ export async function openChangeWakeReader(options: {
 }): Promise<ChangeWakeReader | null> {
   const doFetch = options.fetchImpl ?? fetch;
   const fetchAbort = new AbortController();
-  let onStopFetch: (() => void) | null = null;
-  if (options.signal !== undefined) {
-    if (options.signal.aborted) {
-      return null;
-    }
-    onStopFetch = (): void => {
-      fetchAbort.abort();
-    };
-    options.signal.addEventListener('abort', onStopFetch, { once: true });
+  const stop = options.signal;
+  if (stop?.aborted === true) {
+    return null;
   }
+  const onStopFetch = (): void => {
+    fetchAbort.abort();
+  };
+  stop?.addEventListener('abort', onStopFetch, { once: true });
+  const release = (): void => {
+    stop?.removeEventListener('abort', onStopFetch);
+  };
   let response: Response;
   try {
     response = await doFetch(`${options.baseUrl}/v1/changes`, {
@@ -326,18 +379,24 @@ export async function openChangeWakeReader(options: {
         'cache-control': 'no-store',
       },
       signal: fetchAbort.signal,
+      // The API sends no redirect, and the request carries a token.
+      redirect: 'error',
     });
   } catch {
+    release();
     return null;
   }
   if (response.status !== 200 || response.body === null) {
+    release();
+    discardBody(response.body);
     return null;
   }
   try {
-    const reader = new ChangeWakeReaderImpl(response.body, fetchAbort);
+    const reader = new ChangeWakeReaderImpl(response.body, fetchAbort, release);
     reader.start();
     return reader;
   } catch {
+    release();
     return null;
   }
 }
