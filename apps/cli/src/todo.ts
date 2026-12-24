@@ -39,11 +39,12 @@ carry --state-dir: add it, or set FLEET_STATE_DIR.
 
 Merge, decision and secret items and every open question count as blocking, so
 'Clears on its own' is empty with today's data. The list is incomplete with more
-than 200 open items, or more than 200 questions (answered ones included), and
+than 200 open items, or more than 10,000 questions (answered ones included), and
 with --all with more than 200 closed or 200 withdrawn items; --all then shows
 none of the closed and withdrawn items.
 
-Exit codes: 0 all read, 1 not read in full, 2 usage error or no such --state-dir.`;
+Exit codes: 0 all read, 1 not read in full, 2 usage error, no such --state-dir or
+an installation file that is not valid.`;
 
 const USAGE_ERROR = 'todo: usage error';
 const LIST_UNREADABLE = 'todo: the to-do list could not be read';
