@@ -9,6 +9,7 @@
 .worktrees
 .lane
 .fleet
+installation
 **/.env*
 coverage
 docs

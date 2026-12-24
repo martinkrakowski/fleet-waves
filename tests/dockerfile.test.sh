@@ -19,7 +19,7 @@ done
 title='the build context leaves out the history, installs and local files'
 problems=''
 for entry in .git '**/node_modules' '**/dist' '**/.next' '**/.output' '**/.nitro' '**/.turbo' \
-  .worktrees .lane .fleet '**/.env*' coverage docs; do
+  .worktrees .lane .fleet installation '**/.env*' coverage docs; do
   grep -qxF -e "$entry" "$ignore" || problems="$problems
   not left out: $entry"
 done
@@ -44,13 +44,13 @@ else
   ok "$title"
 fi
 
-title='only the web cache belongs to the serving user'
+title='only the web cache and the installation folder belong to the serving user'
 # The last stage: everything from the last FROM line on.
 final=$(awk 'toupper($1) == "FROM" { out = "" } { out = out $0 "\n" } END { printf "%s", out }' "$dockerfile" |
   grep -v '^[[:space:]]*#')
 owners=$(printf '%s\n' "$final" | grep -E 'chown|chmod|install .*-[a-z]*o')
 users=$(printf '%s\n' "$final" | grep -E '^[[:space:]]*USER[[:space:]]')
-if [ "$owners" = 'RUN install -d -o node -g node apps/web/.next/cache' ] &&
+if [ "$owners" = 'RUN install -d -o node -g node apps/web/.next/cache installation' ] &&
   [ "$users" = 'USER node' ] &&
   printf '%s\n' "$final" | grep -qxF 'COPY --from=build /app /app' &&
   grep -qE '^RUN .*rm -rf apps/web/\.next/cache$' "$dockerfile"; then
@@ -59,6 +59,17 @@ else
   bad "$title
   ownership lines: $owners
   user lines: $users"
+fi
+
+title='the serving user can write the default installation folder'
+# The loader falls back to <working directory>/installation/fleet.json. A write puts its lock and
+# temporary file beside that file, so the folder itself must belong to the serving user.
+if grep -qF "return join(cwd, 'installation', 'fleet.json');" "$here/packages/installation/src/load.ts" &&
+  printf '%s\n' "$final" | grep -qxF 'WORKDIR /app' &&
+  printf '%s\n' "$final" | grep -qE '^RUN install -d -o node -g node (.* )?installation( |$)'; then
+  ok "$title"
+else
+  bad "$title"
 fi
 
 [ "$fails" -eq 0 ] || exit 1

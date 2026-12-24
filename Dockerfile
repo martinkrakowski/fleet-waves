@@ -19,8 +19,9 @@ FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 WORKDIR /app
 ENV NODE_ENV=production
-# The application is read-only for the serving user; `next start` writes its cache only.
+# The application is read-only for the serving user, except the web cache that `next start` writes and
+# the default installation folder that a setup write writes.
 COPY --from=build /app /app
-RUN install -d -o node -g node apps/web/.next/cache
+RUN install -d -o node -g node apps/web/.next/cache installation
 USER node
 CMD ["node", "apps/api/.output/server/index.mjs"]
