@@ -25,6 +25,7 @@ const git = (cwd: string, ...args: string[]): string =>
   execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim();
 
 let recordedClone = '';
+let recordedRemote = '';
 
 function setup(): { base: string; clone: string; remote: string; head: string } {
   const base = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'gcpark1d-remote-')));
@@ -39,6 +40,7 @@ function setup(): { base: string; clone: string; remote: string; head: string } 
   git(clone, 'add', '.');
   git(clone, 'commit', '-q', '-m', 'init');
   recordedClone = clone;
+  recordedRemote = remote;
   return { base, clone, remote, head: git(clone, 'rev-parse', 'HEAD') };
 }
 
@@ -52,7 +54,7 @@ class Recording implements CommandExecutorPort {
   }
 }
 // The project's recorded clone for the recorded host is the one the latest setup() made.
-const profileRead = { readProjectProfile: async () => ({ clones: { h: { path: recordedClone } } }) as never };
+const profileRead = { readProjectProfile: async () => ({ repository: recordedRemote, clones: { h: { path: recordedClone } } }) as never };
 const over = (executor: CommandExecutorPort) =>
   new ParkedWorktreeRemoteAdapter({ executorForRecordedHost: () => ({ ok: true, executor }), profileRead });
 const ok = (stdout: string, exitCode = 0): CommandRunResult => ({ exitCode, signal: null, stdout, stderr: '' });
@@ -131,6 +133,7 @@ describe('the recorded clone binding', () => {
     const mine = setup();
     const other = setup();
     recordedClone = mine.clone;
+    recordedRemote = mine.remote;
     const rec = new Recording();
     const adapter = over(rec);
     expect(await adapter.pushBranch(req(other))).toEqual({ outcome: 'refused', reason: 'not-the-recorded-clone' });
@@ -145,7 +148,7 @@ describe('the recorded clone binding', () => {
     const env = setup();
     const noClone = new ParkedWorktreeRemoteAdapter({
       executorForRecordedHost: () => ({ ok: true, executor: new Recording() }),
-      profileRead: { readProjectProfile: async () => ({ clones: { other: { path: env.clone } } }) as never },
+      profileRead: { readProjectProfile: async () => ({ repository: env.remote, clones: { other: { path: env.clone } } }) as never },
     });
     expect(await noClone.pushBranch(req(env))).toEqual({ outcome: 'refused', reason: 'not-the-recorded-clone' });
     const broken = new ParkedWorktreeRemoteAdapter({
@@ -164,7 +167,7 @@ describe('the profile default branch', () => {
       const rec = new Recording();
       const adapter = new ParkedWorktreeRemoteAdapter({
         executorForRecordedHost: () => ({ ok: true, executor: rec }),
-        profileRead: { readProjectProfile: async () => ({ defaultBranch, clones: { h: { path: env.clone } } }) as never },
+        profileRead: { readProjectProfile: async () => ({ repository: env.remote, defaultBranch, clones: { h: { path: env.clone } } }) as never },
       });
       const branchName = defaultBranch;
       const omitted = await adapter.pushBranch(req(env, { branchName }));
@@ -180,7 +183,7 @@ describe('the profile default branch', () => {
       const rec = new Recording();
       const adapter = new ParkedWorktreeRemoteAdapter({
         executorForRecordedHost: () => ({ ok: true, executor: rec }),
-        profileRead: { readProjectProfile: async () => ({ defaultBranch, clones: { h: { path: env.clone } } }) as never },
+        profileRead: { readProjectProfile: async () => ({ repository: env.remote, defaultBranch, clones: { h: { path: env.clone } } }) as never },
       });
       expect(await adapter.pushBranch(req(env)), JSON.stringify(defaultBranch)).toEqual({ outcome: 'refused', reason: 'not-the-recorded-clone' });
       expect(rec.calls).toHaveLength(0);
@@ -190,7 +193,7 @@ describe('the profile default branch', () => {
     const env = setup();
     const adapter = new ParkedWorktreeRemoteAdapter({
       executorForRecordedHost: () => ({ ok: true, executor: new Recording() }),
-      profileRead: { readProjectProfile: async () => ({ defaultBranch: 'stable', clones: { h: { path: env.clone } } }) as never },
+      profileRead: { readProjectProfile: async () => ({ repository: env.remote, defaultBranch: 'stable', clones: { h: { path: env.clone } } }) as never },
     });
     expect(await adapter.pushBranch(req(env))).toEqual({ outcome: 'pushed' });
   });

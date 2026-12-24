@@ -8,7 +8,9 @@
  * only after the clone's configuration passed the trust check including the
  * push-target keys, and never for a protected branch, a release branch or the
  * project's default branch. The repository root must be the run's own recorded
- * clone for the recorded host (read from the project profile), never another clone.
+ * clone for the recorded host (read from the project profile), never another clone,
+ * and that clone's `origin` must name the profile's own repository, for the push
+ * and for the read. A profile that names no repository binds no clone.
  */
 
 import type { ProjectProfileReadPort } from '../../application/ports/out/ProjectProfileReadPort.out-port.js';
@@ -30,7 +32,7 @@ const MAX_PATH_LENGTH = 4096;
 
 export interface ParkedWorktreeRemoteAdapterOptions {
   readonly executorForRecordedHost: (recorded: AttemptRunnerRecord) => ExecutorForRecordedHostResult;
-  /** Where the project's recorded clone is read: the only repository a push or a read may address. */
+  /** Where the project's recorded clone and repository are read: the only ones a push or a read may address. */
   readonly profileRead: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
 }
 
@@ -50,6 +52,10 @@ function isCleanAbsolutePath(value: unknown): value is string {
     .every((segment) => segment !== '' && segment !== '.' && segment !== '..');
 }
 
+type ProfileBinding =
+  | { readonly bound: true; readonly defaultBranch: string | null; readonly repository: string }
+  | { readonly bound: false };
+
 export class ParkedWorktreeRemoteAdapter implements ParkedWorktreeRemotePort {
   constructor(private readonly options: ParkedWorktreeRemoteAdapterOptions) {}
 
@@ -64,32 +70,44 @@ export class ParkedWorktreeRemoteAdapter implements ParkedWorktreeRemotePort {
 
   /**
    * The project's recorded clone path for the recorded host is `repositoryRoot`, read together with the profile's
-   * own default branch (never taken from the caller). `null` when the profile could not be read; `bound: false`
-   * for any other clone, a missing project or host, or a default branch that is present but not a string.
+   * own default branch and repository (never taken from the caller). `null` when the profile could not be read;
+   * `bound: false` for any other clone, a missing project or host, a default branch that is present but not a
+   * string, or a repository that is not a non-blank string.
    */
   private async readBinding(
     projectId: unknown,
     repositoryRoot: string,
     recordedHost: AttemptRunnerRecord,
-  ): Promise<{ readonly bound: boolean; readonly defaultBranch: string | null } | null> {
+  ): Promise<ProfileBinding | null> {
     const hostName = (recordedHost as { readonly hostName?: unknown }).hostName;
     if (typeof projectId !== 'string' || projectId === '' || typeof hostName !== 'string' || hostName === '') {
-      return { bound: false, defaultBranch: null };
+      return { bound: false };
     }
     try {
       const profile: unknown = await this.options.profileRead.readProjectProfile(projectId);
-      const fields = profile as { readonly clones?: unknown; readonly defaultBranch?: unknown } | null;
+      const fields = profile as {
+        readonly clones?: unknown;
+        readonly defaultBranch?: unknown;
+        readonly repository?: unknown;
+      } | null;
       const declared = fields?.defaultBranch;
       if (declared !== undefined && declared !== null && typeof declared !== 'string') {
-        return { bound: false, defaultBranch: null };
+        return { bound: false };
+      }
+      const repository = fields?.repository;
+      if (typeof repository !== 'string' || repository.trim() === '') {
+        return { bound: false };
       }
       const clones = fields?.clones;
       if (typeof clones !== 'object' || clones === null || !Object.hasOwn(clones, hostName)) {
-        return { bound: false, defaultBranch: null };
+        return { bound: false };
       }
       const clone = (clones as Record<string, unknown>)[hostName];
       const path = typeof clone === 'object' && clone !== null ? (clone as { readonly path?: unknown }).path : undefined;
-      return { bound: typeof path === 'string' && path === repositoryRoot, defaultBranch: typeof declared === 'string' ? declared : null };
+      if (typeof path !== 'string' || path !== repositoryRoot) {
+        return { bound: false };
+      }
+      return { bound: true, defaultBranch: typeof declared === 'string' ? declared : null, repository };
     } catch {
       return null;
     }
@@ -135,7 +153,7 @@ export class ParkedWorktreeRemoteAdapter implements ParkedWorktreeRemotePort {
         executor,
         repositoryRoot,
         CONFIG_TIMEOUT_MS,
-        undefined,
+        binding.repository,
         CLONE_UNTRUSTED_PUSH_CONFIG_KEY_PATTERNS,
       );
       if (config.outcome === 'refused') {
@@ -177,7 +195,7 @@ export class ParkedWorktreeRemoteAdapter implements ParkedWorktreeRemotePort {
       if (executor === null) {
         return { outcome: 'unknown', reason: 'host-unresolved' };
       }
-      const config = await checkCloneConfigTrusted(executor, repositoryRoot, CONFIG_TIMEOUT_MS);
+      const config = await checkCloneConfigTrusted(executor, repositoryRoot, CONFIG_TIMEOUT_MS, binding.repository);
       if (config.outcome !== 'trusted') {
         return { outcome: 'unknown', reason: 'clone-config-not-trusted' };
       }
