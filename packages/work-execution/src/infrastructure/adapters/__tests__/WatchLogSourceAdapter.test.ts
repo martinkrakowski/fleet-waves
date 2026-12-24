@@ -17,6 +17,8 @@ import { WatchLogSourceAdapter } from '../WatchLogSourceAdapter.adapter.js';
 const RUN_ID = 'run-01ARZ3NDEKTSV4RRFFQ69G5FAV';
 const SESSION = 'ses_abc-123_X';
 const HOST = 'lane-host';
+const READ_SCRIPT =
+  'dd if="$1" iflag=nofollow,nonblock,skip_bytes,count_bytes skip="$2" count="$3" status=none | base64 -w 0';
 const created: string[] = [];
 
 interface Call {
@@ -115,14 +117,7 @@ describe('WatchLogSourceAdapter', () => {
     expect(await f.adapter.readNew(f.request({ offset: 8 }))).toEqual(
       ok({ text: 'three\n', nextOffset: 14 }),
     );
-    expect(f.calls.at(-1)?.argv).toEqual([
-      'dd',
-      `if=${f.log}`,
-      'iflag=nofollow,nonblock,skip_bytes,count_bytes',
-      'skip=7',
-      'count=7',
-      'status=none',
-    ]);
+    expect(f.calls.at(-1)?.argv).toEqual(['sh', '-c', READ_SCRIPT, 'fleet-watch-read', f.log, '7', '7']);
     expect(f.calls.every((call) => call.options?.timeoutMs === 2000)).toBe(true);
   });
 
@@ -155,7 +150,7 @@ describe('WatchLogSourceAdapter', () => {
     await fs.writeFile(join(f.root, 'other', `ocm-run.${SESSION}.log`), 'keep\n');
     await fs.symlink(join(f.root, 'other'), join(f.worktree, '.lane'));
     expect(await f.adapter.readNew(f.request())).toEqual(unsafe);
-    expect(f.calls.some((call) => call.argv[0] === 'dd')).toBe(false);
+    expect(f.calls.some((call) => call.argv[0] === 'sh')).toBe(false);
 
     const foreign = adapterOver(
       {
@@ -208,7 +203,7 @@ describe('WatchLogSourceAdapter', () => {
   it('refuses a command that reports an error even with a zero exit code', async () => {
     const f = await fixture('x\n');
     const real = new LocalExecutor();
-    for (const failing of ['id', 'stat', 'dd']) {
+    for (const failing of ['id', 'stat', 'sh']) {
       const adapter = adapterOver(
         {
           run: async (argv, options) => {
@@ -249,13 +244,66 @@ describe('WatchLogSourceAdapter', () => {
     const growing = adapterOver(
       {
         run: async (argv, options) => {
-          if (argv[0] === 'dd') await fs.appendFile(f.log, 'two\n');
+          if (argv[0] === 'sh') await fs.appendFile(f.log, 'two\n');
           return real.run(argv, options);
         },
       },
       f.root,
     );
     expect(await growing.readNew(f.request())).toEqual(ok({ text: 'one\n', nextOffset: 4 }));
+  });
+
+  it('loses and repeats no line at any window size', async () => {
+    const lines = [
+      [0x61, 0x62, 0x63, 0x64, 0x65, 0xff],
+      [0x78],
+      [0x6c, 0x61, 0x73, 0x74],
+      [0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa],
+      [],
+      [0xe2, 0x82],
+      [...Buffer.from('é€\uFFFD and a much longer line than the rest of them')],
+      [0x80, 0x80, 0x79],
+      [...Buffer.from('tail')],
+    ].map((bytes) => Buffer.from([...bytes, 0x0a]));
+    const content = Buffer.concat(lines);
+    const f = await fixture(content);
+
+    for (let maxBytes = 8; maxBytes <= content.length + 1; maxBytes += 1) {
+      let offset = 0;
+      let text = '';
+      for (let reads = 0; offset < content.length && reads < content.length; reads += 1) {
+        const read = await f.adapter.readNew(f.request({ offset, maxBytes }));
+        if (read.outcome !== 'ok' || read.reset) throw new Error(`bad read at ${String(offset)}`);
+        text += read.text;
+        offset = read.nextOffset;
+      }
+      const fitting = lines.filter((line) => line.length <= maxBytes);
+      expect({ maxBytes, offset, text }).toEqual({
+        maxBytes,
+        offset: content.length,
+        text: fitting.map((line) => line.toString('utf8')).join(''),
+      });
+    }
+  }, 120_000);
+
+  it('answers unavailable when the file is swapped for a link after the check', async () => {
+    const f = await fixture('x\n');
+    const target = join(f.root, 'target');
+    await fs.writeFile(target, 'y\n');
+    const real = new LocalExecutor();
+    const swapped = adapterOver(
+      {
+        run: async (argv, options) => {
+          if (argv[0] === 'sh') {
+            await fs.rm(f.log);
+            await fs.symlink(target, f.log);
+          }
+          return real.run(argv, options);
+        },
+      },
+      f.root,
+    );
+    expect(await swapped.readNew(f.request())).toEqual(unavailable('command-failed'));
   });
 
   it('refuses a session id or worktree path that does not match its pattern before running anything', async () => {
@@ -356,10 +404,9 @@ describe('WatchLogSourceAdapter', () => {
     const f = await fixture('a\n'.repeat(20));
     await f.adapter.readNew(f.request({ offset: 2, maxBytes: 16 }));
     await f.adapter.sizeOf(f.request());
-    expect(f.calls.map((call) => call.argv[0])).toEqual(['id', 'stat', 'dd', 'stat']);
-    expect(f.calls[2]?.argv).toContain('skip=1');
-    expect(f.calls[2]?.argv).toContain('count=17');
-    expect(f.calls[2]?.options?.maxBufferBytes).toBeGreaterThan(17);
+    expect(f.calls.map((call) => call.argv[0])).toEqual(['id', 'stat', 'sh', 'stat']);
+    expect(f.calls[2]?.argv).toEqual(['sh', '-c', READ_SCRIPT, 'fleet-watch-read', f.log, '1', '17']);
+    expect(f.calls[2]?.options?.maxBufferBytes).toBeGreaterThan(24);
   });
 
   it('restarts at zero and says reset when the file is shorter than the offset', async () => {
@@ -464,7 +511,7 @@ describe('WatchLogSourceAdapter', () => {
     const ddFails = adapterOver(
       {
         run: async (argv, options) =>
-          argv[0] === 'dd' ? answer({ exitCode: 1, stderr: secretive }) : real.run(argv, options),
+          argv[0] === 'sh' ? answer({ exitCode: 1, stderr: secretive }) : real.run(argv, options),
       },
       f.root,
     );

@@ -1,6 +1,8 @@
 /**
  * WatchLogSourceAdapter implements WatchLogSourcePort through the executor of
- * the lane host. Every command is one argv array, never a shell string. Before
+ * the lane host. Every command is one argv array; no value is ever part of a
+ * shell string. The read is sent as base64, so offsets are counted on the
+ * file's own bytes. Before
  * a read, the worktree, its `.lane` folder and the log are checked to be of the
  * expected type, not links, and owned by the user the executor runs as; the
  * read itself follows no link. No result carries a path or a command's error.
@@ -34,7 +36,10 @@ const CUT_BYTES = 4;
 const MAX_PATH_CHARS = 4096;
 const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9_-]+$/;
 const MAX_SESSION_ID_CHARS = 128;
-const REPLACEMENT = '\uFFFD';
+const LINE_FEED = 0x0a;
+/** A fixed script: the path and the numbers arrive only as `$1` to `$3`. */
+const READ_SCRIPT =
+  'dd if="$1" iflag=nofollow,nonblock,skip_bytes,count_bytes skip="$2" count="$3" status=none | base64 -w 0';
 const DIRECTORY_TYPE = 0o040000;
 const REGULAR_TYPE = 0o100000;
 const TYPE_MASK = 0o170000;
@@ -186,33 +191,6 @@ async function checkSource(
   return size === null ? unavailable('invalid-output') : { outcome: 'ok', size };
 }
 
-/** The UTF-8 length of one character; a `cut` character stands for one byte. */
-function charBytes(char: string, cut: boolean): number {
-  if (cut && char === REPLACEMENT) return 1;
-  return Buffer.byteLength(char, 'utf8');
-}
-
-/** The byte length of `text`; with `drifted`, each leading replacement character is one byte. */
-function byteLength(text: string, drifted: boolean): number {
-  let leading = 0;
-  while (drifted && text[leading] === REPLACEMENT) leading += 1;
-  return leading + Buffer.byteLength(text.slice(leading), 'utf8');
-}
-
-/** The characters of `text` that start within its first `limit` bytes. */
-function head(text: string, limit: number, drifted: boolean): string {
-  let used = 0;
-  let end = 0;
-  let cut = drifted;
-  for (const char of text) {
-    if (used >= limit) break;
-    cut = cut && char === REPLACEMENT;
-    used += charBytes(char, cut);
-    end += char.length;
-  }
-  return text.slice(0, end);
-}
-
 type ReadOk = Extract<WatchLogReadResult, { readonly outcome: 'ok' }>;
 
 function answer(fields: Partial<ReadOk> & { readonly nextOffset: number }): ReadOk {
@@ -228,33 +206,43 @@ function answer(fields: Partial<ReadOk> & { readonly nextOffset: number }): Read
 }
 
 /**
- * Turns the decoded window into whole lines. Above offset zero the read starts
- * one byte early, and that character must be a line feed; it is never part of
- * the window. `size` bounds the read, so no offset passes it: decoded text can
- * be longer than its bytes.
+ * Turns the window's bytes into whole lines. Above offset zero the read starts
+ * one byte early, and that byte must be a line feed; it is never part of the
+ * window. Offsets come from the bytes, never from the decoded text.
  */
-function readWindow(stdout: string, offset: number, maxBytes: number, size: number): ReadOk {
-  if (offset > 0 && stdout === '') return answer({ nextOffset: 0, reset: true });
-  const first = offset > 0 ? String.fromCodePoint(stdout.codePointAt(0) ?? 0) : '';
-  const misaligned = offset > 0 && first !== '\n';
-  const window = stdout.slice(first.length);
-  const start = offset > 0 ? offset - 1 + charBytes(first, true) : 0;
-  const end = window.lastIndexOf('\n') + 1;
+function readWindow(bytes: Buffer, offset: number, maxBytes: number): ReadOk {
+  const lead = offset > 0 ? 1 : 0;
+  const misaligned = lead === 1 && bytes[0] !== LINE_FEED;
+  const window = bytes.subarray(lead);
+  const end = window.lastIndexOf(LINE_FEED) + 1;
   if (end === 0) {
-    const full = size - offset >= maxBytes - CUT_BYTES;
-    if (!full) return answer({ nextOffset: offset, misaligned });
-    const nextOffset = offset + maxBytes - CUT_BYTES;
-    const skipped = head(window, nextOffset - start, misaligned);
-    return answer({ nextOffset, skipped, misaligned, overlong: true });
+    const advance = maxBytes - CUT_BYTES;
+    if (window.length < advance) return answer({ nextOffset: offset, misaligned });
+    const skipped = window.toString('utf8', 0, advance);
+    return answer({ nextOffset: offset + advance, skipped, misaligned, overlong: true });
   }
-  const kept = window.slice(0, end);
-  const from = misaligned ? kept.indexOf('\n') + 1 : 0;
+  const from = misaligned ? window.indexOf(LINE_FEED) + 1 : 0;
   return answer({
-    text: kept.slice(from),
-    skipped: kept.slice(0, from),
-    nextOffset: Math.min(start + byteLength(kept, misaligned), size),
+    text: window.toString('utf8', from, end),
+    skipped: window.toString('utf8', 0, from),
+    nextOffset: offset + end,
     misaligned,
   });
+}
+
+/**
+ * At most `count` bytes of the log from `skip`, or null. The pipe reports only
+ * its last command, so a short or failed read shows as a wrong length.
+ */
+async function readBytes(source: Source, skip: number, count: number): Promise<Buffer | null> {
+  const argv = [
+    'sh', '-c', READ_SCRIPT, 'fleet-watch-read',
+    source.logPath, String(skip), String(count),
+  ];
+  const run = await runCommand(source.executor, argv, Math.ceil(count / 3) * 4 + SMALL_BUFFER_BYTES);
+  if (run?.exitCode !== 0) return null;
+  const bytes = Buffer.from(run.stdout, 'base64');
+  return bytes.length === count ? bytes : null;
 }
 
 export class WatchLogSourceAdapter implements WatchLogSourcePort {
@@ -274,19 +262,9 @@ export class WatchLogSourceAdapter implements WatchLogSourcePort {
     const skip = Math.max(offset - 1, 0);
     // Never past the checked size: a file that grows now is read next time.
     const count = Math.min(offset > 0 ? maxBytes + 1 : maxBytes, size - skip);
-    const argv = [
-      'dd',
-      `if=${source.logPath}`,
-      // `nonblock` keeps a pipe swapped in after the check from holding the read.
-      'iflag=nofollow,nonblock,skip_bytes,count_bytes',
-      `skip=${String(skip)}`,
-      `count=${String(count)}`,
-      'status=none',
-    ];
-    // The executor counts the decoded text, where one bad byte takes three.
-    const run = await runCommand(source.executor, argv, count * 3 + SMALL_BUFFER_BYTES);
-    if (run?.exitCode !== 0) return unavailable('command-failed');
-    return readWindow(run.stdout, offset, maxBytes, size);
+    const bytes = await readBytes(source, skip, count);
+    if (bytes === null) return unavailable('command-failed');
+    return readWindow(bytes, offset, maxBytes);
   }
 
   async sizeOf(ref: WatchLogSourceRef): Promise<WatchLogSourceSizeResult> {
