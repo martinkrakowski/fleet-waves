@@ -200,7 +200,7 @@ describe('LaneRunParkNoticeAdapter', () => {
         expect(ask.questionId).toBe(`park-question:${REQUEST.key}`);
         expect(ask.linkedRequestId).toBeNull();
         expect(ask.doorKind).toBe(reason === 'one-way-door' ? 'one-way' : 'two-way');
-        if (reason === 'fix-no-progress' || reason === 'fix-seats-exhausted') {
+        if (reason === 'fix-no-progress' || reason === 'fix-seats-exhausted' || reason === 'escalation-seat-unavailable') {
           // The run cannot continue: resume is not offered.
           expect(ask.options).toEqual([
             { id: 'stop', label: 'Stop the run', consequence: 'The lane run stops; its work order is released once no slot or other run still holds it, and the lane is re-run under a new work order.' },
@@ -208,10 +208,11 @@ describe('LaneRunParkNoticeAdapter', () => {
           ]);
           expect(ask.recommendation).toEqual({
             optionId: 'stop',
-            because:
-              reason === 'fix-no-progress'
-                ? 'A resume re-collects the same unchanged head and parks again.'
-                : 'Every fix seat in the plan was tried this round; a resume would fail at once.',
+            because: {
+              'fix-no-progress': 'A resume re-collects the same unchanged head and parks again.',
+              'fix-seats-exhausted': 'Every fix seat in the plan was tried this round; a resume would fail at once.',
+              'escalation-seat-unavailable': 'The escalation seat no longer exists, so a resume parks again.',
+            }[reason],
           });
         } else {
           expect(ask.options).toEqual([
@@ -251,7 +252,7 @@ describe('LaneRunParkNoticeAdapter', () => {
           'escalation-seat-unavailable': {
             title: 'Lane run parked: escalation seat unavailable (escalation-seat-unavailable)',
             body:
-              'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason escalation-seat-unavailable. The escalation seat is free-barred, unconfigured or not in the seat plan. Fix the seat configuration, then resume: a resume returns the run to fixing. Or stop the run.',
+              'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason escalation-seat-unavailable. The run was escalated to a seat that no longer exists. A resume would park again: stop the run.',
           },
           'fix-seats-exhausted': {
             title: 'Lane run parked: fix seats exhausted (fix-seats-exhausted)',

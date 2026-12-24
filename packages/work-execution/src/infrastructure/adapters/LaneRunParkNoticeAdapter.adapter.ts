@@ -138,7 +138,7 @@ function questionTexts(
     case 'escalation-seat-unavailable':
       return {
         title: `Lane run parked: escalation seat unavailable (${reason})`,
-        body: `The conductor parked ${coordinates} with reason ${reason}. The escalation seat is free-barred, unconfigured or not in the seat plan. Fix the seat configuration, then resume: a resume returns the run to fixing. Or stop the run.`,
+        body: `The conductor parked ${coordinates} with reason ${reason}. The run was escalated to a seat that no longer exists. A resume would park again: stop the run.`,
       };
     case 'fix-no-progress':
       return {
@@ -166,8 +166,8 @@ const PARK_RECOMMENDATION: OwnerQuestionRecommendationRecord = {
 };
 
 /**
- * A run parked for `fix-no-progress` or `fix-seats-exhausted` cannot continue, so resume is not
- * offered. A question needs two options: `leave` is the second one and changes nothing.
+ * A run parked for `fix-no-progress`, `fix-seats-exhausted` or `escalation-seat-unavailable`
+ * cannot continue, so resume is not offered. A question needs two options: `leave` is the second one and changes nothing.
  */
 const CANNOT_CONTINUE_OPTIONS: readonly OwnerQuestionOptionRecord[] = [
   { id: 'stop', label: 'Stop the run', consequence: 'The lane run stops; its work order is released once no slot or other run still holds it, and the lane is re-run under a new work order.' },
@@ -178,6 +178,7 @@ const CANNOT_CONTINUE_OPTIONS: readonly OwnerQuestionOptionRecord[] = [
 const CANNOT_CONTINUE_BECAUSE: ReadonlyMap<string, string> = new Map([
   ['fix-no-progress', 'A resume re-collects the same unchanged head and parks again.'],
   ['fix-seats-exhausted', 'Every fix seat in the plan was tried this round; a resume would fail at once.'],
+  ['escalation-seat-unavailable', 'The escalation seat no longer exists, so a resume parks again.'],
 ]);
 
 function doorKindFor(reason: string): OwnerQuestionDoorKind {

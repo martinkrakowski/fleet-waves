@@ -117,3 +117,12 @@ export type {
 } from './codec.js';
 
 export { repositoryKey, sameRepository } from './repository-alias.js';
+
+export {
+  matchesWildcard,
+  wildcardMatcher,
+  foldWildcardCase,
+  wildcardWorkWithinLimit,
+  WILDCARD_WORK_LIMIT,
+} from './wildcard-match.js';
+export type { WildcardOptions } from './wildcard-match.js';

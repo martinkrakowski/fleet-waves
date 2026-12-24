@@ -16,7 +16,7 @@
 
 import * as path from 'node:path';
 
-import { isSafeSshHost } from '@fleet/shared';
+import { isSafeSshHost, matchesWildcard } from '@fleet/shared';
 
 import type {
   CommandExecutorPort,
@@ -308,12 +308,7 @@ interface PermissionRule {
 
 /** The server's own matcher: `*` is any run, `?` any one character, the whole string, slashes normalised. */
 function permissionMatch(value: string, pattern: string): boolean {
-  const escaped = pattern
-    .replaceAll('\\', '/')
-    .replaceAll(/[.+^${}()|[\]\\]/g, String.raw`\$&`)
-    .replaceAll('*', '.*')
-    .replaceAll('?', '.');
-  return new RegExp(`^(?:${escaped})$`, 's').test(value.replaceAll('\\', '/'));
+  return matchesWildcard(pattern.replaceAll('\\', '/'), value.replaceAll('\\', '/'), { matchLineEnds: true });
 }
 
 function permissionRuleOf(value: unknown): PermissionRule | null {

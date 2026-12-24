@@ -14,7 +14,12 @@ import { createHash } from 'node:crypto';
 // Proxy slot and runs no trap, no getter and no I/O.
 import { types } from 'node:util';
 
-import { containsSecretShape } from '@fleet/shared';
+import {
+  containsSecretShape,
+  foldWildcardCase,
+  wildcardMatcher,
+  wildcardWorkWithinLimit,
+} from '@fleet/shared';
 
 import type {
   AutoMergePolicy,
@@ -136,19 +141,33 @@ export function underlyingModelFamily(model: string): string {
   return letters === null ? '' : letters[0];
 }
 
-/** Compile a glob (`*`, `?`) on a model id into a case-insensitive RegExp. */
-function globToRegExp(pattern: string): RegExp {
-  let source = '';
-  for (const character of pattern) {
-    if (character === '*') {
-      source += '.*';
-    } else if (character === '?') {
-      source += '.';
-    } else {
-      source += character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/**
+ * Adds one error per seat a forbidden route matches, in any case. Past the work limit the file is refused with one
+ * fixed error and nothing is matched: a pair left unchecked could let a forbidden seat pass. The errors are
+ * added one by one, as there can be more of them than one call takes as arguments.
+ */
+function addForbiddenRouteErrors(
+  errors: string[],
+  policy: PolicySection | undefined,
+  seats: readonly SeatModel[],
+): void {
+  const routes = policy?.forbiddenRoutes ?? [];
+  const patterns = routes.map((route) => route.modelPattern);
+  if (!wildcardWorkWithinLimit(patterns, seats.map((seat) => seat.model))) {
+    errors.push('policy.forbiddenRoutes: too many or too long patterns to check');
+    return;
+  }
+  const models = seats.map((seat) => ({ seat, folded: foldWildcardCase(seat.model) }));
+  for (const [index, route] of routes.entries()) {
+    const matches = wildcardMatcher(foldWildcardCase(route.modelPattern));
+    for (const { seat, folded } of models) {
+      if (seat.tool === route.tool && matches(folded)) {
+        errors.push(
+          `policy.forbiddenRoutes[${index}]: seat "${seat.id}" matches the forbidden route (${seat.model})`,
+        );
+      }
     }
   }
-  return new RegExp(`^${source}$`, 'i');
 }
 
 function seatSteps(chains: ChainsSection | undefined, role: ChainRole): readonly ChainStep[] {
@@ -309,16 +328,7 @@ export function validateSeatPolicy(
   }
 
   // Forbidden routes refuse matching seats.
-  for (const [index, route] of (policy?.forbiddenRoutes ?? []).entries()) {
-    const matcher = globToRegExp(route.modelPattern);
-    for (const seat of seats) {
-      if (seat.tool === route.tool && matcher.test(seat.model)) {
-        errors.push(
-          `policy.forbiddenRoutes[${index}]: seat "${seat.id}" matches the forbidden route (${seat.model})`,
-        );
-      }
-    }
-  }
+  addForbiddenRouteErrors(errors, policy, seats);
 
   // The per-lane cost ceiling is a positive number when present.
   const ceiling = policy?.perLaneCostCeiling;
