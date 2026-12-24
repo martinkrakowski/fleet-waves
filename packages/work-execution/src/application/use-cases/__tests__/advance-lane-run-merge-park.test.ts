@@ -866,7 +866,7 @@ describe('AdvanceLaneRunUseCase merge act and merge facts (K6-7)', () => {
     expect(harness.askParkQuestionCalls).toHaveLength(1);
     const record = await harness.runRepo.get(RUN_ID);
     expect(record?.parked?.reason).toBe('one-way-door');
-    expect(record?.parked?.questionId).toBe(QUESTION_ID);
+    expect(record?.parked?.questionId).toBeNull();
     // Accepted at the head (the merging harness default): no one-way-door park — the
     // decider acts merge instead (covered by test 1).
   });

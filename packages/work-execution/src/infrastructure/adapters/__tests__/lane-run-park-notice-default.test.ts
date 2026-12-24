@@ -85,8 +85,8 @@ describe('the default a park question carries', () => {
     }
   });
 
-  it.each(['owner-merge', 'ambiguous', 'one-way-door'])(
-    'escalates a merge, an ambiguous outcome and a one-way door instead of applying a default',
+  it.each(['owner-merge', 'ambiguous'])(
+    'escalates a merge and an ambiguous outcome instead of applying a default',
     async (reason) => {
       const ask = await askedWith(reason);
       expect(ask.defaultAnswer).toEqual({ optionId: 'resume', atExpiry: 'escalate' });
@@ -94,12 +94,13 @@ describe('the default a park question carries', () => {
     },
   );
 
-  it.each(['fix-seats-exhausted', 'fix-no-progress', 'escalation-seat-unavailable'])(
+  it.each(['one-way-door', 'fix-seats-exhausted', 'fix-no-progress', 'escalation-seat-unavailable'])(
     'escalates a reason whose stop option releases the work order',
     async (reason) => {
       const ask = await askedWith(reason);
       expect(ask.defaultAnswer).toEqual({ optionId: 'stop', atExpiry: 'escalate' });
       expect(ask).not.toHaveProperty('expiresAt');
+      expect((ask.options as { id: string }[]).map((option) => option.id)).toEqual(['stop', 'leave']);
     },
   );
 

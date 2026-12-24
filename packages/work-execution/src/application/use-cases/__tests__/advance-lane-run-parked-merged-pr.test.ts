@@ -5,7 +5,18 @@
  * lookup. Every store is in-memory; no forge, no CI, no subprocess, no network.
  */
 
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
+
+import {
+  AskOwnerQuestionUseCase,
+  CoordinationRequestRepositoryAdapter,
+  OwnerQuestionRepositoryAdapter,
+} from '@fleet/operator-coordination';
+
 
 import type { AttemptRecord, CollectedAttemptArtifacts } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
@@ -17,6 +28,7 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import type { ReadPullRequestRequest, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
+import { LaneRunParkNoticeAdapter } from '../../../infrastructure/adapters/LaneRunParkNoticeAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
@@ -492,5 +504,57 @@ describe('CX2: a parked run whose PR merged with the lane head goes to merged, f
     harness.setForgeAnswer(mergedPullRequest());
     const result = await advance(harness);
     expect(result).toEqual({ outcome: 'waiting', reason: 'parked' });
+  });
+});
+
+describe('a run parked at a one-way door', () => {
+  it('asks one question, saves no question id, and still ends when its PR merges', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'one-way-park-'));
+    try {
+      const record = runRecord({
+        parked: { reason: 'one-way-door', qualifier: null, parkedFrom: 'fixing', questionId: null },
+        parkCount: 1,
+      });
+      const harness = await makeHarness(record, [collectedAttempt()]);
+      await conduct(harness, 'parked', NOW);
+      const questions = new OwnerQuestionRepositoryAdapter({ stateDir });
+      const ask = new AskOwnerQuestionUseCase({
+        ownerQuestionRepo: questions,
+        requestRepo: new CoordinationRequestRepositoryAdapter({ stateDir }),
+        clock: { nowIso: () => NOW },
+      });
+      const outcomes: string[] = [];
+      const parkNotice = new LaneRunParkNoticeAdapter({
+        recordAttentionItem: async () => ({ outcome: 'raised' }),
+        askOwnerQuestion: async (request) => {
+          const answer = await ask.execute(request);
+          outcomes.push(answer.outcome);
+          return answer;
+        },
+      });
+      const withNotice: Harness = {
+        ...harness,
+        deps: {
+          ...harness.deps,
+          parkNotice,
+          workOrderRepo: {
+            findWorkOrderById: async () => ({ projectId: 'proj-1' }),
+          } as unknown as NonNullable<AdvanceLaneRunDependencies['workOrderRepo']>,
+        },
+      };
+
+      expect(await advance(withNotice)).toEqual({ outcome: 'waiting', reason: 'parked' });
+      expect(await advance(withNotice)).toEqual({ outcome: 'waiting', reason: 'parked' });
+      expect(outcomes).toEqual(['asked', 'exists']);
+      expect(await questions.get(`park-question:${RUN_ID}/park@1`)).toMatchObject({ state: 'open', doorKind: 'two-way' });
+      expect((await harness.runRepo.get(RUN_ID))?.parked?.questionId).toBeNull();
+
+      harness.setForgeAnswer(mergedPullRequest());
+      const merged = await advance(withNotice);
+      expect(merged).toMatchObject({ outcome: 'entered', state: 'merged' });
+      expect(outcomes.filter((outcome) => outcome === 'asked')).toHaveLength(1);
+    } finally {
+      await rm(stateDir, { recursive: true, force: true });
+    }
   });
 });
