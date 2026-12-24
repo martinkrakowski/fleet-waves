@@ -5,6 +5,7 @@ import {
   createAttemptWriteStore,
   FINISHED_ATTEMPT_LIMIT,
   IDLE_ATTEMPT_WRITE,
+  spokenResult,
   attemptWrites,
   useAttemptWrite,
 } from "./attempt-write-state";
@@ -46,8 +47,8 @@ describe("attempt write store", () => {
     await first.answer();
     expect(store.get("a").banner?.title).toBe("a answered");
     expect(heard).toEqual([
-      "a:Stop sent for attempt a",
-      "__proto__:Stop sent for attempt __proto__",
+      "a:Stop started for attempt a",
+      "__proto__:Stop started for attempt __proto__",
       "__proto__:__proto__ announced",
       "a:a announced",
     ]);
@@ -66,7 +67,7 @@ describe("attempt write store", () => {
     const heard: string[] = [];
     store.onResult((_, text) => heard.push(text));
     void store.start("a", "collect", "Collect artifacts", async () => store.finish("a", "refused", false), 0);
-    expect(heard).toEqual(["Collect artifacts sent for attempt a", "refused"]);
+    expect(heard).toEqual(["Collect artifacts started for attempt a", "refused"]);
   });
 
   it("starts one write for two confirms in the same tick, of either kind", async () => {
@@ -75,7 +76,7 @@ describe("attempt write store", () => {
     store.onResult((_, text) => heard.push(text));
     const write = held(store, "a");
     expect(store.start("a", "acceptance", "Request acceptance", write.perform, 2_000)).toBeNull();
-    expect(heard).toEqual(["Stop sent for attempt a"]);
+    expect(heard).toEqual(["Stop started for attempt a"]);
     expect(store.get("a").startedAtMs).toBe(1_000);
     await write.answer();
     expect(write.perform).toHaveBeenCalledTimes(1);
@@ -94,7 +95,31 @@ describe("attempt write store", () => {
     const store = createAttemptWriteStore();
     await store.start("a", "stop", "Stop", () => Promise.reject(new Error("boom")), 0);
     expect(store.get("a")).toMatchObject({ running: null, reload: true });
-    expect(store.get("a").banner?.title).toBe("Stop outcome unknown");
+    expect(store.get("a").banner?.title).toBe("Stop: no answer");
+  });
+
+  it("says once that a write with a long limit has no answer after 10 s", async () => {
+    const store = createAttemptWriteStore();
+    const heard: string[] = [];
+    store.onResult((_, text) => heard.push(text));
+    store.noteSlow("a", "Stop", 150_000, 60_000);
+    const write = held(store, "a");
+    for (const nowMs of [10_999, 11_000, 12_000]) store.noteSlow("a", "Stop", 150_000, nowMs);
+    expect(heard.slice(1)).toEqual(["Stop: no answer after 10 seconds, still waiting"]);
+    await write.answer();
+    void held(store, "a");
+    store.noteSlow("a", "Stop", 10_000, 60_000);
+    expect(heard).toHaveLength(4);
+    store.noteSlow("a", "Stop", 150_000, 60_000);
+    expect(heard).toHaveLength(5);
+  });
+
+  it("stops telling a result listener that unsubscribed", async () => {
+    const store = createAttemptWriteStore();
+    const heard = vi.fn();
+    store.onResult(heard)();
+    await held(store, "a").answer();
+    expect(heard).not.toHaveBeenCalled();
   });
 
   it("drops the oldest finished result over the limit, never a running one", async () => {
@@ -108,6 +133,19 @@ describe("attempt write store", () => {
     expect(store.get("done-0")).toBe(IDLE_ATTEMPT_WRITE);
     expect(store.get("late").banner).not.toBeNull();
     expect(store.get("stuck").running).toBe("stop");
+  });
+
+  it("says title and detail, keeping a server's lower-case detail as it is", () => {
+    const said = [
+      { title: "Stop failed", detail: "no web session is stored in this tab" },
+      { title: "Stop refused", detail: "run-owned" },
+      { title: "Acceptance rejected.", detail: "head moved." },
+    ].map((banner) => spokenResult({ tone: "warn", ...banner }));
+    expect(said).toEqual([
+      "Stop failed: no web session is stored in this tab",
+      "Stop refused: run-owned",
+      "Acceptance rejected: head moved.",
+    ]);
   });
 
   it("names the written attempt only when another one is shown", () => {

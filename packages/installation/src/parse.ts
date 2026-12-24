@@ -2389,7 +2389,8 @@ function parseV2Tools(
     errors.push('tools: must be an array');
     return undefined;
   }
-  const tools: string[] = [];
+  // A set keeps the file's order and finds a repeat at once, however long the list is.
+  const tools = new Set<string>();
   let repeated = false;
   for (let index = 0; index < section.length; index += 1) {
     const entry = section[index];
@@ -2398,16 +2399,13 @@ function parseV2Tools(
       continue;
     }
     const tool = entry.trim();
-    if (tools.includes(tool)) {
-      repeated = true;
-      continue;
-    }
-    tools.push(tool);
+    repeated ||= tools.has(tool);
+    tools.add(tool);
   }
   if (repeated) {
     errors.push('tools: entries must be unique');
   }
-  return tools;
+  return [...tools];
 }
 
 function parseV2Seats(
