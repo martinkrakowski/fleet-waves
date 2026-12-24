@@ -25,8 +25,9 @@
 #                           check, default 20.
 #
 # Exit codes: 0 ok, 1 failure, 2 usage, 75 refused (also a clone whose local git settings name a
-# program or a redirection, or cannot be read).
+# setting outside the allowed names, or cannot be read; or a clone whose layout is not the expected one).
 # Every git command run in the clone carries fixed settings, so it does not take them from the clone.
+# commit records the git identity of the machine that runs this script.
 # The orchestrator runs the project's gate on the fetched branch before pushing it anywhere. This
 # script pushes only to the operator-configured AGY_ROUND_SSH/AGY_ROUND_ROOT clone; it has no forge
 # step of its own, and pointing those variables at a forge is an operator error it cannot detect.
@@ -53,7 +54,7 @@ Environment (no defaults; a missing one is a usage error, exit 2):
   AGY_ROUND_GUARD_CMD=<command>    guard command run on <guard-host>
   AGY_ROUND_SETTLE=<seconds>       optional settle delay before post-run guard (default 20)
 Exit codes: 0 ok, 1 failure, 2 usage, 75 refused (the clone already exists, or its local git
-settings are not allowed or cannot be read)
+layout or local settings are not allowed or cannot be read)
 USAGE
 }
 
@@ -176,10 +177,8 @@ rgit() { # $1: dir, $2: optional option that goes before -C
     core.attributesFile=/dev/null commit.gpgSign=false gc.auto=0 maintenance.auto=false
 }
 
-# Setting names a -c cannot switch off: a clone that carries one is refused. The first set is
-# HELPER_KEYS of scripts/lane-diff-check.sh.
-helper_keys='^core\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)$|^diff\.external$|^diff\..+\.(command|textconv)$|^merge\..+\.driver$|^credential\.helper$|^credential\..+\.helper$|^gpg\.program$|^gpg\..+\.program$|^sequence\.editor$|^uploadpack\.packobjectshook$|^remote\..+\.(uploadpack|receivepack)$|^pager\..+$|^url\..+\.(insteadof|pushinsteadof)$|^include\.path$|^includeif\..+\.path$'
-more_keys='^filter\..*\.(clean|smudge|process)$|^includeif\..*$|^extensions\.(worktreeconfig|partialclone)$|^gc\.recentobjectshook$|^remote\..+\.(promisor|vcs)$|^protocol\.(.*\.)?allow$|^core\.worktree$'
+# The only local setting names a clone may carry. Anything else is refused.
+allowed_keys='^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)$|^user\.(name|email)$'
 max_listing=1048576
 
 # setting_kind: the name without its free-text middle part.
@@ -198,7 +197,7 @@ judge_listing() { # $1: work dir holding rc and names
   size=$(wc -c < "$1/names") || return 2
   [ "$size" -gt 0 ] && [ "$size" -le "$max_listing" ] || return 2
   tr '\0' '\n' < "$1/names" > "$1/lines" || return 2
-  grep -aEi -e "$helper_keys" -e "$more_keys" "$1/lines" > "$1/found"
+  grep -aEiv -e "$allowed_keys" "$1/lines" > "$1/found"
   case $? in
     0) ;;
     1) return 0 ;;
@@ -224,6 +223,65 @@ check_settings() { # $1: dir
   rm -rf -- "$work"
   [ "$verdict" -ne 2 ] || echo "agy-round: could not read the clone's settings" >&2
   [ "$verdict" -eq 0 ] || exit 75
+}
+
+# The layout a clone may have, checked on the lane host by reading the file system only, before any
+# git command reads the clone. It prints one fixed word: ok, or what is not as expected.
+layout_script() {
+  cat <<'LAYOUT'
+no() { echo "$1"; exit 0; }
+d=$1
+[ -d "$d" ] && [ ! -L "$d" ] || no clone-folder
+g=$d/.git
+[ -d "$g" ] && [ ! -L "$g" ] || no git-folder
+# Only plain folders and files with one name each.
+found=$(find "$g" \( ! -type f ! -type d \) -o \( -type f ! -links 1 \)) || exit 1
+[ -z "$found" ] || no linked-entry
+for e in "$g"/* "$g"/.*; do
+  case "${e##*/}" in
+    . | .. | '*' | '.*') ;;
+    HEAD | config | description | hooks | info | objects | refs | logs | index | packed-refs) ;;
+    COMMIT_EDITMSG | ORIG_HEAD | FETCH_HEAD | branches) ;;
+    *) no unknown-entry ;;
+  esac
+done
+[ ! -e "$g/objects/info/alternates" ] && [ ! -e "$g/objects/info/http-alternates" ] || no borrowed-objects
+found=$(find "$d" -name .git ! -path "$g") || exit 1
+[ -z "$found" ] || no nested-repository
+echo ok
+LAYOUT
+}
+
+refuse_layout() { # $1: what is not as expected
+  echo "agy-round: the clone's git folder is not in the expected shape: $1" >&2
+  exit 75
+}
+
+# check_clone: exit 75 unless the clone has the expected layout, only allowed setting names, and no
+# gitlink in its index. Run before the first git command that works on the clone's content.
+check_clone() { # $1: dir
+  shape=$(layout_script | ssh -o BatchMode=yes "$AGY_ROUND_SSH" "sh -s -- $(shq "$1")") \
+    || { echo "agy-round: could not read the clone's settings" >&2; exit 75; }
+  case "$shape" in
+    ok) ;;
+    clone-folder | git-folder | linked-entry | unknown-entry | borrowed-objects | nested-repository)
+      refuse_layout "$shape"
+      ;;
+    *) refuse_layout unreadable ;;
+  esac
+  check_settings "$1"
+  staged=$(ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$1") ls-files --stage") \
+    || { echo "agy-round: could not read the clone's index" >&2; exit 75; }
+  case "$nl$staged" in
+    *"${nl}160000 "*) refuse_layout gitlink ;;
+  esac
+}
+
+# The identity of this machine: the clone's own is never used.
+set_identity() {
+  who=$(git config --get user.name) || who=agy-round
+  mail=$(git config --get user.email) || mail="agy-round${at}localhost.invalid"
+  identity="-c $(shq "user.name=$who") -c $(shq "user.email=$mail")"
 }
 
 fail_prepare() { # $1: dir, $2: message
@@ -356,7 +414,7 @@ case "$cmd" in
       echo "agy-round: hash check failed after the run" >&2
       exit 1
     fi
-    check_settings "$dir"
+    check_clone "$dir"
     changes=$(ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") status --porcelain --ignore-submodules=all")
     status_rc=$?
     if [ "$status_rc" -ne 0 ]; then
@@ -426,7 +484,8 @@ case "$cmd" in
     require_env AGY_ROUND_SSH AGY_ROUND_ROOT
     validate_root
     dir="$AGY_ROUND_ROOT/$name"
-    check_settings "$dir"
+    set_identity
+    check_clone "$dir"
     add_cmd="$(rgit "$dir" --literal-pathspecs) add --$quoted_paths"
     if ! ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$add_cmd"; then
       echo "agy-round: git add in the container failed" >&2
@@ -437,7 +496,7 @@ case "$cmd" in
       exit 1
     fi
     # The message travels on stdin, so no file is written into the clone.
-    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") commit --no-verify --cleanup=verbatim -q -F -" < "$msg" \
+    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") $identity commit --no-verify --cleanup=verbatim -q -F -" < "$msg" \
       || { echo "agy-round: commit in the container failed" >&2; exit 1; }
     ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") log --oneline -1" \
       || { echo "agy-round: git log in the container failed" >&2; exit 1; }

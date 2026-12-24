@@ -110,6 +110,10 @@ run_one() {
       rc=$(cat "__T__/agyrc" 2>/dev/null)
       exit "${rc:-0}"
       ;;
+    sh)
+      [ -f "__T__/shape-fail" ] && exit 255
+      shift; sh "$@"
+      ;;
     mkdir) shift; mkdir -p "$@" ;;
     rm) shift; rm -f "$@" ;;
     git-receive-pack)
@@ -418,10 +422,12 @@ check 'commit really commits the change with the message subject' '[ -z "$(git -
 
 mkcontainer cm2
 echo 'edited' >> "$T/container/cm2/a.ts"
-git -C "$T/container/cm2" config commit.cleanup strip
 printf 'subject  \n\n\n# kept line\n\tbody \047 $x `y`\n' > "$T/msg-bytes"
 : > "$T/scp.log"
-run commit --name cm2 --message-file "$T/msg-bytes" -- a.ts
+# A cleanup mode set outside the clone must not change the message either.
+GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_1=commit.cleanup GIT_CONFIG_VALUE_1=strip \
+  "$RUNSH" "$SCRIPT" commit --name cm2 --message-file "$T/msg-bytes" -- a.ts > "$T/o" 2> "$T/e"
+echo $? > "$T/rc"
 git -C "$T/container/cm2" cat-file commit HEAD | sed '1,/^$/d' > "$T/msg-got"
 check 'commit writes no file into the clone and keeps the message byte for byte' '[ "$(rc)" = 0 ] && cmp -s "$T/msg-bytes" "$T/msg-got" && [ ! -s "$T/scp.log" ] && [ ! -e "$T/container/cm2/.lane" ] && [ -z "$(git -C "$T/container/cm2" status --porcelain --ignored)" ]'
 
@@ -467,19 +473,6 @@ marker="$T/marker"
 printf '#!/bin/sh\necho ran >> "%s"\nexit 1\n' "$marker" > "$T/mark"
 chmod +x "$T/mark"
 mkcontainer mk
-# A nested repository, recorded as a submodule link, with a program of its own.
-(
-  cd "$T/container/mk" || exit 1
-  git init -q sub
-  cd sub || exit 1
-  echo 'inner' > f
-  git add f
-  git commit -q -m inner
-) && git -C "$T/container/mk" add sub 2>/dev/null && git -C "$T/container/mk" commit -q -m link
-git -C "$T/container/mk/sub" config filter.mark.clean "$T/mark"
-mkdir -p "$T/container/mk/sub/.git/info"
-echo 'f filter=mark' > "$T/container/mk/sub/.git/info/attributes"
-touch -t 200001010000 "$T/container/mk/sub/f"
 git -C "$T/container/mk" config core.fsmonitor "$T/mark"
 git -C "$T/container/mk" config diff.external "$T/mark"
 for h in post-index-change pre-commit; do cp "$T/mark" "$T/container/mk/.git/hooks/$h"; done
@@ -490,7 +483,7 @@ touch "$T/agy-make-changes"; : > "$T/guard-count"
 run run --name mk --model m --brief .lane/x.md
 run_rc=$(rc)
 run commit --name mk --message-file "$T/msg" -- a.ts
-check 'no git command of a round starts a program named in the clone' '[ "$run_rc" = 0 ] && [ "$(rc)" = 0 ] && [ ! -e "$marker" ] && [ "$(grep -cx -- "--no-ext-diff" "$T/ssh-decoded.log")" = 2 ] && [ "$(grep -cx -- "--no-textconv" "$T/ssh-decoded.log")" = 2 ]'
+check 'no git command of a round starts a program named in the clone' '[ "$run_rc" = 0 ] && [ "$(rc)" = 0 ] && [ ! -e "$marker" ] && [ "$(grep -cx -- "--no-ext-diff" "$T/ssh-decoded.log")" = 2 ] && [ "$(grep -cx -- "--no-textconv" "$T/ssh-decoded.log")" = 2 ] && [ "$(grep -cx -- "--ignore-submodules=all" "$T/ssh-decoded.log")" = 3 ]'
 rm -f "$T/config-listing" "$T/agy-make-changes"
 
 echo '# refused settings'
@@ -512,7 +505,8 @@ for key in core.fsmonitor core.hooksPath core.sshCommand core.worktree diff.exte
   diff.x.textconv merge.x.driver filter.x.clean filter.x.smudge filter.a.b.process \
   include.path includeIf.gitdir:x.path includeIf.x.other extensions.worktreeConfig \
   extensions.partialClone gc.recentObjectsHook remote.o.promisor remote.o.vcs \
-  remote.o.uploadpack protocol.allow protocol.ext.allow url.x.insteadOf pager.log; do
+  remote.o.uploadpack protocol.allow protocol.ext.allow url.x.insteadOf pager.log \
+  remote.o.partialCloneFilter remote.o.url hook.x.command hook.x.event commit.cleanup other.name; do
   printf 'core.bare\0%s\0' "$key" > "$T/config-listing"
   both_refused rf || why="$why $key"
 done
@@ -524,8 +518,8 @@ both_refused rf || why="$why real-clone"
 grep -q 'filter.<sub>.clean' "$T/e" || why="$why kind"
 grep -Eq 'lanetext|valuetext' "$T/e" "$T/o" && why="$why value"
 git -C "$T/container/rf" config --unset filter.lanetext.clean
-printf '[core]\n\tfsmonitor = x\n' > "$T/container/rf/.git/extra"
-git -C "$T/container/rf" config include.path extra
+printf '[core]\n\tfsmonitor = x\n' > "$T/extra-config"
+git -C "$T/container/rf" config include.path "$T/extra-config"
 both_refused rf || why="$why included"
 grep -q 'core.fsmonitor' "$T/e" || why="$why included-kind"
 git -C "$T/container/rf" config --unset include.path
@@ -537,6 +531,9 @@ touch "$T/config-fail"
 both_refused rf || why="$why failed"
 grep -q "could not read the clone's settings" "$T/e" || why="$why message"
 rm -f "$T/config-fail"
+touch "$T/shape-fail"
+both_refused rf || why="$why shape"
+rm -f "$T/shape-fail"
 : > "$T/config-listing"
 both_refused rf || why="$why empty"
 awk 'BEGIN { for (i = 0; i < 70000; i++) printf "user.aaaaaaaaaa\n" }' | tr '\n' '\0' > "$T/config-listing"
@@ -544,6 +541,62 @@ both_refused rf || why="$why oversize"
 rm -f "$T/config-listing"
 [ -z "$why" ] || echo "not as expected:$why"
 check 'run and commit refuse a clone whose settings cannot be read' '[ -z "$why" ]'
+
+echo '# the git folder of a clone'
+shape() { # $1: clone name, $2: expected reason; the clone is already arranged
+  both_refused "$1" && grep -q "expected shape: $2\$" "$T/e" || why="$why $1"
+}
+fresh() { mkcontainer "$1"; echo 'edited' >> "$T/container/$1/a.ts"; }
+outside="$T/outside"
+echo ORIGINAL > "$outside"
+why=''
+fresh s1; ln -sf "$outside" "$T/container/s1/.git/COMMIT_EDITMSG"; shape s1 linked-entry
+fresh s2; ln -sf "$outside" "$T/container/s2/.git/logs/HEAD"; shape s2 linked-entry
+fresh s3; ln -f "$outside" "$T/container/s3/.git/logs/HEAD"; shape s3 linked-entry
+fresh s4; mv "$T/container/s4/.git/refs" "$T/s4-refs"; ln -s "$T/s4-refs" "$T/container/s4/.git/refs"; shape s4 linked-entry
+fresh s5; mkfifo "$T/container/s5/.git/ORIG_HEAD"; shape s5 linked-entry
+[ "$(cat "$outside")" = ORIGINAL ] || why="$why outside-written"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit refuse a git folder with linked or special entries' '[ -z "$why" ]'
+
+why=''
+fresh other
+before=$(git -C "$T/container/other" rev-parse HEAD)
+fresh r1; rm -rf "$T/container/r1/.git"; echo 'gitdir: ../other/.git' > "$T/container/r1/.git"; shape r1 git-folder
+fresh r2; mv "$T/container/r2/.git" "$T/r2-git"; ln -s "$T/r2-git" "$T/container/r2/.git"; shape r2 git-folder
+fresh r3; echo '../../other/.git' > "$T/container/r3/.git/commondir"; shape r3 unknown-entry
+fresh r4; echo "$T/container/other/.git/objects" > "$T/container/r4/.git/objects/info/alternates"; shape r4 borrowed-objects
+[ "$(git -C "$T/container/other" rev-parse HEAD)" = "$before" ] || why="$why other-moved"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit use only the git folder of the named clone' '[ -z "$why" ]'
+
+why=''
+fresh g1; mkdir "$T/container/g1/src"; git init -q "$T/container/g1/src/n"; shape g1 nested-repository
+fresh g2; git -C "$T/container/g2" update-index --add --cacheinfo "160000,$before,src/n"; shape g2 gitlink
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit refuse a nested repository or a gitlink' '[ -z "$why" ]'
+
+fresh id1
+git -C "$T/container/id1" config user.name 'name from the clone'
+git -C "$T/container/id1" config user.email clone@example.invalid
+(
+  cd "$T/from" || exit 1
+  env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL \
+    "$RUNSH" "$SCRIPT" commit --name id1 --message-file "$T/msg" -- a.ts > "$T/o" 2> "$T/e"
+  echo $? > "$T/rc"
+)
+who=$(git -C "$T/container/id1" log -1 --format='%an,%ae,%cn,%ce')
+check 'commit takes the identity from this machine, not from the clone' '[ "$(rc)" = 0 ] && [ "$who" = "t,t@example.invalid,t,t@example.invalid" ]'
+
+# The clone that prepare itself makes must pass the checks.
+run prepare --name fresh-round --branch feat/x --brief "$T/brief.md" --from "$T/from"
+prep_rc=$(rc)
+touch "$T/agy-make-changes"; : > "$T/guard-count"
+run run --name fresh-round --model m --brief .lane/brief.md
+run_rc=$(rc)
+rm -f "$T/agy-make-changes"
+run commit --name fresh-round --message-file "$T/msg" -- a.ts
+check 'a prepared clone goes through run and commit' '[ "$prep_rc" = 0 ] && [ "$run_rc" = 0 ] && [ "$(rc)" = 0 ]'
 
 echo '# fetch'
 mkcontainer f2
