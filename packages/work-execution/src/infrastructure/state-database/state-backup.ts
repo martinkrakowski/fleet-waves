@@ -290,8 +290,7 @@ function removeOldCopies(folder: string, made: string, remove: (filePath: string
   if (listing === null) return SKIPPED;
   const old = listing.copies
     .filter((name) => name !== made)
-    .sort()
-    .reverse()
+    .sort((left, right) => right.localeCompare(left))
     .slice(KEPT_COPIES - 1);
   let removed = 0;
   for (const name of old) {
