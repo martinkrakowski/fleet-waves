@@ -1727,6 +1727,17 @@ describe("INV15 premerge-pending stall and INV16 parked-runs threshold", () => {
     }
   });
 
+  it("evaluates a snapshot with 256 gate failure rows beside full pending and parked lists", () => {
+    const rows = Array.from({ length: 256 }, (_, i) => ({ signature: `command-1:0123abcd:f${i}`, runId: `run-${i}`, failedAtIso: NOW }));
+    const results = run({
+      gateRepeatFailures: rows,
+      premergePendingRuns: Array.from({ length: 256 }, () => pending(1)),
+      parkedRuns: Array.from({ length: 256 }, () => parked(1)),
+    });
+    expect(results.find((r) => r.id === "INV8")!.verdict).toBe("ok");
+    expect(results.flatMap((r) => r.evidence)).not.toContain("refusal:hostile-input");
+  });
+
   it("refuses hostile inputs on INV15 and INV16 without invoking getters or Proxy traps", () => {
     let getterRuns = 0;
     let trapRuns = 0;
