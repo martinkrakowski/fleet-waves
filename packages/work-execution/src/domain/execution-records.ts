@@ -9,7 +9,7 @@ import type { AttemptStateValue } from './value-objects/AttemptState.vo.js';
 import type { AttemptOutcomeValue } from './value-objects/AttemptOutcome.vo.js';
 import type { StopReasonValue } from './value-objects/StopReason.vo.js';
 import type { SeatPlanProps, SeatPlanRole } from './value-objects/SeatPlan.vo.js';
-import { INITIAL_RECORD_SCHEMA_VERSION, isPlainRecordObject } from './record-schema-version.js';
+import { INITIAL_RECORD_SCHEMA_VERSION } from './record-schema-version.js';
 import { pullRequestRefError } from './lane-plan-sidecar.js';
 import { readExactPlainRecord, readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
 import { isSafeSshHost, isValidHostName } from '@fleet/shared';
@@ -102,27 +102,6 @@ export type AttemptFanOutRole = (typeof ATTEMPT_FAN_OUT_ROLES)[number];
 /** Classify a value as a declared fan-out role; anything else is `undefined`. */
 export function parseAttemptFanOutRole(value: unknown): AttemptFanOutRole | undefined {
   return value === 'candidate' || value === 'winner' || value === 'loser' ? value : undefined;
-}
-
-/**
- * The effective fan-out role of an attempt. A plain record without the own
- * `fanOutRole` key (or with an explicit `undefined`) reads as `off`; a declared
- * role reads as itself; every other value or hostile shape reads as `unknown`.
- * Total: never throws and never reads an inherited role.
- */
-export function resolveAttemptFanOutRole(record: unknown): AttemptFanOutRole | 'off' | 'unknown' {
-  try {
-    if (!isPlainRecordObject(record)) {
-      return 'unknown';
-    }
-    if (!Object.hasOwn(record, 'fanOutRole')) {
-      return 'off';
-    }
-    const value = record.fanOutRole;
-    return value === undefined ? 'off' : (parseAttemptFanOutRole(value) ?? 'unknown');
-  } catch {
-    return 'unknown';
-  }
 }
 
 /** Serializable record of one registered, approved bounded work unit. */
