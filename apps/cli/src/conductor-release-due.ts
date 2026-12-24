@@ -28,7 +28,7 @@ import {
   type ReleaseStorePort,
 } from '@fleet/work-execution';
 
-import { runGhSubprocess } from './composition.js';
+import { runGhSubprocess } from './composition/subprocess.js';
 import type { FleetCliRuntime } from './composition.js';
 import { CONDUCTOR_HELP } from './conductor.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';

@@ -31,7 +31,7 @@ import {
 
 import type { FleetCliRuntime } from './composition.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
-import { runGhSubprocess } from './composition.js';
+import { runGhSubprocess } from './composition/subprocess.js';
 import { forgeRepositoryOf } from './conductor-premerge-carry.js';
 import { createLandCarryVerdictPort } from './conductor-land-carry.js';
 import { landCompareCommand, type LandCompareDeps } from './conductor-land-compare.js';
