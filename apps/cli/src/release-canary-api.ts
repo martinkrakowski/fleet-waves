@@ -1,0 +1,338 @@
+/**
+ * Starts the API of one build as a child process for one test and ends it again, and leaves no credential behind.
+ * The child and `fetch` are injected. Every refusal is a typed result; nothing here throws a named error.
+ * A reason names a fixed code, never the token or the text of an answer.
+ */
+
+import { randomBytes } from 'node:crypto';
+import { closeSync, lstatSync, mkdirSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+
+import { call, discard, type CallContext, type CallSpec, type CanaryFetch } from './release-canary-answer.js';
+
+const API_ENTRY = join('apps', 'api', '.output', 'server', 'index.mjs');
+const LOGIN_CODE_FILE = 'web-login-code.json';
+const TOKEN_FILE = 'api-token';
+
+export interface CanaryTiming {
+  readonly readyMs: number;
+  readonly pollMs: number;
+  readonly callMs: number;
+  readonly stopGraceMs: number;
+}
+
+const DEFAULT_TIMING: CanaryTiming = {
+  readyMs: 60_000,
+  pollMs: 250,
+  callMs: 10_000,
+  stopGraceMs: 10_000,
+};
+
+export interface CanaryChildSpec {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+  readonly cwd: string;
+}
+
+/** The started child: its process id and a promise that resolves, never rejects, when it has ended. */
+export interface CanaryChild {
+  readonly pid: number | undefined;
+  readonly exited: Promise<void>;
+}
+
+export interface CanaryApiDeps {
+  /**
+   * The caller must supply this: the helper has no default. The function also decides what happens to the output of
+   * the child, which must be read or discarded; a pipe that nothing reads fills up and stops the child.
+   */
+  readonly start: (spec: CanaryChildSpec) => CanaryChild;
+  readonly fetch: CanaryFetch;
+  /** Sends a signal to one process id. Default: `process.kill`. */
+  readonly signal?: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void;
+  /** A free loopback port. Default: ask the system for one. */
+  readonly freePort?: () => Promise<number>;
+  readonly timing?: Partial<CanaryTiming>;
+}
+
+export type CanaryCleanup = 'done' | 'incomplete';
+
+export interface CanaryApi {
+  /** Ends the child by its process id and removes the two files. A second call returns the first answer. */
+  close(): Promise<CanaryCleanup>;
+}
+
+export type OpenCanaryApiResult =
+  | { readonly ok: true; readonly api: CanaryApi }
+  | {
+      readonly ok: false;
+      readonly reason: 'build-incomplete' | 'not-ready';
+      readonly cleanup: CanaryCleanup;
+      /** The step that could not be finished when `cleanup` is `incomplete`. */
+      readonly step: string | null;
+    };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Start, ready check and removal
+
+function defaultSignal(pid: number, signal: 'SIGTERM' | 'SIGKILL'): void {
+  process.kill(pid, signal);
+}
+
+function defaultFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      server.close(() => (port > 0 ? resolve(port) : reject(new Error('no port'))));
+    });
+  });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Removes one file; the name of the step unless it is shown to be gone. */
+function removeFile(path: string, step: string): string | null {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // The check below decides.
+  }
+  try {
+    lstatSync(path);
+    return step;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : step;
+  }
+}
+
+interface Session {
+  readonly deps: CanaryApiDeps;
+  readonly timing: CanaryTiming;
+  readonly tokenPath: string;
+  readonly loginCodePath: string;
+  /** True while a token file that this run made is still to be removed. */
+  ownsToken: boolean;
+  /** True when this run made the state folder, so that the login code file in it is this run's. */
+  ownsState: boolean;
+  child: CanaryChild | null;
+  ended: boolean;
+}
+
+/** Tries both files, whatever the first one does; names the first step that failed. A file of others stays. */
+function removeSecrets(session: Session): string | null {
+  const token = session.ownsToken ? removeFile(session.tokenPath, 'token-file') : null;
+  const loginCode = session.ownsState ? removeFile(session.loginCodePath, 'login-code-file') : null;
+  if (token === null) session.ownsToken = false;
+  return token ?? loginCode;
+}
+
+/** Waits for the promise, `ms` at most, and leaves no timer behind. */
+async function waitAtMost(promise: Promise<void>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  await Promise.race([promise, limit]);
+  clearTimeout(timer);
+}
+
+/** SIGTERM, a grace period, SIGKILL. True when the child has ended. */
+async function endChild(session: Session): Promise<boolean> {
+  const { child } = session;
+  if (child === null || session.ended) return true;
+  const { pid } = child;
+  if (pid === undefined) return false;
+  const send = session.deps.signal ?? defaultSignal;
+  const waitEnd = async (): Promise<boolean> => {
+    await waitAtMost(child.exited, session.timing.stopGraceMs);
+    return session.ended;
+  };
+  for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+    try {
+      send(pid, signal);
+    } catch {
+      // The process may be gone already; the wait below shows it.
+    }
+    if (await waitEnd()) return true;
+  }
+  return false;
+}
+
+async function finish(session: Session): Promise<{ readonly cleanup: CanaryCleanup; readonly step: string | null }> {
+  const stopped = await endChild(session);
+  const removed = removeSecrets(session);
+  const step = removed ?? (stopped ? null : 'child');
+  return { cleanup: step === null ? 'done' : 'incomplete', step };
+}
+
+async function isHealthy(ctx: CallContext, timeoutMs: number): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const health = await ctx.fetch(`${ctx.baseUrl}/health`, {
+      method: 'GET',
+      headers: {},
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    await discard(health);
+    return health.status === 200;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * `/health`, then the project list with the token, read like any other answer, so that a server that merely answers
+ * 200 on the chosen port is not taken for the API. This checks the shape of the answer, not who gives it: another
+ * server on that port that answers in the same shape passes.
+ */
+async function probeOnce(session: Session, ctx: CallContext, timeLeft: () => number): Promise<boolean> {
+  if (!(await isHealthy(ctx, timeLeft())) || session.ended) return false;
+  const spec: CallSpec<true> = {
+    method: 'GET',
+    path: '/v1/projects',
+    timeoutMs: timeLeft(),
+    outcome: 'listed',
+    allowNotFound: false,
+    pick: () => true,
+  };
+  return (await call(ctx, spec)).ok;
+}
+
+async function waitReady(session: Session, ctx: CallContext): Promise<boolean> {
+  const deadline = Date.now() + session.timing.readyMs;
+  const timeLeft = (): number => Math.min(session.timing.callMs, Math.max(1, deadline - Date.now()));
+  while (!session.ended && Date.now() < deadline) {
+    try {
+      if (await probeOnce(session, ctx, timeLeft)) return !session.ended;
+    } catch {
+      // Not up yet.
+    }
+    await sleep(session.timing.pollMs);
+  }
+  return false;
+}
+
+export interface OpenCanaryApiInput {
+  readonly build: string;
+  readonly runDir: string;
+  readonly installationFile: string;
+  readonly baseEnv: Readonly<Record<string, string | undefined>>;
+  readonly deps: CanaryApiDeps;
+}
+
+function isPrivateDir(path: string): boolean {
+  try {
+    const stats = lstatSync(path);
+    return stats.isDirectory() && (stats.mode & 0o777) === 0o700;
+  } catch {
+    return false;
+  }
+}
+
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function childEnv(input: OpenCanaryApiInput, paths: { state: string; token: string; gh: string }, port: number) {
+  const pick = (name: string): Record<string, string> => {
+    const value = input.baseEnv[name];
+    return typeof value === 'string' ? { [name]: value } : {};
+  };
+  return {
+    ...pick('PATH'),
+    ...pick('HOME'),
+    ...pick('TMPDIR'),
+    HOST: '127.0.0.1',
+    NITRO_HOST: '127.0.0.1',
+    PORT: String(port),
+    FLEET_STATE_DIR: paths.state,
+    FLEET_INSTALLATION_FILE: input.installationFile,
+    FLEET_API_TOKEN_FILE: paths.token,
+    GH_CONFIG_DIR: paths.gh,
+  };
+}
+
+function failed(
+  reason: 'build-incomplete' | 'not-ready',
+  outcome: { readonly cleanup: CanaryCleanup; readonly step: string | null },
+): OpenCanaryApiResult {
+  return { ok: false, reason, ...outcome };
+}
+
+/** Creates the token file, which must not exist, and only then counts it as this run's. */
+function writeToken(session: Session, token: string): void {
+  const fd = openSync(session.tokenPath, 'wx', 0o600);
+  session.ownsToken = true;
+  try {
+    writeFileSync(fd, token);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Starts the API of `build` for one test. The token and the login code are on disk only until the API is ready. */
+export async function openCanaryApi(input: OpenCanaryApiInput): Promise<OpenCanaryApiResult> {
+  const { deps, runDir } = input;
+  const timing: CanaryTiming = { ...DEFAULT_TIMING, ...deps.timing };
+  const entry = join(input.build, API_ENTRY);
+  const none = { cleanup: 'done', step: null } as const;
+  if (!isFile(entry)) return failed('build-incomplete', none);
+  if (!isPrivateDir(runDir)) return failed('not-ready', none);
+  const paths = { state: join(runDir, 'state'), token: join(runDir, TOKEN_FILE), gh: join(runDir, 'gh-config') };
+  const session: Session = {
+    deps,
+    timing,
+    tokenPath: paths.token,
+    loginCodePath: join(paths.state, LOGIN_CODE_FILE),
+    ownsToken: false,
+    ownsState: false,
+    child: null,
+    ended: false,
+  };
+  const token = randomBytes(32).toString('base64url');
+  try {
+    mkdirSync(paths.state, { mode: 0o700 });
+    session.ownsState = true;
+    mkdirSync(paths.gh, { mode: 0o700 });
+    writeToken(session, token);
+    const port = await (deps.freePort ?? defaultFreePort)();
+    const child = deps.start({
+      command: process.execPath,
+      args: [entry],
+      env: childEnv(input, paths, port),
+      cwd: input.build,
+    });
+    session.child = child;
+    void child.exited.then(() => {
+      session.ended = true;
+    });
+    const ctx: CallContext = { baseUrl: `http://127.0.0.1:${String(port)}`, token, fetch: deps.fetch };
+    const ready = await waitReady(session, ctx);
+    if (!ready) return failed('not-ready', await finish(session));
+    const left = removeSecrets(session);
+    if (left !== null) return failed('not-ready', await finish(session));
+    return { ok: true, api: { close: closeOnce(session) } };
+  } catch {
+    return failed('not-ready', await finish(session));
+  }
+}
+
+function closeOnce(session: Session): () => Promise<CanaryCleanup> {
+  let first: Promise<CanaryCleanup> | null = null;
+  return () => {
+    first ??= finish(session).then((outcome) => outcome.cleanup);
+    return first;
+  };
+}
