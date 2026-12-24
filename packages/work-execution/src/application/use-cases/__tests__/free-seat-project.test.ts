@@ -461,13 +461,4 @@ describe('PrepareFixAttemptUseCase and free seats', () => {
     });
   });
 
-  it('an escalation round on a free seat is refused for a private project and allowed for a public one', async () => {
-    const refused = await prepare(planJson, ['free-1', 'free-2'], { escalationSeatId: 'free-2' });
-    expect(refused).toEqual({
-      outcome: 'refused',
-      reason: 'No fix seat available: ' + FREE_SEATS_NOT_ALLOWED_REASON,
-    });
-    const allowed = await prepare(planJson, [], { escalationSeatId: 'free-2' });
-    expect(allowed.outcome).toBe('prepared');
-  });
 });

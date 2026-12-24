@@ -111,7 +111,7 @@ async function seedStoppedRun(runtime: FleetCliRuntime, finish: boolean = true):
   const attempt = {
     id: 'attempt-scorecard-1',
     workOrderId: WORK_ORDER_ID,
-    kind: 'dispatch',
+    kind: 'initial',
     fixNumber: 0,
     priorAttemptId: null,
     worktreePath: '/worktree/path',

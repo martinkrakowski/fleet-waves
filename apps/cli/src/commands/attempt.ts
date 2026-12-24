@@ -1,11 +1,24 @@
 /** The `attempt` command group of the CLI driver; its entries moved verbatim from the command table. */
 
-import { AttemptRevisionConflictError, attemptUsageToSave, findLiveRunForAttempt, historyEntryOf, nextAttemptRevision, ownSessionRead, SeatPlan, selectReviewSeat, selectSeat, unhealthySeatIdsFromCatalog } from '@fleet/work-execution';
-import { isSameModelFamily, underlyingModelFamily as evidenceFamily } from '@fleet/evidence-and-acceptance';
+import { AttemptRevisionConflictError, attemptUsageToSave, findLiveRunForAttempt, nextAttemptRevision, ownSessionRead, SeatPlan, unhealthySeatIdsFromCatalog } from '@fleet/work-execution';
 import { join } from 'node:path';
-import type { AttemptRecord, AttemptSeatOverrideRecord, CommandCompletionReceipt } from '@fleet/work-execution';
+import type { AttemptRecord, AttemptSeatOverrideRecord, CommandCompletionReceipt, PreviewSeatSelectionResult } from '@fleet/work-execution';
 import { str, optStr, num, optNum, strArr, nested, enumOf, jsonStrArr, derivedV2Model, CliUsageError } from './payload.js';
 import type { CommandHandler } from './payload.js';
+
+type PreviewedSeat = Extract<PreviewSeatSelectionResult, { readonly outcome: 'selected' }>['seat'];
+
+/** The plan seat behind a preview summary: the plan's own fields, without the billing labels. */
+function planSeatOf({ id, model, tool, variant, agent, on }: PreviewedSeat) {
+  return {
+    id,
+    model,
+    ...(tool !== null ? { tool } : {}),
+    ...(variant !== null ? { variant } : {}),
+    ...(agent !== null ? { agent } : {}),
+    ...(on !== undefined ? { on } : {}),
+  };
+}
 
 export const attemptCommands: Readonly<Record<string, CommandHandler>> = {
     dispatch: async (p, rt) => {
@@ -179,7 +192,12 @@ export const attemptCommands: Readonly<Record<string, CommandHandler>> = {
     'next-seat': async (p, rt) => {
       const attemptId = str(p, 'attemptId');
       const role = enumOf(p, 'role', ['fix', 'review'] as const, "attempt next-seat '--role'");
-      const attempt = await rt.execution.attemptRepository.findAttemptById(attemptId);
+      let attempt;
+      try {
+        attempt = await rt.execution.readSeatAttempt(attemptId);
+      } catch {
+        return { outcome: 'refused', reason: 'store-unreadable' };
+      }
       if (attempt === null) {
         return { outcome: 'refused', reason: 'Attempt not found: ' + attemptId };
       }
@@ -190,31 +208,37 @@ export const attemptCommands: Readonly<Record<string, CommandHandler>> = {
       if (!created.success || created.value === undefined) {
         return { outcome: 'refused', reason: 'Attempt ' + attemptId + ' carries an invalid seat plan' };
       }
-      const lane = [...(await rt.execution.attemptRepository.listAttemptsByWorkOrder(attempt.workOrderId))].sort(
-        (left, right) => left.createdAtIso.localeCompare(right.createdAtIso),
-      );
-      const unhealthySeatIds = unhealthySeatIdsFromCatalog(derivedV2Model(rt));
-      const selection =
-        role === 'fix'
-          ? selectSeat({
-              plan: created.value,
-              role: 'fix',
-              history: lane.map((attempt) => historyEntryOf(attempt)),
-              unhealthySeatIds,
-            })
-          : selectReviewSeat({
-              plan: created.value,
-              round: attempt.fixNumber,
-              implementerModels: lane
-                .map((record) => record.runner?.model ?? null)
-                .filter((model): model is string => typeof model === 'string' && model.trim() !== ''),
-              sameFamily: (left, right) => isSameModelFamily(evidenceFamily(left), evidenceFamily(right)),
-              unhealthySeatIds,
-            });
-      if (!selection.ok) {
-        return { outcome: 'refused', reason: selection.reason };
+      let workOrder;
+      try {
+        workOrder = await rt.execution.readSeatWorkOrder(attempt.workOrderId);
+      } catch {
+        return { outcome: 'refused', reason: 'store-unreadable' };
       }
-      return { outcome: 'selected', role, seatIndex: selection.seatIndex, seat: selection.seat };
+      if (workOrder === null) {
+        return { outcome: 'refused', reason: 'work-order-not-found' };
+      }
+      const lane = { projectId: workOrder.projectId, role, workOrderId: attempt.workOrderId };
+      // The preview answers from the latest attempt's plan, so only that attempt may be named.
+      const gathered = await rt.execution.gatherSeatFacts(lane);
+      if (gathered.outcome === 'refused') {
+        return { outcome: 'refused', reason: gathered.reason };
+      }
+      const latestId = gathered.facts.latestAttempt?.id;
+      if (latestId !== attemptId) {
+        return {
+          outcome: 'refused',
+          reason: `attempt ${attemptId} is not the latest attempt of work order ${attempt.workOrderId}; the latest is ${latestId}`,
+        };
+      }
+      const preview = await rt.execution.previewSeatSelection.execute({
+        ...lane,
+        attemptId,
+        ...(role === 'review' ? { round: attempt.fixNumber } : {}),
+      });
+      if (preview.outcome === 'refused' || preview.outcome === 'exhausted') {
+        return { outcome: 'refused', reason: preview.reason };
+      }
+      return { outcome: 'selected', role, seatIndex: preview.seatIndex, seat: planSeatOf(preview.seat) };
     },
     accept: async (p, rt) => {
       const attemptId = str(p, 'attemptId');
