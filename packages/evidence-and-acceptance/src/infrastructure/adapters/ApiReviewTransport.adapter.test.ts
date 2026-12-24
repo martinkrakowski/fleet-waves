@@ -170,6 +170,64 @@ describe('decodeApiVerdict: a malformed verdict is unknown with a reason, never 
     expect(parsed.result).toBe('fail');
     expect(parsed.findings[0]?.summary.length).toBe(2000);
   });
+
+  it('an unsafe path is dropped and its finding kept', () => {
+    const up = '.'.repeat(2);
+    const unsafe = [
+      ['', 'etc', 'a.ts'].join('/'),
+      ['C:', 'a.ts'].join('/'),
+      ['src', 'a.ts'].join('\\'),
+      [up, 'a.ts'].join('/'),
+      ['src', up, 'a.ts'].join('/'),
+      ['.', 'a.ts'].join('/'),
+      ['src', '', 'a.ts'].join('/'),
+      'src/',
+      ['src/a', 'ts'].join(String.fromCharCode(0)),
+      ['src/a', 'ts'].join(String.fromCharCode(10)),
+      ['-', 'a.ts'].join(''),
+      ['~', 'a.ts'].join('/'),
+      ['https:', '', 'example.test', 'a.ts'].join('/'),
+      ['src', ['ghp', 'a'.repeat(30)].join('_')].join('/'),
+      'a'.repeat(501),
+    ];
+    for (const filePath of unsafe) {
+      const parsed = decodeApiVerdict({ result: 'fail', findings: [{ severity: 'major', summary: 'x', filePath, line: 3 }] });
+      expect(parsed.result).toBe('fail');
+      expect(parsed.findings).toHaveLength(1);
+      expect(parsed.findings[0]).toMatchObject({ severity: 'major', summary: 'x', filePath: null, line: 3 });
+    }
+    for (const filePath of ['src/a.ts', '.github/a.yml', 'src/a..b.ts', 'a'.repeat(500)]) {
+      const parsed = decodeApiVerdict({ result: 'fail', findings: [{ severity: 'major', summary: 'x', filePath, line: 3 }] });
+      expect(parsed.findings[0]?.filePath).toBe(filePath);
+    }
+  });
+
+  it('a summary with a known shape is withheld and the finding still counts', () => {
+    const shaped = ['ghp', 'a'.repeat(30)].join('_');
+    const summaries = [
+      `value ${shaped} in the diff`,
+      `value ${shaped.slice(0, 8)} ${shaped.slice(8)}`,
+      `value ${shaped.slice(0, 8)}${String.fromCharCode(0)}${shaped.slice(8)}`,
+      `${'y '.repeat(1500)}${shaped}`,
+    ];
+    const parsed = decodeApiVerdict({
+      result: 'fail',
+      findings: [...summaries, 'naming'].map((summary) => ({ severity: 'blocker', summary, filePath: 'a.ts', line: 1 })),
+    });
+    expect(parsed.result).toBe('fail');
+    expect(parsed.findings.map((f) => f.summary)).toEqual([...summaries.map(() => 'finding text withheld'), 'naming']);
+    expect(parsed.findings.map((f) => f.severity)).toEqual(Array.from({ length: 5 }, () => 'blocker'));
+  });
+
+  it('control characters in a summary become spaces', () => {
+    const controls = [0, 9, 10, 27, 127, 155, 0x202e].map((code) => String.fromCharCode(code));
+    const decode = (summary: string) =>
+      decodeApiVerdict({ result: 'fail', findings: [{ severity: 'minor', summary, filePath: null, line: null }] })
+        .findings[0]?.summary;
+    expect(decode(`a${controls.join('b')}c`)).toBe(`a ${'b '.repeat(6)}c`);
+    expect(decode(`${controls[0]}${'y'.repeat(2500)}`)).toBe('y'.repeat(2000));
+    expect(decode(controls[0] ?? '')).toBe('finding text withheld');
+  });
 });
 
 describe('createApiReviewTransport: configuration is declared, never inferred', () => {

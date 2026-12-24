@@ -40,7 +40,11 @@ import type {
   ReviewUnknownReason,
 } from '../../domain/evidence-records.js';
 import { REVIEW_FINISH_REASONS } from '../../domain/evidence-records.js';
-import { containsReviewSecretShape } from '../../domain/review-answer-schema.js';
+import {
+  containsDisallowedControlCharacters,
+  containsReviewSecretShape,
+  isSafeRelativeFilePath,
+} from '../../domain/review-answer-schema.js';
 import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
@@ -339,7 +343,10 @@ function readLine(value: unknown): number | null | 'invalid' {
   return value;
 }
 
-/** A non-blank string path, or null. */
+/**
+ * A non-blank string path, or null. A string that is not a safe repo-relative
+ * path also reads as null, so the finding is kept without its location.
+ */
 function readPath(value: unknown): string | null | 'invalid' {
   if (value === null || value === undefined) {
     return null;
@@ -347,7 +354,25 @@ function readPath(value: unknown): string | null | 'invalid' {
   if (typeof value !== 'string' || value.trim() === '') {
     return 'invalid';
   }
-  return value.trim();
+  const path = value.trim();
+  return isSafeRelativeFilePath(path) ? path : null;
+}
+
+/** Stored in place of a summary whose text is not kept. */
+const WITHHELD_FINDING_SUMMARY = 'finding text withheld';
+
+/**
+ * The stored form of a summary. Control characters become spaces before the
+ * shape check and the cut, so both see the text as it would be stored.
+ */
+function storedSummary(summary: string): string {
+  const spaced = Array.from(summary, (char) => (containsDisallowedControlCharacters(char) ? ' ' : char))
+    .join('')
+    .trim();
+  if (spaced === '' || containsReviewSecretShape(spaced)) {
+    return WITHHELD_FINDING_SUMMARY;
+  }
+  return spaced.slice(0, MAX_API_FINDING_SUMMARY);
 }
 
 const FINDING_KEYS = ['severity', 'summary', 'filePath', 'line'] as const;
@@ -416,7 +441,7 @@ function decodeFinding(raw: unknown, index: number): ReviewFindingRecord | 'inva
   return {
     findingId: `review-${index + 1}`,
     severity: severity as ReviewFindingRecord['severity'],
-    summary: summary.trim().slice(0, MAX_API_FINDING_SUMMARY),
+    summary: storedSummary(summary),
     filePath: decodedPath,
     line: decodedLine,
     state: 'unresolved',
