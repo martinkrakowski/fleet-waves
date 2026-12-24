@@ -25,6 +25,8 @@ import { parseBatchOutput, type BatchRecord } from './LaneDiffCheckBatch.helper.
 
 /** Largest `turbo.json` read; a bigger file is unreadable, as in the per-call path. */
 export const TURBO_JSON_MAX_BYTES = 65_536;
+/** Largest `yarn.lock` or `package.json` read for the lock digest; a bigger file leaves no digest. */
+export const LOCK_INPUT_MAX_BYTES = 16 * 1024 * 1024;
 /** Largest version-probe output; a bigger one is unreadable. */
 export const VERSION_PROBE_MAX_BYTES = 4096;
 /** Largest declared environment value (its raw `printenv` output, newline included). */
@@ -46,6 +48,14 @@ trap 'rm -rf "$T"' EXIT
 emit() { sz=$(wc -c < "$3") || exit 4; sz=$((sz + 0)); base64 < "$3" > "$T/e1" || exit 4; tr -d '\n' < "$T/e1" > "$T/e2" || exit 4; printf '%s %s %s ' "$1" "$2" "$sz" || exit 4; cat "$T/e2" || exit 4; printf '\n' || exit 4; }
 none() { : > "$T/n" || exit 4; emit "$1" "$2" "$T/n"; }
 dg() { sha256sum < "$1" > "$T/s1" 2>/dev/null || return 1; cut -d' ' -f1 < "$T/s1" > "$T/s2" || return 1; tr -d '\n' < "$T/s2" > "$2"; }
+# Bounded copy: "bc limit source copy". 0 copied; 1 unreadable, no regular file or a link; 2 over the limit. The copy is empty unless 0.
+bc() {
+  : > "$3" || exit 4
+  [ -f "$2" ] && [ ! -L "$2" ] || return 1
+  head -c "$(($1 + 1))" -- "$2" > "$3" 2>/dev/null || { : > "$3"; return 1; }
+  bn=$(wc -c < "$3") || exit 4
+  [ "$((bn + 0))" -le "$1" ] || { : > "$3"; return 2; }
+}
 `;
 
 /**
@@ -71,7 +81,7 @@ case $FL in *t*)
   emit TR "$rc" "$T/tr"
   g rev-parse --verify --quiet HEAD > "$T/hd" 2>/dev/null; hrc=$?
   emit HD "$hrc" "$T/hd"
-  cat -- "$W/yarn.lock" "$W/package.json" > "$T/lk0" 2>/dev/null; lrc=$?
+  bc ${LOCK_INPUT_MAX_BYTES} "$W/yarn.lock" "$T/yl" && bc ${LOCK_INPUT_MAX_BYTES} "$W/package.json" "$T/pj" && cat "$T/yl" "$T/pj" > "$T/lk0"; lrc=$?
   : > "$T/lk1"
   if [ "$lrc" -eq 0 ]; then dg "$T/lk0" "$T/lk1"; lrc=$?; fi
   emit LK "$lrc" "$T/lk1"
@@ -83,11 +93,9 @@ case $FL in *t*)
     ver HV "$W/node_modules/.bin/hexagen" --version
     ver TV "$W/node_modules/.bin/turbo" --version
   fi
-  cat -- "$W/turbo.json" > "$T/tj0" 2>/dev/null; trc=$?
+  bc ${TURBO_JSON_MAX_BYTES} "$W/turbo.json" "$T/tj0"; trc=$?
   : > "$T/td"
-  tsz=0
   if [ "$trc" -eq 0 ]; then
-    tsz=$(wc -c < "$T/tj0") || exit 4
     dg "$T/tj0" "$T/td"; drc=$?
   else
     drc=1
@@ -95,12 +103,8 @@ case $FL in *t*)
   emit TD "$drc" "$T/td"
   if [ "$trc" -eq 0 ] && [ "$drc" -eq 0 ] && [ "$hrc" -eq 0 ] && [ "$(tr -d '\n' < "$T/hd"):$(cat "$T/td")" = "$XT" ]; then
     none TX 0
-  elif [ "$trc" -ne 0 ]; then
-    : > "$T/tj0"; emit TJ "$trc" "$T/tj0"
-  elif [ "$tsz" -gt ${TURBO_JSON_MAX_BYTES} ]; then
-    : > "$T/tj0"; emit TJ 2 "$T/tj0"
   else
-    emit TJ 0 "$T/tj0"
+    emit TJ "$trc" "$T/tj0"
   fi
   ;;
 esac
@@ -113,12 +117,8 @@ case $FL in *m*)
   [ "$rc" -eq 0 ] || : > "$T/rp"
   emit RP "$rc" "$T/rp"
   if [ "$ee" -eq 0 ] && [ "$ss" -eq 1 ] && [ "$ff" -eq 0 ]; then
-    cat -- "$TG" > "$T/mc" 2>/dev/null; crc=$?
-    msz=0
-    if [ "$crc" -eq 0 ]; then msz=$(wc -c < "$T/mc") || exit 4; fi
-    if [ "$crc" -ne 0 ]; then : > "$T/mc"; emit MC "$crc" "$T/mc"
-    elif [ "$msz" -gt ${MANIFEST_READ_MAX_BYTES} ]; then : > "$T/mc"; emit MC 2 "$T/mc"
-    else emit MC 0 "$T/mc"; fi
+    bc ${MANIFEST_READ_MAX_BYTES} "$TG" "$T/mc"; crc=$?
+    emit MC "$crc" "$T/mc"
   fi
   ;;
 esac

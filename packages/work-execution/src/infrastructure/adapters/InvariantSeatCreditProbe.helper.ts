@@ -13,6 +13,7 @@
 import { types } from 'node:util';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import type { AttemptRepositoryPort } from '../../application/ports/out/AttemptRepositoryPort.out-port.js';
+import { readBoundedText } from './ReadBoundedText.helper.js';
 
 const UNAVAILABLE = Object.freeze({ unavailable: true as const });
 export const INVARIANT_SEAT_ATTEMPTS_MAX = 20_000;
@@ -89,11 +90,12 @@ export function proxyCreditTransport(baseUrl: string): InvariantCreditTransport 
       signal: AbortSignal.timeout(timeoutMs),
       redirect: 'error',
     });
-    if (!response.ok) return undefined;
-    const declared = Number(response.headers.get('content-length') ?? '0');
-    if (Number.isFinite(declared) && declared > CREDIT_BODY_MAX_BYTES) return undefined;
-    const text = await response.text();
-    if (text.length > CREDIT_BODY_MAX_BYTES) return undefined;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    const text = await readBoundedText(response, CREDIT_BODY_MAX_BYTES);
+    if (text === null) return undefined;
     const data = (JSON.parse(text) as { data?: { total_credits?: unknown; total_usage?: unknown } }).data;
     const total = data?.total_credits;
     const used = data?.total_usage;

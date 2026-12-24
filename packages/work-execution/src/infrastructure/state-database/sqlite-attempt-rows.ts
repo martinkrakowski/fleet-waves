@@ -12,7 +12,7 @@ import {
   StateFileUnreadableError,
   type VersionedRecordParseResult,
 } from '../adapters/file-store.js';
-import type { StateStatements } from './state-database.js';
+import type { StateDatabase, StateStatements } from './state-database.js';
 
 /** The most characters of one `body` that are loaded or written. */
 const ATTEMPT_ROW_MAX_CHARS = 8 * 1024 * 1024;
@@ -88,6 +88,44 @@ export function readAttemptRow(
 /** Every record, in the order the rows were first written. */
 export function readAllAttemptRows(statements: StateStatements, source: AttemptRowSource): AttemptRecord[] {
   return recordsOf(statements.all(`${SELECT_ROWS} ORDER BY rowid`), source);
+}
+
+/** The number of a `PRAGMA data_version` answer, or `null` when the answer holds no whole number. */
+function dataVersionOf(answer: unknown): number | null {
+  const version = (answer as { readonly data_version?: unknown } | null | undefined)?.data_version;
+  return typeof version === 'number' && Number.isSafeInteger(version) && version >= 0 ? version : null;
+}
+
+/** The last full list of one handle, as text, with the two numbers it was read under. */
+interface KeptList {
+  readonly dataVersion: number;
+  readonly writeCount: number;
+  readonly texts: readonly string[];
+}
+
+const KEPT_LISTS = new WeakMap<StateDatabase, KeptList>();
+
+/**
+ * Every record, as `readAllAttemptRows` gives them, but the rows are read only after a change: `data_version`
+ * moves when another connection commits and `writeCount` when this handle writes. The version is asked in the
+ * same transaction as the rows, so both belong to one snapshot. Every caller gets copies.
+ */
+export function listAllAttemptRows(handle: StateDatabase, source: AttemptRowSource): AttemptRecord[] {
+  const kept = KEPT_LISTS.get(handle);
+  // A read that fails must leave nothing behind.
+  KEPT_LISTS.delete(handle);
+  const read = handle.read((statements) => {
+    const dataVersion = dataVersionOf(statements.get('PRAGMA data_version'));
+    const writeCount = handle.writeCount();
+    const unchanged = kept !== undefined && kept.dataVersion === dataVersion && kept.writeCount === writeCount;
+    return { dataVersion, writeCount, records: unchanged ? null : readAllAttemptRows(statements, source) };
+  });
+  const { dataVersion, writeCount } = read;
+  const texts = read.records === null ? kept!.texts : read.records.map((record) => JSON.stringify(record));
+  if (dataVersion !== null) {
+    KEPT_LISTS.set(handle, { dataVersion, writeCount, texts });
+  }
+  return read.records ?? texts.map((text) => JSON.parse(text) as AttemptRecord);
 }
 
 /** The records of one work order, in the order the rows were first written. */

@@ -44,7 +44,13 @@ export interface PreviewSeatSummary {
 /** One skipped seat: why, and when a cooling window ends (§3.5.4). */
 export interface PreviewSeatSkipped {
   readonly id: string;
-  readonly reason: 'unhealthy' | 'cooling' | 'cooling-observed' | 'busy';
+  readonly reason:
+    | 'unhealthy'
+    | 'cooling'
+    | 'cooling-observed'
+    | 'busy'
+    | 'budget-exhausted'
+    | 'budget-unknown';
   readonly until?: string;
   readonly observationId?: string;
 }

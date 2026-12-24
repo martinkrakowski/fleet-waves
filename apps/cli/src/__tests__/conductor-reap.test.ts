@@ -1373,7 +1373,7 @@ describe('conductor reap --worktrees through production composition (C2)', () =>
     };
 
     function authorizerWith(
-      listed: () => unknown,
+      listed: (request?: unknown) => unknown,
       options: {
         coordinationRequest?: unknown;
         consumeOutcome?: unknown;
@@ -1389,9 +1389,9 @@ describe('conductor reap --worktrees through production composition (C2)', () =>
             },
           },
           listOwnerQuestions: {
-            listOwnerQuestions: async () => {
+            listOwnerQuestions: async (request?: unknown) => {
               calls.list += 1;
-              return listed();
+              return listed(request);
             },
           },
           resolveActionAuthorization: {
@@ -1482,8 +1482,15 @@ describe('conductor reap --worktrees through production composition (C2)', () =>
       ).resolves.toEqual({ outcome: 'unknown', reason: 'owner-question-sync-failed' });
       expect(syncThrows.calls.sync).toBe(0);
 
-      // An oversized list is refused unscanned.
-      const oversized = authorizerWith(() => ({ questions: new Array(4097).fill(null) }));
+      // Too many approvals are refused before the first lookup.
+      const approval = {
+        doorKind: 'one-way',
+        state: 'answered',
+        questionId: 'oq-many',
+        linkedRequestId: 'req-many',
+        answer: { shape: 'accept', answeredVia: 'signed-decision' },
+      };
+      const oversized = authorizerWith(() => ({ questions: new Array(4097).fill(approval) }));
       await expect(oversized.authorize(VALID_REQUEST)).resolves.toEqual({
         outcome: 'unknown',
         reason: 'owner-question-list-too-large',
@@ -1664,6 +1671,147 @@ describe('conductor reap --worktrees through production composition (C2)', () =>
         approvalReference: 'oq-9:req-9:grant-9',
       });
       expect(firstWins.calls.find).toBe(1);
+    });
+
+    describe('approval lookup bounds', () => {
+      const actionScope = unsealedWorktreeRemovalScope(
+        VALID_REQUEST.attemptId,
+        sha256HexDigest(VALID_REQUEST.worktreePath),
+      );
+      const consumption = {
+        consumptionId: 'consumption-1',
+        grantId: 'grant-9',
+        requestId: 'req-9',
+        actionId: unsealedWorktreeRemovalActionId(RUN_ID, VALID_REQUEST.attemptId),
+        attemptId: VALID_REQUEST.attemptId,
+        expectedHeadSha: VALID_REQUEST.expectedHeadSha,
+        consumedAtIso: NOW,
+      };
+      const recoverable = {
+        coordinationRequest: {
+          id: 'req-9',
+          projectId: VALID_REQUEST.projectId,
+          actionScope,
+          expectedHeadSha: VALID_REQUEST.expectedHeadSha,
+          policyGrant: undefined,
+          grantId: 'grant-9',
+          consumptions: [consumption],
+        },
+        consumeOutcome: { outcome: 'consumed', consumption },
+      };
+      const matching = {
+        doorKind: 'one-way',
+        state: 'answered',
+        questionId: 'oq-9',
+        linkedRequestId: 'req-9',
+        answer: { shape: 'accept', answeredVia: 'signed-decision' },
+      };
+      const approved = { outcome: 'approved', approvalReference: 'oq-9:req-9:grant-9' };
+      const tooLarge = { outcome: 'unknown', reason: 'owner-question-list-too-large' };
+      const noApproval = { outcome: 'blocked', reason: 'no-scoped-owner-approval' };
+      const twoWay = { ...matching, doorKind: 'two-way' };
+      const unsigned = { ...matching, answer: { shape: 'accept', answeredVia: 'cli' } };
+
+      /** A list of `length` holes whose index 0 counts its reads. */
+      function countedList(length: number, record: unknown) {
+        const reads = { count: 0 };
+        const questions: unknown[] = new Array(length);
+        Object.defineProperty(questions, 0, {
+          get() {
+            reads.count += 1;
+            return record;
+          },
+        });
+        return { questions, reads };
+      }
+
+      it('finds the approval behind more records that cannot match than the approval bound', async () => {
+        const others = Array.from({ length: 5000 }, (_, index) => (index % 2 === 0 ? twoWay : unsigned));
+        const { authorize, calls } = authorizerWith(() => ({ questions: [...others, matching] }), recoverable);
+        await expect(authorize(VALID_REQUEST)).resolves.toEqual(approved);
+        expect(calls.find).toBe(1);
+      });
+
+      it('scans 4096 approvals beside other records and refuses 4097 before any lookup', async () => {
+        const atLimit = authorizerWith(() => ({ questions: [...new Array(4096).fill(matching), twoWay] }));
+        await expect(atLimit.authorize(VALID_REQUEST)).resolves.toEqual(noApproval);
+        expect(atLimit.calls.find).toBe(4096);
+
+        const over = authorizerWith(() => ({ questions: new Array(4097).fill(matching) }), recoverable);
+        await expect(over.authorize(VALID_REQUEST)).resolves.toEqual(tooLarge);
+        expect(over.calls.find).toBe(0);
+        expect(over.calls.consume).toBe(0);
+      });
+
+      it('refuses a list above 100000 records without reading any element', async () => {
+        const { questions, reads } = countedList(100_001, matching);
+        const { authorize, calls } = authorizerWith(() => ({ questions }), recoverable);
+        await expect(authorize(VALID_REQUEST)).resolves.toEqual(tooLarge);
+        expect(reads.count).toBe(0);
+        expect(calls.find).toBe(0);
+      });
+
+      it('scans a list of exactly 100000 records and reads each record once', async () => {
+        const { questions, reads } = countedList(100_000, matching);
+        const { authorize } = authorizerWith(() => ({ questions }), recoverable);
+        await expect(authorize(VALID_REQUEST)).resolves.toEqual(approved);
+        expect(reads.count).toBe(1);
+      });
+
+      it('asks for exactly the answered questions, after the sync', async () => {
+        const asked: { request: unknown; syncs: number }[] = [];
+        const target = authorizerWith((request) => {
+          asked.push({ request, syncs: target.calls.sync });
+          return { questions: [] };
+        });
+        await expect(target.authorize(VALID_REQUEST)).resolves.toEqual(noApproval);
+        expect(asked).toStrictEqual([{ request: { state: 'answered' }, syncs: 1 }]);
+      });
+
+      it('takes no record of another state, even when the list returns one', async () => {
+        const questions = ['open', 'rejected', 'expired', 'acknowledged'].map((state) => ({ ...matching, state }));
+        const { authorize, calls } = authorizerWith(() => ({ questions }), recoverable);
+        await expect(authorize(VALID_REQUEST)).resolves.toEqual(noApproval);
+        expect(calls.find).toBe(0);
+        expect(calls.consume).toBe(0);
+      });
+
+      it('fails closed on a throwing element accessor, even behind a matching approval', async () => {
+        const questions: unknown[] = [matching];
+        Object.defineProperty(questions, 1, {
+          get() {
+            throw new Error('element exploded');
+          },
+        });
+        const { authorize, calls } = authorizerWith(() => ({ questions }), recoverable);
+        await expect(authorize(VALID_REQUEST)).resolves.toEqual({
+          outcome: 'unknown',
+          reason: 'owner-question-sync-failed',
+        });
+        expect(calls.find).toBe(0);
+        expect(calls.consume).toBe(0);
+      });
+
+      it('takes no accept that was not answered by a signed decision', async () => {
+        const { authorize, calls } = authorizerWith(() => ({ questions: [unsigned] }), recoverable);
+        await expect(authorize(VALID_REQUEST)).resolves.toEqual(noApproval);
+        expect(calls.find).toBe(0);
+        expect(calls.consume).toBe(0);
+      });
+
+      it.each([
+        ['another project', { projectId: 'other-project' }],
+        ['another action scope', { actionScope: 'other-scope' }],
+        ['another head', { expectedHeadSha: 'f'.repeat(40) }],
+        ['a policy grant', { policyGrant: {} }],
+      ])('takes no approval whose request has %s', async (_name, change) => {
+        const { authorize, calls } = authorizerWith(() => ({ questions: [matching] }), {
+          ...recoverable,
+          coordinationRequest: { ...recoverable.coordinationRequest, ...change },
+        });
+        await expect(authorize(VALID_REQUEST)).resolves.toEqual(noApproval);
+        expect(calls).toMatchObject({ find: 1, resolve: 0, consume: 0 });
+      });
     });
   });
 

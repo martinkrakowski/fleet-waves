@@ -2,15 +2,14 @@
 // in-process cross-context adapters. The composition root is the only place
 // where supplier-side use cases are bound to consumer-side ports; the use
 // cases themselves never import across contexts.
-import { readFileSync, statSync } from "node:fs";
-import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { ChangeFeed } from "./changes/change-feed";
 import { StateWriteWatcher } from "./changes/state-write-watcher";
 import { SnapshotProjectionStore } from "./snapshots/snapshot-projection";
 
-import { GH_BINARY_CANDIDATES, resolveGhBinary } from "./gh-binary";
+import { createGhRunner } from "./gh-runner";
 import { withFileLock, writeJsonAtomically } from "./file-store";
 
 import {
@@ -46,7 +45,7 @@ import type {
   InspectWorkOrderUseCase,
 } from "@fleet/work-execution/use-cases";
 
-import { requireValidInstallationModel, type FleetInstallation } from "@fleet/installation";
+import { requireValidInstallationModel, type FleetInstallation, type LoadResult } from "@fleet/installation";
 
 import { configureEvidenceUseCases, createConfiguredEvidenceUseCases } from "./evidence/composition";
 import {
@@ -64,6 +63,7 @@ import {
   type WorkCrossContextDelegates,
 } from "./work/composition";
 import { configureTelemetryReadComposition } from "./telemetry/composition";
+import { configureSettingsComposition } from "./settings/composition";
 import { AttemptDiffFactsAdapter, cloneForAttemptFromProfiles } from "@fleet/work-execution";
 import type { AttemptDiffFactsPort } from "@fleet/evidence-and-acceptance";
 import { readOwnerDecisionReferencesFromAttempt } from "@fleet/work-execution";
@@ -73,54 +73,12 @@ export interface FleetApiRuntimeOptions {
   /** Shared persistence directory for every context's file-backed adapters. */
   readonly stateDir?: string;
   readonly installation?: FleetInstallation;
+  /** The load result the start-up produced; the settings route summarises it. */
+  readonly loadResult?: LoadResult;
   /** The runtime's own environment object; the owner key is resolved from it against the pinned installation key. */
   readonly env?: Record<string, string | undefined>;
   /** Spy transport for the review subprocess (tests only); production runs ocm-run. */
   readonly reviewSpawn?: OcmReviewTransportSpawn;
-}
-
-/** Whether `path` is an executable regular file (S4036: absolute gh only). */
-function isExecutableRegularFile(path: string): boolean {
-  try {
-    const stats = statSync(path);
-    return stats.isFile() && (stats.mode & 0o111) !== 0;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Run the reviewed GitHub CLI subprocess as an argument array for forge
- * evidence reads (D6). The binary is resolved from fixed absolute locations
- * (S4036), never through PATH; when none is found the invocation rejects so
- * the adapter reports an unreadable forge (fail closed, as a missing binary
- * does today). A completed invocation resolves with its exit code and
- * captured output; a spawn failure rejects so the adapter reports an
- * unreadable forge instead of guessing.
- */
-function runGhSubprocess(args: readonly string[]): Promise<{
-  exitCode: number | null;
-  stdout: string;
-  stderr?: string;
-}> {
-  const ghBinary = resolveGhBinary(GH_BINARY_CANDIDATES, isExecutableRegularFile);
-  if (ghBinary === undefined) {
-    return Promise.reject(new Error("gh not found in fixed locations"));
-  }
-  return new Promise((resolve, reject) => {
-    execFile(ghBinary, [...args], { encoding: "utf8" }, (error, stdout, stderr) => {
-      if (error === null) {
-        resolve({ exitCode: 0, stdout: String(stdout), stderr: String(stderr) });
-        return;
-      }
-      const code = (error as { code?: number | string }).code;
-      if (typeof code === "number") {
-        resolve({ exitCode: code, stdout: String(stdout), stderr: String(stderr) });
-        return;
-      }
-      reject(error);
-    });
-  });
 }
 
 /**
@@ -306,6 +264,7 @@ function buildReviewTransport(
   stateDir: string | undefined,
   installation: FleetInstallation | undefined,
   reviewSpawn: OcmReviewTransportSpawn | undefined,
+  env: Record<string, string | undefined>,
 ) {
   let model: ReturnType<typeof requireValidInstallationModel> | undefined;
   if (installation !== undefined) {
@@ -316,7 +275,7 @@ function buildReviewTransport(
   if (!hasReviewerSeat(seats, chains)) {
     return undefined;
   }
-  const settings = resolveWorkRunnerSettings({ installation });
+  const settings = resolveWorkRunnerSettings({ installation }, undefined, env);
   const executorForHost = new ExecutorForHost({
     hosts: installation?.hosts,
     legacyExecutor: resolveRoleExecutors(installation, {
@@ -333,7 +292,7 @@ function buildReviewTransport(
       ...(settings.runnerRemoteHost !== undefined ? { remoteHost: settings.runnerRemoteHost } : {}),
     },
   });
-  const apiReview = resolveApiReviewSettings(process.env);
+  const apiReview = resolveApiReviewSettings(env);
   const router = createReviewTransportRouter({
     seats,
     chains,
@@ -382,6 +341,7 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
   watcher?.stop();
   watcher = null;
   changeFeed = null;
+  configureSettingsComposition(options?.loadResult ?? null);
 
   if (options === null) {
     runtimeConfigured = false;
@@ -447,12 +407,17 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
     // frozen brief package, never from a request body or worktree file.
     readAttemptOwnerDecisionReferences: (request) => readOwnerDecisionReferencesFromAttempt(attemptLookup, request),
   };
-  const runReview = buildReviewTransport(stateDir, installation, options?.reviewSpawn);
+  const runReview = buildReviewTransport(
+    stateDir,
+    installation,
+    options?.reviewSpawn,
+    options?.env ?? process.env,
+  );
   const evidence = createConfiguredEvidenceUseCases(
     {
       stateDir,
       installation,
-      forgeGhRunner: runGhSubprocess,
+      forgeGhRunner: createGhRunner(),
       ...(runReview !== undefined ? { runReview } : {}),
     },
     {

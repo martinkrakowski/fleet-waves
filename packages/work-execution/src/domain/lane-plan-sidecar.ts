@@ -263,7 +263,7 @@ function checkRootFeatureSet(value: unknown, errors: string[]): void {
 }
 
 function checkRootLanes(root: Record<string, unknown>, errors: string[]): void {
-  const list = plainArrayCopy(root.lanes);
+  const list = plainArrayCopy(root.lanes, LANE_PLAN_LIMITS.lanes);
   if (!Array.isArray(list)) {
     errors.push('sidecar.lanes: must be a list');
     return;
@@ -287,7 +287,7 @@ function checkRootLanes(root: Record<string, unknown>, errors: string[]): void {
 }
 
 function checkRootDecisions(root: Record<string, unknown>, errors: string[]): void {
-  const list = plainArrayCopy(root.decisions);
+  const list = plainArrayCopy(root.decisions, LANE_PLAN_LIMITS.decisions);
   if (!Array.isArray(list)) {
     errors.push('sidecar.decisions: must be a list');
     return;
@@ -305,7 +305,7 @@ function checkRootDecisions(root: Record<string, unknown>, errors: string[]): vo
 }
 
 function checkRootExclusiveOrder(root: Record<string, unknown>, errors: string[]): void {
-  const list = plainArrayCopy(root.exclusiveOrder);
+  const list = plainArrayCopy(root.exclusiveOrder, LANE_PLAN_LIMITS.exclusiveOrders);
   if (!Array.isArray(list)) {
     errors.push('sidecar.exclusiveOrder: must be a list');
     return;
@@ -367,13 +367,17 @@ function readSidecarObject(
   return snapshot;
 }
 
-/** A fresh plain array copied by index (no iterator, no species); a non-array is returned unchanged. */
-function plainArrayCopy(value: unknown): unknown {
+/**
+ * A fresh plain array copied by index (no iterator, no species); a non-array is returned unchanged.
+ * At most `limit + 1` entries are copied: enough for the caller's length check to refuse the list.
+ */
+function plainArrayCopy(value: unknown, limit: number): unknown {
   if (!Array.isArray(value)) {
     return value;
   }
   const copy: unknown[] = [];
-  for (let index = 0; index < value.length; index += 1) {
+  const count = Math.min(value.length, limit + 1);
+  for (let index = 0; index < count; index += 1) {
     const descriptor = Object.getOwnPropertyDescriptor(value, index);
     copy.push(descriptor === undefined ? undefined : descriptor.value);
   }
@@ -427,7 +431,7 @@ function checkLaneShape(
 }
 
 function checkLanePackages(base: string, value: unknown, errors: string[]): void {
-  const list = plainArrayCopy(value);
+  const list = plainArrayCopy(value, LANE_PLAN_LIMITS.packages);
   if (!Array.isArray(list)) {
     errors.push(`${base}.packages: must be a list`);
     return;
@@ -457,7 +461,7 @@ function checkLanePackages(base: string, value: unknown, errors: string[]): void
 }
 
 function checkLaneSharedFiles(base: string, value: unknown, errors: string[]): void {
-  const list = plainArrayCopy(value);
+  const list = plainArrayCopy(value, LANE_PLAN_LIMITS.sharedFiles);
   if (!Array.isArray(list)) {
     errors.push(`${base}.sharedFiles: must be a list`);
     return;
@@ -489,7 +493,7 @@ function checkLaneAfter(
   planId: string,
   errors: string[],
 ): void {
-  const list = plainArrayCopy(value);
+  const list = plainArrayCopy(value, LANE_PLAN_LIMITS.after);
   if (!Array.isArray(list)) {
     errors.push(`${base}.after: must be a list`);
     return;
@@ -524,7 +528,7 @@ function checkLaneAfter(
 }
 
 function checkLaneDecisions(base: string, value: unknown, errors: string[]): void {
-  const list = plainArrayCopy(value);
+  const list = plainArrayCopy(value, LANE_PLAN_LIMITS.laneDecisions);
   if (!Array.isArray(list)) {
     errors.push(`${base}.decisions: must be a list`);
     return;
@@ -588,7 +592,7 @@ function checkExclusiveOrderEntry(entryIndex: number, entry: Record<string, unkn
     pushPathError(errors, `${base}.file`, entry.file);
   }
   if (hasOwn(entry, 'lanes')) {
-    const list = plainArrayCopy(entry.lanes);
+    const list = plainArrayCopy(entry.lanes, LANE_PLAN_LIMITS.exclusiveOrderLanes);
     if (!Array.isArray(list)) {
       errors.push(`${base}.lanes: must be a list`);
       return;
@@ -621,7 +625,7 @@ function checkExclusiveOrderEntry(entryIndex: number, entry: Record<string, unkn
 function checkCrossReferences(root: Record<string, unknown>, errors: string[]): void {
   const projectId = root.projectId as string;
   const planId = root.planId as string;
-  const lanes = plainArrayCopy(root.lanes) as unknown[];
+  const lanes = plainArrayCopy(root.lanes, LANE_PLAN_LIMITS.lanes) as unknown[];
   const laneById = new Map<string, number>();
   const seenRenamedFrom = new Map<string, number>();
   const seenMergedPr = new Map<string, number>();
@@ -651,7 +655,7 @@ function checkCrossReferences(root: Record<string, unknown>, errors: string[]): 
       }
     }
     if (hasOwn(lane, 'after')) {
-      const afterList = plainArrayCopy(lane.after) as unknown[];
+      const afterList = plainArrayCopy(lane.after, LANE_PLAN_LIMITS.after) as unknown[];
       for (let afterIndex = 0; afterIndex < afterList.length; afterIndex += 1) {
         const ref = resolveAfterReference(afterList[afterIndex] as string, projectId, planId);
         if (ref === null) {
@@ -667,7 +671,7 @@ function checkCrossReferences(root: Record<string, unknown>, errors: string[]): 
       }
     }
     if (hasOwn(lane, 'decisions')) {
-      const decisions = plainArrayCopy(lane.decisions) as unknown[];
+      const decisions = plainArrayCopy(lane.decisions, LANE_PLAN_LIMITS.laneDecisions) as unknown[];
       for (let decisionIndex = 0; decisionIndex < decisions.length; decisionIndex += 1) {
         if (!decisionIds.has(decisions[decisionIndex] as string)) {
           errors.push(`lanes[${index}].decisions[${decisionIndex}]: names no decision in this plan`);
@@ -685,7 +689,7 @@ function checkCrossReferences(root: Record<string, unknown>, errors: string[]): 
     }
   }
   if (hasOwn(root, 'decisions')) {
-    const decisions = plainArrayCopy(root.decisions) as unknown[];
+    const decisions = plainArrayCopy(root.decisions, LANE_PLAN_LIMITS.decisions) as unknown[];
     const seen = new Set<string>();
     for (let index = 0; index < decisions.length; index += 1) {
       const id = (decisions[index] as Record<string, unknown>).id as string;
@@ -697,7 +701,7 @@ function checkCrossReferences(root: Record<string, unknown>, errors: string[]): 
     }
   }
   if (hasOwn(root, 'exclusiveOrder')) {
-    const entries = plainArrayCopy(root.exclusiveOrder) as unknown[];
+    const entries = plainArrayCopy(root.exclusiveOrder, LANE_PLAN_LIMITS.exclusiveOrders) as unknown[];
     const seenFiles = new Set<string>();
     for (let index = 0; index < entries.length; index += 1) {
       const entry = entries[index] as Record<string, unknown>;
@@ -707,7 +711,7 @@ function checkCrossReferences(root: Record<string, unknown>, errors: string[]): 
       } else {
         seenFiles.add(file);
       }
-      const lanesList = plainArrayCopy(entry.lanes) as unknown[];
+      const lanesList = plainArrayCopy(entry.lanes, LANE_PLAN_LIMITS.exclusiveOrderLanes) as unknown[];
       for (let lanesIndex = 0; lanesIndex < lanesList.length; lanesIndex += 1) {
         if (!laneById.has(lanesList[lanesIndex] as string)) {
           errors.push(`exclusiveOrder[${index}].lanes[${lanesIndex}]: names no lane in this plan`);
@@ -722,7 +726,7 @@ function collectDecisionIds(root: Record<string, unknown>): Set<string> {
   if (!hasOwn(root, 'decisions')) {
     return ids;
   }
-  const decisions = plainArrayCopy(root.decisions) as unknown[];
+  const decisions = plainArrayCopy(root.decisions, LANE_PLAN_LIMITS.decisions) as unknown[];
   for (const raw of decisions) {
     ids.add((raw as Record<string, unknown>).id as string);
   }
@@ -733,14 +737,14 @@ function buildNormalizedSidecar(root: Record<string, unknown>): LanePlanSidecar 
   const projectId = root.projectId as string;
   const planId = root.planId as string;
   const featureSet = buildNormalizedFeatureSet(root);
-  const lanes = (plainArrayCopy(root.lanes) as unknown[]).map((raw) =>
+  const lanes = (plainArrayCopy(root.lanes, LANE_PLAN_LIMITS.lanes) as unknown[]).map((raw) =>
     buildNormalizedLane(raw, projectId, planId),
   );
   const decisions = hasOwn(root, 'decisions')
-    ? (plainArrayCopy(root.decisions) as unknown[]).map((raw) => buildNormalizedDecision(raw))
+    ? (plainArrayCopy(root.decisions, LANE_PLAN_LIMITS.decisions) as unknown[]).map((raw) => buildNormalizedDecision(raw))
     : [];
   const exclusiveOrder = hasOwn(root, 'exclusiveOrder')
-    ? (plainArrayCopy(root.exclusiveOrder) as unknown[]).map((raw) => buildNormalizedExclusiveOrder(raw))
+    ? (plainArrayCopy(root.exclusiveOrder, LANE_PLAN_LIMITS.exclusiveOrders) as unknown[]).map((raw) => buildNormalizedExclusiveOrder(raw))
     : [];
   return {
     schemaVersion: LANE_PLAN_SIDECAR_SCHEMA_VERSION,
@@ -758,7 +762,7 @@ function buildNormalizedSidecar(root: Record<string, unknown>): LanePlanSidecar 
 function buildNormalizedLane(raw: unknown, projectId: string, planId: string): PlannedLaneSidecar {
   const lane = raw as Record<string, unknown>;
   const after = hasOwn(lane, 'after')
-    ? (plainArrayCopy(lane.after) as unknown[]).map(
+    ? (plainArrayCopy(lane.after, LANE_PLAN_LIMITS.after) as unknown[]).map(
         (item) => resolveAfterReference(item as string, projectId, planId) as PlannedLaneRef,
       )
     : [];
@@ -773,11 +777,11 @@ function buildNormalizedLane(raw: unknown, projectId: string, planId: string): P
     laneId: lane.laneId as string,
     renamedFrom: lane.renamedFrom === undefined ? null : (lane.renamedFrom as string | null),
     scope: lane.scope as string,
-    packages: hasOwn(lane, 'packages') ? [...(plainArrayCopy(lane.packages) as unknown[])] as string[] : [],
-    sharedFiles: hasOwn(lane, 'sharedFiles') ? [...(plainArrayCopy(lane.sharedFiles) as unknown[])] as string[] : [],
+    packages: hasOwn(lane, 'packages') ? [...(plainArrayCopy(lane.packages, LANE_PLAN_LIMITS.packages) as unknown[])] as string[] : [],
+    sharedFiles: hasOwn(lane, 'sharedFiles') ? [...(plainArrayCopy(lane.sharedFiles, LANE_PLAN_LIMITS.sharedFiles) as unknown[])] as string[] : [],
     tier: lane.tier as PlannedLaneTier,
     after,
-    decisions: hasOwn(lane, 'decisions') ? [...(plainArrayCopy(lane.decisions) as unknown[])] as string[] : [],
+    decisions: hasOwn(lane, 'decisions') ? [...(plainArrayCopy(lane.decisions, LANE_PLAN_LIMITS.laneDecisions) as unknown[])] as string[] : [],
     status: (lane.status === undefined ? 'planned' : lane.status) as PlannedLaneStatus,
     brief: lane.brief === undefined ? null : (lane.brief as string | null),
     mergedPr,
@@ -808,7 +812,7 @@ function buildNormalizedExclusiveOrder(raw: unknown): ExclusiveOrderSidecar {
   const entry = raw as Record<string, unknown>;
   return {
     file: entry.file as string,
-    lanes: [...(plainArrayCopy(entry.lanes) as unknown[])] as string[],
+    lanes: [...(plainArrayCopy(entry.lanes, LANE_PLAN_LIMITS.exclusiveOrderLanes) as unknown[])] as string[],
   };
 }
 

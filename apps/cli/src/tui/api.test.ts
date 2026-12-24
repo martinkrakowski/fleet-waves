@@ -234,7 +234,71 @@ describe('exchangeSessionToken', () => {
     const down = (async () => {
       throw new Error('down');
     }) as unknown as typeof fetch;
-    expect(await exchangeSessionToken(BASE, 's', ['read'], { fetchImpl: down })).toEqual({ ok: false, reason: 'session-exchange-refused' });
+    expect(await exchangeSessionToken(BASE, 's', ['read'], { fetchImpl: down })).toEqual({ ok: false, reason: 'network-error' });
     expect(await exchangeSessionToken('', 's', ['read'])).toEqual({ ok: false, reason: 'api-not-configured' });
+  });
+
+  it('names a failed connection and a server error apart from a refusal', async () => {
+    const reasonFor = async (fetchImpl: typeof fetch, timeoutMs?: number) => {
+      const result = await exchangeSessionToken(BASE, 's', ['read'], {
+        fetchImpl,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      });
+      return result.ok ? 'ok' : result.reason;
+    };
+    const down = (async () => {
+      throw new Error('down');
+    }) as unknown as typeof fetch;
+    const slow = ((_url: string, init: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      })) as unknown as typeof fetch;
+    expect(await reasonFor(down)).toBe('network-error');
+    expect(await reasonFor(slow, 5)).toBe('request-timeout');
+    const serverAnswers = [
+      [500, { error: 'Error' }],
+      [502, '<html>Bad Gateway</html>'],
+      [503, ''],
+      [502, 'x'.repeat(MAX_RESPONSE_BYTES + 1)],
+    ] as const;
+    for (const [status, body] of serverAnswers) {
+      expect(await reasonFor(fakeFetch(status, body))).toBe('session-exchange-unavailable');
+    }
+    for (const [status, body] of [[403, '<html></html>'], [429, {}], [200, 'not json']] as const) {
+      expect(await reasonFor(fakeFetch(status, body))).toBe('session-exchange-refused');
+    }
+  });
+
+  it('judges an answer whose body is cut off by its status', async () => {
+    const cutOff = (status: number) =>
+      (async () =>
+        new Response(new ReadableStream({ pull: (stream) => stream.error(new Error('cut')) }), {
+          status,
+        })) as unknown as typeof fetch;
+    for (const [status, reason] of [
+      [200, 'session-exchange-refused'],
+      [403, 'session-exchange-refused'],
+      [499, 'session-exchange-refused'],
+      [500, 'session-exchange-unavailable'],
+      [502, 'session-exchange-unavailable'],
+    ] as const) {
+      expect(await exchangeSessionToken(BASE, 's', ['read'], { fetchImpl: cutOff(status) })).toEqual({ ok: false, reason });
+    }
+  });
+
+  it('refuses a 403 whose body outlasts the time limit', async () => {
+    const stalled = (async (_url: string, init: RequestInit) =>
+      new Response(
+        new ReadableStream({
+          start: (stream) => {
+            init.signal?.addEventListener('abort', () => stream.error(new Error('aborted')));
+          },
+        }),
+        { status: 403 },
+      )) as unknown as typeof fetch;
+    expect(await exchangeSessionToken(BASE, 's', ['read'], { fetchImpl: stalled, timeoutMs: 5 })).toEqual({
+      ok: false,
+      reason: 'session-exchange-refused',
+    });
   });
 });

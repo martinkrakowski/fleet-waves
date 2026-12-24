@@ -1,7 +1,9 @@
+import { types } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ListAttemptJournalUseCase,
   OpencodeSessionEventAdapter,
+  parseLaneSessionEvent,
   type ActionJournalEntryRecord,
   type AttemptRecord,
   type LaneSessionEvent,
@@ -46,6 +48,11 @@ function sessionEvent(seq: number, text = `line ${seq}`): LaneSessionEvent {
   };
 }
 
+function gapEvent(seq: number, missing: number): LaneSessionEvent {
+  const { schemaVersion, source, at, redaction } = sessionEvent(seq);
+  return { schemaVersion, source, seq, at, kind: 'gap', summary: { missing }, redaction };
+}
+
 /**
  * Serves the events after the requested cursor and records every request. Like
  * the real adapter, a longer tail than `maxEvents` ends in one gap for the rest.
@@ -63,12 +70,7 @@ function sessionPort(events: LaneSessionEvent[]) {
       }
       const kept = pending.slice(0, limit - 1);
       const last = pending[pending.length - 1];
-      const gap: LaneSessionEvent = {
-        ...sessionEvent(last.seq),
-        kind: 'gap',
-        summary: { missing: pending.length - kept.length },
-        text: undefined,
-      };
+      const gap = gapEvent(last.seq, pending.length - kept.length);
       return { outcome: 'read', events: [...kept, gap], cursor: null };
     },
   };
@@ -196,7 +198,7 @@ describe('createAttemptTailReader', () => {
   });
 
   it('keeps a gap that the session source reports alone', async () => {
-    const gap: LaneSessionEvent = { ...sessionEvent(9), kind: 'gap', summary: { missing: 4 }, text: undefined };
+    const gap = gapEvent(9, 4);
     const { read } = reader({
       listJournal: journalOf([]),
       sessionEvents: { readEvents: async () => ({ outcome: 'read', events: [gap], cursor: null }) },
@@ -339,6 +341,104 @@ describe('createAttemptTailReader', () => {
     expect(onControl.mock.calls).toEqual([['gap', 'other-source-restarted']]);
   });
 
+  it('reports the restarted source only before its first events', async () => {
+    const events: LaneSessionEvent[] = [];
+    const { read, onControl } = reader({
+      listJournal: journalOf([entry(), entry()]),
+      sessionEvents: sessionPort(events).port,
+    });
+    expect(cursors(await eventsOf(read, 'conductor:1'))).toEqual(['conductor:2']);
+    expect(await eventsOf(read)).toEqual([]);
+    expect(onControl).not.toHaveBeenCalled();
+    events.push(sessionEvent(1));
+    expect(cursors(await eventsOf(read))).toEqual(['runner:1']);
+    expect(onControl.mock.calls).toEqual([['gap', 'other-source-restarted']]);
+    events.push(sessionEvent(2));
+    expect(cursors(await eventsOf(read))).toEqual(['runner:2']);
+    expect(onControl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['conductor:1', [entry()], []],
+    ['runner:1', [], [sessionEvent(1), sessionEvent(2)]],
+  ])('reports no gap when the other source has no events (%s)', async (after, entries, events) => {
+    const { read, onControl } = reader({
+      listJournal: journalOf(entries),
+      sessionEvents: sessionPort(events).port,
+    });
+    await eventsOf(read, after);
+    await eventsOf(read);
+    expect(onControl).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 2])('reports a journal cursor past the end as one gap and goes on from the end (%s entries)', async (length) => {
+    const entries = Array.from({ length }, () => entry());
+    let down = true;
+    const { read } = reader({
+      listJournal: async (request) => {
+        if (down) throw new Error('boom');
+        return journalOf(entries)(request);
+      },
+    });
+    expect(await read('conductor:5')).toStrictEqual({ outcome: 'unavailable' });
+    down = false;
+    const [gap, ...rest] = await eventsOf(read);
+    expect(rest).toEqual([]);
+    expect(gap).toMatchObject({
+      source: { attemptId: 'att-1', kind: 'conductor' },
+      seq: length,
+      kind: 'gap',
+      summary: { missing: 5 - length },
+    });
+    expect(parseLaneSessionEvent(gap, types.isProxy).ok).toBe(true);
+    expect(await eventsOf(read)).toEqual([]);
+    entries.push(entry());
+    expect(cursors(await eventsOf(read))).toEqual([`conductor:${length + 1}`]);
+  });
+
+  it('reports no past-the-end gap when the journal is shorter after the first read', async () => {
+    const entries = [entry(), entry()];
+    const { read } = reader({ listJournal: journalOf(entries) });
+    expect(cursors(await eventsOf(read))).toEqual(['conductor:1', 'conductor:2']);
+    entries.length = 0;
+    expect(await eventsOf(read)).toEqual([]);
+  });
+
+  it('a cursor at the end of the journal is no gap', async () => {
+    const entries = [entry(), entry()];
+    const { read } = reader({ listJournal: journalOf(entries) });
+    expect(await eventsOf(read, 'conductor:2')).toEqual([]);
+    entries.push(entry());
+    expect(cursors(await eventsOf(read))).toEqual(['conductor:3']);
+  });
+
+  it.each<[string, readonly LaneSessionEvent[]]>([
+    ['another attempt', [sessionEvent(1), { ...sessionEvent(2), source: { attemptId: 'att-2', kind: 'runner' } }]],
+    ['another source', [{ ...sessionEvent(1), source: { attemptId: 'att-1', kind: 'conductor' } }]],
+    ['repeated seq', [sessionEvent(2), sessionEvent(2)]],
+    ['falling seq', [sessionEvent(2), sessionEvent(1)]],
+    ['not above the position', [sessionEvent(0)]],
+    ['unreadable event', [{ ...sessionEvent(1), at: 'private' }]],
+  ])("drops a session page with an event that is not this attempt's or does not rise (%s)", async (_name, page) => {
+    const readEvents = vi.fn<LaneSessionEventPort['readEvents']>(async () => ({
+      outcome: 'read',
+      events: page,
+      cursor: null,
+    }));
+    const { read, onControl } = reader({ sessionEvents: { readEvents } });
+    expect(cursors(await eventsOf(read))).toEqual(['conductor:1']);
+    expect(await eventsOf(read)).toEqual([]);
+    expect(readEvents.mock.calls.map(([request]) => request.after)).toEqual([null, null]);
+    expect(onControl.mock.calls).toEqual([['unavailable', 'session-events-unavailable']]);
+  });
+
+  it('leaves a journal entry with an undefined detail without text', async () => {
+    const { read } = reader({ listJournal: journalOf([entry({ detail: undefined as never })]) });
+    const [event] = await eventsOf(read);
+    expect(Object.hasOwn(event!, 'text')).toBe(false);
+    expect(event?.redaction).toBe('none');
+  });
+
   it.each(['conductor:x', 'other:1', 'conductor:1:2', ''])(
     'reads from the start for a malformed cursor (%s)',
     async (after) => {
@@ -433,7 +533,7 @@ describe('createAttemptTailReader', () => {
     expect(events.filter((e) => Object.hasOwn(e, 'text'))).toEqual([]);
   });
 
-  it('withholds a secret-shaped journal detail', async () => {
+  it('marks the detail that the journal read withheld as redacted', async () => {
     const secret = ['gh', 'p_', 'a1B2'.repeat(9)].join('');
     const useCase = new ListAttemptJournalUseCase({
       attemptRepo: { findAttemptById: async () => ATTEMPT } as never,
@@ -446,5 +546,6 @@ describe('createAttemptTailReader', () => {
     expect(JSON.stringify(events)).not.toContain(secret);
     expect(events).toHaveLength(1);
     expect(events[0]?.redaction).toBe('redacted');
+    expect(events[0]?.text).toMatch(/^\[detail withheld: secret-shaped \(/);
   });
 });

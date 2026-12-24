@@ -640,3 +640,138 @@ describe('tuiCommand offline display', () => {
     await shell.finish();
   });
 });
+
+/** A shell that holds only a session secret, with an exchange the test controls. */
+async function signInShell() {
+  const calls: Array<{ url: string; method: string; body: unknown }> = [];
+  const timers: Array<() => void> = [];
+  const held: Array<() => void> = [];
+  const exchange: { mode: 'good' | 'down' | 'held' | 'cut'; status: number } = { mode: 'down', status: 0 };
+  const good = fetchScript(calls);
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    if (!String(url).endsWith('/sessions/exchange') || exchange.mode === 'good') {
+      return good(url, init);
+    }
+    calls.push({ url: String(url), method: String(init.method), body: null });
+    if (exchange.mode === 'down') {
+      throw new Error('down');
+    }
+    if (exchange.mode === 'cut') {
+      const body = new ReadableStream({ pull: (stream) => stream.error(new Error('cut')) });
+      return new Response(body, { status: exchange.status });
+    }
+    return new Promise<Response>((resolve) => {
+      held.push(() => {
+        // Answered without a second record: the call is already in `calls`.
+        void fetchScript([])(url, init).then(resolve);
+      });
+    });
+  }) as unknown as typeof fetch;
+  const h = recordingRender();
+  const run = tuiCommand(['--thread-id', 'th-1'], captureIo(), makeRuntime(), {
+    interactive: true, render: h.render, nowIso: () => NOW,
+    apiUrl: 'http://api.test', sessionSecret: 'session-secret', fetchImpl,
+    retryTimers: { setTimer: (callback) => timers.push(callback), clearTimer: () => {} },
+  });
+  await flush();
+  const props = () => h.latest() as unknown as Props;
+  return {
+    calls,
+    timers,
+    held,
+    exchange,
+    props,
+    exchanges: () => calls.filter((c) => c.url.endsWith('/sessions/exchange')).length,
+    act: async (action: string) => {
+      props().onAction(action);
+      await flush();
+    },
+    finish: async () => {
+      h.finish();
+      await run;
+    },
+  };
+}
+
+describe('tuiCommand sign-in after an offline start', () => {
+  it('exchanges the secret again after the API was not reachable and then reads the screen', async () => {
+    const shell = await signInShell();
+    await shell.act('next');
+    expect(shell.exchanges()).toBe(1);
+    shell.exchange.mode = 'good';
+    shell.timers[0]?.();
+    await flush();
+    expect(shell.exchanges()).toBe(2);
+    expect(shell.props().inputLines?.join('\n')).toContain('q-1');
+    await shell.act('reload');
+    expect(shell.exchanges()).toBe(2);
+    await shell.finish();
+  });
+
+  it('shows why there is no token while the exchange cannot be reached', async () => {
+    const shell = await signInShell();
+    await shell.act('next');
+    expect(shell.props().rows).toEqual(['questions not read: network-error']);
+    await shell.act('next');
+    expect(shell.props().rows).toEqual(['permissions not read: network-error']);
+    await shell.finish();
+  });
+
+  it('sends no write while the exchange cannot be reached', async () => {
+    const shell = await signInShell();
+    const pressWriteKeys = async () => {
+      for (const key of [{ input: '', return: true }, { input: 'a' }, { input: 'y' }]) {
+        shell.props().onRawInput?.(key);
+        await flush();
+      }
+    };
+    await shell.act('next');
+    await pressWriteKeys();
+    shell.timers[0]?.();
+    await flush();
+    await pressWriteKeys();
+    expect(shell.props().onRawInput).toBeUndefined();
+    expect(shell.props().rows).toEqual(['questions not read: network-error']);
+    expect(shell.calls.map((c) => c.url)).toEqual(Array(2).fill('http://api.test/sessions/exchange'));
+    await shell.finish();
+  });
+
+  it('sends the secret once when the body of a 403 answer is cut off', async () => {
+    const shell = await signInShell();
+    shell.exchange.mode = 'cut';
+    shell.exchange.status = 403;
+    await shell.act('next');
+    expect(shell.exchanges()).toBe(1);
+    expect(shell.timers.length).toBeGreaterThan(0);
+    shell.timers.at(-1)?.();
+    await flush();
+    await shell.act('reload');
+    expect(shell.exchanges()).toBe(1);
+    await shell.finish();
+  });
+
+  it('sends the secret again when the body of a 502 answer is cut off', async () => {
+    const shell = await signInShell();
+    shell.exchange.mode = 'cut';
+    shell.exchange.status = 502;
+    await shell.act('next');
+    expect(shell.exchanges()).toBe(1);
+    shell.timers.at(-1)?.();
+    await flush();
+    expect(shell.exchanges()).toBe(2);
+    await shell.finish();
+  });
+
+  it('two reads at the same time share one exchange', async () => {
+    const shell = await signInShell();
+    shell.exchange.mode = 'held';
+    await shell.act('next');
+    await shell.act('reload');
+    expect(shell.exchanges()).toBe(1);
+    shell.held[0]?.();
+    await flush();
+    expect(shell.exchanges()).toBe(1);
+    expect(shell.props().inputLines?.join('\n')).toContain('q-1');
+    await shell.finish();
+  });
+});

@@ -8,197 +8,51 @@
  */
 
 import { isRecord } from "../../lib/attempt-wire";
+import { parseJournalList, type RunJournalEntryView } from "./map-run-journal";
+import {
+  HALT_STATES,
+  KEY_KINDS,
+  KEY_STEPS,
+  PARK_CLASSES,
+  PARK_REASONS,
+  RECONCILIATIONS,
+  RUN_STATES,
+  SEAT_TOOLS,
+  enumOf,
+  isNonNegativeInteger,
+  isRecordArray,
+  parseKeyStepOrNull,
+  parseNullableNumber,
+  parseNullableString,
+  parseStopModeOrNull,
+  parseString,
+  parseTier,
+  type RunJournalKeyKind,
+  type RunKeyStep,
+  type RunParkClass,
+  type RunSeatTool,
+  type RunState,
+  type RunStopModeView,
+  type RunsHaltState,
+} from "./map-runs-fields";
 
-/** The halt states a board or detail read reports. */
-export type RunsHaltState = "clear" | "halted" | "unreadable";
+export type { RunJournalEntryView } from "./map-run-journal";
+export type {
+  RunJournalEntryKind,
+  RunJournalKeyKind,
+  RunJournalOutcome,
+  RunKeyStep,
+  RunParkClass,
+  RunSeatTool,
+  RunState,
+  RunStopModeView,
+  RunsHaltState,
+} from "./map-runs-fields";
 
-/** The tool a seat ran on. */
-export type RunSeatTool = "opencode" | "agy";
-
-/** The stop modes a run may be stopped with (null when not stopping). */
-export type RunStopModeView = "graceful" | "force";
-
-/** The key kinds a run-journal entry can project to. */
-export type RunJournalKeyKind =
-  | "step"
-  | "stop"
-  | "resume"
-  | "request"
-  | "reaper"
-  | "merge";
-
-/** The steps a run key can name. */
-export type RunKeyStep =
-  | "prepare"
-  | "dispatch"
-  | "stop"
-  | "collect"
-  | "gate"
-  | "brief-check"
-  | "code-review"
-  | "pre-merge"
-  | "accept"
-  | "open-pr"
-  | "push"
-  | "merge"
-  | "premerge"
-  | "merge-enqueue"
-  | "ci"
-  | "park"
-  | "reconcile";
-
-/** The kinds a run-journal entry can carry. */
-export type RunJournalEntryKind = "intent" | "result" | "conduct";
-
-/** The outcomes a run-journal result can report. */
-export type RunJournalOutcome =
-  | "completed"
-  | "refused"
-  | "not-started"
-  | "cancelled-unstarted"
-  | "reconciled"
-  | "overtaken"
-  | "dry-run"
-  | "ambiguous"
-  | "uncertain";
-
-/** The park classes a parked record can carry. */
-export type RunParkClass =
-  | "transport-busy"
-  | "minor-only-fail"
-  | "gate-outside-owned"
-  | "blocker"
-  | "step-refused"
-  | "other";
-
-/** Every state a lane run can be in. */
-export type RunState =
-  | "ready"
-  | "dispatching"
-  | "running"
-  | "seat-failed"
-  | "collecting"
-  | "gating"
-  | "brief-check"
-  | "code-review"
-  | "fixing"
-  | "accepting"
-  | "awaiting-premerge"
-  | "opening-pr"
-  | "pushing"
-  | "watching-ci"
-  | "merging"
-  | "merged"
-  | "stopped"
-  | "parked";
-
-const RUN_STATES: readonly string[] = [
-  "ready",
-  "dispatching",
-  "running",
-  "seat-failed",
-  "collecting",
-  "gating",
-  "brief-check",
-  "code-review",
-  "fixing",
-  "accepting",
-  "awaiting-premerge",
-  "opening-pr",
-  "pushing",
-  "watching-ci",
-  "merging",
-  "merged",
-  "stopped",
-  "parked",
-];
-
-const HALT_STATES: readonly string[] = ["clear", "halted", "unreadable"];
-const SEAT_TOOLS: readonly string[] = ["opencode", "agy"];
-const STOP_MODES: readonly string[] = ["graceful", "force"];
-const PARK_CLASSES: readonly string[] = [
-  "transport-busy",
-  "minor-only-fail",
-  "gate-outside-owned",
-  "blocker",
-  "step-refused",
-  "other",
-];
-/** The park reasons a parked record can carry (mirrors LANE_RUN_PARK_REASONS). */
-const PARK_REASONS: readonly string[] = [
-  "one-way-door",
-  "seat-plan-exhausted",
-  "fix-seats-exhausted",
-  "blocker-after-round-2",
-  "ambiguous",
-  "artifacts-unsealed",
-  "cost-ceiling",
-  "ci-failed-no-rounds",
-  "branch-behind",
-  "review-seat-unavailable",
-  "escalation-seat-unavailable",
-  "halted",
-  "stop-unconfirmed",
-  "stop-refused",
-  "acceptance-rejected",
-  "step-refused",
-  "owner-merge",
-  "fix-no-progress",
-  "gate-infrastructure",
-  "no-worktree",
-  "gate-unrelated",
-  "base-refresh-needed",
-  "base-refresh-conflict",
-  "ci-unreadable",
-  "intent-key-spent",
-  "second-review-unavailable",
-  "diff-too-large",
-];
 /** A base branch is `main` or `chain/<name>` of lowercase-dash segments. */
 const BASE_BRANCH_MAIN = /^main$/;
 const BASE_BRANCH_CHAIN = /^chain\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const BASE_BRANCH_MAX_LENGTH = 200;
-const KEY_KINDS: readonly string[] = [
-  "step",
-  "stop",
-  "resume",
-  "request",
-  "reaper",
-  "merge",
-];
-const KEY_STEPS: readonly string[] = [
-  "prepare",
-  "dispatch",
-  "stop",
-  "collect",
-  "gate",
-  "brief-check",
-  "code-review",
-  "pre-merge",
-  "accept",
-  "open-pr",
-  "push",
-  "merge",
-  "premerge",
-  "merge-enqueue",
-  "ci",
-  "park",
-  "reconcile",
-];
-const JOURNAL_KINDS: readonly string[] = ["intent", "result", "conduct"];
-const JOURNAL_OUTCOMES: readonly string[] = [
-  "completed",
-  "refused",
-  "not-started",
-  "cancelled-unstarted",
-  "reconciled",
-  "overtaken",
-  "dry-run",
-  "ambiguous",
-  "uncertain",
-];
-const RECONCILIATIONS: readonly string[] = ["unread", "ambiguous"];
-
 export interface RunSeatSummaryView {
   readonly seatId: string;
   readonly model: string;
@@ -278,101 +132,6 @@ export interface RunsBoardView {
   readonly driverLeaseLapsed: boolean | null;
   readonly runs: readonly RunCardView[];
   readonly runsTruncated: boolean;
-}
-
-export interface RunJournalEntryView {
-  readonly entryId: string;
-  readonly kind: RunJournalEntryKind;
-  readonly key: string | null;
-  readonly keyKind: RunJournalKeyKind | null;
-  readonly step: RunKeyStep | null;
-  readonly runId: string | null;
-  readonly recordedAtIso: string;
-  readonly isWouldAct: boolean;
-  readonly mode: RunStopModeView | "commit-pending" | null;
-  readonly expectedRevision: number | null;
-  readonly mintedId: string | null;
-  readonly outcome: RunJournalOutcome | null;
-  readonly reasonCode: string | null;
-  readonly detail: string | null;
-  readonly grantId: string | null;
-  readonly state: RunState | null;
-}
-
-function isNonNegativeInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0;
-}
-
-function parseString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function parseNullableString(value: unknown): string | null | undefined {
-  if (value === null) {
-    return null;
-  }
-  return parseString(value);
-}
-
-function parseNullableNumber(value: unknown): number | null | undefined {
-  if (value === null) {
-    return null;
-  }
-  return typeof value === "number" ? value : undefined;
-}
-
-function enumOrNull(
-  value: unknown,
-  allowed: readonly string[],
-): string | null | undefined {
-  const parsed = parseNullableString(value);
-  if (parsed === undefined) {
-    return undefined;
-  }
-  if (parsed !== null && !allowed.includes(parsed)) {
-    return undefined;
-  }
-  return parsed;
-}
-
-function enumOf(value: unknown, allowed: readonly string[]): string | undefined {
-  const parsed = parseString(value);
-  if (parsed === undefined || !allowed.includes(parsed)) {
-    return undefined;
-  }
-  return parsed;
-}
-
-/** An array of objects with no holes and no non-object members. */
-function isRecordArray(value: unknown): value is Record<string, unknown>[] {
-  if (!Array.isArray(value)) {
-    return false;
-  }
-  for (let index = 0; index < value.length; index += 1) {
-    if (!(index in value) || !isRecord(value[index])) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function parseTier(value: unknown): 1 | 2 | undefined {
-  if (value === 1 || value === 2) {
-    return value;
-  }
-  return undefined;
-}
-
-function parseStopModeOrNull(value: unknown): RunStopModeView | null | undefined {
-  return enumOrNull(value, STOP_MODES) as RunStopModeView | null | undefined;
-}
-
-function parseStateOrNull(value: unknown): RunState | null | undefined {
-  return enumOrNull(value, RUN_STATES) as RunState | null | undefined;
-}
-
-function parseKeyStepOrNull(value: unknown): RunKeyStep | null | undefined {
-  return enumOrNull(value, KEY_STEPS) as RunKeyStep | null | undefined;
 }
 
 function parseSeat(value: unknown): RunSeatSummaryView | null | undefined {
@@ -822,153 +581,6 @@ export function parseRunsBoardEnvelope(
       runsTruncated: result.runsTruncated,
     },
   };
-}
-
-function parseJournalScalars(value: Record<string, unknown>):
-  | {
-      readonly entryId: string;
-      readonly kind: RunJournalEntryKind;
-      readonly recordedAtIso: string;
-    }
-  | null {
-  const entryId = parseString(value.entryId);
-  const kind = enumOf(value.kind, JOURNAL_KINDS) as RunJournalEntryKind | undefined;
-  const recordedAtIso = parseString(value.recordedAtIso);
-  if (
-    entryId === undefined ||
-    kind === undefined ||
-    recordedAtIso === undefined
-  ) {
-    return null;
-  }
-  return { entryId, kind, recordedAtIso };
-}
-
-function parseJournalOptionals(value: Record<string, unknown>):
-  | {
-      readonly key: string | null;
-      readonly keyKind: RunJournalKeyKind | null;
-      readonly step: RunKeyStep | null;
-      readonly runId: string | null;
-      readonly mode: RunStopModeView | "commit-pending" | null;
-      readonly expectedRevision: number | null;
-      readonly mintedId: string | null;
-      readonly outcome: RunJournalOutcome | null;
-      readonly reasonCode: string | null;
-      readonly detail: string | null;
-      readonly grantId: string | null;
-      readonly state: RunState | null;
-    }
-  | null {
-  const key = parseNullableString(value.key);
-  const keyKind = enumOrNull(value.keyKind, KEY_KINDS) as
-    | RunJournalKeyKind
-    | null
-    | undefined;
-  const step = parseKeyStepOrNull(value.step);
-  const runId = parseNullableString(value.runId);
-  const mode = enumOrNull(value.mode, [...STOP_MODES, "commit-pending"]) as
-    | RunStopModeView
-    | "commit-pending"
-    | null
-    | undefined;
-  const expectedRevision = parseNullableNumber(value.expectedRevision);
-  const mintedId = parseNullableString(value.mintedId);
-  const outcome = enumOrNull(value.outcome, JOURNAL_OUTCOMES) as
-    | RunJournalOutcome
-    | null
-    | undefined;
-  const reasonCode = parseNullableString(value.reasonCode);
-  const detail = parseNullableString(value.detail);
-  const grantId = parseNullableString(value.grantId);
-  const state = parseStateOrNull(value.state);
-  if (
-    key === undefined ||
-    keyKind === undefined ||
-    step === undefined ||
-    runId === undefined ||
-    mode === undefined ||
-    expectedRevision === undefined ||
-    mintedId === undefined ||
-    outcome === undefined ||
-    reasonCode === undefined ||
-    detail === undefined ||
-    grantId === undefined ||
-    state === undefined
-  ) {
-    return null;
-  }
-  return {
-    key,
-    keyKind,
-    step,
-    runId,
-    mode,
-    expectedRevision,
-    mintedId,
-    outcome,
-    reasonCode,
-    detail,
-    grantId,
-    state,
-  };
-}
-
-function parseJournalEntry(value: unknown): RunJournalEntryView | null {
-  if (!isRecord(value)) {
-    return null;
-  }
-  const scalars = parseJournalScalars(value);
-  if (scalars === null) {
-    return null;
-  }
-  if (typeof value.isWouldAct !== "boolean") {
-    return null;
-  }
-  const optional = parseJournalOptionals(value);
-  if (optional === null) {
-    return null;
-  }
-  if (
-    (optional.expectedRevision !== null &&
-      !Number.isInteger(optional.expectedRevision)) ||
-    (optional.key !== null && optional.key.length === 0)
-  ) {
-    return null;
-  }
-  return {
-    entryId: scalars.entryId,
-    kind: scalars.kind,
-    key: optional.key,
-    keyKind: optional.keyKind,
-    step: optional.step,
-    runId: optional.runId,
-    recordedAtIso: scalars.recordedAtIso,
-    isWouldAct: value.isWouldAct,
-    mode: optional.mode,
-    expectedRevision: optional.expectedRevision,
-    mintedId: optional.mintedId,
-    outcome: optional.outcome,
-    reasonCode: optional.reasonCode,
-    detail: optional.detail,
-    grantId: optional.grantId,
-    state: optional.state,
-  };
-}
-
-function parseJournalList(value: unknown): RunJournalEntryView[] | null {
-  if (!isRecordArray(value)) {
-    return null;
-  }
-  const entries: RunJournalEntryView[] = [];
-  for (const entry of value) {
-    const parsed = parseJournalEntry(entry);
-    if (parsed === null) {
-      return null;
-    }
-    entries.push(parsed);
-  }
-  return entries;
 }
 
 /** The parsed `GET /v1/runs/:id` view: listed, not-found, or unknown. */

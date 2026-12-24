@@ -8,6 +8,7 @@
  * the load result, so a field added to the installation later stays out until
  * it is named here. Credential file paths are copied; credential values and
  * the owner public key are not, and a telemetry salt is reduced to a flag.
+ * `withoutSettingsLocations` gives the view without ssh aliases and paths.
  */
 
 import {
@@ -102,7 +103,8 @@ export interface SettingsSecurityText {
  * The read-only summary answer of `GET /v1/settings`. `freeTier`, `autoMerge`
  * and the host, seat and tool lists are filled only for a loaded file; an
  * absent file still carries an environment-derived model, and none of it
- * appears here.
+ * appears here. `file`, `credentials` and each host's `sshAlias` and
+ * `worktreeRoot` are absent from the view without locations.
  */
 export interface SettingsSummary {
   readonly status: 'loaded' | 'absent' | 'invalid';
@@ -117,7 +119,7 @@ export interface SettingsSummary {
   /** True when a telemetry salt is set; the salt itself is never copied. */
   readonly telemetrySaltSet: boolean;
   readonly security: SettingsSecurityText;
-  readonly credentials: readonly SettingsCredentialPath[];
+  readonly credentials?: readonly SettingsCredentialPath[];
 }
 
 function securityText(): SettingsSecurityText {
@@ -283,4 +285,26 @@ export function buildSettingsSummary(loadResult: LoadResult): SettingsSummary {
         errors: [SETTINGS_UNKNOWN_STATUS_ERROR],
       };
   }
+}
+
+/**
+ * The same summary without what says where things are: the installation file,
+ * the credential file paths, each host's ssh alias and worktree root, and the
+ * loader's errors, which name the file.
+ */
+export function withoutSettingsLocations(
+  summary: SettingsSummary,
+): SettingsSummary {
+  // An undefined member is left out of the JSON answer.
+  return {
+    ...summary,
+    file: undefined,
+    credentials: undefined,
+    errors: [],
+    hosts: summary.hosts.map((host) => ({
+      ...host,
+      sshAlias: undefined,
+      worktreeRoot: undefined,
+    })),
+  };
 }

@@ -99,7 +99,6 @@ import {
   BOARD_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS,
-  CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX,
@@ -126,7 +125,7 @@ import {
   UNIT_SIZE_BOUNDS,
   readSentinelPolicyBlock,
 } from './policy.js';
-import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
+import { appendAll, hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
   AGY_GUARD_KEYS,
@@ -197,7 +196,7 @@ import {
 export { POLICY_KEYS };
 import { readTelemetryPolicyBlock } from './telemetry-policy.js';
 import { readSeatsPolicyBlock } from './seats-policy.js';
-import { isInactiveAt, readSeatAvailability, SEAT_DAILY_REQUEST_BUDGET_BOUNDS } from './seat-availability.js';
+import { readSeatAvailability, SEAT_DAILY_REQUEST_BUDGET_BOUNDS } from './seat-availability.js';
 
 export type ParseResult =
   | { ok: true; installation: FleetInstallation; warnings?: string[] }
@@ -3012,158 +3011,6 @@ function readConductorSlowSuites(record: JsonObject, errors: string[]): Conducto
   return value;
 }
 
-const ESCALATION_SEAT_ID_MAX_LENGTH = 128;
-
-/** The optional escalation seat id: a bounded, whitespace-free, secret-free string; a value is never echoed. */
-function readConductorEscalationSeat(
-  record: JsonObject,
-  errors: string[],
-): string | undefined {
-  if (!Object.hasOwn(record, 'escalationSeat')) {
-    return undefined;
-  }
-  const value = record.escalationSeat;
-  if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    value.length > ESCALATION_SEAT_ID_MAX_LENGTH ||
-    /\s/u.test(value)
-  ) {
-    errors.push('policy.conductor.escalationSeat: must be a non-empty seat identifier');
-    return undefined;
-  }
-  if (containsSecretShape(value)) {
-    errors.push('policy.conductor.escalationSeat: refused');
-    return undefined;
-  }
-  return value;
-}
-
-/** The optional escalation triage switch: exactly `off` or `on`. */
-function readConductorEscalationTriage(
-  record: JsonObject,
-  errors: string[],
-): 'off' | 'on' | undefined {
-  if (!Object.hasOwn(record, 'escalationTriage')) {
-    return undefined;
-  }
-  const value = readOwnDataProperty(record as Record<string, unknown>, 'escalationTriage');
-  if (value !== 'off' && value !== 'on') {
-    errors.push('policy.conductor.escalationTriage: must be one of off, on');
-    return undefined;
-  }
-  return value;
-}
-
-/** The optional escalation cost cap: null or a finite USD amount within the inclusive bounds. */
-function readConductorEscalationCostCapUsd(
-  record: JsonObject,
-  errors: string[],
-): number | null | undefined {
-  if (!Object.hasOwn(record, 'escalationCostCapUsd')) {
-    return undefined;
-  }
-  const value = readOwnDataProperty(record as Record<string, unknown>, 'escalationCostCapUsd');
-  if (
-    value !== null &&
-    (typeof value !== 'number' ||
-      !Number.isFinite(value) ||
-      value < CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.min ||
-      value > CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.max)
-  ) {
-    errors.push(
-      'policy.conductor.escalationCostCapUsd: must be a finite number 0.5..50 or null',
-    );
-    return undefined;
-  }
-  return value;
-}
-
-/** The optional auto-landing classes: at most two distinct `tier-1` or `tier-2` entries. */
-function readConductorAutoLandClasses(
-  record: JsonObject,
-  errors: string[],
-): readonly ('tier-1' | 'tier-2')[] | undefined {
-  if (!Object.hasOwn(record, 'autoLandClasses')) {
-    return undefined;
-  }
-  const value = readOwnDataProperty(record as Record<string, unknown>, 'autoLandClasses');
-  if (!Array.isArray(value) || types.isProxy(value) || value.length > 2) {
-    errors.push(
-      'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-    );
-    return undefined;
-  }
-  const classes: ('tier-1' | 'tier-2')[] = [];
-  const seen = new Set<string>();
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-    if (descriptor === undefined || !('value' in descriptor)) {
-      errors.push(
-        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-      );
-      return undefined;
-    }
-    const item = descriptor.value;
-    if (item !== 'tier-1' && item !== 'tier-2') {
-      errors.push(
-        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-      );
-      return undefined;
-    }
-    if (seen.has(item)) {
-      errors.push(
-        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-      );
-      return undefined;
-    }
-    seen.add(item);
-    classes.push(item);
-  }
-  return classes;
-}
-
-/**
- * Refuses an escalation seat that names no declared seat, is not a member of `chains.fix`, or whose model is a reviewer's model:
- * a reviewer seat is one holding a reviewer role or listed in the reviewer chains. The seat id is
- * never echoed.
- */
-function checkEscalationSeat(
-  escalationSeat: string,
-  seats: readonly SeatSection[] | undefined,
-  chains: ChainsSection | undefined,
-  errors: string[],
-): void {
-  const seat = (seats ?? []).find((candidate) => candidate.id === escalationSeat);
-  if (seat === undefined) {
-    errors.push('policy.conductor.escalationSeat: unknown-escalation-seat');
-    return;
-  }
-  // A seat turned off is skipped wherever it is named, so nothing about it can make the file invalid.
-  if (isInactiveAt(seat.state, seat.until, Date.now())) {
-    return;
-  }
-  // The conductor escalates only to a fix seat of the run's plan, which is built from `chains.fix`.
-  if (!(chains?.fix ?? []).some((step) => step.seatId === escalationSeat)) {
-    errors.push('policy.conductor.escalationSeat: escalation-seat-not-in-fix-chain');
-    return;
-  }
-  const chainSeatIds = new Set<string>(
-    [...(chains?.reviewer ?? []), ...(chains?.['high-risk-reviewer'] ?? [])].map((step) => step.seatId),
-  );
-  const normalise = (model: string): string => model.trim().toLowerCase();
-  const equalsReviewer = (seats ?? []).some(
-    (candidate) =>
-      normalise(candidate.model) === normalise(seat.model) &&
-      (candidate.roles.includes('reviewer') ||
-        candidate.roles.includes('high-risk-reviewer') ||
-        chainSeatIds.has(candidate.id)),
-  );
-  if (equalsReviewer) {
-    errors.push('policy.conductor.escalationSeat: escalation-seat-equals-reviewer');
-  }
-}
-
 function parseConductorRepairs(
   reaper: JsonObject,
   errors: string[],
@@ -3902,10 +3749,6 @@ function parseConductorPolicy(
     ? readRequiredBoolean(value, 'codeReviewBesideBriefCheck', 'policy.conductor.codeReviewBesideBriefCheck', errors)
     : undefined;
   const premergeMode = readConductorPremergeMode(value, errors);
-  const escalationSeat = readConductorEscalationSeat(value, errors);
-  const escalationTriage = readConductorEscalationTriage(value, errors);
-  const escalationCostCapUsd = readConductorEscalationCostCapUsd(value, errors);
-  const autoLandClasses = readConductorAutoLandClasses(value, errors);
   const ciFixRounds = readConductorMinutes(
     value,
     'ciFixRounds',
@@ -3950,10 +3793,6 @@ function parseConductorPolicy(
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
     ...(codeReviewBesideBriefCheck !== undefined ? { codeReviewBesideBriefCheck } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
-    ...(escalationSeat !== undefined ? { escalationSeat } : {}),
-    ...(escalationTriage !== undefined ? { escalationTriage } : {}),
-    ...(escalationCostCapUsd !== undefined ? { escalationCostCapUsd } : {}),
-    ...(autoLandClasses !== undefined ? { autoLandClasses } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(slowSuites !== undefined ? { slowSuites } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
@@ -4616,7 +4455,7 @@ function parsePolicyBlock<T>(
   }
   const result = read(section[key]);
   if (!result.ok) {
-    errors.push(...result.errors);
+    appendAll(errors, result.errors);
     return undefined;
   }
   return result.policy;
@@ -5323,10 +5162,6 @@ function parseInstallationV2(value: JsonObject): ParseResult {
   const knownSeatIds = new Set<string>((seats ?? []).map((seat) => seat.id));
   const chains = parseV2Chains(value, knownSeatIds, errors);
   const policy = parseV2Policy(value, errors, warnings, seats, hosts);
-  const escalationSeat = policy?.conductor?.escalationSeat;
-  if (escalationSeat !== undefined) {
-    checkEscalationSeat(escalationSeat, seats, chains, errors);
-  }
   const shelf = parseV2Shelf(value, errors);
   const forge = parseV2Forge(value, errors);
   const verification = parseV2Verification(value, errors);

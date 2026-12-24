@@ -106,6 +106,7 @@ import { scorecardCommands } from './commands/scorecard.js';
 import { spendCommands } from './commands/spend.js';
 import { laneCommand } from './commands/lane.js';
 import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
+import { todoCommand, type TodoCliOptions } from './todo.js';
 
 export { resolveRunnerSettings };
 
@@ -1242,6 +1243,7 @@ Commands:
     (owner-key init --out <path> generates a 0600 Ed25519 owner key file; owner-key public --key <path> derives the public key)
   questions ask|list|show|answer|sync|expire|acknowledge|wait
   owner-items add|list|resolve|withdraw
+  todo [--project <id>] [--kind <kind>] [--all] [--json]
   plan import|check|link-pr|declare|brief-check|list
   help | --help
 
@@ -1255,6 +1257,27 @@ function compareCodeUnits(a: string, b: string): number {
 function groupHelp(group: string): string {
   const subcommands = Object.keys(COMMANDS[group] ?? {}).sort(compareCodeUnits);
   return `Usage: fleet-v2 ${group} <subcommand> [--json '<payload>'] [--flag value ...]\nSubcommands: ${subcommands.join(', ')}\nSee: fleet-v2 --help`;
+}
+
+interface TableCommand {
+  readonly subcommand: string;
+  readonly handler: CommandHandler;
+  readonly rest: readonly string[];
+}
+
+/** Pick the subcommand of a `COMMANDS` group; `null` after reporting a usage error. Needs no runtime. */
+function selectTableCommand(group: string, tokens: readonly string[], io: CliIo): TableCommand | null {
+  if (tokens.length === 0 || tokens[0].startsWith('--')) {
+    io.stderr(`${groupHelp(group)}\n`);
+    return null;
+  }
+  const [subcommand, ...rest] = tokens;
+  const subcommands = COMMANDS[group];
+  if (!Object.hasOwn(subcommands, subcommand)) {
+    io.stderr(`Unknown ${group} subcommand: ${subcommand}\n${groupHelp(group)}\n`);
+    return null;
+  }
+  return { subcommand, handler: subcommands[subcommand], rest };
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,6 +1312,41 @@ export function composeDaemonRuntimeFromInstallation(
   );
 }
 
+function composeInstalledRuntime(stateDir: string | undefined, io: CliIo): FleetCliRuntime | null {
+  const loadResult = loadInstallation();
+  if (loadResult.status === 'invalid') {
+    io.stderr(`installation invalid (${loadResult.file}):\n`);
+    for (const error of loadResult.errors) {
+      io.stderr(`${error}\n`);
+    }
+    return null;
+  }
+  return createFleetCliRuntime({
+    stateDir,
+    installation: loadResult.installation,
+    onOwnerKeyWarning: (message) => io.stderr(`${message}\n`),
+  });
+}
+
+/** `todo` refuses a missing state directory rather than creating it and reading it as an empty list. */
+function openTodoRuntime(
+  stateDir: string | undefined,
+  io: CliIo,
+  injected: FleetCliRuntime | undefined,
+): FleetCliRuntime | null {
+  if (stateDir !== undefined && !(existsSync(stateDir) && statSync(stateDir).isDirectory())) {
+    io.stderr('--state-dir must name an existing directory\n');
+    return null;
+  }
+  if (injected !== undefined) {
+    return injected;
+  }
+  if (stateDir === undefined) {
+    io.stderr('todo: no state directory is set: the list is held in memory and is therefore empty\n');
+  }
+  return composeInstalledRuntime(stateDir, io);
+}
+
 export async function runCli(
   argv: readonly string[],
   io: CliIo = processIo,
@@ -1313,6 +1371,7 @@ export async function runCli(
   runnersOptions?: RunnersCliOptions,
   optimizerOptions?: OptimizerCliOptions,
   lifecycleOptions?: LifecycleCliOptions,
+  todoOptions?: TodoCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1327,6 +1386,11 @@ export async function runCli(
     // The doctor reads the installation itself and refuses a missing or
     // invalid one with exit 1; it never composes the state-backed runtime.
     const group = restArgv[0];
+    // The top-level help needs no file, state or runtime.
+    if (isHelpToken(group)) {
+      io.stdout(`${HELP_TEXT}\n`);
+      return 0;
+    }
     if (group === 'doctor') {
       return await doctorCommand(restArgv.slice(1), io, { ...doctorOptions, stateDir: doctorOptions?.stateDir ?? stateDir });
     }
@@ -1391,6 +1455,9 @@ export async function runCli(
     }
     if (group === 'lifecycle') {
       return await lifecycleCommand(restArgv.slice(1), io, { stateDir: lifecycleOptions?.stateDir ?? stateDir });
+    }
+    if (group === 'todo') {
+      return await todoCommand(restArgv.slice(1), io, () => openTodoRuntime(stateDir, io, runtime), todoOptions);
     }
     // The hostd group prints one host's agent configuration from the installation; it composes no runtime and opens no connection.
     if (group === 'hostd') {
@@ -1507,25 +1574,18 @@ export async function runCli(
         return 2;
       }
     }
+    // A missing or unknown subcommand of a table group is a usage error whatever the installation says.
+    const tableCommand = Object.hasOwn(COMMANDS, group)
+      ? selectTableCommand(group, restArgv.slice(1), io)
+      : undefined;
+    if (tableCommand === null) {
+      return 2;
+    }
     // An explicitly injected runtime stays authoritative; only a call without
     // one composes a fresh runtime bound to the resolved state directory.
-    let activeRuntime: FleetCliRuntime;
-    if (runtime !== undefined) {
-      activeRuntime = runtime;
-    } else {
-      const loadResult = loadInstallation();
-      if (loadResult.status === 'invalid') {
-        io.stderr(`installation invalid (${loadResult.file}):\n`);
-        for (const error of loadResult.errors) {
-          io.stderr(`${error}\n`);
-        }
-        return 2;
-      }
-      activeRuntime = createFleetCliRuntime({
-        stateDir,
-        installation: loadResult.installation,
-        onOwnerKeyWarning: (message) => io.stderr(`${message}\n`),
-      });
+    const activeRuntime = runtime ?? composeInstalledRuntime(stateDir, io);
+    if (activeRuntime === null) {
+      return 2;
     }
     // The projects group manages its profiles through the composed runtime
     // (the state-backed pattern), not the installation file itself.
@@ -1579,32 +1639,11 @@ export async function runCli(
         ...(tuiOptions?.timeoutMs !== undefined ? { timeoutMs: tuiOptions.timeoutMs } : {}),
       });
     }
-    if (group === 'help' || group === '--help' || group === '-h') {
-      io.stdout(`${HELP_TEXT}\n`);
-      return 0;
-    }
-    const subcommands = COMMANDS[group];
-    if (subcommands === undefined) {
+    if (tableCommand === undefined) {
       io.stderr(`Unknown command: ${group}\nRun 'fleet-v2 --help' for the available commands.\n`);
       return 2;
     }
-    let subcommand: string | null = null;
-    let rest: readonly string[] = [];
-    if (restArgv.length > 1 && !restArgv[1].startsWith('--')) {
-      subcommand = restArgv[1];
-      rest = restArgv.slice(2);
-    } else {
-      rest = restArgv.slice(1);
-    }
-    if (subcommand === null) {
-      io.stderr(`${groupHelp(group)}\n`);
-      return 2;
-    }
-    const handler = subcommands[subcommand];
-    if (handler === undefined) {
-      io.stderr(`Unknown ${group} subcommand: ${subcommand}\n${groupHelp(group)}\n`);
-      return 2;
-    }
+    const { subcommand, handler, rest } = tableCommand;
     // `questions` id subcommands and `knowledge candidates` take one bare
     // positional id; every other group keeps the strict flags-only shape.
     const allowPositional =

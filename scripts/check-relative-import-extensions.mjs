@@ -7,10 +7,11 @@
 // Which workspaces are checked is an EXPLICIT workspace list, never inferred
 // from tsconfig files: the workspaces are enumerated read-only from the root
 // package.json `workspaces` globs, then classified as CHECKED or EXCLUDED.
-// CHECKED: every `packages/*` workspace, plus `apps/cli`, `apps/api` and
-// `apps/mcp` (the last is tsc-emitted like the CLI, not bundler-built).
-// EXCLUDED: only bundler-built apps, each named with a one-line reason.
-// Any enumerated workspace in neither list is an error, never a silent skip.
+// CHECKED: every `packages/*` workspace, plus the tsc-emitted apps
+// `apps/cli`, `apps/mcp` and `apps/hostd`. EXCLUDED: bundler-built apps and
+// packages consumed only by them, each named with a one-line reason.
+// Any enumerated workspace in neither list is an error, never a silent skip,
+// and so is a checked workspace without a source file under `src`.
 //
 // Usage:
 //   node scripts/check-relative-import-extensions.mjs [--root <dir>]
@@ -42,17 +43,16 @@ const FROM_SPECIFIER =
 const EXCLUDED = new Map([
   ["apps/web", "bundler-built Next.js app, never resolved by plain Node ESM"],
   [
+    "apps/api",
+    "bundled by Nitro, whose server imports are extensionless on purpose",
+  ],
+  [
     "packages/ui",
     "noEmit component library consumed only through the bundler-built apps/web",
   ],
 ]);
 // Workspaces always checked, besides every `packages/*` workspace.
-const CHECKED_APPS = new Set([
-  "apps/cli",
-  "apps/api",
-  "apps/mcp",
-  "apps/hostd",
-]);
+const CHECKED_APPS = new Set(["apps/cli", "apps/mcp", "apps/hostd"]);
 const HELP = `Usage: node ${NAME}.mjs [--root <dir>]
 Checks every CHECKED workspace's TypeScript source for relative imports
 missing an explicit file extension (plain Node ESM resolution). CHECKED is
@@ -486,23 +486,31 @@ function classifyWorkspaces(workspaces) {
   return checked;
 }
 
-// TypeScript sources of every checked workspace that has a src directory.
+// Whether the workspace has a src directory; unreadable is an error.
+function hasSourceDirectory(src, root) {
+  try {
+    return statSync(src).isDirectory();
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    console.error(`${NAME}: cannot read ${path.relative(root, src)}`);
+    process.exit(2);
+  }
+}
+
+// TypeScript sources of every checked workspace, and the checked workspaces
+// in which none was found.
 function collectCheckedSources(root, checked) {
   const files = [];
+  const empty = [];
   for (const workspace of checked) {
     const src = path.join(root, workspace, "src");
-    try {
-      if (!statSync(src).isDirectory()) continue;
-    } catch (error) {
-      if (error?.code === "ENOENT") continue; // no src directory in this workspace
-      console.error(`${NAME}: cannot read ${path.relative(root, src)}`);
-      process.exit(2);
-    }
+    const before = files.length;
     // A listed workspace is checked regardless of its tsconfig: emission is
     // decided by the explicit list above, never inferred from tsconfig.
-    collectSources(src, root, files);
+    if (hasSourceDirectory(src, root)) collectSources(src, root, files);
+    if (files.length === before) empty.push(workspace);
   }
-  return files;
+  return { files, empty };
 }
 
 function main() {
@@ -518,18 +526,21 @@ function main() {
   }
 
   const checked = classifyWorkspaces(enumerateWorkspaces(root));
-  const files = collectCheckedSources(root, checked);
+  const { files, empty } = collectCheckedSources(root, checked);
 
   const findings = [];
   for (const file of files.sort(compareStrings)) scanFile(file, root, findings);
   for (const finding of findings) console.log(finding);
+  for (const workspace of empty) console.log(`${workspace} no source file found under src`);
   if (findings.length > 0) {
     console.error(
       `${NAME}: ${findings.length} extensionless relative import${findings.length === 1 ? "" : "s"}`
     );
-    process.exit(1);
   }
-  process.exit(0);
+  if (empty.length > 0) {
+    console.error(`${NAME}: ${empty.length} checked workspace${empty.length === 1 ? "" : "s"} without a source file`);
+  }
+  process.exit(findings.length + empty.length > 0 ? 1 : 0);
 }
 
 main();

@@ -7,6 +7,7 @@
  * enforced; every response is no-store and the login code is never echoed.
  */
 
+import { configuredApiOrigin } from "../../../lib/api/configured-origin";
 import {
   exchangeLoginCode,
   hasJsonContentType,
@@ -17,11 +18,6 @@ import {
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-
-function apiBaseUrl(): string {
-  const raw = process.env.FLEET_API_URL ?? process.env.NEXT_PUBLIC_FLEET_API_URL;
-  return (raw ?? "").trim();
-}
 
 function toResponse(result: ProxyResult): Response {
   return new Response(JSON.stringify(result.body), {
@@ -36,9 +32,12 @@ export async function POST(request: Request): Promise<Response> {
     return toResponse({ status: 403, body: { error: originCheck.error } });
   }
 
-  const baseUrl = apiBaseUrl();
-  if (baseUrl.length === 0) {
+  const api = configuredApiOrigin();
+  if (api.status === "unconfigured") {
     return toResponse({ status: 503, body: { error: "api boundary is not configured" } });
+  }
+  if (api.status === "invalid") {
+    return toResponse({ status: 503, body: { error: api.reason } });
   }
 
   if (!hasJsonContentType(request)) {
@@ -53,6 +52,6 @@ export async function POST(request: Request): Promise<Response> {
     return toResponse({ status: body.status, body: { error: body.error } });
   }
 
-  const result = await exchangeLoginCode({ body: body.body, apiBaseUrl: baseUrl });
+  const result = await exchangeLoginCode({ body: body.body, apiBaseUrl: api.origin });
   return toResponse(result);
 }

@@ -163,6 +163,59 @@ describe.each(factories)('attempt repository over a %s', (_name, factory) => {
 
     expect(await repository.findAttemptById('a')).toEqual(stored(input));
   });
+
+  it('refuses to save an attempt that the next read would refuse', async () => {
+    const open = factory();
+    const kept = record('a');
+    await open().saveAttempt(kept);
+    const broken: ReadonlyArray<readonly [string, unknown]> = [
+      ['kind', 'second'],
+      ['state', 'finished'],
+      ['outcome', 'secret-outcome'],
+      ['stopReason', null],
+      ['worktreePath', 7],
+      ['sessionId', 7],
+      ['fixNumber', Number.NaN],
+      ['dispatchRevision', -1],
+      ['completionReceipt', ['secret']],
+      ['artifacts', 'secret'],
+      ['usage', 7],
+      ['runner', []],
+      ['constructor', 'secret'],
+    ];
+
+    for (const [key, value] of broken) {
+      const bad = { ...record('a', { revision: 1 }), [key]: value } as unknown as AttemptRecord;
+      const error: unknown = await open()
+        .saveAttempt(bad)
+        .catch((failure: unknown) => failure);
+      expect(error, key).toMatchObject({ name: 'AttemptRecordFieldError' });
+      expect((error as Error).message, key).toBe(`Invalid field ${key} on attempt a: the record was not saved`);
+    }
+
+    expect(await open().listAllAttempts()).toEqual([stored(kept)]);
+  });
+
+  it('refuses to save an id that a store cannot give back', async () => {
+    const open = factory();
+    const kept = record('a');
+    await open().saveAttempt(kept);
+    const badIds = ['', 'x\u0000y', 'x\ud800', '\udc00x'];
+
+    for (const bad of badIds) {
+      await expect(open().saveAttempt(record(bad)), JSON.stringify(bad)).rejects.toThrow(
+        'Invalid field id: the record was not saved',
+      );
+      await expect(open().saveAttempt(record('b', { workOrderId: bad })), JSON.stringify(bad)).rejects.toThrow(
+        'Invalid field workOrderId on attempt b: the record was not saved',
+      );
+    }
+    expect(await open().listAllAttempts()).toEqual([stored(kept)]);
+
+    // A character outside the basic plane is a pair and stays a valid id.
+    await open().saveAttempt(record('pair-\u{1F600}'));
+    expect(ids(await open().listAllAttempts())).toContain('pair-\u{1F600}');
+  });
 });
 
 interface Row {
@@ -274,16 +327,16 @@ describe('attempt repository over a database only', () => {
     expect(allRows(database.handle)).toEqual([]);
   });
 
-  it('keeps reserved keys of a stored body as own keys and changes no prototype', async () => {
-    const database = makeDatabase();
-    const reserved = '"__proto__":{"polluted":1},"constructor":{"polluted":2},"prototype":{"polluted":3}';
-    insertRow(database.handle, { id: 'a', workOrderId: 'wo-1', body: `{${reserved},${goodBody.slice(1)}` });
-
-    const found = await new AttemptRepositoryAdapter({ database }).findAttemptById('a');
-
-    expect(Object.getPrototypeOf(found)).toBe(Object.prototype);
+  it('refuses a stored body with a reserved key and changes no prototype', async () => {
     for (const key of ['__proto__', 'constructor', 'prototype']) {
-      expect(Object.getOwnPropertyDescriptor(found, key)?.value).toHaveProperty('polluted');
+      const database = makeDatabase();
+      insertRow(database.handle, {
+        id: 'a',
+        workOrderId: 'wo-1',
+        body: `{"${key}":{"polluted":1},${goodBody.slice(1)}`,
+      });
+
+      await expectEveryUseToFail(database, StateFileUnreadableError);
     }
     expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
   });
@@ -343,6 +396,7 @@ describe('attempt repository over a database only', () => {
         competing ??= second.saveAttempt(record('a', { revision: 1, state: 'ended' }));
         return database.handle.write(work);
       },
+      writeCount: () => database.handle.writeCount(),
       close: () => {},
     };
     const first = new AttemptRepositoryAdapter({ database: { handle, filePath: database.filePath } });
@@ -364,7 +418,7 @@ describe('attempt repository over a database only', () => {
     };
     const repository = new AttemptRepositoryAdapter({
       readOnly: true,
-      database: { handle: { read: touch, write: touch, close: touch }, filePath: database.filePath },
+      database: { handle: { read: touch, write: touch, writeCount: touch, close: touch }, filePath: database.filePath },
     });
 
     await expect(repository.saveAttempt(record('a'))).rejects.toBeInstanceOf(ReadOnlyStateStoreError);
@@ -389,7 +443,7 @@ describe('attempt repository over a database only', () => {
         throw error;
       };
       const repository = new AttemptRepositoryAdapter({
-        database: { handle: { read: fail, write: fail, close: fail }, filePath: '/data/state.db' },
+        database: { handle: { read: fail, write: fail, writeCount: fail, close: fail }, filePath: '/data/state.db' },
       });
 
       await expect(repository.findAttemptById('a')).rejects.toBe(error);

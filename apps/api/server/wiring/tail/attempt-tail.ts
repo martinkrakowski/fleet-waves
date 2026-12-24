@@ -2,13 +2,17 @@
 // entries and, when a port is composed, session events. One position is kept
 // per source. Journal detail arrives already screened by the journal read, and
 // the stream parses every item again before it is written.
+import { types } from 'node:util';
 import {
   CAPACITY_RELEASE_STATES,
+  JOURNAL_DETAIL_WITHHELD_PREFIX,
   parseLaneSessionCursor,
+  parseLaneSessionEvent,
   type ActionJournalEntryRecord,
   type AttemptRecord,
   type LaneSessionEvent,
   type LaneSessionEventPort,
+  type LaneSessionSourceKind,
   type ListAttemptJournalPort,
 } from '@fleet/work-execution';
 import type { TailStreamReadResult } from './tail-stream.js';
@@ -20,8 +24,6 @@ const SESSION_WAIT_MAX_MS = 8_000;
 // Collection and later actions are journalled after an attempt ends, so its
 // tail stays open until nothing has arrived for longer than several session waits.
 const FINISHED_QUIET_MS = 30_000;
-/** Leading words of the detail the journal read returns in place of a withheld one. */
-const WITHHELD_DETAIL_PREFIX = '[detail withheld:';
 
 export type AttemptTailControl =
   | readonly ['gap', 'other-source-restarted']
@@ -47,9 +49,54 @@ function journalEvent(entry: ActionJournalEntryRecord, seq: number): LaneSession
     at: entry.recordedAtIso,
     kind: entry.status === 'refused' ? 'error' : 'status',
     summary: { tool: `${entry.action}:${entry.status}` },
-    redaction: detail?.startsWith(WITHHELD_DETAIL_PREFIX) ? 'redacted' : 'none',
-    ...(detail === null ? {} : { text: detail }),
+    redaction: detail?.startsWith(JOURNAL_DETAIL_WITHHELD_PREFIX) ? 'redacted' : 'none',
+    ...(detail === null || detail === undefined ? {} : { text: detail }),
   };
+}
+
+/**
+ * Stands at the journal's end for a cursor that names later entries. Unlike
+ * other gaps, its `seq` is the journal length, not the last missing seq: the
+ * named entries, `seq + 1 .. seq + summary.missing`, do not exist.
+ */
+function pastEndGap(attemptId: string, length: number, missing: number): LaneSessionEvent {
+  return {
+    schemaVersion: 1,
+    source: { attemptId, kind: 'conductor' },
+    seq: length,
+    at: new Date().toISOString(),
+    kind: 'gap',
+    summary: { missing },
+    redaction: 'none',
+  };
+}
+
+/**
+ * The parsed page, or `null` when an event is not this attempt's runner event
+ * or does not rise above the one before it. A gap alone may stand at the
+ * position: the source holds nothing that far.
+ */
+function checkedPage(
+  items: readonly unknown[],
+  attemptId: string,
+  position: number,
+): readonly LaneSessionEvent[] | null {
+  const page: LaneSessionEvent[] = [];
+  let previous = position;
+  for (const item of items) {
+    const parsed = parseLaneSessionEvent(item, types.isProxy);
+    if (!parsed.ok) {
+      return null;
+    }
+    const { source, seq, kind } = parsed.event;
+    const standsAtPosition = items.length === 1 && kind === 'gap' && seq === position;
+    if (source.attemptId !== attemptId || source.kind !== 'runner' || (seq <= previous && !standsAtPosition)) {
+      return null;
+    }
+    previous = seq;
+    page.push(parsed.event);
+  }
+  return page;
 }
 
 function withoutText(event: LaneSessionEvent): LaneSessionEvent {
@@ -85,6 +132,9 @@ export function createAttemptTailReader(
   let sessionSeq: number | null = null;
   let sessionReported = false;
   let reportedGapSeq: number | null = null;
+  // The source that started again, until its first events are returned.
+  let restarted: LaneSessionSourceKind | null = null;
+  let journalEndChecked = false;
   let quietSince: number | null = null;
 
   function start(after: string | null): void {
@@ -95,9 +145,19 @@ export function createAttemptTailReader(
     }
     if (cursor.kind === 'conductor') {
       journalSeq = cursor.seq;
+      restarted = 'runner';
     } else {
       sessionSeq = cursor.seq;
+      restarted = 'conductor';
     }
+  }
+
+  function reportRestart(journal: readonly LaneSessionEvent[], session: readonly LaneSessionEvent[]): void {
+    const page = restarted === 'conductor' ? journal : session;
+    if (restarted === null || page.length === 0) {
+      return;
+    }
+    restarted = null;
     onControl('gap', 'other-source-restarted');
   }
 
@@ -114,6 +174,12 @@ export function createAttemptTailReader(
       const result = await listJournal({ attemptId });
       if (result.outcome !== 'listed') {
         return null;
+      }
+      const { length } = result.entries;
+      const missing = journalEndChecked ? 0 : journalSeq - length;
+      journalEndChecked = true;
+      if (missing > 0) {
+        return [pastEndGap(attemptId, length, missing)];
       }
       return result.entries
         .slice(journalSeq, journalSeq + MAX_EVENTS_PER_SOURCE)
@@ -142,8 +208,12 @@ export function createAttemptTailReader(
       if (result.outcome !== 'read') {
         return sessionUnavailable();
       }
+      const page = checkedPage(result.events.slice(0, MAX_EVENTS_PER_SOURCE), attempt.id, sessionSeq ?? 0);
+      if (page === null) {
+        return sessionUnavailable();
+      }
       sessionReported = false;
-      return withoutOverflowGap(result.events.slice(0, MAX_EVENTS_PER_SOURCE));
+      return withoutOverflowGap(page);
     } catch {
       return sessionUnavailable();
     }
@@ -199,6 +269,7 @@ export function createAttemptTailReader(
     const session = await readSession(attempt);
     journalSeq = journal.at(-1)?.seq ?? journalSeq;
     sessionSeq = session.at(-1)?.seq ?? sessionSeq;
+    reportRestart(journal, session);
     const events = [...journal, ...session];
     if (isOver(attempt, events.length)) {
       return { outcome: 'ended' };

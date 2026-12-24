@@ -71,7 +71,11 @@ export interface AgySessionEventAdapterOptions {
   readonly stateHome?: string;
   /** Wall-clock budget of each host command; defaults to 20 000 ms. */
   readonly timeoutMs?: number;
-  /** Lowers the read bound of `lock`, `out` and `last`; a longer file is refused. */
+  /**
+   * Lowers the read bounds of `lock`, `out` and `last` (64 KiB, 256 KiB and 64 KiB). A longer `lock` or `out`
+   * is refused; of a longer `last` the whole lines at its end are used, and it is refused when none is left.
+   * The `err` tail is not affected.
+   */
   readonly maxReadBytes?: number;
   /** The bounded page size; defaults to 500 and is clamped into 1..2000. */
   readonly maxEvents?: number;
@@ -270,13 +274,28 @@ async function readRunFile(host: Host, path: string, tool: 'head' | 'tail', byte
 async function readBounded(
   host: Host,
   directory: string,
-  name: keyof typeof FILE_LIMITS,
+  name: 'lock' | 'out',
   maxReadBytes: number,
 ): Promise<string | null> {
   const bound = Math.min(FILE_LIMITS[name], maxReadBytes);
   const text = await readRunFile(host, `${directory}/${name}`, 'head', bound + 1);
   if (text !== null && Buffer.byteLength(text, 'utf8') > bound) refuse(`oversized-${name}`);
   return text;
+}
+
+/**
+ * The end of `last`, which gains one line for each ended run and of which only
+ * the newest line is used. A text longer than the bound loses its first line,
+ * which may be cut; when no whole line is left it is refused.
+ */
+async function readLast(host: Host, directory: string, maxReadBytes: number): Promise<string | null> {
+  const bound = Math.min(FILE_LIMITS.last, maxReadBytes);
+  const text = await readRunFile(host, `${directory}/last`, 'tail', bound + 1);
+  if (text === null || Buffer.byteLength(text, 'utf8') <= bound) return text;
+  const lineBreak = text.indexOf('\n');
+  const whole = lineBreak < 0 ? '' : text.slice(lineBreak + 1);
+  if (whole === '') refuse('oversized-last');
+  return whole;
 }
 
 /**
@@ -287,11 +306,11 @@ async function readBounded(
 async function readRunFiles(host: Host, directory: string, maxReadBytes: number): Promise<AgyRunEventFiles> {
   const lock = await readBounded(host, directory, 'lock', maxReadBytes);
   if (lock !== null) return { lock, out: null, err: null, last: null };
-  const last = await readBounded(host, directory, 'last', maxReadBytes);
+  const last = await readLast(host, directory, maxReadBytes);
   const out = await readBounded(host, directory, 'out', maxReadBytes);
   const err = await readRunFile(host, `${directory}/err`, 'tail', ERR_TAIL_BYTES);
   const restarted = await holds(host, '-e', `${directory}/lock`);
-  if (restarted || (await readBounded(host, directory, 'last', maxReadBytes)) !== last) {
+  if (restarted || (await readLast(host, directory, maxReadBytes)) !== last) {
     refuse('run changed during read');
   }
   if (out === null || err === null) refuse('missing run file');
@@ -349,6 +368,15 @@ function gapAfter(source: LaneSessionEventSource, afterSeq: number, missing: num
   return gap.event;
 }
 
+/** The clock's time; an invalid date is refused. */
+function instantOf(now: () => Date): string {
+  try {
+    return now().toISOString();
+  } catch {
+    refuse('malformed');
+  }
+}
+
 /** The events after the cursor, bounded; what cannot be delivered becomes one gap. */
 function pageOf(
   events: readonly LaneSessionEvent[],
@@ -396,11 +424,14 @@ export class AgySessionEventAdapter implements LaneSessionEventPort {
     const worktree = agyWorktreeOf(parsed.attempt);
     const executor = options.executorForAttempt(parsed.attempt);
     if (executor === null) refuse('no executor');
+    const at = instantOf(options.now);
+    const source: LaneSessionEventSource = { attemptId: parsed.attemptId, kind: 'runner' };
+    // The event schema refuses an attempt id outside its limits, before any host command.
+    gapAfter(source, 0, 1, at);
     const host = hostOf(executor, options.timeoutMs);
     const directory = await runDirectoryOf(host, options.stateHome, worktree);
     const files = await readRunFiles(host, directory, options.maxReadBytes);
     if (!ownsRun(parsed.attempt, files)) refuse('run of another attempt');
-    const at = options.now().toISOString();
     const mapped = mapAgyRunFiles({
       attemptId: parsed.attemptId,
       files,
@@ -408,6 +439,6 @@ export class AgySessionEventAdapter implements LaneSessionEventPort {
       observedAtIso: at,
     });
     if (mapped.outcome !== 'mapped') refuse(mapped.reason);
-    return pageOf(mapped.events, { attemptId: parsed.attemptId, kind: 'runner' }, parsed, at);
+    return pageOf(mapped.events, source, parsed, at);
   }
 }
