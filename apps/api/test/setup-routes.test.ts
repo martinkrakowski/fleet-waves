@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as h3 from "h3";
 import { createApp, createRouter, toNodeListener } from "h3";
-import { readInstallationFile } from "@fleet/onboarding";
+import { draftFromCurrent, readInstallationFile } from "@fleet/onboarding";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { bootstrapSetupModeFromEnv } from "../server/wiring/setup-mode.js";
@@ -190,6 +190,14 @@ describe("API /setup routes", () => {
       shelf: { baseUrl: "https://shelf.example.test", keyFile: "/example/shelf-key" },
     });
 
+    function refusal(text: string): Record<string, unknown> {
+      return {
+        hash: sha256(text),
+        kind: "refused",
+        errors: ["the installation file is not valid; no draft can be made from it"],
+      };
+    }
+
     function writeInstallation(text: string): void {
       writeFileSync(installationFile, text, { mode: 0o600 });
     }
@@ -282,7 +290,7 @@ describe("API /setup routes", () => {
       const result = await getText();
       expect(result.status).toBe(422);
       expect(result.text.toLowerCase()).not.toContain(SALT);
-      expect(JSON.parse(result.text)).toMatchObject({ hash: sha256(text), kind: "refused" });
+      expect(JSON.parse(result.text)).toEqual(refusal(text));
     });
 
     it("answers 404 when there is no installation file", async () => {
@@ -316,10 +324,41 @@ describe("API /setup routes", () => {
       writeInstallation(text);
       const result = await get("/setup/draft");
       expect(result.status).toBe(422);
-      expect(Object.keys(result.body).sort()).toEqual(["errors", "hash", "kind"]);
-      expect(result.body).toMatchObject({ hash: sha256(text), kind: "refused" });
-      expect((result.body.errors as unknown[]).length).toBeGreaterThan(0);
-      expect(JSON.stringify(result.body)).not.toContain(marker);
+      expect(result.body).toEqual(refusal(text));
+    });
+
+    type FileParts = { verification: { procedures: object }; policy: object };
+
+    /** The example file with one wrong entry under `name`, in each place a file chooses a name. */
+    const namedEntry: Record<string, (file: FileParts, name: string) => object> = {
+      "a verification procedure": (file, name) => ({
+        ...file,
+        verification: { procedures: { ...file.verification.procedures, [name]: {} } },
+      }),
+      "a project in the ordering policy": (file, name) => ({
+        ...file,
+        policy: { ...file.policy, ordering: { [name]: null } },
+      }),
+      "a repository in the merge policy": (file, name) => ({
+        ...file,
+        policy: { ...file.policy, merge: { repos: { [`example/${name}`]: null } } },
+      }),
+    };
+
+    it.each(
+      Object.keys(namedEntry).flatMap((place) => [
+        [place, "a marker", marker],
+        [place, "the salt", SALT],
+      ]),
+    )("answers the fixed text when %s is named by %s", async (place, _what, name) => {
+      const parts = JSON.parse(VALID_INSTALLATION) as FileParts;
+      const text = JSON.stringify(namedEntry[place]!(parts, name));
+      const loaded = draftFromCurrent(JSON.parse(text));
+      expect(loaded.kind === "refused" ? loaded.errors.join("\n") : "").toContain(name);
+      writeInstallation(text);
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(422);
+      expect(result.body).toEqual(refusal(text));
     });
 
     it("answers the same hash as the state route", async () => {
