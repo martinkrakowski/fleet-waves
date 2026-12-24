@@ -792,6 +792,30 @@ describe("fleet-v2 hosts edit", () => {
     expect(readFileSync(file, "utf8")).toBe(before);
   });
 
+  it("shows the salt marker in the diff and keeps the salt in the file", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    // The file is one line, so the diff shows its salt as removed and the
+    // written form's salt line as added.
+    const salt = "0123456789abcdef".repeat(4);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...(v2Installation(path.join(dir, "worktrees")) as Record<string, unknown>),
+        policy: { telemetry: { enabled: true, salt } },
+      }),
+    );
+    const { code, stdout, stderr } = await runHosts(
+      ["edit", "lanehost", "--port", "4266", "--yes"],
+      file,
+    );
+    expect(code).toBe(0);
+    expect(stdout).toContain('"salt":"[salt not shown]"');
+    expect(stdout).toContain('"salt": "[salt not shown]"');
+    expect(stdout + stderr).not.toContain(salt);
+    expect(readFileSync(file, "utf8")).toContain(salt);
+  });
+
   it("changes the port and keeps what the flags leave out", async () => {
     const dir = makeTempDir();
     const file = path.join(dir, "fleet.json");

@@ -12,6 +12,7 @@
  * The file joins `fleet-v2 state check` and `state restore`.
  */
 
+import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 
 import {
@@ -101,6 +102,9 @@ export class KillallHaltMarkerAdapter implements KillallHaltMarkerPort {
     if (target === null) {
       return stateOfRecord(this.inMemoryRecord);
     }
+    if (this.options?.readOnly === true && (await isPresentButNotRegularFile(target))) {
+      return { state: 'unreadable' };
+    }
     const outcome = await readCurrentSingleRecord(
       target,
       parseKillallHaltMarkerStateRecord,
@@ -156,6 +160,18 @@ export class KillallHaltMarkerAdapter implements KillallHaltMarkerPort {
       throw new Error('KillallHaltMarkerAdapter refuses unsafe state file name');
     }
     return join(stateDir, name);
+  }
+}
+
+/** A symlink (dangling or not) or a non-regular file is unreadable, never absent. */
+async function isPresentButNotRegularFile(target: string): Promise<boolean> {
+  try {
+    return !(await fs.lstat(target)).isFile();
+  } catch (error: unknown) {
+    if ((error as { readonly code?: unknown }).code === 'ENOENT') {
+      return false;
+    }
+    throw error;
   }
 }
 
