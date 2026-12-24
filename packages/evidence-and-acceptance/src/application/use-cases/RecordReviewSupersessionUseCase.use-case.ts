@@ -56,6 +56,10 @@ export class RecordReviewSupersessionUseCase implements RecordReviewSupersession
       return { outcome: 'rejected', reason: error instanceof Error ? error.message : 'The supersession was refused' };
     }
     const updated: EvidenceAssessmentRecord = assessment.toRecord();
+    // An unchanged revision means the supersession is already recorded: nothing to save.
+    if (updated.revision === found.revision) {
+      return { outcome: 'recorded', assessment: found };
+    }
     const blockers = EvidenceAssessment.fromRecord(updated).collectBlockers();
     const saved: EvidenceAssessmentRecord = {
       ...updated,
