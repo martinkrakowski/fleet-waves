@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { types } from 'node:util';
 
+import fc from 'fast-check';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -150,6 +151,52 @@ describe('SpendLedgerFileAdapter pending markers', () => {
     expect(await adapter.append(invalid)).toEqual({ outcome: 'refused', reason: 'invalid-row' });
     expect(await adapter.hasGap(MONTH, [])).toBe(false);
     expect(await readdir(pendingDir(stateDir))).toEqual([]);
+  });
+
+  it('an invalid row for an attempt id that has a marker leaves that marker', async () => {
+    const stateDir = await lockedStateDir();
+    const adapter = new SpendLedgerFileAdapter({ stateDir, lockTimeoutMs: 50 });
+    expect(await adapter.append(row())).toEqual(locked);
+    expect(await adapter.append({ ...row(), costUsd: -1 })).toEqual({ outcome: 'refused', reason: 'invalid-row' });
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
+    expect(await adapter.hasGap(MONTH, [])).toBe(true);
+  });
+
+  it('rows at the limits of the reader are stored and read back', async () => {
+    const id = fc.constantFrom('a', 'A.b_c:d-9', 'i'.repeat(127), 'i'.repeat(128));
+    const optionalId = fc.option(id);
+    const count = fc.constantFrom(null, 0, 5e-324, 1e-7, 0.1, 1e21, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE);
+    const model = fc.constantFrom('a/m', 'openrouter/z-ai/glm:free', `p/${'m'.repeat(126)}`, `${'p'.repeat(126)}/m`);
+    const rows = fc.sample(
+      fc.record({
+        workOrderId: id,
+        runId: optionalId,
+        seatId: optionalId,
+        seatRole: fc.constantFrom(null, 'first-pass' as const, 'fix' as const, 'review' as const),
+        model,
+        tokensInput: count,
+        tokensOutput: count,
+        tokensReasoning: count,
+        tokensCacheRead: count,
+        tokensCacheWrite: count,
+        costUsd: count,
+        costBasis: fc.constantFrom('metered' as const, 'plan-estimate' as const, 'unknown' as const),
+        recordedAtIso: fc.constantFrom('2026-11-01T00:00:00.000Z', '2026-11-30T23:59:59.999Z'),
+      }),
+      { seed: 20261224, numRuns: 10 },
+    ).map(
+      (sample, index): SpendLedgerRow => ({
+        ...sample,
+        attemptId: `${index}-`.padEnd(index % 2 === 0 ? 128 : 4, 'x'),
+        provider: sample.model.slice(0, sample.model.indexOf('/')),
+        month: MONTH,
+      }),
+    );
+    const adapter = new SpendLedgerFileAdapter({ stateDir: await tempStateDir() });
+    for (const sample of rows) {
+      expect(await adapter.append(sample)).toEqual({ outcome: 'appended' });
+    }
+    expect(await adapter.readMonth(MONTH)).toEqual({ outcome: 'read', rows });
   });
 
   it('an entry for a settled attempt is not a gap', async () => {
