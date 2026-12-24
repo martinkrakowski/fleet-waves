@@ -850,6 +850,9 @@ function isExecutableRegularFile(path: string): boolean {
 /** Normal one-call timeout for a `gh` subprocess; the subprocess is killed on expiry. */
 const GH_SUBPROCESS_TIMEOUT_MS = 30_000;
 
+/** A full page of open pull requests is far larger than the default process buffer of 1 MiB. */
+const GH_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
+
 /**
  * Build the child environment for a GitHub CLI subprocess. When `env` sets
  * `GH_CONFIG_DIR`, ambient token credentials (which gh prefers over hosts.yml)
@@ -898,8 +901,9 @@ export function runGhSubprocess(
   const executionOptions: {
     encoding: 'utf8';
     env?: NodeJS.ProcessEnv;
+    maxBuffer: number;
     timeout?: number;
-  } = { encoding: 'utf8', timeout: timeoutMs ?? GH_SUBPROCESS_TIMEOUT_MS };
+  } = { encoding: 'utf8', maxBuffer: GH_MAX_OUTPUT_BYTES, timeout: timeoutMs ?? GH_SUBPROCESS_TIMEOUT_MS };
   const childEnv = buildGhChildEnvironment(process.env, env);
   if (childEnv !== undefined) {
     executionOptions.env = childEnv;
