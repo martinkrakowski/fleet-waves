@@ -675,15 +675,35 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
    * True when the session's run has ended. `startSession` waits for the whole run and agy prints
    * the conversation id in its last output, so any id other than the attempt-bound one belongs to
    * a finished run. The attempt-bound id also names a lane that may still be running, so it counts
-   * only when this instance saw that run finish. An abort goes by worktree, so for a finished
-   * session it could only reach a later lane there.
+   * only when this instance saw that run finish or the stored attempt shows that it did. An abort
+   * goes by worktree, so for a finished session it could only reach a later lane there.
    */
-  private isFinishedSession(attemptId: string, sessionId: unknown): boolean {
+  private async isFinishedSession(attemptId: string, sessionId: unknown): Promise<boolean> {
     if (typeof sessionId !== 'string' || sessionId === '') return false;
-    return (
-      sessionId !== `agy-${attemptId}` ||
-      this.finishedSessionByAttemptId.get(attemptId) === sessionId
-    );
+    if (sessionId !== `agy-${attemptId}`) return true;
+    if (this.finishedSessionByAttemptId.get(attemptId) === sessionId) return true;
+    return this.storedRunEnded(attemptId, sessionId);
+  }
+
+  /**
+   * True when the stored attempt holds the numbers of the asked session's run. They are stored
+   * only for a start that answered `started`, after the whole run, and every new dispatch removes
+   * them. A read that fails shows nothing.
+   */
+  private async storedRunEnded(attemptId: string, sessionId: string): Promise<boolean> {
+    try {
+      const record = await this.options.resolveAttempt?.(attemptId);
+      if (record === null || record === undefined) return false;
+      return (
+        record.id === attemptId &&
+        record.sessionId === sessionId &&
+        record.runner?.kind === 'agy' &&
+        record.agyRunUsage !== null &&
+        record.agyRunUsage !== undefined
+      );
+    } catch {
+      return false;
+    }
   }
 
   /** The guarded start: pre-check, the run, then a post-check on every exit path. */
@@ -869,7 +889,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
     }
 
-    if (this.isFinishedSession(request.attemptId, request.sessionId)) {
+    if (await this.isFinishedSession(request.attemptId, request.sessionId)) {
       return stoppedByRequestResult(request);
     }
 
