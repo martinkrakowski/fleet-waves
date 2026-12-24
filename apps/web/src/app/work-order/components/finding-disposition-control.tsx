@@ -309,6 +309,7 @@ export function FindingDispositionControl({
               tone="neutral"
               title={copy.title}
               confirmLabel="Record disposition"
+              busy={submitting}
               confirmDisabled={submitting}
               onConfirm={() => void onConfirm()}
               onCancel={() => {
