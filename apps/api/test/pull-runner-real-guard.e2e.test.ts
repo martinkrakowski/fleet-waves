@@ -158,11 +158,14 @@ describe("pull runner against the real guard and routes", () => {
   });
 
   it("renews before expiry, receives a rotated token and then the job", async () => {
-    const renew = vi.spyOn(store, "renew");
+    const apply = vi.spyOn(store, "applyBatch");
+    const take = vi.spyOn(store, "take");
+    const renewalAccepted = (): boolean =>
+      apply.mock.calls.some(([, , frames], i) => frames.some((f) => f.kind === "renew") && apply.mock.results[i]?.value === "ok");
     expect(store.enqueue(ID, spec({ ttlMs: 3_000, trailing: [] })).ok).toBe(true);
     // Once a renewal has been accepted, deliver the job with the re-grant.
     const timer = setInterval(() => {
-      if (renew.mock.results.some((r) => r.value === "ok")) {
+      if (renewalAccepted()) {
         store.script("job-1", [{ type: "job", verb: "host.probe", args: {} }]);
         clearInterval(timer);
       }
@@ -170,7 +173,10 @@ describe("pull runner against the real guard and routes", () => {
     const { code, stderr } = await runAgent();
     clearInterval(timer);
     expect(code, stderr).toBe(0);
-    expect(renew.mock.results.some((r) => r.value === "ok")).toBe(true);
+    expect(renewalAccepted()).toBe(true);
+    // Only an applied renewal makes the store grant again, with a new token.
+    const tokens = take.mock.results.flatMap((r) => ((r.value ?? []) as NonNullable<ReturnType<LeaseStore["take"]>>).flatMap((f) => (f.type === "lease.grant" ? [f.jobToken] : [])));
+    expect(new Set(tokens).size).toBeGreaterThan(1);
     expect(outcomeOf("job-1")["ok"]).toBe(true);
   }, 30_000);
 
