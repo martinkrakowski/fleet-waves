@@ -28,7 +28,6 @@ import type {
   ReadLaneSessionEventsResult,
 } from '../../application/ports/out/LaneSessionEventPort.out-port.js';
 import { laneWorktreeOf, type AttemptRecord } from '../../domain/execution-records.js';
-import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import {
   createLaneSessionGapEvent,
   formatLaneSessionCursor,
@@ -49,6 +48,8 @@ const ERR_TAIL_BYTES = 256 * 1024;
 /** Recorded run times have whole seconds, on a clock that may not be the attempt's. */
 const START_SLACK_MS = 2000;
 const END_SLACK_MS = 1000;
+/** The states in which an attempt with no receipt can have a run of its own. */
+const RUNNING_STATES: readonly unknown[] = ['dispatching', 'running', 'reconciling'];
 /** `ps -o lstart=` under `TZ=UTC`, as line 2 of the lock. */
 const LOCK_START_PATTERN = /^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/;
 const LAST_RUN_PATTERN = /^end=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) exit=\d{1,3} secs=(\d{1,9}) /;
@@ -322,8 +323,9 @@ function conversationOf(out: string | null): string | null {
 /**
  * True when the run is the attempt's own. A recorded conversation id settles a
  * finished run. Otherwise the run must have started after the attempt was
- * created, and before its receipt, or while it is still active; a running lane
- * belongs only to an active attempt that has no session yet.
+ * created (after its dispatch was saved, while it is dispatching), and before
+ * its receipt, or while its state can have a run; a running lane belongs only
+ * to such an attempt with no session and no receipt.
  */
 function ownsRun(attempt: AttemptRecord, files: AgyRunEventFiles): boolean {
   const session: unknown = attempt.sessionId ?? null;
@@ -332,9 +334,10 @@ function ownsRun(attempt: AttemptRecord, files: AgyRunEventFiles): boolean {
     return conversation !== null && session === conversation;
   }
   const started = runStartOf(files);
-  if (!(started >= Date.parse(String(attempt.createdAtIso)) - START_SLACK_MS)) return false;
+  const since: unknown = attempt.state === 'dispatching' ? attempt.updatedAtIso : attempt.createdAtIso;
+  if (!(started >= Date.parse(String(since)) - START_SLACK_MS)) return false;
   const receipt: unknown = attempt.completionReceipt ?? null;
-  const active = !(CAPACITY_RELEASE_STATES as readonly unknown[]).includes(attempt.state);
+  const active = RUNNING_STATES.includes(attempt.state);
   if (files.lock !== null) return session === null && receipt === null && active;
   if (receipt === null) return active;
   return isRecord(receipt) && started <= Date.parse(String(receipt.endedAtIso)) + END_SLACK_MS;

@@ -154,6 +154,23 @@ describe('AgySessionEventAdapter', () => {
       expect(await reasonOf(read({ attempt: attempt(fields) }))).toBe('run of another attempt');
     });
 
+    it.each([
+      ['whose dispatch is only recorded', { state: 'intent-recorded' }],
+      ['that is blocked', { state: 'blocked' }],
+      ['dispatched after the run started', { state: 'dispatching', updatedAtIso: '2026-12-22T10:00:30.000Z' }],
+    ])('refuses a sibling created before the run and %s', async (_name, fields) => {
+      expect(await reasonOf(read({ attempt: attempt(fields) }))).toBe('run of another attempt');
+      writeFileSync(join(runDir, 'lock'), LOCK);
+      expect(await reasonOf(read({ attempt: attempt(fields) }))).toBe('run of another attempt');
+    });
+
+    it.each([
+      ['dispatching', { state: 'dispatching', updatedAtIso: '2026-12-22T09:59:30.000Z' }],
+      ['reconciling', { state: 'reconciling' }],
+    ])('reads a run for an attempt that is %s', async (_name, fields) => {
+      expect(await read({ attempt: attempt(fields) })).toMatchObject({ outcome: 'read' });
+    });
+
     it('refuses a run with no readable start time', async () => {
       rmSync(join(runDir, 'last'));
       expect(await reasonOf(read())).toBe('run of another attempt');
