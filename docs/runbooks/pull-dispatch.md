@@ -51,6 +51,10 @@ on the attempt. A repository served on two hosts has two lines. A repository kno
 is optional), `runnerScriptSha256`, `remotePort` (the session server's port on that host) and `allowedModels` (exact names). A new
 version of the script needs a new hash here, or every start is refused with `lane-runner-script-unverified`.
 
+The repositories a pull start accepts are the keys of `gateCommands` in that same config. A `laneLauncher` with no `gateCommands`
+accepts none, and every start is refused `not-registered`. The `repositories` list printed by `fleet-v2 hostd render-config` is not
+that set.
+
 Run the agent as a service that ends only its main process when it stops (for systemd, `KillMode=process`). Otherwise a restart of
 the agent also ends the clients of lanes it started.
 

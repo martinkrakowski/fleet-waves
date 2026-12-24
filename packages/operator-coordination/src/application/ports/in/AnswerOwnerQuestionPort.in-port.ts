@@ -21,7 +21,7 @@ export interface AnswerOwnerQuestionRequest {
   readonly answeredVia: 'web' | 'cli';
   readonly sessionId?: string | null;
   /**
-   * Who answers: 'owner' or `agent:<id>`. Set only by the composition
+   * Who answers: 'owner', `agent:<id>` or `user:<account id>`. Set only by the composition
    * boundary from a verified identity, never from a request body; absent
    * means the owner.
    */

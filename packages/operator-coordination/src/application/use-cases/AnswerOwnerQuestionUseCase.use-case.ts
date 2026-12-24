@@ -4,7 +4,8 @@
  * expected revision the use case last read, bumping the stored record to
  * that revision + 1. The owner answers by default; a caller that names an
  * `agent:<id>` actor is answered only when the question is open to any
- * answerer, and never on a one-way question.
+ * answerer, and never on a one-way question. A `user:<account id>` actor is a
+ * signed-in person: any audience, never a one-way question.
  *
  * A one-way question is refused: it is answered only by a signed owner
  * decision, never through this port. An answer whose revision is not the
@@ -15,7 +16,11 @@
  */
 
 import type { OwnerQuestionAnswerRecord, OwnerQuestionRecord } from '../../domain/owner-question-records.js';
-import { OwnerQuestion, OWNER_QUESTION_ACTOR_PATTERN } from '../../domain/entities/OwnerQuestion.js';
+import {
+  OwnerQuestion,
+  OWNER_QUESTION_ACTOR_PATTERN,
+  OWNER_QUESTION_USER_ACTOR_PATTERN,
+} from '../../domain/entities/OwnerQuestion.js';
 import type { OwnerQuestionClock } from '../ports/in/AskOwnerQuestionPort.in-port.js';
 import type {
   AnswerOwnerQuestionPort,
@@ -98,7 +103,8 @@ export class AnswerOwnerQuestionUseCase implements AnswerOwnerQuestionPort {
     if (
       request.actor !== undefined &&
       request.actor !== 'owner' &&
-      !OWNER_QUESTION_ACTOR_PATTERN.test(request.actor)
+      !OWNER_QUESTION_ACTOR_PATTERN.test(request.actor) &&
+      !OWNER_QUESTION_USER_ACTOR_PATTERN.test(request.actor)
     ) {
       return { outcome: 'refused', reason: 'the answering identity is not valid' };
     }
@@ -118,7 +124,7 @@ export class AnswerOwnerQuestionUseCase implements AnswerOwnerQuestionPort {
     // An agent answers only where the asker opened the door to any audience.
     // This stands before the replay check, so an agent learns nothing about a
     // recorded answer. The domain keeps the same rule as a backstop.
-    if (request.actor !== undefined && request.actor !== 'owner' && stored.audience !== 'any') {
+    if (request.actor?.startsWith('agent:') && stored.audience !== 'any') {
       return { outcome: 'refused', reason: 'this question is answered by the owner only' };
     }
 
