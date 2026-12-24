@@ -1121,7 +1121,8 @@ pre-compaction copies in quarantine and checks the stores before and after.
 A seat plan lists ordered seats per role (first-pass, fix, review). brief
 prepare --seatPlanFromInstallation builds it from the installation's chains;
 attempt fix rotates to the next eligible fix seat and skips seats whose
-health is unhealthy; attempt next-seat --role fix|review shows the next one.
+health is unhealthy; attempt next-seat --role fix|review shows the next one,
+and only the latest attempt of a work order may be named.
 
 The conductor group shows lane runs and records a halt, a run stop or a
 resume; the driver obeys the records. Run 'fleet-v2 conductor --help'.
