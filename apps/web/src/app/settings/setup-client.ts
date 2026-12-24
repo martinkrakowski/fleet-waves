@@ -68,12 +68,12 @@ const RESERVED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", 
 
 type JsonRecord = Readonly<Record<string, unknown>>;
 
-function isRecord(value: unknown): value is JsonRecord {
+export function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Parse JSON text; `null` when it does not parse or names a reserved key at any depth. */
-function parseJson(text: string): { readonly value: unknown } | null {
+export function parseJson(text: string): { readonly value: unknown } | null {
   let reserved = false;
   try {
     const value: unknown = JSON.parse(text, (key, child: unknown) => {
@@ -90,7 +90,7 @@ function parseJson(text: string): { readonly value: unknown } | null {
  * A decoder of one API record. The codec sees every key but those in `apart`,
  * which the caller decodes, so a key named in neither is refused.
  */
-function shape<const F extends CodecFields>(id: string, fields: F, apart: readonly string[] = []) {
+export function shape<const F extends CodecFields>(id: string, fields: F, apart: readonly string[] = []) {
   const codec = createCodec(id, { kind: "object", exact: true, fields }, codecEnv);
   return (value: unknown) => {
     if (!isRecord(value)) {
@@ -122,7 +122,7 @@ function listOf<T>(value: unknown, item: (entry: unknown) => T | null): readonly
 }
 
 /** Messages and diff lines; one may be longer than the codec's string ceiling. */
-function textList(value: unknown): readonly string[] | null {
+export function textList(value: unknown): readonly string[] | null {
   return listOf(value, (entry) => (typeof entry === "string" ? entry : null));
 }
 
@@ -482,8 +482,12 @@ async function readChunks(
         return "timed-out";
       }
       const { done, value } = await reader.read();
+      // A chunk may still arrive when the limit passed during the wait.
+      if (signal.aborted) {
+        return "timed-out";
+      }
       if (done) {
-        return signal.aborted ? "timed-out" : "complete";
+        return "complete";
       }
       if (!accept(value)) {
         stop();
