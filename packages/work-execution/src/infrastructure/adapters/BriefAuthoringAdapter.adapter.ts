@@ -436,13 +436,18 @@ async function readIntent(intentPath: string): Promise<IntentRecord | null> {
   return read === null || read.oversize ? null : parseIntent(read.text);
 }
 
-/** True when the intent records this key and a start time inside its own claim window. */
+/**
+ * True when the intent records this key and its start is less than its own claim
+ * window away from now, in either direction: a small step back of the clock does
+ * not end a running session's claim, and no start time holds a claim for longer
+ * than two windows.
+ */
 function intentIsLive(intent: IntentRecord | null, sessionKey: string): boolean {
   if (intent === null || intent.sessionKey !== sessionKey) {
     return false;
   }
   const startedAt = Date.parse(intent.startedAt);
-  return Number.isFinite(startedAt) && Date.now() - startedAt < intent.windowMs;
+  return Number.isFinite(startedAt) && Math.abs(Date.now() - startedAt) < intent.windowMs;
 }
 
 /** A recorded answer is this request's own only when its intent names this key and provenance and it screens clean. */

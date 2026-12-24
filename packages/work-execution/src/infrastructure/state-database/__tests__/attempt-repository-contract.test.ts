@@ -396,6 +396,7 @@ describe('attempt repository over a database only', () => {
         competing ??= second.saveAttempt(record('a', { revision: 1, state: 'ended' }));
         return database.handle.write(work);
       },
+      writeCount: () => database.handle.writeCount(),
       close: () => {},
     };
     const first = new AttemptRepositoryAdapter({ database: { handle, filePath: database.filePath } });
@@ -417,7 +418,7 @@ describe('attempt repository over a database only', () => {
     };
     const repository = new AttemptRepositoryAdapter({
       readOnly: true,
-      database: { handle: { read: touch, write: touch, close: touch }, filePath: database.filePath },
+      database: { handle: { read: touch, write: touch, writeCount: touch, close: touch }, filePath: database.filePath },
     });
 
     await expect(repository.saveAttempt(record('a'))).rejects.toBeInstanceOf(ReadOnlyStateStoreError);
@@ -442,7 +443,7 @@ describe('attempt repository over a database only', () => {
         throw error;
       };
       const repository = new AttemptRepositoryAdapter({
-        database: { handle: { read: fail, write: fail, close: fail }, filePath: '/data/state.db' },
+        database: { handle: { read: fail, write: fail, writeCount: fail, close: fail }, filePath: '/data/state.db' },
       });
 
       await expect(repository.findAttemptById('a')).rejects.toBe(error);

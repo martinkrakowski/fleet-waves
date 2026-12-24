@@ -83,8 +83,10 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(card).toContain('result.kind === "unknown"');
     expect(card).toContain('result.kind === "malformed-response"');
     expect(card).toContain("Acceptance answer named a different head.");
-    expect(card).toContain("Request acceptance outcome unknown for attempt");
-    expect(card).toContain("Request acceptance answered for a different head for attempt");
+    // Without the id: the page puts it in front for another attempt.
+    expect(card).toContain('announcement = "Acceptance requested";');
+    expect(card).toContain('announcement = "Request acceptance outcome unknown";');
+    expect(card).toContain('announcement = "Request acceptance answered for a different head";');
   });
 
   it("reloads and says what to do after an unknown acceptance", () => {

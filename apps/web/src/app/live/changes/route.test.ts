@@ -104,6 +104,17 @@ describe("GET /live/changes", () => {
     expect(mockCreateChangeRelay).not.toHaveBeenCalled();
   });
 
+  it.each(["http://127.0.0.1:8090/base", "http://127.0.0.1:8090/?a=1", "http://name@127.0.0.1:8090", "ftp://127.0.0.1:8090"])("answers 503 with a fixed reason when the api address is not a bare origin: %s", async (address) => {
+    process.env.FLEET_API_URL = address;
+
+    const res = await GET(sameOriginRequest());
+
+    expect(res.status).toBe(503);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    await expect(res.json()).resolves.toEqual({ reason: "api boundary URL is invalid" });
+    expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+  });
+
   it("prefers FLEET_API_URL over NEXT_PUBLIC_FLEET_API_URL, trims it, and passes null token through", async () => {
     process.env.FLEET_API_URL = "  http://env-api-1  ";
     process.env.NEXT_PUBLIC_FLEET_API_URL = "http://env-api-2";

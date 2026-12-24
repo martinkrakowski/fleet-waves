@@ -11,6 +11,7 @@ import securityMiddleware from "../server/middleware/security.js";
 import { FROZEN_SCOPES } from "../server/wiring/route-scopes.js";
 import { bootstrapFleetApiFromEnv } from "../server/plugins/runtime.js";
 import { configurePresentedTokenResolver } from "../server/wiring/presented-token.js";
+import { setServiceCredential } from "../server/wiring/service-caller.js";
 import { configureRunnerFromEnv, RUNNER_CLIENT_DIGEST_FILE_ENV } from "../server/wiring/runner/runner-operator-config.js";
 import { configureFleetApiRuntime } from "../server/wiring/runtime.js";
 import { resetWebLogin } from "../server/wiring/web-login.js";
@@ -31,6 +32,7 @@ describe("GET /v1/settings", () => {
   function reset(): void {
     configureRunnerFromEnv({});
     configurePresentedTokenResolver(null);
+    setServiceCredential(null);
     configureFleetApiRuntime(null);
     setActiveApiToken(null);
     resetWebLogin();
@@ -72,7 +74,10 @@ describe("GET /v1/settings", () => {
       JSON.stringify({
         schemaVersion: 2,
         forge: { mode: "none" },
-        hosts: { here: { transport: "local", worktreeRoot: "/srv/fleet/worktrees", roles: ["orchestrator", "lane-runner"], runner: { kind: "opencode", port: 46000 } } },
+        hosts: {
+          here: { transport: "local", worktreeRoot: "/srv/fleet/worktrees", roles: ["orchestrator", "lane-runner"], runner: { kind: "opencode", port: 46000 } },
+          there: { transport: "ssh", sshAlias: "lane.example", worktreeRoot: "/srv/fleet/remote", roles: ["verifier"] },
+        },
         owner: { publicKey: ownerKey },
         waves: { baseUrl: "https://waves.example", tokenFile },
         policy: { telemetry: { enabled: false, salt } },
@@ -192,5 +197,48 @@ describe("GET /v1/settings", () => {
     for (const secret of secrets) {
       expect(text).not.toContain(secret);
     }
+  });
+
+  it("gives the operator token the ssh aliases and paths", async () => {
+    const { file, tokenFile } = writeInstallation();
+    setActiveApiToken(VALID_TOKEN);
+    configureFleetApiRuntime({ stateDir: tempDir, loadResult: loadFrom(file) });
+    const res = await call();
+    expect(res.status).toBe(200);
+    const { result } = await res.json();
+    expect(result.file).toBe(file);
+    expect(result.credentials).toEqual([{ section: "waves.tokenFile", path: tokenFile }]);
+    expect(result.hosts).toMatchObject([
+      { name: "here", worktreeRoot: "/srv/fleet/worktrees" },
+      { name: "there", sshAlias: "lane.example", worktreeRoot: "/srv/fleet/remote" },
+    ]);
+  });
+
+  it("gives a service caller the summary without ssh aliases and paths", async () => {
+    configureApi();
+    const credential = randomBytes(32).toString("base64url");
+    setServiceCredential(credential);
+    const res = await fetch(`${baseUrl}/v1/settings`, {
+      headers: {
+        authorization: `Bearer ${credential}`,
+        "x-fleet-actor": "someone",
+        "x-fleet-scopes": "read",
+      },
+    });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    const { result } = JSON.parse(text);
+    expect(result.status).toBe("loaded");
+    expect(result.telemetrySaltSet).toBe(true);
+    expect(result.hosts.map((host: { name: string }) => host.name)).toEqual(["here", "there"]);
+    expect(result).not.toHaveProperty("file");
+    expect(result).not.toHaveProperty("credentials");
+    for (const host of result.hosts) {
+      expect(host).not.toHaveProperty("sshAlias");
+      expect(host).not.toHaveProperty("worktreeRoot");
+    }
+    expect(text).not.toContain(tempDir);
+    expect(text).not.toContain("lane.example");
+    expect(text).not.toContain("/srv/fleet");
   });
 });

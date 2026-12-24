@@ -1052,7 +1052,7 @@ export function projectLaneRunList(result: unknown): LaneRunListProjection {
 
 /** Count occurrences of non-empty keys: `["a", "a", "b"]` → `{ a: 2, b: 1 }`. */
 function tally(keys: string[]): Record<string, number> {
-  const counts: Record<string, number> = {};
+  const counts: Record<string, number> = Object.create(null);
   for (const key of keys) {
     counts[key] = (counts[key] ?? 0) + 1;
   }
@@ -1135,7 +1135,7 @@ function countMap(value: unknown): Record<string, number> {
   if (record === null) {
     return {};
   }
-  const counts: Record<string, number> = {};
+  const counts: Record<string, number> = Object.create(null);
   for (const [key, item] of Object.entries(record)) {
     if (typeof item === "number" && Number.isFinite(item)) {
       counts[key] = item;
@@ -1719,4 +1719,115 @@ export function projectSeatAssignments(result: unknown) {
   } catch {
     return unknownSeatAssignmentsProjection();
   }
+}
+
+export interface CoordinationRequestProjection {
+  readonly id: string | null;
+  readonly projectId: string | null;
+  readonly kind: string | null;
+  readonly state: string | null;
+  readonly actionScope: string | null;
+  readonly expectedHeadSha: string | null;
+  readonly policyRevision: string | null;
+  readonly deliveryStatus: string | null;
+  readonly revision: number | null;
+  readonly createdAtIso: string | null;
+  readonly updatedAtIso: string | null;
+  readonly consumptionCount: number | null;
+  readonly acknowledgementCount: number | null;
+}
+
+export interface CoordinationObservationProjection {
+  readonly observationId: string | null;
+  readonly projectId: string | null;
+  readonly eventKind: string | null;
+  readonly sourceAttemptId: string | null;
+  readonly recordedAtIso: string | null;
+  readonly payloadSummary: string | null;
+}
+
+export interface OutstandingCoordinationProjection {
+  readonly undecidedProposals: CoordinationRequestProjection[] | null;
+  readonly unknownActions: CoordinationRequestProjection[] | null;
+  readonly unacknowledgedRelays: CoordinationRequestProjection[] | null;
+  readonly undeliveredObservations: CoordinationObservationProjection[] | null;
+}
+
+function listLength(value: unknown): number | null {
+  return Array.isArray(value) ? value.length : null;
+}
+
+/** Project each object entry of a list; a value that is not a list is null. */
+function projectRecords<T>(
+  value: unknown,
+  project: (record: Record<string, unknown>) => T,
+): T[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  return value.flatMap((raw) => {
+    const record = asRecord(raw);
+    return record ? [project(record)] : [];
+  });
+}
+
+function projectCoordinationRequest(
+  record: Record<string, unknown>,
+): CoordinationRequestProjection {
+  return {
+    id: asString(record.id),
+    projectId: asString(record.projectId),
+    kind: asString(record.kind),
+    state: asString(record.state),
+    actionScope: asString(record.actionScope),
+    expectedHeadSha: asString(record.expectedHeadSha),
+    policyRevision: asString(record.policyRevision),
+    deliveryStatus: asString(record.deliveryStatus),
+    revision: asNumber(record.revision),
+    createdAtIso: asString(record.createdAtIso),
+    updatedAtIso: asString(record.updatedAtIso),
+    consumptionCount: listLength(record.consumptions),
+    acknowledgementCount: listLength(record.acknowledgements),
+  };
+}
+
+function projectCoordinationObservation(
+  record: Record<string, unknown>,
+): CoordinationObservationProjection {
+  return {
+    observationId: asString(record.observationId),
+    projectId: asString(record.projectId),
+    eventKind: asString(record.eventKind),
+    sourceAttemptId: asString(record.sourceAttemptId),
+    recordedAtIso: asString(record.recordedAtIso),
+    payloadSummary: asString(record.payloadSummary)?.slice(0, 500) ?? null,
+  };
+}
+
+/**
+ * Project the outstanding-coordination result: four lists of listed fields. A
+ * list that cannot be read is null, never empty. Never throws.
+ */
+export function projectOutstandingCoordination(
+  result: unknown,
+): OutstandingCoordinationProjection {
+  const record = asRecord(result);
+  return {
+    undecidedProposals: projectRecords(
+      record?.undecidedProposals,
+      projectCoordinationRequest,
+    ),
+    unknownActions: projectRecords(
+      record?.unknownActions,
+      projectCoordinationRequest,
+    ),
+    unacknowledgedRelays: projectRecords(
+      record?.unacknowledgedRelays,
+      projectCoordinationRequest,
+    ),
+    undeliveredObservations: projectRecords(
+      record?.undeliveredObservations,
+      projectCoordinationObservation,
+    ),
+  };
 }

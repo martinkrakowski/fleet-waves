@@ -6,7 +6,11 @@
 import type { H3Event } from "h3";
 import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
 import { positionedErrors, resolveInstallationFile } from "@fleet/installation";
-import { draftFromCurrent, readInstallationFile } from "@fleet/onboarding";
+import {
+  TELEMETRY_SALT_SETTING,
+  draftFromCurrent,
+  readInstallationFile,
+} from "@fleet/onboarding";
 import type { HostDraftCandidate } from "@fleet/onboarding";
 
 import { isPlainObject } from "../../wiring/http-input";
@@ -24,7 +28,7 @@ function withholdSalt(candidate: HostDraftCandidate): {
   const kept = Object.fromEntries(Object.entries(telemetry).filter(([key]) => key !== "salt"));
   return {
     candidate: { ...candidate, policy: { ...policy, telemetry: kept } },
-    withheld: ["policy.telemetry.salt"],
+    withheld: [TELEMETRY_SALT_SETTING],
   };
 }
 

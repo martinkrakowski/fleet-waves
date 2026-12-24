@@ -4,7 +4,12 @@
 import type { H3Event } from "h3";
 import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
 import { positionedErrors, resolveInstallationFile } from "@fleet/installation";
-import { writeInstallation } from "@fleet/onboarding";
+import {
+  KEEP_FIELD_ERROR,
+  isKeepRefusal,
+  readKeep,
+  writeInstallation,
+} from "@fleet/onboarding";
 import type { HostDraftCandidate, WriteInstallationResult } from "@fleet/onboarding";
 
 import { isPlainObject, readObjectBody } from "../../wiring/http-input";
@@ -33,7 +38,10 @@ function writeFailedError(refused: Refused): string {
 function answeredErrors(refused: Refused, candidate: unknown): readonly string[] {
   switch (refused.reason) {
     case "invalid":
-      return positionedErrors(candidate, refused.errors);
+      // A refused `keep` is a fixed text already.
+      return refused.errors.every(isKeepRefusal)
+        ? refused.errors
+        : positionedErrors(candidate, refused.errors);
     case "changed":
       return [CHANGED_ERROR];
     case "unreadable":
@@ -61,11 +69,18 @@ export default defineEventHandler(async (event: H3Event) => {
     setResponseHeader(event, "content-type", "application/json");
     return { error: "expectedHash must be a non-empty string" };
   }
+  const keep = readKeep(body.keep);
+  if (keep === undefined) {
+    setResponseStatus(event, 400);
+    setResponseHeader(event, "content-type", "application/json");
+    return { error: KEEP_FIELD_ERROR };
+  }
   const file = resolveInstallationFile(undefined, process.env, process.cwd());
   const result = await writeInstallation({
     file,
     candidate: body.candidate as HostDraftCandidate,
     expectedHash: body.expectedHash,
+    keep,
   });
   if (result.status === "written") {
     return { status: "written", file: result.file, hash: result.hash };

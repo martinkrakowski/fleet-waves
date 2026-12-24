@@ -259,6 +259,50 @@ describe("owner question routes", () => {
     expect(offsetQuestions.map((q) => q.questionId)).toEqual(["q-route-two-way"]);
   });
 
+  it("serves a page over the route and answers 422 for a refused one", async () => {
+    for (const [index, questionId] of ["q-1", "q-2", "q-3"].entries()) {
+      await seedQuestion({ ...oneWayQuestionRecord(`2026-10-16T0${index}:00:00.000Z`), questionId });
+    }
+    const list = async (query: string) => {
+      const res = await fetch(`${baseUrl}/v1/questions${query}`, { headers: authHeaders() });
+      const body = await res.json();
+      return { status: res.status, code: body.code as string, result: body.result };
+    };
+    const idsOf = (result: { questions: Array<{ questionId: string }> }) =>
+      result.questions.map((question) => question.questionId);
+
+    const first = await list("?limit=2");
+    expect(first.status).toBe(200);
+    expect(idsOf(first.result)).toEqual(["q-3", "q-2"]);
+    expect(first.result.page).toEqual({ outcome: "page", nextBefore: "q-2" });
+
+    const second = await list("?limit=2&before=q-2");
+    expect(idsOf(second.result)).toEqual(["q-1"]);
+    expect(second.result.page).toEqual({ outcome: "page", nextBefore: null });
+
+    const whole = await list("");
+    expect(Object.keys(whole.result)).toEqual(["questions"]);
+    expect(idsOf(whole.result)).toEqual(["q-1", "q-2", "q-3"]);
+
+    const refusals: Array<[string, string]> = [
+      ["?limit=1e2", "invalid-limit"],
+      ["?limit=+5", "invalid-limit"],
+      ["?limit=%2B5", "invalid-limit"],
+      ["?limit=0", "invalid-limit"],
+      ["?limit=501", "invalid-limit"],
+      ["?limit=", "invalid-limit"],
+      ["?limit=2&limit=3", "invalid-limit"],
+      ["?before=q-2", "invalid-limit"],
+      ["?limit=2&before=", "invalid-cursor"],
+      ["?limit=2&before=q-1&before=q-2", "invalid-cursor"],
+      ["?limit=2&before=q-none", "unknown-cursor"],
+    ];
+    for (const [query, reason] of refusals) {
+      const refused = await list(query);
+      expect([query, refused.status, refused.code, refused.result]).toEqual([query, 422, "REFUSED", { reason }]);
+    }
+  });
+
   it("answers a two-way question with answeredVia forced to cli, and refuses a one-way question", async () => {
     await fetch(`${baseUrl}/v1/questions`, {
       method: "POST",

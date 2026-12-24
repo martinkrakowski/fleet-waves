@@ -92,7 +92,6 @@ export async function createChangeRelay(
 
   const headers: Record<string, string> = {
     accept: "application/x-ndjson",
-    cache: "no-store",
   };
   if (token !== null) {
     headers.authorization = `Bearer ${token}`;
@@ -105,6 +104,8 @@ export async function createChangeRelay(
     }
     callerSignal.addEventListener("abort", onCallerAbort, { once: true });
   }
+  // Called on every way out, so the caller's signal keeps no listener of a finished relay.
+  const release = (): void => callerSignal?.removeEventListener("abort", onCallerAbort);
   const openTimer = setTimeout(() => abort.abort(), openTimeoutMs);
 
   let upstream: Response;
@@ -112,11 +113,12 @@ export async function createChangeRelay(
     upstream = await fetchImpl(`${url.replace(/\/+$/, "")}/v1/changes`, {
       headers,
       cache: "no-store",
+      redirect: "error",
       signal: abort.signal,
     });
   } catch (error) {
     clearTimeout(openTimer);
-    callerSignal?.removeEventListener("abort", onCallerAbort);
+    release();
     return {
       status: "unavailable",
       reason: `api boundary is unreachable: ${describeFailure(error)}`,
@@ -126,7 +128,7 @@ export async function createChangeRelay(
 
   const abandoned = abort.signal.aborted;
   if (abandoned || upstream.status !== 200 || upstream.body === null) {
-    callerSignal?.removeEventListener("abort", onCallerAbort);
+    release();
     abort.abort();
     try {
       await upstream.body?.cancel();
@@ -198,6 +200,7 @@ export async function createChangeRelay(
         const stop = (): void => {
           finished = true;
           clearTimers();
+          release();
           abort.abort();
           void reader.cancel().catch(() => {
             // The upstream is going away either way; nothing to report.
@@ -227,6 +230,7 @@ export async function createChangeRelay(
               buffer += decoder.decode() + "\n";
               drainLines(controller);
               finished = true;
+              release();
               closeQuietly(controller);
               return;
             }
@@ -249,12 +253,14 @@ export async function createChangeRelay(
           // The upstream ended or errored: close, never error. The browser reconnects and re-reads.
           clearTimers();
           finished = true;
+          release();
           closeQuietly(controller);
         }
       },
       cancel() {
         finished = true;
         clearTimers();
+        release();
         abort.abort();
         void reader.cancel().catch(() => {
           // The upstream is going away either way; nothing to report.

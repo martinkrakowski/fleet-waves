@@ -5,7 +5,17 @@ import {
   createAttemptWriteStore,
   FINISHED_ATTEMPT_LIMIT,
   IDLE_ATTEMPT_WRITE,
+  attemptWrites,
+  useAttemptWrite,
 } from "./attempt-write-state";
+
+vi.mock("react", () => ({
+  useSyncExternalStore: (subscribe: unknown, read: () => unknown, serverRead: () => unknown) => ({
+    subscribe,
+    read,
+    serverRead,
+  }),
+}));
 
 type Store = ReturnType<typeof createAttemptWriteStore>;
 
@@ -79,5 +89,33 @@ describe("attempt write store", () => {
   it("names the written attempt only when another one is shown", () => {
     const heard = ["a", "b"].map((shown) => announcementOn(shown, "a", "Done."));
     expect(heard).toEqual(["Done.", "Attempt a: Done."]);
+  });
+});
+
+describe("attempt write subscribers", () => {
+  it("calls a subscriber at the start and the finish, and not after it unsubscribed", async () => {
+    const store = createAttemptWriteStore();
+    const seen: unknown[] = [];
+    const unsubscribe = store.subscribe(() => seen.push(store.get("a").running));
+    const write = held(store, "a");
+    expect(seen).toEqual(["stop"]);
+    await write.answer();
+    expect(seen.at(-1)).toBeNull();
+    const calls = seen.length;
+    unsubscribe();
+    await held(store, "a").answer();
+    expect(seen).toHaveLength(calls);
+  });
+
+  it("gives the hook its own attempt and a stable server snapshot", async () => {
+    const hook = (id: string) =>
+      useAttemptWrite(id) as unknown as { subscribe: unknown; read: () => unknown; serverRead: () => unknown };
+    const own = hook("hook-own");
+    await attemptWrites.run("hook-other", "stop", "Stop", async () => {});
+    expect(own.read()).toBe(IDLE_ATTEMPT_WRITE);
+    expect(hook("hook-other").read()).toBe(attemptWrites.get("hook-other"));
+    expect(own.subscribe).toBe(attemptWrites.subscribe);
+    expect(hook("hook-other").serverRead()).toBe(IDLE_ATTEMPT_WRITE);
+    expect(own.serverRead()).toBe(own.serverRead());
   });
 });

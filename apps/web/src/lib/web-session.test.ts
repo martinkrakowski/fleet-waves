@@ -6,7 +6,18 @@
  * `postWriteOperation` are driven end to end against them.
  */
 
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { describe, expect, it, vi } from "vitest";
+import { parseActionResponse, requestAttemptAcceptance, writeAnswerPayload } from "../app/attempt/attempt-actions";
+import { submitConductorHalt, submitRunStop } from "../app/conductor/run-controls";
+import { revokeApiToken } from "../app/tokens/token-actions";
+import { mapWriteFailure } from "./api/board-actions";
+import { describeFailure } from "./api/describe-failure";
+import { exchangeLoginCode, WebSessionStore } from "./write-proxy";
 import {
   LOGIN_CODE_MAX_LENGTH,
   WEB_LOGOUT_PATH,
@@ -74,6 +85,10 @@ function okExchangeFetch(): typeof fetch {
       actor: "owner",
     })) as typeof fetch;
 }
+
+const LATE_LOGIN = "the web login was not answered in time; the login code may be spent";
+const LATE_WRITE = "the request timed out and the outcome is unknown";
+const CUT_WRITE = "the answer was cut off; the outcome is unknown";
 
 describe("extractFragmentLoginCode", () => {
   it("reads a bare code, a # fragment, and code=/token= prefixes", () => {
@@ -221,7 +236,7 @@ describe("bootstrapWebSession", () => {
 
     expect(result).toEqual({
       status: "unauthenticated",
-      reason: "the session exchange answered 403",
+      reason: "Forbidden: the web login code was refused",
     });
     expect(storage.map.size).toBe(0);
   });
@@ -269,7 +284,7 @@ describe("bootstrapWebSession", () => {
 
     expect(result).toEqual({
       status: "unauthenticated",
-      reason: "The operation was aborted",
+      reason: LATE_LOGIN,
     });
   });
 });
@@ -400,15 +415,15 @@ describe("postWriteOperation", () => {
   });
 });
 
-describe("logoutWebSession", () => {
-  function storedSession(): FakeStorage {
-    const storage = new FakeStorage();
-    writeStoredWebSessionId("web-session-1", storage);
-    return storage;
-  }
+function signedIn(): FakeStorage {
+  const storage = new FakeStorage();
+  writeStoredWebSessionId("web-session-1", storage);
+  return storage;
+}
 
+describe("logoutWebSession", () => {
   it("posts the session header to the logout route and clears the stored id on 200", async () => {
-    const storage = storedSession();
+    const storage = signedIn();
     const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
     const fetchImpl = (async (url: unknown, init?: RequestInit) => {
       calls.push({ url: String(url), init });
@@ -426,7 +441,7 @@ describe("logoutWebSession", () => {
   });
 
   it("clears stored web session id even when logout fetch fails", async () => {
-    const storage = storedSession();
+    const storage = signedIn();
     const result = await logoutWebSession({
       storage,
       fetchImpl: (async () => {
@@ -439,7 +454,7 @@ describe("logoutWebSession", () => {
   });
 
   it("reports a refusal status and clears the stored id", async () => {
-    const storage = storedSession();
+    const storage = signedIn();
     const result = await logoutWebSession({
       storage,
       fetchImpl: (async () => jsonResponse(403, {})) as typeof fetch,
@@ -461,5 +476,221 @@ describe("logoutWebSession", () => {
 
     expect(result).toEqual({ ok: true });
     expect(called).toBe(0);
+  });
+});
+
+/** Logs in against an answer the test gives, with a fresh login code in the fragment. */
+function loginWith(fetchImpl: typeof fetch, timeoutMs?: number) {
+  return bootstrapWebSession({
+    location: LOCATION_WITH_CODE,
+    history: { replaceState(): void {} },
+    storage: new FakeStorage(),
+    fetchImpl,
+    timeoutMs,
+  });
+}
+
+describe("the reason a refused login shows", () => {
+  const upstreamLogin = async (upstream: () => Response | Promise<Response>, limits = {}) => {
+    const answer = await exchangeLoginCode({
+      body: { code: "c" },
+      apiBaseUrl: "http://127.0.0.1:1",
+      store: new WebSessionStore(),
+      fetchImpl: (async () => upstream()) as typeof fetch,
+      limits,
+    });
+    return loginWith((async () => jsonResponse(answer.status, answer.body)) as typeof fetch);
+  };
+
+  it.each([
+    [() => jsonResponse(403, {}), "Forbidden: the web login code was refused"],
+    [() => jsonResponse(500, {}), "the api boundary refused the web login"],
+    [() => jsonResponse(200, {}), "the api boundary web login answer was unreadable"],
+    [() => new Response("x".repeat(70_000)), "the api boundary answer exceeded the allowed size"],
+    [() => new Response(new ReadableStream()), "the api boundary did not answer the web login in time; the login code may be spent"],
+  ])("is the fixed one of the server", async (upstream, reason) => {
+    expect(await upstreamLogin(upstream, { sessionMs: 10 })).toEqual({ status: "unauthenticated", reason });
+  });
+
+  it.each([
+    [{}, new WebSessionStore(), "Bad Request: the login code is missing or malformed"],
+    [{ code: "c" }, Object.assign(new WebSessionStore(), { tryReserveSlot: () => false }), "Service Unavailable: the web session store is full"],
+  ])("is the one the server gives before it asks the api boundary", async (body, store, reason) => {
+    const answer = await exchangeLoginCode({ body, apiBaseUrl: "http://127.0.0.1:1", store });
+    const result = await loginWith((async () => jsonResponse(answer.status, answer.body)) as typeof fetch);
+    expect(result).toEqual({ status: "unauthenticated", reason });
+  });
+
+  it.each([
+    [400, "Bad Request: the login code is missing or malformed"],
+    [503, "api boundary is not configured"],
+    [503, "Service Unavailable: the web session store is full"],
+  ])("is shown for %i", async (status, error) => {
+    const result = await loginWith((async () => jsonResponse(status, { error })) as typeof fetch);
+    expect(result).toEqual({ status: "unauthenticated", reason: error });
+  });
+
+  it.each([
+    [502, { error: "upstream said: token abc at host.internal" }],
+    [500, { error: "Forbidden: the web login code was refused" }],
+    [502, { error: ["the api boundary refused the web login"] }],
+    [502, null],
+  ])("is only the status for another text with %i", async (status, body) => {
+    const result = await loginWith((async () => jsonResponse(status, body)) as typeof fetch);
+    expect(result).toEqual({ status: "unauthenticated", reason: `the session exchange answered ${status}` });
+  });
+});
+
+type BodyFault = "no headers" | "stalled" | "endless" | "cut" | "cut after complete JSON";
+
+/** A loopback server that sends headers and then a faulty body; `closed` settles with its connection. */
+async function faulty(status: number, fault: BodyFault, run: (fetchImpl: typeof fetch) => Promise<void>) {
+  const closed: Promise<unknown>[] = [];
+  const server = createServer((_request, response) => {
+    closed.push(new Promise((resolve) => response.on("close", resolve)));
+    if (fault === "no headers") return;
+    response.writeHead(status, { "content-type": "application/json" });
+    if (fault === "cut after complete JSON") {
+      response.write('{"code":"OK","result":{"outcome":"stopped"}}', () => response.destroy());
+      return;
+    }
+    response.write('{"pad":"', () => fault === "cut" && response.destroy());
+    if (fault === "endless") {
+      const drip = setInterval(() => response.write("x"), 10);
+      response.on("close", () => clearInterval(drip));
+    }
+  });
+  // Memory is collected throughout: a limit must hold without luck.
+  setFlagsFromString("--expose-gc");
+  const collecting = setInterval(runInNewContext("gc") as () => void, 10);
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    await run((input, init) => fetch(`${base}${String(input)}`, init));
+    expect(closed).toHaveLength(1);
+    await closed[0];
+  } finally {
+    clearInterval(collecting);
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+describe("the time limit covers the answer body", () => {
+  it.each([
+    [200, "stalled", LATE_WRITE],
+    [200, "endless", LATE_WRITE],
+    [409, "stalled", LATE_WRITE],
+    [200, "cut", CUT_WRITE],
+    [200, "cut after complete JSON", CUT_WRITE],
+    [409, "cut", CUT_WRITE],
+  ] as const)("makes a write with status %i and a %s body unknown", async (status, fault, error) => {
+    await faulty(status, fault, async (fetchImpl) => {
+      const result = await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl, timeoutMs: 300 });
+      expect(result).toEqual({ ok: false, status: null, error });
+      expect(parseActionResponse("stop", null, { error }).status).toBe("unknown");
+    });
+  });
+
+  it("makes an acceptance with a stalled body unknown", () =>
+    faulty(200, "stalled", async (fetchImpl) => {
+      const outcome = await requestAttemptAcceptance(
+        { attemptId: "a1", candidateHeadSha: "a".repeat(40), reviewerModel: "m" },
+        (input) => postWriteOperation({ ...input, storage: signedIn(), fetchImpl, timeoutMs: 300 }),
+      );
+      expect(outcome).toMatchObject({ ok: false, kind: "timeout" });
+    }));
+
+  it("drops the session of a 401 with a late body", () =>
+    faulty(401, "stalled", async (fetchImpl) => {
+      const storage = signedIn();
+      await postWriteOperation({ operationId: "stop", storage, fetchImpl, timeoutMs: 300 });
+      expect(readStoredWebSessionId(storage)).toBeNull();
+    }));
+
+  it.each([
+    [200, "stalled", LATE_LOGIN],
+    [200, "cut", "the session exchange answer was unreadable"],
+    [504, "endless", LATE_LOGIN],
+  ] as const)("ends a login with status %i and a %s body", (status, fault, reason) =>
+    faulty(status, fault, async (fetchImpl) => {
+      expect(await loginWith(fetchImpl, 300)).toEqual({ status: "unauthenticated", reason });
+    }));
+
+  it("ends a body that does not follow the signal, also one asked for after the limit", async () => {
+    for (const delayMs of [0, 30]) {
+      const cancel = vi.fn();
+      const fetchImpl = (async () => {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        return new Response(new ReadableStream({ cancel }));
+      }) as typeof fetch;
+      const result = await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl, timeoutMs: 10 });
+      expect(result).toEqual({ ok: false, status: null, error: LATE_WRITE });
+      expect(cancel).toHaveBeenCalledOnce();
+    }
+  });
+
+  it("clears its timer and stops listening, however the call ends", async () => {
+    vi.useFakeTimers();
+    try {
+      const fail = (controller: ReadableStreamDefaultController) => controller.error(new Error("cut"));
+      for (const answer of [
+        () => jsonResponse(200, {}),
+        () => new Response(new ReadableStream({ pull: fail })),
+        () => new Response(null, { status: 204 }),
+        () => Promise.reject(new Error("fetch failed")),
+      ]) {
+        const removed: string[] = [];
+        const fetchImpl = (async (_input: unknown, init: RequestInit) => {
+          vi.spyOn(init.signal as AbortSignal, "removeEventListener").mockImplementation((type) => removed.push(type));
+          return answer();
+        }) as typeof fetch;
+        await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl });
+        expect(vi.getTimerCount()).toBe(0);
+        const listened = await Promise.resolve().then(answer).then((response) => response.body !== null, () => false);
+        expect(removed).toHaveLength(listened ? 1 : 0);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a write that gets no headers within the limit", () => {
+  const aborted = () => new DOMException("This operation was aborted", "AbortError");
+  const silent = ((_input: unknown, init: RequestInit) =>
+    new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(aborted())))) as typeof fetch;
+
+  it("is a passed time limit to an attempt action, acceptance, the board and tokens", () =>
+    faulty(200, "no headers", async (fetchImpl) => {
+      const result = await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl, timeoutMs: 300 });
+      expect(result).toEqual({ ok: false, status: null, error: LATE_WRITE });
+      if (result.ok) return;
+      const timedOut = "No answer arrived within the time limit.";
+      const action = parseActionResponse("stop", result.status, writeAnswerPayload(result));
+      expect(action).toEqual({ status: "unknown", reason: timedOut });
+      const input = { attemptId: "a1", candidateHeadSha: "a".repeat(40), reviewerModel: "m" };
+      const accepted = await requestAttemptAcceptance(input, async () => result);
+      expect(accepted).toEqual({ ok: false, kind: "timeout", reason: timedOut });
+      expect(mapWriteFailure(result)).toMatchObject({ code: "timeout", reason: LATE_WRITE });
+      expect(await revokeApiToken("t1", async () => result)).toMatchObject({ reason: LATE_WRITE });
+    }));
+
+  it("shows the same text to run stop, halt and logout", async () => {
+    const options = () => ({ storage: signedIn(), fetchImpl: silent, timeoutMs: 10 });
+    const unavailable = { status: "unavailable", reason: LATE_WRITE };
+    expect(await submitRunStop("r1", "graceful", 1, options())).toEqual(unavailable);
+    expect(await submitConductorHalt(options())).toEqual(unavailable);
+    expect(await logoutWebSession(options())).toEqual({ ok: false, error: LATE_WRITE });
+  });
+
+  it("keeps every fixed text that passes through describeFailure unchanged", () => {
+    const source = readFileSync(new URL("./web-session.ts", import.meta.url), "utf8");
+    const thrown = [...source.matchAll(/new Error\((\w+)\)/g)].map((match) => match[1]);
+    expect(thrown.length).toBeGreaterThan(0);
+    for (const name of thrown) {
+      const text = new RegExp(`const ${name} = "([^"]*)";`).exec(source)?.[1] ?? "";
+      expect(describeFailure(new Error(text))).toBe(text);
+    }
   });
 });
