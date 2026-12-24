@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -530,7 +530,7 @@ describe('batched receipt inputs over a real worktree (PF1)', () => {
   });
 
   /** One worktree round with both parts; `headSizes` holds the byte count of every `head` it ran. */
-  async function round(wt: string, manifest?: string) {
+  async function round(wt: string, manifest?: string, timeoutMs = 30_000) {
     const shim = mkdtempSync(join(root, 'shim-'));
     const log = join(shim, 'sizes');
     writeFileSync(log, '');
@@ -543,7 +543,8 @@ describe('batched receipt inputs over a real worktree (PF1)', () => {
       receipt: { candidateRevision: headOf(wt), lockDigest: '-', turboKey: '-' },
       ...(manifest === undefined ? {} : { manifest: { directory: join(wt, '.lane'), target: manifest } }),
     });
-    const run = await executor.run(argv, { timeoutMs: 30_000, maxBufferBytes: PROBE_ROUND_MAX_BUFFER_BYTES });
+    // A round past its limit takes its own children with it.
+    const run = await executor.run(argv, { timeoutMs, killProcessTree: true, maxBufferBytes: PROBE_ROUND_MAX_BUFFER_BYTES });
     const records = parseProbeRound(run.stdout, WORKTREE_ROUND_TAGS);
     const one = (tag: string) => records?.get(tag)?.[0];
     const headSizes = readFileSync(log, 'utf8').split('\n').filter(Boolean).map(Number);
@@ -598,6 +599,28 @@ describe('batched receipt inputs over a real worktree (PF1)', () => {
     expect(inputs.declaredEnvironmentDigest).toBeUndefined();
     expect(inputs.toolchainVersions).toBeDefined();
   });
+
+  it('ends the round without reading a named pipe in the place of an input file', async () => {
+    for (const name of ['yarn.lock', 'package.json', 'turbo.json']) {
+      const wt = makeWorktree();
+      const pipe = join(wt, name);
+      rmSync(pipe);
+      execFileSync('mkfifo', [pipe], { timeout: 5_000 });
+      const { one, headSizes } = await round(wt, undefined, 5_000);
+      const tag = name === 'turbo.json' ? 'TJ' : 'LK';
+      expect(one(tag)).toBeDefined();
+      expect(one(tag)?.rc).not.toBe(0);
+      expect(one(tag)?.text).toBe('');
+      if (tag === 'TJ') expect(one('TJ')?.rc).toBe(1);
+      const size = (file: string): number => statSync(join(wt, file)).size;
+      const versionOutputs = ['4.12.0\n', 'hexagen 1.2.3\n', 'turbo 2.5.4\n'].map((out) => out.length);
+      expect(headSizes).toEqual({
+        'yarn.lock': [...versionOutputs, size('turbo.json')],
+        'package.json': [size('yarn.lock'), ...versionOutputs, size('turbo.json')],
+        'turbo.json': [size('yarn.lock'), size('package.json'), ...versionOutputs],
+      }[name]);
+    }
+  }, 30_000);
 
   it('answers the oversize code for a turbo.json over its limit', async () => {
     const wt = makeWorktree();
