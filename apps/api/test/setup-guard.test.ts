@@ -1,6 +1,7 @@
 import {
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -11,10 +12,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as h3 from "h3";
 import { createApp, createRouter, eventHandler, toNodeListener } from "h3";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import setupGuardMiddleware from "../server/middleware/00.setup-guard.js";
 import securityMiddleware from "../server/middleware/security.js";
+import draftHandler from "../server/routes/setup/draft.get.js";
 import { routeParam } from "../server/wiring/http-input.js";
 import { configureFleetApiRuntime } from "../server/wiring/runtime.js";
 import {
@@ -491,6 +493,81 @@ describe("API setup guard", () => {
         body: "{}",
       });
       expect(response.status).toBe(200);
+    });
+  });
+
+  describe("GET /setup/draft behind the guard", () => {
+    const API_TOKEN = "a".repeat(64);
+    let reached: Mock<() => void>;
+    let draftServer: Server;
+    let draftUrl: string;
+
+    beforeEach(async () => {
+      const installationFile = join(tempDir, "fleet.json");
+      writeFileSync(
+        installationFile,
+        readFileSync(
+          join(dirname(fileURLToPath(import.meta.url)), "../../../installation.example/single-machine/fleet.json"),
+        ),
+        { mode: 0o600 },
+      );
+      process.env.FLEET_INSTALLATION_FILE = installationFile;
+      reached = vi.fn<() => void>();
+      const app = createApp();
+      app.use(setupGuardMiddleware);
+      app.use(securityMiddleware);
+      const router = createRouter();
+      router.get(
+        "/setup/draft",
+        eventHandler((event) => {
+          reached();
+          return draftHandler(event);
+        }),
+      );
+      app.use(router.handler);
+      draftServer = createServer(toNodeListener(app));
+      await new Promise<void>((resolve) => draftServer.listen(0, "127.0.0.1", () => resolve()));
+      draftUrl = `http://127.0.0.1:${(draftServer.address() as { port: number }).port}`;
+    });
+
+    afterEach(async () => {
+      await new Promise<void>((resolve) => draftServer.close(() => resolve()));
+      delete process.env.FLEET_INSTALLATION_FILE;
+    });
+
+    it("refuses the draft without the setup credential", async () => {
+      bootstrapSetupModeFromEnv(baseEnv(writeTokenFile(tempDir)));
+      setActiveApiToken(API_TOKEN);
+      const refused: Record<string, string>[] = [{}, { authorization: `Bearer ${API_TOKEN}` }];
+      for (const headers of refused) {
+        const response = await rawRequest(draftUrl, "/setup/draft", { headers });
+        expect(response.status).toBe(401);
+        expect(response.body).toEqual({ error: "Unauthorized" });
+      }
+      expect(reached).not.toHaveBeenCalled();
+      const allowed = await rawRequest(draftUrl, "/setup/draft", {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(allowed.status).toBe(200);
+      expect(reached).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not serve the draft outside setup mode", async () => {
+      async function expectNotFound(): Promise<void> {
+        for (const token of [TOKEN, API_TOKEN]) {
+          const response = await rawRequest(draftUrl, "/setup/draft", {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(response.status).toBe(404);
+          expect(response.body).toEqual({ error: "Not Found" });
+        }
+      }
+      // Unconfigured first, where the setup guard alone answers; then configured.
+      await expectNotFound();
+      configureFleetApiRuntime({ stateDir: tempDir });
+      setActiveApiToken(API_TOKEN);
+      await expectNotFound();
+      expect(reached).not.toHaveBeenCalled();
     });
   });
 
