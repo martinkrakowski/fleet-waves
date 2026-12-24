@@ -319,7 +319,8 @@ describe('rebuilding the status index from the stores', () => {
   it('refuses a tail that appears or changes while the snapshot is streamed', async () => {
     const base = [journalEntry(1)];
     const first = tailText(base, [journalEntry(2, { state: 'parked' })]);
-    const sameSize = first.replace('"parked"', '"failed"');
+    // Another valid record of the same length, so only the content differs.
+    const sameSize = tailText(base, [journalEntry(3, { state: 'parked' })]);
     const otherHeader = tailText([journalEntry(1), journalEntry(2)], []);
     expect(sameSize).toHaveLength(first.length);
     await seedOldPair();
