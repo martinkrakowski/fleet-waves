@@ -11,6 +11,9 @@
  * observed idempotently: its recorded receipt is returned unchanged and
  * nothing is recorded twice, so a caller that crashed between its consumption
  * and its own write can replay and complete (CO14 follow-up).
+ *
+ * A save that loses a revision race runs the whole check once more on a freshly
+ * read record. A second lost race is refused; there is no third pass.
  */
 
 import type {
@@ -34,6 +37,7 @@ import type {
   RecordAuthorizationConsumptionResult,
 } from '../ports/in/RecordAuthorizationConsumptionPort.in-port.js';
 import type { CoordinationRequestRepositoryPort } from '../ports/out/CoordinationRequestRepositoryPort.out-port.js';
+import { CoordinationRequestRevisionConflictError } from '../ports/out/CoordinationRequestRepositoryPort.out-port.js';
 import type { DecisionTransportPort } from '../ports/out/DecisionTransportPort.out-port.js';
 import { isSignedDecisionRequired, verifySignedDecisionBinding } from '../../domain/coordination-records.js';
 
@@ -81,6 +85,111 @@ function consumedAtOf(request: RecordAuthorizationConsumptionRequest): string {
     : new Date().toISOString();
 }
 
+/**
+ * The refusal of a request whose action, state, scope or commit differs from the
+ * recorded grant; null when they agree. One grant, one action: a second,
+ * unrelated action is never recorded, and the same action is never recorded
+ * twice. The same action replayed with its own consumption id is observed
+ * idempotently — the durable receipt is returned unchanged — so a caller that
+ * crashes between its consumption and its own write can replay and proceed
+ * (CO14 follow-up). The replay return sits after every coordinate check, so a
+ * moved scope, head or root is refused even when the receipt already exists.
+ */
+function recordedCoordinateRefusal(
+  recorded: CoordinationRequestRecord,
+  request: RecordAuthorizationConsumptionRequest,
+  grantId: string,
+  suppliedScope: string,
+): string | null {
+  const existing = recorded.consumptions[0];
+  if (existing === undefined && recorded.state !== 'approved') {
+    return `grant ${grantId} is ${recorded.state}, which authorizes no action`;
+  }
+  if (
+    existing !== undefined &&
+    (existing.actionId !== request.actionId.trim() || existing.consumptionId !== request.consumptionId.trim())
+  ) {
+    return alreadyAuthorizedMessage(grantId, existing.actionId, request.actionId.trim());
+  }
+  if (recorded.actionScope !== suppliedScope) {
+    return `grant ${grantId} was recorded for scope ${recorded.actionScope}, not ${suppliedScope}`;
+  }
+  if (recorded.expectedHeadSha !== request.expectedHeadSha.trim()) {
+    return `grant ${grantId} was recorded for commit ${recorded.expectedHeadSha ?? 'none'}, not ${request.expectedHeadSha.trim()}`;
+  }
+  return null;
+}
+
+/**
+ * RR1: a release grant's root is bound into its request id. A record whose id
+ * does not carry the prefix carries an unsigned (pre-RR1) root and fails
+ * closed; a prefixed record is re-verified against the digest of its recorded
+ * coordinates. The check runs before the idempotent replay return, so a moved
+ * root is refused even when the receipt already exists. Null when nothing
+ * refuses.
+ */
+function releaseDigestRefusal(
+  deps: RecordAuthorizationConsumptionDependencies,
+  recorded: CoordinationRequestRecord,
+  recordedRoot: ReturnType<typeof readReleaseRoot>,
+): string | null {
+  if (!isReleaseActionScope(recorded.actionScope)) {
+    return null;
+  }
+  if (recordedRoot.state !== 'valid' || !recorded.id.startsWith(RELEASE_GRANT_DIGEST_PREFIX)) {
+    return 'release-grant-digest-mismatch';
+  }
+  if (deps.computeDigest === undefined) {
+    return 'digest-unavailable';
+  }
+  const payloadResult = releaseGrantDigestPayload({
+    actionScope: recorded.actionScope,
+    projectId: recorded.projectId,
+    expectedHeadSha: recorded.expectedHeadSha ?? '',
+    releaseRoot: recordedRoot.value,
+    nonce: readReleaseNonce(recorded),
+  });
+  const expectedRequestId = payloadResult.ok
+    ? `${RELEASE_GRANT_DIGEST_PREFIX}${deps.computeDigest(payloadResult.value)}`
+    : null;
+  return !payloadResult.ok || recorded.id !== expectedRequestId ? 'release-grant-digest-mismatch' : null;
+}
+
+/**
+ * KEY0c2: when a decision transport is injected, every owner-gated consumption
+ * re-reads the signed answer and binds the stored record to it — before the
+ * idempotent replay return and before anything is recorded. A forged
+ * `policyGrant` on a `release:*` record can never reach this point (the
+ * aggregate read refuses it first), and the closed-kind exemptions skip this
+ * check entirely. KEY0c3: the transport is mandatory for every owner-gated
+ * scope; the stored state alone is never authority for a consumption. Null when
+ * nothing refuses.
+ */
+async function signedAnswerRefusal(
+  deps: RecordAuthorizationConsumptionDependencies,
+  recorded: CoordinationRequestRecord,
+  aggregate: CoordinationRequest,
+): Promise<string | null> {
+  if (!isSignedDecisionRequired(aggregate.toRecord())) {
+    return null;
+  }
+  if (deps.decisionTransport === undefined) {
+    return 'decision-signature-invalid';
+  }
+  const answer = await deps.decisionTransport.readDecisionAnswer({
+    requestId: aggregate.getId(),
+    projectId: recorded.projectId,
+    actionScope: aggregate.getActionScope(),
+    expectedHeadSha: aggregate.getExpectedHeadSha(),
+  });
+  // Fix round: a refusal is honoured in EVERY answer state — an approved
+  // answer that carries a refusalReason must still refuse, not consume.
+  if (answer.refusalReason !== undefined) {
+    return answer.refusalReason;
+  }
+  return verifySignedDecisionBinding(recorded, answer).ok ? null : 'decision-signature-invalid';
+}
+
 export class RecordAuthorizationConsumptionUseCase implements RecordAuthorizationConsumptionPort {
   constructor(private readonly deps?: RecordAuthorizationConsumptionDependencies) {}
 
@@ -108,7 +217,23 @@ export class RecordAuthorizationConsumptionUseCase implements RecordAuthorizatio
       }
     }
     const grantId = request.grantId.trim();
-    const recorded = await this.deps.requestRepo.findRequestByGrantId(grantId);
+    const first = await this.consumeOnce(this.deps, request, grantId);
+    if (first !== 'moved') {
+      return first;
+    }
+    const second = await this.consumeOnce(this.deps, request, grantId);
+    return second === 'moved'
+      ? refused(`grant ${grantId} moved while its consumption was being recorded`)
+      : second;
+  }
+
+  /** One full check of the freshly read record; `moved` when its save lost a revision race. */
+  private async consumeOnce(
+    deps: RecordAuthorizationConsumptionDependencies,
+    request: RecordAuthorizationConsumptionRequest,
+    grantId: string,
+  ): Promise<RecordAuthorizationConsumptionResult | 'moved'> {
+    const recorded = await deps.requestRepo.findRequestByGrantId(grantId);
     if (recorded === null) {
       return refused(`no recorded request holds grant ${grantId}`);
     }
@@ -139,32 +264,9 @@ export class RecordAuthorizationConsumptionUseCase implements RecordAuthorizatio
       return refused('invalid-coordination-request');
     }
     const existing = recorded.consumptions[0];
-    if (existing !== undefined) {
-      // One grant, one action: a second, unrelated action is never recorded,
-      // and the same action is never recorded twice. The same action replayed
-      // with its own consumption id is observed idempotently — the durable
-      // receipt is returned unchanged — so a caller that crashes between its
-      // consumption and its own write can replay and proceed (CO14 follow-up).
-      // The replay return sits after every coordinate check, so a moved scope,
-      // head or root is refused even when the receipt already exists.
-      if (
-        existing.actionId !== request.actionId.trim() ||
-        existing.consumptionId !== request.consumptionId.trim()
-      ) {
-        return refused(alreadyAuthorizedMessage(grantId, existing.actionId, request.actionId.trim()));
-      }
-    } else if (recorded.state !== 'approved') {
-      return refused(`grant ${grantId} is ${recorded.state}, which authorizes no action`);
-    }
-    if (recorded.actionScope !== suppliedScope) {
-      return refused(
-        `grant ${grantId} was recorded for scope ${recorded.actionScope}, not ${suppliedScope}`,
-      );
-    }
-    if (recorded.expectedHeadSha !== request.expectedHeadSha.trim()) {
-      return refused(
-        `grant ${grantId} was recorded for commit ${recorded.expectedHeadSha ?? 'none'}, not ${request.expectedHeadSha.trim()}`,
-      );
+    const coordinateRefusal = recordedCoordinateRefusal(recorded, request, grantId, suppliedScope);
+    if (coordinateRefusal !== null) {
+      return refused(coordinateRefusal);
     }
     // CO14 follow-up: a grant bound to one release root is never consumed for
     // another. An invalid coordinate on either side fails closed as a
@@ -174,70 +276,20 @@ export class RecordAuthorizationConsumptionUseCase implements RecordAuthorizatio
     if (!releaseRootsAgree(recordedRoot, requestedRoot)) {
       return refused('release-grant-root-mismatch');
     }
-    // RR1: a release grant's root is bound into its request id. A record
-    // whose id does not carry the prefix carries an unsigned (pre-RR1) root
-    // and fails closed; a prefixed record is re-verified against the digest
-    // of its recorded coordinates. The check runs before the idempotent
-    // replay return below, so a moved root is refused even when the receipt
-    // already exists.
-    if (isReleaseActionScope(recorded.actionScope)) {
-      if (
-        recordedRoot.state !== 'valid' ||
-        !recorded.id.startsWith(RELEASE_GRANT_DIGEST_PREFIX)
-      ) {
-        return refused('release-grant-digest-mismatch');
-      }
-      if (this.deps.computeDigest === undefined) {
-        return refused('digest-unavailable');
-      }
-      const payloadResult = releaseGrantDigestPayload({
-        actionScope: recorded.actionScope,
-        projectId: recorded.projectId,
-        expectedHeadSha: recorded.expectedHeadSha ?? '',
-        releaseRoot: recordedRoot.value,
-        nonce: readReleaseNonce(recorded),
-      });
-      const expectedRequestId = payloadResult.ok
-        ? `${RELEASE_GRANT_DIGEST_PREFIX}${this.deps.computeDigest(payloadResult.value)}`
-        : null;
-      if (!payloadResult.ok || recorded.id !== expectedRequestId) {
-        return refused('release-grant-digest-mismatch');
-      }
+    const authorityRefusal =
+      releaseDigestRefusal(deps, recorded, recordedRoot) ??
+      (await signedAnswerRefusal(deps, recorded, aggregate));
+    if (authorityRefusal !== null) {
+      return refused(authorityRefusal);
     }
-    // KEY0c2: when a decision transport is injected, every owner-gated
-    // consumption re-reads the signed answer and binds the stored record to
-    // it — before the idempotent replay return and before anything is
-    // recorded. A forged `policyGrant` on a `release:*` record can never
-    // reach this point (the aggregate read above refuses it first), and the
-    // closed-kind exemptions skip this check entirely.
-    const decisionTransport = this.deps.decisionTransport;
-    // KEY0c3: the transport is mandatory for every owner-gated scope. A
-    // stored approved record with no transport fails closed — the stored
-    // state alone is never authority for a consumption.
-    if (decisionTransport === undefined && isSignedDecisionRequired(aggregate.toRecord())) {
-      return refused('decision-signature-invalid');
-    }
-    if (decisionTransport !== undefined && isSignedDecisionRequired(aggregate.toRecord())) {
-      const answer = await decisionTransport.readDecisionAnswer({
-        requestId: aggregate.getId(),
-        projectId: recorded.projectId,
-        actionScope: aggregate.getActionScope(),
-        expectedHeadSha: aggregate.getExpectedHeadSha(),
-      });
-      // Fix round: a refusal is honoured in EVERY answer state — an approved
-      // answer that carries a refusalReason must still refuse, not consume.
-      if (answer.refusalReason !== undefined) {
-        return refused(answer.refusalReason);
-      }
-      if (!verifySignedDecisionBinding(recorded, answer).ok) {
-        return refused('decision-signature-invalid');
-      }
-    }
+    // A replay is held to the attempt the grant is bound to, as a first consumption is.
+    const boundAttemptId = aggregate.getBoundAttemptId();
+    const attemptMismatch = boundAttemptId !== null && boundAttemptId !== request.attemptId.trim();
     // Idempotent replay of the same action: the durable receipt is returned
     // unchanged and nothing is recorded twice, so a release that crashed
     // between its consumption and its own write can complete on the next pass.
     if (existing !== undefined) {
-      return { outcome: 'consumed', consumption: existing };
+      return attemptMismatch ? refused('grant-attempt-mismatch') : { outcome: 'consumed', consumption: existing };
     }
     // A grant that records an attempt, owner or policy, authorizes no other
     // (CO24e). A version-2 record without one authorizes nothing. A legacy grant
@@ -252,8 +304,7 @@ export class RecordAuthorizationConsumptionUseCase implements RecordAuthorizatio
     if (!isReleaseActionScope(recorded.actionScope) && aggregate.isMissingRecordedAttempt()) {
       return refused('grant-attempt-unrecorded');
     }
-    const boundAttemptId = aggregate.getBoundAttemptId();
-    if (boundAttemptId !== null && boundAttemptId !== request.attemptId.trim()) {
+    if (attemptMismatch) {
       return refused('grant-attempt-mismatch');
     }
     // The composition root supplies the clock; no authority depends on it here.
@@ -274,7 +325,14 @@ export class RecordAuthorizationConsumptionUseCase implements RecordAuthorizatio
       revision: aggregate.nextRevision(),
       updatedAtIso: consumedAtIso,
     }).toRecord();
-    await this.deps.requestRepo.saveRequest(consumed);
+    try {
+      await deps.requestRepo.saveRequest(consumed);
+    } catch (error: unknown) {
+      if (error instanceof CoordinationRequestRevisionConflictError) {
+        return 'moved';
+      }
+      throw error;
+    }
     return { outcome: 'consumed', consumption };
   }
 }

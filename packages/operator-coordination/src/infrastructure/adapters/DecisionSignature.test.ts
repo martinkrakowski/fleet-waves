@@ -7,17 +7,39 @@
  * writes nothing.
  */
 
+import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, closeSync, constants, openSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { verifySignedDecisionBinding } from '../../domain/coordination-records.js';
-import { canonicalDecisionBytes, verifyDecisionSignature } from './DecisionSignature.adapter.js';
+import {
+  canonicalDecisionBytes,
+  readEd25519PrivateKeyFromFile,
+  verifyDecisionSignature,
+} from './DecisionSignature.adapter.js';
 import { DecisionTransportAdapter } from './DecisionTransportAdapter.adapter.js';
+import { MAX_KEY_FILE_BYTES } from './OwnerKeyAdapter.adapter.js';
 import type { CanonicalDecisionFields } from './DecisionSignature.adapter.js';
+
+/** When set, `lstat` of exactly this path fails with `EACCES`, for any user. */
+const lstatFailure = vi.hoisted(() => ({ path: null as string | null }));
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    lstat: (async (path: string) => {
+      if (path === lstatFailure.path) {
+        throw Object.assign(new Error('injected'), { code: 'EACCES' });
+      }
+      return actual.lstat(path);
+    }) as typeof actual.lstat,
+  };
+});
 
 const REQUEST_ID = 'req-sign-1';
 const PROJECT_ID = 'proj-1';
@@ -412,5 +434,82 @@ describe('signAndWriteDecisionAnswer', () => {
       }
     }
     expect(seen.length).toBeGreaterThan(0);
+  });
+});
+
+describe('readEd25519PrivateKeyFromFile bounds', () => {
+  /** A throwaway key file in a fresh, fully resolved temporary directory. */
+  function newKeyFile(padToBytes?: number) {
+    const { privatePem, publicBase64 } = newKey();
+    const root = realpathSync(newWorkspace().root);
+    const content = padToBytes === undefined ? privatePem : privatePem.padEnd(padToBytes, '\n');
+    const keyPath = writeKeyFile(root, 'owner-key.pem', content, 0o600);
+    return { root, keyPath, publicBase64 };
+  }
+
+  async function outcome(keyPath: string, publicBase64: string, stateDir?: string) {
+    const read = await readEd25519PrivateKeyFromFile(
+      keyPath,
+      publicBase64,
+      stateDir === undefined ? {} : { stateDir },
+    );
+    // Only the verdict is asserted on, so no key object reaches a failure message.
+    return read.ok ? 'ok' : read.code;
+  }
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses a named pipe without waiting for a writer',
+    async () => {
+      const { publicBase64 } = newKey();
+      const pipePath = join(newWorkspace().root, 'key-pipe');
+      execFileSync('mkfifo', [pipePath]);
+      onTestFinished(() => {
+        // Releases a reader still blocked on the pipe, so a failure cannot
+        // stall the run. With no reader the open itself fails, which is fine.
+        try {
+          closeSync(openSync(pipePath, constants.O_WRONLY | constants.O_NONBLOCK));
+        } catch {
+          // No reader is waiting.
+        }
+      });
+      expect(await outcome(pipePath, publicBase64)).toBe('key-file-not-regular');
+    },
+    2000,
+  );
+
+  it('refuses a key file over the size bound', async () => {
+    const { keyPath, publicBase64 } = newKeyFile(MAX_KEY_FILE_BYTES + 1);
+    expect(await outcome(keyPath, publicBase64)).toBe('key-file-invalid');
+  });
+
+  it('accepts a key file exactly at the size bound', async () => {
+    const { keyPath, publicBase64 } = newKeyFile(MAX_KEY_FILE_BYTES);
+    expect(await outcome(keyPath, publicBase64)).toBe('ok');
+  });
+
+  it('refuses when the state directory cannot be resolved', async () => {
+    const { root, keyPath, publicBase64 } = newKeyFile();
+    const loop = join(root, 'state-loop');
+    symlinkSync(loop, loop);
+    expect(await outcome(keyPath, publicBase64, loop)).toBe('key-file-unreadable');
+  });
+
+  it('accepts a key when the state directory does not exist', async () => {
+    const { root, keyPath, publicBase64 } = newKeyFile();
+    expect(await outcome(keyPath, publicBase64, join(root, 'absent'))).toBe('ok');
+  });
+
+  it('refuses when a parent directory cannot be checked for a repository', async () => {
+    const { root, keyPath, publicBase64 } = newKeyFile();
+    onTestFinished(() => {
+      lstatFailure.path = null;
+    });
+    lstatFailure.path = join(root, '..', '.git');
+    expect(await outcome(keyPath, publicBase64)).toBe('key-file-unreadable');
+  });
+
+  it('treats every path as inside a root state directory', async () => {
+    const { keyPath, publicBase64 } = newKeyFile();
+    expect(await outcome(keyPath, publicBase64, '/')).toBe('key-inside-state-dir');
   });
 });
