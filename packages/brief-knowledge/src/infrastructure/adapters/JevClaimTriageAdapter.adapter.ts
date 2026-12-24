@@ -550,7 +550,12 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
 
     const answers = parsed.answers;
     if (!isPlainObject(answers)) {
-      return emptyValidation(["choice", "score"], true);
+      return {
+        ...emptyValidation(["choice", "score"], true),
+        model,
+        requestId,
+        costUsd,
+      };
     }
 
     const flags: Array<[string, KnowledgeTriageFlag]> = [];
@@ -648,7 +653,7 @@ export class JevClaimTriageAdapter implements ClaimTriagePort {
 
 /**
  * The receipt facts of one batch's answer body: the model that answered, the
- * request id and the reported cost. An absent or non-finite cost stays
+ * request id and the reported cost. An absent, negative or non-finite cost stays
  * undefined, never 0: the journal would otherwise record a real paid cost of
  * zero.
  */
@@ -664,7 +669,9 @@ function extractBatchMetadata(parsed: Record<string, unknown>): {
       : "";
   const usage = isPlainObject(parsed.usage) ? parsed.usage : {};
   const costUsd =
-    typeof usage.cost === "number" && Number.isFinite(usage.cost)
+    typeof usage.cost === "number" &&
+    Number.isFinite(usage.cost) &&
+    usage.cost >= 0
       ? usage.cost
       : undefined;
   return { model, requestId, costUsd };

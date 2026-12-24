@@ -884,6 +884,21 @@ describe('SyncOneWayOwnerQuestionsUseCase', () => {
     expect(repo.records.get('q-one-way')?.state).toBe('open');
   });
 
+  it('leaves a one-way question unchanged when its answer carries a refusal reason', async () => {
+    const { repo, useCase } = setup(oneWayRecord(), {
+      state: 'approved',
+      decisionRevision: 'd-1',
+      grantId: null,
+      signature: null,
+      refusalReason: 'owner-key-unpinned',
+    });
+    const result = await useCase.syncOneWayOwnerQuestions();
+    expect(result.answered).toHaveLength(0);
+    expect(result.unchanged).toHaveLength(1);
+    expect(repo.saveCalls).toBe(0);
+    expect(repo.records.get('q-one-way')?.state).toBe('open');
+  });
+
   it('leaves a one-way question unchanged when the transport fails', async () => {
     const { repo, useCase } = setup(oneWayRecord(), new Error('transport down'));
     const result = await useCase.syncOneWayOwnerQuestions();

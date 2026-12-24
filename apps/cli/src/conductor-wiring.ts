@@ -59,6 +59,7 @@ import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from
 
 import { baseBranchCiQuestion } from './base-branch-ci.js';
 import { createDryRunFakes } from './conductor-dry-run.js';
+import { isSafeCreditProxyUrl } from './credit-proxy.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
 import { newUlid } from './ulid.js';
@@ -76,21 +77,6 @@ type CreditFloorOption = Pick<ConductorCreditFloor, 'minUsd' | 'readCredit' | 'c
 export function parseCreditFloorUsd(raw: string): number | null {
   const minUsd = /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : Number.NaN;
   return minUsd > 0 && minUsd <= CREDIT_FLOOR_MAX_USD ? minUsd : null;
-}
-
-/** True for an HTTP(S) proxy URL without user information, a query or a fragment. */
-function isSafeCreditProxyUrl(baseUrl: string): boolean {
-  try {
-    const parsed = new URL(baseUrl);
-    return (
-      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
-      parsed.username === '' &&
-      parsed.password === '' &&
-      !/[?#]/.test(baseUrl)
-    );
-  } catch {
-    return false;
-  }
 }
 
 /**

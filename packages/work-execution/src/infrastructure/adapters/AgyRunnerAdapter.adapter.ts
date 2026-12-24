@@ -514,6 +514,11 @@ function capabilitiesWellFormed(value: object): boolean {
   );
 }
 
+/** The read of the recorded attempt failed, which says nothing about the lane. */
+const LOOKUP_FAILED = Symbol('attempt lookup failed');
+
+const LOOKUP_FAILED_REASON = 'The recorded attempt could not be read';
+
 /** Nothing observed, nothing concluded: the fail-closed session status. */
 function unknownStatus(): RunnerSessionStatus {
   return {
@@ -842,10 +847,15 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   async inspectSession(rawSession: RunnerSessionRef): Promise<RunnerSessionStatus> {
     const session = readPlainRequest<RunnerSessionRef>(rawSession);
     if (session === null) return unknownStatus();
-    const worktreePath = await this.agyWorktreePath(session);
-    if (worktreePath === null) return unknownStatus();
+    const worktreePath = await this.readAgyWorktreePath(session);
+    if (typeof worktreePath !== 'string') return unknownStatus();
 
-    const result = await this.run([this.binPath(), '--status', '--dir', worktreePath]);
+    let result: { readonly exitCode: number | null };
+    try {
+      result = await this.run([this.binPath(), '--status', '--dir', worktreePath]);
+    } catch {
+      return unknownStatus();
+    }
     if (result.exitCode === 3) {
       return {
         runnerReachable: 'reachable',
@@ -882,7 +892,10 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (request === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
     }
-    const worktreePath = await this.agyWorktreePath(request);
+    const worktreePath = await this.readAgyWorktreePath(request);
+    if (worktreePath === LOOKUP_FAILED) {
+      return { outcome: 'unknown', reason: LOOKUP_FAILED_REASON };
+    }
     if (worktreePath === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
     }
@@ -891,7 +904,12 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       return stoppedByRequestResult(request);
     }
 
-    const result = await this.run([this.binPath(), '--abort', '--dir', worktreePath]);
+    let result: Awaited<ReturnType<CommandExecutorPort['run']>>;
+    try {
+      result = await this.run([this.binPath(), '--abort', '--dir', worktreePath]);
+    } catch {
+      return { outcome: 'unknown', reason: 'agy-run --abort could not be run' };
+    }
     if (result.exitCode === 0) {
       return stoppedByRequestResult(request);
     }
@@ -918,7 +936,8 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   async inspectWorktreeRun(rawRef: WorktreeRunRef): Promise<WorktreeRunState> {
     const ref = readPlainRequest<WorktreeRunRef>(rawRef);
     if (ref === null) return { state: 'unknown', reason: 'Not an agy lane worktree' };
-    const worktreePath = await this.agyWorktreePath(ref);
+    const worktreePath = await this.readAgyWorktreePath(ref);
+    if (worktreePath === LOOKUP_FAILED) return { state: 'unknown', reason: LOOKUP_FAILED_REASON };
     if (worktreePath === null) {
       return { state: 'unknown', reason: 'Not an agy lane worktree' };
     }
@@ -958,7 +977,10 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (request === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
     }
-    const worktreePath = await this.agyWorktreePath(request);
+    const worktreePath = await this.readAgyWorktreePath(request);
+    if (worktreePath === LOOKUP_FAILED) {
+      return { outcome: 'unknown', reason: LOOKUP_FAILED_REASON };
+    }
     if (worktreePath === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
     }
@@ -1011,6 +1033,17 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       (await this.options.resolveAttempt?.(session.attemptId))?.worktreePath ??
       null;
     return isSafeAgyWorktreePath(resolved) ? resolved : null;
+  }
+
+  /** `agyWorktreePath`, with a failed or rejected lookup as its own answer. */
+  private async readAgyWorktreePath(
+    session: Pick<RunnerSessionRef, 'attemptId' | 'worktreePath' | 'runner'>,
+  ): Promise<string | null | typeof LOOKUP_FAILED> {
+    try {
+      return await this.agyWorktreePath(session);
+    } catch {
+      return LOOKUP_FAILED;
+    }
   }
 
   private binPath(): string {
