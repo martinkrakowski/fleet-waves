@@ -557,8 +557,8 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
     // Scan the WHOLE CONTENT of every changed path that is not deleted: the
     // worktree bytes (`cat --`) and, whenever the index has the path, the
     // index blob (`git cat-file blob :0:<path>` — no diff, no textconv, no
-    // filter; the stage is always named, since a path that itself starts
-    // with a digit and a colon would otherwise be read as a stage). `deleted` means the INDEX no longer has the
+    // filter; this reads the stage 0 entry of exactly the named path).
+    // `deleted` means the INDEX no longer has the
     // path (porcelain X is `D`); a staged change whose worktree copy was
     // then removed (porcelain `MD` or `AD`) still has its index blob —
     // exactly the blob `write-tree` would commit — so it is scanned from

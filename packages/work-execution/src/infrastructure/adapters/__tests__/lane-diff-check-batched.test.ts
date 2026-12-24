@@ -207,7 +207,7 @@ describe("batched lane diff check equals the per-call reference (H53)", { timeou
     put(repo, name, "export const clean = 1;\n");
   };
 
-  it("a staged line in a file named with a leading stage number is found, not read as its sibling", async () => {
+  it("reads the staged version of exactly the named path", async () => {
     for (const name of stageNamed) {
       const sibling = name.slice(2);
       const repo = makeRepo();
@@ -223,7 +223,7 @@ describe("batched lane diff check equals the per-call reference (H53)", { timeou
     }
   });
 
-  it("a file named with a leading stage number and no sibling is checked, not an error", async () => {
+  it("checks a stage-numbered file name on its own, clean and with a finding", async () => {
     for (const name of stageNamed) {
       const repo = makeRepo();
       put(repo, name, "export const clean = 1;\n");
