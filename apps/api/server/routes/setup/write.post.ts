@@ -6,6 +6,7 @@ import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
 import { positionedErrors, resolveInstallationFile } from "@fleet/installation";
 import {
   KEEP_FIELD_ERROR,
+  boundSetupLines,
   isKeepRefusal,
   readKeep,
   writeInstallation,
@@ -92,5 +93,5 @@ export default defineEventHandler(async (event: H3Event) => {
         ? 422
         : 500;
   setResponseStatus(event, status);
-  return { ...result, errors: answeredErrors(result, body.candidate) };
+  return { ...result, errors: boundSetupLines(answeredErrors(result, body.candidate)) };
 });
