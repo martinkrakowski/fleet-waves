@@ -47,8 +47,8 @@ export interface MergePolicyDaemonSettings {
   readonly intervalSeconds: number;
   readonly budgetSeconds: number;
   readonly settleSeconds: number;
-  /** The effective chain-refresh mode: `shadow` or `invalid` (CO8a); never `live`. */
-  readonly chainRefresh: 'shadow' | 'invalid';
+  /** The effective chain-refresh mode: `shadow`, `off` or `invalid` (CO8a); never `live`. */
+  readonly chainRefresh: 'shadow' | 'off' | 'invalid';
   /** PT1a: `policy.daemon.stallAfterMinutes` (1..1440); absent on a source resolved before PT1a. */
   readonly stallAfterMinutes?: number;
   /** PT1b1: `policy.daemon.autoResumeMax` (0..32); absent on a source resolved before PT1b1. */

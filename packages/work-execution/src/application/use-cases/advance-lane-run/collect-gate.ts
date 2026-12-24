@@ -639,6 +639,9 @@ export function manifestAcceptanceChecks(manifest: Record<string, unknown> | nul
 /** The `gate-passed` detail of a gate that covered only its fast phase (GATEPHASE). */
 export const PHASED_GATE_PASS_DETAIL = 'phased';
 
+/** The same, for a fast phase that passed only on its targeted rerun. */
+export const PHASED_RERUN_GATE_PASS_DETAIL = 'phased-after-targeted-rerun';
+
 /** The id a gate intent carries when the run takes its test suites from CI; a gate intent has none otherwise. */
 export const SUITES_IN_CI_ID = 'suites-in-ci';
 
@@ -997,7 +1000,9 @@ export async function runGateBody(ctx: AdvanceStepContext,
     }
   }
   if (verdict.verdict === 'failed' && infra !== null && infra.ok && !infra.infrastructureFailure) {
-    const targeted = await runTargetedRerun(ctx, record, latest, decision, request, gathered, key, verdict.results ?? []);
+    const targeted = await runTargetedRerun(
+      ctx, record, latest, decision, request, gathered, key, verdict.results ?? [], verdict.commandIndexes,
+    );
     if (targeted !== null) {
       return targeted;
     }
@@ -1295,6 +1300,7 @@ async function runTargetedRerun(
   gathered: GatheredLaneRunFacts,
   key: string,
   results: readonly GatePredicateResult[],
+  commandIndexes: readonly number[] | undefined,
 ): Promise<AdvanceLaneRunResult | null> {
   const rerun = ctx.deps.targetedGateRerun;
   if (rerun === undefined || latest.artifacts === null) {
@@ -1338,11 +1344,14 @@ async function runTargetedRerun(
     return unknown();
   }
   if (answer.verdict === 'passed' && wellFormed && rerunResults.every((result) => result.verdict === 'pass')) {
-    const recorded = await recordGateReceipts(ctx, record, latest, key, request, rerunResults);
+    const recorded = await recordGateReceipts(ctx, record, latest, key, request, rerunResults, commandIndexes);
     if (recorded !== null) {
       return unknown(recorded);
     }
-    const passedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-passed', 'passed-after-targeted-rerun');
+    // Without command numbers the phase is unclear while phases are on: the slow commands then count as owed.
+    const owed = commandIndexes !== undefined || ctx.deps.gatePhases === true;
+    const detail = owed ? PHASED_RERUN_GATE_PASS_DETAIL : 'passed-after-targeted-rerun';
+    const passedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-passed', detail);
     if (passedRefusal !== null) {
       return refusedResult(passedRefusal);
     }
