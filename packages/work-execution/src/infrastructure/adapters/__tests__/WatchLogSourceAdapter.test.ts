@@ -120,7 +120,7 @@ describe('WatchLogSourceAdapter', () => {
       `if=${f.log}`,
       'iflag=nofollow,nonblock,skip_bytes,count_bytes',
       'skip=7',
-      'count=65',
+      'count=7',
       'status=none',
     ]);
     expect(f.calls.every((call) => call.options?.timeoutMs === 2000)).toBe(true);
@@ -160,11 +160,102 @@ describe('WatchLogSourceAdapter', () => {
     const foreign = adapterOver(
       {
         run: async (argv) =>
-          answer({ stdout: argv[0] === 'id' ? '1000\n' : '1000 41c0\n1000 41c0\n1001 8180\n' }),
+          answer({ stdout: argv[0] === 'id' ? '1000\n' : '1000 41c0 1\n1000 41c0 1\n1001 8180 1\n' }),
       },
       f.root,
     );
     expect(await foreign.readNew(f.request())).toEqual(unsafe);
+  });
+
+  it('refuses a worktree or lane folder that is foreign-owned or not a folder', async () => {
+    const f = await fixture();
+    const folder = '1000 41c0 1';
+    const log = '1000 8180 1';
+    const cases = [
+      ['1001 41c0 1', folder, log],
+      [folder, '1001 41c0 1', log],
+      ['1000 8180 1', folder, log],
+      [folder, '1000 8180 1', log],
+    ];
+    for (const lines of cases) {
+      const ran: string[] = [];
+      const adapter = adapterOver(
+        {
+          run: async (argv) => {
+            ran.push(argv[0] ?? '');
+            return answer({ stdout: argv[0] === 'id' ? '1000\n' : `${lines.join('\n')}\n` });
+          },
+        },
+        f.root,
+      );
+      expect(await adapter.readNew(f.request())).toEqual(unavailable('unsafe-source'));
+      expect(ran).toEqual(['id', 'stat']);
+    }
+  });
+
+  it('answers unavailable, not none, when the lane folder cannot be searched', async () => {
+    const f = await fixture('x\n');
+    const laneDir = join(f.worktree, '.lane');
+    await fs.chmod(laneDir, 0o000);
+    try {
+      expect(await f.adapter.readNew(f.request())).toEqual(unavailable('command-failed'));
+      expect(await f.adapter.sizeOf(f.request())).toEqual(unavailable('command-failed'));
+    } finally {
+      await fs.chmod(laneDir, 0o700);
+    }
+  });
+
+  it('refuses a command that reports an error even with a zero exit code', async () => {
+    const f = await fixture('x\n');
+    const real = new LocalExecutor();
+    for (const failing of ['id', 'stat', 'dd']) {
+      const adapter = adapterOver(
+        {
+          run: async (argv, options) => {
+            const run = await real.run(argv, options);
+            return argv[0] === failing ? { ...run, error: 'spawn trouble' } : run;
+          },
+        },
+        f.root,
+      );
+      expect(await adapter.readNew(f.request())).toEqual(unavailable('command-failed'));
+    }
+    const sized = adapterOver(
+      { run: async () => answer({ stdout: '2\n', error: 'spawn trouble' }) },
+      f.root,
+    );
+    expect(await sized.sizeOf(f.request())).toEqual(unavailable('command-failed'));
+  });
+
+  it('never moves nextOffset past the file end after an invalid byte', async () => {
+    const f = await fixture(Buffer.from([0x61, 0xff, 0x0a]));
+    expect(await f.adapter.readNew(f.request())).toEqual(ok({ text: 'a\uFFFD\n', nextOffset: 3 }));
+    expect(await f.adapter.readNew(f.request({ offset: 3 }))).toEqual(ok({ nextOffset: 3 }));
+  });
+
+  it('waits on a character cut at the file end instead of calling the window full', async () => {
+    // Seven bytes, eight once the two bytes of the cut character are decoded.
+    const f = await fixture(Buffer.from([0x61, 0x62, 0x63, 0x64, 0x65, 0xe2, 0x82]));
+    expect(await f.adapter.readNew(f.request({ maxBytes: 12 }))).toEqual(ok({ nextOffset: 0 }));
+    await fs.appendFile(f.log, Buffer.from([0xac, 0x0a]));
+    expect(await f.adapter.readNew(f.request({ maxBytes: 12 }))).toEqual(
+      ok({ text: 'abcde\u20AC\n', nextOffset: 9 }),
+    );
+  });
+
+  it('reads no further than the size it checked when the file grows during the read', async () => {
+    const f = await fixture('one\n');
+    const real = new LocalExecutor();
+    const growing = adapterOver(
+      {
+        run: async (argv, options) => {
+          if (argv[0] === 'dd') await fs.appendFile(f.log, 'two\n');
+          return real.run(argv, options);
+        },
+      },
+      f.root,
+    );
+    expect(await growing.readNew(f.request())).toEqual(ok({ text: 'one\n', nextOffset: 4 }));
   });
 
   it('refuses a session id or worktree path that does not match its pattern before running anything', async () => {
@@ -262,7 +353,7 @@ describe('WatchLogSourceAdapter', () => {
   });
 
   it('passes the offset and the bound as arguments and never through a shell string', async () => {
-    const f = await fixture('a\nb\n');
+    const f = await fixture('a\n'.repeat(20));
     await f.adapter.readNew(f.request({ offset: 2, maxBytes: 16 }));
     await f.adapter.sizeOf(f.request());
     expect(f.calls.map((call) => call.argv[0])).toEqual(['id', 'stat', 'dd', 'stat']);

@@ -131,40 +131,59 @@ async function runCommand(
   }
 }
 
-/** After a failed `stat`: `none` when the log is not there, else a command failure. */
+/**
+ * After a failed `stat`: `none` only when the system says the log does not
+ * exist. A folder that cannot be searched is a failure, never a missing log.
+ */
 async function missingOrFailed(
   source: Source,
   failed: CommandRunResult | null,
 ): Promise<{ readonly outcome: 'none' } | WatchLogSourceUnavailable> {
   if (failed?.exitCode !== 1) return unavailable('command-failed');
-  const probe = await runCommand(source.executor, ['test', '-e', source.logPath]);
-  return probe?.exitCode === 1 ? { outcome: 'none' } : unavailable('command-failed');
+  // The C locale fixes the message; it is matched here and never returned.
+  const probe = await runCommand(source.executor, [
+    'env', 'LC_ALL=C', 'stat', '-c', '%s', '--', source.logPath,
+  ]);
+  const missing = probe?.exitCode === 1 && probe.stderr.trimEnd().endsWith(': No such file or directory');
+  return missing ? { outcome: 'none' } : unavailable('command-failed');
 }
 
-/** One `stat -c '%u %f'` line: the owner and the raw mode in hexadecimal. */
+/** A file size as `stat` prints it, or null. */
+function parseSize(text: string): number | null {
+  const size = /^\d{1,16}$/.test(text) ? Number(text) : Number.NaN;
+  return Number.isSafeInteger(size) ? size : null;
+}
+
+/** One `stat -c '%u %f %s'` line: the owner and the raw mode in hexadecimal come first. */
 function isOwnedOfType(line: string, uid: string, type: number): boolean {
   const [owner, mode] = line.split(' ');
   return owner === uid && (Number.parseInt(mode ?? '', 16) & TYPE_MASK) === type;
 }
 
-/** Null when the worktree, its `.lane` folder and the log are safe to read. */
+/** The log's size when the worktree, its `.lane` folder and the log are safe to read. */
 async function checkSource(
   source: Source,
-): Promise<{ readonly outcome: 'none' } | WatchLogSourceUnavailable | null> {
+): Promise<
+  | { readonly outcome: 'ok'; readonly size: number }
+  | { readonly outcome: 'none' }
+  | WatchLogSourceUnavailable
+> {
   const id = await runCommand(source.executor, ['id', '-u']);
   if (id?.exitCode !== 0) return unavailable('command-failed');
   const uid = id.stdout.trim();
   if (!/^\d{1,10}$/.test(uid)) return unavailable('invalid-output');
   const laneDir = `${source.worktreePath}/.lane`;
   const stat = await runCommand(source.executor, [
-    'stat', '-c', '%u %f', '--', source.worktreePath, laneDir, source.logPath,
+    'stat', '-c', '%u %f %s', '--', source.worktreePath, laneDir, source.logPath,
   ]);
   if (stat?.exitCode !== 0) return missingOrFailed(source, stat);
   const lines = stat.stdout.trimEnd().split('\n');
   if (lines.length !== 3) return unavailable('invalid-output');
   const expected = [DIRECTORY_TYPE, DIRECTORY_TYPE, REGULAR_TYPE];
   const safe = expected.every((type, index) => isOwnedOfType(lines[index] ?? '', uid, type));
-  return safe ? null : unavailable('unsafe-source');
+  if (!safe) return unavailable('unsafe-source');
+  const size = parseSize(lines[2]?.split(' ')[2] ?? '');
+  return size === null ? unavailable('invalid-output') : { outcome: 'ok', size };
 }
 
 /** The UTF-8 length of one character; a `cut` character stands for one byte. */
@@ -211,9 +230,10 @@ function answer(fields: Partial<ReadOk> & { readonly nextOffset: number }): Read
 /**
  * Turns the decoded window into whole lines. Above offset zero the read starts
  * one byte early, and that character must be a line feed; it is never part of
- * the window.
+ * the window. `size` bounds the read, so no offset passes it: decoded text can
+ * be longer than its bytes.
  */
-function readWindow(stdout: string, offset: number, maxBytes: number): ReadOk {
+function readWindow(stdout: string, offset: number, maxBytes: number, size: number): ReadOk {
   if (offset > 0 && stdout === '') return answer({ nextOffset: 0, reset: true });
   const first = offset > 0 ? String.fromCodePoint(stdout.codePointAt(0) ?? 0) : '';
   const misaligned = offset > 0 && first !== '\n';
@@ -221,7 +241,7 @@ function readWindow(stdout: string, offset: number, maxBytes: number): ReadOk {
   const start = offset > 0 ? offset - 1 + charBytes(first, true) : 0;
   const end = window.lastIndexOf('\n') + 1;
   if (end === 0) {
-    const full = start - offset + byteLength(window, misaligned) >= maxBytes - CUT_BYTES;
+    const full = size - offset >= maxBytes - CUT_BYTES;
     if (!full) return answer({ nextOffset: offset, misaligned });
     const nextOffset = offset + maxBytes - CUT_BYTES;
     const skipped = head(window, nextOffset - start, misaligned);
@@ -232,7 +252,7 @@ function readWindow(stdout: string, offset: number, maxBytes: number): ReadOk {
   return answer({
     text: kept.slice(from),
     skipped: kept.slice(0, from),
-    nextOffset: start + byteLength(kept, misaligned),
+    nextOffset: Math.min(start + byteLength(kept, misaligned), size),
     misaligned,
   });
 }
@@ -246,23 +266,27 @@ export class WatchLogSourceAdapter implements WatchLogSourcePort {
     const resolved = this.resolve(parsed);
     if (resolved.outcome !== 'ok') return resolved;
     const { source } = resolved;
-    const refused = await checkSource(source);
-    if (refused !== null) return refused;
+    const checked = await checkSource(source);
+    if (checked.outcome !== 'ok') return checked;
     const { offset, maxBytes } = parsed;
-    const count = offset > 0 ? maxBytes + 1 : maxBytes;
+    const { size } = checked;
+    if (offset > size) return answer({ nextOffset: 0, reset: true });
+    const skip = Math.max(offset - 1, 0);
+    // Never past the checked size: a file that grows now is read next time.
+    const count = Math.min(offset > 0 ? maxBytes + 1 : maxBytes, size - skip);
     const argv = [
       'dd',
       `if=${source.logPath}`,
       // `nonblock` keeps a pipe swapped in after the check from holding the read.
       'iflag=nofollow,nonblock,skip_bytes,count_bytes',
-      `skip=${String(Math.max(offset - 1, 0))}`,
+      `skip=${String(skip)}`,
       `count=${String(count)}`,
       'status=none',
     ];
     // The executor counts the decoded text, where one bad byte takes three.
     const run = await runCommand(source.executor, argv, count * 3 + SMALL_BUFFER_BYTES);
     if (run?.exitCode !== 0) return unavailable('command-failed');
-    return readWindow(run.stdout, offset, maxBytes);
+    return readWindow(run.stdout, offset, maxBytes, size);
   }
 
   async sizeOf(ref: WatchLogSourceRef): Promise<WatchLogSourceSizeResult> {
@@ -275,9 +299,8 @@ export class WatchLogSourceAdapter implements WatchLogSourcePort {
     const { source } = resolved;
     const run = await runCommand(source.executor, ['stat', '-c', '%s', '--', source.logPath]);
     if (run?.exitCode !== 0) return missingOrFailed(source, run);
-    const text = run.stdout.trim();
-    const size = /^\d{1,16}$/.test(text) ? Number(text) : Number.NaN;
-    return Number.isSafeInteger(size) ? { outcome: 'ok', size } : unavailable('invalid-output');
+    const size = parseSize(run.stdout.trim());
+    return size === null ? unavailable('invalid-output') : { outcome: 'ok', size };
   }
 
   private resolve(ref: WatchLogSourceRef): Resolved {
