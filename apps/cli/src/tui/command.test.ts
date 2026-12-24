@@ -646,7 +646,7 @@ async function signInShell() {
   const calls: Array<{ url: string; method: string; body: unknown }> = [];
   const timers: Array<() => void> = [];
   const held: Array<() => void> = [];
-  const exchange: { mode: 'good' | 'down' | 'held' } = { mode: 'down' };
+  const exchange: { mode: 'good' | 'down' | 'held' | 'cut'; status: number } = { mode: 'down', status: 0 };
   const good = fetchScript(calls);
   const fetchImpl = (async (url: string, init: RequestInit) => {
     if (!String(url).endsWith('/sessions/exchange') || exchange.mode === 'good') {
@@ -655,6 +655,10 @@ async function signInShell() {
     calls.push({ url: String(url), method: String(init.method), body: null });
     if (exchange.mode === 'down') {
       throw new Error('down');
+    }
+    if (exchange.mode === 'cut') {
+      const body = new ReadableStream({ pull: (stream) => stream.error(new Error('cut')) });
+      return new Response(body, { status: exchange.status });
     }
     return new Promise<Response>((resolve) => {
       held.push(() => {
@@ -715,13 +719,46 @@ describe('tuiCommand sign-in after an offline start', () => {
 
   it('sends no write while the exchange cannot be reached', async () => {
     const shell = await signInShell();
+    const pressWriteKeys = async () => {
+      for (const key of [{ input: '', return: true }, { input: 'a' }, { input: 'y' }]) {
+        shell.props().onRawInput?.(key);
+        await flush();
+      }
+    };
     await shell.act('next');
-    expect(shell.props().onRawInput).toBeUndefined();
+    await pressWriteKeys();
     shell.timers[0]?.();
     await flush();
+    await pressWriteKeys();
     expect(shell.props().onRawInput).toBeUndefined();
     expect(shell.props().rows).toEqual(['questions not read: network-error']);
     expect(shell.calls.map((c) => c.url)).toEqual(Array(2).fill('http://api.test/sessions/exchange'));
+    await shell.finish();
+  });
+
+  it('sends the secret once when the body of a 403 answer is cut off', async () => {
+    const shell = await signInShell();
+    shell.exchange.mode = 'cut';
+    shell.exchange.status = 403;
+    await shell.act('next');
+    expect(shell.exchanges()).toBe(1);
+    expect(shell.timers.length).toBeGreaterThan(0);
+    shell.timers.at(-1)?.();
+    await flush();
+    await shell.act('reload');
+    expect(shell.exchanges()).toBe(1);
+    await shell.finish();
+  });
+
+  it('sends the secret again when the body of a 502 answer is cut off', async () => {
+    const shell = await signInShell();
+    shell.exchange.mode = 'cut';
+    shell.exchange.status = 502;
+    await shell.act('next');
+    expect(shell.exchanges()).toBe(1);
+    shell.timers.at(-1)?.();
+    await flush();
+    expect(shell.exchanges()).toBe(2);
     await shell.finish();
   });
 
