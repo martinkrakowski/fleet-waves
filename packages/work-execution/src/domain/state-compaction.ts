@@ -35,12 +35,34 @@ export interface AttemptScopedCompactionPlan {
   readonly removableJournalEntryIds: readonly string[];
 }
 
+/**
+ * The ids of every uncollected/live attempt and of all the attempts it came
+ * from. An id with no record ends a chain; each record is walked once, so a
+ * circle ends too. Pure.
+ */
+function liveAttemptChainIds(attempts: readonly AttemptRecord[]): ReadonlySet<string> {
+  const byId = new Map(attempts.map((attempt) => [attempt.id, attempt]));
+  const ids = new Set<string>();
+  for (const attempt of attempts) {
+    if (COMPACTABLE_ATTEMPT_STATES.includes(attempt.state)) {
+      continue;
+    }
+    let current: AttemptRecord | undefined = attempt;
+    while (current !== undefined && !ids.has(current.id)) {
+      ids.add(current.id);
+      const priorId: string | null = current.priorAttemptId;
+      current = priorId === null ? undefined : byId.get(priorId);
+    }
+  }
+  return ids;
+}
+
 export function planAttemptScopedCompaction(
   input: AttemptScopedCompactionInput,
 ): AttemptScopedCompactionPlan {
   // 1. Protected attempt ids: a live run still lists the attempt, a held
-  //    reservation still holds it, or an uncollected/live attempt still names
-  //    it (as itself or as the attempt it came from).
+  //    reservation still holds it, or it is an uncollected/live attempt or one
+  //    of the attempts that such an attempt came from.
   const protectedAttemptIds = new Set<string>();
   for (const id of input.liveRunAttemptIds) {
     protectedAttemptIds.add(id);
@@ -50,13 +72,8 @@ export function planAttemptScopedCompaction(
       protectedAttemptIds.add(reservation.attemptId);
     }
   }
-  for (const attempt of input.attempts) {
-    if (!COMPACTABLE_ATTEMPT_STATES.includes(attempt.state)) {
-      protectedAttemptIds.add(attempt.id);
-      if (attempt.priorAttemptId !== null) {
-        protectedAttemptIds.add(attempt.priorAttemptId);
-      }
-    }
+  for (const id of liveAttemptChainIds(input.attempts)) {
+    protectedAttemptIds.add(id);
   }
 
   // 2. Removable attempts: terminal, not protected, and every journal entry
