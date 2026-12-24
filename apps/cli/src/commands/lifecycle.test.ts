@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -129,6 +129,20 @@ describe('lifecycle command', () => {
         stderr: 'lifecycle status requires a durable state directory\n',
       });
     }
+  });
+
+  it('refuses a state directory that is not an existing directory and creates nothing', async () => {
+    const missing = join(stateDir, 'missing');
+    const file = join(stateDir, 'a-file');
+    writeFileSync(file, '');
+    for (const path of [missing, file]) {
+      await expect(run(['status'], { stateDir: path })).resolves.toEqual({
+        code: 2,
+        stdout: '',
+        stderr: '--state-dir must name an existing directory\n',
+      });
+    }
+    expect(existsSync(missing)).toBe(false);
   });
 
   it('is reached through the CLI with the global state directory', async () => {

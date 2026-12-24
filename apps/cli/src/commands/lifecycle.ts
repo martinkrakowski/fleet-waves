@@ -6,6 +6,7 @@
  * lock; it loads no installation and composes no runtime.
  */
 
+import { existsSync, statSync } from 'node:fs';
 import { types } from 'node:util';
 
 import {
@@ -57,6 +58,11 @@ export async function lifecycleCommand(
   const { stateDir } = options;
   if (stateDir === undefined || stateDir.trim() === '') {
     io.stderr('lifecycle status requires a durable state directory\n');
+    return 2;
+  }
+  // A path that is not there would read as four absent files, so it is refused.
+  if (!(existsSync(stateDir) && statSync(stateDir).isDirectory())) {
+    io.stderr('--state-dir must name an existing directory\n');
     return 2;
   }
   const store = { stateDir, readOnly: true };
