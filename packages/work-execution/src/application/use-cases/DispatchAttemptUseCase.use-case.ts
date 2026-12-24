@@ -46,7 +46,7 @@ import {
 } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { ExecutionObservationPort } from '../ports/out/ExecutionObservationPort.out-port.js';
-import type { ExecutionRunnerPort } from '../ports/out/ExecutionRunnerPort.out-port.js';
+import type { ExecutionRunnerPort, WorktreeRunRef } from '../ports/out/ExecutionRunnerPort.out-port.js';
 import type { ProcessTreeTerminationPort } from '../ports/out/ProcessTreeTerminationPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type {
@@ -1157,21 +1157,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       };
       // Record what ran at block time (brief-fix2 item 2a): session ids seen
       // running in the worktree are evidence only, never proof of ownership.
-      // An unknown answer or a runner without inspectWorktreeRun omits the
-      // field; the ids stay out of the entry's detail.
-      let observedSessionIds: readonly string[] | undefined;
-      if (runner.inspectWorktreeRun) {
-        const observed = await runner.inspectWorktreeRun({
-          attemptId: request.attemptId,
-          worktreePath: request.worktreePath,
-          runner: blockedAttempt.runner,
-        });
-        if (observed.state === 'running') {
-          observedSessionIds = [observed.sessionId];
-        } else if (observed.state === 'idle') {
-          observedSessionIds = [];
-        }
-      }
+      // An unknown answer, a look that throws or a runner without
+      // inspectWorktreeRun omits the field; the ids stay out of the entry's detail.
+      const observedSessionIds = await this.observeSessionIds(runner, {
+        attemptId: request.attemptId,
+        worktreePath: request.worktreePath,
+        runner: blockedAttempt.runner,
+      });
       // Journal the ambiguous start first: the worktree may hold a live lane,
       // and the evidence must survive a conflicting save. Capacity is never
       // released.
@@ -1225,6 +1217,25 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     return startResult.outcome === 'runner-unavailable'
       ? { outcome: 'runner-unavailable', reason: startResult.reason }
       : { outcome: 'refused', reason: startResult.reason };
+  }
+
+  /** The session ids seen running in the worktree; `undefined` when that cannot be told. */
+  private async observeSessionIds(
+    runner: ExecutionRunnerPort,
+    ref: WorktreeRunRef,
+  ): Promise<readonly string[] | undefined> {
+    if (!runner.inspectWorktreeRun) {
+      return undefined;
+    }
+    try {
+      const observed = await runner.inspectWorktreeRun(ref);
+      if (observed.state === 'running') {
+        return [observed.sessionId];
+      }
+      return observed.state === 'idle' ? [] : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -1498,21 +1509,31 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     timeLimitSeconds: number,
   ): Promise<RunningSaveOutcome> {
     const deps = this.deps!;
-    // Stop the started session, which is on no record, and journal why.
+    // A stop that throws is an unknown stop: what follows it still runs.
+    const stopStarted = async (): Promise<string> => {
+      try {
+        const stopResult = await runner.stopSession({
+          attemptId: runningAttempt.id,
+          sessionId,
+          gracePeriodSeconds: 10,
+          worktreePath: runningAttempt.worktreePath,
+          runner: runnerValue,
+        });
+        return stopResult.outcome;
+      } catch {
+        return 'unknown';
+      }
+    };
+    // Stop the started session, which is on no record, and journal why. An
+    // `undefined` winner is a record that could not be read.
     const stopUnrecorded = async (
-      winner: AttemptRecord | null,
+      winner: AttemptRecord | null | undefined,
       describe: (stopOutcome: string) => string,
     ): Promise<string> => {
-      const stopResult = await runner.stopSession({
-        attemptId: runningAttempt.id,
-        sessionId,
-        gracePeriodSeconds: 10,
-        worktreePath: runningAttempt.worktreePath,
-        runner: runnerValue,
-      });
+      const stopOutcome = await stopStarted();
       // The worktree's process tree is killed only when the winning record
       // holds no other live session: a foreign session there is not ours.
-      if (winner === null || winner.sessionId === null) {
+      if (winner === null || winner?.sessionId === null) {
         await terminateAttemptProcessTree(
           deps.processTreeTermination,
           deps.journal,
@@ -1522,7 +1543,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           nowIso,
         );
       }
-      const reason = describe(stopResult.outcome);
+      const reason = describe(stopOutcome);
       // UN2: the session ran before it was stopped, so what it did is unknown:
       // the post-start conflict entry is `uncertain`, never retried blindly.
       await appendJournalEntry(deps.journal, {
@@ -1537,12 +1558,22 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       });
       return reason;
     };
-    const stopAfterSecondConflict = async (winner: AttemptRecord | null): Promise<RunningSaveOutcome> => {
+    // The stored record, or `undefined` when the store cannot be read.
+    const readStored = async (): Promise<AttemptRecord | null | undefined> => {
+      try {
+        return await deps.attemptRepo.findAttemptById(runningAttempt.id);
+      } catch {
+        return undefined;
+      }
+    };
+    const stopAfterSecondConflict = async (
+      winner: AttemptRecord | null | undefined,
+    ): Promise<RunningSaveOutcome> => {
       const reason = await stopUnrecorded(
         winner,
         (outcome) => `second revision conflict; started session ${sessionId} stopped (${outcome})`,
       );
-      const freshAgain = await deps.attemptRepo.findAttemptById(runningAttempt.id);
+      const freshAgain = await readStored();
       return { kind: 'conflict', result: { outcome: 'unknown', attempt: freshAgain ?? runningAttempt, reason } };
     };
     const alreadyRecorded = async (record: AttemptRecord): Promise<RunningSaveOutcome> => {
@@ -1554,8 +1585,8 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       // A second revision conflict while a started session is live must not
       // leave it running and unrecorded: stop it once and journal the id,
       // unless the winning write already recorded this very session.
-      const winner = await deps.attemptRepo.findAttemptById(runningAttempt.id);
-      if (winner !== null && winner.sessionId === sessionId) {
+      const winner = await readStored();
+      if (winner && winner.sessionId === sessionId) {
         return alreadyRecorded(winner);
       }
       return stopAfterSecondConflict(winner);

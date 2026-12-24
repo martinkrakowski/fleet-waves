@@ -72,11 +72,18 @@ import type {
  */
 export const QUESTION_TITLE_MAX_CODE_POINTS = 200 as const;
 
-/** Code points refused everywhere as format controls: C0, DEL/C1 and bidi/line-separator controls. */
+/**
+ * Code points refused everywhere as format controls: C0, DEL/C1, the direction
+ * marks, the bidi and line-separator controls and the byte order mark.
+ */
 function isForbiddenControlCodePoint(codePoint: number): boolean {
   return (
     codePoint < 0x20 ||
     (codePoint >= 0x7f && codePoint <= 0x9f) ||
+    codePoint === 0x061c ||
+    codePoint === 0x200e ||
+    codePoint === 0x200f ||
+    codePoint === 0xfeff ||
     codePoint === 0x2028 ||
     codePoint === 0x2029 ||
     (codePoint >= 0x202a && codePoint <= 0x202e) ||

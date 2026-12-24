@@ -883,10 +883,11 @@ function laneRunMergedPrDecision(record: LaneRunRecord, facts: LaneRunFacts): La
   if (!mergedPrCarriesLaneHead(facts.pr, facts.head12)) {
     return null;
   }
-  // 2. A park with an open owner question (non-null questionId) returns null, so
-  // no owner question is left behind. The owner-merge park is the exception:
-  // its question asks for this merge, so the merge answers it (CT-2a). A merged
-  // PR that carries the lane head answers any other park reason.
+  // 2. A park whose record holds a question id returns null. The owner-merge
+  // park is the exception: its question asks for this merge, so the merge
+  // answers it (CT-2a). A one-way-door park raises an owner question but never
+  // saves its id, so the merge ends the run and the question can stay open. A
+  // merged PR that carries the lane head also ends a park with no saved id.
   if (
     record.parked !== null &&
     record.parked.reason !== 'owner-merge' &&

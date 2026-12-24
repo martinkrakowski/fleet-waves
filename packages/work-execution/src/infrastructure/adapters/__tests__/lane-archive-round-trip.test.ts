@@ -31,7 +31,7 @@ afterAll(async () => {
 
 type Tamper = (argv: readonly string[]) => Promise<'fail' | void>;
 
-async function parkedLane(maxArchiveBytes?: number) {
+async function parkedLane(maxArchiveBytes?: number, withArchive = true) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'lane-round-trip-')));
   dirs.push(root);
   const git = async (cwd: string, ...args: string[]) =>
@@ -137,7 +137,7 @@ async function parkedLane(maxArchiveBytes?: number) {
         },
         readRemoteBranchHead: async () => ({ outcome: 'read', headSha: (await git(origin, 'rev-parse', BRANCH)).trim() }),
       },
-      laneArchive: archive,
+      laneArchive: withArchive ? archive : null,
       savedEdits: recreate,
       isProxy: types.isProxy,
       storeCallTimeoutMs: 60_000,
@@ -211,18 +211,72 @@ describe('a parked lane, archived, released and resumed', { timeout: 30_000 }, (
     expect((await l.git(l.wt, 'status', '--porcelain')).trim()).toBe('');
   });
 
-  it('keeps a lane whose patch would not bring back an ignored file added by force', async () => {
-    const l = await parkedLane();
-    await dirty(l);
+  const FORCED = `- ${Buffer.from('on purpose\n').toString('hex')}`;
+  const force = async (l: Lane) => {
     await l.write('forced.log', 'on purpose\n');
     await l.git(l.wt, 'add', '-f', 'forced.log');
+  };
+
+  it.each([
+    ['with a lane archive', true],
+    ['without a lane archive', false],
+  ])('brings back an ignored file added by force after a release and a resume, %s', async (_label, withArchive) => {
+    const l = await parkedLane(undefined, withArchive);
+    // Without an archive, new files that are not staged keep the worktree, so only staged and tracked edits are made.
+    await l.write('kept.txt', 'one\nTWO\nthree\n');
+    await force(l);
     const before = await l.state();
     for (const at of [FIRST, SECOND]) {
-      expect(reasonOf(await l.release(at))).toBe('lane-archive-refused');
+      expect(await l.release(at)).toMatchObject({ released: [{ runId: RUN }], refused: [] });
+      expect(await l.exists()).toBe(false);
+      expect(await l.resume()).toMatchObject({ kind: 'recreated' });
+      expect(await l.state()).toEqual(before);
     }
-    expect(await l.state()).toEqual(before);
-    // The second sweep took the first one's patch again instead of using up another name.
-    expect((await fs.readdir(path.dirname(l.wt))).filter((name) => name.endsWith('.park.patch'))).toHaveLength(1);
+    await l.git(l.wt, 'add', '-A');
+    await l.git(l.wt, 'commit', '-qm', 'after the resume');
+    expect(await l.git(l.wt, 'show', 'HEAD:forced.log')).toBe('on purpose\n');
+  });
+
+  const stagedFolder = async (l: Lane) => {
+    await l.write('s', 'staged\n');
+    await l.git(l.wt, 'add', 's');
+    await fs.rm(path.join(l.wt, 's'));
+    await l.write('s/in.txt', 'in\n');
+  };
+
+  it('releases a lane whose staged file became a folder, and resumes it', async () => {
+    const l = await parkedLane();
+    await stagedFolder(l);
+    expect(await l.release(FIRST)).toMatchObject({ released: [{ runId: RUN }], refused: [] });
+    expect(await l.resume()).toMatchObject({ kind: 'recreated' });
+    expect(await fs.readFile(path.join(l.wt, 's/in.txt'), 'utf8')).toBe('in\n');
+  });
+
+  it('keeps a lane whose staged file became a folder that holds an ignored file', async () => {
+    const l = await parkedLane();
+    await stagedFolder(l);
+    await l.write('s/never.log', 'never added\n');
+    expect(reasonOf(await l.release(FIRST))).toBe('lane-archive-refused');
+    expect(await fs.readFile(path.join(l.wt, 's/in.txt'), 'utf8')).toBe('in\n');
+    expect(await fs.readFile(path.join(l.wt, 's/never.log'), 'utf8')).toBe('never added\n');
+  });
+
+  it('registers on a later sweep a forced file that was applied but not registered', async () => {
+    const l = await parkedLane(undefined, false);
+    await force(l);
+    let dead = false;
+    l.tamperWith(async (argv) => {
+      dead ||= runs(argv, 'worktree', 'remove');
+      return dead ? 'fail' : undefined;
+    });
+    expect(reasonOf(await l.release(FIRST))).toBe('remove-unknown');
+    // The next sweep applies the patch and gets no answer while registering.
+    l.tamperWith(async (argv) => (argv.includes('--numstat') ? 'fail' : undefined));
+    expect(reasonOf(await l.release(SECOND))).toBe('release-unfinished');
+    expect(await fs.readFile(path.join(l.wt, 'forced.log'), 'utf8')).toBe('on purpose\n');
+    l.tamperWith(async () => undefined);
+    expect(reasonOf(await l.release('2026-12-21T05:00:00.000Z'))).toBe('release-put-back');
+    expect((await l.state())['forced.log']).toBe(FORCED);
   });
 
   it('touches nothing in a lane that is too large to archive', async () => {
@@ -231,7 +285,11 @@ describe('a parked lane, archived, released and resumed', { timeout: 30_000 }, (
     await l.write('large.bin', Buffer.alloc(8192, 7));
     const before = await l.state();
     const status = await l.git(l.wt, 'status', '--porcelain');
-    expect(reasonOf(await l.release(FIRST))).toBe('lane-archive-refused');
+    for (const at of [FIRST, SECOND]) {
+      expect(reasonOf(await l.release(at))).toBe('lane-archive-refused');
+    }
+    // The second sweep took the first one's patch again instead of using up another name.
+    expect((await fs.readdir(path.dirname(l.wt))).filter((name) => name.endsWith('.park.patch'))).toHaveLength(1);
     expect(await l.state()).toEqual(before);
     expect(await l.git(l.wt, 'status', '--porcelain')).toBe(status);
     expect(l.journal).toEqual([]);
