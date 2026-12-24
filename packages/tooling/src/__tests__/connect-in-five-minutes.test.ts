@@ -76,7 +76,7 @@ export const REQUIRED_CONNECT_PHRASES: readonly string[] = [
   "fresh",
   "replay",
   "sha256=",
-  "read, message, hook, verdict, operate, orchestrate, tail",
+  "read, message, hook, verdict, operate, orchestrate, tail, halt",
   "Forbidden: scope required",
   "StdioServerTransport",
   "OS keychain",
@@ -256,7 +256,7 @@ describe("the connect-in-five-minutes runbook", () => {
     expect(runbook).toContain("registeredOrchestrator");
     // The frozen scopes, on one line.
     expect(runbook).toContain(
-      "read, message, hook, verdict, operate, orchestrate, tail",
+      "read, message, hook, verdict, operate, orchestrate, tail, halt",
     );
     // The bearer of this tree is not kept only as a hash: the API reads its
     // server bearer from a plaintext file and holds it in memory as it is,
