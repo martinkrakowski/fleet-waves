@@ -126,6 +126,11 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(record).not.toContain("LiveOperationsCard");
   });
 
+  it("ties every card to its attempt, so another attempt starts without a message", () => {
+    expect(client.match(/<LiveOperationsCard\s+key=\{data\.attemptId\}/g)).toHaveLength(2);
+    expect(client.match(/<LiveOperationsCard/g)).toHaveLength(2);
+  });
+
   it("keeps the mutating acceptance path out of the client component", () => {
     expect(client).toContain("LiveOperationsCard");
     expect(client).not.toContain("requestAttemptAcceptance");

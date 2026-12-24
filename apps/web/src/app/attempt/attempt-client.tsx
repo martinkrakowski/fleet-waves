@@ -83,6 +83,7 @@ function renderSidebar(
   const offline = isAttemptOffline(data);
   const operationsCard = () => (
     <LiveOperationsCard
+      key={data.attemptId}
       data={data}
       attempt={data.view === "found" ? data.attempt : null}
       hints={cliHints(data)}
@@ -119,6 +120,7 @@ function renderSidebar(
             reasonWhenNotRead="Work order not read on this page."
           />
           <LiveOperationsCard
+            key={data.attemptId}
             data={data}
             attempt={data.attempt}
             hints={cliHints(data)}
