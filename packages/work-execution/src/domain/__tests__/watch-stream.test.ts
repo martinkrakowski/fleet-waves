@@ -898,3 +898,31 @@ describe("private key block single-line and mixed-content lines", () => {
     expect(readAll([line])).toEqual([CANON_HEADER]);
   });
 });
+
+describe("redactWatchLine with both pattern lists", () => {
+  it("redacts a shape that only the older list knows", () => {
+    const samples: Record<string, string> = {
+      "slack-token": "xo" + "xs-" + "1234567890-abc",
+      jwt: "ey" + "J" + "a".repeat(12) + "." + "b".repeat(12) + "." + "c".repeat(12),
+    };
+    for (const [name, value] of Object.entries(samples)) {
+      expect(LANE_DIFF_SECRET_PATTERNS.some((entry) => entry.regex.test(value)), name).toBe(false);
+      expect(redactWatchLine(`before ${value} after`)).toEqual({
+        ok: true,
+        line: `before [REDACTED:${name}] after`,
+        redacted: true,
+        truncated: false,
+      });
+    }
+  });
+
+  it("a match of both lists keeps the named marker", () => {
+    // The assignment rule of the longer list and the token rule of the older one
+    // overlap here under different names.
+    const line = "pass" + 'word="' + "xo" + "xs-" + '1234567890-abc" end';
+    expect(redactWatchLine(line)).toMatchObject({ ok: true, line: "[REDACTED:password-assignment] end" });
+    // A key header matched by both lists keeps its dashes around the marker.
+    const header = "-----" + "BEGIN RSA PRIVATE" + " KEY-----";
+    expect(redactWatchLine(header)).toMatchObject({ ok: true, line: "-----[REDACTED:private-key-block]-----" });
+  });
+});
