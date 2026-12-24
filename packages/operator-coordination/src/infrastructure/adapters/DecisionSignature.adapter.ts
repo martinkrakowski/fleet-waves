@@ -1,9 +1,11 @@
 import { createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
-import { constants, existsSync } from 'node:fs';
-import { open, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { join, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { KeyObject } from 'node:crypto';
+
+import { MAX_KEY_FILE_BYTES } from './OwnerKeyAdapter.adapter.js';
 
 export interface CanonicalDecisionFields {
   readonly requestId: string;
@@ -102,33 +104,78 @@ export type OwnerPrivateKeyRead =
   | { readonly ok: false; readonly code: OwnerPrivateKeyErrorCode };
 
 /**
- * Whether `child` is `parent` itself or lies inside it (path-separator aware).
- * Both arguments must be resolved real paths. Linear in the path lengths.
+ * Whether `child` is `parent` itself or lies inside it, decided from
+ * `path.relative`, so that a `parent` of `/` contains every path. Both
+ * arguments must be resolved real paths. Linear in the path lengths.
  */
 function liesInside(child: string, parent: string): boolean {
-  return child === parent || child.startsWith(`${parent}${sep}`);
+  const rel = relative(parent, child);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Whether `error` is a filesystem error carrying exactly this code. */
+function hasErrorCode(error: unknown, code: string): boolean {
+  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === code;
 }
 
 /**
- * Whether any ancestor directory of `resolvedKeyPath` (including itself) is a
- * git worktree or repository: a `.git` entry (directory or, for a linked
- * worktree, a file) anywhere on the path refuses the key. Linear in the
- * number of ancestor directories.
+ * Refuse a key inside the state directory. Only `ENOENT` proves that the
+ * state directory does not exist and so cannot contain the key.
  */
-function insideGitWorktree(resolvedKeyPath: string): boolean {
-  let current = resolvedKeyPath;
+async function checkStateDir(
+  resolvedKeyPath: string,
+  stateDir: string,
+): Promise<OwnerPrivateKeyErrorCode | null> {
+  try {
+    const resolvedStateDir = await realpath(stateDir);
+    return liesInside(resolvedKeyPath, resolvedStateDir) ? 'key-inside-state-dir' : null;
+  } catch (error) {
+    return hasErrorCode(error, 'ENOENT') ? null : 'key-file-unreadable';
+  }
+}
+
+/**
+ * Refuse a key whose parent or any higher directory holds a `.git` entry
+ * (a directory or, for a linked worktree, a file). Only `ENOENT` proves that
+ * a level holds none. Linear in the number of ancestor directories.
+ */
+async function checkGitWorktree(resolvedKeyPath: string): Promise<OwnerPrivateKeyErrorCode | null> {
+  let current = dirname(resolvedKeyPath);
   // `realpath` already resolved every component, so a bounded walk over the
   // ancestors terminates: each step removes one path segment.
   while (true) {
-    if (existsSync(join(current, '.git'))) {
-      return true;
+    try {
+      await lstat(join(current, '.git'));
+      return 'key-inside-git-repo';
+    } catch (error) {
+      if (!hasErrorCode(error, 'ENOENT')) {
+        return 'key-file-unreadable';
+      }
     }
-    const parent = join(current, '..');
+    const parent = dirname(current);
     if (parent === current) {
-      return false;
+      return null;
     }
     current = parent;
   }
+}
+
+/**
+ * Read the whole file from the open handle, taking at most one byte more than
+ * `MAX_KEY_FILE_BYTES` whatever its size was before. `null` when it is over
+ * the bound.
+ */
+async function readBoundedPem(handle: FileHandle): Promise<string | null> {
+  const capped = Buffer.alloc(MAX_KEY_FILE_BYTES + 1);
+  let taken = 0;
+  while (taken < capped.length) {
+    const { bytesRead } = await handle.read(capped, taken, capped.length - taken);
+    if (bytesRead === 0) {
+      break;
+    }
+    taken += bytesRead;
+  }
+  return taken > MAX_KEY_FILE_BYTES ? null : capped.subarray(0, taken).toString('utf8');
 }
 
 /**
@@ -177,10 +224,11 @@ function parseKeyAndMatchOwner(pem: string, expectedPublicKeyBase64: string): Ow
  * the key path resolves (refusing an unreadable or missing file); the
  * resolved path lies neither inside the resolved state directory nor inside
  * any git worktree or repository; the file opens `O_NOFOLLOW` (a symlinked
- * final component is refused, closing the symlink swap); the `fstat` on the
- * open handle reports a regular file owned by the current user with mode
- * exactly `0600` or `0400`; and the PEM parses as an Ed25519 private key
- * whose public half matches the pinned key.
+ * final component is refused, closing the symlink swap) and `O_NONBLOCK` (a
+ * pipe does not hold the open); the `fstat` on the open handle reports a
+ * regular file owned by the current user with mode exactly `0600` or `0400`;
+ * it holds at most `MAX_KEY_FILE_BYTES`; and the PEM parses as an Ed25519
+ * private key whose public half matches the pinned key.
  *
  * The private key never appears in any refusal, error or result. Cost is
  * linear in the PEM size (one bounded file read) and in the number of
@@ -200,33 +248,21 @@ export async function readEd25519PrivateKeyFromFile(
   } catch {
     return { ok: false, code: 'key-file-unreadable' };
   }
-  if (options?.stateDir !== undefined) {
-    try {
-      const resolvedStateDir = await realpath(options.stateDir);
-      if (liesInside(resolvedKeyPath, resolvedStateDir)) {
-        return { ok: false, code: 'key-inside-state-dir' };
-      }
-    } catch {
-      // An unresolvable state directory cannot contain the key path.
-    }
-  }
-  if (insideGitWorktree(resolvedKeyPath)) {
-    return { ok: false, code: 'key-inside-git-repo' };
+  const stateRefusal =
+    options?.stateDir === undefined
+      ? null
+      : await checkStateDir(resolvedKeyPath, options.stateDir);
+  const locationRefusal = stateRefusal ?? (await checkGitWorktree(resolvedKeyPath));
+  if (locationRefusal !== null) {
+    return { ok: false, code: locationRefusal };
   }
   let handle: FileHandle;
   try {
     // O_NOFOLLOW refuses a symlinked final component at open time, so the
     // descriptor read below can never be redirected by a path swap.
-    handle = await open(keyPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(keyPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
-    if (
-      typeof error === 'object' &&
-      error !== null &&
-      (error as { code?: unknown }).code === 'ELOOP'
-    ) {
-      return { ok: false, code: 'key-file-symlink' };
-    }
-    return { ok: false, code: 'key-file-unreadable' };
+    return { ok: false, code: hasErrorCode(error, 'ELOOP') ? 'key-file-symlink' : 'key-file-unreadable' };
   }
   try {
     // `fstat` on the open handle, never an `lstat`-then-read race.
@@ -241,7 +277,10 @@ export async function readEd25519PrivateKeyFromFile(
     if (process.getuid !== undefined && stat.uid !== process.getuid()) {
       return { ok: false, code: 'key-file-wrong-owner' };
     }
-    const pem = await handle.readFile('utf8');
+    const pem = await readBoundedPem(handle);
+    if (pem === null) {
+      return { ok: false, code: 'key-file-invalid' };
+    }
     return parseKeyAndMatchOwner(pem, expectedPublicKeyBase64);
   } catch {
     return { ok: false, code: 'key-file-unreadable' };
