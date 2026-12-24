@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -54,7 +54,7 @@ describe('CLI installation wiring', () => {
       process.env.FLEET_INSTALLATION_FILE = invalidFilePath;
 
       const { io, stderr } = createMockIo();
-      const exitCode = await runCli(['help'], io);
+      const exitCode = await runCli(['work-order', 'inspect'], io);
 
       expect(exitCode).toBe(2);
       const combinedStderr = stderr.join('');
@@ -62,6 +62,62 @@ describe('CLI installation wiring', () => {
       expect(combinedStderr).toContain(invalidFilePath);
       expect(combinedStderr).not.toContain(sentinelValue);
       expect(combinedStderr).not.toContain(sentinelKey);
+    });
+
+    function useUnloadableInstallation(): string {
+      const file = join(tempDir, 'invalid-fleet.json');
+      writeFileSync(file, JSON.stringify({ schemaVersion: 1, UNKNOWN_KEY: 'foo' }));
+      process.env.FLEET_INSTALLATION_FILE = file;
+      const stateDir = join(tempDir, 'state');
+      mkdirSync(stateDir);
+      return stateDir;
+    }
+
+    it('prints the help with an installation file that does not load', async () => {
+      useUnloadableInstallation();
+
+      for (const token of ['help', '--help', '-h']) {
+        const { io, stdout, stderr } = createMockIo();
+
+        expect(await runCli([token], io)).toBe(0);
+        expect(stdout.join('')).toContain('Commands:');
+        expect(stderr).toEqual([]);
+      }
+    });
+
+    it('refuses a subcommand named like an object property before it composes anything', async () => {
+      const stateDir = useUnloadableInstallation();
+
+      for (const name of ['constructor', 'toString', '__proto__']) {
+        const { io, stdout, stderr } = createMockIo();
+
+        expect(await runCli(['work-order', name, '--state-dir', stateDir], io)).toBe(2);
+        expect(stderr.join('')).toContain(`Unknown work-order subcommand: ${name}\nUsage: fleet-v2 work-order`);
+        expect(stderr.join('')).not.toContain('installation invalid');
+        expect(stdout).toEqual([]);
+      }
+      expect(readdirSync(stateDir)).toEqual([]);
+    });
+
+    it('refuses a group named like an object property', async () => {
+      const runtime = createFleetCliRuntime({ stateDir: tempDir });
+      const { io, stdout, stderr } = createMockIo();
+
+      expect(await runCli(['constructor', 'constructor'], io, runtime)).toBe(2);
+      expect(stderr.join('')).toContain('Unknown command: constructor');
+      expect(stdout).toEqual([]);
+    });
+
+    it('reports a missing subcommand with an installation file that does not load', async () => {
+      const stateDir = useUnloadableInstallation();
+
+      for (const argv of [['work-order'], ['work-order', '--id', 'x']]) {
+        const { io, stderr } = createMockIo();
+
+        expect(await runCli([...argv, '--state-dir', stateDir], io)).toBe(2);
+        expect(stderr.join('')).toMatch(/^Usage: fleet-v2 work-order <subcommand>/);
+      }
+      expect(readdirSync(stateDir)).toEqual([]);
     });
 
     it('bypasses installation loading when runtime is explicitly injected', async () => {

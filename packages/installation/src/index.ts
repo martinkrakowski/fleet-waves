@@ -21,3 +21,4 @@ export {
   TELEMETRY_POLICY_KEYS,
 } from './keys.js';
 export * from './config-health.js';
+export { positionedErrors } from './positioned-errors.js';
