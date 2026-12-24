@@ -187,7 +187,8 @@ export function validateScoreAnswer(
   for (let index = 0; index < values.length; index += 1) {
     expectation += values[index] * index;
   }
-  const value = expectation / (question.levels.length - 1);
+  // The sum tolerance can carry the expectation slightly past the top level.
+  const value = Math.min(1, expectation / (question.levels.length - 1));
   const gated = gate(confidence, minConfidence);
   return gated.ok ? { ok: true, value, confidence } : gated;
 }
