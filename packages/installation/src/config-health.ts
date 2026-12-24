@@ -217,7 +217,7 @@ export function assessReaper(policy: unknown): ReaperState {
   return enabled === true ? 'enabled' : enabled === false ? 'disabled' : 'unreadable';
 }
 
-/** Assesses a parsed installation model. An undefined or non-record model yields no chains, an `absent` reaper. */
+/** Assesses a parsed installation model. An undefined or non-record model yields no chains and an `absent` reaper. */
 export function assessConfigHealth(model: unknown, nowIso: string = new Date().toISOString()): ConfigHealth {
   if (!isPlainRecord(model)) {
     return { chains: [], reaper: 'absent' };
