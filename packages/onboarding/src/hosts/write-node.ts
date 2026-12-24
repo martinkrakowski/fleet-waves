@@ -13,7 +13,8 @@
  *
  * The candidate is validated by `checkWritableInstallation` again here, at the
  * moment of writing, so a caller cannot bypass the loader by calling this
- * directly. The file is written to a temporary name in the same directory and renamed over the target, with mode
+ * directly. A kept setting is taken from the read the hash was compared with,
+ * under the same lock. The file is written to a temporary name in the same directory and renamed over the target, with mode
  * 600 from creation, so a reader never sees a half-written installation file.
  * After the rename the parent directory is synced on a best-effort basis.
  */
@@ -25,6 +26,8 @@ import { dirname } from "node:path";
 import { writeInstallationV2 } from "@fleet/installation";
 
 import type { HostDraftCandidate } from "./draft.js";
+import { keepWithheldSetting } from "./keep.js";
+import type { WithheldSetting } from "./keep.js";
 import { checkWritableInstallation } from "./validate.js";
 import { readHashOf } from "./write.js";
 import type { ExpectedFileHash, InstallationFileRead } from "./write.js";
@@ -72,6 +75,12 @@ export interface WriteInstallationRequest {
    * any other value must equal the file's current sha256.
    */
   readonly expectedHash: ExpectedFileHash;
+  /**
+   * Settings that a draft was answered without, to be taken from the file that
+   * is replaced. A client sends this only while the user has not chosen to
+   * remove or replace the setting.
+   */
+  readonly keep?: readonly WithheldSetting[];
 }
 
 /** The outcome of a compare-and-swap write. */
@@ -110,7 +119,7 @@ export type WriteInstallationResult =
 export async function writeInstallation(
   request: WriteInstallationRequest,
 ): Promise<WriteInstallationResult> {
-  const { file, candidate, expectedHash } = request;
+  const { file, candidate, expectedHash, keep = [] } = request;
 
   const lockFile = `${file}.lock`;
   let lock: Awaited<ReturnType<typeof open>>;
@@ -169,7 +178,13 @@ export async function writeInstallation(
 
     // Re-validate at the moment of writing: the loader is the only authority on
     // what the file may contain, and this is the last point before it lands.
-    const checked = checkWritableInstallation(candidate);
+    const kept =
+      keep.length > 0
+        ? keepWithheldSetting(current, candidate)
+        : { ok: true as const, candidate };
+    const checked = kept.ok
+      ? checkWritableInstallation(kept.candidate)
+      : { ok: false as const, errors: [kept.error] };
     if (!checked.ok) {
       return {
         status: "refused",
