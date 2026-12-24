@@ -72,6 +72,15 @@ export const LANE_DIFF_SECRET_PATTERNS: readonly NamedSecretPattern[] = [
 ];
 
 /**
+ * The text with every run of whitespace (line breaks, tabs and the Unicode
+ * spaces included) turned into one space: the folding a screen applies so that
+ * a shape written over several lines reads as one. Linear in the text length.
+ */
+export function normaliseForScreen(text: string): string {
+  return text.replace(/\s+/g, ' ');
+}
+
+/**
  * True when any secret pattern matches anywhere in `text`. Scans only the
  * legacy six, not the canonical seventeen: widening the shared scan is the
  * SP-1 follow-up (`@fleet/operator-coordination` pins the narrow behaviour and

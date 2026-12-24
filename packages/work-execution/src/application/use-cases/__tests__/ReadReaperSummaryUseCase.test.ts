@@ -29,6 +29,7 @@ function entry(overrides: Record<string, unknown> = {}): Record<string, unknown>
     kind: 'result',
     key: `reaper/wt-0123456789ab/merged-worktree@${FID_1}`,
     outcome: 'completed',
+    reasonCode: null,
     recordedAtIso: '2026-12-10T11:00:00.000Z',
     ...overrides,
   };
@@ -66,11 +67,20 @@ function setup(options: Setup = {}) {
 
 const read = (options: Setup) => setup(options).useCase.readReaperSummary({ nowIso: NOW });
 
-function summary(openMergedWorktreeCount: number, openDiskPressureCount: number, removed: number) {
+function summary(
+  openMergedWorktreeCount: number,
+  openDiskPressureCount: number,
+  removed: number,
+  unresolved = 0,
+) {
   return {
     outcome: 'read',
     store: 'readable',
-    summary: { openMergedWorktreeCount, openDiskPressureCount, removed24h: { count: removed } },
+    summary: {
+      openMergedWorktreeCount,
+      openDiskPressureCount,
+      removed24h: { count: removed, unresolvedCount: unresolved },
+    },
   };
 }
 
@@ -186,6 +196,17 @@ describe('ReadReaperSummaryUseCase', () => {
     const ran = { count: 0 };
     // A fresh value for each call, as a store would answer.
     const answers = [() => hostile(name, ran), () => [hostile(name, ran)]];
+    // The same value as an entry inside and outside the window.
+    for (const recordedAtIso of ['2026-12-10T11:00:00.000Z', '2026-12-01T00:00:00.000Z']) {
+      const timed = (): unknown => {
+        const value = hostile(name, ran);
+        const prototypeKey = name.startsWith('an own ');
+        return prototypeKey ? Object.assign(value as object, { recordedAtIso }) : value;
+      };
+      await expect(read({ journal: () => [entry({ recordedAtIso }), timed()] })).resolves.toEqual(
+        unreadable('malformed'),
+      );
+    }
     for (const answer of answers) {
       await expect(read({ findings: answer })).resolves.toEqual(unreadable('malformed'));
       await expect(read({ journal: answer })).resolves.toEqual(unreadable('malformed'));
@@ -211,14 +232,107 @@ describe('ReadReaperSummaryUseCase', () => {
     await expect(read({ journal: async () => [item] })).resolves.toEqual(unreadable('malformed'));
   });
 
-  it('reads at most 1,000 findings and 50,000 journal entries', async () => {
+  it('reads at most 1,000 findings', async () => {
     const findings = (length: number) => async () => new Array(length).fill(record('disk-pressure'));
-    const journal = (length: number) => async () => new Array(length).fill(entry());
     await expect(read({ findings: findings(1000) })).resolves.toEqual(summary(0, 1000, 0));
     await expect(read({ findings: findings(1001) })).resolves.toEqual(unreadable('oversized'));
-    await expect(read({ journal: journal(50_000) })).resolves.toEqual(summary(0, 0, 1));
-    await expect(read({ journal: journal(50_001) })).resolves.toEqual(unreadable('oversized'));
+  });
+
+  it('limits the entries of the window and not those of the whole journal', async () => {
+    const old = entry({ recordedAtIso: '2026-12-01T00:00:00.000Z' });
+    const journal = (inside: number, outside: number) => async () => [
+      ...new Array(outside).fill(old),
+      ...new Array(inside).fill(entry()),
+    ];
+    await expect(read({ journal: journal(50_000, 60_000) })).resolves.toEqual(summary(0, 0, 1));
+    await expect(read({ journal: journal(50_001, 0) })).resolves.toEqual(unreadable('oversized'));
+    await expect(read({ journal: async () => new Array(1_000_001).fill(old) })).resolves.toEqual(
+      unreadable('oversized'),
+    );
     await expect(read({ journal: () => new Array(4_000_000_000) })).resolves.toEqual(unreadable('oversized'));
+  });
+
+  it('refuses an entry without a readable time wherever it stands', async () => {
+    const old = entry({ recordedAtIso: '2026-12-01T00:00:00.000Z' });
+    for (const recordedAtIso of [undefined, null, 7, '2026-12-01', 'then']) {
+      const untimed = entry({ recordedAtIso });
+      for (const items of [[untimed], [old, untimed], [untimed, entry()]]) {
+        await expect(read({ journal: async () => items })).resolves.toEqual(unreadable('malformed'));
+      }
+    }
+    let ran = 0;
+    const getter = Object.defineProperty(entry(), 'recordedAtIso', {
+      enumerable: true,
+      get: () => {
+        ran += 1;
+        return NOW;
+      },
+    });
+    await expect(read({ journal: async () => [getter] })).resolves.toEqual(unreadable('malformed'));
+    expect(ran).toBe(0);
+  });
+
+  it('checks the other fields of an entry only inside the window', async () => {
+    for (const fields of [{ outcome: 'done' }, { reasonCode: 7 }, { reasonCode: undefined }]) {
+      const outside = entry({ ...fields, recordedAtIso: '2026-12-01T00:00:00.000Z' });
+      await expect(read({ journal: async () => [entry(fields)] })).resolves.toEqual(unreadable('malformed'));
+      await expect(read({ journal: async () => [outside] })).resolves.toEqual(summary(0, 0, 0));
+    }
+  });
+
+  /** A result as the reaper writes it, with every field of a journal entry. */
+  function written(outcome: string, reasonCode: string | null, overrides: Record<string, unknown> = {}) {
+    return entry({
+      version: 1,
+      entryId: FID_2,
+      runId: null,
+      mode: null,
+      expectedRevision: null,
+      mintedId: null,
+      outcome,
+      reasonCode,
+      detail: null,
+      grantId: null,
+      state: null,
+      ...overrides,
+    });
+  }
+
+  const journalOf = (...items: Record<string, unknown>[]) => read({ journal: async () => items });
+
+  it('counts a removal that was found done after a crash', async () => {
+    const other = { key: `reaper/wt-0123456789ab/merged-worktree@${FID_2}` };
+    await expect(journalOf(written('reconciled', null))).resolves.toEqual(summary(0, 0, 1));
+    await expect(journalOf(written('completed', null), written('reconciled', null, other))).resolves.toEqual(
+      summary(0, 0, 2),
+    );
+  });
+
+  it('does not count a reconciled result that says the worktree is still there', async () => {
+    await expect(journalOf(written('reconciled', 'not-removed'))).resolves.toEqual(summary(0, 0, 0));
+  });
+
+  it('reports a removal with an unknown end apart from the removals', async () => {
+    const done = { key: `reaper/wt-0123456789ab/merged-worktree@${FID_2}` };
+    const unknown = written('ambiguous', 'remove-ambiguous');
+    await expect(journalOf(unknown, unknown, written('completed', null, done))).resolves.toEqual(
+      summary(0, 0, 1, 1),
+    );
+    const orphan = { key: `reaper/wt-0123456789ab/orphan-worktree@${FID_1}` };
+    await expect(journalOf(written('ambiguous', 'remove-ambiguous', orphan))).resolves.toEqual(summary(0, 0, 0));
+  });
+
+  it('an unknown end settled by a later result is no longer unresolved', async () => {
+    const unknown = written('ambiguous', 'remove-ambiguous');
+    const later = { recordedAtIso: '2026-12-10T11:30:00.000Z' };
+    // The settling entry stands first: the time decides, not the place.
+    await expect(journalOf(written('reconciled', null, later), unknown)).resolves.toEqual(summary(0, 0, 1));
+    await expect(journalOf(written('reconciled', 'not-removed', later), unknown)).resolves.toEqual(
+      summary(0, 0, 0),
+    );
+    // At the same time the later entry decides.
+    await expect(journalOf(unknown, written('reconciled', null))).resolves.toEqual(summary(0, 0, 1));
+    await expect(journalOf(written('reconciled', null), unknown)).resolves.toEqual(summary(0, 0, 0, 1));
   });
 
   it('counts only completed removals inside the window', async () => {
@@ -230,7 +344,7 @@ describe('ReadReaperSummaryUseCase', () => {
       at('2026-12-09T11:59:59.999Z'),
       at('2026-12-10T12:00:00.001Z'),
       entry({ outcome: 'refused' }),
-      entry({ outcome: 'ambiguous' }),
+      entry({ outcome: 'reconciled', reasonCode: 'not-removed' }),
       entry({ kind: 'intent', outcome: null }),
       entry({ key: `reaper/wt-0123456789ab/orphan-worktree@${FID_1}` }),
     ]) {

@@ -479,6 +479,76 @@ describe('assertSafeBaseUrl and the pull transport', () => {
     expect(transport.failed?.()).toBe(false);
   });
 
+  /** One grant, then pulls answered 500; every post is held until `release()`. */
+  function heldPosts(onAbort: () => void = () => undefined) {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const posted: Uint8Array[] = [];
+    let pulls = 0;
+    const f = fixture((request) => {
+      if (request.url.endsWith('/runner/v1/leases')) {
+        pulls += 1;
+        return pulls === 1 ? reply(200, text([grantLine])) : reply(500);
+      }
+      request.signal.addEventListener('abort', onAbort, { once: true });
+      return gate.then(() => {
+        posted.push(request.body);
+        return reply(200);
+      });
+    });
+    return { f, posted, release: () => release() };
+  }
+
+  it('a failed pull still delivers the queued frames in order', async () => {
+    const { f, posted, release } = heldPosts();
+    const transport = f.make({ maxQueued: 8 });
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    await iterator.next();
+    const frames = [0, 1, 2].map((offset) => ({ ...frameLine, offset }));
+    for (const frame of frames) transport.send(frame);
+    expect(await nextError(iterator)).toBe('http-500');
+    release();
+    await transport.close();
+    expect(posted).toEqual(frames.map((frame) => encodeFrame(frame)));
+    expect(transport.failed?.()).toBe(false);
+  });
+
+  it('a failed pull refuses new frames', async () => {
+    const { f, posted, release } = heldPosts();
+    const transport = f.make();
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    await iterator.next();
+    transport.send(frameLine);
+    expect(await nextError(iterator)).toBe('http-500');
+    expect(() => transport.send({ ...frameLine, offset: 1 })).toThrow('transport-failed');
+    release();
+    await transport.close();
+    expect(posted).toEqual([encodeFrame(frameLine)]);
+  });
+
+  it('close reports frames it could not deliver', async () => {
+    vi.useFakeTimers();
+    let atAbort: boolean | undefined;
+    const { f, posted } = heldPosts(() => {
+      atAbort = transport.failed?.();
+    });
+    const transport = f.make({ closeDrainMs: 50 });
+    const iterator = transport.receive()[Symbol.asyncIterator]();
+    await iterator.next();
+    transport.send(frameLine);
+    transport.send({ ...frameLine, offset: 1 });
+    expect(await nextError(iterator)).toBe('http-500');
+    expect(transport.failed?.()).toBe(false);
+    const atSettle = Promise.resolve(transport.close()).then(() => transport.failed?.());
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(atSettle).resolves.toBe(true);
+    // The abort signal fires before the aborted post can answer, so the flag does not wait for it.
+    expect(atAbort).toBe(true);
+    expect(posted).toEqual([]);
+  });
+
   it('a failed pump makes the next send throw', async () => {
     const f = fixture(route(() => reply(200, text([grantLine])), () => reply(500)));
     const transport = f.make();

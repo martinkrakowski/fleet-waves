@@ -77,7 +77,7 @@ OwnerTodoEntry {
   sinceIso, ageDays,
   gating, gatesLanes[], namesLanes[], questionIds[],
   closedBy: 'owner' | 'merge-observed' | 'recorded-choice' | 'answer',
-  commands: string[]                  // CLI commands to copy, built only from ids (e.g. owner-items resolve <id> --done)
+  commands: string[]                  // CLI commands to copy, built only from ids (e.g. owner-items resolve <id> --as done)
 }
 ```
 
