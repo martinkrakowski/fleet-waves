@@ -284,6 +284,49 @@ describe('runPullAgent', () => {
     expect(requests[0]?.signal.aborted).toBe(true);
   });
 
+  it('a pull that fails while an outcome cannot be posted exits with the undelivered code', async () => {
+    const now = Date.now();
+    const frames = (id: string, epoch: number): object[] => [
+      encodeLeaseGrantFrame({ jobId: id, leaseId: `lease-${id}`, epoch, expiresAt: now + 60_000, jobToken: JOB_TOKEN }),
+      encodeJobFrame({ jobId: id, leaseId: `lease-${id}`, epoch, verb: 'host.probe', args: {}, expiresAt: now + 60_000 }),
+    ];
+    let firstPosted: () => void = () => undefined;
+    const firstInFlight = new Promise<void>((resolve) => {
+      firstPosted = resolve;
+    });
+    let pullFailed: () => void = () => undefined;
+    const pullAnswered = new Promise<void>((resolve) => {
+      pullFailed = resolve;
+    });
+    let pulls = 0;
+    const { client, requests } = recordingClient(async (request) => {
+      if (request.url.endsWith('/runner/v1/leases')) {
+        pulls += 1;
+        if (pulls === 1) return reply(200, lines(frames('job-held', 1)));
+        if (pulls === 2) {
+          await firstInFlight;
+          return reply(200, lines(frames('job-behind', 2)));
+        }
+        // The second job has ended, so its outcome is queued behind the held post.
+        await vi.waitFor(async () => {
+          expect(await readFile(path.join(stateDir, 'audit.jsonl'), 'utf8')).toContain('job-behind/result');
+        });
+        await new Promise((resolve) => setImmediate(resolve));
+        pullFailed();
+        return reply(500);
+      }
+      if (request.url.includes('/jobs/job-behind/')) return reply(500);
+      firstPosted();
+      await pullAnswered;
+      // One turn of the event loop, so the agent has handled the failed pull before this post answers.
+      await new Promise((resolve) => setImmediate(resolve));
+      return reply(200);
+    });
+    const { opts } = options(client, { maxJobs: 5 });
+    expect(await runPullAgent(opts)).toBe(EXIT_UNDELIVERED);
+    expect(requests.map((request) => request.url)).toContain(`${SERVER}/runner/v1/jobs/job-behind/frames`);
+  });
+
   it('exits 1 when the pull itself fails', async () => {
     const { client } = recordingClient(() => reply(500));
     const { opts } = options(client, { maxJobs: 5 });

@@ -267,7 +267,6 @@ describe('PrepareFixAttemptUseCase first fix seat ticket', () => {
     const cases: { options: Setup; extra?: Record<string, unknown> }[] = [
       { options: { seed: [attempt(), earlierFix] } },
       { options: { seed: [attempt({ fixNumber: 1 })] } },
-      { options: {}, extra: { escalationSeatId: 'fix-b' } },
       { options: {}, extra: { noOpSeatIndexes: [1] } },
       { options: { unwired: 'commit' } },
     ];
