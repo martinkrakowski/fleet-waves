@@ -256,6 +256,7 @@ const FIXED_RULES: ReadonlySet<string> = new Set([
   'seat ids must be unique',
   'the candidate is not a schema version 2 file',
   'the host does not hold that role',
+  'too many or too long patterns to check',
   'two projects share an alias',
   'unknown key',
   'unknown seat',

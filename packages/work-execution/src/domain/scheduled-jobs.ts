@@ -9,6 +9,8 @@
  * hours. A run is therefore counted when a reading sees it: runs that start and end between two readings are missed.
  */
 
+import { matchesWildcard } from "@fleet/shared";
+
 export const SCHEDULED_JOB_FINDING_CODES = [
   "failing",
   "only-skipping",
@@ -179,12 +181,6 @@ export function readScheduledJobList(raw: unknown): ScheduledJobList | null {
   return list.jobs.every((job) => names.has(job.host) && job.dependsOn.every((id) => ids.has(id))) ? list : null;
 }
 
-function matches(pattern: string, unit: string): boolean {
-  if (!pattern.includes("*")) return pattern === unit;
-  const source = pattern.split("*").map((part) => part.replaceAll(".", String.raw`\.`)).join(".*");
-  return new RegExp(`^${source}$`).test(unit);
-}
-
 const ON_STATES: ReadonlySet<string> = new Set(["active", "activating", "reloading", "deactivating"]);
 const isOn = (state: ScheduledUnitState | undefined): boolean => state !== undefined && ON_STATES.has(state.active);
 
@@ -213,7 +209,7 @@ function notListed(host: ScheduledJobHost, reading: ScheduledHostReading, jobs: 
   return SCHEDULED_JOB_SCOPES.flatMap((scope) => {
     const known = [...jobs.filter((job) => job.scope === scope).flatMap((job) => [job.unit, job.service]), ...host.ignore];
     return reading.running[scope].filter(
-      (unit) => host.watch[scope].some((pattern) => matches(pattern, unit)) && !known.some((pattern) => matches(pattern, unit)),
+      (unit) => host.watch[scope].some((pattern) => matchesWildcard(pattern, unit)) && !known.some((pattern) => matchesWildcard(pattern, unit)),
     );
   });
 }

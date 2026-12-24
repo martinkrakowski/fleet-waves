@@ -848,7 +848,7 @@ export function implementerSeatOf(
     return { ok: false };
   }
   // A run journalled as escalated to a named seat (written by older builds) has no
-  // seat to run on: it parks the resumable `escalation-seat-unavailable`.
+  // seat to run on: it parks `escalation-seat-unavailable`, again after every resume.
   if (laneRunSeatEscalated(entries, record.runId)) {
     // R7b2a: a failed escalation attempt never pivots to another fix seat: the
     // park that follows is final (`seat-plan-exhausted`).

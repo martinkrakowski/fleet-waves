@@ -2,8 +2,34 @@
 
 import type { AnswerOwnerQuestionRequest, ListOwnerQuestionsRequest } from '@fleet/operator-coordination';
 import { optStr, num, enumOf, OWNER_QUESTION_STATES, TERMINAL_WAIT_STATES, ISO_WITH_ZONE, DEFAULT_WAIT_MAX_MS, DEFAULT_WAIT_INTERVAL_MS, questionIdPositional, readQuestionFile, parseDurationOption, sleep, CliUsageError } from './payload.js';
-import type { CommandHandler } from './payload.js';
+import type { CommandHandler, Payload } from './payload.js';
 import { digestCommand } from './questions-digest.js';
+
+/** The largest page `questions list --limit` asks for, as the use case allows. */
+const MAX_LIST_LIMIT = 500;
+
+/**
+ * The page fields of a list request: none, a limit, or a limit with a cursor.
+ * The limit is a whole number or a string of digits only. A flag given without
+ * a value arrives as `true`, and a repeated one as an array; both are refused.
+ */
+function listPageFields(p: Payload): Pick<ListOwnerQuestionsRequest, 'limit' | 'before'> {
+  const { limit, before } = p;
+  if (before !== undefined && (typeof before !== 'string' || before.trim() === '')) {
+    throw new CliUsageError("questions list '--before' must be a question id");
+  }
+  if (limit === undefined) {
+    if (before !== undefined) {
+      throw new CliUsageError("questions list '--before' needs '--limit <n>'");
+    }
+    return {};
+  }
+  const size = typeof limit === 'string' && /^\d+$/.test(limit) ? Number(limit) : limit;
+  if (typeof size !== 'number' || !Number.isInteger(size) || size < 1 || size > MAX_LIST_LIMIT) {
+    throw new CliUsageError(`questions list '--limit' must be a whole number from 1 to ${MAX_LIST_LIMIT}`);
+  }
+  return { limit: size, ...(before !== undefined ? { before } : {}) };
+}
 
 export const questionsCommands: Readonly<Record<string, CommandHandler>> = {
     ask: async (p, rt) => {
@@ -28,6 +54,7 @@ export const questionsCommands: Readonly<Record<string, CommandHandler>> = {
           ? { state: enumOf(p, 'state', OWNER_QUESTION_STATES, 'questions list state') }
           : {}),
         ...(since !== undefined ? { since } : {}),
+        ...listPageFields(p),
       };
       return rt.coordination.listOwnerQuestions.listOwnerQuestions(request);
     },

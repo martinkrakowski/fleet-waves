@@ -257,9 +257,10 @@ export interface ConductedFixture extends E2eFixture {
    */
   readonly recordAcceptanceReceipts: () => Promise<boolean>;
   /**
-   * Q1c: make the next fix-brief placement fail — chmod 0444 on the latest
-   * attempt's `.lane/brief.md` so the placement's `tee` fails on the host.
-   * `stop()` restores the mode.
+   * Q1c: make the next fix-brief placement fail — chmod 0555 on the latest
+   * attempt's `.lane` folder, so the placement cannot create its temporary file
+   * on the host while the brief already there stays readable. `stop()`
+   * restores the mode.
    */
   readonly makeFixPlacementFail: () => Promise<void>;
   /**
@@ -1003,21 +1004,21 @@ export async function startConductedFixture(
 
   const runnerTunnels = makeRunnerTunnelSpawner(path.join(e2e.home, '.ssh', 'config'), e2e.bin);
   let stopped = false;
-  // The `.lane/brief.md` a fix-placement failure made read-only (Q1c), restored on stop.
-  let failedBriefPath: string | null = null;
+  // The `.lane` folder a fix-placement failure made read-only (Q1c), restored on stop.
+  let readOnlyLaneDirectory: string | null = null;
   const stop = async (): Promise<void> => {
     if (stopped) {
       return;
     }
     stopped = true;
     // 0) a fix-placement chmod is restored even when the test failed.
-    if (failedBriefPath !== null) {
+    if (readOnlyLaneDirectory !== null) {
       try {
-        await fs.chmod(failedBriefPath, 0o644);
+        await fs.chmod(readOnlyLaneDirectory, 0o755);
       } catch {
         // Already gone: nothing to restore.
       }
-      failedBriefPath = null;
+      readOnlyLaneDirectory = null;
     }
     try {
       // 1) every running fake opencode client dies with the fixture: TERM to
@@ -1524,9 +1525,9 @@ export async function startConductedFixture(
       if (found === null) {
         throw new Error('makeFixPlacementFail needs the run and its latest attempt');
       }
-      const briefPath = path.join(found.attempt.worktreePath, '.lane', 'brief.md');
-      await fs.chmod(briefPath, 0o444);
-      failedBriefPath = briefPath;
+      const laneDirectory = path.join(found.attempt.worktreePath, '.lane');
+      await fs.chmod(laneDirectory, 0o555);
+      readOnlyLaneDirectory = laneDirectory;
     };
 
     const setOpenPullRequests: ConductedFixture['setOpenPullRequests'] = (pullRequests) => {

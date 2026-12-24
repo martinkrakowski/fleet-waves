@@ -242,8 +242,8 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted accept + park over
     expect(startResult.code).toBe(0);
 
     // Drive passes until parked; once the attempt is collected, break
-    // the fix brief's placement (chmod 0444 on the worktree's brief) so the
-    // fix round's `tee` fails on the host.
+    // the fix brief's placement (chmod 0555 on the worktree's `.lane` folder) so the
+    // fix round's brief write fails on the host.
     const deadline = Date.now() + DRIVE_BUDGET_MS;
     let placementFailed = false;
     let reviewFailedPass: number | null = null;

@@ -151,6 +151,9 @@ function kebabToCamel(key: string): string {
   return key.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
 }
 
+/** The page inputs of `questions list`. */
+const PAGE_KEYS: ReadonlySet<string> = new Set(['limit', 'before']);
+
 /** Options for `parseFlags`; only the `questions` id subcommands opt in today. */
 interface ParseFlagsOptions {
   /**
@@ -170,15 +173,20 @@ interface ParseFlagsOptions {
    * in `--json` and as a flag.
    */
   readonly rejectDuplicateFlags?: boolean;
+  /**
+   * Keys that take one source: refused when repeated inside `--json`, given by
+   * two `--json` payloads, or given both in `--json` and as a flag.
+   */
+  readonly singleSourceKeys?: ReadonlySet<string>;
 }
 
 /**
  * The first top-level key that a syntactically valid JSON object text repeats,
- * or undefined. `JSON.parse` keeps the last duplicate silently, so the text
+ * among `only` when given, or undefined. `JSON.parse` keeps the last duplicate silently, so the text
  * itself is scanned: strings are skipped with escapes honoured and only the
  * keys at depth one are decoded.
  */
-function firstDuplicateJsonKey(raw: string): string | undefined {
+function firstDuplicateJsonKey(raw: string, only?: ReadonlySet<string>): string | undefined {
   const seen = new Set<string>();
   let depth = 0;
   let expectKey = false;
@@ -191,7 +199,7 @@ function firstDuplicateJsonKey(raw: string): string | undefined {
       }
       if (depth === 1 && expectKey) {
         const key = JSON.parse(raw.slice(index, end + 1)) as string;
-        if (seen.has(key)) return key;
+        if (seen.has(key) && (only?.has(key) ?? true)) return key;
         seen.add(key);
         expectKey = false;
       }
@@ -206,6 +214,25 @@ function firstDuplicateJsonKey(raw: string): string | undefined {
     }
   }
   return undefined;
+}
+
+/** The refusal for an input given more than once. */
+function repeatedOption(key: string): CliUsageError {
+  return new CliUsageError(`Option ${key} must not be specified more than once.`);
+}
+
+/**
+ * Record which single-source keys one `--json` object carries, refusing a key
+ * the text repeats or an earlier `--json` object already carried.
+ */
+function claimJsonKeys(raw: string, parsed: object, keys: ReadonlySet<string>, claimed: Set<string>): void {
+  const repeated = firstDuplicateJsonKey(raw, keys);
+  if (repeated !== undefined) throw repeatedOption(repeated);
+  for (const key of keys) {
+    if (!Object.hasOwn(parsed, key)) continue;
+    if (claimed.has(key)) throw repeatedOption(key);
+    claimed.add(key);
+  }
 }
 
 /** Assign one flag value; a repeatable key accumulates successive values as an array. */
@@ -273,17 +300,17 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
   let jsonPayload: Payload | undefined;
   const rejectDuplicates = options?.rejectDuplicateFlags === true;
   const flagKeys = new Set<string>();
+  const singleSourceKeys = options?.singleSourceKeys ?? new Set<string>();
+  const jsonSourceKeys = new Set<string>();
   const setFlag = (key: string, value: unknown): void => {
     // Plain assignment of this name makes no own key, so no later key check could see it.
     if (key === '__proto__') {
       throw new CliUsageError('A reserved option name is not accepted');
     }
-    if (rejectDuplicates) {
-      if (flagKeys.has(key)) {
-        throw new CliUsageError(`Option ${key} must not be specified more than once.`);
-      }
-      flagKeys.add(key);
+    if (rejectDuplicates && flagKeys.has(key)) {
+      throw repeatedOption(key);
     }
+    flagKeys.add(key);
     setFlagValue(payload, key, value, options?.repeatableKeys);
   };
   for (let index = 0; index < tokens.length; index += 1) {
@@ -315,6 +342,7 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
           throw new CliUsageError(`Option ${duplicate} must not be specified more than once.`);
         }
       }
+      claimJsonKeys(raw, parsed, singleSourceKeys, jsonSourceKeys);
       jsonPayload = parsed as Payload;
       continue;
     }
@@ -339,6 +367,10 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
     }
     setFlag(key, next);
     index += 1;
+  }
+  const twoSources = [...jsonSourceKeys].find((key) => flagKeys.has(key));
+  if (twoSources !== undefined) {
+    throw repeatedOption(twoSources);
   }
   if (jsonPayload !== undefined) {
     if (rejectDuplicates) {
@@ -468,11 +500,17 @@ const OUTCOME_LESS_COMMANDS: ReadonlySet<string> = new Set([
   'merge list',
 ]);
 
+/** True for a list result whose page request the use case refused. */
+function isRefusedPage(result: object): boolean {
+  const page = 'page' in result ? (result as { page: unknown }).page : undefined;
+  return typeof page === 'object' && page !== null && 'outcome' in page && page.outcome === 'refused';
+}
+
 /**
  * The process exit code for one command result: only an outcome in
  * SUCCESS_OUTCOMES completes (0). A missing or non-string outcome and any
  * unrecognised outcome exit 1; the four outcome-less read/list subcommands
- * complete (0) when they return a plain object. Exported for the CLI's
+ * complete (0) when they return a plain object without a refused page. Exported for the CLI's
  * exit-code tests, like the helpers around it.
  */
 export function exitCodeForResult(result: unknown, group?: string, subcommand?: string): number {
@@ -480,7 +518,7 @@ export function exitCodeForResult(result: unknown, group?: string, subcommand?: 
   const outcome = 'outcome' in result ? (result as { outcome: unknown }).outcome : undefined;
   if (typeof outcome !== 'string') {
     return !Array.isArray(result) && group !== undefined && subcommand !== undefined &&
-      OUTCOME_LESS_COMMANDS.has(`${group} ${subcommand}`)
+      OUTCOME_LESS_COMMANDS.has(`${group} ${subcommand}`) && !isRefusedPage(result)
       ? 0
       : 1;
   }
@@ -1050,12 +1088,15 @@ fires no action and touches no coordination request.
                                  doorKind ('two-way' is the only door this
                                  CLI can answer), linkedRequestId, blocks
                                  and expiresAt
-  list [--state <s>] [--since <iso>]
+  list [--state <s>] [--since <iso>] [--limit <n> [--before <id>]]
                                  list questions, optionally only one state
                                  (open, answered, rejected, expired,
                                  acknowledged) and/or asked at or after an
                                  ISO timestamp with an explicit zone
-                                 (e.g. 2026-10-16T08:00:00Z or +02:00)
+                                 (e.g. 2026-10-16T08:00:00Z or +02:00).
+                                 --limit (1 to 500) prints one page, newest
+                                 first; page.nextBefore is the --before value
+                                 of the next page, or null at the end
   show <id>                      print one question's full record
   answer <id> --revision <n>     answer a two-way question at the revision
                                  you saw, with exactly one of:
@@ -1657,6 +1698,11 @@ export async function runCli(
       rejectDuplicateFlags: group === 'scorecard',
       ...(group === 'owner-items' && subcommand === 'add'
         ? { repeatableKeys: new Set(['ref']) }
+        : {}),
+      // A repeated page flag collects into an array, which the handler refuses.
+      // A page input given by both a flag and `--json` is refused while parsing.
+      ...(group === 'questions' && subcommand === 'list'
+        ? { repeatableKeys: PAGE_KEYS, singleSourceKeys: PAGE_KEYS }
         : {}),
     });
     refuseUnknownKeys(`${group} ${subcommand}`, payload);
