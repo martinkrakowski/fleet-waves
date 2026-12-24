@@ -1678,7 +1678,9 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
    * attempt and gets this start's agy-run numbers, when there are any; a
    * terminal one is reported as unknown, never as started, and is not written.
    * The numbers never cost the start: a conflict while adding them is retried
-   * once on the fresh record, and a second one leaves that record as it is.
+   * once on the fresh record, a second one leaves that record as it is, and any
+   * other store error answers with the record as it is stored. A record that
+   * cannot be read after a conflict is stale and is reported as unknown.
    * `moved` means a conflict showed that the record no longer holds this
    * session, so the caller must not report it as started.
    */
@@ -1711,9 +1713,22 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       return { kind: 'saved', stored: measured };
     } catch (error) {
       if (!(error instanceof AttemptRevisionConflictError)) {
-        throw error;
+        // The session is recorded already: only the numbers are lost.
+        return { kind: 'saved', stored: record };
       }
-      const latest = await this.deps!.attemptRepo.findAttemptById(record.id);
+      let latest: AttemptRecord | null;
+      try {
+        latest = await this.deps!.attemptRepo.findAttemptById(record.id);
+      } catch {
+        return {
+          kind: 'conflict',
+          result: {
+            outcome: 'unknown',
+            attempt: record,
+            reason: `Attempt ${record.id} could not be read after a conflict; session ${sessionId} was not stopped`,
+          },
+        };
+      }
       if (latest?.sessionId !== sessionId) {
         return { kind: 'moved', record: latest };
       }
