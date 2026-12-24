@@ -121,7 +121,7 @@ import {
   ReleaseStoreAdapter,
   LaneRunParkNoticeAdapter,
   ListUnregisteredProjectsUseCase,
-  OpencodeApiUsageAdapter,
+  type UsagePort,
   PrepareBriefPackageUseCase,
   PreparePullRequestFeedbackFixUseCase,
   PrepareFixAttemptUseCase,
@@ -947,7 +947,7 @@ export interface FleetCliRuntime {
     readonly runnerMaxLanes?: number;
     readonly attemptArtifact: AttemptArtifactAdapter;
     /** KF-15b: reads an attempt's opencode session usage from the server that ran it. */
-    readonly opencodeUsage: OpencodeApiUsageAdapter;
+    readonly opencodeUsage: UsagePort;
     readonly briefAuthoring: BriefAuthoringAdapter;
     readonly acceptanceAssessment: AcceptanceAssessmentAdapter;
     readonly acceptanceEvidence: AcceptanceEvidenceAdapter;
