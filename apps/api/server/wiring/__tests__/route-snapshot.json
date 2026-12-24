@@ -455,6 +455,15 @@
     ]
   },
   {
+    "method": "GET",
+    "path": "/v1/reaper/findings",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
     "method": "POST",
     "path": "/v1/relays",
     "envelope": [

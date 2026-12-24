@@ -17,6 +17,8 @@ import {
   LaneUsageLogFileAdapter,
   MergeRecordRepositoryAdapter,
   ExecutionRunnerAdapter,
+  InMemoryReaperFindingRepositoryAdapter,
+  ReaperFindingRepositoryAdapter,
   ForgeActionAdapter,
   OpencodeApiUsageAdapter,
   ConductorHaltAdapter,
@@ -88,6 +90,7 @@ import {
   ListAttemptsUseCase,
   ListAttemptJournalUseCase,
   ListConductorPassesUseCase,
+  ListReaperFindingsUseCase,
   ListUnregisteredProjectsUseCase,
   ListWorkOrdersUseCase,
   PrepareBriefPackageUseCase,
@@ -156,6 +159,8 @@ export interface WorkComposition {
   watchLaneRun: Pick<WatchLaneRunUseCase, "watchLaneRun" | "execute">;
   // GET /v1/runs/passes: the recorded conductor pass traces (VZ6)
   listConductorPasses: ListConductorPassesUseCase;
+  // GET /v1/reaper/findings: the bounded list of open findings
+  listReaperFindings: ListReaperFindingsUseCase;
   listAttemptJournal: ListAttemptJournalUseCase;
   probeProject: ProbeProjectUseCase;
   /**
@@ -396,6 +401,7 @@ function unconfiguredWorkComposition(): WorkComposition {
     laneRunReads: new LaneRunBoardReads(),
     watchLaneRun: new WatchLaneRunUseCase(),
     listConductorPasses: new ListConductorPassesUseCase(),
+    listReaperFindings: new ListReaperFindingsUseCase(),
     listAttemptJournal: new ListAttemptJournalUseCase(),
     probeProject: new ProbeProjectUseCase(),
     probeLimiter: new ProbeLimiter(),
@@ -829,6 +835,13 @@ export function createConfiguredWorkComposition(
     }),
     watchLaneRun: new WatchLaneRunUseCase({ streamTail, isProxy: types.isProxy }),
     listConductorPasses: new ListConductorPassesUseCase({ passTrace: conductorPassTrace }),
+    listReaperFindings: new ListReaperFindingsUseCase({
+      // The list only reads; the store has no read-only mode to ask for.
+      findings: hasDurableStateDir
+        ? new ReaperFindingRepositoryAdapter({ stateDir: stateDir as string })
+        : new InMemoryReaperFindingRepositoryAdapter(),
+      isProxy: types.isProxy,
+    }),
     listAttemptJournal: new ListAttemptJournalUseCase({ attemptRepo, journal }),
     readOwnerTodo: new ReadOwnerTodoUseCase({
       ownerItemsRead: new OwnerItemsReadAdapter(
