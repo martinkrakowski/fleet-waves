@@ -905,6 +905,10 @@ export function renderHandoverBrief(input: RenderHandoverBriefInput): RenderHand
     return { ok: false, reason: 'handover-too-large' };
   }
 
+  // Last screen over the text exactly as sent: joined or assembled lines can match where no single field does.
+  if (looksSecretShaped(text)) {
+    return { ok: false, reason: 'secret-shaped-input' };
+  }
   return { ok: true, text, numberedFixes: numbered.map((line) => line.text) };
 }
 
