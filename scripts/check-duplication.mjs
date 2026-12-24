@@ -39,7 +39,7 @@ import { fileURLToPath } from "node:url";
 import { addedLinesByFile } from "./added-lines.mjs";
 
 const NAME = "check-duplication";
-// Git settings fixed for every call, so the settings of the checked tree do not apply to them.
+// The Git settings listed below are fixed for every call.
 const GIT_SETTINGS = [
   "-c",
   "core.fsmonitor=false",

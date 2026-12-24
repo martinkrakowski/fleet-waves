@@ -1404,6 +1404,19 @@ describe("projectOutstandingCoordination", () => {
     });
   });
 
+  it("reads each request list from its own field", () => {
+    const projection = projectOutstandingCoordination({
+      undecidedProposals: [{ ...REQUEST, id: "r-undecided" }],
+      unknownActions: [{ ...REQUEST, id: "r-unknown" }],
+      unacknowledgedRelays: [{ ...REQUEST, id: "r-unacknowledged" }],
+    });
+    expect(projection).toMatchObject({
+      undecidedProposals: [{ id: "r-undecided" }],
+      unknownActions: [{ id: "r-unknown" }],
+      unacknowledgedRelays: [{ id: "r-unacknowledged" }],
+    });
+  });
+
   it("keeps only the listed fields of an undelivered observation", () => {
     const projection = projectOutstandingCoordination({
       undeliveredObservations: [{ ...OBSERVATION, unknownField: "x" }],

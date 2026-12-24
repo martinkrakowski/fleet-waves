@@ -287,11 +287,18 @@ export default function AttemptPage({
   useAutoRefresh(data.source, data.fallbackReason, ATTEMPT_REFRESH_MS);
   const [copied, setCopied] = useState<string | null>(null);
   const [actionNote, setActionNote] = useState<string | null>(null);
-  // A copy confirmation lasts until the next data update, so later state changes are announced.
+  // A copy confirmation lasts until the next data update. An action note stays
+  // over updates, until the next write, a copy or another attempt.
   useEffect(() => {
     setCopied(null);
-    setActionNote(null);
   }, [data]);
+  useEffect(() => {
+    setActionNote(null);
+  }, [data.attemptId]);
+  const onCopied = (message: string) => {
+    setActionNote(null);
+    setCopied(message);
+  };
   const router = useRouter();
   const write = useAttemptWrite(data.attemptId);
   useEffect(
@@ -317,7 +324,7 @@ export default function AttemptPage({
         role="region"
         aria-label="Work order and operations"
       >
-        {renderSidebar(data, context, setCopied)}
+        {renderSidebar(data, context, onCopied)}
       </div>
 
       <section
@@ -327,10 +334,11 @@ export default function AttemptPage({
         aria-label="Attempt record"
       >
         <p className={styles.liveStatus} aria-live="polite">
-          {copied ?? actionNote ?? announcementFor(data)}
+          <span>{copied ?? actionNote}</span>
+          <span>{announcementFor(data)}</span>
         </p>
         {routeLine(data)}
-        {renderRecord(data, context, setCopied)}
+        {renderRecord(data, context, onCopied)}
       </section>
     </div>
   );
