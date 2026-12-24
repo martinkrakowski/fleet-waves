@@ -7,6 +7,7 @@ import { loadInstallation } from "@fleet/installation";
 import { createNodeDoctorProbes, runDoctor } from "@fleet/onboarding";
 
 import { readObjectBody } from "../../wiring/http-input";
+import { MAX_SETUP_BODY_BYTES } from "../../wiring/setup-mode";
 
 function readOptionalFlag(
   body: Record<string, unknown>,
@@ -20,7 +21,7 @@ function readOptionalFlag(
 }
 
 export default defineEventHandler(async (event: H3Event) => {
-  const body = await readObjectBody(event);
+  const body = await readObjectBody(event, { maxBytes: MAX_SETUP_BODY_BYTES });
   const probeSeatsValid =
     body.probeSeats === undefined || typeof body.probeSeats === "boolean";
   const probeServersValid =
@@ -68,9 +69,15 @@ export default defineEventHandler(async (event: H3Event) => {
       }
       res.write(`${JSON.stringify(line)}\n`);
     }
-  } finally {
-    if (!res.writableEnded) {
-      res.end();
-    }
+  } catch {
+    // An interrupted report must not look complete: drop the connection instead
+    // of ending the response. The turn's wait lets the lines already written
+    // leave first; destroying in the same tick would discard them.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    res.destroy();
+    return;
+  }
+  if (!res.writableEnded) {
+    res.end();
   }
 });

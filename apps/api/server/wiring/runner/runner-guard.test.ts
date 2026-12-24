@@ -380,6 +380,28 @@ describe("runner request limits", () => {
     const response = await fetch(`${base}${path}`, init);
     return { response, text: await response.text() };
   };
+  // For a POST the server refuses before the client has finished sending: fetch can then fail on the write
+  // before it reads the answer. This client writes only `rest` after the request head, then reads.
+  const refusedPost = (path: string, token: string, framing: string, rest = "") =>
+    new Promise<{ status: number; head: string; text: string }>((resolve, reject) => {
+      const socket = connect(Number(new URL(base).port), "127.0.0.1", () => {
+        socket.write(`POST ${path} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer ${token}\r\n${framing}\r\n\r\n${rest}`);
+      });
+      let data = "";
+      socket.on("data", (d) => {
+        data += d.toString();
+        if (data.includes("\r\n\r\n") && data.includes("}")) {
+          socket.destroy();
+        }
+      });
+      socket.on("close", () => {
+        const [head = "", text = ""] = data.split("\r\n\r\n");
+        resolve({ status: Number(head.split(" ")[1]), head, text });
+      });
+      socket.on("error", reject);
+    });
+  const declaring = (path: string, token: string, length: number) =>
+    refusedPost(path, token, `content-length: ${length}`);
   const forwarded = (source: string, token: string): Record<string, string> => ({
     ...bearer(token),
     "x-forwarded-for": source,
@@ -400,6 +422,7 @@ describe("runner request limits", () => {
     } else {
       process.env.FLEET_API_ALLOW_REMOTE = savedRemote;
     }
+    server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
@@ -513,36 +536,26 @@ describe("runner request limits", () => {
     for (let i = 0; i < RUNNER_AUTH_MAX_FAILURES + 5; i += 1) {
       expect((await send("/runner/v1/other", { headers: bearer(runnerToken) })).response.status).toBe(404);
       expect((await send(PULL, { headers: { ...bearer(runnerToken), origin: "https://example.test" } })).response.status).toBe(403);
-      const big = await send(PULL, { method: "POST", headers: bearer(newToken()), body: "x".repeat(OVER) });
-      expect(big.response.status).toBe(413);
+      expect((await declaring(PULL, newToken(), OVER)).status).toBe(413);
     }
     expect((await send(PULL, { headers: bearer(runnerToken) })).response.status).toBe(200);
   });
 
   it("refuses a declared oversize body with 413 and no-store before authentication and before the handler", async () => {
-    const result = await send(PULL, { method: "POST", headers: bearer(runnerToken), body: "x".repeat(OVER) });
-    expect(result.response.status).toBe(413);
-    expect(result.response.headers.get("cache-control")).toBe("no-store");
+    const result = await declaring(PULL, runnerToken, OVER);
+    expect(result.status).toBe(413);
+    expect(result.head).toMatch(/^cache-control: no-store\r?$/im);
     expect(result.text).toBe(JSON.stringify({ error: "Payload Too Large" }));
     expect(reached).toBe(0);
   });
 
   it("refuses a chunked oversize body from an authenticated runner with 413 while it streams", async () => {
-    const chunk = new Uint8Array(16 * 1024).fill(97);
-    let sent = 0;
-    const body = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (sent >= 8) {
-          controller.close();
-          return;
-        }
-        sent += 1;
-        controller.enqueue(chunk);
-      },
-    });
-    const result = await send(PULL, { method: "POST", headers: bearer(runnerToken), body, duplex: "half" } as RequestInit);
-    expect(result.response.status).toBe(413);
-    expect(result.response.headers.get("cache-control")).toBe("no-store");
+    // Four 16 KiB chunks fill the cap and one more byte crosses it. The last chunk is left unterminated, so
+    // the server has nothing left unread when it closes.
+    const chunk = `4000\r\n${"a".repeat(16 * 1024)}\r\n`;
+    const result = await refusedPost(PULL, runnerToken, "transfer-encoding: chunked", `${chunk.repeat(4)}1\r\na`);
+    expect(result.status).toBe(413);
+    expect(result.head).toMatch(/^cache-control: no-store\r?$/im);
     expect(reached).toBe(0);
   });
 
@@ -564,10 +577,8 @@ describe("runner request limits", () => {
     expect(frame.response.status).toBe(200);
     const largest = await send(JOB, { method: "POST", headers: bearer(jobToken), body: "x".repeat(1_048_576 + 1) }); // a MAX_FRAME_BYTES body plus encodeFrame's newline
     expect(largest.response.status).toBe(200);
-    const over = await send(JOB, { method: "POST", headers: bearer(jobToken), body: "x".repeat(1_048_576 + 2) });
-    expect(over.response.status).toBe(413);
-    const pull = await send(PULL, { method: "POST", headers: bearer(runnerToken), body: "x".repeat(OVER) });
-    expect(pull.response.status).toBe(413);
+    expect((await declaring(JOB, jobToken, 1_048_576 + 2)).status).toBe(413);
+    expect((await declaring(PULL, runnerToken, OVER)).status).toBe(413);
   });
 
   it("passes a body of exactly the cap to the handler", async () => {

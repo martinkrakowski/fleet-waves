@@ -77,6 +77,7 @@ import {
   type OrchestratorCliOptions,
 } from './orchestrator.js';
 import { killallCommand, type KillallCliOptions } from './commands/killall.js';
+import { lifecycleCommand, type LifecycleCliOptions } from './commands/lifecycle.js';
 import { reportCommand, type ReportCliOptions } from './report.js';
 import {
   CliUsageError,
@@ -102,6 +103,7 @@ import { relaunchCommands } from './relaunch.js';
 import { releaseCommands } from './release.js';
 import { cutoverCommands } from './commands/cutover.js';
 import { scorecardCommands } from './commands/scorecard.js';
+import { spendCommands } from './commands/spend.js';
 import { laneCommand } from './commands/lane.js';
 import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
 
@@ -521,6 +523,7 @@ const COMMANDS: Readonly<Record<string, Readonly<Record<string, CommandHandler>>
   release: releaseCommands,
   cutover: cutoverCommands,
   scorecard: scorecardCommands,
+  spend: spendCommands,
 };
 
 // ---------------------------------------------------------------------------
@@ -1135,6 +1138,10 @@ The killall group stops every running lane, pauses the merge train and sets the
 killall halt marker; --lift clears the pause then the marker. Run
 'fleet-v2 killall --help'.
 
+The lifecycle group reports, read-only, the drain marker, the last lifecycle
+operation of each scope and the two halt markers. No admission path reads the
+drain marker yet. Run 'fleet-v2 lifecycle --help'.
+
 The cutover group reports the shadow comparison of the fleet-v2 merge queue
 against the shell train's recorded queue for one repository (read-only, ids and
 codes only), and moves the cutover record: 'switch' is the one-way door through
@@ -1143,6 +1150,12 @@ rollback window. Run 'fleet-v2 cutover --help'.
 The report group prints read-only JSON reports: 'weekly' is the run-journal
 service report for the trailing 7 days, 'lane-usage' is the lane usage cost
 report over a bounded window and 'change-cost' is the cost of each merged change. Run 'fleet-v2 report --help'.
+
+The spend group works on the spend ledger's pending markers: 'markers' lists a
+month's appends still marked as pending and whether each has a stored row, and
+'clear-marker' removes one that is at least five minutes old, so that the
+month is counted from its stored rows; one with no stored row needs
+--allow-unrecorded. Each removal is recorded in the state directory.
 
 The relaunch group reports what a relaunch would find and, under an owner
 grant, applies it. relaunch inventory lists, per lane host, the registered
@@ -1192,6 +1205,7 @@ Commands:
   telemetry export|status
   orchestrator attach|status|pending
   killall [--lift]
+  lifecycle status
   report weekly
   report lane-usage [--since <ISO>] [--until <ISO>] [--infra-usd-per-hour <n>] [--infra-rate-source <label>] [--infra-usd-measured <n>] [--infra-minutes <n>]
   report change-cost --input <file> [--since <ISO>] [--until <ISO>]
@@ -1210,6 +1224,8 @@ Commands:
   scorecard append --run-id <id> [--now-iso <iso>]
   scorecard compare --split <date|iso> [--from <date|iso>] [--to <date|iso>] [--budget-ms <ms>]
   scorecard seats [--min-sample <n>]
+  spend markers --month <YYYY-MM>
+  spend clear-marker --month <YYYY-MM> --marker <64 hex> [--allow-unrecorded]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
@@ -1295,6 +1311,7 @@ export async function runCli(
   sentinelOptions?: SentinelCliOptions,
   runnersOptions?: RunnersCliOptions,
   optimizerOptions?: OptimizerCliOptions,
+  lifecycleOptions?: LifecycleCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1370,6 +1387,9 @@ export async function runCli(
         ...killallOptions,
         stateDir: killallOptions?.stateDir ?? stateDir,
       });
+    }
+    if (group === 'lifecycle') {
+      return await lifecycleCommand(restArgv.slice(1), io, { stateDir: lifecycleOptions?.stateDir ?? stateDir });
     }
     // The hostd group prints one host's agent configuration from the installation; it composes no runtime and opens no connection.
     if (group === 'hostd') {
