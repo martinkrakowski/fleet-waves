@@ -62,12 +62,12 @@ function matches(pattern: string, text: string, options: Options = {}): boolean 
 }
 
 /** The expression this matcher stands in for, safe to run on the short random patterns below. */
-function byRegExp(pattern: string, text: string, options: Options): boolean {
+function expressionOf(pattern: string, options: Options): RegExp {
   const source = [...pattern]
     .map((c) => (c === '*' ? '.*' : c === '?' ? '.' : c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
     .join('');
   const flags = `${options.ignoreCase === true ? 'i' : ''}${options.matchLineEnds === true ? 's' : ''}`;
-  return new RegExp(`^${source}$`, flags).test(text);
+  return new RegExp(`^${source}$`, flags);
 }
 
 const ALPHABET = [
@@ -79,7 +79,7 @@ describe('matchesWildcard', () => {
   for (const [pattern, text, expected, options = {}] of CASES) {
     it(`matches ${JSON.stringify(pattern)} against ${JSON.stringify(text)} ${JSON.stringify(options)}: ${expected}`, () => {
       expect(matches(pattern, text, options)).toBe(expected);
-      expect(byRegExp(pattern, text, options)).toBe(expected);
+      expect(expressionOf(pattern, options).test(text)).toBe(expected);
     });
   }
 
@@ -92,17 +92,27 @@ describe('matchesWildcard', () => {
     // Half of the draws come from a few characters, so that matches are common.
     const word = (): string =>
       Array.from({ length: next(7) }, () => ALPHABET[next(next(2) === 0 ? 7 : ALPHABET.length)]!).join('');
+    // A text made from the pattern, at times one unit short, so that near misses are common too.
+    const near = (pattern: string): string => {
+      const text = pattern.replace(/[*?]/g, (c) => (c === '*' ? word().slice(0, next(3)) : 'a'));
+      const cut = next(2) === 0 ? next(text.length + 1) : text.length;
+      return text.slice(0, cut) + text.slice(cut + 1);
+    };
     const differing: unknown[] = [];
-    for (let round = 0; round < 20_000; round += 1) {
+    // Building an expression is the slow part, so each one meets ten texts.
+    for (let round = 0; round < 2_000; round += 1) {
       const pattern = word();
-      const text = word();
       const options: Options = { ignoreCase: next(2) === 0, matchLineEnds: next(2) === 0 };
-      if (matches(pattern, text, options) !== byRegExp(pattern, text, options)) {
-        differing.push({ pattern, text, options });
+      const expression = expressionOf(pattern, options);
+      for (let nth = 0; nth < 10; nth += 1) {
+        const text = nth % 2 === 0 ? word() : near(pattern);
+        if (matches(pattern, text, options) !== expression.test(text)) {
+          differing.push({ pattern, text, options });
+        }
       }
     }
     expect(differing).toEqual([]);
-  });
+  }, 30_000);
 
   it('finishes quickly on many stars that do not match', () => {
     const started = performance.now();
