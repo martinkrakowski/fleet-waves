@@ -852,3 +852,36 @@ describe('RequestScopedDecisionUseCase relaunch-apply grants (AR3a)', () => {
     expect(result).toEqual({ outcome: 'rejected', reason: 'relaunch-apply-clock-unavailable' });
   });
 });
+
+describe('RequestScopedDecisionUseCase answers that carry a refusal reason', () => {
+  it('keeps the request awaiting when an approving answer carries a refusal reason', async () => {
+    const repo = new InMemoryCoordinationRequestRepo();
+    const useCase = new RequestScopedDecisionUseCase({
+      requestRepo: repo,
+      decisionTransport: {
+        readDecisionAnswer: async () => ({
+          state: 'approved',
+          decisionRevision: 'decision-1',
+          grantId: 'grant-1',
+          refusalReason: 'owner-key-unpinned',
+        }),
+      },
+    });
+
+    const result = await useCase.execute({
+      requestId: 'req-ordinary',
+      projectId: 'proj-alpha',
+      kind: 'action-decision',
+      actionScope: 'forge:merge-pr',
+      expectedHeadSha: '1111111111111111111111111111111111111111',
+      proposalDigest: 'sha256-proposal',
+      policyRevision: 'pol-rev-1',
+      attemptId: 'att-1',
+      nowIso: NOW_ISO,
+    });
+
+    const stored = await repo.findRequestById('req-ordinary');
+    expect(stored).toMatchObject({ state: 'awaiting-decision', grantId: null, decisionRevision: null, revision: 0 });
+    expect(result).toEqual({ outcome: 'requested', request: stored });
+  });
+});

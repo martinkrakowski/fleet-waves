@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { CoordinationRequestRecord } from '../../domain/coordination-records.js';
 import type { CoordinationRequestRepositoryPort } from '../ports/out/CoordinationRequestRepositoryPort.out-port.js';
+import { CoordinationRequestRevisionConflictError } from '../ports/out/CoordinationRequestRepositoryPort.out-port.js';
 import type { DecisionAnswer, DecisionTransportPort } from '../ports/out/DecisionTransportPort.out-port.js';
 import type { RecordAuthorizationConsumptionResult } from '../ports/in/RecordAuthorizationConsumptionPort.in-port.js';
 import { RecordAuthorizationConsumptionUseCase } from './RecordAuthorizationConsumptionUseCase.use-case.js';
@@ -832,5 +833,191 @@ describe('RecordAuthorizationConsumptionUseCase signed re-verification (KEY0c2)'
       expectedHeadSha: policyHead,
     });
     expect(withoutTransport.outcome).toBe('consumed');
+  });
+});
+
+describe('RecordAuthorizationConsumptionUseCase competing writers', () => {
+  /**
+   * A store that refuses a stale revision. The first `gather` reads wait for one
+   * another, so both callers hold the same revision before either one writes,
+   * and each queued competitor writes between a caller's read and its save.
+   */
+  class RacingRepo extends InMemoryCoordinationRequestRepo {
+    saveAttempts = 0;
+    readonly competitors: Array<(current: CoordinationRequestRecord) => Partial<CoordinationRequestRecord>> = [];
+    private readonly waiting: Array<() => void> = [];
+    private reads = 0;
+    /** The newest revision written per id: checked and moved in one synchronous step. */
+    private readonly written = new Map<string, number>();
+
+    constructor(private readonly gather = 0) {
+      super();
+    }
+
+    override async findRequestByGrantId(grantId: string): Promise<CoordinationRequestRecord | null> {
+      const found = await super.findRequestByGrantId(grantId);
+      this.reads += 1;
+      if (this.reads < this.gather) {
+        await new Promise<void>((resolve) => this.waiting.push(resolve));
+      } else {
+        this.waiting.splice(0).forEach((release) => release());
+      }
+      return found;
+    }
+
+    override async saveRequest(record: CoordinationRequestRecord): Promise<void> {
+      this.saveAttempts += 1;
+      const competitor = this.competitors.shift();
+      const before = await this.findRequestById(record.id);
+      if (competitor !== undefined && before !== null) {
+        await this.write({ ...before, ...competitor(before), revision: before.revision + 1 });
+      }
+      await this.write(record);
+    }
+
+    private async write(record: CoordinationRequestRecord): Promise<void> {
+      const newest = this.written.get(record.id);
+      if (newest !== undefined && record.revision !== newest + 1) {
+        throw new CoordinationRequestRevisionConflictError(record.id, record.revision, 'stale revision');
+      }
+      this.written.set(record.id, record.revision);
+      await super.saveRequest(record);
+    }
+  }
+
+  const REQUEST = {
+    consumptionId: 'c-1',
+    grantId: 'grant-001',
+    actionId: 'action-1',
+    actionScope: 'forge:push-and-open-pr',
+    attemptId: 'att-1',
+    expectedHeadSha: '1111111111111111111111111111111111111111',
+  };
+  const RECEIPT = {
+    consumptionId: 'c-1',
+    grantId: 'grant-001',
+    requestId: 'req-001',
+    actionId: 'action-1',
+    attemptId: 'att-1',
+    expectedHeadSha: REQUEST.expectedHeadSha,
+    consumedAtIso: '2026-10-15T11:00:00Z',
+  };
+
+  async function setup(gather = 0, record = makeApprovedGrantRecord()) {
+    const repo = new RacingRepo(gather);
+    await repo.saveRequest(record);
+    repo.saveAttempts = 0;
+    const signer = createSignedDecisionFixture();
+    await signer.writeApprovedAnswer(record);
+    let answerReads = 0;
+    const useCase = new RecordAuthorizationConsumptionUseCase({
+      requestRepo: repo,
+      decisionTransport: {
+        readDecisionAnswer: (query) => {
+          answerReads += 1;
+          return signer.deps.decisionTransport.readDecisionAnswer(query);
+        },
+      },
+    });
+    return { repo, useCase, answerReads: () => answerReads };
+  }
+
+  it('answers a consumption that lost the race to the same action with the recorded receipt', async () => {
+    const { repo, useCase, answerReads } = await setup(2);
+
+    const [first, second] = await Promise.all([
+      useCase.recordAuthorizationConsumption({ ...REQUEST, nowIso: '2026-10-15T11:00:00Z' }),
+      useCase.recordAuthorizationConsumption({ ...REQUEST, nowIso: '2026-10-15T11:00:01Z' }),
+    ]);
+
+    const stored = await repo.findRequestById('req-001');
+    expect(stored?.revision).toBe(2);
+    expect(stored?.consumptions).toHaveLength(1);
+    expect(first).toEqual({ outcome: 'consumed', consumption: stored?.consumptions[0] });
+    expect(second).toEqual(first);
+    expect(repo.saveAttempts).toBe(2);
+    expect(answerReads()).toBe(3);
+  });
+
+  it('refuses a consumption that lost the race to another action', async () => {
+    const { repo, useCase } = await setup(2);
+
+    const results = await Promise.all([
+      useCase.recordAuthorizationConsumption(REQUEST),
+      useCase.recordAuthorizationConsumption({ ...REQUEST, consumptionId: 'c-2', actionId: 'action-2' }),
+    ]);
+
+    const stored = await repo.findRequestById('req-001');
+    const winner = stored?.consumptions[0]?.actionId;
+    expect(stored?.consumptions).toHaveLength(1);
+    expect(results.filter((r) => r.outcome === 'consumed')).toEqual([
+      { outcome: 'consumed', consumption: stored?.consumptions[0] },
+    ]);
+    expect(results.filter((r) => r.outcome === 'refused')).toEqual([
+      { outcome: 'refused', reason: `grant grant-001 already authorized action ${winner} and never a second action` },
+    ]);
+  });
+
+  it('refuses a fresh record with another head in the second pass, even with the same receipt', async () => {
+    const { repo, useCase } = await setup();
+    repo.competitors.push(() => ({
+      state: 'completed',
+      consumptions: [RECEIPT],
+      expectedHeadSha: '2222222222222222222222222222222222222222',
+    }));
+
+    const result = await useCase.recordAuthorizationConsumption(REQUEST);
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: `grant grant-001 was recorded for commit 2222222222222222222222222222222222222222, not ${REQUEST.expectedHeadSha}`,
+    });
+  });
+
+  it('refuses a consumption after two lost races and saves nothing more', async () => {
+    const { repo, useCase } = await setup();
+    repo.competitors.push(
+      () => ({ deliveryStatus: 'pending' }),
+      () => ({ deliveryStatus: 'delivered' }),
+    );
+
+    const result = await useCase.recordAuthorizationConsumption(REQUEST);
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'grant grant-001 moved while its consumption was being recorded',
+    });
+    expect(repo.saveAttempts).toBe(2);
+    const stored = await repo.findRequestById('req-001');
+    expect(stored?.consumptions).toHaveLength(0);
+    expect(stored?.state).toBe('approved');
+  });
+
+  it('refuses a replay that names another attempt than the bound one', async () => {
+    const bound = makeApprovedGrantRecord({
+      state: 'completed',
+      grantRecordVersion: 2,
+      grantAttemptId: 'att-1',
+      consumptions: [RECEIPT],
+    });
+    const { repo, useCase } = await setup(0, bound);
+
+    const other = await useCase.recordAuthorizationConsumption({ ...REQUEST, attemptId: 'att-2' });
+    const same = await useCase.recordAuthorizationConsumption(REQUEST);
+
+    expect(other).toEqual({ outcome: 'refused', reason: 'grant-attempt-mismatch' });
+    expect(same).toEqual({ outcome: 'consumed', consumption: RECEIPT });
+    expect(repo.saveAttempts).toBe(0);
+  });
+
+  it('lets a store error that is no lost race through', async () => {
+    const { repo, useCase } = await setup();
+    const failure = new Error('store unavailable');
+    repo.competitors.push(() => {
+      throw failure;
+    });
+
+    await expect(useCase.recordAuthorizationConsumption(REQUEST)).rejects.toBe(failure);
+    expect(repo.saveAttempts).toBe(1);
   });
 });
