@@ -10,7 +10,7 @@
 import type { SeatPlanRole } from './value-objects/SeatPlan.vo.js';
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { BaseBranchValue } from './base-branch.js';
-import { INITIAL_RECORD_SCHEMA_VERSION, isPlainRecordObject } from './record-schema-version.js';
+import { INITIAL_RECORD_SCHEMA_VERSION } from './record-schema-version.js';
 import type { LaneRunParkFindingView } from './park-findings-view.js';
 import { copyParkFinding, copyParkFindings } from './park-findings-view.js';
 import type { LaneRunParkClass } from './park-class.js';
@@ -55,7 +55,6 @@ export const FAN_OUT_MAX_N = 3 as const;
 export const LANE_RUN_FAN_OUT_MODES = ['off', 'best-of-n'] as const;
 export type LaneRunFanOutMode = (typeof LANE_RUN_FAN_OUT_MODES)[number];
 
-const FAN_OUT_WINNER_ATTEMPT_ID_MAX_BYTES = 256;
 
 /**
  * A branch name safe for a fan-out attempt: 1..200 characters, no traversal,
@@ -88,58 +87,6 @@ export function isSafeLaneBranchName(branch: unknown): branch is string {
 /** Classify a value as a declared lane-run fan-out mode; anything else is `undefined`. */
 export function parseLaneRunFanOutMode(value: unknown): LaneRunFanOutMode | undefined {
   return value === 'off' || value === 'best-of-n' ? value : undefined;
-}
-
-/**
- * The effective fan-out mode of a lane run. An absent or explicitly undefined
- * own key reads as `off`; a declared mode reads as itself; every other value
- * or hostile shape reads as `unknown`. Total: never throws and never reads an
- * inherited mode.
- */
-export function resolveLaneRunFanOutMode(record: unknown): LaneRunFanOutMode | 'unknown' {
-  try {
-    if (!isPlainRecordObject(record)) {
-      return 'unknown';
-    }
-    if (!Object.hasOwn(record, 'fanOut')) {
-      return 'off';
-    }
-    const value = record.fanOut;
-    return value === undefined ? 'off' : (parseLaneRunFanOutMode(value) ?? 'unknown');
-  } catch {
-    return 'unknown';
-  }
-}
-
-/**
- * The winning attempt id of a best-of-n lane run, when it is a non-empty id
- * of at most 256 UTF-8 bytes without a secret shape. Every other shape reads
- * as `null`. Total: never throws and never reads an inherited id.
- */
-export function fanOutWinnerAttemptIdOf(record: unknown): string | null {
-  try {
-    if (resolveLaneRunFanOutMode(record) !== 'best-of-n' || !isPlainRecordObject(record)) {
-      return null;
-    }
-    if (!Object.hasOwn(record, 'fanOutWinnerAttemptId')) {
-      return null;
-    }
-    const value = record.fanOutWinnerAttemptId;
-    // UTF-8 uses at least one byte per UTF-16 code unit. This length pre-gate
-    // therefore rejects an oversized id before trimming or encoding it.
-    if (
-      typeof value !== 'string' ||
-      value.length > FAN_OUT_WINNER_ATTEMPT_ID_MAX_BYTES ||
-      value.trim().length === 0 ||
-      new TextEncoder().encode(value).byteLength > FAN_OUT_WINNER_ATTEMPT_ID_MAX_BYTES ||
-      containsSecretShape(value)
-    ) {
-      return null;
-    }
-    return value;
-  } catch {
-    return null;
-  }
 }
 
 /** `run-` followed by a ULID: no `/` or `@`, so it can never break a key. */
