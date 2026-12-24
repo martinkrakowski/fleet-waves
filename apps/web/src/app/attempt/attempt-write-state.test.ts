@@ -28,7 +28,7 @@ function held(store: Store, id: string) {
     store.setBanner(id, { tone: "ok", title: `${id} answered`, detail: "detail" });
     store.finish(id, `${id} announced`, true);
   });
-  const done = store.run(id, "stop", "Stop", perform);
+  const done = store.start(id, "stop", "Stop", perform, 1_000);
   return { perform, done, answer: () => (release(), done) };
 }
 
@@ -45,15 +45,39 @@ describe("attempt write store", () => {
     expect(store.get("__proto__").banner?.title).toBe("__proto__ answered");
     await first.answer();
     expect(store.get("a").banner?.title).toBe("a answered");
-    expect(heard).toEqual(["__proto__:__proto__ announced", "a:a announced"]);
+    expect(heard).toEqual([
+      "a:Stop sent for attempt a",
+      "__proto__:Stop sent for attempt __proto__",
+      "__proto__:__proto__ announced",
+      "a:a announced",
+    ]);
+  });
+
+  it("marks the write running while its answer is still held, with its start time", () => {
+    const store = createAttemptWriteStore();
+    const write = held(store, "a");
+    expect(write.done).toBeInstanceOf(Promise);
+    expect(write.perform).toHaveBeenCalledTimes(1);
+    expect(store.get("a")).toMatchObject({ running: "stop", startedAtMs: 1_000 });
+  });
+
+  it("announces the start before a write that ends at once announces its result", () => {
+    const store = createAttemptWriteStore();
+    const heard: string[] = [];
+    store.onResult((_, text) => heard.push(text));
+    void store.start("a", "collect", "Collect artifacts", async () => store.finish("a", "refused", false), 0);
+    expect(heard).toEqual(["Collect artifacts sent for attempt a", "refused"]);
   });
 
   it("starts one write for two confirms in the same tick, of either kind", async () => {
     const store = createAttemptWriteStore();
+    const heard: string[] = [];
+    store.onResult((_, text) => heard.push(text));
     const write = held(store, "a");
-    const second = store.run("a", "acceptance", "Request acceptance", write.perform);
+    expect(store.start("a", "acceptance", "Request acceptance", write.perform, 2_000)).toBeNull();
+    expect(heard).toEqual(["Stop sent for attempt a"]);
+    expect(store.get("a").startedAtMs).toBe(1_000);
     await write.answer();
-    expect([await write.done, await second]).toEqual([true, false]);
     expect(write.perform).toHaveBeenCalledTimes(1);
   });
 
@@ -68,7 +92,7 @@ describe("attempt write store", () => {
 
   it("ends a write that throws as outcome unknown, not as running for ever", async () => {
     const store = createAttemptWriteStore();
-    await store.run("a", "stop", "Stop", () => Promise.reject(new Error("boom")));
+    await store.start("a", "stop", "Stop", () => Promise.reject(new Error("boom")), 0);
     expect(store.get("a")).toMatchObject({ running: null, reload: true });
     expect(store.get("a").banner?.title).toBe("Stop outcome unknown");
   });
@@ -111,7 +135,7 @@ describe("attempt write subscribers", () => {
     const hook = (id: string) =>
       useAttemptWrite(id) as unknown as { subscribe: unknown; read: () => unknown; serverRead: () => unknown };
     const own = hook("hook-own");
-    await attemptWrites.run("hook-other", "stop", "Stop", async () => {});
+    await attemptWrites.start("hook-other", "stop", "Stop", async () => {}, 0);
     expect(own.read()).toBe(IDLE_ATTEMPT_WRITE);
     expect(hook("hook-other").read()).toBe(attemptWrites.get("hook-other"));
     expect(own.subscribe).toBe(attemptWrites.subscribe);
