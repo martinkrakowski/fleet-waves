@@ -27,6 +27,8 @@ const MISSING = { exitCode: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' };
 const BAD_GATEWAY = { exitCode: 1, stdout: '', stderr: 'gh: Bad gateway (HTTP 502)' };
 const REF_OK = { exitCode: 0, stdout: JSON.stringify({ ref: `refs/heads/${BRANCH}`, object: { sha: MAIN_SHA } }), stderr: '' };
 const REPO_OK = { exitCode: 0, stdout: '{}', stderr: '' };
+const compared = (status: string): GhAnswer => ({ exitCode: 0, stdout: JSON.stringify({ status }), stderr: '' });
+const UNVERIFIED = 'could not verify that the named commit is on main';
 
 interface MergeRequestOverrides {
   branchName?: unknown;
@@ -53,13 +55,19 @@ function mergeRequest(overrides: MergeRequestOverrides = {}): MergeForgeActionRe
   } as unknown as MergeForgeActionRequest;
 }
 
-function makeAdapter(script: { merges?: GhAnswer; refs?: GhAnswer; repoProbe?: GhAnswer; nowIso?: string } = {}) {
+function makeAdapter(
+  script: { compare?: GhAnswer; merges?: GhAnswer; refs?: GhAnswer; repoProbe?: GhAnswer; nowIso?: string; nowAfterCompare?: string } = {},
+) {
+  let now = script.nowIso ?? '2026-11-01T12:00:00.000Z';
   const calls: { args: string[]; ghConfigDir?: string; timeoutMs?: number }[] = [];
   const runGh = async (args: readonly string[], ghConfigDir?: string, timeoutMs?: number) => {
     calls.push({ args: [...args], ghConfigDir, timeoutMs });
     const joined = args.join(' ');
     let answer: GhAnswer;
-    if (joined.includes('/merges')) answer = script.merges ?? OK_MERGE;
+    if (joined.includes('/compare/')) {
+      answer = script.compare ?? compared('behind');
+      now = script.nowAfterCompare ?? now;
+    } else if (joined.includes('/merges')) answer = script.merges ?? OK_MERGE;
     else if (joined.includes('/git/ref/heads/')) answer = script.refs ?? REF_OK;
     else if (joined.includes(`repos/${OWNER}/${REPO}`)) answer = script.repoProbe ?? REPO_OK;
     else answer = script.merges ?? OK_MERGE;
@@ -69,7 +77,7 @@ function makeAdapter(script: { merges?: GhAnswer; refs?: GhAnswer; repoProbe?: G
     return answer;
   };
   const adapter = new ForgeActionAdapter(
-    { runGh, nowIso: () => script.nowIso ?? '2026-11-01T12:00:00.000Z' },
+    { runGh, nowIso: () => now },
     undefined,
     { mergeGhConfigDir: MERGE_DIR },
   );
@@ -81,47 +89,100 @@ describe('ForgeActionAdapter merge-main-into-branch (lane CO8)', () => {
     const { adapter, calls } = makeAdapter({ merges: OK_MERGE });
     const result = await adapter.performMergeForgeAction(mergeRequest({ expectedHeadSha: NAMED_SHA }));
     expect(result).toEqual({ outcome: 'executed', headSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.args).toEqual([
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.args).toEqual(['api', `repos/${OWNER}/${REPO}/compare/main...${NAMED_SHA}`]);
+    expect(calls[0]!.ghConfigDir).toBe(MERGE_DIR);
+    expect(calls[1]!.args).toEqual([
       'api', '--method', 'POST', `repos/${OWNER}/${REPO}/merges`,
       '-f', `base=${BRANCH}`, '-f', `head=${NAMED_SHA}`,
     ]);
-    expect(calls[0]!.ghConfigDir).toBe(MERGE_DIR);
-    expect(calls[0]!.timeoutMs).toBeLessThanOrEqual(30_000);
+    expect(calls[1]!.ghConfigDir).toBe(MERGE_DIR);
+    expect(calls[1]!.timeoutMs).toBeLessThanOrEqual(30_000);
   });
 
   it('reports an already up to date branch as already applied', async () => {
     const { adapter, calls } = makeAdapter({ merges: NO_BODY });
     expect(await adapter.performMergeForgeAction(mergeRequest())).toEqual({ outcome: 'already-applied' });
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
   });
 
   it('reports a conflict as a refusal of kind conflict', async () => {
     const { adapter, calls } = makeAdapter({ merges: CONFLICT });
     const result = await adapter.performMergeForgeAction(mergeRequest());
     expect(result).toEqual({ outcome: 'refused', reason: 'merge into the chain branch conflicts with main', refusalKind: 'conflict' });
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
   });
 
   it('reports a missing chain branch as branch-gone and an unreadable branch as unknown', async () => {
     const gone = makeAdapter({ merges: MISSING, refs: MISSING, repoProbe: REPO_OK });
     expect(await gone.adapter.performMergeForgeAction(mergeRequest())).toEqual({ outcome: 'branch-gone' });
-    expect(gone.calls).toHaveLength(3);
+    expect(gone.calls).toHaveLength(4);
 
     const unknown = makeAdapter({ merges: MISSING, refs: MISSING, repoProbe: BAD_GATEWAY });
     expect((await unknown.adapter.performMergeForgeAction(mergeRequest())).outcome).toBe('ambiguous');
   });
 
   it('reports a commit the forge does not know as unclear while the branch exists', async () => {
-    const { adapter, calls } = makeAdapter({ merges: MISSING, refs: REF_OK });
+    const { adapter, calls } = makeAdapter({ compare: MISSING, refs: REF_OK });
     const result = await adapter.performMergeForgeAction(mergeRequest({ expectedHeadSha: NAMED_SHA }));
-    expect(result).toEqual({
+    expect(result).toEqual({ outcome: 'ambiguous', reason: UNVERIFIED });
+    expect(calls.map((call) => call.args.join(' '))).toEqual([`api repos/${OWNER}/${REPO}/compare/main...${NAMED_SHA}`]);
+  });
+
+  it('reports a merge answered with not found as unclear while the branch exists', async () => {
+    const { adapter, calls } = makeAdapter({ merges: MISSING, refs: REF_OK });
+    expect(await adapter.performMergeForgeAction(mergeRequest())).toEqual({
       outcome: 'ambiguous',
       reason: 'merge refused and the branch could not be confirmed absent',
     });
-    expect(calls).toHaveLength(2);
-    expect(calls[0]!.args).toContain(`head=${NAMED_SHA}`);
-    expect(calls[1]!.args.join(' ')).toContain(`/git/ref/heads/${BRANCH}`);
+    expect(calls).toHaveLength(3);
+    expect(calls[2]!.args.join(' ')).toContain(`/git/ref/heads/${BRANCH}`);
+  });
+
+  it('merges a named commit that is the tip of main or behind it', async () => {
+    for (const status of ['identical', 'behind']) {
+      const { adapter, calls } = makeAdapter({ compare: compared(status) });
+      expect((await adapter.performMergeForgeAction(mergeRequest({ expectedHeadSha: NAMED_SHA }))).outcome).toBe('executed');
+      expect(calls[1]!.args).toContain(`head=${NAMED_SHA}`);
+    }
+  });
+
+  it('refuses a commit that is not on main without merging', async () => {
+    for (const status of ['ahead', 'diverged']) {
+      const { adapter, calls } = makeAdapter({ compare: compared(status) });
+      expect(await adapter.performMergeForgeAction(mergeRequest())).toEqual({
+        outcome: 'refused',
+        reason: 'merge-main-into-branch merges only a commit on main',
+        refusalKind: 'other',
+      });
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it('is ambiguous and does not merge when the comparison cannot be read', async () => {
+    const unreadable: [GhAnswer, string][] = [
+      [{ throw: true }, UNVERIFIED],
+      [BAD_GATEWAY, UNVERIFIED],
+      [{ exitCode: 0, stdout: 'not json', stderr: '' }, 'compare response was not parseable JSON'],
+      [{ exitCode: 0, stdout: '[]', stderr: '' }, 'compare response was not a JSON object'],
+      [{ exitCode: 0, stdout: '{}', stderr: '' }, 'compare response carried no usable status'],
+      [{ exitCode: 0, stdout: 'x'.repeat(65_537), stderr: '' }, 'compare response body too large'],
+    ];
+    for (const [compare, reason] of unreadable) {
+      const { adapter, calls } = makeAdapter({ compare });
+      expect(await adapter.performMergeForgeAction(mergeRequest())).toEqual({ outcome: 'ambiguous', reason });
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it('does not merge when the comparison used up the budget', async () => {
+    const { adapter, calls } = makeAdapter({ nowAfterCompare: '2026-11-01T12:00:09.000Z' });
+    expect(await adapter.performMergeForgeAction(mergeRequest())).toEqual({
+      outcome: 'refused',
+      reason: 'budget-exhausted',
+      refusalKind: 'other',
+    });
+    expect(calls).toHaveLength(1);
   });
 
   it('refuses to merge into a branch that is not a chain branch', async () => {

@@ -1573,6 +1573,20 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
       return { outcome: 'ambiguous', reason: 'delete-branch read an unusable branch tip' };
     }
+    return this.confirmCommitOnMain(request, headSha, runGh, configDir, {
+      offMain: 'delete-branch deletes only a branch merged into main',
+      unverified: 'delete-branch could not verify the branch is merged',
+    });
+  }
+
+  /** `null` only when the compare proves `sha` is `main`'s tip or behind it. */
+  private async confirmCommitOnMain(
+    request: MergeForgeDeleteBranchRequest | MergeForgeMergeMainIntoBranchRequest,
+    sha: string,
+    runGh: NonNullable<ForgeActionDelegate['runGh']>,
+    configDir: string,
+    reasons: { readonly offMain: string; readonly unverified: string },
+  ): Promise<MergeForgeActionResult | null> {
     const budget = this.budgetCallTimeoutMs(request.deadlineIso);
     if (!budget.ok) {
       return this.mergeRefusedOther(budget.reason);
@@ -1580,15 +1594,15 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     let gh: GhInvocationResult;
     try {
       gh = await runGh(
-        ['api', `repos/${request.repository.owner}/${request.repository.repo}/compare/main...${headSha}`],
+        ['api', `repos/${request.repository.owner}/${request.repository.repo}/compare/main...${sha}`],
         configDir,
         budget.timeoutMs,
       );
     } catch {
-      return { outcome: 'ambiguous', reason: 'delete-branch could not verify the branch is merged' };
+      return { outcome: 'ambiguous', reason: reasons.unverified };
     }
     if (gh.exitCode !== 0) {
-      return { outcome: 'ambiguous', reason: 'delete-branch could not verify the branch is merged' };
+      return { outcome: 'ambiguous', reason: reasons.unverified };
     }
     if (gh.stdout.length > MAX_REF_BODY_CHARS) {
       return { outcome: 'ambiguous', reason: 'compare response body too large' };
@@ -1603,7 +1617,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
         return null;
       }
       if (status === 'ahead' || status === 'diverged') {
-        return this.mergeRefusedOther('delete-branch deletes only a branch merged into main');
+        return this.mergeRefusedOther(reasons.offMain);
       }
       return { outcome: 'ambiguous', reason: 'compare response carried no usable status' };
     } catch {
@@ -1661,6 +1675,13 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     const runGh = this.delegate?.runGh;
     if (runGh === undefined) {
       return { outcome: 'ambiguous', reason: 'no gh subprocess is configured' };
+    }
+    const notOnMain = await this.confirmCommitOnMain(request, request.expectedHeadSha, runGh, configDir, {
+      offMain: 'merge-main-into-branch merges only a commit on main',
+      unverified: 'could not verify that the named commit is on main',
+    });
+    if (notOnMain !== null) {
+      return notOnMain;
     }
     const budget = this.budgetCallTimeoutMs(request.deadlineIso);
     if (!budget.ok) {
