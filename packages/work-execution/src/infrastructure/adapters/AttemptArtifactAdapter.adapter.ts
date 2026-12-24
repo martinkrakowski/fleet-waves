@@ -128,8 +128,13 @@ const LANE_FOLDER_REFUSAL = 'the lane folder is not a plain folder';
 
 const BRIEF_LINK_REFUSAL = 'the brief path is a link';
 
-/** `$1` is the lane folder: absent, or a real folder and not a link. */
-const CHECK_LANE_FOLDER = `if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then exit ${NOT_PLAIN_EXIT}; fi`;
+/** The shell test that the lane folder, named by `folder`, is absent or a real folder and not a link. */
+function laneFolderCheck(folder: string): string {
+  return `if [ -L ${folder} ] || { [ -e ${folder} ] && [ ! -d ${folder} ]; }; then exit ${NOT_PLAIN_EXIT}; fi`;
+}
+
+/** `$1` is the lane folder. */
+const CHECK_LANE_FOLDER = laneFolderCheck('"$1"');
 
 /**
  * Place stdin at `.lane/$2` of the worktree `$1` by way of the new file `.lane/$3`. The shell stands in the lane folder
@@ -137,7 +142,7 @@ const CHECK_LANE_FOLDER = `if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; 
  */
 const PLACE_BRIEF_FILE = [
   'root=$(cd -- "$1" && pwd -P) || exit 1',
-  CHECK_LANE_FOLDER.replaceAll('"$1"', '"$1/.lane"'),
+  laneFolderCheck('"$1/.lane"'),
   '[ -d "$1/.lane" ] || mkdir "$1/.lane" || exit 1',
   'cd -- "$1/.lane" || exit 1',
   `[ "$(pwd -P)" = "\${root%/}/.lane" ] || exit ${NOT_PLAIN_EXIT}`,
