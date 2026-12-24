@@ -629,7 +629,8 @@ function takeFragmentToken(options: OpenSetupSessionOptions): string | Failure |
     token = FRAGMENT_PATTERN.exec(location.hash)?.[1] ?? null;
     const history = options.history ?? globalThis.history;
     history.replaceState(null, "", location.pathname + location.search);
-    return token;
+    // A browser may also ignore the call without throwing.
+    return location.hash === "" || token === null ? token : fail("fragment-kept");
   } catch {
     return token === null ? null : fail("fragment-kept");
   }

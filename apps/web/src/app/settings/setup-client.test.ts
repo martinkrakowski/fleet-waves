@@ -26,12 +26,9 @@ function memoryStorage(seed: Record<string, string> = {}) {
   return { storage, items };
 }
 
-function signedIn() {
-  return memoryStorage({ [SETUP_SESSION_STORAGE_KEY]: SESSION }).storage;
-}
-
 function signed(fetchImpl: typeof fetch, timeoutMs?: number) {
-  return { storage: signedIn(), fetchImpl, timeoutMs };
+  const { storage } = memoryStorage({ [SETUP_SESSION_STORAGE_KEY]: SESSION });
+  return { storage, fetchImpl, timeoutMs };
 }
 
 function refuseAccess(): never {
@@ -85,7 +82,10 @@ function fragment(hash: string) {
   const events: string[] = [];
   const location = { hash, pathname: "/settings", search: "?step=1" };
   const history = {
-    replaceState: (_data: unknown, _unused: string, url?: string | null) => void events.push(`replace ${url}`),
+    replaceState: (_data: unknown, _unused: string, url?: string | null) => {
+      events.push(`replace ${url}`);
+      location.hash = "";
+    },
   };
   return { location, history, events };
 }
@@ -168,9 +168,9 @@ describe("opening the session", () => {
     },
   );
 
-  it("makes no request when the fragment with the token cannot be removed", async () => {
+  it.each<[string, () => void]>([["throws", refuseAccess], ["is ignored", () => undefined]])("makes no request when removing the fragment %s", async (_how, replaceState) => {
     const { location } = fragment(`#token=${TOKEN}`);
-    const history = { replaceState: refuseAccess };
+    const history = { replaceState };
     const { fetchImpl, calls } = answering({ sessionId: SESSION });
     const { storage, items } = memoryStorage();
     const result = await openSetupSession({ location, history, fetchImpl, storage });
@@ -204,7 +204,7 @@ describe("opening the session", () => {
   it.each([
     "not json", "{}", "null", '{"sessionId":null}',
     '{"sessionId":7}', '{"sessionId":""}', '{"sessionId":"a b"}', `{"sessionId":"${"s".repeat(513)}"}`,
-    `{"sessionId":"${SESSION}","__proto__":{}}`,
+    `{"sessionId":"${SESSION}","__proto__":{}}`, `{"sessionId":"${SESSION}","surplus":1}`,
   ])("stores nothing from the exchange answer %j", async (body) => {
     const { result, items } = await exchange(answering(body).fetchImpl);
     expect(result).toEqual(MALFORMED);
@@ -417,7 +417,6 @@ describe("reading the doctor report", () => {
   ])("%s", async (_name, body, status, reason) => {
     expect(await doctor(body(), status)).toEqual({ ok: false, reason });
   });
-
 });
 
 describe("explaining a refused write", () => {
