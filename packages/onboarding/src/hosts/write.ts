@@ -19,6 +19,7 @@ import {
 } from '@fleet/installation';
 
 import type { HostDraftCandidate } from './draft.js';
+import { MASKED_SALT, maskSaltValues } from './mask.js';
 
 /** What the caller expects the file to hold when it read it. */
 export type ExpectedFileHash = string | 'absent';
@@ -48,6 +49,9 @@ export function readHashOf(read: InstallationFileRead): ExpectedFileHash {
  * trailing newline, so the diff a caller shows is byte-for-byte the write; and
  * when the loader refused the candidate there are no bytes a write would
  * produce, so it is rendered as plain pretty JSON for display only.
+ *
+ * The result is not masked, because it is the bytes of a write: show it
+ * through `diffInstallationText`, which masks the salt.
  */
 export function serialiseInstallationCandidate(
   candidate: HostDraftCandidate,
@@ -71,53 +75,74 @@ export interface InstallationDiff {
   readonly added: readonly string[];
 }
 
-/** Multiset difference of two line lists, each side in its own order. */
-function lineDelta(
-  from: readonly string[],
-  to: readonly string[],
-): {
-  removed: string[];
-  added: string[];
-} {
+/** One side of a diff: the lines compared and, by index, the lines shown. */
+interface DiffSide {
+  readonly raw: readonly string[];
+  readonly shown: readonly string[];
+}
+
+/** The lines of `side` that `other` does not hold, each as it is shown. */
+function linesOnlyIn(side: DiffSide, other: DiffSide): string[] {
   const remaining = new Map<string, number>();
-  for (const text of to) {
+  for (const text of other.raw) {
     remaining.set(text, (remaining.get(text) ?? 0) + 1);
   }
-  const removed: string[] = [];
-  for (const text of from) {
+  const only: string[] = [];
+  side.raw.forEach((text, index) => {
     const count = remaining.get(text) ?? 0;
     if (count > 0) {
       remaining.set(text, count - 1);
     } else {
-      removed.push(text);
+      only.push(side.shown[index]!);
     }
-  }
-  const remainingFrom = new Map<string, number>();
-  for (const text of from) {
-    remainingFrom.set(text, (remainingFrom.get(text) ?? 0) + 1);
-  }
-  const added: string[] = [];
-  for (const text of to) {
-    const count = remainingFrom.get(text) ?? 0;
-    if (count > 0) {
-      remainingFrom.set(text, count - 1);
-    } else {
-      added.push(text);
-    }
-  }
-  return { removed, added };
+  });
+  return only;
+}
+
+/** A text as one side of a diff; text that is not JSON shows no content. */
+function diffSide(text: string, masked: string | undefined): DiffSide {
+  const raw = text.split('\n');
+  return {
+    raw,
+    shown:
+      masked?.split('\n') ??
+      raw.map((line) => (line === '' ? '' : MASKED_SALT)),
+  };
+}
+
+/** The one line shown in place of a current file that is not JSON. */
+function unreadableLine(currentText: string): string {
+  const lines = currentText.split('\n').length;
+  const count = currentText.endsWith('\n') ? lines - 1 : lines;
+  return `(the current file is not readable JSON: ${count} line(s) not shown; a write replaces them)`;
 }
 
 /**
  * Diff the current file text against the candidate's written text. This is
  * the comparison a compare-and-swap write shows: the current text is exactly
  * what a write would replace, so nothing is hidden by re-serialising it.
+ *
+ * Raw lines are compared and masked lines are returned, so a changed salt
+ * shows as one removed and one added line without either value. A current
+ * text that is not JSON cannot be masked: none of its lines is returned.
  */
 export function diffInstallationText(
   currentText: string,
   candidateText: string,
 ): InstallationDiff {
-  return lineDelta(currentText.split('\n'), candidateText.split('\n'));
+  const candidate = diffSide(candidateText, maskSaltValues(candidateText));
+  const masked = maskSaltValues(currentText);
+  if (masked === undefined && currentText !== '') {
+    return {
+      removed: [unreadableLine(currentText)],
+      added: linesOnlyIn(candidate, diffSide('', '')),
+    };
+  }
+  const current = diffSide(currentText, masked ?? '');
+  return {
+    removed: linesOnlyIn(current, candidate),
+    added: linesOnlyIn(candidate, current),
+  };
 }
 
 /**

@@ -1,5 +1,6 @@
 import { mkdtempSync, readFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { once } from "node:events";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +16,19 @@ import recommendHandler from "../server/routes/setup/recommend.post.js";
 import validateHandler from "../server/routes/setup/validate.post.js";
 import writeHandler from "../server/routes/setup/write.post.js";
 import doctorHandler from "../server/routes/setup/doctor.post.js";
+
+// Set by a test to replace the doctor's line source; unset, the real one runs.
+const doctorLines = vi.hoisted(() => ({
+  source: undefined as (() => AsyncGenerator<Record<string, unknown>>) | undefined,
+}));
+vi.mock("@fleet/onboarding", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@fleet/onboarding")>();
+  return {
+    ...actual,
+    runDoctor: (...args: Parameters<typeof actual.runDoctor>) =>
+      doctorLines.source?.() ?? actual.runDoctor(...args),
+  };
+});
 
 // Nitro auto-imports h3 utilities into the global scope at build time;
 // vitest does not, so stub them globally before loading route modules.
@@ -243,6 +257,94 @@ describe("API /setup routes", () => {
     });
   });
 
+  describe("POST /setup/validate answers for a write", () => {
+    const BASE = JSON.parse(VALID_INSTALLATION) as Record<string, unknown>;
+    const SALT = "0123456789abcdef".repeat(4);
+    const NEW_SALT = "fedcba9876543210".repeat(4);
+    const MASKED = '"salt": "[salt not shown]"';
+
+    function withSalt(salt: string | undefined): Record<string, unknown> {
+      if (salt === undefined) return BASE;
+      return { ...BASE, policy: { telemetry: { enabled: true, salt } } };
+    }
+
+    async function validate(candidate: unknown) {
+      const result = (await post("/setup/validate", { candidate })) as {
+        status: number;
+        body: {
+          ok: boolean;
+          errors: string[];
+          currentHash: string;
+          diff: { removed: string[]; added: string[] };
+        };
+      };
+      expect(result.status).toBe(200);
+      return result.body;
+    }
+
+    it.each([
+      ["added", undefined, SALT, 0, 1],
+      ["removed", SALT, undefined, 1, 0],
+      ["changed", SALT, NEW_SALT, 1, 1],
+      ["unchanged", SALT, SALT, 0, 0],
+    ])("shows no salt value when the salt is %s", async (_label, from, to, removed, added) => {
+      writeFileSync(installationFile, `${JSON.stringify(withSalt(from), null, 2)}\n`);
+      const body = await validate(withSalt(to));
+      const masked = (lines: string[]) => lines.filter((line) => line.includes(MASKED)).length;
+      expect(masked(body.diff.removed)).toBe(removed);
+      expect(masked(body.diff.added)).toBe(added);
+      const text = JSON.stringify(body);
+      expect(text).not.toContain(SALT);
+      expect(text).not.toContain(NEW_SALT);
+    });
+
+    it.each([
+      [
+        "a policy violation",
+        {
+          ...BASE,
+          seats: [
+            {
+              id: "free-impl",
+              tool: "opencode",
+              model: "provider-b/free-model",
+              roles: ["implementer"],
+              costClass: "free",
+            },
+          ],
+          chains: { implementer: [{ seatId: "free-impl" }] },
+        },
+      ],
+      ["a schema version 1 candidate", { schemaVersion: 1 }],
+    ])("gives the errors of the write for %s", async (_label, candidate) => {
+      const checked = await validate(candidate);
+      const written = await post("/setup/write", { candidate, expectedHash: "absent" });
+      expect(written.status).toBe(422);
+      expect(checked.ok).toBe(false);
+      expect(checked.errors.length).toBeGreaterThan(0);
+      expect(checked.errors).toEqual((written.body as { errors: string[] }).errors);
+    });
+
+    it("shows no line of a current file that is not JSON, and a write replaces it", async () => {
+      writeFileSync(installationFile, `{\n  "salt": "${SALT}",\n  not-json-here\n`);
+      const body = await validate(BASE);
+      expect(body.ok).toBe(true);
+      expect(body.diff.removed).toEqual([
+        "(the current file is not readable JSON: 3 line(s) not shown; a write replaces them)",
+      ]);
+      expect(body.diff.added.length).toBeGreaterThan(0);
+      const text = JSON.stringify(body);
+      expect(text).not.toContain(SALT);
+      expect(text).not.toContain("not-json-here");
+      const written = await post("/setup/write", {
+        candidate: BASE,
+        expectedHash: body.currentHash,
+      });
+      expect(written.body).toMatchObject({ status: "written" });
+      expect(readFileSync(installationFile, "utf8")).not.toContain("not-json-here");
+    });
+  });
+
   describe("POST /setup/write", () => {
     const CANDIDATE = JSON.parse(VALID_INSTALLATION);
 
@@ -317,6 +419,114 @@ describe("API /setup routes", () => {
         expect(parsed.check).toBeDefined();
         expect(["PASS", "FAIL", "UNKNOWN"]).toContain(parsed.status);
       }
+    });
+
+    const LINE = { check: "one", status: "PASS" };
+    const TWO_LINES = `${JSON.stringify(LINE)}\n${JSON.stringify(LINE)}\n`;
+
+    /** Read the report over a real socket: the text received and whether the response ended whole. */
+    function readReport(): Promise<{ text: string; complete: boolean }> {
+      writeFileSync(installationFile, VALID_INSTALLATION, { mode: 0o600 });
+      return new Promise((resolve, reject) => {
+        const req = httpRequest(
+          `${baseUrl}/setup/doctor`,
+          {
+            method: "POST",
+            agent: false,
+            headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+          },
+          (res) => {
+            let text = "";
+            res.on("data", (chunk: Buffer) => (text += chunk.toString("utf8")));
+            res.on("error", () => undefined);
+            res.on("close", () => resolve({ text, complete: res.complete }));
+          },
+        );
+        req.on("error", reject);
+        req.end("{}");
+      });
+    }
+
+    afterEach(() => {
+      doctorLines.source = undefined;
+    });
+
+    it("ends a finished report whole", async () => {
+      doctorLines.source = async function* () {
+        yield LINE;
+        yield LINE;
+      };
+      expect(await readReport()).toEqual({ text: TWO_LINES, complete: true });
+    });
+
+    it("cuts the response when the report throws before the first line", async () => {
+      doctorLines.source = async function* () {
+        throw new Error("interrupted");
+      };
+      expect(await readReport()).toEqual({ text: "", complete: false });
+    });
+
+    it("delivers the written lines and then cuts the response when the report throws", async () => {
+      doctorLines.source = async function* () {
+        yield LINE;
+        yield LINE;
+        throw new Error("interrupted");
+      };
+      expect(await readReport()).toEqual({ text: TWO_LINES, complete: false });
+    });
+
+    it("stops the report when the reader goes away", async () => {
+      writeFileSync(installationFile, VALID_INSTALLATION, { mode: 0o600 });
+      let release = (): void => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let pulledPastTheReader = false;
+      let closed = (): void => undefined;
+      const sourceClosed = new Promise<void>((resolve) => (closed = resolve));
+      doctorLines.source = async function* () {
+        try {
+          yield LINE;
+          await gate;
+          yield LINE;
+          pulledPastTheReader = true;
+        } finally {
+          closed();
+        }
+      };
+      let connectionGone: Promise<unknown> = Promise.resolve();
+      server.once("connection", (socket) => (connectionGone = once(socket, "close")));
+      const req = httpRequest(`${baseUrl}/setup/doctor`, {
+        method: "POST",
+        agent: false,
+        headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      });
+      req.on("error", () => undefined);
+      req.on("response", (res) => res.once("data", () => req.destroy()));
+      req.end("{}");
+      await once(req, "close");
+      await connectionGone;
+      release();
+      await sourceClosed;
+      expect(pulledPastTheReader).toBe(false);
+    });
+  });
+
+  describe("setup request body limit", () => {
+    const pad = (bytes: number): string => "x".repeat(bytes);
+    const routes = ["detect", "recommend", "validate", "write", "doctor"];
+
+    it.each(routes)("reads a %s body between 64 and 256 KiB", async (route) => {
+      // Each body is refused on its fields, which only a route that has read it can do.
+      const result = await post(`/setup/${route}`, {
+        enabledTools: 1,
+        probeSeats: 1,
+        pad: pad(200 * 1024),
+      });
+      expect(result.status).toBe(400);
+    });
+
+    it("refuses a body one byte over 256 KiB with 413", async () => {
+      const body = { pad: pad(256 * 1024 + 1 - JSON.stringify({ pad: "" }).length) };
+      expect((await post("/setup/validate", body)).status).toBe(413);
     });
   });
 });
