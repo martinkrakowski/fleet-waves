@@ -258,12 +258,17 @@ describe('onTelemetry hook is fire-and-forget and bounded', () => {
       const result = await generate(CALL);
       await new Promise((resolve) => setTimeout(resolve, 0));
 
-      expect(result).toEqual({ object: undefined, noObject: true, noObjectChars: 14 });
+      expect(result).toEqual({
+        object: undefined,
+        noObject: true,
+        noObjectChars: 14,
+        finishReason: 'stop',
+        usage: { inputTokens: 3, outputTokens: 2 },
+      });
       expect(events).toHaveLength(1);
       expect(events[0]).toMatchObject({ model: 'fake-model', outcome: 'no-object' });
       expect(typeof events[0]!.wallSeconds).toBe('number');
-      expect(events[0]).not.toHaveProperty('inputTokens');
-      expect(events[0]).not.toHaveProperty('outputTokens');
+      expect(events[0]).toMatchObject({ inputTokens: 3, outputTokens: 2 });
       const allowed = ['model', 'outcome', 'wallSeconds', 'inputTokens', 'outputTokens'];
       expect(Object.keys(events[0]!).every((key) => allowed.includes(key))).toBe(true);
     } finally {
@@ -335,5 +340,66 @@ describe('onTelemetry hook is fire-and-forget and bounded', () => {
     expect(zeroMsUnrefCalls).toBe(1);
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ model: 'fake-model', outcome: 'ok' });
+  });
+});
+
+function completion(content: string, finishReason: string, usage?: Record<string, number>): string {
+  return JSON.stringify({
+    id: 'chatcmpl-fake',
+    object: 'chat.completion',
+    created: 0,
+    model: 'fake-model',
+    choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: finishReason }],
+    ...(usage === undefined ? {} : { usage }),
+  });
+}
+
+describe('the finish reason and token counts of an answer', () => {
+  it('hands over the finish reason of a readable answer', async () => {
+    const result = await createSdkApiReviewGenerate(reviewOptions(model.baseURL))(CALL);
+
+    expect(result.object).toEqual(VERDICT);
+    expect(result.finishReason).toBe('stop');
+    expect(result.usage).toEqual({ inputTokens: 3, outputTokens: 2 });
+  });
+
+  it('hands over the finish reason and the usage of an answer without an object', async () => {
+    const cut = await startFakeModelWithResponse(
+      200,
+      completion('{"result":', 'length', { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 }),
+    );
+    try {
+      const events: SdkApiReviewTelemetryEvent[] = [];
+      const result = await createSdkApiReviewGenerate(
+        reviewOptions(cut.baseURL, { onTelemetry: (event) => void events.push(event) }),
+      )(CALL);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(result.noObject).toBe(true);
+      expect(result.finishReason).toBe('length');
+      expect(result.usage).toEqual({ inputTokens: 11, outputTokens: 7 });
+      expect(events[0]).toMatchObject({ outcome: 'no-object', inputTokens: 11, outputTokens: 7 });
+    } finally {
+      await cut.close();
+    }
+  });
+
+  it('leaves out token counts that the provider did not report', async () => {
+    const bare = await startFakeModelWithResponse(200, completion('not valid json', 'stop'));
+    try {
+      const events: SdkApiReviewTelemetryEvent[] = [];
+      const result = await createSdkApiReviewGenerate(
+        reviewOptions(bare.baseURL, { onTelemetry: (event) => void events.push(event) }),
+      )(CALL);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(result.noObject).toBe(true);
+      expect(result).not.toHaveProperty('usage');
+      expect(events).toHaveLength(1);
+      expect(events[0]).not.toHaveProperty('inputTokens');
+      expect(events[0]).not.toHaveProperty('outputTokens');
+    } finally {
+      await bare.close();
+    }
   });
 });

@@ -10,6 +10,7 @@ export * from "./AgyBranchHandoffAdapter.adapter.js";
 export * from "./AgyGuardAdapter.adapter.js";
 export * from "./AgyOrchestratorModelAdapter.adapter.js";
 export * from "./AgyRunEventMapper.helper.js";
+export * from "./AgyRunFiles.helper.js";
 export * from "./AgyRunnerAdapter.adapter.js";
 export * from "./AgySessionEventAdapter.adapter.js";
 export * from "./AllowedSeatAdapter.adapter.js";

@@ -13,6 +13,7 @@ import { promisify } from 'node:util';
 import {
   BudgetedRankingAdviceAdapter,
 } from '../BudgetedRankingAdviceAdapter.adapter.js';
+import { JevRankingAdviceAdapter } from '../JevRankingAdviceAdapter.adapter.js';
 import {
   createRankingAdvice,
   type RankingAdviceDecisions,
@@ -95,8 +96,12 @@ class FakeInner implements KnowledgeRankingAdvicePort {
   readonly calls: AdviseRankingQuery[] = [];
   constructor(
     private readonly answer: RankingAdvice,
-    public readonly lastReceipt: BudgetedInnerReceipt | null = null,
+    private readonly receipt: BudgetedInnerReceipt | null = null,
   ) {}
+
+  async adviseRankingWithReceipt(req: AdviseRankingQuery) {
+    return { advice: await this.adviseRanking(req), receipt: this.receipt };
+  }
 
   async adviseRanking(req: AdviseRankingQuery): Promise<RankingAdvice> {
     this.calls.push(req);
@@ -107,8 +112,6 @@ class FakeInner implements KnowledgeRankingAdvicePort {
 /** Fake inner port whose adviseRanking always throws. */
 class ThrowingInner implements KnowledgeRankingAdvicePort {
   readonly calls: AdviseRankingQuery[] = [];
-  readonly lastReceipt: BudgetedInnerReceipt | null = null;
-
   async adviseRanking(req: AdviseRankingQuery): Promise<RankingAdvice> {
     this.calls.push(req);
     throw new Error('inner transport failure');
@@ -390,6 +393,84 @@ describe('BudgetedRankingAdviceAdapter', () => {
       expect(settled.contextRef).toBe(QUERY_CONTEXT_REF);
       expect(settled.lexicalOrder).toEqual(['entry-a', 'entry-b']);
       expect(settled.decidedOrder).toEqual(['entry-a', 'entry-b']);
+    } finally {
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('receipts of overlapping and refused calls', () => {
+  function budgetedOverJev(stateDir: string, fetchFn: typeof fetch) {
+    return new BudgetedRankingAdviceAdapter({
+      inner: new JevRankingAdviceAdapter({
+        model: 'typesafe/jev-1.14',
+        keyFile: '/keys/jev.key',
+        minConfidence: 0.5,
+        fetch: fetchFn,
+        readKey: async () => 'sk-test-key-value-not-real',
+      }),
+      journal: new FileDecisionReceiptJournalAdapter(stateDir, () => new Date()),
+      provider: 'jev',
+      assumedCostUsd: 0.00002,
+      monthlyBudgetUsd: 0.01,
+    });
+  }
+
+  function answerWith(id: string, cost: number): Response {
+    return new Response(
+      JSON.stringify({ ...(FIXTURE_RESPONSE as object), id, usage: { cost } }),
+      { status: 200 },
+    );
+  }
+
+  it('settles two overlapping ranking calls each with its own receipt', async () => {
+    const stateDir = await newTempStateDir();
+    try {
+      // Both answers are held until both requests are out, then released
+      // together, so the two calls finish interleaved.
+      let release: () => void = () => undefined;
+      const bothSent = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let calls = 0;
+      const fetchFn = (async (_url: unknown, init?: RequestInit) => {
+        const sent = String(init?.body);
+        calls += 1;
+        if (calls === 2) release();
+        await bothSent;
+        return sent.includes('first task')
+          ? answerWith('gen-first', 0.00003)
+          : answerWith('gen-second', 0.00005);
+      }) as typeof fetch;
+      const adapter = budgetedOverJev(stateDir, fetchFn);
+      const firstQuery = { ...QUERY, taskSummary: 'first task' };
+      const secondQuery = { ...QUERY, taskSummary: 'second task' };
+      await Promise.all([adapter.adviseRanking(firstQuery), adapter.adviseRanking(secondQuery)]);
+
+      const settled = (await readJournal(stateDir)).filter((line) => line.kind === 'settled');
+      const byRef = new Map(
+        settled.map((line) => [line.contextRef, [line.requestId, line.costUsd]]),
+      );
+      const refOf = (taskSummary: string) =>
+        rankingContextRef({ taskSummary, candidates: QUERY.candidates });
+      expect(settled).toHaveLength(2);
+      expect(byRef.get(refOf('first task'))).toEqual(['gen-first', 0.00003]);
+      expect(byRef.get(refOf('second task'))).toEqual(['gen-second', 0.00005]);
+    } finally {
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads a negative reported cost as absent', async () => {
+    const stateDir = await newTempStateDir();
+    try {
+      const fetchFn = (async () => answerWith('gen-negative', -0.5)) as typeof fetch;
+      const result = await budgetedOverJev(stateDir, fetchFn).adviseRanking(QUERY);
+      expect(result.status).toBe('advised');
+      const settled = (await readJournal(stateDir))[1];
+      expect(settled.requestId).toBe('gen-negative');
+      expect(settled.costUsd).toBe(0.00002);
+      expect(settled.estimated).toBe(true);
     } finally {
       await rm(stateDir, { recursive: true, force: true });
     }

@@ -450,7 +450,8 @@ describe('draftHost', () => {
   });
 
   it('checks no more role aliases than a host may hold, and refuses the draft', () => {
-    const roleAliases = Object.fromEntries(Array.from({ length: 200_000 }, (_, at) => [`k${at}`, 'lanehost']));
+    // Far past the limit is enough: each checked alias would add an error, and a larger map only costs time.
+    const roleAliases = Object.fromEntries(Array.from({ length: 1_000 }, (_, at) => [`k${at}`, 'lanehost']));
     const result = draftHost(sshInput({ roleAliases }));
     expect(result.ok).toBe(false);
     if (!result.ok) {

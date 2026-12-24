@@ -49,7 +49,7 @@ import { buildRankingAdviceState, rankingContextRef } from './jev-advice-state.j
 /** Every ranking call asks one `score` question per candidate. */
 const RANKING_QUESTION_KINDS: readonly QuestionKind[] = ['score'];
 
-/** Receipt the inner port may expose for the journal (Jev adapter contract). */
+/** Receipt the inner port may return for the journal (Jev adapter contract). */
 export interface BudgetedInnerReceipt {
   readonly requestId?: string;
   readonly costUsd?: number;
@@ -59,7 +59,10 @@ export interface BudgetedInnerReceipt {
 export interface BudgetedRankingAdviceAdapterDependencies {
   /** Wrapped advice port; optional per-call receipt used for the settlement. */
   readonly inner: KnowledgeRankingAdvicePort & {
-    readonly lastReceipt?: BudgetedInnerReceipt | null;
+    adviseRankingWithReceipt?(req: AdviseRankingQuery): Promise<{
+      readonly advice: RankingAdvice;
+      readonly receipt: BudgetedInnerReceipt | null;
+    }>;
   };
   /** Durable receipt journal; reserve/settle run against it. */
   readonly journal: DecisionReceiptJournalPort;
@@ -176,8 +179,14 @@ export class BudgetedRankingAdviceAdapter implements KnowledgeRankingAdvicePort 
 
     const startedAt = Date.now();
     let answer: RankingAdvice;
+    // The receipt comes back with its own call; a port without it has none.
+    let receipt: BudgetedInnerReceipt | null = null;
     try {
-      answer = await this.inner.adviseRanking(req);
+      if (this.inner.adviseRankingWithReceipt === undefined) {
+        answer = await this.inner.adviseRanking(req);
+      } else {
+        ({ advice: answer, receipt } = await this.inner.adviseRankingWithReceipt(req));
+      }
     } catch {
       answer = { status: 'unknown', reason: 'transport' };
     }
@@ -200,7 +209,6 @@ export class BudgetedRankingAdviceAdapter implements KnowledgeRankingAdvicePort 
 
     // Absent receipt cost stays undefined — never 0 — so the journal keeps
     // the reservation's assumed cost and marks the settled line `estimated`.
-    const receipt = this.inner.lastReceipt ?? null;
     const costUsd = receipt?.costUsd;
     const model = receipt?.servedModel || advisedModel || this.provider;
     const requestId = receipt?.requestId;

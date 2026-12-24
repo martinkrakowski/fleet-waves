@@ -8,7 +8,11 @@ import type {
   CommandRunOptions,
   CommandRunResult,
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { StartRunnerSessionRequest, RunnerSessionRef } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
+import type {
+  AbortWorktreeRunRequest,
+  RunnerSessionRef,
+  StartRunnerSessionRequest,
+} from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import {
   AGY_MODEL_PATTERN,
@@ -1102,6 +1106,101 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
       exitStatus: null,
       stoppedByRequest: true,
     },
+  });
+
+  const hostError = 'synthetic-host-error-text';
+
+  /** Executors whose command fails: one rejects, one throws before it returns a promise. */
+  function failingExecutors(): { port: CommandExecutorPort; commands: string[] }[] {
+    const make = (fail: () => Promise<CommandRunResult>) => {
+      const commands: string[] = [];
+      const port: CommandExecutorPort = {
+        run(argv: readonly string[]) {
+          commands.push(argv.join(' '));
+          return fail();
+        },
+      };
+      return { port, commands };
+    };
+    return [
+      make(() => Promise.reject(new Error(hostError))),
+      make(() => {
+        throw new Error(hostError);
+      }),
+    ];
+  }
+
+  const nothingObserved = {
+    runnerReachable: 'unknown',
+    workspacePreparation: 'unprepared',
+    workerCommand: 'not-started',
+    completionReceipt: null,
+    artifactsCollected: false,
+  };
+
+  it('reports nothing observed when the status command throws', async () => {
+    for (const { port, commands } of failingExecutors()) {
+      const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: '/opt/agy-run' });
+
+      const status = await adapter.inspectSession({
+        attemptId: 'att-1',
+        sessionId: 'agy-att-1',
+        worktreePath: '/lanes/att-1',
+        runner: agyRecord(),
+      });
+
+      expect(commands).toEqual(['/opt/agy-run --status --dir /lanes/att-1']);
+      expect(status).toEqual(nothingObserved);
+    }
+  });
+
+  it('answers unknown when the abort command throws', async () => {
+    for (const { port, commands } of failingExecutors()) {
+      const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: '/opt/agy-run' });
+
+      const result = await adapter.stopSession(stopRequest('agy-att-1'));
+
+      expect(commands).toEqual([abortCommand]);
+      expect(result).toEqual({
+        outcome: 'unknown',
+        reason: 'agy-run --abort could not be run',
+      });
+      expect(JSON.stringify(result)).not.toContain(hostError);
+    }
+  });
+
+  it('answers unknown when the recorded attempt cannot be read', async () => {
+    const rejects = () => Promise.reject(new Error(hostError));
+    const throwsAtOnce = (): never => {
+      throw new Error(hostError);
+    };
+    const lookups: Partial<AgyRunnerAdapterOptions>[] = [
+      { resolveAttempt: rejects },
+      { resolveAttempt: throwsAtOnce },
+      // The runner record is on the request here, so only the worktree lookup fails.
+      { resolveWorktreePath: rejects },
+    ];
+    const reason = 'The recorded attempt could not be read';
+    for (const lookup of lookups) {
+      const { port, spawns } = zeroSpawnExecutor();
+      const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: '/opt/agy-run', ...lookup });
+      const ref = {
+        attemptId: 'att-1',
+        ...(lookup.resolveWorktreePath === undefined ? {} : { runner: agyRecord() }),
+      };
+
+      expect(await adapter.inspectSession({ ...ref, sessionId: 'agy-att-1' })).toEqual(
+        nothingObserved,
+      );
+      expect(
+        await adapter.stopSession({ ...ref, sessionId: 'agy-att-1', gracePeriodSeconds: 10 }),
+      ).toEqual({ outcome: 'unknown', reason });
+      // A recorded lane can omit the worktree path, which the port's type does not allow for.
+      const worktreeRef = { ...ref, gracePeriodSeconds: 10 } as unknown as AbortWorktreeRunRequest;
+      expect(await adapter.inspectWorktreeRun(worktreeRef)).toEqual({ state: 'unknown', reason });
+      expect(await adapter.abortWorktreeRun(worktreeRef)).toEqual({ outcome: 'unknown', reason });
+      expect(spawns).toEqual([]);
+    }
   });
 
   it('stopping a session with a conversation id runs no abort and reports it terminated', async () => {

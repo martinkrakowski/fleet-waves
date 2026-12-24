@@ -2211,13 +2211,19 @@ describe('runDoctor login-shell canary (SHP1)', () => {
         'PASS',
         'PASS',
       ]);
-      expect(toolAndServerCalls(calls)).toEqual([
+      // Hosts are probed side by side, so the order is fixed per host only.
+      const callsTo = (host: string) =>
+        toolAndServerCalls(calls).filter((call) => call.split(':')[1] === host);
+      expect(callsTo('ci-alias')).toEqual([
         'serverProbe:ci-alias:4096',
         'toolVersion:ci-alias:opencode',
         'toolVersion:ci-alias:claude-code',
+      ]);
+      expect(callsTo('verifier-host')).toEqual([
         'toolVersion:verifier-host:opencode',
         'toolVersion:verifier-host:claude-code',
       ]);
+      expect(toolAndServerCalls(calls)).toHaveLength(5);
     }
   });
 
@@ -2930,5 +2936,201 @@ describe('runDoctor gh pr checks --json check', () => {
       ghBinary: async () => ({ resolved: '/usr/bin/gh', candidates: GH_CANDIDATES }),
     });
     expect(jsonLines(await collect(loadedResult(sampleModel()), probes))).toEqual([]);
+  });
+});
+
+describe('runDoctor hosts side by side', () => {
+  /** An ssh host that is asked by every host stage, the servers and the tools. */
+  const remote = (alias: string): HostModel => ({
+    transport: 'ssh',
+    sshAlias: alias,
+    worktreeRoot: '/work',
+    roles: ['lane-runner'],
+    runner: {
+      kind: 'opencode',
+      port: 4096,
+      capabilities: {
+        source: 'declared',
+        filesystemScope: 'scoped-worktree',
+        networkEgressRestricted: true,
+        cpuAndMemoryLimited: true,
+        processTreeTermination: true,
+      },
+    },
+  });
+
+  /** A model of one ssh host per entry, `[host name, ssh alias]`. */
+  const fleet = (...hosts: Array<readonly [string, string]>): DoctorableInstallation =>
+    loadedResult({
+      schemaVersion: 2,
+      hosts: Object.fromEntries(hosts.map(([name, alias]) => [name, remote(alias)])),
+      tools: ['opencode', 'gh'],
+      forge: { mode: 'none' },
+    });
+
+  interface Held {
+    readonly kind: string;
+    readonly host: string;
+    readonly release: () => void;
+  }
+
+  /** Probes that answer only when the test releases them. */
+  function heldProbes(): { probes: DoctorProbes; held: Held[] } {
+    const held: Held[] = [];
+    const hold = <T>(kind: string, host: string, answer: T): Promise<T> =>
+      new Promise((resolve) => {
+        held.push({ kind, host, release: () => resolve(answer) });
+      });
+    const { probes } = fakeProbes({
+      loginShell: (host) => hold('loginShell', host, 'intact' as const),
+      hostReachable: (host) => hold('hostReachable', host, true),
+      commandAvailable: (host) => hold('commandAvailable', host, true),
+      worktreeRootWritable: (host) => hold('worktreeRootWritable', host, true),
+      diskQuotaUsage: (host) => hold('diskQuotaUsage', host, { usedBytes: 1, totalBytes: 10 }),
+      serverProbe: (host) =>
+        hold('serverProbe', host, { outcome: 'pass' as const, reason: `answered on ${host}`, models: [] }),
+      toolVersion: (host) => hold('toolVersion', host, '1.2.3'),
+    });
+    return { probes, held };
+  }
+
+  /** Let every pending promise step run; no clock is involved. */
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  /**
+   * Run the doctor to its end. Each round records what is held, then releases
+   * what `choose` picks.
+   */
+  async function drive(
+    result: DoctorableInstallation,
+    { probes, held }: ReturnType<typeof heldProbes>,
+    choose: (waiting: Held[]) => Held[],
+  ): Promise<{ lines: DoctorLine[]; rounds: Held[][] }> {
+    const rounds: Held[][] = [];
+    let done = false;
+    const run = collect(result, probes).finally(() => {
+      done = true;
+    });
+    await settle();
+    while (!done) {
+      expect(held.length).toBeGreaterThan(0);
+      rounds.push([...held]);
+      for (const probe of choose([...held])) {
+        held.splice(held.indexOf(probe), 1);
+        probe.release();
+      }
+      await settle();
+    }
+    return { lines: await run, rounds };
+  }
+
+  const releaseAll = (waiting: Held[]) => waiting;
+  const releaseLast = (waiting: Held[]) => waiting.slice(-1);
+  const hostsOf = (round: Held[]) => round.map((probe) => probe.host);
+  const kindsOf = (rounds: Held[][]) => new Set(rounds.flat().map((probe) => probe.kind));
+  const EVERY_KIND = new Set([
+    'loginShell',
+    'serverProbe',
+    'hostReachable',
+    'commandAvailable',
+    'worktreeRootWritable',
+    'diskQuotaUsage',
+    'toolVersion',
+  ]);
+
+  it('probes the second host while the first one is still waiting', async () => {
+    const gate = heldProbes();
+    const { rounds } = await drive(fleet(['a', 'a'], ['b', 'b']), gate, releaseAll);
+
+    expect(kindsOf(rounds)).toEqual(EVERY_KIND);
+    for (const round of rounds) {
+      expect(hostsOf(round)).toEqual(['a', 'b']);
+      expect(new Set(round.map((probe) => probe.kind)).size).toBe(1);
+    }
+  });
+
+  it('gives the lines in the order of the installation whatever host answers first', async () => {
+    const result = fleet(['a', 'a'], ['b', 'b'], ['c', 'c']);
+    const inOrder = await drive(result, heldProbes(), (waiting) => waiting.slice(0, 1));
+    const reversed = await drive(result, heldProbes(), releaseLast);
+
+    expect(reversed.lines).toEqual(inOrder.lines);
+    const subjects = (scope: DoctorLine['scope']) => [
+      ...new Set(
+        reversed.lines.filter((line) => line.scope === scope).map((line) => line.subject),
+      ),
+    ];
+    expect(subjects('host')).toEqual(['a', 'b', 'c']);
+    expect(subjects('tool')).toEqual([
+      'a/opencode',
+      'a/gh',
+      'b/opencode',
+      'b/gh',
+      'c/opencode',
+      'c/gh',
+    ]);
+    expect(
+      reversed.lines.filter((line) => line.check === 'server-answers').map((line) => line.subject),
+    ).toEqual(['a', 'b', 'c']);
+  });
+
+  it('probes at most four hosts at once', async () => {
+    const names = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const result = fleet(...names.map((name) => [name, name] as const));
+    const { rounds } = await drive(result, heldProbes(), releaseLast);
+
+    expect(kindsOf(rounds)).toEqual(EVERY_KIND);
+    expect(Math.max(...rounds.map((round) => round.length))).toBe(4);
+    expect(hostsOf(rounds[0] ?? [])).toEqual(['a', 'b', 'c', 'd']);
+    expect(new Set(rounds.flatMap(hostsOf))).toEqual(new Set(names));
+  });
+
+  it('never runs two probes at once on one ssh alias', async () => {
+    const result = fleet(['first', 'shared'], ['other', 'other'], ['second', 'shared']);
+    const { rounds, lines } = await drive(result, heldProbes(), releaseAll);
+
+    expect(kindsOf(rounds)).toEqual(EVERY_KIND);
+    for (const round of rounds) {
+      expect(new Set(hostsOf(round)).size).toBe(round.length);
+    }
+    const asked = rounds.flat().filter((probe) => probe.kind === 'hostReachable');
+    expect(asked.filter((probe) => probe.host === 'shared')).toHaveLength(2);
+    expect(
+      lines.filter((line) => line.check === 'reachable').map((line) => line.subject),
+    ).toEqual(['first', 'other', 'second']);
+  });
+
+  it('keeps the lines of every other host when the probes of one host throw', async () => {
+    const result = fleet(['a', 'a'], ['b', 'b']);
+    const healthy = await collect(result, fakeProbes().probes);
+    const failing = <T>(host: string, answer: T): Promise<T> => {
+      if (host === 'a') {
+        throw new Error('boom');
+      }
+      return Promise.resolve(answer);
+    };
+    const { probes } = fakeProbes({
+      loginShell: (host) => failing(host, 'intact' as const),
+      hostReachable: (host) => failing(host, true),
+      commandAvailable: (host) => failing(host, true),
+      worktreeRootWritable: (host) => failing(host, true),
+      diskQuotaUsage: async (host) => failing(host, { usedBytes: 100, totalBytes: 1000 }),
+      serverProbe: async (host, port) =>
+        failing(host, {
+          outcome: 'pass' as const,
+          reason: `the opencode server on 127.0.0.1:${port} answered`,
+          models: [],
+        }),
+      toolVersion: (host) => failing(host, '1.2.3'),
+    });
+    const lines = await collect(result, probes);
+
+    const of = (all: DoctorLine[], name: string) =>
+      all.filter((line) => line.subject === name || line.subject.startsWith(`${name}/`));
+    expect(of(lines, 'b')).toEqual(of(healthy, 'b'));
+    expect(lines).toHaveLength(healthy.length);
+    const probed = of(lines, 'a').filter((line) => !line.check.startsWith('runner-') && line.check !== 'gate-slot');
+    expect(probed.length).toBeGreaterThan(0);
+    expect(new Set(probed.map((line) => line.status))).toEqual(new Set(['UNKNOWN']));
   });
 });
