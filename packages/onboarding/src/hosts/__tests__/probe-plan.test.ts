@@ -183,8 +183,23 @@ describe('planHostProbes', () => {
       ],
       [
         ...sshHead('lanehost'),
-        "''\\''curl'\\'' '\\''-fsS'\\'' '\\''--max-time'\\'' '\\''5'\\'' '\\''http://127.0.0.1:4166/'\\'''",
+        "''\\''curl'\\'' '\\''-fsS'\\'' '\\''--max-time'\\'' '\\''5'\\'' '\\''--noproxy'\\'' '\\''127.0.0.1,localhost'\\'' '\\''http://127.0.0.1:4166/'\\'''",
       ],
+    ]);
+  });
+
+  it('asks the loopback server without a proxy', () => {
+    const step = planHostProbes({ ...localSpec, runner: sshSpec.runner }).find(
+      (candidate) => candidate.check === 'server-loopback',
+    );
+    expect(step?.kind === 'run' ? step.argv : undefined).toEqual([
+      'curl',
+      '-fsS',
+      '--max-time',
+      '5',
+      '--noproxy',
+      '127.0.0.1,localhost',
+      'http://127.0.0.1:4166/',
     ]);
   });
 

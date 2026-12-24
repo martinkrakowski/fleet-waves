@@ -1,5 +1,15 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { once } from "node:events";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -7,7 +17,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as h3 from "h3";
 import { createApp, createRouter, toNodeListener } from "h3";
-import { draftFromCurrent, readInstallationFile } from "@fleet/onboarding";
+import { draftFromCurrent, readInstallationFile, writeInstallation as engineWrite } from "@fleet/onboarding";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { bootstrapSetupModeFromEnv } from "../server/wiring/setup-mode.js";
@@ -30,6 +40,7 @@ vi.mock("@fleet/onboarding", async (importOriginal) => {
     ...actual,
     // The real read, wrapped so one test can change the file right after it.
     readInstallationFile: vi.fn(actual.readInstallationFile),
+    writeInstallation: vi.fn(actual.writeInstallation),
     runDoctor: (...args: Parameters<typeof actual.runDoctor>) =>
       doctorLines.source?.() ?? actual.runDoctor(...args),
   };
@@ -204,7 +215,7 @@ describe("API /setup routes", () => {
       return {
         hash: sha256(text),
         kind: "refused",
-        errors: ["the installation file is not valid; no draft can be made from it"],
+        errors: expect.arrayContaining([expect.any(String)]),
       };
     }
 
@@ -361,7 +372,7 @@ describe("API /setup routes", () => {
         // The parser itself withholds a long unbroken run in a host name.
         ...(place === "a host" ? [] : [[place, "the salt", SALT] as [string, string, string]]),
       ]),
-    )("answers the fixed text when %s is named by %s", async (place, _what, name) => {
+    )("keeps the name out of the errors when %s is named by %s", async (place, _what, name) => {
       const parts = JSON.parse(VALID_INSTALLATION) as FileParts;
       const text = JSON.stringify(namedEntry[place]!(parts, name));
       const loaded = draftFromCurrent(JSON.parse(text));
@@ -370,6 +381,7 @@ describe("API /setup routes", () => {
       const result = await get("/setup/draft");
       expect(result.status).toBe(422);
       expect(result.body).toEqual(refusal(text));
+      expect(JSON.stringify(result.body)).not.toContain(name);
     });
 
     it("answers the same hash as the state route", async () => {
@@ -726,6 +738,135 @@ describe("API /setup routes", () => {
       release();
       await sourceClosed;
       expect(pulledPastTheReader).toBe(false);
+    });
+  });
+
+  describe("errors name places by position", () => {
+    const MARK = "Qz9xKv7wJq";
+    const base = JSON.parse(VALID_INSTALLATION) as { hosts: Record<string, object> };
+    const CANDIDATE = { ...base, hosts: { ...base.hosts, [MARK]: { transport: MARK } } };
+    const EXPECTED = [
+      'hosts[1].transport: must be "local" or "ssh"',
+      "hosts[1].worktreeRoot: required",
+      "hosts[1].roles: required",
+    ];
+    const probes = { probeSeats: false, probeServers: false };
+
+    it.each([
+      ["state", 200, () => get("/setup/state")],
+      ["draft", 422, () => get("/setup/draft")],
+      ["doctor", 422, () => post("/setup/doctor", probes)],
+      ["validate", 200, () => post("/setup/validate", { candidate: CANDIDATE })],
+      ["write", 422, async () => {
+        const current = (await get("/setup/state")).body.hash;
+        return post("/setup/write", { candidate: CANDIDATE, expectedHash: current });
+      }],
+    ])("answers %s with neither the name nor the value", async (route, status, call) => {
+      writeFileSync(installationFile, JSON.stringify(CANDIDATE), { mode: 0o600 });
+      const result = await call();
+      expect(result.status).toBe(status);
+      const body = result.body as { errors: string[]; diff?: unknown };
+      expect(body.errors).toEqual(EXPECTED);
+      // The diff of validate shows lines of the candidate on purpose.
+      const answered = route === "validate" ? { ...body, diff: undefined } : body;
+      expect(JSON.stringify(answered)).not.toContain(MARK);
+    });
+
+    it.each([
+      ["invalid JSON", `{ "${MARK}": `, "installation: invalid JSON"],
+      ["a directory", undefined, "installation: not valid"],
+    ])("answers doctor without the file path for %s", async (_label, text, line) => {
+      if (text === undefined) mkdirSync(installationFile);
+      else writeFileSync(installationFile, text, { mode: 0o600 });
+      const result = await post("/setup/doctor", probes);
+      expect(result.status).toBe(422);
+      expect(result.body).toEqual({ ok: false, errors: [line] });
+    });
+
+    it("answers doctor at once when the path is a pipe", async () => {
+      execFileSync("mkfifo", [installationFile]);
+      try {
+        const result = await post("/setup/doctor", probes);
+        expect(result.status).toBe(422);
+        expect(result.body).toEqual({ ok: false, errors: ["installation: not valid"] });
+      } finally {
+        // A read left waiting on the pipe ends once a writer has come and gone.
+        try {
+          closeSync(openSync(installationFile, constants.O_WRONLY | constants.O_NONBLOCK));
+        } catch {
+          // Nothing is waiting.
+        }
+      }
+    }, 5000);
+
+    it("gives no position when the file changes while doctor loads it", async () => {
+      writeFileSync(installationFile, JSON.stringify(CANDIDATE), { mode: 0o600 });
+      const actual = await vi.importActual<typeof import("@fleet/onboarding")>("@fleet/onboarding");
+      vi.mocked(readInstallationFile).mockImplementationOnce(async (file) => {
+        const read = await actual.readInstallationFile(file);
+        writeFileSync(installationFile, JSON.stringify({ ...CANDIDATE, tools: 5 }));
+        return read;
+      });
+      const result = await post("/setup/doctor", probes);
+      expect(result.status).toBe(422);
+      const errors = (result.body as { errors: string[] }).errors;
+      expect(errors).toEqual(Array.from({ length: 4 }, () => "installation: not valid"));
+    });
+
+    function writeWith(expectedHash: string) {
+      return post("/setup/write", { candidate: base, expectedHash });
+    }
+
+    const RUNNING =
+      "installation: another write holds the lock; retry when it has finished. If no fleet write is running, remove the .lock file beside the installation file and retry. Nothing was read or changed.";
+    const STALE =
+      "installation: the lock was left by a writer that is no longer running; if no fleet write is in progress, remove the .lock file beside the installation file and retry. Nothing was read or changed.";
+
+    it.each([
+      ["a running writer", `${process.pid} ${MARK}`, RUNNING],
+      ["a writer that is gone", `2147483646 ${MARK}`, STALE],
+      ["an unknown writer", MARK, RUNNING],
+    ])("answers a lock of %s with a fixed text", async (_label, held, line) => {
+      writeFileSync(`${installationFile}.lock`, `${held}\n`, { mode: 0o600 });
+      const result = await writeWith(MARK);
+      expect(result.status).toBe(409);
+      expect(result.body).toMatchObject({ reason: "locked", errors: [line] });
+      expect(JSON.stringify(result.body)).not.toContain(MARK);
+    });
+
+    it("leaves the sent hash out of a changed file", async () => {
+      writeFileSync(installationFile, VALID_INSTALLATION, { mode: 0o600 });
+      const result = await writeWith(MARK);
+      expect(result.body).toMatchObject({
+        reason: "changed",
+        errors: ["installation: changed on disk since it was read; reload and confirm again"],
+      });
+      expect(JSON.stringify(result.body)).not.toContain(MARK);
+    });
+
+    it("answers an unreadable file of a write with a fixed text", async () => {
+      mkdirSync(installationFile);
+      const result = await writeWith("absent");
+      expect(result.status).toBe(500);
+      expect(result.body).toMatchObject({ errors: ["installation: unreadable"] });
+    });
+
+    it.each([
+      ["locked", `EACCES: permission denied, open '/srv/${MARK}'`, "installation: could not be locked (EACCES)"],
+      ["written", `ENOSPC: no space left on device, write '${MARK}'`, "installation: could not be written (ENOSPC)"],
+      ["written", MARK, "installation: could not be written"],
+    ])("keeps only the error code of a file that could not be %s", async (step, message, line) => {
+      vi.mocked(engineWrite).mockImplementationOnce(async ({ file }) => ({
+        status: "refused",
+        file,
+        currentHash: "absent",
+        reason: "write-failed",
+        errors: [`${file}: could not be ${step} (${message})`],
+      }));
+      const result = await writeWith("absent");
+      expect(result.status).toBe(500);
+      expect(result.body).toMatchObject({ errors: [line] });
+      expect(JSON.stringify(result.body)).not.toContain(MARK);
     });
   });
 

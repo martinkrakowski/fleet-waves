@@ -1,11 +1,12 @@
 // GET /setup/state: the current installation file's existence, schema
 // version, hash, single/multi-host profile and loader validity. The file's
-// contents are never returned; credential-shaped values never leave here.
+// contents are never returned: the loader's errors name places by position.
 import type { H3Event } from "h3";
 import { defineEventHandler, setResponseStatus } from "h3";
 import {
   isFleetInstallationV2,
   parseInstallation,
+  positionedErrors,
   resolveInstallationFile,
 } from "@fleet/installation";
 import { readInstallationFile } from "@fleet/onboarding";
@@ -42,7 +43,7 @@ export default defineEventHandler(async (event: H3Event) => {
       hash: current.hash,
       profile: null,
       valid: false,
-      errors: parsed.errors,
+      errors: positionedErrors(current.value, parsed.errors),
     };
   }
   const profile =
