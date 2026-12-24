@@ -9,9 +9,12 @@
  * error with no quarantine copy, and every save is refused.
  * With `database` the records live in the `attempt` table of a state database
  * instead, under the same rules.
+ * A marker in `attempts.json` (see `store-marker.ts`) says the same of the
+ * state directory: the records are in its `work-execution.db`. The file alone
+ * decides, on every read and save.
  */
 
-import { promises as fs } from 'node:fs';
+import { promises as fs, statSync } from 'node:fs';
 import * as path from 'node:path';
 
 import type { AttemptKind, AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
@@ -47,7 +50,15 @@ import {
   writeAttemptRow,
   type AttemptRowSource,
 } from '../state-database/sqlite-attempt-rows.js';
-import type { StateDatabase } from '../state-database/state-database.js';
+import { StateDatabaseRefusedError } from '../state-database/open-state-connection.js';
+import { openStateDatabase, type StateDatabase, type StateStatements } from '../state-database/state-database.js';
+import {
+  readStoreMarker,
+  STATE_DATABASE_FILE_NAME,
+  StateStoreMovedRefusedError,
+  STORE_MARKER_MAX_BYTES,
+} from '../state-database/store-marker.js';
+import { ensureWorkExecutionSchema } from '../state-database/work-execution-schema.js';
 import { noteStateRead, timeLockWait, timeStateWrite } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `attempts.json` (Q5a, D6). */
@@ -92,7 +103,81 @@ const immutableAttemptIdentityFields = [
   'baseCommit',
 ] as const;
 
-type AttemptDatabase = NonNullable<AttemptRepositoryAdapterOptions['database']>;
+type AttemptDatabase = NonNullable<AttemptRepositoryAdapterOptions['database']> & {
+  /** Runs first in every transaction and refuses it by throwing. */
+  readonly check?: (statements: StateStatements) => void;
+};
+
+const SELECT_STORE_STATE =
+  'SELECT substr(mode, 1, 16) AS mode, substr(generation, 1, 33) AS generation FROM store_state WHERE store = ?';
+
+/** The database is the truth only while its own row says so, under the generation the marker names. */
+function assertSwitched(statements: StateStatements, generation: string): void {
+  const row = statements.get(SELECT_STORE_STATE, 'attempts') as { mode?: unknown; generation?: unknown } | undefined;
+  if (row?.mode !== 'database') {
+    throw new StateStoreMovedRefusedError('not-switched');
+  }
+  if (row.generation !== generation) {
+    throw new StateStoreMovedRefusedError('generation-differs');
+  }
+}
+
+/** Opens an existing database that already holds a schema; a reader never creates a file or a table. */
+function openMovedDatabase(filePath: string): StateDatabase {
+  // An empty file is refused before it is opened, because opening it would write its header.
+  if (statSync(filePath, { throwIfNoEntry: false })?.size === 0) {
+    throw new StateStoreMovedRefusedError('database-empty');
+  }
+  let handle: StateDatabase;
+  try {
+    handle = openStateDatabase({ filePath, create: false });
+  } catch (error) {
+    if (error instanceof StateDatabaseRefusedError && error.reason === 'file-missing') {
+      throw new StateStoreMovedRefusedError('database-missing');
+    }
+    throw error;
+  }
+  try {
+    const answer = handle.read((statements) => statements.get('PRAGMA user_version'));
+    if ((answer as { user_version?: unknown } | undefined)?.user_version === 0) {
+      throw new StateStoreMovedRefusedError('database-empty');
+    }
+    ensureWorkExecutionSchema(handle);
+  } catch (error) {
+    handle.close();
+    throw error;
+  }
+  return handle;
+}
+
+/** One handle per state directory and generation, shared by every adapter of the process. */
+const MOVED_DATABASES = new Map<string, StateDatabase>();
+
+function movedDatabase(stateDir: string, generation: string): AttemptDatabase {
+  const filePath = path.resolve(stateDir, STATE_DATABASE_FILE_NAME);
+  const key = JSON.stringify([filePath, generation]);
+  let handle = MOVED_DATABASES.get(key);
+  if (handle === undefined) {
+    handle = openMovedDatabase(filePath);
+    MOVED_DATABASES.set(key, handle);
+  }
+  return { handle, filePath, check: (statements) => assertSwitched(statements, generation) };
+}
+
+/**
+ * The generation a marker at `target` names. Anything else, a failed read included, is `undefined`: the file
+ * path then reads the file again and judges it.
+ */
+async function markerGenerationAt(target: string): Promise<string | undefined> {
+  try {
+    const read = await readBoundedStoreBytes(target, STORE_MARKER_MAX_BYTES);
+    if (read.status !== 'ok') return undefined;
+    const marker = readStoreMarker(read.bytes, 'attempts');
+    return marker.kind === 'marker' ? marker.generation : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function rowSource(database: AttemptDatabase): AttemptRowSource {
   return { parse: parseVersionedAttemptStateRecord, filePath: database.filePath };
@@ -105,6 +190,7 @@ function saveToDatabase(
   guardExisting: (existing: AttemptRecord) => void,
 ): void {
   database.handle.write((statements) => {
+    database.check?.(statements);
     const existing = readAttemptRow(statements, record.id, rowSource(database));
     if (existing !== null) {
       guardExisting(existing);
@@ -394,6 +480,8 @@ interface ParsedSnapshot {
   identity?: FileIdentity;
   settled?: boolean;
   readonly records: Map<string, AttemptRecord>;
+  /** Set when the file is a marker: the records are in the database of this generation, and none are here. */
+  readonly movedTo?: string;
   /** Each record's JSON text, made on first use, so a copy is one small parse. */
   readonly texts: Map<string, string>;
 }
@@ -475,6 +563,17 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     const target = path.join(stateDir, 'attempts.json');
     const lockPath = path.join(stateDir, 'attempts.json.lock');
 
+    const saveToMoved = (generation: string): void => {
+      saveToDatabase(movedDatabase(stateDir, generation), record, guardExisting);
+    };
+    const movedBeforeLock = await markerGenerationAt(target);
+    if (movedBeforeLock !== undefined) {
+      saveToMoved(movedBeforeLock);
+      this.signal({ kind: 'attempt', id: record.id, stateFile: null, before: null, written: null });
+      return;
+    }
+    let movedUnderLock = false;
+
     let before: ChangeSignal['before'] = null;
     let written: ChangeSignal['written'] = null;
 
@@ -486,7 +585,13 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       } catch {
         before = null;
       }
-      const records = new Map((await this.readRecordsFromDisk(target, 'exact')).records);
+      const current = await this.readRecordsFromDisk(target, 'exact');
+      if (current.movedTo !== undefined) {
+        movedUnderLock = true;
+        saveToMoved(current.movedTo);
+        return;
+      }
+      const records = new Map(current.records);
       const existing = records.get(record.id);
       if (existing !== undefined) {
         guardExisting(existing);
@@ -508,8 +613,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     this.signal({
       kind: 'attempt',
       id: record.id,
-      stateFile: path.resolve(target),
-      before,
+      stateFile: movedUnderLock ? null : path.resolve(target),
+      before: movedUnderLock ? null : before,
       written,
     });
   }
@@ -528,60 +633,63 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     this.inMemoryRecords.set(record.id, normalizeRecord(record));
   }
 
-  async findAttemptById(attemptId: string): Promise<AttemptRecord | null> {
-    const database = this.options?.database;
-    if (database !== undefined) {
-      return database.handle.read((statements) => readAttemptRow(statements, attemptId, rowSource(database)));
-    }
+  /** Where this call reads from: a database, the parsed state file, or (neither) memory. */
+  private async readSource(): Promise<{ database?: AttemptDatabase; snapshot?: ParsedSnapshot }> {
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
+      return { database: this.options?.database };
+    }
+    const snapshot = await this.readRecordsFromDisk(path.join(stateDir, 'attempts.json'));
+    return snapshot.movedTo === undefined ? { snapshot } : { database: movedDatabase(stateDir, snapshot.movedTo) };
+  }
+
+  async findAttemptById(attemptId: string): Promise<AttemptRecord | null> {
+    const { database, snapshot } = await this.readSource();
+    if (database !== undefined) {
+      return database.handle.read((statements) => {
+        database.check?.(statements);
+        return readAttemptRow(statements, attemptId, rowSource(database));
+      });
+    }
+    if (snapshot === undefined) {
       const stored = this.inMemoryRecords.get(attemptId);
       return stored === undefined ? null : copyHandoff(stored);
     }
-    const target = path.join(stateDir, 'attempts.json');
-    const snapshot = await this.readRecordsFromDisk(target);
     const found = snapshot.records.get(attemptId);
     return found === undefined ? null : detach(snapshot, found);
   }
 
   async listAttemptsByWorkOrder(workOrderId: string): Promise<readonly AttemptRecord[]> {
-    const database = this.options?.database;
+    const { database, snapshot } = await this.readSource();
     if (database !== undefined) {
       return database.handle
-        .read((statements) => readWorkOrderAttemptRows(statements, workOrderId, rowSource(database)))
+        .read((statements) => {
+          database.check?.(statements);
+          return readWorkOrderAttemptRows(statements, workOrderId, rowSource(database));
+        })
         .sort(byCreation);
     }
-    const stateDir = this.options?.stateDir;
-    if (stateDir === undefined) {
+    if (snapshot === undefined) {
       return [...this.inMemoryRecords.values()]
         .filter((record) => record.workOrderId === workOrderId)
         .map(copyHandoff)
-        .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
+        .sort(byCreation);
     }
-    const target = path.join(stateDir, 'attempts.json');
-    const snapshot = await this.readRecordsFromDisk(target);
     return [...snapshot.records.values()]
       .filter((record) => record.workOrderId === workOrderId)
       .map((record) => detach(snapshot, record))
-      .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
+      .sort(byCreation);
   }
 
   async listAllAttempts(): Promise<readonly AttemptRecord[]> {
-    const database = this.options?.database;
+    const { database, snapshot } = await this.readSource();
     if (database !== undefined) {
-      return listAllAttemptRows(database.handle, rowSource(database)).sort(byNewestUpdate);
+      return listAllAttemptRows(database.handle, rowSource(database), database.check).sort(byNewestUpdate);
     }
-    const stateDir = this.options?.stateDir;
-    if (stateDir === undefined) {
-      return [...this.inMemoryRecords.values()].map(copyHandoff).sort((a, b) =>
-        b.updatedAtIso.localeCompare(a.updatedAtIso),
-      );
+    if (snapshot === undefined) {
+      return [...this.inMemoryRecords.values()].map(copyHandoff).sort(byNewestUpdate);
     }
-    const target = path.join(stateDir, 'attempts.json');
-    const snapshot = await this.readRecordsFromDisk(target);
-    return [...snapshot.records.values()].map((record) => detach(snapshot, record)).sort((a, b) =>
-      b.updatedAtIso.localeCompare(a.updatedAtIso),
-    );
+    return [...snapshot.records.values()].map((record) => detach(snapshot, record)).sort(byNewestUpdate);
   }
 
   /** A file that was not read at all: no quarantine copy is made of it, and nothing overwrites it. */
@@ -629,6 +737,10 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
           return { bytes: Buffer.alloc(0), records: map, texts: new Map() };
         }
         throw error;
+      }
+      const marker = readStoreMarker(buffer, 'attempts');
+      if (marker.kind === 'marker') {
+        return { bytes: buffer, records: map, texts: new Map(), movedTo: marker.generation };
       }
       const snapshot = PARSED_SNAPSHOTS.get(target);
       if (snapshot !== undefined && snapshot.bytes.equals(buffer)) {
