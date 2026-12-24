@@ -404,6 +404,19 @@ describe('createAttemptTailReader', () => {
     expect(await eventsOf(read)).toEqual([]);
   });
 
+  it('gives one past-the-end gap when the journal then gets shorter, and sends only positions past the gap when it grows', async () => {
+    const entries = [entry(), entry()];
+    const { read } = reader({ listJournal: journalOf(entries) });
+    expect(await eventsOf(read, 'conductor:5')).toMatchObject([{ kind: 'gap', seq: 2, summary: { missing: 3 } }]);
+    entries.length = 0;
+    expect(await eventsOf(read)).toEqual([]);
+    entries.push(entry(), entry());
+    expect(await eventsOf(read)).toEqual([]);
+    entries.push(entry());
+    expect(cursors(await eventsOf(read))).toEqual(['conductor:3']);
+    expect(await eventsOf(read)).toEqual([]);
+  });
+
   it('a cursor at the end of the journal is no gap', async () => {
     const entries = [entry(), entry()];
     const { read } = reader({ listJournal: journalOf(entries) });
