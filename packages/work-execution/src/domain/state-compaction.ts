@@ -36,22 +36,38 @@ export interface AttemptScopedCompactionPlan {
 }
 
 /**
- * The ids of every uncollected/live attempt and of all the attempts it came
- * from. An id with no record ends a chain; each record is walked once, so a
- * circle ends too. Pure.
+ * The attempt ids that are protected for a reason of their own: a live run
+ * lists the attempt, a held reservation holds it, an unfinished journal entry
+ * names it, or it is uncollected/live.
  */
-function liveAttemptChainIds(attempts: readonly AttemptRecord[]): ReadonlySet<string> {
+function protectionSeedIds(input: AttemptScopedCompactionInput): readonly string[] {
+  return [
+    ...input.liveRunAttemptIds,
+    ...input.reservations.filter((reservation) => reservation.held).map((reservation) => reservation.attemptId),
+    ...input.journalEntries
+      .filter((entry) => !COMPACTABLE_JOURNAL_STATUSES.includes(entry.status))
+      .map((entry) => entry.attemptId),
+    ...input.attempts
+      .filter((attempt) => !COMPACTABLE_ATTEMPT_STATES.includes(attempt.state))
+      .map((attempt) => attempt.id),
+  ];
+}
+
+/**
+ * Every seed id and the ids of all the attempts it came from. An id with no
+ * record ends a chain; each id is walked once, so a circle ends too. Pure.
+ */
+function withEarlierAttemptIds(
+  seedIds: readonly string[],
+  attempts: readonly AttemptRecord[],
+): ReadonlySet<string> {
   const byId = new Map(attempts.map((attempt) => [attempt.id, attempt]));
   const ids = new Set<string>();
-  for (const attempt of attempts) {
-    if (COMPACTABLE_ATTEMPT_STATES.includes(attempt.state)) {
-      continue;
-    }
-    let current: AttemptRecord | undefined = attempt;
-    while (current !== undefined && !ids.has(current.id)) {
-      ids.add(current.id);
-      const priorId: string | null = current.priorAttemptId;
-      current = priorId === null ? undefined : byId.get(priorId);
+  for (const seedId of seedIds) {
+    let currentId: string | null = seedId;
+    while (currentId !== null && !ids.has(currentId)) {
+      ids.add(currentId);
+      currentId = byId.get(currentId)?.priorAttemptId ?? null;
     }
   }
   return ids;
@@ -60,41 +76,14 @@ function liveAttemptChainIds(attempts: readonly AttemptRecord[]): ReadonlySet<st
 export function planAttemptScopedCompaction(
   input: AttemptScopedCompactionInput,
 ): AttemptScopedCompactionPlan {
-  // 1. Protected attempt ids: a live run still lists the attempt, a held
-  //    reservation still holds it, or it is an uncollected/live attempt or one
-  //    of the attempts that such an attempt came from.
-  const protectedAttemptIds = new Set<string>();
-  for (const id of input.liveRunAttemptIds) {
-    protectedAttemptIds.add(id);
-  }
-  for (const reservation of input.reservations) {
-    if (reservation.held) {
-      protectedAttemptIds.add(reservation.attemptId);
-    }
-  }
-  for (const id of liveAttemptChainIds(input.attempts)) {
-    protectedAttemptIds.add(id);
-  }
+  // 1. Protected attempt ids: every attempt with a reason of its own to be
+  //    kept, and all the attempts that such an attempt came from.
+  const protectedAttemptIds = withEarlierAttemptIds(protectionSeedIds(input), input.attempts);
 
-  // 2. Removable attempts: terminal, not protected, and every journal entry
-  //    naming them is itself terminal. An attempt named by an
-  //    'intent-recorded' or 'ambiguous' entry stays.
-  const removableAttemptIds: string[] = [];
-  for (const attempt of input.attempts) {
-    if (!COMPACTABLE_ATTEMPT_STATES.includes(attempt.state)) {
-      continue;
-    }
-    if (protectedAttemptIds.has(attempt.id)) {
-      continue;
-    }
-    const everyJournalEntryTerminal = input.journalEntries
-      .filter((entry) => entry.attemptId === attempt.id)
-      .every((entry) => COMPACTABLE_JOURNAL_STATUSES.includes(entry.status));
-    if (!everyJournalEntryTerminal) {
-      continue;
-    }
-    removableAttemptIds.push(attempt.id);
-  }
+  // 2. Removable attempts: terminal and not protected.
+  const removableAttemptIds = input.attempts
+    .filter((attempt) => COMPACTABLE_ATTEMPT_STATES.includes(attempt.state) && !protectedAttemptIds.has(attempt.id))
+    .map((attempt) => attempt.id);
   const removableAttemptIdSet = new Set(removableAttemptIds);
 
   // 3. Removable journal entries: terminal entries of removable attempts. An

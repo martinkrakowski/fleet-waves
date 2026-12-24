@@ -206,6 +206,14 @@ describe('the gate park after a review started beside the gate', () => {
     }));
   });
 
+  it('a run parked since the gate intent stops the step before the journal', async () => {
+    const harness = await makeHarness();
+    const parked: LaneRunRecord['parked'] = {
+      reason: 'owner-merge', qualifier: null, parkedFrom: 'gating', questionId: null,
+    };
+    await expectRefusedBeforeJournal(harness, laterReads(harness, (record) => ({ ...record, parked })));
+  });
+
   it('a run with another round stops the step before the journal', async () => {
     const harness = await makeHarness();
     await expectRefusedBeforeJournal(harness, laterReads(harness, (record) => ({ ...record, round: record.round + 1 })));
