@@ -361,14 +361,6 @@ export interface AdvanceLaneRunDependencies {
   /** U6: the 12-hex digest naming the bare mirror of the forge repository; absent → no carry. */
   readonly repositoryDigest?: string;
   /**
-   * R7b: the seat a parked run escalates to once, in a fresh session
-   * (`policy.conductor.escalationSeat`); absent or `null` → a park never
-   * escalates to a seat and behaviour is unchanged.
-   */
-  readonly escalationSeat?: string | null;
-  /** R7b: the review model the escalation seat must differ from; absent → no comparison. */
-  readonly reviewerModel?: string | null;
-  /**
    * CB41: why a failed CI failed (quality-only or not) and the quality issues, read from the forge. Absent
    * → a CI failure after the review rounds are spent parks `ci-failed-no-rounds` as before.
    */

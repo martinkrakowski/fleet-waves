@@ -756,7 +756,7 @@ describe('terminal attempt usage recording', () => {
 
     await useCase.stopAttempt({ attemptId: 'attempt-1', nowIso: NOW_ISO });
 
-    expect(order).toEqual(['release', 'process tree', 'usage']);
+    expect(order).toEqual(['process tree', 'release', 'usage']);
   });
 
   it('keeps one spend row when a refused collection is retried and succeeds', async () => {
