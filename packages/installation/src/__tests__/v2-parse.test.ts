@@ -1777,3 +1777,27 @@ describe('parseInstallation v2 secret-shaped host keys', () => {
     }
   });
 });
+
+describe('parseInstallation policy keys', () => {
+  const file = (policy: object) => ({
+    schemaVersion: 2,
+    hosts: {
+      main: {
+        roles: ['orchestrator', 'lane-runner'],
+        transport: 'local',
+        worktreeRoot: '/srv/worktrees',
+        runner: { kind: 'opencode', port: 4166 },
+      },
+    },
+    forge: { mode: 'none' },
+    policy,
+  });
+
+  it('accepts the file with an empty policy', () => {
+    expect(parseInstallation(file({})).ok).toBe(true);
+  });
+
+  it.each(['inventedKey', 'ordering', 'fanOut'])('refuses a policy with the unknown key %s', (key) => {
+    expect(parseInstallation(file({ [key]: {} }))).toEqual({ ok: false, errors: ['policy: unknown key'] });
+  });
+});
