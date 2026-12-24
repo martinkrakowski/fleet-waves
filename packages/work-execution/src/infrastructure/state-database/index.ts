@@ -5,4 +5,5 @@ export * from "./open-state-connection.js";
 export * from "./sqlite-attempt-rows.js";
 export * from "./state-backup.js";
 export * from "./state-database.js";
+export * from "./store-marker.js";
 export * from "./work-execution-schema.js";
