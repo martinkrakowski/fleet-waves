@@ -42,6 +42,15 @@ export const INVARIANT_IDS = [
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
 
+/** A well formed check id that this build does not list, as a build with other checks writes it. */
+export function isUnknownInvariantId(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    /^INV[1-9][0-9]{0,2}$/.test(value) &&
+    !(INVARIANT_IDS as readonly string[]).includes(value)
+  );
+}
+
 export type InvariantVerdict = "ok" | "fail" | "unknown";
 
 export type InvariantRefusalReason =
