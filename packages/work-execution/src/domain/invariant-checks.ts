@@ -6,7 +6,7 @@
  * reported as `ok`: it is `unknown` with a code-only refusal in the evidence.
  *
  * Cost bound: the snapshot and thresholds are each copied once through
- * `snapshotPlainData` with tight limits (at most 2048 nodes, 512 items per
+ * `snapshotPlainData` with tight limits (at most 4096 nodes, 512 items per
  * array), so every check below runs in time linear in at most 512 items.
  */
 
@@ -259,7 +259,7 @@ const LIMITS: PlainDataLimits = {
   maxDepth: 5,
   maxKeys: 32,
   maxArrayLength: 512,
-  maxNodes: 2048,
+  maxNodes: 4096,
   maxStringLength: 256,
 };
 

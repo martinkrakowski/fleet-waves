@@ -35,6 +35,62 @@ export interface VerificationReceiptRecord {
   readonly completedAtIso: string;
 }
 
+/**
+ * The declared fields of one record type, as keys. The type ties the list to
+ * the record: a field missing here, or one the record lacks, does not compile.
+ */
+type DeclaredFields<T> = Readonly<Record<keyof T, true>>;
+
+/** A key a spread gives for one place of a string or an array. */
+const INDEX_KEY = /^\d+$/;
+
+/**
+ * True for an object that holds at least one named field. `null`, a primitive,
+ * an array and an object with index keys only (what a spread makes of a string
+ * or an array) hold none.
+ */
+function holdsNamedFields(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  return Object.keys(value).some((key) => !INDEX_KEY.test(key));
+}
+
+/**
+ * A copy of a list entry with the declared fields only, in the order the entry
+ * holds them. An entry that holds no named fields is spread and not filtered:
+ * `null` and a number give `{}`, a string or an array gives its indexes as
+ * keys, and a later copy of that result is the same again.
+ */
+function declaredFieldsOf<T>(value: T, fields: DeclaredFields<T>): T {
+  if (!holdsNamedFields(value)) {
+    return { ...(value as object) } as T;
+  }
+  return Object.fromEntries(Object.entries(value as object).filter(([key]) => Object.hasOwn(fields, key))) as T;
+}
+
+const VERIFICATION_RECEIPT_FIELDS: DeclaredFields<VerificationReceiptRecord> = {
+  id: true,
+  assessmentId: true,
+  projectId: true,
+  attemptId: true,
+  candidateHeadSha: true,
+  hostId: true,
+  procedureName: true,
+  result: true,
+  exitCode: true,
+  coverage: true,
+  failingFile: true,
+  evidenceRef: true,
+  policyRevision: true,
+  completedAtIso: true,
+};
+
+/** A verification receipt with its declared fields only. */
+export function declaredVerificationReceipt(receipt: VerificationReceiptRecord): VerificationReceiptRecord {
+  return declaredFieldsOf(receipt, VERIFICATION_RECEIPT_FIELDS);
+}
+
 /** Severity of one reviewer finding. */
 export type FindingSeverity = 'blocker' | 'major' | 'minor' | 'nit';
 
@@ -191,6 +247,21 @@ export interface ReceiptSubject {
   readonly baseCommit: string | null;
 }
 
+const RECEIPT_SUBJECT_FIELDS: DeclaredFields<ReceiptSubject> = {
+  kind: true,
+  projectId: true,
+  attemptId: true,
+  chainName: true,
+  integrationHeadSha: true,
+  briefPackageDigest: true,
+  baseCommit: true,
+};
+
+/** A receipt subject with its declared fields only; one that holds no named fields stays as it is. */
+export function declaredReceiptSubject(subject: ReceiptSubject): ReceiptSubject {
+  return holdsNamedFields(subject) ? declaredFieldsOf(subject, RECEIPT_SUBJECT_FIELDS) : subject;
+}
+
 /** A request id the conductor mints and journals before the review runs (§3.2). */
 export const REVIEW_REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
@@ -204,6 +275,22 @@ export interface ReviewFindingRecord {
   readonly state: FindingStateValue;
   readonly dispositionReason: string | null;
   readonly dispositionEvidenceRef: string | null;
+}
+
+const REVIEW_FINDING_FIELDS: DeclaredFields<ReviewFindingRecord> = {
+  findingId: true,
+  severity: true,
+  summary: true,
+  filePath: true,
+  line: true,
+  state: true,
+  dispositionReason: true,
+  dispositionEvidenceRef: true,
+};
+
+/** A review finding with its declared fields only. */
+export function declaredReviewFinding(finding: ReviewFindingRecord): ReviewFindingRecord {
+  return declaredFieldsOf(finding, REVIEW_FINDING_FIELDS);
 }
 
 /** Serializable record of one attributable independent review of an exact head. */
@@ -254,6 +341,23 @@ export interface FindingDispositionRecord {
   readonly evidenceRef: string;
   readonly recordedBy: string;
   readonly recordedAtIso: string;
+}
+
+const FINDING_DISPOSITION_FIELDS: DeclaredFields<FindingDispositionRecord> = {
+  id: true,
+  assessmentId: true,
+  findingId: true,
+  candidateHeadSha: true,
+  state: true,
+  reason: true,
+  evidenceRef: true,
+  recordedBy: true,
+  recordedAtIso: true,
+};
+
+/** A finding disposition with its declared fields only. */
+export function declaredFindingDisposition(disposition: FindingDispositionRecord): FindingDispositionRecord {
+  return declaredFieldsOf(disposition, FINDING_DISPOSITION_FIELDS);
 }
 
 /**
