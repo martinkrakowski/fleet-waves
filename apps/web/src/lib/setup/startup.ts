@@ -23,6 +23,7 @@ const SETUP_ENV_NAMES = [
   "FLEET_SETUP_MODE",
   "FLEET_DEPLOYMENT",
   "FLEET_API_TOKEN_FILE",
+  "FLEET_API_SERVICE_TOKEN_FILE",
   "__NEXT_PRIVATE_ORIGIN",
   "PORT",
   "FLEET_SETUP_API_SOCKET",
@@ -44,6 +45,7 @@ const environmentCodec = createCodec("web.setup.startup-environment", {
     FLEET_SETUP_MODE: optionalText,
     FLEET_DEPLOYMENT: optionalText,
     FLEET_API_TOKEN_FILE: optionalText,
+    FLEET_API_SERVICE_TOKEN_FILE: optionalText,
     __NEXT_PRIVATE_ORIGIN: optionalText,
     PORT: optionalText,
     FLEET_SETUP_API_SOCKET: optionalText,
@@ -107,6 +109,9 @@ function refusedName(decoded: Decoded, port: number | null): Name | null {
   if (present(decoded.FLEET_API_TOKEN_FILE)) {
     return "FLEET_API_TOKEN_FILE";
   }
+  if (present(decoded.FLEET_API_SERVICE_TOKEN_FILE)) {
+    return "FLEET_API_SERVICE_TOKEN_FILE";
+  }
   if (port === null) {
     return "PORT";
   }
@@ -123,13 +128,17 @@ function refusedName(decoded: Decoded, port: number | null): Name | null {
 }
 
 /**
- * Decide whether this process may start. Outside setup mode (the switch is not
- * exactly `1`) the answer is always `normal`.
+ * Decide whether this process may start. The switch starts setup mode when it is
+ * exactly `1`. A value that is `1` only after trimming is refused, because the
+ * API reads it as `1`. With any other value the answer is `normal`.
  */
 export function evaluateSetupStartup(env: SetupEnvironment): SetupStartupVerdict {
   const record = copyNamed(env);
-  if (record.FLEET_SETUP_MODE !== "1") {
+  if (record.FLEET_SETUP_MODE?.trim() !== "1") {
     return { mode: "normal" };
+  }
+  if (record.FLEET_SETUP_MODE !== "1") {
+    return { mode: "refused", variable: "FLEET_SETUP_MODE" };
   }
   const result = environmentCodec.decode(record);
   if (!result.ok) {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import * as barrel from '../index.js';
+import { LANE_PLAN_LIMITS } from '../lane-plan-records.js';
 import {
   canonicalLanePlanSidecarJson,
   parseLanePlanSidecar,
@@ -707,5 +708,27 @@ describe('featureSet and rollupOf (PV1)', () => {
     expect(typeof barrel.parseLanePlanSidecar).toBe('function');
     expect(typeof barrel.LanePlan.create).toBe('function');
     expect(typeof barrel.PlannedLane.create).toBe('function');
+  });
+});
+
+describe('parseLanePlanSidecar list length', () => {
+  it('an overlong list is refused without being copied', () => {
+    let reads = 0;
+    const entries = new Proxy(new Array<unknown>(1_000_000), {
+      getOwnPropertyDescriptor(target, key) {
+        if (key !== 'length') reads += 1;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    expect(refusedErrors({ ...cloneValid(), lanes: entries })).toEqual(['sidecar.lanes: has too many entries']);
+    expect(reads).toBe(LANE_PLAN_LIMITS.lanes + 1);
+  });
+
+  it('a list at its limit is accepted', () => {
+    const packages = Array.from({ length: LANE_PLAN_LIMITS.packages }, (_, index) => `package-${index}`);
+    const result = parseLanePlanSidecar(withLane(0, { packages }));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.sidecar.lanes[0].packages).toEqual(packages);
   });
 });

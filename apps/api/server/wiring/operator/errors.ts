@@ -116,6 +116,11 @@ export function forbiddenEnvelope(operationId: string, reason: string): Operator
   return { statusCode: 403, body: { operationId, code: "FORBIDDEN", result: { reason } } };
 }
 
+/** A store that could not be read: never reported as empty or as absent. */
+export function storeUnavailableEnvelope(operationId: string): OperatorErrorResponse {
+  return { statusCode: 503, body: { operationId, code: "STORE_UNAVAILABLE", result: null } };
+}
+
 /** Known absence: the named aggregate does not exist. */
 export function notFoundEnvelope(operationId: string): OperatorErrorResponse {
   return { statusCode: 404, body: { operationId, code: "NOT_FOUND", result: null } };

@@ -258,6 +258,39 @@ describe('AgySessionEventAdapter', () => {
     expect(await reasonOf(read({}, { maxReadBytes: 40 }))).toBe('oversized-last');
   });
 
+  const OLD = LAST.replace('10:00:05Z', '08:00:05Z');
+
+  it('reads the newest run from a run record longer than its bound', async () => {
+    writeFileSync(join(runDir, 'last'), `${OLD.repeat(1_000)}${LAST}`);
+    const result = await read();
+    expect(result).toMatchObject({ outcome: 'read', cursor: 'runner:3' });
+    expect(result.events[2].at).toBe('2026-12-22T10:00:05.000Z');
+  });
+
+  it('never takes a cut first line for a run', async () => {
+    // One unbroken line whose last bytes, up to the bound, look like a run.
+    writeFileSync(join(runDir, 'last'), `${'x'.repeat(100)}${LAST}`);
+    expect(await reasonOf(read({}, { maxReadBytes: LAST.length }))).toBe('oversized-last');
+  });
+
+  it('refuses a run record whose last line is longer than the bound', async () => {
+    writeFileSync(join(runDir, 'last'), `${LAST}${LAST.trimEnd()}${'y'.repeat(64 * 1024)}\n`);
+    expect(await reasonOf(read())).toBe('oversized-last');
+  });
+
+  it('refuses an attempt id outside the event limits before any host command', async () => {
+    for (const id of ['', 'a'.repeat(129)]) {
+      expect(await reasonOf(read({ attempt: attempt({ id }) }))).toBe('malformed');
+    }
+    expect(calls).toEqual([]);
+    expect(await reasonOf(read({ attempt: attempt({ id: 'a'.repeat(128) }) }))).toBe('read');
+  });
+
+  it('refuses an invalid clock before any host command', async () => {
+    expect(await reasonOf(read({}, { now: () => new Date(Number.NaN) }))).toBe('malformed');
+    expect(calls).toEqual([]);
+  });
+
   it('runs nothing for an attempt without an agy runner record', async () => {
     const opencode = { ...attempt().runner, kind: 'opencode' };
     expect(await reasonOf(read({ attempt: attempt({ runner: null }) }))).toBe('unsupported runner kind');
