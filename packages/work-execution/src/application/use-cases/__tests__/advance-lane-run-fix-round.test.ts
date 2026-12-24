@@ -4239,8 +4239,16 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
   const ESCALATED_ATTEMPTS = ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'];
 
   /** A run parked at round 2 and escalated into fixing: the review failure, then the escalation-seat conduct. */
-  async function escalatedHarness(markerMode: 'escalation-seat' | null, options: Parameters<typeof makeHarness>[2] = {}): Promise<Harness> {
-    const harness = await makeHarness(runRecord({ round: 2, attemptIds: ESCALATED_ATTEMPTS }), [collectedAttempt()], options);
+  /** The seat-escalation payload an older build kept on the run record. */
+  const RECORDED_ESCALATION = { seat: 'seat-b', freshSession: true as const, findings: [] };
+
+  async function escalatedHarness(
+    markerMode: 'escalation-seat' | null,
+    options: Parameters<typeof makeHarness>[2] = {},
+    recorded: Partial<LaneRunRecord> = {},
+  ): Promise<Harness> {
+    const run = runRecord({ round: 2, attemptIds: ESCALATED_ATTEMPTS, ...recorded });
+    const harness = await makeHarness(run, [collectedAttempt()], options);
     await seedReviewFailure(harness, [blockerFinding()]);
     if (markerMode !== null) {
       const appended = await harness.runJournal.append(
@@ -4281,6 +4289,41 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
     expect(harness.briefRequests).toHaveLength(0);
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(escalationRefusalOf(entries, RUN_ID)).toBe('escalation-seat-unconfigured');
+  });
+
+  it('keeps the recorded escalation on an escalation-seat-unavailable park', async () => {
+    const harness = await escalatedHarness('escalation-seat', {}, { seatEscalation: RECORDED_ESCALATION });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'escalation-seat-unavailable' });
+    expect((await harness.runRepo.get(RUN_ID))!.seatEscalation).toEqual(RECORDED_ESCALATION);
+  });
+
+  it('clears the recorded escalation on any other park', async () => {
+    const harness = await escalatedHarness(null, {}, { seatEscalation: RECORDED_ESCALATION });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'blocker-after-round-2' });
+    expect((await harness.runRepo.get(RUN_ID))!.seatEscalation).toBeNull();
+  });
+
+  it('refuses the dispatch of a fix attempt prepared by an older build for an escalated run', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    const run = (await harness.runRepo.get(RUN_ID))!;
+    await admit(harness, run.attemptIds[1] as string);
+    // The round is already raised, so the prepared attempt is the one due for dispatch.
+    const lease = { holderId: HOLDER, fence: 1, nowIso: LATER };
+    expect((await harness.deps.runRepo.save({ ...run, round: 1, revision: run.revision + 1 }, lease)).outcome).toBe('saved');
+    const appended = await harness.runJournal.append(
+      laneRunConductEntry(harness.deps.newUlid(), RUN_ID, 'fixing', LATER, 'escalation-seat'),
+    );
+    expect(appended.outcome).toBe('appended');
+
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
+    expect(harness.dispatchRequests).toHaveLength(0);
+    const refused = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.reasonCode === 'dispatch-refused');
+    expect(refused).toHaveLength(1);
+    expect(refused[0]).toMatchObject({ outcome: 'refused', detail: 'seat-not-in-plan' });
   });
 
   it('an escalation-seat-unavailable park raises exactly one owner question and one notice', async () => {
@@ -4768,6 +4811,36 @@ describe('AdvanceLaneRunUseCase fix-round prepare from a failed pre-merge receip
     expect(prose).not.toContain('review-passed');
   });
 
+  it('a recorded minor-only failure hands its minor finding to the fix round', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedFailedHold(harness, 'review-passed', () => recorded([minor]));
+
+    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([['[minor] src/ex.ts:30 — a small remark']]);
+  });
+
+  it('a recorded minor-only failure on a file the lane did not change still prepares, naming the finding', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedFailedHold(harness, 'review-passed', () => recorded([{ ...minor, filePath: 'src/other.ts' }]));
+    harness.setChangedPaths(['src/ex.ts']);
+    // The path must be tracked for the scope rule to read it as out of scope.
+    harness.deps.artifactPort.readTrackedPaths = async () => ['src/ex.ts', 'src/other.ts'];
+
+    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([['[minor] src/other.ts:30 — a small remark']]);
+  });
+
+  it('a recorded minor out of scope beside an in-scope nit still names the minor', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    const nit: ReviewRequestFinding = { ...minor, findingId: 'finding-4', severity: 'nit', summary: 'a nit' };
+    await seedFailedHold(harness, 'review-passed', () => recorded([{ ...minor, filePath: 'src/other.ts' }, nit]));
+    harness.setChangedPaths(['src/ex.ts']);
+    harness.deps.artifactPort.readTrackedPaths = async () => ['src/ex.ts', 'src/other.ts'];
+
+    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([['[minor] src/other.ts:30 — a small remark']]);
+  });
+
   it('a failure of the conductor\'s own pre-merge review hands its findings over too, with or without the posted status', async () => {
     for (const post of [true, false]) {
       const harness = await makeHarness(runRecord(), [collectedAttempt()]);
@@ -4815,7 +4888,7 @@ describe('AdvanceLaneRunUseCase fix-round prepare from a failed pre-merge receip
   });
 
   it('refuses instead of sending a lane with nothing to fix when no failed receipt is found', async () => {
-    for (const receipt of [null, recorded([], 'passed'), recorded([minor]), recorded([])]) {
+    for (const receipt of [null, recorded([], 'passed'), recorded([])]) {
       const harness = await makeHarness(runRecord(), [collectedAttempt()]);
       await seedFailedHold(harness, 'review-passed', () => receipt);
       await expectRefused(harness, { reasonCode: 'prepare-refused', detail: 'prepare-no-review-findings' });

@@ -20,6 +20,7 @@ import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
+import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
 import { withMergeTrainCode } from '../../../domain/merge-train-candidate.js';
 import { mergeTrainPartnerInSight } from './merge-train-partner.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
@@ -506,18 +507,20 @@ function pullRequestRefOf(record: LaneRunRecord, latest: AttemptRecord): PullReq
 /**
  * The pre-merge receipt fact (D3, RV3): the receipt's severity-derived
  * outcome; unreadable → unknown, absent → none. A minor-only `failed`
- * receipt reads `passed`; a 0-finding `failed` receipt reads `unknown`.
+ * receipt reads `passed` (see `preMergeOutcomeOf` for the one exception); a
+ * 0-finding `failed` receipt reads `unknown`.
  */
 async function preMergeFactOf(
   port: ReviewRequestPort,
   attemptId: string,
   headSha: string,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
 ): Promise<AcceptanceFacts['preMerge']> {
   try {
     const read = await port.findLatestReceiptOfKind({ attemptId, candidateHeadSha: headSha, kind: 'pre-merge' });
     if (read.outcome === 'found') {
-      const outcome = decideConductorReviewOutcome(read.receipt).outcome;
-      return outcome;
+      return preMergeOutcomeOf(read.receipt, record, entries);
     }
     return read.outcome === 'not-found' ? 'none' : 'unknown';
   } catch {
@@ -929,7 +932,7 @@ export async function acceptanceFactsOf(
   if (canRead) {
     const headSha = latest.artifacts.headCommit;
     if (ctx.deps.reviewRequest !== undefined) {
-      preMerge = await preMergeFactOf(ctx.deps.reviewRequest, latest.id, headSha);
+      preMerge = await preMergeFactOf(ctx.deps.reviewRequest, latest.id, headSha, record, entries);
     }
     if (ctx.deps.ciState !== undefined) {
       ci = await ciFactOf(ctx.deps.ciState, headSha);

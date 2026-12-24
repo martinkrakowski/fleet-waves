@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -6,6 +8,7 @@ import {
   PARK_ESCALATION_STAY_REASONS,
   decideParkEscalation,
 } from '../park-escalation.js';
+import { checkParkEscalation } from '../lane-run-transitions.js';
 import { PARK_FINDINGS_MAX_COUNT } from '../park-findings-view.js';
 
 const PARKED_FIX = {
@@ -278,6 +281,18 @@ describe('decideParkEscalation', () => {
     });
   });
 
+  it('accepts a history of exactly PARK_ESCALATION_HISTORY_MAX entries', () => {
+    const full = Array.from({ length: PARK_ESCALATION_HISTORY_MAX }, historyEntry);
+    expect(decideParkEscalation(PARKED_FIX, full, DIRTY)).toEqual({ kind: 'escalate', mode: 'commit-pending' });
+  });
+
+  it('returns already-escalated for the escalation-seat mode an older build journalled', () => {
+    expect(decideParkEscalation(PARKED_FIX, [historyEntry(), { mode: 'escalation-seat' }], DIRTY)).toEqual({
+      kind: 'stay-parked',
+      reason: 'already-escalated',
+    });
+  });
+
   it('returns already-escalated when commit-pending has already run once', () => {
     const byResult = { entryId: 'e1', kind: 'result', reasonCode: 'park-escalated', detail: 'commit-pending' };
     const byMode = { entryId: 'e2', kind: 'result', mode: 'commit-pending' };
@@ -410,5 +425,27 @@ describe('decideParkEscalation', () => {
         getPrototypeOf() { throw new Error('boom'); },
       }), [], DIRTY),
     ).toEqual({ kind: 'stay-parked', reason: 'malformed-parked-record' });
+  });
+});
+
+describe('checkParkEscalation with a Proxy detector', () => {
+  it('refuses a Proxy record or parked with a typed result and runs no trap', () => {
+    const traps: string[] = [];
+    const observed = <T extends object>(target: T): T =>
+      new Proxy(target, new Proxy({}, { get: (_handler, trap) => void traps.push(String(trap)) }));
+    const record = { revision: 1, round: 0, parked: { ...PARKED_FIX } };
+    const check = (input: unknown) =>
+      checkParkEscalation({
+        record: input,
+        state: 'parked',
+        stopMode: null,
+        expectedRevision: 1,
+        history: [],
+        dirtyWorktree: DIRTY,
+        isProxy: types.isProxy,
+      } as never);
+    expect(check(observed(record))).toEqual({ ok: false, reason: 'malformed-input' });
+    expect(check({ ...record, parked: observed({ ...PARKED_FIX }) })).toEqual({ ok: false, reason: 'malformed-parked-record' });
+    expect(traps).toEqual([]);
   });
 });

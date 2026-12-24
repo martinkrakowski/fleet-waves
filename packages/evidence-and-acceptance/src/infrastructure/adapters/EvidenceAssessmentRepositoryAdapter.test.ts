@@ -718,4 +718,51 @@ describe('EvidenceAssessmentRepositoryAdapter snapshot size limit', () => {
     await expect(limited(limit).findAssessmentById('a1')).rejects.toBeInstanceOf(AssessmentSnapshotTooLargeError);
     expect(seen.reads).toBe(0);
   });
+
+  it('reports a snapshot near the limit once, and keeps working', async () => {
+    await seed([rec('a1', 1)]);
+    const size = (await fs.stat(snapshot)).size;
+    const near: number[][] = [];
+    const adapter = new EvidenceAssessmentRepositoryAdapter({
+      stateDir: dir,
+      snapshotMaxBytes: size + 1,
+      onSnapshotNearLimit: (bytes, maxBytes) => {
+        near.push([bytes, maxBytes]);
+        throw new Error('the listener fails');
+      },
+    });
+
+    expect((await adapter.findAssessmentById('a1'))?.id).toBe('a1');
+    expect((await adapter.findAssessmentById('a1'))?.id).toBe('a1');
+    expect(near).toEqual([[size, size + 1]]);
+  });
+
+  it('reports a write that takes the snapshot near the limit', async () => {
+    const near: number[] = [];
+    const reference = path.join(dir, 'reference.json');
+    await writeJsonAtomically(reference, [rec('a1', 1)]);
+    const size = (await fs.stat(reference)).size;
+    const adapter = new EvidenceAssessmentRepositoryAdapter({
+      stateDir: dir,
+      deltaAppend: false,
+      snapshotMaxBytes: size,
+      onSnapshotNearLimit: (bytes) => near.push(bytes),
+    });
+
+    await adapter.saveAssessment(rec('a1', 1));
+    expect(near).toEqual([size]);
+  });
+
+  it('does not report a snapshot well under the limit', async () => {
+    await seed([rec('a1', 1)]);
+    const near: number[] = [];
+    const adapter = new EvidenceAssessmentRepositoryAdapter({
+      stateDir: dir,
+      snapshotMaxBytes: (await fs.stat(snapshot)).size * 2,
+      onSnapshotNearLimit: (bytes) => near.push(bytes),
+    });
+
+    await adapter.findAssessmentById('a1');
+    expect(near).toEqual([]);
+  });
 });

@@ -14,7 +14,12 @@ import {
   presentedToken,
   SHARED_BEARER_TOKEN_ID,
 } from "../wiring/presented-token.js";
-import { isRunnerClientRoute, normalizePath, requiredScope } from "../wiring/route-scopes.js";
+import {
+  isRunnerClientRoute,
+  isServiceCallerWriteRoute,
+  normalizePath,
+  requiredScope,
+} from "../wiring/route-scopes.js";
 import {
   authenticateRunnerClient,
   requestRunnerClient,
@@ -27,7 +32,11 @@ import {
   isSessionLogoutPath,
   resolveSessionToken,
 } from "../wiring/session-exchange.js";
-import { acceptServiceCaller, claimsServiceCaller } from "../wiring/service-caller.js";
+import {
+  acceptServiceCaller,
+  claimsServiceCaller,
+  isServiceTokenId,
+} from "../wiring/service-caller.js";
 import { isWebLoginPath } from "../wiring/web-login.js";
 
 const ALLOWED_UNAUTHENTICATED_PATHS = new Set(["/", "/health"]);
@@ -121,7 +130,10 @@ function scopeFailure(
   if (scope === null) {
     return forbid(event, "Forbidden: unmapped route");
   }
-  const allowed = requestRunnerClient(event) === null || isRunnerClientRoute(method, requestPath);
+  const allowed =
+    (requestRunnerClient(event) === null || isRunnerClientRoute(method, requestPath)) &&
+    // A caller named by a service goes beyond reading on one route only.
+    (!isServiceTokenId(token.tokenId) || scope === "read" || isServiceCallerWriteRoute(method, requestPath));
   if (!allowed || !holdsScope(token, scope)) {
     return forbid(event, "Forbidden: scope required");
   }
