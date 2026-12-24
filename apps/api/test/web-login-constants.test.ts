@@ -99,9 +99,9 @@ describe("isWebLoginPath refusals", () => {
 });
 
 describe("web-login constants", () => {
-  it("WEB_LOGIN_SCOPES equals [\"read\", \"message\", \"operate\", \"tail\"] with length 4, no write or admin scopes, but including the mutating operate scope", () => {
-    expect([...WEB_LOGIN_SCOPES]).toEqual(["read", "message", "operate", "tail"]);
-    expect(WEB_LOGIN_SCOPES).toHaveLength(4);
+  it("WEB_LOGIN_SCOPES equals [\"read\", \"message\", \"operate\", \"tail\", \"halt\"] with length 5, no write or admin scopes, but including the mutating operate scope", () => {
+    expect([...WEB_LOGIN_SCOPES]).toEqual(["read", "message", "operate", "tail", "halt"]);
+    expect(WEB_LOGIN_SCOPES).toHaveLength(5);
     expect(WEB_LOGIN_SCOPES).not.toContain("write");
     expect(WEB_LOGIN_SCOPES).not.toContain("admin");
   });

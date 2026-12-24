@@ -264,7 +264,7 @@ describe("requiredScope route-table invariants", () => {
     expect(requiredScope("POST", "/v1/questions/sync/extra")).toBeNull();
   });
 
-  it("keeps the frozen seven scopes intact", () => {
+  it("keeps the frozen eight scopes intact", () => {
     expect(FROZEN_SCOPES).toEqual([
       "read",
       "message",
@@ -273,6 +273,7 @@ describe("requiredScope route-table invariants", () => {
       "operate",
       "orchestrate",
       "tail",
+      "halt",
     ]);
   });
 });
