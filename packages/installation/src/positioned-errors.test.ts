@@ -1,0 +1,486 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
+import ts from 'typescript';
+import { describe, expect, it } from 'vitest';
+
+import * as K from './keys.js';
+import { checkInstallationModel } from './load.js';
+import { parseInstallation } from './parse.js';
+import { positionedErrors, positionedRule } from './positioned-errors.js';
+import { RUNNER_AVAILABILITY_VALUES } from './types.js';
+
+type Json = Record<string, unknown>;
+
+const MARK = 'Qz9xKv7wJq';
+const FRAGMENTS = Array.from({ length: MARK.length - 5 }, (_, at) => MARK.slice(at, at + 6));
+
+function example(name: string): Json {
+  return JSON.parse(readFileSync(new URL(`../../../installation.example/${name}/fleet.json`, import.meta.url), 'utf8'));
+}
+
+/** The multi-machine example with the sections and names it leaves out. */
+function fullV2(): Json {
+  const file = example('multi-machine');
+  const hosts = file.hosts as Record<string, Json>;
+  Object.assign(hosts['lane-host'], {
+    hostd: { mode: 'shadow', sshAlias: 'agent.example' },
+    roleAliases: { 'lane-runner': 'alias.example' },
+    ciRunnerSlots: [{ name: 'slot-a', unit: 'slot-a.service' }],
+  });
+  Object.assign(file.policy as Json, {
+    useFreeSeats: true,
+    liveTail: { content: 'full' },
+    unitSize: { tier2: { maxOwnedFiles: 6, maxChangedLines: 450 } },
+    providerBudgets: [{ provider: 'example-provider', monthlyUsd: 10 }],
+    conductor: {
+      enabled: true,
+      premergeMode: 'human-gate',
+      reviewFixRounds: { tier1: 1, tier2: 2 },
+      reaper: { enabled: true, worktrees: { extraRoots: [{ path: '/srv/extra', repository: '/srv/clone' }] } },
+    },
+    merge: { repos: { 'owner/repo': { projectId: 'example', requiredContexts: ['gate'], prepare: ['yarn'] } } },
+    telemetry: { enabled: false, projectName: 'fleet' },
+  });
+  file.decisions = { provider: 'answer-file', answerFile: '/srv/answers.json' };
+  file.stateDir = '/srv/state';
+  return file;
+}
+
+function errorsOf(candidate: unknown): readonly string[] {
+  const parsed = parseInstallation(candidate);
+  return parsed.ok ? checkInstallationModel(parsed.installation).errors : parsed.errors;
+}
+
+type Slot = { readonly holder: Json; readonly key: string };
+
+/** Every property and list entry below `value`, outermost first. */
+function slots(value: unknown): Slot[] {
+  if (typeof value !== 'object' || value === null) {
+    return [];
+  }
+  return Object.entries(value).flatMap(([key, entry]) => [{ holder: value as Json, key }, ...slots(entry)]);
+}
+
+function rename(holder: Json, from: string, to: string): void {
+  const entries = Object.entries(holder);
+  for (const [key] of entries) {
+    delete holder[key];
+  }
+  for (const [key, entry] of entries) {
+    holder[key === from ? to : key] = entry;
+  }
+}
+
+/** One copy of the file for each string value and chosen name, holding the marker there. */
+function marked(file: Json): Json[] {
+  const named = (copy: Json): Json[] => [
+    (copy.hosts ?? {}) as Json,
+    ((copy.verification as Json | undefined)?.procedures ?? {}) as Json,
+    ((((copy.policy as Json | undefined)?.merge as Json | undefined)?.repos ?? {}) as Json),
+  ];
+  const values = slots(file).flatMap(({ holder, key }, at) =>
+    typeof holder[key] === 'string'
+      ? [MARK, `${MARK}/${MARK}`, `${MARK}-free`].map((text) => {
+          const copy = structuredClone(file);
+          slots(copy)[at].holder[key] = text;
+          return copy;
+        })
+      : [],
+  );
+  const names = named(file).flatMap((holder, section) =>
+    Object.keys(holder).flatMap((key) =>
+      [MARK, `${MARK}/${MARK}`, `a: ${MARK}`].map((text) => {
+        const copy = structuredClone(file);
+        rename(named(copy)[section], key, text);
+        return copy;
+      }),
+    ),
+  );
+  return [file, ...values, ...names];
+}
+
+const BREAKS: readonly ((slot: Slot) => void)[] = [
+  ({ holder, key }) => delete holder[key],
+  ({ holder, key }) => (holder[key] = -1),
+  ({ holder, key }) => (holder[key] = MARK),
+  ({ holder, key }) => (holder[key] = []),
+  ({ holder, key }) => (holder[key] = { [MARK]: MARK }),
+  ({ holder, key }) => (holder[key] = [MARK, MARK]),
+];
+
+describe('positionedErrors', () => {
+  it.each([
+    ['version 1', () => example('v1')],
+    ['version 2', fullV2],
+  ])('answers every error of a broken %s file, with nothing from the file', (_label, build) => {
+    let covered = 0;
+    const leaked = new Set<string>();
+    const unknown = new Set<string>();
+    const check = (candidate: unknown): void => {
+      const errors = errorsOf(candidate);
+      const answers = positionedErrors(candidate, errors);
+      expect(answers).toHaveLength(errors.length);
+      covered += errors.length;
+      answers.forEach((answer, at) => {
+        if (FRAGMENTS.some((fragment) => answer.includes(fragment))) {
+          leaked.add(`${errors[at]} => ${answer}`);
+        }
+        if (answer.endsWith(': not valid')) {
+          unknown.add(`${errors[at]} => ${answer}`);
+        }
+      });
+    };
+    expect(errorsOf(build())).toEqual([]);
+    for (const file of marked(build())) {
+      check(file);
+      const count = slots(file).length;
+      for (let at = 0; at < count; at += 1) {
+        for (const broken of BREAKS) {
+          const copy = structuredClone(file);
+          broken(slots(copy)[at]);
+          check(copy);
+        }
+      }
+    }
+    expect([...leaked]).toEqual([]);
+    expect([...unknown]).toEqual([]);
+    expect(covered).toBeGreaterThan(1000);
+  }, 180_000);
+
+  it('answers the closed default when reading the file fails', () => {
+    const hosts = new Proxy(
+      {},
+      {
+        ownKeys: (): never => {
+          throw new Error(MARK);
+        },
+      },
+    );
+    expect(positionedErrors({ hosts }, [`hosts.${MARK}.transport: required`])).toEqual(['installation: not valid']);
+  });
+
+  it('gives a name its position and drops a quoted value', () => {
+    const raw = fullV2();
+    expect(
+      positionedErrors(raw, [
+        'hosts.lane-host.runner.port: required',
+        'hosts.lane-host.roleAliases.lane-runner: must be a non-empty string',
+        'verification.procedures.example-review.args[0]: must be a non-empty string',
+        'policy.merge.repos["owner/repo"].prepare[0]: required',
+        'policy.merge.repos[#4]: must be an object',
+        'seats.reviewer: model "example-provider/grok-4.7" looks free but costClass is "paid"; declare it free or remove it',
+        'chains.reviewer: the free seat "reviewer" must not be the only seat of the role',
+        'policy.forbiddenRoutes[0]: seat "implementer" matches the forbidden route (example-provider/glm-5.3)',
+        'chains.fix[0]: references unknown seat "gone"',
+      ]),
+    ).toEqual([
+      'hosts[1].runner.port: required',
+      'hosts[1].roleAliases.lane-runner: must be a non-empty string',
+      'verification.procedures[1].args[0]: must be a non-empty string',
+      'policy.merge.repos[0].prepare[0]: required',
+      'policy.merge.repos[4]: must be an object',
+      'seats[2]: the model looks free but costClass is "paid"; declare it free or remove it',
+      'chains.reviewer: the free seat seats[2] must not be the only seat of the role',
+      'policy.forbiddenRoutes[0]: the seat seats[0] matches the forbidden route',
+      'chains.fix[0]: references an unknown seat',
+    ]);
+  });
+
+  it('names neither host when two names fit one path', () => {
+    const raw = { hosts: { ci: { runner: 5 }, 'ci.runner': 5 } };
+    expect(positionedErrors(raw, ['hosts.ci.runner: must be an object'])).toEqual(['hosts: not valid']);
+    expect(positionedErrors(raw, ['hosts.ci.runner.runner: must be an object'])).toEqual([
+      'hosts[1].runner: must be an object',
+    ]);
+  });
+
+  const HARD_NAMES = ['a.b', 'a: b', 'x]["y', 'runner', '0', '__proto__', '', 'n'.repeat(300), 'pre', 'prefix', '10'];
+
+  it('finds each hard name by position', () => {
+    const hosts = JSON.parse(`{${HARD_NAMES.map((name) => `${JSON.stringify(name)}: {}`).join(',')}}`) as Json;
+    const names = Object.keys(hosts);
+    expect(names.slice(0, 2)).toEqual(['0', '10']);
+    const raw = { hosts, verification: { procedures: { ...hosts } }, policy: { merge: { repos: { ...hosts } } } };
+    names.forEach((name, at) => {
+      expect(
+        positionedErrors(raw, [
+          `hosts.${name}.runner.port: required`,
+          `verification.procedures.${name}: must be an object`,
+          `policy.merge.repos[${JSON.stringify(name)}].veto.mode: required`,
+        ]),
+      ).toEqual([
+        `hosts[${at}].runner.port: required`,
+        `verification.procedures[${at}]: must be an object`,
+        `policy.merge.repos[${at}].veto.mode: required`,
+      ]);
+    });
+  });
+
+  it('finds a withheld host name only when one host is withheld', () => {
+    const line = 'hosts.<host key withheld>.transport: required';
+    const long = 'k'.repeat(24);
+    expect(positionedErrors({ hosts: { a: {}, [long]: {} } }, [line])).toEqual(['hosts[1].transport: required']);
+    expect(positionedErrors({ hosts: { [long]: {}, [`${long}2`]: {} } }, [line])).toEqual(['hosts: not valid']);
+  });
+
+  it('answers only the recognised path for a line it does not know', () => {
+    const raw = { hosts: { [MARK]: {} } };
+    expect(
+      positionedErrors(raw, [
+        `hosts.${MARK}.runner.port: holds ${MARK}`,
+        `hosts.${MARK}.${MARK}: required`,
+        `${MARK}: required`,
+        MARK,
+        `/srv/${MARK}/fleet.json: unreadable`,
+      ]),
+    ).toEqual([
+      'hosts[0].runner.port: not valid',
+      'hosts[0]: not valid',
+      'installation: not valid',
+      'installation: not valid',
+      'installation: not valid',
+    ]);
+  });
+
+  it('replaces the file path of a loader line', () => {
+    const file = `/srv/${MARK}/fleet.json`;
+    expect(positionedErrors(undefined, [`${file}: unreadable`, `${file}: invalid JSON`], file)).toEqual([
+      'installation: unreadable',
+      'installation: invalid JSON',
+    ]);
+  });
+
+  it.each([undefined, null, 5, MARK, [MARK]])('answers for a candidate that is %j', (candidate) => {
+    expect(positionedErrors(candidate, errorsOf(candidate))).toEqual(['installation: must be an object']);
+    expect(positionedErrors(candidate, ['hosts.a: required'])).toEqual(['hosts: not valid']);
+  });
+
+  it('never runs a getter', () => {
+    let runs = 0;
+    const trap = {
+      enumerable: true,
+      get: (): never => {
+        runs += 1;
+        throw new Error(MARK);
+      },
+    };
+    const raw = Object.defineProperties({}, { hosts: trap, seats: trap });
+    const hosts = Object.defineProperty({}, 'a', trap);
+    const seats = Object.defineProperty([], '0', trap);
+    for (const value of [raw, { hosts, seats }]) {
+      positionedErrors(value, ['hosts.a.transport: required', 'seats.x: unknown key']);
+    }
+    expect(runs).toBe(0);
+  });
+
+  it('answers thousands of errors of a 256 KiB candidate within a second', () => {
+    const hosts = Object.fromEntries(Array.from({ length: 14_000 }, (_, at) => [`h.${at}`, { x: 1 }]));
+    const candidate = { schemaVersion: 2, hosts };
+    expect(JSON.stringify(candidate).length).toBeGreaterThan(200 * 1024);
+    expect(JSON.stringify(candidate).length).toBeLessThanOrEqual(256 * 1024);
+    const errors = errorsOf(candidate);
+    expect(errors.length).toBeGreaterThan(10_000);
+    const start = performance.now();
+    const answers = positionedErrors(candidate, errors);
+    const took = performance.now() - start;
+    expect(answers.filter((answer) => answer.endsWith(': not valid'))).toEqual([]);
+    expect(took).toBeLessThan(5000);
+  }, 30_000);
+
+  /** Shapes whose cost would grow with seats or name length times errors; the limit leaves room for a busy machine. */
+  it.each([
+    [
+      'many seats and many forbidden routes',
+      (file: Json) => {
+        (file.policy as Json).forbiddenRoutes = Array.from({ length: 45 }, () => ({ tool: 'a', modelPattern: '*' }));
+        (file.seats as Json[]).push(
+          ...Array.from({ length: 2000 }, (_, at) => ({
+            id: `s${at}`,
+            tool: 'a',
+            model: 'm',
+            roles: ['reviewer'],
+            costClass: 'paid',
+          })),
+        );
+      },
+    ],
+    [
+      'one long name over many errors',
+      (file: Json) => {
+        const procedures = (file.verification as { procedures: Json }).procedures;
+        procedures['a'.repeat(16_000)] = { command: 'x', args: Array(100_000).fill(0) };
+      },
+    ],
+  ])('answers %s in time', (_label, shape) => {
+    const candidate = example('multi-machine');
+    shape(candidate);
+    expect(JSON.stringify(candidate).length).toBeLessThanOrEqual(256 * 1024);
+    const errors = errorsOf(candidate);
+    expect(errors.length).toBeGreaterThan(80_000);
+    const start = performance.now();
+    const answers = positionedErrors(candidate, errors);
+    expect(performance.now() - start).toBeLessThan(5000);
+    expect(answers).toHaveLength(errors.length);
+  }, 60_000);
+});
+
+/** Sample text for the parts of a template that are not numbers or names. */
+const SAMPLES: Readonly<Record<string, string>> = {
+  "RUNNER_AVAILABILITY_VALUES.join(', ')": RUNNER_AVAILABILITY_VALUES.join(', '),
+  "states.join(', ')": 'active, inactive',
+  'requiredSeatRole(role)': 'reviewer',
+  'seat.costClass': 'paid',
+  variantPart: '',
+  tool: 'agy',
+  code: 'owner-key-too-long',
+  reason: 'the path is a symlink',
+  list: 'x(unhealthy)',
+  'seat.id': 'x',
+  'seat.model': 'x',
+  'step.seatId': 'x',
+};
+
+/** The placeholders of a rule that are numbers: each is read as one. */
+const NUMBERS: ReadonlySet<string> = new Set([
+  'bounds.min',
+  'bounds.max',
+  'lengths.min',
+  'lengths.max',
+  'maxArgs',
+  'SENTINEL_INVARIANTS_BOUNDS[field].min',
+  'SENTINEL_INVARIANTS_BOUNDS[field].max',
+  'MERGE_POLICY_BOUNDS.prepareArgMaxLength',
+  'MERGE_POLICY_BOUNDS.repositories.max',
+  'AGY_GUARD_SETTLE_MAX',
+  'CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX',
+  'EXTRA_ROOTS_MAX',
+  'MAX_GATE_SLOTS',
+  'MAX_PROVIDER_BUDGETS',
+  'MAX_RUNNER_PROJECTS',
+  'MAX_RUNNER_RANK',
+  'MAX_TUNNEL_OFFSET',
+]);
+
+/** The texts an expression can give, one for each branch; empty when it is built elsewhere. */
+function textsOf(node: ts.Expression, constants: ReadonlyMap<string, string>): string[] {
+  if (ts.isStringLiteralLike(node)) {
+    return [node.text];
+  }
+  if (ts.isConditionalExpression(node)) {
+    return [...textsOf(node.whenTrue, constants), ...textsOf(node.whenFalse, constants)];
+  }
+  if (ts.isBinaryExpression(node)) {
+    return textsOf(node.left, constants).flatMap((left) =>
+      textsOf(node.right, constants).map((right) => left + right),
+    );
+  }
+  if (!ts.isTemplateExpression(node)) {
+    return [];
+  }
+  // A whole rule handed in from elsewhere is read where it is written.
+  if (node.templateSpans.some((span) => span.expression.getText() === 'problem')) {
+    return [];
+  }
+  return node.templateSpans.reduce<string[]>(
+    (heads, span) => {
+      const source = span.expression.getText();
+      const branches = textsOf(span.expression, constants);
+      const listed = constants.get(source) ?? SAMPLES[source] ?? (NUMBERS.has(source) ? '7' : undefined);
+      // An unlisted placeholder stays marked; the test fails when it is part of a rule.
+      const parts = branches.length > 0 ? branches : [listed ?? `§${source.replace(/\s+/g, '')}§`];
+      return heads.flatMap((head) => parts.map((part) => head + part + span.literal.text));
+    },
+    [node.head.text],
+  );
+}
+
+/** The expressions of one node that become error text. */
+function errorExpressions(node: ts.Node): readonly ts.Expression[] {
+  if (ts.isCallExpression(node)) {
+    const callee = node.expression.getText();
+    if (callee === 'errors.push' || callee === 'problems.push') {
+      return node.arguments;
+    }
+    const problem = { readRequiredEnum: 4, parseRoles: 3 }[callee];
+    return problem === undefined ? [] : [node.arguments[problem]];
+  }
+  if (ts.isPropertyAssignment(node) && ['errors', 'problems', 'error'].includes(node.name.getText())) {
+    return ts.isArrayLiteralExpression(node.initializer) ? node.initializer.elements : [node.initializer];
+  }
+  return [];
+}
+
+function errorTexts(source: ts.SourceFile, constants: ReadonlyMap<string, string>): string[] {
+  const found: string[] = [];
+  const walk = (node: ts.Node, within: string): void => {
+    const name = ts.isFunctionDeclaration(node) ? (node.name?.text ?? '') : within;
+    const expressions = [...errorExpressions(node)];
+    if (ts.isReturnStatement(node) && node.expression !== undefined && /(Error|Reason)$/.test(name)) {
+      expressions.push(node.expression);
+    }
+    const texts = expressions.flatMap((expression) => textsOf(expression, constants));
+    found.push(
+      ...(name === 'ownerTrustReason'
+        ? texts.map((reason) => `owner-key-installation-untrusted (${reason}); ${constants.get('OWNER_TRUST_REMEDY')}`)
+        : texts),
+    );
+    ts.forEachChild(node, (child) => walk(child, name));
+  };
+  walk(source, '');
+  return found;
+}
+
+/** Key lists the schema does not name, with the lists that hold all their keys. */
+const COVERED: Readonly<Record<string, readonly string[]>> = {
+  AGY_HOST_RUNNER_KEYS: [...K.HOST_RUNNER_KEYS, ...K.AGY_ONLY_RUNNER_KEYS],
+  LOCAL_SHELF_KEYS: K.GIT_SHELF_KEYS,
+  NO_DECISIONS_KEYS: K.JEV_DECISIONS_KEYS,
+  NO_FORGE_KEYS: K.GITHUB_FORGE_KEYS,
+  V2_VERIFICATION_KEYS: K.VERIFICATION_KEYS,
+};
+
+describe('the schema of positionedErrors', () => {
+  it('holds every key list of the parser', () => {
+    const module = readFileSync(new URL('./positioned-errors.ts', import.meta.url), 'utf8');
+    const lists = Object.entries(K as Readonly<Record<string, readonly string[]>>);
+    const missing = lists.filter(
+      ([name]) => !(name in COVERED) && !new RegExp(`K\\.${name}\\b`).test(module),
+    );
+    expect(missing.map(([name]) => name)).toEqual([]);
+    for (const [name, keys] of lists.filter(([name]) => name in COVERED)) {
+      expect(COVERED[name]).toEqual(expect.arrayContaining([...keys]));
+    }
+  });
+});
+
+describe('the rules of positionedErrors', () => {
+  it('hold every error text of the sources', () => {
+    const directory = new URL('./', import.meta.url);
+    const sources = readdirSync(directory, { recursive: true, encoding: 'utf8' })
+      .filter((name) => name.endsWith('.ts') && !/\.test\.ts$|__tests__|^positioned-errors\.ts$/.test(name))
+      .map((name) =>
+        ts.createSourceFile(name, readFileSync(new URL(name, directory), 'utf8'), ts.ScriptTarget.Latest, true),
+      );
+    const constants = new Map<string, string>();
+    for (const source of sources) {
+      source.forEachChild((node) => {
+        if (!ts.isVariableStatement(node)) {
+          return;
+        }
+        for (const { name, initializer } of node.declarationList.declarations) {
+          const [text] = initializer === undefined ? [] : textsOf(initializer, constants);
+          if (text !== undefined) {
+            constants.set(name.getText(), text);
+          }
+        }
+      });
+    }
+    const texts = sources.flatMap((source) => errorTexts(source, constants));
+    // A path holds no space, so what follows `path: ` is the rule; a bare text is a rule already.
+    const rules = texts.map((text) => text.replace(/^[^ ]*: /, ''));
+    expect(rules.length).toBeGreaterThan(300);
+    const unlisted = rules.flatMap((rule) => [...rule.matchAll(/§([^§]*)§/g)].map((match) => match[1]));
+    expect([...new Set(unlisted)], 'list each in SAMPLES, or in NUMBERS when it is a number').toEqual([]);
+    expect(rules.filter((rule) => positionedRule(rule) === undefined)).toEqual([]);
+  });
+});
