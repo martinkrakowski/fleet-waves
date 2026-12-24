@@ -135,6 +135,13 @@ function offlineLine(kept: LastKnown, reason: string, nowIso: string): string {
   return `offline, last known ${age}: ${reason} (actions disabled)`;
 }
 
+/** What the shell says about a write that failed. */
+function writeFailureLine({ reason, outcomeUnknown }: TuiApiFailure): string {
+  return outcomeUnknown === true
+    ? `outcome unknown: ${reason}; check the list before you try again`
+    : `refused: ${reason}`;
+}
+
 type ParsedArgs =
   | { readonly ok: true; readonly threadId: string | null }
   | { readonly ok: false; readonly message: string };
@@ -388,7 +395,7 @@ export async function tuiCommand(
     if (effect.kind === 'answer') {
       const result = await api.answerQuestion(effect.input);
       if (!result.ok) {
-        return `refused: ${result.reason}`;
+        return writeFailureLine(result);
       }
       return result.replayed ? 'answer was already recorded' : 'answer recorded';
     }
@@ -397,7 +404,7 @@ export async function tuiCommand(
     }
     const result = await api.givePermissionVerdict(threadId, effect.requestId, effect.decision);
     if (!result.ok) {
-      return `refused: ${result.reason}`;
+      return writeFailureLine(result);
     }
     return result.conflict ? `a different verdict was recorded first: ${result.decision}` : `verdict recorded: ${result.decision}`;
   }

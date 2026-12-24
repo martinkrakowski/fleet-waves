@@ -18,7 +18,16 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as h3 from "h3";
 import { createApp, createRouter, toNodeListener } from "h3";
-import { draftFromCurrent, readInstallationFile, writeInstallation as engineWrite } from "@fleet/onboarding";
+import { positionedErrors } from "@fleet/installation";
+import {
+  detectInitEnvironment,
+  diffInstallationText,
+  draftFromCurrent,
+  readInstallationFile,
+  serialiseInstallationCandidate,
+  writeInstallation as engineWrite,
+} from "@fleet/onboarding";
+import { recommendSeats } from "@fleet/tooling";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { bootstrapSetupModeFromEnv } from "../server/wiring/setup-mode.js";
@@ -42,9 +51,19 @@ vi.mock("@fleet/onboarding", async (importOriginal) => {
     // The real read, wrapped so one test can change the file right after it.
     readInstallationFile: vi.fn(actual.readInstallationFile),
     writeInstallation: vi.fn(actual.writeInstallation),
+    detectInitEnvironment: vi.fn(actual.detectInitEnvironment),
     runDoctor: (...args: Parameters<typeof actual.runDoctor>) =>
       doctorLines.source?.() ?? actual.runDoctor(...args),
   };
+});
+
+vi.mock("@fleet/installation", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@fleet/installation")>();
+  return { ...actual, positionedErrors: vi.fn(actual.positionedErrors) };
+});
+vi.mock("@fleet/tooling", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@fleet/tooling")>();
+  return { ...actual, recommendSeats: vi.fn(actual.recommendSeats) };
 });
 
 // Nitro auto-imports h3 utilities into the global scope at build time;
@@ -1064,8 +1083,159 @@ describe("API /setup routes", () => {
       expect(result.status).toBe(200);
       const body = result.body as { ok: boolean; errors: string[] };
       expect(body.ok).toBe(false);
-      expect(body.errors).toHaveLength(250_000);
-      expect(body.errors.at(-1)).toMatch(/^policy\.forbiddenRoutes\[99\]: the seat seats\[\d+\] matches/);
+      expect(body.errors).toHaveLength(101);
+      expect(body.errors[0]).toMatch(/^policy\.forbiddenRoutes\[0\]: the seat seats\[\d+\] matches/);
+      expect(body.errors[99]).toMatch(/^policy\.forbiddenRoutes\[0\]: the seat seats\[\d+\] matches/);
+      expect(body.errors.at(-1)).toBe("more than 900 more lines are not listed");
     }, 60_000);
+  });
+
+  describe("the free texts of an answer", () => {
+    // Made up, and assembled so that no such literal sits in the code.
+    const PLANTED = "gh" + "p_" + "q".repeat(36);
+    const LINES = [`bad ${PLANTED}`, ...Array.from({ length: 100 }, (_, at) => `line ${at}`)];
+    const BOUNDED = ["bad <redacted>", ...LINES.slice(1, 100), "1 more lines are not listed"];
+    const INVALID = JSON.stringify({ schemaVersion: 2, hosts: {} });
+    const CANDIDATE = { schemaVersion: 2, hosts: {} };
+
+    /** The answer's text, which must hold no part of the planted value, and its body. */
+    async function answer(path: string, body?: unknown): Promise<Record<string, unknown>> {
+      const response = await fetch(`${baseUrl}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const text = await response.text();
+      expect(text).not.toContain(PLANTED.slice(0, 8));
+      return JSON.parse(text) as Record<string, unknown>;
+    }
+
+    const REFUSALS: [string, () => Promise<Record<string, unknown>>][] = [
+      ["state", () => answer("/setup/state")],
+      ["draft", () => answer("/setup/draft")],
+      ["validate", () => answer("/setup/validate", { candidate: CANDIDATE })],
+      ["write", () => answer("/setup/write", { candidate: CANDIDATE, expectedHash: "absent" })],
+      ["doctor", () => answer("/setup/doctor", {})],
+    ];
+
+    it.each(REFUSALS)("bounds the error lines of %s", async (route, send) => {
+      // A write goes over an absent file, so that the candidate is what is refused.
+      if (route !== "write") writeFileSync(installationFile, INVALID, { mode: 0o600 });
+      vi.mocked(positionedErrors).mockReturnValueOnce(LINES);
+      expect((await send()).errors).toEqual(BOUNDED);
+    });
+
+    it.each(REFUSALS.filter(([route]) => route === "state" || route === "draft" || route === "validate"))(
+      "bounds why %s could not read the file",
+      async (_route, send) => {
+        vi.mocked(readInstallationFile).mockResolvedValueOnce({ status: "unreadable", reason: PLANTED });
+        expect((await send()).errors).toEqual(["installation file unreadable: <redacted>"]);
+      },
+    );
+
+    it("bounds both sides of the diff, line for line", async () => {
+      writeFileSync(installationFile, `{\n  "old": "${PLANTED}"\n}\n`, { mode: 0o600 });
+      const candidate = { ...CANDIDATE, note: PLANTED };
+      const body = await answer("/setup/validate", { candidate });
+      const diff = body.diff as { removed: string[]; added: string[] };
+      expect(diff.removed).toContain('  "old": "<redacted>"');
+      expect(diff.added).toContain('  "note": "<redacted>"');
+    });
+
+    it("shows what changed between a header text and a footer text", async () => {
+      const header = ["-----BEGIN", "PRIVATE", "KEY-----"].join(" ");
+      const footer = header.replace("BEGIN", "END");
+      const candidate = {
+        ...(JSON.parse(VALID_INSTALLATION) as object),
+        verification: {
+          procedures: {
+            "first-gate": { command: "fleet-verify", args: [header] },
+            "new-gate": { command: "/tmp/other-program", args: ["/tmp/other-program", "--flag"] },
+          },
+        },
+        waves: { baseUrl: "https://elsewhere.example", tokenFile: footer },
+      };
+      const body = await answer("/setup/validate", { candidate });
+      const added = (body.diff as { added: string[] }).added.join("\n");
+      expect(added).toContain("[private key withheld]");
+      for (const shown of ["new-gate", "/tmp/other-program", "--flag", "https://elsewhere.example"]) {
+        expect(added).toContain(shown);
+      }
+    });
+
+    it("answers the path of a written file unchanged", async () => {
+      installationFile = join(tempDir, PLANTED, "fleet.json");
+      mkdirSync(dirname(installationFile));
+      setInstallationFileEnv();
+      const candidate: unknown = JSON.parse(VALID_INSTALLATION);
+      const result = await post("/setup/write", { candidate, expectedHash: "absent" });
+      expect(result.body).toMatchObject({ status: "written", file: installationFile });
+    });
+
+    it("bounds what detection observed", async () => {
+      vi.mocked(detectInitEnvironment).mockResolvedValueOnce({
+        platform: PLANTED,
+        cwd: `/srv/${PLANTED}`,
+        platformTools: [{ name: "git", present: true, version: `git ${PLANTED}` }],
+        enabledTools: [
+          {
+            id: "opencode",
+            installed: true,
+            detectOutput: `1.0 ${PLANTED}\n${PLANTED}`,
+            signIn: "signed-in",
+            models: [{ id: "p/one" }, { id: PLANTED }, { id: "p/two" }],
+          },
+        ],
+      });
+      const body = await answer("/setup/detect", { enabledTools: ["opencode"] });
+      expect(body).toMatchObject({ cwd: "", enabledTools: [{ models: [{ id: "p/one" }, { id: "p/two" }] }] });
+    });
+
+    it("bounds the skipped lines and the reasons of a recommendation", async () => {
+      const skipped = await answer("/setup/recommend", { tools: [{ id: "opencode", signIn: PLANTED }], models: {} });
+      expect(JSON.stringify(skipped.skipped)).toContain("<redacted>");
+      vi.mocked(recommendSeats).mockReturnValueOnce({
+        version: "1",
+        outcome: "no-valid-catalogue",
+        reasons: [`why ${PLANTED}`],
+        skipped: [],
+      });
+      expect((await answer("/setup/recommend", { tools: [], models: {} })).reasons).toEqual(["why <redacted>"]);
+    });
+
+    it("bounds the subject of each doctor line", async () => {
+      writeFileSync(installationFile, VALID_INSTALLATION, { mode: 0o600 });
+      const line = { scope: "host", subject: PLANTED, check: "c", status: "PASS", detail: "d" };
+      doctorLines.source = async function* () {
+        yield line;
+      };
+      const response = await fetch(`${baseUrl}/setup/doctor`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(await response.text()).toBe(`${JSON.stringify({ ...line, subject: "<redacted>" })}\n`);
+      doctorLines.source = undefined;
+    });
+
+    it("answers an ordinary detection, recommendation and diff as the engine gives them", async () => {
+      const detection = {
+        platform: "Linux",
+        cwd: "/srv/fleet",
+        platformTools: [{ name: "git", present: true, version: "git version 2.50.0" }],
+        enabledTools: [],
+      };
+      vi.mocked(detectInitEnvironment).mockResolvedValueOnce(detection);
+      expect(JSON.stringify(await answer("/setup/detect", {}))).toBe(JSON.stringify(detection));
+
+      const input = { tools: [{ id: "opencode" as const, signIn: "signed-out" as const }], models: {} };
+      const engine = recommendSeats({ ...input, policy: {}, allAgyHostsFull: false });
+      expect(JSON.stringify(await answer("/setup/recommend", input))).toBe(JSON.stringify(engine));
+
+      const candidate: unknown = JSON.parse(VALID_INSTALLATION);
+      const body = await answer("/setup/validate", { candidate });
+      expect(body).toMatchObject({ ok: true, errors: [] });
+      expect(body.diff).toEqual(diffInstallationText("", serialiseInstallationCandidate(candidate as never)));
+    });
   });
 });

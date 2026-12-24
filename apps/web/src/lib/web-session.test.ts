@@ -12,7 +12,14 @@ import type { AddressInfo } from "node:net";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
-import { parseActionResponse, requestAttemptAcceptance, writeAnswerPayload } from "../app/attempt/attempt-actions";
+import {
+  noAnswerArrived,
+  parseActionResponse,
+  requestAttemptAcceptance,
+  timeLimitReason,
+  unknownTitle,
+  writeAnswerPayload,
+} from "../app/attempt/attempt-actions";
 import { submitConductorHalt, submitRunStop } from "../app/conductor/run-controls";
 import { revokeApiToken } from "../app/tokens/token-actions";
 import { mapWriteFailure } from "./api/board-actions";
@@ -587,7 +594,7 @@ describe("the time limit covers the answer body", () => {
   ] as const)("makes a write with status %i and a %s body unknown", async (status, fault, error) => {
     await faulty(status, fault, async (fetchImpl) => {
       const result = await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl, timeoutMs: 300 });
-      expect(result).toEqual({ ok: false, status: null, error });
+      expect(result).toEqual({ ok: false, status: null, error, incomplete: error === CUT_WRITE ? "cut" : "late" });
       expect(parseActionResponse("stop", null, { error }).status).toBe("unknown");
     });
   });
@@ -625,7 +632,7 @@ describe("the time limit covers the answer body", () => {
         return new Response(new ReadableStream({ cancel }));
       }) as typeof fetch;
       const result = await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl, timeoutMs: 10 });
-      expect(result).toEqual({ ok: false, status: null, error: LATE_WRITE });
+      expect(result).toEqual({ ok: false, status: null, error: LATE_WRITE, incomplete: "late" });
       expect(cancel).toHaveBeenCalledOnce();
     }
   });
@@ -656,6 +663,57 @@ describe("the time limit covers the answer body", () => {
   });
 });
 
+describe("what an attempt write with no usable answer says", () => {
+  const RAN = "The action may have been carried out or may still be going on.";
+  const CUT = "The answer was cut off; the action may have been carried out or may still be going on.";
+  const late = (seconds: number) => `No complete answer arrived within ${seconds} seconds. ${RAN}`;
+  const WRITES = ["reconcile", "stop", "collect", "acceptance"] as const;
+  const TITLES = {
+    reconcile: ["Reconcile: no answer", "Reconcile outcome unknown"],
+    stop: ["Stop: no answer", "Stop outcome unknown"],
+    collect: ["Collect artifacts: no answer", "Collect artifacts outcome unknown"],
+    acceptance: ["Request acceptance: no answer", "Acceptance outcome unknown."],
+  };
+
+  async function said(write: (typeof WRITES)[number], fetchImpl: typeof fetch) {
+    const send = (input: Parameters<typeof postWriteOperation>[0]) =>
+      postWriteOperation({ ...input, storage: signedIn(), fetchImpl, timeoutMs: 300 });
+    if (write === "acceptance") {
+      const input = { attemptId: "a1", candidateHeadSha: "a".repeat(40), reviewerModel: "m" };
+      const outcome = await requestAttemptAcceptance(input, send);
+      if (outcome.ok || !("noAnswer" in outcome || outcome.kind === "unknown" || outcome.kind === "timeout")) return outcome;
+      return { title: unknownTitle(write, "noAnswer" in outcome && outcome.noAnswer === true), reason: outcome.reason };
+    }
+    const result = await send({ operationId: write });
+    const outcome = parseActionResponse(write, result.status, writeAnswerPayload(result));
+    if (outcome.status !== "unknown") return outcome;
+    return { title: unknownTitle(write, noAnswerArrived(result)), reason: outcome.reason };
+  }
+
+  const cases = WRITES.flatMap((write) => [
+    [write, 200, "cut", 1, CUT] as const,
+    [write, 200, "cut after complete JSON", 1, CUT] as const,
+    [write, 200, "stalled", 1, late(write === "acceptance" ? 5 : 10)] as const,
+    [write, 200, "no headers", 0, timeLimitReason(write === "acceptance" ? 5_000 : 10_000)] as const,
+  ]);
+
+  it.each([...cases, ...[401, 403, 409, 503].map((status) => ["stop", status, "cut", 1, CUT] as const)])(
+    "%s with status %i and %s",
+    (write, status, fault, title, reason) =>
+      faulty(status, fault, async (fetchImpl) => {
+        expect(await said(write, fetchImpl)).toEqual({ title: TITLES[write][title], reason });
+      }),
+  );
+
+  it.each(WRITES)("%s with a connection that fails says that no answer arrived", async (write) => {
+    const failing = (() => Promise.reject(new TypeError("fetch failed"))) as typeof fetch;
+    expect(await said(write, failing)).toEqual({
+      title: TITLES[write][0],
+      reason: `No answer arrived; the action may have been carried out or may still be going on.`,
+    });
+  });
+});
+
 describe("a write that gets no headers within the limit", () => {
   const aborted = () => new DOMException("This operation was aborted", "AbortError");
   const silent = ((_input: unknown, init: RequestInit) =>
@@ -666,12 +724,11 @@ describe("a write that gets no headers within the limit", () => {
       const result = await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl, timeoutMs: 300 });
       expect(result).toEqual({ ok: false, status: null, error: LATE_WRITE });
       if (result.ok) return;
-      const timedOut = "No answer arrived within the time limit.";
       const action = parseActionResponse("stop", result.status, writeAnswerPayload(result));
-      expect(action).toEqual({ status: "unknown", reason: timedOut });
+      expect(action).toEqual({ status: "unknown", reason: timeLimitReason(10_000) });
       const input = { attemptId: "a1", candidateHeadSha: "a".repeat(40), reviewerModel: "m" };
       const accepted = await requestAttemptAcceptance(input, async () => result);
-      expect(accepted).toEqual({ ok: false, kind: "timeout", reason: timedOut });
+      expect(accepted).toEqual({ ok: false, kind: "timeout", reason: timeLimitReason(5_000), noAnswer: true });
       expect(mapWriteFailure(result)).toMatchObject({ code: "timeout", reason: LATE_WRITE });
       expect(await revokeApiToken("t1", async () => result)).toMatchObject({ reason: LATE_WRITE });
     }));

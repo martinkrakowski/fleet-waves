@@ -300,23 +300,21 @@ function finiteNonNegativeOrNull(value: unknown): number | null {
 }
 
 /**
- * The token total and wall time under `usage` in agy's parsed result. Only the
- * two declared values enter the snapshot, so whatever else agy prints beside
- * them neither reaches the record nor costs a number. A number that is missing
- * or is not finite and non-negative reads as `null`; nothing is coerced.
+ * The token total and wall time under `usage` in agy's parsed result. Only
+ * these two own keys are read, so whatever else agy prints beside them neither
+ * reaches the record nor costs a number. Each value is judged on its own: one
+ * that is missing or is not a finite, non-negative number reads as `null`
+ * without affecting the other; nothing is coerced.
  */
 function readAgyRunUsageFields(usage: unknown): AgyRunUsageRecord {
   if (!isPlainRecord(usage) || Object.hasOwn(usage, 'length')) {
     return { tokensTotal: null, wallSeconds: null };
   }
   const wallKey = Object.hasOwn(usage, 'wall_seconds') ? 'wall_seconds' : 'wallSeconds';
-  const declared = readPlainRequest<{ readonly tokens: unknown; readonly wall: unknown }>({
-    tokens: usage['total_tokens'],
-    wall: usage[wallKey],
-  });
+  const own = (key: string): unknown => (Object.hasOwn(usage, key) ? usage[key] : undefined);
   return {
-    tokensTotal: finiteNonNegativeOrNull(declared?.tokens),
-    wallSeconds: finiteNonNegativeOrNull(declared?.wall),
+    tokensTotal: finiteNonNegativeOrNull(own('total_tokens')),
+    wallSeconds: finiteNonNegativeOrNull(own(wallKey)),
   };
 }
 

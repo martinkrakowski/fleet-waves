@@ -77,10 +77,10 @@ describe("attempt write wiring", () => {
 
   it("closes each dialog at the start, and only when the store took the write", () => {
     expect(between("function confirmAction", "async function sendAction")).toMatch(
-      /const started = attemptWrites\.start\(data\.attemptId, op, ACTION_SPECS\[op\]\.label, send, Date\.now\(\)\);\s*if \(started !== null\) setPendingOp\(null\);\s*\}/,
+      /const started = attemptWrites\.start\(data\.attemptId, op, ACTION_SPECS\[op\]\.label, send, Date\.now\(\)\);\s*if \(started === null\) return;\s*setPendingOp\(null\);\s*ignoreSecondClick\(window\);\s*\}/,
     );
     expect(between("function confirmAcceptance", "async function sendAcceptance")).toMatch(
-      /const started = attemptWrites\.start\(data\.attemptId, "acceptance", "Request acceptance", send, Date\.now\(\)\);\s*if \(started !== null\) setAcceptanceOpen\(false\);\s*\}/,
+      /const started = attemptWrites\.start\(data\.attemptId, "acceptance", "Request acceptance", send, Date\.now\(\)\);\s*if \(started === null\) return;\s*setAcceptanceOpen\(false\);\s*ignoreSecondClick\(window\);\s*\}/,
     );
     expect(operations).not.toContain("await attemptWrites");
     expect(operations.match(/confirmDisabled=\{[^}]*running !== null/g)).toHaveLength(1);
@@ -103,15 +103,65 @@ describe("attempt write wiring", () => {
   });
 
   it("does not make the running line a live region", () => {
-    expect(operations).toMatch(/running !== null \? \(\s*<p>\s*\{/);
+    expect(operations).toContain("<RunningLine");
     expect(operations).not.toContain("aria-live");
+  });
+
+  it("describes the four buttons, while a write runs, by the part of the line that does not tick", () => {
+    expect(operations.match(/aria-describedby=\{running !== null \? reasonId : undefined\}/g)).toHaveLength(2);
+    expect(operations).toContain("<span id={reasonId}>{WAITING_REASON}</span>");
+    expect(operations.match(/id=\{reasonId\}/g)).toHaveLength(1);
+  });
+
+  it("ticks only inside the running line, which is there only while a write runs", () => {
+    expect(operations.match(/startTicking\(/g)).toHaveLength(1);
+    expect(operations).toMatch(/useEffect\(\s*\(\) =>\s*startTicking\(/);
+    expect(operations).toMatch(/\{running !== null && startedAtMs !== null \? \(\s*<RunningLine/);
+    expect(operations).not.toContain("setInterval");
+    expect(client).not.toContain("startTicking");
+  });
+
+  it("advances the running line from the clock, each tick of each write", () => {
+    expect(operations).toMatch(
+      /useEffect\(\s*\(\) =>\s*startTicking\(\(\) => \{\s*const now = Date\.now\(\);\s*setNowMs\(now\);\s*attemptWrites\.noteSlow\(attemptId, writeLabel\(write\), WRITE_LIMIT_MS\[write\], now\);\s*\}, document\),\s*\[attemptId, write, startedAtMs\],\s*\);/,
+    );
+    expect(operations).toContain("runningLine(writeLabel(write), startedAtMs, nowMs, WRITE_LIMIT_MS[write])");
+  });
+
+  it("says after how long an answer came, counted from the start of the write", () => {
+    expect(operations).toContain(
+      "elapsedText(Date.now() - (attemptWrites.get(data.attemptId).startedAtMs ?? Date.now()))",
+    );
+    expect(operations.match(/ after \$\{elapsed\(\)\}\./g)).toHaveLength(2);
+  });
+
+  it("titles an unknown outcome by whether any answer arrived", () => {
+    expect(operations).toContain("title: unknownTitle(op, noAnswerArrived(result)),");
+    expect(operations).toContain('title: unknownTitle("acceptance", result.noAnswer === true),');
+  });
+
+  it("gives each write the limit its texts name", () => {
+    expect(operations).toContain("timeoutMs: WRITE_LIMIT_MS[input.operationId]");
+  });
+
+  it("clears the copy note when a result arrives, and watches the attempt it shows", () => {
+    expect(client).toMatch(/onResult\(\(writtenId, text\) => \{\s*setCopied\(null\);/);
+    expect(client).toContain("useAttemptWrite(data.attemptId)");
+    expect(client).toContain("attemptWrites.takeReload(data.attemptId)");
+    expect(client).not.toMatch(/useAttemptWrite\(["'`]/);
+  });
+
+  it("dims a button that is not natively disabled, also under the pointer", () => {
+    const css = read("attempt.module.css");
+    expect(css).toMatch(/\.actionRow button\[aria-disabled="true"\] \{\s*opacity: 0\.55;\s*cursor: not-allowed;/);
+    expect(css).toMatch(/\.actionRow button\[aria-disabled="true"\]:hover \{\s*background: var\(--bg-surface\);/);
   });
 
   it("shows which write is running and ends each with its banner", () => {
     expect(operations).toMatch(
-      /running !== null \? \(\s*<p>\s*\{running === "acceptance" \? "Request acceptance" : ACTION_SPECS\[running\]\.label\} is\s*running for this attempt\./,
+      /write === "acceptance" \? "Request acceptance" : ACTION_SPECS\[write\]\.label/,
     );
-    expect(operations).toContain("setBanner(bannerState);\n    attemptWrites.finish(data.attemptId, outcome, reload);");
+    expect(operations).toContain("attemptWrites.setBanner(data.attemptId, bannerState);\n    attemptWrites.finish(data.attemptId, spokenResult(bannerState), reload);");
   });
 
   it("loads the record again after a completed or unknown write, not after a refused (second) or failed (last) one", () => {
@@ -138,7 +188,7 @@ describe("action dialog and select wiring", () => {
     // The dialog is closed once the write starts, so it is never held open.
     expect(operations).not.toContain("busy=");
     expect(operations).toMatch(
-      /result\.kind === "timeout" \|\| result\.kind === "unknown"\)\s*\) \{\s*setBanner\(\{\s*tone: "warn",\s*title: "Acceptance outcome unknown\."/,
+      /result\.kind === "timeout" \|\| result\.kind === "unknown"\)\s*\) \{\s*banner = \{\s*tone: "warn",\s*title: unknownTitle\("acceptance", result\.noAnswer === true\),/,
     );
   });
 

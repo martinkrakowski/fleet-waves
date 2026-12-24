@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useId, useState } from "react";
 import Link from "next/link";
 import {
   AlertBox,
@@ -23,9 +23,25 @@ import {
   requestAttemptAcceptance,
   writeAnswerPayload,
   UNKNOWN_OUTCOME_FOLLOW_UP,
+  WRITE_LIMIT_MS,
+  noAnswerArrived,
+  unknownTitle,
   type AttemptWriteOp,
 } from "../attempt-actions";
-import { attemptWrites, useAttemptWrite, type AttemptBanner } from "../attempt-write-state";
+import {
+  attemptWrites,
+  spokenResult,
+  useAttemptWrite,
+  type AttemptBanner,
+  type AttemptWriteName,
+} from "../attempt-write-state";
+import {
+  elapsedText,
+  ignoreSecondClick,
+  runningLine,
+  startTicking,
+  WAITING_REASON,
+} from "../attempt-running";
 import {
   acceptanceConfirmCopy,
   acceptanceEligibility,
@@ -49,7 +65,40 @@ export type AttemptWriteExecutor = (input: {
 }) => Promise<PostWriteOperationResult>;
 
 const defaultExecuteWrite: AttemptWriteExecutor = (input) =>
-  postWriteOperation(input);
+  postWriteOperation({ ...input, timeoutMs: WRITE_LIMIT_MS[input.operationId] });
+
+const writeLabel = (write: AttemptWriteName): string =>
+  write === "acceptance" ? "Request acceptance" : ACTION_SPECS[write].label;
+
+/** The line under the actions while a write runs. It alone ticks, and is not a live region. */
+function RunningLine({
+  attemptId,
+  write,
+  startedAtMs,
+  reasonId,
+}: {
+  attemptId: string;
+  write: AttemptWriteName;
+  startedAtMs: number;
+  reasonId: string;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(
+    () =>
+      startTicking(() => {
+        const now = Date.now();
+        setNowMs(now);
+        attemptWrites.noteSlow(attemptId, writeLabel(write), WRITE_LIMIT_MS[write], now);
+      }, document),
+    [attemptId, write, startedAtMs],
+  );
+  return (
+    <p>
+      {runningLine(writeLabel(write), startedAtMs, nowMs, WRITE_LIMIT_MS[write])}{" "}
+      <span id={reasonId}>{WAITING_REASON}</span>
+    </p>
+  );
+}
 
 export function LiveOperationsCard({
   data,
@@ -68,7 +117,8 @@ export function LiveOperationsCard({
   executeWrite?: AttemptWriteExecutor;
 }) {
   const [pendingOp, setPendingOp] = useState<AttemptWriteOp | null>(null);
-  const { running, banner } = useAttemptWrite(data.attemptId);
+  const { running, startedAtMs, banner } = useAttemptWrite(data.attemptId);
+  const reasonId = useId();
   const acceptancePending = running === "acceptance";
   const [acceptanceOpen, setAcceptanceOpen] = useState(false);
   const [reviewerModel, setReviewerModel] = useState("");
@@ -99,14 +149,15 @@ export function LiveOperationsCard({
     }
   }
 
-  const setBanner = (next: AttemptBanner): void =>
-    attemptWrites.setBanner(data.attemptId, next);
-
   /** `reload`: completed and unknown outcomes may have changed the record. */
-  function finish(outcome: string, bannerState: AttemptBanner, reload: boolean): void {
-    setBanner(bannerState);
-    attemptWrites.finish(data.attemptId, outcome, reload);
+  function finish(bannerState: AttemptBanner, reload: boolean): void {
+    attemptWrites.setBanner(data.attemptId, bannerState);
+    attemptWrites.finish(data.attemptId, spokenResult(bannerState), reload);
   }
+
+  /** How long the running write has taken, from the clock. */
+  const elapsed = (): string =>
+    elapsedText(Date.now() - (attemptWrites.get(data.attemptId).startedAtMs ?? Date.now()));
 
   // A trigger stays focusable while a write runs, so the click is refused here.
   function openWhenIdle(open: () => void): void {
@@ -120,7 +171,9 @@ export function LiveOperationsCard({
     }
     const send = () => sendAction(op, attempt);
     const started = attemptWrites.start(data.attemptId, op, ACTION_SPECS[op].label, send, Date.now());
-    if (started !== null) setPendingOp(null);
+    if (started === null) return;
+    setPendingOp(null);
+    ignoreSecondClick(window);
   }
 
   async function sendAction(op: AttemptWriteOp, attempt: AttemptDetail): Promise<void> {
@@ -128,7 +181,6 @@ export function LiveOperationsCard({
     const request = buildActionRequest(op, attempt);
     if (!request.ok) {
       finish(
-        `${spec.label} refused: ${request.reason}`,
         {
           tone: "warn",
           title: `${spec.label} refused`,
@@ -147,18 +199,16 @@ export function LiveOperationsCard({
     switch (outcome.status) {
       case "completed":
         finish(
-          `${outcome.summary} ${outcome.outcome}`,
           {
             tone: "ok",
-            title: outcome.summary,
-            detail: outcome.outcome,
+            title: `${outcome.summary} after ${elapsed()}.`,
+            detail: "The record is loaded again.",
           },
           true,
         );
         return;
       case "refused":
         finish(
-          `${spec.label} refused: ${outcome.reason}`,
           {
             tone: "warn",
             title: `${spec.label} refused`,
@@ -170,10 +220,9 @@ export function LiveOperationsCard({
         return;
       case "unknown":
         finish(
-          `${spec.label} outcome unknown: ${outcome.reason}`,
           {
             tone: "warn",
-            title: `${spec.label} outcome unknown`,
+            title: unknownTitle(op, noAnswerArrived(result)),
             detail: outcome.reason,
             followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
           },
@@ -182,7 +231,6 @@ export function LiveOperationsCard({
         return;
       default:
         finish(
-          `${spec.label} failed: ${outcome.reason}`,
           {
             tone: "danger",
             title: `${spec.label} failed`,
@@ -206,7 +254,9 @@ export function LiveOperationsCard({
     const head = eligibility.candidateHeadSha;
     const send = () => sendAcceptance(attempt, head);
     const started = attemptWrites.start(data.attemptId, "acceptance", "Request acceptance", send, Date.now());
-    if (started !== null) setAcceptanceOpen(false);
+    if (started === null) return;
+    setAcceptanceOpen(false);
+    ignoreSecondClick(window);
   }
 
   async function sendAcceptance(attempt: AttemptDetail, candidateHeadSha: string): Promise<void> {
@@ -215,46 +265,43 @@ export function LiveOperationsCard({
       candidateHeadSha,
       reviewerModel: reviewerModel,
     });
-    let announcement = "Request acceptance did not complete";
+    let banner: AttemptBanner;
     if (result.ok && result.outcome === "accepted") {
-      announcement = "Acceptance requested";
-      setBanner({
+      banner = {
         tone: "ok",
-        title: "Acceptance requested.",
-        detail: `Receipt ${result.receiptId} at head ${result.candidateHeadSha}.`,
-      });
+        title: `Request acceptance: the API answered 'accepted' after ${elapsed()}.`,
+        detail: `Receipt ${result.receiptId} at head ${result.candidateHeadSha}. The record is loaded again.`,
+      };
     } else if (result.ok && result.outcome === "rejected") {
-      setBanner({
+      banner = {
         tone: "warn",
         title: "Acceptance rejected.",
         detail: result.reason,
-      });
+      };
     } else if (!result.ok && (result.kind === "timeout" || result.kind === "unknown")) {
-      setBanner({
+      banner = {
         tone: "warn",
-        title: "Acceptance outcome unknown.",
+        title: unknownTitle("acceptance", result.noAnswer === true),
         detail: result.reason,
         followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
-      });
-      announcement = "Request acceptance outcome unknown";
+      };
     } else if (!result.ok && result.kind === "malformed-response") {
       // An acceptance was recorded, for another head than the one confirmed.
-      setBanner({
+      banner = {
         tone: "warn",
         title: "Acceptance answer named a different head.",
         detail: result.reason,
         followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
-      });
-      announcement = "Request acceptance answered for a different head";
+      };
     } else {
-      setBanner({
+      banner = {
         tone: "danger",
         title: "Request acceptance failed.",
         detail: result.reason,
-      });
+      };
     }
     // The write has settled; the next read is the truth, never an optimistic one.
-    attemptWrites.finish(data.attemptId, announcement, true);
+    finish(banner, true);
   }
 
   return (
@@ -280,6 +327,7 @@ export function LiveOperationsCard({
                 tone={spec.tone}
                 disabled={disabledReason !== null}
                 aria-disabled={disabled ? "true" : undefined}
+                aria-describedby={running !== null ? reasonId : undefined}
                 onClick={() => openWhenIdle(() => setPendingOp(op))}
               >
                 {spec.label}
@@ -309,6 +357,7 @@ export function LiveOperationsCard({
             tone="neutral"
             disabled={!eligibility.eligible}
             aria-disabled={!eligibility.eligible || running !== null ? "true" : undefined}
+            aria-describedby={running !== null ? reasonId : undefined}
             onClick={() => openWhenIdle(() => setAcceptanceOpen(true))}
           >
             Request acceptance
@@ -358,11 +407,14 @@ export function LiveOperationsCard({
             </>
           ) : null}
         </div>
-        {running !== null ? (
-          <p>
-            {running === "acceptance" ? "Request acceptance" : ACTION_SPECS[running].label} is
-            running for this attempt. Actions wait until it answers.
-          </p>
+        {running !== null && startedAtMs !== null ? (
+          <RunningLine
+            key={startedAtMs}
+            attemptId={data.attemptId}
+            write={running}
+            startedAtMs={startedAtMs}
+            reasonId={reasonId}
+          />
         ) : null}
         {banner !== null ? (
           <Banner tone={banner.tone} title={banner.title} className={styles.actionBanner}>
