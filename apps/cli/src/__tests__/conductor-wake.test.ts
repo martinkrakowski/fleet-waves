@@ -1,14 +1,19 @@
 // Conductor change-feed wake reader tests — K9.
 /**
  * The reader module (`conductor-wake.ts`) is pure app-level code: every test
- * here runs against local files and a fake `fetchImpl`, never the network.
+ * here runs against local files and a fake `fetchImpl`, or a server on the
+ * loopback address.
  */
 
-import { chmodSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import type * as NodeFs from 'node:fs';
+import { chmodSync, mkdtempSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   normalizeWakeBaseUrl,
@@ -17,6 +22,26 @@ import {
   readWakeToken,
   resolveWakeConfig,
 } from '../conductor-wake.js';
+
+/** Runs once, right after the next check of a file, so a test can change the path under the reader. */
+const fsHook = vi.hoisted(() => ({ afterCheck: null as (() => void) | null }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
+  const hooked = <A extends unknown[], R>(check: (...args: A) => R) =>
+    (...args: A): R => {
+      const result = check(...args);
+      const run = fsHook.afterCheck;
+      fsHook.afterCheck = null;
+      run?.();
+      return result;
+    };
+  return {
+    ...actual,
+    fstatSync: hooked(actual.fstatSync as (fd: number) => NodeFs.Stats),
+    lstatSync: hooked(actual.lstatSync as (path: string) => NodeFs.Stats),
+  };
+});
 
 const TOKEN = 'tok_' + 'a'.repeat(40);
 const BASE_URL = 'http://127.0.0.1:3001';
@@ -146,6 +171,39 @@ describe('readWakeToken (K9)', () => {
   it('returns null for a directory path', () => {
     const dir = mkdtempSync(join(tmpdir(), 'fleet-v2-wake-test-'));
     expect(readWakeToken(dir)).toBeNull();
+  });
+
+  it('reads no token from a pipe or from a file over the size limit', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fleet-v2-wake-test-'));
+    const atLimit = `${TOKEN}\n`.padEnd(4096, 'x');
+    expect(readWakeToken(writeToken(dir, atLimit, 0o600))).toBe(TOKEN);
+    expect(readWakeToken(writeToken(dir, `${atLimit}x`, 0o600))).toBeNull();
+
+    const pipe = join(dir, 'pipe');
+    execFileSync('mkfifo', ['-m', '600', pipe]);
+    // A late writer, so a reader that waits for one still comes back, only slowly.
+    const writer = spawn(process.execPath, [
+      '-e',
+      'setTimeout(() => require("node:fs").openSync(process.argv[1], "r+"), 3000)',
+      pipe,
+    ]);
+    try {
+      const started = Date.now();
+      expect(readWakeToken(pipe)).toBeNull();
+      expect(Date.now() - started).toBeLessThan(2000);
+    } finally {
+      writer.kill();
+    }
+  }, 10_000);
+
+  it('reads the token from the file it checked when the path changes afterwards', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'fleet-v2-wake-test-'));
+    const path = writeToken(dir, `${TOKEN}\n`, 0o600);
+    const other = join(dir, 'other');
+    writeFileSync(other, `${'b'.repeat(40)}\n`, { mode: 0o600 });
+    fsHook.afterCheck = () => renameSync(other, path);
+    expect(readWakeToken(path)).toBe(TOKEN);
+    expect(fsHook.afterCheck).toBeNull();
   });
 
   it('returns null for an empty and a whitespace-only path', () => {
@@ -711,5 +769,174 @@ describe('openChangeWakeReader (K9)', () => {
     reader!.close();
     expect(capturedInit?.signal?.aborted).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  const nextTurn = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+
+  /** A stream the test feeds by hand; `cancelled` counts the cancels that reached it. */
+  function handStream(cancel: () => Promise<void> = async () => undefined) {
+    const encoder = new TextEncoder();
+    const seen = { cancelled: 0 };
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(value) {
+        controller = value;
+      },
+      cancel() {
+        seen.cancelled += 1;
+        return cancel();
+      },
+    });
+    return {
+      stream,
+      seen,
+      send: (text: string) => controller.enqueue(encoder.encode(text)),
+      end: () => controller.close(),
+    };
+  }
+
+  /** A stop signal that records which abort listeners are still on it. */
+  function countedStop() {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const live = new Set<unknown>();
+    const seen = { added: 0 };
+    const add = signal.addEventListener.bind(signal);
+    const remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = ((type: string, listener: EventListener, options?: AddEventListenerOptions) => {
+      seen.added += 1;
+      live.add(listener);
+      add(type, listener, options);
+    }) as AbortSignal['addEventListener'];
+    signal.removeEventListener = ((type: string, listener: EventListener) => {
+      live.delete(listener);
+      remove(type, listener);
+    }) as AbortSignal['removeEventListener'];
+    return { signal, live, seen };
+  }
+
+  it('ends the reader when a line has no end', async () => {
+    const feed = handStream();
+    const reader = await openChangeWakeReader({ baseUrl: BASE_URL, token: TOKEN, fetchImpl: fetchFromStream(feed.stream) });
+    const wait = reader!.waitForSignal(new AbortController().signal);
+    feed.send('x'.repeat(65_536));
+    await nextTurn();
+    expect(feed.seen.cancelled).toBe(0);
+    feed.send('x');
+    await expect(wait).resolves.toBe(false);
+    expect(feed.seen.cancelled).toBe(1);
+    await expect(reader!.waitForSignal(new AbortController().signal)).resolves.toBe(false);
+    reader!.close();
+  });
+
+  it('ends the reader on an overlong line that arrives whole with its line break', async () => {
+    const feed = handStream();
+    const reader = await openChangeWakeReader({ baseUrl: BASE_URL, token: TOKEN, fetchImpl: fetchFromStream(feed.stream) });
+    const wait = reader!.waitForSignal(new AbortController().signal);
+    feed.send(`${JSON.stringify({ seq: 1, kind: 'attempt', pad: 'x'.repeat(65_536) })}\n`);
+    await expect(wait).resolves.toBe(false);
+    expect(feed.seen.cancelled).toBe(1);
+    reader!.close();
+  });
+
+  it('reads a signal line that comes in many small pieces', async () => {
+    const feed = handStream();
+    const reader = await openChangeWakeReader({ baseUrl: BASE_URL, token: TOKEN, fetchImpl: fetchFromStream(feed.stream) });
+    // Two lines, each under the limit and together over it.
+    for (const seq of [1, 2]) {
+      const line = `${JSON.stringify({ seq, kind: 'attempt', pad: 'x'.repeat(60_000) })}\n`;
+      const wait = reader!.waitForSignal(new AbortController().signal);
+      for (let at = 0; at < line.length; at += 97) {
+        feed.send(line.slice(at, at + 97));
+      }
+      await expect(wait).resolves.toBe(true);
+    }
+    expect(feed.seen.cancelled).toBe(0);
+    reader!.close();
+  });
+
+  it('follows no redirect with the token', async () => {
+    const paths: string[] = [];
+    const server = createServer((request, response) => {
+      paths.push(request.url ?? '');
+      if (request.url === '/v1/changes') {
+        response.writeHead(302, { location: '/elsewhere' }).end();
+        return;
+      }
+      response.writeHead(200).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const reader = await openChangeWakeReader({ baseUrl: `http://127.0.0.1:${port}`, token: TOKEN });
+      expect(reader).toBeNull();
+      expect(paths).toEqual(['/v1/changes']);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  it.each([
+    ['finishes', async () => undefined],
+    ['never finishes', () => new Promise<void>(() => undefined)],
+    ['fails', async () => Promise.reject(new Error('cancel failed'))],
+  ])('cancels the body of a refused answer and leaves no listener when the cancel %s', async (_name, cancel) => {
+    const feed = handStream(cancel);
+    const stop = countedStop();
+    const refused = (async () => new Response(feed.stream, { status: 503 })) as typeof fetch;
+    const reader = await openChangeWakeReader({ baseUrl: BASE_URL, token: TOKEN, fetchImpl: refused, signal: stop.signal });
+    expect(reader).toBeNull();
+    expect(feed.seen.cancelled).toBe(1);
+    expect(stop.seen.added).toBe(1);
+    expect(stop.live.size).toBe(0);
+  });
+
+  it('cancels the body of a refused answer and leaves no listener', async () => {
+    const feed = handStream();
+    const stop = countedStop();
+    const refused = (async () => new Response(feed.stream, { status: 401 })) as typeof fetch;
+    const reader = await openChangeWakeReader({ baseUrl: BASE_URL, token: TOKEN, fetchImpl: refused, signal: stop.signal });
+    expect(reader).toBeNull();
+    expect(feed.seen.cancelled).toBe(1);
+    expect(stop.seen.added).toBe(1);
+    expect(stop.live.size).toBe(0);
+  });
+
+  it.each([
+    ['the fetch rejects', async () => Promise.reject(new Error('network down'))],
+    ['the answer has no body', async () => new Response(null, { status: 200 })],
+    ['the body cannot be read', async () => ({ status: 200, body: {} }) as unknown as Response],
+  ])('leaves no listener on the stop signal when %s', async (_name, answer) => {
+    const stop = countedStop();
+    const reader = await openChangeWakeReader({
+      baseUrl: BASE_URL,
+      token: TOKEN,
+      fetchImpl: answer as typeof fetch,
+      signal: stop.signal,
+    });
+    expect(reader).toBeNull();
+    expect(stop.seen.added).toBe(1);
+    expect(stop.live.size).toBe(0);
+  });
+
+  it.each([
+    ['closes', (_feed: ReturnType<typeof handStream>, reader: { close(): void }) => reader.close()],
+    ['ends with the stream', (feed: ReturnType<typeof handStream>) => feed.end()],
+    ['ends at an overlong line', (feed: ReturnType<typeof handStream>) => feed.send('x'.repeat(65_537))],
+  ])('keeps the stop listener until the reader %s', async (_name, finish) => {
+    const feed = handStream();
+    const stop = countedStop();
+    const reader = await openChangeWakeReader({
+      baseUrl: BASE_URL,
+      token: TOKEN,
+      fetchImpl: fetchFromStream(feed.stream),
+      signal: stop.signal,
+    });
+    expect(stop.live.size).toBe(1);
+    finish(feed, reader!);
+    await nextTurn();
+    expect(stop.live.size).toBe(0);
+    reader!.close();
   });
 });
