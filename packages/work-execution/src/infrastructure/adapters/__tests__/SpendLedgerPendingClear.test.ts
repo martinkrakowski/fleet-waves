@@ -90,6 +90,21 @@ describe('SpendLedgerFileAdapter append retry', () => {
   });
 });
 
+describe('SpendLedgerFileAdapter a row that cannot be written as a line', () => {
+  it('keeps the marker of the refused append', async () => {
+    const stateDir = await tempStateDir();
+    const real = JSON.stringify;
+    // No row the reader accepts gets here, so the serialiser is made to fail.
+    vi.spyOn(JSON, 'stringify').mockImplementation(((...args: Parameters<typeof real>) =>
+      typeof args[0] === 'object' && args[0] !== null && 'attemptId' in args[0]
+        ? undefined
+        : real(...args)) as typeof JSON.stringify);
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    expect(await adapter.append(ROW)).toEqual({ outcome: 'refused', reason: 'invalid-row' });
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
+  });
+});
+
 describe('SpendLedgerFileAdapter append durability', () => {
   /** Fail every sync of the telemetry directory once the month file is renamed into place. */
   function failMonthDirectorySync(stateDir: string): () => void {
