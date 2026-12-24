@@ -1155,15 +1155,16 @@ function opencodeServers(model: FleetInstallationModel): DoctorServer[] {
   return servers;
 }
 
-/** One server's line and the model ids it lists. */
+/** One server's line, the model ids it lists and whether it gave a list at all. */
 async function singleServerLine(
   server: DoctorServer,
   probes: DoctorProbes,
   shells: ReadonlyMap<string, unknown>,
-): Promise<{ line: DoctorLine; models: readonly string[] }> {
-  const answered = (status: DoctorStatus, detail: string, models: readonly string[] = []) => ({
+): Promise<{ line: DoctorLine; models: readonly string[]; gaveList: boolean }> {
+  const answered = (status: DoctorStatus, detail: string, models?: readonly string[]) => ({
     line: line('host', server.name, 'server-answers', status, detail),
-    models,
+    models: models ?? [],
+    gaveList: models !== undefined,
   });
   if (shells.get(server.name) === 'mangled') {
     return answered('UNKNOWN', NOT_PROBED_DETAIL);
@@ -1171,23 +1172,30 @@ async function singleServerLine(
   // The answer is read inside `safely` too, so an unreadable one stays on this host.
   const read = await safely(async () => {
     const outcome = await probes.serverProbe(server.probeHost, server.port);
-    return answered(seatOutcomeStatus(outcome.outcome), outcome.reason, [
-      ...(outcome.models ?? []),
-    ]);
+    const models = outcome.models === undefined ? undefined : [...outcome.models];
+    return answered(seatOutcomeStatus(outcome.outcome), outcome.reason, models);
   });
   return read ?? answered('UNKNOWN', 'the server probe failed');
 }
 
+/** What the opencode servers said about their models. */
+interface ServerModels {
+  /** The union of the model ids the servers list. */
+  readonly models: readonly string[];
+  /** True when every server gave a list, even an empty one. */
+  readonly allGaveList: boolean;
+}
+
 /**
  * One `server-answers` line per opencode server, probed on the host that
- * runs it, plus the union of the model ids the servers list. A server on a
- * host whose login shell failed the canary is not probed and lists no model.
+ * runs it, plus what the servers said about their models. A server on a
+ * host whose login shell failed the canary is not probed and gives no list.
  */
 async function serverLines(
   model: FleetInstallationModel,
   probes: DoctorProbes,
   shells: ReadonlyMap<string, unknown>,
-): Promise<{ lines: DoctorLine[]; models: readonly string[] }> {
+): Promise<ServerModels & { lines: DoctorLine[] }> {
   const answers = await sideBySide(
     opencodeServers(model),
     (server) => server.probeHost,
@@ -1196,17 +1204,19 @@ async function serverLines(
   return {
     lines: answers.map((answer) => answer.line),
     models: [...new Set(answers.flatMap((answer) => answer.models))],
+    allGaveList: answers.every((answer) => answer.gaveList),
   };
 }
 
 /**
  * One installation line about the opencode seats the installation names:
  * does some server the installation runs actually list each seat's model?
- * No opencode seat means no line at all.
+ * A model in no list is a FAIL only when every server gave a list. No
+ * opencode seat means no line at all.
  */
 function seatModelLine(
   model: FleetInstallationModel,
-  listedModels: readonly string[],
+  { models: listedModels, allGaveList }: ServerModels,
 ): DoctorLine | undefined {
   const freeOff = model.policy?.useFreeSeats === false;
   const seats = (model.seats ?? []).filter(
@@ -1235,6 +1245,15 @@ function seatModelLine(
       'model-listed',
       'PASS',
       `the opencode server lists all ${seats.length} opencode seat(s)`,
+    );
+  }
+  if (!allGaveList) {
+    return line(
+      'installation',
+      'seats',
+      'model-listed',
+      'UNKNOWN',
+      `not every opencode server listed its models; these seats could not be checked: ${missingModels.join(', ')}`,
     );
   }
   return line(
@@ -1338,7 +1357,7 @@ async function resolveServerChecks(
     return { serverAnswers: undefined, seatModelCheck: undefined };
   }
   const serverAnswers = await serverLines(model, probes, shells);
-  const seatModelCheck = seatModelLine(model, serverAnswers.models);
+  const seatModelCheck = seatModelLine(model, serverAnswers);
   return { serverAnswers, seatModelCheck };
 }
 
