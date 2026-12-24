@@ -30,7 +30,8 @@ const ANSWER_SHAPES: readonly string[] = ['accept', 'reject', 'answer'];
 const ANSWER_VIAS: readonly string[] = ['web', 'cli', 'signed-decision', 'default'];
 const BLOCK_KINDS: readonly string[] = ['plan', 'pr', 'lane', 'work-order'];
 
-const TITLE_MAX_CHARS = 200;
+/** The most UTF-8 bytes a question title may take; readers bound by the same number. */
+export const OWNER_QUESTION_TITLE_MAX_BYTES = 200;
 const BODY_MAX_CHARS = 8192;
 const ID_MAX_CHARS = 256;
 const OPTION_ID_MAX_CHARS = 64;
@@ -53,7 +54,8 @@ const MAX_OPTION_COUNT = Math.floor((RECORD_JSON_MAX_CHARS + 1) / (MIN_OPTION_JS
 
 /** The same bound for `blocks`, from the smallest valid block (`kind: 'plan'`). */
 const MIN_BLOCK_JSON_CHARS = JSON.stringify({ kind: 'plan', ref: 'a' }).length;
-const MAX_BLOCK_COUNT = Math.floor((RECORD_JSON_MAX_CHARS + 1) / (MIN_BLOCK_JSON_CHARS + 1));
+/** The most blocks a question may carry; readers bound by the same number. */
+export const OWNER_QUESTION_MAX_BLOCKS = Math.floor((RECORD_JSON_MAX_CHARS + 1) / (MIN_BLOCK_JSON_CHARS + 1));
 
 /**
  * Who answered: the literal 'owner' or `agent:<id>` with 1 to 128 id
@@ -340,7 +342,7 @@ export class OwnerQuestion {
     }
     const questionId = readText('questionId', safeInput.questionId, ID_MAX_CHARS);
     const askedBy = readText('askedBy', safeInput.askedBy, ID_MAX_CHARS);
-    const title = readText('title', safeInput.title, TITLE_MAX_CHARS);
+    const title = readText('title', safeInput.title, OWNER_QUESTION_TITLE_MAX_BYTES);
     const body = readText('body', safeInput.body, BODY_MAX_CHARS);
     if (!Number.isInteger(safeInput.revision) || safeInput.revision < 1) {
       throw new Error('OwnerQuestion requires a positive integer revision of at least 1');
@@ -541,7 +543,7 @@ export class OwnerQuestion {
   private static readBlocks(
     blocks: readonly OwnerQuestionBlockRecord[] | undefined,
   ): readonly OwnerQuestionBlockRecord[] {
-    const bounded = readBoundedArray(blocks ?? [], 'blocks', MAX_BLOCK_COUNT);
+    const bounded = readBoundedArray(blocks ?? [], 'blocks', OWNER_QUESTION_MAX_BLOCKS);
     if (bounded === null) {
       throw new Error('OwnerQuestion blocks must be an array');
     }

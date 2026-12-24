@@ -5,6 +5,11 @@
 
 import { describe, expect, it } from 'vitest';
 
+import {
+  AskOwnerQuestionUseCase,
+  CoordinationRequestRepositoryAdapter,
+  OwnerQuestionRepositoryAdapter,
+} from '@fleet/operator-coordination';
 import type {
   AskOwnerQuestionPort,
   AskOwnerQuestionRequest,
@@ -321,6 +326,25 @@ describe('AutoMergeOwnerRoutingAdapter', () => {
       because: 'Auto-merge stopped for a reason it could not resolve itself.',
     });
     expect(request.options.some((option) => option.id === request.recommendation.optionId)).toBe(true);
+  });
+
+  it.each([
+    ['the composed title', 'attempt-example-1', 'Auto-merge held attempt attempt-example-1: high-risk'],
+    ['the fixed title for an attempt id with a line break', 'attempt\nexample', 'Auto-merge held an attempt'],
+    ['the fixed title for one over the byte bound', '\u00e9'.repeat(150), 'Auto-merge held an attempt'],
+  ])('asks the real question use case with %s', async (_name, attemptId, title) => {
+    const ownerQuestionRepo = new OwnerQuestionRepositoryAdapter();
+    const adapter = new AutoMergeOwnerRoutingAdapter({
+      askOwnerQuestion: new AskOwnerQuestionUseCase({
+        ownerQuestionRepo,
+        requestRepo: new CoordinationRequestRepositoryAdapter(),
+        clock: { nowIso: () => '2026-10-28T00:00:00.000Z' },
+      }),
+      newQuestionId: () => 'question-1',
+    });
+
+    await expect(adapter.askOwner(makeNotice({ attemptId }))).resolves.toEqual({ outcome: 'recorded' });
+    expect((await ownerQuestionRepo.get('question-1'))?.title).toBe(title);
   });
 
   it('sends the same ask on a repeat; only the question id changes', async () => {

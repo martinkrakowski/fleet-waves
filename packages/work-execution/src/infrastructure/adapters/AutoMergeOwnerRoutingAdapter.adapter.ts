@@ -7,6 +7,10 @@
  * 'not-configured'.
  */
 
+import {
+  CONTROL_CHARACTER,
+  OWNER_QUESTION_TITLE_MAX_BYTES,
+} from '@fleet/operator-coordination';
 import type {
   AskOwnerQuestionPort,
   AskOwnerQuestionRequest,
@@ -15,6 +19,7 @@ import type {
   RecordAttentionItemPort,
   RecordAttentionItemResult,
 } from '@fleet/operator-coordination';
+import { containsSecretShape } from '@fleet/shared';
 
 import type {
   AutoMergeNotice,
@@ -57,6 +62,19 @@ function bodyOf(notice: AutoMergeNotice): string {
     lines.push('- ' + oneLine(line));
   }
   return lines.join('\n').slice(0, 8000);
+}
+
+/**
+ * The owner-question title. A composed title the ask would refuse gives way to
+ * a fixed one, so the question that gates the work order is still asked.
+ */
+function questionTitle(notice: AutoMergeNotice): string {
+  const title = ('Auto-merge held attempt ' + notice.attemptId + ': ' + notice.reason).slice(0, 200);
+  const askable =
+    !CONTROL_CHARACTER.test(title) &&
+    !containsSecretShape(title) &&
+    new TextEncoder().encode(title).byteLength <= OWNER_QUESTION_TITLE_MAX_BYTES;
+  return askable ? title : 'Auto-merge held an attempt';
 }
 
 export class AutoMergeOwnerRoutingAdapter implements AutoMergeOwnerRoutingPort {
@@ -105,9 +123,7 @@ export class AutoMergeOwnerRoutingAdapter implements AutoMergeOwnerRoutingPort {
     } catch {
       return { outcome: 'refused', reason: 'owner question id could not be minted' };
     }
-    const title = (
-      'Auto-merge held attempt ' + notice.attemptId + ': ' + notice.reason
-    ).slice(0, 200);
+    const title = questionTitle(notice);
     const request: AskOwnerQuestionRequest = {
       questionId,
       askedBy: 'auto-merge',

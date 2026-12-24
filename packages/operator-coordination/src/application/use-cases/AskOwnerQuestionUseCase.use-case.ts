@@ -16,6 +16,7 @@
  * refused save.
  */
 
+import { CONTROL_CHARACTER } from '../../domain/entities/CoordinationRequest.js';
 import { OwnerQuestion, sameOwnerQuestionAsk } from '../../domain/entities/OwnerQuestion.js';
 import type {
   OwnerQuestionDefaultAnswerRecord,
@@ -47,6 +48,16 @@ const LINKABLE_KINDS: readonly string[] = ['action-decision', 'policy-proposal']
 export const OWNER_QUESTION_DEFAULT_TTL_DAYS = 7 as const;
 
 const MILLISECONDS_PER_DAY = 86_400_000;
+
+/** The fixed refusal of a new ask whose shown text is not plain; it never echoes the value. */
+const NOT_PLAIN_REASON =
+  'OwnerQuestion title, questionId and block refs must not contain control, line break or bidi characters';
+
+/** True when every text of a new ask that lists show as it stands is plain. */
+function isPlainAsk(record: OwnerQuestionRecord): boolean {
+  const shown = [record.title, record.questionId, ...record.blocks.map((block) => block.ref)];
+  return !shown.some((text) => CONTROL_CHARACTER.test(text));
+}
 
 interface FilledOwnerQuestionFields {
   readonly defaultAnswer: OwnerQuestionDefaultAnswerRecord;
@@ -120,6 +131,12 @@ export class AskOwnerQuestionUseCase implements AskOwnerQuestionPort {
       if (keyed !== null) {
         return keyed;
       }
+    }
+
+    // For new questions only: a stored question stays readable, answerable and
+    // findable by its key whatever its texts hold.
+    if (!isPlainAsk(candidate)) {
+      return { outcome: 'refused', reason: NOT_PLAIN_REASON };
     }
 
     const linked = await this.linkedRequestOutcome(question);
