@@ -67,6 +67,24 @@ export const PARK_QUESTION_REASONS: readonly string[] = [
   'ambiguous',
 ];
 
+/**
+ * The closed list of reasons whose unanswered question applies the default answer `stop`: for each of
+ * them stopping only leaves the run parked, so it starts nothing, spends nothing and releases nothing.
+ */
+const STOP_AT_EXPIRY_REASONS: readonly string[] = [
+  'blocker-after-round-2',
+  'seat-plan-exhausted',
+  'escalation-seat-unavailable',
+];
+
+/** The default answer of a park question: stop and apply for the closed list, else the recommended option, escalated. */
+function defaultAnswerFor(reason: string, recommendedOptionId: string): { readonly optionId: string; readonly atExpiry: 'apply' | 'escalate' } {
+  if (STOP_AT_EXPIRY_REASONS.includes(reason)) {
+    return { optionId: 'stop', atExpiry: 'apply' };
+  }
+  return { optionId: recommendedOptionId, atExpiry: 'escalate' };
+}
+
 /** The reason code that opens a one-way door question; every other reason is two-way. */
 const ONE_WAY_REASON = 'one-way-door';
 
@@ -595,17 +613,19 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
     const blocks: readonly OwnerQuestionBlockRecord[] = [
       { kind: 'lane', ref: request.runId },
     ];
+    const stopOnly = request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted';
+    const recommendation = stopOnly ? STOP_RECOMMENDATION : PARK_RECOMMENDATION;
     const ask = {
       questionId: `park-question:${request.key}`,
       askedBy: PARK_ACTOR,
       title: texts.title,
       body: texts.body + findingsBlock + causesBlock,
-      options: request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted' ? STOP_ONLY_OPTIONS : PARK_OPTIONS,
-      recommendation: request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted' ? STOP_RECOMMENDATION : PARK_RECOMMENDATION,
+      options: stopOnly ? STOP_ONLY_OPTIONS : PARK_OPTIONS,
+      recommendation,
+      defaultAnswer: defaultAnswerFor(request.reason, recommendation.optionId),
       doorKind: doorKindFor(request.reason),
       linkedRequestId: null,
       blocks,
-      expiresAt: null,
       idempotencyKey: request.key,
     };
     try {
