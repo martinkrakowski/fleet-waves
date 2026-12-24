@@ -232,8 +232,7 @@ export class LeaseStore {
    * and waits until that lease's runner, which may be another one, took its cancel frame or the lease expired.
    */
   take(identity: RunnerTarget, verbs?: readonly string[]): JobProtocolFrame[] | null {
-    this.sweep();
-    const now = this.now();
+    const now = this.sweep();
     const out: JobProtocolFrame[] = [];
     for (const lease of this.live.values()) {
       if (!sameIdentity(lease, identity)) {
@@ -297,10 +296,10 @@ export class LeaseStore {
 
   /** Whether `token` is the job's current token (or its previous one within the rotation grace) and the lease has not expired. Constant-time either way. */
   verifyToken(token: unknown, jobId: unknown): boolean {
-    this.sweep();
+    const now = this.sweep();
     const lease = typeof jobId === "string" ? this.live.get(jobId) : undefined;
     // Read-only: a request the guard accepts but whose body is then refused must not end the previous token's grace.
-    return this.peekToken(lease, typeof token === "string" ? token : "", this.now()) !== null;
+    return this.peekToken(lease, typeof token === "string" ? token : "", now) !== null;
   }
 
   /** Non-mutating: which of the lease's digests `token` matches. Both are always compared in constant time. */
@@ -334,12 +333,12 @@ export class LeaseStore {
 
   /** Accept a decoded renewal: digest compare, then lease and epoch, then a clamped extension. The frame goes nowhere else. */
   renew(frame: LeaseRenewFrame): RenewResult {
-    this.sweep();
+    const now = this.sweep();
     const lease = this.live.get(frame.jobId);
     if (lease === undefined) {
       return "unknown";
     }
-    return this.renewLease(lease, frame, this.now());
+    return this.renewLease(lease, frame, now);
   }
 
   /** The renewal of one live lease at `now`; the caller has swept. */
@@ -393,9 +392,8 @@ export class LeaseStore {
    * renewals must verify by digest, and the cumulative sink charge must fit. Nothing changes unless every check passes.
    */
   applyBatch(jobId: string, bearer: string, frames: readonly BatchFrame[]): BatchResult {
-    this.sweep();
+    const now = this.sweep();
     const lease = this.live.get(jobId);
-    const now = this.now();
     const bearerKind = this.peekToken(lease, bearer, now);
     if (lease === undefined || bearerKind === null) {
       return "unknown";
@@ -617,7 +615,8 @@ export class LeaseStore {
     this.live.delete(lease.jobId);
   }
 
-  private sweep(): void {
+  /** Returns the time it judged expiry at: a caller acts on the leases it kept at that same time. */
+  private sweep(): number {
     const now = this.now();
     const waiting = ({ queuedAt, spec }: Queued): boolean => now - queuedAt < Math.min(spec.maxQueueAgeMs ?? MAX_QUEUE_AGE_MS, MAX_QUEUE_AGE_MS);
     if (!this.queue.every(waiting)) {
@@ -638,6 +637,7 @@ export class LeaseStore {
       if (now - at < JOB_MEMORY_MS) break;
       this.epochMarks.delete(jobId);
     }
+    return now;
   }
 }
 
