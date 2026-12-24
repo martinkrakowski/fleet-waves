@@ -2,7 +2,6 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import {
   AlertBox,
   Banner,
@@ -11,7 +10,6 @@ import {
   CardBody,
   CardHeader,
   TextInput,
-  type SemanticTone,
 } from "@fleet/ui";
 import type { CliHint } from "../live-view";
 import type { AttemptPageData } from "../live";
@@ -27,6 +25,7 @@ import {
   UNKNOWN_OUTCOME_FOLLOW_UP,
   type AttemptWriteOp,
 } from "../attempt-actions";
+import { attemptWrites, useAttemptWrite, type AttemptBanner } from "../attempt-write-state";
 import {
   acceptanceConfirmCopy,
   acceptanceEligibility,
@@ -52,21 +51,12 @@ export type AttemptWriteExecutor = (input: {
 const defaultExecuteWrite: AttemptWriteExecutor = (input) =>
   postWriteOperation(input);
 
-interface ActionBannerState {
-  readonly tone: SemanticTone;
-  readonly title: string;
-  readonly detail: string;
-  readonly followUp?: string;
-  readonly runId?: string;
-}
-
 export function LiveOperationsCard({
   data,
   attempt,
   hints,
   isOffline,
   onCopied,
-  onActionComplete,
   executeWrite = defaultExecuteWrite,
 }: {
   data: AttemptPageData;
@@ -75,16 +65,14 @@ export function LiveOperationsCard({
   hints: readonly CliHint[];
   isOffline: boolean;
   onCopied: (message: string) => void;
-  onActionComplete: (announcement: string) => void;
   executeWrite?: AttemptWriteExecutor;
 }) {
-  const router = useRouter();
   const [pendingOp, setPendingOp] = useState<AttemptWriteOp | null>(null);
-  const [inFlightOp, setInFlightOp] = useState<AttemptWriteOp | null>(null);
-  const [banner, setBanner] = useState<ActionBannerState | null>(null);
+  const { running, banner } = useAttemptWrite(data.attemptId);
+  const inFlightOp = running === "acceptance" ? null : running;
+  const acceptancePending = running === "acceptance";
   const [acceptanceOpen, setAcceptanceOpen] = useState(false);
   const [reviewerModel, setReviewerModel] = useState("");
-  const [acceptancePending, setAcceptancePending] = useState(false);
   const eligibility = acceptanceEligibility(data);
   const acceptanceRequest =
     eligibility.eligible && attempt !== null
@@ -112,26 +100,27 @@ export function LiveOperationsCard({
     }
   }
 
-  function finish(
-    outcome: string,
-    bannerState: ActionBannerState,
-    refresh: boolean,
-  ): void {
+  const setBanner = (next: AttemptBanner): void =>
+    attemptWrites.setBanner(data.attemptId, next);
+
+  /** `reload`: completed and unknown outcomes may have changed the record. */
+  function finish(outcome: string, bannerState: AttemptBanner, reload: boolean): void {
     setBanner(bannerState);
-    setPendingOp(null);
-    setInFlightOp(null);
-    onActionComplete(outcome);
-    if (refresh) {
-      // Completed and unknown outcomes may have changed the record.
-      void router.refresh();
-    }
+    attemptWrites.finish(data.attemptId, outcome, reload);
   }
 
   async function confirmAction(op: AttemptWriteOp): Promise<void> {
-    if (attempt === null || inFlightOp !== null) {
+    if (attempt === null) {
       setPendingOp(null);
       return;
     }
+    const send = () => sendAction(op, attempt);
+    if (await attemptWrites.run(data.attemptId, op, ACTION_SPECS[op].label, send)) {
+      setPendingOp(null);
+    }
+  }
+
+  async function sendAction(op: AttemptWriteOp, attempt: AttemptDetail): Promise<void> {
     const spec = ACTION_SPECS[op];
     const request = buildActionRequest(op, attempt);
     if (!request.ok) {
@@ -146,7 +135,6 @@ export function LiveOperationsCard({
       );
       return;
     }
-    setInFlightOp(op);
     const result = await executeWrite({
       operationId: op,
       params: { attemptId: attempt.id },
@@ -206,21 +194,25 @@ export function LiveOperationsCard({
     if (
       attempt === null ||
       !eligibility.eligible ||
-      acceptancePending ||
       acceptanceRequest === null ||
       !acceptanceRequest.ok
     ) {
       setAcceptanceOpen(false);
       return;
     }
-    setAcceptancePending(true);
+    const head = eligibility.candidateHeadSha;
+    const send = () => sendAcceptance(attempt, head);
+    if (await attemptWrites.run(data.attemptId, "acceptance", "Request acceptance", send)) {
+      setAcceptanceOpen(false);
+    }
+  }
+
+  async function sendAcceptance(attempt: AttemptDetail, candidateHeadSha: string): Promise<void> {
     const result = await requestAttemptAcceptance({
       attemptId: attempt.id,
-      candidateHeadSha: eligibility.candidateHeadSha,
+      candidateHeadSha,
       reviewerModel: reviewerModel,
     });
-    setAcceptancePending(false);
-    setAcceptanceOpen(false);
     let announcement = "Request acceptance did not complete";
     if (result.ok && result.outcome === "accepted") {
       announcement = `Acceptance requested for attempt ${attempt.id}`;
@@ -259,9 +251,8 @@ export function LiveOperationsCard({
         detail: result.reason,
       });
     }
-    onActionComplete(announcement);
     // The write has settled; the next read is the truth, never an optimistic one.
-    void router.refresh();
+    attemptWrites.finish(data.attemptId, announcement, true);
   }
 
   return (
@@ -279,7 +270,7 @@ export function LiveOperationsCard({
         {ATTEMPT_ACTION_OPS.map((op) => {
           const spec = ACTION_SPECS[op];
           const disabledReason = actionDisabledReason(op, data, isOffline);
-          const disabled = disabledReason !== null || inFlightOp !== null;
+          const disabled = disabledReason !== null || running !== null;
           return (
             <div key={op} className={styles.actionRow}>
               <Button
@@ -315,7 +306,7 @@ export function LiveOperationsCard({
           <Button
             variant="outline"
             tone="neutral"
-            disabled={!eligibility.eligible || acceptancePending}
+            disabled={!eligibility.eligible || running !== null}
             aria-disabled={!eligibility.eligible ? "true" : undefined}
             onClick={() => setAcceptanceOpen(true)}
           >
@@ -367,6 +358,12 @@ export function LiveOperationsCard({
             </>
           ) : null}
         </div>
+        {running !== null ? (
+          <p>
+            {running === "acceptance" ? "Request acceptance" : ACTION_SPECS[running].label} is
+            running for this attempt. Actions wait until it answers.
+          </p>
+        ) : null}
         {banner !== null ? (
           <Banner tone={banner.tone} title={banner.title} className={styles.actionBanner}>
             <p>{banner.detail}</p>

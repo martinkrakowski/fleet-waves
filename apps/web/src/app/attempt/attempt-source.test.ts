@@ -48,7 +48,7 @@ describe("AttemptPage live-source wiring", () => {
     expect(operations).toContain("buildActionRequest");
     expect(operations).toContain("parseActionResponse");
     expect(operations).toContain("Banner");
-    expect(operations).toContain("router.refresh()");
+    expect(client).toContain("router.refresh()");
   });
 
   it("keeps the mutating paths out of the client and record components", () => {

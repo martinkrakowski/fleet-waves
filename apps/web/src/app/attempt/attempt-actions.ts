@@ -220,7 +220,7 @@ function isSuccessStatus(status: number): boolean {
   return status >= 200 && status < 300;
 }
 
-const NO_ANSWER_REASON = "No answer arrived; the action may have been carried out.";
+export const NO_ANSWER_REASON = "No answer arrived; the action may have been carried out.";
 const TIME_LIMIT_REASON = "No answer arrived within the time limit.";
 
 function answeredReason(status: number): string {

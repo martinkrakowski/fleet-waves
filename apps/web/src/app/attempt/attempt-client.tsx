@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Badge,
   Banner,
@@ -27,6 +28,7 @@ import {
 import { attemptIdHref } from "../lanes/derive";
 import { announcementFor, cliHints } from "./live-view";
 import { isAttemptOffline } from "./attempt-actions";
+import { announcementOn, attemptWrites, useAttemptWrite } from "./attempt-write-state";
 import { LiveAttemptRecord } from "./components/live-attempt-record";
 import { LiveOperationsCard } from "./components/live-operations-card";
 import { AttemptHeader } from "./components/attempt-header";
@@ -78,7 +80,6 @@ function renderSidebar(
   data: AttemptPageData,
   context: AttemptContext,
   onCopied: (message: string) => void,
-  onActionComplete: (announcement: string) => void,
 ): ReactNode {
   const offline = isAttemptOffline(data);
   const operationsCard = () => (
@@ -89,11 +90,8 @@ function renderSidebar(
       hints={cliHints(data)}
       isOffline={offline}
       onCopied={onCopied}
-      onActionComplete={onActionComplete}
     />
   );
-  // The card is the second child in every view that shows it, so a refresh that
-  // changes the view keeps it mounted, and its message with it.
   switch (data.view) {
     case "sample": {
       const { attempt, workOrder, siblings } = sampleTree(data.attemptId);
@@ -106,7 +104,9 @@ function renderSidebar(
               siblings={siblings}
             />
           </aside>
-          {operationsCard()}
+          <aside className={styles.opsCol} aria-label="Operations">
+            {operationsCard()}
+          </aside>
         </>
       );
     }
@@ -126,7 +126,6 @@ function renderSidebar(
             hints={cliHints(data)}
             isOffline={offline}
             onCopied={onCopied}
-            onActionComplete={onActionComplete}
           />
         </>
       );
@@ -142,13 +141,6 @@ function renderSidebar(
           {operationsCard()}
         </>
       );
-    case "error":
-      return (
-        <>
-          {null}
-          {operationsCard()}
-        </>
-      );
     case "not-found":
       return <p className={styles.muted}>nothing to act on</p>;
     default:
@@ -159,6 +151,7 @@ function renderSidebar(
 function renderRecord(
   data: AttemptPageData,
   context: AttemptContext,
+  onCopied: (message: string) => void,
 ): ReactNode {
   switch (data.view) {
     case "sample": {
@@ -254,6 +247,14 @@ function renderRecord(
             visible; no write is ever retried.
           </p>
         </Banner>
+          <LiveOperationsCard
+            key={data.attemptId}
+            data={data}
+            attempt={null}
+            hints={cliHints(data)}
+            isOffline={isAttemptOffline(data)}
+            onCopied={onCopied}
+          />
         </>
       );
     case "missing-id":
@@ -291,6 +292,22 @@ export default function AttemptPage({
     setCopied(null);
     setActionNote(null);
   }, [data]);
+  const router = useRouter();
+  const write = useAttemptWrite(data.attemptId);
+  useEffect(
+    () =>
+      attemptWrites.onResult((writtenId, text) => {
+        setCopied(null);
+        setActionNote(announcementOn(data.attemptId, writtenId, text));
+      }),
+    [data.attemptId],
+  );
+  // Only the written attempt is loaded again: at once if it is shown, else when it next is.
+  useEffect(() => {
+    if (write.reload && attemptWrites.takeReload(data.attemptId)) {
+      void router.refresh();
+    }
+  }, [write, data.attemptId, router]);
 
   return (
     <div className={styles.layout} data-contained-scroll>
@@ -300,7 +317,7 @@ export default function AttemptPage({
         role="region"
         aria-label="Work order and operations"
       >
-        {renderSidebar(data, context, setCopied, setActionNote)}
+        {renderSidebar(data, context, setCopied)}
       </div>
 
       <section
@@ -313,7 +330,7 @@ export default function AttemptPage({
           {copied ?? actionNote ?? announcementFor(data)}
         </p>
         {routeLine(data)}
-        {renderRecord(data, context)}
+        {renderRecord(data, context, setCopied)}
       </section>
     </div>
   );
