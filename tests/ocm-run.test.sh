@@ -1188,6 +1188,14 @@ linked; mkdir -p "$L3/.lane/ocm-run.ses_http1.log"
 run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
 check "a folder with the log name is refused" 'refused "is not a plain file"'
 
+linked; mkdir "$L3/.lane"; ln "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a log with a second name is refused and the other name keeps its content" 'refused "has another name" && [ "$(cat "$T/keep")" = "keep me" ]'
+linked; mkdir "$L3/.lane" "$T/nofind.d" 2>/dev/null; : > "$L3/.lane/ocm-run.ses_http1.log"
+printf '#!/bin/sh\nexit 1\n' > "$T/nofind.d/find"; chmod +x "$T/nofind.d/find"
+run PATH="$T/nofind.d:$T/bin:$PATH" -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a log whose link count cannot be read is refused" 'refused "could not read the link count of .*"'
+
 linked; mkdir "$L3/.lane"; printf 'old content\n' > "$L3/.lane/ocm-run.ses_http1.log"
 run FAKE_TICKS=50 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
 # The fake client lists the session just before it writes the line: wait for the line.
@@ -1203,6 +1211,14 @@ while ! grep -q "retrying once" "$T/out" 2>/dev/null && [ "$j" -lt 100 ]; do sle
 rm -f "$L3/.lane/ocm-run.ses_http1.log"; ln -s "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
 wait "$bg"; rc=$?
 check "a log turned into a link before the retry is refused" '[ "$rc" = 1 ] && grep -q "is not a plain file" "$T/out" && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 1 ] && grep -q "^ses_http1$" "$T/interrupts" && [ "$(cat "$T/keep")" = "keep me" ]'
+
+linked; : > "$T/locked-once"
+runbg OCM_RETRY_SLEEP=4 OCM_START_MAX=30 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; bg=$!
+j=0
+while ! grep -q "retrying once" "$T/out" 2>/dev/null && [ "$j" -lt 100 ]; do sleep 0.1; j=$((j + 1)); done
+rm -f "$L3/.lane/ocm-run.ses_http1.log"; ln "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+wait "$bg"; rc=$?
+check "a log given a second name before the retry is refused and keeps its content" '[ "$rc" = 1 ] && grep -q "has another name" "$T/out" && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 1 ] && grep -q "^ses_http1$" "$T/interrupts" && [ "$(cat "$T/keep")" = "keep me" ]'
 
 clear_all
 run OCM_RETRY_SLEEP=x -- --dir "$D" "p" > "$T/out" 2>&1; rc=$?
