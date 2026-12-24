@@ -382,6 +382,16 @@ describe('settleStatusPublication', () => {
     }
   });
 
+  it('answers blocked for a marker it has no permission to read and changes no file', async () => {
+    await write({ ...OLD, ...staged });
+    await writeMarker(marker());
+    const before = await snapshot();
+    await fs.chmod(at(MARKER), 0o000);
+    expect(await settleStatusPublication(paths())).toBe('blocked');
+    await fs.chmod(at(MARKER), 0o600);
+    expect(await snapshot()).toEqual(before);
+  });
+
   it('answers blocked when the marker cannot be removed', async () => {
     await write({ ...OLD, ...staged });
     await writeMarker(marker());

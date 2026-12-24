@@ -339,7 +339,11 @@ function decodePublication(value: unknown, paths: StatusPairPaths): Publication 
 }
 
 async function readMarker(paths: StatusPairPaths): Promise<Publication | 'none' | 'blocked'> {
-  const bounded = await readBoundedStoreBytes(markerPathOf(paths), MARKER_MAX_BYTES);
+  // A marker that cannot be read, for permissions or any other reason, blocks.
+  const bounded = await readBoundedStoreBytes(markerPathOf(paths), MARKER_MAX_BYTES).catch(() => null);
+  if (bounded === null) {
+    return 'blocked';
+  }
   if (bounded.status === 'missing') {
     return 'none';
   }
