@@ -9,6 +9,8 @@ import {
   DEFAULT_WATCH_MAX_CALLS_PER_WINDOW,
   DEFAULT_WATCH_WINDOW_MS,
   LANE_RUN_ID_PATTERN,
+  isTerminalLaneRunState,
+  laneRunJournalState,
   type WatchLaneRunPort,
   type WatchLaneRunResult,
 } from '@fleet/work-execution';
@@ -146,15 +148,16 @@ function printFailure(result: WatchLaneRunResult, json: boolean, io: CliIo): voi
   io.stderr(`conductor watch: ${failureText(result)}\n`);
 }
 
-/** Whether the run is in a terminal state; an unknown answer keeps the watch going. */
+/**
+ * Whether the watched run is in a terminal state, read from that run's journal entries alone because this runs
+ * on every idle poll. An unknown answer keeps the watch going.
+ */
 function runEndedCheck(runtime: FleetCliRuntime, options: ConductorCliOptions): (runId: string) => Promise<boolean> {
   if (options.isRunEnded !== undefined) return options.isRunEnded;
   return async (runId) => {
     try {
-      const nowIso = options.now === undefined ? new Date().toISOString() : options.now();
-      const result = await runtime?.conductor?.inspectLaneRuns?.inspectLaneRuns({ runId, nowIso });
-      const state = result?.outcome === 'listed' ? result.runs[0]?.state : undefined;
-      return state === 'stopped' || state === 'merged';
+      const entries = await runtime?.conductor?.laneRunJournal?.listForRun(runId);
+      return entries !== undefined && isTerminalLaneRunState(laneRunJournalState(entries, runId));
     } catch {
       return false;
     }

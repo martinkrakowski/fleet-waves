@@ -85,22 +85,43 @@ describe('conductor watch', () => {
     expect(sleeps).toEqual([501, 501, 501]);
   });
 
-  it('ends at eof when the inspected run is terminal, and keeps polling otherwise', async () => {
+  it('reads only the watched run journal on each idle poll, and ends when that run is terminal', async () => {
+    const idlePolls = 20;
     const { port, requests } = scripted(ok([], 0, true));
-    const states = ['coding', 'merged'];
+    const reads: string[] = [];
+    const counted = (name: string, value: (id: unknown) => unknown) => async (id: unknown) => {
+      reads.push(`${name} ${String(id)}`);
+      return value(id);
+    };
+    const journalOf = (state: string) => [{ kind: 'conduct', runId: RUN_ID, state }];
     const runtime = {
       conductor: {
         watchLaneRun: port,
-        inspectLaneRuns: {
-          inspectLaneRuns: async () => ({ outcome: 'listed', runs: [{ state: states.shift() }] }),
+        inspectLaneRuns: { inspectLaneRuns: counted('inspect', () => ({ outcome: 'listed', runs: [] })) },
+        laneRunJournal: {
+          listForRun: counted('listForRun', () => journalOf(reads.length > idlePolls ? 'merged' : 'coding')),
+          listForRuns: counted('listForRuns', () => new Map()),
+          listAll: counted('listAll', () => []),
         },
       },
     } as unknown as FleetCliRuntime;
+    const controller = new AbortController();
+    let sleeps = 0;
 
-    const result = await watch([RUN_ID], { sleep: noSleep }, runtime);
+    const result = await watch(
+      [RUN_ID],
+      {
+        stopSignal: controller.signal,
+        sleep: async () => {
+          if (++sleeps > idlePolls * 2) controller.abort();
+        },
+      },
+      runtime,
+    );
 
     expect(result.code).toBe(0);
-    expect(requests).toHaveLength(3);
+    expect(reads).toEqual(Array.from({ length: idlePolls + 1 }, () => `listForRun ${RUN_ID}`));
+    expect(requests).toHaveLength(idlePolls + 2);
   });
 
   it('prints the lines written between the last read and the end of the run', async () => {
