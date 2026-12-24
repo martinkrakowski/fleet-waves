@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV17, INV19 and INV23). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV19 and INV23). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -33,7 +33,7 @@ export const INVARIANT_IDS = [
   "INV15",
   "INV16",
   "INV17",
-  // INV18 is reserved for the advisory escalation check (docs/planning/2026-12-14_peer-shadow-bus-plan.md).
+  "INV18",
   "INV19",
   // INV20 to INV22 are taken by checks that are planned or under review.
   "INV23",
@@ -98,6 +98,10 @@ export interface InvariantThresholds {
   readonly parkedRunsMinutes: number;
   /** INV19: telemetry spans pending while none was exported for this many minutes fails the check. */
   readonly telemetryStallMinutes: number;
+  /** INV18: one failure signature in at least this many different runs fails the check. */
+  readonly gateRepeatMinRuns: number;
+  /** INV18: how far back a gate failure is counted, in minutes. */
+  readonly gateRepeatWindowMinutes: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -121,6 +125,8 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   parkedRunsMaxCount: 3,
   parkedRunsMinutes: 30,
   telemetryStallMinutes: 60,
+  gateRepeatMinRuns: 3,
+  gateRepeatWindowMinutes: 60,
 });
 
 export interface InvariantSnapshot {
@@ -235,6 +241,10 @@ export interface InvariantSnapshot {
     readonly headSha: string;
     readonly state: "green" | "red" | "pending";
   }>;
+  /** INV18: one row for each failure signature of a failed gate check, with its run and time. */
+  readonly gateRepeatFailures?: InvariantProbe<
+    readonly { readonly signature: string; readonly runId: string; readonly failedAtIso: string }[]
+  >;
   /** INV19: whether the installation exports telemetry, the pending span count and the last export time. */
   readonly telemetryExport: InvariantProbe<{
     readonly configured: boolean;
@@ -281,6 +291,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV15: "premergePendingRuns",
   INV16: "parkedRuns",
   INV17: "defaultBranchCi",
+  INV18: "gateRepeatFailures",
   INV19: "telemetryExport",
   INV23: "scheduledJobs",
 };
@@ -915,6 +926,76 @@ function inv17(p: unknown): Outcome {
   return { verdict: "ok", evidence: [`branch=${baseBranch}`, head, `state=${state}`] };
 }
 
+const GATE_REPEAT_KEYS: readonly string[] = ["signature", "runId", "failedAtIso"];
+const GATE_SIGNATURE = /^[A-Za-z0-9._:/-]{1,64}$/;
+const GATE_RUN_ID_MAX_CHARS = 128;
+
+interface GateRepeat {
+  readonly signature: string;
+  readonly runIds: Set<string>;
+  oldestMs: number;
+  newestMs: number;
+}
+
+function gateRepeatRow(raw: unknown): { readonly signature: string; readonly runId: string; readonly atMs: number } | null {
+  if (!isRec(raw) || Object.keys(raw).some((key) => !GATE_REPEAT_KEYS.includes(key))) return null;
+  const signature = own(raw, "signature");
+  const runId = own(raw, "runId");
+  const failedAtIso = own(raw, "failedAtIso");
+  if (typeof signature !== "string" || !GATE_SIGNATURE.test(signature)) return null;
+  if (typeof runId !== "string" || runId === "" || runId.length > GATE_RUN_ID_MAX_CHARS || printable(runId) !== runId) return null;
+  return isZonedIsoDateTime(failedAtIso) ? { signature, runId, atMs: Date.parse(failedAtIso) } : null;
+}
+
+/** The rows of the window grouped by signature; `null` when any row, inside the window or not, is malformed. */
+function gateRepeats(rows: readonly unknown[], windowMs: number, nowMs: number): readonly GateRepeat[] | null {
+  const groups = new Map<string, GateRepeat>();
+  for (const raw of rows) {
+    const row = gateRepeatRow(raw);
+    if (row === null) return null;
+    const { signature, runId, atMs } = row;
+    if (atMs < nowMs - windowMs || atMs > nowMs) continue;
+    const group = groups.get(signature) ?? { signature, runIds: new Set<string>(), oldestMs: atMs, newestMs: atMs };
+    group.runIds.add(runId);
+    group.oldestMs = Math.min(group.oldestMs, atMs);
+    group.newestMs = Math.max(group.newestMs, atMs);
+    groups.set(signature, group);
+  }
+  return [...groups.values()];
+}
+
+/** Most runs first, then the signature in code unit order; signatures are unique. */
+function byRunsThenSignature(a: GateRepeat, b: GateRepeat): number {
+  return b.runIds.size - a.runIds.size || (a.signature < b.signature ? -1 : 1);
+}
+
+function gateRepeatEntry(group: GateRepeat): string {
+  const oldest = new Date(group.oldestMs).toISOString();
+  const newest = new Date(group.newestMs).toISOString();
+  return `sig=${group.signature} runs=${group.runIds.size} oldest=${oldest} newest=${newest}`;
+}
+
+/** INV18: one failure signature in at least the minimum number of different runs inside the window. */
+function inv18(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!Array.isArray(p)) return MALFORMED;
+  const groups = gateRepeats(p, t.gateRepeatWindowMinutes * 60_000, nowMs);
+  if (groups === null) return MALFORMED;
+  const failing = groups.filter((group) => group.runIds.size >= t.gateRepeatMinRuns).sort(byRunsThenSignature);
+  if (failing.length === 0) {
+    return {
+      verdict: "ok",
+      evidence: [`signatures=${groups.length}`, `minRuns=${t.gateRepeatMinRuns}`, `windowMin=${t.gateRepeatWindowMinutes}`],
+    };
+  }
+  const entries = failing.slice(0, INVARIANT_EVIDENCE_MAX_ITEMS).map(gateRepeatEntry);
+  // `bound` keeps eight entries, so above that the count takes the first one.
+  const evidence =
+    failing.length > INVARIANT_EVIDENCE_MAX_ITEMS
+      ? [`failingSignatures=${failing.length}`, ...entries.slice(0, INVARIANT_EVIDENCE_MAX_ITEMS - 1)]
+      : entries;
+  return { verdict: "fail", evidence };
+}
+
 /** An export may start while a pass is reading, so a last export this far ahead of the pass's clock is no clock error. */
 const TELEMETRY_CLOCK_SLACK_MS = 60_000;
 const TELEMETRY_EXPORT_KEYS: readonly string[] = ["configured", "pending", "lastExportAtIso"];
@@ -1041,7 +1122,11 @@ function readThresholds(raw: unknown): Thresholds | null {
   const parkedRunsMaxCount = int(pick("parkedRunsMaxCount"), 3, 0, 255);
   const parkedRunsMinutes = int(pick("parkedRunsMinutes"), 30, 1, 10_080);
   const telemetryStallMinutes = int(pick("telemetryStallMinutes"), 60, 1, 10_080);
+  const gateRepeatMinRuns = int(pick("gateRepeatMinRuns"), 3, 1, 256);
+  const gateRepeatWindowMinutes = int(pick("gateRepeatWindowMinutes"), 60, 1, 10_080);
   if (
+    gateRepeatMinRuns === null ||
+    gateRepeatWindowMinutes === null ||
     leaseLapse === null ||
     seatMinSample === null ||
     missingJobGrace === null ||
@@ -1097,6 +1182,8 @@ function readThresholds(raw: unknown): Thresholds | null {
     parkedRunsMaxCount,
     parkedRunsMinutes,
     telemetryStallMinutes,
+    gateRepeatMinRuns,
+    gateRepeatWindowMinutes,
   };
 }
 
@@ -1198,6 +1285,9 @@ export function evaluateInvariants(
             break;
           case "INV17":
             outcome = inv17(probe);
+            break;
+          case "INV18":
+            outcome = inv18(probe, t, nowMs);
             break;
           case "INV19":
             outcome = inv19(probe, t, nowMs);
