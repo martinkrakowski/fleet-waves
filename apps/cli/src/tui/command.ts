@@ -135,6 +135,11 @@ function offlineLine(kept: LastKnown, reason: string, nowIso: string): string {
   return `offline, last known ${age}: ${reason} (actions disabled)`;
 }
 
+/** The rows with the outcome of a write, when there is one, above them. */
+function underStatus(status: string | null, shown: readonly string[]): readonly string[] {
+  return status === null ? shown : [printable(status), ...shown];
+}
+
 /** What the shell says about a write that failed. */
 function writeFailureLine({ reason, outcomeUnknown }: TuiApiFailure): string {
   return outcomeUnknown === true
@@ -294,7 +299,7 @@ export async function tuiCommand(
   function showFailure(screenId: string, reason: string, line: string, status: string | null): void {
     const kept = lastKnown.get(screenId);
     const shown = kept === undefined ? [line] : [offlineLine(kept, reason, nowIso()), ...kept.lines];
-    rows = status === null ? shown : [printable(status), ...shown];
+    rows = underStatus(status, shown);
     stale = kept !== undefined;
     retries.failed(retry);
   }
@@ -313,7 +318,7 @@ export async function tuiCommand(
       lastKnown.set(screenId, { lines: keptListLines(read.screen, read.items), readAtIso: readIso });
       return;
     }
-    rows = read.rows;
+    rows = underStatus(status, read.rows);
     if (read.kind === 'rows') {
       lastKnown.set(screenId, { lines: read.rows, readAtIso: readIso });
     }
