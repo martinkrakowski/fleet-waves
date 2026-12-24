@@ -16,7 +16,7 @@ import {
   type CanaryChildSpec,
 } from '../release-canary-api.js';
 
-export const TIMING = { readyMs: 400, pollMs: 5, callMs: 200, stopGraceMs: 30 };
+export const TIMING = { readyMs: 400, pollMs: 5, callMs: 200, probeMs: 300, stopGraceMs: 30 };
 
 export interface Fake {
   readonly spec: { current: CanaryChildSpec | null };

@@ -482,6 +482,24 @@
     ]
   },
   {
+    "method": "GET",
+    "path": "/v1/requests",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/v1/requests/[id]",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
     "method": "POST",
     "path": "/v1/reviews",
     "envelope": [

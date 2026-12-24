@@ -63,8 +63,8 @@ describe('deriveOwnerTodo', () => {
     expect(row.subject).toBe('rotate the example deploy token');
     // No other free text: only the subject and already-public id/kind/lane keys.
     expect(row.commands).toEqual([
-      'fleet-v2 owner-items resolve item-1 --done',
-      'fleet-v2 owner-items withdraw item-1',
+      'fleet-v2 owner-items resolve item-1 --as done',
+      'fleet-v2 owner-items withdraw item-1 --reason no-longer-needed',
     ]);
     for (const command of row.commands) {
       expect(command).toContain('item-1');
@@ -75,21 +75,22 @@ describe('deriveOwnerTodo', () => {
   it('single-quotes an id with shell syntax in the displayed commands (TD1b review minor)', () => {
     const list = todoFor([entry({ id: 'x$(touch /tmp/p);y', kind: 'other' })]);
     expect(list.entries[0].commands).toEqual([
-      "fleet-v2 owner-items resolve 'x$(touch /tmp/p);y' --done",
-      "fleet-v2 owner-items withdraw 'x$(touch /tmp/p);y'",
+      "fleet-v2 owner-items resolve 'x$(touch /tmp/p);y' --as done",
+      "fleet-v2 owner-items withdraw 'x$(touch /tmp/p);y' --reason no-longer-needed",
     ]);
   });
 
-  it("escapes a single quote inside a quoted id", () => {
+  it("escapes a single quote inside a quoted id, and quotes a leading equals sign", () => {
+    expect(todoFor([entry({ id: '=item' })]).entries[0].commands[0]).toContain(" resolve '=item' ");
     const list = todoFor([entry({ id: "it's", kind: 'other' })]);
-    expect(list.entries[0].commands[0]).toBe("fleet-v2 owner-items resolve 'it'\\''s' --done");
+    expect(list.entries[0].commands[0]).toBe("fleet-v2 owner-items resolve 'it'\\''s' --as done");
   });
 
   it('gives an owner-closable item the resolve and withdraw commands', () => {
     const list = todoFor([entry({ id: 'item-1', kind: 'other' })]);
     expect(list.entries[0].commands).toEqual([
-      'fleet-v2 owner-items resolve item-1 --done',
-      'fleet-v2 owner-items withdraw item-1',
+      'fleet-v2 owner-items resolve item-1 --as done',
+      'fleet-v2 owner-items withdraw item-1 --reason no-longer-needed',
     ]);
   });
 

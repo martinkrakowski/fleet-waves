@@ -150,7 +150,180 @@ describe('SpendLedgerFileAdapter append durability', () => {
   });
 });
 
+describe('SpendLedgerFileAdapter held gaps', () => {
+  /**
+   * Refuse every month write, remove the markers of `ids` during it and refuse
+   * to create them again, until the returned call lets the disk write.
+   */
+  function refuseWrites(stateDir: string, ids: readonly string[]): () => void {
+    const markers = ids.map((id) => join(pendingDir(stateDir), entryName(id)));
+    const refused = new Set<string>();
+    const realOpen = fsPromises.open.bind(fsPromises);
+    const spy = vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      const path = String(args[0]);
+      if (path.includes(`${MONTH}.jsonl.`) && path.endsWith('.tmp')) {
+        for (const marker of markers) {
+          await unlink(marker).then(
+            () => refused.add(marker),
+            () => undefined,
+          );
+        }
+        throw new Error('injected write failure');
+      }
+      if (refused.has(path)) {
+        throw new Error('injected arm failure');
+      }
+      return realOpen(...args);
+    });
+    return () => spy.mockRestore();
+  }
+
+  async function holdGaps(stateDir: string, ids: readonly string[]): Promise<() => void> {
+    const restore = refuseWrites(stateDir, ids);
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    for (const attemptId of ids) {
+      await adapter.append({ ...ROW, attemptId });
+    }
+    expect(await readdir(pendingDir(stateDir))).toEqual([]);
+    return restore;
+  }
+
+  /** An adapter of a module loaded again, so that nothing is held in memory. */
+  async function restarted(stateDir: string): Promise<SpendLedgerFileAdapter> {
+    vi.resetModules();
+    const loaded = await import('../SpendLedgerFileAdapter.adapter.js');
+    return new loaded.SpendLedgerFileAdapter({ stateDir });
+  }
+
+  it('a held gap gets its marker at the next call and is still known after a restart', async () => {
+    const asked = await tempStateDir();
+    (await holdGaps(asked, ['attempt-1']))();
+    expect(await new SpendLedgerFileAdapter({ stateDir: asked }).hasGap(MONTH, [])).toBe(true);
+    expect(await (await restarted(asked)).hasGap(MONTH, [])).toBe(true);
+
+    const appended = await tempStateDir();
+    (await holdGaps(appended, ['attempt-1']))();
+    const other = new SpendLedgerFileAdapter({ stateDir: appended });
+    expect(await other.append({ ...ROW, attemptId: 'attempt-2' })).toEqual({ outcome: 'appended' });
+    expect(await readdir(pendingDir(appended))).toEqual([entryName('attempt-1')]);
+    expect(await (await restarted(appended)).hasGap(MONTH, [])).toBe(true);
+  });
+
+  it('keeps a held gap while its marker cannot be written', async () => {
+    const stateDir = await tempStateDir();
+    const restore = await holdGaps(stateDir, ['attempt-1']);
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    expect(await adapter.hasGap(MONTH, [])).toBe(true);
+    expect(await adapter.hasGap(MONTH, [])).toBe(true);
+    expect(await readdir(pendingDir(stateDir))).toEqual([]);
+    restore();
+    expect(await adapter.hasGap(MONTH, [])).toBe(true);
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
+  });
+
+  it('forgets a held gap once its own append stores the row', async () => {
+    const stateDir = await tempStateDir();
+    (await holdGaps(stateDir, ['attempt-1']))();
+    const marker = join(pendingDir(stateDir), entryName('attempt-1'));
+    const realOpen = fsPromises.open.bind(fsPromises);
+    vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      if (String(args[0]) === marker) {
+        throw new Error('injected arm failure');
+      }
+      return realOpen(...args);
+    });
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    expect(await adapter.append(ROW)).toEqual({ outcome: 'appended' });
+    expect(await adapter.hasGap(MONTH, [])).toBe(false);
+  });
+
+  it('writes at most 32 held markers at a call, the oldest first', async () => {
+    const stateDir = await tempStateDir();
+    const ids = Array.from({ length: 33 }, (_, index) => `attempt-${index}`);
+    (await holdGaps(stateDir, ids))();
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    await adapter.hasGap(MONTH, []);
+    expect((await readdir(pendingDir(stateDir))).sort()).toEqual(ids.slice(0, 32).map(entryName).sort());
+    await adapter.hasGap(MONTH, []);
+    expect(await readdir(pendingDir(stateDir))).toHaveLength(33);
+  }, 60_000);
+});
+
+describe('SpendLedgerFileAdapter refusals that may or may not pass', () => {
+  /** Count the lock openings, and keep the lock of a live process for the first `held` of them. */
+  async function holdLock(stateDir: string, held: number): Promise<{ readonly tries: () => number }> {
+    const lock = join(stateDir, 'telemetry', `spend-ledger-${MONTH}.jsonl.lock`);
+    await mkdir(join(stateDir, 'telemetry'), { recursive: true });
+    await writeFile(lock, JSON.stringify({ pid: process.pid, nonce: 'held', time: Date.now() }));
+    const realMkdir = fsPromises.mkdir.bind(fsPromises);
+    let tries = 0;
+    vi.spyOn(fsPromises, 'mkdir').mockImplementation((async (...args: Parameters<typeof realMkdir>) => {
+      if (String(args[0]) === join(stateDir, 'telemetry')) {
+        tries += 1;
+        if (tries > held) {
+          await rm(lock, { force: true });
+        }
+      }
+      return realMkdir(...args);
+    }) as typeof fsPromises.mkdir);
+    return { tries: () => tries };
+  }
+
+  it('tries again after a lock timeout and stores the row', async () => {
+    const stateDir = await tempStateDir();
+    const lock = await holdLock(stateDir, 1);
+    const adapter = new SpendLedgerFileAdapter({ stateDir, lockTimeoutMs: 40 });
+    expect(await adapter.append(ROW)).toEqual({ outcome: 'appended' });
+    expect(lock.tries()).toBeGreaterThan(1);
+    expect(await adapter.readMonth(MONTH)).toEqual({ outcome: 'read', rows: [ROW] });
+  });
+
+  it('keeps the marker when every try meets a lock timeout', async () => {
+    const stateDir = await tempStateDir();
+    const lock = await holdLock(stateDir, Number.POSITIVE_INFINITY);
+    const adapter = new SpendLedgerFileAdapter({ stateDir, lockTimeoutMs: 40 });
+    expect(await adapter.append(ROW)).toEqual({ outcome: 'refused', reason: 'lock-timeout' });
+    expect(lock.tries()).toBe(3);
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
+  });
+
+  it('does not try again after a refusal that cannot pass', async () => {
+    const stateDir = await tempStateDir();
+    const adapter = new SpendLedgerFileAdapter({ stateDir, maxRows: 0 });
+    const realOpen = fsPromises.open.bind(fsPromises);
+    const month = join(stateDir, 'telemetry', `spend-ledger-${MONTH}.jsonl`);
+    let reads = 0;
+    vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      if (String(args[0]) === month) {
+        reads += 1;
+      }
+      return realOpen(...args);
+    });
+    expect(await adapter.append(ROW)).toEqual({ outcome: 'refused', reason: 'ledger-budget-exhausted' });
+    expect(reads).toBe(1);
+  });
+});
+
 describe('SpendLedgerFileAdapter pending list and clear', () => {
+  it('says that a listing of more than 1,000 entries was cut', async () => {
+    const stateDir = await tempStateDir();
+    await mkdir(pendingDir(stateDir), { recursive: true });
+    const names = Array.from({ length: 1_001 }, (_, index) => entryName(`attempt-${index}`));
+    await Promise.all(names.map((name) => writeFile(join(pendingDir(stateDir), name), '')));
+    const listed = await new SpendLedgerFileAdapter({ stateDir }).listPending(MONTH);
+    expect(listed).toMatchObject({ outcome: 'listed', truncated: true, otherEntries: 0 });
+    expect(listed.outcome === 'listed' && listed.entries.length).toBe(1_000);
+  });
+
+  it('does not read the month when there is no marker', async () => {
+    const stateDir = await tempStateDir();
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    await adapter.append(ROW);
+    const read = vi.spyOn(adapter, 'readMonth');
+    expect(await adapter.listPending(MONTH)).toMatchObject({ entries: [] });
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it('keeps a recent marker, including an old one armed again', async () => {
     const stateDir = await tempStateDir();
     await mkdir(pendingDir(stateDir), { recursive: true });

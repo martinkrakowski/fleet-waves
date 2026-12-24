@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import classes from './Switch.module.css';
 
@@ -20,6 +21,8 @@ export function Switch({
   className,
   style,
 }: SwitchProps) {
+  const generatedId = useId();
+  const switchId = id ?? generatedId;
   return (
     <span
       className={[classes.wrapper, className].filter(Boolean).join(' ') || undefined}
@@ -28,7 +31,7 @@ export function Switch({
       <button
         type="button"
         role="switch"
-        id={id}
+        id={switchId}
         aria-checked={checked}
         aria-label={typeof label === 'string' ? label : undefined}
         disabled={disabled}
@@ -38,7 +41,7 @@ export function Switch({
         <span className={[classes.thumb, checked && classes.thumbOn].filter(Boolean).join(' ')} />
       </button>
       {label != null ? (
-        <label htmlFor={id} className={classes.label}>
+        <label htmlFor={switchId} className={classes.label}>
           {label}
         </label>
       ) : null}
