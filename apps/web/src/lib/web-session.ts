@@ -88,6 +88,24 @@ export type LogoutWebSessionResult =
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
+/** The callers read "timed out" in the first of these as a passed time limit. */
+const LATE_ERROR = "the request timed out and the outcome is unknown";
+const CUT_ERROR = "the answer was cut off; the outcome is unknown";
+const LATE_LOGIN_REASON = "the web login was not answered in time; the login code may be spent";
+
+/** The fixed texts of `POST /api/session` a tab may show; any other is left out. */
+const LOGIN_REFUSALS: Readonly<Record<number, readonly string[]>> = {
+  400: ["Bad Request: the login code is missing or malformed"],
+  403: ["Forbidden: the web login code was refused"],
+  502: [
+    "the api boundary refused the web login",
+    "the api boundary web login answer was unreadable",
+    "the api boundary answer exceeded the allowed size",
+  ],
+  503: ["api boundary is not configured", "Service Unavailable: the web session store is full"],
+  504: ["the api boundary did not answer the web login in time; the login code may be spent"],
+};
+
 /**
  * Read the single-use login code out of a URL fragment. Accepts the bare code,
  * a leading "#", and an optional `code=` or `token=` prefix. Returns null when
@@ -225,30 +243,25 @@ export async function bootstrapWebSession(
     return { status: "unauthenticated", reason: "no login code in the url fragment" };
   }
 
-  let response: Response;
+  let answer: Answer;
   try {
-    response = await fetchWithTimeout(
+    answer = await fetchWithTimeout(
       fetchImpl,
       WEB_SESSION_EXCHANGE_PATH,
       { code },
       timeoutMs,
     );
   } catch (error) {
-    return { status: "unauthenticated", reason: describeFailure(error) };
+    const reason = (error as Error).message === LATE_ERROR ? LATE_LOGIN_REASON : describeFailure(error);
+    return { status: "unauthenticated", reason };
   }
 
+  const { response, body: parsed } = answer;
+  if (answer.fault === LATE_ERROR) {
+    return { status: "unauthenticated", reason: LATE_LOGIN_REASON };
+  }
   if (!response.ok) {
-    return {
-      status: "unauthenticated",
-      reason: `the session exchange answered ${response.status}`,
-    };
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = await response.json();
-  } catch {
-    return { status: "unauthenticated", reason: "the session exchange answer was unreadable" };
+    return { status: "unauthenticated", reason: loginRefusal(response.status, parsed) };
   }
 
   if (!isSessionExchangeSuccessBody(parsed)) {
@@ -270,11 +283,18 @@ export async function bootstrapWebSession(
   };
 }
 
+function loginRefusal(status: number, body: unknown): string {
+  const error = (body as { readonly error?: unknown } | null)?.error;
+  const known = LOGIN_REFUSALS[status]?.find((text) => text === error);
+  return known ?? `the session exchange answered ${status}`;
+}
+
 /**
  * Send one write operation through the same-origin `POST /api/write` proxy.
  * The web session id travels in `WEB_SESSION_HEADER`; the browser never talks
  * to the API boundary directly for writes and never sees a bearer token.
- * A 401 answer clears the stored session id. Never throws.
+ * A 401 answer clears the stored session id. An answer whose body is late or
+ * cut off has no status here: the outcome is unknown. Never throws.
  */
 export async function postWriteOperation(
   options: PostWriteOperationOptions,
@@ -285,9 +305,9 @@ export async function postWriteOperation(
   }
 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  let response: Response;
+  let answer: Answer;
   try {
-    response = await fetchWithTimeout(
+    answer = await fetchWithTimeout(
       fetchImpl,
       WEB_WRITE_PROXY_PATH,
       {
@@ -302,19 +322,15 @@ export async function postWriteOperation(
     return { ok: false, status: null, error: describeFailure(error) };
   }
 
-  let body: unknown = null;
-  try {
-    body = await response.json();
-  } catch {
-    body = null;
-  }
-
-  if (response.ok) {
-    return { ok: true, status: response.status, body };
-  }
-
+  const { response, body, fault } = answer;
   if (response.status === 401) {
     clearStoredWebSessionId(options.storage);
+  }
+  if (fault !== null) {
+    return { ok: false, status: null, error: fault };
+  }
+  if (response.ok) {
+    return { ok: true, status: response.status, body };
   }
 
   const error =
@@ -339,7 +355,7 @@ export async function logoutWebSession(
   }
 
   try {
-    const response = await fetchWithTimeout(
+    const { response } = await fetchWithTimeout(
       options.fetchImpl ?? globalThis.fetch.bind(globalThis),
       WEB_LOGOUT_PATH,
       {},
@@ -354,22 +370,84 @@ export async function logoutWebSession(
   }
 }
 
+interface Answer {
+  readonly response: Response;
+  /** The parsed JSON body; null when there is none or it is not JSON. */
+  readonly body: unknown;
+  /** Why the body did not arrive whole, or null when it did. */
+  readonly fault: typeof LATE_ERROR | typeof CUT_ERROR | null;
+}
+
+/**
+ * The body as text. A signal given to `fetch` may not reach the body once the
+ * headers are in, so this listener cancels the reader itself.
+ */
+async function readTextWithin(response: Response, signal: AbortSignal): Promise<string> {
+  const reader = response.body?.getReader();
+  if (reader === undefined) {
+    return "";
+  }
+  const end = (): void => void reader.cancel().catch(() => {});
+  signal.addEventListener("abort", end, { once: true });
+  try {
+    if (signal.aborted) end();
+    const decoder = new TextDecoder();
+    let text = "";
+    for (;;) {
+      const chunk = await reader.read();
+      // A cancelled read reports an ordinary end.
+      if (signal.aborted) {
+        throw new Error(LATE_ERROR);
+      }
+      if (chunk.done) {
+        return text + decoder.decode();
+      }
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+  } finally {
+    signal.removeEventListener("abort", end);
+  }
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One POST whose answer, headers and body, must arrive within the limit. Throws
+ * when no headers arrive; a body that is late or cut off is a `fault`.
+ */
 async function fetchWithTimeout(
   fetchImpl: typeof fetch,
   path: string,
   body: unknown,
   timeoutMs: number,
   extraHeaders: Record<string, string> = {},
-): Promise<Response> {
+): Promise<Answer> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(0, timeoutMs));
   try {
-    return await fetchImpl(path, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...extraHeaders },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
+    let response: Response;
+    try {
+      response = await fetchImpl(path, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...extraHeaders },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      throw controller.signal.aborted ? new Error(LATE_ERROR) : error;
+    }
+    try {
+      const text = await readTextWithin(response, controller.signal);
+      return { response, body: parseJson(text), fault: null };
+    } catch {
+      return { response, body: null, fault: controller.signal.aborted ? LATE_ERROR : CUT_ERROR };
+    }
   } finally {
     clearTimeout(timer);
   }
