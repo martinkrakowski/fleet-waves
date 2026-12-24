@@ -86,6 +86,13 @@ interface LoggedEvents {
   readonly replacedAt: number;
 }
 
+/** What one append knows of its batch's runs; `older` is filled by the whole-log read. */
+interface BatchRuns {
+  readonly present: Set<string>;
+  readonly gone: Set<string>;
+  older?: ReadonlySet<string>;
+}
+
 /** One loaded index: the decoded value, whether it was absent, and its exact bytes. */
 type LoadedIndex =
   | {
@@ -158,20 +165,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           if (!reduced.ok) {
             return { outcome: 'refused' as const, reason: reduced.reason };
           }
-          const eventAppend = changes.length === 0 ? null : await this.appendEventLines(changes);
-          if (eventAppend !== null && !eventAppend.ok) {
-            return { outcome: 'refused' as const, reason: 'write-failed' as const };
-          }
-          try {
-            await writeFileDurably(this.indexPath, `${JSON.stringify(reduced.value, null, 2)}\n`);
-          } catch (error: unknown) {
-            const indexRestored = await this.indexMatchesPrevious(loaded.bytes).catch(() => false);
-            if (!indexRestored) {
-              throw error;
-            }
-            if (eventAppend !== null) {
-              await this.restoreEventAppend(eventAppend.state);
-            }
+          if (!(await this.writeAppend(changes, reduced.value, loaded.bytes))) {
             return { outcome: 'refused' as const, reason: 'write-failed' as const };
           }
           return {
@@ -376,40 +370,89 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
 
   /**
    * Leaves out the events of runs that are gone. A run id is used once and never
-   * again, so an event for a gone run, a create included, is always a late one. A
-   * run with no entry is gone when it has a tombstone or the lines already read
-   * name it; for an update only, also when the whole log names it. A run created
-   * earlier in the batch is not gone, and an update for a run that nothing names
-   * is kept, so that the lost create is refused. `null` when the log cannot be read.
+   * again, so an event for a gone run, a create included, is always a late one.
+   * A run created earlier in the batch is not gone, one removed earlier in it
+   * is. `null` when the log cannot be read.
    */
   private async dropGoneRunEvents(
     events: readonly StatusEventRecord[],
     base: StatusSnapshotIndex,
     logged: readonly StatusEventRecord[],
   ): Promise<{ readonly events: readonly StatusEventRecord[]; readonly ignored: number } | null> {
-    const present = new Set(Object.keys(base.runs));
-    const recent = new Set(logged.map((event) => event.runId));
-    let older: ReadonlySet<string> | null | undefined;
+    const runs: BatchRuns = {
+      present: new Set(Object.keys(base.runs)),
+      gone: new Set([...Object.keys(base.removedRevisions), ...logged.map((event) => event.runId)]),
+    };
     const kept: StatusEventRecord[] = [];
     for (const event of events) {
-      const { runId, kind } = event;
-      if (!present.has(runId)) {
-        if (Object.hasOwn(base.removedRevisions, runId) || recent.has(runId)) {
-          continue;
-        }
-        if (kind !== 'run-created' && kind !== 'run-removed') {
-          older = older === undefined ? await this.readLoggedRunIds() : older;
-          if (older === null || older.has(runId)) {
-            continue;
-          }
-        }
+      const late = await this.isLateEvent(event, runs);
+      if (late === null) {
+        return null;
       }
-      if (kind === 'run-created') {
-        present.add(runId);
+      if (!late) {
+        this.followRun(event, runs);
+        kept.push(event);
       }
-      kept.push(event);
     }
-    return older === null ? null : { events: kept, ignored: events.length - kept.length };
+    return { events: kept, ignored: events.length - kept.length };
+  }
+
+  /**
+   * Whether the event's run is gone. A run with no entry is gone when it has a
+   * tombstone or the lines already read name it; for an update only, also when
+   * the whole log names it, read at most once. An update for a run that nothing
+   * names is not late, so that the lost create is refused. `null` when the log
+   * cannot be read.
+   */
+  private async isLateEvent({ runId, kind }: StatusEventRecord, runs: BatchRuns): Promise<boolean | null> {
+    if (runs.present.has(runId)) {
+      return false;
+    }
+    if (runs.gone.has(runId)) {
+      return true;
+    }
+    if (kind === 'run-created' || kind === 'run-removed') {
+      return false;
+    }
+    runs.older ??= (await this.readLoggedRunIds()) ?? undefined;
+    return runs.older === undefined ? null : runs.older.has(runId);
+  }
+
+  /** Carries a kept event's create or removal over to the rest of the batch. */
+  private followRun({ runId, kind }: StatusEventRecord, runs: BatchRuns): void {
+    if (kind === 'run-created') {
+      runs.present.add(runId);
+    } else if (kind === 'run-removed' && runs.present.delete(runId)) {
+      runs.gone.add(runId);
+    }
+  }
+
+  /**
+   * Logs the changes and writes the index. `false` when the write failed and the
+   * log and index are as they were.
+   */
+  private async writeAppend(
+    changes: readonly StatusEventRecord[],
+    index: StatusSnapshotIndex,
+    previousBytes: Buffer | null,
+  ): Promise<boolean> {
+    const eventAppend = changes.length === 0 ? null : await this.appendEventLines(changes);
+    if (eventAppend !== null && !eventAppend.ok) {
+      return false;
+    }
+    try {
+      await writeFileDurably(this.indexPath, `${JSON.stringify(index, null, 2)}\n`);
+    } catch (error: unknown) {
+      const indexRestored = await this.indexMatchesPrevious(previousBytes).catch(() => false);
+      if (!indexRestored) {
+        throw error;
+      }
+      if (eventAppend !== null) {
+        await this.restoreEventAppend(eventAppend.state);
+      }
+      return false;
+    }
+    return true;
   }
 
   /**

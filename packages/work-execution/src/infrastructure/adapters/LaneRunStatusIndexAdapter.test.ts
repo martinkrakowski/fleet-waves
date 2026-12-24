@@ -748,6 +748,17 @@ describe('LaneRunStatusIndexAdapter', () => {
     expect(await adapter.readRun(RUN_B)).toMatchObject({ outcome: 'not-found' });
   });
 
+  it('does not bring back a run removed earlier in the same batch', async () => {
+    const adapter = await adapterWithRunA();
+
+    const batch = [removed(RUN_A), runCreated(RUN_A), runCreated(RUN_B), removed(RUN_B), runCreated(RUN_B)];
+    expect(await adapter.appendEvents(batch)).toEqual({ ...appendedResult(3, 4), ignored: 2 });
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+    expect(await adapter.readRun(RUN_B)).toMatchObject({ outcome: 'not-found' });
+    expect(await loggedRevisions(RUN_A)).toEqual([1, 2]);
+    expect(await loggedRevisions(RUN_B)).toEqual([1, 2]);
+  });
+
   it('applies an update for a run created earlier in the same batch', async () => {
     const adapter = await adapterWithRunA();
 
