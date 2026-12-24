@@ -14,6 +14,8 @@ import { describe, expect, it } from "vitest";
 
 import { parseInstallation } from "@fleet/installation";
 
+import { writeInstallation } from "../../hosts/write-node.js";
+
 import type {
   DoctorCommandExecutor,
   DoctorCommandRunResult,
@@ -561,6 +563,41 @@ describe("buildInitPlan", () => {
         costClass: "plan-quota",
       },
     ]);
+  });
+
+  it("refuses a plan the write would refuse, with the same errors", async () => {
+    // The loader accepts this seat; only the model check refuses it.
+    const seat = {
+      id: "impl",
+      tool: "opencode" as const,
+      model: "provider-b/7",
+      roles: ["implementer" as const],
+      costClass: "paid" as const,
+    };
+    const detection = await fullDetection();
+    const accepted = buildInitPlan(baseAnswers(), detection);
+    expect(accepted.ok).toBe(true);
+    if (!accepted.ok) return;
+    const candidate = { ...accepted.plan.candidate, seats: [seat] };
+    expect(parseInstallation(candidate).ok).toBe(true);
+
+    const result = buildInitPlan(
+      baseAnswers({ seats: [seat] }),
+      detection,
+    );
+    const directory = mkdtempSync(path.join(tmpdir(), "init-plan-write-"));
+    try {
+      const written = await writeInstallation({
+        file: path.join(directory, "fleet.json"),
+        candidate,
+        expectedHash: "absent",
+      });
+      expect(written.status).toBe("refused");
+      if (written.status !== "refused") return;
+      expect(result).toEqual({ ok: false, errors: written.errors });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("lists credential files in the checklist and never creates them", async () => {
