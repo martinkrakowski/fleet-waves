@@ -120,7 +120,7 @@ function isForbiddenControlCodePoint(codePoint: number): boolean {
 
 /**
  * The direction marks and the byte order mark. A new item may not carry one in
- * its text; a stored item that does is still read.
+ * its text; a stored item that does is still read and kept as it is.
  */
 const TEXT_MARK_PATTERN = /[\u061c\u200e\u200f\ufeff]/u;
 const UNSHOWN_SUBJECT = '(subject not shown)';
@@ -130,10 +130,11 @@ function hasTextMark(value: unknown): boolean {
 }
 
 /**
- * A stored subject without its marks. When nothing is left to show, or what is
- * left is secret-shaped, a fixed text stands in for it.
+ * A stored subject as it is shown: without its marks. When nothing is left to
+ * show, or what is left is secret-shaped, a fixed text stands in for it. For
+ * output only; the record keeps the subject as it is stored.
  */
-function readableSubject(subject: string): string {
+export function readableSubject(subject: string): string {
   if (!hasTextMark(subject)) {
     return subject;
   }
@@ -1063,7 +1064,7 @@ export class OwnerItem {
       itemId: record.itemId as string,
       projectId: record.projectId as string,
       kind,
-      subject: record.subject === null ? null : readableSubject(record.subject as string),
+      subject: record.subject === null ? null : (record.subject as string),
       refs: freezeRefs(refsCopy),
       blocks: freezeBlocks(blocksCopy),
       createdAtIso,

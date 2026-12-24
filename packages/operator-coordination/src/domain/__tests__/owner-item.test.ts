@@ -11,6 +11,7 @@ import {
   ownerItemPlanDecisionKey,
   ownerItemQuestionKey,
   OwnerItem,
+  readableSubject,
 } from '../entities/OwnerItem.js';
 import type { OwnerItemResult } from '../entities/OwnerItem.js';
 import type { OwnerItemRecord } from '../owner-item-records.js';
@@ -487,16 +488,18 @@ describe('OwnerItem direction marks', () => {
     }
   });
 
-  it.each(MARKS)('reads a stored subject carrying %s without the mark', (_name, mark) => {
-    const result = OwnerItem.create({ ...baseRecord(), subject: `which${mark} base${mark}?` });
-    expect(result.success && result.value.toRecord().subject).toBe('which base?');
+  it.each(MARKS)('reads a stored subject carrying %s as stored and shows it without the mark', (_name, mark) => {
+    const subject = `which${mark} base${mark}?`;
+    const result = OwnerItem.create({ ...baseRecord(), subject });
+    expect(result.success && result.value.toRecord().subject).toBe(subject);
+    expect(readableSubject(subject)).toBe('which base?');
   });
 
-  it('reads a stored subject with nothing left to show, or a secret shape once unmarked, as a fixed text', () => {
+  it('shows a fixed text for a subject with nothing left to show, or a secret shape once unmarked', () => {
     const split = `${fakeSecretShape().slice(0, 3)}\u200e${fakeSecretShape().slice(3)}`;
     for (const subject of ['\u200e\u200f', split]) {
-      const result = OwnerItem.create({ ...baseRecord(), subject });
-      expect(result.success && result.value.toRecord().subject).toBe('(subject not shown)');
+      expect(OwnerItem.create({ ...baseRecord(), subject }).success).toBe(true);
+      expect(readableSubject(subject)).toBe('(subject not shown)');
     }
   });
 });
