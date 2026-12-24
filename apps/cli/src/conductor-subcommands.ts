@@ -17,6 +17,7 @@ import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
 import { statusSummaryCommand } from './conductor-status-summary.js';
+import { watchCommand } from './conductor-watch.js';
 import type { CliIo } from './index.js';
 
 export interface ConductorSubcommand {
@@ -156,6 +157,17 @@ prints one JSON document and exits 0, or 2 on a usage error. conductor status --
 unfinished runs themselves.`,
     claims: (argv) => argv.includes('--summary'),
     run: (argv, io, runtime, options) => statusSummaryCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'watch',
+    usage: ['fleet-v2 conductor watch <runId> [--once] [--json] [--cursor <n>] [--poll-ms <n>]'],
+    help: `conductor watch is read-only: it prints the redacted output lines of one lane run
+as they arrive, until the run ends or the command is interrupted; --once reads one
+batch, --cursor starts after a byte position, --poll-ms sets the wait between reads
+(50 to 60000, default 1000) and --json prints each answer as one JSON document. It
+exits 0 at the end of the run or on interrupt, 1 when the stream is refused, not
+found, expired, unavailable or over its call budget and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => watchCommand(argv, io, runtime, options),
   },
 ];
 
