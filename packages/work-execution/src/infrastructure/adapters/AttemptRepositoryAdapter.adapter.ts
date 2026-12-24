@@ -14,13 +14,16 @@
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 
-import type { AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
+import type { AttemptKind, AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
 import { ATTEMPT_RECORD_SCHEMA_VERSION, readAttemptHandoff } from '../../domain/execution-records.js';
 import { readStoredAgyRunFields, readStoredSeatSelection } from '../../domain/execution-record-readers.js';
 import {
   AttemptRevisionConflictError,
   type AttemptRepositoryPort,
 } from '../../application/ports/out/AttemptRepositoryPort.out-port.js';
+import { ATTEMPT_OUTCOMES } from '../../domain/value-objects/AttemptOutcome.vo.js';
+import { ATTEMPT_STATES } from '../../domain/value-objects/AttemptState.vo.js';
+import { STOP_REASONS } from '../../domain/value-objects/StopReason.vo.js';
 import type { ChangeSignal, ChangeSignalPort } from '../../application/ports/out/ChangeSignalPort.out-port.js';
 import { NoopChangeSignalAdapter } from './NoopChangeSignalAdapter.adapter.js';
 import {
@@ -113,10 +116,90 @@ function saveToDatabase(
 const byCreation = (a: AttemptRecord, b: AttemptRecord): number => a.createdAtIso.localeCompare(b.createdAtIso);
 const byNewestUpdate = (a: AttemptRecord, b: AttemptRecord): number => b.updatedAtIso.localeCompare(a.updatedAtIso);
 
+type FieldRule = (value: unknown) => boolean;
+
+const RESERVED_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+const REQUIRED_KEYS = ['id', 'workOrderId'] as const;
+const ATTEMPT_KINDS: readonly AttemptKind[] = ['initial', 'fix'];
+
+const isString: FieldRule = (value) => typeof value === 'string';
+const isStringOrNull: FieldRule = (value) => value === null || isString(value);
+const isCount: FieldRule = (value) => Number.isSafeInteger(value) && (value as number) >= 0;
+const isObjectOrNull: FieldRule = (value) => typeof value === 'object' && !Array.isArray(value);
+const oneOf = (known: readonly unknown[]): FieldRule => (value) => known.includes(value);
+
+/** The keys that may be absent, each with the rule its value meets when the key is there. */
+const OPTIONAL_KEY_RULES: readonly (readonly [string, FieldRule])[] = [
+  ['kind', oneOf(ATTEMPT_KINDS)],
+  ['state', oneOf(ATTEMPT_STATES)],
+  ['outcome', oneOf([null, ...ATTEMPT_OUTCOMES])],
+  ['stopReason', oneOf(STOP_REASONS)],
+  ['worktreePath', isString],
+  ['baseCommit', isString],
+  ['createdAtIso', isString],
+  ['updatedAtIso', isString],
+  ['priorAttemptId', isStringOrNull],
+  ['sessionId', isStringOrNull],
+  ['briefDigest', isStringOrNull],
+  ['briefPackagePath', isStringOrNull],
+  ['fixNumber', isCount],
+  ['dispatchRevision', isCount],
+  ['completionReceipt', isObjectOrNull],
+  ['artifacts', isObjectOrNull],
+  ['usage', isObjectOrNull],
+  ['runner', isObjectOrNull],
+];
+
+/**
+ * The first key of a parsed JSON object that breaks a rule, or `undefined` when none does. Only `id` and
+ * `workOrderId` are required; an unknown key is kept, so that an older build can read what a newer one wrote.
+ */
+function brokenField(candidate: Record<string, unknown>): string | undefined {
+  return (
+    RESERVED_KEYS.find((key) => Object.hasOwn(candidate, key)) ??
+    REQUIRED_KEYS.find((key) => !Object.hasOwn(candidate, key) || !isString(candidate[key])) ??
+    OPTIONAL_KEY_RULES.find(([key, holds]) => Object.hasOwn(candidate, key) && !holds(candidate[key]))?.[0]
+  );
+}
+
 function isAttemptRecord(value: unknown): value is AttemptRecord {
   if (typeof value !== 'object' || value === null) return false;
-  const candidate = value as Record<string, unknown>;
-  return typeof candidate.id === 'string' && typeof candidate.workOrderId === 'string';
+  return brokenField(value as Record<string, unknown>) === undefined;
+}
+
+/** A save refused for one field. It names the attempt and the field, never the value. */
+class AttemptRecordFieldError extends Error {
+  constructor(field: string, attemptId: string | null) {
+    const attempt = attemptId === null ? '' : ` on attempt ${attemptId}`;
+    super(`Invalid field ${field}${attempt}: the record was not saved`);
+    this.name = 'AttemptRecordFieldError';
+  }
+}
+
+/** A store gives an id back unchanged only when it is non-empty, well-formed text without a NUL character. */
+function isStorableId(id: string): boolean {
+  return id !== '' && !id.includes('\u0000') && !/\p{Surrogate}/u.test(id);
+}
+
+/** The JSON form of a record, which is what the stores write. */
+function jsonForm(record: AttemptRecord): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(record)) as Record<string, unknown>;
+}
+
+/** The read rules applied to what a save would write, so that no save writes what the next read refuses. */
+function assertFieldsForSave(record: AttemptRecord): void {
+  const written = jsonForm(record);
+  const { id, workOrderId } = written;
+  if (typeof id !== 'string' || !isStorableId(id)) {
+    throw new AttemptRecordFieldError('id', null);
+  }
+  if (typeof workOrderId !== 'string' || !isStorableId(workOrderId)) {
+    throw new AttemptRecordFieldError('workOrderId', id);
+  }
+  const field = brokenField(written);
+  if (field !== undefined) {
+    throw new AttemptRecordFieldError(field, id);
+  }
 }
 
 /**
@@ -239,7 +322,7 @@ function normalizeRecordBody(record: AttemptRecord): AttemptRecord {
 
 /**
  * The versioned reader's record parser, shared with `fleet-v2 state check`:
- * the `schemaVersion` check runs first, then the body's identity check.
+ * the `schemaVersion` check runs first, then the body's field rules.
  */
 export function parseVersionedAttemptStateRecord(raw: unknown): VersionedRecordParseResult<AttemptRecord> {
   const versionCheck = readStoreRecordSchemaVersion(raw, ATTEMPT_STORE_VERSION_POLICY);
@@ -360,6 +443,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   async saveAttempt(input: AttemptRecord): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'AttemptRepositoryAdapter');
     const record = validateSeatSelectionForSave(validateHandoffForSave(input));
+    assertFieldsForSave(record);
     const stateDir = this.options?.stateDir;
     const guardExisting = (existing: AttemptRecord): void => {
       // Immutable identity fields are guarded first: a stale revision must
