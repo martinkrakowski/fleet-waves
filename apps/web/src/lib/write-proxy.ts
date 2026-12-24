@@ -67,7 +67,8 @@ const SESSION_NOT_ESTABLISHED_ERROR = "Unauthorized: the web session is not esta
 const LATE_LOGIN_ERROR =
   "the api boundary did not answer the web login in time; the login code may be spent";
 const LATE_EXCHANGE_ERROR = "the api boundary did not answer the token exchange in time";
-const LATE_WRITE_ERROR = "the api boundary did not answer in time; the action may have been carried out";
+const LATE_WRITE_ERROR =
+  "the api boundary did not answer in time; the action may have been carried out or may still be going on";
 
 /** Shorter or longer limits, for tests only: never read from a request or a setting. */
 export interface UpstreamLimits {

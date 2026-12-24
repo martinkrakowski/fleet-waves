@@ -1064,8 +1064,9 @@ describe("API /setup routes", () => {
       expect(result.status).toBe(200);
       const body = result.body as { ok: boolean; errors: string[] };
       expect(body.ok).toBe(false);
-      expect(body.errors).toHaveLength(250_000);
-      expect(body.errors.at(-1)).toMatch(/^policy\.forbiddenRoutes\[99\]: the seat seats\[\d+\] matches/);
+      expect(body.errors).toHaveLength(1001);
+      expect(body.errors[0]).toMatch(/^policy\.forbiddenRoutes\[0\]: the seat seats\[\d+\] matches/);
+      expect(body.errors.at(-1)).toBe("installation: only the first 1000 errors are listed");
     }, 60_000);
   });
 });
