@@ -1,4 +1,4 @@
-// Adapter tests for FANOUT-6: the lane branch shapes and the clone-config check of prepareLaneWorktree
+// Adapter tests for the lane branch shapes and the clone-config check of prepareLaneWorktree
 
 import { describe, expect, it } from 'vitest';
 
@@ -117,7 +117,7 @@ function adapterWith(executor: CommandExecutorPort): WorkspaceAdapter {
 
 // --- Tests ---
 
-describe('FANOUT-6: prepareLaneWorktree sibling candidate branches', () => {
+describe('prepareLaneWorktree sibling candidate branches', () => {
   it('accepts fleet/<runId>-c1 and fleet/<runId>-c2 and refuses -c0, -c3, a second suffix and a non-run branch', async () => {
     // The plain run branch keeps working.
     const main = await adapterWith(fakeExecutor(prepareCanned()).executor).prepareLaneWorktree(
@@ -163,7 +163,7 @@ describe('FANOUT-6: prepareLaneWorktree sibling candidate branches', () => {
   });
 });
 
-describe('FANOUT-6: lane run branch shape (handover verification)', () => {
+describe('lane run branch shape (handover verification)', () => {
   it('the prepare pattern matches a full ULID run id and requires the run- prefix', () => {
     // The handover scratch verification, finished as assertions: the run id
     // is 'run-' plus a 26-character ULID (a leading 0-7 digit and 25 more
@@ -187,7 +187,7 @@ describe('FANOUT-6: lane run branch shape (handover verification)', () => {
   });
 });
 
-describe('FANOUT-6B: clone config list on the fan-out paths', () => {
+describe('prepareLaneWorktree clone config list', () => {
   const CONFIG_OPTIONS = { timeoutMs: 60_000, maxBufferBytes: 1_048_576 };
   async function runPrepare(
     config: Partial<CommandRunResult>,

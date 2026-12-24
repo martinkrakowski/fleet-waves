@@ -499,6 +499,16 @@ describe('PrepareBriefPackageUseCase acceptance spec (S2a)', () => {
 });
 
 describe('PrepareBriefPackageUseCase rejection reason class', () => {
+  it('refuses a request whose prototype trap throws, without throwing', async () => {
+    const request = new Proxy(validRequest(), {
+      getPrototypeOf() {
+        throw new Error('hostile prototype');
+      },
+    });
+    const result = await makeUseCase({ worktreePath: '/wt' }).prepareBriefPackage(request);
+    expect(result).toEqual({ outcome: 'rejected', reason: 'Brief request could not be read safely' });
+  });
+
   it('rejects a shell argv with reasonClass acceptance-spec-shell', async () => {
     const useCase = makeUseCase();
     const result = await useCase.prepareBriefPackage(
