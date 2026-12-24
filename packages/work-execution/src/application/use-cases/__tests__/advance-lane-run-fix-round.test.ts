@@ -15,6 +15,8 @@ import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../../domain/lane-run-journal.js';
 import { dispatchRefusalDetail, fixSeatForDispatch } from '../advance-lane-run/prepare-dispatch.js';
 import { performFixPrepare } from '../advance-lane-run/review-fix.js';
+import { keyRecordedSeat } from '../advance-lane-run/fix-seat-key.js';
+import { reconcilePrepare } from '../advance-lane-run/reconcile.js';
 import { appendRunIntent, appendRunResult } from '../advance-lane-run/step-context.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-run/step-context.js';
 import type { AdvanceLaneRunRequest } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
@@ -23,6 +25,7 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import { buildLaneRunStepKey, laneRunPremergeKey, laneRunResumeKey } from "../../../domain/lane-run-keys.js";
 import { checkLaneRunResume } from "../../../domain/lane-run-transitions.js";
 import {
+  laneRunAttemptPlacement,
   laneRunConductEntry,
   laneRunIntentEntry,
   laneRunResultEntry,
@@ -4647,6 +4650,11 @@ describe('CB53: each fix seat is tried at most once per round, and transient exh
   /** Dispatch the fix attempt on the seat it recorded and have the runner refuse it with `stopReason`. */
   async function refuseCommittedSeat(harness: Harness, stopReason: AttemptRecord['stopReason']): Promise<void> {
     expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    await refusePreparedSecondSeat(harness, stopReason);
+  }
+
+  /** Admit the prepared second-seat attempt and have the runner refuse its dispatch with `stopReason`. */
+  async function refusePreparedSecondSeat(harness: Harness, stopReason: AttemptRecord['stopReason']): Promise<void> {
     await admit(harness, (await harness.runRepo.get(RUN_ID))?.attemptIds[1] as string);
     harness.setDispatchAnswer(async (request) => {
       await harness.markAttemptCancelled(request.attemptId, stopReason);
@@ -4669,6 +4677,159 @@ describe('CB53: each fix seat is tried at most once per round, and transient exh
     await refuseCommittedSeat(harness, 'runner-unavailable');
     expect(await tokens(harness)).toEqual(['next-seat-provider-error-0']);
     expect(await advance(harness)).toMatchObject({ step: 'prepare', key: prepareKey(1, 0, 3), reasonCode: 'prepared' });
+  });
+
+  /** The harness with a journal that refuses the intent under `failKey` while `refuse.on` holds. */
+  function withRefusingJournal(harness: Harness, failKey: string, refuse: { on: boolean }): Harness {
+    const real = harness.runJournal;
+    const journal = new Proxy(real, {
+      get(target, prop) {
+        if (prop === 'append') {
+          return async (entry: Parameters<typeof real.append>[0], ...rest: unknown[]) =>
+            refuse.on && entry.kind === 'intent' && entry.key === failKey
+              ? { outcome: 'refused' as const, reason: 'precondition-failed' as const, detail: null }
+              : (real.append as (...args: unknown[]) => unknown)(entry, ...rest);
+        }
+        const value = Reflect.get(target, prop, target) as unknown;
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    return { ...harness, deps: { ...harness.deps, runJournal: journal } };
+  }
+
+  async function entriesUnder(harness: Harness, key: string) {
+    return (await harness.runJournal.listForKey(key)).map((entry) => entry.kind);
+  }
+
+  /** Run the first fix prepare up to the stop between the attempt save and the second seat's key. */
+  async function stopAfterAttemptSave(refuse: { on: boolean }): Promise<{ harness: Harness; crashing: Harness; attemptId: string }> {
+    const harness = await seedFixRound(SEAT_PLAN);
+    commitSecondSeatFirst(harness);
+    const crashing = withRefusingJournal(harness, prepareKey(1, 1, 2), refuse);
+    expect(await advance(crashing)).toMatchObject({ outcome: 'refused', reason: 'journal-refused' });
+    const attemptId = harness.fixRequests[0]!.fixAttemptId;
+    expect(await harness.attemptRepo.findAttemptById(attemptId)).not.toBeNull();
+    expect((await harness.runRepo.get(RUN_ID))?.attemptIds).not.toContain(attemptId);
+    return { harness, crashing, attemptId };
+  }
+
+  it('a crash after the fix attempt save reconciles the attempt onto the seat it recorded', async () => {
+    const { harness, attemptId } = await stopAfterAttemptSave({ on: true });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 2), reasonCode: 'prepared' });
+
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(laneRunAttemptPlacement(entries, RUN_ID, attemptId)).toEqual({ round: 1, seatIndex: 1 });
+    expect((await harness.runRepo.get(RUN_ID))?.attemptIds.filter((id) => id === attemptId)).toHaveLength(1);
+    expect(await entriesUnder(harness, prepareKey(1, 0, 2))).toEqual(['intent', 'result']);
+    expect(await entriesUnder(harness, prepareKey(1, 1, 2))).toEqual(['intent', 'result']);
+  });
+
+  it('the reconcile keys the recorded seat before it journals the original result', async () => {
+    const { harness } = await stopAfterAttemptSave({ on: true });
+    await advance(harness);
+    const order = (await harness.runJournal.listForRun(RUN_ID))
+      .filter((entry) => entry.key === prepareKey(1, 0, 2) || entry.key === prepareKey(1, 1, 2))
+      .map((entry) => `${entry.kind}:${entry.key === prepareKey(1, 1, 2) ? 'second' : 'original'}`);
+    expect(order).toEqual(['intent:original', 'intent:second', 'result:second', 'result:original']);
+  });
+
+  it('keying a seat twice appends nothing the second time and finishes a half-keyed seat', async () => {
+    const { harness, attemptId } = await stopAfterAttemptSave({ on: true });
+    const ctx = { deps: harness.deps };
+    const request = { runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER } as AdvanceLaneRunRequest;
+    const attempt = (await harness.attemptRepo.findAttemptById(attemptId))!;
+    // Half keyed: the intent exists, the result does not.
+    expect(await appendRunIntent(ctx, request, prepareKey(1, 1, 2), attemptId)).toBeNull();
+    expect(await keyRecordedSeat(ctx, request, prepareKey(1, 0, 2), attempt)).toBeNull();
+    expect(await entriesUnder(harness, prepareKey(1, 1, 2))).toEqual(['intent', 'result']);
+    const before = (await harness.runJournal.listForRun(RUN_ID)).length;
+    expect(await keyRecordedSeat(ctx, request, prepareKey(1, 0, 2), attempt)).toBeNull();
+    expect((await harness.runJournal.listForRun(RUN_ID)).length).toBe(before);
+  });
+
+  /** Call the prepare reconcile itself for the pending original key. */
+  async function reconcileOriginalPrepare(harness: Harness) {
+    const record = (await harness.runRepo.get(RUN_ID))!;
+    return reconcilePrepare(
+      { deps: harness.deps },
+      record,
+      { kind: 'reconcile', step: 'prepare', key: prepareKey(1, 0, 2) },
+      { runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER } as AdvanceLaneRunRequest,
+    );
+  }
+
+  /** The first fix prepare, stopped after the attempt save by a run record save that is refused. */
+  async function stopBeforeRecordSave(harness: Harness): Promise<string> {
+    const real = harness.deps.runRepo;
+    const refusing = new Proxy(real, {
+      get(target, prop) {
+        if (prop === 'save') {
+          return async () => ({ outcome: 'refused' as const });
+        }
+        const value = Reflect.get(target, prop, target) as unknown;
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const crashing = { ...harness, deps: { ...harness.deps, runRepo: refusing } };
+    expect(await advance(crashing)).toMatchObject({ outcome: 'refused', reason: 'save-refused' });
+    const attemptId = harness.fixRequests[0]!.fixAttemptId;
+    expect(await harness.attemptRepo.findAttemptById(attemptId)).not.toBeNull();
+    expect((await harness.runRepo.get(RUN_ID))?.attemptIds).not.toContain(attemptId);
+    expect(await entriesUnder(harness, prepareKey(1, 0, 2))).toEqual(['intent']);
+    return attemptId;
+  }
+
+  it.each([
+    ['on the keyed seat', false],
+    ['without a ticket', true],
+  ])('a reconcile of an attempt %s adds no second key', async (_name, withoutTicket) => {
+    const harness = await seedFixRound(SEAT_PLAN);
+    harness.setFixAnswer(async (request) => {
+      // The keyed seat is seat 0; without a ticket the attempt records seat 1.
+      const attempt = buildFixAttempt(request, withoutTicket ? 1 : 0);
+      return { outcome: 'prepared', attempt: { ...attempt, seatSelection: { ...attempt.seatSelection!, ticket: withoutTicket ? undefined : 1 } } };
+    });
+    const attemptId = await stopBeforeRecordSave(harness);
+
+    expect(await reconcileOriginalPrepare(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 2), reasonCode: 'prepared' });
+    expect((await harness.runRepo.get(RUN_ID))?.attemptIds).toContain(attemptId);
+    expect(await entriesUnder(harness, prepareKey(1, 0, 2))).toEqual(['intent', 'result']);
+    expect(await entriesUnder(harness, prepareKey(1, 1, 2))).toEqual([]);
+  });
+
+  it('a second key owned by another attempt refuses duplicate-key and leaves the original intent pending', async () => {
+    const refuse = { on: true };
+    const { harness } = await stopAfterAttemptSave(refuse);
+    const request = { runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER } as AdvanceLaneRunRequest;
+    expect(await appendRunIntent({ deps: harness.deps }, request, prepareKey(1, 1, 2), 'attempt-example-other')).toBeNull();
+
+    expect(await reconcileOriginalPrepare(harness)).toMatchObject({ outcome: 'refused', reason: 'journal-refused', journalRefusal: 'duplicate-key' });
+    expect(await entriesUnder(harness, prepareKey(1, 0, 2))).toEqual(['intent']);
+    expect(await entriesUnder(harness, prepareKey(1, 1, 2))).toEqual(['intent']);
+  });
+
+  it.each(['no-commit', 'runner-unavailable'] as const)(
+    'after a reconciled prepare, a dispatch refused %s walks on to the untried seat',
+    async (stopReason) => {
+      const { harness } = await stopAfterAttemptSave({ on: true });
+      expect(await reconcileOriginalPrepare(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+      await refusePreparedSecondSeat(harness, stopReason);
+      expect(await tokens(harness)).toEqual(['next-seat-provider-error-0']);
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 3), reasonCode: 'prepared' });
+    },
+  );
+
+  it('a refusal while keying leaves the original intent pending, with the run record already holding the id', async () => {
+    const refuse = { on: true };
+    const { harness, crashing, attemptId } = await stopAfterAttemptSave(refuse);
+    expect(await advance(crashing)).toMatchObject({ outcome: 'refused', reason: 'journal-refused' });
+    expect((await harness.runRepo.get(RUN_ID))?.attemptIds).toContain(attemptId);
+    expect(await entriesUnder(harness, prepareKey(1, 0, 2))).toEqual(['intent']);
+
+    refuse.on = false;
+    expect(await advance(crashing)).toMatchObject({ outcome: 'acted', step: 'prepare', key: prepareKey(1, 0, 2) });
+    expect(await entriesUnder(harness, prepareKey(1, 0, 2))).toEqual(['intent', 'result']);
+    expect((await harness.runRepo.get(RUN_ID))?.attemptIds.filter((id) => id === attemptId)).toHaveLength(1);
   });
 
   it('an exhaustion that includes a no-commit attempt stays fix-seats-exhausted and is not resumable', async () => {
