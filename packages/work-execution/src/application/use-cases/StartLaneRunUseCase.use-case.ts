@@ -17,10 +17,12 @@
  * | 3 brief | + the brief files in the worktree | prepares and places again (overwrite), then 4–5 | as above | as above |
  * | 3r brief rejected (`brief-rejected`, `brief-acceptance-spec-shell`) | the worktree, a `start-incomplete` fact | re-reserves (no held reservation is found), prepares again, then 4–5 | `none-held` | nothing leaked |
  * | 4 attempt | + the `intent-recorded` attempt | keeps or updates the attempt, then 5 | cancels the attempt record-only, which releases the reservation | a prepared attempt no run names: reported; never dispatched (no run) |
+ * | 4a attempt, past `intent-recorded`, no run | + the attempt in a later state | `attempt-differs` | releases the reservation if the state is one of `CAPACITY_RELEASE_STATES`; otherwise `refused attempt-not-prepared`, nothing released (stop the attempt first) | — |
  * | 5 run | the run | `started` | `refused run-exists` | — |
  *
  * Which releases a held reservation with no run: start's own retry (it
- * completes the run), `abandonStart` (it releases), or, for a rejected brief
+ * completes the run), `abandonStart` (it releases, unless the attempt may still
+ * run: row 4a), or, for a rejected brief
  * only, the rejection itself. The reaper never
  * does: with this order a held reservation with an absent attempt is
  * exactly a start in progress, which the reaper cannot tell from a crashed
@@ -32,6 +34,7 @@ import type { LaneRunFixRoundLimit, LaneRunRecord, LaneRunTier } from '../../dom
 import { DEFAULT_BASE_BRANCH, parseBaseBranch } from '../../domain/base-branch.js';
 import type { BaseBranchValue } from '../../domain/base-branch.js';
 import { isConductorHalted } from '../../domain/conductor-halt.js';
+import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import type { SeatHistoryEntry } from '../../domain/seat-selection.js';
 import {
@@ -1470,11 +1473,15 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     const attempt = read.value;
     if (attempt !== null) {
       if (attempt.state !== 'intent-recorded') {
-        // Even a spent attempt's held reservation is released (K7-5b fix
-        // round 2): abandon can always release, otherwise a cancelled or
-        // completed attempt would leak its slot forever. The worktree the
-        // attempt may name is never touched (D15: nothing removes a
-        // worktree).
+        // An attempt that may still run keeps its slot: releasing it would
+        // let another lane into the same worktree.
+        if (!CAPACITY_RELEASE_STATES.includes(attempt.state)) {
+          return { outcome: 'refused', reason: 'attempt-not-prepared' };
+        }
+        // A final attempt's held reservation is released, otherwise a
+        // cancelled or completed attempt would leak its slot forever. The
+        // worktree the attempt may name is never touched (D15: nothing
+        // removes a worktree).
         const released = await deps.executionJournal.releaseCapacityReservation(
           request.attemptId,
           request.nowIso,
