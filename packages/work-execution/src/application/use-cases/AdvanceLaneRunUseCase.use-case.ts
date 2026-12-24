@@ -525,11 +525,11 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       return { outcome: 'waiting', reason: 'facts-inconsistent' };
     }
     let decisionRecord: LaneRunRecord = record;
-    // A parked run whose notice did not land re-raises it under its saved park
-    // key on every advance until it lands. For an owner-question reason the
-    // question id is saved once it lands, which turns this condition off; for
-    // an attention-only reason the idempotent re-raise answers `exists` and
-    // costs one call per advance — acceptable.
+    // A parked run with no saved question id raises its notice again under its
+    // saved park key on every advance. For most owner-question reasons the id is
+    // saved once the question lands, which turns this condition off. A
+    // `one-way-door` park and an attention-only park never save one: the
+    // idempotent re-raise answers `exists` and costs one call per advance.
     if (
       record.parked !== null &&
       journalState === 'parked' &&

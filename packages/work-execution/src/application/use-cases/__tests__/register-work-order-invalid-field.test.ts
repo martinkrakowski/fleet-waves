@@ -310,4 +310,31 @@ describe('RegisterWorkOrderUseCase invalid-request field', () => {
     expect(reads).toEqual([]);
     expect(repo.saves).toEqual([]);
   });
+
+  it('a prerequisite id with outer spaces is refused by field name, with nothing read or stored', async () => {
+    const { repo, reads } = makeCountingRepo();
+    const useCase = new RegisterWorkOrderUseCase({ workOrderRepo: repo });
+    for (const pad of [' ', '\t', '\n', '\u00a0']) {
+      for (const padded of [`${pad}wo-pre`, `wo-pre${pad}`]) {
+        const result = await useCase.registerWorkOrder(
+          asRequest(validRequest({ prerequisiteWorkOrderIds: ['wo-clean', padded] })),
+        );
+        expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request', field: 'prerequisiteWorkOrderIds' });
+      }
+    }
+    expect(reads).toEqual([]);
+    expect(repo.saves).toEqual([]);
+  });
+
+  it('prerequisite ids without outer spaces register as they were sent', async () => {
+    const repo = makeRepo();
+    repo.findWorkOrderById = async (id) =>
+      id.startsWith('wo-pre-') ? ({ id, projectId: 'example-project' } as WorkOrderRecord) : null;
+    const useCase = new RegisterWorkOrderUseCase({ workOrderRepo: repo });
+    const result = await useCase.registerWorkOrder(
+      asRequest(validRequest({ prerequisiteWorkOrderIds: ['wo-pre-2', 'wo-pre-1'] })),
+    );
+    expect(result.outcome).toBe('registered');
+    expect(repo.saves.map((record) => record.prerequisiteWorkOrderIds)).toEqual([['wo-pre-2', 'wo-pre-1']]);
+  });
 });

@@ -1,6 +1,6 @@
 /**
  * The park question as the real ask use case and the real question store take
- * it: every two-way reason must be stored and readable.
+ * it: every park reason must be stored and readable.
  */
 
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -17,8 +17,7 @@ import {
 
 import { LaneRunParkNoticeAdapter, PARK_QUESTION_REASONS } from '../LaneRunParkNoticeAdapter.adapter.js';
 
-const TWO_WAY_REASONS = PARK_QUESTION_REASONS.filter((reason) => reason !== 'one-way-door');
-const CANNOT_CONTINUE = ['fix-no-progress', 'fix-seats-exhausted'] as const;
+const CANNOT_CONTINUE = ['one-way-door', 'fix-no-progress', 'fix-seats-exhausted'] as const;
 const RUN_ID = 'run-01JB0000000000000000000000';
 const KEY = `${RUN_ID}/park@1`;
 const QUESTION_ID = `park-question:${KEY}`;
@@ -48,14 +47,14 @@ describe('a park question in the question store', () => {
     return { result, stored };
   }
 
-  it.each(TWO_WAY_REASONS)('is accepted by the ask use case for every two-way park reason', async (reason) => {
+  it.each(PARK_QUESTION_REASONS)('%s is stored by the ask use case as an open two-way question', async (reason) => {
     const { result, stored } = await storedQuestion(reason);
     expect(result).toEqual({ outcome: 'recorded', questionId: QUESTION_ID });
     expect(stored).toMatchObject({ questionId: QUESTION_ID, state: 'open', doorKind: 'two-way' });
     expect(stored?.title).toContain(`(${reason})`);
   });
 
-  it.each(CANNOT_CONTINUE)('offers stop and leave, and never resume, for a run that cannot continue', async (reason) => {
+  it.each(CANNOT_CONTINUE)('offers stop and leave, and never resume, for a %s park', async (reason) => {
     const { stored } = await storedQuestion(reason);
     expect(stored?.options).toEqual([
       {
@@ -74,9 +73,10 @@ describe('a park question in the question store', () => {
   });
 
   it.each([
+    ['one-way-door', 'A resume is refused at a one-way door; the decision itself is made outside this question.'],
     ['fix-no-progress', 'A resume re-collects the same unchanged head and parks again.'],
     ['fix-seats-exhausted', 'Every fix seat in the plan was tried this round; a resume would fail at once.'],
-  ])('gives each reason that cannot continue its own recommendation text', async (reason, because) => {
+  ])('gives a %s park its own recommendation text', async (reason, because) => {
     const { stored } = await storedQuestion(reason);
     expect(stored?.recommendation).toEqual({ optionId: 'stop', because });
   });

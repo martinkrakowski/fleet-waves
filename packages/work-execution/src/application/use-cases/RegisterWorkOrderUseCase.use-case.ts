@@ -459,7 +459,7 @@ function isCleanIdToken(value: unknown): boolean {
   return trimmed === '' || (trimmed.length <= MAX_ID_LENGTH && ID_TOKEN_PATTERN.test(trimmed) && !containsAnySecretPattern(trimmed));
 }
 
-/** A work order id is stored as sent, so one with outer spaces is refused. Blank is left to the required-field check. */
+/** A work order id, own or prerequisite, is stored as sent, so one with outer spaces is refused. Blank is not padding. */
 function isPaddedId(value: unknown): boolean {
   if (typeof value !== 'string') {
     return false;
@@ -540,7 +540,7 @@ function readRegisterRequest(request: unknown): RegisterRequestRead {
   let prerequisites: readonly unknown[] | undefined;
   if (snapshot.prerequisiteWorkOrderIds !== undefined) {
     const read = readDenseUnknownArray(snapshot.prerequisiteWorkOrderIds, MAX_PREREQUISITE_WORK_ORDER_IDS);
-    if (read === null || !read.every((entry) => isCleanIdToken(entry) && typeof entry === 'string')) {
+    if (read === null || !read.every((entry) => typeof entry === 'string' && isCleanIdToken(entry) && !isPaddedId(entry))) {
       return { ok: false, field: 'prerequisiteWorkOrderIds' };
     }
     prerequisites = read;

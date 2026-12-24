@@ -143,7 +143,8 @@ function parkNeedsOwnerQuestion(reason: LaneRunParkReason, qualifier: string | n
  * and the park outcome is returned unchanged. No journal entry is written for
  * the notice (the park key is not a journal key shape); a failed notice leaves
  * `questionId` null for the next park (or the reaper) to re-raise under the
- * same key.
+ * same key. A `one-way-door` park never saves the id: a saved id keeps a merged
+ * PR from ending the run, so the keyed ask answers `exists` on later advances.
  */
 /** The park notice key for one park ordinal: `<runId>/park@<n>`. */
 export function parkNoticeKey(runId: string, parkOrdinal: number): string {
@@ -224,7 +225,7 @@ export async function raiseParkNotice(
     if (parkNeedsOwnerQuestion(reason, qualifier)) {
       const asked = await parkNotice.askParkQuestion(parkRequest);
       const questionId = asked.outcome === 'recorded' || asked.outcome === 'exists' ? asked.questionId : undefined;
-      if (questionId !== undefined) {
+      if (questionId !== undefined && reason !== 'one-way-door') {
         const current = await ctx.deps.runRepo.get(record.runId);
         if (current !== null && current.parked !== null && current.parked.questionId === null) {
           await saveOrRefuse(ctx,
