@@ -27,6 +27,7 @@ import {
   REVIEW_UNKNOWN_REASONS,
   assessmentIdForBrief,
   attemptIdForBrief,
+  declaredReceiptSubject,
   isValidBriefPackageDigest,
   isValidBriefProjectId,
   readReviewDiagnostics,
@@ -388,6 +389,8 @@ export class ReviewReceipt {
       // without them stay identical.
       const storedProps: ReviewReceiptProps = {
         ...rest,
+        // The subject keeps its declared fields only, at its place among the keys.
+        ...(rest.subject === undefined ? {} : { subject: declaredReceiptSubject(rest.subject) }),
         ...(unknownReason === undefined ? {} : { unknownReason }),
         ...(diagnostics === undefined || diagnostics === null ? {} : { diagnostics }),
         ...(transport === undefined ? {} : { transport }),
