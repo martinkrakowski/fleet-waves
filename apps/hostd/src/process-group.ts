@@ -70,18 +70,20 @@ export function createProcessGroup(ports: ProcessGroupPorts = {}): ProcessGroup 
     for (const pid of live) if (!groupAlive(pid)) live.delete(pid);
   };
 
-  /** Signals every group, forgetting each one that was signalled or is gone; returns the errors of the rest, which stay. */
+  /**
+   * Signals every group once and forgets them all, returning the errors other than "already gone". A number is never
+   * kept after a failure: by a later call it could name a different group.
+   */
   const signalGroups = (): unknown[] => {
     const errors: unknown[] = [];
     for (const pid of live) {
       try {
         sendSignal(-pid, 'SIGKILL');
-        live.delete(pid);
       } catch (error) {
-        if (isErrno(error, 'ESRCH')) live.delete(pid);
-        else errors.push(error);
+        if (!isErrno(error, 'ESRCH')) errors.push(error);
       }
     }
+    live.clear();
     return errors;
   };
 

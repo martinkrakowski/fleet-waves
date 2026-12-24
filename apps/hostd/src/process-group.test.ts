@@ -111,17 +111,16 @@ describe('createProcessGroup', () => {
     expect(killed).toEqual([101, 102, 103, 104]);
   });
 
-  it('killAll tries a group again that it could not signal', () => {
+  it('killAll reports a group it could not signal and never signals its number again', () => {
     const refused = new Map([[102, notPermitted()]]);
     const { group, killed } = fakePorts(refused);
     for (let n = 0; n < 3; n += 1) void group.run('tool', [], PLAIN_RUN);
     expect(() => group.killAll()).toThrow('not permitted');
+    expect(killed).toEqual([101, 102, 103]);
     refused.clear();
     killed.length = 0;
     group.killAll();
-    expect(killed).toEqual([102]);
-    group.killAll();
-    expect(killed).toEqual([102]);
+    expect(killed).toEqual([]);
   });
 
   it('a run past its time limit settles when signalling fails', async () => {
