@@ -125,7 +125,7 @@ interface RawResponse {
   readonly json: unknown;
 }
 
-/** `status` is set when a response arrived but its body could not be used. */
+/** `status` is set when a response arrived but its body could not be read or used. */
 type RawResult =
   | { readonly ok: true; readonly response: RawResponse }
   | (TuiApiFailure & { readonly status?: number });
@@ -212,7 +212,8 @@ async function send(
   try {
     read = await readBoundedText(response);
   } catch (error) {
-    return fail(isAbort(error) || controller.signal.aborted ? 'request-timeout' : 'network-error');
+    const failure = fail(isAbort(error) || controller.signal.aborted ? 'request-timeout' : 'network-error');
+    return typeof status === 'number' ? { ...failure, status } : failure;
   } finally {
     clearTimeout(timer);
   }
@@ -359,8 +360,8 @@ export const RETRYABLE_EXCHANGE_REASONS: readonly string[] = [
 
 /** The refusal for an exchange that gave no usable response. */
 function exchangeFailure(reason: string, status: number | undefined): TuiApiFailure {
-  if (status !== undefined && status >= 500) {
-    return fail('session-exchange-unavailable');
+  if (status !== undefined) {
+    return fail(status >= 500 ? 'session-exchange-unavailable' : 'session-exchange-refused');
   }
   if (reason === 'api-not-configured' || RETRYABLE_EXCHANGE_REASONS.includes(reason)) {
     return fail(reason);
