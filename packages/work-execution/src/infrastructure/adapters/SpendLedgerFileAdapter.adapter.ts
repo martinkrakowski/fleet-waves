@@ -248,11 +248,9 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
     // Armed before the month lock: an append waiting for it is already a gap.
     await armSpendPending(stateDir, month, attemptId);
     const result = await this.appendWithRetry(stateDir, target, validRow);
-    if (result.outcome !== 'refused' || result.reason === 'invalid-row') {
+    if (result.outcome !== 'refused') {
       await disarmSpendPending(stateDir, month, attemptId);
-      if (result.outcome !== 'refused') {
-        unrecordedGaps.get(spendPendingPath(stateDir, month))?.delete(attemptId);
-      }
+      unrecordedGaps.get(spendPendingPath(stateDir, month))?.delete(attemptId);
     } else if (!(await armSpendPending(stateDir, month, attemptId))) {
       addGap(unrecordedGaps, spendPendingPath(stateDir, month), attemptId);
     }
