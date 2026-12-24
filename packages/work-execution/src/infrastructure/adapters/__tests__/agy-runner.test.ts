@@ -14,6 +14,7 @@ import {
   AGY_MODEL_PATTERN,
   AGY_RUNNER_ENV_ALLOWLIST,
   AgyRunnerAdapter,
+  type AgyRunnerAdapterOptions,
   agyRefusalDetail,
   agyRunArgv,
   buildAgyRunnerEnv,
@@ -1005,7 +1006,7 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
 
     const result = await adapter.stopSession({
       attemptId: 'att-1',
-      sessionId: 'c-conv-1',
+      sessionId: 'agy-att-1',
       gracePeriodSeconds: 10,
       worktreePath: '/lanes/att-1',
       runner: agyRecord(),
@@ -1016,7 +1017,7 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     if (result.outcome === 'terminated') {
       expect(result.receipt).toMatchObject({
         attemptId: 'att-1',
-        sessionId: 'c-conv-1',
+        sessionId: 'agy-att-1',
         authoritative: true,
         exitStatus: null,
         stoppedByRequest: true,
@@ -1031,13 +1032,136 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
 
     const result = await adapter.stopSession({
       attemptId: 'att-1',
-      sessionId: 'c-conv-1',
+      sessionId: 'agy-att-1',
       gracePeriodSeconds: 10,
       worktreePath: '/lanes/att-1',
       runner: agyRecord(),
     });
 
     expect(result.outcome).toBe('still-running');
+  });
+
+  /** An adapter whose executor records each command and answers every run with `stdout`. */
+  function recordingAdapter(
+    stdout = '',
+    options: { guard?: AgyRunnerAdapterOptions['guard'] } = {},
+  ): { adapter: AgyRunnerAdapter; commands: string[] } {
+    const commands: string[] = [];
+    const executor: CommandExecutorPort = {
+      async run(argv: readonly string[]) {
+        commands.push(argv.join(' '));
+        return { exitCode: 0, signal: null, stdout, stderr: '' };
+      },
+    };
+    const adapter = new AgyRunnerAdapter({ executor, agyRunBin: '/opt/agy-run', ...options });
+    return { adapter, commands };
+  }
+
+  const stopRequest = (sessionId: string) => ({
+    attemptId: 'att-1',
+    sessionId,
+    gracePeriodSeconds: 10,
+    worktreePath: '/lanes/att-1',
+    runner: agyRecord(),
+  });
+
+  const abortCommand = '/opt/agy-run --abort --dir /lanes/att-1';
+
+  const stoppedReceipt = (sessionId: string) => ({
+    outcome: 'terminated',
+    receipt: {
+      attemptId: 'att-1',
+      sessionId,
+      endedAtIso: expect.any(String),
+      authoritative: true,
+      exitStatus: null,
+      stoppedByRequest: true,
+    },
+  });
+
+  it('stopping a session with a conversation id runs no abort and reports it terminated', async () => {
+    const { adapter, commands } = recordingAdapter();
+
+    const result = await adapter.stopSession(stopRequest('c-conv-1'));
+
+    expect(result).toStrictEqual(stoppedReceipt('c-conv-1'));
+    expect(commands).toEqual([]);
+  });
+
+  it('stopping a session this adapter saw finish runs no abort when agy printed no conversation id', async () => {
+    const { adapter, commands } = recordingAdapter('{"response":"done"}');
+    const started = await adapter.startSession(makeStartRequest());
+    expect(started).toMatchObject({ outcome: 'started', sessionId: 'agy-att-1' });
+    commands.length = 0;
+
+    const result = await adapter.stopSession(stopRequest('agy-att-1'));
+
+    expect(result).toStrictEqual(stoppedReceipt('agy-att-1'));
+    expect(commands).toEqual([]);
+  });
+
+  it('stopping an attempt-bound session of an earlier process still aborts the worktree', async () => {
+    const earlier = recordingAdapter('{"response":"done"}');
+    await earlier.adapter.startSession(makeStartRequest());
+    const { adapter, commands } = recordingAdapter();
+
+    const result = await adapter.stopSession(stopRequest('agy-att-1'));
+
+    expect(result).toStrictEqual(stoppedReceipt('agy-att-1'));
+    expect(commands).toEqual([abortCommand]);
+  });
+
+  it('aborts the worktree when a later start of the same attempt did not finish', async () => {
+    const exitCodes: (number | null)[] = [0, null];
+    const commands: string[] = [];
+    const adapter = new AgyRunnerAdapter({
+      executor: {
+        async run(argv: readonly string[]) {
+          commands.push(argv.join(' '));
+          const exitCode = exitCodes.length > 0 ? exitCodes.shift()! : 0;
+          return { exitCode, signal: null, stdout: '{"response":"done"}', stderr: '' };
+        },
+      },
+      agyRunBin: '/opt/agy-run',
+    });
+    expect((await adapter.startSession(makeStartRequest())).outcome).toBe('started');
+    expect((await adapter.startSession(makeStartRequest())).outcome).toBe('blocked');
+    commands.length = 0;
+
+    await adapter.stopSession(stopRequest('agy-att-1'));
+
+    expect(commands).toEqual([abortCommand]);
+  });
+
+  it('does not remember a started run that the guard then refused', async () => {
+    let calls = 0;
+    const { adapter, commands } = recordingAdapter('{"response":"done"}', {
+      guard: {
+        check: async () =>
+          calls++ === 0 ? { outcome: 'clean' } : { outcome: 'changed', reason: 'pins differ' },
+      },
+    });
+    expect((await adapter.startSession(makeStartRequest())).outcome).toBe('refused');
+    commands.length = 0;
+
+    await adapter.stopSession(stopRequest('agy-att-1'));
+
+    expect(commands).toEqual([abortCommand]);
+  });
+
+  it('refuses to stop a finished session that is not recorded as agy', async () => {
+    const { adapter, commands } = recordingAdapter();
+
+    const result = await adapter.stopSession({
+      ...stopRequest('c-conv-1'),
+      runner: { ...agyRecord(), kind: 'opencode', remotePort: 4166 },
+    });
+
+    expect(result).toStrictEqual({
+      outcome: 'refused',
+      reason: 'Worktree directory not resolved for agy session abort',
+    });
+    expect(commands).toEqual([]);
   });
 });
 
