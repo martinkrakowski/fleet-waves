@@ -177,3 +177,12 @@ describe('sync-generated barrels are non-exclusive (CRI C9)', () => {
     expect(laneRunOwnedPathsOverlap(repo([domainBarrel, './x.ts']), repo([domainBarrel]))).toBe(true);
   });
 });
+
+describe('laneRunOwnedPathsOverlap directory boundary', () => {
+  const repo = (ownedPaths: readonly string[]) => ({ repository: 'repo-example-1', ownedPaths });
+
+  it('a path that only shares a name start is no overlap', () => {
+    expect(laneRunOwnedPathsOverlap(repo(['a/b']), repo(['a/bc']))).toBe(false);
+    expect(laneRunOwnedPathsOverlap(repo(['a/bc']), repo(['a/b']))).toBe(false);
+  });
+});

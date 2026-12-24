@@ -337,7 +337,7 @@ describe("API /setup routes", () => {
       expect(result.body).toEqual(refusal(text));
     });
 
-    type FileParts = { verification: { procedures: object }; policy: object };
+    type FileParts = { hosts: object; verification: { procedures: object }; policy: object };
 
     /** The example file with one wrong entry under `name`, in each place a file chooses a name. */
     const namedEntry: Record<string, (file: FileParts, name: string) => object> = {
@@ -345,9 +345,9 @@ describe("API /setup routes", () => {
         ...file,
         verification: { procedures: { ...file.verification.procedures, [name]: {} } },
       }),
-      "a project in the ordering policy": (file, name) => ({
+      "a host": (file, name) => ({
         ...file,
-        policy: { ...file.policy, ordering: { [name]: null } },
+        hosts: { ...file.hosts, [name]: null },
       }),
       "a repository in the merge policy": (file, name) => ({
         ...file,
@@ -356,9 +356,10 @@ describe("API /setup routes", () => {
     };
 
     it.each(
-      Object.keys(namedEntry).flatMap((place) => [
+      Object.keys(namedEntry).flatMap((place): [string, string, string][] => [
         [place, "a marker", marker],
-        [place, "the salt", SALT],
+        // The parser itself withholds a long unbroken run in a host name.
+        ...(place === "a host" ? [] : [[place, "the salt", SALT] as [string, string, string]]),
       ]),
     )("answers the fixed text when %s is named by %s", async (place, _what, name) => {
       const parts = JSON.parse(VALID_INSTALLATION) as FileParts;
