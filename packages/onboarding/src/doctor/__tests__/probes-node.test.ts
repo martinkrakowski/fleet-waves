@@ -10,7 +10,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 // `resolveRepoRoot` walks up from this module's own URL; pointing
 // `fileURLToPath` at a path with no `bin/ocm-run` ancestor makes the
@@ -620,6 +620,12 @@ describe('createNodeDoctorProbes', () => {
   });
 
   it('honours a serviceEnv function and treats null or undefined env as no token', async () => {
+    // A null `serviceEnv` reads the process environment, which may hold a token on the host.
+    vi.stubEnv('GH_TOKEN', '');
+    vi.stubEnv('GITHUB_TOKEN', '');
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
     const local = fakeExecutor({});
     const probes = createNodeDoctorProbes({
       localExecutor: local.executor,

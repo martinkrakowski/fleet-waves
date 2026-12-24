@@ -123,7 +123,7 @@ import {
   type ExecutorForRecordedHostResult,
   type ForgeActionAdapter,
   type ForgeReadAdapter,
-  type OpencodeApiUsageAdapter,
+  type UsagePort,
   type ProjectProfileReadPort,
   type ProjectProbeRecordAdapter,
   type RunnerForAttemptAdapter,
@@ -323,7 +323,7 @@ export interface ComposeExecutionInput {
   readonly agyRunner?: AgyRunnerAdapter;
   readonly runnerSelector: RunnerSelectorAdapter;
   readonly attemptArtifact: AttemptArtifactAdapter;
-  readonly opencodeUsage: OpencodeApiUsageAdapter;
+  readonly opencodeUsage: UsagePort;
   readonly briefAuthoring: BriefAuthoringAdapter;
   readonly forgeAction: ForgeActionAdapter;
   readonly editOnlyModeOf: (

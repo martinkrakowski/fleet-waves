@@ -50,6 +50,7 @@ import { isFixedProtectedPath, pathUnderPrefix } from '../../domain/lane-diff-ch
 import { isSyncGeneratedBarrelPath } from '../../domain/lane-run-packages.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
+import { readCommittedPathCover } from './CommittedPathCover.helper.js';
 import {
   checkCloneConfigTrusted,
   pinnedLocalGitArgv,
@@ -2478,8 +2479,9 @@ export class WorkspaceAdapter implements WorkspacePort {
    * (`git reset --hard`, no ref argument — HEAD and the branch cannot move),
    * leaving untracked files untouched. Refuses before resetting when restoring
    * or clearing a tracked path (HEAD's tree or the index) would overwrite or
-   * remove an untracked path, and verifies after resetting that the untracked
-   * paths are unchanged.
+   * remove an untracked path, or when a folder stands at a committed file or
+   * link and when a committed folder is replaced or is a repository of its own,
+   * and verifies after resetting that the untracked paths are unchanged.
    */
   async resetWorktreeToHead(request: ResetWorktreeToHeadRequest): Promise<ResetWorktreeToHeadResult> {
     // 1. Validate before any command runs (no executor call on a bad request).
@@ -2539,7 +2541,12 @@ export class WorkspaceAdapter implements WorkspacePort {
       if (filterOverrides === null) {
         return { outcome: 'refused', reason: 'git-refused' };
       }
-      await runGitInWorktree([...RECOVERY_GIT_CONFIG, ...filterOverrides, 'reset', '--hard']);
+      // Asked directly before the reset: is a committed path covered by something the reset would replace?
+      const cover = await readCommittedPathCover(executor, request.worktreePath);
+      if (cover !== 'none') {
+        return { outcome: 'refused', reason: cover === 'covered' ? 'untracked-obstructs' : 'git-refused' };
+      }
+      await runGitInWorktree([...RECOVERY_GIT_CONFIG, ...filterOverrides, 'reset', '--hard', '--no-recurse-submodules']);
 
       // 5. Verify the untracked paths are unchanged.
       const afterUntracked = await queryUntrackedPaths(runGitInWorktree, pathspecs);
