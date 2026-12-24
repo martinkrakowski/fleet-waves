@@ -144,7 +144,11 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           if (!base.ok) {
             return { outcome: 'refused' as const, reason: base.reason };
           }
-          const stamped = this.stampRevisions(batch.events, base.value);
+          const current = await this.dropGoneRunEvents(batch.events, base.value, logged.events);
+          if (current === null) {
+            return { outcome: 'refused' as const, reason: 'store-unreadable' as const };
+          }
+          const stamped = this.stampRevisions(current.events, base.value);
           // Only events that change the index are logged: an ignored one could
           // apply when the log is folded again, and its revision is not used up.
           const changes: StatusEventRecord[] = [];
@@ -173,7 +177,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           return {
             outcome: 'appended' as const,
             applied: reduced.applied,
-            ignored: reduced.ignored,
+            ignored: reduced.ignored + current.ignored,
             indexRevision: reduced.value.indexRevision,
             updatedAtMs: reduced.value.updatedAtMs,
           };
@@ -347,10 +351,78 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
 
   /**
    * The log's decodable events, oldest first: all of them, or those in its last
-   * STATUS_EVENTS_TAIL_BYTES. A torn or foreign line is skipped. A missing log
-   * holds none; `null` when the log cannot be read.
+   * STATUS_EVENTS_TAIL_BYTES. A missing log holds none; `null` when the log
+   * cannot be read.
    */
   private async readLoggedEvents(scope: 'all' | 'tail'): Promise<LoggedEvents | null> {
+    const events: StatusEventRecord[] = [];
+    let replacedAt = 0;
+    const read = await this.scanEventLog(
+      scope,
+      (event) => events.push(event),
+      () => {
+        replacedAt = events.length;
+      },
+    );
+    return read ? { events, replacedAt } : null;
+  }
+
+  /** The id of every run the whole log names; the events themselves are not kept. */
+  private async readLoggedRunIds(): Promise<ReadonlySet<string> | null> {
+    const runIds = new Set<string>();
+    const read = await this.scanEventLog('all', (event) => runIds.add(event.runId));
+    return read ? runIds : null;
+  }
+
+  /**
+   * Leaves out the events of runs that are gone. A run id is used once and never
+   * again, so an event for a gone run, a create included, is always a late one. A
+   * run with no entry is gone when it has a tombstone or the lines already read
+   * name it; for an update only, also when the whole log names it. A run created
+   * earlier in the batch is not gone, and an update for a run that nothing names
+   * is kept, so that the lost create is refused. `null` when the log cannot be read.
+   */
+  private async dropGoneRunEvents(
+    events: readonly StatusEventRecord[],
+    base: StatusSnapshotIndex,
+    logged: readonly StatusEventRecord[],
+  ): Promise<{ readonly events: readonly StatusEventRecord[]; readonly ignored: number } | null> {
+    const present = new Set(Object.keys(base.runs));
+    const recent = new Set(logged.map((event) => event.runId));
+    let older: ReadonlySet<string> | null | undefined;
+    const kept: StatusEventRecord[] = [];
+    for (const event of events) {
+      const { runId, kind } = event;
+      if (!present.has(runId)) {
+        if (Object.hasOwn(base.removedRevisions, runId) || recent.has(runId)) {
+          continue;
+        }
+        if (kind !== 'run-created' && kind !== 'run-removed') {
+          older = older === undefined ? await this.readLoggedRunIds() : older;
+          if (older === null || older.has(runId)) {
+            continue;
+          }
+        }
+      }
+      if (kind === 'run-created') {
+        present.add(runId);
+      }
+      kept.push(event);
+    }
+    return older === null ? null : { events: kept, ignored: events.length - kept.length };
+  }
+
+  /**
+   * Passes each decodable event of the log, or of its last
+   * STATUS_EVENTS_TAIL_BYTES, to `onEvent` and each replace mark to
+   * `onReplaceMark`. A torn or foreign line is skipped. A missing log holds
+   * nothing; `false` when the log cannot be read.
+   */
+  private async scanEventLog(
+    scope: 'all' | 'tail',
+    onEvent: (event: StatusEventRecord) => void,
+    onReplaceMark: () => void = () => undefined,
+  ): Promise<boolean> {
     let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
       handle = await fs.open(
@@ -358,15 +430,13 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
         fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
       );
     } catch (error: unknown) {
-      return isENOENT(error) ? { events: [], replacedAt: 0 } : null;
+      return isENOENT(error);
     }
     try {
       const stat = await handle.stat();
       if (!stat.isFile()) {
-        return null;
+        return false;
       }
-      const events: StatusEventRecord[] = [];
-      let replacedAt = 0;
       const decode = (line: string): void => {
         let parsed: unknown;
         try {
@@ -375,12 +445,12 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           return;
         }
         if (typeof parsed === 'object' && parsed !== null && Object.hasOwn(parsed, 'replacedAtRevision')) {
-          replacedAt = events.length;
+          onReplaceMark();
           return;
         }
         const read = readStatusEvent(parsed, this.isProxy);
         if (read.ok) {
-          events.push(read.value);
+          onEvent(read.value);
         }
       };
       let position = scope === 'all' ? 0 : Math.max(0, stat.size - STATUS_EVENTS_TAIL_BYTES);
@@ -398,9 +468,9 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
         lines.forEach(decode);
       }
       decode(rest);
-      return { events, replacedAt };
+      return true;
     } catch {
-      return null;
+      return false;
     } finally {
       await handle.close().catch(() => undefined);
     }
