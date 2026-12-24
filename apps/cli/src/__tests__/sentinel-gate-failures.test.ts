@@ -125,6 +125,41 @@ describe('readGateRepeatFailures', () => {
     expect(Object.keys(rows![0]!)).toEqual(['signature', 'runId', 'failedAtIso']);
   });
 
+  /** An `accept` entry of another head of the same attempt. */
+  const otherHead = (at: string): ActionJournalEntryRecord => ({ ...accept('a1', at), id: `a1:accept:${'f'.repeat(40)}:1` });
+  const withEntries = (entries: ActionJournalEntryRecord[]) => deps([laneRun('run-1', ['a1'])], [attempt('a1')], entries);
+
+  it('dates a failure by the results of its own gate run and not by a later entry of another head', async () => {
+    const files = ['a.test.ts'];
+    const results = [accept('a1', minutesAgo(70), { files }), accept('a1', minutesAgo(30), { verdict: 'pass' }, 2)];
+    const rows = await readGateRepeatFailures(withEntries([...results, otherHead(minutesAgo(5))]));
+    expect(rows?.map((row) => row.failedAtIso)).toEqual([minutesAgo(30)]);
+  });
+
+  it('leaves out an old failure although the attempt has a new accept entry', async () => {
+    const old = accept('a1', minutesAgo(90), { files: ['a.test.ts'] });
+    expect(await readGateRepeatFailures(withEntries([old, otherHead(minutesAgo(5))]))).toEqual([]);
+  });
+
+  it('takes no failure from an earlier run while the latest run has no result', async () => {
+    const earlier = accept('a1', minutesAgo(10), { files: ['a.test.ts'] });
+    const intent = { ...accept('a1', minutesAgo(1), {}, 0), id: `a1:accept:${HEAD}/g1:0` };
+    expect(await readGateRepeatFailures(withEntries([earlier]))).toHaveLength(1);
+    expect(await readGateRepeatFailures(withEntries([earlier, intent]))).toEqual([]);
+    // An earlier result that cannot be read is not looked at either.
+    const unreadable = { ...earlier, detail: '{"predicate":' };
+    expect(await readGateRepeatFailures(withEntries([unreadable]))).toBeNull();
+    expect(await readGateRepeatFailures(withEntries([unreadable, intent]))).toEqual([]);
+  });
+
+  it('answers unavailable when an entry of another head is malformed', async () => {
+    const good = accept('a1', minutesAgo(1), { files: ['a.test.ts'] });
+    for (const bad of [otherHead('yesterday'), otherHead('2026-12-02T11:00:00'), { ...otherHead(minutesAgo(5)), id: null as never }]) {
+      expect(await readGateRepeatFailures(withEntries([good, bad]))).toBeNull();
+    }
+    expect(await readGateRepeatFailures(withEntries([good, otherHead(minutesAgo(5))]))).toHaveLength(1);
+  });
+
   it('gives the same rows when the journal is read per attempt', async () => {
     const entry = accept('a1', minutesAgo(5), { files: ['x/first.test.ts'] });
     const perAttempt = deps([laneRun('run-1', ['a1'])], [attempt('a1')], [entry], {

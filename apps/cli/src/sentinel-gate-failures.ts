@@ -154,21 +154,31 @@ async function journalReader(journal: GateRepeatFailuresDeps['actionJournal']): 
   return grouped === null ? null : async (attemptId) => grouped.get(attemptId) ?? [];
 }
 
-/** The latest time of the attempt's `accept` entries (`undefined` without one); `null` when an entry is malformed. */
-function latestAcceptMs(entries: readonly unknown[]): { readonly ms: number; readonly iso: string } | undefined | null {
-  let latest: { ms: number; iso: string } | undefined;
-  for (const entry of entries) {
+interface FailureTime {
+  readonly ms: number;
+  readonly iso: string;
+}
+
+/** Whether every entry can be read, and every `accept` entry has a zoned time, whatever its head or run. */
+function entriesAreReadable(entries: readonly unknown[]): boolean {
+  return entries.every((entry) => {
     const action = ownData(entry, 'action');
     if (typeof action !== 'string' || typeof ownData(entry, 'id') !== 'string' || typeof ownData(entry, 'attemptId') !== 'string') {
-      return null;
+      return false;
     }
-    if (action !== 'accept') continue;
-    const iso = ownData(entry, 'recordedAtIso');
-    if (!isZonedIsoDateTime(iso)) return null;
+    return action !== 'accept' || isZonedIsoDateTime(ownData(entry, 'recordedAtIso'));
+  });
+}
+
+/** The newest time of checked result entries; `undefined` without one. */
+function newestResultTime(results: readonly unknown[]): FailureTime | undefined {
+  let newest: FailureTime | undefined;
+  for (const entry of results) {
+    const iso = String(ownData(entry, 'recordedAtIso'));
     const ms = Date.parse(iso);
-    if (latest === undefined || ms > latest.ms) latest = { ms, iso };
+    if (newest === undefined || ms > newest.ms) newest = { ms, iso };
   }
-  return latest;
+  return newest;
 }
 
 function safePart(text: string, max: number): string {
@@ -208,9 +218,14 @@ function losesFailingFiles(entry: unknown): boolean {
   return ownData(entry, 'status') === 'refused' && ownData(entry, 'detail') !== PLAIN_REFUSAL;
 }
 
-/** `null` when the rows of this head could not all be named. */
-function failingSignatures(entries: readonly unknown[], attemptId: string, head: string): readonly string[] | null {
-  if (latestRunResults(entries, attemptId, head).some(losesFailingFiles)) return null;
+/** `null` when the rows of this head could not all be named. `results` are those of the latest gate run. */
+function failingSignatures(
+  entries: readonly unknown[],
+  results: readonly unknown[],
+  attemptId: string,
+  head: string,
+): readonly string[] | null {
+  if (results.some(losesFailingFiles)) return null;
   const predicates = nonPassingGatePredicatesOf(entries as readonly ActionJournalEntryRecord[], attemptId, head);
   return predicates
     .filter((predicate) => predicate.verdict === 'fail')
@@ -223,8 +238,8 @@ async function runFailures(
   attempts: ReadonlyMap<string, unknown>,
   entriesFor: EntriesFor,
   nowMs: number,
-): Promise<ReadonlyMap<string, { readonly ms: number; readonly iso: string }> | null> {
-  const found = new Map<string, { ms: number; iso: string }>();
+): Promise<ReadonlyMap<string, FailureTime> | null> {
+  const found = new Map<string, FailureTime>();
   for (const attemptId of attemptIds.slice(-MAX_ATTEMPTS_PER_RUN)) {
     const attempt = attempts.get(attemptId);
     if (attempt === undefined) return null;
@@ -234,10 +249,11 @@ async function runFailures(
     const entries = await entriesFor(attemptId);
     // A collected head always has journal entries; none means the journal is not the whole record.
     if (entries === null || entries.length === 0) return null;
-    const failedAt = latestAcceptMs(entries);
-    if (failedAt === null) return null;
+    if (!entriesAreReadable(entries)) return null;
+    const results = latestRunResults(entries, attemptId, head);
+    const failedAt = newestResultTime(results);
     if (failedAt === undefined || !inWindow(failedAt.ms, nowMs)) continue;
-    const signatures = failingSignatures(entries, attemptId, head);
+    const signatures = failingSignatures(entries, results, attemptId, head);
     if (signatures === null) return null;
     for (const signature of signatures) {
       const earlier = found.get(signature);
