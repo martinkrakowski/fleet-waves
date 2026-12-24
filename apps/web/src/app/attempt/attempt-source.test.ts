@@ -69,6 +69,41 @@ describe("AttemptPage live-source wiring", () => {
   });
 });
 
+describe("attempt write wiring", () => {
+  const client = read("attempt-client.tsx");
+  const operations = read("components", "live-operations-card.tsx");
+  const between = (from: string, to: string) =>
+    operations.slice(operations.indexOf(from), operations.indexOf(to));
+
+  it("runs both confirmed writes through the store, acceptance under its own name", () => {
+    expect(between("async function confirmAction", "async function sendAction")).toContain(
+      "await attemptWrites.run(data.attemptId, op, ACTION_SPECS[op].label, send)",
+    );
+    expect(between("async function confirmAcceptance", "async function sendAcceptance")).toContain(
+      'await attemptWrites.run(data.attemptId, "acceptance", "Request acceptance", send)',
+    );
+  });
+
+  it("shows which write is running and ends each with its banner", () => {
+    expect(operations).toMatch(
+      /running !== null \? \(\s*<p>\s*\{running === "acceptance" \? "Request acceptance" : ACTION_SPECS\[running\]\.label\} is\s*running for this attempt\./,
+    );
+    expect(operations).toContain("setBanner(bannerState);\n    attemptWrites.finish(data.attemptId, outcome, reload);");
+  });
+
+  it("loads the record again after a completed or unknown write, not after a refused (second) or failed (last) one", () => {
+    const cases = between("switch (outcome.status)", "async function confirmAcceptance").split(/\n\s*(?=case |default:)/);
+    const reload = cases.slice(1).map((part) => /\},\s*(true|false),\s*\);/.exec(part)?.[1]);
+    expect(reload).toEqual(["true", "false", "true", "false"]);
+  });
+
+  it("removes its result listener with the page or for another attempt", () => {
+    expect(client).toMatch(
+      /useEffect\(\s*\(\) =>\s*attemptWrites\.onResult\(\(writtenId, text\) => \{[^}]*\}\),\s*\[data\.attemptId\],\s*\);/,
+    );
+  });
+});
+
 describe("action dialog and select wiring", () => {
   const ui = (file: string) =>
     read("..", "..", "..", "..", "..", "packages", "ui", "src", file);
