@@ -55,8 +55,8 @@ export interface CommandRunResult {
   readonly errorCode?: CommandRunErrorCode;
   /**
    * `true` only when a local executor ended a timed-out run by signalling its
-   * process group, the child had exited, and no member of that group was left
-   * when the run settled. A descendant that started its own process group is
+   * process group, the child had exited and its stdio had closed, and no member
+   * of that group was left when the run settled. A descendant that started its own process group is
    * outside that check and may still be running. Unset in every other case,
    * including every remote run.
    */

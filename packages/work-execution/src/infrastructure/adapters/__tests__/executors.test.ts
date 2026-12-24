@@ -151,10 +151,13 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
   });
 
   /**
-   * Times out a mocked child and scripts what the group probe reports. With
-   * `exits` false the child never exits, so the drain deadline settles the run.
+   * Times out a mocked child and scripts what the group probe reports. A child
+   * that does not reach `close` is settled by the drain deadline.
    */
-  async function timeOutMockedChild(probeCode: string | undefined, exits: boolean) {
+  async function timeOutMockedChild(
+    probeCode: string | undefined,
+    reaches: 'close' | 'exit' | 'nothing',
+  ) {
     vi.resetModules();
     const child = Object.assign(new EventEmitter(), {
       pid: 42_431,
@@ -170,9 +173,9 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
       if (signal === 0 && probeCode !== undefined) {
         throw Object.assign(new Error(probeCode), { code: probeCode });
       }
-      if (signal !== 0 && exits) {
+      if (signal !== 0 && reaches !== 'nothing') {
         child.signalCode = 'SIGTERM';
-        setImmediate(() => child.emit('close', null, 'SIGTERM'));
+        setImmediate(() => child.emit(reaches, null, 'SIGTERM'));
       }
       return true;
     });
@@ -187,18 +190,25 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
   }
 
   it('is true when the probe reports that the group does not exist', async () => {
-    const outcome = await timeOutMockedChild('ESRCH', true);
+    const outcome = await timeOutMockedChild('ESRCH', 'close');
     expect(outcome.commandEnded).toBe(true);
   });
 
   it('is unset when the probe is refused with EPERM', async () => {
-    const outcome = await timeOutMockedChild('EPERM', true);
+    const outcome = await timeOutMockedChild('EPERM', 'close');
     expect(outcome.errorCode).toBe('timeout');
     expect(outcome.commandEnded).toBeUndefined();
   });
 
+  it('is unset when the child has exited but its stdio stays open', async () => {
+    const outcome = await timeOutMockedChild('ESRCH', 'exit');
+    expect(outcome.errorCode).toBe('timeout');
+    expect(outcome.error).not.toContain('had not exited');
+    expect(outcome.commandEnded).toBeUndefined();
+  });
+
   it('is unset when the drain deadline settles a child that has not exited', async () => {
-    const outcome = await timeOutMockedChild('ESRCH', false);
+    const outcome = await timeOutMockedChild('ESRCH', 'nothing');
     expect(outcome.error).toContain('had not exited');
     expect(outcome.commandEnded).toBeUndefined();
   });

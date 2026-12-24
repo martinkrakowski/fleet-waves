@@ -190,14 +190,17 @@ function isProcessGroupGone(pid: number | undefined): boolean {
   }
 }
 
-/** Whether a timed-out run is known to have ended: child exited, group empty. */
+/**
+ * Whether a timed-out run that settled from 'close' (child exited, stdio
+ * closed) is known to have ended: its process group is empty.
+ */
 function isTimedOutRunEnded(
   child: ChildProcess,
   errorCode: CommandRunErrorCode | undefined,
   killTree: boolean,
 ): boolean {
   if (errorCode !== 'timeout' || !killTree || process.platform === 'win32') return false;
-  return !isChildStillRunning(child) && isProcessGroupGone(child.pid);
+  return isProcessGroupGone(child.pid);
 }
 
 /**
@@ -251,13 +254,13 @@ export function runSpawnOutcome(
       return;
     }
 
-    const settle = (outcome: SpawnRunOutcome): void => {
+    const settle = (outcome: SpawnRunOutcome, stdioClosed = false): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(killGrace);
       clearTimeout(drainTimer);
-      const ended = isTimedOutRunEnded(child, outcome.errorCode, killTree);
+      const ended = stdioClosed && isTimedOutRunEnded(child, outcome.errorCode, killTree);
       resolve(ended ? { ...outcome, commandEnded: true } : outcome);
     };
 
@@ -379,7 +382,7 @@ export function runSpawnOutcome(
         stderr,
         ...(error !== undefined ? { error } : {}),
         ...(errorCode !== undefined ? { errorCode } : {}),
-      });
+      }, true);
     });
 
     if (options.input !== undefined && child.stdin !== null) {
