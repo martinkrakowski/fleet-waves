@@ -19,18 +19,18 @@ export interface NamedSecretPattern {
  * covers every standard PEM header) and the `jwt` start, which must begin a run of
  * token characters so each run is scanned once, with no cap on the first segment.
  */
-const LEGACY_SECRET_SHAPES: readonly NamedSecretPattern[] = [
+const LEGACY_SECRET_SHAPES: readonly NamedSecretPattern[] = Object.freeze([
   { name: 'private-key-block', regex: /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/ },
   { name: 'github-token', regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
   { name: 'openai-style-key', regex: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
   { name: 'aws-access-key', regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: 'slack-token', regex: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
   { name: 'jwt', regex: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
-];
+]);
 
-export const SECRET_PATTERNS: readonly RegExp[] = LEGACY_SECRET_SHAPES.map((s) => s.regex);
+export const SECRET_PATTERNS: readonly RegExp[] = Object.freeze(LEGACY_SECRET_SHAPES.map((s) => s.regex));
 
-export const SECRET_PATTERN_NAMES: readonly string[] = LEGACY_SECRET_SHAPES.map((s) => s.name);
+export const SECRET_PATTERN_NAMES: readonly string[] = Object.freeze(LEGACY_SECRET_SHAPES.map((s) => s.name));
 
 /** The legacy six shapes, in registry order. */
 export function namedSecretPatterns(): readonly NamedSecretPattern[] {
