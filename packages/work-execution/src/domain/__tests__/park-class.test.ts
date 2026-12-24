@@ -125,6 +125,10 @@ describe('park class on the record (PT1a)', () => {
     }
   });
 
+  it('still reads the robustness class an older build stored', () => {
+    expect(parseParkClass('robustness')).toBe('robustness');
+  });
+
   it('an old park record without class loads and reads as other', () => {
     const old = { reason: 'step-refused', qualifier: 'prepare', parkedFrom: 'fixing', questionId: null };
     const loaded = LaneRun.create({ ...BASE_RUN, parked: old });

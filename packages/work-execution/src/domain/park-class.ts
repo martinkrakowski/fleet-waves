@@ -17,7 +17,7 @@ export const LANE_RUN_PARK_CLASSES = [
   'gate-outside-owned',
   'blocker',
   'step-refused',
-  // POL-TRIAGE: the blocking findings are robustness-shaped, not a real blocker.
+  // A class older records may carry; nothing writes it now.
   'robustness',
   'other',
 ] as const;
