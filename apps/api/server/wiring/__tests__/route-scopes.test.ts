@@ -196,6 +196,8 @@ describe("requiredScope route-table invariants", () => {
     expect(requiredScope("GET", "/v1/work-orders/")).toBe("read");
     expect(requiredScope("PATCH", "/v1/work-orders")).toBeNull();
     expect(requiredScope("DELETE", "/v1/work-orders")).toBeNull();
+    expect(requiredScope("POST", "/v1/work-orders")).toBe("operate");
+    expect(requiredScope("PUT", "/v1/work-orders")).toBeNull();
   });
 
   it("maps GET /v1/reaper/findings to read and no other method on that path", () => {
