@@ -62,10 +62,16 @@ describe('the default a park question carries', () => {
       const ask = await askedWith(reason);
       expect(ask.defaultAnswer, reason).toEqual({ optionId: 'stop', atExpiry: 'apply' });
       expect(ask, reason).not.toHaveProperty('expiresAt');
-      expect(ask.recommendation, reason).toMatchObject({ optionId: 'resume' });
-      expect(ask.options, reason).toContainEqual(
-        { id: 'stop', label: 'Stop the run', consequence: 'The lane run stops and stays parked.' },
-      );
+      // The park on a removed escalation seat cannot be resumed, so it recommends and words stop differently.
+      const canResume = reason !== 'escalation-seat-unavailable';
+      expect(ask.recommendation, reason).toMatchObject({ optionId: canResume ? 'resume' : 'stop' });
+      expect(ask.options, reason).toContainEqual({
+        id: 'stop',
+        label: 'Stop the run',
+        consequence: canResume
+          ? 'The lane run stops and stays parked.'
+          : 'The lane run stops; its work order is released once no slot or other run still holds it, and the lane is re-run under a new work order.',
+      });
     }
   });
 

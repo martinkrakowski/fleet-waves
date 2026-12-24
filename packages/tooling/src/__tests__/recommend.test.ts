@@ -680,3 +680,56 @@ describe('recommendSeats', () => {
     }
   });
 });
+
+describe('route patterns', () => {
+  const tools = [tool('opencode'), tool('grok')];
+  const TOO_MUCH =
+    'no model is admitted: the forbidden routes and the allow-list hold too many or too long patterns to check';
+
+  /** `ids` are the opencode models and every route is on opencode; a grok seat is there to review. */
+  function recommend(ids: readonly string[], forbidden: readonly string[], allowed?: readonly string[]) {
+    const route = (modelPattern: string) => ({ tool: 'opencode' as const, modelPattern });
+    const reviewer = { tool: 'grok' as const, modelPattern: 'grok-*' };
+    return recommendSeats({
+      tools,
+      models: { opencode: ids.map((id) => model(id, 'plan-quota')), grok: [model('grok-4.7')] },
+      policy: { forbiddenRoutes: forbidden.map(route) },
+      ...(allowed === undefined ? {} : { allowedRoutes: [...allowed.map(route), reviewer] }),
+    });
+  }
+
+  const named = (result: ReturnType<typeof recommend>): string[] =>
+    result.outcome === 'catalogue' ? result.seats.map((seat) => seat.model) : [];
+
+  it('ignores case for forbidden routes and for the allow-list', () => {
+    const ids = ['Provider-A/GLM-5.3', 'provider-a/glm-5.3-flash'];
+    expect(named(recommend(ids, []))).toEqual([...ids, 'grok-4.7']);
+    expect(named(recommend(ids, ['provider-a/glm-5.?']))).toEqual(['provider-a/glm-5.3-flash', 'grok-4.7']);
+    expect(named(recommend(ids, [], ['PROVIDER-A/GLM*']))).toEqual([...ids, 'grok-4.7']);
+  });
+
+  it('admits no model past the work limit, and says why', () => {
+    // Lengths count one more each, and `grok-4.7` counts 9: 10,000 times (19,991 + 9) is the limit itself.
+    const pattern = `*${'a'.repeat(9_998)}`;
+    const atLimit = `glm-${'a'.repeat(19_986)}`;
+    expect(recommend([atLimit], [pattern]).outcome).toBe('no-valid-catalogue');
+    expect(recommend([atLimit], [pattern])).not.toMatchObject({ reasons: [TOO_MUCH] });
+    expect(recommend([`${atLimit}a`], [pattern])).toMatchObject({ reasons: [TOO_MUCH] });
+    expect(recommend([`${atLimit}a`], [], [pattern])).toMatchObject({ reasons: [TOO_MUCH] });
+    // The models the check would refuse are not proposed because the check is too large.
+    const past = recommend(['glm-5.3'], ['glm*', 'b'.repeat(20_000_000)]);
+    expect(past).toMatchObject({ outcome: 'no-valid-catalogue', reasons: [TOO_MUCH] });
+  });
+
+  it('refuses many routes against many models, and one long pair, without matching them', () => {
+    const started = performance.now();
+    const slow = `*${'a'.repeat(49)}b`;
+    const ids = Array.from({ length: 700 }, (_, index) => `glm-${index}-${'a'.repeat(105)}`);
+    expect(recommend(ids, Array(1_000).fill(slow))).toMatchObject({ reasons: [TOO_MUCH] });
+    expect(recommend(ids, [], Array(1_000).fill(slow))).toMatchObject({ reasons: [TOO_MUCH] });
+    expect(recommend([`glm-${'a'.repeat(40_000)}`], [`*${'a'.repeat(20_000)}b`])).toMatchObject({
+      reasons: [TOO_MUCH],
+    });
+    expect(performance.now() - started).toBeLessThan(4_000);
+  });
+});
