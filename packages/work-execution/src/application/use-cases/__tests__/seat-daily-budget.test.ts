@@ -202,7 +202,7 @@ describe('a daily request budget over stored attempts', () => {
   });
   // Three records with a broken date or usage count 60 each, the measured one 20.
   const records = [
-    stored('attempt-1', { createdAtIso: 'not-a-date', usage: 'broken' }),
+    stored('attempt-1', { createdAtIso: 'not-a-date', usage: { steps: 'broken' } }),
     stored('attempt-2', { createdAtIso: 'broken 1', usage: { steps: '7' } }),
     stored('attempt-3', {}),
     stored('attempt-4', { createdAtIso: NOW, usage: { steps: 20 } }),
