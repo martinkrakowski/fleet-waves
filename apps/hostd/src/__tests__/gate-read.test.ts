@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { GATE_LIST_MAX_ENTRIES, decodeGateListResult } from '@fleet/hostd-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { ConfigLoadResult } from '../config.js';
 import { createGateListHandler, createGatePollHandler } from '../handlers/gate-read.js';
@@ -188,5 +189,58 @@ describe('gate.poll supervisor death and PID reuse', () => {
       result: { state: 'TIMEOUT', start: PAST - 100, deadline: PAST, code: null, ended: null, mac: null },
     });
     expect(existsSync(path.join(dir, 'timed-out'))).toBe(true);
+  });
+});
+
+describe('gate.list completeness', () => {
+  async function listOf(gateStateDir: string) {
+    const config: ConfigLoadResult = { ok: true, config: { worktreeRoots: [], auditLogPath: '/state/audit.jsonl', gateStateDir } };
+    const outcome = await createGateListHandler({ config }).handle({ prefixes: [] });
+    if (!outcome.ok) throw new Error(outcome.code);
+    const decoded = decodeGateListResult(outcome.result);
+    if (!decoded.ok) throw new Error('the protocol refused the answer');
+    return decoded.value;
+  }
+
+  function addJob(root: string, n: number): void {
+    mkdirSync(path.join(root, ref(n)), { mode: 0o700 });
+    writeFileSync(path.join(root, ref(n), 'meta'), `${PAST} ${FUTURE} run-1\n`);
+  }
+
+  it('a complete list is read as complete by the protocol', async () => {
+    const root = mkdtempSync(path.join(TMP_ROOT, 'gate-list-'));
+    try {
+      addJob(root, 1);
+      writeFileSync(path.join(root, ref(2)), '');
+      mkdirSync(path.join(root, ref(3)));
+      mkdirSync(path.join(root, ref(3), 'meta'));
+      const list = await listOf(root);
+      expect(list.entries.map((entry) => entry.jobRef)).toEqual([ref(1)]);
+      expect(list.truncated).toBe(false);
+      expect(list.skipped).toBe(2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('a missing job folder gives an empty and complete list', async () => {
+    const list = await listOf(path.join(stateRoot, 'absent'));
+    expect(list).toEqual({ entries: [], truncated: false, skipped: 0 });
+  });
+
+  it('a list that stops at the limit says so', async () => {
+    const root = mkdtempSync(path.join(TMP_ROOT, 'gate-list-'));
+    try {
+      for (let n = 0; n < GATE_LIST_MAX_ENTRIES; n += 1) addJob(root, n);
+      const full = await listOf(root);
+      expect(full.entries).toHaveLength(GATE_LIST_MAX_ENTRIES);
+      expect(full.truncated).toBe(false);
+      addJob(root, GATE_LIST_MAX_ENTRIES);
+      const over = await listOf(root);
+      expect(over.entries).toHaveLength(GATE_LIST_MAX_ENTRIES);
+      expect(over.truncated).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
