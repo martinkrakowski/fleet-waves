@@ -3151,7 +3151,7 @@ describe('AR3d — end-attempt transition on relaunch adopt', () => {
 
   it('AR3d-non-running-or-mismatch-refuses: an ended/failed record, an ended/partial record at another commit, and a record with a mismatched brief digest or work order refuse adopt-failed without overwriting', async () => {
     const cases: Record<string, Record<string, unknown>> = {
-      'ended-failed': { state: 'ended', outcome: 'failed', revision: 2 },
+      'ended-failed': { state: 'ended', outcome: 'stopped', revision: 2 },
       'ended-partial-other-commit': {
         state: 'ended',
         outcome: 'partial',
