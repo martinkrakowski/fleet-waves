@@ -60,6 +60,29 @@ export interface ReaperFinding {
   readonly projectId?: string;
 }
 
+/** A project id is a non-empty string without a credential shape, or absent entirely. */
+export function isReaperProjectIdValid(value: unknown): boolean {
+  return value === undefined || (typeof value === 'string' && value !== '' && !containsSecretShape(value));
+}
+
+/** The record an upsert of `finding` leaves on the open record that holds `stored`, in every store. */
+export function mergeReaperFinding(stored: ReaperFinding, finding: ReaperFinding): ReaperFinding {
+  const projectId = finding.projectId ?? stored.projectId;
+  // A worktree finding that first gets its project starts its sightings over.
+  const restarts = finding.kind === 'merged-worktree' && stored.projectId === undefined && projectId !== undefined;
+  const prior = restarts ? finding : stored;
+  return {
+    schemaVersion: REAPER_FINDING_SCHEMA_VERSION,
+    kind: finding.kind,
+    subject: finding.subject,
+    action: finding.action,
+    firstSightingIso: prior.firstSightingIso ?? finding.firstSightingIso ?? null,
+    lastSightingIso: finding.lastSightingIso ?? null,
+    sightings: Math.max(prior.sightings, finding.sightings),
+    ...(projectId === undefined ? {} : { projectId }),
+  };
+}
+
 /** A tri-state fact of §3.10.2. `unknown` is never true. */
 export type ReaperFact = 'yes' | 'no' | 'unknown';
 

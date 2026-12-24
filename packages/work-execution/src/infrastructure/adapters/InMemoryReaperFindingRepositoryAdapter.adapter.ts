@@ -17,6 +17,8 @@ import {
 } from '../../domain/lane-run-keys.js';
 import {
   REAPER_FINDING_SCHEMA_VERSION,
+  isReaperProjectIdValid,
+  mergeReaperFinding,
   type ReaperFinding,
 } from '../../domain/reaper-findings.js';
 import type {
@@ -38,20 +40,7 @@ export class InMemoryReaperFindingRepositoryAdapter implements ReaperFindingRepo
     const mapKey = finding.kind + '\u0000' + finding.subject;
     const stored = this.openByKey.get(mapKey);
     if (stored !== undefined) {
-      const projectId = finding.projectId ?? stored.finding.projectId;
-      // A worktree finding that first gets its project starts its sightings over.
-      const restarts = finding.kind === 'merged-worktree' && stored.finding.projectId === undefined && projectId !== undefined;
-      const prior = restarts ? finding : stored.finding;
-      const merged: ReaperFinding = {
-        schemaVersion: REAPER_FINDING_SCHEMA_VERSION,
-        kind: finding.kind,
-        subject: finding.subject,
-        action: finding.action,
-        firstSightingIso: prior.firstSightingIso ?? finding.firstSightingIso ?? null,
-        lastSightingIso: finding.lastSightingIso ?? null,
-        sightings: Math.max(prior.sightings, finding.sightings),
-        ...(projectId === undefined ? {} : { projectId }),
-      };
+      const merged: ReaperFinding = mergeReaperFinding(stored.finding, finding);
       const record: ReaperFindingStoreRecord = {
         findingId: stored.findingId,
         revision: stored.revision + 1,
@@ -162,7 +151,7 @@ function validateFindingInput(finding: ReaperFinding, findingId: string): string
   ) {
     return 'invalid-sighting-time';
   }
-  if (!isValidProjectId(finding.projectId)) {
+  if (!isReaperProjectIdValid(finding.projectId)) {
     return 'invalid-project-id';
   }
   if (
@@ -173,11 +162,6 @@ function validateFindingInput(finding: ReaperFinding, findingId: string): string
     return 'invalid-sightings';
   }
   return null;
-}
-
-/** A project id is a non-empty string without a credential shape, or absent entirely. */
-function isValidProjectId(value: unknown): boolean {
-  return value === undefined || (typeof value === 'string' && value !== '' && !containsSecretShape(value));
 }
 
 /** A sighting timestamp is present and parsable, or absent entirely. */
