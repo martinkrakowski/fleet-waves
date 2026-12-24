@@ -649,6 +649,20 @@ describe('LaneRunBoardReads.readJournalForRun', () => {
     expect(result.truncated).toBe(true);
   });
 
+  it('accepts the escalation-seat mode older builds journalled, only on a conduct into fixing', async () => {
+    const h = makeHarness();
+    await h.laneRunRepository.create(runRecord());
+    const accepted = await h.laneRunJournal.append(laneRunConductEntry(ENTRY_1, RUN_ID, 'fixing', NOW, 'escalation-seat'));
+    expect(accepted.outcome).toBe('appended');
+    const otherState = await h.laneRunJournal.append(laneRunConductEntry(ENTRY_2, RUN_ID, 'collecting', NOW, 'escalation-seat'));
+    expect(otherState).toMatchObject({ outcome: 'refused', reason: 'invalid-entry' });
+
+    const result = await h.reads.readJournalForRun({ runId: RUN_ID });
+    expect(result.outcome).toBe('listed');
+    expect(result.outcome === 'listed' ? result.entries.map((entry) => entry.mode) : []).toEqual(['escalation-seat']);
+    expect((await h.reads.readBoard({ nowIso: NOW })).outcome).toBe('listed');
+  });
+
   it('answers not-found for an unknown run', async () => {
     const h = makeHarness();
     const result = await h.reads.readJournalForRun({ runId: RUN_ID });

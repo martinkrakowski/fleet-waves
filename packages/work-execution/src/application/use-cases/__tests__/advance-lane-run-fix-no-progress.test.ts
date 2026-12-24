@@ -730,7 +730,6 @@ describe('CB42: the fix chain walks to the next seat and skips a seat that no-op
       entries,
       onlySonnetUsed,
       same,
-      null,
       ['fp-sonnet', 'fp-glm', 'fp-haiku'],
     );
     expect(barBlocked).toEqual({ ok: false, transient: true });

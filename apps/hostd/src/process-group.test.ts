@@ -1,5 +1,7 @@
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { childEnv, createProcessGroup } from './process-group.js';
 
 const SLEEP_TREE = 'sleep 30 & echo $!; wait';
@@ -24,6 +26,30 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+const PLAIN_RUN = { cwd: '/', timeoutMs: 60_000, maxOutputBytes: 4 };
+
+/** Fake children with pids 101, 102, ... and a `kill` that fails SIGKILL for the pids in `refused`. */
+function fakePorts(refused: Map<number, Error>) {
+  const children: (EventEmitter & { pid: number; stdout: EventEmitter; stderr: EventEmitter })[] = [];
+  const killed: number[] = [];
+  const group = createProcessGroup({
+    spawn: () => {
+      const child = Object.assign(new EventEmitter(), { pid: 101 + children.length, stdout: new EventEmitter(), stderr: new EventEmitter() });
+      children.push(child);
+      return child as unknown as ChildProcess;
+    },
+    kill: (target, signal) => {
+      if (signal === 0) return;
+      killed.push(-target);
+      const error = refused.get(-target);
+      if (error !== undefined) throw error;
+    },
+  });
+  return { group, children, killed };
+}
+
+const notPermitted = (): Error => Object.assign(new Error('not permitted'), { code: 'EPERM' });
 
 describe('childEnv', () => {
   it('childEnv drops every name not on the allowlist', () => {
@@ -69,6 +95,55 @@ describe('createProcessGroup', () => {
     expect(isAlive(pid)).toBe(true);
     group.killAll();
     await waitFor(() => !isAlive(pid));
+  });
+
+  it('killAll signals every group when one of them fails', () => {
+    const first = notPermitted();
+    const { group, killed } = fakePorts(new Map([[102, first], [103, notPermitted()]]));
+    for (let n = 0; n < 4; n += 1) void group.run('tool', [], PLAIN_RUN);
+    let thrown: unknown;
+    try {
+      group.killAll();
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBe(first);
+    expect(killed).toEqual([101, 102, 103, 104]);
+  });
+
+  it('killAll reports a group it could not signal and never signals its number again', () => {
+    const refused = new Map([[102, notPermitted()]]);
+    const { group, killed } = fakePorts(refused);
+    for (let n = 0; n < 3; n += 1) void group.run('tool', [], PLAIN_RUN);
+    expect(() => group.killAll()).toThrow('not permitted');
+    expect(killed).toEqual([101, 102, 103]);
+    refused.clear();
+    killed.length = 0;
+    group.killAll();
+    expect(killed).toEqual([]);
+  });
+
+  it('a run past its time limit settles when signalling fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const { group, children, killed } = fakePorts(new Map([[101, notPermitted()]]));
+      const run = group.run('tool', [], PLAIN_RUN);
+      await vi.advanceTimersByTimeAsync(PLAIN_RUN.timeoutMs);
+      expect(killed).toEqual([101]);
+      children[0]?.emit('close', null, 'SIGTERM');
+      await expect(run).resolves.toMatchObject({ ok: false, timedOut: true, truncated: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a run past its output limit settles when signalling fails', async () => {
+    const { group, children, killed } = fakePorts(new Map([[101, notPermitted()]]));
+    const run = group.run('tool', [], PLAIN_RUN);
+    children[0]?.stdout.emit('data', Buffer.from('past the limit'));
+    expect(killed).toEqual([101]);
+    children[0]?.emit('close', 0, null);
+    await expect(run).resolves.toMatchObject({ ok: false, timedOut: false, truncated: true });
   });
 
   it('run stops forwarding output past maxOutputBytes and marks it truncated', async () => {
