@@ -13,6 +13,8 @@ import { ReapZombiesUseCase, type ReapZombiesDependencies } from '../ReapZombies
 
 const BEFORE = '2026-11-06T11:00:00.000Z';
 const NOW = '2026-11-06T12:00:00.000Z';
+const LATER = '2026-11-06T12:10:00.000Z';
+const LATEST = '2026-11-06T12:20:00.000Z';
 const HEAD = 'a'.repeat(40);
 const PROJECTS = ['proj-a', 'proj-b'] as const;
 
@@ -84,8 +86,12 @@ function fixture(listing: Listing) {
       }),
     },
   } as unknown as ReapZombiesDependencies;
-  const pass = (projectId: string) =>
-    new ReapZombiesUseCase(deps).reapZombies({ projectId, nowIso: NOW, policy: { graceMinutes: 5 } });
+  const pass = (projectId: string, nowIso: string = NOW) =>
+    new ReapZombiesUseCase(deps).reapZombies({
+      projectId,
+      nowIso,
+      policy: { graceMinutes: 5, repairs: { 'merged-worktree': true } },
+    });
   return { store, pass };
 }
 
@@ -124,6 +130,24 @@ describe('reaper findings of several projects in one store', () => {
     listing['proj-b'] = [];
     await pass('proj-b');
     expect(await openProjects(store)).toEqual([]);
+  });
+
+  it('a finding without a project restarts its sightings when its path is seen again', async () => {
+    const listing = presentWorktrees();
+    const { store, pass } = fixture(listing);
+    await pass('proj-a');
+    const [seen] = await store.listOpenFindings();
+    const finding = { ...seen!.finding };
+    delete (finding as { projectId?: string }).projectId;
+    await store.closeFinding(seen!.findingId, seen!.revision);
+    await store.upsertFinding(finding, seen!.findingId);
+
+    const first = await pass('proj-a', LATER);
+    expect(first).toMatchObject({ findings: [{ action: 'wait', sightings: 1 }], repairs: [] });
+    expect((await store.listOpenFindings())[0]?.finding).toMatchObject({ sightings: 1, firstSightingIso: LATER });
+
+    const second = await pass('proj-a', LATEST);
+    expect(second).toMatchObject({ findings: [{ action: 'repair', sightings: 2 }] });
   });
 
   it('a finding without a project stays open until it is seen again', async () => {

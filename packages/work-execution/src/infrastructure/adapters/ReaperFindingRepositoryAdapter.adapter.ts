@@ -205,14 +205,17 @@ export class ReaperFindingRepositoryAdapter implements ReaperFindingRepositoryPo
       );
       if (stored !== undefined) {
         const projectId = finding.projectId ?? stored.finding.projectId;
+        // A worktree finding that first gets its project starts its sightings over.
+        const restarts = finding.kind === 'merged-worktree' && stored.finding.projectId === undefined && projectId !== undefined;
+        const prior = restarts ? finding : stored.finding;
         const merged: ReaperFinding = {
           schemaVersion: REAPER_FINDING_SCHEMA_VERSION,
           kind: finding.kind,
           subject: finding.subject,
           action: finding.action,
-          firstSightingIso: stored.finding.firstSightingIso ?? finding.firstSightingIso ?? null,
+          firstSightingIso: prior.firstSightingIso ?? finding.firstSightingIso ?? null,
           lastSightingIso: finding.lastSightingIso ?? null,
-          sightings: Math.max(stored.finding.sightings, finding.sightings),
+          sightings: Math.max(prior.sightings, finding.sightings),
           ...(projectId === undefined ? {} : { projectId }),
         };
         const record: StoredRecord = {

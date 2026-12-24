@@ -533,6 +533,7 @@ async function seedOpenFinding(
       firstSightingIso: BEFORE,
       lastSightingIso: BEFORE,
       sightings: 1,
+      ...(kind === 'merged-worktree' ? { projectId: PROJECT } : {}),
     },
     newId(),
   );

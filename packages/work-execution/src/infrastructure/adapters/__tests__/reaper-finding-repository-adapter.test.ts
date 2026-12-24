@@ -84,6 +84,17 @@ describe.each(adapters())('reaper finding store (%s)', (name, make) => {
     expect((await store.listOpenFindings())[0]?.finding).toMatchObject({ projectId: 'proj-1', sightings: 3 });
   });
 
+  it('restarts the sightings of a worktree finding when it first gets a project', async () => {
+    const store = await make();
+    await store.upsertFinding(finding({ kind: 'merged-worktree', sightings: 4 }), FINDING_ID);
+    const later = '2026-11-07T00:00:00.000Z';
+    await store.upsertFinding(
+      finding({ kind: 'merged-worktree', projectId: 'proj-1', firstSightingIso: later, lastSightingIso: later }),
+      FINDING_ID,
+    );
+    expect((await store.listOpenFindings())[0]?.finding).toMatchObject({ sightings: 1, firstSightingIso: later });
+  });
+
   it('refuses an empty project id and stores nothing', async () => {
     const store = await make();
     const result = await store.upsertFinding(finding({ projectId: '' }), FINDING_ID);

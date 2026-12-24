@@ -770,7 +770,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       // rule, the grace, the precedence and the store all apply unchanged.
       // Report only (D6): no worktree is removed, no branch is touched.
       gather = await this.gatherWorktreeAndDisk(built, projectId, facts, nowMs, graceMs, policy);
-      findings = classifyZombies({ observations: built.observations, openFindings: openRecords.map((r) => r.finding) }, nowIso, policy).map(
+      findings = classifyZombies({ observations: built.observations, openFindings: priorSightings(openRecords) }, nowIso, policy).map(
         (finding) => ofPass(finding, projectId),
       );
     }
@@ -3321,6 +3321,17 @@ function attemptStateOf(state: string): 'ended' | 'collected' | 'cancelled' | 'a
     return state;
   }
   return 'live';
+}
+
+/**
+ * The findings whose sightings count towards this pass. A worktree finding
+ * without a project was kept unsettled, so its path may hold a new worktree by
+ * now: it is counted from its first sighting again.
+ */
+function priorSightings(openRecords: readonly ReaperFindingStoreRecord[]): ReaperFinding[] {
+  return openRecords
+    .map((record) => record.finding)
+    .filter((finding) => finding.kind !== 'merged-worktree' || finding.projectId !== undefined);
 }
 
 /** The finding as this pass stores and acts on it. */
