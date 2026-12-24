@@ -359,6 +359,7 @@ describe("postWriteOperation", () => {
       ok: false,
       status: null,
       error: "no web session is stored in this tab",
+      sent: false,
     });
     expect(called).toBe(0);
   });
@@ -375,6 +376,7 @@ describe("postWriteOperation", () => {
     });
 
     expect(result).toEqual({ ok: false, status: null, error: "request failed" });
+    expect(result).not.toHaveProperty("sent");
   });
 
   async function writeAnswering(status: number): Promise<FakeStorage> {
