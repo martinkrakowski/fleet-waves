@@ -17,7 +17,8 @@ import type { InstallationDiff } from './hosts/write.js';
 
 /** The most characters of one text that the patterns read. */
 const MAX_INPUT_CHARS = 64 * 1024;
-const SHORT_CHARS = 200;
+/** Platform, versions and doctor subjects. The first line of `curl --version` can pass 200. */
+const SHORT_CHARS = 300;
 const LINE_CHARS = 500;
 const DIFF_LINE_CHARS = 2_000;
 const MAX_LINES = 100;
