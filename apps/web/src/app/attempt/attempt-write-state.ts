@@ -1,9 +1,7 @@
-// The attempt page's writes, per attempt id and outside the operations card, so a
-// running write and its result outlive an unmount. Memory of this tab only.
+// Writes per attempt id, outside the card so they outlive it. Memory of this tab only.
 import { useSyncExternalStore } from "react";
 import type { SemanticTone } from "@fleet/ui";
 import { NO_ANSWER_REASON, UNKNOWN_OUTCOME_FOLLOW_UP, type AttemptWriteOp } from "./attempt-actions";
-
 export type AttemptWriteName = AttemptWriteOp | "acceptance";
 
 export interface AttemptBanner {

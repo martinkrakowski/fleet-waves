@@ -65,13 +65,15 @@ describe("attempt write store", () => {
 
   it("drops the oldest finished result over the limit, never a running one", async () => {
     const store = createAttemptWriteStore();
-    held(store, "running");
-    for (let index = 0; index <= FINISHED_ATTEMPT_LIMIT; index += 1) {
+    held(store, "stuck");
+    const late = held(store, "late");
+    for (let index = 0; index < FINISHED_ATTEMPT_LIMIT; index += 1) {
       await held(store, `done-${index}`).answer();
     }
+    await late.answer();
     expect(store.get("done-0")).toBe(IDLE_ATTEMPT_WRITE);
-    expect(store.get("done-1").banner).not.toBeNull();
-    expect(store.get("running").running).toBe("stop");
+    expect(store.get("late").banner).not.toBeNull();
+    expect(store.get("stuck").running).toBe("stop");
   });
 
   it("names the written attempt only when another one is shown", () => {
