@@ -8,7 +8,7 @@
  * race is retried once.
  */
 
-import { OwnerItem, ownerItemMergeKey, ownerItemPlanDecisionKey, ownerItemQuestionKey } from '../../domain/entities/OwnerItem.js';
+import { OwnerItem, ownerItemMergeKey, ownerItemPlanDecisionKey, ownerItemQuestionKey, shownOwnerItem } from '../../domain/entities/OwnerItem.js';
 import { readPlainObject, readPlainObjectWithOptional } from '../../domain/record-input.js';
 import {
   OwnerItemRevisionConflictError,
@@ -199,14 +199,14 @@ export class ResolveOwnerItemUseCase implements ResolveOwnerItemPort {
 
     // 5. A repeated resolution returns the same instance and writes nothing.
     if (transition.value === loaded.value) {
-      return { outcome: 'unchanged', item: stored.item, revision: stored.revision };
+      return { outcome: 'unchanged', item: shownOwnerItem(stored.item), revision: stored.revision };
     }
 
     // 6. Save at the revision read; a lost race is retried once and an
     //    unreadable store propagates to attemptSafely.
     try {
       const saved = await this.deps!.itemRepo.save(transition.value.toRecord(), stored.revision);
-      return { outcome: 'resolved', item: saved.item, revision: saved.revision };
+      return { outcome: 'resolved', item: shownOwnerItem(saved.item), revision: saved.revision };
     } catch (error) {
       if (error instanceof OwnerItemRevisionConflictError) {
         return 'conflict';

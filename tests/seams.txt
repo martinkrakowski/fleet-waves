@@ -15,6 +15,7 @@ apps/api/server/wiring/telemetry/composition.ts
 packages/work-execution/src/infrastructure/adapters/ExecutorForHost.helper.ts
 packages/work-execution/src/infrastructure/adapters/ConfirmRecordedHost.ts
 packages/work-execution/src/infrastructure/adapters/WorkspaceAdapter.adapter.ts
+packages/work-execution/src/infrastructure/adapters/WorkspaceRequests.helper.ts
 packages/work-execution/src/infrastructure/adapters/AttemptArtifactAdapter.adapter.ts
 packages/work-execution/src/domain/lane-run-keys.ts
 packages/work-execution/src/domain/lane-run-journal.ts

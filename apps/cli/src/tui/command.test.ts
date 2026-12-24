@@ -311,8 +311,11 @@ interface Timer {
 
 /** What one read route answers: a good list, a refusal, or a reply the test releases later. */
 type Reply = 'good' | 'fail' | 'held';
-/** How a held request ends; `lost` is a connection that drops with no answer. */
-type Release = 'good' | 'fail' | 'lost';
+/**
+ * How a held request ends; `lost` is a connection that drops with no answer and
+ * `control-reason` a 422 whose reason text carries control characters.
+ */
+type Release = 'good' | 'fail' | 'lost' | 'control-reason';
 
 interface OfflineShell {
   readonly calls: Array<{ url: string; method: string }>;
@@ -341,6 +344,10 @@ async function offlineShell(
   let draws = 0;
   const good = fetchScript([]);
   const refused = { status: 503, text: async () => JSON.stringify({ error: 'Unavailable' }) } as unknown as Response;
+  const controlReason = {
+    status: 422,
+    text: async () => JSON.stringify({ code: 'REFUSED', result: { reason: 'bad\u001b[31m\u0007\nvalue\u009b' } }),
+  } as unknown as Response;
   const fetchImpl = (async (url: string, init: RequestInit) => {
     calls.push({ url: String(url), method: String(init.method) });
     const isWrite = init.method === 'POST';
@@ -348,6 +355,9 @@ async function offlineShell(
     const settle = (reply: Release) => {
       if (reply === 'lost') {
         return Promise.reject(new Error('connection lost'));
+      }
+      if (reply === 'control-reason') {
+        return Promise.resolve(controlReason);
       }
       return reply === 'good' ? good(url, init) : Promise.resolve(refused);
     };
@@ -635,6 +645,19 @@ describe('tuiCommand offline display', () => {
     expect(shell.props().rows).toHaveLength(runs.length + 1);
     expect(shell.props().rows[0]).toMatch(/^outcome unknown: .+; check the list before you try again$/);
     expect(shell.props().rows.slice(1)).toEqual(runs);
+    await shell.finish();
+  });
+
+  it('shows a write status with its control characters replaced by spaces', async () => {
+    const shell = await offlineShell();
+    const runs = [...shell.props().rows];
+    await shell.act('next');
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    await shell.act('prev');
+    shell.held[0]('control-reason');
+    await flush();
+    expect(shell.props().rows).toEqual(['refused: bad [31m  value ', ...runs]);
     await shell.finish();
   });
 
