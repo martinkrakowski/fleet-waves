@@ -30,7 +30,13 @@ const PLAN = {
   review: [{ id: 'rv-1', model: 'gamma/model-r', tool: 'review-cli' }],
 };
 
-const SEATS = [...PLAN['first-pass'], ...PLAN.fix, ...PLAN.review].map((seat) => ({ ...seat, health: 'healthy' }));
+/** A catalogue seat that the catalogue's own plan does not list. */
+const EXTRA_SEAT = { id: 'ex-1', model: 'delta/model-d', tool: 'opencode' };
+
+/** A request plan led by the extra seat. */
+const REQUEST_PLAN = { ...PLAN, 'first-pass': [EXTRA_SEAT, ...PLAN['first-pass']] };
+
+const SEATS = [...PLAN['first-pass'], ...PLAN.fix, ...PLAN.review, EXTRA_SEAT].map((seat) => ({ ...seat, health: 'healthy' }));
 
 const SPENT: ProviderBudgetDecision = { allowed: false, reason: 'budget-exhausted' };
 const OPEN: ProviderBudgetDecision = { allowed: true };
@@ -85,8 +91,12 @@ function setup(
     nowIso: () => NOW,
     ...(options.spendBudget !== undefined ? { spendBudget: options.spendBudget } : {}),
   } as unknown as CommitSeatSelectionDependencies;
-  const commit = (role = 'first-pass') =>
-    new CommitSeatSelectionUseCase(deps).commitSeatSelection({ projectId: PROJECT, role } as never);
+  const commit = (role = 'first-pass', seatPlan?: unknown) =>
+    new CommitSeatSelectionUseCase(deps).commitSeatSelection({
+      projectId: PROJECT,
+      role,
+      ...(seatPlan !== undefined ? { seatPlan } : {}),
+    } as never);
   const preview = (role = 'first-pass') =>
     new PreviewSeatSelectionUseCase(deps).execute({ projectId: PROJECT, role });
   return { tickets, commit, preview };
@@ -126,6 +136,13 @@ describe('seat selection and the provider budget', () => {
       { id: 'fp-3', reason: 'budget-unknown' },
     ]);
     await expect(selection.commit()).resolves.toMatchObject({ outcome: 'selected', seat: { id: 'fp-2' } });
+  });
+
+  it('commit skips an over-budget seat that only the request plan puts first', async () => {
+    const budget = budgetOf({ delta: SPENT });
+    const result = await setup({ spendBudget: budget.port }).commit('first-pass', REQUEST_PLAN);
+    expect(result).toMatchObject({ outcome: 'selected', seatIndex: 1, seat: { id: 'fp-1' } });
+    expect(budget.asked()).toEqual(['alpha', 'beta', 'delta']);
   });
 
   it('all seats over budget is exhausted', async () => {

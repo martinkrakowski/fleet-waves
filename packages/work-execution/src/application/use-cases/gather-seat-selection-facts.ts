@@ -210,6 +210,8 @@ export interface GatherSeatSelectionRequest {
   readonly kind?: LaneRunReviewKind;
   readonly workOrderId?: string;
   readonly nowIso?: string;
+  /** Seats of a request's own plan for this role: they get the budget check too. */
+  readonly requestSeats?: readonly SeatPlanSeat[];
 }
 
 /** The gathered seat facts, ready for a pure selector. */
@@ -909,7 +911,7 @@ export async function gatherSeatSelectionFacts(
   if (request.role === 'first-pass' && deps.spendBudget !== undefined) {
     await addBudgetUnavailable(unavailable, {
       port: deps.spendBudget,
-      seats: roleSeats,
+      seats: [...roleSeats, ...(request.requestSeats ?? [])],
       unhealthySeatIds,
       nowIso,
     });
