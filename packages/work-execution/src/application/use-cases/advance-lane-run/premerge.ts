@@ -33,7 +33,7 @@ export {
   PREMERGE_MODES,
   type PremergeMode,
 };
-import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
+import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
 import { buildLaneRunStepKey, head12Of, parseLaneRunKey, LANE_RUN_MAX_RETRY } from '../../../domain/lane-run-keys.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
@@ -423,6 +423,7 @@ async function premergeVerdictOf(
   ctx: AdvanceStepContext,
   latest: { readonly id: string },
   headSha: string,
+  record: LaneRunRecord,
 ): Promise<{ readonly receipt: ReviewReceiptOfKind | null; readonly verdict: 'none' | 'passed' | 'failed' | 'unknown' }> {
   const reviewRequest = ctx.deps.reviewRequest;
   if (reviewRequest === undefined) {
@@ -462,7 +463,8 @@ async function premergeVerdictOf(
     // releases the hold, a 0-finding `failed` receipt is unknown. Only the
     // data-only snapshot reaches the decider (RM3): a getter that replaces an
     // index with a finding can never run.
-    return { receipt: typed, verdict: decideConductorReviewOutcome({ ...snapshot, findings }).outcome };
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    return { receipt: typed, verdict: preMergeOutcomeOf({ ...snapshot, findings }, record, entries) };
   } catch {
     return { receipt: null, verdict: 'unknown' };
   }
@@ -613,7 +615,7 @@ async function actPremerge(
   if (carry !== null && decision.head12 !== head12Of(carry.toHeadSha)) {
     return { outcome: 'waiting', reason: 'facts-inconsistent' };
   }
-  const read = await premergeVerdictOf(ctx, latest, headSha);
+  const read = await premergeVerdictOf(ctx, latest, headSha, record);
   const rawHold = laneRunMergeHold(record.tier, read.verdict, record.round);
   if (
     rawHold.kind === 'park' ||
@@ -873,7 +875,7 @@ async function settlePremerge(
   if (!HEX_40_PATTERN.test(headSha)) {
     return { outcome: 'waiting', reason: 'facts-inconsistent' };
   }
-  const read = await premergeVerdictOf(ctx, latest, headSha);
+  const read = await premergeVerdictOf(ctx, latest, headSha, record);
   if (read.verdict !== gathered.facts.preMerge) {
     return appendPremergeResult(ctx, request, decision, 'ambiguous', 'review-unknown');
   }
