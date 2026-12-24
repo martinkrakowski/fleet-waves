@@ -180,6 +180,18 @@ describe('bounded pattern cost', () => {
   });
 });
 
+describe('shared pattern lists', () => {
+  it('the shared pattern lists cannot be changed', () => {
+    const lists: readonly (readonly unknown[])[] = [SECRET_PATTERNS, SECRET_PATTERN_NAMES, namedSecretPatterns()];
+    for (const list of lists) {
+      const before = [...list];
+      expect(() => (list as unknown[]).push('extra')).toThrow(TypeError);
+      expect(() => (list as unknown[]).splice(0, 1)).toThrow(TypeError);
+      expect(list).toEqual(before);
+    }
+  });
+});
+
 describe('normaliseForScreen', () => {
   it('folds every whitespace run to one space', () => {
     const runs = ['\n', '\r\n', '\t', '\u00a0', '\u2028', '\u2029', ' \n\t '];
