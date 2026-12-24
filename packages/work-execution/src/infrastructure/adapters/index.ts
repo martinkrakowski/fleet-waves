@@ -166,6 +166,7 @@ export * from "./PullRequestFindingsReadAdapter.adapter.js";
 export * from "./PullRequestOrphanMarkAdapter.adapter.js";
 export * from "./PullRunnerAdapter.adapter.js";
 export * from "./PullStartLedgerFileAdapter.adapter.js";
+export * from "./ReadBoundedText.helper.js";
 export * from "./ReadyUnitSourceAdapter.adapter.js";
 export * from "./ReaperFindingRepositoryAdapter.adapter.js";
 export * from "./RecordingRunTelemetryAdapter.adapter.js";
