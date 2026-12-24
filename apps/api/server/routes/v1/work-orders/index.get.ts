@@ -10,11 +10,21 @@ import { readQueryRecord } from "../../../wiring/http-input";
 // GET /v1/work-orders — the recorded work orders, newest update first, as
 // nine-field views, bounded by ?limit=. Read-only: a rejected query is a
 // client error and an unreadable store is unavailable, never an empty list.
+const QUERY_NAMES: ReadonlySet<string> = new Set(["projectId", "state", "limit"]);
+
+// The names as sent: the query parser and `readQueryRecord` drop some of them.
+function hasUnknownQueryName(path: string): boolean {
+  const start = path.indexOf("?");
+  const query = start === -1 ? "" : path.slice(start + 1);
+  return [...new URLSearchParams(query).keys()].some((name) => !QUERY_NAMES.has(name));
+}
+
 export default defineEventHandler(async (event) => {
   const operationId = newOperationId();
   try {
+    // The use case rejects `null`, and unconfigured it still answers 501 first.
     const result = await workComposition().listWorkOrders.execute(
-      readQueryRecord(event),
+      hasUnknownQueryName(event.path) ? null : readQueryRecord(event),
     );
     if (result.outcome === "listed") {
       return envelope(operationId, "OK", result);
