@@ -284,11 +284,8 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
       if ('refusal' in terminal) {
         return terminal.refusal;
       }
-      const terminalRefusal = terminalRefusalFor(
-        workOrderId, terminal.workOrder, terminal.workOrder.state === 'stopped', bindExternal, state,
-      );
-      if (terminalRefusal !== null) {
-        return terminalRefusal;
+      if (staysTerminal(terminal.workOrder, bindExternal, state)) {
+        return alreadyTerminalRefusal(deps, workOrderId);
       }
       if (deps.leaseGuard === undefined) {
         return { outcome: 'refused', workOrderId, reason: 'needs-lease-wiring' };
@@ -312,9 +309,8 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     }
     const { workOrder } = loaded;
     const stoppedToMerged = workOrder.state === 'stopped';
-    const terminal = terminalRefusalFor(workOrderId, workOrder, stoppedToMerged, bindExternal, state);
-    if (terminal !== null) {
-      return terminal;
+    if (staysTerminal(workOrder, bindExternal, state)) {
+      return alreadyTerminalRefusal(deps, workOrderId);
     }
     if (stoppedToMerged && deps.isProxy === undefined) {
       // The stopped-to-merged proof reads the stored state and the forge
@@ -355,7 +351,7 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
         otherRunActive: false,
       });
     if (answer === null) {
-      return { outcome: 'refused', workOrderId, reason: 'already-terminal' };
+      return alreadyTerminalRefusal(deps, workOrderId);
     }
     return writeClosedWorkOrder(deps, request.nowIso, {
       workOrderId,
@@ -608,23 +604,14 @@ function isReadableWorkOrder(workOrder: WorkOrderRecord): boolean {
 }
 
 /**
- * The terminal refusals of one close: a merged order stays merged, and a
- * stopped order stays stopped unless an external binding proves it merged.
+ * Whether the work order's terminal state stands: a merged order stays merged,
+ * and a stopped order stays stopped unless an external binding proves it merged.
  */
-function terminalRefusalFor(
-  workOrderId: string,
-  workOrder: WorkOrderRecord,
-  stoppedToMerged: boolean,
-  bindExternal: boolean,
-  state: CloseWorkOrderState,
-): CloseWorkOrderOutcome | null {
+function staysTerminal(workOrder: WorkOrderRecord, bindExternal: boolean, state: CloseWorkOrderState): boolean {
   if (workOrder.state === 'merged') {
-    return { outcome: 'refused', workOrderId, reason: 'already-terminal' };
+    return true;
   }
-  if (stoppedToMerged && (!bindExternal || state !== 'merged')) {
-    return { outcome: 'refused', workOrderId, reason: 'already-terminal' };
-  }
-  return null;
+  return workOrder.state === 'stopped' && (!bindExternal || state !== 'merged');
 }
 
 /** One frozen list of store rows, or null: a hostile list is never a shorter list. */
@@ -927,6 +914,36 @@ async function readSafeHoldFacts(deps: CloseWorkOrderDependencies, workOrderId: 
   };
 }
 
+/** The attempts that have not ended, sorted. */
+function unfinishedAttemptIdsOf(holdFacts: SafeHoldFacts): readonly string[] {
+  return holdFacts.attempts
+    .filter((attempt) => !(CAPACITY_RELEASE_STATES as readonly string[]).includes(attempt.state))
+    .map((attempt) => attempt.id)
+    .sort(compareCodeUnits);
+}
+
+/**
+ * The refusal of a close whose work order is already terminal. It names what
+ * still holds the order: runs not terminal, and attempts unfinished or holding a
+ * slot. An unreadable store answer leaves the refusal without either list.
+ * Cost: the one read of the hold facts that every close makes.
+ */
+async function alreadyTerminalRefusal(deps: CloseWorkOrderDependencies, workOrderId: string): Promise<CloseWorkOrderOutcome> {
+  const refusal = { outcome: 'refused', workOrderId, reason: 'already-terminal' } as const;
+  const holdFacts = await readSafeHoldFacts(deps, workOrderId, false);
+  if (holdFacts === null) {
+    return refusal;
+  }
+  const runIds = holdFacts.nonTerminalRunIds;
+  const attemptIds = [...new Set([...unfinishedAttemptIdsOf(holdFacts), ...holdFacts.heldAttemptIds])]
+    .sort(compareCodeUnits);
+  return {
+    ...refusal,
+    ...(runIds.length > 0 ? { runIds } : {}),
+    ...(attemptIds.length > 0 ? { attemptIds } : {}),
+  };
+}
+
 /**
  * What holds the work order before any pull-request check: non-terminal runs, unfinished attempts
  * and held slots. A parked run passes only a verified pull-request close.
@@ -948,10 +965,7 @@ async function checkInitialHolds(deps: CloseWorkOrderDependencies,
   if (blockingRunIds.length > 0) {
     return { refusal: { outcome: 'refused', workOrderId, reason: 'run-not-terminal', runIds: blockingRunIds } };
   }
-  const unfinishedAttemptIds = holdFacts.attempts
-    .filter((attempt) => !(CAPACITY_RELEASE_STATES as readonly string[]).includes(attempt.state))
-    .map((attempt) => attempt.id)
-    .sort(compareCodeUnits);
+  const unfinishedAttemptIds = unfinishedAttemptIdsOf(holdFacts);
   if (unfinishedAttemptIds.length > 0) {
     return { refusal: { outcome: 'refused', workOrderId, reason: 'attempt-not-ended', attemptIds: unfinishedAttemptIds } };
   }
