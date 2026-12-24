@@ -1259,6 +1259,27 @@ function groupHelp(group: string): string {
   return `Usage: fleet-v2 ${group} <subcommand> [--json '<payload>'] [--flag value ...]\nSubcommands: ${subcommands.join(', ')}\nSee: fleet-v2 --help`;
 }
 
+interface TableCommand {
+  readonly subcommand: string;
+  readonly handler: CommandHandler;
+  readonly rest: readonly string[];
+}
+
+/** Pick the subcommand of a `COMMANDS` group; `null` after reporting a usage error. Needs no runtime. */
+function selectTableCommand(group: string, tokens: readonly string[], io: CliIo): TableCommand | null {
+  if (tokens.length === 0 || tokens[0].startsWith('--')) {
+    io.stderr(`${groupHelp(group)}\n`);
+    return null;
+  }
+  const [subcommand, ...rest] = tokens;
+  const subcommands = COMMANDS[group];
+  if (!Object.hasOwn(subcommands, subcommand)) {
+    io.stderr(`Unknown ${group} subcommand: ${subcommand}\n${groupHelp(group)}\n`);
+    return null;
+  }
+  return { subcommand, handler: subcommands[subcommand], rest };
+}
+
 // ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
@@ -1365,6 +1386,11 @@ export async function runCli(
     // The doctor reads the installation itself and refuses a missing or
     // invalid one with exit 1; it never composes the state-backed runtime.
     const group = restArgv[0];
+    // The top-level help needs no file, state or runtime.
+    if (isHelpToken(group)) {
+      io.stdout(`${HELP_TEXT}\n`);
+      return 0;
+    }
     if (group === 'doctor') {
       return await doctorCommand(restArgv.slice(1), io, { ...doctorOptions, stateDir: doctorOptions?.stateDir ?? stateDir });
     }
@@ -1548,6 +1574,13 @@ export async function runCli(
         return 2;
       }
     }
+    // A missing or unknown subcommand of a table group is a usage error whatever the installation says.
+    const tableCommand = Object.hasOwn(COMMANDS, group)
+      ? selectTableCommand(group, restArgv.slice(1), io)
+      : undefined;
+    if (tableCommand === null) {
+      return 2;
+    }
     // An explicitly injected runtime stays authoritative; only a call without
     // one composes a fresh runtime bound to the resolved state directory.
     const activeRuntime = runtime ?? composeInstalledRuntime(stateDir, io);
@@ -1606,32 +1639,11 @@ export async function runCli(
         ...(tuiOptions?.timeoutMs !== undefined ? { timeoutMs: tuiOptions.timeoutMs } : {}),
       });
     }
-    if (group === 'help' || group === '--help' || group === '-h') {
-      io.stdout(`${HELP_TEXT}\n`);
-      return 0;
-    }
-    const subcommands = COMMANDS[group];
-    if (subcommands === undefined) {
+    if (tableCommand === undefined) {
       io.stderr(`Unknown command: ${group}\nRun 'fleet-v2 --help' for the available commands.\n`);
       return 2;
     }
-    let subcommand: string | null = null;
-    let rest: readonly string[] = [];
-    if (restArgv.length > 1 && !restArgv[1].startsWith('--')) {
-      subcommand = restArgv[1];
-      rest = restArgv.slice(2);
-    } else {
-      rest = restArgv.slice(1);
-    }
-    if (subcommand === null) {
-      io.stderr(`${groupHelp(group)}\n`);
-      return 2;
-    }
-    const handler = subcommands[subcommand];
-    if (handler === undefined) {
-      io.stderr(`Unknown ${group} subcommand: ${subcommand}\n${groupHelp(group)}\n`);
-      return 2;
-    }
+    const { subcommand, handler, rest } = tableCommand;
     // `questions` id subcommands and `knowledge candidates` take one bare
     // positional id; every other group keeps the strict flags-only shape.
     const allowPositional =

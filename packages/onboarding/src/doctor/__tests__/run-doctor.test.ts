@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import type {
@@ -802,6 +806,41 @@ describe('runDoctor', () => {
     expect(firstIndex('credential')).toBeLessThan(firstIndex('runner-binary'));
     expect(firstIndex('runner-binary')).toBeLessThan(firstIndex('gh-binary'));
     expect(firstIndex('gh-binary')).toBeLessThan(firstIndex('seat'));
+  });
+});
+
+describe('runDoctor worktree root check', () => {
+  it('tests the root that the host names', async () => {
+    const tested: string[] = [];
+    const { probes } = fakeProbes({
+      worktreeRootWritable: async (host, worktreeRoot) => {
+        tested.push(`${host}:${worktreeRoot}`);
+        return true;
+      },
+    });
+    await collect(loadedResult(sampleModel()), probes);
+
+    expect(tested).toEqual(['local:/work', 'verifier-host:/verify']);
+  });
+
+  it('a missing root is not writable', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'doctor-root-'));
+    try {
+      const missing = join(dir, 'absent');
+      const { probes } = fakeProbes({
+        worktreeRootWritable: createNodeDoctorProbes().worktreeRootWritable,
+      });
+      const lines = await collect(
+        loadedResult(sampleModel({ host: { worktreeRoot: missing } })),
+        probes,
+      );
+
+      expect(
+        lines.find((line) => line.check === 'worktree-root-writable' && line.subject === 'main'),
+      ).toMatchObject({ status: 'FAIL', detail: `${missing} not writable` });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

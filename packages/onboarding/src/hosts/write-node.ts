@@ -86,7 +86,7 @@ export type WriteInstallationResult =
       readonly status: "refused";
       readonly file: string;
       /** The hash the file holds now, so a caller can reload and re-confirm. */
-      /** `unknown` when the refusal came before the file could be read (a held lock, a lock that could not be taken). */
+      /** `unknown` when the file was not read (a held lock, a lock that could not be taken, an unreadable file). */
       readonly currentHash: ExpectedFileHash | "unknown";
       readonly reason:
         "changed" | "invalid" | "unreadable" | "locked" | "write-failed";
@@ -149,7 +149,7 @@ export async function writeInstallation(
       return {
         status: "refused",
         file,
-        currentHash: "absent",
+        currentHash: "unknown",
         reason: "unreadable",
         errors: [`${file}: unreadable`],
       };

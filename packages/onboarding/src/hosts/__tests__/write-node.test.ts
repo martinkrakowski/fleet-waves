@@ -382,7 +382,7 @@ describe("writeInstallation refusals", () => {
     }
   });
 
-  it("refuses with unreadable when the target path is a directory and releases the lock", async () => {
+  it("answers an unknown hash for a file that cannot be read", async () => {
     const dir = await tempDir();
     const file = join(dir, "fleet.json");
     try {
@@ -395,7 +395,7 @@ describe("writeInstallation refusals", () => {
       expect(result).toEqual({
         status: "refused",
         file,
-        currentHash: "absent",
+        currentHash: "unknown",
         reason: "unreadable",
         errors: [`${file}: unreadable`],
       });

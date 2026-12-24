@@ -227,7 +227,9 @@ function parseHostsArgs(tokens: readonly string[]): ParsedHostsArgs {
   if (isHelpToken(subcommand)) {
     return { ok: true, help: true, args: emptyArgs };
   }
-  const allowed = SUBCOMMAND_FLAGS[subcommand];
+  const allowed = Object.hasOwn(SUBCOMMAND_FLAGS, subcommand)
+    ? SUBCOMMAND_FLAGS[subcommand]
+    : undefined;
   if (allowed === undefined) {
     return {
       ok: false,
@@ -1503,8 +1505,9 @@ async function removeHost(
 
   // Live work: an attempt recorded on this host that has not released its
   // capacity, or an active reservation naming it, keeps the host in place.
-  const attempts = new AttemptRepositoryAdapter({ stateDir: options.stateDir });
-  const journal = new ExecutionJournalAdapter({ stateDir: options.stateDir });
+  // Read-only: the check must leave the state directory as it found it.
+  const attempts = new AttemptRepositoryAdapter({ stateDir: options.stateDir, readOnly: true });
+  const journal = new ExecutionJournalAdapter({ stateDir: options.stateDir, readOnly: true });
   const liveAttempts = (await attempts.listAllAttempts()).filter(
     (attempt) =>
       attempt.runner?.hostName === name &&
