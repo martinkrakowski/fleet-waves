@@ -1873,7 +1873,7 @@ describe("upstream time limits", () => {
   };
   const WRITE_LATE = {
     status: 504,
-    body: { error: "the api boundary did not answer in time; the action may have been carried out" },
+    body: { error: "the api boundary did not answer in time; the action may have been carried out or may still be going on" },
   };
 
   type Kind = "login" | "exchange" | "write";

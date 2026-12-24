@@ -57,6 +57,8 @@ export type PostWriteOperationResult =
       readonly body?: unknown;
       /** Set only when nothing left this tab. Absent means "not known". */
       readonly sent?: false;
+      /** Set when headers arrived but the body did not arrive whole. */
+      readonly incomplete?: "late" | "cut";
     };
 
 export interface BootstrapWebSessionOptions {
@@ -327,7 +329,7 @@ export async function postWriteOperation(
     clearStoredWebSessionId(options.storage);
   }
   if (fault !== null) {
-    return { ok: false, status: null, error: fault };
+    return { ok: false, status: null, error: fault, incomplete: fault === LATE_ERROR ? "late" : "cut" };
   }
   if (response.ok) {
     return { ok: true, status: response.status, body };

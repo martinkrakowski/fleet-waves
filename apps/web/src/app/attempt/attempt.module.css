@@ -598,6 +598,10 @@
   cursor: not-allowed;
 }
 
+.actionRow button[aria-disabled="true"]:hover {
+  background: var(--bg-surface);
+}
+
 .actionBanner {
   margin-top: var(--space-2);
 }
