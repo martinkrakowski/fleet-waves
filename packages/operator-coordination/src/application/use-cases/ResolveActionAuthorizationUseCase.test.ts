@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { CoordinationRequestRecord } from '../../domain/coordination-records.js';
 import { SHADOW_IMPORT_ACTION_SCOPE, RELAUNCH_APPLY_DIGEST_PREFIX, relaunchApplyDigestPayload, RELAUNCH_APPLY_ACTION_SCOPE, RELAUNCH_APPLY_GRANT_MAX_TTL_DAYS, RELAUNCH_APPLY_PROJECT_ID } from '../../domain/coordination-records.js';
 import type { CoordinationRequestRepositoryPort } from '../ports/out/CoordinationRequestRepositoryPort.out-port.js';
+import { CoordinationRequestRevisionConflictError } from '../ports/out/CoordinationRequestRepositoryPort.out-port.js';
 import type { DecisionAnswer, DecisionTransportPort } from '../ports/out/DecisionTransportPort.out-port.js';
 import { ResolveActionAuthorizationUseCase } from './ResolveActionAuthorizationUseCase.use-case.js';
 import type { ResolveActionAuthorizationResult } from '../ports/in/ResolveActionAuthorizationPort.in-port.js';
@@ -1362,6 +1363,63 @@ describe('ResolveActionAuthorizationUseCase signed re-verification (KEY0c2)', ()
       decisionTransport: transport ?? signer.deps.decisionTransport,
     }).execute(REQUEST);
   }
+
+  it('blocks when the request moved while its verified answer was being recorded', async () => {
+    // Both resolves read the awaiting record before either one saves it.
+    class RacingRepository extends InMemoryCoordinationRequestRepository {
+      private readonly waiting: Array<() => void> = [];
+      private reads = 0;
+      /** The newest revision written per id: checked and moved in one synchronous step. */
+      private readonly written = new Map<string, number>();
+
+      override async findRequestByGrantId(grantId: string): Promise<CoordinationRequestRecord | null> {
+        const found = await super.findRequestByGrantId(grantId);
+        this.reads += 1;
+        if (this.reads < 2) {
+          await new Promise<void>((resolve) => this.waiting.push(resolve));
+        } else {
+          this.waiting.splice(0).forEach((release) => release());
+        }
+        return found;
+      }
+
+      override async saveRequest(record: CoordinationRequestRecord): Promise<void> {
+        const newest = this.written.get(record.id);
+        if (newest !== undefined && record.revision !== newest + 1) {
+          throw new CoordinationRequestRevisionConflictError(record.id, record.revision, 'stale revision');
+        }
+        this.written.set(record.id, record.revision);
+        await super.saveRequest(record);
+      }
+    }
+    const signer = createSignedDecisionFixture();
+    const record = ownerRecord({ state: 'awaiting-decision' });
+    await signer.writeApprovedAnswer(record);
+    const requestRepo = new RacingRepository();
+    await requestRepo.saveRequest(record);
+    const useCase = new ResolveActionAuthorizationUseCase({ requestRepo, ...signer.deps });
+
+    const results = await Promise.all([useCase.execute(REQUEST), useCase.execute(REQUEST)]);
+
+    expect(results.filter((r) => r.outcome === 'authorized')).toHaveLength(1);
+    expect(results.filter((r) => r.outcome !== 'authorized')).toEqual([
+      { outcome: 'blocked', reason: 'request request-1 moved while its answer was being recorded' },
+    ]);
+    expect(await requestRepo.findRequestById('request-1')).toMatchObject({ state: 'approved', revision: 2 });
+  });
+
+  it('lets a store error from recording a verified answer through', async () => {
+    const signer = createSignedDecisionFixture();
+    const record = ownerRecord({ state: 'awaiting-decision' });
+    await signer.writeApprovedAnswer(record);
+    const requestRepo = repositoryWith(record);
+    const failure = new Error('store unavailable');
+    requestRepo.saveRequest = () => Promise.reject(failure);
+
+    await expect(
+      new ResolveActionAuthorizationUseCase({ requestRepo, ...signer.deps }).execute(REQUEST),
+    ).rejects.toBe(failure);
+  });
 
   it('authorizes with valid signed answer', async () => {
     const result = await resolveWith(undefined);
