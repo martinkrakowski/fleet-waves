@@ -30,6 +30,7 @@ import {
   KEYED_DELTA_COMPACT_RECORDS,
   keyedDeltaExists,
   KEYED_DELTA_MAX_BYTES,
+  KEYED_DELTA_MAX_LINE_BYTES,
   keyedDeltaLineBytes,
   keyedDeltaPath,
   readKeyedDelta,
@@ -131,7 +132,7 @@ export const ASSESSMENT_DELTA_COMPACTION_FAILED = 'delta-compaction-failed';
  */
 export const ASSESSMENT_DELTA_CLEANUP_FAILED = 'delta-cleanup-failed';
 
-/** What a save answers when the snapshot commit that stood in for a full delta failed. */
+/** What a save answers when the snapshot commit that stood in for a delta append failed. */
 function fallbackRefusal(error: unknown): Error {
   return error instanceof AssessmentSnapshotTooLargeError ? error : new AssessmentDeltaFullError();
 }
@@ -347,8 +348,9 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
         return;
       }
       const line = JSON.stringify(stored);
-      const projected = (liveDelta?.offset ?? 0) + keyedDeltaLineBytes(line) + (liveDelta === null ? 512 : 0);
-      if (projected > KEYED_DELTA_MAX_BYTES) {
+      const lineBytes = keyedDeltaLineBytes(line);
+      const projected = (liveDelta?.offset ?? 0) + lineBytes + (liveDelta === null ? 512 : 0);
+      if (lineBytes > KEYED_DELTA_MAX_LINE_BYTES || projected > KEYED_DELTA_MAX_BYTES) {
         // A delta that could not be read back is never written: this save goes into the snapshot instead.
         // If that fails the save is refused with a fixed reason and nothing grows past the cap.
         // Before the snapshot commit any failure is a refusal; after it the save stands (warning only).
