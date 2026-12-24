@@ -75,13 +75,36 @@ describe("attempt write wiring", () => {
   const between = (from: string, to: string) =>
     operations.slice(operations.indexOf(from), operations.indexOf(to));
 
-  it("runs both confirmed writes through the store, acceptance under its own name", () => {
-    expect(between("async function confirmAction", "async function sendAction")).toContain(
-      "await attemptWrites.run(data.attemptId, op, ACTION_SPECS[op].label, send)",
+  it("closes each dialog at the start, and only when the store took the write", () => {
+    expect(between("function confirmAction", "async function sendAction")).toMatch(
+      /const started = attemptWrites\.start\(data\.attemptId, op, ACTION_SPECS\[op\]\.label, send, Date\.now\(\)\);\s*if \(started !== null\) setPendingOp\(null\);\s*\}/,
     );
-    expect(between("async function confirmAcceptance", "async function sendAcceptance")).toContain(
-      'await attemptWrites.run(data.attemptId, "acceptance", "Request acceptance", send)',
+    expect(between("function confirmAcceptance", "async function sendAcceptance")).toMatch(
+      /const started = attemptWrites\.start\(data\.attemptId, "acceptance", "Request acceptance", send, Date\.now\(\)\);\s*if \(started !== null\) setAcceptanceOpen\(false\);\s*\}/,
     );
+    expect(operations).not.toContain("await attemptWrites");
+    expect(operations.match(/confirmDisabled=\{[^}]*running !== null/g)).toHaveLength(1);
+    expect(operations).toMatch(/confirmDisabled=\{\s*acceptancePending \|\|/);
+  });
+
+  it("keeps the action note and the record state apart in the one live region", () => {
+    expect(client).toMatch(
+      /aria-live="polite">\s*<span>\{copied \?\? actionNote\}<\/span>\s*<span>\{announcementFor\(data\)\}<\/span>\s*<\/p>/,
+    );
+  });
+
+  it("clears only the copy note on a record load, the action note for another attempt or a copy", () => {
+    expect(client).toMatch(/useEffect\(\(\) => \{\s*setCopied\(null\);\s*\}, \[data\]\);/);
+    expect(client).toMatch(/useEffect\(\(\) => \{\s*setActionNote\(null\);\s*\}, \[data\.attemptId\]\);/);
+    expect(client).toMatch(/const onCopied = \(message: string\) => \{\s*setActionNote\(null\);\s*setCopied\(message\);/);
+    expect(client.match(/setActionNote\(null\)/g)).toHaveLength(2);
+    expect(client).toContain("renderSidebar(data, context, onCopied)");
+    expect(client).toContain("renderRecord(data, context, onCopied)");
+  });
+
+  it("does not make the running line a live region", () => {
+    expect(operations).toMatch(/running !== null \? \(\s*<p>\s*\{/);
+    expect(operations).not.toContain("aria-live");
   });
 
   it("shows which write is running and ends each with its banner", () => {
@@ -92,7 +115,7 @@ describe("attempt write wiring", () => {
   });
 
   it("loads the record again after a completed or unknown write, not after a refused (second) or failed (last) one", () => {
-    const cases = between("switch (outcome.status)", "async function confirmAcceptance").split(/\n\s*(?=case |default:)/);
+    const cases = between("switch (outcome.status)", "function confirmAcceptance").split(/\n\s*(?=case |default:)/);
     const reload = cases.slice(1).map((part) => /\},\s*(true|false),\s*\);/.exec(part)?.[1]);
     expect(reload).toEqual(["true", "false", "true", "false"]);
   });
@@ -111,9 +134,9 @@ describe("action dialog and select wiring", () => {
   const alertBox = ui("AlertBox.tsx");
   const select = ui("Select.tsx");
 
-  it("passes busy to both confirmation dialogs and warns on an acceptance timeout", () => {
-    expect(operations).toContain("busy={inFlightOp === op}");
-    expect(operations).toContain("busy={acceptancePending}");
+  it("holds no dialog open as busy and warns on an acceptance timeout", () => {
+    // The dialog is closed once the write starts, so it is never held open.
+    expect(operations).not.toContain("busy=");
     expect(operations).toMatch(
       /result\.kind === "timeout" \|\| result\.kind === "unknown"\)\s*\) \{\s*setBanner\(\{\s*tone: "warn",\s*title: "Acceptance outcome unknown\."/,
     );
