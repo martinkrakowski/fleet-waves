@@ -5,7 +5,7 @@
  * is not completion, so a pending result is refused rather than recorded.
  */
 
-import type { EvidenceAssessmentRecord } from '../../domain/evidence-records.js';
+import { declaredVerificationReceipt, type EvidenceAssessmentRecord } from '../../domain/evidence-records.js';
 import { EvidenceAssessment } from '../../domain/entities/EvidenceAssessment.js';
 import { VerificationReceipt } from '../../domain/entities/VerificationReceipt.js';
 import { placeholderEvidenceRefusal, placeholderVerificationReceiptField } from '../../domain/placeholder-evidence.js';
@@ -127,7 +127,7 @@ export class RecordVerificationReceiptUseCase implements RecordVerificationRecei
       ...assessment.verificationReceipts.filter(
         (existing) => existing.procedureName !== receipt.procedureName,
       ),
-      { ...receipt },
+      declaredVerificationReceipt(receipt),
     ];
     const updated: EvidenceAssessmentRecord = {
       ...assessment,

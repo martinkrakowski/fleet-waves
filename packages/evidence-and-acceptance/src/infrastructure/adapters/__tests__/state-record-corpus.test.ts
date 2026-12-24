@@ -8,12 +8,21 @@ import { inspectRecordListBytes } from '../file-store.js';
 const fixturePath = fileURLToPath(new URL('../__fixtures__/state-record-corpus.json', import.meta.url));
 const fixtureBytes = readFileSync(fixturePath);
 const assessments = JSON.parse(fixtureBytes.toString('utf8')) as Record<string, unknown>[];
+/** The fixture stands for old files: its `checkId`, `outcome` and `disposition` are not declared fields. */
+const answered = [
+  assessments[0],
+  {
+    ...assessments[1],
+    verificationReceipts: [{}],
+    findingDispositions: [{ findingId: 'finding-example-0001' }],
+  },
+];
 
 describe('evidence-and-acceptance stored-record compatibility corpus', () => {
   it('reads every assessments.json fixture through the current reader', () => {
     expect(inspectRecordListBytes(fixtureBytes, parseAssessmentStateRecord)).toEqual({
       status: 'ok',
-      records: assessments,
+      records: answered,
     });
     expect(parseAssessmentStateRecord(assessments[0])).toEqual({
       id: 'assessment-empty-0001',
@@ -24,7 +33,7 @@ describe('evidence-and-acceptance stored-record compatibility corpus', () => {
       findingDispositions: [],
       blockers: [],
     });
-    expect(parseAssessmentStateRecord(assessments[1])).toEqual(assessments[1]);
+    expect(parseAssessmentStateRecord(assessments[1])).toEqual(answered[1]);
   });
 
   it('copies the nested arrays instead of aliasing the stored record', () => {
