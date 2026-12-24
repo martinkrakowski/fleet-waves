@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -346,9 +346,12 @@ describe('the composed gate failure reading', () => {
       expect(rows.map((row) => row.runId)).toEqual([first, second]);
       expect(rows[0]!.signature).toBe(rows[1]!.signature);
       expect(rows.map((row) => row.failedAtIso)).toEqual([minutesAgo(2), minutesAgo(2)]);
-      rmSync(join(stateDir, 'journal.json'));
-      expect((await snapshot()).gateRepeatFailures).toEqual({ unavailable: true });
+      const attempts = readFileSync(join(stateDir, 'attempts.json'));
       writeFileSync(join(stateDir, 'attempts.json'), 'not json');
+      expect((await snapshot()).gateRepeatFailures).toEqual({ unavailable: true });
+      writeFileSync(join(stateDir, 'attempts.json'), attempts);
+      expect((await snapshot()).gateRepeatFailures).toEqual(rows);
+      rmSync(join(stateDir, 'journal.json'));
       expect((await snapshot()).gateRepeatFailures).toEqual({ unavailable: true });
     });
   }, 60_000);
