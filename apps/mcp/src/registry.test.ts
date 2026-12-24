@@ -268,9 +268,7 @@ describe("fleet resources", () => {
     const client = fakeClient({ "/v1/coordination": FAILURE });
     const registry = buildRegistry(client);
     const result = await resourceAt(registry, "fleet://coordination").handler();
-    expect(client.calls).toEqual([
-      { method: "GET", path: "/v1/coordination" },
-    ]);
+    expect(client.calls).toEqual([{ method: "GET", path: "/v1/coordination" }]);
     expect(JSON.parse(result.contents[0]?.text ?? "")).toStrictEqual({
       code: "NOT_IMPLEMENTED",
       message: "Not implemented: readProjectAttention.",
