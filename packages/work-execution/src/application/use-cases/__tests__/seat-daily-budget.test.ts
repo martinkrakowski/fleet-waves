@@ -187,6 +187,13 @@ describe('a daily request budget over stored attempts', () => {
   const stored = (id: string, fields: Record<string, unknown>) => ({
     id,
     workOrderId: 'wo-example-1',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: '/tmp/wt',
+    baseCommit: 'abc123',
+    state: 'ended',
+    outcome: null,
     seatSelection: {
       role: 'first-pass',
       seatIndex: 0,
@@ -202,7 +209,7 @@ describe('a daily request budget over stored attempts', () => {
   });
   // Three records with a broken date or usage count 60 each, the measured one 20.
   const records = [
-    stored('attempt-1', { createdAtIso: 5, usage: 'broken' }),
+    stored('attempt-1', { createdAtIso: 'not-a-date', usage: 'broken' }),
     stored('attempt-2', { createdAtIso: 'broken 1', usage: { steps: '7' } }),
     stored('attempt-3', {}),
     stored('attempt-4', { createdAtIso: NOW, usage: { steps: 20 } }),
