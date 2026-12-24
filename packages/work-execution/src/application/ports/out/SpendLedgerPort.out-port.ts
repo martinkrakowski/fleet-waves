@@ -45,6 +45,7 @@ export type SpendLedgerPendingRefusal =
   | 'invalid-month'
   | 'invalid-marker'
   | 'recent-marker'
+  | 'unrecorded-row'
   | 'no-state-directory'
   | 'store-unreadable';
 
@@ -63,6 +64,11 @@ export type SpendLedgerClearPendingResult =
   | { readonly outcome: 'not-found' }
   | { readonly outcome: 'refused'; readonly reason: SpendLedgerPendingRefusal };
 
+export interface SpendLedgerClearPendingOptions {
+  /** Also remove a marker with no stored row, or whose month cannot be read. */
+  readonly allowUnrecorded?: boolean;
+}
+
 export interface SpendLedgerPort {
   append(row: SpendLedgerRow): Promise<SpendLedgerAppendResult>;
   readMonth(month: string): Promise<SpendLedgerReadMonthResult>;
@@ -75,7 +81,13 @@ export interface SpendLedgerPort {
   listPending?(month: string): Promise<SpendLedgerListPendingResult>;
   /**
    * Remove one pending entry, by operator decision: the month then counts only
-   * the stored rows for it. Never throws.
+   * the stored rows for it. An entry without a stored row is kept unless
+   * `allowUnrecorded` is set, and every removal is recorded durably first.
+   * Never throws.
    */
-  clearPending?(month: string, marker: string): Promise<SpendLedgerClearPendingResult>;
+  clearPending?(
+    month: string,
+    marker: string,
+    options?: SpendLedgerClearPendingOptions,
+  ): Promise<SpendLedgerClearPendingResult>;
 }

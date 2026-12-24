@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { promises as fsPromises } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, unlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SpendLedgerRow } from '../../../domain/spend-ledger.js';
 import { SpendLedgerFileAdapter } from '../SpendLedgerFileAdapter.adapter.js';
+import { armSpendPending } from '../spend-pending.js';
 
 const MONTH = '2026-11';
 const ROW: SpendLedgerRow = {
@@ -156,11 +157,75 @@ describe('SpendLedgerFileAdapter pending list and clear', () => {
     await writeFile(join(pendingDir(stateDir), entryName('attempt-1')), '');
     const adapter = new SpendLedgerFileAdapter({ stateDir });
     const recent = { outcome: 'refused', reason: 'recent-marker' };
-    expect(await adapter.clearPending(MONTH, entryName('attempt-1'))).toEqual(recent);
+    expect(await adapter.clearPending(MONTH, entryName('attempt-1'), { allowUnrecorded: true })).toEqual(recent);
     await age(stateDir, 'attempt-1');
     failMonthWrites(10);
     await adapter.append(ROW);
-    expect(await adapter.clearPending(MONTH, entryName('attempt-1'))).toEqual(recent);
+    expect(await adapter.clearPending(MONTH, entryName('attempt-1'), { allowUnrecorded: true })).toEqual(recent);
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
+  });
+
+  const cleared = async (stateDir: string): Promise<unknown[]> =>
+    (await readFile(join(stateDir, 'telemetry', `spend-ledger-${MONTH}.cleared.jsonl`), 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as unknown);
+
+  it('clears a marker without a stored row only when allowed, and records each clear', async () => {
+    const stateDir = await tempStateDir();
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    await adapter.append(ROW);
+    for (const id of ['attempt-1', 'attempt-2']) {
+      await writeFile(join(pendingDir(stateDir), entryName(id)), '');
+      await age(stateDir, id);
+    }
+    expect(await adapter.clearPending(MONTH, entryName('attempt-2'))).toEqual({
+      outcome: 'refused',
+      reason: 'unrecorded-row',
+    });
+    expect(await adapter.hasGap(MONTH, ['attempt-1'])).toBe(true);
+    expect(await adapter.clearPending(MONTH, entryName('attempt-1'))).toEqual({ outcome: 'cleared' });
+    expect(await adapter.clearPending(MONTH, entryName('attempt-2'), { allowUnrecorded: true })).toEqual({
+      outcome: 'cleared',
+    });
+    expect(await cleared(stateDir)).toEqual([
+      { marker: entryName('attempt-1'), recorded: true, clearedAtIso: expect.any(String) },
+      { marker: entryName('attempt-2'), recorded: false, clearedAtIso: expect.any(String) },
+    ]);
+  });
+
+  it('keeps the marker when the clear cannot be recorded', async () => {
+    const stateDir = await tempStateDir();
+    await mkdir(pendingDir(stateDir), { recursive: true });
+    await mkdir(join(stateDir, 'telemetry', `spend-ledger-${MONTH}.cleared.jsonl`));
+    await writeFile(join(pendingDir(stateDir), entryName('attempt-1')), '');
+    await age(stateDir, 'attempt-1');
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    expect(await adapter.clearPending(MONTH, entryName('attempt-1'), { allowUnrecorded: true })).toEqual({
+      outcome: 'refused',
+      reason: 'store-unreadable',
+    });
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
+  });
+
+  it('keeps a marker armed while it is being cleared', async () => {
+    const stateDir = await tempStateDir();
+    await mkdir(pendingDir(stateDir), { recursive: true });
+    await writeFile(join(pendingDir(stateDir), entryName('attempt-1')), '');
+    await age(stateDir, 'attempt-1');
+    const realLstat = fsPromises.lstat.bind(fsPromises);
+    let armed: boolean | null = null;
+    vi.spyOn(fsPromises, 'lstat').mockImplementation((async (path: string) => {
+      const stat = await realLstat(path);
+      if (armed === null && path.includes(entryName('attempt-1'))) {
+        armed = await armSpendPending(stateDir, MONTH, 'attempt-1');
+      }
+      return stat;
+    }) as typeof fsPromises.lstat);
+    await new SpendLedgerFileAdapter({ stateDir }).clearPending(MONTH, entryName('attempt-1'), {
+      allowUnrecorded: true,
+    });
+    expect(armed).toBe(true);
     expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
   });
 
@@ -207,9 +272,10 @@ describe('SpendLedgerFileAdapter pending list and clear', () => {
     await writeFile(join(pendingDir(stateDir), entryName('attempt-2')), '');
     await age(stateDir, 'attempt-1');
     const adapter = new SpendLedgerFileAdapter({ stateDir });
-    expect(await adapter.clearPending(MONTH, entryName('attempt-1'))).toEqual({ outcome: 'cleared' });
+    const allow = { allowUnrecorded: true };
+    expect(await adapter.clearPending(MONTH, entryName('attempt-1'), allow)).toEqual({ outcome: 'cleared' });
     expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-2')]);
-    expect(await adapter.clearPending(MONTH, entryName('attempt-1'))).toEqual({ outcome: 'not-found' });
+    expect(await adapter.clearPending(MONTH, entryName('attempt-1'), allow)).toEqual({ outcome: 'not-found' });
   });
 
   it('refuses a bad month, a bad marker and a missing state directory', async () => {

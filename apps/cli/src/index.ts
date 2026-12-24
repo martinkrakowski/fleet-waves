@@ -1149,7 +1149,8 @@ report over a bounded window and 'change-cost' is the cost of each merged change
 The spend group works on the spend ledger's pending markers: 'markers' lists a
 month's appends still marked as pending and whether each has a stored row, and
 'clear-marker' removes one that is at least five minutes old, so that the
-month is counted from its stored rows.
+month is counted from its stored rows; one with no stored row needs
+--allow-unrecorded. Each removal is recorded in the state directory.
 
 The relaunch group reports what a relaunch would find and, under an owner
 grant, applies it. relaunch inventory lists, per lane host, the registered
@@ -1218,7 +1219,7 @@ Commands:
   scorecard compare --split <date|iso> [--from <date|iso>] [--to <date|iso>] [--budget-ms <ms>]
   scorecard seats [--min-sample <n>]
   spend markers --month <YYYY-MM>
-  spend clear-marker --month <YYYY-MM> --marker <64 hex>
+  spend clear-marker --month <YYYY-MM> --marker <64 hex> [--allow-unrecorded]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]

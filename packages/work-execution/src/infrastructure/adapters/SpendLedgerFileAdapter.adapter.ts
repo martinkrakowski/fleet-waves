@@ -30,6 +30,7 @@ import {
 } from '../../domain/spend-ledger.js';
 import type {
   SpendLedgerAppendResult,
+  SpendLedgerClearPendingOptions,
   SpendLedgerClearPendingResult,
   SpendLedgerListPendingResult,
   SpendLedgerPort,
@@ -41,6 +42,7 @@ import {
   disarmSpendPending,
   hasSpendPending,
   listSpendPendingNames,
+  recordSpendClear,
   removeSpendPending,
   SPEND_MARKER_PATTERN,
   spendPendingMarker,
@@ -260,9 +262,7 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
     try {
       const { markers, otherEntries, truncated } = await listSpendPendingNames(this.stateDir, month);
       // Read after the listing: an append in between then shows as recorded.
-      const read = await this.readMonth(month);
-      const stored =
-        read.outcome === 'read' ? new Set(read.rows.map((row) => spendPendingMarker(row.attemptId))) : null;
+      const stored = await this.storedMarkers(month);
       const entries = markers.map((marker) => ({ marker, recorded: stored === null ? null : stored.has(marker) }));
       return { outcome: 'listed', entries, otherEntries, truncated };
     } catch {
@@ -270,7 +270,17 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
     }
   }
 
-  async clearPending(month: string, marker: string): Promise<SpendLedgerClearPendingResult> {
+  /** The markers of the month's stored rows; `null` when the month cannot be read. */
+  private async storedMarkers(month: string): Promise<ReadonlySet<string> | null> {
+    const read = await this.readMonth(month);
+    return read.outcome === 'read' ? new Set(read.rows.map((row) => spendPendingMarker(row.attemptId))) : null;
+  }
+
+  async clearPending(
+    month: string,
+    marker: string,
+    options: SpendLedgerClearPendingOptions = {},
+  ): Promise<SpendLedgerClearPendingResult> {
     if (typeof month !== 'string' || !MONTH_PATTERN.test(month)) {
       return { outcome: 'refused', reason: 'invalid-month' };
     }
@@ -281,7 +291,19 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
       return { outcome: 'refused', reason: 'no-state-directory' };
     }
     try {
-      const removed = await removeSpendPending(this.stateDir, month, marker);
+      const stateDir = this.stateDir;
+      const removed = await removeSpendPending(stateDir, month, marker, async () => {
+        const stored = await this.storedMarkers(month);
+        const recorded = stored === null ? null : stored.has(marker);
+        if (recorded !== true && options.allowUnrecorded !== true) {
+          return false;
+        }
+        await recordSpendClear(stateDir, month, { marker, recorded, clearedAtIso: new Date().toISOString() });
+        return true;
+      });
+      if (removed === 'kept') {
+        return { outcome: 'refused', reason: 'unrecorded-row' };
+      }
       if (removed === 'recent') {
         return { outcome: 'refused', reason: 'recent-marker' };
       }

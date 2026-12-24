@@ -48,18 +48,22 @@ describe('fleet-v2 spend', () => {
       truncated: false,
     });
 
-    const early = await cli([...base, 'clear-marker', '--month', '2026-11', '--marker', marker]);
+    const clear = [...base, 'clear-marker', '--month', '2026-11', '--marker', marker, '--allow-unrecorded'];
+    const early = await cli(clear);
     expect(early.code).toBe(1);
     expect(JSON.parse(early.stdout)).toEqual({ outcome: 'refused', reason: 'recent-marker' });
     const old = new Date(Date.now() - 60 * 60 * 1000);
     await utimes(join(pending, marker), old, old);
+    const unrecorded = await cli([...base, 'clear-marker', '--month', '2026-11', '--marker', marker]);
+    expect(unrecorded.code).toBe(1);
+    expect(JSON.parse(unrecorded.stdout)).toEqual({ outcome: 'refused', reason: 'unrecorded-row' });
 
-    const cleared = await cli([...base, 'clear-marker', '--month', '2026-11', '--marker', marker]);
+    const cleared = await cli(clear);
     expect(cleared.code).toBe(0);
     expect(JSON.parse(cleared.stdout)).toEqual({ outcome: 'cleared' });
     expect(await readdir(pending)).toEqual([]);
 
-    const again = await cli([...base, 'clear-marker', '--month', '2026-11', '--marker', marker]);
+    const again = await cli(clear);
     expect(again.code).toBe(1);
     expect(JSON.parse(again.stdout)).toEqual({ outcome: 'not-found' });
   });
