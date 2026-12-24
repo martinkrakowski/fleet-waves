@@ -219,6 +219,8 @@ import {
   type LaneUsageLogFileAdapter,
   type SpendLedgerPort,
   type ExecutorForRecordedHostResult,
+  OwnerItemsReadAdapter,
+  ReadOwnerTodoUseCase,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -1298,6 +1300,8 @@ export interface FleetCliRuntime {
     readonly reviewThreadHelper: ReviewThreadHelperPort;
     /** SR6: `seats observe`; records one seat observation from outside the runner. */
     readonly recordSeatObservation: RecordSeatObservationUseCase;
+    /** The owner to-do read model behind `todo`; it writes nothing. */
+    readonly readOwnerTodo: ReadOwnerTodoUseCase;
   };
   readonly conductor: {
     readonly laneRunRepository: LaneRunRepositoryAdapter;
@@ -2668,6 +2672,18 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       reviewThreadHelper,
       /** SR6: `seats observe`; records one seat observation from outside the runner. */
       recordSeatObservation,
+      readOwnerTodo: new ReadOwnerTodoUseCase({
+        ownerItemsRead: new OwnerItemsReadAdapter(
+          {
+            listOwnerItems: (request) => coordination.listOwnerItems.listOwnerItems(request),
+            listOwnerQuestions: (request) => coordination.listOwnerQuestions.listOwnerQuestions(request),
+          },
+          () => new Date().toISOString(),
+          { isProxy: types.isProxy },
+        ),
+        nowIso: () => new Date().toISOString(),
+        isProxy: types.isProxy,
+      }),
       exportLegacyTrainState: new ExportLegacyTrainStateUseCase({
         listMergeQueue: execution.listMergeQueue,
         nowIso: () => new Date().toISOString(),

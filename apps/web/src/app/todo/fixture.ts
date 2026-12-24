@@ -59,7 +59,7 @@ export const ownerTodoListFixture: OwnerTodoList = {
       namesLanes: [],
       questionIds: ["example-question-1", "example-question-2"],
       closedBy: "owner",
-      commands: ["fleet-v2 owner-items resolve example-item-2 --done"],
+      commands: ["fleet-v2 owner-items resolve example-item-2 --as done"],
     },
     {
       origin: "question",

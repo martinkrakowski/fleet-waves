@@ -66,11 +66,12 @@ function closedByFor(origin: OwnerTodoEntry['origin'], kind: BoardOwnerItemKind)
  * Shell-safe quoting for an id inside a displayed CLI command. An id that is
  * entirely safe unquoted stays as-is; anything else is single-quoted so
  * shell metacharacters such as `$` or `;` cannot execute unintended commands.
+ * A leading `=` is quoted too: some shells expand it.
  */
 const SAFE_UNQUOTED = /^[A-Za-z0-9._:@/=+-]+$/;
 
 function shellQuote(value: string): string {
-  if (SAFE_UNQUOTED.test(value)) {
+  if (SAFE_UNQUOTED.test(value) && !value.startsWith('=')) {
     return value;
   }
   return "'" + value.replace(/'/g, "'\\''") + "'";
@@ -79,7 +80,10 @@ function shellQuote(value: string): string {
 function commandsFor(id: string, closedBy: OwnerTodoClosedBy): readonly string[] {
   if (closedBy !== 'owner' || id.startsWith('-')) return [];
   const quoted = shellQuote(id);
-  return ['fleet-v2 owner-items resolve ' + quoted + ' --done', 'fleet-v2 owner-items withdraw ' + quoted];
+  return [
+    'fleet-v2 owner-items resolve ' + quoted + ' --as done',
+    'fleet-v2 owner-items withdraw ' + quoted + ' --reason no-longer-needed',
+  ];
 }
 
 function ageDaysBetween(sinceIso: string, nowIso: string): number {
