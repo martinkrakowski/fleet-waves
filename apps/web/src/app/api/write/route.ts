@@ -38,7 +38,7 @@ export async function POST(request: Request): Promise<Response> {
 
   const baseUrl = apiBaseUrl();
   if (baseUrl.length === 0) {
-    return toResponse({ status: 503, body: { error: "api boundary is not configured" } });
+    return toResponse({ status: 503, body: { error: "api boundary is not configured", sent: false } });
   }
 
   if (!hasJsonContentType(request)) {

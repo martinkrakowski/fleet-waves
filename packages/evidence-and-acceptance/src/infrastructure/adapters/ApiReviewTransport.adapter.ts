@@ -640,20 +640,57 @@ export function findStatusCode(error: unknown, depth: number): number | undefine
   return undefined;
 }
 
+/**
+ * The name of an error. A platform `DOMException` carries it on the prototype,
+ * so it is read with the platform's own getter; any other object is read by own
+ * descriptor only. A value that throws while being looked at has no name.
+ */
+function readErrorName(error: object): unknown {
+  try {
+    if (error instanceof DOMException) {
+      return Reflect.get(DOMException.prototype, 'name', error);
+    }
+  } catch {
+    return undefined;
+  }
+  const own = readOwn(error, 'name');
+  return own.kind === 'value' ? own.value : undefined;
+}
+
+function isTimeLimit(error: object): boolean {
+  const name = readErrorName(error);
+  return name === 'AbortError' || name === 'TimeoutError';
+}
+
+/** True when an error further down the `cause` chain is a time limit. */
+function hasTimeLimitCause(error: object): boolean {
+  let current: object = error;
+  for (let depth = 1; depth <= 4; depth += 1) {
+    const cause = readOwn(current, 'cause');
+    if (cause.kind !== 'value' || typeof cause.value !== 'object' || cause.value === null) {
+      return false;
+    }
+    if (isTimeLimit(cause.value)) {
+      return true;
+    }
+    current = cause.value;
+  }
+  return false;
+}
+
 function classifyProviderFailure(error: unknown): { readonly reason: string; readonly code: 'timeout' | 'seat-busy' | 'transport-failed' | 'transport' } {
   // Round 2: these fields were read directly, so a provider-controlled getter
   // could run and throw, escaping the catch with the original error and its
-  // text. Both reads now go through the descriptor helper, which cannot run a
+  // text. Foreign fields go through the descriptor helper, which cannot run a
   // getter, and an own `name`/`statusCode` that IS accessor-backed is simply
   // not classified rather than trusted.
   if (typeof error !== 'object' || error === null) {
     return { reason: 'the reviewer endpoint could not be reached', code: 'transport' };
   }
 
-  const nameRead = readOwn(error, 'name');
-  const name = nameRead.kind === 'value' ? nameRead.value : undefined;
-  if (name === 'AbortError' || name === 'TimeoutError') {
-    return { reason: 'the review call exceeded its time limit', code: 'timeout' };
+  const timeLimit = { reason: 'the review call exceeded its time limit', code: 'timeout' } as const;
+  if (isTimeLimit(error)) {
+    return timeLimit;
   }
 
   const status = findStatusCode(error, 0);
@@ -663,6 +700,9 @@ function classifyProviderFailure(error: unknown): { readonly reason: string; rea
   if (status === 402 || status === 401 || status === 403) {
     // The class only: a provider message may carry a key prefix or an account id.
     return { reason: 'the reviewer endpoint refused the request', code: 'transport-failed' };
+  }
+  if (hasTimeLimitCause(error)) {
+    return timeLimit;
   }
   return { reason: 'the reviewer endpoint could not be reached', code: 'transport' };
 }

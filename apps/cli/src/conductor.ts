@@ -895,7 +895,7 @@ function buildDriverOf(
 ): ConductorDriver {
   return options.buildDriver !== undefined
     ? options.buildDriver(runtime, 'live', { maxActiveRuns })
-    : buildLiveConductorDriver(runtime, { maxActiveRuns });
+    : buildLiveConductorDriver(runtime, { maxActiveRuns, stateDir: options.stateDir });
 }
 
 /** The clock override, or the system clock. */

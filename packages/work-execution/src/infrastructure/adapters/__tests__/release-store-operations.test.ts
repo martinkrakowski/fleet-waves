@@ -221,4 +221,52 @@ describe('release operation record', () => {
     expect(await store.readDriverBinding({ root })).toEqual({ outcome: 'bound', stateDir: '/srv/a' });
     expect(await store.bindDriver({ root, stateDir: 'relative' })).toEqual({ outcome: 'unreadable' });
   });
+
+  it('many callers that bind one root at once all read the same whole binding', async () => {
+    const writeFile = fs.writeFile.bind(fs);
+    let open = (): void => undefined;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    let created = (): void => undefined;
+    const fileCreated = new Promise<void>((resolve) => (created = resolve));
+    // The first write creates its file empty and waits before it writes the content.
+    const spy = vi.spyOn(fs, 'writeFile').mockImplementationOnce(async (file, data, options) => {
+      await writeFile(file, '', options);
+      created();
+      await gate;
+      await writeFile(file, data);
+    });
+    try {
+      const first = store.bindDriver({ root, stateDir: '/srv/a' });
+      await fileCreated;
+      const others = await Promise.all(
+        ['b', 'c', 'd', 'e'].map((name) => store.bindDriver({ root, stateDir: `/srv/${name}` })),
+      );
+      open();
+      const answers = [await first, ...others, await store.readDriverBinding({ root })];
+      expect(answers[0]).toEqual({ outcome: 'bound', stateDir: expect.stringMatching(/^\/srv\/[b-e]$/) });
+      for (const answer of answers) {
+        expect(answer).toEqual(answers[0]);
+      }
+      expect(await readdir(root)).toEqual(['.release-driver']);
+    } finally {
+      open();
+      spy.mockRestore();
+    }
+  });
+
+  it('leaves no binding when its content cannot be written', async () => {
+    const writeFile = fs.writeFile.bind(fs);
+    // The file is created, then the content write fails.
+    const spy = vi.spyOn(fs, 'writeFile').mockImplementationOnce(async (file, _data, options) => {
+      await writeFile(file, '', options);
+      throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+    });
+    try {
+      expect(await store.bindDriver({ root, stateDir: '/srv/a' })).toEqual({ outcome: 'unreadable' });
+      expect(await readdir(root)).toEqual([]);
+      expect(await store.readDriverBinding({ root })).toEqual({ outcome: 'unbound' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

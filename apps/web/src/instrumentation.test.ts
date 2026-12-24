@@ -146,6 +146,7 @@ describe("register", () => {
   const UNSAFE: ReadonlyArray<readonly [Env, string]> = [
     [{ FLEET_DEPLOYMENT: "staging" }, "FLEET_DEPLOYMENT"],
     [{ FLEET_API_TOKEN_FILE: "/tmp/api-token" }, "FLEET_API_TOKEN_FILE"],
+    [{ FLEET_API_SERVICE_TOKEN_FILE: "/tmp/service-token" }, "FLEET_API_SERVICE_TOKEN_FILE"],
     [{ __NEXT_PRIVATE_ORIGIN: "http://localhost:4173" }, "__NEXT_PRIVATE_ORIGIN"],
     [{ PORT: "70000" }, "PORT"],
     [{ FLEET_SETUP_API_SOCKET: undefined }, "FLEET_SETUP_API_SOCKET"],
@@ -167,6 +168,16 @@ describe("register", () => {
         expect(h.lines[0]).not.toContain(value);
       }
     }
+  });
+
+  it("exits when the switch carries white space", async () => {
+    const env = setupEnv({ FLEET_SETUP_MODE: " 1" });
+    const h = harness(env);
+    await register(h.deps);
+    expect(h.exits).toEqual([1]);
+    expect(h.lines).toEqual(["setup mode refused to start: check FLEET_SETUP_MODE"]);
+    expect(h.opens).toEqual([]);
+    expect(getSetupRuntime()).toBeNull();
   });
 
   it("refuses an unreadable or weak token file", async () => {
