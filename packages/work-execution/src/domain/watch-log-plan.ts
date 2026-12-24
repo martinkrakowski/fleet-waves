@@ -62,7 +62,7 @@ export interface WatchLogAppendPlan {
 }
 
 /** A typed refusal or the plan for one append. */
-export type WatchLogAppendResult =
+export type WatchLogAppendPlanResult =
   | WatchLogAppendPlan
   | { readonly ok: false; readonly reason: 'invalid-input' };
 
@@ -78,7 +78,7 @@ interface CappedText {
   readonly cut: boolean;
 }
 
-const INVALID_INPUT: WatchLogAppendResult = Object.freeze({
+const INVALID_INPUT: WatchLogAppendPlanResult = Object.freeze({
   ok: false as const,
   reason: 'invalid-input' as const,
 });
@@ -244,7 +244,7 @@ function capLines(lines: readonly string[], written: number, capBytes: number): 
  * `{ ok: false, reason: 'invalid-input' }` and never throws. A chunk with an
  * unterminated or over-long line is refused whole, also when the log is full.
  */
-export function planWatchLogAppend(input: unknown, isProxy: IsProxy): WatchLogAppendResult {
+export function planWatchLogAppend(input: unknown, isProxy: IsProxy): WatchLogAppendPlanResult {
   try {
     const valid = readInput(input, isProxy);
     if (valid === null) {
