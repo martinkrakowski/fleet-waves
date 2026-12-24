@@ -1,0 +1,201 @@
+import { execFileSync } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { LaneStreamTailAdapter } from '../LaneStreamTailAdapter.adapter.js';
+import { WatchLogWriterAdapter, type WatchLogOpen } from '../WatchLogWriterAdapter.adapter.js';
+
+const RUN_ID = 'run-01ARZ3NDEKTSV4RRFFQ69G5FAV';
+const LOG_NAME = `${RUN_ID}.log`;
+const created: string[] = [];
+
+async function makeState(): Promise<string> {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'watch-writer-'));
+  created.push(dir);
+  return dir;
+}
+
+async function modeOf(path: string): Promise<number> {
+  return (await fs.lstat(path)).mode & 0o777;
+}
+
+async function makeRoot(): Promise<{ root: string; writer: WatchLogWriterAdapter }> {
+  const root = join(await makeState(), 'watch-logs');
+  await fs.mkdir(root, { mode: 0o700 });
+  return { root, writer: new WatchLogWriterAdapter({ rootDir: root }) };
+}
+
+/** The real open, with the handle's answers replaced. */
+function openWith(change: (handle: FileHandle) => void): WatchLogOpen {
+  return async (path, flags, mode) => {
+    const handle = await fs.open(path, flags, mode);
+    change(handle);
+    return handle;
+  };
+}
+
+function refused(reason: string): { outcome: 'refused'; reason: string } {
+  return { outcome: 'refused', reason };
+}
+
+afterEach(async () => {
+  await Promise.all(created.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+});
+
+describe('WatchLogWriterAdapter', () => {
+  it("appends text to a run's watch log with mode 0600 in a 0700 directory", async () => {
+    const root = join(await makeState(), 'watch-logs');
+    const writer = new WatchLogWriterAdapter({ rootDir: root });
+
+    expect(await writer.size(RUN_ID)).toEqual({ outcome: 'absent' });
+    expect(await writer.append(RUN_ID, 'one é\n')).toEqual({ outcome: 'appended', bytes: 7 });
+    expect(await writer.append(RUN_ID, 'two\n')).toEqual({ outcome: 'appended', bytes: 4 });
+
+    expect(await fs.readFile(join(root, LOG_NAME), 'utf8')).toBe('one é\ntwo\n');
+    expect(await writer.size(RUN_ID)).toEqual({ outcome: 'ok', size: 11 });
+    expect(await modeOf(root)).toBe(0o700);
+    expect(await modeOf(join(root, LOG_NAME))).toBe(0o600);
+  });
+
+  it('refuses a symlink, a non-regular file and a file owned by another user', async () => {
+    const { root, writer } = await makeRoot();
+    const log = join(root, LOG_NAME);
+    const target = join(await makeState(), 'target');
+    await fs.writeFile(target, 'keep\n');
+
+    for (const make of [
+      () => fs.symlink(target, log),
+      () => fs.symlink(`${target}-missing`, log),
+      () => fs.mkdir(log),
+      async () => void execFileSync('mkfifo', [log]),
+    ]) {
+      await make();
+      expect(await writer.append(RUN_ID, 'x\n')).toEqual(refused('unsafe-file'));
+      expect(await writer.size(RUN_ID)).toEqual(refused('unsafe-file'));
+      expect(await writer.removeForRun(RUN_ID)).toEqual(refused('unsafe-file'));
+      await fs.rm(log, { recursive: true });
+    }
+    expect(await fs.readFile(target, 'utf8')).toBe('keep\n');
+
+    await fs.writeFile(log, 'theirs\n');
+    const foreign = new WatchLogWriterAdapter({
+      rootDir: root,
+      open: openWith((handle) => {
+        const real = handle.stat.bind(handle);
+        handle.stat = (async () => {
+          const stat = await real();
+          stat.uid += 1;
+          return stat;
+        }) as FileHandle['stat'];
+      }),
+    });
+    expect(await foreign.append(RUN_ID, 'x\n')).toEqual(refused('unsafe-file'));
+    expect(await fs.readFile(log, 'utf8')).toBe('theirs\n');
+  });
+
+  it('refuses a root directory that is a symlink or not owned by the process user', async () => {
+    const state = await makeState();
+    const real = join(state, 'real');
+    await fs.mkdir(real, { mode: 0o700 });
+    await fs.writeFile(join(real, LOG_NAME), 'keep\n');
+    const linked = join(state, 'watch-logs');
+    await fs.symlink(real, linked);
+    const plainFile = join(state, 'file');
+    await fs.writeFile(plainFile, 'x');
+    const otherUid = (process.getuid?.() ?? 0) + 1;
+
+    for (const writer of [
+      new WatchLogWriterAdapter({ rootDir: linked }),
+      new WatchLogWriterAdapter({ rootDir: `${linked}/` }),
+      new WatchLogWriterAdapter({ rootDir: plainFile }),
+      new WatchLogWriterAdapter({ rootDir: real, uid: otherUid }),
+      new WatchLogWriterAdapter({ rootDir: 'relative/watch-logs' }),
+    ]) {
+      expect(await writer.append(RUN_ID, 'x\n')).toEqual(refused('unsafe-root'));
+      expect(await writer.size(RUN_ID)).toEqual(refused('unsafe-root'));
+      expect(await writer.removeForRun(RUN_ID)).toEqual(refused('unsafe-root'));
+    }
+    expect(await fs.readFile(join(real, LOG_NAME), 'utf8')).toBe('keep\n');
+  });
+
+  it('refuses a short write instead of reporting the requested size', async () => {
+    const { root } = await makeRoot();
+    const writer = new WatchLogWriterAdapter({
+      rootDir: root,
+      open: openWith((handle) => {
+        const real = handle.write.bind(handle);
+        handle.write = (async (buffer: Buffer) => real(buffer.subarray(0, 2))) as FileHandle['write'];
+      }),
+    });
+
+    expect(await writer.append(RUN_ID, 'abcdef\n')).toEqual(refused('short-write'));
+    expect(await fs.readFile(join(root, LOG_NAME), 'utf8')).toBe('ab');
+  });
+
+  it('reads back through LaneStreamTailAdapter the lines the writer appended', async () => {
+    const { root, writer } = await makeRoot();
+    const tail = new LaneStreamTailAdapter({ rootDir: root });
+
+    await writer.append(RUN_ID, 'first\nsecond\n');
+    const first = await tail.tailLaneStream({ runId: RUN_ID });
+    expect(first).toEqual({ outcome: 'ok', lines: ['first', 'second'], nextCursor: 13, eof: true });
+
+    await writer.append(RUN_ID, '[watch log cut: size limit]\n');
+    const next = await tail.tailLaneStream({ runId: RUN_ID, cursor: 13 });
+    expect(next).toEqual({
+      outcome: 'ok',
+      lines: ['[watch log cut: size limit]'],
+      nextCursor: 41,
+      eof: true,
+    });
+  });
+
+  it('removes the log of a run and answers absent when there is none', async () => {
+    const { root, writer } = await makeRoot();
+    await writer.append(RUN_ID, 'x\n');
+
+    expect(await writer.removeForRun(RUN_ID)).toEqual({ outcome: 'removed' });
+    await expect(fs.lstat(join(root, LOG_NAME))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await writer.removeForRun(RUN_ID)).toEqual({ outcome: 'absent' });
+
+    const noRoot = new WatchLogWriterAdapter({ rootDir: join(root, 'none') });
+    expect(await noRoot.removeForRun(RUN_ID)).toEqual({ outcome: 'absent' });
+    expect(await noRoot.size(RUN_ID)).toEqual({ outcome: 'absent' });
+  });
+
+  it('refuses a run id that is not a lane run id before touching the disk', async () => {
+    const root = join(await makeState(), 'watch-logs');
+    const writer = new WatchLogWriterAdapter({ rootDir: root });
+    const bad = [null, undefined, 7, '', '../x', `${RUN_ID}/..`, `${RUN_ID}${'A'.repeat(100_000)}`, [RUN_ID], { toString: () => RUN_ID }];
+
+    for (const runId of bad) {
+      expect(await writer.append(runId as string, 'x\n')).toEqual(refused('invalid-run-id'));
+      expect(await writer.size(runId as string)).toEqual(refused('invalid-run-id'));
+      expect(await writer.removeForRun(runId as string)).toEqual(refused('invalid-run-id'));
+    }
+    for (const text of [null, undefined, 7, ['x'], { length: 1 }, 'a'.repeat(262_145)]) {
+      expect(await writer.append(RUN_ID, text as string)).toEqual(refused('invalid-text'));
+    }
+    await expect(fs.lstat(root)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await writer.append(RUN_ID, 'a'.repeat(262_144))).toEqual({
+      outcome: 'appended',
+      bytes: 262_144,
+    });
+  });
+
+  it('never returns a path or an error message in a refusal', async () => {
+    const { root } = await makeRoot();
+    const writer = new WatchLogWriterAdapter({
+      rootDir: root,
+      open: async () => {
+        throw new Error(`cannot open ${root}`);
+      },
+    });
+
+    expect(await writer.append(RUN_ID, 'x\n')).toStrictEqual(refused('io-error'));
+  });
+});
