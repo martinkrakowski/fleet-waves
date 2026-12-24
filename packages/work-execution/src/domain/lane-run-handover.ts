@@ -308,26 +308,35 @@ const EDIT_BOUNDARY_RULES: readonly string[] = [
 export const SUITES_LEFT_TO_GATE_NOTE =
   'The full test suites run at the gate after your commit. Do not run them here, even where the original brief lists them: no test run over the whole repository or a whole package. Run only the test files named above and any test file you add or change in this round, by file name.';
 
+/** The fixed sentence that stands in for a finding's text when that text could not be passed on. */
+const WITHHELD_FINDING_TEXT = 'the finding text was withheld because it looked like a secret; fix what this location names';
+
+/** The one screen the renderer and the brief package check share: the narrow scan or any lane-diff rule. */
+function looksSecretShaped(text: string): boolean {
+  return containsSecretShape(text) || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text));
+}
+
 function renderFindingLine(
   finding: HandoverFinding,
 ): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: HandoverBriefRefusalReason } {
-  if (containsSecretShape(finding.summary)) {
-    return { ok: false, reason: 'secret-shaped-finding' };
-  }
-  if (finding.filePath !== null) {
-    const pathReject = findingPathRejectOf(finding.filePath);
+  let filePath = finding.filePath;
+  if (filePath !== null) {
+    const pathReject = findingPathRejectOf(filePath);
     if (pathReject !== undefined) {
       return { ok: false, reason: pathReject };
-    }
-    if (containsSecretShape(finding.filePath)) {
-      return { ok: false, reason: 'secret-shaped-finding' };
     }
   }
   if (finding.line !== null && (!Number.isInteger(finding.line) || finding.line < 0)) {
     return { ok: false, reason: 'invalid-finding-line' };
   }
-  const location = [finding.filePath, finding.line].filter((part) => part !== null).join(':');
-  return { ok: true, text: `[${finding.severity}] ${location} — ${cleanSummary(finding.summary)}` };
+  let line = finding.line;
+  if (filePath !== null && looksSecretShaped(filePath)) {
+    filePath = null;
+    line = null;
+  }
+  const summary = looksSecretShaped(finding.summary) ? WITHHELD_FINDING_TEXT : cleanSummary(finding.summary);
+  const location = [filePath, line].filter((part) => part !== null).join(':');
+  return { ok: true, text: `[${finding.severity}] ${location} — ${summary}` };
 }
 
 /** Collapse newlines, cap at 300 characters, then escape a triple backtick fence so it cannot close the block. */
@@ -378,13 +387,13 @@ function safeOwnValue(
  * anything, and running it would let untrusted code run) and a lying Proxy
  * trap cannot throw out of the read. Prototype-polluting own keys, a
  * non-string, an empty or over-long value refuse with `invalid-gate-predicate`;
- * a secret-shaped value refuses with `secret-shaped-input`. O(1) per
+ * a secret-shaped value is omitted (no tail). O(1) per
  * predicate (no key enumeration); a length check is O(1) and the secret-shape scan is bounded by
  * the value's capped length.
  */
 function safeOutputTailOf(
   predicate: { readonly outputTail?: string },
-): { ok: true; tail?: string } | { ok: false; reason: 'invalid-gate-predicate' | 'secret-shaped-input' } {
+): { ok: true; tail?: string } | { ok: false; reason: 'invalid-gate-predicate' } {
   // Never enumerate keys (a predicate may carry a huge number of them): probe
   // only the three prototype-polluting names through their own descriptors.
   for (const polluting of ['__proto__', 'constructor', 'prototype']) {
@@ -404,8 +413,9 @@ function safeOutputTailOf(
   if (typeof tail !== 'string' || tail.length === 0 || tail.length > MAX_HANDOVER_TAIL_CHARS) {
     return { ok: false, reason: 'invalid-gate-predicate' };
   }
-  if (containsSecretShape(tail) || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(tail))) {
-    return { ok: false, reason: 'secret-shaped-input' };
+  if (looksSecretShaped(tail)) {
+    // The tail is left out; the predicate's own line still renders.
+    return { ok: true };
   }
   return { ok: true, tail };
 }

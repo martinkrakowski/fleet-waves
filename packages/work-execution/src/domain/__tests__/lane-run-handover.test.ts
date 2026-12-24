@@ -22,8 +22,11 @@ import {
   isArchitectureConfigPath,
   SUITES_LEFT_TO_GATE_NOTE,
 } from '../lane-run-handover.js';
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { isPlanSecretShaped } from '../lane-plan-sidecar.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../lane-run-handover.js';
 
+const TAIL_LINE_PREFIX = '\u2502 ';
 const RUN_ID = 'run-01JB0000000000000000000000';
 const HEAD12 = '0123456789ab';
 
@@ -165,15 +168,22 @@ describe('renderHandoverBrief', () => {
     expect(result.numberedFixes).toEqual(['[major] src/g.ts:1 — major']);
   });
 
-  it('refuses a secret-shaped summary', () => {
+  const WITHHELD = 'the finding text was withheld because it looked like a secret; fix what this location names';
+
+  it('withholds a secret-shaped summary and keeps the finding', () => {
     // Assembled at runtime so this file never carries a credential-shaped literal.
     const secretShaped = `gh${'p_'}${'A'.repeat(30)}`;
     const result = renderHandoverBrief(input({
       findings: [
-        finding({ severity: 'blocker', filePath: 'src/a.ts', line: 1, summary: secretShaped }),
+        finding({ severity: 'blocker', filePath: 'src/a.ts', line: 1, summary: `see ${secretShaped} here` }),
       ],
     }));
-    expect(result).toEqual({ ok: false, reason: 'secret-shaped-finding' });
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual([`[blocker] src/a.ts:1 — ${WITHHELD}`]);
+    expect(result.text).not.toContain('A'.repeat(10));
+    expect(result.numberedFixes.join('\n')).not.toContain('A'.repeat(10));
   });
 
   it('renders a Nitro dynamic-route file path with brackets (PF1)', () => {
@@ -193,15 +203,53 @@ describe('renderHandoverBrief', () => {
     expect(result.text).toContain('apps/api/server/routes/v1/threads/[id]/permissions/[requestId]/verdict.post.ts:30');
   });
 
-  it('refuses a secret-shaped file path', () => {
+  it('renders a finding whose path is secret-shaped without a path', () => {
     // Assembled at runtime so this file never carries a credential-shaped literal.
     const secretShapedPath = `src/${'gh'}${'p_'}${'A'.repeat(30)}.ts`;
     const result = renderHandoverBrief(input({
       findings: [
-        finding({ severity: 'blocker', filePath: secretShapedPath, line: 1, summary: 'clean summary' }),
+        finding({ severity: 'blocker', filePath: secretShapedPath, line: 7, summary: 'clean summary' }),
       ],
     }));
-    expect(result).toEqual({ ok: false, reason: 'secret-shaped-finding' });
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual(['[blocker]  — clean summary']);
+    expect(result.text).not.toContain('A'.repeat(10));
+    expect(result.text).not.toContain(':7');
+  });
+
+  it('withholds a summary that matches only a lane-diff pattern', () => {
+    // Assembled at runtime; matches a lane-diff rule but not the narrow shared scan.
+    const onlyLaneDiff = `AI${'za'}${'B'.repeat(35)}`;
+    expect(containsSecretShape(onlyLaneDiff)).toBe(false);
+    expect(LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(onlyLaneDiff))).toBe(true);
+    const result = renderHandoverBrief(input({
+      findings: [
+        finding({ severity: 'major', filePath: `src/${onlyLaneDiff}.ts`, line: 2, summary: `value ${onlyLaneDiff}` }),
+        finding({ severity: 'major', filePath: 'src/b.ts', line: 3, summary: `value ${onlyLaneDiff}` }),
+      ],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual([
+      `[major]  — ${WITHHELD}`,
+      `[major] src/b.ts:3 — ${WITHHELD}`,
+    ]);
+    expect(result.text).not.toContain('B'.repeat(10));
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('a brief of only withheld findings is not nothing-to-fix', () => {
+    const secretShaped = `gh${'p_'}${'A'.repeat(30)}`;
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: null, line: null, summary: secretShaped })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toHaveLength(1);
   });
 
   it('renders one line per gate reason code on a gate source without findings', () => {
@@ -801,11 +849,23 @@ describe('renderHandoverBrief output tails (GD2)', () => {
     expect(originalBriefOf(again.text)).toBe(real);
   });
 
-  it('refuses a secret-shaped tail with secret-shaped-input', () => {
-    const result = renderHandoverBrief(
-      input({ source: 'gate', gatePredicates: [predicate({ outputTail: 'export TOKEN=gh' + 'p_abc123def456ghi789jkl012mno345' })] }),
-    );
-    expect(result).toEqual({ ok: false, reason: 'secret-shaped-input' });
+  it('omits a secret-shaped tail and keeps the gate line', () => {
+    const secretTail = 'export TOKEN=gh' + 'p_abc123def456ghi789jkl012mno345';
+    const laneOnly = `AI${'za'}${'C'.repeat(35)}`;
+    for (const outputTail of [secretTail, `value ${laneOnly}`]) {
+      const result = renderHandoverBrief(
+        input({ source: 'gate', gatePredicates: [predicate({ outputTail })] }),
+      );
+      if (!result.ok) {
+        throw new Error('expected an ok render');
+      }
+      expect(result.numberedFixes).toHaveLength(1);
+      expect(result.numberedFixes[0]).toMatch(/^\[gate\] .* — fail/);
+      expect(result.text).not.toContain('abc123def456');
+      expect(result.text).not.toContain('C'.repeat(10));
+      expect(result.text).not.toContain(TAIL_LINE_PREFIX);
+      expect(isPlanSecretShaped(result.text)).toBe(false);
+    }
   });
 
   it('refuses hostile tail inputs without invoking a getter', () => {
