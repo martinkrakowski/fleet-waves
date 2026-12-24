@@ -729,6 +729,106 @@ describe("LeaseStore completed outcomes", () => {
   });
 });
 
+describe("LeaseStore batch clock", () => {
+  /** A store whose clock counts its reads and moves `step` on each one. */
+  const counted = () => {
+    const time = { at: 1_000_000, step: 0, reads: 0 };
+    let tokens = 0;
+    const store = new LeaseStore({
+      now: () => {
+        time.reads += 1;
+        time.at += time.step;
+        return time.at;
+      },
+      randomToken: () => `token-${(tokens += 1)}-${"x".repeat(40)}`,
+    });
+    store.enqueue(A, spec({ ttlMs: 2_000 }));
+    return { store, time, first: grantOf(store.take(A)) };
+  };
+  const base = { jobId: "job-1", leaseId: "lease-1", epoch: 1 };
+  const logChunk: BatchFrame = { kind: "chunk", frame: base, chunk: { type: "log.chunk", name: "s", offset: 0, data: new Uint8Array([1]) } };
+  const renewWith = (jobToken: string): BatchFrame => ({ kind: "renew", frame: { v: 1, type: "lease.renew", ...base, jobToken, requestedTtlMs: 5_000 } });
+
+  it("the number of clock reads does not grow with the frames of a batch", () => {
+    const readsFor = (pairs: number): number => {
+      const { store, time, first } = counted();
+      store.renew({ v: 1, type: "lease.renew", ...base, jobToken: first.jobToken, requestedTtlMs: 5_000 });
+      const second = grantOf(store.take(A));
+      // Renewals under the previous token are judged against the clock.
+      const frames = Array.from({ length: pairs }, () => [renewWith(first.jobToken), logChunk]).flat();
+      time.reads = 0;
+      expect(store.applyBatch("job-1", second.jobToken, frames)).toBe("ok");
+      expect(store.sinkOf("job-1")).toHaveLength(pairs);
+      return time.reads;
+    };
+    expect(readsFor(16)).toBe(readsFor(1));
+  });
+  it("a lease that ends while a batch is applied keeps the whole batch", () => {
+    const { store, time, first } = counted();
+    time.at = first.expiresAt - 3;
+    time.step = 1;
+    expect(store.applyBatch("job-1", first.jobToken, [logChunk, logChunk, logChunk])).toBe("ok");
+    expect(store.sinkOf("job-1")).toHaveLength(3);
+  });
+});
+
+describe("LeaseStore single clock reading", () => {
+  /** A store whose first clock read of a call is `first` and every later one is long past it. */
+  const jumping = () => {
+    const time = { first: 1_000_000, reads: 0 };
+    let tokens = 0;
+    const store = new LeaseStore({
+      now: () => (time.reads++ === 0 ? time.first : time.first + 60_000),
+      randomToken: () => `token-${(tokens += 1)}-${"x".repeat(40)}`,
+    });
+    store.enqueue(A, spec({ ttlMs: 2_000 }));
+    time.reads = 0;
+    const grant = grantOf(store.take(A));
+    /** Start a call one millisecond before the lease ends. */
+    const arm = (): void => {
+      time.first = grant.expiresAt - 1;
+      time.reads = 0;
+    };
+    return { store, time, grant, arm };
+  };
+  const base = { jobId: "job-1", leaseId: "lease-1", epoch: 1 };
+  const renewal = (jobToken: string) => ({ v: 1, type: "lease.renew", ...base, jobToken, requestedTtlMs: 2_000 }) as const;
+  const chunk: BatchFrame = { kind: "chunk", frame: base, chunk: { type: "log.chunk", name: "s", offset: 0, data: new Uint8Array([1]) } };
+
+  it.each([
+    ["renew", (s: LeaseStore, token: string) => s.renew(renewal(token))],
+    ["applyBatch", (s: LeaseStore, token: string) => s.applyBatch("job-1", token, [chunk, { kind: "renew", frame: renewal(token) }])],
+  ])("%s extends the lease from the time its expiry was judged at", (_name, call) => {
+    const { store, time, grant, arm } = jumping();
+    arm();
+    expect(call(store, grant.jobToken)).toBe("ok");
+    expect(time.reads).toBe(1);
+    time.first = grant.expiresAt - 1;
+    time.reads = 0;
+    expect(grantOf(store.take(A)).expiresAt).toBe(grant.expiresAt - 1 + 2_000);
+  });
+  it("take and verifyToken read the clock once", () => {
+    const { store, time, grant, arm } = jumping();
+    time.reads = 0;
+    expect(store.renew(renewal(grant.jobToken))).toBe("ok");
+    arm();
+    grantOf(store.take(A));
+    expect(time.reads).toBe(1);
+    arm();
+    expect(store.verifyToken(grant.jobToken, "job-1")).toBe(true);
+    expect(time.reads).toBe(1);
+  });
+  it("applyBatch on an ended lease answers unknown and applies nothing", () => {
+    let at = 1_000_000;
+    const store = new LeaseStore({ now: () => at, randomToken: () => "t".repeat(48) });
+    store.enqueue(A, spec({ ttlMs: 2_000 }));
+    const grant = grantOf(store.take(A));
+    at = grant.expiresAt;
+    expect(store.applyBatch("job-1", grant.jobToken, [chunk, { kind: "renew", frame: renewal(grant.jobToken) }])).toBe("unknown");
+    expect(store.sinkOf("job-1")).toHaveLength(0);
+  });
+});
+
 describe("job token verifier", () => {
   it("answers ok only for the live token of that job; everything else is unknown", () => {
     const store = make();

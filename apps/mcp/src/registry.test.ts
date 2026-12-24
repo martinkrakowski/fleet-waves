@@ -19,6 +19,17 @@ const OK_ENVELOPE: ApiClientResult = {
   result: { outstanding: [{ id: "wo-1" }] },
 };
 
+const PROJECTED_OK_ENVELOPE = {
+  operationId: "op-1",
+  code: "OK",
+  result: {
+    undecidedProposals: null,
+    unknownActions: null,
+    unacknowledgedRelays: null,
+    undeliveredObservations: null,
+  },
+};
+
 const FAILURE: ApiClientResult = {
   ok: false,
   code: "NOT_IMPLEMENTED",
@@ -131,15 +142,42 @@ describe("buildRegistry", () => {
 });
 
 describe("fleet_coordination tool", () => {
-  it("calls exactly GET /v1/coordination and returns the envelope as pretty JSON", async () => {
+  it("calls exactly GET /v1/coordination and returns the projected envelope as pretty JSON", async () => {
     const client = fakeClient({ "/v1/coordination": OK_ENVELOPE });
     const registry = buildRegistry(client);
     const result = await toolNamed(registry, "fleet_coordination").handler({});
     expect(client.calls).toEqual([{ method: "GET", path: "/v1/coordination" }]);
     expect(result.isError).toBeUndefined();
     expect(result.content).toEqual([
-      { type: "text", text: JSON.stringify(OK_ENVELOPE, null, 2) },
+      { type: "text", text: JSON.stringify(PROJECTED_OK_ENVELOPE, null, 2) },
     ]);
+  });
+
+  it("the coordination tool and resource answer with the same projection", async () => {
+    const client = fakeClient({
+      "/v1/coordination": {
+        operationId: "op-3",
+        code: "OK",
+        result: {
+          undecidedProposals: [{ id: "r-1", proposalDigest: "d-1" }],
+          unknownActions: [],
+          unacknowledgedRelays: [],
+          undeliveredObservations: [],
+        },
+      },
+    });
+    const registry = buildRegistry(client);
+    const tool = await toolNamed(registry, "fleet_coordination").handler({});
+    const resource = await resourceAt(
+      registry,
+      "fleet://coordination",
+    ).handler();
+    const fromTool = JSON.parse(tool.content[0]?.text ?? "");
+    expect(JSON.parse(resource.contents[0]?.text ?? "")).toEqual(fromTool);
+    expect(fromTool.result.undecidedProposals[0].id).toBe("r-1");
+    expect(fromTool.result.undecidedProposals[0]).not.toHaveProperty(
+      "proposalDigest",
+    );
   });
 
   it("maps a client failure to isError with code, message and operationId", async () => {
@@ -195,10 +233,10 @@ describe("fleet_coordination tool", () => {
 
 describe("fleet resources", () => {
   it.each([
-    ["fleet://coordination", "/v1/coordination"],
-    ["fleet://capabilities", "/v1/capabilities"],
-    ["fleet://attention", "/v1/attention"],
-  ])("%s calls exactly GET %s", async (uri, route) => {
+    ["fleet://coordination", "/v1/coordination", PROJECTED_OK_ENVELOPE],
+    ["fleet://capabilities", "/v1/capabilities", OK_ENVELOPE],
+    ["fleet://attention", "/v1/attention", OK_ENVELOPE],
+  ])("%s calls exactly GET %s", async (uri, route, expected) => {
     const client = fakeClient({ [route]: OK_ENVELOPE });
     const registry = buildRegistry(client);
     const result = await resourceAt(registry, uri).handler();
@@ -207,7 +245,7 @@ describe("fleet resources", () => {
       {
         uri,
         mimeType: "application/json",
-        text: JSON.stringify(OK_ENVELOPE, null, 2),
+        text: JSON.stringify(expected, null, 2),
       },
     ]);
   });

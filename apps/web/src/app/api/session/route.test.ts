@@ -74,6 +74,15 @@ describe("POST /api/session", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
+  it.each(["http://127.0.0.1:8090/base", "http://127.0.0.1:8090/?a=1", "http://name@127.0.0.1:8090", "ftp://127.0.0.1:8090"])("answers 503 with a fixed reason when the api address is not a bare origin: %s", async (address) => {
+    process.env.FLEET_API_URL = address;
+    const response = await POST(sessionRequest({ code: "c" }));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.json()).resolves.toEqual({ error: "api boundary URL is invalid" });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
   it("returns 403 for a non-loopback Host before touching the api", async () => {
     process.env.FLEET_API_URL = API_BASE;
     const response = await POST(
