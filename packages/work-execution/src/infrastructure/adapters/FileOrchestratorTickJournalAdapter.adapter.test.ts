@@ -685,7 +685,8 @@ describe('FileOrchestratorTickJournalAdapter', () => {
   });
 
   describe('append recovers from a crash at each point', () => {
-    const DEAD_PID = 4_242;
+    // Above every id Linux gives out, and the largest a lock record may carry: no test worker has it.
+    const DEAD_PID = 4_194_304;
     const probes = {
       hostTag: 'test.host',
       readBootId: (): string => 'boot-current',
