@@ -6,8 +6,9 @@
  * no store, no clock, no id minting; nothing throws.
  */
 
-import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, snapshotPlainData } from '@fleet/shared';
+import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
+import { isPlanSecretShaped } from './lane-plan-sidecar.js';
 
 export const HANDOVER_BRIEF_SOURCES = ['review', 'gate', 'ci', 'pre-merge'] as const;
 export type HandoverBriefSource = (typeof HANDOVER_BRIEF_SOURCES)[number];
@@ -197,7 +198,7 @@ function findingPathRejectOf(filePath: unknown): HandoverBriefRefusalReason | un
 
 /** Whether a path can be named in a handover: it passes the finding path rule and is not secret-shaped. */
 export function isRenderableHandoverPath(path: string): boolean {
-  return findingPathRejectOf(path) === undefined && !containsSecretShape(path);
+  return findingPathRejectOf(path) === undefined && !looksSecretShaped(path);
 }
 
 /** One forge-reported CI quality issue, before screening. */
@@ -223,7 +224,7 @@ export function ciIssueFindingsOf(issues: readonly CiIssueInput[]): readonly Han
       break;
     }
     const summary = issue.rule === '' ? issue.message : `[${issue.rule}] ${issue.message}`;
-    if (summary === '' || containsSecretShape(summary)) {
+    if (summary === '' || looksSecretShaped(summary)) {
       continue;
     }
     const filePath = issue.filePath !== null && isRenderableHandoverPath(issue.filePath) ? issue.filePath : null;
@@ -290,7 +291,7 @@ function handoverPathsOf(
     if (typeof path !== 'string' || findingPathRejectOf(path) !== undefined) {
       return { ok: false, reason: invalid };
     }
-    if (containsSecretShape(path)) {
+    if (looksSecretShaped(path)) {
       return { ok: false, reason: 'secret-shaped-input' };
     }
     paths.add(path);
@@ -308,26 +309,42 @@ const EDIT_BOUNDARY_RULES: readonly string[] = [
 export const SUITES_LEFT_TO_GATE_NOTE =
   'The full test suites run at the gate after your commit. Do not run them here, even where the original brief lists them: no test run over the whole repository or a whole package. Run only the test files named above and any test file you add or change in this round, by file name.';
 
+/** The fixed sentence that stands in for a finding's text when that text could not be passed on. */
+const WITHHELD_FINDING_TEXT = 'the finding text was withheld because it looked like a secret; fix what this location names';
+
+/** The one screen the renderer shares with the brief package step: the narrow scan or any lane-diff rule. */
+const looksSecretShaped = isPlanSecretShaped;
+
+/** Whether the text, or the text with its line breaks turned into spaces, is flagged. */
+function looksSecretShapedAnyLayout(text: string): boolean {
+  return looksSecretShaped(text) || looksSecretShaped(text.replace(/\r\n|\r|\n/g, ' '));
+}
+
 function renderFindingLine(
   finding: HandoverFinding,
 ): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly reason: HandoverBriefRefusalReason } {
-  if (containsSecretShape(finding.summary)) {
-    return { ok: false, reason: 'secret-shaped-finding' };
+  let filePath = finding.filePath;
+  let line = finding.line;
+  if (typeof filePath === 'string' && looksSecretShaped(filePath)) {
+    // Withhold before any charset rule, so a flagged path never blocks the brief.
+    filePath = null;
+    line = null;
   }
-  if (finding.filePath !== null) {
-    const pathReject = findingPathRejectOf(finding.filePath);
+  if (filePath !== null) {
+    const pathReject = findingPathRejectOf(filePath);
     if (pathReject !== undefined) {
       return { ok: false, reason: pathReject };
     }
-    if (containsSecretShape(finding.filePath)) {
-      return { ok: false, reason: 'secret-shaped-finding' };
-    }
   }
-  if (finding.line !== null && (!Number.isInteger(finding.line) || finding.line < 0)) {
+  if (line !== null && (!Number.isInteger(line) || line < 0)) {
     return { ok: false, reason: 'invalid-finding-line' };
   }
-  const location = [finding.filePath, finding.line].filter((part) => part !== null).join(':');
-  return { ok: true, text: `[${finding.severity}] ${location} — ${cleanSummary(finding.summary)}` };
+  // Screen the text exactly as it will render (after the newline collapse, the cap
+  // and the fence escape), and the raw text as well.
+  const cleaned = cleanSummary(finding.summary);
+  const summary = looksSecretShapedAnyLayout(finding.summary) || looksSecretShapedAnyLayout(cleaned) ? WITHHELD_FINDING_TEXT : cleaned;
+  const location = [filePath, line].filter((part) => part !== null).join(':');
+  return { ok: true, text: `[${finding.severity}] ${location} — ${summary}` };
 }
 
 /** Collapse newlines, cap at 300 characters, then escape a triple backtick fence so it cannot close the block. */
@@ -378,13 +395,13 @@ function safeOwnValue(
  * anything, and running it would let untrusted code run) and a lying Proxy
  * trap cannot throw out of the read. Prototype-polluting own keys, a
  * non-string, an empty or over-long value refuse with `invalid-gate-predicate`;
- * a secret-shaped value refuses with `secret-shaped-input`. O(1) per
+ * a secret-shaped value is omitted (no tail). O(1) per
  * predicate (no key enumeration); a length check is O(1) and the secret-shape scan is bounded by
  * the value's capped length.
  */
 function safeOutputTailOf(
   predicate: { readonly outputTail?: string },
-): { ok: true; tail?: string } | { ok: false; reason: 'invalid-gate-predicate' | 'secret-shaped-input' } {
+): { ok: true; tail?: string } | { ok: false; reason: 'invalid-gate-predicate' } {
   // Never enumerate keys (a predicate may carry a huge number of them): probe
   // only the three prototype-polluting names through their own descriptors.
   for (const polluting of ['__proto__', 'constructor', 'prototype']) {
@@ -401,11 +418,16 @@ function safeOutputTailOf(
   if (tail === undefined) {
     return { ok: true };
   }
-  if (typeof tail !== 'string' || tail.length === 0 || tail.length > MAX_HANDOVER_TAIL_CHARS) {
+  if (typeof tail !== 'string' || tail.length === 0) {
     return { ok: false, reason: 'invalid-gate-predicate' };
   }
-  if (containsSecretShape(tail) || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(tail))) {
-    return { ok: false, reason: 'secret-shaped-input' };
+  // Withhold before the length rule, so a flagged long tail never blocks the brief.
+  if (looksSecretShapedAnyLayout(tail) || looksSecretShapedAnyLayout(tail.split('```').join('\\`\\`\\`'))) {
+    // The tail is left out; the predicate's own line still renders.
+    return { ok: true };
+  }
+  if (tail.length > MAX_HANDOVER_TAIL_CHARS) {
+    return { ok: false, reason: 'invalid-gate-predicate' };
   }
   return { ok: true, tail };
 }
@@ -515,7 +537,7 @@ function safeProofCommandsOf(
       if (typeof element !== 'string') {
         return { ok: false, reason: 'invalid-proof-command' };
       }
-      if (containsSecretShape(element)) {
+      if (looksSecretShaped(element)) {
         return { ok: false, reason: 'secret-shaped-input' };
       }
       if (!PROOF_COMMAND_ARGV_ELEMENT_PATTERN.test(element)) {
@@ -632,7 +654,7 @@ export function renderHandoverBrief(input: RenderHandoverBriefInput): RenderHand
           if (name.length > 120 || !GATE_PREDICATE_NAME_PATTERN.test(name)) {
             return { ok: false, reason: 'invalid-gate-predicate' };
           }
-          if (containsSecretShape(name)) {
+          if (looksSecretShaped(name)) {
             return { ok: false, reason: 'secret-shaped-input' };
           }
           // The tail is rendered for failing predicates only; an unknown
@@ -777,7 +799,10 @@ export function renderHandoverBrief(input: RenderHandoverBriefInput): RenderHand
   } catch {
     return { ok: false, reason: 'invalid-original-brief' };
   }
-  if (originalBrief !== null && containsSecretShape(originalBrief)) {
+  if ([input.runId, input.branchName, input.head12].some((value) => looksSecretShaped(value))) {
+    return { ok: false, reason: 'secret-shaped-input' };
+  }
+  if (originalBrief !== null && looksSecretShaped(originalBrief)) {
     return { ok: false, reason: 'secret-shaped-input' };
   }
 
@@ -880,6 +905,10 @@ export function renderHandoverBrief(input: RenderHandoverBriefInput): RenderHand
     return { ok: false, reason: 'handover-too-large' };
   }
 
+  // Last screen over the text exactly as sent: joined or assembled lines can match where no single field does.
+  if (looksSecretShaped(text)) {
+    return { ok: false, reason: 'secret-shaped-input' };
+  }
   return { ok: true, text, numberedFixes: numbered.map((line) => line.text) };
 }
 
