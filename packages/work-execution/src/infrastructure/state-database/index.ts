@@ -2,6 +2,7 @@
 
 export * from "./node-sqlite.js";
 export * from "./open-state-connection.js";
+export * from "./sqlite-attempt-rows.js";
 export * from "./state-backup.js";
 export * from "./state-database.js";
 export * from "./work-execution-schema.js";
