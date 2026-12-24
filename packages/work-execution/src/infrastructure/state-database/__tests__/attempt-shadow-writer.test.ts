@@ -2,6 +2,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -23,10 +24,14 @@ import type * as NodeSqliteModule from '../node-sqlite.js';
 import { openStateDatabase, type StateDatabase } from '../state-database.js';
 import { ensureWorkExecutionSchema } from '../work-execution-schema.js';
 
-const sqliteModule = vi.hoisted(() => ({ missing: false }));
+const sqliteModule = vi.hoisted(() => ({ missing: false, loads: 0 }));
 vi.mock('../node-sqlite.js', async (importOriginal) => {
   const actual = await importOriginal<typeof NodeSqliteModule>();
-  return { ...actual, loadNodeSqlite: () => (sqliteModule.missing ? null : actual.loadNodeSqlite()) };
+  const loadNodeSqlite = () => {
+    sqliteModule.loads += 1;
+    return sqliteModule.missing ? null : actual.loadNodeSqlite();
+  };
+  return { ...actual, loadNodeSqlite };
 });
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
@@ -273,6 +278,47 @@ describe('the attempt shadow writer', () => {
     expect(await rows(handle)).toEqual([]);
     expect(signals).toEqual([]);
     expect(adapter.shadowFailures).toBe(0);
+  });
+
+  it('keeps the save and the failed result when the error line cannot be appended', async () => {
+    const dir = stateDir();
+    writeFileSync(databaseFile(dir), 'not a database '.repeat(100), { mode: 0o600 });
+    mkdirSync(errorFile(dir));
+    const { adapter, signals } = watched(dir);
+
+    await adapter.saveAttempt(record('a-1'));
+
+    expect(inFile(dir).map((item) => item.id)).toEqual(['a-1']);
+    expect(signals).toEqual(['a-1']);
+    expect(adapter.shadowFailures).toBe(1);
+    expect(writeAttemptShadow(dir, record('a-2'))).toEqual({ kind: 'failed', reason: 'file-damaged' });
+    expect(readdirSync(errorFile(dir))).toEqual([]);
+  });
+
+  it('reports an error that is no named refusal as unknown, without its message', () => {
+    const dir = stateDir();
+    const handle = makeDatabase(dir, 'shadow');
+    expect(writeAttemptShadow(dir, record('a-1'))).toEqual({ kind: 'written' });
+    // The kept handle does not look at the schema again, so the write itself fails inside SQLite.
+    const other = new DatabaseSync(databaseFile(dir));
+    other.exec('DROP TABLE attempt');
+    other.close();
+
+    expect(writeAttemptShadow(dir, record('a-2'))).toEqual({ kind: 'failed', reason: 'unknown' });
+
+    expect(logged(dir).map((line) => line['reason'])).toEqual(['unknown']);
+    expect(readFileSync(errorFile(dir), 'utf8')).not.toMatch(/no such table|work-execution/);
+  });
+
+  it('opens the database once for saves to the same file', () => {
+    const dir = stateDir();
+    makeDatabase(dir, 'shadow');
+    sqliteModule.loads = 0;
+
+    expect(writeAttemptShadow(dir, record('a-1'))).toEqual({ kind: 'written' });
+    expect(writeAttemptShadow(dir, record('a-2'))).toEqual({ kind: 'written' });
+
+    expect(sqliteModule.loads).toBe(1);
   });
 
   it('logs only time, id and reason code and stops at the size limit', () => {
