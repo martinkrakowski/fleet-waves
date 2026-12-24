@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -220,6 +220,50 @@ describe('the attempt store marker', () => {
     setRow(handle, 'shadow', GENERATION);
 
     expect(await reasonOf(() => adapter.listAllAttempts())).toBe('not-switched');
+  });
+
+  it('refuses reads and saves once the opened database file is removed', async () => {
+    const dir = stateDir();
+    makeDatabase(dir, { mode: 'database', generation: GENERATION });
+    writeMarker(dir);
+    const adapter = new AttemptRepositoryAdapter({ stateDir: dir });
+    await adapter.saveAttempt(record('a-1'));
+    expect((await adapter.listAllAttempts()).map((item) => item.id)).toEqual(['a-1']);
+
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${databaseFile(dir)}${suffix}`, { force: true });
+
+    expect(await reasonOf(() => adapter.saveAttempt(record('a-2')))).toBe('database-missing');
+    expect(await reasonOf(() => adapter.findAttemptById('a-1'))).toBe('database-missing');
+    expect(await reasonOf(() => adapter.listAttemptsByWorkOrder('wo-1'))).toBe('database-missing');
+    expect(await reasonOf(() => adapter.listAllAttempts())).toBe('database-missing');
+    expect(existsSync(databaseFile(dir))).toBe(false);
+  });
+
+  it('reads and saves in the new file after the database was replaced under the same generation', async () => {
+    const dir = stateDir();
+    makeDatabase(dir, { mode: 'database', generation: GENERATION });
+    writeMarker(dir);
+    const adapter = new AttemptRepositoryAdapter({ stateDir: dir });
+    await adapter.saveAttempt(record('old'));
+    expect((await adapter.listAllAttempts()).map((item) => item.id)).toEqual(['old']);
+
+    const other = stateDir();
+    const next = makeDatabase(other, { mode: 'database', generation: GENERATION });
+    await new AttemptRepositoryAdapter({ database: { handle: next, filePath: databaseFile(other) } }).saveAttempt(
+      record('new'),
+    );
+    // Closing folds the write-ahead log into the file, so the one file holds everything.
+    handles.splice(handles.indexOf(next), 1);
+    next.close();
+    for (const suffix of ['-wal', '-shm']) rmSync(`${databaseFile(dir)}${suffix}`, { force: true });
+    renameSync(databaseFile(other), databaseFile(dir));
+
+    expect((await adapter.listAllAttempts()).map((item) => item.id)).toEqual(['new']);
+    expect(await adapter.findAttemptById('old')).toBeNull();
+    await adapter.saveAttempt(record('after'));
+
+    const reopened = openRaw(dir);
+    expect((await inDatabase(reopened, dir)).map((item) => item.id).sort()).toEqual(['after', 'new']);
   });
 
   it('a save that waited for the file lock finds the marker and writes to the database', async () => {
