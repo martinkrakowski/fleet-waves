@@ -470,6 +470,37 @@ describe('OwnerItem open and create', () => {
   });
 });
 
+describe('OwnerItem direction marks', () => {
+  const MARKS = [
+    ['U+061C', '\u061c'],
+    ['U+200E', '\u200e'],
+    ['U+200F', '\u200f'],
+    ['U+FEFF', '\ufeff'],
+  ];
+
+  it.each(MARKS)('refuses to open an item whose text carries %s, without echoing it', (_name, mark) => {
+    const text = `which${mark}base?`;
+    for (const overrides of [{ subject: text }, { finding: text }, { recommendation: text }, { options: ['ok', text] }]) {
+      const result = OwnerItem.open({ ...OPEN_MERGE, ...overrides }, NOW);
+      expect(result).toMatchObject({ success: false, code: 'invalid' });
+      expect(result.success ? '' : result.error.message).not.toContain(text);
+    }
+  });
+
+  it.each(MARKS)('reads a stored subject carrying %s without the mark', (_name, mark) => {
+    const result = OwnerItem.create({ ...baseRecord(), subject: `which${mark} base${mark}?` });
+    expect(result.success && result.value.toRecord().subject).toBe('which base?');
+  });
+
+  it('reads a stored subject with nothing left to show, or a secret shape once unmarked, as a fixed text', () => {
+    const split = `${fakeSecretShape().slice(0, 3)}\u200e${fakeSecretShape().slice(3)}`;
+    for (const subject of ['\u200e\u200f', split]) {
+      const result = OwnerItem.create({ ...baseRecord(), subject });
+      expect(result.success && result.value.toRecord().subject).toBe('(subject not shown)');
+    }
+  });
+});
+
 describe('OwnerItem optional finding, options and recommendation', () => {
   const OPTIONAL_FIELDS = {
     finding: 'the check was dropped',

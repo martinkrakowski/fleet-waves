@@ -8,9 +8,13 @@
  * as the brief requires.
  */
 
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+import { ListOwnerItemsUseCase, OwnerItemRepositoryAdapter } from '@fleet/operator-coordination';
 import { ReadOwnerTodoUseCase as PackageRootUseCase } from '@fleet/work-execution';
 
 import type { ReadOwnerTodoResult } from '../../ports/in/ReadOwnerTodoPort.in-port.js';
@@ -525,6 +529,54 @@ describe('ReadOwnerTodoUseCase refusals', () => {
       const todo = (result as unknown as { todo: { sources: { source: string }[] } }).todo;
       expect(todo.sources.find((s) => s.source === c.source)).toMatchObject({ status: 'not-read', reason: 'unavailable' });
       expect(JSON.stringify(result)).not.toContain(text);
+    }
+  });
+
+  it('shows a stored subject carrying a mark without it, beside the other stored items', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'owner-todo-'));
+    try {
+      const stored = (itemId: string, number: number, subject: string): Record<string, unknown> => ({
+        revision: 1,
+        item: {
+          version: 1,
+          itemId,
+          projectId: 'example-project',
+          kind: 'merge',
+          subject,
+          refs: [{ kind: 'pr', repository: 'example-org/example-repo', number }],
+          blocks: [],
+          createdAtIso: CREATED_AT,
+          createdBy: 'orch-example-1',
+          state: 'open',
+          resolution: null,
+          withdrawal: null,
+          history: [{ event: 'opened', atIso: CREATED_AT, reason: null }],
+        },
+      });
+      await writeFile(
+        join(stateDir, 'owner-items.json'),
+        JSON.stringify([stored('oi-marked', 1, 'merge\u200e first'), stored('oi-plain', 2, 'merge second')]),
+      );
+      const list = new ListOwnerItemsUseCase({ itemRepo: new OwnerItemRepositoryAdapter({ stateDir }) });
+      const useCase = new ReadOwnerTodoUseCase({
+        ownerItemsRead: new OwnerItemsReadAdapter(
+          {
+            listOwnerItems: (request: unknown) => list.listOwnerItems(request as never),
+            listOwnerQuestions: () => Promise.resolve({ questions: [] }),
+          } as never,
+          () => READ_AT,
+          { isProxy: types.isProxy },
+        ),
+        nowIso: () => NOW,
+        isProxy: types.isProxy,
+      });
+      const result = await useCase.readOwnerTodo();
+      expect(result).toMatchObject({ outcome: 'read', todo: { complete: true } });
+      expect(JSON.stringify(result)).toContain('merge first');
+      expect(JSON.stringify(result)).toContain('merge second');
+      expect(JSON.stringify(result)).not.toContain('\u200e');
+    } finally {
+      await rm(stateDir, { recursive: true, force: true });
     }
   });
 

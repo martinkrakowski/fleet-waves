@@ -118,6 +118,35 @@ function isForbiddenControlCodePoint(codePoint: number): boolean {
   );
 }
 
+/**
+ * The direction marks and the byte order mark. A new item may not carry one in
+ * its text; a stored item that does is still read.
+ */
+const TEXT_MARK_PATTERN = /[\u061c\u200e\u200f\ufeff]/u;
+const UNSHOWN_SUBJECT = '(subject not shown)';
+
+function hasTextMark(value: unknown): boolean {
+  return typeof value === 'string' && TEXT_MARK_PATTERN.test(value);
+}
+
+/**
+ * A stored subject without its marks. When nothing is left to show, or what is
+ * left is secret-shaped, a fixed text stands in for it.
+ */
+function readableSubject(subject: string): string {
+  if (!hasTextMark(subject)) {
+    return subject;
+  }
+  const stripped = subject.replace(new RegExp(TEXT_MARK_PATTERN, 'gu'), '');
+  return stripped.trim() === '' || isSecretShaped(stripped) ? UNSHOWN_SUBJECT : stripped;
+}
+
+/** The refusal of a new item whose text carries a mark, or null. It never echoes the text. */
+function newTextMarkError(subject: unknown, optional: OwnerItemOptionalFields): string | null {
+  const texts = [subject, optional.finding, optional.recommendation, ...(optional.options ?? [])];
+  return texts.some(hasTextMark) ? 'OwnerItem text must not carry a direction mark or a byte order mark' : null;
+}
+
 function idFieldError(field: string, value: unknown): string | null {
   if (typeof value !== 'string') {
     return `OwnerItem ${field} must be a non-empty id of at most 256 bytes`;
@@ -962,14 +991,18 @@ export class OwnerItem {
 
   /** The only way in; also used to read a stored record. Never throws. */
   static create(input: unknown): OwnerItemResult {
+    return OwnerItem.validate(input, false);
+  }
+
+  private static validate(input: unknown, isNew: boolean): OwnerItemResult {
     try {
-      return OwnerItem.createUnchecked(input);
+      return OwnerItem.createUnchecked(input, isNew);
     } catch {
       return unreadableInputResult();
     }
   }
 
-  private static createUnchecked(input: unknown): OwnerItemResult {
+  private static createUnchecked(input: unknown, isNew: boolean): OwnerItemResult {
     const record = readPlainObjectWithOptional(input, RECORD_REQUIRED_KEYS, RECORD_KEYS, {
       refuseOptionalAccessors: true,
     });
@@ -1021,12 +1054,16 @@ export class OwnerItem {
     if (!optional.ok) {
       return fail(optional.error);
     }
+    const markError = isNew ? newTextMarkError(record.subject, optional.fields) : null;
+    if (markError !== null) {
+      return fail(markError);
+    }
     const finalRecord: OwnerItemRecord = {
       version: 1,
       itemId: record.itemId as string,
       projectId: record.projectId as string,
       kind,
-      subject: record.subject === null ? null : (record.subject as string),
+      subject: record.subject === null ? null : readableSubject(record.subject as string),
       refs: freezeRefs(refsCopy),
       blocks: freezeBlocks(blocksCopy),
       createdAtIso,
@@ -1045,8 +1082,8 @@ export class OwnerItem {
 
   /**
    * Builds and validates a new item from its open fields and the injected
-   * clock. Never throws. The optional fields are passed on as they are;
-   * `create` validates them.
+   * clock. Never throws. The optional fields are passed on as they are and
+   * validated with the rest; a text carrying a direction mark is refused.
    */
   static open(input: unknown, nowIso: string): OwnerItemResult {
     let parsed: Record<string, unknown> | null;
@@ -1076,7 +1113,7 @@ export class OwnerItem {
       history: [{ event: 'opened', atIso: nowIso, reason: null }],
       ...presentOptionalFields(parsed),
     };
-    return OwnerItem.create(record);
+    return OwnerItem.validate(record, true);
   }
 
   observePullRequest(input: unknown): OwnerItemResult {
