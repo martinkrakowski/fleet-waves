@@ -242,6 +242,16 @@ describe('positionedErrors', () => {
     ]);
   });
 
+  it('keeps the refusal of a file whose route patterns are past the work limit', () => {
+    const file = example('multi-machine');
+    (file.policy as Json).forbiddenRoutes = [{ tool: 'a', modelPattern: `${MARK}${'a'.repeat(100_000)}` }];
+    (file.seats as Json[])[0].model = `${MARK}-${'a'.repeat(10_000)}`;
+    const errors = errorsOf(file);
+    const refusal = 'policy.forbiddenRoutes: too many or too long patterns to check';
+    expect(errors).toContain(refusal);
+    expect(positionedErrors(file, errors)).toContain(refusal);
+  });
+
   it('replaces the file path of a loader line', () => {
     const file = `/srv/${MARK}/fleet.json`;
     expect(positionedErrors(undefined, [`${file}: unreadable`, `${file}: invalid JSON`], file)).toEqual([
