@@ -85,17 +85,27 @@ const SNAPSHOT_FAILURES: Readonly<Record<string, RunInvariantChecksRefusalReason
   malformed: 'snapshot-malformed',
 };
 
-/** Each check's last `MAX_VERDICT_HISTORY` verdicts, oldest first, codes only. */
+/** The check's verdict in one run, or null when the run lacks the check. */
+function verdictIn(run: readonly InvariantResult[] | undefined, id: InvariantId): InvariantVerdict | null {
+  const verdict = Array.isArray(run) ? (run as readonly InvariantResult[]).find((result) => result?.id === id)?.verdict : undefined;
+  return verdict === 'ok' || verdict === 'fail' || verdict === 'unknown' ? verdict : null;
+}
+
+/**
+ * Each check's last `MAX_VERDICT_HISTORY` verdicts, oldest first, codes only. A history ends at the first
+ * run, seen from the newest one, that lacks the check: a gap is never closed.
+ */
 function verdictHistoryOf(runs: readonly (readonly InvariantResult[])[]): Partial<Record<InvariantId, readonly InvariantVerdict[]>> {
-  const out: Partial<Record<InvariantId, InvariantVerdict[]>> = {};
+  const out: Partial<Record<InvariantId, readonly InvariantVerdict[]>> = {};
   try {
-    for (const run of runs.slice(-MAX_VERDICT_HISTORY)) {
-      if (!Array.isArray(run)) continue;
-      for (const result of run) {
-        if (result === undefined || result === null || !INVARIANT_IDS.includes(result.id)) continue;
-        if (result.verdict !== 'ok' && result.verdict !== 'fail' && result.verdict !== 'unknown') continue;
-        (out[result.id as InvariantId] ??= []).push(result.verdict);
+    for (const id of INVARIANT_IDS) {
+      const verdicts: InvariantVerdict[] = [];
+      for (let i = runs.length - 1; i >= 0 && verdicts.length < MAX_VERDICT_HISTORY; i -= 1) {
+        const verdict = verdictIn(runs[i], id);
+        if (verdict === null) break;
+        verdicts.unshift(verdict);
       }
+      if (verdicts.length > 0) out[id] = verdicts;
     }
   } catch {
     return {};
