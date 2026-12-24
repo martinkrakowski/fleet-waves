@@ -426,7 +426,7 @@ describe('LaneRunStatusIndexAdapter', () => {
     }
   });
 
-  it('replaces the index atomically and leaves the event log as it is', async () => {
+  it('replaces the index atomically and keeps the logged event lines', async () => {
     const adapter = await adapterWithRunA();
     const eventsBefore = await fs.readFile(eventsPath());
 
@@ -439,7 +439,7 @@ describe('LaneRunStatusIndexAdapter', () => {
     });
     expect(await runEntry(RUN_B)).toMatchObject({ runId: RUN_B, revision: 3 });
     expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
-    expect(await fs.readFile(eventsPath())).toEqual(eventsBefore);
+    expect((await fs.readFile(eventsPath(), 'utf8')).startsWith(eventsBefore.toString('utf8'))).toBe(true);
   });
 
   it('restores the old index when a replace fails after its rename, and throws when it cannot', async () => {
@@ -594,5 +594,76 @@ describe('LaneRunStatusIndexAdapter', () => {
     expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_A, 1)]), 2)).toMatchObject({
       outcome: 'replaced',
     });
+  });
+
+  const removed = (target: string, revision = 1): StatusEventRecord => ({
+    ...stateChanged(target, revision),
+    kind: 'run-removed',
+    state: null,
+  });
+  /** Tombstones for `count` runs that are neither RUN_A nor RUN_B. */
+  const tombstones = (count: number): Record<string, number> =>
+    Object.fromEntries(Array.from({ length: count }, (_unused, index) => [runId(index + 100), 1]));
+
+  it('logs only the events that change the index, so no logged revision is used twice', async () => {
+    const adapter = await adapterWithRunA();
+
+    expect(await adapter.appendEvents([runCreated(RUN_A), runCreated(RUN_A)])).toMatchObject({
+      applied: 0,
+      ignored: 2,
+    });
+    expect(await adapter.appendEvents([stateChanged(RUN_A)])).toEqual(appendedResult(1, 2));
+
+    expect(await loggedRevisions(RUN_A)).toEqual([1, 2]);
+  });
+
+  it('does not bring a removed run back from ignored duplicate creates', async () => {
+    const adapter = await adapterWithRunA();
+    await adapter.appendEvents([runCreated(RUN_A), runCreated(RUN_A)]);
+    expect(await adapter.appendEvents([removed(RUN_A)])).toMatchObject({ applied: 1 });
+
+    expect(await adapter.appendEvents([runCreated(RUN_B)])).toMatchObject({ applied: 1 });
+
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+  });
+
+  it('does not delete a live run because of an earlier ignored removal', async () => {
+    const adapter = new LaneRunStatusIndexAdapter({ stateDir: tempDir });
+    expect(await adapter.appendEvents([removed(RUN_A, 5)])).toMatchObject({ applied: 0, ignored: 1 });
+    expect(await adapter.appendEvents([runCreated(RUN_A)])).toMatchObject({ applied: 1 });
+
+    expect(await adapter.appendEvents([runCreated(RUN_B)])).toMatchObject({ applied: 1 });
+
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'found' });
+  });
+
+  it('lets a replace shed tombstones at the cap, and no older line brings a shed run back', async () => {
+    const adapter = await adapterWithRunA();
+    await adapter.appendEvents([removed(RUN_A)]);
+    const full = {
+      ...snapshotIndex([entryOf(RUN_B, 1)]),
+      removedRevisions: { ...tombstones(4095), [RUN_A]: 2 },
+    };
+    // Seeded directly: a store that is already at the tombstone cap.
+    await fs.writeFile(indexPath(), JSON.stringify({ ...full, indexRevision: 2 }), 'utf8');
+    expect(await adapter.appendEvents([removed(RUN_B)])).toEqual(refusedResult('too-large'));
+
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 1)]), 2)).toMatchObject({
+      outcome: 'replaced',
+    });
+
+    expect((await readIndexFile())['removedRevisions']).toEqual({});
+    expect(await adapter.appendEvents([removed(RUN_B)])).toEqual(appendedResult(1, 8));
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+  });
+
+  it('accepts a replace that drops a live run when its tombstones are at the cap', async () => {
+    const adapter = await adapterWithRunA();
+    const next = { ...snapshotIndex([]), removedRevisions: tombstones(4096) };
+
+    expect(await adapter.replaceIndex(next, 1)).toMatchObject({ outcome: 'replaced', runCount: 0 });
+
+    expect(await adapter.appendEvents([runCreated(RUN_B)])).toEqual(appendedResult(1, 8));
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
   });
 });

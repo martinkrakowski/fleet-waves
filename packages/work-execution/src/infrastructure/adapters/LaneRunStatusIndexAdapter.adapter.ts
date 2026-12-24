@@ -12,6 +12,7 @@ import { types } from 'node:util';
 import type { IsProxy } from '@fleet/shared';
 
 import {
+  STATUS_INDEX_MAX_RUNS,
   STATUS_PROJECTION_VERSION,
   STATUS_REDUCE_MAX_EVENTS_PER_CHUNK,
   readStatusEvent,
@@ -79,6 +80,12 @@ type EventAppendResult =
   | { readonly ok: true; readonly state: EventAppendState }
   | { readonly ok: false };
 
+/** The log's events, oldest first; those from `replacedAt` on follow the last replace. */
+interface LoggedEvents {
+  readonly events: readonly StatusEventRecord[];
+  readonly replacedAt: number;
+}
+
 /** One loaded index: the decoded value, whether it was absent, and its exact bytes. */
 type LoadedIndex =
   | {
@@ -130,20 +137,25 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           if (logged === null) {
             return { outcome: 'refused' as const, reason: 'store-unreadable' as const };
           }
-          if (loaded.absent && logged.length > 0) {
+          if (loaded.absent && logged.events.length > 0) {
             return { outcome: 'refused' as const, reason: 'index-missing' as const };
           }
-          const base = this.foldLoggedEvents(loaded.index, logged);
+          const base = this.foldLoggedEvents(loaded.index, logged.events.slice(logged.replacedAt));
           if (!base.ok) {
             return { outcome: 'refused' as const, reason: base.reason };
           }
           const stamped = this.stampRevisions(batch.events, base.value);
-          const reduced = reduceStatusEvents(stamped, this.isProxy, base.value);
+          // Only events that change the index are logged: an ignored one could
+          // apply when the log is folded again, and its revision is not used up.
+          const changes: StatusEventRecord[] = [];
+          const reduced = reduceStatusEvents(stamped, this.isProxy, base.value, (position) => {
+            changes.push(stamped[position] as StatusEventRecord);
+          });
           if (!reduced.ok) {
             return { outcome: 'refused' as const, reason: reduced.reason };
           }
-          const eventAppend = await this.appendEventLines(stamped);
-          if (!eventAppend.ok) {
+          const eventAppend = changes.length === 0 ? null : await this.appendEventLines(changes);
+          if (eventAppend !== null && !eventAppend.ok) {
             return { outcome: 'refused' as const, reason: 'write-failed' as const };
           }
           try {
@@ -153,7 +165,9 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
             if (!indexRestored) {
               throw error;
             }
-            await this.restoreEventAppend(eventAppend.state);
+            if (eventAppend !== null) {
+              await this.restoreEventAppend(eventAppend.state);
+            }
             return { outcome: 'refused' as const, reason: 'write-failed' as const };
           }
           return {
@@ -251,7 +265,12 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           if (logged === null) {
             return { outcome: 'refused' as const, reason: 'store-unreadable' as const };
           }
-          const folded = this.foldLoggedEvents(current ?? EMPTY_STATUS_INDEX, logged);
+          // With no readable index there is nothing to fold onto, and a refused
+          // fold must not block the replace that repairs the store.
+          const folded =
+            current === null
+              ? { ok: true as const, value: EMPTY_STATUS_INDEX }
+              : this.foldLoggedEvents(current, logged.events.slice(logged.replacedAt));
           if (!folded.ok) {
             return { outcome: 'refused' as const, reason: folded.reason };
           }
@@ -275,13 +294,23 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
             return { outcome: 'refused' as const, reason: 'revision-conflict' as const };
           }
           const merged = readStatusSnapshotIndex(
-            this.keepRevisionFloors(read.value, folded.value, logged),
+            this.keepRevisionFloors(read.value, folded.value, logged.events),
             this.isProxy,
           );
           if (!merged.ok) {
             return { outcome: 'refused' as const, reason: merged.reason };
           }
           const value = merged.value;
+          // Lines before this mark are never folded again, so a replace may drop
+          // tombstones. It goes first: a mark with no new index loses nothing.
+          if (logged.events.length > 0) {
+            const marked = await this.appendEventLines([
+              { version: STATUS_PROJECTION_VERSION, replacedAtRevision: value.indexRevision },
+            ]);
+            if (!marked.ok) {
+              return { outcome: 'refused' as const, reason: 'write-failed' as const };
+            }
+          }
           try {
             await writeFileDurably(this.indexPath, `${JSON.stringify(value, null, 2)}\n`);
           } catch (error: unknown) {
@@ -321,7 +350,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
    * STATUS_EVENTS_TAIL_BYTES. A torn or foreign line is skipped. A missing log
    * holds none; `null` when the log cannot be read.
    */
-  private async readLoggedEvents(scope: 'all' | 'tail'): Promise<StatusEventRecord[] | null> {
+  private async readLoggedEvents(scope: 'all' | 'tail'): Promise<LoggedEvents | null> {
     let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
       handle = await fs.open(
@@ -329,7 +358,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
         fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
       );
     } catch (error: unknown) {
-      return isENOENT(error) ? [] : null;
+      return isENOENT(error) ? { events: [], replacedAt: 0 } : null;
     }
     try {
       const stat = await handle.stat();
@@ -337,11 +366,16 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
         return null;
       }
       const events: StatusEventRecord[] = [];
+      let replacedAt = 0;
       const decode = (line: string): void => {
         let parsed: unknown;
         try {
           parsed = JSON.parse(line) as unknown;
         } catch {
+          return;
+        }
+        if (typeof parsed === 'object' && parsed !== null && Object.hasOwn(parsed, 'replacedAtRevision')) {
+          replacedAt = events.length;
           return;
         }
         const read = readStatusEvent(parsed, this.isProxy);
@@ -364,7 +398,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
         lines.forEach(decode);
       }
       decode(rest);
-      return events;
+      return { events, replacedAt };
     } catch {
       return null;
     } finally {
@@ -400,8 +434,9 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
   }
 
   /**
-   * The replacement with no run's revision below the one the store or the log
-   * already used, so no revision is used twice and no older line folds back.
+   * The replacement with no kept run's revision below the one already used. A
+   * live run it drops gets a tombstone while there is room; older tombstones it
+   * does not carry are shed.
    */
   private keepRevisionFloors(
     next: StatusSnapshotIndex,
@@ -421,8 +456,15 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
       const entry = Object.hasOwn(runs, runId) ? runs[runId] : undefined;
       if (entry !== undefined) {
         runs[runId] = { ...entry, revision: Math.max(entry.revision, floor) };
-      } else {
+      } else if (Object.hasOwn(removedRevisions, runId)) {
         removedRevisions[runId] = Math.max(removedRevisions[runId] ?? 0, floor);
+      }
+    }
+    let room = STATUS_INDEX_MAX_RUNS - Object.keys(removedRevisions).length;
+    for (const runId of Object.keys(current.runs)) {
+      if (room > 0 && !Object.hasOwn(runs, runId) && !Object.hasOwn(removedRevisions, runId)) {
+        removedRevisions[runId] = floors.get(runId) as number;
+        room -= 1;
       }
     }
     return { ...next, runs, removedRevisions };
@@ -505,10 +547,10 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
   }
 
   /**
-   * Appends the event lines and remembers the pre-append size; a failed append
+   * Appends the log lines and remembers the pre-append size; a failed append
    * is cut back, and a failed cut-back is propagated, never a clean refusal.
    */
-  private async appendEventLines(events: readonly StatusEventRecord[]): Promise<EventAppendResult> {
+  private async appendEventLines(events: readonly object[]): Promise<EventAppendResult> {
     const target = this.eventsPath;
     const opened = await this.openEventLog(target);
     if (opened === null) {
@@ -588,7 +630,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
   /** Writes every event byte, including the header for an empty log. */
   private async writeEventLines(
     handle: Awaited<ReturnType<typeof fs.open>>,
-    events: readonly StatusEventRecord[],
+    events: readonly object[],
     originalSize: number,
   ): Promise<void> {
     const parts: Buffer[] = [];

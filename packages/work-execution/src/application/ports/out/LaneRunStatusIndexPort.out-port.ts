@@ -83,7 +83,8 @@ export interface LaneRunStatusIndexPort {
   /**
    * Appends one validated batch (at most STATUS_REDUCE_MAX_EVENTS_PER_CHUNK
    * events) to the event log and folds it into the snapshot index under the
-   * store's lock; the batch is accepted or refused as a whole. Events the log
+   * store's lock; the batch is accepted or refused as a whole. Only events that
+   * change the index are logged; an ignored one uses no revision. Events the log
    * holds above the index's revisions (a write cut short) are folded in first,
    * so their revisions are never used again. A missing index beside a log that
    * holds events is `index-missing`: only a replace may create it.
@@ -98,8 +99,9 @@ export interface LaneRunStatusIndexPort {
    * old index in place. `expectedIndexRevision` is the revision the rebuild read
    * before it started, or `null` when it found no readable index. It is
    * `revision-conflict` when the store has moved on since, or when `index` does
-   * not carry a higher revision. No run's revision is lowered, and a dropped run
-   * keeps a tombstone.
+   * not carry a higher revision. No kept run's revision is lowered, and a dropped
+   * run gets a tombstone while there is room. Tombstones `index` leaves out are
+   * shed, and events logged before the replace are not folded again.
    */
   replaceIndex(
     index: StatusSnapshotIndex,
