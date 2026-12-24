@@ -287,6 +287,7 @@ const CONSTANT_RULES: readonly RegExp[] = [
   /^must contain at most \d+ seat ids$/,
   /^must list at most \d+ roots$/,
   /^at most \d+ entries$/,
+  /^only the first \d+ errors are listed$/,
   new RegExp(`^must be one of ${RUNNER_AVAILABILITY_VALUES.join(', ')}$`),
   /^must be one of active, inactive(, trial)?$/,
   /^must be (a short plain text|an ISO date and time with a zone)$/,
@@ -621,8 +622,11 @@ export function positionedErrors(raw: unknown, errors: readonly string[], file?:
       if (shared.budget.left <= 0) {
         return 'installation: not valid';
       }
+      // A line that is too long with the path is too long without it: it is not copied.
       const line =
-        prefix !== undefined && error.startsWith(prefix) ? `installation: ${error.slice(prefix.length)}` : error;
+        prefix !== undefined && error.length <= MAX_LINE_LENGTH + prefix.length && error.startsWith(prefix)
+          ? `installation: ${error.slice(prefix.length)}`
+          : error;
       // A line too long to walk is not read at all.
       return line.length > MAX_LINE_LENGTH ? 'installation: not valid' : positionedLine(line, raw, shared);
     } catch {

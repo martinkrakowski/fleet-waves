@@ -708,6 +708,19 @@ describe('route patterns', () => {
     expect(named(recommend(ids, [], ['PROVIDER-A/GLM*']))).toEqual([...ids, 'grok-4.7']);
   });
 
+  it('does not admit a model for an allow-list entry of another tool', () => {
+    const result = recommendSeats({
+      tools,
+      models: { opencode: [model('provider-a/glm-5.3', 'plan-quota')], grok: [model('grok-4.7')] },
+      policy: NO_POLICY,
+      allowedRoutes: [{ tool: 'grok', modelPattern: '*' }],
+    });
+    expect(named(result)).not.toContain('provider-a/glm-5.3');
+    expect(result).toMatchObject({
+      skipped: expect.arrayContaining([expect.stringContaining('provider-a/glm-5.3 on OpenCode skipped')]),
+    });
+  });
+
   it('admits no model past the work limit, and says why', () => {
     // Lengths count one more each, and `grok-4.7` counts 9: 10,000 times (19,991 + 9) is the limit itself.
     const pattern = `*${'a'.repeat(9_998)}`;

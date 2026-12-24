@@ -23,7 +23,12 @@ export interface TuiApiClientOptions {
   readonly timeoutMs?: number;
 }
 
-export type TuiApiFailure = { readonly ok: false; readonly reason: string };
+export type TuiApiFailure = {
+  readonly ok: false;
+  readonly reason: string;
+  /** Set only for a write that was started and got no usable answer: the server may have stored it. */
+  readonly outcomeUnknown?: true;
+};
 
 export interface TuiQuestionOption {
   readonly id: string;
@@ -125,10 +130,15 @@ interface RawResponse {
   readonly json: unknown;
 }
 
-/** `status` is set when a response arrived but its body could not be read or used. */
+/** `status` is set when a response arrived but its body could not be read or used; `cutOff` when it could not be read. */
 type RawResult =
   | { readonly ok: true; readonly response: RawResponse }
-  | (TuiApiFailure & { readonly status?: number });
+  | (TuiApiFailure & { readonly status?: number; readonly cutOff?: true });
+
+type RawFailure = Extract<RawResult, { readonly ok: false }>;
+
+/** The statuses with which the server says that it did not store a write. */
+const REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404, 409, 415, 422, 501]);
 
 function isAbort(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError';
@@ -171,6 +181,10 @@ async function readBoundedText(response: Response): Promise<BoundedText> {
   return { text: new TextDecoder().decode(joined), tooLarge: false };
 }
 
+function baseOf(options: TuiApiClientOptions): string {
+  return typeof options.baseUrl === 'string' ? options.baseUrl.trim().replace(/\/+$/, '') : '';
+}
+
 async function send(
   options: TuiApiClientOptions,
   method: 'GET' | 'POST',
@@ -178,7 +192,7 @@ async function send(
   headers: Record<string, string>,
   body: unknown,
 ): Promise<RawResult> {
-  const base = typeof options.baseUrl === 'string' ? options.baseUrl.trim().replace(/\/+$/, '') : '';
+  const base = baseOf(options);
   if (base.length === 0) {
     return fail('api-not-configured');
   }
@@ -213,7 +227,7 @@ async function send(
     read = await readBoundedText(response);
   } catch (error) {
     const failure = fail(isAbort(error) || controller.signal.aborted ? 'request-timeout' : 'network-error');
-    return typeof status === 'number' ? { ...failure, status } : failure;
+    return typeof status === 'number' ? { ...failure, status, cutOff: true } : failure;
   } finally {
     clearTimeout(timer);
   }
@@ -265,6 +279,16 @@ function statusFailure(response: RawResponse, allowConflict: boolean): string | 
     default:
       return 'unexpected-status';
   }
+}
+
+const unknownOutcome = (reason: string): TuiApiFailure => ({ ok: false, reason, outcomeUnknown: true });
+
+/** A started write without a readable body: a cut-off refusal is named by its status, the rest is not known. */
+function unreadWrite(raw: RawFailure): TuiApiFailure {
+  if (raw.cutOff === true && raw.status !== undefined && REFUSAL_STATUSES.has(raw.status)) {
+    return fail(statusFailure({ status: raw.status, json: undefined }, false) ?? 'refused');
+  }
+  return unknownOutcome(raw.reason);
 }
 
 function okResult(json: unknown): object | null {
@@ -411,25 +435,28 @@ export function createTuiApiClient(options: TuiApiClientOptions): TuiApiClient {
     body: unknown,
     allowConflict: boolean,
   ): Promise<{ readonly ok: true; readonly status: number; readonly json: unknown } | TuiApiFailure> {
-    if (typeof options.baseUrl !== 'string' || options.baseUrl.trim().length === 0) {
+    // Checked here as well as in `send`: nothing is started for an empty base.
+    if (baseOf(options).length === 0) {
       return fail('api-not-configured');
     }
     const headers = authHeaders(options.token, body !== undefined);
     if (headers === null) {
       return fail('missing-token');
     }
+    const write = method === 'POST';
     const raw = await send(options, method, path, headers, body);
     if (!raw.ok) {
-      return fail(raw.reason);
+      return write ? unreadWrite(raw) : fail(raw.reason);
     }
+    const lost = write ? unknownOutcome : fail;
     try {
       const failure = statusFailure(raw.response, allowConflict);
       if (failure !== null) {
-        return fail(failure);
+        return REFUSAL_STATUSES.has(raw.response.status) ? fail(failure) : lost(failure);
       }
       return { ok: true, status: raw.response.status, json: raw.response.json };
     } catch {
-      return fail('malformed-envelope');
+      return lost('malformed-envelope');
     }
   }
 
@@ -474,11 +501,11 @@ export function createTuiApiClient(options: TuiApiClientOptions): TuiApiClient {
         const outcome = own(result, 'outcome');
         const replayed = own(result, 'replayed');
         if (result === null || outcome !== 'answered' || typeof replayed !== 'boolean') {
-          return fail('malformed-envelope');
+          return unknownOutcome('malformed-envelope');
         }
         return { ok: true, outcome: 'answered', replayed };
       } catch {
-        return fail('malformed-envelope');
+        return unknownOutcome('malformed-envelope');
       }
     },
     listPendingPermissions: async (threadId) => {
@@ -511,15 +538,17 @@ export function createTuiApiClient(options: TuiApiClientOptions): TuiApiClient {
       if (!res.ok) {
         return res;
       }
+      // A 409 says that another verdict is stored, so this one was not, readable or not.
+      const unread = res.status === 409 ? fail('conflict') : unknownOutcome('malformed-envelope');
       try {
         const result = okResult(res.json);
         const first = own(result, 'decision');
         if (result === null || (first !== 'allow' && first !== 'deny')) {
-          return fail('malformed-envelope');
+          return unread;
         }
         return { ok: true, decision: first, conflict: res.status === 409 };
       } catch {
-        return fail('malformed-envelope');
+        return unread;
       }
     },
   };
