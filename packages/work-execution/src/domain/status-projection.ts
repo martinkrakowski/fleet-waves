@@ -515,14 +515,18 @@ function decide(
   } as StatusSnapshotEntry);
 }
 
-function applyEvents(base: StatusSnapshotIndex, events: readonly StatusEventRecord[]): StatusReduceResult {
+function applyEvents(
+  base: StatusSnapshotIndex,
+  events: readonly StatusEventRecord[],
+  onApplied?: (position: number) => void,
+): StatusReduceResult {
   const runs = new Map(Object.entries(base.runs));
   const removed = new Map(Object.entries(base.removedRevisions));
   let indexRevision = base.indexRevision;
   let updatedAtMs = base.updatedAtMs;
   let applied = 0;
   let ignored = 0;
-  for (const event of events) {
+  for (const [position, event] of events.entries()) {
     const decision = decide(event, runs.get(event.runId), removed.get(event.runId));
     if (decision === 'unknown-run') {
       return fail('malformed');
@@ -536,6 +540,7 @@ function applyEvents(base: StatusSnapshotIndex, events: readonly StatusEventReco
     }
     indexRevision += 1;
     applied += 1;
+    onApplied?.(position);
     updatedAtMs = Math.max(updatedAtMs, event.recordedAtMs);
     if (decision === 'remove') {
       runs.delete(event.runId);
@@ -566,12 +571,15 @@ function applyEvents(base: StatusSnapshotIndex, events: readonly StatusEventReco
  * Folds one chunk of at most STATUS_REDUCE_MAX_EVENTS_PER_CHUNK events onto `baseIndex`
  * (or the empty index) in array order; callers with more events thread `baseIndex`
  * through successive chunks. Refuses with a typed reason, never throws, and a
- * refusal refuses the whole chunk. Cost is O(R + E), R <= STATUS_INDEX_MAX_RUNS.
+ * refusal refuses the whole chunk. `onApplied` is told the position of each event
+ * that changes the index; a later refusal still refuses the chunk. Cost is O(R + E),
+ * R <= STATUS_INDEX_MAX_RUNS.
  */
 export function reduceStatusEvents(
   events: unknown,
   isProxy: IsProxy,
   baseIndex?: unknown,
+  onApplied?: (position: number) => void,
 ): StatusReduceResult {
   let base = EMPTY_INDEX;
   if (baseIndex !== undefined) {
@@ -605,7 +613,7 @@ export function reduceStatusEvents(
     }
     parsed.push(read.value);
   }
-  return applyEvents(base, parsed);
+  return applyEvents(base, parsed, onApplied);
 }
 
 function stale(
