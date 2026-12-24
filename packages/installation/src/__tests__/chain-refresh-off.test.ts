@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
+import { parseInstallation } from '../parse.js';
 import { resolveMergePolicy } from '../policy.js';
-import type { PolicySection } from '../types.js';
+import type { FleetInstallationV2, PolicySection } from '../types.js';
+import { writeInstallationV2 } from '../write.js';
 
 function resolveWith(daemon: Record<string, unknown>) {
   const read = resolveMergePolicy({ daemon } as PolicySection);
@@ -27,5 +29,42 @@ describe('policy.daemon.chainRefresh off', () => {
     const off = resolveWith({ chainRefresh: 'off' });
     expect(off.daemon.chainRefresh).toBe('off');
     expect(off.policyRevision).toBe(resolveWith({}).policyRevision);
+  });
+});
+
+function fileWith(chainRefresh: string) {
+  return {
+    schemaVersion: 2,
+    hosts: {
+      local: {
+        transport: 'local',
+        worktreeRoot: '/srv/fleet/worktrees',
+        roles: ['orchestrator', 'lane-runner'],
+        runner: { kind: 'opencode', port: 46000 },
+      },
+    },
+    forge: { mode: 'none' },
+    policy: { daemon: { chainRefresh } },
+  };
+}
+
+describe('policy.daemon.chainRefresh off parsing', () => {
+  it('parses off without a warning and writes it back unchanged', () => {
+    const parsed = parseInstallation(fileWith('off'));
+    if (!parsed.ok) {
+      throw new Error('expected the file to parse');
+    }
+    expect(parsed.warnings ?? []).toEqual([]);
+    const written = writeInstallationV2(parsed.installation as FleetInstallationV2);
+    expect(written).toContain('"chainRefresh": "off"');
+    const reparsed = parseInstallation(JSON.parse(written));
+    if (!reparsed.ok) {
+      throw new Error('expected the written file to parse');
+    }
+    expect(reparsed.installation).toEqual(parsed.installation);
+    expect(reparsed.warnings ?? []).toEqual([]);
+
+    const upper = parseInstallation(fileWith('OFF'));
+    expect(upper.ok && upper.warnings).toEqual(['policy.daemon.chainRefresh: chain-refresh-mode-invalid']);
   });
 });
