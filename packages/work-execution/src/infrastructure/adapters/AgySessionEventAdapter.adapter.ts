@@ -71,7 +71,11 @@ export interface AgySessionEventAdapterOptions {
   readonly stateHome?: string;
   /** Wall-clock budget of each host command; defaults to 20 000 ms. */
   readonly timeoutMs?: number;
-  /** Lowers the read bound of `lock`, `out` and `last`; a longer file is refused. */
+  /**
+   * Lowers the read bounds of `lock`, `out` and `last` (64 KiB, 256 KiB and 64 KiB). A longer `lock` or `out`
+   * is refused; of a longer `last` the whole lines at its end are used, and it is refused when none is left.
+   * The `err` tail is not affected.
+   */
   readonly maxReadBytes?: number;
   /** The bounded page size; defaults to 500 and is clamped into 1..2000. */
   readonly maxEvents?: number;
