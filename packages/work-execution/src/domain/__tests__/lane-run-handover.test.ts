@@ -20,6 +20,7 @@ import {
   MAX_HANDOVER_BRIEF_BYTES,
   ARCHITECTURE_CONFIG_REVERT_REASON,
   isArchitectureConfigPath,
+  isRenderableHandoverPath,
   SUITES_LEFT_TO_GATE_NOTE,
 } from '../lane-run-handover.js';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
@@ -382,6 +383,27 @@ describe('renderHandoverBrief', () => {
     );
     expect(result.numberedFixes).toEqual(['[major]  — x']);
     expect(result.text).toContain("Run the brief's proof commands.");
+  });
+
+  it('accepts such a path for a caller and replaces it in the list it writes', () => {
+    const path = `src/${KEY_SHAPED}.ts`;
+    expect(isRenderableHandoverPath(path)).toBe(true);
+    expect(isRenderableHandoverPath(`src/gh${'p_'}${'B'.repeat(36)}.ts`)).toBe(false);
+    withheldRender(
+      { source: 'gate', gateReasonCodes: ['gate-failed'], unownedFailingFiles: [path] },
+      ['B'.repeat(10)],
+      PATH_WITHHELD,
+    );
+  });
+
+  it('withholds a command whose argument also breaks the character rule', () => {
+    const command = [`${PASSWORD_WORD}:`, `"${'q'.repeat(10)} z"`];
+    const result = withheldRender(
+      { findings: [finding({ severity: 'major', summary: 'x' })], proofCommands: [command, ['yarn', 'lint']] },
+      ['q'.repeat(10)],
+      PROOF_WITHHELD,
+    );
+    expect(result.text).toContain('```\nyarn lint\n```');
   });
 
   it('screens proof arguments before quoting them', () => {
@@ -1050,6 +1072,17 @@ describe('renderHandoverBrief output tails (GD2)', () => {
     const result = withheldRender(
       { source: 'gate', gatePredicates: tails.map((outputTail) => predicate({ outputTail })) },
       ["='ab"],
+      TAILS_WITHHELD,
+    );
+    expect(result.numberedFixes).toHaveLength(2);
+  });
+
+  it('screens two tails joined without their line prefixes', () => {
+    const tails = [`${PASSWORD_WORD}:`, `"${'q'.repeat(10)}"`];
+    expect(tails.some(flagged)).toBe(false);
+    const result = withheldRender(
+      { source: 'gate', gatePredicates: tails.map((outputTail) => predicate({ outputTail })) },
+      ['q'.repeat(10), TAIL_HEADER],
       TAILS_WITHHELD,
     );
     expect(result.numberedFixes).toHaveLength(2);

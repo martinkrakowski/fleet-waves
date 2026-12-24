@@ -8,7 +8,7 @@
  * nothing throws.
  */
 
-import { normaliseForScreen, snapshotPlainData } from '@fleet/shared';
+import { containsSecretShape, normaliseForScreen, snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 import { isPlanSecretShaped } from './lane-plan-sidecar.js';
 
@@ -232,7 +232,7 @@ const WITHHELD_BRIEF = '[original brief withheld]';
 
 /** Whether a path can be named in a handover: it passes the finding path rule and is not secret-shaped. */
 export function isRenderableHandoverPath(path: string): boolean {
-  return findingPathRejectOf(path) === undefined && !isPlanSecretShaped(path);
+  return findingPathRejectOf(path) === undefined && !containsSecretShape(path);
 }
 
 /** One forge-reported CI quality issue, before screening. */
@@ -526,24 +526,20 @@ function safeIsArray(value: unknown): boolean {
 
 /**
  * One command as it is written, or a null line when it is withheld whole: screened as its arguments joined
- * by spaces (which holds every single argument) and again as quoted. An argument is screened alone only to
- * tell whether it is excused from the character rule.
+ * by spaces and again as quoted. A withheld command is never written, so the character rule applies only
+ * to one that is passed on.
  */
 function screenedCommandOf(elements: readonly string[]): { ok: true; line: string | null } | { ok: false } {
-  const oversize = elements.some((element) => element.length > MAX_SCREENED_FIELD_CHARS);
-  const joined = oversize ? '' : elements.join(' ');
-  const withheld = oversize || flagged(joined);
-  const invalid = elements.some(
-    (element) => !(withheld && withheldField(element)) && !PROOF_COMMAND_ARGV_ELEMENT_PATTERN.test(element),
-  );
-  if (invalid) {
-    return { ok: false };
-  }
-  if (withheld) {
+  if (elements.some((element) => element.length > MAX_SCREENED_FIELD_CHARS)) {
     return { ok: true, line: null };
   }
+  const joined = elements.join(' ');
   const rendered = elements.map(quoteProofCommandElement).join(' ');
-  return { ok: true, line: rendered !== joined && flagged(rendered) ? null : rendered };
+  if (flagged(joined) || (rendered !== joined && flagged(rendered))) {
+    return { ok: true, line: null };
+  }
+  const invalid = elements.some((element) => !PROOF_COMMAND_ARGV_ELEMENT_PATTERN.test(element));
+  return invalid ? { ok: false } : { ok: true, line: rendered };
 }
 
 function safeProofCommandsOf(
@@ -775,7 +771,7 @@ interface HandoverParts {
   readonly originalBrief: string | null;
 }
 
-/** The quoted lines of the tail section, screened as the section they render as, before any trimming. */
+/** The quoted lines of the tail section, screened joined as they are and as the section they render as, before any trimming. */
 function tailPartsOf(tails: readonly string[], tailWithheld: boolean): { tailLines: string[]; tailWithheld: boolean } {
   if (tailWithheld || tails.length === 0) {
     return { tailLines: [], tailWithheld };
@@ -790,7 +786,7 @@ function tailPartsOf(tails: readonly string[], tailWithheld: boolean): { tailLin
     // therefore only ever finds at the real marker.
     .map((line) => TAIL_LINE_PREFIX + line);
   const section = [...TAIL_HEADER_LINES, ...tailLines, '```'].join('\n');
-  return flagged(section) ? { tailLines: [], tailWithheld: true } : { tailLines, tailWithheld: false };
+  return flagged(tails.join('\n')) || flagged(section) ? { tailLines: [], tailWithheld: true } : { tailLines, tailWithheld: false };
 }
 
 /** The original brief as it is passed on: the whole value and its section are screened before any cut. */
