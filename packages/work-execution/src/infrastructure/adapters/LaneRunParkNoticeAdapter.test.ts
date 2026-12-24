@@ -199,9 +199,9 @@ describe('LaneRunParkNoticeAdapter', () => {
         expect(ask.idempotencyKey).toBe(REQUEST.key);
         expect(ask.questionId).toBe(`park-question:${REQUEST.key}`);
         expect(ask.linkedRequestId).toBeNull();
-        expect(ask.doorKind).toBe(reason === 'one-way-door' ? 'one-way' : 'two-way');
-        if (reason === 'fix-no-progress' || reason === 'fix-seats-exhausted' || reason === 'escalation-seat-unavailable') {
-          // The run cannot continue: resume is not offered.
+        expect(ask.doorKind).toBe('two-way');
+        if (reason === 'one-way-door' || reason === 'fix-no-progress' || reason === 'fix-seats-exhausted' || reason === 'escalation-seat-unavailable') {
+          // A resume cannot work: it is not offered.
           expect(ask.options).toEqual([
             { id: 'stop', label: 'Stop the run', consequence: 'The lane run stops; its work order is released once no slot or other run still holds it, and the lane is re-run under a new work order.' },
             { id: 'leave', label: 'Leave the run parked', consequence: 'Nothing changes; the work order stays held until the run is stopped.' },
@@ -209,6 +209,7 @@ describe('LaneRunParkNoticeAdapter', () => {
           expect(ask.recommendation).toEqual({
             optionId: 'stop',
             because: {
+              'one-way-door': 'A resume is refused at a one-way door; the decision itself is made outside this question.',
               'fix-no-progress': 'A resume re-collects the same unchanged head and parks again.',
               'fix-seats-exhausted': 'Every fix seat in the plan was tried this round; a resume would fail at once.',
               'escalation-seat-unavailable': 'The escalation seat no longer exists, so a resume parks again.',
@@ -232,7 +233,7 @@ describe('LaneRunParkNoticeAdapter', () => {
           'one-way-door': {
             title: 'Lane run parked: one-way door (one-way-door)',
             body:
-              'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason one-way-door. The run reached a one-way door that the owner must decide before the run may continue. Choose resume or stop.',
+              'The conductor parked run run-42 of work order wo-7 in project proj-1 with reason one-way-door. The run reached a one-way door. Choose stop or leave.',
           },
           'owner-merge': {
             title: 'Lane run parked: owner merge (owner-merge)',

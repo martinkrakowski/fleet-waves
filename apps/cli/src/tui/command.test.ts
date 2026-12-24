@@ -311,11 +311,13 @@ interface Timer {
 
 /** What one read route answers: a good list, a refusal, or a reply the test releases later. */
 type Reply = 'good' | 'fail' | 'held';
+/** How a held request ends; `lost` is a connection that drops with no answer. */
+type Release = 'good' | 'fail' | 'lost';
 
 interface OfflineShell {
   readonly calls: Array<{ url: string; method: string }>;
   readonly timers: Timer[];
-  readonly held: Array<(reply: 'good' | 'fail') => void>;
+  readonly held: Array<(reply: Release) => void>;
   readonly route: { questions: Reply; permissions: Reply; runs: 'good' | 'fail'; write: 'good' | 'held' };
   readonly clock: { now: string };
   readonly props: () => Props & { stale?: boolean; readAtIso: string };
@@ -327,7 +329,10 @@ interface OfflineShell {
   readonly finish: () => Promise<number>;
 }
 
-async function offlineShell(runsAtStart: 'good' | 'fail' = 'good'): Promise<OfflineShell> {
+async function offlineShell(
+  runsAtStart: 'good' | 'fail' = 'good',
+  argv: readonly string[] = ['--thread-id', 'th-1'],
+): Promise<OfflineShell> {
   const calls: OfflineShell['calls'] = [];
   const timers: Timer[] = [];
   const held: OfflineShell['held'] = [];
@@ -340,13 +345,18 @@ async function offlineShell(runsAtStart: 'good' | 'fail' = 'good'): Promise<Offl
     calls.push({ url: String(url), method: String(init.method) });
     const isWrite = init.method === 'POST';
     const chosen = isWrite ? route.write : route[String(url).includes('/permissions') ? 'permissions' : 'questions'];
-    const settle = (reply: 'good' | 'fail') => (reply === 'good' ? good(url, init) : Promise.resolve(refused));
+    const settle = (reply: Release) => {
+      if (reply === 'lost') {
+        return Promise.reject(new Error('connection lost'));
+      }
+      return reply === 'good' ? good(url, init) : Promise.resolve(refused);
+    };
     if (chosen !== 'held') {
       return settle(chosen);
     }
-    return new Promise<Response>((resolve) => {
+    return new Promise<Response>((resolve, reject) => {
       held.push((reply) => {
-        void settle(reply).then(resolve);
+        void settle(reply).then(resolve, reject);
       });
     });
   }) as unknown as typeof fetch;
@@ -367,7 +377,7 @@ async function offlineShell(runsAtStart: 'good' | 'fail' = 'good'): Promise<Offl
     },
   };
   const h = recordingRender();
-  const run = tuiCommand(['--thread-id', 'th-1'], captureIo(), runtime, {
+  const run = tuiCommand(argv, captureIo(), runtime, {
     interactive: true,
     render: (tree) => {
       const rendered = h.render(tree);
@@ -593,6 +603,73 @@ describe('tuiCommand offline display', () => {
     shell.held[0]('good');
     await flush();
     expect(shell.screen()).toContain('answer recorded');
+    await shell.finish();
+  });
+
+  it('shows the write status above the runs when the screen moved to Runs during the write', async () => {
+    const shell = await offlineShell();
+    const runs = [...shell.props().rows];
+    await shell.act('next');
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    await shell.act('prev');
+    expect(shell.props().rows).toEqual(runs);
+    shell.held[0]('good');
+    await flush();
+    expect(runs.length).toBeGreaterThan(0);
+    expect(shell.props().rows).toEqual(['answer recorded', ...runs]);
+    await shell.act('reload');
+    expect(shell.props().rows).toEqual(runs);
+    await shell.finish();
+  });
+
+  it('shows an unknown outcome above the runs when the screen moved to Runs during the write', async () => {
+    const shell = await offlineShell();
+    const runs = [...shell.props().rows];
+    await shell.act('next');
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    await shell.act('prev');
+    shell.held[0]('lost');
+    await flush();
+    expect(shell.props().rows).toHaveLength(runs.length + 1);
+    expect(shell.props().rows[0]).toMatch(/^outcome unknown: .+; check the list before you try again$/);
+    expect(shell.props().rows.slice(1)).toEqual(runs);
+    await shell.finish();
+  });
+
+  it('shows the write status above a notice screen reached during the write', async () => {
+    const shell = await offlineShell('good', []);
+    await shell.act('next');
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    await shell.act('next');
+    const notice = [...shell.props().rows];
+    expect(notice).toEqual(['thread id not set (pass --thread-id <id>)']);
+    shell.held[0]('good');
+    await flush();
+    expect(shell.props().rows).toEqual(['answer recorded', ...notice]);
+    await shell.act('reload');
+    expect(shell.props().rows).toEqual(notice);
+    await shell.finish();
+  });
+
+  it('leaves the write status out of the offline copy of Runs', async () => {
+    const shell = await offlineShell();
+    const runs = [...shell.props().rows];
+    await shell.act('next');
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    await shell.act('prev');
+    shell.held[0]('good');
+    await flush();
+    expect(shell.props().rows[0]).toBe('answer recorded');
+    shell.route.runs = 'fail';
+    await shell.act('reload');
+    expect(shell.props().rows).toEqual([
+      'offline, last known just now: lane runs not read (actions disabled)',
+      ...runs,
+    ]);
     await shell.finish();
   });
 

@@ -2491,8 +2491,8 @@ describe('ApplyRelaunchUseCase (AR2a2)', () => {
     const holed: unknown[] = [runRecord(RUN_A, 'wo-9', ['attempt-1'])];
     delete (holed as { 0?: unknown })[0];
     await refused(holed);
-    // An over-sized list is refused in the bounded read (cap 512).
-    await refused(new Array(513).fill(runRecord(RUN_A, 'wo-9', ['attempt-1'])));
+    // An over-sized list is refused in the bounded read (cap 20,000).
+    await refused(new Array(20_001).fill(runRecord(RUN_A, 'wo-9', ['attempt-1'])));
     // An element whose field is an accessor is unreadable, so invalid.
     const getterRun = runRecord(RUN_A, 'wo-9', ['attempt-1']);
     Object.defineProperty(getterRun, 'workOrderId', {
@@ -2541,7 +2541,7 @@ describe('ApplyRelaunchUseCase (AR2a2)', () => {
     await refused({ runJournalResult: 'not-a-map' });
     await refused({ runJournalResult: new Map() }); // the matched run id is missing
     await refused({ runJournalResult: new Map([[RUN_A, [7]]]) }); // a malformed entry
-    await refused({ runJournalResult: new Map([[RUN_A, new Array(201).fill(conductEntry(RUN_A, 'running'))]]) }); // over-sized
+    await refused({ runJournalResult: new Map([[RUN_A, new Array(4_097).fill(conductEntry(RUN_A, 'running'))]]) }); // over-sized
   });
 
   it('AR3b-11 (fix round 2): a journal answer that is only map-shaped — a Map.prototype child with own has/get accessors, an overridden method, or a Proxy get trap returning forged entries — refuses stale-plan-state before the grant is spent, and its own getter never runs (cost: O(1) prototype + two descriptor reads, O(1) per requested run id)', async () => {

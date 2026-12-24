@@ -167,6 +167,7 @@ interface WorkspaceOptions {
   readonly readRef?: Answer;
   readonly create?: Answer;
   readonly patch?: Answer;
+  readonly register?: Answer;
   readonly install?: Answer;
   readonly contained?: Answer;
   /** Paths whose canonical location escapes the root (answered `escaped`). */
@@ -196,6 +197,10 @@ function workspaceFake(options: WorkspaceOptions = {}): { readonly ws: ResumeRec
     applySavedPatch: async () => {
       calls.push('applySavedPatch');
       return options.patch ?? { outcome: 'applied' };
+    },
+    registerForcedFiles: async () => {
+      calls.push('registerForcedFiles');
+      return options.register ?? { outcome: 'registered' };
     },
     installWorktreeDependencies: async () => {
       calls.push('installWorktreeDependencies');
@@ -252,7 +257,7 @@ describe('recreateReleasedWorktree', () => {
     const result = await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, LATER);
 
     expect(result).toEqual({ kind: 'recreated', fact: FACT });
-    expect(calls).toEqual(['resolveContainedPath', 'resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'installWorktreeDependencies']);
+    expect(calls).toEqual(['resolveContainedPath', 'resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'registerForcedFiles', 'installWorktreeDependencies']);
     expect(journal.recreateDetails()).toHaveLength(2);
     expect(journal.recreateDetails()[0]).toContain('phase=intent');
     expect(journal.recreateDetails()[1]).toContain('phase=completed');
@@ -302,6 +307,27 @@ describe('recreateReleasedWorktree', () => {
     const { ws, calls } = workspaceFake({ patch: { outcome: 'refused', reason: 'conflict' } });
     expect(await recreateReleasedWorktree(depsFor({ workspace: ws }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'patch-apply-failed' });
     expect(calls).not.toContain('installWorktreeDependencies');
+  });
+
+  it('registers the forced files on resume before the install', async () => {
+    const { ws, calls } = workspaceFake();
+    expect((await recreateReleasedWorktree(depsFor({ workspace: ws }), RUN, LATER)).kind).toBe('recreated');
+    expect(calls.slice(calls.indexOf('applySavedPatch'))).toEqual(['applySavedPatch', 'registerForcedFiles', 'installWorktreeDependencies']);
+  });
+
+  it.each([
+    ['refused', { outcome: 'refused', reason: 'git-refused' }],
+    ['unanswered', { outcome: 'unknown', reason: 'unanswered' }],
+  ])('parks with patch-apply-failed and never installs when registering the forced files is %s', async (_label, register) => {
+    const { ws, calls } = workspaceFake({ register });
+    expect(await recreateReleasedWorktree(depsFor({ workspace: ws }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'patch-apply-failed' });
+    expect(calls).not.toContain('installWorktreeDependencies');
+  });
+
+  it('returns not-configured when the patch is saved but registerForcedFiles is not wired', async () => {
+    const { ws, calls } = workspaceFake({ omit: ['registerForcedFiles'] });
+    expect(await recreateReleasedWorktree(depsFor({ workspace: ws }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'not-configured' });
+    expect(calls).toEqual([]);
   });
 
   it('parks with install-failed when dependency installation fails', async () => {
@@ -747,7 +773,7 @@ describe('ResumeLaneRunUseCase recreates a released worktree before resuming', (
     await seedResume(fx);
 
     expect(await applyResume(fx)).toEqual({ outcome: 'resumed', to: 'ready', key: RESUME_KEY });
-    expect(calls).toEqual(['resolveContainedPath', 'resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'installWorktreeDependencies']);
+    expect(calls).toEqual(['resolveContainedPath', 'resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'registerForcedFiles', 'installWorktreeDependencies']);
     expect(fx.refreshes).toHaveLength(1);
   });
 
@@ -1069,7 +1095,7 @@ describe('PrepareFixAttemptUseCase recreates a released worktree before a fix ro
     const result = await fx.useCase.prepareFixAttempt(FIX_REQUEST as never);
 
     expect(result.outcome).toBe('prepared');
-    expect(fx.calls).toEqual(['resolveContainedPath', 'resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'installWorktreeDependencies']);
+    expect(fx.calls).toEqual(['resolveContainedPath', 'resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'applySavedPatch', 'registerForcedFiles', 'installWorktreeDependencies']);
     expect(await fx.attempts.findAttemptById('attempt-example-2')).not.toBeNull();
   });
 
