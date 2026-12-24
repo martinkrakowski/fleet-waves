@@ -95,6 +95,56 @@ class RecordingChangeSignalPort implements ChangeSignalPort {
 }
 
 describe('OwnerItemRepositoryAdapter', () => {
+  it('keeps a stored subject carrying a mark byte for byte when another item is saved', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'owner-item-marks-'));
+    try {
+      const file = path.join(tempDir, 'owner-items.json');
+      const entry = (itemId: string, number: number, subject: string): string => {
+        const record: OwnerItemRecord = {
+          version: 1,
+          itemId,
+          projectId: 'example-project',
+          kind: 'merge',
+          subject,
+          refs: [prRef(number)],
+          blocks: [],
+          createdAtIso: NOW,
+          createdBy: 'orch-example-1',
+          state: 'open',
+          resolution: null,
+          withdrawal: null,
+          history: [{ event: 'opened', atIso: NOW, reason: null }],
+        };
+        return JSON.stringify([{ revision: 1, item: record }], null, 2).slice(2, -2);
+      };
+      const marked = [entry('oi-a-marked', 1, 'merge\u200e first'), entry('oi-b-marks-only', 2, '\u200e\u200f')];
+      await fs.writeFile(file, `[\n${marked.join(',\n')}\n]\n`, 'utf8');
+      const adapter = new OwnerItemRepositoryAdapter({ stateDir: tempDir });
+      const other = mustSucceed(
+        OwnerItem.open(
+          {
+            itemId: 'oi-c-other',
+            projectId: 'example-project',
+            kind: 'merge',
+            subject: 'merge third',
+            refs: [prRef(3)],
+            blocks: [],
+            createdBy: 'orch-example-1',
+          },
+          NOW,
+        ),
+      );
+      await adapter.save(other.toRecord(), 0);
+      const written = await fs.readFile(file, 'utf8');
+      expect(written).toContain('merge third');
+      for (const bytes of marked) {
+        expect(Buffer.from(written, 'utf8').includes(Buffer.from(bytes, 'utf8'))).toBe(true);
+      }
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   let tempDir: string;
 
   beforeEach(async () => {
