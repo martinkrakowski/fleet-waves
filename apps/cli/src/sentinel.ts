@@ -89,6 +89,7 @@ import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMe
 
 import { runGhSubprocess } from './composition.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
+import { denseList, ownData, readGateRepeatFailures } from './sentinel-gate-failures.js';
 import type { CliIo } from './index.js';
 
 export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
@@ -227,23 +228,6 @@ const BACKLOG_MAX_RECORDS = 4096;
 /** Per run, never for the whole journal. */
 const BACKLOG_MAX_JOURNAL_ENTRIES = 100_000;
 
-function ownData(record: unknown, key: string): unknown {
-  if (typeof record !== 'object' || record === null || types.isProxy(record)) return undefined;
-  const descriptor = Object.getOwnPropertyDescriptor(record, key);
-  return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
-}
-
-function denseList(value: unknown, max: number): readonly unknown[] | null {
-  if (!Array.isArray(value) || types.isProxy(value) || value.length > max) return null;
-  const out: unknown[] = [];
-  for (let i = 0; i < value.length; i += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, i);
-    if (descriptor === undefined || !('value' in descriptor)) return null;
-    out.push(descriptor.value);
-  }
-  return out;
-}
-
 interface RunStores {
   readonly runRepo: Pick<LaneRunRepositoryAdapter, 'list'>;
   readonly runJournal: Pick<LaneRunJournalAdapter, 'listForRun' | 'listForRuns'>;
@@ -293,8 +277,14 @@ interface ActiveRunsBacklog {
 
 interface RunListing {
   readonly runIds: string[];
-  readonly runInfo: { runId: string; parked: boolean; tier: number }[];
+  readonly runInfo: { runId: string; parked: boolean; tier: number; attemptIds: readonly string[] | null }[];
   readonly orderIdsWithRun: Set<string>;
+}
+
+/** A run's attempt ids, or `null` when the list is unreadable: only the reading that needs it is then unavailable. */
+function attemptIdList(value: unknown): readonly string[] | null {
+  const ids = denseList(value, BACKLOG_MAX_RECORDS);
+  return ids !== null && ids.every((id): id is string => typeof id === 'string' && id !== '') ? ids : null;
 }
 
 function listRuns(value: unknown): RunListing | null {
@@ -308,7 +298,12 @@ function listRuns(value: unknown): RunListing | null {
     if (typeof runId !== 'string' || runId === '' || typeof workOrderId !== 'string' || !Number.isInteger(tier)) return null;
     const parked = ownData(run, 'parked');
     listing.runIds.push(runId);
-    listing.runInfo.push({ runId, parked: parked !== null && parked !== undefined, tier: tier as number });
+    listing.runInfo.push({
+      runId,
+      parked: parked !== null && parked !== undefined,
+      tier: tier as number,
+      attemptIds: attemptIdList(ownData(run, 'attemptIds')),
+    });
     listing.orderIdsWithRun.add(workOrderId);
   }
   return listing;
@@ -1049,6 +1044,21 @@ export function composeSentinelRun(
     try {
       const nowIso = new Date(passNowMs()).toISOString();
       return (await readStrandedWorkOrders({ loadRuns, workOrderRepo, heldOrderRepo, halt, nowIso })) ?? unavailable;
+    } catch {
+      return unavailable;
+    }
+  };
+  // The failing files of recent failed gate checks, from the pass's shared run listing, the attempts and the action journal.
+  readers.gateRepeatFailures = async (ms) => {
+    const deadlineAtMs = performance.now() + ms;
+    if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined || actionJournal === undefined) {
+      return unavailable;
+    }
+    try {
+      const snapshot = await loadRuns();
+      if (snapshot === null) return unavailable;
+      const runs = snapshot.listing.runInfo.map(({ runId, attemptIds }) => ({ runId, attemptIds, entries: snapshot.journals.get(runId) }));
+      return (await readGateRepeatFailures({ runs, attemptStore: attemptRepo, actionJournal, nowMs: passNowMs(), deadlineAtMs })) ?? unavailable;
     } catch {
       return unavailable;
     }
