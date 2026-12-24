@@ -859,11 +859,11 @@ export interface MergeDaemonSection {
   readonly budgetSeconds?: number;
   readonly settleSeconds?: number;
   /**
-   * Chain refresh mode as written. Only `shadow` is valid; `live` and any
-   * unknown value load with a `chain-refresh-mode-invalid` warning and are
+   * Chain refresh mode as written. `shadow` and `off` resolve to themselves;
+   * the parser accepts only `shadow`, so `off`, `live` and any other value load with a `chain-refresh-mode-invalid` warning and are
    * kept verbatim so a write round-trips the operator's own text.
    */
-  readonly chainRefresh?: 'shadow' | 'live' | (string & {});
+  readonly chainRefresh?: 'shadow' | 'off' | 'live' | (string & {});
   /**
    * PT1a: minutes a run may sit parked before the conductor raises its stall attention; 1..1440,
    * default 30. As written: a value outside that range or not an integer loads with a
@@ -920,9 +920,10 @@ export interface ResolvedMergeDaemonPolicy {
   readonly settleSeconds: number;
   /**
    * The effective chain-refresh mode: `shadow` when written `shadow` or absent,
-   * `invalid` when written `live` or anything unknown. Never `live`.
+   * `off` when written `off`, `invalid` when written `live` or anything unknown.
+   * Never `live`.
    */
-  readonly chainRefresh: 'shadow' | 'invalid';
+  readonly chainRefresh: 'shadow' | 'off' | 'invalid';
   /** PT1a: the stall threshold in minutes with the default (30) applied. */
   readonly stallAfterMinutes: number;
   /** PT1b1: the auto-resume budget with the default (2) applied. */
