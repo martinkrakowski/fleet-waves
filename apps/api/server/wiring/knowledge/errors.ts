@@ -32,8 +32,11 @@ export function mapKnowledgeError(error: unknown): ApiErrorMapping | null {
 }
 
 export function resolveOperationId(event: H3Event): string {
-  const idempotencyKey = getRequestHeader(event, "Idempotency-Key");
-  return idempotencyKey ? idempotencyKey : crypto.randomUUID();
+  const idempotencyKey = getRequestHeader(event, "Idempotency-Key")?.trim() ?? "";
+  if (idempotencyKey.length > 0 && idempotencyKey.length <= 128) {
+    return idempotencyKey;
+  }
+  return crypto.randomUUID();
 }
 
 export function mapUseCaseFailure(error: unknown, operationId: string): UseCaseFailure {
