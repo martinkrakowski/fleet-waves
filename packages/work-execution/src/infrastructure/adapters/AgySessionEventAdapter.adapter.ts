@@ -7,6 +7,11 @@
  * are refused, every read is capped on the host, and every failure path is a
  * typed `unavailable` result; the adapter never throws.
  *
+ * Attempts may share a worktree, and the directory holds its latest run only,
+ * so a run is returned only to the attempt it can be tied to. While a lane
+ * runs only its lock is read: the other files are still being written, and
+ * event numbers must not move under a reader's cursor.
+ *
  * Cost per read: a fixed number of host commands (at most 20) and at most
  * 256 KiB of output from each.
  */
@@ -23,6 +28,7 @@ import type {
   ReadLaneSessionEventsResult,
 } from '../../application/ports/out/LaneSessionEventPort.out-port.js';
 import { laneWorktreeOf, type AttemptRecord } from '../../domain/execution-records.js';
+import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import {
   createLaneSessionGapEvent,
   formatLaneSessionCursor,
@@ -40,6 +46,12 @@ const MAX_PATH_LENGTH = 4096;
 const FILE_LIMITS = Object.freeze({ lock: 64 * 1024, out: 256 * 1024, last: 64 * 1024 });
 /** `err` is read as its tail, long enough for the mapper to report the dropped head. */
 const ERR_TAIL_BYTES = 256 * 1024;
+/** Recorded run times have whole seconds, on a clock that may not be the attempt's. */
+const START_SLACK_MS = 2000;
+const END_SLACK_MS = 1000;
+/** `ps -o lstart=` under `TZ=UTC`, as line 2 of the lock. */
+const LOCK_START_PATTERN = /^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/;
+const LAST_RUN_PATTERN = /^end=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) exit=\d{1,3} secs=(\d{1,9}) /;
 
 const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 8,
@@ -253,24 +265,79 @@ async function readRunFile(host: Host, path: string, tool: 'head' | 'tail', byte
   return answer.stdout;
 }
 
+/** A file read with `head`, one byte past its bound so that a longer text is seen. */
+async function readBounded(
+  host: Host,
+  directory: string,
+  name: keyof typeof FILE_LIMITS,
+  maxReadBytes: number,
+): Promise<string | null> {
+  const bound = Math.min(FILE_LIMITS[name], maxReadBytes);
+  const text = await readRunFile(host, `${directory}/${name}`, 'head', bound + 1);
+  if (text !== null && Buffer.byteLength(text, 'utf8') > bound) refuse(`oversized-${name}`);
+  return text;
+}
+
 /**
- * The four texts. `lock` exists only while a lane runs and `last` only after a
- * run ended; `out` and `err` are created at dispatch, so their absence refuses.
- * `head` reads one byte past the bound so that the mapper sees an oversized text.
+ * The texts of one run. `lock` exists only while a lane runs, and then nothing
+ * else is read. `out` and `err` are created at dispatch, so their absence
+ * refuses. A run that starts during the read is refused.
  */
 async function readRunFiles(host: Host, directory: string, maxReadBytes: number): Promise<AgyRunEventFiles> {
-  const capped = async (name: keyof typeof FILE_LIMITS): Promise<string | null> => {
-    const bound = Math.min(FILE_LIMITS[name], maxReadBytes);
-    const text = await readRunFile(host, `${directory}/${name}`, 'head', bound + 1);
-    if (text !== null && Buffer.byteLength(text, 'utf8') > bound) refuse(`oversized-${name}`);
-    return text;
-  };
-  const lock = await capped('lock');
-  const out = await capped('out');
+  const lock = await readBounded(host, directory, 'lock', maxReadBytes);
+  if (lock !== null) return { lock, out: null, err: null, last: null };
+  const last = await readBounded(host, directory, 'last', maxReadBytes);
+  const out = await readBounded(host, directory, 'out', maxReadBytes);
   const err = await readRunFile(host, `${directory}/err`, 'tail', ERR_TAIL_BYTES);
-  const last = await capped('last');
+  const restarted = await holds(host, '-e', `${directory}/lock`);
+  if (restarted || (await readBounded(host, directory, 'last', maxReadBytes)) !== last) {
+    refuse('run changed during read');
+  }
   if (out === null || err === null) refuse('missing run file');
   return { lock, out, err, last };
+}
+
+/** When the run whose files these are started, or NaN when they do not say. */
+function runStartOf(files: AgyRunEventFiles): number {
+  if (files.lock !== null) {
+    const line = files.lock.split('\n')[1] ?? '';
+    return LOCK_START_PATTERN.test(line) ? Date.parse(`${line} UTC`) : Number.NaN;
+  }
+  const lines = (files.last ?? '').split('\n').filter((line) => line !== '');
+  const run = LAST_RUN_PATTERN.exec(lines.at(-1) ?? '');
+  return run === null ? Number.NaN : Date.parse(run[1]) - Number(run[2]) * 1000;
+}
+
+/** agy's conversation id in a finished run's `out`, or null. */
+function conversationOf(out: string | null): string | null {
+  try {
+    const parsed: unknown = JSON.parse(out ?? '');
+    const id = isRecord(parsed) && Object.hasOwn(parsed, 'conversation_id') ? parsed.conversation_id : null;
+    return typeof id === 'string' ? id.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when the run is the attempt's own. A recorded conversation id settles a
+ * finished run. Otherwise the run must have started after the attempt was
+ * created, and before its receipt, or while it is still active; a running lane
+ * belongs only to an active attempt that has no session yet.
+ */
+function ownsRun(attempt: AttemptRecord, files: AgyRunEventFiles): boolean {
+  const session: unknown = attempt.sessionId ?? null;
+  const conversation = files.lock === null ? conversationOf(files.out) : null;
+  if (session !== null && session !== `agy-${attempt.id}`) {
+    return conversation !== null && session === conversation;
+  }
+  const started = runStartOf(files);
+  if (!(started >= Date.parse(String(attempt.createdAtIso)) - START_SLACK_MS)) return false;
+  const receipt: unknown = attempt.completionReceipt ?? null;
+  const active = !(CAPACITY_RELEASE_STATES as readonly unknown[]).includes(attempt.state);
+  if (files.lock !== null) return session === null && receipt === null && active;
+  if (receipt === null) return active;
+  return isRecord(receipt) && started <= Date.parse(String(receipt.endedAtIso)) + END_SLACK_MS;
 }
 
 function gapAfter(source: LaneSessionEventSource, afterSeq: number, missing: number, at: string): LaneSessionEvent {
@@ -329,6 +396,7 @@ export class AgySessionEventAdapter implements LaneSessionEventPort {
     const host = hostOf(executor, options.timeoutMs);
     const directory = await runDirectoryOf(host, options.stateHome, worktree);
     const files = await readRunFiles(host, directory, options.maxReadBytes);
+    if (!ownsRun(parsed.attempt, files)) refuse('run of another attempt');
     const at = options.now().toISOString();
     const mapped = mapAgyRunFiles({
       attemptId: parsed.attemptId,

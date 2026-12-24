@@ -64,6 +64,10 @@ function attempt(overrides: Record<string, unknown> = {}): AttemptRecord {
   return {
     id: 'attempt-1',
     worktreePath: worktree,
+    state: 'running',
+    createdAtIso: '2026-12-22T09:59:00.000Z',
+    sessionId: null,
+    completionReceipt: null,
     runner: { kind: 'agy', remotePort: null, host: null, agent: null, model: 'model-a', variant: null },
     ...overrides,
   } as unknown as AttemptRecord;
@@ -102,11 +106,70 @@ describe('AgySessionEventAdapter', () => {
     expect(calls).toContainEqual(expect.arrayContaining([join(runDir, 'out')]));
   });
 
-  it('reads a running lane from its lock and ignores the earlier run line', async () => {
-    writeFileSync(join(runDir, 'lock'), '1\nstart\nmodel-b\nfull\nhash\n');
-    writeFileSync(join(runDir, 'out'), '');
-    const result = await read();
-    expect(result.events.map((event) => event.summary)).toEqual([{ model: 'model-b' }]);
+  const LOCK = '1\nTue Dec 22 10:00:00 2026\nmodel-b\nfull\nhash\n';
+
+  it('reads only the status of a running lane and delivers the whole error text after it ends', async () => {
+    writeFileSync(join(runDir, 'lock'), LOCK);
+    writeFileSync(join(runDir, 'err'), 'first line\n');
+    const running = await read({}, { liveTailContent: 'full' });
+    expect(running.events.map((event) => event.summary)).toEqual([{ model: 'model-b' }]);
+    expect(running).toMatchObject({ cursor: 'runner:1' });
+    writeFileSync(join(runDir, 'err'), 'first line\nsecond line\n');
+    rmSync(join(runDir, 'lock'));
+    const ended = await read({ after: 'runner:1' }, { liveTailContent: 'full' });
+    expect(ended.events[0].text).toBe('first line\nsecond line\n');
+  });
+
+  describe('runs of a shared worktree', () => {
+    const released = (endedAtIso: string) => ({
+      state: 'collected',
+      completionReceipt: { endedAtIso },
+    });
+
+    it.each([
+      ['created after the run started', { createdAtIso: '2026-12-22T10:00:30.000Z' }],
+      ['ended before the run started', released('2026-12-22T09:59:30.000Z')],
+      ['released without a receipt', { state: 'cancelled' }],
+      ['holding another conversation', { sessionId: 'conversation-a' }],
+    ])('refuses a finished run for an attempt %s', async (_name, fields) => {
+      writeFileSync(join(runDir, 'out'), JSON.stringify({ conversation_id: 'conversation-b', response: 'other' }));
+      expect(await reasonOf(read({ attempt: attempt(fields) }))).toBe('run of another attempt');
+    });
+
+    it.each([
+      ['its own conversation', { sessionId: 'conversation-b', ...released('2026-12-22T09:00:00.000Z') }],
+      ['a receipt after the run started', released('2026-12-22T10:00:06.000Z')],
+      ['the fallback session id', { sessionId: 'agy-attempt-1' }],
+    ])('reads a finished run for an attempt with %s', async (_name, fields) => {
+      writeFileSync(join(runDir, 'out'), JSON.stringify({ conversation_id: 'conversation-b', response: 'own' }));
+      expect(await read({ attempt: attempt(fields) })).toMatchObject({ outcome: 'read' });
+    });
+
+    it.each([
+      ['created after the run started', { createdAtIso: '2026-12-22T10:00:30.000Z' }],
+      ['that already has a session', { sessionId: 'conversation-a' }],
+      ['that has ended', released('2026-12-22T10:00:06.000Z')],
+    ])('refuses a running lane for an attempt %s', async (_name, fields) => {
+      writeFileSync(join(runDir, 'lock'), LOCK);
+      expect(await reasonOf(read({ attempt: attempt(fields) }))).toBe('run of another attempt');
+    });
+
+    it('refuses a run with no readable start time', async () => {
+      rmSync(join(runDir, 'last'));
+      expect(await reasonOf(read())).toBe('run of another attempt');
+      writeFileSync(join(runDir, 'lock'), '1\nunknown\nmodel-b\n');
+      expect(await reasonOf(read())).toBe('run of another attempt');
+    });
+
+    it('refuses a read during which another run started', async () => {
+      const racing: CommandExecutorPort = {
+        run(argv, options) {
+          if (argv[0] === 'tail') writeFileSync(join(runDir, 'lock'), LOCK);
+          return recording.run(argv, options);
+        },
+      };
+      expect(await reasonOf(read({}, { executorForAttempt: () => racing }))).toBe('run changed during read');
+    });
   });
 
   it('uses the handoff lane worktree and host first', async () => {
@@ -116,24 +179,26 @@ describe('AgySessionEventAdapter', () => {
   });
 
   it.each([
-    [{ XDG_STATE_HOME: 'state', HOME: 'unused' }],
-    [{ XDG_STATE_HOME: undefined, HOME: 'home' }],
-    [{ XDG_STATE_HOME: '', HOME: 'home' }],
-  ])('asks the host for the state directory when none is configured: %o', async (env) => {
+    ['set', 'state', 'unused', 'runner:3'],
+    ['unset', undefined, 'home', 'runner:2'],
+    ['empty', '', 'home', 'runner:2'],
+  ])('asks the host for the state directory when none is configured: %s', async (_name, state, home, cursor) => {
+    const variables = new Map([['XDG_STATE_HOME', state], ['HOME', home]]);
     const nested = join(root, 'home', '.local', 'state');
     mkdirSync(join(nested, 'agy-run', 'runs', shellRunHash(worktree)), { recursive: true });
     for (const file of ['out', 'err']) writeFileSync(join(nested, 'agy-run', 'runs', shellRunHash(worktree), file), '');
+    writeFileSync(join(nested, 'agy-run', 'runs', shellRunHash(worktree), 'last'), LAST);
     const host: CommandExecutorPort = {
       run(argv, options) {
         if (argv[0] !== 'printenv') return recording.run(argv, options);
-        const value = env[argv[1] as keyof typeof env];
+        const value = variables.get(argv[1]);
         const found = value !== undefined;
         const stdout = found ? `${value === '' ? '' : join(root, value)}\n` : '';
         return Promise.resolve({ exitCode: found ? 0 : 1, signal: null, stdout, stderr: '' });
       },
     };
     const result = await read({}, { stateHome: undefined, executorForAttempt: () => host });
-    expect(result).toMatchObject({ outcome: 'read', cursor: env.XDG_STATE_HOME ? 'runner:3' : 'runner:1' });
+    expect(result).toMatchObject({ outcome: 'read', cursor });
   });
 
   it('resumes after the cursor and reports a cursor past the tail as one gap', async () => {
