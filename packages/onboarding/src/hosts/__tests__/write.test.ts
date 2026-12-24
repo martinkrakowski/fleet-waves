@@ -214,17 +214,19 @@ describe("readInstallationFile", () => {
 
 describe("diff", () => {
   it("diffs two line lists as a multiset and renders removed then added", () => {
-    expect(diffInstallationText("a\nb\nc\n", "a\nc\nd\n")).toEqual({
-      removed: ["b"],
-      added: ["d"],
-    });
-    expect(diffInstallationText("a\nb\nb\n", "a\n")).toEqual({
-      removed: ["b", "b"],
+    // One array element per line, the comma first, so each line stands alone.
+    const list = (...items: string[]) =>
+      `[\n0\n${items.map((item) => `,"${item}"\n`).join("")}]\n`;
+    expect(
+      diffInstallationText(list("a", "b", "c"), list("a", "c", "d")),
+    ).toEqual({ removed: [',"b"'], added: [',"d"'] });
+    expect(diffInstallationText(list("a", "b", "b"), list("a"))).toEqual({
+      removed: [',"b"', ',"b"'],
       added: [],
     });
-    expect(diffInstallationText("a\n", "a\nb\n")).toEqual({
+    expect(diffInstallationText(list("a"), list("a", "b"))).toEqual({
       removed: [],
-      added: ["b"],
+      added: [',"b"'],
     });
     expect(renderInstallationDiff({ removed: ["b"], added: ["d"] })).toBe(
       "- b\n+ d",
