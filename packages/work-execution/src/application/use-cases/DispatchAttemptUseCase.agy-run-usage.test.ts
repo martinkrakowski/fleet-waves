@@ -82,12 +82,18 @@ function earlierAttempt(agyRunUsage: AttemptRecord['agyRunUsage']): AttemptRecor
 
 type StoreChange = (stored: AttemptRecord) => AttemptRecord | null;
 
+/**
+ * What one `running` save meets: a revision conflict, after which the store holds what the change
+ * says; such a conflict followed by a store that cannot be read; or a store error that is no conflict.
+ */
+type SaveFault = StoreChange | { readonly thenUnreadable: StoreChange } | Error;
+
 interface Scenario {
   readonly start: () => StartRunnerSessionResult;
   readonly kind?: SeatKind;
   readonly existing?: AttemptRecord | null;
-  /** Each entry makes one `running` save meet a conflict and says what the store holds then. */
-  readonly conflicts?: readonly StoreChange[];
+  /** Each entry is met by one `running` save, in order. */
+  readonly conflicts?: readonly SaveFault[];
 }
 
 interface Dispatched {
@@ -95,6 +101,7 @@ interface Dispatched {
   readonly saved: readonly AttemptRecord[];
   readonly journal: readonly unknown[];
   readonly stopped: readonly string[];
+  readonly terminated: readonly string[];
 }
 
 async function dispatch(scenario: Scenario): Promise<Dispatched> {
@@ -102,7 +109,9 @@ async function dispatch(scenario: Scenario): Promise<Dispatched> {
   const saved: AttemptRecord[] = [];
   const journal: unknown[] = [];
   const stopped: string[] = [];
+  const terminated: string[] = [];
   let stored: AttemptRecord | null = scenario.existing ?? null;
+  let unreadable = false;
   const conflicts = [...(scenario.conflicts ?? [])];
 
   const runner = {
@@ -127,11 +136,21 @@ async function dispatch(scenario: Scenario): Promise<Dispatched> {
       findWorkOrderById: async () => ({ id: 'wo-1', projectId: 'project-1', state: 'ready' }),
     },
     attemptRepo: {
-      findAttemptById: async () => stored,
+      findAttemptById: async () => {
+        if (unreadable) {
+          throw new Error('the store cannot be read');
+        }
+        return stored;
+      },
       saveAttempt: async (attempt: AttemptRecord) => {
-        const change = attempt.state === 'running' ? conflicts.shift() : undefined;
-        if (change !== undefined) {
-          stored = change(stored!);
+        // A session recorded on another writer's state keeps that state, so it is named by its session.
+        const fault = attempt.state === 'running' || attempt.sessionId !== null ? conflicts.shift() : undefined;
+        if (fault instanceof Error) {
+          throw fault;
+        }
+        if (fault !== undefined) {
+          unreadable = typeof fault !== 'function';
+          stored = (typeof fault === 'function' ? fault : fault.thenUnreadable)(stored!);
           throw new AttemptRevisionConflictError(attempt.id, 0, 1);
         }
         saved.push(attempt);
@@ -172,11 +191,17 @@ async function dispatch(scenario: Scenario): Promise<Dispatched> {
     },
     runner,
     agyRunner: runner,
+    processTreeTermination: {
+      terminateWorktreeProcesses: async (request: { attemptId: string }) => {
+        terminated.push(request.attemptId);
+        return { outcome: 'terminated', killed: 0 };
+      },
+    },
     computeDigest: () => BRIEF_DIGEST,
   } as unknown as DispatchAttemptDependencies;
 
   const result = await new DispatchAttemptUseCase(deps).dispatchAttempt(REQUEST);
-  return { result, saved, journal, stopped };
+  return { result, saved, journal, stopped, terminated };
 }
 
 const started = (usage?: AttemptRecord['agyRunUsage']): StartRunnerSessionResult => ({
@@ -344,6 +369,85 @@ describe('DispatchAttemptUseCase agy-run usage', () => {
       const { result, saved } = await dispatch({ start: () => started(USAGE), conflicts });
       expect(result).toMatchObject({ outcome: 'unknown', attempt: { state: 'ended' } });
       expect(saved.map((attempt) => attempt.state)).toEqual(['dispatching']);
+    }
+  });
+
+  it('a store error while the numbers are added keeps the start', async () => {
+    const adopted: StoreChange = (stored) => ({ ...stored, state: 'running', sessionId: 'session-1', revision: 7 });
+    const updated: StoreChange = (stored) => ({ ...stored, revision: (stored.revision ?? 0) + 1 });
+    const failure = new Error('the store is full');
+
+    // On the first addition of the numbers, and on its retry.
+    for (const [conflicts, revision] of [
+      [[adopted, failure], 7],
+      [[adopted, updated, failure], 8],
+    ] as const) {
+      const { result, saved, journal, stopped } = await dispatch({ start: () => started(USAGE), conflicts });
+      expect(result).toMatchObject({ outcome: 'started', attempt: { sessionId: 'session-1', revision } });
+      expect(result.outcome === 'started' && carriesUsage(result.attempt)).toBe(false);
+      expect(saved.map((attempt) => attempt.state)).toEqual(['dispatching']);
+      expect(stopped).toEqual([]);
+      expect(journal.at(-1)).toMatchObject({ status: 'completed' });
+    }
+  });
+
+  it('a failed read after a conflict is reported as unknown without a stop', async () => {
+    const adopted: StoreChange = (stored) => ({ ...stored, state: 'running', sessionId: 'session-1', revision: 7 });
+    const updated: StoreChange = (stored) => ({ ...stored, revision: (stored.revision ?? 0) + 1 });
+    const moved: StoreChange = (stored) => ({ ...stored, state: 'cancelled', sessionId: null, revision: 9 });
+
+    for (const [conflicts, revision] of [
+      [[adopted, { thenUnreadable: moved }], 7],
+      [[adopted, updated, { thenUnreadable: moved }], 8],
+    ] as const) {
+      const { result, saved, journal, stopped, terminated } = await dispatch({
+        start: () => started(USAGE),
+        conflicts,
+      });
+      expect(result).toMatchObject({ outcome: 'unknown', attempt: { sessionId: 'session-1', revision } });
+      expect(saved.map((attempt) => attempt.state)).toEqual(['dispatching']);
+      expect(stopped).toEqual([]);
+      expect(terminated).toEqual([]);
+      expect(journal.at(-1)).toMatchObject({ status: 'completed' });
+    }
+  });
+
+  it('a store error while the session is recorded is still thrown', async () => {
+    const sameDispatch: StoreChange = (stored) => ({ ...stored, revision: 5 });
+    const blocked: StoreChange = (stored) => ({ ...stored, state: 'blocked' });
+    const failure = new Error('the store is full');
+
+    // The first save, the rebuilt one, and the one that records the session on a moved record.
+    for (const conflicts of [[failure], [sameDispatch, failure], [blocked, failure]]) {
+      await expect(dispatch({ start: () => started(USAGE), conflicts })).rejects.toBe(failure);
+    }
+  });
+
+  it('a record that moved on is stopped and journalled exactly once', async () => {
+    const adopted: StoreChange = (stored) => ({ ...stored, state: 'running', sessionId: 'session-1', revision: 7 });
+    const sameDispatch: StoreChange = (stored) => ({ ...stored, revision: 5 });
+    const toAnother: StoreChange = (stored) => ({ ...stored, state: 'running', sessionId: 'session-2', revision: 9 });
+    const cancelled: StoreChange = (stored) => ({ ...stored, state: 'cancelled', sessionId: null, revision: 9 });
+    const vanished: StoreChange = () => null;
+    // The processes of a worktree that another session holds are left alone.
+    const moves = [
+      [toAnother, []],
+      [cancelled, ['att-1']],
+      [vanished, ['att-1']],
+    ] as const;
+
+    for (const [move, processes] of moves) {
+      for (const conflicts of [[move], [adopted, move], [sameDispatch, move]]) {
+        // A first conflict that finds the record gone rebuilds it instead.
+        if (move === vanished && conflicts.length === 1) {
+          continue;
+        }
+        const { result, journal, stopped, terminated } = await dispatch({ start: () => started(USAGE), conflicts });
+        expect(result.outcome).toBe('unknown');
+        expect(stopped).toEqual(['session-1']);
+        expect(terminated).toEqual(processes);
+        expect(journal.filter((entry) => (entry as { status: string }).status === 'uncertain')).toHaveLength(1);
+      }
     }
   });
 
