@@ -36,7 +36,7 @@ export const SESSION_TOKEN_TTL_MS = SESSION_TTL_MS;
 
 /** Everything mintable except `orchestrate` (D-R10; orchestrator-interaction-plan.md:206-207). */
 export const MINTABLE_SESSION_SCOPES = [
-  "read", "message", "hook", "verdict", "operate", "tail",
+  "read", "message", "hook", "verdict", "operate", "tail", "halt",
 ] as const;
 
 export const LIVE_SESSION_LIMIT = 16;

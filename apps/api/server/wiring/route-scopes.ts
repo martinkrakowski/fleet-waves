@@ -1,7 +1,8 @@
 /**
- * T3a: the frozen seven scopes and the route -> scope mapping enforced by the
+ * T3a: the frozen eight scopes and the route -> scope mapping enforced by the
  * security middleware. Every existing /v1 route maps to exactly one of the
- * seven; any path without a mapping fails closed (null).
+ * eight; any path without a mapping fails closed (null). No route maps to
+ * `halt` yet.
  */
 
 export const FROZEN_SCOPES = [
@@ -12,10 +13,11 @@ export const FROZEN_SCOPES = [
   "operate",
   "orchestrate",
   "tail",
+  "halt",
 ] as const;
 
 /** Existing GET routes under /v1 ([param] -> :param), each served with `read`. */
-const GET_ROUTE_PATTERNS: readonly string[] = [
+export const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/questions",
   "/v1/questions/:id",
   "/v1/attempts",
@@ -54,7 +56,7 @@ const GET_ROUTE_PATTERNS: readonly string[] = [
 ];
 
 /** Method and pattern -> scope for every mutation (non-GET) route under /v1. */
-const MUTATION_ROUTE_RULES: ReadonlyArray<readonly [string, string, string]> = [
+export const MUTATION_ROUTE_RULES: ReadonlyArray<readonly [string, string, string]> = [
   ["POST", "/v1/orchestrators", "orchestrate"],
   ["POST", "/v1/orchestrators/:id/heartbeat", "orchestrate"],
   ["POST", "/v1/orchestrators/:id/retire", "orchestrate"],
