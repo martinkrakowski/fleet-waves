@@ -208,6 +208,43 @@ describe('SpendLedgerFileAdapter pending list and clear', () => {
     expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
   });
 
+  it('keeps a marker armed while two clears of it overlap', async () => {
+    const stateDir = await tempStateDir();
+    await mkdir(pendingDir(stateDir), { recursive: true });
+    await writeFile(join(pendingDir(stateDir), entryName('attempt-1')), '');
+    await age(stateDir, 'attempt-1');
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    const clear = () => adapter.clearPending(MONTH, entryName('attempt-1'), { allowUnrecorded: true });
+    const realLstat = fsPromises.lstat.bind(fsPromises);
+    let judged = 0;
+    let second: Promise<unknown> = Promise.resolve();
+    let secondJudging = (): void => undefined;
+    let firstDone = (): void => undefined;
+    const reached = new Promise<void>((resolve) => (secondJudging = resolve));
+    const done = new Promise<void>((resolve) => (firstDone = resolve));
+    vi.spyOn(fsPromises, 'lstat').mockImplementation((async (path: string) => {
+      const stat = await realLstat(path);
+      if (!path.includes(entryName('attempt-1'))) {
+        return stat;
+      }
+      judged += 1;
+      if (judged === 1) {
+        await armSpendPending(stateDir, MONTH, 'attempt-1');
+        second = clear();
+        // A second clear that has to wait never gets here before the first ends.
+        await Promise.race([reached, new Promise((resolve) => setTimeout(resolve, 300))]);
+      } else if (judged === 2) {
+        secondJudging();
+        await done;
+      }
+      return stat;
+    }) as typeof fsPromises.lstat);
+    await clear();
+    firstDone();
+    await second;
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
+  });
+
   it('keeps a marker armed while it is being cleared', async () => {
     const stateDir = await tempStateDir();
     await mkdir(pendingDir(stateDir), { recursive: true });

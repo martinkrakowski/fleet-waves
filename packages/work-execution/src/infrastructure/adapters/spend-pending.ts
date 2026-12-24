@@ -13,10 +13,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import { join } from 'node:path';
 
+import { withFileLock } from './file-store.js';
+
 const PROBE_PREFIX = 'probe-';
 const CREATE_FLAGS = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY;
 const RECORD_FLAGS =
   fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW;
+/** How long a clear waits for another clear of the same month. */
+const CLEAR_LOCK_TIMEOUT_MS = 5_000;
 /** The suffix of an entry a clear has taken aside; it still counts as a gap. */
 const CLAIM_SUFFIX = '.clearing';
 
@@ -129,7 +133,8 @@ export async function recordSpendClear(
 /**
  * Remove one entry durably, unless it is recent or `confirm` keeps it. The entry
  * is renamed aside before it is judged, so an append arming the same attempt
- * meanwhile writes a new entry that this removal cannot reach. Throws on any
+ * meanwhile writes a new entry that this removal cannot reach. Clears of one
+ * month run one at a time, since they share the name set aside. Throws on any
  * failure but absence, leaving a gap in place.
  */
 export async function removeSpendPending(
@@ -142,6 +147,16 @@ export async function removeSpendPending(
   if (!SPEND_MARKER_PATTERN.test(marker) || !(await hasPendingDirectory(directory))) {
     return 'absent';
   }
+  return withFileLock(`${directory}.lock`, () => removeUnderLock(directory, marker, confirm), {
+    timeoutMs: CLEAR_LOCK_TIMEOUT_MS,
+  });
+}
+
+async function removeUnderLock(
+  directory: string,
+  marker: string,
+  confirm: () => Promise<boolean>,
+): Promise<'removed' | 'absent' | 'recent' | 'kept'> {
   const entry = join(directory, marker);
   const claim = `${entry}${CLAIM_SUFFIX}`;
   try {
