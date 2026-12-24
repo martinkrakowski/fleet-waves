@@ -9,12 +9,28 @@
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
-import { OWNER_ITEM_LIMITS } from '@fleet/operator-coordination';
+import {
+  AnswerOwnerQuestionUseCase,
+  AskOwnerQuestionUseCase,
+  CoordinationRequestRepositoryAdapter,
+  ExpireOwnerQuestionsUseCase,
+  OWNER_ITEM_LIMITS,
+  OWNER_QUESTION_MAX_BLOCKS,
+  OwnerQuestion,
+  OwnerQuestionRepositoryAdapter,
+  type AskOwnerQuestionRequest,
+  type OwnerQuestionRecord,
+  type OwnerQuestionRecordInput,
+} from '@fleet/operator-coordination';
 
 import type {
   OwnerItemsReadOutcome,
   OwnerQuestionsReadOutcome,
 } from '../../../application/ports/out/OwnerItemsReadPort.out-port.js';
+import { ReadOwnerTodoUseCase } from '../../../application/use-cases/ReadOwnerTodoUseCase.use-case.js';
+import { isClosedQuestion } from '../../../domain/owner-entries.js';
+import { LANE_RUN_PARK_REASONS } from '../../../domain/lane-run-records.js';
+import { LaneRunParkNoticeAdapter } from '../LaneRunParkNoticeAdapter.adapter.js';
 import { QUESTION_TITLE_MAX_CODE_POINTS } from '../OwnerItemsReadAdapter.adapter.js';
 import { OwnerItemsReadAdapter, type OwnerItemsReadDelegate } from '../OwnerItemsReadAdapter.adapter.js';
 
@@ -393,7 +409,7 @@ describe('OwnerItemsReadAdapter refusals', () => {
     expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
   });
 
-  it('returns unavailable on a secret-shaped, over-long, control-bearing or blank subject or title', async () => {
+  it('returns unavailable on a secret-shaped, over-long or blank subject or title, or a control-bearing subject', async () => {
     // Credential-shaped fakes are assembled at runtime so this file carries no
     // literal secret (the lane-diff check scans it).
     const secret = ['gh', 'p_', 'x'.repeat(36)].join('');
@@ -412,7 +428,8 @@ describe('OwnerItemsReadAdapter refusals', () => {
     const titleResponses: Record<string, unknown>[] = [
       questionsResponse([questionRecord({ title: secret })]), // a secret-shaped title
       questionsResponse([questionRecord({ title: overLongTitle })]), // an over-long title
-      questionsResponse([questionRecord({ title: 'which\u2028base?' })]), // a control-bearing title
+      questionsResponse([questionRecord({ title: '\u00e9'.repeat(101) })]), // over the byte bound, under it in code points
+      questionsResponse([questionRecord({ title: '  \n ' })]), // a blank title
     ];
     for (const response of titleResponses) {
       const { delegate } = recorder(() => listedResponse([]), () => response);
@@ -620,5 +637,226 @@ describe('OwnerItemsReadAdapter closed questions and the question bound', () => 
   it('leaves a closed record out only after validating it: a malformed one is unavailable', async () => {
     expect(await readQuestions([closedRecord(0)])).toEqual({ outcome: 'read', readAtIso: READ_AT, questions: [] });
     expect(await readQuestions([closedRecord(0, { askedAt: 'not-a-time' })])).toEqual(UNAVAILABLE);
+  });
+});
+
+/** A record the writer itself accepts: built and validated by the aggregate. */
+function storedQuestion(overrides: Partial<OwnerQuestionRecordInput> = {}): OwnerQuestionRecord {
+  return OwnerQuestion.fromRecord({
+    questionId: 'q-odd',
+    revision: 1,
+    askedBy: 'fixture-lane',
+    title: 'Which base?',
+    body: 'Pick the base branch.',
+    options: [
+      { id: 'approve', label: 'Approve', consequence: 'The lane proceeds.' },
+      { id: 'decline', label: 'Decline', consequence: 'The lane stops.' },
+    ],
+    recommendation: { optionId: 'approve', because: 'Default.' },
+    doorKind: 'two-way',
+    linkedRequestId: null,
+    blocks: [],
+    state: 'open',
+    askedAt: ASKED_AT,
+    expiresAt: null,
+    answer: null,
+    acknowledgement: null,
+    ...overrides,
+  }).toRecord();
+}
+
+const ANSWERED = {
+  state: 'answered' as const,
+  answer: {
+    shape: 'accept' as const,
+    optionId: 'approve',
+    text: null,
+    reason: null,
+    questionRevision: 1,
+    answeredVia: 'cli' as const,
+    answeredAt: ASKED_AT,
+    sessionId: null,
+  },
+};
+
+function blocksOfCount(count: number): { kind: 'lane'; ref: string }[] {
+  return Array.from({ length: count }, (_, index) => ({ kind: 'lane' as const, ref: `r${index}` }));
+}
+
+function questionsAdapter(records: readonly unknown[]): OwnerItemsReadAdapter {
+  return adapter(recorder(() => listedResponse([]), () => questionsResponse([...records])).delegate);
+}
+
+async function todoOf(records: readonly unknown[]) {
+  const result = await new ReadOwnerTodoUseCase({
+    ownerItemsRead: questionsAdapter(records),
+    nowIso: () => READ_AT,
+  }).readOwnerTodo();
+  if (result.outcome !== 'read') throw new Error('unreachable: the to-do read answers read');
+  return result.todo;
+}
+
+// Assembled at runtime so this file carries no literal the diff check matches.
+const PATTERN_ONLY_TITLE = ['antigravity', 'oauth', 'token'].join('-');
+
+describe('a question the writer accepts never makes the read unavailable', () => {
+  const neighbours = [storedQuestion({ questionId: 'q-a' }), storedQuestion({ questionId: 'q-b' })];
+  const rows: readonly [string, Partial<OwnerQuestionRecordInput>, string][] = [
+    ['a title with a line break', { title: 'Which\nbase?' }, 'Owner question'],
+    ['a title with a tab', { title: 'Which\tbase?' }, 'Owner question'],
+    ['a title with a control character', { title: 'Which\u0007base?' }, 'Owner question'],
+    ['a title with a bidi character', { title: 'Which\u202ebase?' }, 'Owner question'],
+    ['a title only the diff patterns match', { title: PATTERN_ONLY_TITLE }, 'Owner question'],
+    ['more blocks than an owner item takes', { blocks: blocksOfCount(OWNER_ITEM_LIMITS.blocks + 1) }, 'Which base?'],
+    ['a thousand blocks', { blocks: blocksOfCount(1_000) }, 'Which base?'],
+  ];
+
+  it.each(rows)('reads an open question with %s', async (_name, overrides, shown) => {
+    const odd = storedQuestion(overrides);
+    const records = [neighbours[0], odd, neighbours[1]];
+    const outcome = await questionsAdapter(records).readQuestions();
+    if (outcome.outcome !== 'read') throw new Error('the read must answer read');
+    expect(outcome.questions.map((question) => question.questionId)).toEqual(['q-a', 'q-odd', 'q-b']);
+    expect(outcome.questions[1]).toMatchObject({ title: shown, state: 'open', blocks: odd.blocks });
+    const todo = await todoOf(records);
+    expect(todo.entries.map((entry) => entry.id).sort()).toEqual(['q-a', 'q-b', 'q-odd']);
+    expect(todo.entries.find((entry) => entry.id === 'q-odd')?.subject).toBe(shown);
+    if (shown !== odd.title) {
+      const title = JSON.stringify(odd.title).slice(1, -1);
+      expect(JSON.stringify([outcome, todo])).not.toContain(title);
+    }
+  });
+
+  it.each(rows)('reads past a closed question with %s', async (_name, overrides) => {
+    const records = [neighbours[0], storedQuestion({ ...overrides, ...ANSWERED }), neighbours[1]];
+    const todo = await todoOf(records);
+    expect(todo.entries.map((entry) => entry.id).sort()).toEqual(['q-a', 'q-b']);
+    expect(todo.sources.find((source) => source.source === 'questions')?.status).toBe('read');
+  });
+
+  it('refuses more blocks than the writer takes', async () => {
+    const record = { ...storedQuestion(), blocks: blocksOfCount(OWNER_QUESTION_MAX_BLOCKS + 1) };
+    expect(await questionsAdapter([record]).readQuestions()).toEqual(UNAVAILABLE);
+  });
+
+  it('passes a stored question id and block ref on as stored', async () => {
+    const record = storedQuestion({ questionId: 'q\nodd', blocks: [{ kind: 'lane', ref: 'r\tx' }] });
+    const outcome = await questionsAdapter([record]).readQuestions();
+    expect(outcome).toMatchObject({ outcome: 'read', questions: [{ questionId: 'q\nodd', blocks: record.blocks }] });
+  });
+
+  it.each([
+    ['not a record', 'q-1'],
+    ['an unknown key', questionRecord({ extra: true })],
+    ['a missing key', { questionId: 'q-1', title: 'Which base?', state: 'open', askedAt: ASKED_AT, blocks: [] }],
+    ['a wrong type', questionRecord({ blocks: 'none' })],
+    ['an unknown state', questionRecord({ state: 'parked' })],
+    ['a bad time', questionRecord({ askedAt: 'yesterday' })],
+  ])('still refuses %s', async (_name, record) => {
+    expect(await questionsAdapter([record]).readQuestions()).toEqual(UNAVAILABLE);
+  });
+});
+
+describe('which stored answers close a question', () => {
+  const optionOnly = { shape: 'answer', optionId: 'approve', text: null };
+
+  it('closes on an answer that carries only an option and leaves the record out', async () => {
+    const fact = { ...MAPPED_QUESTION, answer: { shape: 'answer' as const, hasOption: true, hasText: false } };
+    expect(isClosedQuestion({ ...fact, state: 'answered' })).toBe(true);
+    const outcome = await questionsAdapter([questionRecord({ state: 'answered', answer: optionOnly })]).readQuestions();
+    expect(outcome).toEqual({ outcome: 'read', readAtIso: READ_AT, questions: [] });
+  });
+
+  it('keeps an acknowledged record with a reject answer', async () => {
+    const reject = { shape: 'reject', optionId: null, text: null };
+    const outcome = await questionsAdapter([questionRecord({ state: 'acknowledged', answer: reject })]).readQuestions();
+    expect(outcome).toMatchObject({ outcome: 'read', questions: [{ questionId: 'q-1', state: 'acknowledged' }] });
+  });
+});
+
+describe('asking a question with text that is not plain', () => {
+  const NOW = '2026-11-28T12:00:00.000Z';
+
+  function store() {
+    const ownerQuestionRepo = new OwnerQuestionRepositoryAdapter();
+    const clock = { nowIso: (): string => NOW };
+    const ask = new AskOwnerQuestionUseCase({
+      ownerQuestionRepo,
+      requestRepo: new CoordinationRequestRepositoryAdapter(),
+      clock,
+    });
+    return { ownerQuestionRepo, clock, ask };
+  }
+
+  function askRequest(overrides: Partial<AskOwnerQuestionRequest> = {}): AskOwnerQuestionRequest {
+    const { questionId, askedBy, title, body, options, recommendation, blocks } = storedQuestion();
+    return { questionId, askedBy, title, body, options, recommendation, blocks, doorKind: 'two-way', ...overrides };
+  }
+
+  it.each<[string, Partial<AskOwnerQuestionRequest>]>([
+    ['a line break in the title', { title: 'Which\nbase?' }],
+    ['a tab in the title', { title: 'Which\tbase?' }],
+    ['a bidi character in the title', { title: 'Which\u202ebase?' }],
+    ['a line separator in the title', { title: 'Which\u2028base?' }],
+    ['a control character in the question id', { questionId: 'q\u0007odd' }],
+    ['a line break in a block ref', { blocks: [{ kind: 'lane', ref: 'r\nx' }] }],
+  ])('refuses %s with a fixed text and stores nothing', async (_name, overrides) => {
+    const { ask, ownerQuestionRepo } = store();
+    expect(await ask.askOwnerQuestion(askRequest(overrides))).toEqual({
+      outcome: 'refused',
+      reason: 'OwnerQuestion title, questionId and block refs must not contain control, line break or bidi characters',
+    });
+    expect(await ownerQuestionRepo.list({})).toEqual([]);
+  });
+
+  it('still finds, answers and expires stored questions with such titles', async () => {
+    const { ask, ownerQuestionRepo, clock } = store();
+    const title = 'Which\nbase?';
+    const keyed = storedQuestion({
+      title,
+      idempotencyKey: 'key-1',
+      expiresAt: '2026-12-05T12:00:00.000Z',
+      defaultAnswer: { optionId: 'approve', atExpiry: 'escalate' },
+    });
+    await ownerQuestionRepo.save(keyed, 0);
+    await ownerQuestionRepo.save(
+      storedQuestion({ questionId: 'q-late', title, expiresAt: '2026-11-03T00:00:00.000Z' }),
+      0,
+    );
+    const again = await ask.askOwnerQuestion(askRequest({ title, idempotencyKey: 'key-1' }));
+    expect(again.outcome).toBe('exists');
+    const answered = await new AnswerOwnerQuestionUseCase({ ownerQuestionRepo, clock }).answerOwnerQuestion({
+      questionId: 'q-odd',
+      questionRevision: 1,
+      shape: 'accept',
+      optionId: 'approve',
+      answeredVia: 'cli',
+    });
+    expect(answered.outcome).toBe('answered');
+    await new ExpireOwnerQuestionsUseCase({ ownerQuestionRepo, clock }).expireOwnerQuestions();
+    expect((await ownerQuestionRepo.get('q-late'))?.state).toBe('expired');
+  });
+
+  it('refuses no park question the conductor raises for its text', async () => {
+    const { ask } = store();
+    const answers: string[] = [];
+    const park = new LaneRunParkNoticeAdapter({
+      askOwnerQuestion: async (request: unknown) => {
+        const answer = await ask.askOwnerQuestion(request as AskOwnerQuestionRequest);
+        answers.push(answer.outcome === 'refused' ? answer.reason : answer.outcome);
+        return answer;
+      },
+    });
+    for (const reason of LANE_RUN_PARK_REASONS) {
+      await park.askParkQuestion({
+        key: `run-01JB0000000000000000000000/r0/park/${reason}`,
+        projectId: 'proj',
+        workOrderId: 'wo-1',
+        runId: 'run-01JB0000000000000000000000',
+        reason,
+      });
+    }
+    expect(answers).toContain('asked');
+    expect(answers.filter((answer) => answer.includes('control, line break or bidi'))).toEqual([]);
   });
 });

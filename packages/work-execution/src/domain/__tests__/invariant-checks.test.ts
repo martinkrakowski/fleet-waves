@@ -42,6 +42,7 @@ function healthy(): Record<string, unknown> {
     telemetryExport: { configured: false, pending: 0, lastExportAtIso: null },
     gateRepeatFailures: [],
     scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
+    strandedWorkOrders: [],
   };
 }
 
@@ -2241,6 +2242,252 @@ describe("INV18 repeated gate failure", () => {
       ["present but undefined", undefined],
     ];
     for (const [label, probe] of cases) allRefused(run({ gateRepeatFailures: probe }), "hostile-input", label);
+    expect(getterRuns).toBe(0);
+    expect(trapRuns).toBe(0);
+  });
+});
+
+describe("INV24 stranded work orders", () => {
+  const row = (workOrderId: string, code: string, ageMin: number, extraMs = 0) => ({
+    workOrderId,
+    code,
+    sinceIso: minutesAgo(ageMin, extraMs),
+  });
+  const dead = (workOrderId: string, ageMin = 0) => row(workOrderId, "dead-prerequisite", ageMin);
+  const idle = (workOrderId: string, ageMin: number, extraMs = 0) => row(workOrderId, "never-started", ageMin, extraMs);
+  const inv24 = (strandedWorkOrders: unknown, thresholds?: unknown) =>
+    run({ strandedWorkOrders }, thresholds).find((r) => r.id === "INV24")!;
+  const signatureFor = (rows: unknown) => {
+    const read = computeMaterialSignature({ invariantId: "INV24", evidence: inv24(rows).evidence }, types.isProxy);
+    if (!read.ok) throw new Error(read.reason);
+    return read;
+  };
+  const none = (thresholdMin: number) => ({ verdict: "ok", evidence: ["stranded=0", `thresholdMin=${thresholdMin}`] });
+  const refused = (code: string) => ({ verdict: "unknown", evidence: [`refusal:${code}`] });
+
+  it("INV24 fails for a new order with a dead prerequisite", () => {
+    for (const age of [0, -5]) {
+      expect(inv24([dead("wo-a", age)], { strandedOrderMinutes: 10_080 }), String(age)).toMatchObject({
+        verdict: "fail",
+        evidence: ["stranded=1", "thresholdMin=10080", "wo-a=dead-prerequisite"],
+      });
+    }
+  });
+
+  it("INV24 fails for a never-started order at exactly the threshold and is ok a millisecond earlier", () => {
+    expect(inv24([idle("wo-a", 60)])).toMatchObject({
+      verdict: "fail",
+      evidence: ["stranded=1", "thresholdMin=60", "wo-a=never-started"],
+    });
+    expect(inv24([idle("wo-a", 60, -1)])).toMatchObject(none(60));
+  });
+
+  it("INV24 is ok for an empty list", () => {
+    expect(inv24([])).toMatchObject(none(60));
+  });
+
+  it("INV24 allows a never-started time up to 60 s after now and is unknown a millisecond beyond", () => {
+    expect(inv24([idle("wo-a", 0)])).toMatchObject(none(60));
+    expect(inv24([idle("wo-a", 0, -60_000)], { strandedOrderMinutes: 1 })).toMatchObject(none(1));
+    expect(inv24([idle("wo-a", 0, -60_001)])).toMatchObject(refused("future-run-timestamp"));
+    expect(inv24([idle("wo-a", -1440)])).toMatchObject(refused("future-run-timestamp"));
+  });
+
+  it("INV24 stays a failure when another row has a time far after now", () => {
+    const future = idle("wo-future", -10);
+    for (const [counted, entry] of [
+      [dead("wo-dead"), "wo-dead=dead-prerequisite"],
+      [idle("wo-late", 60), "wo-late=never-started"],
+    ] as const) {
+      for (const rows of [
+        [future, counted],
+        [counted, future],
+      ]) {
+        expect(inv24(rows)).toMatchObject({ verdict: "fail", evidence: ["stranded=1", "thresholdMin=60", entry] });
+      }
+    }
+  });
+
+  it("INV24 is unknown as malformed when a malformed row stands beside a future one", () => {
+    const future = idle("wo-future", -10);
+    const bad = { ...idle("wo-bad", 90), code: "held" };
+    for (const rows of [
+      [future, bad],
+      [bad, future],
+      [future, bad, dead("wo-dead")],
+    ]) {
+      expect(inv24(rows)).toMatchObject(refused("malformed-field"));
+    }
+  });
+
+  it("INV24 names the oldest orders first, whatever the order of the rows, and at most six of them", () => {
+    const rows = [
+      dead("wo-newest", 1),
+      idle("wo-a", 100),
+      idle("wo-young", 59),
+      dead("wo-oldest", 500),
+      idle("wo-B", 100),
+      // The same instant as wo-second below, written with an offset so that its text differs.
+      { workOrderId: "wo-offset", code: "never-started", sinceIso: "2026-12-02T10:40:00.000+02:00" },
+      dead("wo-mid", 90),
+      idle("wo-second", 200),
+      dead("wo-eighth", 2),
+    ];
+    const expected = [
+      "stranded=8",
+      "thresholdMin=60",
+      "wo-oldest=dead-prerequisite",
+      "wo-offset=never-started",
+      "wo-second=never-started",
+      "wo-B=never-started",
+      "wo-a=never-started",
+      "wo-mid=dead-prerequisite",
+    ];
+    for (const probe of [rows, [...rows].reverse()]) {
+      expect(inv24(probe)).toMatchObject({ verdict: "fail", evidence: expected });
+    }
+  });
+
+  it("INV24 is unknown when the reading is absent, unavailable or malformed", () => {
+    const absent = healthy();
+    delete absent.strandedWorkOrders;
+    const results = evaluateInvariants(absent as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
+    expect(results.find((r) => r.id === "INV24")).toMatchObject(refused("invalid-snapshot"));
+    expect(inv24(UNAVAILABLE)).toMatchObject(refused("probe-unavailable"));
+    const good = idle("wo-a", 90);
+    const without = (key: string) => Object.fromEntries(Object.entries(good).filter(([name]) => name !== key));
+    const malformed: [string, unknown][] = [
+      ["null", null],
+      ["number", 7],
+      ["string", "rows"],
+      ["boolean", true],
+      ["empty record", {}],
+      ["array-like", { length: 1, 0: good }],
+      ["null row", [null]],
+      ["string row", ["wo-a"]],
+      ["array row", [[good]]],
+      ["no id", [without("workOrderId")]],
+      ["no code", [without("code")]],
+      ["no time", [without("sinceIso")]],
+      ["extra key", [{ ...good, extra: 1 }]],
+      ["own __proto__", JSON.parse(`[{"__proto__":1,"workOrderId":"wo-a","code":"never-started","sinceIso":"${NOW}"}]`)],
+      ["own constructor", [{ ...good, constructor: 1 }]],
+      ["own prototype", [{ ...good, prototype: 1 }]],
+      ["number id", [{ ...good, workOrderId: 5 }]],
+      ["number code", [{ ...good, code: 5 }]],
+      ["number time", [{ ...good, sinceIso: 5 }]],
+      ["unknown code", [{ ...good, code: "held" }]],
+      ["empty id", [idle("", 90)]],
+      ["id with a leading hyphen", [idle("-wo", 90)]],
+      ["id with a space", [idle("wo a", 90)]],
+      ["id with a slash", [idle("wo/a", 90)]],
+      ["id with a line break", [idle("wo\na", 90)]],
+      ["id ending in a line break", [idle("wo-a\n", 90)]],
+      ["id with an equals sign", [idle("wo=a", 90)]],
+      ["id with a leading dot", [idle(".wo", 90)]],
+      ["id of 129", [idle("w".repeat(129), 90)]],
+      ["no ISO time", [{ ...good, sinceIso: "yesterday" }]],
+      ["time without zone", [{ ...good, sinceIso: "2026-12-02T11:00:00" }]],
+      ["65 rows", Array.from({ length: 65 }, (_, i) => idle(`wo-${i}`, 90))],
+    ];
+    for (const [label, probe] of malformed) {
+      const all = run({ strandedWorkOrders: probe });
+      expect(all.find((r) => r.id === "INV24"), label).toMatchObject(refused("malformed-field"));
+      expect(all.filter((r) => r.id !== "INV24").every((r) => r.verdict === "ok"), label).toBe(true);
+    }
+    expect(inv24(Array.from({ length: 64 }, (_, i) => idle(`wo-${i}`, 90))).evidence[0]).toBe("stranded=64");
+    expect(inv24([idle("w".repeat(128), 90)]).evidence[2]).toBe(`${"w".repeat(128)}=never-started`);
+    const badClock = evaluateInvariants(healthy() as unknown as InvariantSnapshot, undefined, "today", types.isProxy);
+    expect(badClock.find((r) => r.id === "INV24")).toMatchObject(refused("invalid-clock"));
+  });
+
+  it("INV24 counts an id with a colon and an at sign and shows it whole", () => {
+    const longest = `wo:a@1${"x".repeat(122)}`;
+    expect(inv24([idle("wo:a@1", 90), dead(longest)])).toMatchObject({
+      verdict: "fail",
+      evidence: ["stranded=2", "thresholdMin=60", "wo:a@1=never-started", `${longest}=dead-prerequisite`],
+    });
+  });
+
+  it("INV24 is unknown when one row of many is malformed", () => {
+    const bad = { ...idle("wo-bad", 90), code: "held" };
+    for (const rows of [
+      [bad, dead("wo-a"), idle("wo-b", 90)],
+      [dead("wo-a"), bad, idle("wo-b", 90)],
+      [dead("wo-a"), idle("wo-b", 90), bad],
+    ]) {
+      expect(inv24(rows)).toMatchObject(refused("malformed-field"));
+    }
+  });
+
+  it("INV24 accepts its threshold at both bounds and refuses every check for a value outside them", () => {
+    for (const minutes of [1, 10_080]) {
+      const thresholds = { strandedOrderMinutes: minutes };
+      expect(inv24([idle("wo-a", minutes)], thresholds).verdict).toBe("fail");
+      expect(inv24([idle("wo-a", minutes, -1)], thresholds)).toMatchObject(none(minutes));
+    }
+    for (const bad of [0, -1, 10_081, 1.5, "60", null]) {
+      const r = run({}, { strandedOrderMinutes: bad });
+      expect(r.map((x) => x.id), String(bad)).toEqual([...INVARIANT_IDS]);
+      expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:invalid-thresholds"), String(bad)).toBe(true);
+    }
+  });
+
+  it("INV24 has a glossary entry that says when it fails", () => {
+    expect(INVARIANT_GLOSSARY.INV24).toContain("approved work orders that nothing will start");
+  });
+
+  it("INV24 allows no doctor action", () => {
+    expect(INVARIANT_ALLOWED_ACTIONS.INV24).toEqual(["none"]);
+  });
+
+  it("INV24 keeps one condition when only the order ids change", () => {
+    const first = signatureFor([dead("wo-a", 90), idle("wo-b", 80)]);
+    const renamed = signatureFor([idle("run-7", 90), dead("run-8", 80), idle("run-9", 70)]);
+    expect(first.projectedTokens).toEqual(["stranded#1-4", "dead-prerequisite", "never-started"]);
+    expect(renamed.projectedTokens).toEqual(first.projectedTokens);
+    expect(renamed.signature).toBe(first.signature);
+  });
+
+  it("INV24 starts a new condition when the codes or the count bucket change", () => {
+    const base = signatureFor([dead("wo-a")]).signature;
+    expect(signatureFor([idle("wo-a", 90)]).signature).not.toBe(base);
+    expect(signatureFor(Array.from({ length: 5 }, (_, i) => dead(`wo-${i}`))).signature).not.toBe(base);
+  });
+
+  it("INV24 refuses a hostile live probe value as hostile input and runs no getter and no trap", () => {
+    let getterRuns = 0;
+    let trapRuns = 0;
+    const count = () => {
+      trapRuns += 1;
+      return undefined;
+    };
+    const trap = { get: count, ownKeys: () => [String(count())], getOwnPropertyDescriptor: count, getPrototypeOf: () => count() ?? null };
+    const getterRow = {
+      code: "never-started",
+      sinceIso: NOW,
+      get workOrderId(): string {
+        getterRuns += 1;
+        throw new Error("boom");
+      },
+    };
+    const holey = new Array(2);
+    holey[1] = dead("wo-a");
+    const cases: [string, unknown][] = [
+      ["getter in a row", [getterRow]],
+      ["proxy list", new Proxy([dead("wo-a")], trap)],
+      ["proxy row", [new Proxy(dead("wo-a"), trap)]],
+      ["array hole", holey],
+      ["symbol key", [{ ...dead("wo-a"), [Symbol("k")]: 1 }]],
+      ["enormous length", new Array(2 ** 31)],
+      ["present but undefined", undefined],
+    ];
+    for (const [label, probe] of cases) {
+      const r = run({ strandedWorkOrders: probe });
+      expect(r.map((x) => x.id), label).toEqual([...INVARIANT_IDS]);
+      expect(r.find((x) => x.id === "INV24"), label).toMatchObject(refused("hostile-input"));
+      expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input"), label).toBe(true);
+    }
     expect(getterRuns).toBe(0);
     expect(trapRuns).toBe(0);
   });

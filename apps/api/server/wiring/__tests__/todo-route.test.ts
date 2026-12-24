@@ -11,7 +11,12 @@ import { createApp, createEvent, createRouter, toNodeListener, type EventHandler
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import { OwnerItem, OwnerItemRepositoryAdapter } from "@fleet/operator-coordination";
+import {
+  OwnerItem,
+  OwnerItemRepositoryAdapter,
+  OwnerQuestion,
+  OwnerQuestionRepositoryAdapter,
+} from "@fleet/operator-coordination";
 import { OwnerItemsReadAdapter } from "@fleet/work-execution";
 import { ReadOwnerTodoUseCase } from "@fleet/work-execution/use-cases";
 
@@ -173,6 +178,39 @@ describe("GET /v1/todo route", () => {
     const clears = (await (await get("/v1/todo?group=clears-itself")).json()) as TodoBody;
     expect(clears.result?.entries.map((entry) => entry.id)).toEqual(["oi-cross-decision"]);
     expect(clears.result?.counts.clearsItself).toBe(1);
+  });
+
+  it("reads the questions when one among several has a title with a line break", async () => {
+    const question = (questionId: string, title: string) =>
+      OwnerQuestion.fromRecord({
+        questionId,
+        revision: 1,
+        askedBy: "fixture-lane",
+        title,
+        body: "Pick the base branch.",
+        options: [
+          { id: "approve", label: "Approve", consequence: "The lane proceeds." },
+          { id: "decline", label: "Decline", consequence: "The lane stops." },
+        ],
+        recommendation: { optionId: "approve", because: "Default recommendation." },
+        doorKind: "two-way",
+        linkedRequestId: null,
+        blocks: [],
+        state: "open",
+        askedAt: new Date(Date.now() - 60_000).toISOString(),
+        expiresAt: null,
+        answer: null,
+        acknowledgement: null,
+      }).toRecord();
+    const repository = new OwnerQuestionRepositoryAdapter({ stateDir: tempDir });
+    await repository.save(question("q-plain", "Which base?"), 0);
+    await repository.save(question("q-broken", "Which\nbase?"), 0);
+
+    const res = await get("/v1/todo");
+    const body = (await res.json()) as TodoBody;
+    expect(body.result?.sources.find((source) => source.source === "questions")?.status).toBe("read");
+    expect(body.result?.entries.map((entry) => entry.id).sort()).toEqual(["q-broken", "q-plain"]);
+    expect(JSON.stringify(body)).not.toContain("Which\\nbase?");
   });
 
   it("lists the open questions of a store that holds many answered ones", async () => {
