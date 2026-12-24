@@ -753,6 +753,19 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return true;
 }
 
+/**
+ * `sent` is this proxy's own word about a write it did not send, so a relayed
+ * answer object never carries it.
+ */
+function withoutSentMark(value: unknown): unknown {
+  if (value === null || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, "sent")) {
+    return value;
+  }
+  const copy: Record<string, unknown> = { ...value };
+  delete copy.sent;
+  return copy;
+}
+
 /** The web session id from the request, or null when absent, empty or unreadable. */
 function readWebSessionHeader(request: Request): string | null {
   try {
@@ -836,7 +849,8 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
 
   const mint = await mintBearerToken(session, op.scope, input.apiBaseUrl, fetchImpl, store);
   if (!mint.ok) {
-    return { status: mint.status, body: { error: mint.error } };
+    // The write was never sent, and only here is that known for certain.
+    return { status: mint.status, body: { error: mint.error, sent: false } };
   }
 
   let upstream: Response;
@@ -866,7 +880,7 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
 
   const answer = await readBoundedUpstreamJson(upstream, MAX_WRITE_ANSWER_BYTES);
   if (answer.ok) {
-    return { status: upstream.status, body: answer.value };
+    return { status: upstream.status, body: withoutSentMark(answer.value) };
   }
   if (answer.reason === "too-large") {
     return { status: 502, body: { error: OVERSIZED_ANSWER_ERROR } };
