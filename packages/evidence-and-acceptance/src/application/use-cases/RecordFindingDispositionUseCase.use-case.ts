@@ -8,7 +8,11 @@
  * in another receipt.
  */
 
-import type { EvidenceAssessmentRecord, ReviewFindingRecord } from '../../domain/evidence-records.js';
+import {
+  declaredFindingDisposition,
+  type EvidenceAssessmentRecord,
+  type ReviewFindingRecord,
+} from '../../domain/evidence-records.js';
 import { EvidenceAssessment } from '../../domain/entities/EvidenceAssessment.js';
 import { FindingDisposition } from '../../domain/entities/FindingDisposition.js';
 import { placeholderEvidenceRefusal, placeholderFindingDispositionField } from '../../domain/placeholder-evidence.js';
@@ -173,7 +177,7 @@ export class RecordFindingDispositionUseCase implements RecordFindingDisposition
           disposition.evidenceRef,
         ),
       })),
-      findingDispositions: [...assessment.findingDispositions, { ...disposition }],
+      findingDispositions: [...assessment.findingDispositions, declaredFindingDisposition(disposition)],
       revision: assessment.revision + 1,
       updatedAtIso: isNonEmptyTrimmedString(request.nowIso) ? request.nowIso : new Date().toISOString(),
     };

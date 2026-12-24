@@ -72,8 +72,9 @@ import { citationDecisionOf } from './review-citation.js';
 import { REVIEW_CITATION_INVALID_DETAIL, REVIEW_CITATION_STANDS_DETAIL } from '../../../domain/review-citation.js';
 import { readFrozenBriefVerified } from './frozen-manifest.js';
 import { conductedRunnerOf } from './conducted-host.js';
-import type { AdvanceStepContext, AdvanceStepRefusal, GatheredLaneRunFacts } from './step-context.js';
+import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
+import { keyRecordedSeat } from './fix-seat-key.js';
 import { lastDispatchLeftDirtyWorktree } from './dirty-handover.js';
 import { nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { prepareBriefRejectionDetail, simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
@@ -3328,33 +3329,6 @@ function unexpressibleFixSeatsField(
 }
 
 /**
- * The prepare key is minted before the seat commit. When the committed seat is another one, journal a prepare intent and result under that seat's key: it places the attempt from here on.
- */
-async function keyRecordedSeat(shared: FixPrepareWired, attempt: AttemptRecord): Promise<AdvanceStepRefusal | null> {
-  const parsed = parseLaneRunKey(shared.decision.key);
-  const selection = attempt.seatSelection;
-  if (parsed === null || parsed.kind !== 'step' || selection?.ticket === undefined || selection.seatIndex === parsed.seatIndex) {
-    return null;
-  }
-  const built = buildLaneRunStepKey({
-    runId: parsed.runId,
-    round: parsed.round,
-    step: 'prepare',
-    seatIndex: selection.seatIndex,
-    attemptOrdinal: parsed.attemptOrdinal,
-    head12: null,
-    retry: parsed.retry,
-  });
-  if (!built.ok) {
-    return { reason: 'journal-refused', detail: built.error };
-  }
-  return (
-    (await appendRunIntent(shared.ctx, shared.request, built.key, attempt.id)) ??
-    (await appendRunResult(shared.ctx, shared.request, built.key, 'completed', 'prepared'))
-  );
-}
-
-/**
  * Steps 18–23: mint the fix attempt id and journal its intent, place the
  * brief package, prepare the fix attempt, save the record and append the
  * completed result — in EXACTLY `performPrepare`'s order. This is the
@@ -3434,7 +3408,7 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
   if (prepared.outcome !== 'prepared' || prepared.attempt.id !== fixRequest.fixAttemptId) {
     return refusePrepared('prepare-fix-refused');
   }
-  const keyRefusal = await keyRecordedSeat(shared, prepared.attempt);
+  const keyRefusal = await keyRecordedSeat(shared.ctx, shared.request, shared.decision.key, prepared.attempt);
   if (keyRefusal !== null) {
     return refusedResult(keyRefusal);
   }

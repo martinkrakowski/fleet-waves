@@ -600,6 +600,30 @@ describe("writeInstallation refusals", () => {
 });
 
 describe("writeInstallation acceptance and model check", () => {
+  // O(1): one small write.
+  it("writes the real salt, not the form a diff shows", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "fleet.json");
+    const salt = "0123456789abcdef".repeat(4);
+    try {
+      const result = await writeInstallation({
+        file,
+        candidate: {
+          ...candidateFile(),
+          policy: { telemetry: { enabled: true, salt } },
+        } as unknown as HostDraftCandidate,
+        expectedHash: "absent",
+      });
+      expect(result.status).toBe("written");
+      const written = JSON.parse(await readFile(file, "utf8")) as {
+        policy: { telemetry: { salt: string } };
+      };
+      expect(written.policy.telemetry.salt).toBe(salt);
+    } finally {
+      await remove(dir);
+    }
+  });
+
   // O(1): one small fixture, nothing written.
   it("refuses with invalid when checkInstallationModel rejects the candidate", async () => {
     const dir = await tempDir();

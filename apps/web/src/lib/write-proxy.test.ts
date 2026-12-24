@@ -388,6 +388,29 @@ describe("readBoundedJsonBody", () => {
     });
   });
 
+  it("cancels the request body when the declared length is too large", async () => {
+    const cancelOutcomes = [
+      () => Promise.resolve(),
+      () => Promise.reject(new Error("cancel failed")),
+      () => new Promise<void>(() => {}),
+    ];
+    for (const outcome of cancelOutcomes) {
+      const cancel = vi.fn(outcome);
+      const request = new Request(`${WEB_ORIGIN}/x`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": "70000" },
+        body: new ReadableStream<Uint8Array>({ cancel }),
+        duplex: "half",
+      } as RequestInit);
+      expect(await readBoundedJsonBody(request)).toEqual({
+        ok: false,
+        status: 413,
+        error: "Payload Too Large: the request body exceeds the allowed size",
+      });
+      expect(cancel).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("returns 413 from the Content-Length header without reading the body", async () => {
     const request = new Request(`${WEB_ORIGIN}/x`, {
       method: "POST",
@@ -663,6 +686,112 @@ async function webSessionIdAt(store: WebSessionStore, nowMs: number): Promise<st
   expect(result.status).toBe(200);
   return (result.body as { webSessionId: string }).webSessionId;
 }
+
+const OVERSIZED_ANSWER = {
+  status: 502,
+  body: { error: "the api boundary answer exceeded the allowed size" },
+};
+
+describe("upstream answer limits", () => {
+  const WRITE_LIMIT = 1_048_576;
+  const UNREADABLE_WRITE = { error: "the api boundary answer was unreadable" };
+  const BODY = { operationId: "append-evidence", params: { attemptId: "a1" } };
+
+  async function writeAnsweredWith(answer: Response) {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const { fetchImpl } = makeFetch((url) =>
+      url.endsWith("/sessions/exchange")
+        ? jsonResponse(200, { token: SAMPLE_BEARER, scopes: ["message"] })
+        : answer,
+    );
+    return proxyWriteOperation({
+      request: writeRequest(webSessionId, BODY),
+      body: BODY,
+      apiBaseUrl: API_BASE,
+      fetchImpl,
+      store,
+      registry: TEST_REGISTRY,
+    });
+  }
+
+  /** A JSON string answer of exactly `bytes` bytes. */
+  const stringAnswer = (bytes: number): string => JSON.stringify("x".repeat(bytes - 2));
+
+  /** A stream that never ends, counting what it hands out. */
+  function endlessAnswer(status: number, headers: Record<string, string> = {}) {
+    const chunk = new TextEncoder().encode("upstream-marker;".repeat(4096));
+    const cancel = vi.fn();
+    let pulls = 0;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls += 1;
+          controller.enqueue(chunk.slice());
+        },
+        cancel,
+      },
+      { highWaterMark: 0 },
+    );
+    const response = new Response(body, { status, headers });
+    return { response, cancel, pulled: () => pulls, chunkBytes: chunk.byteLength };
+  }
+
+  it("stores no session for an oversized login answer", async () => {
+    const store = new WebSessionStore();
+    const { fetchImpl } = makeFetch(() =>
+      jsonResponse(200, {
+        sessionId: "api-session-1",
+        secret: SAMPLE_API_SECRET,
+        scopes: SESSION_SCOPES,
+        actor: "owner",
+        pad: "x".repeat(65_536),
+      }),
+    );
+    expect(await loginAt(store, 0, fetchImpl)).toEqual(OVERSIZED_ANSWER);
+    expect(store.size).toBe(0);
+  });
+
+  it("returns no upstream text for an oversized write answer", async () => {
+    for (const status of [200, 422]) {
+      const undeclared = endlessAnswer(status);
+      expect(await writeAnsweredWith(undeclared.response)).toEqual(OVERSIZED_ANSWER);
+      expect(undeclared.pulled()).toBe(Math.floor(WRITE_LIMIT / undeclared.chunkBytes) + 1);
+      expect(undeclared.cancel).toHaveBeenCalledTimes(1);
+
+      const declared = endlessAnswer(status, { "content-length": String(WRITE_LIMIT + 1) });
+      expect(await writeAnsweredWith(declared.response)).toEqual(OVERSIZED_ANSWER);
+      expect(declared.pulled()).toBe(0);
+      expect(declared.cancel).toHaveBeenCalledTimes(1);
+    }
+    expect(await writeAnsweredWith(textResponse(200, stringAnswer(WRITE_LIMIT + 1)))).toEqual(
+      OVERSIZED_ANSWER,
+    );
+  });
+
+  it("keeps the upstream status for an unreadable write answer", async () => {
+    const answers = [
+      "<html>upstream-marker</html>",
+      "",
+      '{"__proto__":{"marker":1}}',
+      `${"[".repeat(9)}${"]".repeat(9)}`,
+    ];
+    for (const status of [200, 422]) {
+      for (const text of answers) {
+        expect(await writeAnsweredWith(textResponse(status, text)), text).toEqual({
+          status,
+          body: UNREADABLE_WRITE,
+        });
+      }
+    }
+  });
+
+  it("passes a large write answer within the limit through", async () => {
+    const result = await writeAnsweredWith(textResponse(201, stringAnswer(WRITE_LIMIT)));
+    expect(result.status).toBe(201);
+    expect(result.body).toBe("x".repeat(WRITE_LIMIT - 2));
+  });
+});
 
 describe("web session expiry", () => {
   it("evicts an expired web session on lookup and refuses writes with 401", async () => {

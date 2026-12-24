@@ -1,20 +1,39 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { once } from "node:events";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as h3 from "h3";
 import { createApp, createRouter, toNodeListener } from "h3";
+import { draftFromCurrent, readInstallationFile } from "@fleet/onboarding";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { bootstrapSetupModeFromEnv } from "../server/wiring/setup-mode.js";
 import setupGuardMiddleware from "../server/middleware/00.setup-guard.js";
 import stateHandler from "../server/routes/setup/state.get.js";
+import draftHandler from "../server/routes/setup/draft.get.js";
 import detectHandler from "../server/routes/setup/detect.post.js";
 import recommendHandler from "../server/routes/setup/recommend.post.js";
 import validateHandler from "../server/routes/setup/validate.post.js";
 import writeHandler from "../server/routes/setup/write.post.js";
 import doctorHandler from "../server/routes/setup/doctor.post.js";
+
+// Set by a test to replace the doctor's line source; unset, the real one runs.
+const doctorLines = vi.hoisted(() => ({
+  source: undefined as (() => AsyncGenerator<Record<string, unknown>>) | undefined,
+}));
+vi.mock("@fleet/onboarding", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@fleet/onboarding")>();
+  return {
+    ...actual,
+    // The real read, wrapped so one test can change the file right after it.
+    readInstallationFile: vi.fn(actual.readInstallationFile),
+    runDoctor: (...args: Parameters<typeof actual.runDoctor>) =>
+      doctorLines.source?.() ?? actual.runDoctor(...args),
+  };
+});
 
 // Nitro auto-imports h3 utilities into the global scope at build time;
 // vitest does not, so stub them globally before loading route modules.
@@ -69,6 +88,7 @@ describe("API /setup routes", () => {
     app.use(setupGuardMiddleware);
     const router = createRouter();
     router.get("/setup/state", stateHandler);
+    router.get("/setup/draft", draftHandler);
     router.post("/setup/detect", detectHandler);
     router.post("/setup/recommend", recommendHandler);
     router.post("/setup/validate", validateHandler);
@@ -172,6 +192,219 @@ describe("API /setup routes", () => {
     });
   });
 
+  describe("GET /setup/draft", () => {
+    const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+    const VERSION_1 = JSON.stringify({
+      schemaVersion: 1,
+      runner: { agent: "build", model: "example/model-one" },
+      shelf: { baseUrl: "https://shelf.example.test", keyFile: "/example/shelf-key" },
+    });
+
+    function refusal(text: string): Record<string, unknown> {
+      return {
+        hash: sha256(text),
+        kind: "refused",
+        errors: ["the installation file is not valid; no draft can be made from it"],
+      };
+    }
+
+    function writeInstallation(text: string): void {
+      writeFileSync(installationFile, text, { mode: 0o600 });
+    }
+
+    it("answers the hash and the draft of a version 2 file", async () => {
+      writeInstallation(VALID_INSTALLATION);
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(200);
+      expect(result.body).toEqual({
+        hash: sha256(VALID_INSTALLATION),
+        kind: "current",
+        candidate: JSON.parse(VALID_INSTALLATION),
+        withheld: [],
+      });
+    });
+
+    it("answers a converted draft for a version 1 file and names what it does not hold", async () => {
+      writeInstallation(VERSION_1);
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(200);
+      expect(result.body).toMatchObject({
+        hash: sha256(VERSION_1),
+        kind: "converted",
+        candidate: { schemaVersion: 2 },
+        isolationRequired: true,
+        notCarried: ["shelf"],
+        withheld: [],
+      });
+    });
+
+    const SALT = "0123456789abcdef".repeat(4);
+
+    async function getText(): Promise<{ status: number; text: string }> {
+      const response = await fetch(`${baseUrl}/setup/draft`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      return { status: response.status, text: await response.text() };
+    }
+
+    function withPolicy(telemetry: unknown): string {
+      const file = JSON.parse(VALID_INSTALLATION) as { policy: object };
+      return JSON.stringify({ ...file, policy: { ...file.policy, telemetry } });
+    }
+
+    it.each([true, false])(
+      "withholds the telemetry salt and keeps the rest when telemetry enabled is %s",
+      async (enabled) => {
+        const text = withPolicy({ enabled, projectName: "example", salt: SALT });
+        writeInstallation(text);
+        const result = await getText();
+        expect(result.status).toBe(200);
+        expect(result.text).not.toContain(SALT);
+        expect(JSON.parse(result.text)).toEqual({
+          hash: sha256(text),
+          kind: "current",
+          candidate: JSON.parse(withPolicy({ enabled, projectName: "example" })),
+          withheld: ["policy.telemetry.salt"],
+        });
+      },
+    );
+
+    it("names nothing as withheld when the telemetry policy holds no salt", async () => {
+      writeInstallation(withPolicy({ enabled: false }));
+      const result = await get("/setup/draft");
+      expect(result.body).toMatchObject({
+        candidate: { policy: { telemetry: { enabled: false } } },
+        withheld: [],
+      });
+    });
+
+    const upperSalt = SALT.toUpperCase();
+    it.each([
+      ["in upper case", withPolicy({ enabled: true, salt: upperSalt })],
+      ["in an array", withPolicy({ enabled: true, salt: [SALT] })],
+      ["of an odd length", withPolicy({ enabled: true, salt: `${SALT}a` })],
+      ["beside a wrong flag", withPolicy({ enabled: "yes", salt: SALT })],
+      ["used as a telemetry key", withPolicy({ enabled: true, salt: SALT, [SALT]: 1 })],
+      ["as the whole telemetry block", withPolicy([SALT])],
+      ["in a file that is cut off", withPolicy({ enabled: true, salt: SALT }).slice(0, -1)],
+      [
+        "in a version 1 file",
+        JSON.stringify({ ...JSON.parse(VERSION_1), policy: { telemetry: { enabled: true, salt: SALT } } }),
+      ],
+      [
+        "in a version 1 file with telemetry off",
+        JSON.stringify({ ...JSON.parse(VERSION_1), policy: { telemetry: { enabled: false, salt: SALT } } }),
+      ],
+    ])("keeps the salt out of a refusal when it is %s", async (_name, text) => {
+      writeInstallation(text);
+      const result = await getText();
+      expect(result.status).toBe(422);
+      expect(result.text.toLowerCase()).not.toContain(SALT);
+      expect(JSON.parse(result.text)).toEqual(refusal(text));
+    });
+
+    it("answers 404 when there is no installation file", async () => {
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(404);
+      expect(result.body).toEqual({ error: "no installation file" });
+    });
+
+    it("answers 500 in the shape of the state route for an unreadable file", async () => {
+      mkdirSync(installationFile); // reading a directory fails with EISDIR
+      const state = await get("/setup/state");
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(500);
+      expect(result.body).toEqual(state.body);
+      expect(result.body).toMatchObject({
+        readable: false,
+        errors: ["installation file unreadable: EISDIR"],
+      });
+    });
+
+    const marker = "marker-4417";
+    it.each([
+      ["text that is not JSON", `{ "${marker}": `],
+      ["a null value", "null"],
+      ["an array", `["${marker}"]`],
+      ["an unknown key", JSON.stringify({ ...JSON.parse(VALID_INSTALLATION), extra: marker })],
+      ["a reserved key", `{"schemaVersion":2,"__proto__":"${marker}"}`],
+      ["a missing field", JSON.stringify({ schemaVersion: 2, tools: [marker] })],
+      ["a wrong type", JSON.stringify({ schemaVersion: 2, hosts: marker })],
+    ])("returns no contents for a refused file: %s", async (_name, text) => {
+      writeInstallation(text);
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(422);
+      expect(result.body).toEqual(refusal(text));
+    });
+
+    type FileParts = { hosts: object; verification: { procedures: object }; policy: object };
+
+    /** The example file with one wrong entry under `name`, in each place a file chooses a name. */
+    const namedEntry: Record<string, (file: FileParts, name: string) => object> = {
+      "a verification procedure": (file, name) => ({
+        ...file,
+        verification: { procedures: { ...file.verification.procedures, [name]: {} } },
+      }),
+      "a host": (file, name) => ({
+        ...file,
+        hosts: { ...file.hosts, [name]: null },
+      }),
+      "a repository in the merge policy": (file, name) => ({
+        ...file,
+        policy: { ...file.policy, merge: { repos: { [`example/${name}`]: null } } },
+      }),
+    };
+
+    it.each(
+      Object.keys(namedEntry).flatMap((place): [string, string, string][] => [
+        [place, "a marker", marker],
+        // The parser itself withholds a long unbroken run in a host name.
+        ...(place === "a host" ? [] : [[place, "the salt", SALT] as [string, string, string]]),
+      ]),
+    )("answers the fixed text when %s is named by %s", async (place, _what, name) => {
+      const parts = JSON.parse(VALID_INSTALLATION) as FileParts;
+      const text = JSON.stringify(namedEntry[place]!(parts, name));
+      const loaded = draftFromCurrent(JSON.parse(text));
+      expect(loaded.kind === "refused" ? loaded.errors.join("\n") : "").toContain(name);
+      writeInstallation(text);
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(422);
+      expect(result.body).toEqual(refusal(text));
+    });
+
+    it("answers the same hash as the state route", async () => {
+      writeInstallation(VALID_INSTALLATION);
+      const state = await get("/setup/state");
+      const result = await get("/setup/draft");
+      expect(result.body.hash).toBe(state.body.hash);
+      expect(result.body.hash).toBe(sha256(VALID_INSTALLATION));
+    });
+
+    it("takes the hash and the draft from one read when the file changes after it", async () => {
+      writeInstallation(VALID_INSTALLATION);
+      const actual = await vi.importActual<typeof import("@fleet/onboarding")>("@fleet/onboarding");
+      vi.mocked(readInstallationFile).mockImplementationOnce(async (file) => {
+        const read = await actual.readInstallationFile(file);
+        writeInstallation(VERSION_1);
+        return read;
+      });
+      const result = await get("/setup/draft");
+      expect(readFileSync(installationFile, "utf8")).toBe(VERSION_1);
+      expect(result.body).toMatchObject({ hash: sha256(VALID_INSTALLATION), kind: "current" });
+    });
+
+    it.each([
+      ["a draft", VALID_INSTALLATION],
+      ["a refusal", "null"],
+    ])("forbids caching of %s", async (_name, text) => {
+      writeInstallation(text);
+      const response = await fetch(`${baseUrl}/setup/draft`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(response.headers.get("cache-control")).toBe("no-store");
+    });
+  });
+
   describe("POST /setup/detect", () => {
     it("refuses a non-array or non-string enabledTools", async () => {
       expect((await post("/setup/detect", { enabledTools: "opencode" })).status).toBe(400);
@@ -240,6 +473,94 @@ describe("API /setup routes", () => {
       expect(result.body).toMatchObject({ ok: false, currentHash: "absent" });
       expect(Array.isArray((result.body as { errors: unknown }).errors)).toBe(true);
       expect((result.body as { diff: { added: unknown[] } }).diff.added.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe("POST /setup/validate answers for a write", () => {
+    const BASE = JSON.parse(VALID_INSTALLATION) as Record<string, unknown>;
+    const SALT = "0123456789abcdef".repeat(4);
+    const NEW_SALT = "fedcba9876543210".repeat(4);
+    const MASKED = '"salt": "[salt not shown]"';
+
+    function withSalt(salt: string | undefined): Record<string, unknown> {
+      if (salt === undefined) return BASE;
+      return { ...BASE, policy: { telemetry: { enabled: true, salt } } };
+    }
+
+    async function validate(candidate: unknown) {
+      const result = (await post("/setup/validate", { candidate })) as {
+        status: number;
+        body: {
+          ok: boolean;
+          errors: string[];
+          currentHash: string;
+          diff: { removed: string[]; added: string[] };
+        };
+      };
+      expect(result.status).toBe(200);
+      return result.body;
+    }
+
+    it.each([
+      ["added", undefined, SALT, 0, 1],
+      ["removed", SALT, undefined, 1, 0],
+      ["changed", SALT, NEW_SALT, 1, 1],
+      ["unchanged", SALT, SALT, 0, 0],
+    ])("shows no salt value when the salt is %s", async (_label, from, to, removed, added) => {
+      writeFileSync(installationFile, `${JSON.stringify(withSalt(from), null, 2)}\n`);
+      const body = await validate(withSalt(to));
+      const masked = (lines: string[]) => lines.filter((line) => line.includes(MASKED)).length;
+      expect(masked(body.diff.removed)).toBe(removed);
+      expect(masked(body.diff.added)).toBe(added);
+      const text = JSON.stringify(body);
+      expect(text).not.toContain(SALT);
+      expect(text).not.toContain(NEW_SALT);
+    });
+
+    it.each([
+      [
+        "a policy violation",
+        {
+          ...BASE,
+          seats: [
+            {
+              id: "free-impl",
+              tool: "opencode",
+              model: "provider-b/free-model",
+              roles: ["implementer"],
+              costClass: "free",
+            },
+          ],
+          chains: { implementer: [{ seatId: "free-impl" }] },
+        },
+      ],
+      ["a schema version 1 candidate", { schemaVersion: 1 }],
+    ])("gives the errors of the write for %s", async (_label, candidate) => {
+      const checked = await validate(candidate);
+      const written = await post("/setup/write", { candidate, expectedHash: "absent" });
+      expect(written.status).toBe(422);
+      expect(checked.ok).toBe(false);
+      expect(checked.errors.length).toBeGreaterThan(0);
+      expect(checked.errors).toEqual((written.body as { errors: string[] }).errors);
+    });
+
+    it("shows no line of a current file that is not JSON, and a write replaces it", async () => {
+      writeFileSync(installationFile, `{\n  "salt": "${SALT}",\n  not-json-here\n`);
+      const body = await validate(BASE);
+      expect(body.ok).toBe(true);
+      expect(body.diff.removed).toEqual([
+        "(the current file is not readable JSON: 3 line(s) not shown; a write replaces them)",
+      ]);
+      expect(body.diff.added.length).toBeGreaterThan(0);
+      const text = JSON.stringify(body);
+      expect(text).not.toContain(SALT);
+      expect(text).not.toContain("not-json-here");
+      const written = await post("/setup/write", {
+        candidate: BASE,
+        expectedHash: body.currentHash,
+      });
+      expect(written.body).toMatchObject({ status: "written" });
+      expect(readFileSync(installationFile, "utf8")).not.toContain("not-json-here");
     });
   });
 
@@ -317,6 +638,114 @@ describe("API /setup routes", () => {
         expect(parsed.check).toBeDefined();
         expect(["PASS", "FAIL", "UNKNOWN"]).toContain(parsed.status);
       }
+    });
+
+    const LINE = { check: "one", status: "PASS" };
+    const TWO_LINES = `${JSON.stringify(LINE)}\n${JSON.stringify(LINE)}\n`;
+
+    /** Read the report over a real socket: the text received and whether the response ended whole. */
+    function readReport(): Promise<{ text: string; complete: boolean }> {
+      writeFileSync(installationFile, VALID_INSTALLATION, { mode: 0o600 });
+      return new Promise((resolve, reject) => {
+        const req = httpRequest(
+          `${baseUrl}/setup/doctor`,
+          {
+            method: "POST",
+            agent: false,
+            headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+          },
+          (res) => {
+            let text = "";
+            res.on("data", (chunk: Buffer) => (text += chunk.toString("utf8")));
+            res.on("error", () => undefined);
+            res.on("close", () => resolve({ text, complete: res.complete }));
+          },
+        );
+        req.on("error", reject);
+        req.end("{}");
+      });
+    }
+
+    afterEach(() => {
+      doctorLines.source = undefined;
+    });
+
+    it("ends a finished report whole", async () => {
+      doctorLines.source = async function* () {
+        yield LINE;
+        yield LINE;
+      };
+      expect(await readReport()).toEqual({ text: TWO_LINES, complete: true });
+    });
+
+    it("cuts the response when the report throws before the first line", async () => {
+      doctorLines.source = async function* () {
+        throw new Error("interrupted");
+      };
+      expect(await readReport()).toEqual({ text: "", complete: false });
+    });
+
+    it("delivers the written lines and then cuts the response when the report throws", async () => {
+      doctorLines.source = async function* () {
+        yield LINE;
+        yield LINE;
+        throw new Error("interrupted");
+      };
+      expect(await readReport()).toEqual({ text: TWO_LINES, complete: false });
+    });
+
+    it("stops the report when the reader goes away", async () => {
+      writeFileSync(installationFile, VALID_INSTALLATION, { mode: 0o600 });
+      let release = (): void => undefined;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let pulledPastTheReader = false;
+      let closed = (): void => undefined;
+      const sourceClosed = new Promise<void>((resolve) => (closed = resolve));
+      doctorLines.source = async function* () {
+        try {
+          yield LINE;
+          await gate;
+          yield LINE;
+          pulledPastTheReader = true;
+        } finally {
+          closed();
+        }
+      };
+      let connectionGone: Promise<unknown> = Promise.resolve();
+      server.once("connection", (socket) => (connectionGone = once(socket, "close")));
+      const req = httpRequest(`${baseUrl}/setup/doctor`, {
+        method: "POST",
+        agent: false,
+        headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      });
+      req.on("error", () => undefined);
+      req.on("response", (res) => res.once("data", () => req.destroy()));
+      req.end("{}");
+      await once(req, "close");
+      await connectionGone;
+      release();
+      await sourceClosed;
+      expect(pulledPastTheReader).toBe(false);
+    });
+  });
+
+  describe("setup request body limit", () => {
+    const pad = (bytes: number): string => "x".repeat(bytes);
+    const routes = ["detect", "recommend", "validate", "write", "doctor"];
+
+    it.each(routes)("reads a %s body between 64 and 256 KiB", async (route) => {
+      // Each body is refused on its fields, which only a route that has read it can do.
+      const result = await post(`/setup/${route}`, {
+        enabledTools: 1,
+        probeSeats: 1,
+        pad: pad(200 * 1024),
+      });
+      expect(result.status).toBe(400);
+    });
+
+    it("refuses a body one byte over 256 KiB with 413", async () => {
+      const body = { pad: pad(256 * 1024 + 1 - JSON.stringify({ pad: "" }).length) };
+      expect((await post("/setup/validate", body)).status).toBe(413);
     });
   });
 });
