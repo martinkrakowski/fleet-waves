@@ -142,9 +142,15 @@ export function underlyingModelFamily(model: string): string {
 }
 
 /**
+ * The most errors one seat-policy check lists. Past it one more line says that there are more. A check stops
+ * only once it holds more than this, so a file with an error is refused whether or not it stopped.
+ */
+const MAX_LISTED_ERRORS = 1_000;
+
+/**
  * Adds one error per seat a forbidden route matches, in any case. Past the work limit the file is refused with one
  * fixed error and nothing is matched: a pair left unchecked could let a forbidden seat pass. The errors are
- * added one by one, as there can be more of them than one call takes as arguments.
+ * added one by one, and matching stops once more errors are held than are listed.
  */
 function addForbiddenRouteErrors(
   errors: string[],
@@ -161,6 +167,7 @@ function addForbiddenRouteErrors(
   for (const [index, route] of routes.entries()) {
     const matches = wildcardMatcher(foldWildcardCase(route.modelPattern));
     for (const { seat, folded } of models) {
+      if (errors.length > MAX_LISTED_ERRORS) return;
       if (seat.tool === route.tool && matches(folded)) {
         errors.push(
           `policy.forbiddenRoutes[${index}]: seat "${seat.id}" matches the forbidden route (${seat.model})`,
@@ -341,6 +348,10 @@ export function validateSeatPolicy(
   // refused here too; an error names the field and never echoes a value.
   appendAll(errors, providerBudgetPolicyErrors(policy));
 
+  if (errors.length > MAX_LISTED_ERRORS) {
+    errors.length = MAX_LISTED_ERRORS;
+    errors.push(`installation: only the first ${MAX_LISTED_ERRORS} errors are listed`);
+  }
   return errors;
 }
 
@@ -438,9 +449,14 @@ export const V1_FAMILY_WARNING_PREFIX = 'policy: v1 reviewer shares the implemen
 export function v1FamilyWarnings(installation: FleetInstallationModel): string[] {
   const seats = installation.seats ?? [];
   const chains = installation.chains;
+  // The first seat of an id, looked up once: a long chain against many seats is slow to search.
+  const seatsById = new Map<string, SeatModel>();
+  for (const seat of seats) {
+    if (!seatsById.has(seat.id)) seatsById.set(seat.id, seat);
+  }
   const implementerFamilies = new Set(
     seatSteps(chains, 'implementer')
-      .map((step) => seats.find((seat) => seat.id === step.seatId))
+      .map((step) => seatsById.get(step.seatId))
       .filter((seat): seat is SeatModel => seat !== undefined)
       .map((seat) => underlyingModelFamily(seat.model)),
   );
@@ -450,7 +466,7 @@ export function v1FamilyWarnings(installation: FleetInstallationModel): string[]
   const warnings: string[] = [];
   for (const role of REVIEWER_ROLES) {
     for (const step of seatSteps(chains, role)) {
-      const seat = seats.find((candidate) => candidate.id === step.seatId);
+      const seat = seatsById.get(step.seatId);
       if (seat !== undefined) {
         const seatFamily = underlyingModelFamily(seat.model);
         const shares = [...implementerFamilies].some(

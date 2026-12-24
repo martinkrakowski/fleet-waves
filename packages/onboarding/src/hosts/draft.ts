@@ -657,7 +657,8 @@ function validateHostRoles(
   if (rolesField.length > MAX_ROLES) {
     errors.push(`${path}.roles: must hold at most ${MAX_ROLES} roles`);
   }
-  for (let index = 0; index < rolesField.length; index += 1) {
+  // No more are read than a host may hold: the error above already refuses the draft.
+  for (let index = 0; index < Math.min(rolesField.length, MAX_ROLES); index += 1) {
     if (!Object.hasOwn(rolesField, index)) {
       // A sparse array is refused: a hole would draft a silent undefined role.
       errors.push(
@@ -739,7 +740,8 @@ function validateRoleAliases(
       `${path}.roleAliases: must hold at most ${MAX_ROLE_ALIASES} role aliases`,
     );
   }
-  for (const key of aliasKeys) {
+  // As for the roles: no more are checked than a host may hold.
+  for (const key of aliasKeys.slice(0, MAX_ROLE_ALIASES)) {
     if (!HOST_ROLES.includes(key as HostRole)) {
       errors.push(`${path}.roleAliases: every key must be a known host role`);
       continue;
