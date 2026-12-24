@@ -69,14 +69,13 @@ describe('JevRankingAdviceAdapter', () => {
 
   it('advises from the recorded fixture with k0 above k1 and records a receipt', async () => {
     const adapter = makeAdapter();
-    const result = await adapter.adviseRanking(QUERY);
+    const { advice: result, receipt } = await adapter.adviseRankingWithReceipt(QUERY);
     expect(result.status).toBe('advised');
     if (result.status !== 'advised') return;
     expect(result.scores['entry-a']).toBeGreaterThan(result.scores['entry-b']);
     expect(result.model).toBe('typesafe/jev-1.14-20261014');
     expect(result.confidence).toBe(0.91);
 
-    const receipt = adapter.lastReceipt;
     expect(receipt).not.toBeNull();
     expect(receipt?.requestId).toBe('gen-fixture');
     expect(receipt?.costUsd).toBeCloseTo(0.000018102, 12);
@@ -176,9 +175,10 @@ describe('JevRankingAdviceAdapter', () => {
     hostile.model = 'x'.repeat(200);
     hostile.id = 'has space';
     const adapter = makeAdapter({ fetch: (async () => responseFor(hostile)) as typeof fetch });
-    expect(await adapter.adviseRanking(QUERY)).toEqual({ status: 'unknown', reason: 'shape' });
-    expect(adapter.lastReceipt?.servedModel).toBe('');
-    expect(adapter.lastReceipt?.requestId).toBe('');
+    const { advice, receipt } = await adapter.adviseRankingWithReceipt(QUERY);
+    expect(advice).toEqual({ status: 'unknown', reason: 'shape' });
+    expect(receipt?.servedModel).toBe('');
+    expect(receipt?.requestId).toBe('');
   });
 
   it('answers low-confidence when the served confidence is below minConfidence', async () => {
@@ -190,12 +190,12 @@ describe('JevRankingAdviceAdapter', () => {
       fetch: (async () => responseFor(lowConfidence)) as typeof fetch,
       minConfidence: 0.5,
     });
-    const result = await adapter.adviseRanking(QUERY);
+    const { advice: result, receipt } = await adapter.adviseRankingWithReceipt(QUERY);
     expect(result).toEqual({ status: 'unknown', reason: 'low-confidence' });
-    // The call was paid: the receipt is set as soon as the body parses,
-    // before validation, so its cost is still exposed.
-    expect(adapter.lastReceipt).not.toBeNull();
-    expect(adapter.lastReceipt?.costUsd).toBeCloseTo(0.000018102, 12);
+    // The call was paid: the receipt is taken as soon as the body parses,
+    // before validation, so its cost is still returned.
+    expect(receipt).not.toBeNull();
+    expect(receipt?.costUsd).toBeCloseTo(0.000018102, 12);
   });
 
   it('records costUsd as undefined when the response carries no usage cost', async () => {
@@ -204,14 +204,14 @@ describe('JevRankingAdviceAdapter', () => {
     };
     noCost.usage = {};
     const adapter = makeAdapter({ fetch: (async () => responseFor(noCost)) as typeof fetch });
-    const result = await adapter.adviseRanking(QUERY);
+    const { advice: result, receipt } = await adapter.adviseRankingWithReceipt(QUERY);
     expect(result.status).toBe('advised');
-    expect(adapter.lastReceipt).not.toBeNull();
+    expect(receipt).not.toBeNull();
     // undefined, never 0: the journal must keep the reservation's assumed cost.
-    expect(adapter.lastReceipt?.costUsd).toBeUndefined();
+    expect(receipt?.costUsd).toBeUndefined();
   });
 
-  it('clears lastReceipt after an unknown call that follows an advised call', async () => {
+  it('returns no receipt for an unknown call that follows an advised call', async () => {
     let first = true;
     const flipFetch = (async () => {
       if (first) {
@@ -221,11 +221,24 @@ describe('JevRankingAdviceAdapter', () => {
       throw new Error('connection refused');
     }) as typeof fetch;
     const adapter = makeAdapter({ fetch: flipFetch });
-    await adapter.adviseRanking(QUERY);
-    expect(adapter.lastReceipt).not.toBeNull();
-    const second = await adapter.adviseRanking(QUERY);
-    expect(second.status).toBe('unknown');
-    expect(adapter.lastReceipt).toBeNull();
+    const advised = await adapter.adviseRankingWithReceipt(QUERY);
+    expect(advised.receipt).not.toBeNull();
+    const second = await adapter.adviseRankingWithReceipt(QUERY);
+    expect(second.advice.status).toBe('unknown');
+    expect(second.receipt).toBeNull();
+  });
+
+  it('has no receipt for a ranking call that was never sent', async () => {
+    const fetchFn = okFetch();
+    const adapter = makeAdapter({ fetch: fetchFn, disabledProjects: ['proj-2'] });
+    const sent = await adapter.adviseRankingWithReceipt(QUERY);
+    expect(sent.receipt?.requestId).toBe('gen-fixture');
+    const refused = await adapter.adviseRankingWithReceipt({ ...QUERY, projectId: 'proj-2' });
+    expect(refused).toEqual({
+      advice: { status: 'unknown', reason: 'not-configured' },
+      receipt: null,
+    });
+    expect((fetchFn as unknown as { calls: unknown[] }).calls).toHaveLength(1);
   });
 
   it('answers not-configured when the key cannot be read', async () => {

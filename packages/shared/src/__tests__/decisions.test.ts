@@ -145,6 +145,26 @@ describe('score validator against the owner-recorded fixture', () => {
   });
 });
 
+describe('score of probabilities within the sum tolerance', () => {
+  const question = { kind: 'score' as const, instructions: 'i', levels: ['low', 'high'] };
+  const valueOf = (low: number, high: number) => {
+    const result = validateScoreAnswer(
+      { type: 'score', probabilities: { '0': low, '1': high }, confidence: 0.9 },
+      question,
+      0,
+    );
+    return result.ok ? result.value : result.reason;
+  };
+
+  it('limits a score to 1 when the probabilities add up to slightly more', () => {
+    expect(valueOf(0.01, 1)).toBe(1);
+    // Below the limit the score is left as computed, never raised.
+    expect(valueOf(0, 0.99)).toBe(0.99);
+    expect(valueOf(0.5, 0.5)).toBe(0.5);
+    expect(valueOf(0.1, 1)).toBe('shape');
+  });
+});
+
 describe('choice validator against the owner-recorded fixture', () => {
   it('accepts every asked answer and classifies k2 as status_noise', () => {
     for (const key of Object.keys(choiceQuestions)) {
@@ -442,6 +462,29 @@ describe('budgetAllows', () => {
         assumedCost: 1,
       }),
     ).toEqual({ ok: false, reason: 'total-budget' });
+  });
+
+  it('refuses a budget whose spend or limit is not finite', () => {
+    const base = {
+      consumerSpend: 0,
+      consumerBudget: 10,
+      totalSpend: 0,
+      totalBudget: 100,
+      assumedCost: 1,
+    };
+    expect(budgetAllows(base)).toEqual({ ok: true });
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      for (const field of ['consumerSpend', 'consumerBudget'] as const) {
+        expect(budgetAllows({ ...base, [field]: bad })).toEqual({ ok: false, reason: 'consumer-budget' });
+      }
+      for (const field of ['totalSpend', 'totalBudget'] as const) {
+        expect(budgetAllows({ ...base, [field]: bad })).toEqual({ ok: false, reason: 'total-budget' });
+      }
+      expect(budgetAllows({ ...base, assumedCost: bad })).toEqual({ ok: false, reason: 'consumer-budget' });
+      expect(
+        budgetAllows({ ...base, consumerBudget: undefined, assumedCost: bad }),
+      ).toEqual({ ok: false, reason: 'total-budget' });
+    }
   });
 
   it('ignores the consumer clause when no consumer budget is given', () => {

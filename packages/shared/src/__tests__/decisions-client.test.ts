@@ -197,6 +197,22 @@ describe('postJevDecision receipt (rule 4)', () => {
     }
   });
 
+  it('reads a negative reported cost as absent', async () => {
+    const answering = async (cost: number) => {
+      const result = await postJevDecision(
+        request({ fetch: (async () => makeResponse({ id: 'r', model: 'm', usage: { cost } })) as typeof fetch }),
+      );
+      return result.ok ? result.receipt : null;
+    };
+    expect(await answering(-0.001)).toEqual({
+      requestId: 'r',
+      costUsd: undefined,
+      servedModel: 'm',
+      stateSha256: 'sha256-hex',
+    });
+    expect((await answering(0.001))?.costUsd).toBe(0.001);
+  });
+
   it('echoes stateSha256 from the request', async () => {
     const result = await postJevDecision(request());
     expect(result.ok).toBe(true);
