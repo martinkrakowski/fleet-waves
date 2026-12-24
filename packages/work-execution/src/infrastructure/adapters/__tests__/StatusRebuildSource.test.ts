@@ -335,6 +335,18 @@ describe('StatusRebuildAccumulator', () => {
     });
   });
 
+  it('refuses a run id that comes twice before it emits an event for it', async () => {
+    const { rebuild, events } = accumulator();
+    await rebuild.addRun(validRun());
+    const before = [...events];
+    await expect(rebuild.addRun(validRun({ round: 1, prNumber: 7 }))).rejects.toEqual(
+      expect.objectContaining({ name: 'StatusRebuildAbort', reason: 'malformed' }),
+    );
+    expect(before.map((event) => event.kind)).toEqual(['run-created']);
+    expect(events).toEqual(before);
+    expect(rebuild.events).toBe(1);
+  });
+
   it('ignores journal entries of an unknown run and a graceful stop after a forced one', async () => {
     const { rebuild, events } = accumulator();
     await rebuild.addRun(validRun());

@@ -279,6 +279,18 @@ describe('assessment records hold declared fields only', () => {
     expect(await delta()).toContain(JSON.stringify({ ...full, revision: 2 }));
   });
 
+  it('drops an index key and an inherited name that stand beside declared fields', async () => {
+    const extras = { '0': 'undeclared-index', toString: 'undeclared-name' };
+    const damaged = assessment({
+      reviewReceipts: [{ ...review, subject: { ...subject, ...extras }, findings: [{ ...finding, ...extras }] }],
+    });
+    await writeFile(join(dir, 'assessments.json'), snapshotText([damaged]), 'utf8');
+
+    const stored = (await repository().findAssessmentById('asm-1'))!.reviewReceipts[0]!;
+    expect(Object.keys(stored.subject!)).toEqual(Object.keys(subject));
+    expect(Object.keys(stored.findings[0]!)).toEqual(Object.keys(finding));
+  });
+
   /** An entry that is not an object, and what a list other than the review receipts answers for it. */
   const listEntries: [string, unknown, object][] = [
     ['null', null, {}],

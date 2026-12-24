@@ -89,6 +89,7 @@ import {
   ListAttemptJournalUseCase,
   ListConductorPassesUseCase,
   ListUnregisteredProjectsUseCase,
+  ListWorkOrdersUseCase,
   PrepareBriefPackageUseCase,
   PrepareFixAttemptUseCase,
   PreparePullRequestFeedbackFixUseCase,
@@ -145,6 +146,8 @@ export interface WorkComposition {
    */
   attemptExecutorFor?: (attempt: AttemptRecord) => CommandExecutorPort | null;
   listAttempts: ListAttemptsUseCase;
+  // GET /v1/work-orders: the read-only list over a read-only repository
+  listWorkOrders: ListWorkOrdersUseCase;
   // GET /v1/runs: the read-only conductor schedule (A-R-1)
   listLaneRuns: ListLaneRunsUseCase;
   // GET /v1/runs*: the read-only board, detail and keyed journal reads (A-R)
@@ -388,6 +391,7 @@ function unconfiguredWorkComposition(): WorkComposition {
     inspectWorkOrder: new InspectWorkOrderUseCase(),
     inspectAttempt: new InspectAttemptUseCase(),
     listAttempts: new ListAttemptsUseCase(),
+    listWorkOrders: new ListWorkOrdersUseCase(),
     listLaneRuns: new ListLaneRunsUseCase(),
     laneRunReads: new LaneRunBoardReads(),
     watchLaneRun: new WatchLaneRunUseCase(),
@@ -799,6 +803,10 @@ export function createConfiguredWorkComposition(
       return resolved.ok ? resolved.executor : null;
     },
     listAttempts: new ListAttemptsUseCase({ attemptRepo, workOrderRepo, journal }),
+    listWorkOrders: new ListWorkOrdersUseCase({
+      workOrderRepo: readOnlyWorkOrderRepo,
+      isProxy: types.isProxy,
+    }),
     listLaneRuns: new ListLaneRunsUseCase({
       runRepo: laneRunRepo,
       runJournal: laneRunJournal,

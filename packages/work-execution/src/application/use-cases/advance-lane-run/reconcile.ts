@@ -12,6 +12,7 @@ import { conductDispatching } from './prepare-dispatch.js';
 import { preserveStoppedWorktree, stopTimeoutDetailOf } from './stop-cancel.js';
 import { gatePreCheck, runCollectBody, runGateBody } from './collect-gate.js';
 import { reconcileReview } from './review-fix.js';
+import { keyRecordedSeat } from './fix-seat-key.js';
 import { reconcileAccept, reconcileMerge, reconcilePrPush } from './merge.js';
 import { reconcileMergeEnqueue } from './merge-enqueue.js';
 import { reconcileInterruptedForgeIntent } from './reconcile-uncertain-intent.js';
@@ -161,6 +162,14 @@ export async function reconcilePrepare(ctx: AdvanceStepContext,
     );
     if (!saved.ok) {
       return { outcome: 'refused', reason: saved.reason };
+    }
+  }
+  // A fix attempt that committed another seat than the key names is keyed by its seat before the original
+  // key's result: a crash between the two leaves the original intent pending, and this runs again.
+  if (attempt !== null && attempt.kind === 'fix') {
+    const keyRefusal = await keyRecordedSeat(ctx, request, decision.key, attempt);
+    if (keyRefusal !== null) {
+      return refusedResult(keyRefusal);
     }
   }
   const resultRefusal = await appendRunResult(ctx, request, decision.key, outcome, reasonCode);
