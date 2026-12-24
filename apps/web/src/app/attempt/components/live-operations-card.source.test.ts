@@ -71,6 +71,61 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(card).toContain("void router.refresh()");
   });
 
+  it("refreshes on an unknown action outcome and shows what to do next", () => {
+    expect(card).toMatch(
+      /case "unknown":[\s\S]*?followUp: UNKNOWN_OUTCOME_FOLLOW_UP,\s*\},\s*true,/,
+    );
+    expect(card).toContain("<p>{banner.followUp}</p>");
+    expect(card).toContain("writeAnswerPayload(result)");
+  });
+
+  it("gives unknown, timed out and different-head acceptance their own text", () => {
+    expect(card).toContain('result.kind === "unknown"');
+    expect(card).toContain('result.kind === "malformed-response"');
+    expect(card).toContain("Acceptance answer named a different head.");
+    expect(card).toContain("Request acceptance outcome unknown for attempt");
+    expect(card).toContain("Request acceptance answered for a different head for attempt");
+  });
+
+  it("reloads and says what to do after an unknown acceptance", () => {
+    expect(card).toMatch(
+      /result\.kind === "unknown"\)\) \{\s*setBanner\(\{[^}]*followUp: UNKNOWN_OUTCOME_FOLLOW_UP,/,
+    );
+    expect(card).toMatch(
+      /onActionComplete\(announcement\);\s*\/\/[^\n]*\n\s*void router\.refresh\(\);\n {2}\}/,
+    );
+  });
+
+  it("only opens a dialog on a click; a write follows its confirm alone", () => {
+    expect(card.match(/onClick=\{[^\n]*/g)).toEqual([
+      "onClick={() => setPendingOp(op)}",
+      "onClick={() => setAcceptanceOpen(true)}",
+      "onClick={() => void copy(hint)}",
+    ]);
+    for (const name of ["confirmAction", "confirmAcceptance"]) {
+      expect(card.match(new RegExp(`${name}\\(`, "g"))).toHaveLength(2);
+      expect(card).toMatch(new RegExp(`onConfirm=\\{\\(\\) => void ${name}\\(`));
+    }
+    expect(card.match(/executeWrite\(/g)).toHaveLength(1);
+    expect(card.match(/requestAttemptAcceptance\(/g)).toHaveLength(1);
+  });
+
+  it("keeps the card at one place in every view that shows it", () => {
+    const [sidebar, record] = client
+      .slice(client.indexOf("function renderSidebar("))
+      .split("function renderRecord(");
+    // Second child of the view's fragment each time, and nowhere else.
+    for (const place of [
+      /<\/aside>\s*\{operationsCard\(\)\}\s*<\/>/,
+      /not read on this page\."\s*\/>\s*<LiveOperationsCard/,
+      /not known here\. Not idle, not a pass\."\s*\/>\s*\{operationsCard\(\)\}/,
+      /case "error":\s*return \(\s*<>\s*\{null\}\s*\{operationsCard\(\)\}\s*<\/>/,
+    ]) {
+      expect(sidebar).toMatch(place);
+    }
+    expect(record).not.toContain("LiveOperationsCard");
+  });
+
   it("keeps the mutating acceptance path out of the client component", () => {
     expect(client).toContain("LiveOperationsCard");
     expect(client).not.toContain("requestAttemptAcceptance");

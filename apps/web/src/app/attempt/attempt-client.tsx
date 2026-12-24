@@ -91,6 +91,8 @@ function renderSidebar(
       onActionComplete={onActionComplete}
     />
   );
+  // The card is the second child in every view that shows it, so a refresh that
+  // changes the view keeps it mounted, and its message with it.
   switch (data.view) {
     case "sample": {
       const { attempt, workOrder, siblings } = sampleTree(data.attemptId);
@@ -103,9 +105,7 @@ function renderSidebar(
               siblings={siblings}
             />
           </aside>
-          <aside className={styles.opsCol} aria-label="Operations">
-            {operationsCard()}
-          </aside>
+          {operationsCard()}
         </>
       );
     }
@@ -140,6 +140,13 @@ function renderSidebar(
           {operationsCard()}
         </>
       );
+    case "error":
+      return (
+        <>
+          {null}
+          {operationsCard()}
+        </>
+      );
     case "not-found":
       return <p className={styles.muted}>nothing to act on</p>;
     default:
@@ -150,8 +157,6 @@ function renderSidebar(
 function renderRecord(
   data: AttemptPageData,
   context: AttemptContext,
-  onCopied: (message: string) => void,
-  onActionComplete: (announcement: string) => void,
 ): ReactNode {
   switch (data.view) {
     case "sample": {
@@ -247,14 +252,6 @@ function renderRecord(
             visible; no write is ever retried.
           </p>
         </Banner>
-          <LiveOperationsCard
-            data={data}
-            attempt={null}
-            hints={cliHints(data)}
-            isOffline={isAttemptOffline(data)}
-            onCopied={onCopied}
-            onActionComplete={onActionComplete}
-          />
         </>
       );
     case "missing-id":
@@ -314,7 +311,7 @@ export default function AttemptPage({
           {copied ?? actionNote ?? announcementFor(data)}
         </p>
         {routeLine(data)}
-        {renderRecord(data, context, setCopied, setActionNote)}
+        {renderRecord(data, context)}
       </section>
     </div>
   );

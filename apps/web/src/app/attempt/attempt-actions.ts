@@ -14,7 +14,6 @@ import {
   buildAcceptanceRequest,
   parseAcceptanceEnvelope,
 } from "./acceptance-view";
-import { describeFailure } from "../../lib/api/describe-failure";
 import {
   postWriteOperation,
   type PostWriteOperationResult,
@@ -191,9 +190,46 @@ function busyReason(result: Record<string, unknown> | null): string {
   return `Busy: ${reason ?? "attempt capacity is busy; retry shortly"}`;
 }
 
+/** What the page adds after the reason when an action may have happened. */
+export const UNKNOWN_OUTCOME_FOLLOW_UP =
+  "The record is loaded again; check it before you repeat the action.";
+
+/** The body, else the error; a send that never left this tab keeps that fact. */
+export function writeAnswerPayload(result: PostWriteOperationResult): unknown {
+  if (result.ok) {
+    return result.body;
+  }
+  if (result.sent === false) {
+    return { error: result.error, sent: false };
+  }
+  return result.body ?? { error: result.error };
+}
+
+/** True only for an own `sent` property that is exactly `false`. */
+function saysNotSent(payload: unknown): boolean {
+  return isPlainRecord(payload) && Object.hasOwn(payload, "sent") && payload.sent === false;
+}
+
+function payloadError(payload: unknown): string | null {
+  return isPlainRecord(payload) && typeof payload.error === "string" && payload.error.length > 0
+    ? payload.error
+    : null;
+}
+
+function isSuccessStatus(status: number): boolean {
+  return status >= 200 && status < 300;
+}
+
+const NO_ANSWER_REASON = "No answer arrived; the action may have been carried out.";
+const TIME_LIMIT_REASON = "No answer arrived within the time limit.";
+
+function answeredReason(status: number): string {
+  return `The API answered ${status}; the action may have been carried out.`;
+}
+
 /**
- * Read the proxy's answer into a typed outcome. Never throws: a missing,
- * malformed, or unexpected envelope is an `error` outcome, never a success.
+ * Read the proxy's answer into a typed outcome. Never throws. An action that
+ * may have happened is `unknown`, and a success needs a usable 2xx answer.
  */
 export function parseActionResponse(
   op: AttemptWriteOp,
@@ -202,30 +238,25 @@ export function parseActionResponse(
 ): AttemptActionOutcome {
   const spec = ACTION_SPECS[op];
   const action = spec.label.toLowerCase();
+  const transportError = payloadError(payload);
+  if (saysNotSent(payload)) {
+    return { status: "error", reason: transportError ?? `The ${action} was not sent.` };
+  }
   if (status === null || !Number.isFinite(status)) {
-    const transportError =
-      isPlainRecord(payload) && typeof payload.error === "string" && payload.error.length > 0
-        ? payload.error
-        : null;
     if (transportError !== null && isTimeoutError(transportError)) {
       // The write may have reached the server before the request gave up.
-      return { status: "unknown", reason: transportError };
+      return { status: "unknown", reason: TIME_LIMIT_REASON };
     }
-    return {
-      status: "error",
-      reason: `The ${action} did not reach the API boundary.`,
-    };
+    return { status: "unknown", reason: NO_ANSWER_REASON };
   }
   const { code, result } = readEnvelope(payload);
-  const fallbackError =
-    isPlainRecord(payload) && typeof payload.error === "string" && payload.error.length > 0
-      ? payload.error
-      : null;
-  const reason = resultReason(result) ?? fallbackError;
+  const reason = resultReason(result) ?? transportError;
   if (
     code === null &&
     result === null &&
     reason === null &&
+    !isSuccessStatus(status) &&
+    status < 500 &&
     !(status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 429)
   ) {
     return {
@@ -261,38 +292,23 @@ export function parseActionResponse(
       reason: reason ?? "the API refused the action without a reason",
     };
   }
-  if (code === "OK" && status >= 200 && status < 300) {
-    // A 2xx "OK" envelope without a valid result object is a malformed
-    // answer, never a success: the outcome is only trustworthy when the
-    // envelope carries a result record.
-    if (result === null) {
-      return {
-        status: "error",
-        reason: `The ${action} answer was unreadable.`,
-      };
-    }
-    // Any result without a usable outcome string is invalid, not a success
-    // to report.
-    if (
-      typeof result.outcome !== "string" ||
-      result.outcome.length === 0
-    ) {
-      return {
-        status: "error",
-        reason: `The ${action} answer was unreadable.`,
-      };
-    }
-    const outcome = result.outcome;
+  if (isSuccessStatus(status)) {
+    // Only an "OK" envelope holding a known outcome is usable.
+    const outcome = code === "OK" ? result?.outcome : undefined;
     if (outcome === "still-running") {
       return {
         status: "unknown",
         reason: reason ?? "the session is still running",
       };
     }
-    if (!COMPLETED_OUTCOMES[op].includes(outcome)) {
+    if (outcome === "not-found") {
+      return { status: "unknown", reason: "No record of the attempt was found." };
+    }
+    if (typeof outcome !== "string" || !COMPLETED_OUTCOMES[op].includes(outcome)) {
+      const unreadable = `The ${action} answer was unreadable.`;
       return {
-        status: "error",
-        reason: `The ${action} answer was unreadable.`,
+        status: "unknown",
+        reason: code === "OK" ? unreadable : (transportError ?? unreadable),
       };
     }
     return {
@@ -322,6 +338,9 @@ export function parseActionResponse(
       status: "error",
       reason: "This action needs an authenticated web session with the operate scope.",
     };
+  }
+  if (status >= 500) {
+    return { status: "unknown", reason: reason ?? answeredReason(status) };
   }
   if (
     code === "CONFLICT" ||
@@ -407,7 +426,7 @@ export type AcceptanceWriteOutcome =
       readonly reason: string;
     }
   | { readonly ok: false; readonly kind: "timeout"; readonly reason: string }
-  | { readonly ok: false; readonly kind: "network-error"; readonly reason: string }
+  | { readonly ok: false; readonly kind: "unknown"; readonly reason: string }
   | { readonly ok: false; readonly kind: "malformed-response"; readonly reason: string }
   | { readonly ok: false; readonly kind: "invalid-request"; readonly reason: string };
 
@@ -415,48 +434,41 @@ function isTimeoutError(reason: string): boolean {
   return /abort|timed?\s*out/i.test(reason);
 }
 
-function readAcceptanceAnswer(
-  status: number | null,
-  payload: unknown,
-): AcceptanceWriteOutcome {
-  // A non-OK HTTP answer is never a success, whatever its body claims: the
-  // envelope is read only for its reason, and 409/429/501 (or any other
-  // non-2xx) must never become `accepted`.
-  if (status !== null && !(status >= 200 && status < 300)) {
-    const record = isPlainRecord(payload) ? payload : null;
-    const code =
-      record !== null && typeof record.code === "string" ? record.code : null;
-    const result =
-      record !== null && isPlainRecord(record.result) ? record.result : null;
-    const reason =
-      result !== null &&
-      typeof result.reason === "string" &&
-      result.reason.length > 0
-        ? result.reason
-        : record !== null &&
-            typeof record.error === "string" &&
-            record.error.length > 0
-          ? record.error
-          : `The API answered ${status} for the acceptance request.`;
-    return {
-      ok: false,
-      kind: "http-error",
-      status,
-      code,
-      reason,
-    };
+/**
+ * Read one answer that has a status. A non-OK HTTP answer is never a success,
+ * whatever its body claims: it must never become `accepted`.
+ */
+function readAcceptanceAnswer(status: number | null, payload: unknown): AcceptanceWriteOutcome {
+  const { code, result } = readEnvelope(payload);
+  const success = status !== null && isSuccessStatus(status);
+  const declared = result?.outcome;
+  if (success && declared !== "refused") {
+    const parsed = parseAcceptanceEnvelope(payload);
+    if (parsed.ok) {
+      return parsed;
+    }
   }
-  const parsed = parseAcceptanceEnvelope(payload);
-  if (!parsed.ok && parsed.kind === "http-error") {
-    return {
-      ok: false,
-      kind: "http-error",
-      status: parsed.status ?? status,
-      code: parsed.code,
-      reason: parsed.reason,
-    };
+  const nothingDone =
+    saysNotSent(payload) ||
+    declared === "refused" ||
+    (!success && (code === "BUSY" || code === "NOT_IMPLEMENTED" || status === 501));
+  const mayHaveRun =
+    declared === "unknown" ||
+    (!nothingDone && (success || code === "STORE_UNAVAILABLE" || Number(status) >= 500));
+  const reason = resultReason(result) || payloadError(payload);
+  if (mayHaveRun) {
+    const fallback = success
+      ? "The acceptance answer was unreadable."
+      : answeredReason(Number(status));
+    return { ok: false, kind: "unknown", reason: reason ?? fallback };
   }
-  return parsed;
+  return {
+    ok: false,
+    kind: "http-error",
+    status,
+    code,
+    reason: reason ?? `The API answered ${status} for the acceptance request.`,
+  };
 }
 
 /**
@@ -490,18 +502,16 @@ export async function requestAttemptAcceptance(
         reviewerModel: request.payload.reviewerModel,
       },
     });
-  } catch (error) {
-    return { ok: false, kind: "network-error", reason: describeFailure(error) };
+  } catch {
+    return { ok: false, kind: "unknown", reason: NO_ANSWER_REASON };
   }
-  if (!response.ok) {
-    if (response.status === null) {
-      return isTimeoutError(response.error)
-        ? { ok: false, kind: "timeout", reason: response.error }
-        : { ok: false, kind: "network-error", reason: response.error };
-    }
-    return readAcceptanceAnswer(response.status, response.body ?? { error: response.error });
+  const payload = writeAnswerPayload(response);
+  if (response.status === null && !saysNotSent(payload)) {
+    return !response.ok && isTimeoutError(response.error)
+      ? { ok: false, kind: "timeout", reason: TIME_LIMIT_REASON }
+      : { ok: false, kind: "unknown", reason: NO_ANSWER_REASON };
   }
-  const answer = readAcceptanceAnswer(response.status, response.body);
+  const answer = readAcceptanceAnswer(response.status, payload);
   // An accepted receipt for a head other than the one the user confirmed is
   // not an acceptance of what they confirmed: unknown is never a pass.
   if (answer.ok && answer.outcome === "accepted" && answer.candidateHeadSha !== input.candidateHeadSha) {

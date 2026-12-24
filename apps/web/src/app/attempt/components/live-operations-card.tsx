@@ -23,6 +23,8 @@ import {
   buildActionRequest,
   parseActionResponse,
   requestAttemptAcceptance,
+  writeAnswerPayload,
+  UNKNOWN_OUTCOME_FOLLOW_UP,
   type AttemptWriteOp,
 } from "../attempt-actions";
 import {
@@ -54,6 +56,7 @@ interface ActionBannerState {
   readonly tone: SemanticTone;
   readonly title: string;
   readonly detail: string;
+  readonly followUp?: string;
   readonly runId?: string;
 }
 
@@ -149,9 +152,7 @@ export function LiveOperationsCard({
       params: { attemptId: attempt.id },
       payload: request.body,
     });
-    const outcome = result.ok
-      ? parseActionResponse(op, result.status, result.body)
-      : parseActionResponse(op, result.status, result.body ?? { error: result.error });
+    const outcome = parseActionResponse(op, result.status, writeAnswerPayload(result));
     switch (outcome.status) {
       case "completed":
         finish(
@@ -183,6 +184,7 @@ export function LiveOperationsCard({
             tone: "warn",
             title: `${spec.label} outcome unknown`,
             detail: outcome.reason,
+            followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
           },
           true,
         );
@@ -219,7 +221,9 @@ export function LiveOperationsCard({
     });
     setAcceptancePending(false);
     setAcceptanceOpen(false);
+    let announcement = "Request acceptance did not complete";
     if (result.ok && result.outcome === "accepted") {
+      announcement = `Acceptance requested for attempt ${attempt.id}`;
       setBanner({
         tone: "ok",
         title: "Acceptance requested.",
@@ -231,12 +235,23 @@ export function LiveOperationsCard({
         title: "Acceptance rejected.",
         detail: result.reason,
       });
-    } else if (!result.ok && result.kind === "timeout") {
+    } else if (!result.ok && (result.kind === "timeout" || result.kind === "unknown")) {
       setBanner({
         tone: "warn",
         title: "Acceptance outcome unknown.",
         detail: result.reason,
+        followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
       });
+      announcement = `Request acceptance outcome unknown for attempt ${attempt.id}`;
+    } else if (!result.ok && result.kind === "malformed-response") {
+      // An acceptance was recorded, for another head than the one confirmed.
+      setBanner({
+        tone: "warn",
+        title: "Acceptance answer named a different head.",
+        detail: result.reason,
+        followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
+      });
+      announcement = `Request acceptance answered for a different head for attempt ${attempt.id}`;
     } else {
       setBanner({
         tone: "danger",
@@ -244,11 +259,7 @@ export function LiveOperationsCard({
         detail: result.reason,
       });
     }
-    onActionComplete(
-      result.ok && result.outcome === "accepted"
-        ? `Acceptance requested for attempt ${attempt.id}`
-        : "Request acceptance did not complete",
-    );
+    onActionComplete(announcement);
     // The write has settled; the next read is the truth, never an optimistic one.
     void router.refresh();
   }
@@ -359,6 +370,7 @@ export function LiveOperationsCard({
         {banner !== null ? (
           <Banner tone={banner.tone} title={banner.title} className={styles.actionBanner}>
             <p>{banner.detail}</p>
+            {banner.followUp !== undefined ? <p>{banner.followUp}</p> : null}
             {banner.runId !== undefined ? (
               <p>
                 Run <code>{banner.runId}</code> owns this attempt.{" "}
