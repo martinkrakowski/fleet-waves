@@ -45,12 +45,15 @@ interface Verdicts {
   fastPhaseOnly?: boolean;
 }
 
+/** `gate-passed` details of a gate that covered only its fast phase. */
+const FAST_PHASE_DETAILS: ReadonlySet<string> = new Set(['phased', 'phased-after-targeted-rerun']);
+
 /** `gate-failed` details that say the gate itself could not run or be tracked: no verdict on the work. */
 const GATE_INFRASTRUCTURE_DETAILS: ReadonlySet<string> = new Set(['command-not-found', 'gate-record-unwritable']);
 
 function gateVerdictOf(entry: LaneRunJournalEntryRecord): Pick<Verdicts, 'gate' | 'fastPhaseOnly'> | null {
   if (entry.reasonCode === 'gate-passed') {
-    return entry.detail === 'phased' ? { gate: undefined, fastPhaseOnly: true } : { gate: true, fastPhaseOnly: false };
+    return FAST_PHASE_DETAILS.has(entry.detail ?? '') ? { gate: undefined, fastPhaseOnly: true } : { gate: true, fastPhaseOnly: false };
   }
   if (entry.reasonCode !== 'gate-failed' || GATE_INFRASTRUCTURE_DETAILS.has(entry.detail ?? '')) {
     return null;
