@@ -300,6 +300,15 @@ describe('parkCausesOf', () => {
     }
   });
 
+  it.each(['premerge', 'merge-enqueue'] as const)('a later %s success clears a refusal at its own head only', (kind) => {
+    const refusal = result(mergeKey(kind, 2, 'aaaaaaaaaaaa'), 'refused', 'forge-refused');
+    const stepsAfter = (round: number, head12: string) =>
+      parkCausesOf([...refusal, ...result(mergeKey(kind, round, head12), 'completed', 'gate-passed')], RUN, 2, isProxy)
+        .causes.map((cause) => cause.step);
+    expect(stepsAfter(1, 'aaaaaaaaaaaa')).toEqual([]);
+    expect(stepsAfter(2, 'bbbbbbbbbbbb')).toEqual([kind]);
+  });
+
   it('keeps an unknown code and detail of a merge step out of the causes text', () => {
     const entries = [
       ...result(mergeKey('premerge'), 'refused', 'carried-text-code' as LaneRunResultReasonCode, 'a path /etc/x'),
