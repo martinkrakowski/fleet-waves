@@ -1,6 +1,7 @@
 // Writes per attempt id, outside the card so they outlive it. Memory of this tab only.
 import { useSyncExternalStore } from "react";
 import type { SemanticTone } from "@fleet/ui";
+import { isSlow } from "./attempt-running";
 import { NO_ANSWER_REASON, UNKNOWN_OUTCOME_FOLLOW_UP, type AttemptWriteOp } from "./attempt-actions";
 export type AttemptWriteName = AttemptWriteOp | "acceptance";
 
@@ -30,6 +31,11 @@ export const IDLE_ATTEMPT_WRITE = Object.freeze<AttemptWriteState>({
 
 export const FINISHED_ATTEMPT_LIMIT = 50;
 
+/** A result as the live region says it: the banner's title and detail. */
+export function spokenResult(banner: AttemptBanner): string {
+  return `${banner.title.replace(/\.$/, "")}: ${banner.detail}`;
+}
+
 export function announcementOn(shownId: string, writtenId: string, text: string): string {
   return shownId === writtenId ? text : `Attempt ${writtenId}: ${text}`;
 }
@@ -38,6 +44,8 @@ export function createAttemptWriteStore() {
   const states = new Map<string, AttemptWriteState>();
   const listeners = new Set<() => void>();
   const resultListeners = new Set<(attemptId: string, announcement: string) => void>();
+  /** Attempts whose running write was already said to have no answer yet. */
+  const saidSlow = new Set<string>();
 
   const get = (id: string): AttemptWriteState => states.get(id) ?? IDLE_ATTEMPT_WRITE;
 
@@ -68,13 +76,14 @@ export function createAttemptWriteStore() {
       // Ended below, like a write that returned without a result.
     }
     if (get(id).running === null) return;
-    setBanner(id, {
+    const banner: AttemptBanner = {
       tone: "warn",
-      title: `${label} outcome unknown`,
+      title: `${label}: no answer`,
       detail: NO_ANSWER_REASON,
       followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
-    });
-    finish(id, `${label} outcome unknown: ${NO_ANSWER_REASON}`, true);
+    };
+    setBanner(id, banner);
+    finish(id, spokenResult(banner), true);
   }
 
   return {
@@ -85,7 +94,7 @@ export function createAttemptWriteStore() {
       listeners.add(listener);
       return () => void listeners.delete(listener);
     },
-    /** Hears the start and the result of every write. */
+    /** Hears the start, a long wait and the result of every write. */
     onResult(listener: (attemptId: string, announcement: string) => void): () => void {
       resultListeners.add(listener);
       return () => void resultListeners.delete(listener);
@@ -104,8 +113,18 @@ export function createAttemptWriteStore() {
     ): Promise<void> | null {
       if (get(id).running !== null) return null;
       put(id, { running: write, startedAtMs: nowMs, banner: null, reload: false }, true);
-      announce(id, `${label} sent for attempt ${id}`);
+      saidSlow.delete(id);
+      // "Started": nothing has been sent yet, and without a session nothing is.
+      announce(id, `${label} started for attempt ${id}`);
       return settle(id, label, perform);
+    },
+    /** Says once per write that no answer has arrived, for a limit long enough. */
+    noteSlow(id: string, label: string, limitMs: number, nowMs: number): void {
+      const { running, startedAtMs } = get(id);
+      if (running === null || startedAtMs === null || saidSlow.has(id)) return;
+      if (!isSlow(startedAtMs, nowMs, limitMs)) return;
+      saidSlow.add(id);
+      announce(id, `${label}: no answer after 10 seconds, still waiting`);
     },
     /** True once for a result that asks for a reload. */
     takeReload(id: string): boolean {

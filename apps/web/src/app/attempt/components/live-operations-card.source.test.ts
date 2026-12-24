@@ -28,10 +28,14 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(card).toContain('onConfirm={() => confirmAcceptance()}');
     expect(card).toContain('onCancel={() => setAcceptanceOpen(false)}');
     expect(card).toContain("confirmDisabled=");
+    expect(card).toContain("<p>{confirmCopy?.doesNot}</p>");
+    expect(card).toContain("<p>{spec.doesNot}</p>");
   });
 
   it("disables the confirm while the reviewer model is missing", () => {
-    expect(card).toContain("!acceptanceRequest.ok");
+    expect(card).toMatch(
+      /confirmDisabled=\{\s*acceptancePending \|\|\s*acceptanceRequest === null \|\|\s*!acceptanceRequest\.ok\s*\}/,
+    );
     expect(card).toContain("Reviewer model is required.");
   });
 
@@ -78,7 +82,7 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(card).toContain("result.receiptId");
     expect(card).toContain("result.candidateHeadSha");
     expect(card).toContain("result.reason");
-    expect(card).toContain("attemptWrites.finish(data.attemptId, announcement, true)");
+    expect(card).toMatch(/async function sendAcceptance[\s\S]*?finish\(banner, true\);/);
     expect(client).toContain("void router.refresh()");
   });
 
@@ -94,15 +98,15 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(card).toContain('result.kind === "unknown"');
     expect(card).toContain('result.kind === "malformed-response"');
     expect(card).toContain("Acceptance answer named a different head.");
+    expect(card).toContain("Request acceptance: the API answered 'accepted' after ");
+    expect(card).toContain('unknownTitle("acceptance"');
     // Without the id: the page puts it in front for another attempt.
-    expect(card).toContain('announcement = "Acceptance requested";');
-    expect(card).toContain('announcement = "Request acceptance outcome unknown";');
-    expect(card).toContain('announcement = "Request acceptance answered for a different head";');
+    expect(card).toContain("attemptWrites.finish(data.attemptId, spokenResult(bannerState), reload);");
   });
 
   it("reloads and says what to do after an unknown acceptance", () => {
     expect(card).toMatch(
-      /result\.kind === "unknown"\)\) \{\s*setBanner\(\{[^}]*followUp: UNKNOWN_OUTCOME_FOLLOW_UP,/,
+      /result\.kind === "unknown"\)\) \{\s*banner = \{[\s\S]*?followUp: UNKNOWN_OUTCOME_FOLLOW_UP,/,
     );
     expect(client).toMatch(
       /write\.reload && attemptWrites\.takeReload\(data\.attemptId\)\) \{\s*void router\.refresh\(\);/,

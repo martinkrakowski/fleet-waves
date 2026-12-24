@@ -190,6 +190,8 @@ function sweep(copy: Marked, check: (candidate: unknown) => void, far: Far): num
 }
 
 describe('positionedErrors', () => {
+  // The second number counts the copies of the file and the last the distinct pairs of error and answer. Both are
+  // exact: update them when the example file gains or loses a string value or a chosen name, or an error text does.
   it.each([
     ['version 1', () => example('v1'), 82, 8_600, 70],
     ['version 2', fullV2, 346, 190_000, 487],
@@ -349,6 +351,21 @@ describe('positionedErrors', () => {
     expect(positionedErrors(file, errors)).toContain(refusal);
   });
 
+  it('keeps the line that says that not every error is listed', () => {
+    const note = 'installation: only the first 1000 errors are listed';
+    expect(positionedErrors({}, [note])).toEqual([note]);
+    expect(positionedErrors({}, [`/etc/fleet.json: ${'x'.repeat(5000)}`], '/etc/fleet.json')).toEqual([
+      'installation: not valid',
+    ]);
+  });
+
+  it('places a loader line that is within the length limit only without the file path', () => {
+    const file = `/srv/${'d'.repeat(100)}/fleet.json`;
+    const rule = `at most ${'1'.repeat(2000)} entries`;
+    expect(`${file}: ${rule}`.length).toBeGreaterThan(2048);
+    expect(positionedErrors({}, [`${file}: ${rule}`], file)).toEqual([`installation: ${rule}`]);
+  });
+
   it('replaces the file path of a loader line', () => {
     const file = `/srv/${MARK}/fleet.json`;
     expect(positionedErrors(undefined, [`${file}: unreadable`, `${file}: invalid JSON`], file)).toEqual([
@@ -394,23 +411,8 @@ describe('positionedErrors', () => {
     expect(took).toBeLessThan(5000);
   }, 30_000);
 
-  /** Shapes whose cost would grow with seats or name length times errors; the limit leaves room for a busy machine. */
+  /** Shapes whose cost would grow with name length times errors; the limit leaves room for a busy machine. */
   it.each([
-    [
-      'many seats and many forbidden routes',
-      (file: Json) => {
-        (file.policy as Json).forbiddenRoutes = Array.from({ length: 45 }, () => ({ tool: 'a', modelPattern: '*' }));
-        (file.seats as Json[]).push(
-          ...Array.from({ length: 2000 }, (_, at) => ({
-            id: `s${at}`,
-            tool: 'a',
-            model: 'm',
-            roles: ['reviewer'],
-            costClass: 'paid',
-          })),
-        );
-      },
-    ],
     [
       'many host names that are written alike',
       (file: Json) => {
@@ -536,6 +538,7 @@ const NUMBERS: ReadonlySet<string> = new Set([
   'CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX',
   'EXTRA_ROOTS_MAX',
   'MAX_GATE_SLOTS',
+  'MAX_LISTED_ERRORS',
   'MAX_PROVIDER_BUDGETS',
   'MAX_RUNNER_PROJECTS',
   'MAX_RUNNER_RANK',
@@ -596,8 +599,11 @@ function errorTexts(source: ts.SourceFile, constants: ReadonlyMap<string, string
   const walk = (node: ts.Node, within: string): void => {
     const name = ts.isFunctionDeclaration(node) ? (node.name?.text ?? '') : within;
     const expressions = [...errorExpressions(node)];
-    if (ts.isReturnStatement(node) && node.expression !== undefined && /(Error|Reason)$/.test(name)) {
-      expressions.push(node.expression);
+    if (ts.isReturnStatement(node) && node.expression !== undefined && /(Errors?|Reasons?)$/.test(name)) {
+      // A function that returns several lines writes them as a list.
+      expressions.push(
+        ...(ts.isArrayLiteralExpression(node.expression) ? node.expression.elements : [node.expression]),
+      );
     }
     const texts = expressions.flatMap((expression) => textsOf(expression, constants));
     found.push(

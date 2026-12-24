@@ -23,6 +23,14 @@ export type AttemptWriteOp = "reconcile" | "stop" | "collect";
 
 export type AttemptActionTone = "ok" | "neutral" | "warn";
 
+/** How long this page waits for the answer of each write; its texts name these seconds. */
+export const WRITE_LIMIT_MS: Readonly<Record<AttemptWriteOp | "acceptance", number>> = Object.freeze({
+  reconcile: 10_000,
+  stop: 10_000,
+  collect: 10_000,
+  acceptance: 5_000,
+});
+
 export type AttemptActionOutcome =
   | {
       readonly status: "completed";
@@ -192,7 +200,7 @@ function busyReason(result: Record<string, unknown> | null): string {
 
 /** What the page adds after the reason when an action may have happened. */
 export const UNKNOWN_OUTCOME_FOLLOW_UP =
-  "The record is loaded again; check it before you repeat the action.";
+  "The record is loaded again; check it and its journal before you repeat the action.";
 
 /** The body, else the error; a send that never left this tab keeps that fact. */
 export function writeAnswerPayload(result: PostWriteOperationResult): unknown {
@@ -201,6 +209,9 @@ export function writeAnswerPayload(result: PostWriteOperationResult): unknown {
   }
   if (result.sent === false) {
     return { error: result.error, sent: false };
+  }
+  if (result.incomplete !== undefined) {
+    return { error: result.error, incomplete: result.incomplete };
   }
   return result.body ?? { error: result.error };
 }
@@ -220,8 +231,31 @@ function isSuccessStatus(status: number): boolean {
   return status >= 200 && status < 300;
 }
 
-export const NO_ANSWER_REASON = "No answer arrived; the action may have been carried out.";
-const TIME_LIMIT_REASON = "No answer arrived within the time limit.";
+export const NO_ANSWER_REASON = "No answer arrived; the action may have been carried out or may still be going on.";
+
+export function timeLimitReason(limitMs: number): string {
+  return `No answer arrived within ${limitMs / 1000} seconds. The action may have been carried out or may still be going on.`;
+}
+
+const CUT_REASON = "The answer was cut off; the action may have been carried out or may still be going on.";
+
+/** For an answer whose body did not arrive whole. */
+function incompleteReason(incomplete: "late" | "cut", limitMs: number): string {
+  if (incomplete === "cut") return CUT_REASON;
+  return `No complete answer arrived within ${limitMs / 1000} seconds. The action may have been carried out or may still be going on.`;
+}
+
+/** True when not even the start of an answer reached this page. */
+export function noAnswerArrived(result: PostWriteOperationResult): boolean {
+  return !result.ok && result.status === null && result.incomplete === undefined;
+}
+
+/** The title of an unknown outcome: "no answer" only when none arrived. */
+export function unknownTitle(write: AttemptWriteOp | "acceptance", noAnswer: boolean): string {
+  const label = write === "acceptance" ? "Request acceptance" : ACTION_SPECS[write].label;
+  if (noAnswer) return `${label}: no answer`;
+  return write === "acceptance" ? "Acceptance outcome unknown." : `${label} outcome unknown`;
+}
 
 function answeredReason(status: number): string {
   return `The API answered ${status}; the action may have been carried out.`;
@@ -243,9 +277,14 @@ export function parseActionResponse(
     return { status: "error", reason: transportError ?? `The ${action} was not sent.` };
   }
   if (status === null || !Number.isFinite(status)) {
+    // Set by `writeAnswerPayload` alone: with no status there is no server body.
+    const incomplete = isPlainRecord(payload) ? payload.incomplete : undefined;
+    if (incomplete === "late" || incomplete === "cut") {
+      return { status: "unknown", reason: incompleteReason(incomplete, WRITE_LIMIT_MS[op]) };
+    }
     if (transportError !== null && isTimeoutError(transportError)) {
       // The write may have reached the server before the request gave up.
-      return { status: "unknown", reason: TIME_LIMIT_REASON };
+      return { status: "unknown", reason: timeLimitReason(WRITE_LIMIT_MS[op]) };
     }
     return { status: "unknown", reason: NO_ANSWER_REASON };
   }
@@ -314,7 +353,7 @@ export function parseActionResponse(
     return {
       status: "completed",
       tone: "ok",
-      summary: `${spec.label} completed.`,
+      summary: `${spec.label}: the API answered '${outcome}'`,
       outcome,
     };
   }
@@ -405,10 +444,8 @@ export type AcceptanceSend = (input: {
   payload: unknown;
 }) => Promise<PostWriteOperationResult>;
 
-const ACCEPTANCE_TIMEOUT_MS = 5000;
-
 const defaultAcceptanceSend: AcceptanceSend = (input) =>
-  postWriteOperation({ ...input, timeoutMs: ACCEPTANCE_TIMEOUT_MS });
+  postWriteOperation({ ...input, timeoutMs: WRITE_LIMIT_MS.acceptance });
 
 export type AcceptanceWriteOutcome =
   | {
@@ -425,8 +462,9 @@ export type AcceptanceWriteOutcome =
       readonly code: string | null;
       readonly reason: string;
     }
-  | { readonly ok: false; readonly kind: "timeout"; readonly reason: string }
-  | { readonly ok: false; readonly kind: "unknown"; readonly reason: string }
+  /** `noAnswer`: not even the start of an answer reached this page. */
+  | { readonly ok: false; readonly kind: "timeout"; readonly reason: string; readonly noAnswer?: true }
+  | { readonly ok: false; readonly kind: "unknown"; readonly reason: string; readonly noAnswer?: true }
   | { readonly ok: false; readonly kind: "malformed-response"; readonly reason: string }
   | { readonly ok: false; readonly kind: "invalid-request"; readonly reason: string };
 
@@ -503,13 +541,18 @@ export async function requestAttemptAcceptance(
       },
     });
   } catch {
-    return { ok: false, kind: "unknown", reason: NO_ANSWER_REASON };
+    return { ok: false, kind: "unknown", reason: NO_ANSWER_REASON, noAnswer: true };
   }
   const payload = writeAnswerPayload(response);
   if (response.status === null && !saysNotSent(payload)) {
+    const limitMs = WRITE_LIMIT_MS.acceptance;
+    if (!response.ok && response.incomplete !== undefined) {
+      const kind = response.incomplete === "late" ? "timeout" : "unknown";
+      return { ok: false, kind, reason: incompleteReason(response.incomplete, limitMs) };
+    }
     return !response.ok && isTimeoutError(response.error)
-      ? { ok: false, kind: "timeout", reason: TIME_LIMIT_REASON }
-      : { ok: false, kind: "unknown", reason: NO_ANSWER_REASON };
+      ? { ok: false, kind: "timeout", reason: timeLimitReason(limitMs), noAnswer: true }
+      : { ok: false, kind: "unknown", reason: NO_ANSWER_REASON, noAnswer: true };
   }
   const answer = readAcceptanceAnswer(response.status, payload);
   // An accepted receipt for a head other than the one the user confirmed is
