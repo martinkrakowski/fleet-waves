@@ -62,6 +62,7 @@ import {
   type OwnerDecisionDelegate,
   type AttemptOwnerDecisionDelegate,
   type AttemptRecord,
+  type LaneSessionEventPort,
   type CommandExecutorPort,
   type OwnerItemsReadDelegate,
   type ConductorHaltPort,
@@ -162,6 +163,8 @@ export interface WorkComposition {
   // GET /v1/reaper/findings: the bounded list of open findings
   listReaperFindings: ListReaperFindingsUseCase;
   listAttemptJournal: ListAttemptJournalUseCase;
+  // GET /v1/attempts/:id/tail: session events; without it only the journal is streamed
+  laneSessionEvents?: LaneSessionEventPort;
   probeProject: ProbeProjectUseCase;
   /**
    * Throttles HTTP probe requests: one in-flight probe per project and a
