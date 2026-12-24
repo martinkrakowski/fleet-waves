@@ -44,6 +44,7 @@ export class LocalExecutor implements CommandExecutorPort {
       stderr: outcome.stderr,
       ...(outcome.error !== undefined ? { error: outcome.error } : {}),
       ...(outcome.errorCode !== undefined ? { errorCode: outcome.errorCode } : {}),
+      ...(outcome.commandEnded !== undefined ? { commandEnded: outcome.commandEnded } : {}),
     };
   }
 }
