@@ -6,7 +6,7 @@
  * `globalThis` store is reset around the store-persistence tests.
  */
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_WEB_SESSION_TTL_MS,
   MAX_WEB_SESSIONS,
@@ -1566,6 +1566,7 @@ describe("mintScopedSessionToken", () => {
     );
 
     expect(await mint(store, webSessionId, fetchImpl, "tail")).toEqual({ outcome: "minted", token: scopedBearer("tail") });
+    expect(await mint(store, webSessionId, fetchImpl, "read")).toEqual({ outcome: "minted", token: scopedBearer("read") });
     expect(calls).toHaveLength(2);
   });
 
@@ -1595,6 +1596,30 @@ describe("mintScopedSessionToken", () => {
     }
     expect(calls).toHaveLength(1);
     expect(store.get(webSessionId)).not.toBeNull();
+  });
+
+  it.each([
+    { label: "with no passed time", passTime: false },
+    { label: "with a passed time", passTime: true },
+  ])("returns no token for a session that expires during the exchange, $label", async ({ passTime }) => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const startMs = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(startMs);
+    try {
+      const { fetchImpl, calls } = scopedExchange({
+        answer: () => {
+          clock.mockReturnValue(startMs + DEFAULT_WEB_SESSION_TTL_MS);
+          return jsonResponse(200, { token: SAMPLE_LATE_BEARER, scopes: ["tail"] });
+        },
+      });
+      const result = await mint(store, webSessionId, fetchImpl, "tail", passTime ? startMs : undefined);
+      expect(result).toEqual({ outcome: "unauthenticated" });
+      expect(calls).toHaveLength(1);
+      expect(store.size).toBe(0);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("returns no token for a session logged out during the exchange", async () => {
