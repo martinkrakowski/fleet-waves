@@ -459,6 +459,15 @@ function isCleanIdToken(value: unknown): boolean {
   return trimmed === '' || (trimmed.length <= MAX_ID_LENGTH && ID_TOKEN_PATTERN.test(trimmed) && !containsAnySecretPattern(trimmed));
 }
 
+/** A work order id is stored as sent, so one with outer spaces is refused. Blank is left to the required-field check. */
+function isPaddedId(value: unknown): boolean {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const trimmed = value.trim();
+  return trimmed !== '' && trimmed !== value;
+}
+
 type RegisterRequestRead =
   | { readonly ok: true; readonly request: RegisterWorkOrderRequest }
   | { readonly ok: false; readonly field: RegisterWorkOrderInvalidField };
@@ -481,7 +490,7 @@ function readRegisterRequest(request: unknown): RegisterRequestRead {
       return { ok: false, field };
     }
   }
-  if (!isCleanIdToken(snapshot.workOrderId)) {
+  if (!isCleanIdToken(snapshot.workOrderId) || isPaddedId(snapshot.workOrderId)) {
     return { ok: false, field: 'workOrderId' };
   }
   if (!isCleanIdToken(snapshot.projectId)) {
