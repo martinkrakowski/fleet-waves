@@ -366,10 +366,8 @@ describe('WorkspaceAdapter with a fake executor', () => {
 });
 
 describe('AttemptArtifactAdapter with a fake executor', () => {
-  it('places a frozen brief through mkdir and stdin tee, byte-identical', async () => {
-    const { executor, calls } = fakeExecutor((call) =>
-      call.argv[0] === 'tee' ? { exitCode: 0 } : {},
-    );    const adapter = new AttemptArtifactAdapter({ executor: executor });
+  it('places a frozen brief through one stdin write for each file, byte-identical', async () => {
+    const { executor, calls } = fakeExecutor(() => ({}));    const adapter = new AttemptArtifactAdapter({ executor: executor });
     const result = await adapter.placeFrozenBrief({
       attemptId: 'att-1',
       worktreePath: '/wt',
@@ -377,15 +375,13 @@ describe('AttemptArtifactAdapter with a fake executor', () => {
       manifestJson: '{"k":1}',
     });
     expect(result.outcome).toBe('placed');
-    const mkdir = calls.find((call) => call.argv[0] === 'mkdir');
-    expect(mkdir?.argv).toEqual(['mkdir', '-p', '/wt/.lane']);
-    const teeCalls = calls.filter((call) => call.argv[0] === 'tee');
-    expect(teeCalls.map((call) => call.argv[1])).toEqual([
-      '/wt/.lane/brief.md',
-      '/wt/.lane/brief-manifest.json',
+    const writes = calls.filter((call) => call.options?.input !== undefined);
+    expect(writes.map((call) => call.argv.slice(4, 6))).toEqual([
+      ['/wt', 'brief.md'],
+      ['/wt', 'brief-manifest.json'],
     ]);
-    expect(teeCalls[0].options?.input).toBe('# Brief with \'quotes\' and $vars');
-    expect(teeCalls[1].options?.input).toBe('{"k":1}');
+    expect(writes[0].options?.input).toBe('# Brief with \'quotes\' and $vars');
+    expect(writes[1].options?.input).toBe('{"k":1}');
   });
 
   it('refuses a brief whose target paths are not gitignored', async () => {
@@ -1010,10 +1006,8 @@ describe('explicit per-command budgets through the adapters', () => {
     expect(calls[0].options?.timeoutMs).toBe(60_000);
   });
 
-  it('AttemptArtifactAdapter gives tee 120s and every other command 60s', async () => {
-    const { executor, calls } = fakeExecutor((call) =>
-      call.argv[0] === 'tee' ? { exitCode: 0 } : {},
-    );
+  it('AttemptArtifactAdapter gives brief writes 120s and every other command 60s', async () => {
+    const { executor, calls } = fakeExecutor(() => ({}));
     const adapter = new AttemptArtifactAdapter({ executor: executor });
     const result = await adapter.placeFrozenBrief({
       attemptId: 'att-1',
@@ -1022,24 +1016,24 @@ describe('explicit per-command budgets through the adapters', () => {
       manifestJson: '{}',
     });
     expect(result.outcome).toBe('placed');
-    const teeCalls = calls.filter((call) => call.argv[0] === 'tee');
-    expect(teeCalls).toHaveLength(2);
-    for (const call of teeCalls) {
+    const writes = calls.filter((call) => call.options?.input !== undefined);
+    expect(writes).toHaveLength(2);
+    for (const call of writes) {
       expect(call.options?.timeoutMs).toBe(120_000);
     }
-    const otherCalls = calls.filter((call) => call.argv[0] !== 'tee');
-    expect(otherCalls.length).toBeGreaterThanOrEqual(3); // 2x check-ignore + mkdir
+    const otherCalls = calls.filter((call) => call.options?.input === undefined);
+    expect(otherCalls).toHaveLength(3); // folder check + 2x check-ignore
     for (const call of otherCalls) {
       expect(call.options?.timeoutMs).toBe(60_000);
     }
   });
 
-  it('AttemptArtifactAdapter gives cat reads a 60s budget', async () => {
+  it('AttemptArtifactAdapter gives brief reads a 60s budget', async () => {
     const { executor, calls } = fakeExecutor(() => ({ stdout: '{}' }));
     const adapter = new AttemptArtifactAdapter({ executor: executor });
     await adapter.readBriefManifest('/wt');
     expect(calls).toHaveLength(1);
-    expect(calls[0].argv[0]).toBe('cat');
+    expect(calls[0].argv.at(-1)).toBe('/wt/.lane/brief-manifest.json');
     expect(calls[0].options?.timeoutMs).toBe(60_000);
   });
 });
@@ -1076,10 +1070,12 @@ describe('a hung command through an adapter is killed at its budget', () => {
     }
   });
 
-  it('AttemptArtifactAdapter: a hung tee dies at the 120s budget and the brief is refused, never placed', async () => {
+  it('AttemptArtifactAdapter: a hung brief write dies at the 120s budget and the brief is refused, never placed', async () => {
     let nextPid = 43_000;
     const hung = hungChild(42_429);
-    const spawnMock = vi.fn((file: string) => (file === 'tee' ? hung : quickChild(nextPid++)));
+    const spawnMock = vi.fn((_file: string, args: readonly string[]) =>
+      args.includes('brief.md') ? hung : quickChild(nextPid++),
+    );
     vi.doMock('node:child_process', () => ({ spawn: spawnMock }));
     vi.useFakeTimers();
     try {

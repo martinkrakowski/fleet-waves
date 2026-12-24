@@ -67,7 +67,7 @@ describe('AttemptArtifactAdapter path containment', () => {
     const adapter = new AttemptArtifactAdapter({ executor });
 
     expect(await adapter.readBriefManifest('/wt')).toBe('manifest-bytes');
-    expect(calls[0].argv).toEqual(['cat', '/wt/.lane/brief-manifest.json']);
+    expect(calls[0].argv.slice(-2)).toEqual(['/wt/.lane', '/wt/.lane/brief-manifest.json']);
   });
 
   it('refuses an absolute brief-file path before any cat', async () => {
@@ -95,7 +95,7 @@ describe('AttemptArtifactAdapter path containment', () => {
     const adapter = new AttemptArtifactAdapter({ executor });
 
     expect(await adapter.readBriefFile('/wt', '.lane/brief.md')).toBe('prose-bytes');
-    expect(calls[0].argv).toEqual(['cat', '/wt/.lane/brief.md']);
+    expect(calls[0].argv.slice(-2)).toEqual(['/wt/.lane', '/wt/.lane/brief.md']);
   });
 
   it('refuses an escaping expected artifact before any probe in collection', async () => {
