@@ -48,7 +48,7 @@ describe("AttemptPage live-source wiring", () => {
     expect(operations).toContain("buildActionRequest");
     expect(operations).toContain("parseActionResponse");
     expect(operations).toContain("Banner");
-    expect(operations).toContain("router.refresh()");
+    expect(client).toContain("router.refresh()");
   });
 
   it("keeps the mutating paths out of the client and record components", () => {
@@ -80,7 +80,7 @@ describe("action dialog and select wiring", () => {
     expect(operations).toContain("busy={inFlightOp === op}");
     expect(operations).toContain("busy={acceptancePending}");
     expect(operations).toMatch(
-      /result\.kind === "timeout"\) \{\s*setBanner\(\{\s*tone: "warn",\s*title: "Acceptance outcome unknown\."/,
+      /result\.kind === "timeout" \|\| result\.kind === "unknown"\)\s*\) \{\s*setBanner\(\{\s*tone: "warn",\s*title: "Acceptance outcome unknown\."/,
     );
   });
 

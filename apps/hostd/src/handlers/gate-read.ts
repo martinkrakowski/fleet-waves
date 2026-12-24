@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readFileSync, readSync, statSync, writeFileSync, type Dir } from 'node:fs';
-import { GATE_JOB_REF_PATTERN, GATE_LIST_MAX_ENTRIES, decodeGateListArgs, decodeGatePollArgs, type JsonObject } from '@fleet/hostd-protocol';
+import { GATE_JOB_REF_PATTERN, GATE_LIST_MAX_ENTRIES, GATE_LIST_MAX_SKIPPED, decodeGateListArgs, decodeGatePollArgs, type JsonObject } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
 import { listWorktreeJobs, unregisterWorktreeJob } from '../worktree-index.js';
 import { resolveConfinedGateJobDir } from '../paths.js';
@@ -268,11 +268,60 @@ function listState(jobDir: string): string | null {
   return 'died';
 }
 
+/** A matching name as a job directory; a link is never followed. */
+function isJobDirectory(jobDir: string): boolean {
+  try {
+    return lstatSync(jobDir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** The listed job, or `null` when it has no readable record and is left out. */
+function readListJob(jobRef: string, jobDir: string): ListJob | null {
+  const meta = readGateMeta(jobDir);
+  if (!meta.ok) return meta.refused ? null : { jobRef, state: 'lost', start: 0, deadline: 0, runId: null };
+  const state = listState(jobDir);
+  if (state === null) return null;
+  return { jobRef, state, start: meta.meta.start, deadline: meta.meta.deadline, runId: meta.meta.runId };
+}
+
+function isListedName(name: string, prefixes: readonly string[]): boolean {
+  if (!GATE_JOB_REF_PATTERN.test(name)) return false;
+  return prefixes.length === 0 || prefixes.some((prefix) => name.startsWith(prefix));
+}
+
+interface ListScan {
+  readonly jobs: ListJob[];
+  readonly truncated: boolean;
+  readonly skipped: number;
+}
+
+function scanJobs(dir: Dir, stateRoot: string, prefixes: readonly string[]): ListScan {
+  const jobs: ListJob[] = [];
+  let examined = 0;
+  let skipped = 0;
+  for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+    if (!isListedName(entry.name, prefixes)) continue;
+    const jobDir = `${stateRoot}/${entry.name}`;
+    let job: ListJob | null = null;
+    if (isJobDirectory(jobDir)) {
+      if (examined >= GATE_LIST_MAX_ENTRIES) return { jobs, truncated: true, skipped };
+      examined += 1;
+      job = readListJob(entry.name, jobDir);
+    }
+    if (job === null) skipped = Math.min(skipped + 1, GATE_LIST_MAX_SKIPPED);
+    else jobs.push(job);
+  }
+  return { jobs, truncated: false, skipped };
+}
+
 /**
  * Read-only `gate.list`: bounded scan of the gate state root. The scan stops
  * once `GATE_LIST_MAX_ENTRIES` matching directories have been examined
  * (listed or skipped) — the cap applies during the scan, not after filtering
- * and sorting.
+ * and sorting. `truncated` says that a further matching directory was left
+ * unread, `skipped` counts the matching names left out.
  */
 export function createGateListHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
   return {
@@ -287,49 +336,25 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
       try {
         rootStat = statSync(stateRoot);
       } catch (error) {
-        return isEnoent(error) ? { ok: true, result: { entries: [] } } : refuseInternal();
+        return isEnoent(error) ? { ok: true, result: { entries: [], truncated: false, skipped: 0 } } : refuseInternal();
       }
       if (!rootStat.isDirectory()) return refuseInternal();
 
-      const jobs: ListJob[] = [];
       let dir: Dir;
       try {
         dir = opendirSync(stateRoot);
       } catch {
         return refuseInternal();
       }
-      let examined = 0;
+      let scan: ListScan;
       try {
-        for (let entry = dir.readSync(); entry !== null && examined < GATE_LIST_MAX_ENTRIES; entry = dir.readSync()) {
-          const name = entry.name;
-          if (!GATE_JOB_REF_PATTERN.test(name)) continue;
-          if (prefixes.length > 0 && !prefixes.some((prefix) => name.startsWith(prefix))) continue;
-          const jobDir = `${stateRoot}/${name}`;
-          let isDirectory = false;
-          try {
-            // lstat never follows a link, so a symlinked job directory is
-            // skipped rather than followed.
-            isDirectory = lstatSync(jobDir).isDirectory();
-          } catch {
-            continue;
-          }
-          if (!isDirectory) continue;
-          examined += 1;
-          const meta = readGateMeta(jobDir);
-          if (!meta.ok) {
-            if (meta.refused) continue;
-            jobs.push({ jobRef: name, state: 'lost', start: 0, deadline: 0, runId: null });
-            continue;
-          }
-          const state = listState(jobDir);
-          if (state === null) continue;
-          jobs.push({ jobRef: name, state, start: meta.meta.start, deadline: meta.meta.deadline, runId: meta.meta.runId });
-        }
+        scan = scanJobs(dir, stateRoot, prefixes);
       } catch {
         return refuseInternal();
       } finally {
         dir.closeSync();
       }
+      const { jobs, truncated, skipped } = scan;
       jobs.sort((a, b) => (a.jobRef < b.jobRef ? -1 : a.jobRef > b.jobRef ? 1 : 0));
       const entries: JsonObject[] = jobs.map((job) => ({
         jobRef: job.jobRef,
@@ -338,7 +363,7 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
         deadline: job.deadline,
         runId: job.runId,
       }));
-      return { ok: true, result: { entries } };
+      return { ok: true, result: { entries, truncated, skipped } };
     },
   };
 }
