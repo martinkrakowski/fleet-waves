@@ -241,6 +241,82 @@ describe('renderHandoverBrief', () => {
     expect(isPlanSecretShaped(result.text)).toBe(false);
   });
 
+  it('withholds a password assignment split by a newline', () => {
+    const split = `${'Pass'}${'word'}:\n"${'q'.repeat(10)}"`;
+    expect(isPlanSecretShaped(split)).toBe(false);
+    expect(isPlanSecretShaped(split.replace(/\n/g, ' '))).toBe(true);
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: 'src/a.ts', line: 1, summary: split })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual([`[major] src/a.ts:1 — ${WITHHELD}`]);
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('withholds a token assignment split by a newline', () => {
+    const split = `${'tok'}${'en'}:\n'${'q'.repeat(20)}'`;
+    expect(isPlanSecretShaped(split)).toBe(false);
+    expect(isPlanSecretShaped(split.replace(/\n/g, ' '))).toBe(true);
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: null, line: null, summary: split })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('withholds a server-password assignment split by a newline', () => {
+    const split = `${'OPENCODE_SERVER_'}${'PASSWORD'}\n=${'z'.repeat(8)}`;
+    expect(isPlanSecretShaped(split)).toBe(false);
+    expect(isPlanSecretShaped(split.replace(/\n/g, ' '))).toBe(true);
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: null, line: null, summary: split })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('withholds a flagged path outside the path charset instead of refusing', () => {
+    const odd = `src/${'AI'}${'za'}${'B'.repeat(35)} copy.ts`;
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: odd, line: 4, summary: 'clean' })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual(['[major]  — clean']);
+    expect(result.text).not.toContain('B'.repeat(10));
+  });
+
+  it('withholds a long summary whose flagged value sits inside the shown part only after collapse', () => {
+    const split = `${'x'.repeat(100)} ${'Pass'}${'word'}:\n"${'q'.repeat(10)}" ${'y'.repeat(500)}`;
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: null, line: null, summary: split })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.text).not.toContain('q'.repeat(10));
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('refuses a lane-diff-only shape in a predicate name, proof argument, branch name or original brief', () => {
+    const shaped = `AI${'za'}${'B'.repeat(35)}`;
+    const refused = { ok: false, reason: 'secret-shaped-input' };
+    const base = { source: 'review' as const, findings: [finding({ severity: 'major', summary: 'x' })] };
+    expect(renderHandoverBrief(input({ ...base, proofCommands: [['echo', shaped]] }))).toEqual(refused);
+    expect(renderHandoverBrief(input({ ...base, originalBrief: `brief ${shaped}` }))).toEqual(refused);
+    expect(renderHandoverBrief(input({ ...base, branchName: `feat/${shaped}` }))).toEqual(refused);
+    expect(
+      renderHandoverBrief(input({ source: 'gate', gatePredicates: [{ name: `check ${shaped}`, verdict: 'fail', exitCode: 1 }] })),
+    ).toEqual(refused);
+  });
+
   it('a brief of only withheld findings is not nothing-to-fix', () => {
     const secretShaped = `gh${'p_'}${'A'.repeat(30)}`;
     const result = renderHandoverBrief(input({
@@ -850,7 +926,7 @@ describe('renderHandoverBrief output tails (GD2)', () => {
   });
 
   it('omits a secret-shaped tail and keeps the gate line', () => {
-    const secretTail = 'export TOKEN=gh' + 'p_abc123def456ghi789jkl012mno345';
+    const secretTail = `export TOKEN=gh${'p_'}${'A'.repeat(30)}`;
     const laneOnly = `AI${'za'}${'C'.repeat(35)}`;
     for (const outputTail of [secretTail, `value ${laneOnly}`]) {
       const result = renderHandoverBrief(
@@ -861,11 +937,31 @@ describe('renderHandoverBrief output tails (GD2)', () => {
       }
       expect(result.numberedFixes).toHaveLength(1);
       expect(result.numberedFixes[0]).toMatch(/^\[gate\] .* — fail/);
-      expect(result.text).not.toContain('abc123def456');
-      expect(result.text).not.toContain('C'.repeat(10));
+            expect(result.text).not.toContain('C'.repeat(10));
       expect(result.text).not.toContain(TAIL_LINE_PREFIX);
       expect(isPlanSecretShaped(result.text)).toBe(false);
     }
+  });
+
+  it('omits a tail whose flagged shape only appears once lines are joined', () => {
+    const split = `${'Pass'}${'word'}:\n"${'q'.repeat(10)}"`;
+    const result = renderHandoverBrief(
+      input({ source: 'gate', gatePredicates: [predicate({ outputTail: split })] }),
+    );
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(isPlanSecretShaped(result.text.replace(/\n/g, ' '))).toBe(false);
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('omits a flagged tail longer than the cap instead of refusing the brief', () => {
+    const outputTail = `${'x'.repeat(40_000)}\nvalue ${'AI'}${'za'}${'C'.repeat(35)}`;
+    const result = renderHandoverBrief(input({ source: 'gate', gatePredicates: [predicate({ outputTail })] }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.text).not.toContain('C'.repeat(10));
   });
 
   it('refuses hostile tail inputs without invoking a getter', () => {
