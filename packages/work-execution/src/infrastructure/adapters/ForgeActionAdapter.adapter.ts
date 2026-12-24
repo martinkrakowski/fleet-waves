@@ -1674,7 +1674,7 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
       '-f',
       `base=${request.branchName}`,
       '-f',
-      'head=main',
+      `head=${request.expectedHeadSha}`,
     ];
     let gh: GhInvocationResult;
     try {

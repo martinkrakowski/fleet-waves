@@ -10,6 +10,7 @@ import { ForgeActionAdapter } from '../ForgeActionAdapter.adapter.js';
 import type { MergeForgeActionRequest } from '../../../application/ports/out/MergeForgeActionPort.out-port.js';
 
 const MAIN_SHA = 'fedcba9876543210fedcba9876543210fedcba98';
+const NAMED_SHA = '0123456789abcdef0123456789abcdef01234567';
 const OWNER = 'fleet';
 const REPO = 'fleet-v2';
 const BRANCH = 'chain/example';
@@ -76,14 +77,14 @@ function makeAdapter(script: { merges?: GhAnswer; refs?: GhAnswer; repoProbe?: G
 }
 
 describe('ForgeActionAdapter merge-main-into-branch (lane CO8)', () => {
-  it('merges main into a chain branch through the forge merge API', async () => {
+  it('merges the named main commit into a chain branch', async () => {
     const { adapter, calls } = makeAdapter({ merges: OK_MERGE });
-    const result = await adapter.performMergeForgeAction(mergeRequest());
+    const result = await adapter.performMergeForgeAction(mergeRequest({ expectedHeadSha: NAMED_SHA }));
     expect(result).toEqual({ outcome: 'executed', headSha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.args).toEqual([
       'api', '--method', 'POST', `repos/${OWNER}/${REPO}/merges`,
-      '-f', `base=${BRANCH}`, '-f', 'head=main',
+      '-f', `base=${BRANCH}`, '-f', `head=${NAMED_SHA}`,
     ]);
     expect(calls[0]!.ghConfigDir).toBe(MERGE_DIR);
     expect(calls[0]!.timeoutMs).toBeLessThanOrEqual(30_000);
@@ -109,6 +110,18 @@ describe('ForgeActionAdapter merge-main-into-branch (lane CO8)', () => {
 
     const unknown = makeAdapter({ merges: MISSING, refs: MISSING, repoProbe: BAD_GATEWAY });
     expect((await unknown.adapter.performMergeForgeAction(mergeRequest())).outcome).toBe('ambiguous');
+  });
+
+  it('reports a commit the forge does not know as unclear while the branch exists', async () => {
+    const { adapter, calls } = makeAdapter({ merges: MISSING, refs: REF_OK });
+    const result = await adapter.performMergeForgeAction(mergeRequest({ expectedHeadSha: NAMED_SHA }));
+    expect(result).toEqual({
+      outcome: 'ambiguous',
+      reason: 'merge refused and the branch could not be confirmed absent',
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.args).toContain(`head=${NAMED_SHA}`);
+    expect(calls[1]!.args.join(' ')).toContain(`/git/ref/heads/${BRANCH}`);
   });
 
   it('refuses to merge into a branch that is not a chain branch', async () => {
