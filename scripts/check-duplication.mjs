@@ -39,6 +39,17 @@ import { fileURLToPath } from "node:url";
 import { addedLinesByFile } from "./added-lines.mjs";
 
 const NAME = "check-duplication";
+// Git settings fixed for every call, so the settings of the checked tree do not apply to them.
+const GIT_SETTINGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.untrackedCache=false",
+  "-c",
+  "core.attributesFile=/dev/null",
+];
 const MIN_TOKENS = 100; // SonarCloud's duplicated-block threshold for JS/TS.
 const MIN_LINES = 10;
 const EXTENSIONS = new Set([
@@ -111,7 +122,7 @@ try {
   const gitDir = () => (rootArg ? path.resolve(rootArg) : process.cwd());
   function gitOrDie(args) {
     try {
-      return execFileSync("git", ["-C", gitDir(), ...args], {
+      return execFileSync("git", ["-C", gitDir(), ...GIT_SETTINGS, ...args], {
         maxBuffer: 1 << 28,
         encoding: "utf8",
       }).trim();
@@ -140,7 +151,7 @@ try {
   // Added, modified and renamed files between the merge base and the working tree,
   // plus untracked non-ignored files.
   const changedNames = new Set([
-    ...nulNames(["diff", "--name-only", "-z", "--diff-filter=AMR", mergeBase]),
+    ...nulNames(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--diff-filter=AMR", mergeBase]),
     ...nulNames(["ls-files", "-z", "--others", "--exclude-standard"]),
   ]);
   // An untracked file's lines are all added; git diff says nothing about it.

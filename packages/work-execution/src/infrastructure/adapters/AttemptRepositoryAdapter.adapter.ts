@@ -41,7 +41,7 @@ import {
   type VersionedRecordParseResult,
 } from './file-store.js';
 import {
-  readAllAttemptRows,
+  listAllAttemptRows,
   readAttemptRow,
   readWorkOrderAttemptRows,
   writeAttemptRow,
@@ -569,9 +569,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   async listAllAttempts(): Promise<readonly AttemptRecord[]> {
     const database = this.options?.database;
     if (database !== undefined) {
-      return database.handle
-        .read((statements) => readAllAttemptRows(statements, rowSource(database)))
-        .sort(byNewestUpdate);
+      return listAllAttemptRows(database.handle, rowSource(database)).sort(byNewestUpdate);
     }
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
