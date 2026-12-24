@@ -3,10 +3,12 @@
  * wiring is asserted by source text in `attempt-source.test.ts` and siblings,
  * because this workspace has no component-render test transform.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ACTION_SPECS,
   ATTEMPT_ACTION_OPS,
+  timeLimitReason,
+  WRITE_LIMIT_MS,
   actionDisabledReason,
   buildActionRequest,
   isAttemptOffline,
@@ -18,6 +20,7 @@ import {
 import { WRITE_OPERATIONS } from "../../lib/write-operations";
 import type { PostWriteOperationResult } from "../../lib/web-session";
 import type { AttemptPageData } from "./live";
+import { elapsedText, ignoreSecondClick, isSlow, runningLine, startTicking, WAITING_REASON } from "./attempt-running";
 
 function pageData(
   overrides: Partial<AttemptPageData> & { view: AttemptPageData["view"] },
@@ -161,7 +164,7 @@ describe("parseActionResponse", () => {
     expect(outcome).toEqual({
       status: "completed",
       tone: "ok",
-      summary: "Reconcile completed.",
+      summary: "Reconcile: the API answered 'ended'",
       outcome: "ended",
     });
   });
@@ -348,8 +351,15 @@ describe("parseActionResponse", () => {
     const reason = "The operation was aborted due to timeout";
     expect(parseActionResponse("stop", null, { error: reason })).toEqual({
       status: "unknown",
-      reason: "No answer arrived within the time limit.",
+      reason: timeLimitReason(10_000),
     });
+  });
+
+  it("names the seconds of the limit the action has, and no other", () => {
+    expect(WRITE_LIMIT_MS).toEqual({ reconcile: 10_000, stop: 10_000, collect: 10_000, acceptance: 5_000 });
+    expect(timeLimitReason(150_000)).toBe(
+      "No answer arrived within 150 seconds. The action may have been carried out or may still be going on.",
+    );
   });
 
   it("reads a null-status non-timeout payload as unknown", () => {
@@ -382,7 +392,7 @@ describe("parseActionResponse", () => {
   });
   const noAnswer = () => ({
     status: "unknown",
-    reason: "No answer arrived; the action may have been carried out.",
+    reason: "No answer arrived; the action may have been carried out or may still be going on.",
   });
   const answered = (status: number) => () => ({
     status: "unknown",
@@ -397,7 +407,7 @@ describe("parseActionResponse", () => {
     { name: "unsent without a status", status: null, payload: { error: "no web session", sent: false }, expected: failed("no web session") },
     { name: "unsent 503", status: 503, payload: { error: "not configured", sent: false }, expected: failed("not configured") },
     { name: "no status", status: null, payload: { error: "request failed" }, expected: noAnswer },
-    { name: "browser abort", status: null, payload: { error: "signal is aborted without reason" }, expected: unsure("No answer arrived within the time limit.") },
+    { name: "browser abort", status: null, payload: { error: "signal is aborted without reason" }, expected: unsure(timeLimitReason(10_000)) },
     { name: "200 not-found", status: 200, payload: { code: "OK", result: { outcome: "not-found" } }, expected: unsure("No record of the attempt was found.") },
     { name: "200 other code, completed outcome", status: 200, payload: { code: "CONFLICT", result: { outcome: "stopped" } }, expected: unreadable },
     { name: "200 without a body", status: 200, payload: null, expected: unreadable },
@@ -519,7 +529,7 @@ describe("the acceptance operation map entry (W5b)", () => {
 });
 
 describe("requestAttemptAcceptance", () => {
-  const unsureText = "No answer arrived; the action may have been carried out.";
+  const unsureText = "No answer arrived; the action may have been carried out or may still be going on.";
   const input = {
     attemptId: "attempt-1",
     candidateHeadSha: "abc123",
@@ -705,7 +715,8 @@ describe("requestAttemptAcceptance", () => {
     expect(outcome).toEqual({
       ok: false,
       kind: "timeout",
-      reason: "No answer arrived within the time limit.",
+      reason: timeLimitReason(5_000),
+      noAnswer: true,
     });
   });
 
@@ -713,7 +724,7 @@ describe("requestAttemptAcceptance", () => {
     const outcome = await requestAttemptAcceptance(input, () => {
       throw new Error("fetch failed");
     });
-    expect(outcome).toEqual({ ok: false, kind: "unknown", reason: unsureText });
+    expect(outcome).toEqual({ ok: false, kind: "unknown", reason: unsureText, noAnswer: true });
   });
 
   it("classifies a transport failure without a status as unknown", async () => {
@@ -727,6 +738,7 @@ describe("requestAttemptAcceptance", () => {
       ok: false,
       kind: "unknown",
       reason: unsureText,
+      noAnswer: true,
     });
   });
 
@@ -751,7 +763,7 @@ describe("requestAttemptAcceptance", () => {
     { name: "no stored session", status: null, error: "no web session", sent: false, kind: "http-error", reason: "no web session" },
     { name: "unsent 503", status: 503, body: { error: "not configured", sent: false }, kind: "http-error", reason: "not configured" },
     { name: "no status", status: null, error: "request failed", kind: "unknown", reason: unsureText },
-    { name: "browser abort", status: null, error: "signal is aborted without reason", kind: "timeout", reason: "No answer arrived within the time limit." },
+    { name: "browser abort", status: null, error: "signal is aborted without reason", kind: "timeout", reason: timeLimitReason(5_000) },
     { name: "429 without a code", status: 429, body: { error: "slow down" }, kind: "http-error", reason: "slow down" },
     { name: "200 other code, accepted outcome", status: 200, body: { code: "CONFLICT", result: { outcome: "accepted", candidateHeadSha: "abc123", receiptId: "r" } }, kind: "unknown", reason: unreadableText },
     { name: "result unknown on 409", status: 409, body: { code: "CONFLICT", result: { outcome: "unknown", reason: "no store" } }, kind: "unknown", reason: "no store" },
@@ -782,5 +794,125 @@ describe("requestAttemptAcceptance", () => {
     );
     const outcome = await requestAttemptAcceptance(input, send);
     expect(outcome).toMatchObject({ ok: false, kind, reason });
+  });
+});
+
+afterEach(() => vi.useRealTimers());
+
+const HEAD = "Stop started from this tab";
+const LONG_REST =
+  "This page waits up to 150 seconds. You can open other pages of this app; the answer is shown here when you return. A reload or a closed tab loses the answer, not the action.";
+
+describe("running line", () => {
+  it("describes the dimmed buttons by what they wait for", () => {
+    expect(WAITING_REASON).toBe("Other actions on this attempt wait until the answer arrives.");
+  });
+
+  it("writes seconds below a minute, then minutes and seconds", () => {
+    const texts = [-5, 0, 999, 59_999, 60_000, 7_200_000].map(elapsedText);
+    expect(texts).toEqual(["0 s", "0 s", "0 s", "59 s", "1 min 0 s", "120 min 0 s"]);
+  });
+
+  it("takes the elapsed time from the clock, so a jump of two hours shows at once", () => {
+    expect(runningLine("Stop", 1_000, 7_204_000, 10_000)).toBe(`${HEAD} 120 min 3 s ago. Waiting for the answer.`);
+  });
+
+  it("says no answer yet after 10 s only for a limit longer than that", () => {
+    expect(runningLine("Stop", 0, 9_999, 150_000)).toBe(`${HEAD} 9 s ago. Waiting for the answer.`);
+    expect(runningLine("Stop", 0, 10_000, 150_000)).toBe(`${HEAD} 10 s ago, no answer yet. ${LONG_REST}`);
+    for (const limit of [5_000, 10_000]) {
+      expect(runningLine("Stop", 0, 60_000, limit)).not.toContain("no answer yet");
+      expect(isSlow(0, 60_000, limit)).toBe(false);
+    }
+  });
+});
+
+function fakePage() {
+  const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const show = (state: "visible" | "hidden") => {
+    page.visibilityState = state;
+    page.dispatchEvent(new Event("visibilitychange"));
+  };
+  return { page: page as unknown as Document, show };
+}
+
+describe("ticking", () => {
+  it("ticks each second while visible, not while hidden, and leaves no timer behind", () => {
+    vi.useFakeTimers();
+    const { page, show } = fakePage();
+    const tick = vi.fn();
+    const stop = startTicking(tick, page);
+    vi.advanceTimersByTime(2_000);
+    expect(tick).toHaveBeenCalledTimes(3);
+    show("hidden");
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(60_000);
+    expect(tick).toHaveBeenCalledTimes(3);
+    show("visible");
+    show("visible");
+    expect(tick).toHaveBeenCalledTimes(5);
+    expect(vi.getTimerCount()).toBe(1);
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+    show("visible");
+    expect(tick).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe("second click of a double click", () => {
+  const mouse = (type: string, detail: number) =>
+    Object.assign(new Event(type, { cancelable: true }), { detail });
+  /** Sends the events and says which were kept from the page. */
+  function send(target: EventTarget, events: readonly [string, number][]) {
+    return events.map(([type, detail]) => {
+      const event = mouse(type, detail);
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+  }
+
+  it("keeps every repeated mousedown and click from the page until the time is up", () => {
+    vi.useFakeTimers();
+    const target = new EventTarget();
+    ignoreSecondClick(target);
+    const click = mouse("click", 2);
+    const stopped = vi.spyOn(click, "stopPropagation");
+    expect(send(target, [["mousedown", 2]])).toEqual([true]);
+    target.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(send(target, [["mousedown", 3], ["click", 3], ["mousedown", 4], ["click", 4]])).toEqual([true, true, true, true]);
+    vi.advanceTimersByTime(1_000);
+    expect(send(target, [["mousedown", 5], ["click", 5]])).toEqual([false, false]);
+  });
+
+  it("is gone after a separate click or in time, when no second click comes", () => {
+    vi.useFakeTimers();
+    const target = new EventTarget();
+    ignoreSecondClick(target);
+    const later: [string, number][] = [["mousedown", 1], ["click", 1], ["mousedown", 2], ["click", 2]];
+    expect(send(target, later)).toEqual([false, false, false, false]);
+    ignoreSecondClick(target);
+    vi.advanceTimersByTime(1_000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(send(target, [["mousedown", 2], ["click", 2]])).toEqual([false, false]);
+  });
+});
+
+describe("the limit of an acceptance", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is the one its text names", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("sessionStorage", { getItem: () => "web-session", removeItem: () => {} });
+    vi.stubGlobal("fetch", (_input: unknown, init: RequestInit) =>
+      new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted")))));
+    let settled: unknown = null;
+    const input = { attemptId: "a1", candidateHeadSha: "abc123", reviewerModel: "m" };
+    void requestAttemptAcceptance(input).then((outcome) => (settled = outcome));
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(settled).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toMatchObject({ kind: "timeout", reason: timeLimitReason(5_000), noAnswer: true });
   });
 });

@@ -970,6 +970,16 @@ describe('parseInstallation v2', () => {
     });
   });
 
+  it('rejects a repeated tool that other tools follow', () => {
+    const result = parseInstallation({
+      schemaVersion: 2,
+      forge: { mode: 'none' },
+      hosts: validV2.hosts,
+      tools: ['a', 'a', 'b'],
+    });
+    expect(result).toEqual({ ok: false, errors: ['tools: entries must be unique'] });
+  });
+
   it('collects seat errors and refuses duplicate seat ids', () => {
     const result = parseInstallation({
       schemaVersion: 2,
