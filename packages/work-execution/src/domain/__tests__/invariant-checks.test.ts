@@ -2282,9 +2282,42 @@ describe("INV24 stranded work orders", () => {
     expect(inv24([idle("wo-a", 60, -1)])).toMatchObject(none(60));
   });
 
-  it("INV24 is ok for an empty list and for a time after now", () => {
+  it("INV24 is ok for an empty list", () => {
     expect(inv24([])).toMatchObject(none(60));
-    expect(inv24([idle("wo-a", 0, -1), idle("wo-b", -1440)])).toMatchObject(none(60));
+  });
+
+  it("INV24 allows a never-started time up to 60 s after now and is unknown a millisecond beyond", () => {
+    expect(inv24([idle("wo-a", 0)])).toMatchObject(none(60));
+    expect(inv24([idle("wo-a", 0, -60_000)], { strandedOrderMinutes: 1 })).toMatchObject(none(1));
+    expect(inv24([idle("wo-a", 0, -60_001)])).toMatchObject(refused("future-run-timestamp"));
+    expect(inv24([idle("wo-a", -1440)])).toMatchObject(refused("future-run-timestamp"));
+  });
+
+  it("INV24 stays a failure when another row has a time far after now", () => {
+    const future = idle("wo-future", -10);
+    for (const [counted, entry] of [
+      [dead("wo-dead"), "wo-dead=dead-prerequisite"],
+      [idle("wo-late", 60), "wo-late=never-started"],
+    ] as const) {
+      for (const rows of [
+        [future, counted],
+        [counted, future],
+      ]) {
+        expect(inv24(rows)).toMatchObject({ verdict: "fail", evidence: ["stranded=1", "thresholdMin=60", entry] });
+      }
+    }
+  });
+
+  it("INV24 is unknown as malformed when a malformed row stands beside a future one", () => {
+    const future = idle("wo-future", -10);
+    const bad = { ...idle("wo-bad", 90), code: "held" };
+    for (const rows of [
+      [future, bad],
+      [bad, future],
+      [future, bad, dead("wo-dead")],
+    ]) {
+      expect(inv24(rows)).toMatchObject(refused("malformed-field"));
+    }
   });
 
   it("INV24 names the oldest orders first, whatever the order of the rows, and at most six of them", () => {

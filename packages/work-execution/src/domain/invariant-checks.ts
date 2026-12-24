@@ -1125,16 +1125,22 @@ function byWaitThenId(a: StrandedRow, b: StrandedRow): number {
 /**
  * INV24: approved work orders that nothing will start. A dead prerequisite counts at once; a never-started
  * order counts from the configured minutes of waiting. One unreadable row makes the whole reading unknown.
+ * A never-started time up to the clock slack after now is a wait of zero, since the reading is taken after the
+ * pass's clock. Further ahead it is never `ok`: it is unknown, unless another row already fails the check.
  */
 function inv24(p: unknown, t: Thresholds, nowMs: number): Outcome {
   if (!Array.isArray(p) || p.length > STRANDED_MAX_ROWS) return MALFORMED;
   const limitMs = t.strandedOrderMinutes * 60_000;
   const counted: StrandedRow[] = [];
+  let future = false;
   for (const raw of p as unknown[]) {
     const row = strandedRow(raw);
     if (row === null) return MALFORMED;
-    if (row.code === "dead-prerequisite" || nowMs - row.sinceMs >= limitMs) counted.push(row);
+    if (row.code === "dead-prerequisite") counted.push(row);
+    else if (row.sinceMs > nowMs + GATE_CLOCK_SLACK_MS) future = true;
+    else if (nowMs - row.sinceMs >= limitMs) counted.push(row);
   }
+  if (future && counted.length === 0) return FUTURE_RUN;
   counted.sort(byWaitThenId);
   return {
     verdict: counted.length > 0 ? "fail" : "ok",
