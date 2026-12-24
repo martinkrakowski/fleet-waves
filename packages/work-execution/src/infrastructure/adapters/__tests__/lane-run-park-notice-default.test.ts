@@ -223,6 +223,7 @@ describe('a park question nobody answers', () => {
     const earlier = new LaneRunParkNoticeAdapter({
       askOwnerQuestion: (request) => {
         const { defaultAnswer: _later, ...rest } = request as Record<string, unknown>;
+        void _later;
         return store.ask.execute({ ...rest, expiresAt: null });
       },
     });
