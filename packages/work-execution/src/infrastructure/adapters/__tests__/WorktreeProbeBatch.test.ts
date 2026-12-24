@@ -2,7 +2,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,7 +16,11 @@ import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import {
   HOST_CACHE_TTL_MS,
   HOST_ROUND_TAGS,
+  LOCK_INPUT_MAX_BYTES,
+  MANIFEST_READ_MAX_BYTES,
   PROBE_CACHE_MAX_ENTRIES,
+  PROBE_ROUND_MAX_BUFFER_BYTES,
+  TURBO_JSON_MAX_BYTES,
   WORKTREE_ROUND_TAGS,
   WorktreeProbeCache,
   hostRoundArgv,
@@ -522,5 +527,119 @@ describe('batched receipt inputs over a real worktree (PF1)', () => {
       expect(result.toolchainVersions).toBeUndefined();
       expect(result.declaredEnvironmentDigest).toBeUndefined();
     }
+  });
+
+  /** One worktree round with both parts; `headSizes` holds the byte count of every `head` it ran. */
+  async function round(wt: string, manifest?: string) {
+    const shim = mkdtempSync(join(root, 'shim-'));
+    const log = join(shim, 'sizes');
+    writeFileSync(log, '');
+    writeFileSync(join(shim, 'head'), `#!/bin/sh\n/usr/bin/head "$@" > '${log}.out'\nrc=$?\nwc -c < '${log}.out' >> '${log}'\ncat '${log}.out'\nexit $rc\n`);
+    chmodSync(join(shim, 'head'), 0o755);
+    const env = hostEnv();
+    const executor = new FixtureExecutor({ ...env, PATH: `${shim}:${env['PATH']}` });
+    const argv = worktreeRoundArgv({
+      worktreePath: wt,
+      receipt: { candidateRevision: headOf(wt), lockDigest: '-', turboKey: '-' },
+      ...(manifest === undefined ? {} : { manifest: { directory: join(wt, '.lane'), target: manifest } }),
+    });
+    const run = await executor.run(argv, { timeoutMs: 30_000, maxBufferBytes: PROBE_ROUND_MAX_BUFFER_BYTES });
+    const records = parseProbeRound(run.stdout, WORKTREE_ROUND_TAGS);
+    const one = (tag: string) => records?.get(tag)?.[0];
+    const headSizes = readFileSync(log, 'utf8').split('\n').filter(Boolean).map(Number);
+    return { one, headSizes, executor };
+  }
+
+  /** Moves a file aside and leaves a symbolic link to it, so the bytes read through the link are unchanged. */
+  function linkAside(file: string): void {
+    renameSync(file, file + '.real');
+    symlinkSync(file + '.real', file);
+  }
+
+  function makeManifest(wt: string, bytes: number): string {
+    mkdirSync(join(wt, '.lane'));
+    const target = join(wt, '.lane', 'manifest.json');
+    writeFileSync(target, 'm'.repeat(bytes));
+    return target;
+  }
+
+  it('reads no lock digest from a link or an oversized lock file', async () => {
+    for (const name of ['yarn.lock', 'package.json']) {
+      const linked = makeWorktree();
+      linkAside(join(linked, name));
+      const big = makeWorktree();
+      truncateSync(join(big, name), LOCK_INPUT_MAX_BYTES + 4096);
+      const directory = makeWorktree();
+      rmSync(join(directory, name));
+      mkdirSync(join(directory, name));
+      for (const wt of [linked, big, directory]) {
+        const { one, headSizes, executor } = await round(wt);
+        expect(one('LK')?.rc).not.toBe(0);
+        expect(one('LK')?.text).toBe('');
+        // No more than one byte past the limit is ever copied.
+        expect(Math.max(0, ...headSizes)).toBeLessThanOrEqual(LOCK_INPUT_MAX_BYTES + 1);
+        if (wt === big) expect(headSizes).toContain(LOCK_INPUT_MAX_BYTES + 1);
+        const cache = new WorktreeProbeCache();
+        await readGateReceiptInputsBatched(executor, wt, headOf(wt), 'h', cache, () => 0);
+        expect(cache.expectedLockDigest(wt, 'h', 0)).toBe('-');
+      }
+    }
+  });
+
+  it('reads no declared names from a linked turbo.json', async () => {
+    const wt = makeWorktree();
+    linkAside(join(wt, 'turbo.json'));
+    const { one, executor } = await round(wt);
+    expect(one('TD')?.rc).not.toBe(0);
+    expect(one('TD')?.text).toBe('');
+    expect(one('TJ')?.rc).not.toBe(0);
+    expect(one('TJ')?.text).toBe('');
+    const inputs = await readGateReceiptInputsBatched(executor, wt, headOf(wt), 'h', new WorktreeProbeCache(), () => 0);
+    expect(inputs.declaredEnvironmentDigest).toBeUndefined();
+    expect(inputs.toolchainVersions).toBeDefined();
+  });
+
+  it('answers the oversize code for a turbo.json over its limit', async () => {
+    const wt = makeWorktree();
+    truncateSync(join(wt, 'turbo.json'), TURBO_JSON_MAX_BYTES + 4096);
+    const { one, headSizes } = await round(wt);
+    expect(one('TJ')).toMatchObject({ rc: 2, text: '' });
+    expect(one('TD')).toMatchObject({ rc: 1, text: '' });
+    expect(headSizes).toContain(TURBO_JSON_MAX_BYTES + 1);
+  });
+
+  it('answers the oversize code for a manifest over its limit', async () => {
+    const wt = makeWorktree();
+    const { one, headSizes } = await round(wt, makeManifest(wt, MANIFEST_READ_MAX_BYTES + 4096));
+    expect(one('MC')).toMatchObject({ rc: 2, text: '' });
+    expect(headSizes).toContain(MANIFEST_READ_MAX_BYTES + 1);
+    expect(Math.max(...headSizes)).toBe(MANIFEST_READ_MAX_BYTES + 1);
+  });
+
+  it('keeps the lock digest of two regular files unchanged', async () => {
+    const wt = makeWorktree();
+    const lock = Buffer.from([0, 1, 2, 255, 10, 13, 65]);
+    const manifest = Buffer.from('{"name":"é"}', 'utf8');
+    writeFileSync(join(wt, 'yarn.lock'), lock);
+    writeFileSync(join(wt, 'package.json'), manifest);
+    const { one } = await round(wt);
+    const expected = createHash('sha256').update(lock).update(manifest).digest('hex');
+    expect(one('LK')).toMatchObject({ rc: 0, text: expected });
+  });
+
+  it('reads files of exactly the limit', async () => {
+    const wt = makeWorktree();
+    truncateSync(join(wt, 'yarn.lock'), LOCK_INPUT_MAX_BYTES);
+    truncateSync(join(wt, 'package.json'), LOCK_INPUT_MAX_BYTES);
+    writeFileSync(join(wt, 'turbo.json'), turboJson({ build: ['PF1_ONE'] }).padEnd(TURBO_JSON_MAX_BYTES, ' '));
+    const { one } = await round(wt, makeManifest(wt, MANIFEST_READ_MAX_BYTES));
+    const expected = createHash('sha256')
+      .update(readFileSync(join(wt, 'yarn.lock')))
+      .update(readFileSync(join(wt, 'package.json')))
+      .digest('hex');
+    expect(one('LK')).toMatchObject({ rc: 0, text: expected });
+    expect(one('TJ')).toMatchObject({ rc: 0, bytes: TURBO_JSON_MAX_BYTES });
+    expect(one('TD')?.rc).toBe(0);
+    expect(one('MC')).toMatchObject({ rc: 0, bytes: MANIFEST_READ_MAX_BYTES });
   });
 });
