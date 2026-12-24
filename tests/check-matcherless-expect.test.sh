@@ -122,5 +122,28 @@ node "$SCRIPT" --root "$R" --base not-a-rev >/dev/null 2>&1
 node "$SCRIPT" -h >/dev/null 2>&1
 [ $? -eq 0 ] && ok '-h exits 0' || bad '-h exits 0'
 
+# i. settings of the checked tree: the marker script records any run of it.
+R=$T/monitor
+new_repo "$R"
+printf "it('x', () => {\n  expect(1);\n});\n" >"$R/src/a.test.ts"
+printf '#!/bin/sh\n: >"%s"\n' "$T/monitor-ran" >"$T/monitor.sh"
+chmod +x "$T/monitor.sh"
+git -C "$R" config core.fsmonitor "$T/monitor.sh"
+run "$R"
+if [ $rc -eq 1 ] && [ ! -e "$T/monitor-ran" ]; then ok 'a filesystem monitor setting in the tree is not used'; else bad "a filesystem monitor setting in the tree is not used (rc $rc: $stdout)"; fi
+
+R=$T/driver
+new_repo "$R"
+printf "it('x', () => {\n  expect(0).toBe(0);\n});\n" >"$R/src/a.test.ts"
+git -C "$R" add -A >/dev/null && git -C "$R" commit -qm tracked
+printf "it('x', () => {\n  expect(1);\n});\n" >"$R/src/a.test.ts"
+printf '#!/bin/sh\n: >"%s"\n' "$T/driver-ran" >"$T/driver.sh"
+chmod +x "$T/driver.sh"
+printf '*.ts diff=marker\n' >"$R/.git/info/attributes"
+git -C "$R" config diff.marker.textconv "$T/driver.sh"
+git -C "$R" config diff.marker.command "$T/driver.sh"
+run "$R"
+if [ $rc -eq 1 ] && [ ! -e "$T/driver-ran" ]; then ok 'a diff driver in the tree is not used'; else bad "a diff driver in the tree is not used (rc $rc: $stdout)"; fi
+
 [ "$fails" -eq 0 ] && echo 'check-matcherless-expect: all tests passed' || echo "check-matcherless-expect: $fails failure(s)"
 [ "$fails" -eq 0 ]
