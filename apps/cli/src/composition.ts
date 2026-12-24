@@ -120,9 +120,13 @@ import {
   PrepareBriefPackageUseCase,
   PreparePullRequestFeedbackFixUseCase,
   PrepareFixAttemptUseCase,
+  type PreviewSeatSelectionUseCase,
+  type GatherSeatSelectionFactsResult,
+  type GatherSeatSelectionRequest,
   CancelPreparedAttemptUseCase,
   ProbeProjectUseCase,
   PullRequestFindingsReadAdapter,
+  type ReadSeatCatalogUseCase,
   ReconcileAttemptUseCase,
   ReconcileOrphanPullRequestsUseCase,
   OrphanPullRequestNoticeAdapter,
@@ -1231,6 +1235,14 @@ export interface FleetCliRuntime {
     };
     /** CB17: the installation's seat catalogue, for the start's request-plan check. */
     readonly seatCatalog: Pick<SeatCatalogPort, 'readSeatCatalog'>;
+    /** The read-only seat catalogue and next-seat preview, as the API composes them. */
+    readonly readSeatCatalog: ReadSeatCatalogUseCase;
+    readonly previewSeatSelection: PreviewSeatSelectionUseCase;
+    /** The facts that preview selects from; `attempt next-seat` reads the latest attempt from them. */
+    readonly gatherSeatFacts: (request: GatherSeatSelectionRequest) => Promise<GatherSeatSelectionFactsResult>;
+    /** Attempt and work order reads that never write their stores; an unreadable one rejects. */
+    readonly readSeatAttempt: (attemptId: string) => ReturnType<AttemptRepositoryAdapter['findAttemptById']>;
+    readonly readSeatWorkOrder: (workOrderId: string) => ReturnType<WorkOrderRepositoryAdapter['findWorkOrderById']>;
     /** CO17c: one brief-author seat session per brief; the CLI never dispatches. */
     readonly authorBrief: AuthorBriefUseCase;
     readonly reserveExecutionCapacity: ReserveExecutionCapacityUseCase;
