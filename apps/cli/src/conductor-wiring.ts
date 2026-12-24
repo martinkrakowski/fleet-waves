@@ -50,7 +50,6 @@ import {
   type StartLaneRunPort,
   type WorkOrderRepositoryAdapter,
   parkCausesOf,
-  isSeatInactive,
   proxyCreditTransport,
   readInvariantCredit,
   creditFloorUnusableCount,
@@ -439,39 +438,6 @@ function mergeTrainPartnerWiringOf(
 }
 
 /**
- * R7b2b: the park-escalation wiring: `policy.conductor.escalationSeat` and the primary
- * reviewer's model. Both are omitted when the key is absent or blank; the seat is also
- * omitted when it names no installation seat or a seat with a blank model (never
- * fabricated), and the reviewer model when no reviewer seat resolves a non-blank one.
- */
-export function escalationWiringOf(installation?: FleetInstallation): {
-  readonly escalationSeat?: string;
-  readonly reviewerModel?: string;
-} {
-  const configured = installation?.policy?.conductor?.escalationSeat;
-  if (typeof configured !== 'string' || configured.trim() === '') {
-    return {};
-  }
-  const seats = installation?.seats ?? [];
-  // A turned-off escalation seat is skipped: a park simply does not escalate.
-  const nowIso = new Date().toISOString();
-  const escalation = seats.find(
-    (seat) =>
-      seat.id === configured.trim() &&
-      !isSeatInactive(seat, nowIso) &&
-      !(installation?.chains?.fix ?? []).some((step) => step.seatId === seat.id && isSeatInactive(step, nowIso)),
-  );
-  const reviewerSeatId = installation?.chains?.reviewer?.[0]?.seatId;
-  const chainModel = seats.find((seat) => seat.id === reviewerSeatId)?.model?.trim() ?? '';
-  const v1Model = installation?.reviewer?.model?.trim() ?? '';
-  const reviewerModel = chainModel !== '' ? chainModel : v1Model;
-  return {
-    ...(escalation !== undefined && escalation.model?.trim() !== '' ? { escalationSeat: escalation.id } : {}),
-    ...(reviewerModel !== '' ? { reviewerModel } : {}),
-  };
-}
-
-/**
  * `policy.conductor.slowSuites` as the live conductor uses it. `ci` needs the two-phase gate, and it cannot work with
  * merge train candidates: a candidate's first CI run reports no `gate`, which is the result this mode waits for. Either
  * way the conductor refuses to start instead of waiting on every run.
@@ -659,8 +625,6 @@ export function buildLiveConductorDriver(
     // carry across a clean base merge. Both need the installation's state
     // directory and forge repository; absent either, the hold keeps waiting.
     ...carryWiringOf(runtime, options.stateDir),
-    // R7b2b: the park escalation seat and the primary reviewer model; absent policy key passes neither.
-    ...escalationWiringOf(runtime.installation),
   });
   const baseBranchCi = baseBranchCiQuestion(runtime.installation, execution.forgeRead);
   const start = new StartLaneRunUseCase({

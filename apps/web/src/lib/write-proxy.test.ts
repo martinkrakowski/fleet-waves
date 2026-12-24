@@ -224,7 +224,7 @@ async function expectExchangeAnswerRefused(
   });
   expect(result).toEqual({
     status: 502,
-    body: { error: "the api boundary token exchange answer was unreadable" },
+    body: { error: "the api boundary token exchange answer was unreadable", sent: false },
   });
   expect(authorizations).toHaveLength(0);
   expect(store.get(webSessionId)).not.toBeNull();
@@ -1209,6 +1209,7 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(result.status).toBe(403);
+    expect(result.body).toMatchObject({ sent: false });
     expect(store.get(webSessionId)).toBeNull();
 
     const after = makeFetch(() => jsonResponse(200, {}));
@@ -1242,6 +1243,7 @@ describe("proxyWriteOperation with an injected registry", () => {
         registry: TEST_REGISTRY,
       });
       expect(result.status).toBe(502);
+      expect(result.body).toMatchObject({ sent: false });
       expect(calls.filter((call) => !call.url.endsWith("/sessions/exchange"))).toHaveLength(0);
     }
     expect(store.get(webSessionId)).not.toBeNull();
@@ -1456,6 +1458,8 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(second.status).toBe(401);
+    // The write left the proxy, so nothing may claim otherwise.
+    expect(second.body).not.toHaveProperty("sent");
     expect(store.get(webSessionId)).toBeNull();
 
     const after = makeFetch(() => jsonResponse(200, {}));
@@ -1489,8 +1493,32 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(result).toEqual({ status: 502, body: { error: "Failed to fetch" } });
+    expect(result.body).not.toHaveProperty("sent");
     expect(calls).toHaveLength(2);
     expect(store.get(webSessionId)).not.toBeNull();
+  });
+
+  it("drops an own sent field from a relayed answer object and nothing else", async () => {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const body = { operationId: "append-evidence", params: { attemptId: "a1" } };
+    for (const [upstreamBody, relayed] of [
+      [{ sent: false, error: "nope" }, { error: "nope" }],
+      [{ sent: true, result: { sent: false } }, { result: { sent: false } }],
+      [[{ sent: false }], [{ sent: false }]],
+      ["sent", "sent"],
+    ]) {
+      const { fetchImpl } = mintingFetch({ upstreamStatus: 500, upstreamBody });
+      const result = await proxyWriteOperation({
+        request: writeRequest(webSessionId, body),
+        body,
+        apiBaseUrl: API_BASE,
+        fetchImpl,
+        store,
+        registry: TEST_REGISTRY,
+      });
+      expect(result).toStrictEqual({ status: 500, body: relayed });
+    }
   });
 
   it("forwards the upstream status and body verbatim", async () => {

@@ -12,6 +12,7 @@
  * stderr line. It never throws.
  */
 
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 import {
   classifyFinishReason,
   classifyTerminalError,
@@ -32,6 +33,12 @@ import {
   type RunnerEnvOptions,
   type SubprocessResult,
 } from './ExecutionRunnerAdapter.adapter.js';
+
+const MAX_REASON_LINE_LENGTH = 200;
+
+function hasSecretShape(text: string): boolean {
+  return containsSecretShape(text) || LANE_DIFF_SECRET_PATTERNS.some((entry) => text.search(entry.regex) !== -1);
+}
 
 /** The ocm-run route for one attempt's recorded session, resolved before anything runs. */
 export interface UsageRoute {
@@ -330,7 +337,12 @@ export class OpencodeApiUsageAdapter implements UsagePort {
 
   private reasonFor(result: SubprocessResult): string {
     const firstLine = result.stderr.split('\n').map((line) => line.trim()).find((line) => line !== '');
-    return firstLine === undefined ? `exit ${result.exitCode}` : `exit ${result.exitCode}: ${firstLine}`;
+    const exit = `exit ${result.exitCode}`;
+    if (firstLine === undefined) return exit;
+    const line = firstLine.replace(/\p{Cc}/gu, ' ');
+    // The whole line is checked, before it is cut.
+    if ([firstLine, line].some(hasSecretShape)) return exit;
+    return `${exit}: ${line.slice(0, MAX_REASON_LINE_LENGTH)}`;
   }
 
   private now(): Date {
