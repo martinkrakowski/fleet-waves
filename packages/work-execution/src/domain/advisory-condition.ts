@@ -480,7 +480,7 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
   INV18: (evidence) => {
     if (evidence.some((line) => /^failingSignatures=[0-9]+$/.test(line))) return ['failingSignatures>8'];
     const tokens = evidence.flatMap((line) => line.match(/^sig=[^ ]+/) ?? []);
-    return [...new Set(tokens)].sort();
+    return [...new Set(tokens)].sort((a, b) => Number(a > b) - Number(a < b));
   },
   // `state=<state>`: the pending count and the age are jitter.
   INV19: (evidence) => evidence.filter((line) => /^state=[a-z-]+$/.test(line)),
