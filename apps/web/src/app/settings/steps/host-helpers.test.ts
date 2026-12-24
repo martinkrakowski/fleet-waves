@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 
-import { describe, expect, it } from "vitest";
+import { AlertBox, Button, TextInput } from "@fleet/ui";
+import type { ReactElement, ReactNode } from "react";
+import { describe, expect, it, vi } from "vitest";
 
 import { MAX_SETUP_TEXT_BYTES } from "../setup-client";
 import type { SetupDetection } from "../setup-types";
@@ -8,6 +10,7 @@ import {
   addHost,
   buildCustomIsolation,
   buildIsolation,
+  checkPort,
   checkRoles,
   checkSshAlias,
   isolationChoiceOf,
@@ -17,7 +20,46 @@ import {
   updateHost,
   toolReport,
 } from "./host-helpers";
+import { StepProfileHosts } from "./step-profile-hosts";
 import type { HostEntry, HostRole } from "./host-helpers";
+
+// The components are called as functions; state lives in the slots of the current call.
+const hooks = vi.hoisted(() => ({ slots: [] as unknown[], next: 0 }));
+
+vi.mock("react", async (load) => ({
+  ...(await load<typeof import("react")>()),
+  useState: (initial: unknown) => {
+    const { slots } = hooks;
+    const at = hooks.next++;
+    if (at >= slots.length) {
+      slots[at] = initial;
+    }
+    return [slots[at], (value: unknown) => void (slots[at] = value)];
+  },
+}));
+
+type Props = Record<string, unknown> & { readonly children?: ReactNode };
+
+function render<P>(component: (props: P) => ReactNode, props: P, slots: unknown[]): ReactNode {
+  hooks.slots = slots;
+  hooks.next = 0;
+  return component(props);
+}
+
+/** Every element of a type in a rendered tree, without rendering the elements themselves. */
+function find(node: ReactNode, type: unknown): ReactElement<Props>[] {
+  if (Array.isArray(node)) {
+    return node.flatMap((child: ReactNode) => find(child, type));
+  }
+  if (typeof node !== "object" || node === null || !("props" in node)) {
+    return [];
+  }
+  const element = node as ReactElement<Props>;
+  return [...(element.type === type ? [element] : []), ...find(element.props.children, type)];
+}
+
+const call = (element: ReactElement<Props> | undefined, name: string, ...args: unknown[]) =>
+  (element?.props[name] as (...values: unknown[]) => void)(...args);
 
 const CAPABILITY_KEYS = [
   "cpuAndMemoryLimited",
@@ -99,6 +141,16 @@ describe("validators", () => {
   it("refuses two orchestrators", () => {
     const hosts = [entry("a", ["orchestrator", "lane-runner"]), entry("b", ["orchestrator"])];
     expect(checkRoles(hosts)).toEqual({ ok: false, reason: "Exactly one host must be the orchestrator." });
+  });
+});
+
+describe("runner port", () => {
+  it("accepts only a whole number from 1 to 65535", () => {
+    for (const text of ["-5", "0", "70000", "65536", "1e20", "1.5", "", " 22"]) {
+      expect(checkPort(text), text).toMatchObject({ ok: false, reason: expect.any(String) });
+    }
+    expect(checkPort("22")).toEqual({ ok: true, port: 22 });
+    expect(checkPort("65535")).toEqual({ ok: true, port: 65535 });
   });
 });
 
@@ -217,11 +269,77 @@ describe("step components", () => {
       expect(source(name), name).not.toMatch(/\bsource\s*[:=]/);
     }
   });
+});
 
-  it("confirms adding and removing a host before the draft changes", () => {
-    const text = source("step-profile-hosts.tsx");
-    expect(text).toContain("<AlertBox");
-    expect(text).toContain("onConfirm={confirm}");
-    expect(text).not.toMatch(/<Button[^>]*onClick=\{\(\) => (addHost|removeHost|apply)\(/);
+type HostCardProps = { readonly host: HostEntry };
+
+function profileStep() {
+  const onChange = vi.fn();
+  const slots: unknown[] = [];
+  const draft = {
+    version: 1 as const,
+    baseHash: "absent",
+    withheld: [],
+    updatedAtIso: "2026-01-02T03:04:05.006Z",
+    candidate: { hosts: { box: HOST } },
+  };
+  const tree = () => render(StepProfileHosts, { draft, onChange }, slots);
+  const card = () => {
+    const nodes = (tree() as ReactElement<Props>).props.children as ReactNode[];
+    const [element] = (nodes.flat() as ReactElement<Props>[]).filter((node) => node?.props?.host !== undefined);
+    const component = element?.type as (props: HostCardProps) => ReactElement<Props>;
+    return component(element?.props as unknown as HostCardProps);
+  };
+  const press = (label: string, node: ReactNode) =>
+    call(find(node, Button).find((button) => button.props.children === label), "onClick");
+  const dialog = () => find(tree(), AlertBox)[0];
+  const changedHosts = () => Object.keys(onChange.mock.lastCall?.[0].candidate.hosts ?? {});
+  return { onChange, tree, card, press, dialog, changedHosts };
+}
+
+describe("profile and hosts step", () => {
+  it("adds a host only after the confirmation", () => {
+    const step = profileStep();
+    const name = find(step.tree(), TextInput).find((input) => input.props.label === "New host name");
+    call(name, "onChange", { target: { value: "second" } });
+    step.press("Add host", step.tree());
+    expect(step.onChange).not.toHaveBeenCalled();
+    expect(step.dialog()?.props.open).toBe(true);
+    call(step.dialog(), "onConfirm");
+    expect(step.changedHosts()).toEqual(["box", "second"]);
+  });
+
+  it("removes a host only after the confirmation, and not after a cancel", () => {
+    const step = profileStep();
+    step.press("Remove host", step.card());
+    expect(step.dialog()?.props.open).toBe(true);
+    call(step.dialog(), "onCancel");
+    expect(step.dialog()?.props.open).toBe(false);
+    expect(step.onChange).not.toHaveBeenCalled();
+    step.press("Remove host", step.card());
+    call(step.dialog(), "onConfirm");
+    expect(step.onChange).toHaveBeenCalledTimes(1);
+    expect(step.changedHosts()).toEqual([]);
+  });
+});
+
+describe("runner port field", () => {
+  it("shows an error for a bad value and passes on only a valid one", () => {
+    const step = profileStep();
+    const field = step.card();
+    const element = (field.props.children as ReactElement<Props>[]).find((node) => node?.props?.onPort !== undefined);
+    const component = element?.type as (props: Props) => ReactNode;
+    const slots: unknown[] = [];
+    const port = () => render(component, element?.props as Props, slots);
+    const type = (value: string) => call(find(port(), TextInput)[0], "onChange", { target: { value } });
+    for (const value of ["-5", "70000", "1e20", "1.5", ""]) {
+      type(value);
+      expect(find(port(), "p"), value).toHaveLength(1);
+      expect(find(port(), TextInput)[0]?.props.value).toBe(value);
+    }
+    expect(step.onChange).not.toHaveBeenCalled();
+    type("22");
+    expect(find(port(), "p")).toHaveLength(0);
+    expect(step.onChange.mock.lastCall?.[0].candidate.hosts.box.runner.port).toBe(22);
   });
 });

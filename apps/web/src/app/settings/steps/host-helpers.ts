@@ -139,6 +139,16 @@ export function checkRoles(hosts: readonly HostEntry[]): Check {
   return holding("lane-runner") > 0 ? { ok: true } : { ok: false, reason: "At least one host must be a lane runner." };
 }
 
+export type PortCheck = { readonly ok: true; readonly port: number } | { readonly ok: false; readonly reason: string };
+
+export const PORT_RULE = "Use a whole number from 1 to 65535. The draft keeps the last valid port.";
+
+/** A runner port as typed: digits only, so no sign, fraction or exponent. */
+export function checkPort(text: string): PortCheck {
+  const port = /^[0-9]+$/.test(text) ? Number(text) : 0;
+  return port >= 1 && port <= 65535 ? { ok: true, port } : { ok: false, reason: PORT_RULE };
+}
+
 export type IsolationChoice = "none" | "container" | "custom";
 
 /** Exactly the four declared values, whatever else the input carries. */
