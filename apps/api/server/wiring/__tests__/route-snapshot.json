@@ -707,6 +707,15 @@
     ]
   },
   {
+    "method": "GET",
+    "path": "/v1/work-orders",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
     "method": "POST",
     "path": "/v1/work-orders",
     "envelope": [
