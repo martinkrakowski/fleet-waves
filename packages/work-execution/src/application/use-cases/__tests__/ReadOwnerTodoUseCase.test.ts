@@ -182,7 +182,10 @@ describe('ReadOwnerTodoUseCase happy paths', () => {
         namesLanes: [],
         questionIds: [],
         closedBy: 'owner',
-        commands: ['fleet-v2 owner-items resolve oi-1 --done', 'fleet-v2 owner-items withdraw oi-1'],
+        commands: [
+          'fleet-v2 owner-items resolve oi-1 --as done',
+          'fleet-v2 owner-items withdraw oi-1 --reason no-longer-needed',
+        ],
       },
     ]);
     expect(todo.sources).toEqual([

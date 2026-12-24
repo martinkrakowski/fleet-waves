@@ -1,8 +1,10 @@
 // Lane CO17: BriefAuthoringAdapter seat session tests (fake executor, real temp directories).
+import { createHash } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { containsSecretShape } from '@fleet/shared';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import type { BriefAuthorSessionRequest } from '../../../application/ports/out/BriefAuthoringPort.out-port.js';
@@ -701,5 +703,478 @@ describe('BriefAuthoringAdapter session request', () => {
     const stem = `brief-author__64-${workOrderId}__21-${'l'.repeat(21)}@${COMMIT.slice(0, 12)}`;
     expect(stem).toHaveLength(120);
     expect(await fs.readFile(path.join(s.briefsDir, `${stem}.answer.md`), 'utf8')).toBe(s.executor.seat.stdout);
+  });
+});
+
+describe('BriefAuthoringAdapter replay scope', () => {
+  const answerOf = (s: Setup, stem = STEM): string => path.join(s.briefsDir, `${stem}.answer.md`);
+  const intentOf = (s: Setup, stem = STEM): string => path.join(s.briefsDir, `${stem}.intent.json`);
+
+  function provenanceOf(request: BriefAuthorSessionRequest): string {
+    return createHash('sha256')
+      .update(JSON.stringify([request.prompt, request.model, request.variant ?? null, request.agent ?? null, request.baseCommit]))
+      .digest('hex');
+  }
+
+  const CLAIM_FIELDS = { claimId: '00000000-0000-4000-8000-000000000000', windowMs: 960_000 } as const;
+
+  function intentText(provenance: string, startedAt = new Date().toISOString(), sessionKey = SESSION_KEY): string {
+    return `${JSON.stringify({ sessionKey, startedAt, provenance, ...CLAIM_FIELDS })}\n`;
+  }
+
+  /** A secret-shaped text built at run time from parts. */
+  function secretShaped(): string {
+    return `${['gh', 'p_'].join('')}${'a'.repeat(24)}`;
+  }
+
+  const OLD_START = '2020-01-01T00:00:00.000Z';
+
+  it('the secret shape used by these tests is one the screen recognises', () => {
+    expect(containsSecretShape(`note ${secretShaped()}`)).toBe(true);
+    expect(containsSecretShape('===NOTES===\nn\n===DISPATCH===\nbody\n')).toBe(false);
+  });
+
+  it('records the provenance of the request beside the session key in the intent', async () => {
+    const s = await setup();
+    await adapterFor(s.executor).authorBriefSession({ ...s.request, variant: 'v1', agent: 'a1' });
+    const intent = JSON.parse(await fs.readFile(intentOf(s), 'utf8')) as Record<string, unknown>;
+    expect(Object.keys(intent).sort()).toEqual(['claimId', 'provenance', 'sessionKey', 'startedAt', 'windowMs']);
+    expect(intent.windowMs).toBe(960_000);
+    expect(intent.provenance).toBe(provenanceOf({ ...s.request, variant: 'v1', agent: 'a1' }));
+    expect(provenanceOf(s.request)).not.toBe(provenanceOf({ ...s.request, variant: 'v1' }));
+  });
+
+  it('a matching intent replays the recorded answer with no seat command, executor or checkout', async () => {
+    const s = await setup();
+    await fs.mkdir(s.briefsDir, { recursive: true });
+    await fs.writeFile(answerOf(s), 'RECORDED', 'utf8');
+    await fs.writeFile(intentOf(s), intentText(provenanceOf(s.request)), 'utf8');
+    const result = await new BriefAuthoringAdapter().authorBriefSession(s.request);
+    expect(result).toEqual({ outcome: 'answered', answer: 'RECORDED' });
+  });
+
+  const NOT_MATCHING: ReadonlyArray<readonly [string, (s: Setup) => Promise<void>]> = [
+    ['missing', async () => undefined],
+    ['legacy keys without provenance', async (s) => {
+      await fs.writeFile(intentOf(s), `${JSON.stringify({ sessionKey: SESSION_KEY, startedAt: OLD_START })}\n`, 'utf8');
+    }],
+    ['another provenance', async (s) => {
+      await fs.writeFile(intentOf(s), intentText('0'.repeat(64), OLD_START), 'utf8');
+    }],
+    ['another session key', async (s) => {
+      await fs.writeFile(intentOf(s), intentText(provenanceOf(s.request), OLD_START, 'other-key'), 'utf8');
+    }],
+    ['an extra key', async (s) => {
+      const body = { sessionKey: SESSION_KEY, startedAt: OLD_START, provenance: provenanceOf(s.request), ...CLAIM_FIELDS, extra: 1 };
+      await fs.writeFile(intentOf(s), `${JSON.stringify(body)}\n`, 'utf8');
+    }],
+    ['a reserved key', async (s) => {
+      const text = `{"sessionKey":"${SESSION_KEY}","startedAt":"${OLD_START}","provenance":"${provenanceOf(s.request)}","claimId":"${CLAIM_FIELDS.claimId}","windowMs":960000,"__proto__":{}}`;
+      await fs.writeFile(intentOf(s), text, 'utf8');
+    }],
+    ['an array', async (s) => {
+      await fs.writeFile(intentOf(s), '[]', 'utf8');
+    }],
+    ['null', async (s) => {
+      await fs.writeFile(intentOf(s), 'null', 'utf8');
+    }],
+    ['text that does not parse', async (s) => {
+      await fs.writeFile(intentOf(s), '{not json', 'utf8');
+    }],
+    ['a provenance of the wrong type', async (s) => {
+      await fs.writeFile(intentOf(s), `${JSON.stringify({ sessionKey: SESSION_KEY, startedAt: OLD_START, provenance: 7, ...CLAIM_FIELDS })}\n`, 'utf8');
+    }],
+    ['a claim id of the wrong form', async (s) => {
+      const body = { sessionKey: SESSION_KEY, startedAt: OLD_START, provenance: provenanceOf(s.request), ...CLAIM_FIELDS, claimId: 'x' };
+      await fs.writeFile(intentOf(s), `${JSON.stringify(body)}\n`, 'utf8');
+    }],
+    ['a window of the wrong type', async (s) => {
+      const body = { sessionKey: SESSION_KEY, startedAt: OLD_START, provenance: provenanceOf(s.request), ...CLAIM_FIELDS, windowMs: '960000' };
+      await fs.writeFile(intentOf(s), `${JSON.stringify(body)}\n`, 'utf8');
+    }],
+    ['oversize', async (s) => {
+      const filler = 'x'.repeat(5000);
+      await fs.writeFile(intentOf(s), `${JSON.stringify({ sessionKey: SESSION_KEY, startedAt: OLD_START, provenance: provenanceOf(s.request), ...CLAIM_FIELDS, filler })}\n`, 'utf8');
+    }],
+    ['a symlink to a matching intent', async (s) => {
+      const target = path.join(s.root, 'matching-intent.json');
+      await fs.writeFile(target, intentText(provenanceOf(s.request), OLD_START), 'utf8');
+      await fs.symlink(target, intentOf(s));
+    }],
+  ];
+
+  it.each(NOT_MATCHING)('a recorded answer without matching provenance is not replayed: intent %s', async (_name, plant) => {
+    const s = await setup();
+    await fs.mkdir(s.briefsDir, { recursive: true });
+    await fs.writeFile(answerOf(s), 'OLD ANSWER', 'utf8');
+    await plant(s);
+    const result = await adapterFor(s.executor).authorBriefSession(s.request);
+    expect(result).toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
+    expect(s.executor.seatCalls).toHaveLength(1);
+    expect(await fs.readFile(answerOf(s), 'utf8')).toBe(s.executor.seat.stdout);
+    const intent = JSON.parse(await fs.readFile(intentOf(s), 'utf8')) as Record<string, unknown>;
+    expect(intent.provenance).toBe(provenanceOf(s.request));
+  });
+
+  it.each([
+    ['prompt', { prompt: 'CHANGED PROMPT' }],
+    ['model', { model: 'other-model' }],
+    ['variant', { variant: 'high' }],
+    ['agent', { agent: 'other-agent' }],
+  ] as const)('a changed prompt, model, variant or agent runs the seat again: %s', async (_name, change) => {
+    const s = await setup();
+    const adapter = adapterFor(s.executor);
+    s.executor.seat = { exitCode: 0, signal: null, stdout: 'FIRST', stderr: '' };
+    expect(await adapter.authorBriefSession(s.request)).toEqual({ outcome: 'answered', answer: 'FIRST' });
+    expect(await adapter.authorBriefSession(s.request)).toEqual({ outcome: 'answered', answer: 'FIRST' });
+    expect(s.executor.seatCalls).toHaveLength(1);
+    s.executor.seat = { exitCode: 0, signal: null, stdout: 'SECOND', stderr: '' };
+    expect(await adapter.authorBriefSession({ ...s.request, ...change })).toEqual({ outcome: 'answered', answer: 'SECOND' });
+    expect(s.executor.seatCalls).toHaveLength(2);
+    expect(await fs.readFile(answerOf(s), 'utf8')).toBe('SECOND');
+  });
+
+  const FAILURES: ReadonlyArray<readonly [string, (s: Setup) => void]> = [
+    ['the seat fails', (s) => { s.executor.seat = { exitCode: 1, signal: null, stdout: '', stderr: '' }; }],
+    ['the checkout check fails', (s) => { s.executor.head = 'd'.repeat(40); }],
+  ];
+
+  it.each(FAILURES)('a replaced answer is gone even when the seat or the checkout check fails: %s', async (_name, fail) => {
+    const s = await setup();
+    const adapter = adapterFor(s.executor);
+    s.executor.seat = { exitCode: 0, signal: null, stdout: 'OLD', stderr: '' };
+    await adapter.authorBriefSession(s.request);
+    const changed = { ...s.request, prompt: 'CHANGED PROMPT' };
+    const healthy = s.executor.seat;
+    fail(s);
+    const refused = await adapter.authorBriefSession(changed);
+    expect(refused.outcome).toBe('unavailable');
+    expect(await exists(answerOf(s))).toBe(false);
+    // Let the claim lapse, then heal the failure: the seat runs and the old answer never comes back.
+    await fs.writeFile(intentOf(s), intentText(provenanceOf(changed), OLD_START), 'utf8');
+    s.executor.head = COMMIT;
+    s.executor.seat = { ...healthy, stdout: 'NEW' };
+    const seatsBefore = s.executor.seatCalls.length;
+    expect(await adapter.authorBriefSession(changed)).toEqual({ outcome: 'answered', answer: 'NEW' });
+    expect(s.executor.seatCalls.length - seatsBefore).toBe(1);
+  });
+
+  it('an old answer that cannot be removed refuses the session', async () => {
+    const s = await setup();
+    await fs.mkdir(s.briefsDir, { recursive: true });
+    await fs.writeFile(answerOf(s), 'OLD ANSWER', 'utf8');
+    const oldIntent = intentText('0'.repeat(64), OLD_START);
+    await fs.writeFile(intentOf(s), oldIntent, 'utf8');
+    const original = fs.rm.bind(fs);
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+      if (String(target).endsWith('.answer.md')) {
+        throw new Error('injected removal failure');
+      }
+      return original(target, options);
+    });
+    try {
+      const result = await adapterFor(s.executor).authorBriefSession(s.request);
+      expect(result).toEqual({ outcome: 'unavailable', reason: 'session-failed' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(s.executor.calls).toHaveLength(0);
+    expect(await fs.readFile(intentOf(s), 'utf8')).toBe(oldIntent);
+    expect(await fs.readFile(answerOf(s), 'utf8')).toBe('OLD ANSWER');
+  });
+
+  it('a live claim of another call refuses the session', async () => {
+    for (const provenance of [null, '0'.repeat(64)]) {
+      const s = await setup();
+      await fs.mkdir(s.briefsDir, { recursive: true });
+      const live = intentText(provenance ?? provenanceOf(s.request));
+      await fs.writeFile(intentOf(s), live, 'utf8');
+      const result = await adapterFor(s.executor).authorBriefSession(s.request);
+      expect(result).toEqual({ outcome: 'unavailable', reason: 'session-failed' });
+      expect(s.executor.calls).toHaveLength(0);
+      expect(await fs.readFile(intentOf(s), 'utf8')).toBe(live);
+      expect(await exists(answerOf(s))).toBe(false);
+    }
+  });
+
+  it('a secret-shaped seat answer is not recorded and the next call runs the seat again', async () => {
+    const s = await setup();
+    const adapter = adapterFor(s.executor);
+    const leaked = `===NOTES===\nn\n===DISPATCH===\n${secretShaped()}\n`;
+    s.executor.seat = { exitCode: 0, signal: null, stdout: leaked, stderr: '' };
+    expect(await adapter.authorBriefSession(s.request)).toEqual({ outcome: 'answered', answer: leaked });
+    expect(await fs.readdir(s.briefsDir)).toEqual([]);
+    s.executor.seat = { exitCode: 0, signal: null, stdout: 'CLEAN', stderr: '' };
+    expect(await adapter.authorBriefSession(s.request)).toEqual({ outcome: 'answered', answer: 'CLEAN' });
+    expect(s.executor.seatCalls).toHaveLength(2);
+  });
+
+  it('a secret-shaped recorded answer is removed and not replayed', async () => {
+    const s = await setup();
+    await fs.mkdir(s.briefsDir, { recursive: true });
+    await fs.writeFile(answerOf(s), `text ${secretShaped()}`, 'utf8');
+    await fs.writeFile(intentOf(s), intentText(provenanceOf(s.request), OLD_START), 'utf8');
+    const result = await adapterFor(s.executor).authorBriefSession(s.request);
+    expect(result).toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
+    expect(s.executor.seatCalls).toHaveLength(1);
+    expect(await fs.readFile(answerOf(s), 'utf8')).toBe(s.executor.seat.stdout);
+  });
+
+  it('the answer is written under another name in the briefs directory and renamed into place', async () => {
+    const s = await setup();
+    const original = fs.rename.bind(fs);
+    const seen: Array<{ from: string; to: string; fromText: string; toExisted: boolean }> = [];
+    const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      seen.push({
+        from: String(from), to: String(to),
+        fromText: await fs.readFile(String(from), 'utf8'),
+        toExisted: await exists(String(to)),
+      });
+      return original(from, to);
+    });
+    try {
+      await adapterFor(s.executor).authorBriefSession(s.request);
+    } finally {
+      spy.mockRestore();
+    }
+    const answerRename = seen.filter((entry) => entry.to === answerOf(s));
+    expect(answerRename).toHaveLength(1);
+    expect(answerRename[0]?.from).not.toBe(answerOf(s));
+    expect(path.dirname(answerRename[0]?.from ?? '')).toBe(s.briefsDir);
+    expect(answerRename[0]?.fromText).toBe(s.executor.seat.stdout);
+    expect(answerRename[0]?.toExisted).toBe(false);
+    expect((await fs.readdir(s.briefsDir)).sort()).toEqual([`${STEM}.answer.md`, `${STEM}.intent.json`, `${STEM}.prompt.md`]);
+  });
+
+  it('a recorded answer over the answer limit is refused while its intent matches and re-run when it does not', async () => {
+    const s = await setup();
+    await fs.mkdir(s.briefsDir, { recursive: true });
+    await fs.writeFile(answerOf(s), 'x'.repeat(101), 'utf8');
+    await fs.writeFile(intentOf(s), intentText(provenanceOf(s.request), OLD_START), 'utf8');
+    const adapter = adapterFor(s.executor, { maxAnswerBytes: 100 });
+    expect(await adapter.authorBriefSession(s.request)).toEqual({ outcome: 'unavailable', reason: 'session-output-too-large' });
+    expect(s.executor.calls).toHaveLength(0);
+    await fs.writeFile(intentOf(s), intentText('0'.repeat(64), OLD_START), 'utf8');
+    expect(await adapter.authorBriefSession(s.request)).toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
+  });
+});
+
+async function exists(file: string): Promise<boolean> {
+  return fs.access(file).then(() => true, () => false);
+}
+
+describe('BriefAuthoringAdapter claim ownership', () => {
+  const answerOf = (s: Setup, stem = STEM): string => path.join(s.briefsDir, `${stem}.answer.md`);
+  const intentOf = (s: Setup, stem = STEM): string => path.join(s.briefsDir, `${stem}.intent.json`);
+  const promptOf = (s: Setup): string => path.join(s.briefsDir, `${STEM}.prompt.md`);
+  const lockOf = (s: Setup): string => `${intentOf(s)}.lock`;
+  const REFUSED = { outcome: 'unavailable', reason: 'session-failed' } as const;
+
+  const answering = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
+  const minutesAgo = (minutes: number): string => new Date(Date.now() - minutes * 60_000).toISOString();
+
+  /** Hold the executor inside its checkout check or its seat run until released. */
+  function holdAt(executor: FakeExecutor, step: 'checkout' | 'seat') {
+    let arrive!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((resolve) => { arrive = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    executor.onCall = async () => {
+      const atCheckout = executor.calls.at(-1)?.argv.includes('rev-parse') === true;
+      if (atCheckout === (step === 'checkout')) {
+        arrive();
+        await held;
+      }
+    };
+    return { reached, release };
+  }
+
+  /** Move the start of the recorded claim back in time; every other field stays as it was written. */
+  async function backdateClaim(s: Setup, minutes: number): Promise<void> {
+    const intent = JSON.parse(await fs.readFile(intentOf(s), 'utf8')) as Record<string, unknown>;
+    await fs.writeFile(intentOf(s), `${JSON.stringify({ ...intent, startedAt: minutesAgo(minutes) })}\n`, 'utf8');
+  }
+
+  /** Start a session, hold it at `step` and let its claim lapse, so that another call may take over. */
+  async function lapsedSession(s: Setup, step: 'checkout' | 'seat', stdout: string) {
+    s.executor.seat = answering(stdout);
+    const hold = holdAt(s.executor, step);
+    const result = adapterFor(s.executor).authorBriefSession(s.request);
+    await hold.reached;
+    await backdateClaim(s, 120);
+    return { result, release: hold.release };
+  }
+
+  const filesOfStem = async (s: Setup): Promise<readonly (string | null)[]> => Promise.all(
+    [answerOf(s), intentOf(s), promptOf(s)].map((file) => fs.readFile(file, 'utf8').catch(() => null)),
+  );
+
+  it('a claim by another call between the two reads of the pre-check does not replay the old answer', async () => {
+    const s = await setup();
+    s.executor.seat = answering('OLD');
+    await adapterFor(s.executor).authorBriefSession(s.request);
+    const changed = { ...s.request, prompt: 'CHANGED PROMPT' };
+    const other = new FakeExecutor();
+    other.seat = answering('NEW');
+    const hold = holdAt(other, 'seat');
+    let claiming: Promise<unknown> | undefined;
+    const original = fs.lstat.bind(fs);
+    const spy = vi.spyOn(fs, 'lstat').mockImplementation((async (file: string) => {
+      if (claiming === undefined && file === intentOf(s)) {
+        const locked = await exists(lockOf(s));
+        claiming = adapterFor(other).authorBriefSession(changed);
+        // Under the lock the other call has to wait; without it, its claim is complete before the next read.
+        if (!locked) {
+          await hold.reached;
+        }
+      }
+      return original(file);
+    }) as typeof fs.lstat);
+    try {
+      expect(await new BriefAuthoringAdapter().authorBriefSession(changed))
+        .toEqual({ outcome: 'unavailable', reason: 'seat-command-not-configured' });
+    } finally {
+      spy.mockRestore();
+    }
+    await hold.reached;
+    hold.release();
+    expect(await claiming).toEqual({ outcome: 'answered', answer: 'NEW' });
+  });
+
+  const LATE_OUTPUTS = [
+    ['a clean answer', 'LATE'],
+    ['secret-shaped output', `LATE ${['gh', 'p_'].join('')}${'a'.repeat(24)}`],
+  ] as const;
+
+  it.each(LATE_OUTPUTS)('a late session with %s records nothing and leaves the newer record unchanged', async (_name, stdout) => {
+    const s = await setup();
+    const late = await lapsedSession(s, 'seat', stdout);
+    const newer = new FakeExecutor();
+    newer.seat = answering('NEWER');
+    expect(await adapterFor(newer).authorBriefSession({ ...s.request, prompt: 'NEWER PROMPT' }))
+      .toEqual({ outcome: 'answered', answer: 'NEWER' });
+    const before = await filesOfStem(s);
+    late.release();
+    expect(await late.result).toEqual(REFUSED);
+    expect(await filesOfStem(s)).toEqual(before);
+    expect(before[0]).toBe('NEWER');
+    expect(before[2]).toBe('NEWER PROMPT');
+  });
+
+  it.each(LATE_OUTPUTS)('a late session with %s leaves a still running newer session its intent and prompt', async (_name, stdout) => {
+    const s = await setup();
+    const late = await lapsedSession(s, 'seat', stdout);
+    const newer = new FakeExecutor();
+    newer.seat = answering('NEWER');
+    const hold = holdAt(newer, 'seat');
+    const running = adapterFor(newer).authorBriefSession({ ...s.request, prompt: 'NEWER PROMPT' });
+    await hold.reached;
+    const before = await filesOfStem(s);
+    late.release();
+    expect(await late.result).toEqual(REFUSED);
+    expect(await filesOfStem(s)).toEqual(before);
+    expect(before[0]).toBeNull();
+    expect(before[2]).toBe('NEWER PROMPT');
+    hold.release();
+    expect(await running).toEqual({ outcome: 'answered', answer: 'NEWER' });
+  });
+
+  it('a late session that has not written its prompt leaves the newer prompt and does not run the seat', async () => {
+    const s = await setup();
+    const late = await lapsedSession(s, 'checkout', 'LATE');
+    const newer = new FakeExecutor();
+    newer.seat = answering('NEWER');
+    await adapterFor(newer).authorBriefSession({ ...s.request, prompt: 'NEWER PROMPT' });
+    late.release();
+    expect(await late.result).toEqual(REFUSED);
+    expect(s.executor.seatCalls).toHaveLength(0);
+    expect(await fs.readFile(promptOf(s), 'utf8')).toBe('NEWER PROMPT');
+  });
+
+  it('a short timeout of a newer caller does not end the longer claim of a running session', async () => {
+    const s = await setup();
+    const hold = holdAt(s.executor, 'seat');
+    const running = adapterFor(s.executor).authorBriefSession({ ...s.request, timeoutMs: 3_600_000 });
+    await hold.reached;
+    await backdateClaim(s, 30);
+    const newer = new FakeExecutor();
+    expect(await adapterFor(newer).authorBriefSession({ ...s.request, timeoutMs: 1_000 })).toEqual(REFUSED);
+    expect(newer.calls).toHaveLength(0);
+    hold.release();
+    expect(await running).toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
+  });
+
+  it('a claim lapses by its own window, not by the window of the next caller', async () => {
+    const s = await setup();
+    const hold = holdAt(s.executor, 'seat');
+    const running = adapterFor(s.executor).authorBriefSession({ ...s.request, timeoutMs: 1_000 });
+    await hold.reached;
+    await backdateClaim(s, 2);
+    const newer = new FakeExecutor();
+    newer.seat = answering('NEWER');
+    expect(await adapterFor(newer).authorBriefSession({ ...s.request, timeoutMs: 3_600_000 }))
+      .toEqual({ outcome: 'answered', answer: 'NEWER' });
+    hold.release();
+    expect(await running).toEqual(REFUSED);
+  });
+
+  const OLDER_FORMATS = [
+    ['without a provenance', {}],
+    ['with a provenance', { provenance: '0'.repeat(64) }],
+  ] as const;
+
+  it.each(OLDER_FORMATS)('an older intent %s is not replayed, holds for the longest window and then lapses', async (_name, extra) => {
+    const s = await setup();
+    await fs.mkdir(s.briefsDir, { recursive: true });
+    const plant = async (minutes: number): Promise<void> => fs.writeFile(
+      intentOf(s), `${JSON.stringify({ sessionKey: SESSION_KEY, startedAt: minutesAgo(minutes), ...extra })}\n`, 'utf8',
+    );
+    await plant(30);
+    expect(await adapterFor(s.executor).authorBriefSession(s.request)).toEqual(REFUSED);
+    expect(s.executor.calls).toHaveLength(0);
+    await plant(62);
+    expect(await adapterFor(s.executor).authorBriefSession(s.request))
+      .toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
+    await fs.writeFile(answerOf(s), 'OLD ANSWER', 'utf8');
+    await plant(1);
+    s.executor.seat = answering('NEW');
+    expect(await adapterFor(s.executor).authorBriefSession(s.request)).toEqual({ outcome: 'answered', answer: 'NEW' });
+  });
+
+  it.each([['above the longest', 1e12], ['below the shortest', 59_999]] as const)(
+    'an intent with a window %s limit does not hold a claim',
+    async (_name, windowMs) => {
+      const s = await setup();
+      await fs.mkdir(s.briefsDir, { recursive: true });
+      const body = {
+        sessionKey: SESSION_KEY, startedAt: new Date().toISOString(), provenance: '0'.repeat(64),
+        claimId: '00000000-0000-4000-8000-000000000000', windowMs,
+      };
+      await fs.writeFile(intentOf(s), `${JSON.stringify(body)}\n`, 'utf8');
+      expect(await adapterFor(s.executor).authorBriefSession(s.request))
+        .toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
+    },
+  );
+
+  it('a stale retry answer is removed while the lock of the first attempt and of the retry are held', async () => {
+    const s = await setup();
+    await fs.mkdir(s.briefsDir, { recursive: true });
+    const retryAnswer = answerOf(s, RETRY_STEM);
+    await fs.writeFile(retryAnswer, 'STALE', 'utf8');
+    const held: boolean[] = [];
+    const original = fs.rm.bind(fs);
+    const spy = vi.spyOn(fs, 'rm').mockImplementation(async (target, options) => {
+      if (String(target) === retryAnswer) {
+        held.push(await exists(lockOf(s)), await exists(`${intentOf(s, RETRY_STEM)}.lock`));
+      }
+      return original(target, options);
+    });
+    try {
+      await adapterFor(s.executor).authorBriefSession(s.request);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(held).toEqual([true, true]);
+    expect(await exists(retryAnswer)).toBe(false);
   });
 });

@@ -1149,6 +1149,68 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     expect(commands).toEqual([abortCommand]);
   });
 
+  /** A stored attempt whose agy run of `agy-att-1` ended. */
+  const endedAttempt = (overrides: Record<string, unknown> = {}): AttemptRecord =>
+    ({
+      id: 'att-1',
+      sessionId: 'agy-att-1',
+      runner: agyRecord(),
+      agyRunUsage: { tokensTotal: 6, wallSeconds: 1.5 },
+      ...overrides,
+    }) as unknown as AttemptRecord;
+
+  /** An adapter that saw no run, with `resolveAttempt` as its only knowledge of the attempt. */
+  function adapterOverStore(resolveAttempt: () => Promise<AttemptRecord | null>) {
+    const commands: string[] = [];
+    const reads: string[] = [];
+    const adapter = new AgyRunnerAdapter({
+      executor: {
+        async run(argv: readonly string[]) {
+          commands.push(argv.join(' '));
+          return { exitCode: 0, signal: null, stdout: '', stderr: '' };
+        },
+      },
+      agyRunBin: '/opt/agy-run',
+      resolveAttempt: (attemptId) => {
+        reads.push(attemptId);
+        return resolveAttempt();
+      },
+    });
+    return { adapter, commands, reads };
+  }
+
+  it('a new adapter runs no abort when the stored attempt shows that its run ended', async () => {
+    const { adapter, commands, reads } = adapterOverStore(async () => endedAttempt());
+
+    const result = await adapter.stopSession(stopRequest('agy-att-1'));
+
+    expect(result).toStrictEqual(stoppedReceipt('agy-att-1'));
+    expect(commands).toEqual([]);
+    expect(reads).toEqual(['att-1']);
+  });
+
+  it('still aborts when the stored attempt does not show that this run ended', async () => {
+    const answers: (() => Promise<AttemptRecord | null>)[] = [
+      async () => Promise.reject(new Error('unreadable store')),
+      async () => null,
+      async () => endedAttempt({ id: 'att-2' }),
+      async () => endedAttempt({ sessionId: 'c-conv-1' }),
+      async () => endedAttempt({ runner: { ...agyRecord(), kind: 'opencode' } }),
+      async () => endedAttempt({ runner: null }),
+      async () => endedAttempt({ agyRunUsage: null }),
+      async () => endedAttempt({ agyRunUsage: undefined }),
+    ];
+    for (const [index, answer] of answers.entries()) {
+      const { adapter, commands, reads } = adapterOverStore(answer);
+
+      const result = await adapter.stopSession(stopRequest('agy-att-1'));
+
+      expect(result, `answer ${index}`).toStrictEqual(stoppedReceipt('agy-att-1'));
+      expect(commands, `answer ${index}`).toEqual([abortCommand]);
+      expect(reads, `answer ${index}`).toEqual(['att-1']);
+    }
+  });
+
   it('refuses to stop a finished session that is not recorded as agy', async () => {
     const { adapter, commands } = recordingAdapter();
 
