@@ -495,7 +495,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
     admission: admitted ? 'admitted' : 'no-capacity',
     costCeilingReached,
-    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat, freeSeatBar, inexpressibleSeatIds),
+    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, freeSeatBar, inexpressibleSeatIds),
     ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
     reviewSeat: review.reviewSeat,
     secondReviewSeat: review.secondReviewSeat,
@@ -716,7 +716,7 @@ export function refreshGatheredJournalFacts(
       stopMode: stopFacts.stopMode,
       stopRequestedAtIso: stopFacts.stopRequestedAtIso,
       pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
-      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat, gathered.freeSeatBar ?? [], gathered.inexpressibleSeatIds ?? []),
+      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, gathered.freeSeatBar ?? [], gathered.inexpressibleSeatIds ?? []),
       ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
       reviewSeat: review.reviewSeat,
       secondReviewSeat: review.secondReviewSeat,
@@ -840,7 +840,6 @@ export function implementerSeatOf(
   entries: readonly LaneRunJournalEntryRecord[],
   attemptRecords: readonly (AttemptRecord | null)[],
   sameFamily?: SameModelFamily,
-  escalationSeat?: string | null,
   freeSeatBar: readonly string[] = [],
   inexpressibleSeatIds: readonly string[] = [],
 ): LaneRunSeatFact {
@@ -848,9 +847,8 @@ export function implementerSeatOf(
   if (runPlan === null) {
     return { ok: false };
   }
-  // R7b: the escalation fix round runs on the configured escalation seat and
-  // on no other. A seat that is not in the plan's fix seats (or a key that is
-  // no longer configured) is no seat, which parks the resumable `escalation-seat-unavailable`.
+  // A run journalled as escalated to a named seat (written by older builds) has no
+  // seat to run on: it parks the resumable `escalation-seat-unavailable`.
   if (laneRunSeatEscalated(entries, record.runId)) {
     // R7b2a: a failed escalation attempt never pivots to another fix seat: the
     // park that follows is final (`seat-plan-exhausted`).
@@ -858,15 +856,7 @@ export function implementerSeatOf(
       return { ok: false };
     }
     if (state === 'fixing') {
-      const configured = typeof escalationSeat === 'string' ? escalationSeat.trim() : '';
-      // The seat the decision recorded wins, but only while it is still the configured one.
-      const recorded = record.seatEscalation?.seat;
-      const wanted = recorded === undefined || recorded === configured ? configured : '';
-      const seatIndex =
-        wanted === '' || freeSeatBar.includes(wanted)
-          ? -1
-          : runPlan.getSeats('fix').findIndex((seat) => seat.id === wanted);
-      return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false, escalation: true };
+      return { ok: false, escalation: true };
     }
   }
   const selectionRound = fixSelectionRound(record, state, entries, attemptRecords);

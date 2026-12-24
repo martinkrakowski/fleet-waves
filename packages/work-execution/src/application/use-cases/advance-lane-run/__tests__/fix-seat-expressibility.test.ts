@@ -438,7 +438,7 @@ describe('fix seats the run cannot express', () => {
     const record = (await harness.runRepo.get(RUN_ID)) as LaneRunRecord;
     const entries = await harness.runJournal.listForRun(RUN_ID);
     const fact = (skipped: readonly string[], barred: readonly string[] = []) =>
-      implementerSeatOf(record, 'fixing', entries, [harness.first], harness.deps.sameModelFamily, null, barred, skipped);
+      implementerSeatOf(record, 'fixing', entries, [harness.first], harness.deps.sameModelFamily, barred, skipped);
     expect(fact([])).toEqual({ ok: true, seatIndex: 1 });
     expect(fact([], [AGY.id])).toEqual({ ok: false, transient: true });
     expect(fact([AGY.id])).toEqual({ ok: false });
@@ -538,16 +538,11 @@ describe('fix seats the run cannot express', () => {
 
   it('leaves an escalated run as it is', async () => {
     const harness = await makeHarness({ fix: [OPEN_A, AGY, OPEN_B], escalated: true });
-    Object.assign(harness.deps, { escalationSeat: OPEN_A.id });
     harness.manifestReads.count = 0;
     const gathered = await harness.facts();
     expect(gathered.inexpressibleSeatIds).toEqual([]);
-    expect(gathered.facts.implementerSeat).toEqual({ ok: true, seatIndex: 0 });
+    expect(gathered.facts.implementerSeat).toEqual({ ok: false, escalation: true });
     expect(harness.manifestReads.count).toBe(0);
-    // The recorded next seat is today's, the one that needs another tool.
-    expect(await harness.refusedStartDetail()).toBe('next-seat-rate-limited-1');
-    expect(harness.fixRequests[0]?.escalationSeatId).toBe(OPEN_A.id);
-    expect(harness.fixRequests[0]).not.toHaveProperty('unhealthySeatIds');
   });
 
   it('keeps first-pass and review selection unchanged', async () => {
