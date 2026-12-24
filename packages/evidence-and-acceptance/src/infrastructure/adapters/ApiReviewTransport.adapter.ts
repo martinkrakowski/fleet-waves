@@ -362,14 +362,27 @@ function readPath(value: unknown): string | null | 'invalid' {
 const WITHHELD_FINDING_SUMMARY = 'finding text withheld';
 
 /**
+ * How much of a summary is read: the kept part and a margin, so a shape
+ * that crosses the cut is seen whole. The shape check is not linear.
+ */
+const SUMMARY_SCAN_LENGTH = MAX_API_FINDING_SUMMARY + 512;
+
+/**
+ * `sk-` at the end of an ordinary word, as in `disk-full`. The shape check also
+ * reads the text with its spaces removed, where such a word starts a match.
+ */
+const WORD_ENDING_IN_SK = /(?<=[A-Za-z0-9])sk-/g;
+
+/**
  * The stored form of a summary. Control characters become spaces before the
  * shape check and the cut, so both see the text as it would be stored.
  */
 function storedSummary(summary: string): string {
-  const spaced = Array.from(summary, (char) => (containsDisallowedControlCharacters(char) ? ' ' : char))
+  const head = summary.trimStart().slice(0, SUMMARY_SCAN_LENGTH);
+  const spaced = Array.from(head, (char) => (containsDisallowedControlCharacters(char) ? ' ' : char))
     .join('')
     .trim();
-  if (spaced === '' || containsReviewSecretShape(spaced)) {
+  if (spaced === '' || containsReviewSecretShape(spaced.replace(WORD_ENDING_IN_SK, 'sk '))) {
     return WITHHELD_FINDING_SUMMARY;
   }
   return spaced.slice(0, MAX_API_FINDING_SUMMARY);

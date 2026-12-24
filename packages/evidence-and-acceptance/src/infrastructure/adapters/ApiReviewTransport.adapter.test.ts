@@ -208,7 +208,7 @@ describe('decodeApiVerdict: a malformed verdict is unknown with a reason, never 
       `value ${shaped} in the diff`,
       `value ${shaped.slice(0, 8)} ${shaped.slice(8)}`,
       `value ${shaped.slice(0, 8)}${String.fromCharCode(0)}${shaped.slice(8)}`,
-      `${'y '.repeat(1500)}${shaped}`,
+      `${'y '.repeat(900)}${shaped}`,
     ];
     const parsed = decodeApiVerdict({
       result: 'fail',
@@ -217,6 +217,44 @@ describe('decodeApiVerdict: a malformed verdict is unknown with a reason, never 
     expect(parsed.result).toBe('fail');
     expect(parsed.findings.map((f) => f.summary)).toEqual([...summaries.map(() => 'finding text withheld'), 'naming']);
     expect(parsed.findings.map((f) => f.severity)).toEqual(Array.from({ length: 5 }, () => 'blocker'));
+  });
+
+  const decodeSummary = (summary: string) =>
+    decodeApiVerdict({ result: 'fail', findings: [{ severity: 'major', summary, filePath: null, line: null }] }).findings[0]
+      ?.summary;
+
+  it('ordinary review prose is kept as written', () => {
+    const prose = [
+      'A disk-full error is swallowed, so the caller reads an empty file as a success.',
+      'The disk-full-condition-is-never-reported branch has no test.',
+      'This task-level retry hides the failure and the mask-handling code never sees it.',
+      '[resolved] rcpt-01ARZ3NDEKTSV4RRFFQ69G5FAV:review-1',
+      '[resolved] task-12:review-2 the disk-space check now returns its error to the caller',
+      '[unresolved] rcpt-prior:f-1 a risk-weighted score is still computed twice',
+    ];
+    expect(prose.map(decodeSummary)).toEqual(prose);
+  });
+
+  it('a key that starts a word is withheld', () => {
+    const key = ['sk', 'a1'.repeat(12)].join('-');
+    const summaries = [key, `value ${key}`, `value=${key}`, `value ${key.slice(0, 9)} ${key.slice(9)}`];
+    expect(summaries.map(decodeSummary)).toEqual(summaries.map(() => 'finding text withheld'));
+  });
+
+  it('a shape that crosses the length cap is withheld', () => {
+    const shaped = ['ghp', 'a'.repeat(30)].join('_');
+    expect(decodeSummary(`${'y '.repeat(995)}${shaped}`)).toBe('finding text withheld');
+  });
+
+  it('only a bounded part of a long summary is checked', () => {
+    const shaped = ['ghp', 'a'.repeat(30)].join('_');
+    expect(decodeSummary(`${'y '.repeat(5000)}${shaped}`)).toBe('y '.repeat(1000));
+    const units = [['BEGIN', ' '].join(''), ['eyJ', '-'].join(''), ['https:', '', 'a:'].join('/'), 'a '];
+    const started = performance.now();
+    for (const unit of units) {
+      expect(decodeSummary(unit.repeat(Math.ceil(200_000 / unit.length)))).toBeDefined();
+    }
+    expect(performance.now() - started).toBeLessThan(5000);
   });
 
   it('control characters in a summary become spaces', () => {
