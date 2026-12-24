@@ -316,6 +316,57 @@ describe('questions list page flags', () => {
     ]);
   });
 
+  const expectRefusedRepeat = async (cases: readonly (readonly [string, readonly string[]])[]): Promise<void> => {
+    const { runtime, listCalls } = harness();
+    for (const [key, flags] of cases) {
+      const invocation = await list(runtime, flags);
+      expect(invocation.code, `exit code for ${flags.join(' ')}`).toBe(2);
+      expect(invocation.stderr, `stderr for ${flags.join(' ')}`).toBe(
+        `Option ${key} must not be specified more than once.\n`,
+      );
+      expect(invocation.stdout, `stdout for ${flags.join(' ')}`).toBe('');
+    }
+    expect(listCalls).toHaveLength(0);
+  };
+
+  it('list refuses a page input given both as a flag and inside --json', async () => {
+    await expectRefusedRepeat([
+      ['limit', ['--limit', '2', '--json', '{"limit":3}']],
+      ['limit', ['--json', '{"limit":3}', '--limit=2']],
+      ['limit', ['--limit', '2', '--json', '{"limit":2}']],
+      ['before', ['--limit', '2', '--before', 'q-1', '--json', '{"before":"q-2"}']],
+      ['before', ['--json', '{"limit":2,"before":"q-2"}', '--before', 'q-1']],
+    ]);
+  });
+
+  it('list refuses a --json text that repeats a page input', async () => {
+    await expectRefusedRepeat([
+      ['limit', ['--json', '{"limit":2,"limit":3}']],
+      ['limit', ['--json', '{"limit":2,"li\\u006dit":3}']],
+      ['before', ['--json', '{"limit":2,"before":"q-1","before":"q-2"}']],
+      ['before', ['--json', '{"state":"open","state":"open","limit":2,"before":"q-1","before":"q-2"}']],
+    ]);
+  });
+
+  it('list refuses a page input carried by two --json payloads', async () => {
+    await expectRefusedRepeat([
+      ['limit', ['--json', '{"limit":2}', '--json', '{"limit":3}']],
+      ['before', ['--json', '{"limit":2,"before":"q-1"}', '--json', '{"before":"q-2"}']],
+    ]);
+  });
+
+  it('list keeps the last value of an input other than limit and before', async () => {
+    const { runtime, listCalls } = harness();
+    for (const flags of [
+      ['--state', 'open', '--json', '{"state":"answered"}'],
+      ['--json', '{"state":"open","state":"answered"}'],
+      ['--limit', '2', '--json', '{"state":"answered"}'],
+    ]) {
+      expect((await list(runtime, flags)).code, flags.join(' ')).toBe(0);
+    }
+    expect(listCalls).toStrictEqual([{ state: 'answered' }, { state: 'answered' }, { state: 'answered', limit: 2 }]);
+  });
+
   it('list without the page flags forwards neither limit nor before', async () => {
     const { runtime, listCalls } = harness();
     expect((await list(runtime, [])).code).toBe(0);
