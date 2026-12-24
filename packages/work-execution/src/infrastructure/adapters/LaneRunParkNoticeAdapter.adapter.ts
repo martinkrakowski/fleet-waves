@@ -13,6 +13,7 @@
 
 import type {
   OwnerQuestionBlockRecord,
+  OwnerQuestionDefaultAnswerRecord,
   OwnerQuestionDoorKind,
   OwnerQuestionOptionRecord,
   OwnerQuestionRecommendationRecord,
@@ -67,23 +68,12 @@ export const PARK_QUESTION_REASONS: readonly string[] = [
   'ambiguous',
 ];
 
-/**
- * The closed list of reasons whose unanswered question applies the default answer `stop`: for each of
- * them stopping only leaves the run parked, so it starts nothing, spends nothing and releases nothing.
- */
-const STOP_AT_EXPIRY_REASONS: readonly string[] = [
+/** Stopping a run parked for one of these only leaves it parked, so that answer is harmless when nobody gives one. */
+export const PARK_STOP_DEFAULT_REASONS: readonly string[] = [
   'blocker-after-round-2',
   'seat-plan-exhausted',
   'escalation-seat-unavailable',
 ];
-
-/** The default answer of a park question: stop and apply for the closed list, else the recommended option, escalated. */
-function defaultAnswerFor(reason: string, recommendedOptionId: string): { readonly optionId: string; readonly atExpiry: 'apply' | 'escalate' } {
-  if (STOP_AT_EXPIRY_REASONS.includes(reason)) {
-    return { optionId: 'stop', atExpiry: 'apply' };
-  }
-  return { optionId: recommendedOptionId, atExpiry: 'escalate' };
-}
 
 /** The reason code that opens a one-way door question; every other reason is two-way. */
 const ONE_WAY_REASON = 'one-way-door';
@@ -187,6 +177,13 @@ const STOP_RECOMMENDATION: OwnerQuestionRecommendationRecord = {
 
 function doorKindFor(reason: string): OwnerQuestionDoorKind {
   return reason === ONE_WAY_REASON ? 'one-way' : 'two-way';
+}
+
+/** What the question does at expiry: apply `stop` for the closed list, else escalate the recommendation. */
+export function parkDefaultAnswer(reason: string, recommendedOptionId: string): OwnerQuestionDefaultAnswerRecord {
+  return PARK_STOP_DEFAULT_REASONS.includes(reason)
+    ? { optionId: 'stop', atExpiry: 'apply' }
+    : { optionId: recommendedOptionId, atExpiry: 'escalate' };
 }
 
 /** Map an owner-question record's state onto the conductor's three read states; null for unknown states. */
@@ -622,10 +619,10 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       body: texts.body + findingsBlock + causesBlock,
       options: stopOnly ? STOP_ONLY_OPTIONS : PARK_OPTIONS,
       recommendation,
-      defaultAnswer: defaultAnswerFor(request.reason, recommendation.optionId),
       doorKind: doorKindFor(request.reason),
       linkedRequestId: null,
       blocks,
+      defaultAnswer: parkDefaultAnswer(request.reason, recommendation.optionId),
       idempotencyKey: request.key,
     };
     try {
