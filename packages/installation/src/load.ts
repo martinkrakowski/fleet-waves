@@ -18,6 +18,7 @@ import type {
 } from './types.js';
 import { deriveInstallationModel } from './model.js';
 import { parseInstallation, parsePrepareArgv } from './parse.js';
+import { appendAll } from './policy-read.js';
 import { validateSeatPolicy, v1FamilyWarnings } from './policy.js';
 
 /**
@@ -797,15 +798,15 @@ export function loadInstallation(options: LoadOptions = {}): LoadResult {
   const errors: string[] = [];
   if (installation.schemaVersion === 1) {
     const merged = applyEnvironmentOverrides(installation, env);
-    errors.push(...merged.errors);
+    appendAll(errors, merged.errors);
     installation = merged.installation;
   }
   const checked = checkInstallationModel(installation);
   const { model } = checked;
   const warnings = [...checked.warnings, ...parseWarnings];
-  errors.push(...checked.errors);
+  appendAll(errors, checked.errors);
   if (options.validatePolicy !== undefined) {
-    errors.push(...options.validatePolicy(model));
+    appendAll(errors, options.validatePolicy(model));
   }
   if (errors.length > 0) {
     return { status: 'invalid', file, errors };
@@ -854,20 +855,20 @@ function mergePrepareModelErrors(policy: unknown): string[] {
 export function checkInstallationModel(installation: FleetInstallation): CheckedInstallationModel {
   const { model, warnings, errors: modelErrors } = deriveInstallationModel(installation);
   const errors: string[] = [];
-  errors.push(...(modelErrors ?? []));
+  appendAll(errors, modelErrors ?? []);
   if (installation.schemaVersion === 2) {
     // The file chains go along so the reference rules report file
     // positions when useFreeSeats false reduced the derived chains (FS1).
-    errors.push(...validateSeatPolicy(model, installation.chains));
+    appendAll(errors, validateSeatPolicy(model, installation.chains));
     // CO22: the model boundary re-checks every written prepare argv with the
     // parser's own rules. parseInstallation refuses an invalid argv before
     // this runs, so this only fires for installations constructed without
     // parsing — exactly the path requireValidInstallationModel guards.
-    errors.push(...mergePrepareModelErrors(installation.policy));
+    appendAll(errors, mergePrepareModelErrors(installation.policy));
   } else {
     // v1 files get no new refusals: their single runner/reviewer pair is
     // checked only for the family rule and reported as a warning.
-    warnings.push(...v1FamilyWarnings(model));
+    appendAll(warnings, v1FamilyWarnings(model));
   }
   return { model, warnings, errors };
 }

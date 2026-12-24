@@ -1,9 +1,11 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { loadInstallation } from './load.js';
+import { checkInstallationModel, loadInstallation } from './load.js';
+import { parseInstallation } from './parse.js';
+import type { FleetInstallation } from './types.js';
 
 describe('loadInstallation hardening', () => {
   let tempDir: string;
@@ -183,5 +185,79 @@ describe('loadInstallation hardening', () => {
         expect(result.warnings).toEqual([]);
       }
     });
+  });
+});
+
+/** More items than one call can take as arguments. */
+const MANY = 200_000;
+
+describe('very many errors', () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'fleet-test-'));
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function load(change: (file: { policy: Record<string, unknown>; seats: object[] }) => void, extra?: () => string[]) {
+    const example = new URL('../../../installation.example/single-machine/fleet.json', import.meta.url);
+    const content = JSON.parse(readFileSync(example, 'utf8'));
+    change(content);
+    const file = join(tempDir, 'fleet.json');
+    writeFileSync(file, JSON.stringify(content));
+    return loadInstallation({ file, env: {}, ...(extra ? { validatePolicy: extra } : {}) });
+  }
+
+  it('refuses a file where every seat matches every forbidden route', () => {
+    const result = load((file) => {
+      file.policy.forbiddenRoutes = Array.from({ length: 100 }, () => ({ tool: 'a', modelPattern: '*' }));
+      file.seats.push(
+        ...Array.from({ length: 2500 }, (_, at) => ({
+          id: `s${at}`,
+          tool: 'a',
+          model: 'm',
+          roles: ['reviewer'],
+          costClass: 'paid',
+        })),
+      );
+    });
+    expect(result.status).toBe('invalid');
+    if (result.status === 'invalid') {
+      expect(result.errors).toHaveLength(250_000);
+      expect(result.errors[0]).toBe('policy.forbiddenRoutes[0]: seat "s0" matches the forbidden route (m)');
+      expect(result.errors.at(-1)).toBe(
+        'policy.forbiddenRoutes[99]: seat "s2499" matches the forbidden route (m)',
+      );
+    }
+  }, 60_000);
+
+  it('keeps every error of the caller rules, after its own and in order', () => {
+    const own = Array.from({ length: MANY }, (_, at) => `rule ${at}`);
+    const result = load((file) => (file.policy.perLaneCostCeiling = 1), () => own);
+    expect(result).toMatchObject({ status: 'invalid' });
+    if (result.status === 'invalid') {
+      expect(result.errors).toEqual(own);
+    }
+  });
+
+  it('keeps every prepare error of a model that was not parsed', () => {
+    const repos = Object.fromEntries(
+      Array.from({ length: MANY }, (_, at) => [`owner/r${at}`, { prepare: [] }]),
+    );
+    const installation = { schemaVersion: 2, hosts: {}, policy: { merge: { repos } } };
+    const { errors } = checkInstallationModel(installation as unknown as FleetInstallation);
+    expect(errors.filter((error) => error.startsWith('policy.merge.repos'))).toHaveLength(MANY);
+  });
+
+  it('keeps every error of one policy block', () => {
+    const telemetry = Object.fromEntries(Array.from({ length: MANY }, (_, at) => [`k${at}`, 1]));
+    const parsed = parseInstallation({ schemaVersion: 2, hosts: {}, policy: { telemetry } });
+    expect(parsed.ok).toBe(false);
+    if (!parsed.ok) {
+      expect(parsed.errors.filter((error) => error === 'policy.telemetry: unknown key')).toHaveLength(MANY);
+    }
   });
 });
