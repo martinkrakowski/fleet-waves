@@ -66,6 +66,8 @@ export interface SpendLedgerFileAdapterOptions {
 /** Tries of one append before it is refused. */
 const APPEND_TRIES = 3;
 const APPEND_RETRY_DELAY_MS = 50;
+/** Held markers written again in one call, so that the call stays short. */
+const REARM_LIMIT = 32;
 const DIRECTORY_NAME = 'telemetry';
 const HEADER_LINE = '{"schemaVersion":1}';
 const HEADER_BYTES = Buffer.byteLength(`${HEADER_LINE}\n`, 'utf8');
@@ -141,9 +143,10 @@ interface MemoryMonth {
 /**
  * Attempt ids by pending directory path, held when an append was refused and
  * could not be armed afterwards: no entry could be written, or it exists but
- * a sync failed. Held by this process only: not shared, and gone at
- * restart. A second process is covered by the write probe of `hasGap` for as
- * long as the disk refuses writes.
+ * a sync failed. Every later `append` and `hasGap` of the month tries to arm
+ * them again; an id leaves when its marker or its row is stored. Held by this
+ * process only: not shared, and gone at restart. A second process is covered
+ * by the write probe of `hasGap` for as long as the disk refuses writes.
  */
 const unrecordedGaps = new Map<string, Set<string>>();
 
@@ -241,11 +244,15 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
       return { outcome: 'refused', reason: 'invalid-row' };
     }
     const { month, attemptId } = validRow;
+    await this.rearmHeld(stateDir, month);
     // Armed before the month lock: an append waiting for it is already a gap.
     await armSpendPending(stateDir, month, attemptId);
     const result = await this.appendWithRetry(stateDir, target, validRow);
     if (result.outcome !== 'refused' || result.reason === 'invalid-row') {
       await disarmSpendPending(stateDir, month, attemptId);
+      if (result.outcome !== 'refused') {
+        unrecordedGaps.get(spendPendingPath(stateDir, month))?.delete(attemptId);
+      }
     } else if (!(await armSpendPending(stateDir, month, attemptId))) {
       addGap(unrecordedGaps, spendPendingPath(stateDir, month), attemptId);
     }
@@ -262,7 +269,7 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
     try {
       const { markers, otherEntries, truncated } = await listSpendPendingNames(this.stateDir, month);
       // Read after the listing: an append in between then shows as recorded.
-      const stored = await this.storedMarkers(month);
+      const stored = markers.length === 0 ? null : await this.storedMarkers(month);
       const entries = markers.map((marker) => ({ marker, recorded: stored === null ? null : stored.has(marker) }));
       return { outcome: 'listed', entries, otherEntries, truncated };
     } catch {
@@ -327,6 +334,9 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
       const settled = Array.isArray(settledAttemptIds)
         ? settledAttemptIds.filter((id) => typeof id === 'string')
         : [];
+      if (this.stateDir !== null) {
+        await this.rearmHeld(this.stateDir, month);
+      }
       const held =
         this.stateDir === null
           ? this.memoryGaps.get(month)
@@ -340,6 +350,19 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
       return this.stateDir === null ? false : await hasSpendPending(this.stateDir, month, settled);
     } catch {
       return true;
+    }
+  }
+
+  /** Arm the oldest held ids of the month again; an id whose marker is stored leaves the memory. */
+  private async rearmHeld(stateDir: string, month: string): Promise<void> {
+    const held = unrecordedGaps.get(spendPendingPath(stateDir, month));
+    if (held === undefined) {
+      return;
+    }
+    for (const attemptId of [...held].slice(0, REARM_LIMIT)) {
+      if (await armSpendPending(stateDir, month, attemptId)) {
+        held.delete(attemptId);
+      }
     }
   }
 

@@ -4,7 +4,7 @@ import "./nitro-globals.js";
 
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp, createEvent, createRouter, toNodeListener, type EventHandler } from "h3";
@@ -173,6 +173,53 @@ describe("GET /v1/todo route", () => {
     const clears = (await (await get("/v1/todo?group=clears-itself")).json()) as TodoBody;
     expect(clears.result?.entries.map((entry) => entry.id)).toEqual(["oi-cross-decision"]);
     expect(clears.result?.counts.clearsItself).toBe(1);
+  });
+
+  it("lists the open questions of a store that holds many answered ones", async () => {
+    const askedAt = new Date(Date.now() - 60_000).toISOString();
+    const accepted = {
+      shape: "accept",
+      optionId: "approve",
+      text: null,
+      reason: null,
+      questionRevision: 1,
+      answeredVia: "cli",
+      answeredAt: askedAt,
+      sessionId: null,
+    };
+    const question = (questionId: string, state: string, answer: unknown) => ({
+      questionId,
+      revision: 1,
+      askedBy: "fixture-lane",
+      title: "Which base?",
+      body: "Pick the base branch.",
+      options: [
+        { id: "approve", label: "Approve", consequence: "The lane proceeds." },
+        { id: "decline", label: "Decline", consequence: "The lane stops." },
+      ],
+      recommendation: { optionId: "approve", because: "Default recommendation." },
+      doorKind: "two-way",
+      linkedRequestId: null,
+      blocks: [],
+      state,
+      askedAt,
+      expiresAt: null,
+      answer,
+      acknowledgement: null,
+    });
+    const openIds = ["q-open-1", "q-open-2", "q-open-3"];
+    writeFileSync(
+      join(tempDir, "owner-questions.json"),
+      JSON.stringify([
+        ...Array.from({ length: 250 }, (_, index) => question(`q-answered-${index}`, "answered", accepted)),
+        ...openIds.map((id) => question(id, "open", null)),
+      ]),
+    );
+    const res = await get("/v1/todo");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as TodoBody;
+    expect(body.result?.entries.map((entry) => entry.id).sort()).toEqual(openIds);
+    expect(body.result?.sources.find((source) => source.source === "questions")?.status).toBe("read");
   });
 
   it("returns 401 when Authorization header is absent or invalid", async () => {
