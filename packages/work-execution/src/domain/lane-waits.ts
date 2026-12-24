@@ -57,6 +57,8 @@ import type {
 export const DEFAULT_LANE_WAITS_NODE_CAP = 200;
 export const MAX_LANE_WAITS_NODE_CAP = 200;
 export const MAX_LANE_WAITS_BOARD_LANES = 10_000;
+/** The two owner read limits together (items and open questions); the domain may not import them. */
+export const MAX_LANE_WAITS_OWNER_ITEMS = 10_200;
 export const MAX_LANE_WAITS_GUARDS_PER_LANE = 500;
 export const MAX_LANE_WAITS_PLANS = 1_000;
 export const MAX_LANE_WAITS_ID_BYTES = 256;
@@ -783,7 +785,6 @@ function validateCard(value: unknown): ValidCard | null {
 
 const SAFE_COPY_MAX_DEPTH = 8;
 const SAFE_COPY_MAX_NODES = 5_000;
-const SAFE_COPY_ENVELOPE_MAX_NODES = 200_000;
 const PLAN_STATUS_VALUES: readonly string[] = ['planned', 'deferred', 'dropped', 'not-imported', 'no-plan'];
 
 /** A string with no secret shape (display text rules are stricter and apply to named fields). */
@@ -833,8 +834,18 @@ function safeCopy(value: unknown, depth: number, budget: { n: number; max: numbe
   return out;
 }
 
-function safeCopyField(value: unknown, max = SAFE_COPY_MAX_NODES): unknown {
-  return safeCopy(value, 0, { n: 0, max });
+function safeCopyField(value: unknown): unknown {
+  return safeCopy(value, 0, { n: 0, max: SAFE_COPY_MAX_NODES });
+}
+
+/** Checks a list entry by entry, each under the budget of one card; the copies are discarded. */
+function copyableEntries(value: unknown, bound: number): boolean {
+  if (!denseArray(value, bound)) return false;
+  for (const entry of value) {
+    // Depth 1: an entry sits one level below its list.
+    if (safeCopy(entry, 1, { n: 0, max: SAFE_COPY_MAX_NODES }) === undefined) return false;
+  }
+  return true;
 }
 
 function stringList(value: unknown): string[] | null {
@@ -1105,7 +1116,7 @@ function validBoardEnvelope(value: Record<string, unknown>): boolean {
   const hidden = requiredProp(done, 'hiddenByWindow');
   if (typeof hidden !== 'number' || !Number.isSafeInteger(hidden) || hidden < 0) return false;
   for (const entries of [requiredProp(done, 'entries'), requiredProp(waiting, 'entries')]) {
-    if (!denseArray(entries, MAX_LANE_WAITS_BOARD_LANES) || !Array.isArray(safeCopyField(entries, SAFE_COPY_ENVELOPE_MAX_NODES))) return false;
+    if (!copyableEntries(entries, MAX_LANE_WAITS_BOARD_LANES)) return false;
   }
   for (const keys of [requiredProp(inFlight, 'keys'), requiredProp(queued, 'keys')]) {
     if (stringList(keys) === null) return false;
@@ -1113,8 +1124,7 @@ function validBoardEnvelope(value: Record<string, unknown>): boolean {
   for (const column of [done, waiting, inFlight, queued]) {
     if (!validReadingList(requiredProp(column, 'notRead'))) return false;
   }
-  const ownerItems = requiredProp(value, 'ownerItems');
-  return denseArray(ownerItems, MAX_LANE_WAITS_BOARD_LANES) && Array.isArray(safeCopyField(ownerItems, SAFE_COPY_ENVELOPE_MAX_NODES));
+  return copyableEntries(requiredProp(value, 'ownerItems'), MAX_LANE_WAITS_OWNER_ITEMS);
 }
 
 function validateBoard(value: unknown): ValidBoard | null {
