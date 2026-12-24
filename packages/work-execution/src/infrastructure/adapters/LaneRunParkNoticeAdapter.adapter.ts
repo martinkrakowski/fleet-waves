@@ -14,7 +14,6 @@
 import type {
   OwnerQuestionBlockRecord,
   OwnerQuestionDefaultAnswerRecord,
-  OwnerQuestionDoorKind,
   OwnerQuestionOptionRecord,
   OwnerQuestionRecommendationRecord,
 } from '@fleet/operator-coordination';
@@ -74,9 +73,6 @@ export const PARK_STOP_DEFAULT_REASONS: readonly string[] = [
   'seat-plan-exhausted',
 ];
 
-/** The reason code that opens a one-way door question; every other reason is two-way. */
-const ONE_WAY_REASON = 'one-way-door';
-
 /** The exact head a premerge-wait notice names: 40 lowercase hex characters, never a prefix. */
 const HEAD_SHA_40 = /^[0-9a-f]{40}$/;
 
@@ -112,7 +108,7 @@ function questionTexts(
     case 'one-way-door':
       return {
         title: `Lane run parked: one-way door (${reason})`,
-        body: `The conductor parked ${coordinates} with reason ${reason}. The run reached a one-way door that the owner must decide before the run may continue. Choose resume or stop.`,
+        body: `The conductor parked ${coordinates} with reason ${reason}. The run reached a one-way door. Choose stop or leave.`,
       };
     case 'owner-merge':
       return {
@@ -165,24 +161,21 @@ const PARK_RECOMMENDATION: OwnerQuestionRecommendationRecord = {
 };
 
 /**
- * A run parked for `fix-no-progress`, `fix-seats-exhausted` or `escalation-seat-unavailable`
- * cannot continue, so resume is not offered. A question needs two options: `leave` is the second one and changes nothing.
+ * A resume of a run parked for `one-way-door`, `fix-no-progress`, `fix-seats-exhausted` or `escalation-seat-unavailable`
+ * cannot work, so it is not offered. A question needs two options: `leave` is the second one and changes nothing.
  */
 const CANNOT_CONTINUE_OPTIONS: readonly OwnerQuestionOptionRecord[] = [
   { id: 'stop', label: 'Stop the run', consequence: 'The lane run stops; its work order is released once no slot or other run still holds it, and the lane is re-run under a new work order.' },
   { id: 'leave', label: 'Leave the run parked', consequence: 'Nothing changes; the work order stays held until the run is stopped.' },
 ];
 
-/** Why stop is recommended, per reason that cannot continue. */
+/** Why stop is recommended, per reason that offers no resume. */
 const CANNOT_CONTINUE_BECAUSE: ReadonlyMap<string, string> = new Map([
+  ['one-way-door', 'A resume is refused at a one-way door; the decision itself is made outside this question.'],
   ['fix-no-progress', 'A resume re-collects the same unchanged head and parks again.'],
   ['fix-seats-exhausted', 'Every fix seat in the plan was tried this round; a resume would fail at once.'],
   ['escalation-seat-unavailable', 'The escalation seat no longer exists, so a resume parks again.'],
 ]);
-
-function doorKindFor(reason: string): OwnerQuestionDoorKind {
-  return reason === ONE_WAY_REASON ? 'one-way' : 'two-way';
-}
 
 /** What the question does at expiry: apply `stop` for the closed list, else escalate the recommendation. */
 export function parkDefaultAnswer(reason: string, recommendedOptionId: string): OwnerQuestionDefaultAnswerRecord {
@@ -625,7 +618,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       body: texts.body + findingsBlock + causesBlock,
       options: stopBecause === undefined ? PARK_OPTIONS : CANNOT_CONTINUE_OPTIONS,
       recommendation,
-      doorKind: doorKindFor(request.reason),
+      doorKind: 'two-way' as const,
       linkedRequestId: null,
       blocks,
       defaultAnswer: parkDefaultAnswer(request.reason, recommendation.optionId),
