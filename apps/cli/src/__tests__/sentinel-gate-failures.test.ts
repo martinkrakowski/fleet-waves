@@ -1,0 +1,350 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import {
+  AttemptRepositoryAdapter,
+  ExecutionJournalAdapter,
+  InvariantSnapshotAdapter,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
+  type ActionJournalEntryRecord,
+  type AttemptRecord,
+} from '@fleet/work-execution';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { composeSentinelRun } from '../sentinel.js';
+import { readGateRepeatFailures, type GateFailureRun, type GateRepeatFailuresDeps } from '../sentinel-gate-failures.js';
+
+const NOW = '2026-12-02T12:00:00.000Z';
+const NOW_MS = Date.parse(NOW);
+const HEAD = '0123456789abcdef0123456789abcdef01234567';
+const minutesAgo = (m: number, extraMs = 0): string => new Date(NOW_MS - m * 60_000 - extraMs).toISOString();
+
+interface Check {
+  readonly files?: readonly string[];
+  readonly verdict?: 'pass' | 'fail' | 'unknown';
+  readonly name?: string;
+}
+
+/** One stored gate predicate result of an attempt, as an `accept` journal entry. */
+function accept(attemptId: string, at: string, check: Check = {}, index = 1): ActionJournalEntryRecord {
+  const verdict = check.verdict ?? 'fail';
+  return {
+    id: `${attemptId}:accept:${HEAD}:${index}`,
+    attemptId,
+    workOrderId: 'wo-1',
+    action: 'accept',
+    baseCommit: HEAD,
+    recordedAtIso: at,
+    status: verdict === 'pass' ? 'completed' : 'refused',
+    sessionId: null,
+    detail: JSON.stringify({
+      predicate: check.name ?? 'command 1: yarn test',
+      kind: 'command',
+      verdict,
+      exitCode: 1,
+      durationMs: 1,
+      detail: 'output',
+      ...(check.files === undefined ? {} : { failingFiles: check.files }),
+    }),
+  };
+}
+
+function attempt(id: string, over: Record<string, unknown> = {}): AttemptRecord {
+  return {
+    id,
+    workOrderId: 'wo-1',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    state: 'collected',
+    outcome: 'done',
+    baseCommit: HEAD,
+    worktreePath: '/tmp/worktree',
+    briefDigest: 'digest-1',
+    briefPackagePath: null,
+    sessionId: null,
+    completionReceipt: null,
+    artifacts: { headCommit: HEAD, commitsSinceBase: [HEAD], collectedArtifactPaths: [], notes: 'present' },
+    ownerDecisionReferences: [],
+    createdAtIso: minutesAgo(90),
+    updatedAtIso: minutesAgo(10),
+    ...over,
+  } as AttemptRecord;
+}
+
+/** A run whose newest journal entry is `agoMin` old. */
+function laneRun(runId: string, attemptIds: readonly string[] | null, agoMin = 1): GateFailureRun {
+  return { runId, attemptIds, entries: [{ recordedAtIso: minutesAgo(agoMin) }] };
+}
+
+function deps(
+  runs: readonly GateFailureRun[],
+  attempts: readonly unknown[],
+  entries: readonly ActionJournalEntryRecord[],
+  over: Partial<GateRepeatFailuresDeps> = {},
+): GateRepeatFailuresDeps {
+  return {
+    runs,
+    attemptStore: { listAllAttempts: async () => attempts as readonly AttemptRecord[] },
+    actionJournal: {
+      listAllJournalEntries: async () => ({ outcome: 'listed', entries }),
+      listJournalEntriesForAttempt: async (id) => entries.filter((entry) => entry.attemptId === id),
+    },
+    nowMs: NOW_MS,
+    ...over,
+  };
+}
+
+/** One run with one attempt whose stored check is given. */
+function single(entry: ActionJournalEntryRecord, over: Record<string, unknown> = {}): GateRepeatFailuresDeps {
+  return deps([laneRun('run-1', ['a1'])], [attempt('a1', over)], [entry]);
+}
+
+const signaturesOf = async (given: GateRepeatFailuresDeps): Promise<readonly string[] | undefined> =>
+  (await readGateRepeatFailures(given))?.map((row) => row.signature);
+
+describe('readGateRepeatFailures', () => {
+  it('names each failing file of a failed gate check once per run with its run id', async () => {
+    const files = ['packages/a/first.test.ts', 'packages/a/second.test.ts'];
+    const given = deps(
+      [laneRun('run-1', ['a1', 'a2']), laneRun('run-2', ['b1'], 2)],
+      [attempt('a1'), attempt('a2'), attempt('b1')],
+      [accept('a1', minutesAgo(30), { files }), accept('a2', minutesAgo(5), { files: [files[0]!] }), accept('b1', minutesAgo(20), { files: [files[0]!] })],
+    );
+    const rows = await readGateRepeatFailures(given);
+    expect(rows?.map((row) => [row.runId, row.signature.split(':')[2], row.failedAtIso])).toEqual([
+      ['run-1', 'first.test.ts', minutesAgo(5)],
+      ['run-2', 'first.test.ts', minutesAgo(20)],
+      ['run-1', 'second.test.ts', minutesAgo(30)],
+    ]);
+    expect(rows?.[0]?.signature).toBe(rows?.[1]?.signature);
+    expect(rows?.[0]?.signature).toMatch(/^command-1--yarn-test:[0-9a-f]{8}:first\.test\.ts$/);
+    expect(Object.keys(rows![0]!)).toEqual(['signature', 'runId', 'failedAtIso']);
+  });
+
+  it('gives the same rows when the journal is read per attempt', async () => {
+    const entry = accept('a1', minutesAgo(5), { files: ['x/first.test.ts'] });
+    const perAttempt = deps([laneRun('run-1', ['a1'])], [attempt('a1')], [entry], {
+      actionJournal: {
+        listAllJournalEntries: async () => ({ outcome: 'per-attempt-only' }),
+        listJournalEntriesForAttempt: async (id) => (id === 'a1' ? [entry] : []),
+      },
+    });
+    const rows = await readGateRepeatFailures(perAttempt);
+    expect(rows).toHaveLength(1);
+    expect(rows).toEqual(await readGateRepeatFailures(single(entry)));
+  });
+
+  it('leaves out rows older than 60 minutes and rows after the clock', async () => {
+    const files = ['a.test.ts'];
+    const at = async (iso: string): Promise<number | undefined> => (await signaturesOf(single(accept('a1', iso, { files }))))?.length;
+    expect(await at(minutesAgo(60))).toBe(1);
+    expect(await at(minutesAgo(60, 1))).toBe(0);
+    expect(await at(NOW)).toBe(1);
+    expect(await at(minutesAgo(0, -1))).toBe(0);
+  });
+
+  it('reads only runs with a journal entry in the window, the 64 newest of them', async () => {
+    const attempts = Array.from({ length: 66 }, (_, i) => attempt(`a${i}`));
+    const entries = attempts.map((a, i) => accept(a.id, minutesAgo(1), { files: [`f${i}.test.ts`] }));
+    const runs = attempts.slice(0, 65).map((a, i) => laneRun(`run-${i}`, [a.id], i / 10));
+    const stale = laneRun('run-stale', ['a65'], 61);
+    const rows = await readGateRepeatFailures(deps([stale, ...runs], attempts, entries));
+    expect(rows).toHaveLength(64);
+    const ids = rows?.map((row) => row.runId) ?? [];
+    expect(ids).toContain('run-63');
+    expect(ids).not.toContain('run-64');
+    expect(ids).not.toContain('run-stale');
+  });
+
+  it('reads the 8 newest attempts of a run', async () => {
+    const attempts = Array.from({ length: 9 }, (_, i) => attempt(`a${i}`));
+    const entries = attempts.map((a, i) => accept(a.id, minutesAgo(1), { files: [`f${i}.test.ts`] }));
+    const found = await signaturesOf(deps([laneRun('run-1', attempts.map((a) => a.id))], attempts, entries));
+    expect(found?.map((signature) => signature.split(':')[2]).sort()).toEqual(Array.from({ length: 8 }, (_, i) => `f${i + 1}.test.ts`));
+  });
+
+  it('gives two files with the same base name two signatures', async () => {
+    const found = await signaturesOf(single(accept('a1', minutesAgo(1), { files: ['packages/a/same.test.ts', 'packages/b/same.test.ts'] })));
+    expect(found).toHaveLength(2);
+    expect(new Set(found).size).toBe(2);
+    expect(found?.every((signature) => signature.endsWith(':same.test.ts'))).toBe(true);
+  });
+
+  it('cuts a long check name and file name to 60 characters of plain text', async () => {
+    const name = `command 1: ${'n'.repeat(80)}`;
+    const found = await signaturesOf(single(accept('a1', minutesAgo(1), { name, files: [`dir/${'f'.repeat(80)}.test.ts`] })));
+    expect(found?.[0]).toHaveLength(60);
+    expect(found?.[0]).toMatch(/^[A-Za-z0-9._-]{20}:[0-9a-f]{8}:f{30}$/);
+  });
+
+  it('keeps the 256 newest rows in a fixed order', async () => {
+    const attempts = Array.from({ length: 14 }, (_, i) => attempt(`a${i}`));
+    const files = (i: number): string[] => Array.from({ length: 20 }, (_, f) => `r${i}/f${f}.test.ts`);
+    const entries = attempts.map((a, i) => accept(a.id, minutesAgo(i + 1), { files: files(i) }));
+    const runs = attempts.map((a, i) => laneRun(`run-${i}`, [a.id]));
+    const rows = (await readGateRepeatFailures(deps(runs, attempts, entries)))!;
+    expect(rows).toHaveLength(256);
+    expect(rows[0]!.runId).toBe('run-0');
+    expect(rows[255]!.runId).toBe('run-12');
+    expect(rows.some((row) => row.runId === 'run-13')).toBe(false);
+    const first = rows.slice(0, 20).map((row) => row.signature);
+    expect(first).toEqual([...first].sort());
+    expect(await readGateRepeatFailures(deps([...runs].reverse(), attempts, [...entries].reverse()))).toEqual(rows);
+  });
+
+  it('breaks a tie of time and signature by run id', async () => {
+    const entries = ['a1', 'b1'].map((id) => accept(id, minutesAgo(1), { files: ['a.test.ts'] }));
+    const rows = await readGateRepeatFailures(deps([laneRun('run-b', ['b1']), laneRun('run-a', ['a1'], 2)], [attempt('a1'), attempt('b1')], entries));
+    expect(rows?.map((row) => row.runId)).toEqual(['run-a', 'run-b']);
+  });
+
+  it('answers unavailable, never empty, when a store cannot be read', async () => {
+    const fail = async (): Promise<never> => {
+      throw new Error('unreadable');
+    };
+    const base = single(accept('a1', minutesAgo(1), { files: ['a.test.ts'] }));
+    const broken: Partial<GateRepeatFailuresDeps>[] = [
+      { attemptStore: { listAllAttempts: fail } },
+      { attemptStore: { listAllAttempts: async () => ({ length: 0 }) as never } },
+      { actionJournal: { ...base.actionJournal, listAllJournalEntries: fail } },
+      { actionJournal: { ...base.actionJournal, listAllJournalEntries: async () => ({ outcome: 'listed', entries: { length: 0 } as never }) } },
+      { actionJournal: { listAllJournalEntries: async () => ({ outcome: 'per-attempt-only' }), listJournalEntriesForAttempt: fail } },
+    ];
+    for (const over of broken) expect(await readGateRepeatFailures({ ...base, ...over })).toBeNull();
+    expect(await readGateRepeatFailures(base)).toHaveLength(1);
+  });
+
+  it('answers unavailable on an unreadable attempt list or an unknown attempt', async () => {
+    const entry = accept('a1', minutesAgo(1), { files: ['a.test.ts'] });
+    expect(await readGateRepeatFailures(deps([laneRun('run-1', null)], [attempt('a1')], [entry]))).toBeNull();
+    expect(await readGateRepeatFailures(deps([laneRun('run-1', ['missing'])], [attempt('a1')], [entry]))).toBeNull();
+    // A run outside the window is not read, so its list does not matter.
+    expect(await readGateRepeatFailures(deps([laneRun('run-old', null, 61)], [], []))).toEqual([]);
+  });
+
+  it('answers unavailable on a malformed record, never a shorter list', async () => {
+    const good = accept('a1', minutesAgo(1), { files: ['a.test.ts'] });
+    for (const bad of [
+      single(good, { artifacts: {} }),
+      single(good, { artifacts: undefined }),
+      single({ ...good, recordedAtIso: 'yesterday' }),
+      single({ ...good, attemptId: null as never }),
+      deps([{ runId: 'run-1', attemptIds: ['a1'], entries: [{}] }], [attempt('a1')], [good]),
+    ]) {
+      expect(await readGateRepeatFailures(bad)).toBeNull();
+    }
+  });
+
+  it('skips an attempt with no collected head', async () => {
+    const entries = ['a1', 'a2'].map((id) => accept(id, minutesAgo(1), { files: [`${id}.test.ts`] }));
+    const found = await signaturesOf(deps([laneRun('run-1', ['a1', 'a2'])], [attempt('a1', { artifacts: null }), attempt('a2')], entries));
+    expect(found?.map((signature) => signature.split(':')[2])).toEqual(['a2.test.ts']);
+  });
+
+  it('makes no row without a named failing file', async () => {
+    for (const check of [{}, { files: [] }, { verdict: 'unknown' as const, files: ['a.test.ts'] }, { verdict: 'pass' as const, files: ['a.test.ts'] }]) {
+      expect(await signaturesOf(single(accept('a1', minutesAgo(1), check)))).toEqual([]);
+    }
+    expect(await signaturesOf(single(accept('a1', minutesAgo(1), { files: ['a.test.ts'] })))).toHaveLength(1);
+  });
+});
+
+const ENV = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
+
+let entrySeq = 0;
+
+/** A parked run with one journal entry one minute old and the attempt of the same suffix. */
+async function seedRun(stateDir: string, n: number, file: string): Promise<string> {
+  const runId = `run-01ARZ3NDEKTSV4RRFFQ69GR00${n}`;
+  const attemptId = `attempt-${n}`;
+  const created = await new LaneRunRepositoryAdapter({ stateDir }).create({
+    version: 1,
+    runId,
+    workOrderId: `wo-${n}`,
+    tier: 1,
+    seatPlanRef: 'a'.repeat(64),
+    cursors: { 'first-pass': 0, fix: null, review: null },
+    round: 0,
+    attemptIds: [attemptId],
+    prNumber: null,
+    parked: null,
+    parkCount: 0,
+    lease: null,
+    revision: 1,
+    runPolicyRevision: 'rev-1',
+  } as never);
+  expect(created.outcome).toBe('saved');
+  entrySeq += 1;
+  const appended = await new LaneRunJournalAdapter({ stateDir }).append({
+    version: 1,
+    entryId: `01ARZ3NDEKTSV4RRFFQ69G5F0${entrySeq % 10}`,
+    kind: 'conduct',
+    key: null,
+    runId,
+    recordedAtIso: minutesAgo(1),
+    mode: null,
+    expectedRevision: null,
+    mintedId: null,
+    outcome: null,
+    reasonCode: null,
+    detail: null,
+    grantId: null,
+    state: 'parked',
+  } as never);
+  expect(appended.outcome).toBe('appended');
+  await new AttemptRepositoryAdapter({ stateDir }).saveAttempt(attempt(attemptId));
+  await new ExecutionJournalAdapter({ stateDir }).appendJournalEntry(accept(attemptId, minutesAgo(2), { files: [file] }));
+  return runId;
+}
+
+describe('the composed gate failure reading', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function withState(body: (stateDir: string, snapshot: () => Promise<Record<string, unknown>>) => Promise<void>): Promise<void> {
+    const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-gate-failures-'));
+    const read = vi.spyOn(InvariantSnapshotAdapter.prototype, 'read');
+    try {
+      await body(stateDir, async () => {
+        await composeSentinelRun({ stateDir, now: () => NOW, env: ENV })({ nowIso: NOW, deadlineMs: 20_000 });
+        return ((await read.mock.results.at(-1)?.value) as { snapshot: Record<string, unknown> }).snapshot;
+      });
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  }
+
+  it('reads the rows of two runs that failed on the same file from a state directory', async () => {
+    await withState(async (stateDir, snapshot) => {
+      const first = await seedRun(stateDir, 1, 'packages/a/shared.test.ts');
+      const second = await seedRun(stateDir, 2, 'packages/a/shared.test.ts');
+      const rows = (await snapshot()).gateRepeatFailures as { signature: string; runId: string; failedAtIso: string }[];
+      expect(rows.map((row) => row.runId)).toEqual([first, second]);
+      expect(rows[0]!.signature).toBe(rows[1]!.signature);
+      expect(rows.map((row) => row.failedAtIso)).toEqual([minutesAgo(2), minutesAgo(2)]);
+      writeFileSync(join(stateDir, 'attempts.json'), 'not json');
+      expect((await snapshot()).gateRepeatFailures).toEqual({ unavailable: true });
+    });
+  }, 60_000);
+
+  it('an unreadable attempt list leaves the pending and parked readings as they were', async () => {
+    await withState(async (stateDir, snapshot) => {
+      await seedRun(stateDir, 1, 'a.test.ts');
+      const readings = (s: Record<string, unknown>): unknown[] => [s.parkedRuns, s.premergePendingRuns, s.activeRunsBacklog, s.strandedWorkOrders];
+      const before = await snapshot();
+      expect(before.gateRepeatFailures).toHaveLength(1);
+      expect(before.parkedRuns).toEqual([{ parkedSinceIso: minutesAgo(1) }]);
+      const stored = await new LaneRunRepositoryAdapter({ stateDir, readOnly: true }).list();
+      vi.spyOn(LaneRunRepositoryAdapter.prototype, 'list').mockResolvedValue(
+        stored.map((record) => ({ ...record, attemptIds: { length: 1, 0: 'attempt-1' } })) as never,
+      );
+      const after = await snapshot();
+      expect(after.gateRepeatFailures).toEqual({ unavailable: true });
+      expect(readings(after)).toEqual(readings(before));
+    });
+  }, 60_000);
+});
