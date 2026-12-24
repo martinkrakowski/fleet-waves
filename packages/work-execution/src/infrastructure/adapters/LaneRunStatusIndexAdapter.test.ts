@@ -666,4 +666,139 @@ describe('LaneRunStatusIndexAdapter', () => {
     expect(await adapter.appendEvents([runCreated(RUN_B)])).toEqual(appendedResult(1, 8));
     expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
   });
+
+  /** Drops RUN_A with one rebuild and sheds its tombstone with the next. */
+  const adapterWithShedRunA = async (): Promise<LaneRunStatusIndexAdapter> => {
+    const adapter = await adapterWithRunA();
+    expect(await adapter.replaceIndex(snapshotIndex([]), 1)).toMatchObject({ outcome: 'replaced' });
+    expect(await adapter.replaceIndex({ ...snapshotIndex([]), indexRevision: 8 }, 7)).toMatchObject({
+      outcome: 'replaced',
+    });
+    expect((await readIndexFile())['removedRevisions']).toEqual({});
+    return adapter;
+  };
+  /** Pushes every earlier log line out of the part an append reads by default. */
+  const padEventLog = async (): Promise<void> => {
+    await fs.appendFile(eventsPath(), `${'x'.repeat(1023)}\n`.repeat(2100));
+  };
+  /** Counts the opens of the event log for reading; from `failFrom` on they fail. */
+  const watchLogReads = (failFrom = Number.POSITIVE_INFINITY): { count: number } => {
+    const reads = { count: 0 };
+    const realOpen = fs.open.bind(fs);
+    vi.spyOn(fs, 'open').mockImplementation(async (...args: Parameters<typeof realOpen>) => {
+      const flags = args[1];
+      const writes = fsConstants.O_WRONLY | fsConstants.O_RDWR;
+      if (String(args[0]) === eventsPath() && typeof flags === 'number' && (flags & writes) === 0) {
+        reads.count += 1;
+        if (reads.count >= failFrom) {
+          throw Object.assign(new Error('the log cannot be read'), { code: 'EACCES' });
+        }
+      }
+      return realOpen(...args);
+    });
+    return reads;
+  };
+
+  it('ignores a late update for a shed run and applies the rest of the batch', async () => {
+    const adapter = await adapterWithShedRunA();
+
+    expect(await adapter.appendEvents([stateChanged(RUN_A), runCreated(RUN_B)])).toEqual({
+      ...appendedResult(1, 9),
+      ignored: 1,
+    });
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+    expect(await runEntry(RUN_B)).toMatchObject({ state: 'ready' });
+    expect(await loggedRevisions(RUN_A)).toEqual([1]);
+
+    const logBefore = await fs.readFile(eventsPath());
+    expect(await adapter.appendEvents([stateChanged(RUN_A)])).toEqual({ ...appendedResult(0, 9), ignored: 1 });
+    expect(await fs.readFile(eventsPath())).toEqual(logBefore);
+  });
+
+  it('ignores a late update for a shed run that only the older part of the log names', async () => {
+    const adapter = await adapterWithShedRunA();
+    await padEventLog();
+    const reads = watchLogReads();
+
+    expect(await adapter.appendEvents([stateChanged(RUN_A), runCreated(RUN_B), stateChanged(RUN_A)])).toEqual({
+      ...appendedResult(1, 9),
+      ignored: 2,
+    });
+    expect(reads.count).toBe(2);
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+    expect(await adapter.readRun(RUN_B)).toMatchObject({ outcome: 'found' });
+  });
+
+  it('does not bring back a removed run or a shed run from a late create', async () => {
+    const adapter = await adapterWithRunA();
+    await adapter.appendEvents([removed(RUN_A)]);
+    // RUN_A: only its tombstone names it. RUN_B: only the log's end names it.
+    await padEventLog();
+    await adapter.appendEvents([runCreated(RUN_B)]);
+    const kept = { ...snapshotIndex([]), removedRevisions: { [RUN_A]: 2 } };
+    expect(await adapter.replaceIndex(kept, 3)).toMatchObject({ outcome: 'replaced' });
+    expect(await adapter.replaceIndex({ ...kept, indexRevision: 8 }, 7)).toMatchObject({ outcome: 'replaced' });
+    expect((await readIndexFile())['removedRevisions']).toEqual({ [RUN_A]: 2 });
+
+    expect(await adapter.appendEvents([runCreated(RUN_A), runCreated(RUN_B)])).toEqual({
+      ...appendedResult(0, 8),
+      ignored: 2,
+    });
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+    expect(await adapter.readRun(RUN_B)).toMatchObject({ outcome: 'not-found' });
+  });
+
+  it('does not bring back a run removed earlier in the same batch', async () => {
+    const adapter = await adapterWithRunA();
+
+    const batch = [removed(RUN_A), runCreated(RUN_A), runCreated(RUN_B), removed(RUN_B), runCreated(RUN_B)];
+    expect(await adapter.appendEvents(batch)).toEqual({ ...appendedResult(3, 4), ignored: 2 });
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+    expect(await adapter.readRun(RUN_B)).toMatchObject({ outcome: 'not-found' });
+    expect(await loggedRevisions(RUN_A)).toEqual([1, 2]);
+    expect(await loggedRevisions(RUN_B)).toEqual([1, 2]);
+  });
+
+  it('applies an update for a run created earlier in the same batch', async () => {
+    const adapter = await adapterWithRunA();
+
+    expect(await adapter.appendEvents([runCreated(RUN_B), stateChanged(RUN_B)])).toEqual(appendedResult(2, 3));
+    expect(await runEntry(RUN_B)).toMatchObject({ state: 'running', revision: 2 });
+  });
+
+  it('reads the log once for a batch whose runs are all known or new', async () => {
+    const adapter = await adapterWithRunA();
+    const reads = watchLogReads();
+
+    const batch = [stateChanged(RUN_A), runCreated(RUN_B), stateChanged(RUN_B), removed(runId(9))];
+    expect(await adapter.appendEvents(batch)).toEqual({ ...appendedResult(3, 4), ignored: 1 });
+    expect(reads.count).toBe(1);
+  });
+
+  it('refuses a batch with an update for a run no log line names', async () => {
+    const adapter = await adapterWithRunA();
+    const eventsBefore = await fs.readFile(eventsPath());
+    const indexBefore = await fs.readFile(indexPath());
+
+    expect(await adapter.appendEvents([runCreated(RUN_B), stateChanged(runId(9))])).toEqual(
+      refusedResult('malformed'),
+    );
+    expect(await fs.readFile(eventsPath())).toEqual(eventsBefore);
+    expect(await fs.readFile(indexPath())).toEqual(indexBefore);
+  });
+
+  it('answers store-unreadable and writes nothing when the second read of the log fails', async () => {
+    const adapter = await adapterWithRunA();
+    const eventsBefore = await fs.readFile(eventsPath());
+    const indexBefore = await fs.readFile(indexPath());
+    const reads = watchLogReads(2);
+
+    expect(await adapter.appendEvents([runCreated(RUN_B), stateChanged(runId(9))])).toEqual(
+      refusedResult('store-unreadable'),
+    );
+    expect(reads.count).toBe(2);
+    vi.restoreAllMocks();
+    expect(await fs.readFile(eventsPath())).toEqual(eventsBefore);
+    expect(await fs.readFile(indexPath())).toEqual(indexBefore);
+  });
 });
