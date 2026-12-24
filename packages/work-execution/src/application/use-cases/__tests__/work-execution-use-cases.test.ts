@@ -5844,3 +5844,104 @@ describe('attempt revision compare-and-swap retry', () => {
     expect(canOverwriteAfterConflict(null, ['dispatching'])).toBe(false);
   });
 });
+
+describe('DispatchAttemptUseCase seat override shape', () => {
+  const base = { model: 'provider-b/other-1', reason: 'why', setBy: 'op', expiresAtIso: '2026-10-15T09:00:00.000Z' };
+  const undeclared = 'Seat override accepts only model, agent, variant, reason, setBy and expiresAtIso';
+  const notPlain = 'Seat override must be a plain object';
+  const noModel = "Seat override requires a non-empty 'model'";
+  const notText = (field: string) => `Seat override field '${field}' must be text`;
+  const blank = (field: string) => `Seat override field '${field}' must not be empty when present`;
+  const unused = () => expect.unreachable('an accessor ran');
+  const getter = (key: string) => Object.defineProperty({ ...base }, key, { enumerable: true, get: unused });
+
+  const dispatch = (setup: ReturnType<typeof makeDispatchSetup>, seatOverride: unknown) =>
+    setup.useCase.dispatchAttempt(validDispatchRequest({ seatOverride }) as unknown as DispatchAttemptRequest);
+  const storedOverride = (setup: ReturnType<typeof makeDispatchSetup>) =>
+    setup.attemptRepo.attempts.get('attempt-1')?.seatOverride;
+  const setupWithStored = (seatOverride: unknown) => {
+    const setup = makeDispatchSetup();
+    const held = { state: 'intent-recorded', sessionId: null, seatOverride } as Partial<AttemptRecord>;
+    setup.attemptRepo.attempts.set('attempt-1', storedAttempt(held));
+    return setup;
+  };
+
+  it.each<[unknown, string]>([
+    ['', notPlain],
+    ['provider-b/other-1', notPlain],
+    [0, notPlain],
+    [false, notPlain],
+    [[base], notPlain],
+    [new Map(), notPlain],
+    [{ ...base, extra: { a: { b: 'deep' } } }, undeclared],
+    [{ ...base, expiresAt: base.expiresAtIso }, undeclared],
+    [{ ...base, varient: 'high' }, undeclared],
+    [{ ...base, constructor: { x: 1 } }, undeclared],
+    [{ ...base, ...(JSON.parse('{"__proto__":{}}') as object) }, undeclared],
+    [{ ...base, [Symbol('s')]: 'x' }, undeclared],
+    [getter('extra'), undeclared],
+    [getter('model'), "Seat override field 'model' must be a plain data value"],
+    [{ ...base, model: 7 }, notText('model')],
+    [{ ...base, reason: { text: 'x' } }, notText('reason')],
+    [{ ...base, setBy: null }, notText('setBy')],
+    [{ ...base, model: undefined }, noModel],
+    [{ ...base, model: '  ' }, noModel],
+    [{ ...base, agent: '' }, blank('agent')],
+    [{ ...base, variant: ' ' }, blank('variant')],
+  ])('refuses shape %# and writes and starts nothing', async (seatOverride, reason) => {
+    const setup = makeDispatchSetup();
+    expect(await dispatch(setup, seatOverride)).toEqual({ outcome: 'refused', reason });
+    expect([setup.attemptRepo.attempts.size, setup.journal.entries.length, setup.runner.startCalls.length]).toEqual([0, 0, 0]);
+  });
+
+  it('refuses an override that cannot be read', async () => {
+    const gone = Proxy.revocable({ ...base }, {});
+    gone.revoke();
+    const result = await dispatch(makeDispatchSetup(), gone.proxy);
+    expect(result).toEqual({ outcome: 'refused', reason: 'Seat override cannot be read' });
+  });
+
+  it.each(['reason', 'setBy', 'expiresAtIso'])('leaves an absent or empty %s to its own check', async (field) => {
+    for (const value of ['', undefined]) {
+      const result = await dispatch(makeDispatchSetup(), { ...base, [field]: value });
+      expect(result).toMatchObject({ reason: expect.stringContaining(`requires an explicit ${field}`) });
+    }
+  });
+
+  it.each<object>([
+    { ...base, agent: undefined, expiresAt: undefined },
+    { ...base, variant: 'default', reason: 'fix seat s2', setBy: 'conductor' },
+    { ...base, agent: 'a2', variant: 'low', reason: 'seat-plan pivot to s2', setBy: 'conductor' },
+  ])('hands a copy of the declared fields to the store and the runner %#', async (seatOverride) => {
+    const setup = makeDispatchSetup();
+    const declared = JSON.parse(JSON.stringify(seatOverride)) as object;
+    const handed: Record<string, unknown> = { ...seatOverride };
+    const pending = dispatch(setup, handed);
+    handed.model = 'provider-c/changed';
+    expect((await pending).outcome).toBe('started');
+    expect(storedOverride(setup)).toStrictEqual(declared);
+    expect(setup.runner.startCalls[0].seatOverride).toStrictEqual(declared);
+  });
+
+  it('reads a null override as none', async () => {
+    const setup = makeDispatchSetup();
+    expect((await dispatch(setup, null)).outcome).toBe('started');
+    expect(storedOverride(setup)).toBeNull();
+  });
+
+  it('stores only the declared fields of an override the attempt already holds', async () => {
+    const setup = setupWithStored({ ...base, extra: { a: 1 }, constructor: { x: 1 } });
+    expect((await dispatch(setup, undefined)).outcome).toBe('started');
+    expect(storedOverride(setup)).toStrictEqual(base);
+  });
+
+  it('refuses an unreadable stored override before anything is written or started', async () => {
+    const setup = setupWithStored({ model: base.model });
+    expect(await dispatch(setup, undefined)).toEqual({
+      outcome: 'refused',
+      reason: 'The seat override stored with this attempt cannot be read; dispatch with a new seat override',
+    });
+    expect([setup.journal.entries.length, setup.runner.startCalls.length]).toEqual([0, 0]);
+    expect((await dispatch(setup, base)).outcome).toBe('started');
+  });
+});

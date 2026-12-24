@@ -871,6 +871,15 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
     expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'owner-merge' });
   });
 
+  it('a success posted for another head of the round does not release the fail', async () => {
+    const harness = await mergingHarness(runRecord(), { premergeMode: 'auto-attest' });
+    await appendIntent(harness, premergeKey(OTHER_HEAD12), 'forge-earlier', NOW);
+    await appendResult(harness, premergeKey(OTHER_HEAD12), 'completed', 'premerge-success', NOW);
+    harness.setReceiptAnswer(minorFailFor('review-external-1'));
+    expect(await advance(harness)).toMatchObject({ step: 'premerge', reasonCode: 'premerge-failure' });
+    expect(harness.forgeRequests.map((request) => request.status?.state)).toEqual(['failure']);
+  });
+
   it('RV3: a zero-finding failed pre-merge receipt is an unparseable verdict and parks ambiguous pre-merge, posting nothing', async () => {
     const harness = await mergingHarness();
     harness.setReceiptAnswer(failedReceipt([]));
