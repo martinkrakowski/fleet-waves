@@ -317,6 +317,28 @@ describe('renderHandoverBrief', () => {
     ).toEqual(refused);
   });
 
+  it('refuses a flagged shape that only appears once proof arguments are joined into one line', () => {
+    const command = [`${'OPENCODE_SERVER_'}${'PASSWORD'}`, '=', 'z'.repeat(8)];
+    expect(command.some((element) => isPlanSecretShaped(element))).toBe(false);
+    expect(isPlanSecretShaped(command.join(' '))).toBe(true);
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', summary: 'x' })],
+      proofCommands: [command],
+    }));
+    expect(result).toEqual({ ok: false, reason: 'secret-shaped-input' });
+  });
+
+  it('refuses a lane-diff-only shape in either path list', () => {
+    const shaped = `src/${'AI'}${'za'}${'B'.repeat(35)}.ts`;
+    for (const field of ['unownedFailingFiles', 'diffRefusalPaths'] as const) {
+      const result = renderHandoverBrief(input({
+        findings: [finding({ severity: 'major', summary: 'x' })],
+        [field]: [shaped],
+      }));
+      expect(result).toEqual({ ok: false, reason: 'secret-shaped-input' });
+    }
+  });
+
   it('a brief of only withheld findings is not nothing-to-fix', () => {
     const secretShaped = `gh${'p_'}${'A'.repeat(30)}`;
     const result = renderHandoverBrief(input({
