@@ -130,6 +130,8 @@ export interface InvariantSnapshotAdapterOptions {
     readonly activeRunsBacklog?: InvariantProbeReader;
     /** The approved work orders nothing will start, oldest wait first; an absent reader is unavailable. */
     readonly strandedWorkOrders?: InvariantProbeReader;
+    /** The failing files of recent failed gate checks, newest first; an absent reader is unavailable. */
+    readonly gateRepeatFailures?: InvariantProbeReader;
     /** INV15: the Tier 2 runs waiting on the pre-merge review, oldest first; an absent reader is unavailable. */
     readonly premergePendingRuns?: InvariantProbeReader;
     /** INV16: the parked runs, oldest first; an absent reader is unavailable. */
@@ -365,7 +367,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'strandedWorkOrders', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'strandedWorkOrders', 'gateRepeatFailures', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -448,6 +450,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         worktreeGc,
         activeRunsBacklog,
         strandedWorkOrders,
+        gateRepeatFailures,
         premergePendingRuns,
         parkedRuns,
         defaultBranchCi,
@@ -469,6 +472,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         injected('worktreeGc'),
         injected('activeRunsBacklog'),
         injected('strandedWorkOrders'),
+        injected('gateRepeatFailures'),
         injected('premergePendingRuns'),
         injected('parkedRuns'),
         injected('defaultBranchCi'),
@@ -491,6 +495,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         worktreeGc,
         activeRunsBacklog,
         strandedWorkOrders,
+        gateRepeatFailures,
         premergePendingRuns,
         parkedRuns,
         defaultBranchCi,
@@ -754,6 +759,7 @@ function allUnavailable(): InvariantSnapshot {
     worktreeGc: UNAVAILABLE,
     activeRunsBacklog: UNAVAILABLE,
     strandedWorkOrders: UNAVAILABLE,
+    gateRepeatFailures: UNAVAILABLE,
     premergePendingRuns: UNAVAILABLE,
     parkedRuns: UNAVAILABLE,
     defaultBranchCi: UNAVAILABLE,
