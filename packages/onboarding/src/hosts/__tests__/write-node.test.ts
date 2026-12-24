@@ -46,6 +46,13 @@ const directoryOpenDouble = vi.hoisted(() => ({
   fail: false,
   refused: [] as string[],
 }));
+/** When a target is set, its file is replaced right after the first read of it. */
+const readSwap = vi.hoisted(() => ({
+  target: undefined as string | undefined,
+  replacement: "",
+  reads: 0,
+  locked: false,
+}));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
@@ -73,6 +80,14 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         };
       }
       return handle;
+    },
+    readFile: async (...args: Parameters<typeof actual.readFile>) => {
+      const bytes = await actual.readFile(...args);
+      if (args[0] === readSwap.target && ++readSwap.reads === 1) {
+        readSwap.locked = (await actual.readdir(dirname(readSwap.target))).includes("fleet.json.lock");
+        await actual.writeFile(readSwap.target, readSwap.replacement);
+      }
+      return bytes;
     },
     rename: async (...args: Parameters<typeof actual.rename>) => {
       if (renameDouble.fail) {
@@ -724,6 +739,118 @@ describe("writeInstallation acceptance and model check", () => {
       await expect(readdir(dir)).resolves.toEqual(["fleet.json"]);
     } finally {
       directoryOpenDouble.fail = false;
+      await remove(dir);
+    }
+  });
+});
+
+describe("writeInstallation keeps a withheld setting", () => {
+  // Made up, and assembled so that no long literal sits in the code.
+  const salt = "9a8b7c6d5e4f3021".repeat(4);
+  const keep = ["policy.telemetry.salt"] as const;
+  const current = `${JSON.stringify({ ...baseFile, policy: { telemetry: { enabled: true, salt } } })}\n`;
+
+  function edited(): HostDraftCandidate {
+    return {
+      ...candidateFile(),
+      policy: { telemetry: { enabled: true, projectName: "edited" } },
+    } as unknown as HostDraftCandidate;
+  }
+
+  // O(1): one small write.
+  it("writes the salt of the file it replaces, and leaves the candidate as it was", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "fleet.json");
+    try {
+      await writeFile(file, current);
+      const candidate = edited();
+      const result = await writeInstallation({ file, candidate, keep, expectedHash: sha256Of(current) });
+      expect(result.status).toBe("written");
+      expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+        policy: { telemetry: { enabled: true, projectName: "edited", salt } },
+      });
+      expect(candidate).toEqual(edited());
+    } finally {
+      await remove(dir);
+    }
+  });
+
+  // O(1): one small write.
+  it("takes the salt from the one read whose hash matched, under the lock", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "fleet.json");
+    try {
+      await writeFile(file, current);
+      Object.assign(readSwap, {
+        target: file,
+        replacement: current.replace(salt, "1f2e3d4c5b6a7988".repeat(4)),
+        reads: 0,
+        locked: false,
+      });
+      const result = await writeInstallation({ file, candidate: edited(), keep, expectedHash: sha256Of(current) });
+      readSwap.target = undefined;
+      expect(result.status).toBe("written");
+      expect(readSwap).toMatchObject({ reads: 1, locked: true });
+      expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({ policy: { telemetry: { salt } } });
+    } finally {
+      readSwap.target = undefined;
+      await remove(dir);
+    }
+  });
+
+  // O(1): one small file, nothing written.
+  it("answers changed before it looks at what is to be kept", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "fleet.json");
+    try {
+      await writeFile(file, `${JSON.stringify(baseFile)}\n`);
+      const bytes = await readFile(file);
+      const result = await writeInstallation({ file, candidate: edited(), keep, expectedHash: sha256Of(current) });
+      expect(result).toMatchObject({ status: "refused", reason: "changed" });
+      expect(await readFile(file)).toEqual(bytes);
+    } finally {
+      await remove(dir);
+    }
+  });
+
+  // O(1): one small file, nothing written.
+  it("refuses with invalid and writes nothing when there is nothing to keep", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "fleet.json");
+    const text = `${JSON.stringify(baseFile)}\n`;
+    try {
+      await writeFile(file, text);
+      const result = await writeInstallation({ file, candidate: edited(), keep, expectedHash: sha256Of(text) });
+      expect(result).toEqual({
+        status: "refused",
+        file,
+        currentHash: sha256Of(text),
+        reason: "invalid",
+        errors: ["policy.telemetry.salt: cannot be kept; the current file holds none"],
+      });
+      expect(await readFile(file, "utf8")).toBe(text);
+      await expect(readdir(dir)).resolves.toEqual(["fleet.json"]);
+    } finally {
+      await remove(dir);
+    }
+  });
+
+  // O(1): one small write.
+  it("removes the salt of a candidate without one when nothing is kept", async () => {
+    const dir = await tempDir();
+    const file = join(dir, "fleet.json");
+    try {
+      await writeFile(file, current);
+      const candidate = { ...candidateFile(), policy: { telemetry: { enabled: false } } };
+      const result = await writeInstallation({
+        file,
+        candidate: candidate as unknown as HostDraftCandidate,
+        keep: [],
+        expectedHash: sha256Of(current),
+      });
+      expect(result.status).toBe("written");
+      expect(await readFile(file, "utf8")).not.toContain(salt);
+    } finally {
       await remove(dir);
     }
   });
