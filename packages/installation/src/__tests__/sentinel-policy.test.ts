@@ -7,7 +7,7 @@ import {
   SENTINEL_MIN_FREE_DISK_ROOTS_MAX,
   readSentinelPolicyBlock,
   resolveSentinelPolicy,
-} from '../policy.js';
+} from '../sentinel-policy.js';
 
 /** A minimal valid v2 file: one host with both required roles and a runner. */
 const validV2 = {

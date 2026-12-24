@@ -123,8 +123,8 @@ import {
   parseMergeRepositoryKey,
   SEAT_CONTEXT_TOKENS_BOUNDS,
   UNIT_SIZE_BOUNDS,
-  readSentinelPolicyBlock,
 } from './policy.js';
+import { readSentinelPolicyBlock } from './sentinel-policy.js';
 import { appendAll, hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
