@@ -10,7 +10,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
@@ -990,6 +990,43 @@ describe("fleet-v2 hosts edit", () => {
 // ---------------------------------------------------------------------------
 
 describe("fleet-v2 hosts remove", () => {
+  it("hosts refuses a subcommand named like an object property", async () => {
+    const dir = makeTempDir();
+    const file = path.join(dir, "fleet.json");
+    writeJsonFile(file, v2Installation(path.join(dir, "worktrees")));
+    for (const name of ["constructor", "toString", "__proto__"]) {
+      const { code, stdout, stderr } = await runHosts([name], file);
+      expect(code).toBe(2);
+      expect(stderr).toContain(`Unknown hosts subcommand: ${name}`);
+      expect(stdout).toBe("");
+    }
+  });
+
+  it("hosts remove writes nothing to the state directory when a store cannot be read", async () => {
+    for (const store of ["attempts.json", "reservations.json"]) {
+      const dir = makeTempDir();
+      const stateDir = makeTempDir();
+      const file = path.join(dir, "fleet.json");
+      const installation = v2Installation(path.join(dir, "worktrees"));
+      (installation as { hosts: Record<string, unknown> }).hosts.verifyhost = {
+        transport: "ssh",
+        sshAlias: "verifyhost.example",
+        worktreeRoot: path.join(dir, "verifyhost"),
+        roles: ["verifier"],
+      };
+      writeJsonFile(file, installation);
+      const before = readFileSync(file, "utf8");
+      writeFileSync(path.join(stateDir, store), "{ not json", "utf8");
+      const { code } = await runHosts(
+        ["remove", "verifyhost", "--yes", "--state-dir", stateDir],
+        file,
+      );
+      expect(code).toBe(1);
+      expect(readFileSync(file, "utf8")).toBe(before);
+      expect(readdirSync(stateDir)).toEqual([store]);
+    }
+  });
+
   it("refuses the orchestrator host", async () => {
     const dir = makeTempDir();
     const file = path.join(dir, "fleet.json");

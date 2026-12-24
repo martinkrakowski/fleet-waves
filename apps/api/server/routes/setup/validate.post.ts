@@ -3,7 +3,7 @@
 // with the salt masked. Nothing is written here.
 import type { H3Event } from "h3";
 import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
-import { resolveInstallationFile } from "@fleet/installation";
+import { positionedErrors, resolveInstallationFile } from "@fleet/installation";
 import {
   checkWritableInstallation,
   diffInstallationText,
@@ -40,7 +40,7 @@ export default defineEventHandler(async (event: H3Event) => {
   );
   return {
     ok: checked.ok,
-    errors: checked.ok ? [] : checked.errors,
+    errors: checked.ok ? [] : positionedErrors(body.candidate, checked.errors),
     diff,
     currentHash: readHashOf(current),
   };

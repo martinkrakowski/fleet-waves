@@ -1791,6 +1791,27 @@ describe('conductor reap --worktrees through production composition (C2)', () =>
         expect(calls.find).toBe(0);
         expect(calls.consume).toBe(0);
       });
+
+      it('takes no accept that was not answered by a signed decision', async () => {
+        const { authorize, calls } = authorizerWith(() => ({ questions: [unsigned] }), recoverable);
+        await expect(authorize(VALID_REQUEST)).resolves.toEqual(noApproval);
+        expect(calls.find).toBe(0);
+        expect(calls.consume).toBe(0);
+      });
+
+      it.each([
+        ['another project', { projectId: 'other-project' }],
+        ['another action scope', { actionScope: 'other-scope' }],
+        ['another head', { expectedHeadSha: 'f'.repeat(40) }],
+        ['a policy grant', { policyGrant: {} }],
+      ])('takes no approval whose request has %s', async (_name, change) => {
+        const { authorize, calls } = authorizerWith(() => ({ questions: [matching] }), {
+          ...recoverable,
+          coordinationRequest: { ...recoverable.coordinationRequest, ...change },
+        });
+        await expect(authorize(VALID_REQUEST)).resolves.toEqual(noApproval);
+        expect(calls).toMatchObject({ find: 1, resolve: 0, consume: 0 });
+      });
     });
   });
 
