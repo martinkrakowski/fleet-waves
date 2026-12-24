@@ -1983,6 +1983,18 @@ describe("upstream time limits", () => {
     }
   });
 
+  it("reads a connection cut after a complete JSON text as unreadable", async () => {
+    const cut: Answer = (response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.write('{"done":true}', () => response.destroy());
+    };
+    const { apiBaseUrl } = await upstream({ exchange: token, write: cut });
+    expect(await write(await sessionIn(), apiBaseUrl)).toEqual({
+      status: 200,
+      body: { error: "the api boundary answer was unreadable" },
+    });
+  });
+
   it("ends a body whose limit had passed before it was read", async () => {
     const fetchImpl: typeof fetch = async (_input, init) => {
       await new Promise((resolve) => (init!.signal!.onabort = resolve));

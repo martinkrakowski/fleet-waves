@@ -1374,6 +1374,21 @@ function snapshotRefreshFromMainRequest(request: unknown): RefreshFromMainReques
   return snap as unknown as RefreshFromMainRequest;
 }
 
+/** The clone's own settings, read by name before a refresh runs its first git command. */
+async function refreshConfigRefusal(
+  executor: CommandExecutorPort,
+  worktreePath: string,
+): Promise<RefreshFromMainResult | null> {
+  const check = await checkCloneConfigTrusted(executor, worktreePath, GIT_TIMEOUT_MS);
+  if (check.outcome === 'refused') {
+    return { outcome: 'refused', reason: 'git-refused' };
+  }
+  if (check.outcome === 'unknown') {
+    return { outcome: 'unknown', reason: 'worktree configuration could not be read' };
+  }
+  return null;
+}
+
 function parseWorktreeStatusCounts(stdout: string): WorktreeStatusCounts {
   let tracked = 0;
   let untracked = 0;
@@ -2365,6 +2380,10 @@ export class WorkspaceAdapter implements WorkspacePort {
       executor = this.executorFor(snap.recordedHost);
     } catch {
       return { outcome: 'unknown', reason: 'worktree host could not be resolved' };
+    }
+    const configRefusal = await refreshConfigRefusal(executor, worktreePath);
+    if (configRefusal !== null) {
+      return configRefusal;
     }
     const git = async (
       args: readonly string[],

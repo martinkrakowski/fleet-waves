@@ -444,3 +444,84 @@ describe("createChangeRelay open bounds", () => {
     expect(cancelled).toBe(true);
   });
 });
+
+describe("createChangeRelay redirects", () => {
+  it("asks fetch to refuse a redirect", async () => {
+    const calls: FetchCall[] = [];
+    // As fetch does: a redirected answer rejects when the request says so.
+    const redirected = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      if (init?.redirect === "error") {
+        throw new TypeError("unexpected redirect");
+      }
+      return new Response(signalBody([SIGNAL_LINE]), { status: 200 });
+    }) as typeof fetch;
+    const relay = await createChangeRelay({ url: "http://127.0.0.1:3001", token: TOKEN, fetchImpl: redirected });
+    expect(relay.status).toBe("unavailable");
+    expect(calls[0]?.init?.redirect).toBe("error");
+    expect(calls[0]?.init?.headers).toEqual({ accept: "application/x-ndjson", authorization: `Bearer ${TOKEN}` });
+  });
+});
+
+describe("createChangeRelay caller signal", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function listening(body: ReadableStream<Uint8Array>) {
+    const caller = new AbortController();
+    const added = vi.spyOn(caller.signal, "addEventListener");
+    const removed = vi.spyOn(caller.signal, "removeEventListener");
+    const relay = await createChangeRelay({
+      url: "http://127.0.0.1:3001",
+      token: null,
+      fetchImpl: fakeFetch(200, body, []),
+      signal: caller.signal,
+      maxLineBufferBytes: 100,
+      heartbeatIntervalMs: 60_000,
+      idleTimeoutMs: 5000,
+    });
+    if (relay.status !== "streaming") {
+      throw new Error("relay did not stream");
+    }
+    expect(added).toHaveBeenCalledTimes(1);
+    expect(removed).not.toHaveBeenCalled();
+    const listener = added.mock.calls[0]?.[1];
+    return { body: relay.body, expectReleased: () => expect(removed.mock.calls).toEqual([["abort", listener]]) };
+  }
+
+  const unterminated = (text: string) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(text));
+      },
+    });
+
+  const broken = () =>
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new Error("broken"));
+      },
+    });
+
+  it.each<[string, () => ReadableStream<Uint8Array>]>([
+    ["the upstream ends", () => signalBody([SIGNAL_LINE])],
+    ["the upstream breaks", broken],
+    ["the upstream falls silent", () => new ReadableStream<Uint8Array>({})],
+    ["a line outgrows the buffer", () => unterminated("x".repeat(500))],
+  ])("stops listening to the caller when the stream ends: %s", async (_name, upstream) => {
+    vi.useFakeTimers();
+    const relay = await listening(upstream());
+    const text = new Response(relay.body).text();
+    await vi.advanceTimersByTimeAsync(5000);
+    await text;
+    relay.expectReleased();
+  });
+
+  it("stops listening to the caller when the stream is cancelled", async () => {
+    const relay = await listening(new ReadableStream<Uint8Array>({}));
+    await relay.body.cancel();
+    relay.expectReleased();
+  });
+});
+

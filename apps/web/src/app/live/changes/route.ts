@@ -7,19 +7,12 @@
  */
 
 import { readWebClientApiToken } from "../../../lib/api-client";
+import { configuredApiOrigin } from "../../../lib/api/configured-origin";
 import { createChangeRelay } from "../../../lib/live/changes-relay";
 import { verifySameOriginRequest } from "../../../lib/write-proxy";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-
-function apiOrigin(): string {
-  const raw =
-    typeof process !== "undefined"
-      ? (process.env.FLEET_API_URL ?? process.env.NEXT_PUBLIC_FLEET_API_URL)
-      : undefined;
-  return (raw ?? "").trim();
-}
 
 const MAX_ACTIVE_RELAYS = 8;
 const ACTIVE_RELAYS_KEY = Symbol.for("fleet.web.activeChangeRelays");
@@ -95,12 +88,12 @@ export async function GET(request: Request): Promise<Response> {
   if (!originCheck.ok) {
     return jsonRefusal(403, { error: originCheck.error });
   }
-  const origin = apiOrigin();
-  if (origin.length === 0) {
-    return new Response(JSON.stringify({ reason: "api boundary is not configured" }), {
-      status: 503,
-      headers: { "content-type": "application/json", "cache-control": "no-store" },
-    });
+  const api = configuredApiOrigin();
+  if (api.status === "unconfigured") {
+    return jsonRefusal(503, { reason: "api boundary is not configured" });
+  }
+  if (api.status === "invalid") {
+    return jsonRefusal(503, { reason: api.reason });
   }
 
   if (activeRelays() >= MAX_ACTIVE_RELAYS) {
@@ -131,7 +124,7 @@ export async function GET(request: Request): Promise<Response> {
   let relay: Awaited<ReturnType<typeof createChangeRelay>>;
   try {
     relay = await createChangeRelay({
-      url: origin,
+      url: api.origin,
       token: readWebClientApiToken(),
       signal: request.signal,
     });
