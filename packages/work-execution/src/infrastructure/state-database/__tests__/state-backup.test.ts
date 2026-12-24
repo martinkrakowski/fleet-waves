@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { openStateConnection } from '../open-state-connection.js';
 import {
@@ -85,6 +85,17 @@ function listed(stateDir: string): string[] {
 }
 
 const NINE_DAYS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+/** Opens real connections that close and then report a failure. */
+const closingBadly: typeof openStateConnection = (options) => {
+  const connection = openStateConnection(options);
+  const close = connection.close.bind(connection);
+  connection.close = () => {
+    close();
+    throw new Error('close failed');
+  };
+  return connection;
+};
 
 /** A connection whose two check statements answer with the given values. */
 function answering(integrity: unknown, count: unknown): () => DatabaseSync {
@@ -317,6 +328,61 @@ describe('state database backup', () => {
     expect(result.outcome).toBe('backed-up');
     expect(seen).toEqual([{ path: join(folder, `${COPY}.partial`), finalExists: false }]);
     expect(lstatSync(join(folder, COPY)).nlink).toBe(1);
+  });
+
+  it('refuses an existing copy before it copies anything', async () => {
+    const stateDir = makeDir();
+    liveDatabase(stateDir);
+    earlierCopies(stateDir, [1]);
+    writeFileSync(join(stateDir, 'backups', COPY), 'kept');
+    const before = listed(stateDir);
+    const backup = vi.fn(() => Promise.resolve(0));
+
+    await expect(
+      backupStateDatabase({
+        stateDir,
+        nowIso: NOW,
+        loadSqlite: () => ({ DatabaseSync: class {}, backup }) as never,
+      }),
+    ).resolves.toEqual({ outcome: 'refused', reason: 'target-exists' });
+
+    expect(backup).not.toHaveBeenCalled();
+    expect(listed(stateDir)).toEqual(before);
+  });
+
+  it('answers the reason of the refusal when closing fails', async () => {
+    const stateDir = makeDir();
+    liveDatabase(stateDir);
+    const [earlier] = earlierCopies(stateDir, [1]);
+    writeFileSync(join(stateDir, 'backups', `${COPY}.partial`), 'left');
+
+    await expect(backupStateDatabase({ stateDir, nowIso: NOW, open: closingBadly })).resolves.toEqual({
+      outcome: 'refused',
+      reason: 'target-exists',
+    });
+    expect(listed(stateDir)).toEqual([earlier, `${COPY}.partial`]);
+
+    const damaged = (): DatabaseSync => {
+      const connection = answering([], { records: 1 })();
+      connection.close = () => {
+        throw new Error('close failed');
+      };
+      return connection;
+    };
+    expect(checkStateDatabaseFile('/unused', { open: damaged })).toEqual({
+      ok: false,
+      reason: 'check-failed',
+    });
+  });
+
+  it('answers the finished copy when closing fails', async () => {
+    const stateDir = makeDir();
+    liveDatabase(stateDir, 3);
+
+    const result = await backupStateDatabase({ stateDir, nowIso: NOW, open: closingBadly });
+
+    expect(result).toMatchObject({ outcome: 'backed-up', name: COPY, records: 3 });
+    expect(listed(stateDir)).toEqual([COPY]);
   });
 
   it('does not replace a file that takes the final name during the run', async () => {

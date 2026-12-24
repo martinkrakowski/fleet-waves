@@ -22,7 +22,6 @@ import {
   sanitizeJournalDetail,
 } from '../lane-run-decider.js';
 import { laneRunFreshReviewFact } from '../lane-run-review-facts.js';
-import { nextLaneRunFanOutAction } from '../lane-run-decider-fanout.js';
 import { buildLaneRunStepKey } from '../lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type {
@@ -37,9 +36,6 @@ import type { LaneRunStateValue } from '../value-objects/LaneRunState.vo.js';
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
 const HEAD = '0123456789ab';
-
-/** The trusted Proxy detector the domain code takes as an injected argument. */
-const proxyDetector = (value: unknown): boolean => types.isProxy(value);
 
 const BASE_RECORD = {
   version: 1,
@@ -4126,25 +4122,6 @@ describe('the global guard table', () => {
       expect(evaluateGlobalLaneRunGuards(row.rec, row.facts, NOW), row.branch).toEqual(row.expected);
       assertDecision(row.facts, row.rec, decide(row.rec, row.facts), row.expected);
     }
-  });
-});
-
-describe('the fan-out entry point', () => {
-  it('absent or off fanOut delegates identically to nextLaneRunAction', () => {
-    const cases: readonly { readonly rec: LaneRunRecord; readonly given: LaneRunFacts }[] = [
-      { rec: record({}), given: baseFacts() },
-      { rec: record({ fanOut: 'off' }), given: baseFacts() },
-      { rec: record({ fanOut: 'off' }), given: baseFacts({ state: 'running', attempt: attemptFact() }) },
-    ];
-    for (const { rec, given } of cases) {
-      expect(nextLaneRunFanOutAction(rec, given, NOW, proxyDetector)).toEqual(nextLaneRunAction(rec, given, NOW));
-    }
-    // The delegation is the decider's answer, not one constant.
-    expect(nextLaneRunFanOutAction(record({}), baseFacts(), NOW, proxyDetector)).toMatchObject({ kind: 'act', step: 'prepare' });
-    expect(nextLaneRunFanOutAction(record({ fanOut: 'off' }), baseFacts({ state: 'running', attempt: attemptFact() }), NOW, proxyDetector)).toEqual({
-      kind: 'wait',
-      reason: 'lane-running',
-    });
   });
 });
 

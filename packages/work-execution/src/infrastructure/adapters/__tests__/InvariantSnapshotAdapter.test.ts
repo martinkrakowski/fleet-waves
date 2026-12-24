@@ -394,6 +394,39 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect((await read(build().adapter)).strandedWorkOrders).toEqual(UNAVAILABLE);
   });
 
+  it('forwards the gateRepeatFailures reader answer under its own key with the remaining budget', async () => {
+    const seen: number[] = [];
+    const answer = [{ signature: 'command-1:0123abcd:a.test.ts', runId: 'run-1', failedAtIso: '2026-12-02T11:30:00.000Z' }];
+    const { adapter } = build({
+      readers: {
+        gateRepeatFailures: async (ms) => {
+          seen.push(ms);
+          return answer;
+        },
+      },
+    });
+    const snap = await read(adapter, 4000);
+    expect((snap as unknown as Record<string, unknown>).gateRepeatFailures).toEqual(answer);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBeGreaterThan(0);
+    expect(seen[0]).toBeLessThanOrEqual(4000);
+  });
+
+  it('reports gateRepeatFailures unavailable when its reader is absent or throws', async () => {
+    const throwing = build({
+      readers: {
+        gateRepeatFailures: async () => {
+          throw new Error('unreadable');
+        },
+        haltMarker: async () => ({ state: 'clear' }),
+      },
+    });
+    for (const adapter of [build().adapter, throwing.adapter]) {
+      expect(((await read(adapter)) as unknown as Record<string, unknown>).gateRepeatFailures).toEqual(UNAVAILABLE);
+    }
+    expect((await read(throwing.adapter)).haltMarker).toEqual({ state: 'clear' });
+  });
+
   it('forwards the premergePendingRuns and parkedRuns reader answers under their own keys', async () => {
     const pendingAnswer = [{ sinceIso: '2026-12-02T11:00:00.000Z' }];
     const parkedAnswer = [{ parkedSinceIso: '2026-12-02T10:00:00.000Z' }, { parkedSinceIso: '2026-12-02T10:30:00.000Z' }];
@@ -600,7 +633,7 @@ describe('InvariantSnapshotAdapter refusals', () => {
       const snap = await read(adapter, deadline);
       for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
       expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
-      expect(Object.keys(snap)).toHaveLength(20);
+      expect(Object.keys(snap)).toHaveLength(21);
       expect(executor.calls).toHaveLength(0);
     }
   });

@@ -25,11 +25,14 @@ made available (the FSL future-licence grant in [LICENSE](LICENSE)).
 | `apps/cli`, `apps/api`, `apps/web`, `apps/mcp` | Product |
 | `bin/ocm-run`, `bin/agy-run` (run on customers' own hosts; hash-pinned, so no per-file header) | Integration surface (Apache-2.0) |
 | `packages/hostd-protocol`, `apps/hostd` (the `fleet-hostd` protocol definitions and the agent run on customers' own hosts; scaffold only, no behaviour yet) | Integration surface (Apache-2.0) |
+| `packages/contracts` (`@fleet-waves/contracts`, what a client of the `/v1` API may rely on) | Integration surface (Apache-2.0) |
 | `bin/agy-round`, `bin/fleet-host-bootstrap`, `bin/gate-slot`, `bin/kill-worktree-tree` | Product |
 
 ## Integration surface packages
 
 The `fleet-hostd` protocol package (`packages/hostd-protocol`) and agent (`apps/hostd`) are in the Integration surface tier (Apache-2.0). Each carries its own LICENSE. They are a scaffold only; behaviour lands in later changes.
+
+The API contracts package (`packages/contracts`) is in the same tier and carries its own LICENSE.
 
 ## Contributions
 
