@@ -21,4 +21,5 @@ export * from "./ReviewTransportRouter.js";
 export * from "./spawn-run.js";
 export * from "./SshExecutor.adapter.js";
 export * from "./state-files.js";
+export * from "./transport-errors.js";
 export * from "./VerificationExecutorAdapter.adapter.js";

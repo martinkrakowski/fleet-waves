@@ -530,11 +530,14 @@ export async function withFileLock<T>(
 const TEMP_OPEN_ATTEMPTS = 8;
 
 /**
- * Write `bytes` through an exclusively created, randomly named temp file, then rename it over the
- * target. A name that already exists is never reused, truncated or removed: a fresh name is tried.
+ * Write bytes durably and atomically: an exclusively created, randomly named temp file is synced,
+ * renamed over the target, and the containing directory is synced. A name that already exists is never
+ * reused, truncated or removed: a fresh name is tried. A failure before the rename leaves the prior
+ * content and removes the temp file; a directory sync failure fails the write.
  */
 async function writeBufferAtomically(filePath: string, bytes: Buffer): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const dirPath = path.dirname(filePath);
+  await fs.mkdir(dirPath, { recursive: true });
   let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
   let tempPath = '';
   for (let attempt = 0; handle === undefined; attempt += 1) {
@@ -549,6 +552,7 @@ async function writeBufferAtomically(filePath: string, bytes: Buffer): Promise<v
   try {
     try {
       await handle.writeFile(bytes);
+      await handle.sync();
     } finally {
       await handle.close();
     }
@@ -557,11 +561,18 @@ async function writeBufferAtomically(filePath: string, bytes: Buffer): Promise<v
     await fs.rm(tempPath, { force: true }).catch(() => undefined);
     throw error;
   }
+  // The rename is durable only once the directory entry is synced; a failure here is a failed write.
+  const dirHandle = await fs.open(dirPath, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+  try {
+    await dirHandle.sync();
+  } finally {
+    await dirHandle.close();
+  }
 }
 
 /**
- * Persist JSON data via an atomic write: an exclusively created, randomly named temp file is
- * renamed over the target path.
+ * Persist JSON data via an atomic write: syncs an exclusively created, randomly named
+ * temp file, renames it over the target path, then syncs the directory.
  */
 export async function writeJsonAtomically(filePath: string, data: unknown): Promise<void> {
   await writeBufferAtomically(filePath, Buffer.from(`${JSON.stringify(data, null, 2)}\n`, 'utf8'));
