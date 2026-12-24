@@ -1,16 +1,12 @@
 import { decideConductorReviewOutcome } from './lane-run-decider.js';
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import { parseLaneRunKey } from './lane-run-keys.js';
-import type { LaneRunRecord } from './lane-run-records.js';
+import { laneRunFixRoundLimitOf, type LaneRunRecord } from './lane-run-records.js';
 import { afterLaneRunFailure } from './lane-run-transitions.js';
+import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 
-/** An own data property of `source`; a getter is never run. */
-function dataOf(source: unknown, key: string): unknown {
-  if (source === null || typeof source !== 'object') {
-    return undefined;
-  }
-  return Object.getOwnPropertyDescriptor(source, key)?.value;
-}
+/** A receipt with more findings than this is never read as an outside fail. */
+const FINDINGS_MAX = 999;
 
 /**
  * A `failed` pre-merge receipt with only `minor`/`nit` findings that answers a
@@ -23,15 +19,16 @@ export function isOutsideMinorPreMergeFail(
   entries: readonly LaneRunJournalEntryRecord[],
 ): boolean {
   try {
-    const requestId = dataOf(receipt, 'requestId');
-    const findings = dataOf(receipt, 'findings');
+    const snapshot = snapshotPlainDataRecord(receipt);
+    const requestId = snapshot?.requestId;
+    const findings = readBoundedDenseArray(snapshot?.findings, FINDINGS_MAX);
     if (
       typeof requestId !== 'string' ||
-      dataOf(receipt, 'verdict') !== 'failed' ||
-      !Array.isArray(findings) ||
+      snapshot?.verdict !== 'failed' ||
+      findings === null ||
       findings.length === 0 ||
       decideConductorReviewOutcome(receipt).outcome !== 'passed' ||
-      !findings.every((finding) => ['minor', 'nit'].includes(dataOf(finding, 'severity') as string))
+      !findings.array.every((finding) => ['minor', 'nit'].includes(snapshotPlainDataRecord(finding)?.severity as string))
     ) {
       return false;
     }
@@ -54,14 +51,14 @@ export function isOutsideMinorPreMergeFail(
  */
 export function preMergeOutcomeOf(
   receipt: unknown,
-  record: Pick<LaneRunRecord, 'runId' | 'tier' | 'round'>,
+  record: Pick<LaneRunRecord, 'runId' | 'tier' | 'round' | 'fixRoundLimit'>,
   entries: readonly LaneRunJournalEntryRecord[],
 ): 'passed' | 'failed' | 'unknown' {
   const outcome = decideConductorReviewOutcome(receipt).outcome;
   if (
     outcome !== 'passed' ||
     record.tier !== 2 ||
-    afterLaneRunFailure(record.round, 'pre-merge').kind !== 'enter' ||
+    afterLaneRunFailure(record.round, 'pre-merge', laneRunFixRoundLimitOf(record)).kind !== 'enter' ||
     !isOutsideMinorPreMergeFail(receipt, record.runId, entries)
   ) {
     return outcome;

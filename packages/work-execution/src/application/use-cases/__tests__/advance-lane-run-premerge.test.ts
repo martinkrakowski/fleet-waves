@@ -829,20 +829,31 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
   });
 
-  it("a minor-only fail answering the run's own pre-merge request still releases the hold", async () => {
+  it("a minor-only fail answering the run's own pre-merge request is no failure: the hold waits for the owner receipt", async () => {
     const harness = await mergingHarness(runRecord(), { premergeMode: 'auto-attest' });
     await seedConductorPreMerge(harness, 'review-conductor-1');
     harness.setReceiptAnswer(minorFailFor('review-conductor-1'));
-    await advance(harness);
-    const entries = await harness.runJournal.listForRun(RUN_ID);
-    expect(entries.some((entry) => entry.reasonCode === 'premerge-failure')).toBe(false);
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(harness.forgeRequests.map((request) => request.status?.state)).toEqual(['pending']);
+  });
+
+  it('a run already waiting on a pending premerge intent posts failure and enters fixing once an outside fail is recorded', async () => {
+    const harness = await mergingHarness();
+    await seedConductorPreMerge(harness, 'review-conductor-1');
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    harness.setReceiptAnswer(minorFailFor('review-external-1'));
+    expect(await advance(harness)).toMatchObject({ step: 'premerge', reasonCode: 'premerge-failure' });
+    expect(harness.forgeRequests.map((request) => request.status?.state)).toEqual(['pending', 'failure']);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
   });
 
   it('an outside minor-only fail reads passed when no fix round is left, and for tier 1', () => {
     const answer = minorFailFor('review-external-1');
     if (answer.outcome !== 'found') throw new Error('fixture');
-    const outcome = (tier: 1 | 2, round: number) => preMergeOutcomeOf(answer.receipt, { runId: RUN_ID, tier, round }, []);
+    const outcome = (tier: 1 | 2, round: number, fixRoundLimit?: 1) =>
+      preMergeOutcomeOf(answer.receipt, { runId: RUN_ID, tier, round, fixRoundLimit }, []);
     expect([outcome(2, 0), outcome(2, 1), outcome(2, 2), outcome(1, 0)]).toEqual(['failed', 'failed', 'passed', 'passed']);
+    expect([outcome(2, 0, 1), outcome(2, 1, 1)]).toEqual(['failed', 'passed']);
   });
 
   it('after premerge success was posted, a later outside minor-only fail changes nothing', async () => {

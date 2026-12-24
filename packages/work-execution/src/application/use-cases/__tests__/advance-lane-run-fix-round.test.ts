@@ -4898,6 +4898,17 @@ describe('AdvanceLaneRunUseCase fix-round prepare from a failed pre-merge receip
     expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([['[minor] src/ex.ts:30 — a small remark']]);
   });
 
+  it('a recorded minor-only failure on a file the lane did not change still prepares, naming the finding', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedFailedHold(harness, 'review-passed', () => recorded([{ ...minor, filePath: 'src/other.ts' }]));
+    harness.setChangedPaths(['src/ex.ts']);
+    // The path must be tracked for the scope rule to read it as out of scope.
+    harness.deps.artifactPort.readTrackedPaths = async () => ['src/ex.ts', 'src/other.ts'];
+
+    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([['[minor] src/other.ts:30 — a small remark']]);
+  });
+
   it('a failure of the conductor\'s own pre-merge review hands its findings over too, with or without the posted status', async () => {
     for (const post of [true, false]) {
       const harness = await makeHarness(runRecord(), [collectedAttempt()]);
