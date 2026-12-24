@@ -340,6 +340,25 @@ describe("LeaseStore leases", () => {
     expect(store.append("job-2", "lease-1", 1, chunk(800))).toBe("ok");
     expect(store.sinkOf("job-1")).toEqual([]);
   });
+  it("accepts a batch as the first call after another job's lease ends and frees its share of the global ceiling", () => {
+    clock = 1_000_000;
+    counter = 0;
+    const store = new LeaseStore({ now: () => clock, randomToken: () => `token-${(counter += 1)}-${"x".repeat(40)}`, sinkPerJobBytes: 1_000, sinkTotalBytes: 1_500 });
+    store.enqueue(A, spec({ ttlMs: 2_000, trailing: [] }));
+    store.enqueue(A, spec({ jobId: "job-2", ttlMs: 600_000, trailing: [] }));
+    const first = grantOf(store.take(A));
+    const second = grantOf(store.take(A));
+    const batch = (jobId: string) => [
+      { kind: "chunk" as const, frame: { jobId, leaseId: "lease-1", epoch: 1 }, chunk: { type: "log.chunk" as const, name: "s", offset: 0, data: new Uint8Array(800) } },
+    ];
+    expect(store.applyBatch("job-1", first.jobToken, batch("job-1"))).toBe("ok");
+    expect(store.applyBatch("job-2", second.jobToken, batch("job-2"))).toBe("full");
+    expect(store.sinkOf("job-2")).toEqual([]);
+    clock += 2_000;
+    expect(store.applyBatch("job-2", second.jobToken, batch("job-2"))).toBe("ok");
+    expect(store.sinkOf("job-2").length).toBe(1);
+    expect(store.sinkOf("job-1")).toEqual([]);
+  });
   it("bounds pending cancels and scripted frames", () => {
     const store = make();
     store.enqueue(A, spec({ trailing: [] }));
