@@ -48,7 +48,7 @@ describe("LiveOperationsCard acceptance wiring", () => {
   });
 
   it("disables the button with the eligibility reason and repeats clicks while pending", () => {
-    expect(card).toContain("disabled={!eligibility.eligible || acceptancePending}");
+    expect(card).toContain("disabled={!eligibility.eligible || running !== null}");
     expect(card).toContain("{eligibility.reason}");
   });
 
@@ -67,8 +67,59 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(card).toContain("result.receiptId");
     expect(card).toContain("result.candidateHeadSha");
     expect(card).toContain("result.reason");
-    expect(card).toContain("onActionComplete(");
-    expect(card).toContain("void router.refresh()");
+    expect(card).toContain("attemptWrites.finish(data.attemptId, announcement, true)");
+    expect(client).toContain("void router.refresh()");
+  });
+
+  it("refreshes on an unknown action outcome and shows what to do next", () => {
+    expect(card).toMatch(
+      /case "unknown":[\s\S]*?followUp: UNKNOWN_OUTCOME_FOLLOW_UP,\s*\},\s*true,/,
+    );
+    expect(card).toContain("<p>{banner.followUp}</p>");
+    expect(card).toContain("writeAnswerPayload(result)");
+  });
+
+  it("gives unknown, timed out and different-head acceptance their own text", () => {
+    expect(card).toContain('result.kind === "unknown"');
+    expect(card).toContain('result.kind === "malformed-response"');
+    expect(card).toContain("Acceptance answer named a different head.");
+    expect(card).toContain("Request acceptance outcome unknown for attempt");
+    expect(card).toContain("Request acceptance answered for a different head for attempt");
+  });
+
+  it("reloads and says what to do after an unknown acceptance", () => {
+    expect(card).toMatch(
+      /result\.kind === "unknown"\)\) \{\s*setBanner\(\{[^}]*followUp: UNKNOWN_OUTCOME_FOLLOW_UP,/,
+    );
+    expect(client).toMatch(
+      /write\.reload && attemptWrites\.takeReload\(data\.attemptId\)\) \{\s*void router\.refresh\(\);/,
+    );
+  });
+
+  it("only opens a dialog on a click; a write follows its confirm alone", () => {
+    expect(card.match(/onClick=\{[^\n]*/g)).toEqual([
+      "onClick={() => setPendingOp(op)}",
+      "onClick={() => setAcceptanceOpen(true)}",
+      "onClick={() => void copy(hint)}",
+    ]);
+    for (const name of ["confirmAction", "confirmAcceptance"]) {
+      expect(card.match(new RegExp(`${name}\\(`, "g"))).toHaveLength(2);
+      expect(card).toMatch(new RegExp(`onConfirm=\\{\\(\\) => void ${name}\\(`));
+    }
+    expect(card.match(/executeWrite\(/g)).toHaveLength(1);
+    expect(card.match(/requestAttemptAcceptance\(/g)).toHaveLength(1);
+  });
+
+  it("ties every card to its attempt, so dialogs and input do not move to another", () => {
+    expect(client.match(/<LiveOperationsCard\s+key=\{data\.attemptId\}/g)).toHaveLength(3);
+    expect(client.match(/<LiveOperationsCard/g)).toHaveLength(3);
+  });
+
+  it("keeps no write state in the card: the store holds it per attempt", () => {
+    expect(card).toContain("useAttemptWrite(data.attemptId)");
+    expect(card).not.toMatch(/useState[^\n]*(InFlight|Banner|Pending\(false)/);
+    expect(card).toContain("const disabled = disabledReason !== null || running !== null;");
+    expect(client).toContain("announcementOn(data.attemptId, writtenId, text)");
   });
 
   it("keeps the mutating acceptance path out of the client component", () => {
@@ -78,9 +129,9 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(client).not.toMatch(/console\./);
   });
 
-  it("passes the found attempt and the action-complete callback down", () => {
+  it("passes the found attempt down and hears results from the store", () => {
     expect(client).toContain('attempt={data.view === "found" ? data.attempt : null}');
     expect(client).toContain("attempt={data.attempt}");
-    expect(client).toContain("onActionComplete={onActionComplete}");
+    expect(client).toContain("attemptWrites.onResult(");
   });
 });
