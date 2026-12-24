@@ -23,6 +23,7 @@ import type {
   RecordAttentionItemResult,
 } from '@fleet/operator-coordination';
 
+import { autoMergeRoutingKey } from '../../../domain/auto-merge.js';
 import { PolicyMergeGrantAdapter } from '../PolicyMergeGrantAdapter.adapter.js';
 import { AutoMergeOwnerRoutingAdapter } from '../AutoMergeOwnerRoutingAdapter.adapter.js';
 import type { PolicyMergeGrantRequest } from '../../../application/ports/out/PolicyMergeGrantPort.out-port.js';
@@ -328,23 +329,70 @@ describe('AutoMergeOwnerRoutingAdapter', () => {
     expect(request.options.some((option) => option.id === request.recommendation.optionId)).toBe(true);
   });
 
-  it.each([
-    ['the composed title', 'attempt-example-1', 'Auto-merge held attempt attempt-example-1: high-risk'],
-    ['the fixed title for an attempt id with a line break', 'attempt\nexample', 'Auto-merge held an attempt'],
-    ['the fixed title for one over the byte bound', '\u00e9'.repeat(150), 'Auto-merge held an attempt'],
-  ])('asks the real question use case with %s', async (_name, attemptId, title) => {
+  function realAsk(): {
+    readonly ownerQuestionRepo: OwnerQuestionRepositoryAdapter;
+    readonly adapter: AutoMergeOwnerRoutingAdapter;
+  } {
     const ownerQuestionRepo = new OwnerQuestionRepositoryAdapter();
+    let minted = 0;
     const adapter = new AutoMergeOwnerRoutingAdapter({
       askOwnerQuestion: new AskOwnerQuestionUseCase({
         ownerQuestionRepo,
         requestRepo: new CoordinationRequestRepositoryAdapter(),
         clock: { nowIso: () => '2026-10-28T00:00:00.000Z' },
       }),
-      newQuestionId: () => 'question-1',
+      newQuestionId: () => `question-${++minted}`,
     });
+    return { ownerQuestionRepo, adapter };
+  }
 
-    await expect(adapter.askOwner(makeNotice({ attemptId }))).resolves.toEqual({ outcome: 'recorded' });
+  /** A notice keyed as the attempt use case keys it, so the attempt id is in the key. */
+  function keyedNotice(attemptId: string, workOrderId = 'work-order-example-1'): AutoMergeNotice {
+    return makeNotice({ attemptId, workOrderId, key: autoMergeRoutingKey(attemptId, HEAD_ONE, 'high-risk') });
+  }
+
+  it.each([
+    ['a plain attempt id', 'attempt-example-1', 'Auto-merge held attempt attempt-example-1: high-risk'],
+    ['an attempt id with a line break', 'attempt\nexample', 'Auto-merge held an attempt'],
+    ['an attempt id with a space', 'attempt example', 'Auto-merge held attempt attempt example: high-risk'],
+    ['an attempt id over the byte and key bounds', '\u00e9'.repeat(300), 'Auto-merge held an attempt'],
+  ])('asks once through the real question use case for %s', async (_name, attemptId, title) => {
+    const { ownerQuestionRepo, adapter } = realAsk();
+    const notice = keyedNotice(attemptId);
+
+    await expect(adapter.askOwner(notice)).resolves.toEqual({ outcome: 'recorded' });
+    await expect(adapter.askOwner(notice)).resolves.toEqual({ outcome: 'exists' });
     expect((await ownerQuestionRepo.get('question-1'))?.title).toBe(title);
+  });
+
+  it('keeps a routing key the question store takes as it stands', async () => {
+    const { ownerQuestionRepo, adapter } = realAsk();
+    const notice = keyedNotice('attempt-example-1');
+
+    await adapter.askOwner(notice);
+
+    expect((await ownerQuestionRepo.get('question-1'))?.idempotencyKey).toBe(notice.key);
+  });
+
+  it('gives two attempts whose keys cannot be taken their own questions', async () => {
+    const { ownerQuestionRepo, adapter } = realAsk();
+
+    await expect(adapter.askOwner(keyedNotice('attempt\none'))).resolves.toEqual({ outcome: 'recorded' });
+    await expect(adapter.askOwner(keyedNotice('attempt\ntwo'))).resolves.toEqual({ outcome: 'recorded' });
+    expect(await ownerQuestionRepo.list({})).toHaveLength(2);
+  });
+
+  it.each([
+    ['a control character', 'work\norder', 'work\\u000aorder'],
+    ['a bidi character', 'work\u202eorder', 'work\\u202eorder'],
+    ['enough of them to pass the byte bound', '\n'.repeat(100), '\\u000a'.repeat(42) + '\\u00'],
+  ])('asks with the work order escaped when its id holds %s', async (_name, workOrderId, ref) => {
+    const { ownerQuestionRepo, adapter } = realAsk();
+
+    await expect(adapter.askOwner(keyedNotice('attempt-example-1', workOrderId))).resolves.toEqual({
+      outcome: 'recorded',
+    });
+    expect((await ownerQuestionRepo.get('question-1'))?.blocks).toEqual([{ kind: 'work-order', ref }]);
   });
 
   it('sends the same ask on a repeat; only the question id changes', async () => {

@@ -38,7 +38,8 @@ const OPTION_ID_MAX_CHARS = 64;
 const OPTION_TEXT_MAX_CHARS = 1024;
 const ANSWER_TEXT_MAX_CHARS = 4096;
 const RECORD_JSON_MAX_CHARS = 32768;
-const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7e]{1,256}$/;
+/** The shape of an idempotency key; an asker that derives its key from free text checks it first. */
+export const OWNER_QUESTION_KEY_PATTERN = /^[\x21-\x7e]{1,256}$/;
 
 /**
  * The smallest JSON a valid option can serialize to (one non-empty character
@@ -852,7 +853,7 @@ function readIdempotencyKey(input: OwnerQuestionRecordInput): string | undefined
   }
   if (
     typeof value !== 'string' ||
-    !IDEMPOTENCY_KEY_PATTERN.test(value) ||
+    !OWNER_QUESTION_KEY_PATTERN.test(value) ||
     containsSecretShape(value)
   ) {
     throw new Error('OwnerQuestion idempotencyKey must be 1 to 256 printable ASCII characters without spaces');
