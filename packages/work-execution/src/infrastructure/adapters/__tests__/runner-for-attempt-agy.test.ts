@@ -132,7 +132,7 @@ describe('RunnerForAttemptAdapter agy host (AG-2)', () => {
     const runner = resolveAgyRunner(makeAgyAdapter(executor));
     const result = await runner.stopSession({
       attemptId: 'att-1',
-      sessionId: 'ses-1',
+      sessionId: 'agy-att-1',
       gracePeriodSeconds: 10,
       worktreePath: '/lanes/att-1',
       runner: agyAttemptRunner(),
