@@ -146,10 +146,10 @@ describe('score validator against the owner-recorded fixture', () => {
 });
 
 describe('score of probabilities within the sum tolerance', () => {
-  const question = { kind: 'score' as const, instructions: 'i', levels: ['low', 'high'] };
-  const valueOf = (low: number, high: number) => {
+  const question = { kind: 'score' as const, instructions: 'i', levels: ['low', 'mid', 'high'] };
+  const valueOf = (low: number, mid: number, high: number) => {
     const result = validateScoreAnswer(
-      { type: 'score', probabilities: { '0': low, '1': high }, confidence: 0.9 },
+      { type: 'score', probabilities: { '0': low, '1': mid, '2': high }, confidence: 0.9 },
       question,
       0,
     );
@@ -157,11 +157,12 @@ describe('score of probabilities within the sum tolerance', () => {
   };
 
   it('limits a score to 1 when the probabilities add up to slightly more', () => {
-    expect(valueOf(0.01, 1)).toBe(1);
+    // Unlimited, this expectation is (0.01 + 2) / 2 = 1.005.
+    expect(valueOf(0, 0.01, 1)).toBe(1);
     // Below the limit the score is left as computed, never raised.
-    expect(valueOf(0, 0.99)).toBe(0.99);
-    expect(valueOf(0.5, 0.5)).toBe(0.5);
-    expect(valueOf(0.1, 1)).toBe('shape');
+    expect(valueOf(0, 0, 0.99)).toBe(0.99);
+    expect(valueOf(0, 1, 0)).toBe(0.5);
+    expect(valueOf(0, 0.1, 1)).toBe('shape');
   });
 });
 
