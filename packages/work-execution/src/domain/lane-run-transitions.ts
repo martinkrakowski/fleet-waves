@@ -23,9 +23,8 @@ import { LANE_RUN_STATES, LANE_RUN_TERMINAL_STATES } from './value-objects/LaneR
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { ImplementerSeatRole } from './value-objects/SeatPlan.vo.js';
 import type { IsProxy } from '@fleet/shared';
-import type { ParkEscalationMode, ParkEscalationStayReason, SeatEscalationStayReason } from './park-escalation.js';
-import { SEAT_ESCALATION_MODE, decideParkEscalation, decideSeatEscalation } from './park-escalation.js';
-import type { LaneRunParkFindingView } from './park-findings-view.js';
+import type { ParkEscalationMode, ParkEscalationStayReason } from './park-escalation.js';
+import { decideParkEscalation } from './park-escalation.js';
 import { readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
 import { isPlainRecordObject } from './record-schema-version.js';
 import type { WorkOrderStateValue } from './value-objects/WorkOrderState.vo.js';
@@ -589,22 +588,15 @@ export type ParkEscalationTransitionRefusal =
   | 'stop-pending'
   | 'one-way-door'
   | 'round-limit-reached'
-  | ParkEscalationStayReason
-  | SeatEscalationStayReason;
+  | ParkEscalationStayReason;
 
 export type ParkEscalationTransitionCheck =
   | {
       readonly ok: true;
       readonly to: 'fixing';
-      readonly mode: ParkEscalationMode | typeof SEAT_ESCALATION_MODE;
+      readonly mode: ParkEscalationMode;
       readonly journalReasonCode: 'park-escalated';
-      readonly journalDetail: ParkEscalationMode | typeof SEAT_ESCALATION_MODE;
-      /** A seat escalation only: the configured escalation seat the fix round runs on. */
-      readonly seat?: string;
-      /** A seat escalation only: the fix round starts a fresh session. */
-      readonly freshSession?: true;
-      /** A seat escalation only: the park's bounded findings handed to the seat. */
-      readonly findings?: readonly LaneRunParkFindingView[];
+      readonly journalDetail: ParkEscalationMode;
     }
   | { readonly ok: false; readonly reason: ParkEscalationTransitionRefusal };
 
@@ -620,57 +612,6 @@ function isProxyOrUnknown(isProxy: IsProxy, value: unknown): boolean {
   }
 }
 
-/** Whether the optional run-cost fact has its declared type. */
-function hasValidEscalationCost(snapshot: Record<string, unknown>): boolean {
-  if (!Object.hasOwn(snapshot, 'costUsd')) {
-    return true;
-  }
-  const costUsd = snapshot.costUsd;
-  return costUsd === null || typeof costUsd === 'number';
-}
-
-/** Whether the optional cost cap has its declared finite, positive type. */
-function hasValidEscalationCostCap(snapshot: Record<string, unknown>): boolean {
-  if (!Object.hasOwn(snapshot, 'costCapUsd')) {
-    return true;
-  }
-  const costCapUsd = snapshot.costCapUsd;
-  return typeof costCapUsd === 'number' && Number.isFinite(costCapUsd) && costCapUsd > 0;
-}
-
-/** Whether the optional gate-file ownership fact has its declared type. */
-function hasValidEscalationGateOwnership(snapshot: Record<string, unknown>): boolean {
-  if (!Object.hasOwn(snapshot, 'gateFileOwned')) {
-    return true;
-  }
-  const gateFileOwned = snapshot.gateFileOwned;
-  return gateFileOwned === null || typeof gateFileOwned === 'boolean';
-}
-
-/** Whether all optional escalation facts have their declared types. */
-function hasValidEscalationFacts(snapshot: Record<string, unknown>): boolean {
-  return (
-    hasValidEscalationCost(snapshot) &&
-    hasValidEscalationCostCap(snapshot) &&
-    hasValidEscalationGateOwnership(snapshot)
-  );
-}
-
-/** The new facts copied only when their keys were present in the caller's input. */
-function escalationFacts(snapshot: Record<string, unknown>): Record<string, unknown> {
-  const facts: Record<string, unknown> = {};
-  if (Object.hasOwn(snapshot, 'costUsd')) {
-    facts.costUsd = snapshot.costUsd;
-  }
-  if (Object.hasOwn(snapshot, 'costCapUsd')) {
-    facts.costCapUsd = snapshot.costCapUsd;
-  }
-  if (Object.hasOwn(snapshot, 'gateFileOwned')) {
-    facts.gateFileOwned = snapshot.gateFileOwned;
-  }
-  return facts;
-}
-
 /** An own data property's value; an accessor reads as `undefined` and is never run. */
 function ownValue(from: unknown, key: string): unknown {
   return Object.getOwnPropertyDescriptor(from, key)?.value;
@@ -679,17 +620,6 @@ function ownValue(from: unknown, key: string): unknown {
 /** The run's own fix-round limit; a present one that is not 1 or 2 is `undefined`, malformed as `LaneRun.create` has it. */
 function escalationRoundLimit(record: unknown): number | undefined {
   return Object.hasOwn(record as object, 'fixRoundLimit') ? parseLaneRunFixRoundLimit(ownValue(record, 'fixRoundLimit')) : LANE_RUN_MAX_ROUND;
-}
-
-/** Whether every optional escalation input that is present has its declared type. */
-function hasValidEscalationOptions(snapshot: Record<string, unknown>): boolean {
-  const { escalationSeat, reviewerModel, isProxy } = snapshot;
-  return !(
-    (Object.hasOwn(snapshot, 'escalationSeat') && escalationSeat !== null && typeof escalationSeat !== 'string') ||
-    (Object.hasOwn(snapshot, 'reviewerModel') && reviewerModel !== null && typeof reviewerModel !== 'string') ||
-    (Object.hasOwn(snapshot, 'isProxy') && typeof isProxy !== 'function') ||
-    !hasValidEscalationFacts(snapshot)
-  );
 }
 
 /** The first refusal the run itself gives, before its park is read: record shape, state, revision, stop mode. */
@@ -749,39 +679,6 @@ function escalationReasonRefusal(parkedReason: unknown): ParkEscalationTransitio
   return undefined;
 }
 
-/** The seat path (R7b): `decideSeatEscalation`'s answer as a transition check. */
-function checkSeatEscalation(
-  snapshot: Record<string, unknown>,
-  parked: unknown,
-  round: unknown,
-  proxyDetector: IsProxy | undefined,
-): ParkEscalationTransitionCheck {
-  const seatDecision = decideSeatEscalation(
-    {
-      parked,
-      history: snapshot.history,
-      round,
-      escalationSeat: snapshot.escalationSeat,
-      reviewerModel: snapshot.reviewerModel ?? null,
-      ...escalationFacts(snapshot),
-    },
-    proxyDetector ?? (() => false),
-  );
-  if (seatDecision.kind === 'stay-parked') {
-    return { ok: false, reason: seatDecision.reason };
-  }
-  return {
-    ok: true,
-    to: 'fixing',
-    mode: seatDecision.mode,
-    journalReasonCode: 'park-escalated',
-    journalDetail: seatDecision.mode,
-    seat: seatDecision.seat,
-    freshSession: seatDecision.freshSession,
-    findings: seatDecision.findings,
-  };
-}
-
 /** The dirty-worktree path (CE1): `decideParkEscalation`'s answer as a transition check. */
 function checkDirtyWorktreeEscalation(
   snapshot: Record<string, unknown>,
@@ -807,21 +704,10 @@ function checkDirtyWorktreeEscalation(
  * decision: conducting to `fixing` would re-park `blocker-after-round-2` and
  * spend the once-per-run marker. The round is read through its own descriptor.
  *
- * R7b: when `escalationSeat` is a string (the feature is on), a park whose
- * round is at `LANE_RUN_MAX_ROUND` or above, or whose reason is not
- * `fix-no-progress`, is decided by `decideSeatEscalation` (mode
- * `escalation-seat`) after the same resume-order guards; a `fix-no-progress`
- * park below the round cap keeps the CE1 dirty-worktree decision. An absent
- * or `null` `escalationSeat` leaves every path above unchanged. A present
- * `escalationSeat`, `reviewerModel`, `costUsd`, `costCapUsd`, `gateFileOwned`
- * or `isProxy` key that is not the declared type (an own key set to
- * `undefined` included) is `malformed-input`. The three escalation facts are
- * copied only when present and reach the seat decision on the seat path
- * only. When `isProxy` is given, a Proxy `record` or `parked` is refused
- * (`malformed-input`, `malformed-parked-record`) before the guards read it, and
- * a Proxy `history` is refused by `decideSeatEscalation`'s single snapshot
- * (`malformed-history`), so no trap runs. The seat path defaults a missing
- * detector to one that never reports a Proxy, as `decideSeatEscalation` documents.
+ * A present `isProxy` key that is not a function (an own key set to
+ * `undefined` included) is `malformed-input`. When it is given, a Proxy
+ * `record` or `parked` is refused (`malformed-input`,
+ * `malformed-parked-record`) before the guards read it.
  *
  * Total: any throw reads as `malformed-input`; every refusal is a typed value,
  * nothing throws.
@@ -833,23 +719,18 @@ export function checkParkEscalation(input: {
   readonly expectedRevision: number;
   readonly history: readonly unknown[];
   readonly dirtyWorktree?: unknown;
-  readonly escalationSeat?: string | null;
-  readonly reviewerModel?: string | null;
-  readonly costUsd?: number | null;
-  readonly costCapUsd?: number;
-  readonly gateFileOwned?: boolean | null;
   readonly isProxy?: IsProxy;
 }): ParkEscalationTransitionCheck {
   try {
     const snapshot = readPlainRecordWithOptionalKeys(
       input,
       ['record', 'state', 'stopMode', 'expectedRevision', 'history'],
-      ['dirtyWorktree', 'escalationSeat', 'reviewerModel', 'costUsd', 'costCapUsd', 'gateFileOwned', 'isProxy'],
+      ['dirtyWorktree', 'isProxy'],
     );
     if (snapshot === null) {
       return { ok: false, reason: 'malformed-input' };
     }
-    if (!hasValidEscalationOptions(snapshot)) {
+    if (Object.hasOwn(snapshot, 'isProxy') && typeof snapshot.isProxy !== 'function') {
       return { ok: false, reason: 'malformed-input' };
     }
     const proxyDetector = snapshot.isProxy as IsProxy | undefined;
@@ -867,13 +748,11 @@ export function checkParkEscalation(input: {
     if (reasonRefusal !== undefined) {
       return { ok: false, reason: reasonRefusal };
     }
-    const seatConfigured = typeof snapshot.escalationSeat === 'string';
     // Only `fix-no-progress` escalates to `commit-pending`, so the round cap is
     // checked only then, after the resume-order refusals and before the park
-    // decision. With a seat configured the round is read for every reason,
-    // because the seat decision needs it.
+    // decision.
     let round: unknown;
-    if (parkedReason === 'fix-no-progress' || seatConfigured) {
+    if (parkedReason === 'fix-no-progress') {
       round = ownValue(snapshot.record, 'round');
       if (typeof round !== 'number' || !Number.isSafeInteger(round) || round < 0) {
         return { ok: false, reason: 'malformed-input' };
@@ -882,11 +761,6 @@ export function checkParkEscalation(input: {
     const limit = escalationRoundLimit(snapshot.record);
     if (limit === undefined) {
       return { ok: false, reason: 'malformed-input' };
-    }
-    const dirtyWorktreeEscalates = parkedReason === 'fix-no-progress' && (round as number) < limit;
-    // A run started with a lower fix-round limit ends at that limit and never escalates to the seat.
-    if (seatConfigured && !dirtyWorktreeEscalates && limit >= LANE_RUN_MAX_ROUND) {
-      return checkSeatEscalation(snapshot, parked, round, proxyDetector);
     }
     if (parkedReason === 'fix-no-progress' && (round as number) >= limit) {
       return { ok: false, reason: 'round-limit-reached' };

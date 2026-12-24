@@ -162,7 +162,7 @@ export class LaneRun {
    * `isProxy` (production: `types.isProxy` from `node:util`, injected because the domain may not
    * import it) is the detector the nested snapshot reads (`attemptIds`, `parked.findings`,
    * `seatEscalation`) and the top-level Proxy check use; a Proxy input is then refused before any
-   * trap runs. Without it a Proxy is never reported, exactly as `decideSeatEscalation` documents.
+   * trap runs. Without it a Proxy is never reported.
    */
   static create(input: unknown, isProxy?: IsProxy): LaneRunResult {
     try {

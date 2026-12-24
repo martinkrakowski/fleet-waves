@@ -9,7 +9,11 @@ import {
   AttemptRevisionConflictError,
   nextAttemptRevision,
 } from '../../application/ports/out/AttemptRepositoryPort.out-port.js';
-import { ATTEMPT_STORE_MAX_BYTES, AttemptRepositoryAdapter } from './AttemptRepositoryAdapter.adapter.js';
+import {
+  ATTEMPT_STORE_MAX_BYTES,
+  AttemptRepositoryAdapter,
+  parseVersionedAttemptStateRecord,
+} from './AttemptRepositoryAdapter.adapter.js';
 import { StateFileUnreadableError, StateFileUnreadableReadOnlyError } from './file-store.js';
 
 describe('AttemptRepositoryAdapter cross-process safe persistence', () => {
@@ -479,10 +483,10 @@ describe('AttemptRepositoryAdapter parsed-snapshot reuse', () => {
     expect((await adapter.findAttemptById('att-c1'))?.state).toBe('ended');
     const file = path.join(tempDir, 'attempts.json');
     const text = await fs.readFile(file, 'utf8');
-    const sameSize = text.replace('"ended"', '"enxed"');
+    const sameSize = text.replace('10:00:01.000Z', '10:00:02.000Z');
     await fs.writeFile(file, sameSize, 'utf8');
     expect((await fs.stat(file)).size).toBe(Buffer.byteLength(text, 'utf8'));
-    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('enxed');
+    expect((await adapter.findAttemptById('att-c1'))?.updatedAtIso).toBe('2026-10-15T10:00:02.000Z');
     await fs.writeFile(file, text.replace('"ended"', '"cancelled"'), 'utf8');
     expect((await adapter.findAttemptById('att-c1'))?.state).toBe('cancelled');
   });
@@ -885,5 +889,117 @@ describe('AttemptRepositoryAdapter store limits and stored seat selection', () =
     const loaded = await loadStored(JSON.stringify(stored));
 
     expect([loaded.get('bare'), loaded.get('other')]).toStrictEqual(stored);
+  });
+});
+
+describe('AttemptRepositoryAdapter stored field rules', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-attempt-fields-test-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  const complete: Record<string, unknown> = {
+    id: 'att-1',
+    workOrderId: 'wo-1',
+    kind: 'fix',
+    state: 'ended',
+    outcome: 'done',
+    stopReason: 'timeout',
+    worktreePath: '/tmp/worktree-1',
+    baseCommit: 'commit-1',
+    createdAtIso: '2026-10-15T10:00:00.000Z',
+    updatedAtIso: '2026-10-15T10:00:00.000Z',
+    priorAttemptId: 'att-0',
+    sessionId: 'ses-1',
+    briefDigest: 'digest-1',
+    briefPackagePath: 'brief/path',
+    fixNumber: 1,
+    dispatchRevision: 0,
+    completionReceipt: { any: 1 },
+    artifacts: { any: 1 },
+    usage: { any: 1 },
+    runner: { host: 'h1', kind: 'opencode', remotePort: null, hostName: null },
+  };
+
+  const nullable = [
+    'outcome',
+    'priorAttemptId',
+    'sessionId',
+    'briefDigest',
+    'briefPackagePath',
+    'completionReceipt',
+    'artifacts',
+    'usage',
+    'runner',
+  ];
+
+  const enumBad = ['other', '', 7, {}];
+  const stringBad = [7, true, {}, ['x']];
+  const countBad = [-1, 1.5, '1', null];
+  const objectBad = ['x', 7, false, [], [{ any: 1 }]];
+  const wrong: Readonly<Record<string, readonly unknown[]>> = {
+    id: [...stringBad, null],
+    workOrderId: [...stringBad, null],
+    kind: [...enumBad, null],
+    state: [...enumBad, null],
+    outcome: enumBad,
+    stopReason: [...enumBad, null],
+    worktreePath: [...stringBad, null],
+    baseCommit: [...stringBad, null],
+    createdAtIso: [...stringBad, null],
+    updatedAtIso: [...stringBad, null],
+    priorAttemptId: stringBad,
+    sessionId: stringBad,
+    briefDigest: stringBad,
+    briefPackagePath: stringBad,
+    fixNumber: countBad,
+    dispatchRevision: countBad,
+    completionReceipt: objectBad,
+    artifacts: objectBad,
+    usage: objectBad,
+    runner: objectBad,
+  };
+
+  const statusOf = (raw: unknown): string => parseVersionedAttemptStateRecord(raw).status;
+
+  it('refuses a stored attempt for each field of a wrong type', async () => {
+    expect(statusOf(complete)).toBe('ok');
+    for (const key of nullable) {
+      expect(statusOf({ ...complete, [key]: null }), `${key}: null`).toBe('ok');
+    }
+    for (const [key, values] of Object.entries(wrong)) {
+      for (const value of values) {
+        expect(statusOf({ ...complete, [key]: value }), `${key}: ${JSON.stringify(value)}`).toBe('invalid');
+      }
+    }
+    expect(statusOf(null)).toBe('invalid');
+
+    const file = path.join(tempDir, 'attempts.json');
+    await fs.writeFile(file, JSON.stringify([complete, { ...complete, id: 'att-2', state: 'finished' }]), 'utf8');
+    await expect(new AttemptRepositoryAdapter({ stateDir: tempDir }).listAllAttempts()).rejects.toBeInstanceOf(
+      StateFileUnreadableError,
+    );
+  });
+
+  it('keeps a stored attempt that lacks optional fields and one with an unknown field', async () => {
+    const short = { id: 'att-short', workOrderId: 'wo-1' };
+    const newer = { ...complete, addedLater: { nested: [1] }, revision: 1.5 };
+    await fs.writeFile(path.join(tempDir, 'attempts.json'), JSON.stringify([short, newer]), 'utf8');
+    const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
+
+    expect(await adapter.findAttemptById('att-short')).toEqual({ ...short, schemaVersion: 1, revision: 0 });
+    expect(await adapter.findAttemptById('att-1')).toEqual({ ...newer, schemaVersion: 1, revision: 0 });
+  });
+
+  it('refuses a stored attempt with a reserved key', () => {
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const text = `{"${key}":null,${JSON.stringify(complete).slice(1)}`;
+      expect(statusOf(JSON.parse(text)), key).toBe('invalid');
+    }
   });
 });
