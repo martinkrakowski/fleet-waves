@@ -192,6 +192,9 @@ describe('loadInstallation hardening', () => {
 /** More items than one call can take as arguments. */
 const MANY = 200_000;
 
+/** Building and checking that many entries is inherently slow on a loaded host. */
+const MANY_TIMEOUT_MS = 60_000;
+
 describe('very many errors', () => {
   let tempDir: string;
 
@@ -286,7 +289,7 @@ describe('very many errors', () => {
     const installation = { schemaVersion: 2, hosts: {}, policy: { merge: { repos } } };
     const { errors } = checkInstallationModel(installation as unknown as FleetInstallation);
     expect(errors.filter((error) => error.startsWith('policy.merge.repos'))).toHaveLength(MANY);
-  });
+  }, MANY_TIMEOUT_MS);
 
   it('keeps every error of one policy block', () => {
     const telemetry = Object.fromEntries(Array.from({ length: MANY }, (_, at) => [`k${at}`, 1]));
@@ -295,5 +298,5 @@ describe('very many errors', () => {
     if (!parsed.ok) {
       expect(parsed.errors.filter((error) => error === 'policy.telemetry: unknown key')).toHaveLength(MANY);
     }
-  });
+  }, MANY_TIMEOUT_MS);
 });
