@@ -4,11 +4,15 @@
 // candidate id, unknown means no flag, and a batch whose settlement fails
 // never contributes advice.
 import { describe, expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   JevClaimTriageAdapter,
   TRIAGE_CLASS_OPTIONS,
   TRIAGE_REUSE_LEVELS,
 } from "../JevClaimTriageAdapter.adapter.js";
+import { FileDecisionReceiptJournalAdapter } from "../FileDecisionReceiptJournalAdapter.adapter.js";
 import { buildTriageBatches, triageContextRef } from "../claim-triage-state.js";
 import { CLAIM_TRIAGE_CONSUMER } from "../../../application/ports/out/DecisionReceiptJournalPort.out-port.js";
 import type {
@@ -411,6 +415,50 @@ describe("JevClaimTriageAdapter", () => {
     // The paid call is still settled, with an unknownReason.
     expect(journal.settles.length).toBe(1);
     expect(journal.settles[0].receipt.unknownReason).toBe("shape");
+  });
+
+  it("settles a triage batch with a negative cost as estimated", async () => {
+    const body = { ...(advisedBody() as object), usage: { cost: -0.001 } };
+    const stateDir = await mkdtemp(join(tmpdir(), "fleet-triage-"));
+    try {
+      // The real journal: it is what marks a settled line as estimated.
+      const journal = new FileDecisionReceiptJournalAdapter(stateDir);
+      const { adapter } = makeAdapter({
+        journal,
+        fetch: fetchAnswering([body], []),
+      });
+      const advice = await adapter.triageAttempt(QUERY);
+      expect(advice.status).toBe("advised");
+      const { receipts } = await journal.readJournal({
+        consumer: CLAIM_TRIAGE_CONSUMER,
+      });
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0].requestId).toBe("gen-triage-1");
+      expect(receipts[0].costUsd).toBe(0.002);
+      expect(receipts[0].estimated).toBe(true);
+    } finally {
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the receipt of a triage answer without usable answers", async () => {
+    for (const answers of [undefined, null, "text", []]) {
+      const body = { ...(advisedBody() as object), answers };
+      const { adapter, journal } = makeAdapter({
+        fetch: fetchAnswering([body], []),
+      });
+      const advice = await adapter.triageAttempt(QUERY);
+      expect(advice).toEqual({
+        status: "unknown",
+        reason: "shape",
+        contextRef: triageContextRef(ATTEMPT),
+      });
+      expect(journal.settles.length).toBe(1);
+      const receipt = journal.settles[0].receipt;
+      expect(receipt.model).toBe("typesafe/jev-1.14-20261014");
+      expect(receipt.requestId).toBe("gen-triage-1");
+      expect(receipt.costUsd).toBe(0.001);
+    }
   });
 
   it("reports unknown/shape when the JSON is unparsable", async () => {

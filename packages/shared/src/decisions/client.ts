@@ -109,9 +109,10 @@ async function readBoundedBody(response: Response): Promise<BoundedBodyRead> {
 function extractReceipt(parsed: unknown, stateSha256: string): JevDecisionReceipt {
   const requestId = isPlainObject(parsed) && isValidIdOrModel(parsed.id) ? parsed.id : '';
   const usage = isPlainObject(parsed) && isPlainObject(parsed.usage) ? parsed.usage : {};
-  // Absent or non-finite cost stays undefined, never 0: the journal would
-  // otherwise record a real paid cost of zero.
-  const costUsd = typeof usage.cost === 'number' && Number.isFinite(usage.cost) ? usage.cost : undefined;
+  // Absent, negative or non-finite cost stays undefined, never 0: the journal
+  // would otherwise record a real paid cost of zero.
+  const reported = typeof usage.cost === 'number' && Number.isFinite(usage.cost) ? usage.cost : undefined;
+  const costUsd = reported !== undefined && reported >= 0 ? reported : undefined;
   const servedModel =
     isPlainObject(parsed) && isValidIdOrModel(parsed.model) ? parsed.model : '';
   return { requestId, costUsd, servedModel, stateSha256 };
