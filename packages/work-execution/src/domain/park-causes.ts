@@ -15,6 +15,7 @@ import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 
 import { LANE_RUN_KEY_STEPS } from './lane-run-records.js';
+import { isNonFinalLaneRunOutcome } from './lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import { LANE_RUN_MAX_RETRY, parseLaneRunKey } from './lane-run-keys.js';
 import { escalationRefusalOf } from './park-label.js';
@@ -48,6 +49,8 @@ export const PARK_CAUSE_REASON_CODES: readonly string[] = [
   'review-failed', 'review-refused', 'review-no-receipt', 'review-unknown',
   'gate-failed', 'gate-unknown', 'acceptance-rejected', 'acceptance-unknown',
   'diff-too-large', 'ci-failed',
+  'grant-refused', 'forge-refused', 'forge-ambiguous', 'merge-enqueue-refused', 'premerge-failure',
+  'observed-not-done', 'unobservable',
 ];
 
 /**
@@ -58,7 +61,7 @@ export const CI_OWED_DETAIL = 'ci-owed';
 
 /** `completed` results that still name a failure; every other `completed` result is a success and is never a cause. */
 const COMPLETED_FAILURE_CODES: readonly string[] = [
-  'review-failed', 'gate-failed', 'acceptance-rejected', 'diff-too-large',
+  'review-failed', 'gate-failed', 'acceptance-rejected', 'diff-too-large', 'premerge-failure',
 ];
 
 /** Closed codes for a provider refusal of a runner start: the one list, read by the runner adapter and by the park causes. */
@@ -193,7 +196,8 @@ function detailOf(detail: string | null): string | null {
 /** `retriesSpent`: the step has no run left at the head, so a resume only parks the run again. */
 function causeOf(step: string, reasonCode: string | null, detail: string | null, retriesSpent: boolean): ParkCause {
   const code = reasonCode !== null && PARK_CAUSE_REASON_CODES.includes(reasonCode) ? reasonCode : 'other';
-  const token = code === 'other' ? null : detailOf(detail);
+  // A refused merge request's detail has tokens of its own, none of them listed here.
+  const token = code === 'other' || code === 'merge-enqueue-refused' ? null : detailOf(detail);
   // A detail that names a refusal overrides the reason code's own reading; an unknown code never helps.
   const helps = token !== null && DETAIL_NO_RESUME.includes(token) ? false : RESUME_HELPS_CODES.includes(code);
   const transientToken = token === 'rate-limit' || token === 'slow-gate-infra';
@@ -202,7 +206,7 @@ function causeOf(step: string, reasonCode: string | null, detail: string | null,
 
 /** Whether this result is a non-success the park view should name. */
 function isFailureResult(entry: Entry): boolean {
-  if (entry.outcome === 'refused' || entry.outcome === 'ambiguous') {
+  if (entry.outcome === 'refused' || isNonFinalLaneRunOutcome(entry.outcome)) {
     return true;
   }
   // Not a failure: everything but the suites CI runs passed, and the head went on to its pull request.
@@ -212,13 +216,25 @@ function isFailureResult(entry: Entry): boolean {
   return entry.outcome === 'completed' && entry.reasonCode !== null && COMPLETED_FAILURE_CODES.includes(entry.reasonCode);
 }
 
-/** The step name of a parsed key, only when it is a known step. */
-function stepOf(key: string | null, runId: string, minRound: number, round: number): string | null {
+/** The run, round, step and head of a step, pre-merge or merge request key; null for any other key. */
+function stepKeyOf(key: string | null): { runId: string; round: number; step: string; head12: string | null } | null {
   const parsed = parseLaneRunKey(key);
-  if (parsed === null || parsed.kind !== 'step' || parsed.runId !== runId) {
+  if (parsed === null) {
     return null;
   }
-  if (parsed.round < minRound || parsed.round > round || !LANE_RUN_KEY_STEPS.includes(parsed.step)) {
+  if (parsed.kind === 'premerge' || parsed.kind === 'merge-enqueue') {
+    return { runId: parsed.runId, round: parsed.round, step: parsed.kind, head12: parsed.head12 };
+  }
+  return parsed.kind === 'step' ? parsed : null;
+}
+
+/** The step name of a parsed key, only when it is a known step. */
+function stepOf(key: string | null, runId: string, minRound: number, round: number): string | null {
+  const parsed = stepKeyOf(key);
+  if (parsed === null || parsed.runId !== runId) {
+    return null;
+  }
+  if (parsed.round < minRound || parsed.round > round || !(LANE_RUN_KEY_STEPS as readonly string[]).includes(parsed.step)) {
     return null;
   }
   return parsed.step;
@@ -238,10 +254,10 @@ function isSuccessResult(entry: Entry): boolean {
     && entry.reasonCode !== 'escalation-refused' && entry.reasonCode !== 'provider-refused' && entry.reasonCode !== 'park-labelled';
 }
 
-/** `<step>@<head12>` of a step key, or null: the identity a later success on another key cures. */
+/** `<step>@<head12>` of a key `stepKeyOf` reads, or null: the identity a later success on another key cures. */
 function stepHeadOf(key: string | null): string | null {
-  const parsed = parseLaneRunKey(key);
-  return parsed === null || parsed.kind !== 'step' ? null : `${parsed.step}@${parsed.head12 ?? ''}`;
+  const parsed = stepKeyOf(key);
+  return parsed === null ? null : `${parsed.step}@${parsed.head12 ?? ''}`;
 }
 
 /** The index of the latest success per step and head, so a failure that a later retry cured is not a cause. */
@@ -299,8 +315,8 @@ function causesOf(entries: readonly Entry[], runId: string, round: number): Park
     // own; its closed code is the detail of the refused dispatch result it was journalled right after.
     if (isFailureResult(entry) && entry.key !== null && entry.reasonCode !== 'escalation-refused') {
       const step = stepOf(entry.key, runId, minRound, round);
-      // An ambiguous result is open only until a later result closes its key.
-      const closed = entry.outcome === 'ambiguous' && lastResultOfKey.get(entry.key) !== index;
+      // An ambiguous or uncertain result is open only until a later result closes its key.
+      const closed = isNonFinalLaneRunOutcome(entry.outcome) && lastResultOfKey.get(entry.key) !== index;
       const identity = stepHeadOf(entry.key);
       const curedLater = identity !== null && (cured.get(identity) ?? -1) > index;
       if (step !== null && !closed && !curedLater) {
