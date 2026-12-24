@@ -412,6 +412,7 @@ bounded_contexts:
           - DecideShadowMergeUseCase
           - RunDaemonTickUseCase
           - InspectDaemonStatusUseCase
+          - LifecycleStatusUseCase
           - WatchTrainHealthUseCase
           - RunInvariantChecksUseCase
           - DiagnoseInvariantFailureUseCase
@@ -506,6 +507,7 @@ bounded_contexts:
             - RecordHostThrottleShadowPort
             - RunDaemonTickPort
             - InspectDaemonStatusPort
+            - LifecycleStatusPort
             - WatchTrainHealthPort
             - RunInvariantChecksPort
             - DiagnoseInvariantFailurePort
@@ -860,6 +862,7 @@ bounded_contexts:
       WakeDeliveryLedgerPort: "Keep the bounded per-organisation wake ledger: claimDelivery is the atomic check-and-record of (organizationId, deliveryId) so concurrent wakes of the same pair yield exactly one claim, releaseDelivery rolls back a pending claim whose wake failed, commitDelivery marks a posted wake, and a pending claim is never evicted (a ledger full of pending claims rejects the new claim); the ledger is keyed per organisation so one organisation's entries never suppress another's wake."
       RunDaemonTickPort: "Run one bounded daemon tick: read the pause and halt markers, build the deterministic job list, take each job's lease by CAS, run it with nowIso and deadlineIso, release, then write status.json atomically and append the events projection."
       InspectDaemonStatusPort: "Return the recorded daemon status record v1 read-only (tick id, times, exit code, paused/halted/forge-reachable flags and per-job/per-repository summaries); never runs a tick or mutates state."
+      LifecycleStatusPort: "Report read-only whether the installation is draining, the last lifecycle operation of each scope and whether the killall halt and the conductor halt are set; a source that cannot be read is unknown, never clear, and the other sources are still reported; it writes nothing and takes no lock."
       SetDaemonPausePort: "Write or clear the daemon pause marker so ticks run no job except the notifier's paused line; an unreadable marker reads as paused."
       EnqueueMergePort: "Enqueue one pull request head for the merge pass by conductor or CLI, returning the first entry on a duplicate and superseding an earlier head with a successor entry that inherits its predecessor's position; the entry records its base branch (main or chain/<name>), read from the forge when the caller names none."
       StartChainPort: "Start a chain for a project: validate the chain name, record a ChainRecord v1 as a keyed intent, then create chain/<name> from the recorded main commit through the forge and reconcile the result; an existing branch at that commit reconciles as started, one at another commit refuses, and a repeated call with the same key returns the recorded outcome without a second forge call."

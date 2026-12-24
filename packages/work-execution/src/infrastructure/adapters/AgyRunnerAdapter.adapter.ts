@@ -527,9 +527,29 @@ function unknownStatus(): RunnerSessionStatus {
   };
 }
 
+/**
+ * A confirmed stop. It records exitStatus null and stoppedByRequest, never the 143 of the signal
+ * the script may have had to escalate to.
+ */
+function stoppedByRequestResult(request: StopRunnerSessionRequest): StopRunnerSessionResult {
+  return {
+    outcome: 'terminated',
+    receipt: {
+      attemptId: request.attemptId,
+      sessionId: request.sessionId,
+      endedAtIso: new Date().toISOString(),
+      authoritative: true,
+      exitStatus: null,
+      stoppedByRequest: true,
+    },
+  };
+}
+
 export class AgyRunnerAdapter implements ExecutionRunnerPort {
   /** Locator for status/abort calls: the attempt's worktree when known. */
   private readonly worktreeByAttemptId = new Map<string, string>();
+  /** The session id of each attempt's latest run that this instance returned as started. */
+  private readonly finishedSessionByAttemptId = new Map<string, string>();
   /** True while a guarded start is running; one agy lane at a time. */
   private guardedStartInFlight = false;
 
@@ -628,17 +648,42 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
 
     const guard = this.options.guard;
     if (guard === undefined) {
-      return this.runAgy(request, model);
+      return this.rememberFinished(request.attemptId, await this.runAgy(request, model));
     }
     if (this.guardedStartInFlight) {
       return { outcome: 'runner-unavailable', reason: 'one agy lane at a time' };
     }
     this.guardedStartInFlight = true;
     try {
-      return await this.runGuarded(request, model, guard);
+      return this.rememberFinished(request.attemptId, await this.runGuarded(request, model, guard));
     } finally {
       this.guardedStartInFlight = false;
     }
+  }
+
+  private rememberFinished(
+    attemptId: string,
+    result: StartRunnerSessionResult,
+  ): StartRunnerSessionResult {
+    if (result.outcome === 'started') {
+      this.finishedSessionByAttemptId.set(attemptId, result.sessionId);
+    }
+    return result;
+  }
+
+  /**
+   * True when the session's run has ended. `startSession` waits for the whole run and agy prints
+   * the conversation id in its last output, so any id other than the attempt-bound one belongs to
+   * a finished run. The attempt-bound id also names a lane that may still be running, so it counts
+   * only when this instance saw that run finish. An abort goes by worktree, so for a finished
+   * session it could only reach a later lane there.
+   */
+  private isFinishedSession(attemptId: string, sessionId: unknown): boolean {
+    if (typeof sessionId !== 'string' || sessionId === '') return false;
+    return (
+      sessionId !== `agy-${attemptId}` ||
+      this.finishedSessionByAttemptId.get(attemptId) === sessionId
+    );
   }
 
   /** The guarded start: pre-check, the run, then a post-check on every exit path. */
@@ -717,6 +762,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       return { outcome: 'refused', reason: 'Worktree path is invalid' };
     }
     this.worktreeByAttemptId.set(request.attemptId, request.worktreePath);
+    this.finishedSessionByAttemptId.delete(request.attemptId);
     const mode = this.options.mode ?? 'edit-only';
     const argv = agyRunArgv({
       bin: this.binPath(),
@@ -823,21 +869,13 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
     }
 
+    if (this.isFinishedSession(request.attemptId, request.sessionId)) {
+      return stoppedByRequestResult(request);
+    }
+
     const result = await this.run([this.binPath(), '--abort', '--dir', worktreePath]);
     if (result.exitCode === 0) {
-      // An abort records exitStatus null and stoppedByRequest, never the 143
-      // of the signal the script had to escalate to.
-      return {
-        outcome: 'terminated',
-        receipt: {
-          attemptId: request.attemptId,
-          sessionId: request.sessionId,
-          endedAtIso: new Date().toISOString(),
-          authoritative: true,
-          exitStatus: null,
-          stoppedByRequest: true,
-        },
-      };
+      return stoppedByRequestResult(request);
     }
     if (result.exitCode === null) {
       return {

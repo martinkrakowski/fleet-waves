@@ -8,7 +8,11 @@
  * free, unknown or ambiguous reviewer is refused.
  */
 
-import type { EvidenceAssessmentRecord, ReviewFindingRecord } from '../../domain/evidence-records.js';
+import {
+  declaredReviewFinding,
+  type EvidenceAssessmentRecord,
+  type ReviewFindingRecord,
+} from '../../domain/evidence-records.js';
 import { findingsAreRepoAnchored } from '../../domain/finding-citations.js';
 import { EvidenceAssessment } from '../../domain/entities/EvidenceAssessment.js';
 import { AssessmentState } from '../../domain/value-objects/AssessmentState.vo.js';
@@ -196,12 +200,14 @@ export class RecordReviewReceiptUseCase implements RecordReviewReceiptPort {
           ...receipt,
           findings: scopeFindingIdsToReceipt(
             receipt.id,
-            receipt.findings.map((finding) => ({
-              ...finding,
-              state: 'unresolved' as const,
-              dispositionReason: null,
-              dispositionEvidenceRef: null,
-            })),
+            receipt.findings.map((finding) =>
+              declaredReviewFinding({
+                ...finding,
+                state: 'unresolved' as const,
+                dispositionReason: null,
+                dispositionEvidenceRef: null,
+              }),
+            ),
           ),
         }
       : receipt;

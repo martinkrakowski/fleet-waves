@@ -52,6 +52,7 @@ export * from "./InspectWorkOrderUseCase.use-case.js";
 export * from "./InventoryRelaunchUseCase.use-case.js";
 export * from "./LabelLaneRunParkUseCase.use-case.js";
 export * from "./LandChainUseCase.use-case.js";
+export * from "./LifecycleStatusUseCase.use-case.js";
 export * from "./ListAttemptJournalUseCase.use-case.js";
 export * from "./ListAttemptsUseCase.use-case.js";
 export * from "./ListConductorPassesUseCase.use-case.js";

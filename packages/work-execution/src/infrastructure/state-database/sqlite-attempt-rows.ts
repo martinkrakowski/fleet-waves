@@ -1,0 +1,122 @@
+/**
+ * The rows of the `attempt` table. Every function takes the statements of an open
+ * transaction, so a caller decides what belongs to one transaction.
+ *
+ * A row is text from a file on disk: it is checked here, once, before any use, and
+ * a row that fails the check is an error, never a missing record.
+ */
+
+import type { AttemptRecord } from '../../domain/execution-records.js';
+import {
+  StateFileUnknownVersionError,
+  StateFileUnreadableError,
+  type VersionedRecordParseResult,
+} from '../adapters/file-store.js';
+import type { StateStatements } from './state-database.js';
+
+/** The most characters of one `body` that are loaded or written. */
+const ATTEMPT_ROW_MAX_CHARS = 8 * 1024 * 1024;
+
+/** The record parser of the attempt store, passed in by the caller. */
+export type AttemptRowParser = (raw: unknown) => VersionedRecordParseResult<AttemptRecord>;
+
+/** What a read needs besides the statements; `filePath` is only used in errors. */
+export interface AttemptRowSource {
+  readonly parse: AttemptRowParser;
+  readonly filePath: string;
+}
+
+// One character past the limit is enough to tell that a value is too long.
+const bounded = (column: string): string => `substr(${column}, 1, ${ATTEMPT_ROW_MAX_CHARS + 1}) AS ${column}`;
+const SELECT_ROWS = `SELECT ${['id', 'work_order_id', 'body'].map(bounded).join(', ')} FROM attempt`;
+
+const UPSERT_ROW =
+  'INSERT INTO attempt (id, work_order_id, state, revision, created_at, updated_at, body) ' +
+  'VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET ' +
+  'work_order_id = excluded.work_order_id, state = excluded.state, revision = excluded.revision, ' +
+  'created_at = excluded.created_at, updated_at = excluded.updated_at, body = excluded.body';
+
+interface StoredRow {
+  readonly id?: unknown;
+  readonly work_order_id?: unknown;
+  readonly body?: unknown;
+}
+
+function unreadable(filePath: string, index: number, detail: string): StateFileUnreadableError {
+  return new StateFileUnreadableError(filePath, null, `record ${index} ${detail}`, undefined, undefined, false);
+}
+
+function parseBody(body: string, parse: AttemptRowParser): ReturnType<AttemptRowParser> {
+  try {
+    return parse(JSON.parse(body));
+  } catch {
+    return { status: 'invalid' };
+  }
+}
+
+function recordOf(row: StoredRow, index: number, source: AttemptRowSource): AttemptRecord {
+  const { body } = row;
+  if (typeof body !== 'string' || body.length > ATTEMPT_ROW_MAX_CHARS) {
+    throw unreadable(source.filePath, index, 'is not text within the size limit');
+  }
+  const parsed = parseBody(body, source.parse);
+  if (parsed.status === 'unknown-version') {
+    throw new StateFileUnknownVersionError(source.filePath, index);
+  }
+  if (parsed.status !== 'ok') {
+    throw unreadable(source.filePath, index, 'is not an attempt record');
+  }
+  if (parsed.record.id !== row.id || parsed.record.workOrderId !== row.work_order_id) {
+    throw unreadable(source.filePath, index, 'disagrees with its columns');
+  }
+  return parsed.record;
+}
+
+function recordsOf(rows: readonly unknown[], source: AttemptRowSource): AttemptRecord[] {
+  return rows.map((row, index) => recordOf(row as StoredRow, index, source));
+}
+
+export function readAttemptRow(
+  statements: StateStatements,
+  id: string,
+  source: AttemptRowSource,
+): AttemptRecord | null {
+  const row = statements.get(`${SELECT_ROWS} WHERE id = ?`, id);
+  return row === undefined ? null : recordOf(row as StoredRow, 0, source);
+}
+
+/** Every record, in the order the rows were first written. */
+export function readAllAttemptRows(statements: StateStatements, source: AttemptRowSource): AttemptRecord[] {
+  return recordsOf(statements.all(`${SELECT_ROWS} ORDER BY rowid`), source);
+}
+
+/** The records of one work order, in the order the rows were first written. */
+export function readWorkOrderAttemptRows(
+  statements: StateStatements,
+  workOrderId: string,
+  source: AttemptRowSource,
+): AttemptRecord[] {
+  return recordsOf(statements.all(`${SELECT_ROWS} WHERE work_order_id = ? ORDER BY rowid`, workOrderId), source);
+}
+
+const textOrNull = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+
+/** Writes one normalised record; a row that exists keeps its place. */
+export function writeAttemptRow(statements: StateStatements, record: AttemptRecord): void {
+  const body = JSON.stringify(record);
+  if (body.length > ATTEMPT_ROW_MAX_CHARS) {
+    throw new Error(
+      `The attempt row would exceed ${ATTEMPT_ROW_MAX_CHARS} characters: attempt ${record.id} was not saved`,
+    );
+  }
+  statements.run(
+    UPSERT_ROW,
+    record.id,
+    record.workOrderId,
+    textOrNull(record.state),
+    record.revision,
+    textOrNull(record.createdAtIso),
+    textOrNull(record.updatedAtIso),
+    body,
+  );
+}
