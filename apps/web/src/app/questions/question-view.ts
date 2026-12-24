@@ -79,6 +79,58 @@ export function stateCounts(
   return { open, answered, rejected, expired, all: qs.length };
 }
 
+/**
+ * The count beside each filter option. The open questions are always all
+ * loaded; any other count is known only when everything is.
+ */
+export function filterCounts(
+  qs: readonly QuestionView[],
+  allLoaded: boolean,
+): Readonly<Record<StateFilter, number | null>> {
+  const counts = stateCounts(qs);
+  if (allLoaded) {
+    return counts;
+  }
+  return { open: counts.open, answered: null, rejected: null, expired: null, all: null };
+}
+
+export function filterOptionText(filter: StateFilter, count: number | null): string {
+  return count === null ? filter : `${filter} (${count})`;
+}
+
+export function readText(count: number, allLoaded: boolean): string {
+  return `${count} ${allLoaded ? "recorded" : "loaded"}`;
+}
+
+/** What the page says when no question is shown. */
+export function emptyText(total: number, allLoaded: boolean): string {
+  if (!allLoaded) {
+    return "Nothing in the loaded questions matches this filter.";
+  }
+  if (total === 0) {
+    return "No owner questions recorded on this station.";
+  }
+  return `Nothing matches this filter: ${total} questions are recorded; the filter hides them.`;
+}
+
+/**
+ * The cursor the older-questions link uses, or null for no link. The open
+ * filter has none: every open question is already shown.
+ */
+export function olderCursor(state: StateFilter, nextBefore: string | null): string | null {
+  return state === "open" ? null : nextBefore;
+}
+
+/** The page address for the questions older than `before`; null is the newest page. */
+export function questionsHref(state: StateFilter, before: string | null): string {
+  const params = new URLSearchParams();
+  if (before !== null) {
+    params.set("before", before);
+  }
+  params.set("state", state);
+  return `/questions?${params.toString()}`;
+}
+
 export function newestFirst(
   qs: readonly QuestionView[],
 ): readonly QuestionView[] {
