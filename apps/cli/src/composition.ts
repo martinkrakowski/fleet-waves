@@ -31,14 +31,12 @@ import {
   type TunnelSpawner,
 } from './runner-tunnel.js';
 import {
-  buildGhChildEnvironment,
   headRouteForExecutor,
   readGitHead,
   readGitHeadLocally,
   readGitHeadOverSsh,
   runGhSubprocess,
   runGitCommand,
-  type RecordedHeadRoute,
 } from './composition/subprocess.js';
 import { composeCoordination, DeferredAttemptFactsRead } from './composition/coordination.js';
 import { composeReadOnlyRelaunch } from './composition/relaunch.js';
@@ -807,15 +805,14 @@ export function readJsonRecord<T>(filePath: string): Record<string, T> {
 }
 
 export { consumptionId, forgeActionScope, observationEventKind };
+export { buildGhChildEnvironment, type RecordedHeadRoute } from './composition/subprocess.js';
 export {
-  buildGhChildEnvironment,
   headRouteForExecutor,
   readGitHead,
   readGitHeadLocally,
   readGitHeadOverSsh,
   runGhSubprocess,
   runGitCommand,
-  type RecordedHeadRoute,
 };
 
 /**
