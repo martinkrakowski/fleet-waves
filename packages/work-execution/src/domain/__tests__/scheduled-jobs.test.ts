@@ -113,6 +113,12 @@ describe("judgeScheduledJobs", () => {
     expect(judgeAll(list, [[0, now], [15, now]]).findings).toEqual(["not-listed host-a/fleet-new.timer"]);
   });
 
+  it("not-listed: an ignore pattern hides a unit of its own case only", () => {
+    const list = listOf([TIMER], [{ ...HOST, watch: { user: ["*"] }, ignore: ["backup*"] }]);
+    const now = reading(HEALTHY, { running: { user: ["backup.service", "Backup.service"], system: [] } });
+    expect(judgeAll(list, [[0, now], [15, now]]).findings).toEqual(["not-listed host-a/Backup.service"]);
+  });
+
   it("dependency-off: names both jobs, and only while the dependent is on", () => {
     const list = listOf([{ ...TIMER, dependsOn: ["host-a/fleet-two.service"] }, { ...DAEMON, expected: "any" }]);
     const now = reading({ ...HEALTHY, "fleet-two.service": off });
