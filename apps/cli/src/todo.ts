@@ -1,8 +1,8 @@
 /**
  * `fleet-v2 todo`: the owner to-do list in the terminal. It reads the list and,
- * with `--all`, the recently closed and withdrawn owner items. It changes no
- * record; a damaged state file is copied to `quarantine/` by the store. Writes
- * stay in `owner-items`.
+ * with `--all`, the recently closed and withdrawn owner items. It writes
+ * nothing: both reads go through read-only stores, and a damaged state file is
+ * reported as not read and left as it is. Writes stay in `owner-items`.
  */
 
 import { OWNER_ITEM_KINDS, type OwnerItemKindValue } from '@fleet/operator-coordination';
@@ -25,15 +25,16 @@ export interface TodoCliOptions {
 export const TODO_HELP = `Usage: fleet-v2 todo [--project <id>] [--kind <kind>] [--all] [--json]
 
 The owner to-do list: open owner items and open owner questions, grouped as
-blocking lanes, yours to do, and clearing on their own. It changes no record; a
-damaged state file is copied to 'quarantine/'. Use 'fleet-v2 owner-items' to add,
-resolve or withdraw an item. The printed commands do not carry --state-dir: add
-it, or set FLEET_STATE_DIR.
+blocking lanes, yours to do, and clearing on their own. It writes nothing; a
+damaged state file is reported as not read and left as it is. Use 'fleet-v2
+owner-items' to add, resolve or withdraw an item. The printed commands do not
+carry --state-dir: add it, or set FLEET_STATE_DIR.
 
   --project <id>  only rows of this project (at most 128 characters); questions
                   have no project, so this hides them
   --kind <kind>   only rows of this kind: ${OWNER_ITEM_KINDS.join(', ')}
-  --all           also list items closed or withdrawn in the last 14 days
+  --all           also list items closed or withdrawn in the last 14 days, and
+                  count those left out for a missing or future closing time
   --json          print one JSON line
 
 Merge, decision and secret items and every open question count as blocking, so
@@ -74,6 +75,15 @@ interface ClosedRow {
   readonly subject: string | null;
   readonly state: 'closed' | 'withdrawn';
   readonly atIso: string;
+}
+
+/** `timed`: the record carries its closing time, not only its creation. */
+type ReadRow = ClosedRow & { readonly timed: boolean };
+
+/** `leftOut` counts the rows whose age cannot be told. */
+interface RecentClosed {
+  readonly rows: readonly ClosedRow[];
+  readonly leftOut: number;
 }
 
 const SWITCHES: ReadonlyMap<string, 'help' | 'all' | 'json'> = new Map([
@@ -208,28 +218,23 @@ function narrowed(todo: OwnerTodoList, flags: TodoFlags): OwnerTodoList {
   return { ...todo, counts: countsOf(entries), entries };
 }
 
-/** When a record left the open list: its resolution time, else its withdrawal, else its creation. */
-function leftAtIso(item: Readonly<Record<string, unknown>>): unknown {
+/** When a record left the open list: its resolution time, else its withdrawal. */
+function closingTime(item: Readonly<Record<string, unknown>>): unknown {
   const resolution = isRecord(item['resolution']) ? item['resolution'] : {};
   const withdrawal = isRecord(item['withdrawal']) ? item['withdrawal'] : {};
-  return (
-    resolution['observedAtIso'] ??
-    resolution['answeredAtIso'] ??
-    resolution['atIso'] ??
-    withdrawal['atIso'] ??
-    item['createdAtIso']
-  );
+  return resolution['observedAtIso'] ?? resolution['answeredAtIso'] ?? resolution['atIso'] ?? withdrawal['atIso'];
 }
 
-function closedRow(listed: unknown, state: ClosedRow['state']): ClosedRow | null {
+function closedRow(listed: unknown, state: ClosedRow['state']): ReadRow | null {
   const item = isRecord(listed) ? listed['item'] : undefined;
   if (!isRecord(item)) return null;
   const { itemId, projectId, kind, subject } = item;
-  const atIso = leftAtIso(item);
+  const closedAt = closingTime(item);
+  const atIso = closedAt ?? item['createdAtIso'];
   if (typeof itemId !== 'string' || typeof projectId !== 'string' || !isKind(kind)) return null;
   if (typeof atIso !== 'string' || Number.isNaN(Date.parse(atIso))) return null;
   const plain = isOwnerItemSubject(subject) && isPlainText(subject) ? subject : null;
-  return { id: itemId, projectId, kind, subject: plain, state, atIso };
+  return { id: itemId, projectId, kind, subject: plain, state, atIso, timed: closedAt !== undefined };
 }
 
 /** Every row of one state, or null when the list was not read in full. */
@@ -237,16 +242,16 @@ async function readState(
   runtime: FleetCliRuntime,
   flags: TodoFlags,
   state: ClosedRow['state'],
-): Promise<readonly ClosedRow[] | null> {
+): Promise<readonly ReadRow[] | null> {
   try {
-    const result = await runtime.coordination.listOwnerItems.listOwnerItems({
+    const result = await runtime.coordination.listOwnerItemsReadOnly.listOwnerItems({
       state,
       ...(flags.project === undefined ? {} : { projectId: flags.project }),
       ...(flags.kind === undefined ? {} : { kind: flags.kind }),
     });
     if (result.outcome !== 'listed' || result.truncated !== false || !Array.isArray(result.items)) return null;
     const rows = result.items.map((listed) => closedRow(listed, state));
-    return rows.every((row) => row !== null) ? (rows as ClosedRow[]) : null;
+    return rows.every((row) => row !== null) ? (rows as ReadRow[]) : null;
   } catch {
     return null;
   }
@@ -256,14 +261,18 @@ async function readRecentClosed(
   runtime: FleetCliRuntime,
   flags: TodoFlags,
   now: Date,
-): Promise<readonly ClosedRow[] | null> {
+): Promise<RecentClosed | null> {
   const closed = await readState(runtime, flags, 'closed');
   const withdrawn = await readState(runtime, flags, 'withdrawn');
   if (closed === null || withdrawn === null) return null;
-  return [...closed, ...withdrawn].filter((row) => {
+  const rows: ClosedRow[] = [];
+  let leftOut = 0;
+  for (const { timed, ...row } of [...closed, ...withdrawn]) {
     const age = now.getTime() - Date.parse(row.atIso);
-    return age >= 0 && age <= RECENT_WINDOW_MS;
-  });
+    if (age < 0 || (!timed && age > RECENT_WINDOW_MS)) leftOut += 1;
+    else if (age <= RECENT_WINDOW_MS) rows.push(row);
+  }
+  return { rows, leftOut };
 }
 
 /** Store-supplied ids and commands reach a terminal, so only plain text is printed. */
@@ -288,13 +297,21 @@ function groupLines(title: string, rows: readonly OwnerTodoEntry[], unread: bool
   return [`${title} (${rows.length})`, ...body];
 }
 
-function closedLines(rows: readonly ClosedRow[] | null): string[] {
-  if (rows === null) return [CLOSED_HEADING, '  (not read)'];
+function leftOutLines(leftOut: number): string[] {
+  if (leftOut === 0) return [];
+  const what = leftOut === 1 ? 'item is' : 'items are';
+  return [`${leftOut} closed or withdrawn ${what} not shown: the closing time is missing or in the future`];
+}
+
+function closedLines(recent: RecentClosed | null): string[] {
+  if (recent === null) return [CLOSED_HEADING, '  (not read)'];
+  const { rows } = recent;
   const body = rows.map(
     (row) =>
       `  ${printable(row.id)}  ${row.kind}  ${printable(row.projectId)}  ${row.state} ${row.atIso}  ${row.subject ?? '(no subject)'}`,
   );
-  return [`${CLOSED_HEADING} (${rows.length})`, ...(body.length === 0 ? ['  (none)'] : body)];
+  const listed = body.length === 0 ? ['  (none)'] : body;
+  return [`${CLOSED_HEADING} (${rows.length})`, ...listed, ...leftOutLines(recent.leftOut)];
 }
 
 /** The sources that failed; a source that is never read (no reason given) does not count. */
@@ -313,7 +330,7 @@ function hiddenLines(hidden: number): string[] {
 }
 
 /** `recent` is undefined without `--all` and null when that read failed. */
-function textView(todo: OwnerTodoList, recent: readonly ClosedRow[] | null | undefined, hidden: number): string {
+function textView(todo: OwnerTodoList, recent: RecentClosed | null | undefined, hidden: number): string {
   const open = todo.entries.filter((row) => !row.gating);
   const failed = new Set(todo.sources.filter((source) => source.status === 'not-read').map((source) => source.source));
   const noItems = failed.has('owner-items');
@@ -359,7 +376,8 @@ export async function todoCommand(
   const hidden = flags.project === undefined ? undefined : questionsHiddenByProject(read, flags);
   const printed = {
     ...todo,
-    ...(recent === undefined ? {} : { recentClosed: recent }),
+    ...(recent === undefined ? {} : { recentClosed: recent?.rows ?? null }),
+    ...(recent ? { recentClosedLeftOut: recent.leftOut } : {}),
     ...(hidden === undefined ? {} : { questionsHiddenByProject: hidden }),
   };
   io.stdout(`${flags.json ? JSON.stringify(printed) : textView(todo, recent, hidden ?? 0)}\n`);

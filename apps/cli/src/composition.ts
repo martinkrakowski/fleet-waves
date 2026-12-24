@@ -1096,6 +1096,9 @@ export interface FleetCliRuntime {
     readonly listAttentionItems: ListAttentionItemsUseCase;
     readonly recordOwnerItem: RecordOwnerItemUseCase;
     readonly listOwnerItems: ListOwnerItemsUseCase;
+    /** The two reads of `todo`: they never write, not even a quarantine copy. */
+    readonly listOwnerItemsReadOnly: ListOwnerItemsUseCase;
+    readonly listOwnerQuestionsReadOnly: ListOwnerQuestionsUseCase;
     readonly resolveOwnerItem: ResolveOwnerItemUseCase;
     readonly sendFleetRelay: SendFleetRelayUseCase;
     readonly recordRelayAcknowledgement: RecordRelayAcknowledgementUseCase;
@@ -2675,8 +2678,8 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       readOwnerTodo: new ReadOwnerTodoUseCase({
         ownerItemsRead: new OwnerItemsReadAdapter(
           {
-            listOwnerItems: (request) => coordination.listOwnerItems.listOwnerItems(request),
-            listOwnerQuestions: (request) => coordination.listOwnerQuestions.listOwnerQuestions(request),
+            listOwnerItems: (request) => coordination.listOwnerItemsReadOnly.listOwnerItems(request),
+            listOwnerQuestions: (request) => coordination.listOwnerQuestionsReadOnly.listOwnerQuestions(request),
           },
           () => new Date().toISOString(),
           { isProxy: types.isProxy },

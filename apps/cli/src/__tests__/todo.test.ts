@@ -81,7 +81,7 @@ function fakes(todo: unknown = list(), listed: (request: Row) => unknown = () =>
   const listItems = vi.fn(async (request: Row) => listed(request));
   const runtime = {
     execution: { readOwnerTodo: { readOwnerTodo: read } },
-    coordination: { listOwnerItems: { listOwnerItems: listItems } },
+    coordination: { listOwnerItemsReadOnly: { listOwnerItems: listItems } },
   } as unknown as FleetCliRuntime;
   return { runtime, read, listItems };
 }
@@ -273,6 +273,7 @@ describe('todo --all', () => {
     record('created-only', { createdAtIso: ago(3 * DAY_MS) }),
     record('hidden', { subject: 'red\u001b[31m', ...doneAt(ago(DAY_MS)) }),
     record('long', { subject: 'a'.repeat(121), ...doneAt(ago(DAY_MS)) }),
+    record('untimed-old', { createdAtIso: ago(WINDOW_MS + 1) }),
   ]);
   const withdrawn = listedItems([
     record('gone', {
@@ -287,6 +288,7 @@ describe('todo --all', () => {
     expect(result.code).toBe(0);
     const printed = json(result.out);
     expect(printed['complete']).toBe(true);
+    expect(printed['recentClosedLeftOut']).toBe(2);
     expect(printed['counts']).toEqual(list()['counts']);
     expect(ids(printed.entries)).toEqual(ids(ENTRIES));
     expect(printed.recentClosed!.map((row) => [row['id'], row['kind'], row['atIso']])).toEqual([
@@ -310,6 +312,19 @@ describe('todo --all', () => {
     expect(start).toBeGreaterThan(text.indexOf('Clears on its own'));
     expect(text.slice(start)).toContain(`  gone  other  alpha  withdrawn ${ago(4 * DAY_MS)}  subject of gone\n`);
     expect(text.slice(start)).toContain(`  hidden  other  alpha  closed ${ago(DAY_MS)}  (no subject)\n`);
+    expect(text.endsWith('2 closed or withdrawn items are not shown: the closing time is missing or in the future\n')).toBe(true);
+  });
+
+  it.each<[string, Row, number]>([
+    ['a future time', doneAt(ago(-1)), 1],
+    ['no closing time, created before the window', { createdAtIso: ago(WINDOW_MS + 1) }, 1],
+    ['a closing time before the window', doneAt(ago(WINDOW_MS + 1)), 0],
+  ])('counts a closed row with %s only when its age cannot be told', async (_name, over, leftOut) => {
+    const rows = byState(listedItems([record('x', over)]), listedItems([]));
+    const asJson = json((await run(['--all', '--json'], fakes(list(), rows).runtime)).out);
+    expect([asJson.recentClosed, asJson['recentClosedLeftOut'], asJson['complete']]).toEqual([[], leftOut, true]);
+    const text = (await run(['--all'], fakes(list(), rows).runtime)).out;
+    expect(text.includes('1 closed or withdrawn item is not shown: ')).toBe(leftOut === 1);
   });
 
   it('passes both filters into both list calls and says (none) when they find nothing', async () => {
@@ -466,12 +481,12 @@ describe('todo usage', () => {
 });
 
 function snapshot(dir: string): string[] {
-  return (readdirSync(dir, { recursive: true }) as string[])
-    .sort()
-    .map((name) => {
-      const path = join(dir, name);
-      return statSync(path).isFile() ? `${name}:${readFileSync(path, 'utf8')}` : name;
-    });
+  return ['.', ...(readdirSync(dir, { recursive: true }) as string[]).sort()].map((name) => {
+    const path = join(dir, name);
+    const { mode, mtimeMs, ino } = statSync(path);
+    const content = statSync(path).isFile() ? readFileSync(path, 'utf8') : '';
+    return `${name}:${mode}:${mtimeMs}:${ino}:${content}`;
+  });
 }
 
 const tempStateDir = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'fleet-v2-todo-')));
@@ -619,18 +634,46 @@ describe('todo from the command line', () => {
     expect(result.out.startsWith('Blocking lanes (0)\n  (none)\n')).toBe(true);
   });
 
-  it('exits 1 on a damaged item store, keeps the file byte for byte and copies it aside', async () => {
+  it.each([
+    ['owner-items.json', 'owner-items'],
+    ['owner-questions.json', 'questions'],
+  ])('reports a damaged %s as not read, exits 1 and writes nothing', async (file, source) => {
     const stateDir = tempStateDir();
-    const store = join(stateDir, 'owner-items.json');
-    const damaged = Buffer.from('{ not json');
-    writeFileSync(store, damaged);
-    const result = await cli(['todo', '--state-dir', stateDir]);
-    expect(result.code).toBe(1);
-    expect(result.out.startsWith('Incomplete: not read: owner-items\n')).toBe(true);
-    expect(result.out).toContain('Yours to do (0)\n  (not read)\n');
-    expect(readFileSync(store).equals(damaged)).toBe(true);
-    const copies = readdirSync(join(stateDir, 'quarantine'));
-    expect(copies).toHaveLength(1);
-    expect(readFileSync(join(stateDir, 'quarantine', copies[0]!)).equals(damaged)).toBe(true);
+    writeFileSync(join(stateDir, file), '{ not json', { mode: 0o640 });
+    const before = snapshot(stateDir);
+    for (const flags of [[], ['--all']]) {
+      const result = await cli(['todo', ...flags, '--state-dir', stateDir]);
+      expect(result.code).toBe(1);
+      expect(result.out.startsWith(`Incomplete: not read: ${source}`)).toBe(true);
+      expect(result.out).toContain('(not read)');
+      const closedFailed = flags.length > 0 && source === 'owner-items';
+      expect(result.err).toBe(closedFailed ? 'todo: the closed and withdrawn items could not be read\n' : '');
+      expect(json((await cli(['todo', ...flags, '--json', '--state-dir', stateDir])).out)['complete']).toBe(false);
+    }
+    expect(snapshot(stateDir)).toEqual(before);
+  });
+
+  it.each(['healthy', 'empty'])('writes nothing to a %s state directory', async (kind) => {
+    const stateDir = tempStateDir();
+    if (kind === 'healthy') {
+      const item = ['--project-id', 'alpha', '--kind', 'other', '--subject', 'owed'];
+      expect((await cli(['owner-items', 'add', ...item, '--state-dir', stateDir])).code).toBe(0);
+    }
+    const before = snapshot(stateDir);
+    for (const flags of [[], ['--all'], ['--json']]) {
+      expect((await cli(['todo', ...flags, '--state-dir', stateDir])).code).toBe(0);
+    }
+    expect(snapshot(stateDir)).toEqual(before);
+  });
+
+  it('reads the items recorded in a runtime that has no state directory', async () => {
+    const runtime = createFleetCliRuntime({});
+    await runtime.coordination.recordOwnerItem.recordOwnerItem(
+      { projectId: 'alpha', kind: 'other', subject: 'held in memory', refs: [], blocks: [] },
+      'cli',
+    );
+    const io = captureIo();
+    expect(await todoCommand([], io, () => runtime)).toBe(0);
+    expect(io.out()).toContain('held in memory');
   });
 });
