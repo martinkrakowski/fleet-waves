@@ -51,6 +51,7 @@ export type SetupDetection = {
   readonly enabledTools: readonly {
     readonly id: SetupToolId;
     readonly installed: boolean;
+    /** Free text from the tool; show as text only. The web proxy replaces the setup token in it. */
     readonly detectOutput: string;
     readonly signIn: SetupSignIn;
     readonly models: SetupModelList;
@@ -94,7 +95,10 @@ export type SetupRecommendation =
 export type SetupValidation = {
   readonly ok: boolean;
   readonly errors: readonly string[];
-  /** Lines only in the current file, and lines only in the candidate. */
+  /**
+   * Lines only in the current file, and lines only in the candidate. Free text:
+   * show as text only. The web proxy replaces the setup token in it.
+   */
   readonly diff: { readonly removed: readonly string[]; readonly added: readonly string[] };
   readonly currentHash: string;
 };
@@ -123,6 +127,10 @@ export type SetupDoctorLine = {
   readonly subject: string;
   readonly check: string;
   readonly status: "PASS" | "FAIL" | "UNKNOWN";
+  /**
+   * Free text: show as text only. The engine bounds probe text to one line and
+   * replaces secret-shaped strings; the web proxy replaces the setup token.
+   */
   readonly detail: string;
 };
 
@@ -135,22 +143,10 @@ export type SetupAnswers = {
   readonly write: SetupWrite;
 };
 
-/** The unsaved installation, kept in this browser tab. It is not a record. */
-export type SetupDraft = {
-  readonly baseHash: string;
-  readonly candidate: Readonly<Record<string, unknown>>;
-  readonly updatedAtIso: string;
-};
-
-export type SetupStepProps = {
-  readonly draft: SetupDraft;
-  readonly detection: SetupDetection | null;
-  readonly onChange: (draft: SetupDraft) => void;
-};
-
 export type SetupFailureReason =
   | "already-open"
   | "conflict"
+  | "fragment-kept"
   | "invalid"
   | "malformed"
   | "missing-session"

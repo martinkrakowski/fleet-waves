@@ -1,15 +1,17 @@
+import { readFileSync } from "node:fs";
+import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   MAX_SETUP_DOCTOR_LINE_BYTES, MAX_SETUP_DOCTOR_LINES,
-  MAX_SETUP_TEXT_BYTES, SETUP_DRAFT_STORAGE_KEY,
+  MAX_SETUP_TEXT_BYTES,
   SETUP_SESSION_HEADER, SETUP_SESSION_STORAGE_KEY,
-  callSetupOperation, loadSetupDraft,
-  openSetupSession, saveSetupDraft,
+  callSetupOperation,
+  openSetupSession,
   streamSetupDoctor,
 } from "./setup-client";
 import type { SetupStorage } from "./setup-client";
-import type { SetupCallName, SetupDraft } from "./setup-types";
+import type { SetupCallName } from "./setup-types";
 
 /** Obviously made-up values of the accepted form. */
 const TOKEN = "t".repeat(32);
@@ -125,16 +127,16 @@ const DETECTION = {
 };
 const CATALOGUE = {
   version: "1", outcome: "catalogue",
-  seats: [{ id: "a", tool: "grok", model: "m", roles: ["implementer"], costClass: "free" }],
+  seats: [{ id: "a", tool: "grok", model: "m", variant: "v", roles: ["implementer"], costClass: "free" }],
   chains: { implementer: [{ seatId: "a" }], "high-risk-reviewer": [{ seatId: "a" }] },
   reasons: { a: "why" }, skipped: ["one"],
 };
 const NO_CATALOGUE = { version: "1", outcome: "no-valid-catalogue", reasons: ["none"], skipped: [] };
 const VALIDATION = { ok: false, errors: ["bad"], diff: { removed: ["a"], added: ["b"] }, currentHash: "absent" };
 const WRITTEN = { status: "written", file: "installation.json", hash: "abc" };
+const REFUSAL = { status: "refused", file: "f", currentHash: "abc", reason: "invalid", errors: ["seats: bad"] };
 const LINE = { scope: "host", subject: "local", check: "reach", status: "FAIL", detail: "no" };
 const NDJSON = `${JSON.stringify(LINE)}\n`;
-const DRAFT: SetupDraft = { baseHash: "absent", candidate: { hosts: {} }, updatedAtIso: "2026-01-01T00:00:00.000Z" };
 
 describe("opening the session", () => {
   it("removes the fragment before the exchange, sends the token once and keeps the session id", async () => {
@@ -166,13 +168,15 @@ describe("opening the session", () => {
     },
   );
 
-  it("still exchanges the token when the address bar refuses the replacement", async () => {
+  it("makes no request when the fragment with the token cannot be removed", async () => {
     const { location } = fragment(`#token=${TOKEN}`);
     const history = { replaceState: refuseAccess };
     const { fetchImpl, calls } = answering({ sessionId: SESSION });
-    const result = await openSetupSession({ location, history, fetchImpl, storage: memoryStorage().storage });
-    expect(result).toEqual({ ok: true, value: null });
-    expect(calls).toHaveLength(1);
+    const { storage, items } = memoryStorage();
+    const result = await openSetupSession({ location, history, fetchImpl, storage });
+    expect(result).toEqual({ ok: false, reason: "fragment-kept" });
+    expect([calls.length, items.size]).toEqual([0, 0]);
+    expect(await openSetupSession({ location: fragment("#x").location, history, fetchImpl, storage })).toBeNull();
   });
 
   const exchange = async (fetchImpl: typeof fetch, extra: { timeoutMs?: number; storage?: SetupStorage } = {}) => {
@@ -215,26 +219,34 @@ describe("opening the session", () => {
 });
 
 describe("calling an operation", () => {
+  const CALLS = ["state", "detect", "recommend", "validate", "write"] as const;
+
   it("sends nothing without a session", async () => {
     const { fetchImpl, calls } = answering(STATE);
     const stores = [memoryStorage().storage, memoryStorage({ [SETUP_SESSION_STORAGE_KEY]: "a\nb" }).storage, DENIED];
+    const missing = { ok: false, reason: "missing-session" };
     for (const storage of stores) {
       const options = { storage, fetchImpl };
-      expect(await callSetupOperation("state", {}, options)).toEqual({ ok: false, reason: "missing-session" });
-      expect(await streamSetupDoctor({}, options)).toEqual({ ok: false, reason: "missing-session" });
+      for (const operation of CALLS) {
+        expect(await callSetupOperation(operation, {}, options)).toEqual(missing);
+      }
+      expect(await streamSetupDoctor({}, options)).toEqual(missing);
     }
     expect(calls).toHaveLength(0);
   });
 
-  it("reads the state by GET and posts every other body, with the session header only", async () => {
+  it("reads the state by GET and posts the other four bodies, with the session header", async () => {
     const { fetchImpl, calls } = answering(STATE);
-    const options = signed(fetchImpl);
-    await callSetupOperation("state", {}, options);
-    await callSetupOperation("write", { candidate: {}, expectedHash: "absent" }, options);
-    expect(calls.map((entry) => [entry.url, entry.init.method, entry.init.body])).toEqual([
-      ["/settings/proxy/state", "GET", undefined],
-      ["/settings/proxy/write", "POST", '{"candidate":{},"expectedHash":"absent"}'],
-    ]);
+    for (const operation of CALLS) {
+      await callSetupOperation(operation, { from: operation }, signed(fetchImpl));
+    }
+    expect(calls.map((entry) => [entry.url, entry.init.method, entry.init.body])).toEqual(
+      CALLS.map((name) =>
+        name === "state"
+          ? [`/settings/proxy/${name}`, "GET", undefined]
+          : [`/settings/proxy/${name}`, "POST", `{"from":"${name}"}`],
+      ),
+    );
     for (const entry of calls) {
       expect(new Headers(entry.init.headers).get(SETUP_SESSION_HEADER)).toBe(SESSION);
     }
@@ -271,22 +283,6 @@ describe("calling an operation", () => {
     expect(await call(operation, answer)).toEqual({ ok: true, value: answer });
   });
 
-  it("never copies an unknown key of an answer, at any level", async () => {
-    const extra = <T extends object>(value: T) => ({ ...value, surplus: 1 });
-    expect(await call("state", extra(STATE))).toEqual({ ok: true, value: STATE });
-    const validation = extra({ ...VALIDATION, diff: extra(VALIDATION.diff) });
-    expect(await call("validate", validation)).toEqual({ ok: true, value: VALIDATION });
-    const catalogue = extra({
-      ...CATALOGUE,
-      seats: CATALOGUE.seats.map(extra),
-      chains: extra({ ...CATALOGUE.chains, implementer: CATALOGUE.chains.implementer.map(extra) }),
-    });
-    expect(await call("recommend", catalogue)).toEqual({ ok: true, value: CATALOGUE });
-    const { platformTools, enabledTools } = DETECTION;
-    const detection = extra({ ...DETECTION, platformTools: platformTools.map(extra), enabledTools: enabledTools.map(extra) });
-    expect(await call("detect", detection)).toEqual({ ok: true, value: DETECTION });
-  });
-
   const tool = DETECTION.enabledTools[1];
   it.each<[string, SetupCallName, string | object]>([
     ["text that does not parse", "state", "{"], ["an empty body", "state", ""], ["a null answer", "state", "null"],
@@ -313,9 +309,32 @@ describe("calling an operation", () => {
     ["an unknown outcome", "recommend", { ...NO_CATALOGUE, outcome: "other" }],
     ["array-like seats", "recommend", { ...CATALOGUE, seats: { length: 0 } }],
     ["a chain that is not an array", "recommend", { ...CATALOGUE, chains: { fix: {} } }],
-    ["a reason that is not text", "recommend", { ...CATALOGUE, reasons: { a: 1 } }],
+    ["a reason that is not text", "recommend", { ...CATALOGUE, reasons: { a: 1 } }], ["a reserved seat id in the reasons", "recommend", { ...CATALOGUE, reasons: { constructor: "why" } }],
     ["a reasons list on a catalogue", "recommend", { ...CATALOGUE, reasons: [] }],
   ])("refuses %s", async (_name, operation, body) => {
+    expect(await call(operation, body)).toEqual(MALFORMED);
+  });
+
+  const extra = <T extends object>(value: T) => ({ ...value, surplus: 1 });
+  const [first, listed, fallback] = DETECTION.enabledTools;
+  const withTools = (...enabledTools: object[]) => ({ ...DETECTION, enabledTools });
+  const seats = CATALOGUE.seats.map(extra);
+  const steps = { implementer: CATALOGUE.chains.implementer.map(extra) };
+  it.each<[string, SetupCallName, object]>([
+    ["the state", "state", extra(STATE)], ["a validation", "validate", extra(VALIDATION)],
+    ["a diff", "validate", { ...VALIDATION, diff: extra(VALIDATION.diff) }], ["a write", "write", extra(WRITTEN)],
+    ["a detection", "detect", extra(DETECTION)],
+    ["a platform tool", "detect", { ...DETECTION, platformTools: DETECTION.platformTools.map(extra) }],
+    ["a tool", "detect", withTools(extra(first))],
+    ["a model", "detect", withTools({ ...listed, models: [{ id: "m", surplus: 1 }] })],
+    ["a fallback list", "detect", withTools({ ...fallback, models: extra({ source: "fallback", models: [] }) })],
+    ["a fallback model", "detect", withTools({ ...fallback, models: { source: "fallback", models: [{ id: "n", x: 1 }] } })],
+    ["a catalogue", "recommend", extra(CATALOGUE)], ["a seat", "recommend", { ...CATALOGUE, seats }],
+    ["the chains", "recommend", { ...CATALOGUE, chains: extra(CATALOGUE.chains) }],
+    ["a chain step", "recommend", { ...CATALOGUE, chains: steps }],
+    ["a no-catalogue answer", "recommend", extra(NO_CATALOGUE)],
+    ["a no-catalogue answer with seats", "recommend", { ...NO_CATALOGUE, seats: [] }],
+  ])("refuses an unknown key in %s", async (_name, operation, body) => {
     expect(await call(operation, body)).toEqual(MALFORMED);
   });
 
@@ -366,9 +385,9 @@ describe("calling an operation", () => {
 });
 
 describe("reading the doctor report", () => {
-  it("returns every line, joined across chunks, without unknown keys", async () => {
+  it("returns every line, joined across chunks", async () => {
     const second = { ...LINE, status: "PASS", detail: "é ok" };
-    const bytes = new TextEncoder().encode(`${NDJSON}${JSON.stringify({ ...second, surplus: 1 })}\n`);
+    const bytes = new TextEncoder().encode(`${NDJSON}${JSON.stringify(second)}\n`);
     const chunks = Array.from(bytes, (byte) => new Uint8Array([byte]));
     expect(await doctor(chunkedBody(chunks).stream)).toEqual({ ok: true, value: [LINE, second] });
   });
@@ -379,7 +398,7 @@ describe("reading the doctor report", () => {
     ["a missing field", `${JSON.stringify({ ...LINE, detail: undefined })}\n`],
     ["a null field", `${JSON.stringify({ ...LINE, subject: null })}\n`],
     ["an unknown status", `${JSON.stringify({ ...LINE, status: "OK" })}\n`],
-    ["a reserved key", `${JSON.stringify({ ...LINE, constructor: 1 })}\n`], ["an array line", "[]\n"],
+    ["a reserved key", `${JSON.stringify({ ...LINE, constructor: 1 })}\n`], ["an array line", "[]\n"], ["an unknown key", `${JSON.stringify({ ...LINE, surplus: 1 })}\n`],
   ])("refuses a broken doctor stream: %s", async (_name, body) => {
     expect(await doctor(body)).toEqual(MALFORMED);
   });
@@ -402,14 +421,14 @@ describe("reading the doctor report", () => {
 });
 
 describe("explaining a refused write", () => {
-  const refusal = { status: "refused", file: "f", currentHash: "abc", reason: "invalid", errors: ["seats: bad"] };
+  const refusal = REFUSAL;
   const detail = { reason: "invalid", currentHash: "abc", errors: ["seats: bad"] };
 
   it.each([
     [409, "changed", "conflict"], [409, "locked", "conflict"], [422, "invalid", "invalid"],
     [500, "unreadable", "server-error"], [500, "write-failed", "server-error"],
-  ])("passes on a %i refusal for %s, without its other keys", async (status, why, reason) => {
-    const result = await call("write", { ...refusal, reason: why, surplus: 1 }, status);
+  ])("passes on a %i refusal for %s, without the file path", async (status, why, reason) => {
+    const result = await call("write", { ...refusal, reason: why }, status);
     expect(result).toEqual({ ok: false, reason, detail: { ...detail, reason: why } });
   });
 
@@ -419,7 +438,7 @@ describe("explaining a refused write", () => {
     ["an unknown reason", { ...refusal, reason: "other" }],
     ["another status word", { ...refusal, status: "written" }],
     ["array-like errors", { ...refusal, errors: { length: 0 } }],
-    ["a reserved key", { ...refusal, surplus: { constructor: 1 } }],
+    ["a reserved key", { ...refusal, surplus: { constructor: 1 } }], ["an unknown key", { ...refusal, surplus: 1 }],
     ["too many bytes", JSON.stringify(refusal) + " ".repeat(MAX_SETUP_TEXT_BYTES)],
   ])("keeps the plain reason for %s", async (_name, body) => {
     expect(await call("write", body, 422)).toEqual({ ok: false, reason: "invalid" });
@@ -433,7 +452,7 @@ describe("explaining a refused write", () => {
     expect(result).toEqual({ ok: false, reason: "conflict" });
   });
 
-  it("adds no detail to another status or another operation", async () => {
+  it("adds no detail to a 401, a 502 or a validate answer", async () => {
     expect(await call("write", refusal, 401)).toEqual({ ok: false, reason: "session-expired" });
     expect(await call("write", refusal, 502)).toEqual({ ok: false, reason: "unreachable" });
     expect(await call("validate", refusal, 422)).toEqual({ ok: false, reason: "invalid" });
@@ -460,7 +479,7 @@ describe("what a request carries and leaves behind", () => {
     expect(new Headers(calls[0].init.headers).get(SETUP_SESSION_HEADER)).toBe(SESSION);
   });
 
-  it.each([["exchange", "application/json"], ["state", null], ["validate", "application/json"], ["doctor", "application/json"]] as const)("asks for no cache and declares the body of the %s request", async (name, type) => {
+  it.each([["exchange", "application/json"], ["state", null], ["validate", "application/json"], ["doctor", "application/json"]] as const)("sets no-store and the content type of the %s request", async (name, type) => {
     const { fetchImpl, calls } = answering({});
     await start[name](fetchImpl);
     expect(calls[0].init.cache).toBe("no-store");
@@ -495,44 +514,71 @@ describe("what a request carries and leaves behind", () => {
   });
 });
 
-describe("keeping the draft", () => {
-  const stored = (text: string) => loadSetupDraft(memoryStorage({ [SETUP_DRAFT_STORAGE_KEY]: text }).storage);
+describe("the fields the API declares", () => {
+  const parse = (file: string) => {
+    const url = new URL(`../../../../../${file}`, import.meta.url);
+    return ts.createSourceFile(file, readFileSync(url, "utf8"), ts.ScriptTarget.Latest, true);
+  };
+  const collect = <T>(node: ts.Node, pick: (node: ts.Node) => T[]): T[] => [
+    ...pick(node),
+    ...node.getChildren().flatMap((child) => collect(child, pick)),
+  ];
+  const names = (members: ts.NodeArray<ts.NamedDeclaration>) =>
+    members.map((member) => member.name?.getText() ?? "...").sort();
+  /** The members of one interface, or of each object type in one type alias. */
+  const declared = (file: string, name: string) =>
+    collect(parse(file), (node) => {
+      if (ts.isInterfaceDeclaration(node) && node.name.text === name) {
+        return [names(node.members)];
+      }
+      return ts.isTypeAliasDeclaration(node) && node.name.text === name
+        ? collect(node.type, (part) => (ts.isTypeLiteralNode(part) ? [names(part.members)] : []))
+        : [];
+    });
+  const literals = (file: string, pick: (node: ts.Node) => ts.Expression | undefined) =>
+    collect(parse(file), (node) => {
+      const value = pick(node);
+      return value && ts.isObjectLiteralExpression(value) ? [names(value.properties)] : [];
+    });
+  const returned = (route: string) =>
+    literals(`apps/api/server/routes/setup/${route}`, (node) => (ts.isReturnStatement(node) ? node.expression : undefined));
+  const pushed = (list: string) =>
+    literals("packages/tooling/src/recommend.ts", (node) =>
+      ts.isCallExpression(node) && node.expression.getText() === `${list}.push` ? node.arguments[0] : undefined,
+    );
+  const keys = (...values: object[]) => [...new Set(values.flatMap((value) => Object.keys(value)))].sort();
+  const INIT = "packages/onboarding/src/init/detect.ts";
+  const TOOLING = "packages/tooling/src";
+  const [, listed, fallback] = DETECTION.enabledTools;
 
-  it("restores what it saved", () => {
-    const { storage } = memoryStorage();
-    expect(saveSetupDraft(DRAFT, storage)).toBe(true);
-    expect(loadSetupDraft(storage)).toEqual(DRAFT);
+  it.each<[string, string, object[]]>([
+    [INIT, "InitDetection", [DETECTION]], [INIT, "DetectedPlatformTool", DETECTION.platformTools],
+    [`${TOOLING}/detect.ts`, "ToolDetection", DETECTION.enabledTools],
+    [`${TOOLING}/types.ts`, "ToolModel", listed.models as object[]],
+    [`${TOOLING}/types.ts`, "FallbackModelList", [fallback.models as object]],
+    [`${TOOLING}/recommend.ts`, "SeatCatalogueResult", [CATALOGUE]],
+    [`${TOOLING}/recommend.ts`, "NoValidCatalogueResult", [NO_CATALOGUE]],
+    ["packages/onboarding/src/hosts/write.ts", "InstallationDiff", [VALIDATION.diff]],
+    ["packages/onboarding/src/doctor/types.ts", "DoctorLine", [LINE]],
+  ])("match the fixtures the client accepts: %s %s", (file, name, values) => {
+    expect(declared(file, name)).toEqual([keys(...values)]);
   });
 
-  it.each([
-    ["nothing", "null"], ["text that does not parse", "{"], ["an array", "[]"],
-    ["a missing field", JSON.stringify({ ...DRAFT, updatedAtIso: undefined })],
-    ["a null field", JSON.stringify({ ...DRAFT, baseHash: null })],
-    ["a wrong type", JSON.stringify({ ...DRAFT, updatedAtIso: 1 })],
-    ["an unknown key", JSON.stringify({ ...DRAFT, surplus: 1 })],
-    ["an array candidate", JSON.stringify({ ...DRAFT, candidate: [] })],
-    ["a null candidate", JSON.stringify({ ...DRAFT, candidate: null })],
-    ["a missing candidate", JSON.stringify({ ...DRAFT, candidate: undefined })],
-    ["a deep reserved key", JSON.stringify({ ...DRAFT, candidate: { hosts: [{ constructor: 1 }] } })],
-    ["a __proto__ key", `{"__proto__":{},${JSON.stringify(DRAFT).slice(1)}`],
-    ["a prototype key", JSON.stringify({ ...DRAFT, prototype: 1 })],
-    ["too many bytes", JSON.stringify(DRAFT) + " ".repeat(MAX_SETUP_TEXT_BYTES)],
-  ])("never restores an unreadable draft: %s", (_name, text) => {
-    expect(stored(text)).toBeNull();
+  it("match the fixtures for both write results", () => {
+    const results = declared("packages/onboarding/src/hosts/write-node.ts", "WriteInstallationResult");
+    expect(results).toEqual([keys(WRITTEN), keys(REFUSAL)]);
   });
 
-  it("returns null when storage holds nothing or cannot be read", () => {
-    expect(loadSetupDraft(memoryStorage().storage)).toBeNull();
-    expect(loadSetupDraft(DENIED)).toBeNull();
-    expect(saveSetupDraft(DRAFT, DENIED)).toBe(false);
+  it("match the seats and chain steps the recommender builds", () => {
+    const seatKeys = keys(...CATALOGUE.seats);
+    const built = pushed("seats").map((literal) => literal.map((key) => (key === "..." ? "variant" : key)).sort());
+    expect(built).toEqual([seatKeys, seatKeys]);
+    expect([...pushed("implementerSteps"), ...pushed("reviewerSteps")]).toEqual([["seatId"], ["seatId"]]);
   });
 
-  it("refuses to save a draft past the byte limit or one it could not restore", () => {
-    const { storage, items } = memoryStorage();
-    const large = { ...DRAFT, candidate: { note: "é".repeat(MAX_SETUP_TEXT_BYTES / 2) } };
-    expect(saveSetupDraft(large, storage)).toBe(false);
-    expect(saveSetupDraft({ ...DRAFT, candidate: { constructor: 1 } }, storage)).toBe(false);
-    expect(saveSetupDraft({ ...DRAFT, surplus: 1 } as SetupDraft, storage)).toBe(false);
-    expect(items.size).toBe(0);
+  it("match the state and validation the routes return", () => {
+    const state = keys(STATE, { errors: [] }, { readable: false });
+    expect([...new Set(returned("state.get.ts").flat())].sort()).toEqual(state);
+    expect(returned("validate.post.ts").at(-1)).toEqual(keys(VALIDATION));
   });
 });

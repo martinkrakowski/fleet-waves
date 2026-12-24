@@ -1,12 +1,13 @@
 /**
- * The browser client of setup mode: the one-time session exchange, the six
- * proxied operations and the draft kept in this tab.
+ * The browser client of setup mode: the one-time session exchange and the six
+ * proxied operations.
  *
- * Every answer, the URL fragment and the stored draft are read once, here, and
- * checked before any later read. The setup token and the session id never
- * appear in a result, a message or a URL, and nothing here logs.
+ * Every answer and the URL fragment are read once, here, and checked before any
+ * later read. A key an answer is not known to carry refuses it, so a new API
+ * field needs the client to change with it. The setup token and the session id
+ * never appear in a result, a message or a URL, and nothing here logs.
  *
- * The session id and the draft live in `sessionStorage` only.
+ * The session id lives in `sessionStorage` only.
  *
  * Browser-safe: no `node:*` imports.
  */
@@ -20,7 +21,6 @@ import type {
   SetupChain,
   SetupDetection,
   SetupDoctorLine,
-  SetupDraft,
   SetupFailureReason,
   SetupModelList,
   SetupRecommendation,
@@ -32,12 +32,11 @@ import type {
 } from "./setup-types";
 
 export const SETUP_SESSION_STORAGE_KEY = "fleet.setup.sessionId";
-export const SETUP_DRAFT_STORAGE_KEY = "fleet.setup.draft";
 export const SETUP_SESSION_HEADER = "x-fleet-setup-session";
 export const SETUP_SESSION_PATH = "/settings/session";
 export const SETUP_PROXY_PATH = "/settings/proxy/";
 
-/** One answer, and the stored draft, may not exceed this many bytes. */
+/** One answer may not exceed this many bytes. */
 export const MAX_SETUP_TEXT_BYTES = 256 * 1024;
 export const MAX_SETUP_DOCTOR_LINE_BYTES = 16 * 1024;
 export const MAX_SETUP_DOCTOR_LINES = 500;
@@ -87,21 +86,17 @@ function parseJson(text: string): { readonly value: unknown } | null {
   }
 }
 
-/** A decoder of one API record: the named own keys are copied, the rest is ignored. */
-function shape<const F extends CodecFields>(id: string, fields: F) {
+/**
+ * A decoder of one API record. The codec sees every key but those in `apart`,
+ * which the caller decodes, so a key named in neither is refused.
+ */
+function shape<const F extends CodecFields>(id: string, fields: F, apart: readonly string[] = []) {
   const codec = createCodec(id, { kind: "object", exact: true, fields }, codecEnv);
-  const names = Object.keys(fields);
   return (value: unknown) => {
     if (!isRecord(value)) {
       return null;
     }
-    const picked: Record<string, unknown> = {};
-    for (const name of names) {
-      if (Object.hasOwn(value, name)) {
-        picked[name] = value[name];
-      }
-    }
-    const decoded = codec.decode(picked);
+    const decoded = codec.decode(Object.fromEntries(Object.entries(value).filter(([key]) => !apart.includes(key))));
     return decoded.ok ? decoded.value : null;
   };
 }
@@ -137,14 +132,14 @@ const stateShape = shape("web.setup.state", {
   valid: { kind: "boolean" },
   schemaVersion: { optional: { kind: "integer" } },
   profile: { optional: { kind: "enum", values: ["single", "multi"] } },
-});
+}, ["errors"]);
 
 function decodeState(value: unknown): SetupState | null {
   if (!isRecord(value)) {
     return null;
   }
   // Both must be present: an absent one is passed on as `undefined`, which the codec refuses.
-  const { schemaVersion, profile, errors, ...rest } = value;
+  const { schemaVersion, profile, ...rest } = value;
   const head = stateShape({
     ...rest,
     ...(schemaVersion === null ? {} : { schemaVersion }),
@@ -154,10 +149,10 @@ function decodeState(value: unknown): SetupState | null {
     return null;
   }
   const state = { ...head, schemaVersion: head.schemaVersion ?? null, profile: head.profile ?? null };
-  if (errors === undefined) {
+  if (value.errors === undefined) {
     return state;
   }
-  const messages = textList(errors);
+  const messages = textList(value.errors);
   return messages === null ? null : { ...state, errors: messages };
 }
 
@@ -172,9 +167,10 @@ const toolShape = shape("web.setup.tool", {
   installed: { kind: "boolean" },
   detectOutput: { kind: "string" },
   signIn: { kind: "enum", values: ["signed-in", "signed-out", "unknown"] },
-});
+}, ["models"]);
 
-const modelShape = shape("web.setup.model", { id: { kind: "string" } });
+const modelShape = shape("web.setup.model", { id: { kind: "string" } }, ["variants"]);
+const fallbackShape = shape("web.setup.fallback-models", { source: { kind: "literal", value: "fallback" } }, ["models"]);
 
 function decodeModel(value: unknown) {
   const model = modelShape(value);
@@ -192,7 +188,7 @@ function decodeModels(value: unknown): SetupModelList | null {
   if (Array.isArray(value)) {
     return listOf(value, decodeModel);
   }
-  if (!isRecord(value) || value.source !== "fallback") {
+  if (!isRecord(value) || fallbackShape(value) === null) {
     return null;
   }
   const models = listOf(value.models, decodeModel);
@@ -208,10 +204,11 @@ function decodeTool(value: unknown) {
   return models === null ? null : { ...tool, models };
 }
 
-const detectionShape = shape("web.setup.detection", {
-  platform: { kind: "string" },
-  cwd: { kind: "string" },
-});
+const detectionShape = shape(
+  "web.setup.detection",
+  { platform: { kind: "string" }, cwd: { kind: "string" } },
+  ["platformTools", "enabledTools"],
+);
 
 function decodeDetection(value: unknown): SetupDetection | null {
   const head = detectionShape(value);
@@ -241,8 +238,10 @@ const chainStepShape = shape("web.setup.chain-step", { seatId: { kind: "string" 
 
 const CHAIN_NAMES = ["implementer", "reviewer", "high-risk-reviewer", "fix"] as const;
 
+const chainsShape = shape("web.setup.chains", {}, CHAIN_NAMES);
+
 function decodeChains(value: unknown) {
-  if (!isRecord(value)) {
+  if (!isRecord(value) || chainsShape(value) === null) {
     return null;
   }
   const chains: Partial<Record<(typeof CHAIN_NAMES)[number], SetupChain>> = {};
@@ -267,13 +266,20 @@ function decodeSeatReasons(value: unknown): Readonly<Record<string, string>> | n
   return value as Readonly<Record<string, string>>;
 }
 
-const recommendationShape = shape("web.setup.recommendation", {
-  version: { kind: "literal", value: "1" },
-  outcome: { kind: "enum", values: ["catalogue", "no-valid-catalogue"] },
-});
+const catalogueShape = shape(
+  "web.setup.catalogue",
+  { version: { kind: "literal", value: "1" }, outcome: { kind: "literal", value: "catalogue" } },
+  ["seats", "chains", "reasons", "skipped"],
+);
+
+const noCatalogueShape = shape(
+  "web.setup.no-catalogue",
+  { version: { kind: "literal", value: "1" }, outcome: { kind: "literal", value: "no-valid-catalogue" } },
+  ["reasons", "skipped"],
+);
 
 function decodeRecommendation(value: unknown): SetupRecommendation | null {
-  const head = recommendationShape(value);
+  const head = catalogueShape(value) ?? noCatalogueShape(value);
   if (head === null || !isRecord(value)) {
     return null;
   }
@@ -293,14 +299,16 @@ function decodeRecommendation(value: unknown): SetupRecommendation | null {
     : { version: head.version, outcome: head.outcome, seats, chains, reasons, skipped };
 }
 
-const validationShape = shape("web.setup.validation", {
-  ok: { kind: "boolean" },
-  currentHash: { kind: "string" },
-});
+const validationShape = shape(
+  "web.setup.validation",
+  { ok: { kind: "boolean" }, currentHash: { kind: "string" } },
+  ["errors", "diff"],
+);
+const diffShape = shape("web.setup.diff", {}, ["removed", "added"]);
 
 function decodeValidation(value: unknown): SetupValidation | null {
   const head = validationShape(value);
-  if (head === null || !isRecord(value) || !isRecord(value.diff)) {
+  if (head === null || !isRecord(value) || !isRecord(value.diff) || diffShape(value.diff) === null) {
     return null;
   }
   const errors = textList(value.errors);
@@ -319,9 +327,10 @@ const writeShape = shape("web.setup.write", {
 
 const writeRefusalShape = shape("web.setup.write-refusal", {
   status: { kind: "literal", value: "refused" },
+  file: { kind: "string" },
   reason: { kind: "enum", values: ["changed", "locked", "invalid", "unreadable", "write-failed"] },
   currentHash: { kind: "string" },
-});
+}, ["errors"]);
 
 function decodeWriteRefusal(value: unknown): SetupWriteRefusal | null {
   const head = writeRefusalShape(value);
@@ -363,39 +372,6 @@ const doctorLineShape = shape("web.setup.doctor-line", {
 const sessionShape = shape("web.setup.session", {
   sessionId: { kind: "string", maxLength: 512, pattern: "[!-~]+" },
 });
-
-const draftHead = createCodec(
-  "web.setup.draft",
-  {
-    kind: "object",
-    exact: true,
-    fields: {
-      baseHash: { kind: "string", maxLength: 128 },
-      updatedAtIso: { kind: "string", maxLength: 64 },
-    },
-  },
-  codecEnv,
-);
-
-/**
- * The stored draft: exactly three keys. The candidate is an installation of
- * any shape, so it is only checked to be a record free of reserved keys.
- */
-function decodeDraft(text: string): SetupDraft | null {
-  if (new TextEncoder().encode(text).byteLength > MAX_SETUP_TEXT_BYTES) {
-    return null;
-  }
-  const parsed = parseJson(text);
-  if (parsed === null || !isRecord(parsed.value)) {
-    return null;
-  }
-  const { candidate, ...rest } = parsed.value;
-  const head = draftHead.decode(rest);
-  if (!head.ok || !isRecord(candidate)) {
-    return null;
-  }
-  return { baseHash: head.value.baseHash, candidate, updatedAtIso: head.value.updatedAtIso };
-}
 
 // ---------------------------------------------------------------------------
 // Transport
@@ -642,18 +618,21 @@ async function readDoctorLines(
 
 const FRAGMENT_PATTERN = /^#token=([A-Za-z0-9_-]{32,512})$/;
 
-/** Read the token from the fragment and remove the fragment from the address bar. */
-function takeFragmentToken(options: OpenSetupSessionOptions): string | null {
+/**
+ * Read the token from the fragment and remove the fragment from the address
+ * bar. A token that would stay there is not handed out.
+ */
+function takeFragmentToken(options: OpenSetupSessionOptions): string | Failure | null {
   let token: string | null = null;
   try {
     const location = options.location ?? globalThis.location;
     token = FRAGMENT_PATTERN.exec(location.hash)?.[1] ?? null;
     const history = options.history ?? globalThis.history;
     history.replaceState(null, "", location.pathname + location.search);
+    return token;
   } catch {
-    // A refused `replaceState` leaves the fragment; the token read is still used.
+    return token === null ? null : fail("fragment-kept");
   }
-  return token;
 }
 
 function storeSessionId(sessionId: string, storage?: SetupStorage): boolean {
@@ -676,7 +655,8 @@ function readSessionId(storage?: SetupStorage): string | null {
 
 /**
  * Exchange the token of the URL fragment for a session id, kept in this tab.
- * The fragment is removed before anything else happens. `null` means the URL
+ * The fragment is removed before anything else happens; when it cannot be, no
+ * request is made and the reason is `fragment-kept`. `null` means the URL
  * carried no usable token; a session stored earlier stays as it is.
  *
  * A page calls this at module scope, before hydration. `already-open` can come
@@ -687,8 +667,8 @@ export async function openSetupSession(
   options: OpenSetupSessionOptions = {},
 ): Promise<SetupResult<null> | null> {
   const token = takeFragmentToken(options);
-  if (token === null) {
-    return null;
+  if (token === null || typeof token !== "string") {
+    return token;
   }
   const init = jsonPost(JSON.stringify({ token }));
   const store = async (response: Response, signal: AbortSignal): Promise<SetupResult<null>> => {
@@ -707,7 +687,12 @@ export async function openSetupSession(
 // Operations
 // ---------------------------------------------------------------------------
 
-/** One of the five operations that answer with one JSON document. `state` takes no body. */
+/**
+ * One of the five operations that answer with one JSON document. `state` takes
+ * no body. A `write` changes the installation file and this function asks for no
+ * confirmation: the page must open AlertBox and call it only after an explicit
+ * confirm.
+ */
 export async function callSetupOperation<K extends SetupCallName>(
   operation: K,
   body: Readonly<Record<string, unknown>> = {},
@@ -751,32 +736,4 @@ export async function streamSetupDoctor(
   const init = jsonPost(text, { [SETUP_SESSION_HEADER]: sessionId });
   const path = `${SETUP_PROXY_PATH}doctor`;
   return send(options, path, init, CALL_STATUS_REASONS, SETUP_DOCTOR_TIMEOUT_MS, readDoctorLines);
-}
-
-// ---------------------------------------------------------------------------
-// Draft
-// ---------------------------------------------------------------------------
-
-/** `false` when the draft could not be read back, is too large or storage refuses it. */
-export function saveSetupDraft(draft: SetupDraft, storage?: SetupStorage): boolean {
-  try {
-    const text = JSON.stringify(draft);
-    if (decodeDraft(text) === null) {
-      return false;
-    }
-    (storage ?? globalThis.sessionStorage).setItem(SETUP_DRAFT_STORAGE_KEY, text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** The stored draft, or `null` when there is none or it is unreadable. */
-export function loadSetupDraft(storage?: SetupStorage): SetupDraft | null {
-  try {
-    const text = (storage ?? globalThis.sessionStorage).getItem(SETUP_DRAFT_STORAGE_KEY);
-    return typeof text === "string" ? decodeDraft(text) : null;
-  } catch {
-    return null;
-  }
 }
