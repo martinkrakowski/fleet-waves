@@ -613,7 +613,7 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
     try {
       await fs.mkdir(input.root, { recursive: true });
       try {
-        await fs.writeFile(path.join(input.root, DRIVER_BINDING_NAME), input.stateDir, { flag: 'wx' });
+        await createWhole(path.join(input.root, DRIVER_BINDING_NAME), input.stateDir);
         return { outcome: 'bound', stateDir: input.stateDir };
       } catch (error) {
         if (errorCode(error) !== 'EEXIST') {
