@@ -11,10 +11,9 @@
  * rename over the target stays atomic. The lock is released in a `finally`,
  * on every outcome.
  *
- * The candidate is validated by the real `parseInstallation` and
- * `checkInstallationModel` again here, at the moment of writing, so a caller
- * cannot bypass the loader by calling this directly. The file is written to a
- * temporary name in the same directory and renamed over the target, with mode
+ * The candidate is validated by `checkWritableInstallation` again here, at the
+ * moment of writing, so a caller cannot bypass the loader by calling this
+ * directly. The file is written to a temporary name in the same directory and renamed over the target, with mode
  * 600 from creation, so a reader never sees a half-written installation file.
  * After the rename the parent directory is synced on a best-effort basis.
  */
@@ -23,14 +22,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { open, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import {
-  checkInstallationModel,
-  isFleetInstallationV2,
-  parseInstallation,
-  writeInstallationV2,
-} from "@fleet/installation";
+import { writeInstallationV2 } from "@fleet/installation";
 
 import type { HostDraftCandidate } from "./draft.js";
+import { checkWritableInstallation } from "./validate.js";
 import { readHashOf } from "./write.js";
 import type { ExpectedFileHash, InstallationFileRead } from "./write.js";
 
@@ -174,28 +169,8 @@ export async function writeInstallation(
 
     // Re-validate at the moment of writing: the loader is the only authority on
     // what the file may contain, and this is the last point before it lands.
-    const parsed = parseInstallation(candidate);
-    if (!parsed.ok) {
-      return {
-        status: "refused",
-        file,
-        currentHash,
-        reason: "invalid",
-        errors: parsed.errors,
-      };
-    }
-    if (!isFleetInstallationV2(parsed.installation)) {
-      return {
-        status: "refused",
-        file,
-        currentHash,
-        reason: "invalid",
-        errors: ["installation: the candidate is not a schema version 2 file"],
-      };
-    }
-
-    const checked = checkInstallationModel(parsed.installation);
-    if (checked.errors.length > 0) {
+    const checked = checkWritableInstallation(candidate);
+    if (!checked.ok) {
       return {
         status: "refused",
         file,
@@ -207,7 +182,7 @@ export async function writeInstallation(
 
     // Already loader-accepted and narrowed to v2 above, so these are the exact
     // bytes the file will hold and the hash the caller gets back.
-    const bytes = Buffer.from(writeInstallationV2(parsed.installation), "utf8");
+    const bytes = Buffer.from(writeInstallationV2(checked.installation), "utf8");
     const temporary = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     try {
       const handle = await open(temporary, "wx", 0o600);
