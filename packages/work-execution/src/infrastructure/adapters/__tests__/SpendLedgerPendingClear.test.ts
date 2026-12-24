@@ -1,0 +1,144 @@
+import { createHash } from 'node:crypto';
+import { promises as fsPromises } from 'node:fs';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { SpendLedgerRow } from '../../../domain/spend-ledger.js';
+import { SpendLedgerFileAdapter } from '../SpendLedgerFileAdapter.adapter.js';
+
+const MONTH = '2026-11';
+const ROW: SpendLedgerRow = {
+  attemptId: 'attempt-1',
+  workOrderId: 'wo-1',
+  runId: null,
+  seatId: null,
+  seatRole: null,
+  provider: 'openai',
+  model: 'openai/gpt-6-luna',
+  month: MONTH,
+  tokensInput: 10,
+  tokensOutput: 5,
+  tokensReasoning: null,
+  tokensCacheRead: null,
+  tokensCacheWrite: null,
+  costUsd: 0.01,
+  costBasis: 'metered',
+  recordedAtIso: '2026-11-16T09:05:00.000Z',
+};
+
+const dirs: string[] = [];
+
+async function tempStateDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'spend-clear-'));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  while (dirs.length > 0) {
+    await rm(dirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+const entryName = (id: string): string => createHash('sha256').update(id).digest('hex');
+const pendingDir = (stateDir: string): string =>
+  join(stateDir, 'telemetry', `spend-ledger-${MONTH}.pending`);
+
+/** Fail the first `count` opens of the month's temporary file. */
+function failMonthWrites(count: number): { readonly failed: () => number } {
+  const realOpen = fsPromises.open.bind(fsPromises);
+  let failed = 0;
+  vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+    const path = String(args[0]);
+    if (failed < count && path.includes(`${MONTH}.jsonl.`) && path.endsWith('.tmp')) {
+      failed += 1;
+      throw new Error('injected write failure');
+    }
+    return realOpen(...args);
+  });
+  return { failed: () => failed };
+}
+
+describe('SpendLedgerFileAdapter append retry', () => {
+  it('stores the row when a later try succeeds, and leaves no marker', async () => {
+    const stateDir = await tempStateDir();
+    const injected = failMonthWrites(2);
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    expect(await adapter.append(ROW)).toEqual({ outcome: 'appended' });
+    expect(injected.failed()).toBe(2);
+    expect(await adapter.hasGap(MONTH, [])).toBe(false);
+  });
+
+  it('gives up after three tries and keeps the marker', async () => {
+    const stateDir = await tempStateDir();
+    const injected = failMonthWrites(10);
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    expect(await adapter.append(ROW)).toEqual({ outcome: 'refused', reason: 'store-unreadable' });
+    expect(injected.failed()).toBe(3);
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
+  });
+});
+
+describe('SpendLedgerFileAdapter pending list and clear', () => {
+  it('lists markers, says which are stored, and counts other entries', async () => {
+    const stateDir = await tempStateDir();
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    await adapter.append(ROW);
+    await writeFile(join(pendingDir(stateDir), entryName('attempt-1')), '');
+    await writeFile(join(pendingDir(stateDir), entryName('attempt-2')), '');
+    await writeFile(join(pendingDir(stateDir), 'stray'), '');
+    const listed = await adapter.listPending(MONTH);
+    const expected = [
+      { marker: entryName('attempt-1'), recorded: true },
+      { marker: entryName('attempt-2'), recorded: false },
+    ].sort((a, b) => (a.marker < b.marker ? -1 : 1));
+    expect(listed).toEqual({ outcome: 'listed', entries: expected, otherEntries: 1, truncated: false });
+  });
+
+  it('says recorded is unknown when the month cannot be read', async () => {
+    const stateDir = await tempStateDir();
+    await mkdir(pendingDir(stateDir), { recursive: true });
+    await writeFile(join(stateDir, 'telemetry', `spend-ledger-${MONTH}.jsonl`), 'no header');
+    await writeFile(join(pendingDir(stateDir), entryName('attempt-1')), '');
+    expect(await new SpendLedgerFileAdapter({ stateDir }).listPending(MONTH)).toMatchObject({
+      entries: [{ marker: entryName('attempt-1'), recorded: null }],
+    });
+  });
+
+  it('lists nothing for a month without markers and creates nothing', async () => {
+    const stateDir = await tempStateDir();
+    expect(await new SpendLedgerFileAdapter({ stateDir }).listPending(MONTH)).toEqual({
+      outcome: 'listed',
+      entries: [],
+      otherEntries: 0,
+      truncated: false,
+    });
+    expect(await readdir(stateDir)).toEqual([]);
+  });
+
+  it('clears only the named marker', async () => {
+    const stateDir = await tempStateDir();
+    await mkdir(pendingDir(stateDir), { recursive: true });
+    await writeFile(join(pendingDir(stateDir), entryName('attempt-1')), '');
+    await writeFile(join(pendingDir(stateDir), entryName('attempt-2')), '');
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    expect(await adapter.clearPending(MONTH, entryName('attempt-1'))).toEqual({ outcome: 'cleared' });
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-2')]);
+    expect(await adapter.clearPending(MONTH, entryName('attempt-1'))).toEqual({ outcome: 'not-found' });
+  });
+
+  it('refuses a bad month, a bad marker and a missing state directory', async () => {
+    const stateDir = await tempStateDir();
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    expect(await adapter.listPending('../x')).toEqual({ outcome: 'refused', reason: 'invalid-month' });
+    expect(await adapter.clearPending('2026-13', entryName('a'))).toEqual({ outcome: 'refused', reason: 'invalid-month' });
+    expect(await adapter.clearPending(MONTH, '../../x')).toEqual({ outcome: 'refused', reason: 'invalid-marker' });
+    const memory = new SpendLedgerFileAdapter();
+    expect(await memory.listPending(MONTH)).toEqual({ outcome: 'refused', reason: 'no-state-directory' });
+    expect(await memory.clearPending(MONTH, entryName('a'))).toEqual({ outcome: 'refused', reason: 'no-state-directory' });
+  });
+});

@@ -4,7 +4,7 @@
  * the row's `attemptId`. It is written before the month write and removed only
  * once the row is known to be stored, so an entry that remains means a row may
  * be missing. An append still in flight therefore reads as a gap. An operator
- * clears a gap by removing the entries. No entry is ever opened for reading.
+ * clears a gap by removing an entry. No entry is ever opened for reading.
  * Every call makes a fixed number of filesystem attempts and never throws.
  */
 
@@ -21,6 +21,81 @@ export function spendPendingPath(stateDir: string, month: string): string {
 
 function entryName(attemptId: string): string {
   return createHash('sha256').update(attemptId).digest('hex');
+}
+
+/** An entry's name, the only form an operator may list or remove. */
+export const SPEND_MARKER_PATTERN = /^[0-9a-f]{64}$/;
+
+/** The listing's bound. */
+const MAX_LISTED_ENTRIES = 1_000;
+
+export function spendPendingMarker(attemptId: string): string {
+  return entryName(attemptId);
+}
+
+export interface SpendPendingNames {
+  readonly markers: readonly string[];
+  /** Entries that are not marker names; they are a gap too, and are not removed here. */
+  readonly otherEntries: number;
+  readonly truncated: boolean;
+}
+
+/** True when the pending directory exists; throws when the path is anything else. */
+async function hasPendingDirectory(directory: string): Promise<boolean> {
+  try {
+    if ((await fs.lstat(directory)).isDirectory()) {
+      return true;
+    }
+  } catch (error: unknown) {
+    if ((error as { code?: unknown } | null)?.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+  throw new Error('spend pending path is not a directory');
+}
+
+/** The month's entries, sorted, without creating anything. Throws when they cannot be listed. */
+export async function listSpendPendingNames(stateDir: string, month: string): Promise<SpendPendingNames> {
+  const directory = spendPendingPath(stateDir, month);
+  const markers: string[] = [];
+  let otherEntries = 0;
+  let truncated = false;
+  if (await hasPendingDirectory(directory)) {
+    for await (const entry of await fs.opendir(directory)) {
+      if (entry.name.startsWith(PROBE_PREFIX)) {
+        continue;
+      }
+      if (markers.length + otherEntries >= MAX_LISTED_ENTRIES) {
+        truncated = true;
+        break;
+      }
+      if (SPEND_MARKER_PATTERN.test(entry.name)) {
+        markers.push(entry.name);
+      } else {
+        otherEntries += 1;
+      }
+    }
+  }
+  return { markers: markers.sort(), otherEntries, truncated };
+}
+
+/** Remove one entry durably; `false` when there is none. Throws on any other failure. */
+export async function removeSpendPending(stateDir: string, month: string, marker: string): Promise<boolean> {
+  const directory = spendPendingPath(stateDir, month);
+  if (!SPEND_MARKER_PATTERN.test(marker) || !(await hasPendingDirectory(directory))) {
+    return false;
+  }
+  try {
+    await fs.unlink(join(directory, marker));
+  } catch (error: unknown) {
+    if ((error as { code?: unknown } | null)?.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+  await syncAndClose(directory, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+  return true;
 }
 
 async function syncAndClose(path: string, flags: number): Promise<void> {
