@@ -4326,6 +4326,44 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
     expect(refused[0]).toMatchObject({ outcome: 'refused', detail: 'seat-not-in-plan' });
   });
 
+  it('refuses to prepare a fix on the round-robin seat for a run an older build escalated', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    const ctx: AdvanceStepContext = { deps: harness.deps };
+    const request: AdvanceLaneRunRequest = { runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER };
+    const decision = { kind: 'act' as const, step: 'prepare' as const, key: prepareKey(1, 0, 2), round: 1, seatIndex: 0, head12: null, retry: null };
+    const refuse = async (reasonCode: LaneRunResultReasonCode, detail: string | null = null) => {
+      expect(await appendRunIntent(ctx, request, decision.key, null)).toBeNull();
+      expect(await appendRunResult(ctx, request, decision.key, 'refused', reasonCode, detail)).toBeNull();
+      return { outcome: 'acted' as const, step: decision.step, key: decision.key, result: 'refused' as const, reasonCode, detail };
+    };
+    const gathered = {
+      facts: { state: 'fixing', seatEscalated: true },
+      attemptRecords: [collectedAttempt()],
+    } as unknown as GatheredLaneRunFacts;
+    const record = (await harness.runRepo.get(RUN_ID))!;
+
+    const result = await performFixPrepare(ctx, record, gathered, decision, request, refuse);
+
+    expect(result).toMatchObject({ result: 'refused', reasonCode: 'prepare-refused', detail: 'prepare-fix-refused' });
+    expect(harness.fixRequests).toHaveLength(0);
+    expect(harness.briefRequests).toHaveLength(0);
+  });
+
+  it('clears the recorded escalation when a fix attempt dispatches', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviewFailure(harness, [blockerFinding()]);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', reasonCode: 'prepared' });
+    const run = (await harness.runRepo.get(RUN_ID))!;
+    await admit(harness, run.attemptIds[1] as string);
+    const lease = { holderId: HOLDER, fence: 1, nowIso: LATER };
+    const recorded = { ...run, round: 1, seatEscalation: RECORDED_ESCALATION, revision: run.revision + 1 };
+    expect((await harness.deps.runRepo.save(recorded, lease)).outcome).toBe('saved');
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'dispatch', reasonCode: 'dispatch-started' });
+    expect((await harness.runRepo.get(RUN_ID))!.seatEscalation).toBeNull();
+  });
+
   it('an escalation-seat-unavailable park raises exactly one owner question and one notice', async () => {
     const harness = await escalatedHarness('escalation-seat', { wireParkNotice: true });
     const notice = harness.deps.parkNotice as NonNullable<typeof harness.deps.parkNotice>;
