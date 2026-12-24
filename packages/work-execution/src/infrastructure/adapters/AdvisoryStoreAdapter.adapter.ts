@@ -20,12 +20,14 @@ import {
   applyAdvisoryVerdict,
   type AdvisoryCondition,
 } from '../../domain/advisory-condition.js';
+import { INVARIANT_IDS, isUnknownInvariantId } from '../../domain/invariant-checks.js';
 import type {
   AdvisoryConditionRecord,
   AdvisoryExpectedRevision,
   AdvisoryStoreLoadResult,
   AdvisoryStorePort,
   AdvisoryStoreSaveResult,
+  UnknownCheckAdvisoryRecord,
 } from '../../application/ports/out/AdvisoryStorePort.out-port.js';
 import {
   FileLockTimeoutError,
@@ -106,7 +108,16 @@ function validCondition(value: unknown, isProxy: IsProxy): value is AdvisoryCond
   return checked.ok;
 }
 
-function duplicateKey(records: readonly AdvisoryConditionRecord[]): boolean {
+function isUnknownCheckRecord(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && isUnknownInvariantId(value.invariantId);
+}
+
+/** A condition of an unknown check passes the same rules, on a copy that carries a known id. */
+function validUnknownCheckCondition(value: Record<string, unknown>, isProxy: IsProxy): boolean {
+  return validCondition({ ...value, invariantId: INVARIANT_IDS[0] }, isProxy);
+}
+
+function duplicateKey(records: readonly UnknownCheckAdvisoryRecord[]): boolean {
   const keys = new Set<string>();
   for (const record of records) {
     const key = `${record.projectId}\u0000${record.invariantId}`;
@@ -195,8 +206,13 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
       if (current.revision >= Number.MAX_SAFE_INTEGER) {
         return { outcome: 'refused', reasonCode: 'revision-exhausted' };
       }
-      // What is written must be what load() accepts: refuse past `maxBytes`, leaving the old file.
-      const bytes = this.serialize(snapshot.records, current.revision + 1);
+      // Records of unknown checks come from this read under the lock, so no caller can drop or change them.
+      const all = [...snapshot.records, ...(current.unknownCheckRecords ?? [])];
+      // What is written must be what load() accepts: refuse past either limit, leaving the old file.
+      if (all.length > this.maxRecords) {
+        return { outcome: 'refused', reasonCode: 'invalid-records' };
+      }
+      const bytes = this.serialize(all, current.revision + 1);
       if (bytes.length > this.maxBytes) {
         return { outcome: 'refused', reasonCode: 'file-too-large' };
       }
@@ -288,21 +304,27 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
       return { outcome: 'unreadable', reasonCode: 'invalid-records' };
     }
     const records: AdvisoryConditionRecord[] = [];
+    const unknown: UnknownCheckAdvisoryRecord[] = [];
     for (let index = 0; index < parsed.records.length; index += 1) {
       if (!Object.hasOwn(parsed.records, index)) {
         return { outcome: 'unreadable', reasonCode: 'invalid-records' };
       }
       const record = parsed.records[index];
-      if (!validCondition(record, this.isProxy)) {
+      if (isUnknownCheckRecord(record) && validUnknownCheckCondition(record, this.isProxy)) {
+        unknown.push(record as unknown as UnknownCheckAdvisoryRecord);
+      } else if (validCondition(record, this.isProxy)) {
+        records.push(record);
+      } else {
         return { outcome: 'unreadable', reasonCode: 'invalid-records' };
       }
-      records.push(record);
     }
-    if (duplicateKey(records)) {
+    if (duplicateKey([...records, ...unknown])) {
       return { outcome: 'unreadable', reasonCode: 'duplicate-record' };
     }
     deepFreeze(records);
-    return { outcome: 'loaded', records, revision: parsed.revision as number };
+    deepFreeze(unknown);
+    const revision = parsed.revision as number;
+    return { outcome: 'loaded', records, ...(unknown.length === 0 ? {} : { unknownCheckRecords: unknown }), revision };
   }
 
   private snapshotRecords(records: readonly AdvisoryConditionRecord[]):
@@ -351,7 +373,7 @@ export class AdvisoryStoreAdapter implements AdvisoryStorePort {
     return { records: copied };
   }
 
-  private serialize(records: readonly AdvisoryConditionRecord[], revision: number): Buffer {
+  private serialize(records: readonly UnknownCheckAdvisoryRecord[], revision: number): Buffer {
     return Buffer.from(
       `${JSON.stringify({ schemaVersion: ADVISORY_STORE_SCHEMA_VERSION, revision, records }, null, 2)}\n`,
       'utf8',
