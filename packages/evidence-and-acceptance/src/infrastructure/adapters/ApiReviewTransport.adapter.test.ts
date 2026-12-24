@@ -915,6 +915,46 @@ describe('defensive bounds that were unpinned', () => {
     expect(await codeFor(new Error('socket hang up'))).toBe('transport');
   });
 
+  async function realTimeLimit(): Promise<unknown> {
+    const signal = AbortSignal.timeout(1);
+    await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+    return signal.reason;
+  }
+
+  it('the error of a real time limit is a timeout', async () => {
+    const error = await realTimeLimit();
+    expect(Object.hasOwn(error as object, 'name')).toBe(false);
+    const run = transport(async () => {
+      throw error;
+    });
+    await expect(run(request)).rejects.toThrow(/^the review call exceeded its time limit$/);
+    expect(await codeFor(error)).toBe('timeout');
+  });
+
+  it('a real time limit inside a cause is a timeout', async () => {
+    const error = await realTimeLimit();
+    expect(await codeFor(new Error('wrapped', { cause: error }))).toBe('timeout');
+    const causes = (count: number): unknown =>
+      count === 0 ? error : new Error('wrapped', { cause: causes(count - 1) });
+    expect(await codeFor(causes(4))).toBe('timeout');
+    expect(await codeFor(causes(5))).toBe('transport');
+    const limited = Object.assign(new Error('rate', { cause: error }), { statusCode: 429 });
+    expect(await codeFor(limited)).toBe('seat-busy');
+  });
+
+  it('a getter for the name is still not run', async () => {
+    const getter = vi.fn(() => 'TimeoutError');
+    const error = Object.defineProperty(new Error('x'), 'name', { get: getter });
+    expect(await codeFor(error)).toBe('transport');
+    expect(getter).not.toHaveBeenCalled();
+    const trapped = new Proxy(new Error('x'), {
+      getPrototypeOf() {
+        throw new Error('trap');
+      },
+    });
+    expect(await codeFor(trapped)).toBe('transport');
+  });
+
   it('status 403 is transport-failed and status 500 is transport', async () => {
     const run403 = transport(async () => {
       throw Object.assign(new Error('forbidden'), { statusCode: 403 });
