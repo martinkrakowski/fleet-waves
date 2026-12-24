@@ -231,6 +231,9 @@ describe('decodeApiVerdict: a malformed verdict is unknown with a reason, never 
       '[resolved] rcpt-01ARZ3NDEKTSV4RRFFQ69G5FAV:review-1',
       '[resolved] task-12:review-2 the disk-space check now returns its error to the caller',
       '[unresolved] rcpt-prior:f-1 a risk-weighted score is still computed twice',
+      'The task-12 retry is never counted by the caller of this function.',
+      'A disk-IO failure is reported to nobody and the run continues.',
+      'Please ask-before-deleting is ignored by the cleanup step here.',
     ];
     expect(prose.map(decodeSummary)).toEqual(prose);
   });
@@ -238,6 +241,17 @@ describe('decodeApiVerdict: a malformed verdict is unknown with a reason, never 
   it('a key that starts a word is withheld', () => {
     const key = ['sk', 'a1'.repeat(12)].join('-');
     const summaries = [key, `value ${key}`, `value=${key}`, `value ${key.slice(0, 9)} ${key.slice(9)}`];
+    expect(summaries.map(decodeSummary)).toEqual(summaries.map(() => 'finding text withheld'));
+  });
+
+  it('a key that follows other characters is withheld', () => {
+    const body = 'a1B2'.repeat(6);
+    const key = ['sk', body].join('-');
+    const project = ['sk', 'proj', body].join('-');
+    const backslash = String.fromCharCode(92);
+    const lead = ['%20', '%3D', '%2F', `${backslash}n`, `${backslash}t`, 'x', 'key', 'disk', '7'];
+    const summaries = lead.flatMap((before) => [`value ${before}${key} here`, `value ${before}${project} here`]);
+    summaries.push(`value %20${['sk', 'a'.repeat(24)].join('-')}`, `value ${backslash}n${['sk', 'a'.repeat(24)].join('-')}`);
     expect(summaries.map(decodeSummary)).toEqual(summaries.map(() => 'finding text withheld'));
   });
 
