@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -5,16 +6,24 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as h3 from "h3";
 import { createApp, createRouter, toNodeListener } from "h3";
+import { readInstallationFile } from "@fleet/onboarding";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { bootstrapSetupModeFromEnv } from "../server/wiring/setup-mode.js";
 import setupGuardMiddleware from "../server/middleware/00.setup-guard.js";
 import stateHandler from "../server/routes/setup/state.get.js";
+import draftHandler from "../server/routes/setup/draft.get.js";
 import detectHandler from "../server/routes/setup/detect.post.js";
 import recommendHandler from "../server/routes/setup/recommend.post.js";
 import validateHandler from "../server/routes/setup/validate.post.js";
 import writeHandler from "../server/routes/setup/write.post.js";
 import doctorHandler from "../server/routes/setup/doctor.post.js";
+
+// The real read, wrapped so one test can change the file right after it.
+vi.mock("@fleet/onboarding", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@fleet/onboarding")>();
+  return { ...actual, readInstallationFile: vi.fn(actual.readInstallationFile) };
+});
 
 // Nitro auto-imports h3 utilities into the global scope at build time;
 // vitest does not, so stub them globally before loading route modules.
@@ -69,6 +78,7 @@ describe("API /setup routes", () => {
     app.use(setupGuardMiddleware);
     const router = createRouter();
     router.get("/setup/state", stateHandler);
+    router.get("/setup/draft", draftHandler);
     router.post("/setup/detect", detectHandler);
     router.post("/setup/recommend", recommendHandler);
     router.post("/setup/validate", validateHandler);
@@ -169,6 +179,179 @@ describe("API /setup routes", () => {
       const result = await get("/setup/state");
       expect(result.body).toMatchObject({ exists: true, valid: false, schemaVersion: null });
       expect(Array.isArray(result.body.errors)).toBe(true);
+    });
+  });
+
+  describe("GET /setup/draft", () => {
+    const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+    const VERSION_1 = JSON.stringify({
+      schemaVersion: 1,
+      runner: { agent: "build", model: "example/model-one" },
+      shelf: { baseUrl: "https://shelf.example.test", keyFile: "/example/shelf-key" },
+    });
+
+    function writeInstallation(text: string): void {
+      writeFileSync(installationFile, text, { mode: 0o600 });
+    }
+
+    it("answers the hash and the draft of a version 2 file", async () => {
+      writeInstallation(VALID_INSTALLATION);
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(200);
+      expect(result.body).toEqual({
+        hash: sha256(VALID_INSTALLATION),
+        kind: "current",
+        candidate: JSON.parse(VALID_INSTALLATION),
+        withheld: [],
+      });
+    });
+
+    it("answers a converted draft for a version 1 file and names what it does not hold", async () => {
+      writeInstallation(VERSION_1);
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(200);
+      expect(result.body).toMatchObject({
+        hash: sha256(VERSION_1),
+        kind: "converted",
+        candidate: { schemaVersion: 2 },
+        isolationRequired: true,
+        notCarried: ["shelf"],
+        withheld: [],
+      });
+    });
+
+    const SALT = "0123456789abcdef".repeat(4);
+
+    async function getText(): Promise<{ status: number; text: string }> {
+      const response = await fetch(`${baseUrl}/setup/draft`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      return { status: response.status, text: await response.text() };
+    }
+
+    function withPolicy(telemetry: unknown): string {
+      const file = JSON.parse(VALID_INSTALLATION) as { policy: object };
+      return JSON.stringify({ ...file, policy: { ...file.policy, telemetry } });
+    }
+
+    it.each([true, false])(
+      "withholds the telemetry salt and keeps the rest when telemetry enabled is %s",
+      async (enabled) => {
+        const text = withPolicy({ enabled, projectName: "example", salt: SALT });
+        writeInstallation(text);
+        const result = await getText();
+        expect(result.status).toBe(200);
+        expect(result.text).not.toContain(SALT);
+        expect(JSON.parse(result.text)).toEqual({
+          hash: sha256(text),
+          kind: "current",
+          candidate: JSON.parse(withPolicy({ enabled, projectName: "example" })),
+          withheld: ["policy.telemetry.salt"],
+        });
+      },
+    );
+
+    it("names nothing as withheld when the telemetry policy holds no salt", async () => {
+      writeInstallation(withPolicy({ enabled: false }));
+      const result = await get("/setup/draft");
+      expect(result.body).toMatchObject({
+        candidate: { policy: { telemetry: { enabled: false } } },
+        withheld: [],
+      });
+    });
+
+    const upperSalt = SALT.toUpperCase();
+    it.each([
+      ["in upper case", withPolicy({ enabled: true, salt: upperSalt })],
+      ["in an array", withPolicy({ enabled: true, salt: [SALT] })],
+      ["of an odd length", withPolicy({ enabled: true, salt: `${SALT}a` })],
+      ["beside a wrong flag", withPolicy({ enabled: "yes", salt: SALT })],
+      ["used as a telemetry key", withPolicy({ enabled: true, salt: SALT, [SALT]: 1 })],
+      ["as the whole telemetry block", withPolicy([SALT])],
+      ["in a file that is cut off", withPolicy({ enabled: true, salt: SALT }).slice(0, -1)],
+      [
+        "in a version 1 file",
+        JSON.stringify({ ...JSON.parse(VERSION_1), policy: { telemetry: { enabled: true, salt: SALT } } }),
+      ],
+      [
+        "in a version 1 file with telemetry off",
+        JSON.stringify({ ...JSON.parse(VERSION_1), policy: { telemetry: { enabled: false, salt: SALT } } }),
+      ],
+    ])("keeps the salt out of a refusal when it is %s", async (_name, text) => {
+      writeInstallation(text);
+      const result = await getText();
+      expect(result.status).toBe(422);
+      expect(result.text.toLowerCase()).not.toContain(SALT);
+      expect(JSON.parse(result.text)).toMatchObject({ hash: sha256(text), kind: "refused" });
+    });
+
+    it("answers 404 when there is no installation file", async () => {
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(404);
+      expect(result.body).toEqual({ error: "no installation file" });
+    });
+
+    it("answers 500 in the shape of the state route for an unreadable file", async () => {
+      mkdirSync(installationFile); // reading a directory fails with EISDIR
+      const state = await get("/setup/state");
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(500);
+      expect(result.body).toEqual(state.body);
+      expect(result.body).toMatchObject({
+        readable: false,
+        errors: ["installation file unreadable: EISDIR"],
+      });
+    });
+
+    const marker = "marker-4417";
+    it.each([
+      ["text that is not JSON", `{ "${marker}": `],
+      ["a null value", "null"],
+      ["an array", `["${marker}"]`],
+      ["an unknown key", JSON.stringify({ ...JSON.parse(VALID_INSTALLATION), extra: marker })],
+      ["a reserved key", `{"schemaVersion":2,"__proto__":"${marker}"}`],
+      ["a missing field", JSON.stringify({ schemaVersion: 2, tools: [marker] })],
+      ["a wrong type", JSON.stringify({ schemaVersion: 2, hosts: marker })],
+    ])("returns no contents for a refused file: %s", async (_name, text) => {
+      writeInstallation(text);
+      const result = await get("/setup/draft");
+      expect(result.status).toBe(422);
+      expect(Object.keys(result.body).sort()).toEqual(["errors", "hash", "kind"]);
+      expect(result.body).toMatchObject({ hash: sha256(text), kind: "refused" });
+      expect((result.body.errors as unknown[]).length).toBeGreaterThan(0);
+      expect(JSON.stringify(result.body)).not.toContain(marker);
+    });
+
+    it("answers the same hash as the state route", async () => {
+      writeInstallation(VALID_INSTALLATION);
+      const state = await get("/setup/state");
+      const result = await get("/setup/draft");
+      expect(result.body.hash).toBe(state.body.hash);
+      expect(result.body.hash).toBe(sha256(VALID_INSTALLATION));
+    });
+
+    it("takes the hash and the draft from one read when the file changes after it", async () => {
+      writeInstallation(VALID_INSTALLATION);
+      const actual = await vi.importActual<typeof import("@fleet/onboarding")>("@fleet/onboarding");
+      vi.mocked(readInstallationFile).mockImplementationOnce(async (file) => {
+        const read = await actual.readInstallationFile(file);
+        writeInstallation(VERSION_1);
+        return read;
+      });
+      const result = await get("/setup/draft");
+      expect(readFileSync(installationFile, "utf8")).toBe(VERSION_1);
+      expect(result.body).toMatchObject({ hash: sha256(VALID_INSTALLATION), kind: "current" });
+    });
+
+    it.each([
+      ["a draft", VALID_INSTALLATION],
+      ["a refusal", "null"],
+    ])("forbids caching of %s", async (_name, text) => {
+      writeInstallation(text);
+      const response = await fetch(`${baseUrl}/setup/draft`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(response.headers.get("cache-control")).toBe("no-store");
     });
   });
 
