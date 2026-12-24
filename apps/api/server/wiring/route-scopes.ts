@@ -30,6 +30,7 @@ const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/seats",
   "/v1/seats/next",
   "/v1/changes",
+  "/v1/work-orders",
   "/v1/work-orders/:id",
   "/v1/work-orders/:id/seats",
   "/v1/coordination",
