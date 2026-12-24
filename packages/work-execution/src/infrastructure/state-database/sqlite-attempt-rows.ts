@@ -108,13 +108,19 @@ const KEPT_LISTS = new WeakMap<StateDatabase, KeptList>();
 /**
  * Every record, as `readAllAttemptRows` gives them, but the rows are read only after a change: `data_version`
  * moves when another connection commits and `writeCount` when this handle writes. The version is asked in the
- * same transaction as the rows, so both belong to one snapshot. Every caller gets copies.
+ * same transaction as the rows, so both belong to one snapshot. Every caller gets copies. `check` runs first
+ * in that transaction, on every call, and refuses the read by throwing.
  */
-export function listAllAttemptRows(handle: StateDatabase, source: AttemptRowSource): AttemptRecord[] {
+export function listAllAttemptRows(
+  handle: StateDatabase,
+  source: AttemptRowSource,
+  check?: (statements: StateStatements) => void,
+): AttemptRecord[] {
   const kept = KEPT_LISTS.get(handle);
   // A read that fails must leave nothing behind.
   KEPT_LISTS.delete(handle);
   const read = handle.read((statements) => {
+    check?.(statements);
     const dataVersion = dataVersionOf(statements.get('PRAGMA data_version'));
     const writeCount = handle.writeCount();
     const unchanged = kept !== undefined && kept.dataVersion === dataVersion && kept.writeCount === writeCount;
