@@ -204,6 +204,14 @@ const STORE_LIST_LIMITS: PlainDataLimits = Object.freeze({
   maxStringLength: 8192,
 });
 
+/**
+ * The rows one store list may hold. A store keeps every run, so this is far above the array
+ * bound of `STORE_LIST_LIMITS`, which holds for the arrays inside one row.
+ */
+const STORE_LIST_MAX_ROWS = 20_000;
+/** The values all rows of one store list may hold together. */
+const STORE_LIST_MAX_VALUES = 2_000_000;
+
 const JOURNAL_LIST_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 5,
   maxKeys: 32,
@@ -625,6 +633,57 @@ function snapshotList(value: unknown, isProxy: IsProxy, limits: PlainDataLimits)
   return snapshot.ok && Array.isArray(snapshot.value) ? snapshot.value : null;
 }
 
+/** The row count of a store list, or null: only a real, dense array within the row bound has one. */
+function storeListLength(value: unknown, isProxy: IsProxy): number | null {
+  if (isProxy(value) !== false || !Array.isArray(value)) {
+    return null;
+  }
+  const length = value.length;
+  // Every index is read later, so a key count of the rows plus `length` leaves no room for an extra key.
+  return length <= STORE_LIST_MAX_ROWS && Reflect.ownKeys(value).length === length + 1 ? length : null;
+}
+
+/** The values one frozen row holds, itself included. */
+function valueCountOf(value: unknown): number {
+  if (typeof value !== 'object' || value === null) {
+    return 1;
+  }
+  return Object.values(value).reduce<number>((total, child) => total + valueCountOf(child), 1);
+}
+
+/**
+ * One frozen store list, or null. Each row is checked alone, so the size of the store does not
+ * use up the bounds of a row; one bad row still makes the whole list unreadable.
+ */
+function snapshotStoreList(value: unknown, isProxy: IsProxy): readonly unknown[] | null {
+  try {
+    const length = storeListLength(value, isProxy);
+    if (length === null) {
+      return null;
+    }
+    const rows: unknown[] = [];
+    let total = 0;
+    for (let index = 0; index < length; index += 1) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, index);
+      if (descriptor === undefined || !('value' in descriptor) || !descriptor.enumerable) {
+        return null;
+      }
+      const row = snapshotPlainData(descriptor.value, isProxy, STORE_LIST_LIMITS);
+      if (!row.ok) {
+        return null;
+      }
+      total += valueCountOf(row.value);
+      if (total > STORE_LIST_MAX_VALUES) {
+        return null;
+      }
+      rows.push(row.value);
+    }
+    return Object.freeze(rows);
+  } catch {
+    return null;
+  }
+}
+
 /** A plain record without the keys a hostile prototype may carry. */
 function isPlainSnapshotRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -658,7 +717,7 @@ async function readSafeAttempts(deps: CloseWorkOrderDependencies, workOrderId: s
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
+  const values = snapshotStoreList(raw, deps.isProxy);
   if (values === null) {
     return null;
   }
@@ -684,7 +743,7 @@ async function readSafeRuns(deps: CloseWorkOrderDependencies): Promise<readonly 
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
+  const values = snapshotStoreList(raw, deps.isProxy);
   if (values === null) {
     return null;
   }
@@ -723,7 +782,7 @@ async function readSafeReservations(deps: CloseWorkOrderDependencies): Promise<r
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
+  const values = snapshotStoreList(raw, deps.isProxy);
   if (values === null) {
     return null;
   }
@@ -1323,7 +1382,7 @@ async function readOtherPullRequestClaims(deps: CloseWorkOrderDependencies): Pro
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
+  const values = snapshotStoreList(raw, deps.isProxy);
   if (values === null) {
     return null;
   }
