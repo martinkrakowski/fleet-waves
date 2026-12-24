@@ -77,6 +77,7 @@ import {
   type OrchestratorCliOptions,
 } from './orchestrator.js';
 import { killallCommand, type KillallCliOptions } from './commands/killall.js';
+import { lifecycleCommand, type LifecycleCliOptions } from './commands/lifecycle.js';
 import { reportCommand, type ReportCliOptions } from './report.js';
 import {
   CliUsageError,
@@ -1135,6 +1136,10 @@ The killall group stops every running lane, pauses the merge train and sets the
 killall halt marker; --lift clears the pause then the marker. Run
 'fleet-v2 killall --help'.
 
+The lifecycle group reports, read-only, the drain marker, the last lifecycle
+operation of each scope and the two halt markers. No admission path reads the
+drain marker yet. Run 'fleet-v2 lifecycle --help'.
+
 The cutover group reports the shadow comparison of the fleet-v2 merge queue
 against the shell train's recorded queue for one repository (read-only, ids and
 codes only), and moves the cutover record: 'switch' is the one-way door through
@@ -1192,6 +1197,7 @@ Commands:
   telemetry export|status
   orchestrator attach|status|pending
   killall [--lift]
+  lifecycle status
   report weekly
   report lane-usage [--since <ISO>] [--until <ISO>] [--infra-usd-per-hour <n>] [--infra-rate-source <label>] [--infra-usd-measured <n>] [--infra-minutes <n>]
   report change-cost --input <file> [--since <ISO>] [--until <ISO>]
@@ -1295,6 +1301,7 @@ export async function runCli(
   sentinelOptions?: SentinelCliOptions,
   runnersOptions?: RunnersCliOptions,
   optimizerOptions?: OptimizerCliOptions,
+  lifecycleOptions?: LifecycleCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1370,6 +1377,9 @@ export async function runCli(
         ...killallOptions,
         stateDir: killallOptions?.stateDir ?? stateDir,
       });
+    }
+    if (group === 'lifecycle') {
+      return await lifecycleCommand(restArgv.slice(1), io, { stateDir: lifecycleOptions?.stateDir ?? stateDir });
     }
     // The hostd group prints one host's agent configuration from the installation; it composes no runtime and opens no connection.
     if (group === 'hostd') {
