@@ -328,9 +328,19 @@ export class StatusRebuildAccumulator {
     return this.eventCount;
   }
 
-  /** One run of `lane-runs.json`: the run's creation and its pull request. */
+  /**
+   * One run of `lane-runs.json`: the run's creation and its pull request.
+   *
+   * The run store writes each id once, so a repeated id means the file was
+   * damaged or edited by hand. It is refused before the second record emits
+   * anything, and the old index stays as it is. The next save of the run store
+   * writes each id once, after which a rebuild works again.
+   */
   async addRun(record: LaneRunRecord): Promise<void> {
-    const revision = this.lastRevision.get(record.runId) ?? 1;
+    if (this.knownRunIds.has(record.runId)) {
+      throw new StatusRebuildAbort('malformed');
+    }
+    const revision = 1;
     this.knownRunIds.add(record.runId);
     await this.emit(record.runId, revision, 'run-created', {
       state: 'ready',
