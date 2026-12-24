@@ -4,7 +4,8 @@ What a client of the Fleet Waves `/v1` API may rely on. No dependencies.
 
 - `@fleet-waves/contracts/api`: the scopes, the promised routes with their scope, and parsers for the response envelope
   and for the `result` of each promised route. A parser returns a new object with only the promised fields, or `null`
-  when the value does not have the promised form. Give it parsed JSON whose size you have already limited.
+  when the value does not have the promised form. Give it parsed JSON whose size you have already limited. A list has
+  at most 1,000 entries, except the questions of `GET /v1/questions`, which the API does not cap.
 - `@fleet-waves/contracts/testing`: `describeApiRoutesContract(request, { describe, it, expect })`, a test suite to run
   against an implementation of these routes.
 

@@ -86,6 +86,12 @@ describe('the limits', () => {
     expect(listed(Array.from({ length: MAX_LIST_ENTRIES + 1 }, () => run))).toBeNull();
   });
 
+  it('takes a list of questions far longer than the other lists', () => {
+    const [question] = questions().questions;
+    const many = Array.from({ length: MAX_LIST_ENTRIES * 20 }, () => question);
+    expect(parseQuestionsResult({ questions: many })?.questions).toHaveLength(many.length);
+  });
+
   it('refuses an object with numbered keys and a length as a list, and a list with a hole', () => {
     expect(listed({ 0: run, length: 1 })).toBeNull();
     expect(listed(new Array(1))).toBeNull();

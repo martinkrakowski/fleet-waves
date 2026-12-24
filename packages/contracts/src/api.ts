@@ -15,6 +15,10 @@ export const ROUTES = [
   { method: 'POST', path: '/v1/questions/:id/answers', scope: 'message' },
 ] as const satisfies ReadonlyArray<{ method: 'GET' | 'POST'; path: string; scope: Scope }>;
 
+/**
+ * The most entries of a list. It does not hold for the questions of `GET /v1/questions`: the API puts
+ * no cap on that list and has no pages, so only the caller's limit on the size of the answer applies.
+ */
 export const MAX_LIST_ENTRIES = 1000;
 export const MAX_TEXT_CHARS = 8192;
 
@@ -99,9 +103,9 @@ const nullable =
     value === null ? null : check(value);
 
 const list =
-  <T>(check: Check<T>): Check<T[]> =>
+  <T>(check: Check<T>, max: number = MAX_LIST_ENTRIES): Check<T[]> =>
   (value) => {
-    if (!Array.isArray(value) || value.length > MAX_LIST_ENTRIES) return undefined;
+    if (!Array.isArray(value) || value.length > max) return undefined;
     const entries: T[] = [];
     for (let index = 0; index < value.length; index += 1) {
       const entry = check(value[index]);
@@ -163,7 +167,9 @@ const question = object<Question>({
   recommendation: object<Question['recommendation']>({ optionId: text, because: text }),
 });
 
-const questions = object<QuestionsResult>({ questions: list(question) });
+const questions = object<QuestionsResult>({
+  questions: list(question, Number.POSITIVE_INFINITY),
+});
 
 const answered = object<AnsweredResult>({
   outcome: oneOf(['answered']),
