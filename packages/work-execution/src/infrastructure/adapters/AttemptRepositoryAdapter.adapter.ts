@@ -14,7 +14,7 @@
  * decides, on every read and save.
  */
 
-import { promises as fs, statSync } from 'node:fs';
+import { promises as fs, lstatSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 
 import type { AttemptKind, AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
@@ -151,17 +151,35 @@ function openMovedDatabase(filePath: string): StateDatabase {
 }
 
 /** One handle per state directory and generation, shared by every adapter of the process. */
-const MOVED_DATABASES = new Map<string, StateDatabase>();
+const MOVED_DATABASES = new Map<string, { readonly identity: string; readonly handle: StateDatabase }>();
+
+/**
+ * The kept handle, as long as the path still names the file it was opened on. A removed file is refused and a
+ * replaced one is opened again: a save through the old handle would reach a file that nothing reads.
+ */
+function liveHandle(filePath: string, generation: string): StateDatabase {
+  const key = JSON.stringify([filePath, generation]);
+  const status = lstatSync(filePath, { throwIfNoEntry: false, bigint: true });
+  const identity = `${status?.dev}:${status?.ino}`;
+  const kept = MOVED_DATABASES.get(key);
+  if (kept?.identity === identity) return kept.handle;
+  MOVED_DATABASES.delete(key);
+  kept?.handle.close();
+  const handle = openMovedDatabase(filePath);
+  MOVED_DATABASES.set(key, { identity, handle });
+  return handle;
+}
 
 function movedDatabase(stateDir: string, generation: string): AttemptDatabase {
   const filePath = path.resolve(stateDir, STATE_DATABASE_FILE_NAME);
-  const key = JSON.stringify([filePath, generation]);
-  let handle = MOVED_DATABASES.get(key);
-  if (handle === undefined) {
-    handle = openMovedDatabase(filePath);
-    MOVED_DATABASES.set(key, handle);
-  }
-  return { handle, filePath, check: (statements) => assertSwitched(statements, generation) };
+  return {
+    filePath,
+    check: (statements) => assertSwitched(statements, generation),
+    // Resolved at each use, so that no `await` lies between looking at the file and the transaction.
+    get handle() {
+      return liveHandle(filePath, generation);
+    },
+  };
 }
 
 /**
