@@ -3,9 +3,13 @@ import { promisify } from 'node:util';
 import { decodeWorktreeInspectArgs, encodeBytes, type JsonObject } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
 import { probeWorktreePath, resolveConfinedWorktree } from '../paths.js';
+import { childEnv } from '../process-group.js';
 import type { VerbHandlerOutcome } from '../session.js';
 
 const execFileAsync = promisify(execFile);
+
+/** Fixed, so the search path of the agent's service never decides which program reads the worktree. */
+const GIT_BINARY = '/usr/bin/git';
 
 /** Generous single git invocation budget; a timeout is refused, not retried. */
 const GIT_TIMEOUT_MS = 10_000;
@@ -15,8 +19,9 @@ export interface WorktreeInspectOptions {
 }
 
 async function runGit(worktreeRoot: string, gitArgs: readonly string[]): Promise<Buffer> {
-  const { stdout } = await execFileAsync('git', ['-C', worktreeRoot, '--no-optional-locks', '-c', 'core.fsmonitor=false', ...gitArgs], {
+  const { stdout } = await execFileAsync(GIT_BINARY, ['-C', worktreeRoot, '--no-optional-locks', '-c', 'core.fsmonitor=false', ...gitArgs], {
     encoding: 'buffer',
+    env: childEnv(process.env),
     timeout: GIT_TIMEOUT_MS,
     maxBuffer: 16 * 1024 * 1024,
   });
