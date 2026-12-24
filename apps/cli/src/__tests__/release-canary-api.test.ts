@@ -492,11 +492,12 @@ describe('release canary API default limits', () => {
 describe('release canary API with a real child', () => {
   useChildren();
 
-  it('starts a real server and ends it on close with the first signal', async () => {
+  it('starts a real server, reads from it and ends it on close with the first signal', async () => {
     const byNumber = vi.spyOn(process, 'kill');
     const api = await openReal(false, 20_000);
     expect(existsSync(tokenPath())).toBe(false);
     expect(existsSync(loginPath())).toBe(false);
+    expect(await api.readRun('run-1')).toEqual({ ok: true, value: null });
     expect(await api.close()).toBe('done');
     expect(children).toHaveLength(1);
     expect(children[0]?.signalCode).toBe('SIGTERM');

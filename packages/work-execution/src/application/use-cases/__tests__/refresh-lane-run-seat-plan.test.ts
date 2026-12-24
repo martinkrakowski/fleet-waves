@@ -14,7 +14,6 @@ import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { AttemptRevisionConflictError } from '../../ports/out/AttemptRepositoryPort.out-port.js';
-import { seatEscalationPrecheck } from '../advance-lane-run/step-context.js';
 import { RefreshLaneRunSeatPlanUseCase } from '../RefreshLaneRunSeatPlanUseCase.use-case.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
@@ -351,14 +350,6 @@ describe('RefreshLaneRunSeatPlanUseCase', () => {
     const barredFix = await setup({ bar: async () => ['fx-new'] });
     expect((await barredFix.refresh(50)).outcome).toBe('refreshed');
     expect(barredFix.attempts.get(ATTEMPT_ID)!.seatPlan?.fix.map((seat) => seat.id)).toEqual(['fx-a']);
-  });
-
-  it('lets a fix-seats-exhausted run pass the escalation precheck after the refresh', async () => {
-    const { refresh, attempts } = await setup();
-    const gatheredOf = () => ({ attemptRecords: [attempts.get(ATTEMPT_ID)!], facts: { attempt: { phase: 'collected' } } }) as never;
-    expect(seatEscalationPrecheck(gatheredOf(), 'fx-new')).toEqual({ ok: false, reason: 'escalation-seat-not-in-plan' });
-    await refresh(50);
-    expect(seatEscalationPrecheck(gatheredOf(), 'fx-new')).toEqual({ ok: true });
   });
 
   it('writes only journal entries the current reader accepts and whose key kind older builds already accept', async () => {

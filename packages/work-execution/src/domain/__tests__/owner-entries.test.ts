@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { deriveOwnerEntries } from '../owner-entries.js';
+import { deriveOwnerEntries, isClosedQuestion } from '../owner-entries.js';
 import type { OwnerEntryCard } from '../owner-entries.js';
 import { deriveWorkBoard } from '../work-board.js';
 import { BOARD_SOURCES } from '../work-board-facts.js';
@@ -198,5 +198,20 @@ describe('deriveOwnerEntries', () => {
       .sort((a, b) => a.id.localeCompare(b.id));
     const boardEntries = [...result.board.ownerItems].sort((a, b) => a.id.localeCompare(b.id));
     expect(derived).toEqual(boardEntries);
+  });
+});
+
+describe('isClosedQuestion', () => {
+  it('is closed only when answered or acknowledged with a usable answer', () => {
+    const accepted = { shape: 'accept', hasOption: true, hasText: false } as const;
+    const empty = { shape: 'answer', hasOption: false, hasText: false } as const;
+    const reject = { shape: 'reject', hasOption: false, hasText: false } as const;
+    expect(isClosedQuestion(question({ state: 'answered', answer: accepted }))).toBe(true);
+    expect(isClosedQuestion(question({ state: 'acknowledged', answer: accepted }))).toBe(true);
+    expect(isClosedQuestion(question({ state: 'answered', answer: empty }))).toBe(false);
+    expect(isClosedQuestion(question({ state: 'acknowledged', answer: reject }))).toBe(false);
+    expect(isClosedQuestion(question({ state: 'rejected', answer: reject }))).toBe(false);
+    expect(isClosedQuestion(question({ state: 'expired' }))).toBe(false);
+    expect(isClosedQuestion(question())).toBe(false);
   });
 });

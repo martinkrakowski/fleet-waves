@@ -106,6 +106,7 @@ import { scorecardCommands } from './commands/scorecard.js';
 import { spendCommands } from './commands/spend.js';
 import { laneCommand } from './commands/lane.js';
 import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
+import { todoCommand, type TodoCliOptions } from './todo.js';
 
 export { resolveRunnerSettings };
 
@@ -1121,7 +1122,8 @@ pre-compaction copies in quarantine and checks the stores before and after.
 A seat plan lists ordered seats per role (first-pass, fix, review). brief
 prepare --seatPlanFromInstallation builds it from the installation's chains;
 attempt fix rotates to the next eligible fix seat and skips seats whose
-health is unhealthy; attempt next-seat --role fix|review shows the next one.
+health is unhealthy; attempt next-seat --role fix|review shows the next one,
+and only the latest attempt of a work order may be named.
 
 The conductor group shows lane runs and records a halt, a run stop or a
 resume; the driver obeys the records. Run 'fleet-v2 conductor --help'.
@@ -1241,6 +1243,7 @@ Commands:
     (owner-key init --out <path> generates a 0600 Ed25519 owner key file; owner-key public --key <path> derives the public key)
   questions ask|list|show|answer|sync|expire|acknowledge|wait
   owner-items add|list|resolve|withdraw
+  todo [--project <id>] [--kind <kind>] [--all] [--json]
   plan import|check|link-pr|declare|brief-check|list
   help | --help
 
@@ -1288,6 +1291,41 @@ export function composeDaemonRuntimeFromInstallation(
   );
 }
 
+function composeInstalledRuntime(stateDir: string | undefined, io: CliIo): FleetCliRuntime | null {
+  const loadResult = loadInstallation();
+  if (loadResult.status === 'invalid') {
+    io.stderr(`installation invalid (${loadResult.file}):\n`);
+    for (const error of loadResult.errors) {
+      io.stderr(`${error}\n`);
+    }
+    return null;
+  }
+  return createFleetCliRuntime({
+    stateDir,
+    installation: loadResult.installation,
+    onOwnerKeyWarning: (message) => io.stderr(`${message}\n`),
+  });
+}
+
+/** `todo` refuses a missing state directory rather than creating it and reading it as an empty list. */
+function openTodoRuntime(
+  stateDir: string | undefined,
+  io: CliIo,
+  injected: FleetCliRuntime | undefined,
+): FleetCliRuntime | null {
+  if (stateDir !== undefined && !(existsSync(stateDir) && statSync(stateDir).isDirectory())) {
+    io.stderr('--state-dir must name an existing directory\n');
+    return null;
+  }
+  if (injected !== undefined) {
+    return injected;
+  }
+  if (stateDir === undefined) {
+    io.stderr('todo: no state directory is set: the list is held in memory and is therefore empty\n');
+  }
+  return composeInstalledRuntime(stateDir, io);
+}
+
 export async function runCli(
   argv: readonly string[],
   io: CliIo = processIo,
@@ -1312,6 +1350,7 @@ export async function runCli(
   runnersOptions?: RunnersCliOptions,
   optimizerOptions?: OptimizerCliOptions,
   lifecycleOptions?: LifecycleCliOptions,
+  todoOptions?: TodoCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1390,6 +1429,9 @@ export async function runCli(
     }
     if (group === 'lifecycle') {
       return await lifecycleCommand(restArgv.slice(1), io, { stateDir: lifecycleOptions?.stateDir ?? stateDir });
+    }
+    if (group === 'todo') {
+      return await todoCommand(restArgv.slice(1), io, () => openTodoRuntime(stateDir, io, runtime), todoOptions);
     }
     // The hostd group prints one host's agent configuration from the installation; it composes no runtime and opens no connection.
     if (group === 'hostd') {
@@ -1508,23 +1550,9 @@ export async function runCli(
     }
     // An explicitly injected runtime stays authoritative; only a call without
     // one composes a fresh runtime bound to the resolved state directory.
-    let activeRuntime: FleetCliRuntime;
-    if (runtime !== undefined) {
-      activeRuntime = runtime;
-    } else {
-      const loadResult = loadInstallation();
-      if (loadResult.status === 'invalid') {
-        io.stderr(`installation invalid (${loadResult.file}):\n`);
-        for (const error of loadResult.errors) {
-          io.stderr(`${error}\n`);
-        }
-        return 2;
-      }
-      activeRuntime = createFleetCliRuntime({
-        stateDir,
-        installation: loadResult.installation,
-        onOwnerKeyWarning: (message) => io.stderr(`${message}\n`),
-      });
+    const activeRuntime = runtime ?? composeInstalledRuntime(stateDir, io);
+    if (activeRuntime === null) {
+      return 2;
     }
     // The projects group manages its profiles through the composed runtime
     // (the state-backed pattern), not the installation file itself.
