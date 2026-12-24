@@ -125,7 +125,7 @@ export interface ParkCauses {
   readonly escalation: string | null;
 }
 
-/** The escalation refusal tokens the code writes (`step-context.ts` and `escalationUnavailableCauseOf`). */
+/** The escalation refusal tokens a journal can hold: `step-context.ts` writes one, older builds wrote the rest. */
 export const PARK_CAUSE_ESCALATION_TOKENS: readonly string[] = [
   'prior-not-collected-or-cancelled', 'missing-seat-plan', 'escalation-seat-not-in-plan',
   'escalation-seat-unconfigured', 'escalation-seat-free-barred', 'escalation-seat-unknown',

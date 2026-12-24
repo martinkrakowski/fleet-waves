@@ -450,14 +450,12 @@ describe('park escalation from a fix-no-progress park', () => {
     expect(await parkIntents(harness)).toEqual([]);
   });
 
-  it('stays parked at the lower fix-round limit of the run, with or without an escalation seat', async () => {
-    for (const extra of [{}, { escalationSeat: 'fx-1' }]) {
-      const harness = await parkedHarness({ round: 1, fixRoundLimit: 1 });
-      const wired = withInspect(harness, () => dirtyInspection());
-      expect(await advance({ ...wired.deps, ...extra })).toEqual({ outcome: 'waiting', reason: 'parked' });
-      expect(wired.calls).toEqual([]);
-      expect(await parkIntents(harness)).toEqual([]);
-    }
+  it('stays parked at the lower fix-round limit of the run', async () => {
+    const harness = await parkedHarness({ round: 1, fixRoundLimit: 1 });
+    const wired = withInspect(harness, () => dirtyInspection());
+    expect(await advance(wired.deps)).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(wired.calls).toEqual([]);
+    expect(await parkIntents(harness)).toEqual([]);
   });
 
   it('stays parked when the advance is halted', async () => {
