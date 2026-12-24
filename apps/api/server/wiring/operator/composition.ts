@@ -16,6 +16,7 @@ import {
   hashOrchestratorRequestDigest,
   resolvePinnedOwnerPublicKey,
   type ChangeSignalPort,
+  type OrchestratorRequestsPort,
 } from "@fleet/operator-coordination";
 
 import type { FleetInstallation } from "@fleet/installation";
@@ -59,6 +60,7 @@ import {
   RegisterOrchestratorSessionUseCase,
   RegisterProjectProfileUseCase,
   RequestScopedDecisionUseCase,
+  OrchestratorRequestsUseCase,
   RequestToolPermissionUseCase,
   ResolveActionAuthorizationUseCase,
   createProjectCapabilityGuard,
@@ -109,6 +111,8 @@ export interface OperatorComposition {
   requestToolPermission: RequestToolPermissionUseCase;
   giveToolPermissionVerdict: GiveToolPermissionVerdictUseCase;
   orchestratorRequestRepository: OrchestratorRequestRepositoryAdapter;
+  // GET /v1/requests*: the request reads
+  orchestratorRequests: OrchestratorRequestsPort;
   reconcileOrchestratorRequest: ReconcileOrchestratorRequestUseCase;
 }
 
@@ -127,6 +131,14 @@ export interface OperatorCompositionOptions {
 
 let composition: OperatorComposition | undefined;
 let configured: OperatorComposition | undefined;
+
+/** The use case cannot be built without its dependencies, so this object is what answers 501. */
+function unconfiguredOrchestratorRequests(): OrchestratorRequestsPort {
+  const refuse = async (): Promise<never> => {
+    throw new Error("Not implemented: OrchestratorRequests");
+  };
+  return { list: refuse, get: refuse, create: refuse, cancel: refuse };
+}
 
 function unconfiguredOperatorComposition(): OperatorComposition {
   const permissionRequestRepository = new PermissionRequestRepositoryAdapter();
@@ -168,6 +180,7 @@ function unconfiguredOperatorComposition(): OperatorComposition {
       repository: permissionRequestRepository,
     }),
     orchestratorRequestRepository: new OrchestratorRequestRepositoryAdapter(),
+    orchestratorRequests: unconfiguredOrchestratorRequests(),
     reconcileOrchestratorRequest: new ReconcileOrchestratorRequestUseCase(),
   };
 }
@@ -255,6 +268,13 @@ export function createConfiguredOperatorComposition(
     clock: reconcileClock,
     hashDigest: hashOrchestratorRequestDigest,
     mintEntryId: newUlid,
+  });
+
+  // The request reads open the store read-only: a GET never moves or writes a
+  // file, so a damaged store stays unreadable instead of reading as empty.
+  const orchestratorRequests = new OrchestratorRequestsUseCase({
+    requestRepo: new OrchestratorRequestRepositoryAdapter({ stateDir, readOnly: true }),
+    clock: reconcileClock,
   });
 
   // CO24f: the attempt facts the authorization resolve binds owner grants
@@ -405,6 +425,7 @@ export function createConfiguredOperatorComposition(
       repository: permissionRequestRepository,
     }),
     orchestratorRequestRepository,
+    orchestratorRequests,
     reconcileOrchestratorRequest,
   };
 }

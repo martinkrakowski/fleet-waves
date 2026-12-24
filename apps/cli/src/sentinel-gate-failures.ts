@@ -3,7 +3,8 @@
  * from the stored runs, attempts and action journal. Read-only. Records are read through own data properties
  * only; anything unreadable or malformed makes the whole reading unavailable, never a shorter list.
  *
- * Cost bound: at most 64 runs, 8 attempts a run (so at most 512 per-attempt journal reads) and 256 rows.
+ * Cost bound: at most 64 runs, 8 attempts a run (so at most 512 per-attempt journal reads) and 256 rows. A
+ * reading that left anything out for one of these says so with `cut`.
  */
 import { createHash } from 'node:crypto';
 import { types } from 'node:util';
@@ -59,6 +60,9 @@ export interface GateRepeatFailureRow {
   readonly failedAtIso: string;
 }
 
+/** The rows alone, or marked `cut` when a limit on runs, attempts or rows left something out. */
+export type GateRepeatFailures = readonly GateRepeatFailureRow[] | { readonly rows: readonly GateRepeatFailureRow[]; readonly cut: true };
+
 export interface GateRepeatFailuresDeps {
   readonly runs: readonly GateFailureRun[];
   readonly attemptStore: Pick<AttemptRepositoryAdapter, 'listAllAttempts'>;
@@ -70,9 +74,9 @@ export interface GateRepeatFailuresDeps {
   readonly clock?: () => number;
 }
 
-/** Whether a time lies in the window that ends at the pass's clock. */
+/** Whether a time is no older than the window. A time after the clock is kept: the check judges it, not the reading. */
 function inWindow(atMs: number, nowMs: number): boolean {
-  return atMs <= nowMs && atMs >= nowMs - WINDOW_MS;
+  return atMs >= nowMs - WINDOW_MS;
 }
 
 function byCodeUnit(a: string, b: string): number {
@@ -94,8 +98,8 @@ function newestEntryMs(entries: unknown, nowMs: number): number | undefined | nu
   return newest;
 }
 
-/** The runs with a journal entry in the window, newest entry first, at most 64. */
-function recentRuns(runs: readonly GateFailureRun[], nowMs: number): readonly GateFailureRun[] | null {
+/** The runs with a journal entry in the window, newest entry first, and whether more than 64 had one. */
+function recentRuns(runs: readonly GateFailureRun[], nowMs: number): { readonly runs: readonly GateFailureRun[]; readonly cut: boolean } | null {
   const recent: { run: GateFailureRun; atMs: number }[] = [];
   for (const run of runs) {
     const atMs = newestEntryMs(run.entries, nowMs);
@@ -103,7 +107,7 @@ function recentRuns(runs: readonly GateFailureRun[], nowMs: number): readonly Ga
     if (atMs !== undefined) recent.push({ run, atMs });
   }
   recent.sort((a, b) => b.atMs - a.atMs || byCodeUnit(a.run.runId, b.run.runId));
-  return recent.slice(0, MAX_RUNS).map((item) => item.run);
+  return { runs: recent.slice(0, MAX_RUNS).map((item) => item.run), cut: recent.length > MAX_RUNS };
 }
 
 async function attemptsById(attemptStore: GateRepeatFailuresDeps['attemptStore']): Promise<ReadonlyMap<string, unknown> | null> {
@@ -251,7 +255,7 @@ async function runFailures(
  * The failing files of failed gate checks in the last 60 minutes, newest first, at most 256 rows. `null` when a
  * store or a record cannot be read or the deadline has passed, never an empty or shorter list.
  */
-export async function readGateRepeatFailures(deps: GateRepeatFailuresDeps): Promise<readonly GateRepeatFailureRow[] | null> {
+export async function readGateRepeatFailures(deps: GateRepeatFailuresDeps): Promise<GateRepeatFailures | null> {
   try {
     return await gateRepeatFailures(deps);
   } catch {
@@ -259,11 +263,11 @@ export async function readGateRepeatFailures(deps: GateRepeatFailuresDeps): Prom
   }
 }
 
-async function gateRepeatFailures(deps: GateRepeatFailuresDeps): Promise<readonly GateRepeatFailureRow[] | null> {
+async function gateRepeatFailures(deps: GateRepeatFailuresDeps): Promise<GateRepeatFailures | null> {
   const { nowMs } = deps;
   if (!Number.isFinite(nowMs)) return null;
-  const runs = recentRuns(deps.runs, nowMs);
-  if (runs === null) return null;
+  const recent = recentRuns(deps.runs, nowMs);
+  if (recent === null) return null;
   const clock = deps.clock ?? (() => performance.now());
   const expired = (): boolean => clock() >= deps.deadlineAtMs;
   if (expired()) return null;
@@ -276,12 +280,15 @@ async function gateRepeatFailures(deps: GateRepeatFailuresDeps): Promise<readonl
     return expired() ? null : entries;
   };
   const rows: (GateRepeatFailureRow & { readonly ms: number })[] = [];
-  for (const { runId, attemptIds } of runs) {
+  let cut = recent.cut;
+  for (const { runId, attemptIds } of recent.runs) {
     if (attemptIds === null || runId.length > MAX_RUN_ID_CHARS) return null;
     const found = await runFailures(attemptIds, attempts, entriesFor, nowMs);
     if (found === null) return null;
+    cut ||= attemptIds.length > MAX_ATTEMPTS_PER_RUN;
     for (const [signature, at] of found) rows.push({ signature, runId, failedAtIso: at.iso, ms: at.ms });
   }
   rows.sort((a, b) => b.ms - a.ms || byCodeUnit(a.signature, b.signature) || byCodeUnit(a.runId, b.runId));
-  return rows.slice(0, MAX_ROWS).map(({ signature, runId, failedAtIso }) => ({ signature, runId, failedAtIso }));
+  const kept = rows.slice(0, MAX_ROWS).map(({ signature, runId, failedAtIso }) => ({ signature, runId, failedAtIso }));
+  return cut || rows.length > MAX_ROWS ? { rows: kept, cut: true } : kept;
 }

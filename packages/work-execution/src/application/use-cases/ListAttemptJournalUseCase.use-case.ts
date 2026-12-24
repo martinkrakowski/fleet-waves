@@ -20,6 +20,9 @@ import type { ActionJournalEntryRecord } from '../../domain/execution-records.js
 // Raw runner, stop and forge reasons may carry secrets or client text.
 export const JOURNAL_DETAIL_MAX_CHARS = 2000;
 
+/** Leading words of the detail returned in place of a withheld one. */
+export const JOURNAL_DETAIL_WITHHELD_PREFIX = '[detail withheld:';
+
 type JournalDetail = ActionJournalEntryRecord['detail'];
 
 function sanitizeJournalDetail(detail: JournalDetail): JournalDetail {
@@ -28,7 +31,7 @@ function sanitizeJournalDetail(detail: JournalDetail): JournalDetail {
   }
   for (const pattern of LANE_DIFF_SECRET_PATTERNS) {
     if (detail.match(pattern.regex) !== null) {
-      return '[detail withheld: secret-shaped (' + pattern.name + ')]';
+      return JOURNAL_DETAIL_WITHHELD_PREFIX + ' secret-shaped (' + pattern.name + ')]';
     }
   }
   if (detail.length > JOURNAL_DETAIL_MAX_CHARS) {

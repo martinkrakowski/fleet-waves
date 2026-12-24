@@ -19,6 +19,10 @@ import type {
   AttemptRunnerRecord,
 } from '../../domain/execution-records.js';
 import { parseSeatTool } from '../../domain/execution-records.js';
+import {
+  readRequestedSeatOverride,
+  readStoredSeatOverride,
+} from '../../domain/execution-record-readers.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import {
   classifyRunnerRefusal,
@@ -320,6 +324,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         };
       }
     }
+
+    // The override is read once, before the first await: only this new record is used from here on.
+    const requestedOverride = readRequestedSeatOverride(request.seatOverride);
+    if (!requestedOverride.ok) {
+      return { outcome: 'refused', reason: requestedOverride.reason };
+    }
+    const seatOverride = requestedOverride.override;
 
     // D3: a dispatch must carry the digest the frozen brief package was
     // prepared with; without it nothing can prove the brief did not change
@@ -808,22 +819,22 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         : null;
 
     // Validate seat override if provided
-    if (request.seatOverride) {
-      if (!request.seatOverride.reason || request.seatOverride.reason.trim() === '') {
+    if (seatOverride) {
+      if (!seatOverride.reason || seatOverride.reason.trim() === '') {
         return { outcome: 'refused', reason: 'Seat override requires an explicit reason' };
       }
-      if (!request.seatOverride.setBy || request.seatOverride.setBy.trim() === '') {
+      if (!seatOverride.setBy || seatOverride.setBy.trim() === '') {
         return { outcome: 'refused', reason: 'Seat override requires an explicit setBy operator' };
       }
-      if (!request.seatOverride.expiresAtIso || request.seatOverride.expiresAtIso.trim() === '') {
+      if (!seatOverride.expiresAtIso || seatOverride.expiresAtIso.trim() === '') {
         return { outcome: 'refused', reason: 'Seat override requires an explicit expiresAtIso timestamp' };
       }
-      const expiresMs = Date.parse(request.seatOverride.expiresAtIso);
+      const expiresMs = Date.parse(seatOverride.expiresAtIso);
       const nowMs = Date.parse(nowIso);
       if (Number.isNaN(expiresMs) || expiresMs <= nowMs) {
         return {
           outcome: 'refused',
-          reason: `Seat override expired at ${request.seatOverride.expiresAtIso}`,
+          reason: `Seat override expired at ${seatOverride.expiresAtIso}`,
         };
       }
       const candidateReviewers = [
@@ -835,16 +846,25 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       for (const recordedReviewer of candidateReviewers) {
         if (
           isSameModelFamily(
-            underlyingModelFamily(request.seatOverride.model),
+            underlyingModelFamily(seatOverride.model),
             underlyingModelFamily(recordedReviewer),
           )
         ) {
           return {
             outcome: 'refused',
-            reason: `Seat override model '${request.seatOverride.model}' shares underlying model family with recorded reviewer seat '${recordedReviewer}'`,
+            reason: `Seat override model '${seatOverride.model}' shares underlying model family with recorded reviewer seat '${recordedReviewer}'`,
           };
         }
       }
+    }
+
+    // A stored override that this dispatch takes over is read again, which keeps its declared fields only.
+    const carried = readStoredSeatOverride(seatOverride ?? existingAttempt?.seatOverride ?? null);
+    if (!carried.ok) {
+      return {
+        outcome: 'refused',
+        reason: 'The seat override stored with this attempt cannot be read; dispatch with a new seat override',
+      };
     }
 
     const rawBindTool = manifestModelAssignment.seatTool;
@@ -857,15 +877,15 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         variant: manifestModelAssignment.variant,
         agent: manifestModelAssignment.agent,
       },
-      request.seatOverride !== undefined,
+      seatOverride !== undefined,
     );
     if (!seatBinding.ok) {
       return { outcome: 'refused', reason: seatBinding.reason };
     }
 
-    const effectiveModel = request.seatOverride?.model ?? manifestModelAssignment.model;
-    const effectiveAgent = request.seatOverride?.agent ?? manifestModelAssignment.agent;
-    const effectiveVariant = request.seatOverride?.variant ?? manifestModelAssignment.variant;
+    const effectiveModel = seatOverride?.model ?? manifestModelAssignment.model;
+    const effectiveAgent = seatOverride?.agent ?? manifestModelAssignment.agent;
+    const effectiveVariant = seatOverride?.variant ?? manifestModelAssignment.variant;
 
     if (!effectiveModel || effectiveModel.trim() === '') {
       return { outcome: 'refused', reason: 'No model specified for dispatch' };
@@ -938,7 +958,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       });
     }
 
-    if (request.seatOverride) {
+    if (seatOverride) {
       await appendJournalEntry(this.deps.journal, {
         attemptId: request.attemptId,
         workOrderId: request.workOrderId,
@@ -947,7 +967,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         recordedAtIso: nowIso,
         status: 'intent-recorded',
         sessionId: null,
-        detail: `Seat override recorded: ${request.seatOverride.model} (by ${request.seatOverride.setBy}, reason: ${request.seatOverride.reason}, expires: ${request.seatOverride.expiresAtIso})`,
+        detail: `Seat override recorded: ${seatOverride.model} (by ${seatOverride.setBy}, reason: ${seatOverride.reason}, expires: ${seatOverride.expiresAtIso})`,
       });
     }
 
@@ -1001,7 +1021,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           briefPackagePath: request.briefPackagePath,
           sessionId: null,
           runner: initialRunner,
-          seatOverride: request.seatOverride ?? existingAttempt.seatOverride ?? null,
+          seatOverride: carried.override,
           reviewerSeat: request.reviewerSeat ?? existingAttempt.reviewerSeat ?? fallbackReviewer,
           ownerDecisionReferences,
           ...seatBinding.fields,
@@ -1027,7 +1047,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           completionReceipt: null,
           artifacts: null,
           runner: initialRunner,
-          seatOverride: request.seatOverride ?? null,
+          seatOverride: carried.override,
           reviewerSeat: request.reviewerSeat ?? fallbackReviewer,
           ownerDecisionReferences,
           ...seatBinding.fields,
@@ -1055,7 +1075,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         model: effectiveModel,
         agent: effectiveAgent,
         variant: effectiveVariant,
-        seatOverride: request.seatOverride,
+        seatOverride,
       });
     } catch (error) {
       // A thrown start has an unknown outcome: a session may exist.

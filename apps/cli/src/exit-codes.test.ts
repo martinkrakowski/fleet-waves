@@ -74,6 +74,8 @@ const UNREACHABLE_FROM_GENERIC = new Set<string>([
   'suggested', // work-order register: a suggestion shape the generic handler does not return
   'previewed', // PrepareBriefPackagePort.previewBriefPackage: not exposed by the brief group
   'receipts-passed', // AssessHeadAcceptancePort.assessHeadReceipts: not exposed by the evidence group
+  'pinned', // PreviewSeatSelectionPort: `attempt next-seat` answers it as `selected`
+  'exhausted', // PreviewSeatSelectionPort: `attempt next-seat` answers it as `refused`
 ]);
 
 const HANDLER_SOURCES = [

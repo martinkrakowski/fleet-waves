@@ -13,7 +13,7 @@
 
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
-import { FREE_SEATS_NOT_ALLOWED_REASON, historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
+import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
 import {
@@ -337,35 +337,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     // attempt by the per-lane round-robin. No plan keeps today's behaviour.
     let seatFields: Pick<AttemptRecord, 'seatPlan' | 'seatSelection'> = {};
     let fixTicket: FixTicket | null = null;
-    if (request.escalationSeatId !== undefined) {
-      // R7b: the escalation round names its seat; there is no rotation to fall back to.
-      if (!isNonEmpty(request.escalationSeatId)) {
-        return { outcome: 'refused', reason: 'escalationSeatId must be a non-empty string' };
-      }
-      const wanted = request.escalationSeatId.trim();
-      const created = SeatPlan.create(prior.seatPlan);
-      if (!created.success || created.value === undefined) {
-        return { outcome: 'refused', reason: 'Escalation seat needs a valid seat plan on the prior attempt' };
-      }
-      const seatIndex = created.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
-      if (seatIndex < 0) {
-        return { outcome: 'refused', reason: 'No fix seat available: the escalation seat is not a fix seat of the plan' };
-      }
-      const unhealthy = request.unhealthySeatIds ?? [];
-      if (!Array.isArray(unhealthy) || !unhealthy.every((id) => typeof id === 'string')) {
-        return { outcome: 'refused', reason: 'unhealthySeatIds must be an array of strings' };
-      }
-      if (unhealthy.includes(wanted)) {
-        return { outcome: 'refused', reason: 'No fix seat available: the escalation seat is unhealthy' };
-      }
-      if (this.deps?.freeSeatBar !== undefined && (await this.deps.freeSeatBar(request.workOrderId, 'fix')).includes(wanted)) {
-        return { outcome: 'refused', reason: 'No fix seat available: ' + FREE_SEATS_NOT_ALLOWED_REASON };
-      }
-      seatFields = {
-        seatPlan: created.value.toJSON(),
-        seatSelection: seatSelectionRecord('fix', seatIndex, created.value.getSeats('fix')[seatIndex]),
-      };
-    } else if (prior.seatPlan) {
+    if (prior.seatPlan) {
       const created = SeatPlan.create(prior.seatPlan);
       if (!created.success || created.value === undefined) {
         return {
