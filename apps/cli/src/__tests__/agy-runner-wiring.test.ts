@@ -342,7 +342,7 @@ describe('AG-5: agy runner wiring in the CLI root', () => {
       storedAttempt({
         id: 'attempt-stop-1',
         worktreePath: '/tmp/fleet-agy-worktrees/agy-example/attempt-stop-1',
-        sessionId: 'conv-example-1',
+        sessionId: 'agy-attempt-stop-1',
       }),
     );
     const result = await runtime.execution.stopAttempt.stopAttempt({ attemptId: 'attempt-stop-1' });
