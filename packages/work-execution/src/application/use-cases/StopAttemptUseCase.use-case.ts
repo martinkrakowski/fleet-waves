@@ -209,6 +209,33 @@ export class StopAttemptUseCase implements StopAttemptPort {
   }
 
   /**
+   * End the worktree's processes, then release the reservation: while it is
+   * held no new lane can take the worktree and lose its processes to this
+   * stop. The release also runs when the process step throws.
+   */
+  private async endProcessesThenRelease(
+    request: StopAttemptRequest,
+    attempt: AttemptRecord,
+    nowIso: string,
+  ): Promise<boolean> {
+    const deps = this.deps!;
+    let released = false;
+    try {
+      await terminateAttemptProcessTree(
+        deps.processTreeTermination,
+        deps.journal,
+        attempt,
+        'stop',
+        request.gracePeriodSeconds ?? 10,
+        nowIso,
+      );
+    } finally {
+      released = await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+    }
+    return released;
+  }
+
+  /**
    * Run the stop decision on one recorded attempt, exactly once. A conflict
    * on a save that follows the runner side effect never re-runs the decision
    * or `stopSession`: the fresh record is re-read once, the same transition
@@ -304,17 +331,7 @@ export class StopAttemptUseCase implements StopAttemptPort {
         }
         // A start submitted since the first cancel, before the save above, is queued by now.
         await cancelPendingStartOf(deps.cancelPendingStart, attempt);
-        const capacityReleased = ownsReservation
-          ? await deps.journal.releaseCapacityReservation(attempt.id, nowIso)
-          : false;
-        await terminateAttemptProcessTree(
-          deps.processTreeTermination,
-          deps.journal,
-          attempt,
-          'stop',
-          request.gracePeriodSeconds ?? 10,
-          nowIso,
-        );
+        const capacityReleased = await this.endProcessesThenRelease(request, attempt, nowIso);
         await appendJournalEntry(deps.journal, {
           attemptId: attempt.id,
           workOrderId: attempt.workOrderId,
@@ -389,22 +406,11 @@ export class StopAttemptUseCase implements StopAttemptPort {
       // stop whether the save went in on the first try, went in on the
       // rebuilt record, or was skipped as already terminal. The one exception:
       // the fresh record holds a different session (a re-dispatch), whose
-      // reservation is not this stop's to release.
+      // reservation is not this stop's to release, and whose process tree in
+      // the same worktree is not this stop's to kill.
       const capacityReleased = ownsReservation
-        ? await deps.journal.releaseCapacityReservation(attempt.id, nowIso)
+        ? await this.endProcessesThenRelease(request, attempt, nowIso)
         : false;
-      // A re-dispatched attempt leaves a foreign live session in the same
-      // worktree: its process tree is not this stop's to kill.
-      if (ownsReservation) {
-        await terminateAttemptProcessTree(
-          deps.processTreeTermination,
-          deps.journal,
-          attempt,
-          'stop',
-          request.gracePeriodSeconds ?? 10,
-          nowIso,
-        );
-      }
       // After the release and the process-tree end, so a slow usage read never
       // holds either. A record this stop did not cancel is left alone.
       const { attempt: recorded, gap } =

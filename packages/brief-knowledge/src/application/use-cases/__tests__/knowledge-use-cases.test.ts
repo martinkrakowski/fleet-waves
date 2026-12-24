@@ -873,6 +873,66 @@ describe('RecordKnowledgeReuseUseCase', () => {
     });
     expect(invalid.outcome).toBe('rejected');
   });
+
+  const reuseRequest: RecordKnowledgeReuseRequest = {
+    reuseId: 'reuse-1',
+    entryId: 'entry-1',
+    attemptId: 'attempt-9',
+    outcome: 'helped',
+    evidenceRef: 'evidence-9',
+    nowIso: '2026-10-15T04:00:00.000Z',
+  };
+
+  async function recordOn(entry: KnowledgeEntryRecord, overrides: Record<string, unknown> = {}) {
+    const repo = new InMemoryKnowledgeEntryRepository();
+    repo.entries.set(entry.id, entry);
+    const useCase = new RecordKnowledgeReuseUseCase({ repo });
+    const result = await useCase.recordKnowledgeReuse({ ...reuseRequest, ...overrides } as RecordKnowledgeReuseRequest);
+    return { repo, result };
+  }
+
+  async function expectRefused(entry: KnowledgeEntryRecord, overrides: Record<string, unknown>, reason: string) {
+    const { repo, result } = await recordOn(entry, overrides);
+    expect(result).toEqual({ outcome: 'rejected', reason });
+    expect(repo.saveEntryCalls).toBe(0);
+    expect(repo.entries.get(entry.id)).toBe(entry);
+  }
+
+  const EVIDENCE_REASON = 'KnowledgeReuse evidenceRef must be null or a non-empty string';
+
+  it('rejects a reuse with a blank evidence reference and saves nothing', async () => {
+    for (const evidenceRef of ['', '   ']) {
+      await expectRefused(makeEntry(), { evidenceRef }, EVIDENCE_REASON);
+    }
+  });
+
+  it('rejects a reuse whose evidence reference or time is no text', async () => {
+    await expectRefused(makeEntry(), { evidenceRef: 7 }, EVIDENCE_REASON);
+    await expectRefused(makeEntry(), { nowIso: 7 }, 'KnowledgeReuse requires a non-empty recordedAtIso');
+  });
+
+  it('rejects a reuse of a stored entry that no longer validates', async () => {
+    await expectRefused(makeEntry({ claimText: '' }), {}, 'KnowledgeEntry requires a non-empty claimText');
+  });
+
+  it('accepts a check on an entry after a recorded reuse', async () => {
+    const { repo, result } = await recordOn(makeEntry());
+    expect(result.outcome).toBe('recorded');
+
+    const checked = await new CheckKnowledgeClaimUseCase({ repo, verifier: new StubClaimVerifier() }).checkKnowledgeClaim({
+      checkId: 'check-1',
+      entryId: 'entry-1',
+      checkerId: 'checker-9',
+      procedureName: 'inspect-source-path',
+      targetPath: 'src/api/cache.ts',
+      nowIso: '2026-10-15T05:00:00.000Z',
+    });
+
+    expect(checked.outcome).toBe('checked');
+    expect(repo.entries.get('entry-1')?.reuses.map((reuse) => reuse.id)).toEqual(['reuse-1']);
+    expect(repo.entries.get('entry-1')?.checks.map((check) => check.id)).toEqual(['check-1']);
+    expect(repo.entries.get('entry-1')?.revision).toBe(3);
+  });
 });
 
 describe('SupersedeKnowledgeEntryUseCase', () => {

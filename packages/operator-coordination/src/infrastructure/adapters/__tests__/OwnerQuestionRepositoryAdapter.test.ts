@@ -7,7 +7,11 @@ import type { CoordinationRequestRecord } from '../../../domain/coordination-rec
 import { CoordinationRequestRepositoryAdapter } from '../CoordinationRequestRepositoryAdapter.adapter.js';
 import { OwnerQuestionRepositoryAdapter } from '../OwnerQuestionRepositoryAdapter.adapter.js';
 import { OwnerQuestionRevisionConflictError } from '../../../application/ports/out/OwnerQuestionRepositoryPort.out-port.js';
-import { StateFileUnreadableError } from '../file-store.js';
+import {
+  ReadOnlyStateStoreError,
+  StateFileUnreadableError,
+  StateFileUnreadableReadOnlyError,
+} from '../file-store.js';
 import type { OwnerQuestionRecord } from '../../../domain/owner-question-records.js';
 
 /**
@@ -257,5 +261,32 @@ describe('OwnerQuestionRepositoryAdapter', () => {
     const listed = await adapter.list({ since: '2026-10-16T13:00:00+02:00' });
     expect(listed.map((record) => record.questionId)).toEqual(['q-late']);
     await expect(adapter.list({ since: 'not-a-time' })).rejects.toThrow(/ISO timestamp/);
+  });
+
+  it('read-only: reports a damaged file as unreadable and copies, moves and locks nothing', async () => {
+    const file = path.join(tempDir, 'owner-questions.json');
+    await fs.writeFile(file, '{ not json', 'utf8');
+    const reader = new OwnerQuestionRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+    await expect(reader.list()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(reader.get('q-1')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(reader.findByIdempotencyKey('any')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(await fs.readFile(file, 'utf8')).toBe('{ not json');
+    expect(await fs.readdir(tempDir)).toEqual(['owner-questions.json']);
+  });
+
+  it('read-only: refuses a save and creates nothing, with or without a state directory', async () => {
+    for (const options of [{ stateDir: tempDir, readOnly: true }, { readOnly: true }]) {
+      const reader = new OwnerQuestionRepositoryAdapter(options);
+      await expect(reader.save(questionRecord(), 0)).rejects.toBeInstanceOf(ReadOnlyStateStoreError);
+    }
+    expect(await fs.readdir(tempDir)).toEqual([]);
+  });
+
+  it('read-only: reads what a writer stored, and a missing file as empty', async () => {
+    const reader = new OwnerQuestionRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+    expect(await reader.list()).toEqual([]);
+    expect(await fs.readdir(tempDir)).toEqual([]);
+    await new OwnerQuestionRepositoryAdapter({ stateDir: tempDir }).save(questionRecord(), 0);
+    expect(await reader.list()).toHaveLength(1);
   });
 });
