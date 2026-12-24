@@ -709,7 +709,6 @@ describe('BriefAuthoringAdapter session request', () => {
 describe('BriefAuthoringAdapter replay scope', () => {
   const answerOf = (s: Setup, stem = STEM): string => path.join(s.briefsDir, `${stem}.answer.md`);
   const intentOf = (s: Setup, stem = STEM): string => path.join(s.briefsDir, `${stem}.intent.json`);
-  const promptOf = (s: Setup, stem = STEM): string => path.join(s.briefsDir, `${stem}.prompt.md`);
 
   function provenanceOf(request: BriefAuthorSessionRequest): string {
     return createHash('sha256')
