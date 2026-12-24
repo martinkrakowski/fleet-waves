@@ -25,6 +25,7 @@ interface Fake {
   /** The API's answers by path; a missing path is a 404 with the NOT_FOUND code. */
   routes: Map<string, () => CanaryResponse | Promise<CanaryResponse>>;
   up: boolean;
+  endChild: (signal: string) => void;
   deps: Parameters<typeof openCanaryApi>[0]['deps'];
 }
 
@@ -56,6 +57,7 @@ function makeFake(options: FakeOptions = {}): Fake {
     tokenSeenByChild: null,
     routes: new Map(),
     up: !options.neverReady && !options.dies,
+    endChild: () => undefined,
     deps: undefined as never,
   };
   const fetchFake: CanaryFetch = async (url, init) => {
@@ -84,7 +86,7 @@ function makeFake(options: FakeOptions = {}): Fake {
       });
       if (options.dies) resolveExit();
       fake.signals.length = 0;
-      (fake as { endChild: (signal: string) => void }).endChild = (signal) => {
+      fake.endChild = (signal) => {
         fake.signals.push(signal);
         if (signal === 'SIGKILL' || !options.ignoreTerm) resolveExit();
       };
@@ -93,7 +95,7 @@ function makeFake(options: FakeOptions = {}): Fake {
     fetch: fetchFake,
     signal: (pid, signal) => {
       expect(pid).toBe(4242);
-      (fake as unknown as { endChild: (s: string) => void }).endChild(signal);
+      fake.endChild(signal);
     },
     freePort: () => Promise.resolve(45123),
     timing: TIMING,
@@ -133,6 +135,10 @@ async function ready(fake: Fake): Promise<CanaryApi> {
   const result = await open(fake);
   if (!result.ok) throw new Error(`not ready: ${result.reason}`);
   return result.api;
+}
+
+function resetRun(): void {
+  for (const name of ['state', 'gh-config', 'api-token']) rmSync(join(runDir, name), { recursive: true, force: true });
 }
 
 const tokenPath = () => join(runDir, 'api-token');
@@ -455,6 +461,7 @@ describe('release canary API calls', () => {
     const goodRun = { runId: 'run-1', state: 'x', round: 1, parked: null, latestAttemptId: null };
 
     async function runWith(body: () => CanaryResponse) {
+      resetRun();
       const fake = makeFake();
       const api = await ready(fake);
       fake.routes.set('/v1/runs/run-1', body);
@@ -476,7 +483,7 @@ describe('release canary API calls', () => {
       expect(await runWith(() => json({ operationId: 'o', code: 'OK', result: null }))).toEqual(unreadable);
       expect(await runWith(() => json({ operationId: 'o', code: 5, result: null }))).toEqual(unreadable);
       for (const key of ['runId', 'state', 'round', 'parked', 'latestAttemptId']) {
-        const { [key]: _gone, ...rest } = goodRun as Record<string, unknown>;
+        const rest = Object.fromEntries(Object.entries(goodRun).filter(([name]) => name !== key));
         expect(await runWith(() => envelope(runBody(rest)))).toEqual(unreadable);
       }
       expect(await runWith(() => envelope(runBody(null)))).toEqual(unreadable);
@@ -567,6 +574,7 @@ describe('release canary API close', () => {
     expect(await api.close()).toBe('done');
     expect(fake.signals).toEqual(['SIGTERM', 'SIGKILL']);
 
+    resetRun();
     const original = makeFake({ neverReady: true });
     const wrapped = original.deps;
     original.deps = {
