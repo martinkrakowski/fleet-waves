@@ -825,7 +825,7 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
     await seedConductorPreMerge(harness, 'review-conductor-1');
     harness.setReceiptAnswer(minorFailFor('review-external-1'));
     expect(await advance(harness)).toMatchObject({ step: 'premerge', reasonCode: 'premerge-failure' });
-    expect(harness.forgeRequests[0]!.status).toMatchObject({ state: 'failure' });
+    expect(harness.forgeRequests[0]!.status).toMatchObject({ state: 'failure', description: 'findings: 1' });
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
   });
 
@@ -845,6 +845,13 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
     expect(await advance(harness)).toMatchObject({ step: 'premerge', reasonCode: 'premerge-failure' });
     expect(harness.forgeRequests.map((request) => request.status?.state)).toEqual(['pending', 'failure']);
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+  });
+
+  it('a nit-only outside fail reads passed: a fix brief would name nothing', () => {
+    const answer = failedReceipt([{ findingId: 'finding-1', severity: 'nit', summary: 'a nit', filePath: null, line: null }]);
+    if (answer.outcome !== 'found') throw new Error('fixture');
+    const receipt = { ...answer.receipt, requestId: 'review-external-1' };
+    expect(preMergeOutcomeOf(receipt, { runId: RUN_ID, tier: 2, round: 0 }, [])).toBe('passed');
   });
 
   it('an outside minor-only fail reads passed when no fix round is left, and for tier 1', () => {

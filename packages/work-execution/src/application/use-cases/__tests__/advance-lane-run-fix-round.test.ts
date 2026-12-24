@@ -4909,6 +4909,17 @@ describe('AdvanceLaneRunUseCase fix-round prepare from a failed pre-merge receip
     expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([['[minor] src/other.ts:30 — a small remark']]);
   });
 
+  it('a recorded minor out of scope beside an in-scope nit still names the minor', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    const nit: ReviewRequestFinding = { ...minor, findingId: 'finding-4', severity: 'nit', summary: 'a nit' };
+    await seedFailedHold(harness, 'review-passed', () => recorded([{ ...minor, filePath: 'src/other.ts' }, nit]));
+    harness.setChangedPaths(['src/ex.ts']);
+    harness.deps.artifactPort.readTrackedPaths = async () => ['src/ex.ts', 'src/other.ts'];
+
+    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([['[minor] src/other.ts:30 — a small remark']]);
+  });
+
   it('a failure of the conductor\'s own pre-merge review hands its findings over too, with or without the posted status', async () => {
     for (const post of [true, false]) {
       const harness = await makeHarness(runRecord(), [collectedAttempt()]);

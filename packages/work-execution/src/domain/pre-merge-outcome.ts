@@ -9,8 +9,8 @@ import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-r
 const FINDINGS_MAX = 999;
 
 /**
- * A `failed` pre-merge receipt with only `minor`/`nit` findings that answers a
- * request this run never made: the recorder asked for a fix, not for a release.
+ * A `failed` pre-merge receipt with at least one `minor` and otherwise only `nit`
+ * findings that answers a request this run never made: the recorder asked for a fix, not for a release.
  * A receipt without a request id is a manual receipt and is not one of these.
  */
 export function isOutsideMinorPreMergeFail(
@@ -28,7 +28,9 @@ export function isOutsideMinorPreMergeFail(
       findings === null ||
       findings.length === 0 ||
       decideConductorReviewOutcome(receipt).outcome !== 'passed' ||
-      !findings.array.every((finding) => ['minor', 'nit'].includes(snapshotPlainDataRecord(finding)?.severity as string))
+      !findings.array.every((finding) => ['minor', 'nit'].includes(snapshotPlainDataRecord(finding)?.severity as string)) ||
+      // A fix brief names no nit, so a fail without a minor would leave nothing to fix.
+      !findings.array.some((finding) => snapshotPlainDataRecord(finding)?.severity === 'minor')
     ) {
       return false;
     }

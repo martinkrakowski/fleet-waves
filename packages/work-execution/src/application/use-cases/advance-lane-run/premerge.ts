@@ -231,9 +231,14 @@ async function premergeReceiptIdOf(
   }
 }
 
-/** The blocking (`blocker`/`major`) finding count of a receipt (RV3). */
-function blockingFindingsCountOf(findings: readonly { readonly severity: string }[]): number {
-  return findings.filter((finding) => finding.severity === 'blocker' || finding.severity === 'major').length;
+/**
+ * The count a `failure` status names: the blocking (`blocker`/`major`) findings
+ * of a receipt (RV3), or all of them for a fail that has none (an outside
+ * minor-only fail).
+ */
+function failureFindingsCountOf(findings: readonly { readonly severity: string }[]): number {
+  const blocking = findings.filter((finding) => finding.severity === 'blocker' || finding.severity === 'major').length;
+  return blocking > 0 ? blocking : findings.length;
 }
 
 /**
@@ -657,7 +662,7 @@ async function actPremerge(
     decision,
     request,
     true,
-    blockingFindingsCountOf(read.receipt?.findings ?? []),
+    failureFindingsCountOf(read.receipt?.findings ?? []),
     receiptId,
     carry,
   );
@@ -922,7 +927,7 @@ async function settlePremerge(
     decision,
     request,
     false,
-    blockingFindingsCountOf(read.receipt?.findings ?? []),
+    failureFindingsCountOf(read.receipt?.findings ?? []),
     receiptId,
     carry,
   );

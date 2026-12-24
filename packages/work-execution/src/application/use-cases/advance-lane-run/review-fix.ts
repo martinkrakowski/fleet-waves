@@ -2679,7 +2679,7 @@ function preMergeHoldOwnerOf(
 /**
  * The in-scope blocking findings of the latest pre-merge receipt at the prior's exact head: the receipt
  * the merge hold failed on, whether the conductor requested it or an operator recorded it. An outside
- * minor-only fail hands over its minor and nit findings instead, all of them when none is in scope. Without a
+ * minor-only fail hands over its minor and nit findings instead, all of them when no minor is in scope. Without a
  * failed receipt there is nothing to hand over, so the prepare refuses rather than spend a round on a
  * brief that names no finding; only the escalation round goes on, with the findings its park carried.
  */
@@ -2717,7 +2717,7 @@ async function preMergeReviewFindings(
   let inScope = await inScopeFindingsOf(shared.ctx, prior, headCommit, toFix, changed);
   // An outside fail asked for this round: when the changed-path scope leaves nothing, hand over what was
   // recorded rather than park a run whose findings never blocked.
-  if (inScope.length === 0 && outsideMinor) {
+  if (outsideMinor && !inScope.some((finding) => finding.severity === 'minor')) {
     inScope = toFix.filter((finding) => finding.state !== 'out-of-scope');
   }
   if (inScope.length === 0) {
