@@ -817,6 +817,11 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
       ['"usage":{"total_tokens":true,"wall_seconds":false}', null, null],
       // A literal too large for a double parses as Infinity.
       ['"usage":{"total_tokens":1e999,"wall_seconds":1e999}', null, null],
+      // Each number is judged on its own, whatever stands in place of the other.
+      ['"usage":{"total_tokens":[6],"wall_seconds":1.5}', null, 1.5],
+      ['"usage":{"total_tokens":6,"wall_seconds":[1.5]}', 6, null],
+      ['"usage":{"total_tokens":{"a":{"a":{"a":{"a":{"a":1}}}}},"wall_seconds":1.5}', null, 1.5],
+      ['"usage":{"total_tokens":6,"wall_seconds":{"a":{"a":{"a":{"a":{"a":1}}}}}}', 6, null],
     ];
     for (const [text, tokensTotal, wallSeconds] of rows) {
       expect(parseAgyRunResult(`{"conversation_id":"c-1","response":"done",${text}}`), text).toEqual({
@@ -853,6 +858,26 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     expect(read).toStrictEqual({ tokensTotal: 6, wallSeconds: 1.5 });
     expect(Reflect.ownKeys(read)).toEqual(['tokensTotal', 'wallSeconds']);
     expect(Object.getPrototypeOf(read)).toBe(Object.prototype);
+  });
+
+  it('parseAgyRunResult reads a usage number only from an own key', () => {
+    const inherited = { total_tokens: 99, wall_seconds: 9, wallSeconds: 8 };
+    const keys = Object.keys(inherited) as (keyof typeof inherited)[];
+    for (const key of keys) {
+      Object.defineProperty(Object.prototype, key, { value: inherited[key], configurable: true });
+    }
+    try {
+      expect(parseAgyRunResult('{"response":"done","usage":{}}')?.usage).toStrictEqual({
+        tokensTotal: null,
+        wallSeconds: null,
+      });
+      expect(parseAgyRunResult('{"response":"done","usage":{"wall_seconds":1.5}}')?.usage).toStrictEqual({
+        tokensTotal: null,
+        wallSeconds: 1.5,
+      });
+    } finally {
+      for (const key of keys) Reflect.deleteProperty(Object.prototype, key);
+    }
   });
 
   it('a clean agy start carries usage on the started result', async () => {
