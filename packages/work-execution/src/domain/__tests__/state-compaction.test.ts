@@ -79,6 +79,56 @@ describe('planAttemptScopedCompaction', () => {
     expect(result.removableAttemptIds).toEqual([]);
   });
 
+  it('keeps the whole chain of earlier attempts of a live attempt', () => {
+    const result = plan({
+      attempts: [
+        attempt('att-1', 'collected'),
+        attempt('att-2', 'cancelled', 'att-1'),
+        attempt('att-3', 'collected', 'att-2'),
+        attempt('att-4', 'running', 'att-3'),
+        attempt('att-other', 'collected'),
+      ],
+    });
+    expect(result.removableAttemptIds).toEqual(['att-other']);
+  });
+
+  it('a chain with a missing link keeps the rest', () => {
+    const result = plan({
+      attempts: [
+        attempt('att-1', 'collected', 'att-gone'),
+        attempt('att-2', 'collected', 'att-1'),
+        attempt('att-3', 'running', 'att-2'),
+        attempt('att-other', 'collected'),
+      ],
+    });
+    expect(result.removableAttemptIds).toEqual(['att-other']);
+  });
+
+  it('a circle of earlier attempts ends', () => {
+    let reads = 0;
+    const first = {
+      id: 'att-1',
+      state: 'collected',
+      // Fails the test instead of looping when the walk goes round again.
+      get priorAttemptId(): string {
+        reads += 1;
+        if (reads > 10) {
+          throw new Error('the walk did not end');
+        }
+        return 'att-2';
+      },
+    } as unknown as AttemptRecord;
+    const result = plan({
+      attempts: [
+        first,
+        attempt('att-2', 'collected', 'att-1'),
+        attempt('att-3', 'running', 'att-2'),
+        attempt('att-other', 'collected'),
+      ],
+    });
+    expect(result.removableAttemptIds).toEqual(['att-other']);
+  });
+
   it('an attempt an intent-recorded journal entry names is kept', () => {
     const result = plan({
       attempts: [attempt('att-a', 'collected')],

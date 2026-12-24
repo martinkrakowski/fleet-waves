@@ -215,7 +215,7 @@ export function LiveOperationsCard({
     });
     let announcement = "Request acceptance did not complete";
     if (result.ok && result.outcome === "accepted") {
-      announcement = `Acceptance requested for attempt ${attempt.id}`;
+      announcement = "Acceptance requested";
       setBanner({
         tone: "ok",
         title: "Acceptance requested.",
@@ -234,7 +234,7 @@ export function LiveOperationsCard({
         detail: result.reason,
         followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
       });
-      announcement = `Request acceptance outcome unknown for attempt ${attempt.id}`;
+      announcement = "Request acceptance outcome unknown";
     } else if (!result.ok && result.kind === "malformed-response") {
       // An acceptance was recorded, for another head than the one confirmed.
       setBanner({
@@ -243,7 +243,7 @@ export function LiveOperationsCard({
         detail: result.reason,
         followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
       });
-      announcement = `Request acceptance answered for a different head for attempt ${attempt.id}`;
+      announcement = "Request acceptance answered for a different head";
     } else {
       setBanner({
         tone: "danger",

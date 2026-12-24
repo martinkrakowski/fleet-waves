@@ -9,6 +9,8 @@ const MAX_PID = 2 ** 22;
 const MAX_EXIT_CODE = 255;
 const MAX_STATE_FILE_BYTES = 64 * 1024;
 const MAX_RUN_ID_LENGTH = 128;
+/** Time after a job's end that its supervisor gets to write its own record. */
+const RECORD_GRACE_SECONDS = 10;
 
 export interface GateReadOptions {
   readonly config: ConfigLoadResult;
@@ -169,6 +171,13 @@ function groupHasMember(pid: number): boolean {
   }
 }
 
+/** True within the grace time after the deadline while the job's supervisor is still there. */
+function supervisorMayStillRecord(jobDir: string, meta: GateMeta): boolean {
+  if (Date.now() / 1000 >= meta.deadline + RECORD_GRACE_SECONDS) return false;
+  const pidRead = parsePid(jobDir);
+  return pidRead.ok && pidRead.pid !== null && isAlive(pidRead.pid, jobDir);
+}
+
 function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
   const pidRead = parsePid(jobDir);
   if (!pidRead.ok) return refuseInternal();
@@ -201,8 +210,9 @@ function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
 }
 
 /**
- * `gate.poll`: one job's state from its state directory. A poll past the
- * deadline kills the verified process group and writes `timed-out`, while still
+ * `gate.poll`: one job's state from its state directory. A poll shortly after the deadline answers
+ * `TIMEOUT` and leaves a supervisor that is still there to finish. A later one, or one that finds it
+ * gone, kills the verified process group and writes `timed-out`, while still
  * returning the stored `mac` unchanged. When the job's process state cannot be
  * verified — a malformed pid file, or a dead leader whose group still has members —
  * the poll refuses as `internal` without writing the marker, so a later poll
@@ -232,7 +242,10 @@ export function createGatePollHandler(options: GateReadOptions): { handle(args: 
       const exitRead = readGateExit(jobDir);
       if (!exitRead.ok && !exitRead.missing) return refuseInternal();
       if (exitRead.ok) return { ok: true, result: pollResult('FINISHED', meta.meta, exitRead.exit) };
-      if (Date.now() / 1000 >= meta.meta.deadline) return expireOverdueJob(jobDir, meta.meta);
+      if (Date.now() / 1000 >= meta.meta.deadline) {
+        if (supervisorMayStillRecord(jobDir, meta.meta)) return { ok: true, result: pollResult('TIMEOUT', meta.meta) };
+        return expireOverdueJob(jobDir, meta.meta);
+      }
       const pidRead = parsePid(jobDir);
       if (!pidRead.ok) return refuseInternal();
       if (pidRead.pid === null || isAlive(pidRead.pid, jobDir)) {
@@ -369,14 +382,49 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
 }
 
 /**
- * The job's end as the start path reads it: `clean` (exit record, no `group-not-empty`),
- * `dirty` (exit record but its group was not emptied: still active), `running` (no exit record) or
- * `unknown` (a read error other than ENOENT).
+ * When the job's command has ended by its own `timeout`: the deadline, or later when the supervisor
+ * published its pid (and so launched the command) after the recorded start.
+ */
+function commandEndSeconds(jobDir: string, meta: GateMeta): number | null {
+  try {
+    const published = lstatSync(`${jobDir}/pid`).mtimeMs / 1000;
+    return Math.max(meta.deadline, published + (meta.deadline - meta.start));
+  } catch (error) {
+    return isEnoent(error) ? meta.deadline : null;
+  }
+}
+
+/**
+ * A job without an exit record: `clean` once a poll marked it `timed-out`, the recorded supervisor and
+ * its group are gone and the grace time after the command's end has passed. The command runs in its own
+ * group, which is not recorded: its end rests on its `timeout` and that time alone.
+ */
+function expiredJobState(jobDir: string): 'clean' | 'running' | 'unknown' {
+  const timed = presence(`${jobDir}/timed-out`);
+  if (timed === 'error') return 'unknown';
+  if (timed === 'absent') return 'running';
+  const meta = readGateMeta(jobDir);
+  const pidRead = parsePid(jobDir);
+  if (!meta.ok || !pidRead.ok) return 'unknown';
+  const end = commandEndSeconds(jobDir, meta.meta);
+  if (end === null) return 'unknown';
+  const { pid } = pidRead;
+  if (pid !== null && (isAlive(pid, jobDir) || groupHasMember(pid))) return 'running';
+  return Date.now() / 1000 >= end + RECORD_GRACE_SECONDS ? 'clean' : 'running';
+}
+
+/**
+ * The job's end as the start path reads it: `clean` (an exit record, or an expired job as above, and no
+ * `group-not-empty`), `dirty` (the group was not emptied: still active), `running` (no end yet) or
+ * `unknown` (a record cannot be read).
  */
 export function jobEndState(jobDir: string): 'clean' | 'dirty' | 'running' | 'unknown' {
   const exit = exitRecordState(`${jobDir}/exit`);
   if (exit === 'unknown') return 'unknown';
-  if (exit === 'absent') return 'running';
+  if (exit === 'absent') {
+    const expired = expiredJobState(jobDir);
+    if (expired !== 'clean') return expired;
+  }
   const dirty = exitRecordState(`${jobDir}/group-not-empty`);
   if (dirty === 'unknown') return 'unknown';
   return dirty === 'present' ? 'dirty' : 'clean';

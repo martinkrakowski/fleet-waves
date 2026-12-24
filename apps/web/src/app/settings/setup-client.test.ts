@@ -461,6 +461,23 @@ describe("explaining a refused write", () => {
 describe("what a request carries and leaves behind", () => {
   afterEach(() => void vi.useRealTimers());
 
+  it("drops a chunk that arrives after the time limit", async () => {
+    const bad = new TextEncoder().encode("oops\n");
+    const served = (delayMs: number) =>
+      new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            controller.enqueue(bad);
+            vi.advanceTimersByTime(delayMs);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+    vi.useFakeTimers();
+    expect(await streamSetupDoctor({}, signed(serving(served(0)), 5))).toEqual(MALFORMED);
+    expect(await streamSetupDoctor({}, signed(serving(served(5)), 5))).toEqual({ ok: false, reason: "unreachable" });
+  });
+
   const start = {
     exchange: (fetchImpl: typeof fetch) =>
       openSetupSession({ ...fragment(`#token=${TOKEN}`), storage: memoryStorage().storage, fetchImpl }),

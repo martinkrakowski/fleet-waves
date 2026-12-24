@@ -78,6 +78,21 @@ describe("knowledgeResponse", () => {
     expect(setResponseStatus).toHaveBeenCalledWith(expect.anything(), 500);
   });
 
+  it("makes a new operation id when the given one is too long or blank", async () => {
+    const useCase = { execute: () => Promise.resolve({}) };
+    const idFor = async (header: string) => {
+      vi.mocked(getRequestHeader).mockReturnValue(header);
+      return (await knowledgeResponse({} as H3Event, useCase, undefined)).operationId;
+    };
+    const fresh = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+    expect(await idFor("k".repeat(129))).toMatch(fresh);
+    expect(await idFor("   ")).toMatch(fresh);
+    expect(await idFor("")).toMatch(fresh);
+    expect(await idFor("k".repeat(128))).toBe("k".repeat(128));
+    expect(await idFor("  client-key-2  ")).toBe("client-key-2");
+  });
+
   it("returns the same envelope shape on the success path", async () => {
     const useCase = { execute: () => Promise.resolve({ chosen: 1 }) };
     const envelope = await knowledgeResponse({} as H3Event, useCase, undefined);
