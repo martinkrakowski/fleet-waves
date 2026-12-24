@@ -4409,11 +4409,11 @@ function parseMergeDaemonPolicy(
   ) {
     warnings.push('policy.daemon.autoResumeMax: auto-resume-max-invalid');
   }
-  // CO8a: an unknown or `live` `chainRefresh` is a warning, never an error:
+  // CO8a: a `chainRefresh` other than `shadow` or `off` is a warning, never an error:
   // the file still parses and the raw value round-trips so the operator sees
   // and fixes their own text. The warning names the key and the reason code
   // only, never the value.
-  if (Object.hasOwn(value, 'chainRefresh') && value.chainRefresh !== 'shadow') {
+  if (Object.hasOwn(value, 'chainRefresh') && value.chainRefresh !== 'shadow' && value.chainRefresh !== 'off') {
     warnings.push('policy.daemon.chainRefresh: chain-refresh-mode-invalid');
   }
   if (
