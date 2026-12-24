@@ -4,7 +4,7 @@
  * and the gate commands are scripted.
  */
 
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -21,6 +21,7 @@ import {
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createInterface } from 'node:readline';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { GatePredicateAdapter } from '../GatePredicateAdapter.adapter.js';
@@ -80,7 +81,8 @@ interface Hooks {
   status?: string;
   beforeGit?: (argv: readonly string[]) => void | Promise<void>;
   beforeCommand?: () => void | Promise<void>;
-  afterReal?: (argv: readonly string[]) => void;
+  beforeReal?: (argv: readonly string[]) => Promise<void>;
+  afterReal?: (argv: readonly string[]) => void | Promise<void>;
 }
 
 let base: string;
@@ -158,8 +160,9 @@ const executor: CommandExecutorPort = {
   async run(argv) {
     records.push([...argv]);
     if (REAL_COMMANDS.includes(argv[0] as string)) {
+      await hooks.beforeReal?.(argv);
       const result = await runReal(argv);
-      hooks.afterReal?.(argv);
+      await hooks.afterReal?.(argv);
       return result;
     }
     if (argv.includes('git')) {
@@ -415,6 +418,248 @@ describe('relay gate lock', () => {
 
     expect((await evaluate()).outcome).toBe('evaluated');
     expect(readlinkSync(lockPath())).toBe(next);
+  });
+});
+
+const claimOf = (path: string, text: string): string =>
+  path + '.t-' + createHash('sha256').update(text).digest('hex').slice(0, 16);
+
+/** A dead lock with one claim of each given owner stacked on it, first on the lock. */
+function stackClaims(...claimTexts: string[]): { paths: string[]; texts: string[] } {
+  const texts = [ownerText({ pid: deadPid() }), ...claimTexts];
+  const paths = [lockPath()];
+  symlinkSync(texts[0] as string, paths[0] as string);
+  for (const [index, text] of claimTexts.entries()) {
+    const path = claimOf(paths[index] as string, texts[index] as string);
+    symlinkSync(text, path);
+    paths.push(path);
+  }
+  return { paths, texts };
+}
+
+const deadClaim = (): string => ownerText({ pid: deadPid() });
+const linkCommands = () =>
+  records.filter((argv) => ['ln', 'readlink', 'rm'].includes(argv[0] as string)).map((argv) => argv[0]);
+
+/**
+ * Takes the lock of one worktree in another process. It stops after reading the claim and before removing the
+ * lock, each time until a line arrives on stdin, then reports its state and holds the lock until stdin ends.
+ */
+const OTHER_EVALUATION = `
+import { execFile } from 'node:child_process';
+import { createInterface } from 'node:readline';
+const [helper, worktreePath, claimPath] = process.argv.slice(1);
+const { acquireRelayGateLock } = await import(helper);
+const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+const pause = async (point) => {
+  console.log(point);
+  await lines.next();
+};
+const run = (argv) =>
+  new Promise((resolve) => {
+    execFile(argv[0], argv.slice(1), (error, stdout, stderr) => {
+      resolve({ exitCode: error === null ? 0 : Number(error.code), signal: null, stdout, stderr });
+    });
+  });
+let claimRead = false;
+const executor = {
+  run: async (argv) => {
+    if (argv[0] === 'rm' && argv.at(-1) === worktreePath + '.lock') await pause('removal');
+    const result = await run(argv);
+    if (!claimRead && argv[0] === 'readlink' && argv.at(-1) === claimPath) {
+      claimRead = true;
+      await pause('claim');
+    }
+    return result;
+  },
+};
+const lock = await acquireRelayGateLock(executor, { relayHost: 'relay-host', worktreePath, nowMs: Date.now, timeoutMs: 10000 });
+console.log('state ' + lock.state);
+while (!(await lines.next()).done);
+if (lock.state === 'owned') await lock.release();
+`;
+
+function signal(): { reached: Promise<void>; reach: () => void } {
+  let reach = (): void => undefined;
+  const reached = new Promise<void>((resolve) => {
+    reach = resolve;
+  });
+  return { reached, reach };
+}
+
+function startOtherEvaluation(claimPath: string) {
+  const helper = new URL('../RelayGateLock.helper.ts', import.meta.url).href;
+  const child = spawn(
+    process.execPath,
+    ['--experimental-strip-types', '--input-type=module', '-e', OTHER_EVALUATION, helper, worktreePath(), claimPath],
+    { stdio: ['pipe', 'pipe', 'inherit'] },
+  );
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  const claim = signal();
+  const removal = signal();
+  const state = new Promise<string>((resolve, reject) => {
+    createInterface({ input: child.stdout }).on('line', (line) => {
+      if (line === 'claim') claim.reach();
+      else if (line === 'removal') removal.reach();
+      else resolve(line.replace('state ', ''));
+    });
+    child.once('exit', (code) => reject(new Error(`the other evaluation exited early: ${code}`)));
+  });
+  return {
+    claimRead: claim.reached,
+    atRemoval: removal.reached,
+    state,
+    resume: () => {
+      child.stdin.write('go\n');
+    },
+    finish: () => {
+      child.stdin.end();
+      return exited;
+    },
+    stop: () => {
+      child.kill();
+    },
+  };
+}
+
+describe('relay gate takeover claim', () => {
+  it('takes over a lock whose takeover claim was left by a dead process', async () => {
+    stackClaims(deadClaim());
+
+    expect((await evaluate()).outcome).toBe('evaluated');
+    expect(worktreeCalls().some((argv) => argv.includes('add'))).toBe(true);
+  });
+
+  it('takes over through two dead claims', async () => {
+    stackClaims(deadClaim(), deadClaim());
+
+    expect((await evaluate()).outcome).toBe('evaluated');
+    expect(locks()).toEqual([]);
+  });
+
+  it.each([
+    ['a live process', () => ownerText()],
+    ['another host', () => ownerText({ host: 'another-host', pid: deadPid() })],
+    ['another pid namespace', () => ownerText({ pidns: '1', pid: deadPid() })],
+    ['an unknown boot', () => ownerText({ boot: 'unknown', pid: deadPid() })],
+  ])('leaves a takeover claim whose owner may be alive (%s)', async (_label, claimant) => {
+    const { paths, texts } = stackClaims(claimant());
+
+    expect(await evaluate()).toEqual(HELD);
+    expect(paths.map((path) => readlinkSync(path))).toEqual(texts);
+    expect(locks()).toHaveLength(2);
+    expect(records.some((argv) => argv[0] === 'rm')).toBe(false);
+  });
+
+  it('does not remove a claim that changed owner in between', async () => {
+    const { paths, texts } = stackClaims(deadClaim());
+    const [lock, claim] = paths as [string, string];
+    const next = ownerText({ host: 'another-host' });
+    hooks.afterReal = (argv) => {
+      if (argv[0] === 'ln' && argv[argv.length - 1] === claimOf(claim, texts[1] as string)) {
+        unlinkSync(claim);
+        symlinkSync(next, claim);
+      }
+    };
+
+    expect(await evaluate()).toEqual(HELD);
+    expect(readlinkSync(claim)).toBe(next);
+    expect(readlinkSync(lock)).toBe(texts[0]);
+    expect(locks()).toHaveLength(2);
+  });
+
+  it.each([
+    ['a link to other text', (path: string) => symlinkSync('someone-else', path)],
+    ['a file', (path: string) => writeFileSync(path, 'x')],
+  ])('leaves a takeover claim it cannot read (%s)', async (_label, create) => {
+    const stale = ownerText({ pid: deadPid() });
+    const claim = claimOf(lockPath(), stale);
+    symlinkSync(stale, lockPath());
+    create(claim);
+
+    expect(await evaluate()).toEqual(HELD);
+    expect(readlinkSync(lockPath())).toBe(stale);
+    expect(locks()).toHaveLength(2);
+    expect(records.some((argv) => argv[0] === 'rm')).toBe(false);
+  });
+
+  it('stops after three levels of dead claims', async () => {
+    const { paths, texts } = stackClaims(deadClaim(), deadClaim(), deadClaim());
+
+    expect(await evaluate()).toEqual(HELD);
+    expect(paths.map((path) => readlinkSync(path))).toEqual(texts);
+    expect(locks()).toHaveLength(4);
+    expect(worktreeCalls()).toEqual([]);
+  });
+
+  it('leaves no link behind after a takeover through a dead claim', async () => {
+    stackClaims(deadClaim());
+    let during: string[] = [];
+    hooks.beforeCommand = () => {
+      during = locks();
+    };
+
+    expect((await evaluate()).outcome).toBe('evaluated');
+    expect(during).toEqual([lockPath().slice(worktreeRoot.length + 1)]);
+    expect(locks()).toEqual([]);
+  });
+
+  it.each([
+    ['no lock', () => undefined, ['ln', 'readlink', 'rm']],
+    [
+      'a dead lock without a claim',
+      () => symlinkSync(ownerText({ pid: deadPid() }), lockPath()),
+      ['ln', 'readlink', 'ln', 'readlink', 'rm', 'ln', 'rm', 'readlink', 'rm'],
+    ],
+  ])('adds no host command for %s', async (_label, prepare, expected) => {
+    prepare();
+
+    expect((await evaluate()).outcome).toBe('evaluated');
+    expect(linkCommands()).toEqual(expected);
+  });
+
+  it('lets exactly one of two processes that both read the dead claim evaluate', { timeout: 30_000 }, async () => {
+    const { paths, texts } = stackClaims(deadClaim());
+    const [lock, claim] = paths as [string, string];
+    const other = startOtherEvaluation(claim);
+    const mineDone = signal();
+    let claimsRead = 0;
+    // Both read the dead claim before either goes on.
+    hooks.afterReal = async (argv) => {
+      if (claimsRead === 0 && argv[0] === 'readlink' && argv.at(-1) === claim) {
+        claimsRead += 1;
+        await other.claimRead;
+        claimsRead += 1;
+        other.resume();
+      }
+    };
+    // Neither removes the dead lock until the other is about to remove it too, or has its answer. The other
+    // one then waits for this one to finish taking the lock.
+    hooks.beforeReal = async (argv) => {
+      if (argv[0] === 'rm' && argv.at(-1) === lock) {
+        await Promise.race([other.atRemoval, other.state]);
+      }
+    };
+    void Promise.all([other.atRemoval, mineDone.reached]).then(other.resume);
+    // Holds this evaluation's lock until the other process has its answer.
+    hooks.beforeCommand = async () => {
+      mineDone.reach();
+      await other.state;
+    };
+
+    try {
+      expect(readlinkSync(claim)).toBe(texts[1]);
+      const mine = await evaluate();
+      mineDone.reach();
+      const theirs = await other.state;
+      await other.finish();
+
+      expect(claimsRead).toBe(2);
+      expect([mine.outcome === 'evaluated', theirs === 'owned'].filter(Boolean)).toHaveLength(1);
+      expect(locks()).toEqual([]);
+    } finally {
+      other.stop();
+    }
   });
 });
 
