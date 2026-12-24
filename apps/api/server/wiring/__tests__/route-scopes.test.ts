@@ -190,6 +190,13 @@ describe("requiredScope route-table invariants", () => {
     expect(requiredScope("put", "/v1/questions")).toBeNull();
   });
 
+  it("maps GET /v1/work-orders to read and leaves other methods on that path to the mutation table", () => {
+    expect(requiredScope("GET", "/v1/work-orders")).toBe("read");
+    expect(requiredScope("GET", "/v1/work-orders/")).toBe("read");
+    expect(requiredScope("PATCH", "/v1/work-orders")).toBeNull();
+    expect(requiredScope("DELETE", "/v1/work-orders")).toBeNull();
+  });
+
   it("maps only the read for GET /v1/knowledge/candidates", () => {
     expect(requiredScope("GET", "/v1/knowledge/candidates")).toBe("read");
     expect(requiredScope("POST", "/v1/knowledge/candidates")).toBeNull();
