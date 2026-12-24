@@ -77,7 +77,7 @@ describe('LaneRunParkNoticeAdapter park question default', () => {
       clock: { nowIso: () => ASKED_AT },
     });
     const adapter = new LaneRunParkNoticeAdapter({ askOwnerQuestion: (ask) => useCase.execute(ask) });
-    for (const reason of ['seat-plan-exhausted', 'fix-no-progress', 'owner-merge']) {
+    for (const reason of ['seat-plan-exhausted', 'ambiguous', 'owner-merge']) {
       const result = await adapter.askParkQuestion(requestFor(reason));
       expect(result.outcome, reason).toBe('recorded');
     }
