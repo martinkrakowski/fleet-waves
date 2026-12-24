@@ -126,7 +126,7 @@ import {
   UNIT_SIZE_BOUNDS,
   readSentinelPolicyBlock,
 } from './policy.js';
-import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
+import { appendAll, hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
   AGY_GUARD_KEYS,
@@ -4616,7 +4616,7 @@ function parsePolicyBlock<T>(
   }
   const result = read(section[key]);
   if (!result.ok) {
-    errors.push(...result.errors);
+    appendAll(errors, result.errors);
     return undefined;
   }
   return result.policy;

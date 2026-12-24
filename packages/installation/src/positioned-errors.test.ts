@@ -99,13 +99,17 @@ function marked(file: Json): Json[] {
   return [file, ...values, ...names];
 }
 
+/**
+ * All are applied in turn to one copy, so each must replace what the one before
+ * left. Removing the entry comes last: a key set again after it moves to the end.
+ */
 const BREAKS: readonly ((slot: Slot) => void)[] = [
-  ({ holder, key }) => delete holder[key],
   ({ holder, key }) => (holder[key] = -1),
   ({ holder, key }) => (holder[key] = MARK),
   ({ holder, key }) => (holder[key] = []),
   ({ holder, key }) => (holder[key] = { [MARK]: MARK }),
   ({ holder, key }) => (holder[key] = [MARK, MARK]),
+  ({ holder, key }) => delete holder[key],
 ];
 
 describe('positionedErrors', () => {
@@ -119,7 +123,10 @@ describe('positionedErrors', () => {
     const check = (candidate: unknown): void => {
       const errors = errorsOf(candidate);
       const answers = positionedErrors(candidate, errors);
-      expect(answers).toHaveLength(errors.length);
+      // Not an assertion here: there is one call for each draft, and they add up.
+      if (answers.length !== errors.length) {
+        unknown.add(`${errors.length} errors => ${answers.length} answers`);
+      }
       covered += errors.length;
       answers.forEach((answer, at) => {
         if (FRAGMENTS.some((fragment) => answer.includes(fragment))) {
@@ -135,9 +142,10 @@ describe('positionedErrors', () => {
       check(file);
       const count = slots(file).length;
       for (let at = 0; at < count; at += 1) {
+        const copy = structuredClone(file);
+        const slot = slots(copy)[at];
         for (const broken of BREAKS) {
-          const copy = structuredClone(file);
-          broken(slots(copy)[at]);
+          broken(slot);
           check(copy);
         }
       }
@@ -145,7 +153,7 @@ describe('positionedErrors', () => {
     expect([...leaked]).toEqual([]);
     expect([...unknown]).toEqual([]);
     expect(covered).toBeGreaterThan(1000);
-  }, 180_000);
+  }, 60_000);
 
   it('answers the closed default when reading the file fails', () => {
     const hosts = new Proxy(
@@ -184,6 +192,19 @@ describe('positionedErrors', () => {
       'policy.forbiddenRoutes[0]: the seat seats[0] matches the forbidden route',
       'chains.fix[0]: references an unknown seat',
     ]);
+  });
+
+  it('reads a chosen name only from where it starts to where it ends', () => {
+    expect(positionedErrors({ hosts: { '': {} } }, ['hosts.runner.port: required'])).toEqual(['hosts: not valid']);
+    expect(positionedErrors({ hosts: { a: {} } }, ['hosts.a[0]: required'])).toEqual(['hosts[0]: not valid']);
+  });
+
+  it('finds the seat rule whose text is the line when a model holds the words of another', () => {
+    const model = `m" shares the implementer chain's model family (`;
+    const raw = { seats: [{ id: 'x', model }] };
+    expect(
+      positionedErrors(raw, [`policy.forbiddenRoutes[0]: seat "x" matches the forbidden route (${model})`]),
+    ).toEqual(['policy.forbiddenRoutes[0]: the seat seats[0] matches the forbidden route']);
   });
 
   it('names neither host when two names fit one path', () => {
@@ -359,6 +380,13 @@ describe('positionedErrors', () => {
     expect(answer(1000)).toEqual(['verification.procedures[999].command: required']);
     expect(answer(1400)).toEqual(['installation: not valid']);
   });
+
+  it('counts the characters searched for the end of a name as work', () => {
+    // No separator ends the long name: these lines cost the list twice their length, or once if the search is free.
+    const unended = Array<string>(30_000).fill(`hosts.${'a'.repeat(2000)}`);
+    const answers = positionedErrors({ hosts: { b: {} } }, [...unended, 'hosts.b.transport: required']);
+    expect(answers.at(-1)).toBe('installation: not valid');
+  }, 30_000);
 
   it('answers the lines left as unknown when the work for one list is used up', () => {
     const raw = { verification: { procedures: { ['a'.repeat(1950)]: {} } } };

@@ -54,7 +54,13 @@ import type {
   SentinelInvariantsPolicy,
   SentinelPolicy,
 } from './types.js';
-import { hasUnknownKeys, isPlainRecord, readBoundedInteger, readOwnDataProperty } from './policy-read.js';
+import {
+  appendAll,
+  hasUnknownKeys,
+  isPlainRecord,
+  readBoundedInteger,
+  readOwnDataProperty,
+} from './policy-read.js';
 import {
   BOARD_KEYS,
   CHAIN_KEYS,
@@ -323,7 +329,7 @@ export function validateSeatPolicy(
   // Provider budgets (CL2): every entry is re-read through its own data
   // properties, so a hand-edited object with a getter or an unknown key is
   // refused here too; an error names the field and never echoes a value.
-  errors.push(...providerBudgetPolicyErrors(policy));
+  appendAll(errors, providerBudgetPolicyErrors(policy));
 
   return errors;
 }
