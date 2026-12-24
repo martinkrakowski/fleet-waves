@@ -105,6 +105,8 @@ export interface SpawnRunOutcome {
   readonly error?: string;
   /** Typed classification of the failure above; absent on a clean run. */
   readonly errorCode?: CommandRunErrorCode;
+  /** See `CommandRunResult.commandEnded`; absent unless it is `true`. */
+  readonly commandEnded?: boolean;
 }
 
 export interface SpawnRunOptions {
@@ -177,6 +179,27 @@ function isChildStillRunning(child: ChildProcess): boolean {
   return child.exitCode === null && child.signalCode === null;
 }
 
+/** True only when a probe of the process group led by `pid` finds no member. */
+function isProcessGroupGone(pid: number | undefined): boolean {
+  if (pid === undefined) return false;
+  try {
+    process.kill(-pid, 0);
+    return false;
+  } catch (failure) {
+    return (failure as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+/** Whether a timed-out run is known to have ended: child exited, group empty. */
+function isTimedOutRunEnded(
+  child: ChildProcess,
+  errorCode: CommandRunErrorCode | undefined,
+  killTree: boolean,
+): boolean {
+  if (errorCode !== 'timeout' || !killTree || process.platform === 'win32') return false;
+  return !isChildStillRunning(child) && isProcessGroupGone(child.pid);
+}
+
 /**
  * Spawn `file` with `args` (no shell), forward `input` on stdin, enforce the
  * wall-clock timeout and the captured-output cap, and resolve with the
@@ -234,7 +257,8 @@ export function runSpawnOutcome(
       clearTimeout(timer);
       clearTimeout(killGrace);
       clearTimeout(drainTimer);
-      resolve(outcome);
+      const ended = isTimedOutRunEnded(child, outcome.errorCode, killTree);
+      resolve(ended ? { ...outcome, commandEnded: true } : outcome);
     };
 
     // A killed run waits briefly for the stdio to close; past that the pipes
