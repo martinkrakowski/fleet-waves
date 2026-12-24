@@ -27,6 +27,7 @@ import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 import { OWNER_ITEM_LIMITS } from '@fleet/operator-coordination';
 
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
+import { MAX_LANE_WAITS_BOARD_LANES } from '../../domain/lane-waits.js';
 import { LANE_RUN_PARK_REASONS } from '../../domain/lane-run-records.js';
 import type { LaneRunParkReason } from '../../domain/lane-run-records.js';
 import { deriveOwnerEntries, type BoardOwnerEntry } from '../../domain/owner-entries.js';
@@ -164,6 +165,16 @@ const UNREAD_LANE_READINGS: readonly SourceReading[] = [
  * lane bound (the waits reader's `MAX_LANE_WAITS_BOARD_LANES`) works in.
  */
 const BOARD_LANES_READ_LIMIT = 10_000 as const;
+
+/**
+ * The most owner entries one board may carry, owner items and questions
+ * together: the two read limits, capped at the bound the waits reader puts on
+ * the same list, so that both readers take the same boards.
+ */
+const BOARD_OWNER_ENTRIES_READ_LIMIT = Math.min(
+  OWNER_ITEMS_READ_LIMIT + OWNER_QUESTIONS_READ_LIMIT,
+  MAX_LANE_WAITS_BOARD_LANES,
+);
 
 /** The most badges one lane card may carry: attempts, runs, PRs and declarations across rounds. */
 const BOARD_BADGES_READ_LIMIT = 256 as const;
@@ -765,7 +776,7 @@ function validatedBoardOutcome(value: unknown, isProxy: ProxyDetector): BoardVie
     }
     lanes.push(lane);
   }
-  const entryElements = denseElements(board.ownerItems, OWNER_ITEMS_READ_LIMIT, isProxy);
+  const entryElements = denseElements(board.ownerItems, BOARD_OWNER_ENTRIES_READ_LIMIT, isProxy);
   if (entryElements === null) {
     return null;
   }

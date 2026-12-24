@@ -208,8 +208,8 @@ describe('OwnerItemsReadAdapter happy paths', () => {
 
   it('maps an answer to its shape and presence only, never the text', async () => {
     const answer = {
-      shape: 'answer',
-      optionId: 'opt-1',
+      shape: 'reject',
+      optionId: null,
       text: 'the answered text',
       reason: 'the answered reason',
       questionRevision: 2,
@@ -219,13 +219,13 @@ describe('OwnerItemsReadAdapter happy paths', () => {
     };
     const { delegate } = recorder(
       () => listedResponse([]),
-      () => questionsResponse([questionRecord({ state: 'answered', answer })]),
+      () => questionsResponse([questionRecord({ state: 'rejected', answer })]),
     );
     const outcome = await adapter(delegate).readQuestions();
     if (outcome.outcome !== 'read') {
       throw new Error('unreachable: a plain delegate answer must read');
     }
-    expect(outcome.questions[0]).toEqual({ ...MAPPED_QUESTION, state: 'answered', answer: { shape: 'answer', hasOption: true, hasText: true } });
+    expect(outcome.questions[0]).toEqual({ ...MAPPED_QUESTION, state: 'rejected', answer: { shape: 'reject', hasOption: false, hasText: true } });
     expect(JSON.stringify(outcome)).not.toContain('the answered text');
     expect(JSON.stringify(outcome)).not.toContain('the answered reason');
   });
@@ -571,3 +571,54 @@ describe('OwnerItemsReadAdapter refusals', () => {
   });
 });
 
+
+describe('OwnerItemsReadAdapter closed questions and the question bound', () => {
+  const ACCEPTED = { shape: 'accept', optionId: 'opt-1', text: null };
+  const OWN_TEXT = { shape: 'answer', optionId: null, text: 'use main' };
+
+  function closedRecord(index: number, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    const odd = index % 2 === 1;
+    return questionRecord({
+      questionId: `q-closed-${index}`,
+      state: odd ? 'acknowledged' : 'answered',
+      answer: odd ? OWN_TEXT : ACCEPTED,
+      ...overrides,
+    });
+  }
+
+  function closedRecords(count: number): Record<string, unknown>[] {
+    return Array.from({ length: count }, (_, index) => closedRecord(index));
+  }
+
+  function readQuestions(records: unknown[]): ReturnType<OwnerItemsReadAdapter['readQuestions']> {
+    const { delegate } = recorder(() => listedResponse([]), () => questionsResponse(records));
+    return adapter(delegate).readQuestions();
+  }
+
+  it('reads many records and answers only the ones that are not closed', async () => {
+    const live = [
+      questionRecord({ questionId: 'q-open-1' }),
+      questionRecord({ questionId: 'q-open-2' }),
+      questionRecord({ questionId: 'q-open-3' }),
+      questionRecord({ questionId: 'q-rejected', state: 'rejected', answer: { shape: 'reject', optionId: null, text: null } }),
+      questionRecord({ questionId: 'q-expired', state: 'expired' }),
+    ];
+    const outcome = await readQuestions([...closedRecords(1_495), ...live]);
+    expect(outcome.outcome).toBe('read');
+    if (outcome.outcome !== 'read') return;
+    expect(outcome.questions.map((question) => question.questionId)).toEqual(
+      live.map((record) => record.questionId),
+    );
+  });
+
+  it('reads exactly 10,000 records and refuses 10,001', async () => {
+    const records = [...closedRecords(9_999), questionRecord()];
+    expect(await readQuestions(records)).toEqual({ outcome: 'read', readAtIso: READ_AT, questions: [MAPPED_QUESTION] });
+    expect(await readQuestions([...records, closedRecord(10_000)])).toEqual(UNAVAILABLE);
+  });
+
+  it('leaves a closed record out only after validating it: a malformed one is unavailable', async () => {
+    expect(await readQuestions([closedRecord(0)])).toEqual({ outcome: 'read', readAtIso: READ_AT, questions: [] });
+    expect(await readQuestions([closedRecord(0, { askedAt: 'not-a-time' })])).toEqual(UNAVAILABLE);
+  });
+});

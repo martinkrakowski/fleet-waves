@@ -87,7 +87,10 @@ export interface LaneRunStatusIndexPort {
    * change the index are logged; an ignored one uses no revision. Events the log
    * holds above the index's revisions (a write cut short) are folded in first,
    * so their revisions are never used again. A missing index beside a log that
-   * holds events is `index-missing`: only a replace may create it.
+   * holds events is `index-missing`: only a replace may create it. A run id is
+   * used once, so an event for a run that is gone (no entry, and a tombstone or
+   * a log line names it) is a late one: it is left out and counted as ignored.
+   * An update for a run that nothing names refuses the batch as `malformed`.
    */
   appendEvents(events: readonly StatusEventRecord[]): Promise<LaneRunStatusAppendResult>;
   /** The compact snapshot index, read-only; an unreadable store is never an empty index. */
