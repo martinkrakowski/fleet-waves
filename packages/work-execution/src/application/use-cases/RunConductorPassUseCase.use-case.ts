@@ -1592,6 +1592,10 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         const haltState = await ctx.timings.measure('halt-read', async () => await this.deps.halt.read());
         resumeHeld = await ctx.timings.measure('halt-read', async () => await this.isCreditHalt(haltState));
       }
+      // A set or unreadable stop-everything marker holds it too: applying a resume can rebuild a worktree and fetch.
+      resumeHeld ||= await ctx.timings.measure('killall-halt-read', async () =>
+        await isKillallHalted(this.deps.killallHalt, this.proxyDetector()),
+      );
       const resumed = resumeHeld
         ? null
         : await ctx.timings.measure('resume-apply', async () =>
