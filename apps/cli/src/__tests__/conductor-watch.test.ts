@@ -1,8 +1,14 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { types } from 'node:util';
 
-import type { WatchLaneRunPort, WatchLaneRunRequest, WatchLaneRunResult } from '@fleet/work-execution';
+import {
+  WatchLaneRunUseCase,
+  type WatchLaneRunPort,
+  type WatchLaneRunRequest,
+  type WatchLaneRunResult,
+} from '@fleet/work-execution';
 import { describe, expect, it } from 'vitest';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
@@ -75,8 +81,8 @@ describe('conductor watch', () => {
 
     expect(result.code).toBe(0);
     expect(result.out).toBe('one\ntwo\n');
-    expect(requests.map((request) => request.cursor)).toEqual([0, 4, 8]);
-    expect(sleeps).toEqual([50, 50]);
+    expect(requests.map((request) => request.cursor)).toEqual([0, 4, 8, 8]);
+    expect(sleeps).toEqual([501, 501, 501]);
   });
 
   it('ends at eof when the inspected run is terminal, and keeps polling otherwise', async () => {
@@ -94,7 +100,75 @@ describe('conductor watch', () => {
     const result = await watch([RUN_ID], { sleep: noSleep }, runtime);
 
     expect(result.code).toBe(0);
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(3);
+  });
+
+  it('prints the lines written between the last read and the end of the run', async () => {
+    const { port } = scripted(ok([], 0, true), ok(['late'], 5, true));
+
+    const result = await watch([RUN_ID], { watch: port, sleep: noSleep, isRunEnded: async () => true });
+
+    expect(result).toEqual({ code: 0, out: 'late\n', err: '' });
+  });
+
+  it('exits when an ended run leaves a last line without a line feed, and says it was not shown', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'fleet-watch-'));
+    try {
+      mkdirSync(join(stateDir, 'watch-logs'));
+      writeFileSync(join(stateDir, 'watch-logs', `${RUN_ID}.log`), 'done\nunfinished');
+      const controller = new AbortController();
+      let sleeps = 0;
+
+      const result = await watch(
+        [RUN_ID],
+        {
+          stopSignal: controller.signal,
+          sleep: async () => {
+            if (++sleeps > 5) controller.abort();
+          },
+          isRunEnded: async () => true,
+        },
+        createFleetCliRuntime({ stateDir, env: {} }),
+      );
+
+      expect(result).toEqual({ code: 0, out: 'done\n', err: 'conductor watch: unfinished last line not shown\n' });
+      expect(sleeps).toBeLessThan(5);
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps following with a short poll interval without exhausting the call budget', async () => {
+    let clock = 0;
+    let checks = 0;
+    const port = new WatchLaneRunUseCase({
+      streamTail: { tailLaneStream: async () => ({ outcome: 'ok', lines: [], nextCursor: 0, eof: true }) },
+      isProxy: types.isProxy,
+      nowMs: () => clock,
+    });
+
+    const result = await watch([RUN_ID, '--poll-ms', '50'], {
+      watch: port,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      isRunEnded: async () => ++checks > 300,
+    });
+
+    expect(result).toEqual({ code: 0, out: '', err: '' });
+  });
+
+  it('escapes DEL and C1 control characters in --json documents', async () => {
+    const first = ok(['a\u007fb\u009bc\u0085'], 9, false);
+
+    const result = await watch([RUN_ID, '--json', '--once'], { watch: scripted(first).port });
+
+    const raw = [...result.out.trimEnd()].filter((char) => {
+      const code = char.codePointAt(0)!;
+      return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+    });
+    expect(raw).toEqual([]);
+    expect(JSON.parse(result.out)).toEqual(first);
   });
 
   it('conductor watch <runId> exits 0 cleanly on stopSignal interrupt', async () => {

@@ -5,7 +5,13 @@
  * control characters before it reaches the terminal, and a failed read is its
  * own status line and exit 1, never an empty success.
  */
-import { LANE_RUN_ID_PATTERN, type WatchLaneRunPort, type WatchLaneRunResult } from '@fleet/work-execution';
+import {
+  DEFAULT_WATCH_MAX_CALLS_PER_WINDOW,
+  DEFAULT_WATCH_WINDOW_MS,
+  LANE_RUN_ID_PATTERN,
+  type WatchLaneRunPort,
+  type WatchLaneRunResult,
+} from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
 import type { ConductorCliOptions } from './conductor.js';
@@ -17,6 +23,8 @@ const USAGE = 'Usage: fleet-v2 conductor watch <runId> [--once] [--json] [--curs
 const DEFAULT_POLL_MS = 1000;
 const MIN_POLL_MS = 50;
 const MAX_POLL_MS = 60_000;
+/** The shortest wait between reads that stays inside the port's call budget however long the watch runs. */
+const POLL_FLOOR_MS = Math.floor(DEFAULT_WATCH_WINDOW_MS / DEFAULT_WATCH_MAX_CALLS_PER_WINDOW) + 1;
 const INTEGER_PATTERN = /^(?:0|[1-9][0-9]{0,15})$/;
 
 interface WatchFlags {
@@ -80,6 +88,15 @@ function parseWatchFlags(argv: readonly string[]): WatchFlags | null {
   };
 }
 
+/** One JSON document per line; DEL and C1, which `JSON.stringify` leaves raw, are escaped too. */
+function jsonLine(result: WatchLaneRunResult): string {
+  const text = JSON.stringify(result).replace(
+    /[\u007f-\u009f]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+  return `${text}\n`;
+}
+
 /** The port for a runtime that composes none: it refuses a malformed id and otherwise reads nothing. */
 const UNWIRED_PORT: WatchLaneRunPort = {
   watchLaneRun: async ({ runId }) =>
@@ -113,7 +130,7 @@ async function readOnce(port: WatchLaneRunPort, runId: string, cursor: number | 
 
 function printBatch(result: OkResult, json: boolean, io: CliIo): void {
   if (json) {
-    io.stdout(`${JSON.stringify(result)}\n`);
+    io.stdout(jsonLine(result));
     return;
   }
   for (const line of result.lines) {
@@ -123,7 +140,7 @@ function printBatch(result: OkResult, json: boolean, io: CliIo): void {
 
 function printFailure(result: WatchLaneRunResult, json: boolean, io: CliIo): void {
   if (json) {
-    io.stdout(`${JSON.stringify(result)}\n`);
+    io.stdout(jsonLine(result));
     return;
   }
   io.stderr(`conductor watch: ${failureText(result)}\n`);
@@ -167,8 +184,14 @@ interface FollowDependencies {
   readonly signal: AbortSignal;
 }
 
+/**
+ * Reads until the run has ended and a read made after that was seen finds no further complete line. An
+ * unterminated last fragment never crosses the port, so it is reported and not waited for.
+ */
 async function follow(flags: WatchFlags, io: CliIo, deps: FollowDependencies): Promise<number> {
   let cursor = flags.cursor;
+  let ended = false;
+  const waitMs = Math.max(flags.pollMs, POLL_FLOOR_MS);
   while (!deps.signal.aborted) {
     const result = await readOnce(deps.port, flags.runId, cursor);
     if (deps.signal.aborted) return 0;
@@ -178,8 +201,14 @@ async function follow(flags: WatchFlags, io: CliIo, deps: FollowDependencies): P
     }
     printBatch(result, flags.json, io);
     cursor = result.nextCursor;
-    if (flags.once || (result.eof && (await deps.isRunEnded(flags.runId)))) return 0;
-    await deps.sleep(flags.pollMs, deps.signal);
+    if (flags.once) return 0;
+    const drained = result.eof || result.lines.length === 0;
+    if (ended && drained) {
+      if (!result.eof) io.stderr('conductor watch: unfinished last line not shown\n');
+      return 0;
+    }
+    ended ||= drained && (await deps.isRunEnded(flags.runId));
+    await deps.sleep(waitMs, deps.signal);
   }
   return 0;
 }
