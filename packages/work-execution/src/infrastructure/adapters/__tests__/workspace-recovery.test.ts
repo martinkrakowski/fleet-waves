@@ -21,6 +21,7 @@ import type {
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { readCommittedPathCover } from '../CommittedPathCover.helper.js';
 import { CLONE_GIT_CONFIG_PINS, CLONE_LOCAL_GIT_ENV_VARS } from '../GitClonePinning.helper.js';
 
 const execFileAsync = promisify(execFile);
@@ -480,4 +481,471 @@ describe('WorkspaceAdapter GB3 recovery', () => {
     ]);
     expect(await fs.readFile(path.join(repoPath, 'only-new.txt'), 'utf8')).toBe('new\n');
   });
+});
+
+/** One commit holding files, a committed link and nested folders, then an uncommitted edit of `other.txt`. */
+async function createCoverRepo(): Promise<string> {
+  const repoPath = await createGitRepo();
+  for (const file of ['a.txt', 'other.txt', 'dir/x', 'dir/y', 'p/q/r', 'p/s', 'nw/F', 'nw/G']) {
+    await put(repoPath, file, `${file}\n`);
+  }
+  await fs.symlink('other.txt', path.join(repoPath, 'lnk'));
+  await git(repoPath, ['add', '-A']);
+  await git(repoPath, ['commit', '-m', 'files']);
+  await put(repoPath, 'other.txt', 'second edit\n');
+  return repoPath;
+}
+
+async function put(repoPath: string, file: string, content: string): Promise<void> {
+  await fs.mkdir(path.dirname(path.join(repoPath, file)), { recursive: true });
+  await fs.writeFile(path.join(repoPath, file), content, 'utf8');
+}
+
+async function drop(repoPath: string, entry: string): Promise<void> {
+  await fs.rm(path.join(repoPath, entry), { recursive: true, force: true });
+}
+
+async function emptyFolder(repoPath: string, folder: string): Promise<void> {
+  await drop(repoPath, folder);
+  await fs.mkdir(path.join(repoPath, folder), { recursive: true });
+}
+
+async function fifoIn(repoPath: string, folder: string): Promise<void> {
+  await emptyFolder(repoPath, folder);
+  await execFileAsync('mkfifo', [path.join(repoPath, folder, 'pipe')]);
+}
+
+async function gitContentIn(repoPath: string, folder: string): Promise<void> {
+  await emptyFolder(repoPath, folder);
+  await put(repoPath, `${folder}/.git/keep`, 'keep\n');
+}
+
+/** Turns what is in `folder` (nothing, when it is new) into a repository, with a commit unless told otherwise. */
+async function initIn(repoPath: string, folder: string, commit = true): Promise<void> {
+  const nested = path.join(repoPath, folder);
+  await fs.mkdir(nested, { recursive: true });
+  await git(nested, ['init']);
+  if (commit) {
+    await put(nested, 'inner', 'inner\n');
+    await git(nested, ['add', '-A']);
+    await git(nested, ['commit', '-m', 'inner']);
+  }
+}
+
+async function repoInPlaceOf(repoPath: string, entry: string, commit = true): Promise<void> {
+  await drop(repoPath, entry);
+  await initIn(repoPath, entry, commit);
+}
+
+/** A committed folder taken out of the index, made a repository and staged as one (mode 160000). */
+async function stageAsRepository(repoPath: string, folder: string): Promise<void> {
+  await git(repoPath, ['rm', '-r', '-q', '--cached', folder]);
+  await initIn(repoPath, folder);
+  await git(repoPath, ['add', folder]);
+}
+
+/** Everything in the worktree outside its own `.git`, so that two snapshots are equal only when nothing changed. */
+async function snapshot(root: string, base = ''): Promise<readonly string[]> {
+  const entries: string[] = [];
+  for (const name of (await fs.readdir(path.join(root, base))).sort()) {
+    const relative = base === '' ? name : `${base}/${name}`;
+    if (relative === '.git') continue;
+    const full = path.join(root, relative);
+    const stat = await fs.lstat(full);
+    if (stat.isDirectory()) {
+      entries.push(`dir ${relative}`, ...(await snapshot(root, relative)));
+    } else if (stat.isSymbolicLink()) {
+      entries.push(`link ${relative} ${await fs.readlink(full)}`);
+    } else if (stat.isFile()) {
+      entries.push(`file ${relative} ${(await fs.readFile(full)).toString('base64')}`);
+    } else {
+      entries.push(`other ${relative}`);
+    }
+  }
+  return entries;
+}
+
+async function expectRefusedUnchanged(repoPath: string): Promise<void> {
+  const before = await snapshot(repoPath);
+  const indexBefore = await git(repoPath, ['ls-files', '-s', '-v']);
+  const adapter = new WorkspaceAdapter({ executor: new LocalExecutor() });
+  expect(await adapter.resetWorktreeToHead({ worktreePath: repoPath })).toEqual({
+    outcome: 'refused',
+    reason: 'untracked-obstructs',
+  });
+  expect(await snapshot(repoPath)).toEqual(before);
+  expect(await git(repoPath, ['ls-files', '-s', '-v'])).toBe(indexBefore);
+  expect(await fs.readFile(path.join(repoPath, 'other.txt'), 'utf8')).toBe('second edit\n');
+}
+
+async function expectReset(repoPath: string): Promise<void> {
+  const adapter = new WorkspaceAdapter({ executor: new LocalExecutor() });
+  expect((await adapter.resetWorktreeToHead({ worktreePath: repoPath })).outcome).toBe('reset');
+  expect(await fs.readFile(path.join(repoPath, 'other.txt'), 'utf8')).toBe('other.txt\n');
+}
+
+type Shape = readonly [string, (repoPath: string) => Promise<unknown>];
+
+/** Whether the disk that holds the temporary repositories takes two spellings of one name as the same file. */
+async function diskIgnoresCase(): Promise<boolean> {
+  const directory = await makeTempDir('fleet-case-');
+  await fs.writeFile(path.join(directory, 'case'), '', 'utf8');
+  return fs.access(path.join(directory, 'CASE')).then(
+    () => true,
+    () => false,
+  );
+}
+
+const IGNORES_CASE = await diskIgnoresCase();
+
+describe('WorkspaceAdapter reset with covered committed paths', () => {
+  it.each<Shape>([
+    ['a repository with a commit', (repo) => repoInPlaceOf(repo, 'a.txt')],
+    ['a repository without a commit', (repo) => repoInPlaceOf(repo, 'a.txt', false)],
+    [
+      'a linked worktree with a new file',
+      async (repo) => {
+        await drop(repo, 'a.txt');
+        await git(repo, ['worktree', 'add', '-q', '-b', 'side', 'a.txt']);
+        await put(repo, 'a.txt/new', 'new\n');
+      },
+    ],
+    ['only .git content', (repo) => gitContentIn(repo, 'a.txt')],
+    ['a FIFO', (repo) => fifoIn(repo, 'a.txt')],
+    ['nothing', (repo) => emptyFolder(repo, 'a.txt')],
+    [
+      'staged files',
+      async (repo) => {
+        await drop(repo, 'a.txt');
+        await put(repo, 'a.txt/staged', 'staged\n');
+        await git(repo, ['add', '-A']);
+      },
+    ],
+    ['a FIFO, at a committed link', (repo) => fifoIn(repo, 'lnk')],
+  ])('refuses a reset where a folder stands in place of a committed file: %s', { timeout: 20000 }, async (_name, arrange) => {
+    const repoPath = await createCoverRepo();
+    await arrange(repoPath);
+    await expectRefusedUnchanged(repoPath);
+  });
+
+  it.each<Shape>([
+    [
+      'staged as a repository',
+      async (repo) => {
+        await repoInPlaceOf(repo, 'a.txt');
+        await git(repo, ['add', 'a.txt']);
+      },
+    ],
+    [
+      'assume-unchanged',
+      async (repo) => {
+        await git(repo, ['update-index', '--assume-unchanged', 'a.txt']);
+        await repoInPlaceOf(repo, 'a.txt');
+      },
+    ],
+    [
+      'skip-worktree',
+      async (repo) => {
+        await git(repo, ['update-index', '--skip-worktree', 'a.txt']);
+        await repoInPlaceOf(repo, 'a.txt');
+      },
+    ],
+  ])(
+    'refuses it for a path that is staged as a repository, assume-unchanged or skip-worktree: %s',
+    { timeout: 20000 },
+    async (_name, arrange) => {
+      const repoPath = await createCoverRepo();
+      await arrange(repoPath);
+      await expectRefusedUnchanged(repoPath);
+    },
+  );
+
+  it.each<Shape>([
+    [
+      'git rm --cached, then a FIFO',
+      async (repo) => {
+        await git(repo, ['rm', '-q', '--cached', 'a.txt']);
+        await fifoIn(repo, 'a.txt');
+      },
+    ],
+    [
+      'git rm, then a folder with staged files',
+      async (repo) => {
+        await git(repo, ['rm', '-q', 'a.txt']);
+        await put(repo, 'a.txt/staged', 'staged\n');
+        await git(repo, ['add', 'a.txt']);
+      },
+    ],
+    [
+      'git rm, then only .git content',
+      async (repo) => {
+        await git(repo, ['rm', '-q', 'a.txt']);
+        await gitContentIn(repo, 'a.txt');
+      },
+    ],
+  ])('refuses it for a committed path that is no longer in the index: %s', { timeout: 20000 }, async (_name, arrange) => {
+    const repoPath = await createCoverRepo();
+    await arrange(repoPath);
+    await expectRefusedUnchanged(repoPath);
+  });
+
+  it.each<Shape>([
+    [
+      'a staged file',
+      async (repo) => {
+        await drop(repo, 'dir');
+        await put(repo, 'dir', 'now a file\n');
+        await git(repo, ['add', '-A']);
+      },
+    ],
+    [
+      'a staged link, two levels down',
+      async (repo) => {
+        await drop(repo, 'p/q');
+        await fs.symlink('../dir', path.join(repo, 'p/q'));
+        await git(repo, ['add', '-A']);
+      },
+    ],
+    [
+      'a file that is not staged',
+      async (repo) => {
+        await drop(repo, 'dir');
+        await put(repo, 'dir', 'now a file\n');
+      },
+    ],
+    [
+      'a link to a folder with all the same names, not staged',
+      async (repo) => {
+        const elsewhere = await makeTempDir('fleet-same-names-');
+        await put(elsewhere, 'x', 'x\n');
+        await put(elsewhere, 'y', 'y\n');
+        await drop(repo, 'dir');
+        await fs.symlink(elsewhere, path.join(repo, 'dir'));
+      },
+    ],
+    [
+      'a staged link to a folder with all the same names',
+      async (repo) => {
+        const elsewhere = await makeTempDir('fleet-same-names-');
+        await put(elsewhere, 'x', 'x\n');
+        await put(elsewhere, 'y', 'y\n');
+        await drop(repo, 'dir');
+        await fs.symlink(elsewhere, path.join(repo, 'dir'));
+        await git(repo, ['add', '-A']);
+      },
+    ],
+  ])('refuses a reset where a committed folder is now a file or a link: %s', { timeout: 20000 }, async (_name, arrange) => {
+    const repoPath = await createCoverRepo();
+    await arrange(repoPath);
+    await expectRefusedUnchanged(repoPath);
+  });
+
+  it.each<readonly [string, string, (repoPath: string) => Promise<unknown>]>([
+    ['the index still holds its files', 'dir/x', (repo) => initIn(repo, 'dir', false)],
+    ['it is staged as a repository', 'dir/x', (repo) => stageAsRepository(repo, 'dir')],
+    ['it is two levels above the file', 'p/q/r', (repo) => stageAsRepository(repo, 'p')],
+    ['it is between two committed folders', 'p/q/r', (repo) => stageAsRepository(repo, 'p/q')],
+    [
+      'its .git is a file',
+      'dir/x',
+      async (repo) => {
+        const gitDir = path.join(await makeTempDir('fleet-gitdir-'), 'git');
+        await git(path.join(repo, 'dir'), ['init', '--separate-git-dir', gitDir]);
+      },
+    ],
+    [
+      'it was staged as a repository and has no .git any more',
+      'dir/x',
+      async (repo) => {
+        await stageAsRepository(repo, 'dir');
+        await drop(repo, 'dir/.git');
+      },
+    ],
+  ])(
+    'refuses a reset where a committed folder is a repository or one entry in the index: %s',
+    { timeout: 20000 },
+    async (_name, file, arrange) => {
+      const repoPath = await createCoverRepo();
+      await arrange(repoPath);
+      await put(repoPath, file, 'uncommitted edit\n');
+      await expectRefusedUnchanged(repoPath);
+    },
+  );
+
+  it.skipIf(!IGNORES_CASE).each<Shape>([
+    ['the file in the index', (repo) => fifoIn(repo, 'nw/f')],
+    [
+      'the file removed from the index',
+      async (repo) => {
+        await git(repo, ['rm', '-q', 'nw/F']);
+        await fifoIn(repo, 'nw/f');
+      },
+    ],
+  ])('refuses a reset where a folder differs from a committed file only in case: %s', { timeout: 20000 }, async (_name, arrange) => {
+    const repoPath = await createCoverRepo();
+    await arrange(repoPath);
+    await expectRefusedUnchanged(repoPath);
+  });
+
+  it.each([
+    ['at the top', 'free'],
+    ['in a committed folder', 'dir/free'],
+    ['in a new folder', 'new/free'],
+  ])('resets beside a repository at a path without committed files: %s', { timeout: 20000 }, async (_name, folder) => {
+    const repoPath = await createCoverRepo();
+    await initIn(repoPath, folder);
+    const commit = await git(path.join(repoPath, folder), ['rev-parse', 'HEAD']);
+    await expectReset(repoPath);
+    expect(await git(path.join(repoPath, folder), ['rev-parse', 'HEAD'])).toBe(commit);
+    expect(await fs.readFile(path.join(repoPath, folder, 'inner'), 'utf8')).toBe('inner\n');
+  });
+
+  it.each<Shape>([
+    ['not checked out', (repo) => git(repo, ['submodule', 'deinit', '-q', '-f', 'sm'])],
+    [
+      'with its own commit',
+      async (repo) => {
+        await put(repo, 'sm/own', 'own\n');
+        await git(path.join(repo, 'sm'), ['add', '-A']);
+        await git(path.join(repo, 'sm'), ['commit', '-m', 'own']);
+      },
+    ],
+    ['with new files', (repo) => put(repo, 'sm/new', 'new\n')],
+  ])('resets a worktree with submodules: %s', { timeout: 20000 }, async (_name, arrange) => {
+    const source = await createGitRepo();
+    const repoPath = await createCoverRepo();
+    await git(repoPath, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', source, 'sm']);
+    await git(repoPath, ['commit', '-m', 'submodule', '--', '.gitmodules', 'sm']);
+    await arrange(repoPath);
+    const before = await snapshot(path.join(repoPath, 'sm'));
+    await expectReset(repoPath);
+    expect(await snapshot(path.join(repoPath, 'sm'))).toEqual(before);
+  });
+
+  it.each(['the clone', 'the user'])(
+    'leaves a submodule as it is when the configuration of %s turns recursion on',
+    { timeout: 20000 },
+    async (where) => {
+      const source = await createGitRepo();
+      const repoPath = await createCoverRepo();
+      await git(repoPath, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', source, 'sm']);
+      await git(repoPath, ['commit', '-m', 'submodule', '--', '.gitmodules', 'sm']);
+      const submodule = path.join(repoPath, 'sm');
+      await put(submodule, 'own', 'own\n');
+      await git(submodule, ['add', 'own']);
+      await git(submodule, ['commit', '-m', 'own']);
+      await put(submodule, 'README.md', 'edit in the submodule\n');
+      await put(repoPath, 'a.txt', 'edit\n');
+      const commit = await git(submodule, ['rev-parse', 'HEAD']);
+      const before = await snapshot(submodule);
+
+      // The user's configuration is found through HOME, which the executor hands to git.
+      const home = await makeTempDir('fleet-home-');
+      await put(home, '.gitconfig', where === 'the user' ? '[submodule]\n\trecurse = true\n' : '');
+      if (where === 'the clone') await git(repoPath, ['config', 'submodule.recurse', 'true']);
+      const originalHome = process.env['HOME'];
+      process.env['HOME'] = home;
+      try {
+        await expectReset(repoPath);
+      } finally {
+        process.env['HOME'] = originalHome;
+      }
+      expect(await fs.readFile(path.join(repoPath, 'a.txt'), 'utf8')).toBe('a.txt\n');
+      expect(await git(submodule, ['rev-parse', 'HEAD'])).toBe(commit);
+      expect(await snapshot(submodule)).toEqual(before);
+    },
+  );
+
+  it('keeps the files of a newly staged submodule when recursion is configured', { timeout: 20000 }, async () => {
+    const source = await createGitRepo();
+    const repoPath = await createCoverRepo();
+    await git(repoPath, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', source, 'sm']);
+    await git(repoPath, ['config', 'submodule.recurse', 'true']);
+    const submodule = path.join(repoPath, 'sm');
+    await put(submodule, 'README.md', 'edit in the submodule\n');
+    const commit = await git(submodule, ['rev-parse', 'HEAD']);
+    const before = await snapshot(submodule);
+
+    const adapter = new WorkspaceAdapter({ executor: new LocalExecutor() });
+    // The reset runs, and the submodule's folder is then an untracked path the listing did not have.
+    expect(await adapter.resetWorktreeToHead({ worktreePath: repoPath })).toEqual({
+      outcome: 'error',
+      reason: 'Untracked paths changed while resetting',
+    });
+    expect(await git(submodule, ['rev-parse', 'HEAD'])).toBe(commit);
+    expect(await snapshot(submodule)).toEqual(before);
+  });
+
+  it('asks about the committed paths as the last commands before the reset', { timeout: 20000 }, async () => {
+    const repoPath = await createCoverRepo();
+    const recording = new RecordingExecutor(new LocalExecutor());
+    const adapter = new WorkspaceAdapter({ executor: recording });
+    expect((await adapter.resetWorktreeToHead({ worktreePath: repoPath })).outcome).toBe('reset');
+    const reset = recording.commands.findIndex((argv) => argv.includes('reset') && argv.includes('--hard'));
+    const [tree, index, probe] = recording.commands.slice(reset - 3, reset);
+    expect(tree).toEqual(expect.arrayContaining(['ls-tree', '-t', 'HEAD']));
+    expect(index).toEqual(expect.arrayContaining(['ls-files', '--cached']));
+    expect(probe).toContain('fleet-covered');
+  });
+
+  it('answers unknown and does not reset when xargs fails', { timeout: 20000 }, async () => {
+    const repoPath = await createCoverRepo();
+    const bin = await makeTempDir('fleet-bin-');
+    const marker = path.join(bin, 'ran');
+    await fs.writeFile(path.join(bin, 'xargs'), `#!/bin/sh\n: > '${marker}'\nexit 1\n`, { mode: 0o755 });
+    const originalPath = process.env['PATH'];
+    process.env['PATH'] = `${bin}:${originalPath ?? ''}`;
+    try {
+      expect(await readCommittedPathCover(new LocalExecutor(), repoPath)).toBe('unknown');
+      const adapter = new WorkspaceAdapter({ executor: new LocalExecutor() });
+      expect(await adapter.resetWorktreeToHead({ worktreePath: repoPath })).toEqual({
+        outcome: 'refused',
+        reason: 'git-refused',
+      });
+    } finally {
+      process.env['PATH'] = originalPath;
+    }
+    expect(await fs.readFile(marker, 'utf8')).toBe('');
+    expect(await fs.readFile(path.join(repoPath, 'other.txt'), 'utf8')).toBe('second edit\n');
+  });
+
+  it('resets edits, deleted files and a file replaced by a link to a folder', { timeout: 20000 }, async () => {
+    const repoPath = await createCoverRepo();
+    await put(repoPath, 'a.txt', 'edit\n');
+    await drop(repoPath, 'p/q');
+    await drop(repoPath, 'dir/y');
+    await drop(repoPath, 'nw/G');
+    await fs.symlink('../dir', path.join(repoPath, 'nw/G'));
+    await expectReset(repoPath);
+    expect(await git(repoPath, ['status', '--porcelain', '--untracked-files=all'])).toBe('');
+  });
+
+  const unanswered: CommandRunResult = { exitCode: 128, signal: null, stdout: '', stderr: 'fail' };
+
+  it.each<readonly [string, (argv: readonly string[]) => boolean, CommandRunResult]>([
+    ['the committed paths', (argv) => argv.includes('ls-tree') && argv.includes('-t'), unanswered],
+    ['the index paths', (argv) => argv.includes('ls-files') && argv.includes('--cached') && !argv.includes('color.ui=false'), unanswered],
+    ['the probe', (argv) => argv.includes('fleet-covered'), unanswered],
+    ['a probe without an exit code', (argv) => argv.includes('fleet-covered'), { ...unanswered, exitCode: null }],
+    ['a probe with an error', (argv) => argv.includes('fleet-covered'), { ...unanswered, exitCode: 0, error: 'timed out' }],
+  ])(
+    'answers git-refused and does not reset when the paths cannot be read: %s',
+    { timeout: 20000 },
+    async (_name, isTheQuestion, answer) => {
+      const repoPath = await createCoverRepo();
+      let asked = 0;
+      const recording = new RecordingExecutor({
+        run: async (argv, options) => {
+          if (!isTheQuestion(argv)) return new LocalExecutor().run(argv, options);
+          asked += 1;
+          return answer;
+        },
+      });
+      const adapter = new WorkspaceAdapter({ executor: recording });
+      expect(await adapter.resetWorktreeToHead({ worktreePath: repoPath })).toEqual({ outcome: 'refused', reason: 'git-refused' });
+      expect(asked).toBe(1);
+      expect(recording.commands.some((argv) => argv.includes('reset'))).toBe(false);
+      expect(await fs.readFile(path.join(repoPath, 'other.txt'), 'utf8')).toBe('second edit\n');
+    },
+  );
 });
