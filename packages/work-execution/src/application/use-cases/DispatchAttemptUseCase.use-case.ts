@@ -281,6 +281,19 @@ async function appendJournalEntry(
   return entry;
 }
 
+/**
+ * `record` with the agy-run numbers of the start it now records, and never the
+ * ones it held before. A start that returned none leaves the key absent.
+ */
+function withStartUsage(
+  record: AttemptRecord,
+  usage: AttemptRecord['agyRunUsage'],
+): AttemptRecord {
+  const { agyRunUsage: _earlierUsage, ...rest } = record;
+  void _earlierUsage;
+  return usage ? { ...rest, agyRunUsage: usage } : rest;
+}
+
 export class DispatchAttemptUseCase implements DispatchAttemptPort {
   constructor(private readonly deps?: DispatchAttemptDependencies) {}
 
@@ -960,10 +973,14 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     const {
       dispatchedTimeLimitSeconds: _staleDispatchedTimeLimitSeconds,
       adoptedHeadCommit: _staleAdoptedHeadCommit,
+      agyRunUsage: _staleAgyRunUsage,
       ...previousAttemptBase
     } = existingAttempt ?? ({} as AttemptRecord);
     void _staleDispatchedTimeLimitSeconds;
     void _staleAdoptedHeadCommit;
+    // The agy-run numbers belong to one start, so an earlier start's never
+    // reach this one's record, whatever its outcome.
+    void _staleAgyRunUsage;
     // SN2: the adopted head is recorded so collection treats it as the
     // expected head; a re-dispatch that adopts nothing leaves it absent.
     const adoptedHeadField = adoptedHead !== null ? { adoptedHeadCommit: adoptedHead } : {};
@@ -1050,14 +1067,17 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       const runnerValue = startResult.runner
         ? { ...startResult.runner, ...(seatPolicyFlag !== undefined ? { useFreeSeats: seatPolicyFlag } : {}) }
         : dispatchingAttempt.runner ?? null;
-      const runningAttempt: AttemptRecord = {
-        ...dispatchingAttempt,
-        revision: nextAttemptRevision(dispatchingAttempt),
-        state: 'running',
-        sessionId: startResult.sessionId,
-        runner: runnerValue,
-        updatedAtIso: nowIso,
-      };
+      const runningAttempt = withStartUsage(
+        {
+          ...dispatchingAttempt,
+          revision: nextAttemptRevision(dispatchingAttempt),
+          state: 'running',
+          sessionId: startResult.sessionId,
+          runner: runnerValue,
+          updatedAtIso: nowIso,
+        },
+        startResult.usage,
+      );
       // The started session must never be lost: journal the completed start
       // BEFORE the running save so a conflict or crash still records the id.
       // If that journal write fails, the running save still proceeds, so the
@@ -1437,7 +1457,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
    * or `reconciling` with no session; a vanished record rebuilds from the
    * pre-conflict record. Anything else is someone else's move: the state is
    * never overwritten — with a null session id the session is recorded on
-   * the fresh record so reconcile can find it, and with a session id already
+   * the fresh record so reconcile can find it, and with another session's id
    * present nothing is saved. Either foreign-state case returns an `unknown`
    * result naming the session id, with a journal entry carrying it so the
    * session is never lost; a non-authoritative `ended` is never written
@@ -1455,22 +1475,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     timeLimitSeconds: number,
   ): Promise<RunningSaveOutcome> {
     const deps = this.deps!;
-    const alreadyRecorded = (record: AttemptRecord): RunningSaveOutcome => {
-      // The record already carries the session this dispatch started: nothing
-      // to stop and nothing to save. A non-terminal record is the started
-      // attempt; a terminal one is reported as unknown, never as started.
-      if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
-        return {
-          kind: 'conflict',
-          result: {
-            outcome: 'unknown',
-            attempt: record,
-            reason: `Attempt ${record.id} is in state ${record.state} with session ${sessionId} already recorded`,
-          },
-        };
-      }
-      return { kind: 'saved', stored: record };
-    };
+    const alreadyRecorded = async (record: AttemptRecord): Promise<RunningSaveOutcome> =>
+      (await this.saveUsageOnRecordedSession(record, sessionId, runningAttempt.agyRunUsage, nowIso)) ??
+      // The record moved off this session while the numbers were added.
+      handleSecondConflict();
     const handleSecondConflict = async (): Promise<RunningSaveOutcome> => {
       // A second revision conflict while a started session is live must not
       // leave it running and unrecorded: stop it once and journal the id,
@@ -1555,14 +1563,17 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         (fresh.state === 'reconciling' && fresh.sessionId === null)
       ) {
         const base = fresh ?? runningAttempt;
-        const rebuilt: AttemptRecord = {
-          ...base,
-          revision: nextAttemptRevision(base),
-          state: 'running',
-          sessionId,
-          runner: runnerValue,
-          updatedAtIso: nowIso,
-        };
+        const rebuilt = withStartUsage(
+          {
+            ...base,
+            revision: nextAttemptRevision(base),
+            state: 'running',
+            sessionId,
+            runner: runnerValue,
+            updatedAtIso: nowIso,
+          },
+          runningAttempt.agyRunUsage,
+        );
         return saveRebuiltOrHandleConflict(rebuilt);
       }
       if (fresh.sessionId === sessionId) {
@@ -1622,16 +1633,19 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         // limit cannot disagree on this save.
         const { dispatchedTimeLimitSeconds: _staleDispatchedTimeLimitSeconds, ...freshBase } = fresh;
         void _staleDispatchedTimeLimitSeconds;
-        const preserved: AttemptRecord = {
-          ...freshBase,
-          sessionId,
-          runner: runnerValue,
-          ...(Number.isSafeInteger(timeLimitSeconds) && timeLimitSeconds > 0
-            ? { dispatchedTimeLimitSeconds: timeLimitSeconds }
-            : {}),
-          revision: nextAttemptRevision(fresh),
-          updatedAtIso: nowIso,
-        };
+        const preserved = withStartUsage(
+          {
+            ...freshBase,
+            sessionId,
+            runner: runnerValue,
+            ...(Number.isSafeInteger(timeLimitSeconds) && timeLimitSeconds > 0
+              ? { dispatchedTimeLimitSeconds: timeLimitSeconds }
+              : {}),
+            revision: nextAttemptRevision(fresh),
+            updatedAtIso: nowIso,
+          },
+          runningAttempt.agyRunUsage,
+        );
         const reason = `Attempt ${runningAttempt.id} is in state ${fresh.state} while dispatching; session ${sessionId} recorded on it`;
         await appendJournalEntry(deps.journal, {
           attemptId: runningAttempt.id,
@@ -1645,6 +1659,56 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         });
         return savePreservedOrHandleConflict(preserved, reason);
       }
+    }
+  }
+
+  /**
+   * The outcome for a record that already carries the session this dispatch
+   * started: there is nothing to stop. A non-terminal record is the started
+   * attempt and gets this start's agy-run numbers, when there are any; a
+   * terminal one is reported as unknown, never as started, and is not written.
+   * The numbers never cost the start: a conflict while adding them is retried
+   * once on the fresh record, and a second one leaves that record as it is.
+   * `null` means a conflict showed that the record no longer holds this
+   * session, so the caller must not report it as started.
+   */
+  private async saveUsageOnRecordedSession(
+    record: AttemptRecord,
+    sessionId: string,
+    usage: AttemptRecord['agyRunUsage'],
+    nowIso: string,
+    retryOnConflict = true,
+  ): Promise<RunningSaveOutcome | null> {
+    if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
+      return {
+        kind: 'conflict',
+        result: {
+          outcome: 'unknown',
+          attempt: record,
+          reason: `Attempt ${record.id} is in state ${record.state} with session ${sessionId} already recorded`,
+        },
+      };
+    }
+    if (!usage) {
+      return { kind: 'saved', stored: record };
+    }
+    const measured = withStartUsage(
+      { ...record, revision: nextAttemptRevision(record), updatedAtIso: nowIso },
+      usage,
+    );
+    try {
+      await this.deps!.attemptRepo.saveAttempt(measured);
+      return { kind: 'saved', stored: measured };
+    } catch (error) {
+      if (!(error instanceof AttemptRevisionConflictError)) {
+        throw error;
+      }
+      const latest = await this.deps!.attemptRepo.findAttemptById(record.id);
+      if (latest?.sessionId !== sessionId) {
+        return null;
+      }
+      const usageToRetry = retryOnConflict ? usage : undefined;
+      return this.saveUsageOnRecordedSession(latest, sessionId, usageToRetry, nowIso, false);
     }
   }
 

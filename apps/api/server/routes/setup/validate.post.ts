@@ -1,9 +1,11 @@
-// POST /setup/validate: parse a candidate installation against the real
-// loader and diff it against the file on disk. Nothing is written here.
+// POST /setup/validate: check a candidate installation with the rules of the
+// write (the hash and the lock apart) and diff it against the file on disk,
+// with the salt masked. Nothing is written here.
 import type { H3Event } from "h3";
 import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
-import { parseInstallation, resolveInstallationFile } from "@fleet/installation";
+import { resolveInstallationFile } from "@fleet/installation";
 import {
+  checkWritableInstallation,
   diffInstallationText,
   readHashOf,
   readInstallationFile,
@@ -31,14 +33,14 @@ export default defineEventHandler(async (event: H3Event) => {
       currentHash: "unknown",
     };
   }
-  const parsed = parseInstallation(body.candidate);
+  const checked = checkWritableInstallation(body.candidate);
   const diff = diffInstallationText(
     current.status === "read" ? current.text : "",
     serialiseInstallationCandidate(body.candidate as HostDraftCandidate),
   );
   return {
-    ok: parsed.ok,
-    errors: parsed.ok ? [] : parsed.errors,
+    ok: checked.ok,
+    errors: checked.ok ? [] : checked.errors,
     diff,
     currentHash: readHashOf(current),
   };
