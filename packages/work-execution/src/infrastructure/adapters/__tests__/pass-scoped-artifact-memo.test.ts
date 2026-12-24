@@ -53,12 +53,15 @@ function runner(overrides: Partial<AttemptRunnerRecord>): AttemptRunnerRecord {
   };
 }
 
-const CATS = (calls: RunCall[]) => calls.filter((call) => call.argv[0] === 'cat');
+// A brief read is the one command without stdin whose last argument is the file it prints.
+const isWrite = (call: RunCall) => call.options?.input !== undefined;
+const isRead = (call: RunCall) => !isWrite(call) && /\.(md|json)$/.test(call.argv.at(-1) ?? '') && call.argv[0] === 'sh';
+const READS = (calls: RunCall[]) => calls.filter(isRead);
 
 describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
   it('a second read in the same pass does not cat again', async () => {
     const { executor, calls } = fakeExecutor((call) => {
-      const target = call.argv[1];
+      const target = call.argv.at(-1);
       if (target === '/wt/.lane/brief.md') return { stdout: 'prose' };
       if (target === '/wt/.lane/brief-manifest.json') return { stdout: '{"m":1}' };
       return { stdout: '' };
@@ -72,14 +75,14 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     expect(await adapter.readBriefFile('/wt', '.lane/brief.md')).toBe('prose');
     expect(await adapter.readBriefManifest('/wt', '.lane/brief-manifest.json')).toBe('{"m":1}');
     expect(await adapter.readBriefManifest('/wt')).toBe('{"m":1}');
-    expect(CATS(calls).map((call) => call.argv[1])).toEqual([
+    expect(READS(calls).map((call) => call.argv.at(-1))).toEqual([
       '/wt/.lane/brief.md',
       '/wt/.lane/brief-manifest.json',
     ]);
 
     expect(await adapter.readBriefFile('/wt', '.lane/empty.md')).toBe('');
     expect(await adapter.readBriefFile('/wt', '.lane/empty.md')).toBe('');
-    expect(CATS(calls)).toHaveLength(3);
+    expect(READS(calls)).toHaveLength(3);
     expect(passScopedMemo.entryCount).toBe(3);
   });
 
@@ -105,7 +108,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     expect(passScopedMemo.entryCount).toBe(0);
     expect(passScopedMemo.totalBytes).toBe(0);
     expect(await adapter.readBriefFile('/wt', '.lane/brief.md')).toBe('prose');
-    expect(CATS(calls)).toHaveLength(2);
+    expect(READS(calls)).toHaveLength(2);
   });
 
   it('clear drops stored bytes', async () => {
@@ -123,7 +126,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     expect(passScopedMemo.store(key('.lane/brief.md'), 'x')).toEqual({ outcome: 'refused', code: 'no-pass' });
     expect(await adapter.readBriefFile('/wt', '.lane/brief.md')).toBe('prose');
     expect(await adapter.readBriefFile('/wt', '.lane/brief.md')).toBe('prose');
-    expect(CATS(calls)).toHaveLength(3);
+    expect(READS(calls)).toHaveLength(3);
     expect(passScopedMemo.entryCount).toBe(0);
   });
 
@@ -136,7 +139,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     expect(await adapter.readBriefFile('/wt', '.lane/brief.md')).toBeNull();
     expect(passScopedMemo.entryCount).toBe(0);
     expect(await adapter.readBriefFile('/wt', '.lane/brief.md')).toBeNull();
-    expect(CATS(calls)).toHaveLength(2);
+    expect(READS(calls)).toHaveLength(2);
     expect(passScopedMemo.store(key('.lane/brief.md'), null)).toEqual({ outcome: 'refused', code: 'not-a-string' });
     expect(passScopedMemo.store(key('.lane/brief.md'), undefined)).toEqual({ outcome: 'refused', code: 'not-a-string' });
     expect(passScopedMemo.entryCount).toBe(0);
@@ -206,7 +209,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     let prose = '# Brief\nbody';
     let manifestRaw = '{"files":["a"]}';
     const { executor, calls } = fakeExecutor((call) => ({
-      stdout: call.argv[1] === '/wt/.lane/brief.md' ? prose : manifestRaw,
+      stdout: call.argv.at(-1) === '/wt/.lane/brief.md' ? prose : manifestRaw,
     }));
     const passScopedMemo = new PassScopedArtifactMemo();
     const adapter = new AttemptArtifactAdapter({ executor, passScopedMemo });
@@ -234,7 +237,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     expect(sha256HexDigest(thirdProse + '\n' + thirdManifest)).not.toBe(
       sha256HexDigest(prose + '\n' + manifestRaw),
     );
-    expect(CATS(calls)).toHaveLength(2);
+    expect(READS(calls)).toHaveLength(2);
   });
 
   it('another host does not receive the stored bytes', async () => {
@@ -247,19 +250,19 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     const alias = runner({ host: 'alpha', hostName: null });
 
     await adapter.readBriefFile('/wt', '.lane/brief.md', alpha);
-    expect(CATS(calls)).toHaveLength(1);
+    expect(READS(calls)).toHaveLength(1);
     await adapter.readBriefFile('/wt', '.lane/brief.md', alpha);
-    expect(CATS(calls)).toHaveLength(1);
+    expect(READS(calls)).toHaveLength(1);
     await adapter.readBriefFile('/wt', '.lane/brief.md', beta);
-    expect(CATS(calls)).toHaveLength(2);
+    expect(READS(calls)).toHaveLength(2);
     await adapter.readBriefFile('/wt', '.lane/brief.md', null);
-    expect(CATS(calls)).toHaveLength(3);
+    expect(READS(calls)).toHaveLength(3);
     await adapter.readBriefFile('/wt', '.lane/brief.md');
-    expect(CATS(calls)).toHaveLength(3);
+    expect(READS(calls)).toHaveLength(3);
     await adapter.readBriefFile('/wt', '.lane/brief.md', alias);
-    expect(CATS(calls)).toHaveLength(4);
+    expect(READS(calls)).toHaveLength(4);
     await adapter.readBriefFile('/wt', '.lane/brief.md', alias);
-    expect(CATS(calls)).toHaveLength(4);
+    expect(READS(calls)).toHaveLength(4);
 
     expect(artifactMemoHostKey(alias)).toEqual({ outcome: 'ok', host: 'alias:alpha' });
     expect(artifactMemoHostKey(alpha)).toEqual({ outcome: 'ok', host: 'name:alpha' });
@@ -298,11 +301,11 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     await adapter.readBriefFile('/wt', '.lane/brief.md');
     await adapter.readBriefFile('/wt/', '/wt/.lane/brief.md');
     await adapter.readBriefFile('/wt', '.lane//brief.md');
-    expect(CATS(calls)).toHaveLength(1);
+    expect(READS(calls)).toHaveLength(1);
   });
 
   it('the 65th entry evicts the oldest', async () => {
-    const { executor, calls } = fakeExecutor((call) => ({ stdout: String(call.argv[1]) }));
+    const { executor, calls } = fakeExecutor((call) => ({ stdout: String(call.argv.at(-1)) }));
     const passScopedMemo = new PassScopedArtifactMemo();
     const adapter = new AttemptArtifactAdapter({ executor, passScopedMemo });
     passScopedMemo.beginPass('pass-1');
@@ -310,7 +313,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     for (let index = 0; index < 65; index += 1) {
       await adapter.readBriefFile('/wt', `.lane/f${index}.md`);
     }
-    expect(CATS(calls)).toHaveLength(65);
+    expect(READS(calls)).toHaveLength(65);
     expect(passScopedMemo.entryCount).toBe(64);
     expect(passScopedMemo.lookup(key('.lane/f0.md'))).toEqual({ outcome: 'miss' });
     expect(passScopedMemo.lookup(key('.lane/f1.md')).outcome).toBe('hit');
@@ -333,13 +336,13 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     expect(passScopedMemo.entryCount).toBe(0);
     expect(passScopedMemo.store(key('.lane/brief.md'), big)).toEqual({ outcome: 'refused', code: 'oversized' });
     expect(await adapter.readBriefFile('/wt', '.lane/brief.md')).toBe(big);
-    expect(CATS(calls)).toHaveLength(2);
+    expect(READS(calls)).toHaveLength(2);
 
     stdout = 1;
     expect(await adapter.readBriefFile('/wt', '.lane/other.md')).toBe(1);
     expect(passScopedMemo.entryCount).toBe(0);
     expect(await adapter.readBriefFile('/wt', '.lane/other.md')).toBe(1);
-    expect(CATS(calls)).toHaveLength(4);
+    expect(READS(calls)).toHaveLength(4);
 
     const multibyte = '€'.repeat(Math.floor(PASS_SCOPED_ARTIFACT_MEMO_MAX_ENTRY_BYTES / 3) + 1);
     expect(multibyte.length).toBeLessThan(PASS_SCOPED_ARTIFACT_MEMO_MAX_ENTRY_BYTES);
@@ -550,7 +553,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     } as unknown as AttemptRunnerRecord;
     await adapter.readBriefFile('/wt', '.lane/hostile.md', hostileRecord);
     await adapter.readBriefFile('/wt', '.lane/hostile.md', hostileRecord);
-    expect(CATS(calls)).toHaveLength(2);
+    expect(READS(calls)).toHaveLength(2);
     expect(passScopedMemo.entryCount).toBe(before);
   });
 
@@ -648,7 +651,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     let teeExit = 0;
     const seenDuringTee: string[] = [];
     const { executor, calls } = fakeExecutor((call) => {
-      if (call.argv[0] === 'tee') {
+      if (isWrite(call)) {
         seenDuringTee.push(
           passScopedMemo.lookup(key('.lane/brief.md')).outcome +
             '/' +
@@ -656,7 +659,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
         );
         return { exitCode: teeExit };
       }
-      if (call.argv[0] === 'cat') return { stdout };
+      if (isRead(call)) return { stdout };
       return {};
     });
     const adapter = new AttemptArtifactAdapter({ executor, passScopedMemo });
@@ -730,6 +733,6 @@ describe('AttemptArtifactAdapter without a memo', () => {
     await adapter.readBriefFile('/wt', '.lane/brief.md');
     await adapter.readBriefManifest('/wt');
     await adapter.readBriefManifest('/wt');
-    expect(CATS(calls)).toHaveLength(4);
+    expect(READS(calls)).toHaveLength(4);
   });
 });
