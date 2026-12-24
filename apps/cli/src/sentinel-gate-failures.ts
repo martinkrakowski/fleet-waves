@@ -74,9 +74,9 @@ export interface GateRepeatFailuresDeps {
   readonly clock?: () => number;
 }
 
-/** Whether a time lies in the window that ends at the pass's clock. */
+/** Whether a time is no older than the window. A time after the clock is kept: the check judges it, not the reading. */
 function inWindow(atMs: number, nowMs: number): boolean {
-  return atMs <= nowMs && atMs >= nowMs - WINDOW_MS;
+  return atMs >= nowMs - WINDOW_MS;
 }
 
 function byCodeUnit(a: string, b: string): number {

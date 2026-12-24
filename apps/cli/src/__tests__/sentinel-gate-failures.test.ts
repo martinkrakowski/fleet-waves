@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +7,8 @@ import {
   AttemptRepositoryAdapter,
   ExecutionJournalAdapter,
   InvariantSnapshotAdapter,
+  evaluateInvariants,
+  type InvariantSnapshot,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   type ActionJournalEntryRecord,
@@ -144,13 +147,23 @@ describe('readGateRepeatFailures', () => {
     expect(rows).toEqual(await readGateRepeatFailures(single(entry)));
   });
 
-  it('leaves out rows older than 60 minutes and rows after the clock', async () => {
+  it('leaves out rows older than 60 minutes and keeps rows after the clock', async () => {
     const files = ['a.test.ts'];
     const at = async (iso: string): Promise<number | undefined> => (await signaturesOf(single(accept('a1', iso, { files }))))?.length;
     expect(await at(minutesAgo(60))).toBe(1);
     expect(await at(minutesAgo(60, 1))).toBe(0);
     expect(await at(NOW)).toBe(1);
-    expect(await at(minutesAgo(0, -1))).toBe(0);
+    expect(await at(minutesAgo(0, -1))).toBe(1);
+  });
+
+  it('forwards a future-dated failure, so the check reads unknown and not ok', async () => {
+    const rows = await readGateRepeatFailures(single(accept('a1', minutesAgo(-5), { files: ['a.test.ts'] })));
+    expect(rows).toMatchObject([{ runId: 'run-1', failedAtIso: minutesAgo(-5) }]);
+    const results = evaluateInvariants({ gateRepeatFailures: rows } as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
+    expect(results.find((result) => result.id === 'INV18')).toMatchObject({
+      verdict: 'unknown',
+      evidence: ['refusal:future-failure-timestamp'],
+    });
   });
 
   it('reads only runs with a journal entry in the window, the 64 newest of them', async () => {
