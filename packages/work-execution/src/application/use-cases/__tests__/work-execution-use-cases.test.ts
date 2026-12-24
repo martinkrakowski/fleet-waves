@@ -4557,7 +4557,7 @@ describe('PrepareFixAttemptUseCase', () => {
     );
     expect(mismatchedWorktree).toEqual({
       outcome: 'refused',
-      reason: 'worktreePath does not match prior attempt: expected /lanes/attempt-1, got /lanes/other',
+      reason: 'worktreePath does not match prior attempt',
     });
 
     const mismatchedBaseCommit = await setup.useCase.prepareFixAttempt(
