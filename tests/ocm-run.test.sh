@@ -1164,6 +1164,50 @@ out=$(run OCM_ALLOW_BUSY=1 -- --detach --dir "$D" -s ses_http9 "p" 2>&1); rc=$?
 check "D5: an active caller -s id is refused with exit 75 under OCM_ALLOW_BUSY=1" '[ "$rc" = 75 ] && echo "$out" | grep -q "already running; --detach needs an idle session"'
 check "D5: the refused active id launched no client and was not interrupted" '[ ! -s "$T/args.log" ] && ! grep -q ses_http9 "$T/interrupts" && [ -e "$T/sessions/ses_http9" ]'
 
+# The detached log in a local worktree is opened only as a plain file in a real .lane folder.
+linked() { clear_all; L3="$T/linkwt"; rm -rf "$L3" "$T/elsewhere" "$T/keep"; mkdir -p "$L3" "$T/elsewhere"; printf 'keep me\n' > "$T/keep"; }
+refused() { [ "$rc" = 1 ] && grep -q "$1; not writing the detached log" "$T/out" && [ ! -s "$T/args.log" ] && grep -q "^ses_http1$" "$T/interrupts"; }
+
+linked; ln -s "$T/elsewhere" "$L3/.lane"
+run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a linked .lane folder is refused" 'refused "is not a real folder" && [ -z "$(ls -A "$T/elsewhere")" ]'
+linked; ln -s "$T/elsewhere" "$L3/.lane"; printf 'created\n%s\n' "$L3" > "$T/sessions/ses_http9"
+run -- --detach --dir "$L3" -s ses_http9 "p" > "$T/out" 2>&1; rc=$?
+check "a linked .lane folder never aborts the caller's own id" '[ "$rc" = 1 ] && [ ! -s "$T/args.log" ] && [ ! -s "$T/interrupts" ]'
+
+linked; mkdir "$L3/.lane"; ln -s "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a linked log is refused and its target is unchanged" 'refused "is not a plain file" && [ "$(cat "$T/keep")" = "keep me" ]'
+linked; mkdir "$L3/.lane"; ln -s "$T/keep" "$L3/.lane/ocm-run.ses_http9.log"; printf 'created\n%s\n' "$L3" > "$T/sessions/ses_http9"
+run -- --detach --dir "$L3" -s ses_http9 "p" > "$T/out" 2>&1; rc=$?
+check "a linked log of a resumed session is refused and its id is not aborted" '[ "$rc" = 1 ] && [ ! -s "$T/args.log" ] && [ ! -s "$T/interrupts" ] && [ "$(cat "$T/keep")" = "keep me" ]'
+linked; mkdir "$L3/.lane"; ln -s "$T/elsewhere/absent" "$L3/.lane/ocm-run.ses_http1.log"
+run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a log that is a link to nothing is refused" 'refused "is not a plain file" && [ ! -e "$T/elsewhere/absent" ]'
+linked; mkdir -p "$L3/.lane/ocm-run.ses_http1.log"
+run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a folder with the log name is refused" 'refused "is not a plain file"'
+
+linked; mkdir "$L3/.lane"; printf 'old content\n' > "$L3/.lane/ocm-run.ses_http1.log"
+run FAKE_TICKS=50 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+# The fake client lists the session just before it writes the line: wait for the line.
+j=0
+while ! grep -q "a line on stderr" "$L3/.lane/ocm-run.ses_http1.log" && [ "$j" -lt 50 ]; do sleep 0.1; j=$((j + 1)); done
+check "a plain log of an earlier run is written again" '[ "$rc" = 0 ] && grep -q "a line on stderr" "$L3/.lane/ocm-run.ses_http1.log" && ! grep -q "old content" "$L3/.lane/ocm-run.ses_http1.log"'
+
+# The retry launches a second time, so the log is checked again then.
+linked; : > "$T/locked-once"
+runbg OCM_RETRY_SLEEP=4 OCM_START_MAX=30 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; bg=$!
+j=0
+while ! grep -q "retrying once" "$T/out" 2>/dev/null && [ "$j" -lt 100 ]; do sleep 0.1; j=$((j + 1)); done
+rm -f "$L3/.lane/ocm-run.ses_http1.log"; ln -s "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+wait "$bg"; rc=$?
+check "a log turned into a link before the retry is refused" '[ "$rc" = 1 ] && grep -q "is not a plain file" "$T/out" && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 1 ] && grep -q "^ses_http1$" "$T/interrupts" && [ "$(cat "$T/keep")" = "keep me" ]'
+
+clear_all
+run OCM_RETRY_SLEEP=x -- --dir "$D" "p" > "$T/out" 2>&1; rc=$?
+check "OCM_RETRY_SLEEP is checked without --detach too" '[ "$rc" = 2 ] && grep -q "OCM_RETRY_SLEEP must be a whole number" "$T/out" && ! grep -q "^POST /api/session$" "$T/http.log" && [ ! -s "$T/args.log" ]'
+
 # --- 8b. SEATHLTH-1: a structured provider error of THIS session, before it lists, ends --detach at once.
 # The fake client writes the error line to the detached log (its stdout) and waits; "wait-event" makes the
 # poll's first read come after that line. Rules: exit 76 and the single line "start-refused: <code>" only
