@@ -223,6 +223,9 @@ type RunningSaveOutcome =
   | { readonly kind: 'saved'; readonly stored: AttemptRecord }
   | { readonly kind: 'conflict'; readonly result: DispatchAttemptResult };
 
+/** A conflict showed that the record no longer holds the started session; `record` is what the store held. */
+type MovedRecord = { readonly kind: 'moved'; readonly record: AttemptRecord | null };
+
 /**
  * Owner decision references as frozen in the brief package. An absent field is
  * an empty list; anything present that is not an array of non-empty strings is
@@ -1495,18 +1498,11 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     timeLimitSeconds: number,
   ): Promise<RunningSaveOutcome> {
     const deps = this.deps!;
-    const alreadyRecorded = async (record: AttemptRecord): Promise<RunningSaveOutcome> =>
-      (await this.saveUsageOnRecordedSession(record, sessionId, runningAttempt.agyRunUsage, nowIso)) ??
-      // The record moved off this session while the numbers were added.
-      handleSecondConflict();
-    const handleSecondConflict = async (): Promise<RunningSaveOutcome> => {
-      // A second revision conflict while a started session is live must not
-      // leave it running and unrecorded: stop it once and journal the id,
-      // unless the winning write already recorded this very session.
-      const winner = await deps.attemptRepo.findAttemptById(runningAttempt.id);
-      if (winner !== null && winner.sessionId === sessionId) {
-        return alreadyRecorded(winner);
-      }
+    // Stop the started session, which is on no record, and journal why.
+    const stopUnrecorded = async (
+      winner: AttemptRecord | null,
+      describe: (stopOutcome: string) => string,
+    ): Promise<string> => {
       const stopResult = await runner.stopSession({
         attemptId: runningAttempt.id,
         sessionId,
@@ -1526,7 +1522,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           nowIso,
         );
       }
-      const reason = `second revision conflict; started session ${sessionId} stopped (${stopResult.outcome})`;
+      const reason = describe(stopResult.outcome);
       // UN2: the session ran before it was stopped, so what it did is unknown:
       // the post-start conflict entry is `uncertain`, never retried blindly.
       await appendJournalEntry(deps.journal, {
@@ -1539,8 +1535,30 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         sessionId,
         detail: reason,
       });
+      return reason;
+    };
+    const stopAfterSecondConflict = async (winner: AttemptRecord | null): Promise<RunningSaveOutcome> => {
+      const reason = await stopUnrecorded(
+        winner,
+        (outcome) => `second revision conflict; started session ${sessionId} stopped (${outcome})`,
+      );
       const freshAgain = await deps.attemptRepo.findAttemptById(runningAttempt.id);
       return { kind: 'conflict', result: { outcome: 'unknown', attempt: freshAgain ?? runningAttempt, reason } };
+    };
+    const alreadyRecorded = async (record: AttemptRecord): Promise<RunningSaveOutcome> => {
+      const added = await this.saveUsageOnRecordedSession(record, sessionId, runningAttempt.agyRunUsage, nowIso);
+      // The record may have moved off this session while the numbers were added.
+      return added.kind === 'moved' ? stopAfterSecondConflict(added.record) : added;
+    };
+    const handleSecondConflict = async (): Promise<RunningSaveOutcome> => {
+      // A second revision conflict while a started session is live must not
+      // leave it running and unrecorded: stop it once and journal the id,
+      // unless the winning write already recorded this very session.
+      const winner = await deps.attemptRepo.findAttemptById(runningAttempt.id);
+      if (winner !== null && winner.sessionId === sessionId) {
+        return alreadyRecorded(winner);
+      }
+      return stopAfterSecondConflict(winner);
     };
     const saveRebuiltOrHandleConflict = async (rebuilt: AttemptRecord): Promise<RunningSaveOutcome> => {
       try {
@@ -1606,41 +1624,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         // this call started one. The new session is never attached to that
         // record (reconcile would demote a terminal state or release capacity
         // twice); it is stopped instead, once, and the outcome journalled.
-        const stopResult = await runner.stopSession({
-          attemptId: runningAttempt.id,
-          sessionId,
-          gracePeriodSeconds: 10,
-          worktreePath: runningAttempt.worktreePath,
-          runner: runnerValue,
-        });
-        // Same guard: with another session recorded on the fresh record, the
-        // worktree's processes belong to it and stay.
-        if (fresh.sessionId === null) {
-          await terminateAttemptProcessTree(
-            deps.processTreeTermination,
-            deps.journal,
-            runningAttempt,
-            'dispatch',
-            10,
-            nowIso,
-          );
-        }
-        const reason =
-          `Attempt ${runningAttempt.id} is in state ${fresh.state}` +
-          (fresh.sessionId !== null ? ` with session ${fresh.sessionId}` : '') +
-          `; started session ${sessionId} was not recorded and its stop was ${stopResult.outcome}`;
-        // UN2: the session ran before it was stopped, so what it did is
-        // unknown: the post-start conflict entry is `uncertain`.
-        await appendJournalEntry(deps.journal, {
-          attemptId: runningAttempt.id,
-          workOrderId: runningAttempt.workOrderId,
-          action: 'dispatch',
-          baseCommit: runningAttempt.baseCommit,
-          recordedAtIso: nowIso,
-          status: 'uncertain',
-          sessionId,
-          detail: reason,
-        });
+        const reason = await stopUnrecorded(
+          fresh,
+          (outcome) =>
+            `Attempt ${runningAttempt.id} is in state ${fresh.state}` +
+            (fresh.sessionId !== null ? ` with session ${fresh.sessionId}` : '') +
+            `; started session ${sessionId} was not recorded and its stop was ${outcome}`,
+        );
         return { kind: 'conflict', result: { outcome: 'unknown', attempt: fresh, reason } };
       }
       {
@@ -1688,8 +1678,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
    * attempt and gets this start's agy-run numbers, when there are any; a
    * terminal one is reported as unknown, never as started, and is not written.
    * The numbers never cost the start: a conflict while adding them is retried
-   * once on the fresh record, and a second one leaves that record as it is.
-   * `null` means a conflict showed that the record no longer holds this
+   * once on the fresh record, a second one leaves that record as it is, and any
+   * other store error answers with the record as it is stored. A record that
+   * cannot be read after a conflict is stale and is reported as unknown.
+   * `moved` means a conflict showed that the record no longer holds this
    * session, so the caller must not report it as started.
    */
   private async saveUsageOnRecordedSession(
@@ -1698,7 +1690,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     usage: AttemptRecord['agyRunUsage'],
     nowIso: string,
     retryOnConflict = true,
-  ): Promise<RunningSaveOutcome | null> {
+  ): Promise<RunningSaveOutcome | MovedRecord> {
     if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
       return {
         kind: 'conflict',
@@ -1721,11 +1713,24 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       return { kind: 'saved', stored: measured };
     } catch (error) {
       if (!(error instanceof AttemptRevisionConflictError)) {
-        throw error;
+        // The session is recorded already: only the numbers are lost.
+        return { kind: 'saved', stored: record };
       }
-      const latest = await this.deps!.attemptRepo.findAttemptById(record.id);
+      let latest: AttemptRecord | null;
+      try {
+        latest = await this.deps!.attemptRepo.findAttemptById(record.id);
+      } catch {
+        return {
+          kind: 'conflict',
+          result: {
+            outcome: 'unknown',
+            attempt: record,
+            reason: `Attempt ${record.id} could not be read after a conflict; session ${sessionId} was not stopped`,
+          },
+        };
+      }
       if (latest?.sessionId !== sessionId) {
-        return null;
+        return { kind: 'moved', record: latest };
       }
       const usageToRetry = retryOnConflict ? usage : undefined;
       return this.saveUsageOnRecordedSession(latest, sessionId, usageToRetry, nowIso, false);

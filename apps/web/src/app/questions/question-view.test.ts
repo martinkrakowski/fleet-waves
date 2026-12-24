@@ -4,11 +4,17 @@ import {
   STATE_FILTERS,
   answerCommands,
   blocksText,
+  emptyText,
+  filterCounts,
+  filterOptionText,
   filterQuestions,
   isPastExpiry,
   matchesState,
   newestFirst,
   parseStateFilter,
+  olderCursor,
+  questionsHref,
+  readText,
   relativeTimeEitherWay,
   stateCounts,
   stateTone,
@@ -289,5 +295,75 @@ describe("summaryText", () => {
     expect(relativeTimeEitherWay("2026-10-27T10:25:00.000Z", "2026-10-27T10:00:00.000Z")).toBe("in 25 min");
     expect(relativeTimeEitherWay("2026-10-27T07:00:00.000Z", "2026-10-27T10:00:00.000Z")).toBe("3 h ago");
     expect(relativeTimeEitherWay("not a time", "2026-10-27T10:00:00.000Z")).toBe("");
+  });
+});
+
+describe("questions that are not all loaded", () => {
+  const some = [
+    question({ questionId: "q_1" }),
+    question({ questionId: "q_2", state: "answered" }),
+    question({ questionId: "q_3", state: "answered" }),
+  ];
+
+  it("gives no count for a state that is not fully loaded", () => {
+    expect(filterCounts(some, false)).toEqual({
+      open: 1,
+      answered: null,
+      rejected: null,
+      expired: null,
+      all: null,
+    });
+    expect(filterCounts(some, true)).toEqual({
+      open: 1,
+      answered: 2,
+      rejected: 0,
+      expired: 0,
+      all: 3,
+    });
+  });
+
+  it("writes an option with its count only when it has one", () => {
+    expect(filterOptionText("rejected", 0)).toBe("rejected (0)");
+    expect(filterOptionText("rejected", null)).toBe("rejected");
+  });
+
+  it("says loaded instead of recorded", () => {
+    expect(readText(7, true)).toBe("7 recorded");
+    expect(readText(7, false)).toBe("7 loaded");
+  });
+
+  it("does not speak for questions that are not loaded when nothing shows", () => {
+    expect(emptyText(0, true)).toBe("No owner questions recorded on this station.");
+    expect(emptyText(3, true)).toBe(
+      "Nothing matches this filter: 3 questions are recorded; the filter hides them.",
+    );
+    for (const total of [0, 3]) {
+      expect(emptyText(total, false)).toBe(
+        "Nothing in the loaded questions matches this filter.",
+      );
+    }
+  });
+
+  it("writes the cursor and the state into the link to older questions", () => {
+    const href = new URL(questionsHref("answered", "q 1&state=all#x"), "http://web.test");
+
+    expect(href.pathname).toBe("/questions");
+    expect(href.hash).toBe("");
+    expect([...href.searchParams]).toEqual([
+      ["before", "q 1&state=all#x"],
+      ["state", "answered"],
+    ]);
+  });
+
+  it("offers no older page under the open filter, which shows every open question", () => {
+    expect(olderCursor("open", "q_5")).toBeNull();
+    for (const state of ["answered", "rejected", "expired", "all"] as const) {
+      expect(olderCursor(state, "q_5")).toBe("q_5");
+      expect(olderCursor(state, null)).toBeNull();
+    }
+  });
+
+  it("writes only the state into the link back to the newest questions", () => {
+    expect(questionsHref("all", null)).toBe("/questions?state=all");
   });
 });
