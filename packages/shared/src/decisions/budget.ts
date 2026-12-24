@@ -17,16 +17,22 @@ export type BudgetDecision =
   | { ok: true }
   | { ok: false; reason: 'consumer-budget' | 'total-budget' };
 
+/** Whether a finite sum stays under a finite limit. */
+function fits(sum: number, limit: number): boolean {
+  return Number.isFinite(sum) && Number.isFinite(limit) && sum < limit;
+}
+
 /**
  * Refuse when `consumerSpend + assumed >= consumerBudget` (only when
- * `consumerBudget` is given) or `totalSpend + assumed >= totalBudget`.
+ * `consumerBudget` is given) or `totalSpend + assumed >= totalBudget`. A clause
+ * whose sum or limit is not a finite number refuses.
  */
 export function budgetAllows(input: BudgetInput): BudgetDecision {
   const { consumerSpend, consumerBudget, totalSpend, totalBudget, assumedCost } = input;
-  if (consumerBudget !== undefined && consumerSpend + assumedCost >= consumerBudget) {
+  if (consumerBudget !== undefined && !fits(consumerSpend + assumedCost, consumerBudget)) {
     return { ok: false, reason: 'consumer-budget' };
   }
-  if (totalSpend + assumedCost >= totalBudget) {
+  if (!fits(totalSpend + assumedCost, totalBudget)) {
     return { ok: false, reason: 'total-budget' };
   }
   return { ok: true };
