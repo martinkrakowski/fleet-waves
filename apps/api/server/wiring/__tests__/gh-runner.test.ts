@@ -1,10 +1,17 @@
+import { execFile } from "node:child_process";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createGhRunner } from "../gh-runner";
+
+// The real function still runs; the wrapper only records the options it is given.
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, execFile: vi.fn(actual.execFile) };
+});
 
 const MEBIBYTE = 1024 * 1024;
 
@@ -56,6 +63,20 @@ describe("createGhRunner", () => {
       stdout: "waiting\n",
       stderr: "",
     });
+  });
+
+  it("applies a 30 second limit and a 32 MiB output limit when no option is given", async () => {
+    const tool = await script("defaults", "exit 0");
+    vi.mocked(execFile).mockClear();
+
+    await createGhRunner({ candidates: [tool] })(["pr", "view"]);
+
+    expect(execFile).toHaveBeenCalledExactlyOnceWith(
+      tool,
+      ["pr", "view"],
+      { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 32 * MEBIBYTE },
+      expect.any(Function),
+    );
   });
 
   it("rejects and ends the child when the command outlives its time limit", async () => {
