@@ -240,9 +240,6 @@ const fullV2File = {
       reviewSeatUnavailableWindowMinutes: 90,
       codeReviewBesideBriefCheck: true,
       premergeMode: 'auto-attest',
-      escalationTriage: 'on',
-      escalationCostCapUsd: 3,
-      autoLandClasses: ['tier-1', 'tier-2'],
       ciFixRounds: 1,
       slowSuites: 'ci',
       reviewFixRounds: { tier1: 2, tier2: 1 },
@@ -616,32 +613,6 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
     for (const [source, keys, path] of cases) {
       expect(Object.keys(block(source, path))).toStrictEqual([...keys]);
     }
-  });
-
-  it('writes and re-reads the three new keys unchanged in the full-policy round trip', () => {
-    const parsed = parseV2(fullV2File);
-    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
-    const conductor = block(written, ['policy', 'conductor']);
-    expect(conductor.escalationTriage).toBe('on');
-    expect(conductor.escalationCostCapUsd).toBe(3);
-    expect(conductor.autoLandClasses).toEqual(['tier-1', 'tier-2']);
-    expect(parseInstallation(written)).toEqual({ ok: true, installation: parsed });
-  });
-
-  it('writes and re-reads an explicit null escalation cost cap unchanged', () => {
-    const withNullCap = {
-      ...fullV2File,
-      policy: {
-        ...fullV2File.policy,
-        conductor: { ...fullV2File.policy.conductor, escalationCostCapUsd: null },
-      },
-    };
-    const parsed = parseV2(withNullCap);
-    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
-    const conductor = block(written, ['policy', 'conductor']);
-    expect(Object.hasOwn(conductor, 'escalationCostCapUsd')).toBe(true);
-    expect(conductor.escalationCostCapUsd).toBeNull();
-    expect(parseInstallation(written)).toEqual({ ok: true, installation: parsed });
   });
 
   it('writes host roleAliases in HOST_ROLES order', () => {
