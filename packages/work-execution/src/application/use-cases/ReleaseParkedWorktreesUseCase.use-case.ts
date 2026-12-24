@@ -630,7 +630,7 @@ export class ReleaseParkedWorktreesUseCase {
     }
     const uncleared = await this.clearEdits(context, fact.patchPath, archiving);
     if (uncleared?.kind === 'refused' && uncleared.reason === 'state-changed') {
-      // The worktree moved past the saved patch, so git took nothing out of it: there is nothing to put back.
+      // The worktree moved past the saved patch, so nothing was taken out of it: there is nothing to put back.
       return (await this.journalFact(context, fact, WORKTREE_RELEASE_UNDONE_VERSION)) ? uncleared : refuse('release-unfinished');
     }
     const failure = uncleared ?? (await this.removeCleared(context, fact.headSha));
@@ -655,6 +655,10 @@ export class ReleaseParkedWorktreesUseCase {
         return null;
       }
       return refuse(answer?.['reason'] === 'patch-does-not-apply' ? 'state-changed' : 'reset-failed');
+    }
+    // A reset discards whatever it finds, so the patch is compared again with nothing between this and the reset.
+    if (!(await this.patchIsExact(context, patchPath))) {
+      return refuse('state-changed');
     }
     const reset = await this.call(async () => workspace?.resetWorktreeToHead?.call(workspace, request));
     return reset.ok && this.record(reset.value)?.['outcome'] === 'reset' ? null : refuse('reset-failed');

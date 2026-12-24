@@ -133,7 +133,7 @@ interface Options {
   preserve?: () => unknown;
   preserveWith?: (request: { patchPath: string }) => unknown;
   verify?: () => unknown;
-  verifyExact?: () => unknown;
+  verifyExact?: (request: { patchPath: string }) => unknown;
   defaultBranch?: string | null;
   reset?: () => unknown;
   remove?: () => unknown;
@@ -188,9 +188,9 @@ function setup(options: Options = {}) {
       calls.push('verify');
       return options.verify !== undefined ? options.verify() : true;
     },
-    async verifySavedPatchExact() {
+    async verifySavedPatchExact(request: { patchPath: string }) {
       calls.push('verify-exact');
-      return options.verifyExact !== undefined ? options.verifyExact() : true;
+      return options.verifyExact !== undefined ? options.verifyExact(request) : true;
     },
     async resetWorktreeToHead() {
       calls.push('reset');
@@ -390,7 +390,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     });
     const result = await useCase.releaseParkedWorktrees(REAL);
     expect(result).toMatchObject({ outcome: 'completed', released: [{ patchPath: PATCH }] });
-    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'verify-exact', 'journal', 'reset', 'ls-remote', 'inspect', 'remove', 'journal']);
+    expect(calls).toEqual(['inspect', 'archive', 'push', 'ls-remote', 'preserve', 'verify', 'verify-exact', 'journal', 'verify-exact', 'reset', 'ls-remote', 'inspect', 'remove', 'journal']);
     expect(versions(journal)).toEqual(['worktree-release-intent/v1', 'worktree-released/v1']);
     expect(parseWorktreeReleasedDetail(journal.at(-1)?.detail)?.patchPath).toBe(PATCH);
   });
@@ -436,7 +436,7 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     it('puts the edits back without an archive when a later step refuses', async () => {
       const { useCase, calls, journal } = stateful();
       expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'remove-refused' }] });
-      expect(calls).toEqual([...PREPARED, 'journal', 'reset', ...REMOVAL, 'inspect', 'verify', 'apply', 'journal']);
+      expect(calls).toEqual([...PREPARED, 'journal', 'verify-exact', 'reset', ...REMOVAL, 'inspect', 'verify', 'apply', 'journal']);
       expect(versions(journal)).toEqual(['worktree-release-intent/v1', 'worktree-release-undone/v1']);
       expect(await useCase.releaseParkedWorktrees(LATER)).toMatchObject({ released: [{ runId: RUN, patchPath: PATCH }], refused: [] });
       expect(versions(journal).slice(2)).toEqual(['worktree-release-intent/v1', 'worktree-released/v1']);
@@ -545,18 +545,61 @@ describe('ReleaseParkedWorktreesUseCase', () => {
     it('leaves a release open when the reset refuses, and the next sweep journals it as undone, applying nothing', async () => {
       const { useCase, calls, journal } = stateful({ reset: () => ({ outcome: 'refused', reason: 'git-refused' }) });
       expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'reset-failed' }] });
-      expect(calls).toEqual([...PREPARED, 'journal', 'reset']);
+      expect(calls).toEqual([...PREPARED, 'journal', 'verify-exact', 'reset']);
       expect(versions(journal)).toEqual(['worktree-release-intent/v1']);
       expect(await useCase.releaseParkedWorktrees(LATER)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'release-put-back' }] });
-      expect(calls.slice(PREPARED.length + 2)).toEqual(['inspect', 'verify', 'journal']);
+      expect(calls.slice(PREPARED.length + 3)).toEqual(['inspect', 'verify', 'journal']);
       expect(versions(journal)).toEqual(['worktree-release-intent/v1', 'worktree-release-undone/v1']);
     });
 
     it('leaves a release open, applying nothing, when the removal gives no answer', async () => {
       const { useCase, calls, journal } = stateful({ remove: () => { throw new Error('gone quiet'); } });
       expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'remove-unknown' }] });
-      expect(calls).toEqual([...PREPARED, 'journal', 'reset', ...REMOVAL]);
+      expect(calls).toEqual([...PREPARED, 'journal', 'verify-exact', 'reset', ...REMOVAL]);
       expect(versions(journal)).toEqual(['worktree-release-intent/v1']);
+    });
+
+    /** A worktree with a tracked edit made while the first begun entry is written; each patch holds the state it saved. */
+    const editedInTheGap = (overrides: Options = {}) => {
+      const saved = new Map<string, number>();
+      let version = 1;
+      let out = false;
+      return setup({
+        inspect: () => status(out ? 0 : 2, 0),
+        verify: () => !out,
+        preserveWith: ({ patchPath }) => {
+          if (saved.has(patchPath)) {
+            return { outcome: 'refused', reason: 'destination-exists' };
+          }
+          saved.set(patchPath, version);
+          return { outcome: 'preserved', patchPath, patchBytes: 1 };
+        },
+        verifyExact: ({ patchPath }) => saved.get(patchPath) === version,
+        append: async () => { version = 2; },
+        reset: () => { out = true; return { outcome: 'reset', headCommit: HEAD }; },
+        ...overrides,
+      });
+    };
+
+    it('resets nothing when the worktree is edited while the begun entry is written', async () => {
+      const { useCase, calls, journal } = editedInTheGap();
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'state-changed' }] });
+      expect(calls).toEqual([...PREPARED, 'journal', 'verify-exact', 'journal']);
+      expect(versions(journal)).toEqual(['worktree-release-intent/v1', 'worktree-release-undone/v1']);
+      const next = `${WORKTREE}.${ATTEMPT}.1.park.patch`;
+      expect(await useCase.releaseParkedWorktrees(LATER)).toMatchObject({ released: [{ runId: RUN, patchPath: next }], refused: [] });
+      expect(parseWorktreeReleasedDetail(journal.at(-1)?.detail)?.patchPath).toBe(next);
+    });
+
+    it('says the release is unfinished, resetting nothing, when an edit in that gap cannot be journalled as undone', async () => {
+      let appended = 0;
+      let compared = 0;
+      const { useCase, calls } = editedInTheGap({
+        verifyExact: () => (compared += 1) === 1,
+        append: async () => { if ((appended += 1) > 1) throw new Error('store'); },
+      });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'release-unfinished' }] });
+      expect(calls).toEqual([...PREPARED, 'journal', 'verify-exact', 'journal']);
     });
 
     it('resets nothing when a stop is asked for while the begun entry is written', async () => {
