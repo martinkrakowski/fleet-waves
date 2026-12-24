@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -107,6 +107,51 @@ describe('lifecycle command', () => {
     });
     expect(stdout).not.toContain(SECRET);
     expect(snapshot()).toEqual(before);
+  });
+
+  const FIELDS = [
+    ['drain-marker.json', 'drain', { state: 'unknown' }],
+    ['lifecycle-operations.json', 'operations', null],
+    ['killall-halt.json', 'killallHalt', 'unknown'],
+    ['conductor-halt.json', 'conductorHalt', 'unknown'],
+  ] as const;
+
+  async function expectOnlyUnknown(field: string, value: unknown): Promise<void> {
+    const { code, stdout } = await run(['status']);
+    expect(code).toBe(1);
+    expect(JSON.parse(stdout)).toMatchObject({ outcome: 'unknown', [field]: value, unreadable: [field] });
+  }
+
+  it('reports a marker that is a dangling link as unknown, for each file', async () => {
+    for (const [file, field, value] of FIELDS) {
+      const path = join(stateDir, file);
+      symlinkSync(join(stateDir, 'no-such-target'), path);
+      await expectOnlyUnknown(field, value);
+      rmSync(path);
+    }
+  });
+
+  // The superuser reads any file, so the case cannot be set up for it.
+  it.skipIf(process.getuid?.() === 0)('reports a file without read permission as unknown, for each file', async () => {
+    await writeStores();
+    for (const [file, field, value] of FIELDS) {
+      const path = join(stateDir, file);
+      chmodSync(path, 0o000);
+      await expectOnlyUnknown(field, value);
+      chmodSync(path, 0o600);
+    }
+  });
+
+  it('writes nothing in a healthy state directory', async () => {
+    await writeStores();
+    const marks = () => [
+      statSync(stateDir).mtimeMs,
+      snapshot(),
+      readdirSync(stateDir).sort().map((name) => statSync(join(stateDir, name)).mtimeMs),
+    ];
+    const before = marks();
+    await expect(run(['status'])).resolves.toMatchObject({ code: 0 });
+    expect(marks()).toEqual(before);
   });
 
   it('refuses a missing or unknown subcommand and extra arguments with exit 2', async () => {
