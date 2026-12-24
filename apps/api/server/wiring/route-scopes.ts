@@ -23,6 +23,7 @@ const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/attempts/:id/journal",
   "/v1/runs",
   "/v1/runs/passes",
+  "/v1/reaper/findings",
   "/v1/runs/journal",
   "/v1/runs/:id",
   "/v1/runs/:id/journal",
