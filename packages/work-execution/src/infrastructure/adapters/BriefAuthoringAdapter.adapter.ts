@@ -11,7 +11,11 @@
  * written (plus a short-lived `.intent.json.lock`), inside the briefs directory. The intent also records a
  * hash of the request (prompt, model, variant, agent, base commit); a repeat returns the recorded answer only
  * when that hash matches, otherwise the old answer is removed and the seat runs again. A cut-short session
- * leaves its intent and no answer, so the next call re-runs. A secret-shaped seat answer is returned but never recorded.
+ * leaves its intent and no answer, so the next call after its claim lapsed re-runs. A secret-shaped seat answer
+ * is returned but never recorded.
+ *
+ * The intent also names its claim (a random id) and that claim's own window. A stem's files are judged and
+ * changed only under its lock, and a session writes or removes them only while the intent still has its id.
  * Results carry codes only: never a path, the answer or a secret.
  *
  * A single retry session uses the `__retry` stem, is admitted only after the
@@ -59,10 +63,14 @@ const STDERR_HEADROOM_BYTES = 65_536;
 /** Slack added to the session timeout when judging an intent claim stale. */
 const INTENT_CLAIM_SLACK_MS = 60_000;
 const GIT_TIMEOUT_MS = 30_000;
-/** The intent record is three short fields; anything larger is not one. */
+/** The intent record is five short fields; anything larger is not one. */
 const MAX_INTENT_BYTES = 4_096;
 const PROVENANCE_PATTERN = /^[0-9a-f]{64}$/;
-const INTENT_KEYS = ['provenance', 'sessionKey', 'startedAt'] as const;
+const CLAIM_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const INTENT_KEYS = ['claimId', 'provenance', 'sessionKey', 'startedAt', 'windowMs'] as const;
+/** Intents written without a claim id and window: never replayed, held for the longest window. */
+const OLDER_INTENT_KEYS = [['sessionKey', 'startedAt'], ['provenance', 'sessionKey', 'startedAt']] as const;
+const MAX_CLAIM_WINDOW_MS = MAX_TIMEOUT_MS + INTENT_CLAIM_SLACK_MS;
 /** Mirrors the fact pack's prompt cap. */
 const MAX_PROMPT_BYTES = 300_000;
 const MAX_STEM_LENGTH = 120;
@@ -213,12 +221,14 @@ async function firstAnswerRecorded(briefsDir: string, baseStem: string): Promise
 }
 
 /**
- * Delete a recorded retry answer; true on success, false when it rejects.
- * Without `recursive`, fs.rm removes a file or a symlink entry, never a
- * link's target, and rejects on a directory — unknown is never success.
+ * Delete a recorded retry answer under the retry stem's lock; true on success,
+ * false when it rejects. Without `recursive`, fs.rm removes a file or a symlink
+ * entry, never a link's target, and rejects on a directory — unknown is never
+ * success.
  */
 async function clearRetryAnswer(briefsDir: string, baseStem: string): Promise<boolean> {
-  return fs.rm(path.join(briefsDir, `${baseStem}${RETRY_STEM_SUFFIX}.answer.md`), { force: true })
+  const retryBase = path.join(briefsDir, `${baseStem}${RETRY_STEM_SUFFIX}`);
+  return withFileLock(`${retryBase}.intent.json.lock`, () => fs.rm(`${retryBase}.answer.md`, { force: true }))
     .then(() => true, () => false);
 }
 
@@ -358,31 +368,57 @@ function requestProvenance(request: BriefAuthorSessionRequest): string {
 interface IntentRecord {
   readonly sessionKey: string;
   readonly startedAt: string;
-  readonly provenance: string;
+  /** Null in an intent of an older format, which therefore matches no request. */
+  readonly provenance: string | null;
+  /** Null in an intent of an older format, which therefore belongs to no running session here. */
+  readonly claimId: string | null;
+  /** How long after `startedAt` this claim holds. */
+  readonly windowMs: number;
 }
 
-/** The intent when its text is exactly the three expected fields of the right types; otherwise null. */
-function parseIntent(text: string): IntentRecord | null {
+function hasExactKeys(record: object, expected: readonly string[]): boolean {
+  return Object.keys(record).length === expected.length && expected.every((key) => Object.hasOwn(record, key));
+}
+
+/** The JSON object in the text, or null. */
+function parseObject(text: string): Readonly<Record<string, unknown>> | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
     return null;
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  return typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)
+    ? null
+    : (parsed as Readonly<Record<string, unknown>>);
+}
+
+function isMatch(value: unknown, pattern: RegExp): value is string {
+  return typeof value === 'string' && pattern.test(value);
+}
+
+function isClaimWindow(value: unknown): value is number {
+  return typeof value === 'number' && value >= INTENT_CLAIM_SLACK_MS && value <= MAX_CLAIM_WINDOW_MS;
+}
+
+/** The intent when its text is exactly the fields of the current or an older format; otherwise null. */
+function parseIntent(text: string): IntentRecord | null {
+  const record = parseObject(text);
+  if (record === null) {
     return null;
   }
-  const record = parsed as Readonly<Record<string, unknown>>;
-  const keys = Object.keys(record).sort();
-  if (keys.length !== INTENT_KEYS.length || keys.some((key, index) => key !== INTENT_KEYS[index])) {
+  const { sessionKey, startedAt, provenance, claimId, windowMs } = record;
+  if (typeof sessionKey !== 'string' || typeof startedAt !== 'string') {
     return null;
   }
-  const { sessionKey, startedAt, provenance } = record;
-  if (typeof sessionKey !== 'string' || typeof startedAt !== 'string'
-    || typeof provenance !== 'string' || !PROVENANCE_PATTERN.test(provenance)) {
-    return null;
+  if (hasExactKeys(record, INTENT_KEYS)) {
+    return isMatch(provenance, PROVENANCE_PATTERN) && isMatch(claimId, CLAIM_ID_PATTERN) && isClaimWindow(windowMs)
+      ? { sessionKey, startedAt, provenance, claimId, windowMs }
+      : null;
   }
-  return { sessionKey, startedAt, provenance };
+  const older = OLDER_INTENT_KEYS.some((keys) => hasExactKeys(record, keys))
+    && (provenance === undefined || isMatch(provenance, PROVENANCE_PATTERN));
+  return older ? { sessionKey, startedAt, provenance: null, claimId: null, windowMs: MAX_CLAIM_WINDOW_MS } : null;
 }
 
 /**
@@ -400,13 +436,13 @@ async function readIntent(intentPath: string): Promise<IntentRecord | null> {
   return read === null || read.oversize ? null : parseIntent(read.text);
 }
 
-/** True when the intent records this key and a start time inside the claim window. */
-function intentIsLive(intent: IntentRecord | null, sessionKey: string, windowMs: number): boolean {
+/** True when the intent records this key and a start time inside its own claim window. */
+function intentIsLive(intent: IntentRecord | null, sessionKey: string): boolean {
   if (intent === null || intent.sessionKey !== sessionKey) {
     return false;
   }
   const startedAt = Date.parse(intent.startedAt);
-  return Number.isFinite(startedAt) && Date.now() - startedAt < windowMs;
+  return Number.isFinite(startedAt) && Date.now() - startedAt < intent.windowMs;
 }
 
 /** A recorded answer is this request's own only when its intent names this key and provenance and it screens clean. */
@@ -420,19 +456,56 @@ function replayable(
     && (answer.kind !== 'text' || !containsSecretShape(answer.text));
 }
 
-type Claim =
+/** What the files of a stem already settle for a request. */
+type Settled =
   | { readonly kind: 'replay'; readonly answer: RecordedAnswer }
-  | { readonly kind: 'claimed' }
   | { readonly kind: 'refused' }
   | { readonly kind: 'unreadable' };
 
-interface ClaimInput {
+type Recorded = Settled | { readonly kind: 'open' };
+type Claim = Settled | { readonly kind: 'claimed'; readonly claimId: string };
+
+/** The result of a settled request; an unreadable recorded answer rejects. */
+function settledResult(settled: Settled): BriefAuthorSessionResult {
+  if (settled.kind === 'unreadable') {
+    throw new Error(UNREADABLE_ANSWER);
+  }
+  return settled.kind === 'replay' ? replayResult(settled.answer) : unavailable('session-failed');
+}
+
+interface RequestScope {
   readonly briefsDir: string;
   readonly base: string;
   readonly sessionKey: string;
   readonly provenance: string;
-  readonly windowMs: number;
   readonly maxAnswerBytes: number;
+}
+
+interface ClaimInput extends RequestScope {
+  readonly windowMs: number;
+  /** Set for a first attempt: the stem whose stale retry answer goes with the claim. */
+  readonly retryOf: string | null;
+}
+
+/**
+ * The recorded outcome of this request, both files read under the stem's lock so
+ * that no claim comes between the two reads. A briefs directory that is not there
+ * holds nothing, and is not created here.
+ */
+async function recordedOutcome(scope: RequestScope): Promise<Recorded> {
+  const { briefsDir, base, sessionKey, provenance, maxAnswerBytes } = scope;
+  if (!(await fs.stat(briefsDir).then((stat) => stat.isDirectory(), () => false))) {
+    return { kind: 'open' };
+  }
+  const intentPath = `${base}.intent.json`;
+  return withFileLock(`${intentPath}.lock`, async (): Promise<Recorded> => {
+    const answer = await readRecordedAnswer(`${base}.answer.md`, maxAnswerBytes).catch(() => null);
+    if (answer === null) {
+      return { kind: 'unreadable' };
+    }
+    const intent = answer.kind === 'none' ? null : await readIntent(intentPath);
+    return replayable(answer, intent, sessionKey, provenance) ? { kind: 'replay', answer } : { kind: 'open' };
+  }).catch((): Recorded => ({ kind: 'refused' }));
 }
 
 /**
@@ -444,10 +517,12 @@ interface ClaimInput {
  * old answer beside a new intent would be replayed as this request's answer),
  * and a failed removal refuses and leaves the old intent. A stale, foreign or
  * planted intent is replaced; unlink removes only the directory entry, never a
- * linked target.
+ * linked target. A first attempt then removes any stale retry answer, so it can
+ * never sit beside a new first answer, not even after a crash; a removal that
+ * fails refuses.
  */
 async function claimIntent(input: ClaimInput): Promise<Claim> {
-  const { briefsDir, base, sessionKey, provenance, windowMs, maxAnswerBytes } = input;
+  const { briefsDir, base, sessionKey, provenance, windowMs, maxAnswerBytes, retryOf } = input;
   const intentPath = `${base}.intent.json`;
   const answerPath = `${base}.answer.md`;
   return withFileLock(`${intentPath}.lock`, async (): Promise<Claim> => {
@@ -460,26 +535,46 @@ async function claimIntent(input: ClaimInput): Promise<Claim> {
     if (replayable(answer, existing, sessionKey, provenance)) {
       return { kind: 'replay', answer };
     }
-    if (answer.kind === 'none' && intentIsLive(existing, sessionKey, windowMs)) {
+    if (answer.kind === 'none' && intentIsLive(existing, sessionKey)) {
       return { kind: 'refused' };
     }
     if (answer.kind !== 'none' && !(await fs.rm(answerPath).then(() => true, () => false))) {
       return { kind: 'refused' };
     }
-    const intent = `${JSON.stringify({ sessionKey, startedAt: new Date().toISOString(), provenance })}\n`;
+    const claimId = randomUUID();
+    const intent = `${JSON.stringify({ sessionKey, startedAt: new Date().toISOString(), provenance, claimId, windowMs })}\n`;
     try {
       await fs.rm(intentPath, { force: true });
       await fs.writeFile(intentPath, intent, { encoding: 'utf8', flag: 'wx' });
-      return { kind: 'claimed' };
     } catch {
       return { kind: 'refused' };
     }
+    const cleared = retryOf === null || await clearRetryAnswer(briefsDir, retryOf);
+    return cleared ? { kind: 'claimed', claimId } : { kind: 'refused' };
   }).catch((): Claim => ({ kind: 'refused' }));
+}
+
+/**
+ * Run `work` under the stem's lock while the intent there still has this claim
+ * id. False when the claim is another's or gone, or when the work did not succeed.
+ */
+async function whileClaimed(base: string, claimId: string, work: () => Promise<boolean>): Promise<boolean> {
+  const intentPath = `${base}.intent.json`;
+  return withFileLock(`${intentPath}.lock`, async () => (await readIntent(intentPath))?.claimId === claimId && work())
+    .catch(() => false);
+}
+
+/** Remove the prompt and intent of a session that records nothing; a failed removal is left as it is. */
+async function discardSession(base: string): Promise<boolean> {
+  await Promise.all([`${base}.prompt.md`, `${base}.intent.json`]
+    .map((file) => fs.rm(file, { force: true }).catch(() => undefined)));
+  return true;
 }
 
 interface SeatSession {
   readonly request: BriefAuthorSessionRequest;
   readonly base: string;
+  readonly claimId: string;
   readonly argv: readonly string[];
   readonly timeoutMs: number;
   readonly maxAnswerBytes: number;
@@ -593,10 +688,10 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
     const provenance = requestProvenance(request);
     // Recorded outcome first: a completed session of THIS request replays
     // without any seat configuration, executor or checkout check.
-    const recorded = await readRecordedAnswer(`${base}.answer.md`, maxAnswerBytes);
-    const recordedIntent = recorded.kind === 'none' ? null : await readIntent(`${base}.intent.json`);
-    if (replayable(recorded, recordedIntent, request.sessionKey, provenance)) {
-      return replayResult(recorded);
+    const scope = { briefsDir: request.briefsDir, base, sessionKey: request.sessionKey, provenance, maxAnswerBytes };
+    const recorded = await recordedOutcome(scope);
+    if (recorded.kind !== 'open') {
+      return settledResult(recorded);
     }
     const { seatCommand, executor } = this.options ?? {};
     if (seatCommand === undefined || executor === undefined) {
@@ -612,35 +707,20 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
     // call sees a fresh claim for the same key and refuses instead of also
     // running the seat.
     const claim = await claimIntent({
-      briefsDir: request.briefsDir, base, sessionKey: request.sessionKey, provenance,
-      windowMs: timeoutMs + INTENT_CLAIM_SLACK_MS, maxAnswerBytes,
+      ...scope, windowMs: timeoutMs + INTENT_CLAIM_SLACK_MS, retryOf: retry ? null : baseStem,
     });
-    if (claim.kind === 'unreadable') {
-      throw new Error(UNREADABLE_ANSWER);
-    }
-    if (claim.kind === 'replay') {
-      return replayResult(claim.answer);
-    }
-    if (claim.kind === 'refused') {
-      return unavailable('session-failed');
-    }
-    // A first attempt that is about to run the seat removes any stale retry
-    // answer BEFORE the checkout check and the seat, so an old retry answer can
-    // never sit beside a new first answer, not even after a crash. A removal
-    // that fails is a refusal: the seat is not run.
-    if (!retry && !(await clearRetryAnswer(request.briefsDir, baseStem))) {
-      return unavailable('session-failed');
+    if (claim.kind !== 'claimed') {
+      return settledResult(claim);
     }
     const pinned = await this.checkPinnedCheckout(executor, request);
     if (pinned !== null) return unavailable(pinned);
-    return this.runSeat(executor, { request, base, argv, timeoutMs, maxAnswerBytes });
+    return this.runSeat(executor, { request, base, claimId: claim.claimId, argv, timeoutMs, maxAnswerBytes });
   }
 
   /** Write the prompt, run the seat, validate its output and record the answer. */
   private async runSeat(executor: CommandExecutorPort, session: SeatSession): Promise<BriefAuthorSessionResult> {
-    const { request, base, argv, timeoutMs, maxAnswerBytes } = session;
-    const promptPath = `${base}.prompt.md`;
-    if (!(await promptWritten(promptPath, request.prompt))) {
+    const { request, base, claimId, argv, timeoutMs, maxAnswerBytes } = session;
+    if (!(await whileClaimed(base, claimId, () => promptWritten(`${base}.prompt.md`, request.prompt)))) {
       return unavailable('session-failed');
     }
     const run = await executor.run(argv, {
@@ -654,14 +734,11 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
     }
     // A secret-shaped answer is handed back for the caller to refuse, never
     // recorded; the prompt and intent go too, so the next call runs the seat.
-    if (containsSecretShape(run.stdout)) {
-      await Promise.all([promptPath, `${base}.intent.json`].map((file) => fs.rm(file, { force: true }).catch(() => undefined)));
-      return { outcome: 'answered', answer: run.stdout };
-    }
-    // recordAnswer is async: the write must be awaited, and a rejection or a
-    // false result is a failed write, never an answer.
-    const written = await recordAnswer(`${base}.answer.md`, run.stdout).catch(() => false);
-    return written ? { outcome: 'answered', answer: run.stdout } : unavailable('session-failed');
+    // Either way the files are touched only while the claim is still this one.
+    const done = await whileClaimed(base, claimId, () => containsSecretShape(run.stdout)
+      ? discardSession(base)
+      : recordAnswer(`${base}.answer.md`, run.stdout));
+    return done ? { outcome: 'answered', answer: run.stdout } : unavailable('session-failed');
   }
 
   /** One read-only git call: null when the checkout exists and is at the base commit. */
