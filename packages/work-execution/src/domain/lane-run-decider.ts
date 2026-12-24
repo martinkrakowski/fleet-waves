@@ -444,8 +444,8 @@ function secondReviewSeatBackoffDecision(
 
 /** A seat the caller chose with selectSeat / selectReviewSeat (S1a), or none eligible. */
 /**
- * `escalation: true` marks a missing seat as the escalation seat's own problem (free-barred, no longer
- * configured, or not a fix seat of the plan): the park that follows is resumable once it is fixed.
+ * `escalation: true` marks a run an older build escalated to a seat that no longer exists: the park
+ * that follows comes back after every resume, so the run can only be stopped.
  */
 export type LaneRunSeatFact =
   | { readonly ok: true; readonly seatIndex: number; readonly retry?: number }
@@ -1141,7 +1141,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
 
   // CB42: no seat left in a fix round parks `fix-seats-exhausted` unless the block is transient
   // (policy bar or missing family comparator); the first pass keeps its own reason.
-  // An escalation seat that is barred or unconfigured parks the resumable `escalation-seat-unavailable`.
+  // A run escalated to a seat that no longer exists parks `escalation-seat-unavailable`.
   const seatsExhaustedReason = (
     round: number,
     seat: LaneRunSeatFact,
