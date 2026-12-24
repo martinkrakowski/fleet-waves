@@ -312,11 +312,23 @@ describe("T3b session exchange", () => {
     const secret = sessionSecret(["read", "message", "halt"]);
     for (const scope of ["read", "message"]) {
       const body =
-        `{"scopes":["${scope}"],"__proto__":{"scopes":["halt"]},"constructor":["halt"],` +
-        '"prototype":{"scopes":["halt"]},"extra":["halt"]}';
+        `{"scopes":["${scope}"],"prototype":{"scopes":["halt"]},"extra":["halt"]}`;
       const res = await exchangeRaw(secret, body);
       expect(res.status, scope).toBe(200);
       expect((await res.json()).scopes, scope).toEqual([scope]);
+    }
+  });
+
+  it("refuses a body with a __proto__ or constructor key naming halt and mints nothing", async () => {
+    configuredApi();
+    const secret = sessionSecret(["read", "halt"]);
+    for (const extra of ['"__proto__":{"scopes":["halt"]}', '"constructor":["halt"]']) {
+      const res = await exchangeRaw(secret, `{"scopes":["read"],${extra}}`);
+      expect(res.status, extra).toBe(400);
+    }
+    // Every place under the per-session limit is still free.
+    for (let i = 0; i < TOKENS_PER_SESSION_LIMIT; i++) {
+      expect((await exchangeRaw(secret, '{"scopes":["read"]}')).status, String(i)).toBe(200);
     }
   });
 
