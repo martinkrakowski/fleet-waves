@@ -61,7 +61,7 @@ const READS = (calls: RunCall[]) => calls.filter(isRead);
 describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
   it('a second read in the same pass does not cat again', async () => {
     const { executor, calls } = fakeExecutor((call) => {
-      const target = call.argv[1];
+      const target = call.argv.at(-1);
       if (target === '/wt/.lane/brief.md') return { stdout: 'prose' };
       if (target === '/wt/.lane/brief-manifest.json') return { stdout: '{"m":1}' };
       return { stdout: '' };
@@ -75,7 +75,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     expect(await adapter.readBriefFile('/wt', '.lane/brief.md')).toBe('prose');
     expect(await adapter.readBriefManifest('/wt', '.lane/brief-manifest.json')).toBe('{"m":1}');
     expect(await adapter.readBriefManifest('/wt')).toBe('{"m":1}');
-    expect(READS(calls).map((call) => call.argv[1])).toEqual([
+    expect(READS(calls).map((call) => call.argv.at(-1))).toEqual([
       '/wt/.lane/brief.md',
       '/wt/.lane/brief-manifest.json',
     ]);
@@ -209,7 +209,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
     let prose = '# Brief\nbody';
     let manifestRaw = '{"files":["a"]}';
     const { executor, calls } = fakeExecutor((call) => ({
-      stdout: call.argv[1] === '/wt/.lane/brief.md' ? prose : manifestRaw,
+      stdout: call.argv.at(-1) === '/wt/.lane/brief.md' ? prose : manifestRaw,
     }));
     const passScopedMemo = new PassScopedArtifactMemo();
     const adapter = new AttemptArtifactAdapter({ executor, passScopedMemo });
@@ -305,7 +305,7 @@ describe('PassScopedArtifactMemo through AttemptArtifactAdapter', () => {
   });
 
   it('the 65th entry evicts the oldest', async () => {
-    const { executor, calls } = fakeExecutor((call) => ({ stdout: String(call.argv[1]) }));
+    const { executor, calls } = fakeExecutor((call) => ({ stdout: String(call.argv.at(-1)) }));
     const passScopedMemo = new PassScopedArtifactMemo();
     const adapter = new AttemptArtifactAdapter({ executor, passScopedMemo });
     passScopedMemo.beginPass('pass-1');

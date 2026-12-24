@@ -103,6 +103,13 @@ describe('frozen brief placement', () => {
       expect(await fs.readdir(otherFolder)).toEqual([]);
       expect((await fs.readdir(outside)).sort()).toEqual(['folder', 'other.txt']);
     }
+
+    // A second name of another file: writing into the entry would change that file too.
+    await fs.rm(path.join(lane, 'brief.md'));
+    await fs.link(otherFile, path.join(lane, 'brief.md'));
+    expect((await place()).outcome).toBe('placed');
+    expect(await fs.readFile(path.join(lane, 'brief.md'), 'utf8')).toBe(PROSE);
+    expect(await fs.readFile(otherFile, 'utf8')).toBe('kept');
   });
 
   it('refuses a folder at a brief name and leaves no temporary file', async () => {
@@ -164,11 +171,13 @@ describe('frozen brief placement', () => {
     await fs.symlink(path.join(outside, 'brief.md'), path.join(lane, 'linked.md'));
     await fs.symlink(path.join(outside, 'brief.md'), path.join(worktree, 'linked.md'));
     await fs.writeFile(path.join(lane, 'plain.md'), 'plain');
+    execFileSync('mkfifo', [path.join(lane, 'pipe.md')], { timeout: 20_000 });
 
     await expect(read('.lane/linked.md')).rejects.toThrow('the brief path is a link');
     await expect(read('linked.md')).rejects.toThrow('the brief path is a link');
     expect(await read('.lane/absent.md')).toBeNull();
     expect(await read('.lane/folder')).toBeNull();
+    expect(await read('.lane/pipe.md')).toBeNull();
     expect(await read('.lane/plain.md')).toBe('plain');
 
     await fs.rm(lane, { recursive: true });
