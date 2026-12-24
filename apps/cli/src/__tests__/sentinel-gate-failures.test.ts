@@ -210,7 +210,7 @@ describe('readGateRepeatFailures', () => {
 
   it('breaks a tie of time and signature by run id', async () => {
     const entries = ['a1', 'b1'].map((id) => accept(id, minutesAgo(1), { files: ['a.test.ts'] }));
-    const rows = await readGateRepeatFailures(deps([laneRun('run-b', ['b1']), laneRun('run-a', ['a1'], 2)], [attempt('a1'), attempt('b1')], entries));
+    const rows = await rowsOf(deps([laneRun('run-b', ['b1']), laneRun('run-a', ['a1'], 2)], [attempt('a1'), attempt('b1')], entries));
     expect(rows?.map((row) => row.runId)).toEqual(['run-a', 'run-b']);
   });
 
