@@ -142,6 +142,9 @@ runner environment allowlist to smuggle a setting through.
   prefers it, falls back to `NEXT_PUBLIC_FLEET_API_URL`, and falls back again to
   the fixture set when neither is configured.
 
+- `FLEET_API_SERVICE_ANSWERS` — API process only. Set to `1` to let the service credential record a signed-in
+  person's answer to an owner question, as `user:<opaque account id>`. Off by default.
+
 - `FLEET_RUNNER_TRUSTED_PROXIES` — API process only. Comma-separated peer addresses of
   TLS-terminating proxies trusted for `/runner` requests, each spelled exactly as Node reports a
   peer address (no CIDR, hostnames, spaces or zone ids; a mapped IPv4 peer is `::ffff:a.b.c.d`).
