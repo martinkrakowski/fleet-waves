@@ -7,6 +7,8 @@ import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
 import { positionedErrors, resolveInstallationFile } from "@fleet/installation";
 import {
   KEEP_FIELD_ERROR,
+  boundSetupDiff,
+  boundSetupLines,
   checkWritableInstallation,
   diffInstallationText,
   keepWithheldSetting,
@@ -39,7 +41,7 @@ export default defineEventHandler(async (event: H3Event) => {
     setResponseStatus(event, 500);
     return {
       ok: false,
-      errors: [`installation file unreadable: ${current.reason}`],
+      errors: boundSetupLines([`installation file unreadable: ${current.reason}`]),
       currentHash: "unknown",
     };
   }
@@ -62,8 +64,8 @@ export default defineEventHandler(async (event: H3Event) => {
   }
   return {
     ok: errors.length === 0,
-    errors,
-    diff,
+    errors: boundSetupLines(errors),
+    diff: boundSetupDiff(diff),
     currentHash: readHashOf(current),
   };
 });

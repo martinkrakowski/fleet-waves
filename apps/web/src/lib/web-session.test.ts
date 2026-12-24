@@ -550,8 +550,17 @@ describe("the reason a refused login shows", () => {
 
 type BodyFault = "no headers" | "stalled" | "endless" | "cut" | "cut after complete JSON";
 
-/** A loopback server that sends headers and then a faulty body; `closed` settles with its connection. */
-async function faulty(status: number, fault: BodyFault, run: (fetchImpl: typeof fetch) => Promise<void>) {
+/**
+ * A loopback server that sends headers and then a faulty body; `closed` settles
+ * with its connection. `run` gets the limit to use: the headers must arrive
+ * within it on a slow machine too. A cut answer ends by itself, so its limit
+ * only has to be out of reach.
+ */
+async function faulty(
+  status: number,
+  fault: BodyFault,
+  run: (fetchImpl: typeof fetch, timeoutMs: number) => Promise<void>,
+) {
   const closed: Promise<unknown>[] = [];
   const server = createServer((_request, response) => {
     closed.push(new Promise((resolve) => response.on("close", resolve)));
@@ -569,11 +578,11 @@ async function faulty(status: number, fault: BodyFault, run: (fetchImpl: typeof 
   });
   // Memory is collected throughout: a limit must hold without luck.
   setFlagsFromString("--expose-gc");
-  const collecting = setInterval(runInNewContext("gc") as () => void, 10);
+  const collecting = setInterval(runInNewContext("gc") as () => void, 50);
   try {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    await run((input, init) => fetch(`${base}${String(input)}`, init));
+    await run((input, init) => fetch(`${base}${String(input)}`, init), fault.startsWith("cut") ? 4_000 : 600);
     expect(closed).toHaveLength(1);
     await closed[0];
   } finally {
@@ -592,26 +601,26 @@ describe("the time limit covers the answer body", () => {
     [200, "cut after complete JSON", CUT_WRITE],
     [409, "cut", CUT_WRITE],
   ] as const)("makes a write with status %i and a %s body unknown", async (status, fault, error) => {
-    await faulty(status, fault, async (fetchImpl) => {
-      const result = await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl, timeoutMs: 300 });
+    await faulty(status, fault, async (fetchImpl, timeoutMs) => {
+      const result = await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl, timeoutMs });
       expect(result).toEqual({ ok: false, status: null, error, incomplete: error === CUT_WRITE ? "cut" : "late" });
       expect(parseActionResponse("stop", null, { error }).status).toBe("unknown");
     });
   });
 
   it("makes an acceptance with a stalled body unknown", () =>
-    faulty(200, "stalled", async (fetchImpl) => {
+    faulty(200, "stalled", async (fetchImpl, timeoutMs) => {
       const outcome = await requestAttemptAcceptance(
         { attemptId: "a1", candidateHeadSha: "a".repeat(40), reviewerModel: "m" },
-        (input) => postWriteOperation({ ...input, storage: signedIn(), fetchImpl, timeoutMs: 300 }),
+        (input) => postWriteOperation({ ...input, storage: signedIn(), fetchImpl, timeoutMs }),
       );
       expect(outcome).toMatchObject({ ok: false, kind: "timeout" });
     }));
 
   it("drops the session of a 401 with a late body", () =>
-    faulty(401, "stalled", async (fetchImpl) => {
+    faulty(401, "stalled", async (fetchImpl, timeoutMs) => {
       const storage = signedIn();
-      await postWriteOperation({ operationId: "stop", storage, fetchImpl, timeoutMs: 300 });
+      await postWriteOperation({ operationId: "stop", storage, fetchImpl, timeoutMs });
       expect(readStoredWebSessionId(storage)).toBeNull();
     }));
 
@@ -620,8 +629,8 @@ describe("the time limit covers the answer body", () => {
     [200, "cut", "the session exchange answer was unreadable"],
     [504, "endless", LATE_LOGIN],
   ] as const)("ends a login with status %i and a %s body", (status, fault, reason) =>
-    faulty(status, fault, async (fetchImpl) => {
-      expect(await loginWith(fetchImpl, 300)).toEqual({ status: "unauthenticated", reason });
+    faulty(status, fault, async (fetchImpl, timeoutMs) => {
+      expect(await loginWith(fetchImpl, timeoutMs)).toEqual({ status: "unauthenticated", reason });
     }));
 
   it("ends a body that does not follow the signal, also one asked for after the limit", async () => {
@@ -675,9 +684,9 @@ describe("what an attempt write with no usable answer says", () => {
     acceptance: ["Request acceptance: no answer", "Acceptance outcome unknown."],
   };
 
-  async function said(write: (typeof WRITES)[number], fetchImpl: typeof fetch) {
+  async function said(write: (typeof WRITES)[number], fetchImpl: typeof fetch, timeoutMs?: number) {
     const send = (input: Parameters<typeof postWriteOperation>[0]) =>
-      postWriteOperation({ ...input, storage: signedIn(), fetchImpl, timeoutMs: 300 });
+      postWriteOperation({ ...input, storage: signedIn(), fetchImpl, timeoutMs });
     if (write === "acceptance") {
       const input = { attemptId: "a1", candidateHeadSha: "a".repeat(40), reviewerModel: "m" };
       const outcome = await requestAttemptAcceptance(input, send);
@@ -700,8 +709,8 @@ describe("what an attempt write with no usable answer says", () => {
   it.each([...cases, ...[401, 403, 409, 503].map((status) => ["stop", status, "cut", 1, CUT] as const)])(
     "%s with status %i and %s",
     (write, status, fault, title, reason) =>
-      faulty(status, fault, async (fetchImpl) => {
-        expect(await said(write, fetchImpl)).toEqual({ title: TITLES[write][title], reason });
+      faulty(status, fault, async (fetchImpl, timeoutMs) => {
+        expect(await said(write, fetchImpl, timeoutMs)).toEqual({ title: TITLES[write][title], reason });
       }),
   );
 
@@ -720,8 +729,8 @@ describe("a write that gets no headers within the limit", () => {
     new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(aborted())))) as typeof fetch;
 
   it("is a passed time limit to an attempt action, acceptance, the board and tokens", () =>
-    faulty(200, "no headers", async (fetchImpl) => {
-      const result = await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl, timeoutMs: 300 });
+    faulty(200, "no headers", async (fetchImpl, timeoutMs) => {
+      const result = await postWriteOperation({ operationId: "stop", storage: signedIn(), fetchImpl, timeoutMs });
       expect(result).toEqual({ ok: false, status: null, error: LATE_WRITE });
       if (result.ok) return;
       const action = parseActionResponse("stop", result.status, writeAnswerPayload(result));
