@@ -1129,9 +1129,74 @@ export function parseUntrackedListing(stdoutA: string, stdoutB: string): string[
   ].sort((a, b) => a.localeCompare(b));
 }
 
+/** The paths of one NUL-separated index listing; null when git does not answer it. */
+async function readIndexPaths(executor: CommandExecutorPort, argv: readonly string[]): Promise<ReadonlySet<string> | null> {
+  const run = await executor.run(argv, { timeoutMs: GIT_TIMEOUT_MS });
+  if (run.exitCode !== 0 || run.error !== undefined) {
+    return null;
+  }
+  return new Set(run.stdout.split('\0').filter((entry) => entry !== ''));
+}
+
 /**
- * The one diff generator of a worktree's change set (tracked edits and
- * untracked files against HEAD, from a TEMPORARY index) written to a fresh
+ * The paths of the worktree's own index, and those of them with no file there any more. `diff-files` also lists a path
+ * that is now a folder or lies behind a link, which `ls-files --deleted` counts as present; only the latter lists a
+ * missing file of a conflict that has no version of our side. Null when git does not answer.
+ */
+async function readOwnIndex(
+  executor: CommandExecutorPort,
+  ownGit: (...args: readonly string[]) => string[],
+): Promise<{ readonly own: ReadonlySet<string>; readonly gone: ReadonlySet<string> } | null> {
+  const own = await readIndexPaths(executor, ownGit('ls-files', '-z'));
+  const deleted = await readIndexPaths(executor, ownGit('ls-files', '-z', '--deleted'));
+  const replaced = await readIndexPaths(executor, ownGit('diff-files', '-z', '--name-only', '--no-renames', '--diff-filter=D'));
+  return own === null || deleted === null || replaced === null ? null : { own, gone: new Set([...deleted, ...replaced]) };
+}
+
+/**
+ * Stage the worktree as it stands into the temporary index: HEAD, `add -A`, then by name the ignored files that were
+ * added by force, which only the worktree's own index knows (it is read, never written). A path that HEAD holds is
+ * not one of them, since `add -A` dropped it because no file is there, and neither is a path that is gone, so nothing
+ * below a folder is added by name. False when git does not answer or refuses, or when adding by name took in anything
+ * but those paths.
+ */
+async function stageWorktree(
+  executor: CommandExecutorPort,
+  indexGit: (...args: readonly string[]) => string[],
+  ownGit: (...args: readonly string[]) => string[],
+): Promise<boolean> {
+  const succeeds = async (argv: readonly string[], input?: string): Promise<boolean> => {
+    const run = await executor.run(argv, { timeoutMs: GIT_TIMEOUT_MS, ...(input === undefined ? {} : { input }) });
+    return run.exitCode === 0 && run.error === undefined;
+  };
+  if (!(await succeeds(indexGit('read-tree', 'HEAD')))) {
+    return false;
+  }
+  const committed = await readIndexPaths(executor, indexGit('ls-files', '-z'));
+  if (committed === null || !(await succeeds(indexGit('add', '-A', '--', '.')))) {
+    return false;
+  }
+  const staged = await readIndexPaths(executor, indexGit('ls-files', '-z'));
+  const index = await readOwnIndex(executor, ownGit);
+  if (staged === null || index === null) {
+    return false;
+  }
+  const forced = [...index.own].filter((entry) => !staged.has(entry) && !index.gone.has(entry) && !committed.has(entry));
+  if (forced.length === 0) {
+    return true;
+  }
+  const byName = indexGit('--literal-pathspecs', 'add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul');
+  if (!(await succeeds(byName, forced.join('\0')))) {
+    return false;
+  }
+  const after = await readIndexPaths(executor, indexGit('ls-files', '-z'));
+  const expected = new Set([...staged, ...forced]);
+  return after !== null && after.size === expected.size && [...after].every((entry) => expected.has(entry));
+}
+
+/**
+ * The one diff generator of a worktree's change set (tracked edits,
+ * untracked files and ignored files added by force against HEAD, from a TEMPORARY index) written to a fresh
  * temp file beside `physicalParent`. `writeAndVerifyPatch` saves its output
  * and `verifySavedPatchExact` compares it with a saved patch, so the two can
  * never differ in argv or configuration. The caller owns `tempPath`
@@ -1185,12 +1250,11 @@ async function generateWorktreeDiff(
     ...filterOverrides,
     ...args,
   ];
-  for (const stage of [['read-tree', 'HEAD'], ['add', '-A', '--', '.']]) {
-    const run = await executor.run(indexGit(...stage), { timeoutMs: GIT_TIMEOUT_MS });
-    if (run.exitCode !== 0 || run.error !== undefined) {
-      await cleanupTemps();
-      return { outcome: 'git-refused' };
-    }
+  const ownGit = (...args: readonly string[]): string[] =>
+    pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, ...filterOverrides, ...args]);
+  if (!(await stageWorktree(executor, indexGit, ownGit))) {
+    await cleanupTemps();
+    return { outcome: 'git-refused' };
   }
   const diffRun = await executor.run(
     indexGit('diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD', `--output=${tempPath}`),
