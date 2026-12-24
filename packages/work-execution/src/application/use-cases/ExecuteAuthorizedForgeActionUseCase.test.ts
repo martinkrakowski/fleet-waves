@@ -1269,6 +1269,145 @@ describe("ExecuteAuthorizedForgeActionUseCase", () => {
     });
   });
 
+  describe("text and status fields of a request", () => {
+    const HEAD = "1111111111111111111111111111111111111111";
+    const STATUS = {
+      context: "premerge",
+      state: "success",
+      description: "pre-merge receipt recorded",
+    } as const;
+    const KINDS = ["push-and-open-pr", "push-to-pr", "merge-pr", "post-status"] as const;
+
+    function countingDeps() {
+      const seen: ForgeActionRequest[] = [];
+      let grantCalls = 0;
+      const journal = new InMemoryJournal();
+      const attemptRepo = new InMemoryAttemptRepo(makeAttemptRecord());
+      const useCase = new ExecuteAuthorizedForgeActionUseCase({
+        mergeRecordRepo: new FakeMergeRecordRepo([]),
+        forgeRead: OPEN_READER,
+        attemptRepo,
+        attemptOwnerDecisionPort: attemptDoorsFrom(attemptRepo),
+        workOrderRepo: new InMemoryWorkOrderRepo(makeWorkOrderRecord()),
+        journal,
+        authorizationPort: {
+          async resolveActionAuthorization() {
+            return { outcome: "granted", authorizationGrantId: "grant-001" };
+          },
+          async consumeActionAuthorization(req) {
+            grantCalls += 1;
+            return { outcome: "consumed", actionId: req.actionId };
+          },
+        },
+        forgePort: {
+          isConfigured: () => true,
+          boundRepository: () => ({ owner: "org", repo: "repo" }),
+          async performForgeAction(request) {
+            seen.push(request);
+            return { outcome: "executed", pullRequestNumber: 42, headSha: request.expectedHeadSha };
+          },
+        },
+        acceptanceEvidencePort: new InMemoryAcceptanceEvidencePort({
+          outcome: "found",
+          assessment: {
+            candidateHeadSha: HEAD,
+            policyRevision: "pol-1",
+            state: "accepted",
+            acceptanceReceiptId: "receipt-001",
+          },
+        }),
+      });
+      const run = (kind: (typeof KINDS)[number], fields: Record<string, unknown>) =>
+        useCase.executeAuthorizedForgeAction({
+          actionId: `act-${kind}`,
+          attemptId: "att-001",
+          workOrderId: "wo-001",
+          kind,
+          expectedHeadSha: HEAD,
+          authorizationGrantId: "grant-001",
+          branchName: "feat/lane-auth",
+          ...(kind === "merge-pr" ? { pullRequestNumber: 7 } : {}),
+          ...fields,
+        } as ExecuteAuthorizedForgeActionRequest);
+      const expectRefused = async (
+        kind: (typeof KINDS)[number],
+        fields: Record<string, unknown>,
+        reason: string,
+      ) => {
+        expect(await run(kind, fields), `${kind} ${reason}`).toEqual({ outcome: "refused", reason });
+        expect(grantCalls).toBe(0);
+        expect(journal.entries).toHaveLength(0);
+        expect(seen).toHaveLength(0);
+      };
+      return { run, expectRefused, seen };
+    }
+
+    it("refuses a title or body that is not text before the grant is used", async () => {
+      for (const kind of KINDS) {
+        const rest = kind === "post-status" ? { status: STATUS } : {};
+        for (const field of ["title", "body"]) {
+          for (const value of [null, 7, false, ["text"], { text: "text" }]) {
+            const { expectRefused } = countingDeps();
+            await expectRefused(kind, { ...rest, [field]: value }, `${field} must be a string`);
+          }
+        }
+      }
+    });
+
+    it("refuses a malformed status before the grant is used", async () => {
+      const malformed: unknown[] = [
+        null,
+        "success",
+        7,
+        [],
+        [STATUS.context, STATUS.state, STATUS.description],
+        {},
+        { context: STATUS.context, state: STATUS.state },
+        { ...STATUS, description: 7 },
+        { ...STATUS, state: null },
+        { ...STATUS, context: undefined },
+        { ...STATUS, extra: "x" },
+        { ...STATUS, constructor: "x" },
+        { ...STATUS, prototype: "x" },
+        JSON.parse(`{"context":"premerge","state":"success","description":"d","__proto__":"x"}`),
+      ];
+      for (const status of malformed) {
+        const { expectRefused } = countingDeps();
+        await expectRefused("post-status", { status }, "status must be a context, a state and a description");
+      }
+    });
+
+    it("refuses a missing or misplaced status before the grant is used", async () => {
+      for (const fields of [{}, { status: undefined }]) {
+        const { expectRefused } = countingDeps();
+        await expectRefused("post-status", fields, "status is required for post-status");
+      }
+      for (const kind of ["push-and-open-pr", "push-to-pr", "merge-pr"] as const) {
+        for (const status of [STATUS, null]) {
+          const { expectRefused } = countingDeps();
+          await expectRefused(kind, { status }, "status is only valid for post-status");
+        }
+      }
+    });
+
+    it("forwards a well-formed title, body and status unchanged", async () => {
+      const opened = countingDeps();
+      const openResult = await opened.run("push-and-open-pr", { title: "A title", body: "A body\nsecond line" });
+      expect(openResult.outcome).toBe("executed");
+      expect(opened.seen).toHaveLength(1);
+      expect(opened.seen[0]).toMatchObject({ title: "A title", body: "A body\nsecond line" });
+
+      const posted = countingDeps();
+      const callerStatus: Record<string, string> = { ...STATUS };
+      const postResult = await posted.run("post-status", { status: callerStatus });
+      expect(postResult.outcome).toBe("executed");
+      expect(posted.seen).toHaveLength(1);
+      expect(posted.seen[0]?.status).toEqual(STATUS);
+      // The forge receives a copy, so a later change by the caller does not reach it.
+      expect(posted.seen[0]?.status).not.toBe(callerStatus);
+    });
+  });
+
   describe("conducted-open tier label (CP1B)", () => {
     const HEAD = "1111111111111111111111111111111111111111";
 
