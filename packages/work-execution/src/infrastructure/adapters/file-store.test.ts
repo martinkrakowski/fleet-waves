@@ -164,7 +164,8 @@ describe('withFileLock', () => {
     expect(content).toBe(foreignToken);
   });
 
-  const DEAD_PID = 4242;
+  // Above every id Linux gives out, and the largest a lock record may carry: no test worker has it.
+  const DEAD_PID = 4_194_304;
   const HOST = 'test.host';
   const BOOT = 'boot-current';
   const probes = {
