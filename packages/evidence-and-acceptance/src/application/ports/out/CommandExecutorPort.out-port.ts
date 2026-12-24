@@ -23,6 +23,13 @@ export interface CommandRunOptions {
   readonly maxBufferBytes?: number;
 }
 
+/**
+ * Typed reason a command run never reported its own exit code: a wall-clock
+ * timeout, a captured-output overrun, or a spawn failure. Free-text `error`
+ * descriptions are never classified; only this code is machine-readable.
+ */
+export type CommandRunErrorCode = 'timeout' | 'max-buffer' | 'spawn-error';
+
 /** Completed outcome of one command run, as far as this port needs it. */
 export interface CommandRunResult {
   /** Exit code, or null when the command never reported one. */
@@ -33,6 +40,11 @@ export interface CommandRunResult {
   readonly stderr: string;
   /** Spawn failure description; absent for a command that ran. */
   readonly error?: string;
+  /**
+   * Set by an executor that knows why the run never reported its own verdict.
+   * Optional: an executor may omit it, and it is never guessed from `error`.
+   */
+  readonly errorCode?: CommandRunErrorCode;
 }
 
 /** Run one argv array and return its completed outcome, fail closed. */

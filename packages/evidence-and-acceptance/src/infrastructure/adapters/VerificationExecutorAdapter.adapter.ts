@@ -270,11 +270,21 @@ function completedReceipt(
   return receipt(result, exitCode, summaryWithNote, completedAtIso, coverage);
 }
 
-function isDeadlineTimeout(
-  failure: NodeJS.ErrnoException,
+/**
+ * The answer for a check that timed out while its request had a deadline: it
+ * counts as not started, so nothing is recorded. `null` for every other run.
+ */
+function deadlineTimeoutResult(
+  timedOut: boolean,
   deadlineIso: string | undefined,
-): boolean {
-  return failure.code === 'ETIMEDOUT' && deadlineIso !== undefined;
+): ExecuteVerificationCheckResult | null {
+  if (!timedOut || deadlineIso === undefined) {
+    return null;
+  }
+  return {
+    outcome: 'not-started',
+    reason: 'verification check timed out against the deadline',
+  };
 }
 
 function interpretSpawnOutcome(
@@ -286,11 +296,9 @@ function interpretSpawnOutcome(
 ): ExecuteVerificationCheckResult {
   if (execution.error !== undefined) {
     const failure = execution.error as NodeJS.ErrnoException;
-    if (isDeadlineTimeout(failure, request.deadlineIso)) {
-      return {
-        outcome: 'not-started',
-        reason: 'verification check timed out against the deadline',
-      };
+    const notStarted = deadlineTimeoutResult(failure.code === 'ETIMEDOUT', request.deadlineIso);
+    if (notStarted !== null) {
+      return notStarted;
     }
     return receipt(
       'unknown',
@@ -445,10 +453,14 @@ export class VerificationExecutorAdapter implements VerificationExecutorPort {
     declaration: ProcedureCoverageDeclaration | undefined,
     timeoutMs: number,
     completedAtIso: string,
-  ): Promise<ExecuteVerificationCheckReceipt> {
+  ): Promise<ExecuteVerificationCheckResult> {
     const executed = await executor.run([resolved.command, ...resolved.args, request.candidateHeadSha], {
       timeoutMs,
     });
+    const notStarted = deadlineTimeoutResult(executed.errorCode === 'timeout', request.deadlineIso);
+    if (notStarted !== null) {
+      return notStarted;
+    }
     const output = [executed.stdout, executed.stderr]
       .filter((part) => part.trim().length > 0)
       .join('\n');

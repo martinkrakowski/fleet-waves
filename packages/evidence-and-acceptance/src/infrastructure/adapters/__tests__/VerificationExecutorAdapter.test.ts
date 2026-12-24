@@ -16,6 +16,7 @@ import type {
   SpawnVerificationTransport,
   VerificationExecutorOptions,
 } from '../VerificationExecutorAdapter.adapter.js';
+import type { CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import type {
   ExecuteVerificationCheckReceipt,
   ExecuteVerificationCheckRequest,
@@ -1043,5 +1044,56 @@ describe('VerificationExecutorAdapter deadline budget', () => {
     expect(result.result).toBe('unknown');
     expect(result.exitCode).toBeNull();
     expect(result.outputSummary).toBe('spawn failed: ETIMEDOUT');
+  });
+
+  function executorReturning(
+    result: Partial<CommandRunResult> & Pick<CommandRunResult, 'error'>,
+  ): VerificationExecutorAdapter {
+    return new VerificationExecutorAdapter({
+      allowListedCommands: { ci: '/opt/verify-run.sh' },
+      executor: {
+        async run() {
+          return { exitCode: null, signal: 'SIGTERM', stdout: 'partial', stderr: '', ...result };
+        },
+      },
+    });
+  }
+
+  it('returns not-started when a check through the executor times out against its deadline', async () => {
+    const adapter = executorReturning({ error: 'command timed out after 5000ms', errorCode: 'timeout' });
+
+    const deadlineIso = new Date(Date.now() + 5_000).toISOString();
+    const result = await adapter.executeVerificationCheck(checkRequest({ deadlineIso }));
+
+    expect(result).toEqual({
+      outcome: 'not-started',
+      reason: 'verification check timed out against the deadline',
+    });
+  });
+
+  it('keeps an executor timeout without a deadline as an unknown receipt', async () => {
+    const adapter = executorReturning({ error: 'command timed out after 5000ms', errorCode: 'timeout' });
+
+    const result = await adapter.executeVerificationCheck(checkRequest());
+
+    assertCompleted(result);
+    expect(result.result).toBe('unknown');
+    expect(result.exitCode).toBeNull();
+    expect(result.outputSummary).toBe('spawn failed: command timed out after 5000ms');
+  });
+
+  it.each([
+    { errorCode: 'max-buffer' as const, error: 'output exceeded the cap' },
+    { errorCode: 'spawn-error' as const, error: 'spawn ETIMEDOUT' },
+    { errorCode: undefined, error: 'command timed out after 5000ms' },
+  ])('does not read a timeout out of the error text of an executor', async ({ errorCode, error }) => {
+    const adapter = executorReturning({ error, ...(errorCode === undefined ? {} : { errorCode }) });
+
+    const deadlineIso = new Date(Date.now() + 5_000).toISOString();
+    const result = await adapter.executeVerificationCheck(checkRequest({ deadlineIso }));
+
+    assertCompleted(result);
+    expect(result.result).toBe('unknown');
+    expect(result.outputSummary).toBe(`spawn failed: ${error}`);
   });
 });
