@@ -75,12 +75,27 @@ function sessionPort(events: LaneSessionEvent[]) {
   return { port, requests };
 }
 
+const DISPATCHED = { id: 'att-1', sessionId: 'ses_test' } as AttemptRecord;
+
+/** The real session adapter over a canned runner payload. */
+function adapterOver(parts: () => readonly { type: string; text: string }[]) {
+  return new OpencodeSessionEventAdapter({
+    routeForAttempt: () => ({ ok: true, remotePort: 4096, sshHost: null, authFile: null, transport: 'local' }),
+    run: async () => ({
+      exitCode: 0,
+      stdout: `${JSON.stringify({ data: {} })}\n${JSON.stringify({ data: [{ parts: parts() }] })}\n`,
+      stderr: '',
+    }),
+    ocmRunBin: 'ocm-run',
+  });
+}
+
 function reader(overrides: Partial<AttemptTailReaderOptions> = {}) {
   const onControl = vi.fn();
   // Every look at the clock is a minute later, so the session source is always due.
   let clock = 0;
   const read = createAttemptTailReader({
-    attempt: ATTEMPT,
+    loadAttempt: async () => ATTEMPT,
     listJournal: journalOf([entry()]),
     contentPolicy: 'full',
     onControl,
@@ -171,16 +186,10 @@ describe('createAttemptTailReader', () => {
 
   it('delivers every event of a long tail from the session adapter', async () => {
     const parts = Array.from({ length: 300 }, (_, i) => ({ type: 'text', text: `part ${i + 1}` }));
-    const stdout = `${JSON.stringify({ data: {} })}\n${JSON.stringify({ data: [{ parts }] })}\n`;
-    const adapter = new OpencodeSessionEventAdapter({
-      routeForAttempt: () => ({ ok: true, remotePort: 4096, sshHost: null, authFile: null, transport: 'local' }),
-      run: async () => ({ exitCode: 0, stdout, stderr: '' }),
-      ocmRunBin: 'ocm-run',
-    });
     const { read } = reader({
-      attempt: { id: 'att-1', sessionId: 'ses_test' } as AttemptRecord,
+      loadAttempt: async () => DISPATCHED,
       listJournal: journalOf([]),
-      sessionEvents: adapter,
+      sessionEvents: adapterOver(() => parts),
     });
     const seen = [...(await eventsOf(read)), ...(await eventsOf(read)), ...(await eventsOf(read))];
     expect(seen.map((e) => e.text)).toEqual(parts.map((part) => part.text));
@@ -225,6 +234,89 @@ describe('createAttemptTailReader', () => {
       await eventsOf(read);
     }
     expect(readEvents).toHaveBeenCalledTimes(4);
+  });
+
+  it('reads session events once a later dispatch records the session', async () => {
+    let attempt = ATTEMPT;
+    const { read } = reader({
+      loadAttempt: async () => attempt,
+      listJournal: journalOf([]),
+      sessionEvents: adapterOver(() => [{ type: 'text', text: 'first' }]),
+    });
+    expect(await eventsOf(read)).toEqual([]);
+    attempt = DISPATCHED;
+    expect(cursors(await eventsOf(read))).toEqual(['runner:1']);
+  });
+
+  it.each<[string, AttemptTailReaderOptions['loadAttempt']]>([
+    ['missing', async () => null],
+    ['throwing', async () => { throw new Error('private message'); }],
+  ])('reports an unreadable attempt as unavailable (%s)', async (_name, loadAttempt) => {
+    const { read } = reader({ loadAttempt });
+    expect(await read(null)).toStrictEqual({ outcome: 'unavailable' });
+  });
+
+  it('sends a past-tail gap once and goes on when the tail passes it', async () => {
+    const parts = [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }];
+    const { read } = reader({
+      loadAttempt: async () => DISPATCHED,
+      listJournal: journalOf([]),
+      sessionEvents: adapterOver(() => parts),
+    });
+    expect(cursors(await eventsOf(read, 'runner:4'))).toEqual(['runner:4']);
+    expect(await eventsOf(read)).toEqual([]);
+    expect(await eventsOf(read)).toEqual([]);
+    parts.push(...['three', 'four', 'five'].map((text) => ({ type: 'text', text })));
+    expect((await eventsOf(read)).map((e) => e.text)).toEqual(['five']);
+  });
+
+  it.each(['ended', 'collected', 'cancelled'] as const)(
+    'ends the tail of a finished attempt after a quiet period (%s)',
+    async (state) => {
+      let clock = 0;
+      const session = sessionPort([sessionEvent(1)]);
+      const { read } = reader({
+        loadAttempt: async () => ({ ...ATTEMPT, state }),
+        sessionEvents: session.port,
+        now: () => clock,
+      });
+      expect(cursors(await eventsOf(read))).toEqual(['conductor:1', 'runner:1']);
+      for (clock = 250; clock < 30_250; clock += 250) {
+        expect(await eventsOf(read)).toEqual([]);
+      }
+      expect(await read(null)).toStrictEqual({ outcome: 'ended' });
+    },
+  );
+
+  it('starts the quiet period again when an event arrives', async () => {
+    let clock = 0;
+    const entries = [entry()];
+    const { read } = reader({
+      loadAttempt: async () => ({ ...ATTEMPT, state: 'ended' }),
+      listJournal: journalOf(entries),
+      now: () => clock,
+    });
+    await eventsOf(read);
+    await eventsOf(read);
+    clock = 29_000;
+    entries.push(entry());
+    expect(cursors(await eventsOf(read))).toEqual(['conductor:2']);
+    clock = 40_000;
+    expect(await eventsOf(read)).toEqual([]);
+    clock = 70_000;
+    expect(await read(null)).toStrictEqual({ outcome: 'ended' });
+  });
+
+  it.each(['running', 'blocked'] as const)('keeps the tail of an unfinished attempt open (%s)', async (state) => {
+    let clock = 0;
+    const { read } = reader({
+      loadAttempt: async () => ({ ...ATTEMPT, state }),
+      listJournal: journalOf([]),
+      now: () => clock,
+    });
+    for (; clock <= 120_000; clock += 10_000) {
+      expect(await eventsOf(read)).toEqual([]);
+    }
   });
 
   it('reads the cursor on the first call only', async () => {

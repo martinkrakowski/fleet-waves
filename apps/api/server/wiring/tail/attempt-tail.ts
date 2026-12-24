@@ -3,6 +3,7 @@
 // per source. Journal detail arrives already screened by the journal read, and
 // the stream parses every item again before it is written.
 import {
+  CAPACITY_RELEASE_STATES,
   parseLaneSessionCursor,
   type ActionJournalEntryRecord,
   type AttemptRecord,
@@ -16,6 +17,9 @@ const MAX_EVENTS_PER_SOURCE = 128;
 // A session read may be costly, so it has its own pace, slower than the stream poll.
 const SESSION_WAIT_MIN_MS = 1_000;
 const SESSION_WAIT_MAX_MS = 8_000;
+// Collection and later actions are journalled after an attempt ends, so its
+// tail stays open until nothing has arrived for longer than several session waits.
+const FINISHED_QUIET_MS = 30_000;
 /** Leading words of the detail the journal read returns in place of a withheld one. */
 const WITHHELD_DETAIL_PREFIX = '[detail withheld:';
 
@@ -24,7 +28,8 @@ export type AttemptTailControl =
   | readonly ['unavailable', 'session-events-unavailable'];
 
 export interface AttemptTailReaderOptions {
-  readonly attempt: AttemptRecord;
+  /** Read on every poll: a dispatch records the session after a tail may have opened. */
+  readonly loadAttempt: () => Promise<AttemptRecord | null>;
   readonly listJournal: ListAttemptJournalPort['listAttemptJournal'];
   readonly sessionEvents?: LaneSessionEventPort;
   readonly contentPolicy: 'summaries' | 'full';
@@ -65,12 +70,13 @@ function withoutOverflowGap(page: readonly LaneSessionEvent[]): readonly LaneSes
 /**
  * Cost per read: one journal listing plus at most `MAX_EVENTS_PER_SOURCE`
  * events mapped from each source. The session source is read at most once per
- * wait, which doubles while nothing new arrives.
+ * wait, which doubles while nothing new arrives. The tail of a finished attempt
+ * ends after `FINISHED_QUIET_MS` without an event.
  */
 export function createAttemptTailReader(
   options: AttemptTailReaderOptions,
 ): (after: string | null) => Promise<TailStreamReadResult> {
-  const { attempt, listJournal, sessionEvents, contentPolicy, onControl } = options;
+  const { loadAttempt, listJournal, sessionEvents, contentPolicy, onControl } = options;
   const now = options.now ?? (() => performance.now());
   let sessionWaitMs = 0;
   let sessionDueAt = Number.NEGATIVE_INFINITY;
@@ -78,6 +84,8 @@ export function createAttemptTailReader(
   let journalSeq = 0;
   let sessionSeq: number | null = null;
   let sessionReported = false;
+  let reportedGapSeq: number | null = null;
+  let quietSince: number | null = null;
 
   function start(after: string | null): void {
     started = true;
@@ -93,9 +101,17 @@ export function createAttemptTailReader(
     onControl('gap', 'other-source-restarted');
   }
 
-  async function readJournal(): Promise<LaneSessionEvent[] | null> {
+  async function readAttempt(): Promise<AttemptRecord | null> {
     try {
-      const result = await listJournal({ attemptId: attempt.id });
+      return await loadAttempt();
+    } catch {
+      return null;
+    }
+  }
+
+  async function readJournal(attemptId: string): Promise<LaneSessionEvent[] | null> {
+    try {
+      const result = await listJournal({ attemptId });
       if (result.outcome !== 'listed') {
         return null;
       }
@@ -115,7 +131,7 @@ export function createAttemptTailReader(
     return [];
   }
 
-  async function readSessionPage(port: LaneSessionEventPort): Promise<readonly LaneSessionEvent[]> {
+  async function readSessionPage(port: LaneSessionEventPort, attempt: AttemptRecord): Promise<readonly LaneSessionEvent[]> {
     try {
       const result = await port.readEvents({
         attempt,
@@ -132,14 +148,36 @@ export function createAttemptTailReader(
     }
   }
 
-  async function readSession(): Promise<readonly LaneSessionEvent[]> {
+  /** A gap standing alone leaves the position behind it, so the source repeats it. */
+  function withoutRepeatedGap(page: readonly LaneSessionEvent[]): readonly LaneSessionEvent[] {
+    const [first] = page;
+    if (page.length !== 1 || first?.kind !== 'gap') {
+      return page;
+    }
+    if (first.seq === reportedGapSeq) {
+      return [];
+    }
+    reportedGapSeq = first.seq;
+    return page;
+  }
+
+  function isOver(attempt: AttemptRecord, eventCount: number): boolean {
+    if (eventCount > 0 || !CAPACITY_RELEASE_STATES.includes(attempt.state)) {
+      quietSince = null;
+      return false;
+    }
+    quietSince ??= now();
+    return now() - quietSince >= FINISHED_QUIET_MS;
+  }
+
+  async function readSession(attempt: AttemptRecord): Promise<readonly LaneSessionEvent[]> {
     if (sessionEvents === undefined) {
       return sessionUnavailable();
     }
     if (now() < sessionDueAt) {
       return [];
     }
-    const page = await readSessionPage(sessionEvents);
+    const page = withoutRepeatedGap(await readSessionPage(sessionEvents, attempt));
     const advanced = (page.at(-1)?.seq ?? 0) > (sessionSeq ?? 0);
     sessionWaitMs = advanced
       ? SESSION_WAIT_MIN_MS
@@ -152,14 +190,18 @@ export function createAttemptTailReader(
     if (!started) {
       start(after);
     }
-    const journal = await readJournal();
-    if (journal === null) {
+    const attempt = await readAttempt();
+    const journal = attempt === null ? null : await readJournal(attempt.id);
+    if (attempt === null || journal === null) {
       return { outcome: 'unavailable' };
     }
-    const session = await readSession();
+    const session = await readSession(attempt);
     journalSeq = journal.at(-1)?.seq ?? journalSeq;
     sessionSeq = session.at(-1)?.seq ?? sessionSeq;
     const events = [...journal, ...session];
+    if (isOver(attempt, events.length)) {
+      return { outcome: 'ended' };
+    }
     return { outcome: 'events', events: contentPolicy === 'full' ? events : events.map(withoutText) };
   };
 }
