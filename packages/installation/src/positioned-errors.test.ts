@@ -155,9 +155,10 @@ function short(map: Map<string, number[]>, least: (tries: number) => number): st
 
 /**
  * Checks the copy, then visits each of its slots: near the mark with every break,
- * in turn on a fresh copy; further off with one, undone after it. Each copy with
- * the same mark text gets the next kind at a slot, and the copies of one place
- * start at different kinds. Returns the slots visited.
+ * in turn; further off with one. The slot is put back after each visit, so one
+ * copy serves them all: a copy for each slot costs a large part of the sweep.
+ * Each copy with the same mark text gets the next kind at a far slot, and the
+ * copies of one place start at different kinds. Returns the slots visited.
  */
 function sweep(copy: Marked, check: (candidate: unknown) => void, far: Far): number {
   const { file, mark, text, place, nth } = copy;
@@ -165,41 +166,46 @@ function sweep(copy: Marked, check: (candidate: unknown) => void, far: Far): num
   const shared = structuredClone(file);
   const sharedSlots = slots(shared);
   let visited = 0;
-  for (const [at, { path }] of slots(file).entries()) {
-    if (near(mark, path)) {
-      const copy = structuredClone(file);
-      const slot = slots(copy)[at];
+  for (const [at, slot] of sharedSlots.entries()) {
+    const entries = Object.entries(slot.holder);
+    if (near(mark, slot.path)) {
       for (const broken of BREAKS) {
         broken(slot);
-        check(copy);
+        check(shared);
       }
     } else {
       const kind = (at + (far.texts.get(`${text} ${at}`)?.length ?? 0) + nth) % BREAKS.length;
       note(far.texts, `${text} ${at}`, kind);
       note(far.places, `${place} ${at}`, kind);
-      const entries = Object.entries(sharedSlots[at].holder);
-      BREAKS[kind](sharedSlots[at]);
+      BREAKS[kind](slot);
       check(shared);
-      refill(sharedSlots[at].holder, entries);
     }
+    refill(slot.holder, entries);
     visited += 1;
   }
-  // Key order included: each far break was undone.
+  // Key order included: each break was undone.
   expect(JSON.stringify(shared)).toBe(JSON.stringify(file));
   return visited;
 }
 
+/** The parts a file's copies are swept in, each a test with its own time limit. */
+const PARTS = Array.from({ length: 8 }, (_, at) => at + 1);
+
 describe('positionedErrors', () => {
   // The second number counts the copies of the file and the last the distinct pairs of error and answer. Both are
   // exact: update them when the example file gains or loses a string value or a chosen name, or an error text does.
-  it.each([
+  describe.each([
     ['version 1', () => example('v1'), 82, 8_600, 70],
     ['version 2', fullV2, 346, 190_000, 487],
-  ])('answers every error of a broken %s file, with nothing from the file', (_label, build, count, floor, distinct) => {
+  ])('over a broken %s file', (label, build, count, floor, distinct) => {
+    // The parts add to these in order, and the last test reads them: run the whole group.
+    let copies: readonly Marked[] = [];
     let covered = 0;
+    let visited = 0;
     const leaked = new Set<string>();
     const unknown = new Set<string>();
     const pairs = new Set<string>();
+    const far: Far = { texts: new Map(), places: new Map() };
     const check = (candidate: unknown): void => {
       const errors = errorsOf(candidate);
       const answers = positionedErrors(candidate, errors);
@@ -218,20 +224,33 @@ describe('positionedErrors', () => {
         }
       });
     };
-    expect(errorsOf(build())).toEqual([]);
-    const copies = marked(build());
-    expect(copies).toHaveLength(count);
-    const far: Far = { texts: new Map(), places: new Map() };
-    const visited = copies.reduce((sum, copy) => sum + sweep(copy, check, far), 0);
-    expect(visited).toBe(copies.length * slots(build()).length);
-    expect(short(far.texts, (tries) => Math.min(tries, BREAKS.length))).toEqual([]);
-    expect(short(far.places, (tries) => (tries < 3 ? 0 : 2))).toEqual([]);
-    expect(far.places.size).toBeGreaterThan(0);
-    expect(pairs.size).toBe(distinct);
-    expect([...leaked]).toEqual([]);
-    expect([...unknown]).toEqual([]);
-    expect(covered).toBeGreaterThan(floor);
-  }, 60_000);
+
+    it.each(PARTS)(
+      `answers every error of a broken ${label} file, with nothing from the file: part %i of ${PARTS.length}`,
+      (part) => {
+        if (part === 1) {
+          expect(errorsOf(build())).toEqual([]);
+          copies = marked(build());
+        }
+        expect(copies).toHaveLength(count);
+        const from = Math.floor((count * (part - 1)) / PARTS.length);
+        const to = Math.floor((count * part) / PARTS.length);
+        visited += copies.slice(from, to).reduce((sum, copy) => sum + sweep(copy, check, far), 0);
+      },
+      60_000,
+    );
+
+    it(`has tried every break of the ${label} file over all its parts`, () => {
+      expect(visited).toBe(count * slots(build()).length);
+      expect(short(far.texts, (tries) => Math.min(tries, BREAKS.length))).toEqual([]);
+      expect(short(far.places, (tries) => (tries < 3 ? 0 : 2))).toEqual([]);
+      expect(far.places.size).toBeGreaterThan(0);
+      expect(pairs.size).toBe(distinct);
+      expect([...leaked]).toEqual([]);
+      expect([...unknown]).toEqual([]);
+      expect(covered).toBeGreaterThan(floor);
+    });
+  });
 
   it('answers the closed default when reading the file fails', () => {
     const hosts = new Proxy(
