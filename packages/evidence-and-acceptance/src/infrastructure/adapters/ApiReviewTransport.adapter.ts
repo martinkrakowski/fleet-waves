@@ -790,7 +790,7 @@ function buildPrompt(
     }
   }
   if (request.diffSummary !== undefined && request.diffSummary.trim() !== '') {
-    sections.push(`Scope: ${request.diffSummary.trim()}`);
+    sections.push(`Scope:\n${wrapUntrusted({ label: 'diff summary', text: request.diffSummary.trim(), nonce })}`);
   }
   if (request.reReview !== undefined && kind === 'code-review') {
     sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
