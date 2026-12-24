@@ -155,8 +155,6 @@ export interface NodeDoctorProbesDeps {
   readonly timeoutMs?: number;
   /** Wall-clock budget for the one-step seat probe. */
   readonly seatTimeoutMs?: number;
-  /** The worktree root `worktreeRootWritable` tests (`.` when omitted). */
-  readonly worktreeRoot?: string;
   /**
    * Candidate absolute paths probed for the reviewed `gh` binary. Defaults
    * to `GH_BINARY_CANDIDATES`; injectable for tests and embedders.
@@ -738,7 +736,6 @@ export function createNodeDoctorProbes(deps: NodeDoctorProbesDeps = {}): DoctorP
   const readTextFile = deps.readTextFile ?? ((path: string) => readFile(path, 'utf8'));
   const executors = { localExecutor, sshExecutor, timeoutMs };
   const repoRoot = deps.repoRoot ?? resolveRepoRoot();
-  const worktreeRoot = deps.worktreeRoot ?? '.';
   const ghAuthTimeoutMs = deps.ghAuthTimeoutMs ?? DEFAULT_GH_AUTH_TIMEOUT_MS;
 
   const readServiceEnv = (): Readonly<Record<string, string | undefined>> =>
@@ -800,9 +797,13 @@ export function createNodeDoctorProbes(deps: NodeDoctorProbesDeps = {}): DoctorP
       return parseInt(digits, 8);
     },
 
-    async worktreeRootWritable(host) {
-      const result = await runOnHost(executors, host, ['test', '-w', worktreeRoot]);
-      return succeeded(result);
+    async worktreeRootWritable(host, worktreeRoot) {
+      const directory = await runOnHost(executors, host, ['test', '-d', worktreeRoot]);
+      if (!succeeded(directory)) {
+        return false;
+      }
+      const writable = await runOnHost(executors, host, ['test', '-w', worktreeRoot]);
+      return succeeded(writable);
     },
 
     async ocmRunBinary() {

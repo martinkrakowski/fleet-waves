@@ -957,7 +957,15 @@ export function validateAllowedPathPrefix(prefix: string): string | null {
   if (segments.includes("..")) {
     return `allowedPathPrefixes entry must not contain '..': ${value}`;
   }
-  if (segments[0] === ".git" || segments[0] === ".lane") {
+  // Empty and "." segments name nothing, and some volumes fold case.
+  const named = segments
+    .filter((segment) => segment !== "" && segment !== ".")
+    .map(asciiLower);
+  if (named.length === 0) {
+    return `allowedPathPrefixes entry must not name the whole tree: ${value}`;
+  }
+  // Any depth: a nested repository or lane folder has the same name.
+  if (named.includes(".git") || named.includes(".lane")) {
     return `allowedPathPrefixes entry must not name .git or .lane: ${value}`;
   }
   return null;

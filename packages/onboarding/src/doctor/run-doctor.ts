@@ -786,10 +786,11 @@ async function worktreeWritableLine(
   probeHost: string,
   probes: DoctorProbes,
 ): Promise<DoctorLine | undefined> {
-  if (host.worktreeRoot === undefined) {
+  const { worktreeRoot } = host;
+  if (worktreeRoot === undefined) {
     return undefined;
   }
-  const writable = await safely(() => probes.worktreeRootWritable(probeHost));
+  const writable = await safely(() => probes.worktreeRootWritable(probeHost, worktreeRoot));
   if (writable === undefined) {
     return line(
       'host',

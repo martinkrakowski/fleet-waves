@@ -20,6 +20,8 @@ import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-r
 import { CI_PARITY_GATE_ARGV } from '../../../domain/ci-gate-parity.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { laneRunJournalState } from '../../../domain/lane-run-journal.js';
+import { ATTEMPT_STATES } from '../../../domain/value-objects/AttemptState.vo.js';
+import type { AttemptStateValue } from '../../../domain/value-objects/AttemptState.vo.js';
 import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type {
   PrepareLaneWorktreeRequest,
@@ -2078,6 +2080,49 @@ describe('StartLaneRunUseCase', () => {
     ).toEqual({ outcome: 'abandoned', capacity: 'released', attemptCancelled: false });
     expect(releaseSpy).toHaveBeenCalledWith(ATTEMPT_ID, LATER);
     expect(await heldFor(harness.executionJournal, ATTEMPT_ID)).toBe(false);
+  });
+
+  /** What abandoning does with an attempt in each state; the compiler checks that none is missing. */
+  const ABANDON_BY_STATE: Record<AttemptStateValue, 'cancels' | 'releases' | 'keeps'> = {
+    'intent-recorded': 'cancels',
+    dispatching: 'keeps',
+    running: 'keeps',
+    reconciling: 'keeps',
+    blocked: 'keeps',
+    ended: 'releases',
+    collected: 'releases',
+    cancelled: 'releases',
+  };
+  const statesThat = (effect: 'releases' | 'keeps') =>
+    ATTEMPT_STATES.filter((state) => ABANDON_BY_STATE[state] === effect);
+
+  /** A start that stopped before the run record, its saved attempt then read back in `state`. */
+  async function abandonAttemptIn(state: string) {
+    const harness = makeHarness();
+    harness.failNextRunCreate();
+    await harness.useCase.startLaneRun(requestFixture());
+    const saved = (await harness.attemptRepoStore.findAttemptById(ATTEMPT_ID))!;
+    vi.spyOn(harness.attemptRepoStore, 'findAttemptById').mockResolvedValue({ ...saved, state } as AttemptRecord);
+    const releaseSpy = vi.spyOn(harness.executionJournal, 'releaseCapacityReservation');
+    const result = await harness.useCase.abandonStart({ runId: RUN_ID, attemptId: ATTEMPT_ID, nowIso: LATER });
+    return { result, releaseSpy, held: await heldFor(harness.executionJournal, ATTEMPT_ID) };
+  }
+
+  it('an attempt that may still run keeps its reservation', async () => {
+    for (const state of [...statesThat('keeps'), 'state-from-elsewhere']) {
+      const { result, releaseSpy, held } = await abandonAttemptIn(state);
+      expect(result, state).toEqual({ outcome: 'refused', reason: 'attempt-not-prepared' });
+      expect(releaseSpy, state).not.toHaveBeenCalled();
+      expect(held, state).toBe(true);
+    }
+  });
+
+  it('an ended attempt releases its reservation', async () => {
+    for (const state of statesThat('releases')) {
+      const { result, held } = await abandonAttemptIn(state);
+      expect(result, state).toEqual({ outcome: 'abandoned', capacity: 'released', attemptCancelled: false });
+      expect(held, state).toBe(false);
+    }
   });
 
   it('test 2c: a model assignment that is not the selected first-pass seat is refused before any reserve', async () => {

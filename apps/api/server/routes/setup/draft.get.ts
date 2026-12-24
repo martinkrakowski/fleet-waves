@@ -1,17 +1,15 @@
 // GET /setup/draft: the editable draft of the current installation file and
 // the file's hash, both taken from one read. A file the loader refuses is
-// answered with the hash and one fixed text: apart from the hash, nothing in
-// that answer depends on the file. The telemetry salt is never sent: it is left
-// out of the draft and named in `withheld`.
+// answered with the hash and its errors, which name places by position and
+// quote nothing from the file. The telemetry salt is never sent: it is left out
+// of the draft and named in `withheld`.
 import type { H3Event } from "h3";
 import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
-import { resolveInstallationFile } from "@fleet/installation";
+import { positionedErrors, resolveInstallationFile } from "@fleet/installation";
 import { draftFromCurrent, readInstallationFile } from "@fleet/onboarding";
 import type { HostDraftCandidate } from "@fleet/onboarding";
 
 import { isPlainObject } from "../../wiring/http-input";
-
-const REFUSED_ERROR = "the installation file is not valid; no draft can be made from it";
 
 /** The candidate without the telemetry salt, as a copy, and what was left out. */
 function withholdSalt(candidate: HostDraftCandidate): {
@@ -53,7 +51,7 @@ export default defineEventHandler(async (event: H3Event) => {
   const draft = draftFromCurrent(current.value);
   if (draft.kind === "refused") {
     setResponseStatus(event, 422);
-    return { hash: current.hash, kind: draft.kind, errors: [REFUSED_ERROR] };
+    return { hash: current.hash, kind: draft.kind, errors: positionedErrors(current.value, draft.errors) };
   }
   return { hash: current.hash, ...draft, ...withholdSalt(draft.candidate) };
 });
