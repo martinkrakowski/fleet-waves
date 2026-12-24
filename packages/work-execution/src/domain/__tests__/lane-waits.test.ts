@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { deriveLaneWaits } from '../lane-waits.js';
+import {
+  OWNER_ITEMS_READ_LIMIT,
+  OWNER_QUESTIONS_READ_LIMIT,
+} from '../../application/ports/out/OwnerItemsReadPort.out-port.js';
+import { MAX_LANE_WAITS_OWNER_ITEMS, deriveLaneWaits } from '../lane-waits.js';
 import type { DeriveLaneWaitsResult, LaneWaits, WaitNode } from '../lane-waits.js';
 import { BOARD_SOURCES, DEFAULT_BOARD_POLICY } from '../work-board-facts.js';
+import type { BoardOwnerEntry } from '../owner-entries.js';
 import type { BoardPlanFact, BoardSource, LaneRef, SourceReading } from '../work-board-facts.js';
 import type {
   BoardLaneCard,
@@ -1085,5 +1090,77 @@ describe('WB2c Luna review round 1 (card field contracts)', () => {
 
   it('refuses a malformed waitingOn reason', () => {
     expect(result({ waitingOn: [{ origin: 'bogus', id: 'i', kind: 'merge', subject: null, sinceIso: NOW }] })).toEqual(refuse);
+  });
+});
+
+describe('a board with many owner items and done entries', () => {
+  const refuse = { ok: false, reason: 'invalid-board' };
+  const lanes = [card(REF_A, 'queued', { waitsOn: [seatRow()] })];
+
+  function ownerEntry(index: number): BoardOwnerEntry {
+    const id = 'item-' + index;
+    return {
+      origin: 'owner-item',
+      id,
+      projectId: PROJECT,
+      kind: 'decision',
+      subject: 'subject of ' + id,
+      sinceIso: NOW,
+      gating: true,
+      gatesLanes: [keyOf(REF_A), keyOf(REF_B)],
+      namesLanes: [keyOf(REF_C), keyOf(REF_D)],
+      placement: 'lane-reason',
+      questionIds: ['q-' + index + '-1', 'q-' + index + '-2'],
+    };
+  }
+
+  const ownerEntries = (count: number) => Array.from({ length: count }, (_, index) => ownerEntry(index));
+
+  it('holds as many owner items as the two read limits together', () => {
+    expect(MAX_LANE_WAITS_OWNER_ITEMS).toBe(OWNER_ITEMS_READ_LIMIT + OWNER_QUESTIONS_READ_LIMIT);
+  });
+
+  it('derives the waits on a board that holds as many owner items as the reads allow', () => {
+    const input = board(lanes, { ownerItems: ownerEntries(MAX_LANE_WAITS_OWNER_ITEMS) });
+    const result = deriveLaneWaits(input, REF_A);
+    expect(result.ok && result.lane.label).toBe('A');
+  });
+
+  it('derives the waits on a board with a full done column', () => {
+    const badge = { kind: 'merge-integrity', repository: 'o/r', number: 1, readAtIso: NOW };
+    const entries = Array.from({ length: 10_000 }, (_, index) => ({
+      kind: 'unlinked-merge',
+      repository: 'o/r',
+      number: index + 1,
+      projectId: PROJECT,
+      headSha: 'abc',
+      mergedAtIso: NOW,
+      firstSeenAtIso: NOW,
+      merger: 'fleet',
+      badges: [badge, badge, badge],
+    }));
+    const input = board(lanes);
+    const columns = { ...input.columns, done: { entries, hiddenByWindow: 0, notRead: [] } };
+    const result = deriveLaneWaits({ ...input, columns }, REF_A);
+    expect(result.ok && result.lane.label).toBe('A');
+  });
+
+  it('refuses a board with one owner item more than the limit', () => {
+    const entries = ownerEntries(MAX_LANE_WAITS_OWNER_ITEMS + 1);
+    expect(deriveLaneWaits(board(lanes, { ownerItems: entries }), REF_A)).toEqual(refuse);
+    expect(deriveLaneWaits(board(lanes, { ownerItems: entries.slice(1) }), REF_A).ok).toBe(true);
+  });
+
+  it('refuses a board whose last owner item cannot be copied', () => {
+    const secretShaped = 'gh' + 'p_' + 'x'.repeat(36);
+    const tooMany = Array.from({ length: 5_000 }, (_, index) => 'q-' + index);
+    const before = ownerEntries(100);
+    for (const last of [
+      { ...ownerEntry(100), subject: secretShaped },
+      { ...ownerEntry(100), questionIds: tooMany },
+    ]) {
+      expect(deriveLaneWaits(board(lanes, { ownerItems: [...before, last] }), REF_A)).toEqual(refuse);
+    }
+    expect(deriveLaneWaits(board(lanes, { ownerItems: [...before, ownerEntry(100)] }), REF_A).ok).toBe(true);
   });
 });

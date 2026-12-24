@@ -13,6 +13,7 @@ import type {
 import {
   buildSettingsSummary,
   SETTINGS_UNKNOWN_STATUS_ERROR,
+  withoutSettingsLocations,
 } from '../../index.js';
 
 /** The fixture salt: 64 lowercase hex characters, never echoed. */
@@ -294,5 +295,19 @@ describe('settings summary (U7)', () => {
     expect(summary.status).toBe('invalid');
     expect(summary.errors).toEqual([SETTINGS_UNKNOWN_STATUS_ERROR]);
     expect(summary.hosts).toEqual([]);
+  });
+});
+
+describe('withoutSettingsLocations', () => {
+  it('drops the loader errors and the file of an invalid result', () => {
+    const summary = withoutSettingsLocations(
+      buildSettingsSummary({
+        status: 'invalid',
+        file: '/etc/fleet/fleet.json',
+        errors: ['/etc/fleet/fleet.json: invalid JSON'],
+      }),
+    );
+    expect(summary.status).toBe('invalid');
+    expect(JSON.stringify(summary)).not.toContain('/etc/fleet');
   });
 });

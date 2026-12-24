@@ -21,11 +21,11 @@ describe("LiveOperationsCard acceptance wiring", () => {
   });
 
   it("opens the AlertBox and waits for an explicit confirm, never firing on click", () => {
-    expect(card).toContain('onClick={() => setAcceptanceOpen(true)}');
+    expect(card).toContain('onClick={() => openWhenIdle(() => setAcceptanceOpen(true))}');
     expect(card).toContain('tone="accent"');
     expect(card).toContain('confirmLabel="Request acceptance"');
     expect(card).toContain('cancelLabel="Cancel"');
-    expect(card).toContain('onConfirm={() => void confirmAcceptance()}');
+    expect(card).toContain('onConfirm={() => confirmAcceptance()}');
     expect(card).toContain('onCancel={() => setAcceptanceOpen(false)}');
     expect(card).toContain("confirmDisabled=");
   });
@@ -47,9 +47,20 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(card).not.toMatch(/console\./);
   });
 
-  it("disables the button with the eligibility reason and repeats clicks while pending", () => {
-    expect(card).toContain("disabled={!eligibility.eligible || running !== null}");
+  it("disables the button with the eligibility reason", () => {
+    expect(card).toContain("disabled={!eligibility.eligible}");
     expect(card).toContain("{eligibility.reason}");
+  });
+
+  it("leaves a trigger focusable while a write runs: never natively disabled for it", () => {
+    expect(card.match(/(?<![-\w])disabled=\{[^}]*\}/g)).toEqual([
+      "disabled={disabledReason !== null}",
+      "disabled={!eligibility.eligible}",
+      "disabled={acceptancePending}",
+      "disabled={hint.disabledReason !== null}",
+    ]);
+    expect(card).toContain('aria-disabled={!eligibility.eligible || running !== null ? "true" : undefined}');
+    expect(card).toContain("if (attemptWrites.get(data.attemptId).running === null) open();");
   });
 
   it("renders the reviewer model input empty by default, with the seat as read-only hint only", () => {
@@ -83,8 +94,10 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(card).toContain('result.kind === "unknown"');
     expect(card).toContain('result.kind === "malformed-response"');
     expect(card).toContain("Acceptance answer named a different head.");
-    expect(card).toContain("Request acceptance outcome unknown for attempt");
-    expect(card).toContain("Request acceptance answered for a different head for attempt");
+    // Without the id: the page puts it in front for another attempt.
+    expect(card).toContain('announcement = "Acceptance requested";');
+    expect(card).toContain('announcement = "Request acceptance outcome unknown";');
+    expect(card).toContain('announcement = "Request acceptance answered for a different head";');
   });
 
   it("reloads and says what to do after an unknown acceptance", () => {
@@ -98,13 +111,13 @@ describe("LiveOperationsCard acceptance wiring", () => {
 
   it("only opens a dialog on a click; a write follows its confirm alone", () => {
     expect(card.match(/onClick=\{[^\n]*/g)).toEqual([
-      "onClick={() => setPendingOp(op)}",
-      "onClick={() => setAcceptanceOpen(true)}",
+      "onClick={() => openWhenIdle(() => setPendingOp(op))}",
+      "onClick={() => openWhenIdle(() => setAcceptanceOpen(true))}",
       "onClick={() => void copy(hint)}",
     ]);
     for (const name of ["confirmAction", "confirmAcceptance"]) {
       expect(card.match(new RegExp(`${name}\\(`, "g"))).toHaveLength(2);
-      expect(card).toMatch(new RegExp(`onConfirm=\\{\\(\\) => void ${name}\\(`));
+      expect(card).toMatch(new RegExp(`onConfirm=\\{\\(\\) => ${name}\\(`));
     }
     expect(card.match(/executeWrite\(/g)).toHaveLength(1);
     expect(card.match(/requestAttemptAcceptance\(/g)).toHaveLength(1);

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   constants,
+  existsSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -618,6 +619,155 @@ describe("API /setup routes", () => {
     });
   });
 
+  describe("a withheld setting is kept", () => {
+    // Made up, and assembled so that no long literal sits in the code.
+    const SALT = "9a8b7c6d5e4f3021".repeat(4);
+    const KEEP = ["policy.telemetry.salt"];
+    const BASE = JSON.parse(VALID_INSTALLATION) as { policy: object };
+    const WITH_SALT = `${JSON.stringify(
+      { ...BASE, policy: { ...BASE.policy, telemetry: { enabled: true, salt: SALT } } },
+      null,
+      2,
+    )}\n`;
+
+    type Draft = { policy: { telemetry: Record<string, unknown> } };
+    interface Answer {
+      ok?: boolean;
+      status?: string;
+      reason?: string;
+      errors?: string[];
+      diff?: { removed: string[]; added: string[] };
+    }
+
+    /** The answer, after a look at its whole text for any part of the salt. */
+    async function send(path: string, body?: unknown): Promise<{ status: number; body: Answer }> {
+      const response = await fetch(`${baseUrl}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const text = await response.text();
+      expect(text).not.toContain(SALT.slice(0, 8));
+      return { status: response.status, body: JSON.parse(text) as Answer };
+    }
+
+    async function draft(): Promise<{ hash: string; candidate: Draft }> {
+      const result = await send("/setup/draft");
+      expect(result.status).toBe(200);
+      return result.body as unknown as { hash: string; candidate: Draft };
+    }
+
+    function fileText(): string {
+      return readFileSync(installationFile, "utf8");
+    }
+
+    it("writes the old salt and the edit after draft and validate", async () => {
+      writeFileSync(installationFile, WITH_SALT, { mode: 0o600 });
+      const { hash, candidate } = await draft();
+      candidate.policy.telemetry.projectName = "edited";
+
+      const checked = await send("/setup/validate", { candidate, keep: KEEP });
+      expect(checked.body).toMatchObject({ ok: true, errors: [] });
+      expect(checked.body.diff!.added.join("\n")).toContain('"projectName": "edited"');
+      // The salt did not change, so no line of the diff names it.
+      expect([...checked.body.diff!.added, ...checked.body.diff!.removed].join("\n")).not.toContain('"salt"');
+
+      const written = await send("/setup/write", { candidate, keep: KEEP, expectedHash: hash });
+      expect(written.body).toMatchObject({ status: "written" });
+      const expected = JSON.parse(WITH_SALT) as Draft;
+      expected.policy.telemetry.projectName = "edited";
+      expect(JSON.parse(fileText())).toEqual(expected);
+    });
+
+    it("takes an empty list as no field", async () => {
+      writeFileSync(installationFile, WITH_SALT, { mode: 0o600 });
+      const { hash, candidate } = await draft();
+      const checked = await send("/setup/validate", { candidate, keep: [] });
+      expect(checked.body).toMatchObject({ ok: false, errors: ["policy.telemetry.salt: required when enabled"] });
+      const written = await send("/setup/write", { candidate, keep: [], expectedHash: hash });
+      expect(written.status).toBe(422);
+      expect(fileText()).toBe(WITH_SALT);
+    });
+
+    it.each([
+      ["null", null],
+      ["a string", "policy.telemetry.salt"],
+      ["an unknown name", ["policy.telemetry.projectName"]],
+      ["a duplicate", [...KEEP, ...KEEP]],
+    ])("answers 400 to a keep that is %s", async (_label, keep) => {
+      writeFileSync(installationFile, WITH_SALT, { mode: 0o600 });
+      const { hash, candidate } = await draft();
+      for (const route of ["validate", "write"]) {
+        const result = await send(`/setup/${route}`, { candidate, keep, expectedHash: hash });
+        expect(result.status).toBe(400);
+        expect(result.body).toEqual({ error: 'keep must be a list that holds "policy.telemetry.salt" at most once' });
+      }
+      expect(fileText()).toBe(WITH_SALT);
+    });
+
+    const VERSION_1 = JSON.stringify({ schemaVersion: 1, runner: { agent: "build", model: "example/model-one" } });
+    const OFF = { ...BASE, policy: { ...BASE.policy, telemetry: { enabled: false } } };
+
+    it.each([
+      ["the candidate holds its own value", WITH_SALT, { ...OFF, policy: { telemetry: { salt: null } } },
+        "the candidate holds its own value"],
+      ["the candidate has no telemetry policy", WITH_SALT, BASE, "the candidate has no telemetry policy"],
+      ["there is no current file", undefined, OFF, "there is no current file"],
+      ["the current file is refused", WITH_SALT.replace('"enabled": true', '"enabled": 5'), OFF,
+        "the current file is not accepted"],
+      ["the current file is version 1", VERSION_1, OFF, "the current file holds none"],
+    ])("refuses when %s", async (_label, current, candidate, why) => {
+      if (current !== undefined) writeFileSync(installationFile, current, { mode: 0o600 });
+      const error = `policy.telemetry.salt: cannot be kept; ${why}`;
+      const checked = await send("/setup/validate", { candidate, keep: KEEP });
+      expect(checked.status).toBe(200);
+      expect(checked.body).toMatchObject({ ok: false, errors: [error] });
+      // The diff is of the candidate as it was received.
+      expect(checked.body.diff).toEqual((await send("/setup/validate", { candidate })).body.diff);
+
+      const expectedHash = current === undefined ? "absent" : createHash("sha256").update(current).digest("hex");
+      const written = await send("/setup/write", { candidate, keep: KEEP, expectedHash });
+      expect(written.status).toBe(422);
+      expect(written.body).toMatchObject({ reason: "invalid", errors: [error] });
+      expect(current === undefined ? existsSync(installationFile) : fileText() === current).toBe(
+        current !== undefined,
+      );
+    });
+
+    it("answers changed when the file changed after the draft, and writes nothing", async () => {
+      writeFileSync(installationFile, WITH_SALT, { mode: 0o600 });
+      const { hash, candidate } = await draft();
+      writeFileSync(installationFile, VALID_INSTALLATION);
+      const written = await send("/setup/write", { candidate, keep: KEEP, expectedHash: hash });
+      expect(written.status).toBe(409);
+      expect(written.body).toMatchObject({ reason: "changed" });
+      expect(fileText()).toBe(VALID_INSTALLATION);
+    });
+
+    it("has nothing to keep for a converted draft of a version 1 file", async () => {
+      writeFileSync(installationFile, VERSION_1, { mode: 0o600 });
+      const { hash, candidate } = await draft();
+      const edited = { ...candidate, policy: { telemetry: { enabled: false } } };
+      const kept = await send("/setup/write", { candidate: edited, keep: KEEP, expectedHash: hash });
+      expect(kept.body).toMatchObject({
+        reason: "invalid",
+        errors: ["policy.telemetry.salt: cannot be kept; the current file holds none"],
+      });
+      expect(fileText()).toBe(VERSION_1);
+    });
+
+    it("answers the rules of a kept candidate by position", async () => {
+      writeFileSync(installationFile, WITH_SALT, { mode: 0o600 });
+      const { hash, candidate } = await draft();
+      const marked = { ...candidate, hosts: { Qz9xKv7wJq: { transport: "Qz9xKv7wJq" } } };
+      const checked = await send("/setup/validate", { candidate: marked, keep: KEEP });
+      const written = await send("/setup/write", { candidate: marked, keep: KEEP, expectedHash: hash });
+      expect(checked.body.errors).toContain('hosts[0].transport: must be "local" or "ssh"');
+      expect(written.body.errors).toEqual(checked.body.errors);
+      expect(JSON.stringify(written.body)).not.toContain("Qz9xKv7wJq");
+    });
+  });
+
   describe("POST /setup/doctor", () => {
     it("refuses non-boolean flags", async () => {
       expect((await post("/setup/doctor", { probeSeats: "yes" })).status).toBe(400);
@@ -888,5 +1038,34 @@ describe("API /setup routes", () => {
       const body = { pad: pad(256 * 1024 + 1 - JSON.stringify({ pad: "" }).length) };
       expect((await post("/setup/validate", body)).status).toBe(413);
     });
+  });
+
+  describe("a candidate with very many errors", () => {
+    it("is refused by validate like any other", async () => {
+      const file = JSON.parse(VALID_INSTALLATION) as { policy: object; seats: object[] };
+      const candidate = {
+        ...file,
+        policy: {
+          ...file.policy,
+          forbiddenRoutes: Array.from({ length: 100 }, () => ({ tool: "a", modelPattern: "*" })),
+        },
+        seats: [
+          ...file.seats,
+          ...Array.from({ length: 2500 }, (_, at) => ({
+            id: `s${at}`,
+            tool: "a",
+            model: "m",
+            roles: ["reviewer"],
+            costClass: "paid",
+          })),
+        ],
+      };
+      const result = await post("/setup/validate", { candidate });
+      expect(result.status).toBe(200);
+      const body = result.body as { ok: boolean; errors: string[] };
+      expect(body.ok).toBe(false);
+      expect(body.errors).toHaveLength(250_000);
+      expect(body.errors.at(-1)).toMatch(/^policy\.forbiddenRoutes\[99\]: the seat seats\[\d+\] matches/);
+    }, 60_000);
   });
 });

@@ -654,6 +654,15 @@
   },
   {
     "method": "GET",
+    "path": "/v1/settings",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
     "path": "/v1/snapshots",
     "envelope": [
       "operationId",

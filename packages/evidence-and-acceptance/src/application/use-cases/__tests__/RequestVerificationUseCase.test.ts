@@ -579,3 +579,33 @@ describe('RequestVerificationUseCase identity comparison (M13)', () => {
     expect(await repo.findAssessmentById('asm-executor-not-started')).toBeNull();
   });
 });
+
+describe('RequestVerificationUseCase save of finished checks', () => {
+  it('passes on a store error that is not a revision conflict unchanged, after one save', async () => {
+    const failure = new Error('store unavailable');
+    let saves = 0;
+    const repo = new InMemoryAssessmentRepo([sampleRecord()]);
+    repo.saveAssessment = async () => {
+      saves += 1;
+      throw failure;
+    };
+    const executor = new StubExecutor();
+    const useCase = new RequestVerificationUseCase({ repo, executor, archive: new StubArchive() });
+
+    await expect(
+      useCase.requestVerification({
+        assessmentId: 'asm-1',
+        projectId: 'proj-1',
+        attemptId: 'att-1',
+        candidateHeadSha: HEAD1,
+        policyRevision: 'pol-1',
+        hostId: 'host-1',
+        implementerModel: 'anthropic/claude-3-5-sonnet',
+        requiredChecks: ['lint'],
+      }),
+    ).rejects.toBe(failure);
+
+    expect(saves).toBe(1);
+    expect(executor.calls).toHaveLength(1);
+  });
+});

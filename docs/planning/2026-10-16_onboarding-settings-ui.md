@@ -89,8 +89,9 @@ Setup routes:
 | `/setup/state` | GET | Exists, schema version, file hash, profile. Nothing from credential files. |
 | `/setup/detect` | POST | Platform and tool detection (POST because it spawns processes). |
 | `/setup/recommend` | POST | Recommender proposal with reasons. |
-| `/setup/validate` | POST | Dry run: loader errors (no values) and the diff against the current file. |
-| `/setup/write` | POST | Draft and `expectedHash` (or `absent`); compare-and-swap; atomic; returns the new hash. |
+| `/setup/draft` | GET | Editable draft of the current file and its hash, without the telemetry salt, which `withheld` names. |
+| `/setup/validate` | POST | Dry run: loader errors (no values) and the diff against the current file. Optional `keep`. |
+| `/setup/write` | POST | Draft and `expectedHash` (or `absent`); compare-and-swap; atomic; returns the new hash. Optional `keep`: `["policy.telemetry.salt"]` takes the salt from the file that is replaced. |
 | `/setup/doctor` | POST | Streams doctor lines as a chunked JSON-lines response (read with `fetch` and a stream reader, so it carries headers; no `EventSource`, no token in a query string). Reports paths and modes only. |
 
 ### The web side
@@ -113,7 +114,8 @@ port counts as same-site. The top-level document GET of `/settings` accepts `Sec
 `http://localhost:<webPort>` (port included); a missing `Origin` on non-GET is refused. The
 `Host` header must equal `127.0.0.1:<webPort>` or `localhost:<webPort>` (DNS-rebinding guard). In setup mode the web server serves only `/settings`, `/settings/*` and its static asset prefix; every other path of the app returns 404, so no other same-origin page exists that could read the session from `sessionStorage`.
 
-**The proxy.** The web server forwards only a fixed map of six operations to the six setup routes over
+**The proxy.** The web server forwards only a fixed map of six operations, one for each setup route
+above except `/setup/draft`, over
 the Unix socket using Node's `http.request({ socketPath })` (it streams, so the doctor route works; the built-in `fetch` has no socket option), with the setup token added server-side; there is no path passthrough. It never holds the `/v1` token
 (startup refuses if it is present). The doctor stream is proxied same-origin.
 

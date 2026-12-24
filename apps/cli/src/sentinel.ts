@@ -87,7 +87,7 @@ import {
 
 import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, resolveTelemetryPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
 
-import { runGhSubprocess } from './composition.js';
+import { runGhSubprocess } from './composition/subprocess.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
 import { denseList, ownData, readGateRepeatFailures } from './sentinel-gate-failures.js';
 import type { CliIo } from './index.js';

@@ -69,7 +69,6 @@ export function LiveOperationsCard({
 }) {
   const [pendingOp, setPendingOp] = useState<AttemptWriteOp | null>(null);
   const { running, banner } = useAttemptWrite(data.attemptId);
-  const inFlightOp = running === "acceptance" ? null : running;
   const acceptancePending = running === "acceptance";
   const [acceptanceOpen, setAcceptanceOpen] = useState(false);
   const [reviewerModel, setReviewerModel] = useState("");
@@ -109,15 +108,19 @@ export function LiveOperationsCard({
     attemptWrites.finish(data.attemptId, outcome, reload);
   }
 
-  async function confirmAction(op: AttemptWriteOp): Promise<void> {
+  // A trigger stays focusable while a write runs, so the click is refused here.
+  function openWhenIdle(open: () => void): void {
+    if (attemptWrites.get(data.attemptId).running === null) open();
+  }
+
+  function confirmAction(op: AttemptWriteOp): void {
     if (attempt === null) {
       setPendingOp(null);
       return;
     }
     const send = () => sendAction(op, attempt);
-    if (await attemptWrites.run(data.attemptId, op, ACTION_SPECS[op].label, send)) {
-      setPendingOp(null);
-    }
+    const started = attemptWrites.start(data.attemptId, op, ACTION_SPECS[op].label, send, Date.now());
+    if (started !== null) setPendingOp(null);
   }
 
   async function sendAction(op: AttemptWriteOp, attempt: AttemptDetail): Promise<void> {
@@ -190,7 +193,7 @@ export function LiveOperationsCard({
     }
   }
 
-  async function confirmAcceptance(): Promise<void> {
+  function confirmAcceptance(): void {
     if (
       attempt === null ||
       !eligibility.eligible ||
@@ -202,9 +205,8 @@ export function LiveOperationsCard({
     }
     const head = eligibility.candidateHeadSha;
     const send = () => sendAcceptance(attempt, head);
-    if (await attemptWrites.run(data.attemptId, "acceptance", "Request acceptance", send)) {
-      setAcceptanceOpen(false);
-    }
+    const started = attemptWrites.start(data.attemptId, "acceptance", "Request acceptance", send, Date.now());
+    if (started !== null) setAcceptanceOpen(false);
   }
 
   async function sendAcceptance(attempt: AttemptDetail, candidateHeadSha: string): Promise<void> {
@@ -215,7 +217,7 @@ export function LiveOperationsCard({
     });
     let announcement = "Request acceptance did not complete";
     if (result.ok && result.outcome === "accepted") {
-      announcement = `Acceptance requested for attempt ${attempt.id}`;
+      announcement = "Acceptance requested";
       setBanner({
         tone: "ok",
         title: "Acceptance requested.",
@@ -234,7 +236,7 @@ export function LiveOperationsCard({
         detail: result.reason,
         followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
       });
-      announcement = `Request acceptance outcome unknown for attempt ${attempt.id}`;
+      announcement = "Request acceptance outcome unknown";
     } else if (!result.ok && result.kind === "malformed-response") {
       // An acceptance was recorded, for another head than the one confirmed.
       setBanner({
@@ -243,7 +245,7 @@ export function LiveOperationsCard({
         detail: result.reason,
         followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
       });
-      announcement = `Request acceptance answered for a different head for attempt ${attempt.id}`;
+      announcement = "Request acceptance answered for a different head";
     } else {
       setBanner({
         tone: "danger",
@@ -276,9 +278,9 @@ export function LiveOperationsCard({
               <Button
                 variant="outline"
                 tone={spec.tone}
-                disabled={disabled}
+                disabled={disabledReason !== null}
                 aria-disabled={disabled ? "true" : undefined}
-                onClick={() => setPendingOp(op)}
+                onClick={() => openWhenIdle(() => setPendingOp(op))}
               >
                 {spec.label}
               </Button>
@@ -290,9 +292,8 @@ export function LiveOperationsCard({
                 tone={spec.tone === "danger" ? "danger" : "neutral"}
                 title={`${spec.label} attempt ${data.attemptId}?`}
                 confirmLabel={spec.label}
-                confirmDisabled={inFlightOp !== null}
-                busy={inFlightOp === op}
-                onConfirm={() => void confirmAction(op)}
+                confirmDisabled={running !== null}
+                onConfirm={() => confirmAction(op)}
                 onCancel={() => setPendingOp(null)}
               >
                 <p>{spec.does}</p>
@@ -306,9 +307,9 @@ export function LiveOperationsCard({
           <Button
             variant="outline"
             tone="neutral"
-            disabled={!eligibility.eligible || running !== null}
-            aria-disabled={!eligibility.eligible ? "true" : undefined}
-            onClick={() => setAcceptanceOpen(true)}
+            disabled={!eligibility.eligible}
+            aria-disabled={!eligibility.eligible || running !== null ? "true" : undefined}
+            onClick={() => openWhenIdle(() => setAcceptanceOpen(true))}
           >
             Request acceptance
           </Button>
@@ -341,8 +342,7 @@ export function LiveOperationsCard({
                   acceptanceRequest === null ||
                   !acceptanceRequest.ok
                 }
-                busy={acceptancePending}
-                onConfirm={() => void confirmAcceptance()}
+                onConfirm={() => confirmAcceptance()}
                 onCancel={() => setAcceptanceOpen(false)}
               >
                 {acceptanceRequest !== null && acceptanceRequest.ok ? (

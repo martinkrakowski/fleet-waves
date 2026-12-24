@@ -54,7 +54,11 @@ function journalEvent(entry: ActionJournalEntryRecord, seq: number): LaneSession
   };
 }
 
-/** Stands at the journal's end for a cursor that names later entries. */
+/**
+ * Stands at the journal's end for a cursor that names later entries. Unlike
+ * other gaps, its `seq` is the journal length, not the last missing seq: the
+ * named entries, `seq + 1 .. seq + summary.missing`, do not exist.
+ */
 function pastEndGap(attemptId: string, length: number, missing: number): LaneSessionEvent {
   return {
     schemaVersion: 1,

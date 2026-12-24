@@ -396,6 +396,14 @@ describe('createAttemptTailReader', () => {
     expect(cursors(await eventsOf(read))).toEqual([`conductor:${length + 1}`]);
   });
 
+  it('reports no past-the-end gap when the journal is shorter after the first read', async () => {
+    const entries = [entry(), entry()];
+    const { read } = reader({ listJournal: journalOf(entries) });
+    expect(cursors(await eventsOf(read))).toEqual(['conductor:1', 'conductor:2']);
+    entries.length = 0;
+    expect(await eventsOf(read)).toEqual([]);
+  });
+
   it('a cursor at the end of the journal is no gap', async () => {
     const entries = [entry(), entry()];
     const { read } = reader({ listJournal: journalOf(entries) });
