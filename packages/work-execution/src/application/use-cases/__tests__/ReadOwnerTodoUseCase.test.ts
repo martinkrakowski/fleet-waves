@@ -22,6 +22,9 @@ import {
   ReadOwnerTodoUseCase,
   type ReadOwnerTodoDependencies,
 } from '../ReadOwnerTodoUseCase.use-case.js';
+import { OwnerItemsReadAdapter } from '../../../infrastructure/adapters/OwnerItemsReadAdapter.adapter.js';
+import { deriveOwnerEntries } from '../../../domain/owner-entries.js';
+import type { BoardQuestionFact } from '../../../domain/work-board-facts.js';
 
 const NOW = '2026-11-28T12:00:00.000Z';
 const READ_AT = '2026-11-28T11:59:00.000Z';
@@ -1081,3 +1084,108 @@ describe('ReadOwnerTodoUseCase board refusals (TD6)', () => {
 });
 
 
+
+describe('ReadOwnerTodoUseCase question bounds', () => {
+  const OPEN_IDS = ['q-open-1', 'q-open-2', 'q-open-3'];
+
+  function questionFacts(count: number): Record<string, unknown>[] {
+    return Array.from({ length: count }, (_, index) => questionFact({ questionId: `q-${index}` }));
+  }
+
+  function entries(count: number): Record<string, unknown>[] {
+    return Array.from({ length: count }, (_, index) => boardEntry({ id: `oi-${index}` }));
+  }
+
+  /** The real adapter over 500 stored questions, all answered but three. */
+  function storedQuestionsPort(): OwnerItemsReadAdapter {
+    const record = (questionId: string, state: string, answer: unknown): Record<string, unknown> => ({
+      questionId,
+      title: 'Which base?',
+      state,
+      askedAt: ASKED_AT,
+      blocks: [],
+      answer,
+    });
+    const records = [
+      ...Array.from({ length: 497 }, (_, index) =>
+        record(`q-closed-${index}`, 'answered', { shape: 'accept', optionId: 'opt-1', text: null }),
+      ),
+      ...OPEN_IDS.map((id) => record(id, 'open', null)),
+    ];
+    return new OwnerItemsReadAdapter(
+      {
+        listOwnerItems: () => Promise.resolve({ outcome: 'listed', items: [], truncated: false }),
+        listOwnerQuestions: () => Promise.resolve({ questions: records }),
+      } as never,
+      () => READ_AT,
+      { isProxy: types.isProxy },
+    );
+  }
+
+  async function readTodo(useCase: ReadOwnerTodoUseCase) {
+    const result = await useCase.readOwnerTodo();
+    if (result.outcome !== 'read') {
+      throw new Error('unreachable: the to-do read answers read');
+    }
+    return result.todo;
+  }
+
+  function questionsStatus(todo: Awaited<ReturnType<typeof readTodo>>): string | undefined {
+    return todo.sources.find((source) => source.source === 'questions')?.status;
+  }
+
+  it('accepts 10,000 question facts from the port and refuses 10,001', async () => {
+    const read = async (count: number): Promise<string | undefined> => {
+      const { useCase } = harness({ items: () => itemsOutcome(), questions: () => questionsOutcome(questionFacts(count)) });
+      return questionsStatus(await readTodo(useCase));
+    };
+    expect(await read(10_000)).toBe('read');
+    expect(await read(10_001)).toBe('not-read');
+  });
+
+  it('shows the open questions without a board, however many were answered', async () => {
+    const todo = await readTodo(
+      new ReadOwnerTodoUseCase({ ownerItemsRead: storedQuestionsPort(), nowIso: () => NOW }),
+    );
+    expect(todo.entries.map((entry) => entry.id).sort()).toEqual(OPEN_IDS);
+    expect(questionsStatus(todo)).toBe('read');
+  });
+
+  it('shows the open questions with a board and reads the list as complete', async () => {
+    const port = storedQuestionsPort();
+    const readWorkBoard = {
+      readWorkBoard: async (): Promise<unknown> => {
+        const outcome = await port.readQuestions();
+        const questions: readonly BoardQuestionFact[] = outcome.outcome === 'read' ? outcome.questions : [];
+        return {
+          outcome: 'read',
+          board: board({
+            complete: outcome.outcome === 'read',
+            ownerItems: deriveOwnerEntries([], questions, [], () => ''),
+          }),
+        };
+      },
+    } as unknown as Pick<ReadWorkBoardPort, 'readWorkBoard'>;
+    const todo = await readTodo(
+      new ReadOwnerTodoUseCase({ ownerItemsRead: port, readWorkBoard, nowIso: () => NOW }),
+    );
+    expect(todo.entries.map((entry) => entry.id).sort()).toEqual(OPEN_IDS);
+    expect(questionsStatus(todo)).toBe('read');
+    expect(todo.complete).toBe(true);
+  });
+
+  it('keeps the lanes read above 200 combined board entries', async () => {
+    const { useCase } = boardHarness(() => board({ ownerItems: entries(201) }));
+    const todo = await readTodo(useCase);
+    expect(todo.entries).toHaveLength(201);
+    expect(todo.complete).toBe(true);
+  });
+
+  it('takes a board of 10,000 combined entries and refuses one more', async () => {
+    const atBound = await readTodo(boardHarness(() => board({ ownerItems: entries(10_000) })).useCase);
+    expect(atBound.entries).toHaveLength(10_000);
+    const over = await readTodo(boardHarness(() => board({ ownerItems: entries(10_001) })).useCase);
+    expect(over.entries.map((entry) => entry.id)).not.toContain('oi-0');
+    expect(over.complete).toBe(false);
+  });
+});

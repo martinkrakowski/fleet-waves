@@ -10,7 +10,9 @@
  * the use case. A missing delegate refuses `not-configured`; an untrustable
  * answer is `unavailable` — never a guess, never a throw. A `listed` answer
  * whose `truncated` is not exactly `false` is unavailable: a truncated list
- * must never read as complete. The free text the board renders verbatim — an
+ * must never read as complete. Closed questions (`isClosedQuestion`) are
+ * validated like every other record and then left out of the answer: nothing
+ * reads them, and the store keeps every one. The free text the board renders verbatim — an
  * owner-item subject and a question title — is screened like the supplier's
  * own writers screen it: bounded single-line plain text with no control code
  * points and no secret shape; a record carrying such a value is malformed and
@@ -35,6 +37,7 @@ import {
 } from '@fleet/operator-coordination';
 
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
+import { isClosedQuestion } from '../../domain/owner-entries.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { BOARD_OWNER_ITEM_KINDS } from '../../domain/work-board-facts.js';
 import type {
@@ -484,7 +487,9 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
       if (fact === null) {
         return UNAVAILABLE_QUESTIONS;
       }
-      questions.push(fact);
+      if (!isClosedQuestion(fact)) {
+        questions.push(fact);
+      }
     }
     return { outcome: 'read', readAtIso, questions };
   }
