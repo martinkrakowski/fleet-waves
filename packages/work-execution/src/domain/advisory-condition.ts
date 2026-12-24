@@ -486,6 +486,15 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
   INV19: (evidence) => evidence.filter((line) => /^state=[a-z-]+$/.test(line)),
   // The finding lines `<code> <host>/<unit>`; the counts are jitter.
   INV23: (evidence) => evidence.filter((line) => /^[a-z-]+ [a-z0-9-]+\//.test(line)),
+  // `stranded=<n>` and `<order id>=<code>`: the count bucket and the distinct codes; never an order id.
+  INV24: (evidence) => {
+    const counts = evidence.flatMap((line) => {
+      const match = line.match(/^stranded=(\d+)$/);
+      return match ? [`stranded${bucketDigitRun(match[1] ?? '0')}`] : [];
+    });
+    const codes = evidence.flatMap((line) => line.match(/(?<==)(?:dead-prerequisite|never-started)$/) ?? []);
+    return [...counts, ...[...new Set(codes)].sort((a, b) => Number(a > b) - Number(a < b))];
+  },
 });
 
 /**
