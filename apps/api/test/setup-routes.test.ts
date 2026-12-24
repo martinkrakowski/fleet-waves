@@ -1039,4 +1039,33 @@ describe("API /setup routes", () => {
       expect((await post("/setup/validate", body)).status).toBe(413);
     });
   });
+
+  describe("a candidate with very many errors", () => {
+    it("is refused by validate like any other", async () => {
+      const file = JSON.parse(VALID_INSTALLATION) as { policy: object; seats: object[] };
+      const candidate = {
+        ...file,
+        policy: {
+          ...file.policy,
+          forbiddenRoutes: Array.from({ length: 100 }, () => ({ tool: "a", modelPattern: "*" })),
+        },
+        seats: [
+          ...file.seats,
+          ...Array.from({ length: 2500 }, (_, at) => ({
+            id: `s${at}`,
+            tool: "a",
+            model: "m",
+            roles: ["reviewer"],
+            costClass: "paid",
+          })),
+        ],
+      };
+      const result = await post("/setup/validate", { candidate });
+      expect(result.status).toBe(200);
+      const body = result.body as { ok: boolean; errors: string[] };
+      expect(body.ok).toBe(false);
+      expect(body.errors).toHaveLength(250_000);
+      expect(body.errors.at(-1)).toMatch(/^policy\.forbiddenRoutes\[99\]: the seat seats\[\d+\] matches/);
+    }, 60_000);
+  });
 });
