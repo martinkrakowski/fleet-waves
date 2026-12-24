@@ -747,7 +747,8 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       }
     }
 
-    const resumeDetail = await this.prepareResumeDetail(record, record.parked, nowIso);
+    // Only the answer here; the review requests are closed once the resume has passed its refusals.
+    const resumeDetail = this.isReviewResumePark(record.parked) ? 'review-retry' : null;
 
     // A crash after the escalation conduct (state `fixing`, record still
     // parked from `collecting`) is an exit only when the conduct carries the
@@ -979,20 +980,18 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
   /**
    * RV4: a resume from a review-seat-unavailable park, or from an ambiguous
    * review park, starts a NEW review generation: every pending brief-check and
-   * code-review intent of this run is settled `review-superseded`, and the
-   * resume result carries detail `review-retry`. The open-pr branch was
-   * already handled, so this never enters it.
+   * code-review intent of this run is settled `review-superseded`. Written only
+   * for a resume that passed its refusals (detail `review-retry`), so a refused
+   * resume leaves the open review requests recordable.
    */
-  private async prepareResumeDetail(
+  private async closeSupersededReviewRequests(
     record: LaneRunRecord,
-    parked: NonNullable<LaneRunRecord['parked']>,
+    resumeDetail: 'review-retry' | null,
     nowIso: string,
-  ): Promise<'review-retry' | null> {
-    if (!this.isReviewResumePark(parked)) {
-      return null;
+  ): Promise<void> {
+    if (resumeDetail === 'review-retry') {
+      await this.supersedePendingReviewIntents(record, nowIso);
     }
-    await this.supersedePendingReviewIntents(record, nowIso);
-    return 'review-retry';
   }
 
   /**
@@ -1033,6 +1032,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
       await this.appendResult(runId, firstPendingKey, 'refused', 'stop-pending', nowIso);
       return { outcome: 'refused', key: firstPendingKey, reason: 'stop-pending' };
     }
+    await this.closeSupersededReviewRequests(record, resumeDetail, nowIso);
     if (!(await this.abandonAmbiguousPendingIntent(runId, facts.pendingIntent, nowIso))) {
       return { outcome: 'refused', key: firstPendingKey, reason: 'journal-refused' };
     }
@@ -1143,6 +1143,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     }
     const firstKey = first.key as string;
 
+    await this.closeSupersededReviewRequests(record, resumeDetail, nowIso);
     if (!(await this.abandonAmbiguousPendingIntent(runId, facts.pendingIntent, nowIso))) {
       return { outcome: 'refused', key: firstKey, reason: 'journal-refused' };
     }
