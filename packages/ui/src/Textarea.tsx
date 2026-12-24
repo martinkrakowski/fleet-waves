@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import type { ReactNode, TextareaHTMLAttributes } from 'react';
 import classes from './Textarea.module.css';
 
@@ -16,8 +17,13 @@ export function Textarea({
   style,
   ...rest
 }: TextareaProps) {
-  const textareaId = id;
-  const errorId = error != null && textareaId != null ? `${textareaId}-error` : undefined;
+  const generatedId = useId();
+  const textareaId = id ?? generatedId;
+  const hasError = error != null;
+  const errorId = `${textareaId}-error`;
+  const describedBy = [rest['aria-describedby'], hasError ? errorId : undefined]
+    .filter(Boolean)
+    .join(' ');
   return (
     <span
       className={[classes.wrapper, wrapperClassName].filter(Boolean).join(' ') || undefined}
@@ -28,14 +34,14 @@ export function Textarea({
         </label>
       ) : null}
       <textarea
+        {...rest}
         id={textareaId}
         className={[classes.textarea, className].filter(Boolean).join(' ') || undefined}
         style={style}
-        aria-invalid={error != null ? true : undefined}
-        aria-describedby={errorId}
-        {...rest}
+        aria-invalid={hasError ? true : rest['aria-invalid']}
+        aria-describedby={describedBy || undefined}
       />
-      {error != null ? (
+      {hasError ? (
         <span id={errorId} role="alert" className={classes.error}>
           {error}
         </span>

@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +7,8 @@ import {
   AttemptRepositoryAdapter,
   ExecutionJournalAdapter,
   InvariantSnapshotAdapter,
+  evaluateInvariants,
+  type InvariantSnapshot,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   type ActionJournalEntryRecord,
@@ -14,7 +17,7 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { composeSentinelRun } from '../sentinel.js';
-import { readGateRepeatFailures, type GateFailureRun, type GateRepeatFailuresDeps } from '../sentinel-gate-failures.js';
+import { readGateRepeatFailures, type GateFailureRun, type GateRepeatFailuresDeps, type GateRepeatFailureRow } from '../sentinel-gate-failures.js';
 
 const NOW = '2026-12-02T12:00:00.000Z';
 const NOW_MS = Date.parse(NOW);
@@ -103,8 +106,14 @@ function single(entry: ActionJournalEntryRecord, over: Record<string, unknown> =
   return deps([laneRun('run-1', ['a1'])], [attempt('a1', over)], [entry]);
 }
 
+/** The rows of a reading, cut or not. */
+async function rowsOf(given: GateRepeatFailuresDeps): Promise<readonly GateRepeatFailureRow[] | undefined> {
+  const reading = await readGateRepeatFailures(given);
+  return reading === null || 'rows' in reading ? reading?.rows : reading;
+}
+
 const signaturesOf = async (given: GateRepeatFailuresDeps): Promise<readonly string[] | undefined> =>
-  (await readGateRepeatFailures(given))?.map((row) => row.signature);
+  (await rowsOf(given))?.map((row) => row.signature);
 
 describe('readGateRepeatFailures', () => {
   it('names each failing file of a failed gate check once per run with its run id', async () => {
@@ -114,7 +123,7 @@ describe('readGateRepeatFailures', () => {
       [attempt('a1'), attempt('a2'), attempt('b1')],
       [accept('a1', minutesAgo(30), { files }), accept('a2', minutesAgo(5), { files: [files[0]!] }), accept('b1', minutesAgo(20), { files: [files[0]!] })],
     );
-    const rows = await readGateRepeatFailures(given);
+    const rows = await rowsOf(given);
     expect(rows?.map((row) => [row.runId, row.signature.split(':')[2], row.failedAtIso])).toEqual([
       ['run-1', 'first.test.ts', minutesAgo(5)],
       ['run-2', 'first.test.ts', minutesAgo(20)],
@@ -138,13 +147,23 @@ describe('readGateRepeatFailures', () => {
     expect(rows).toEqual(await readGateRepeatFailures(single(entry)));
   });
 
-  it('leaves out rows older than 60 minutes and rows after the clock', async () => {
+  it('leaves out rows older than 60 minutes and keeps rows after the clock', async () => {
     const files = ['a.test.ts'];
     const at = async (iso: string): Promise<number | undefined> => (await signaturesOf(single(accept('a1', iso, { files }))))?.length;
     expect(await at(minutesAgo(60))).toBe(1);
     expect(await at(minutesAgo(60, 1))).toBe(0);
     expect(await at(NOW)).toBe(1);
-    expect(await at(minutesAgo(0, -1))).toBe(0);
+    expect(await at(minutesAgo(0, -1))).toBe(1);
+  });
+
+  it('forwards a future-dated failure, so the check reads unknown and not ok', async () => {
+    const rows = await readGateRepeatFailures(single(accept('a1', minutesAgo(-5), { files: ['a.test.ts'] })));
+    expect(rows).toMatchObject([{ runId: 'run-1', failedAtIso: minutesAgo(-5) }]);
+    const results = evaluateInvariants({ gateRepeatFailures: rows } as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
+    expect(results.find((result) => result.id === 'INV18')).toMatchObject({
+      verdict: 'unknown',
+      evidence: ['refusal:future-failure-timestamp'],
+    });
   });
 
   it('reads only runs with a journal entry in the window, the 64 newest of them', async () => {
@@ -152,8 +171,10 @@ describe('readGateRepeatFailures', () => {
     const entries = attempts.map((a, i) => accept(a.id, minutesAgo(1), { files: [`f${i}.test.ts`] }));
     const runs = attempts.slice(0, 65).map((a, i) => laneRun(`run-${i}`, [a.id], i / 10));
     const stale = laneRun('run-stale', ['a65'], 61);
-    const rows = await readGateRepeatFailures(deps([stale, ...runs], attempts, entries));
+    const rows = await rowsOf(deps([stale, ...runs], attempts, entries));
     expect(rows).toHaveLength(64);
+    expect(await readGateRepeatFailures(deps([stale, ...runs], attempts, entries))).toMatchObject({ cut: true });
+    expect(await readGateRepeatFailures(deps([stale, ...runs.slice(0, 64)], attempts, entries))).toHaveLength(64);
     const ids = rows?.map((row) => row.runId) ?? [];
     expect(ids).toContain('run-63');
     expect(ids).not.toContain('run-64');
@@ -165,6 +186,9 @@ describe('readGateRepeatFailures', () => {
     const entries = attempts.map((a, i) => accept(a.id, minutesAgo(1), { files: [`f${i}.test.ts`] }));
     const found = await signaturesOf(deps([laneRun('run-1', attempts.map((a) => a.id))], attempts, entries));
     expect(found?.map((signature) => signature.split(':')[2]).sort()).toEqual(Array.from({ length: 8 }, (_, i) => `f${i + 1}.test.ts`));
+    expect(await readGateRepeatFailures(deps([laneRun('run-1', attempts.map((a) => a.id))], attempts, entries))).toMatchObject({ cut: true });
+    const eight = await readGateRepeatFailures(deps([laneRun('run-1', attempts.slice(1).map((a) => a.id))], attempts, entries));
+    expect(eight).toHaveLength(8);
   });
 
   it('gives two files with the same base name two signatures', async () => {
@@ -186,19 +210,20 @@ describe('readGateRepeatFailures', () => {
     const files = (i: number): string[] => Array.from({ length: 20 }, (_, f) => `r${i}/f${f}.test.ts`);
     const entries = attempts.map((a, i) => accept(a.id, minutesAgo(i + 1), { files: files(i) }));
     const runs = attempts.map((a, i) => laneRun(`run-${i}`, [a.id]));
-    const rows = (await readGateRepeatFailures(deps(runs, attempts, entries)))!;
+    const rows = (await rowsOf(deps(runs, attempts, entries)))!;
     expect(rows).toHaveLength(256);
+    expect(await readGateRepeatFailures(deps(runs, attempts, entries))).toMatchObject({ cut: true });
     expect(rows[0]!.runId).toBe('run-0');
     expect(rows[255]!.runId).toBe('run-12');
     expect(rows.some((row) => row.runId === 'run-13')).toBe(false);
     const first = rows.slice(0, 20).map((row) => row.signature);
     expect(first).toEqual([...first].sort());
-    expect(await readGateRepeatFailures(deps([...runs].reverse(), attempts, [...entries].reverse()))).toEqual(rows);
+    expect(await rowsOf(deps([...runs].reverse(), attempts, [...entries].reverse()))).toEqual(rows);
   });
 
   it('breaks a tie of time and signature by run id', async () => {
     const entries = ['a1', 'b1'].map((id) => accept(id, minutesAgo(1), { files: ['a.test.ts'] }));
-    const rows = await readGateRepeatFailures(deps([laneRun('run-b', ['b1']), laneRun('run-a', ['a1'], 2)], [attempt('a1'), attempt('b1')], entries));
+    const rows = await rowsOf(deps([laneRun('run-b', ['b1']), laneRun('run-a', ['a1'], 2)], [attempt('a1'), attempt('b1')], entries));
     expect(rows?.map((row) => row.runId)).toEqual(['run-a', 'run-b']);
   });
 

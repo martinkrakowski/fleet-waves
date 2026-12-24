@@ -10,6 +10,7 @@ import { createServer } from 'node:net';
 import { join } from 'node:path';
 
 import { call, discard, type CallContext, type CallSpec, type CanaryFetch } from './release-canary-answer.js';
+import { buildCalls, type CanaryCalls } from './release-canary-api-calls.js';
 
 const API_ENTRY = join('apps', 'api', '.output', 'server', 'index.mjs');
 const LOGIN_CODE_FILE = 'web-login-code.json';
@@ -19,6 +20,7 @@ export interface CanaryTiming {
   readonly readyMs: number;
   readonly pollMs: number;
   readonly callMs: number;
+  readonly probeMs: number;
   readonly stopGraceMs: number;
 }
 
@@ -26,6 +28,7 @@ const DEFAULT_TIMING: CanaryTiming = {
   readyMs: 60_000,
   pollMs: 250,
   callMs: 10_000,
+  probeMs: 180_000,
   stopGraceMs: 10_000,
 };
 
@@ -74,7 +77,7 @@ export interface CanaryApiDeps {
 
 export type CanaryCleanup = 'done' | 'incomplete';
 
-export interface CanaryApi {
+export interface CanaryApi extends CanaryCalls {
   /** Ends the child through its handle and removes the two files. A second call returns the first answer. */
   close(): Promise<CanaryCleanup>;
 }
@@ -135,6 +138,7 @@ interface Session {
   child: CanaryChild | null;
   /** True once `exited` has settled. */
   ended: boolean;
+  closed: boolean;
   /** `exited` with its settling recorded; it never rejects. */
   settled: Promise<void> | null;
 }
@@ -332,6 +336,7 @@ export async function openCanaryApi(input: OpenCanaryApiInput): Promise<OpenCana
     ownsState: false,
     child: null,
     ended: false,
+    closed: false,
     settled: null,
   };
   const token = randomBytes(32).toString('base64url');
@@ -360,7 +365,10 @@ export async function openCanaryApi(input: OpenCanaryApiInput): Promise<OpenCana
     if (!ready) return failed('not-ready', await finish(session));
     const left = removeSecrets(session);
     if (left !== null) return failed('not-ready', await finish(session));
-    return { ok: true, api: { close: closeOnce(session) } };
+    // From the start of `close()`, or from the end of the child, no call sends the token any more.
+    const isOver = (): boolean => session.closed || hasEnded(session);
+    const calls = buildCalls(ctx, timing, isOver);
+    return { ok: true, api: { ...calls, close: closeOnce(session) } };
   } catch {
     return failed('not-ready', await finish(session));
   }
@@ -369,6 +377,7 @@ export async function openCanaryApi(input: OpenCanaryApiInput): Promise<OpenCana
 function closeOnce(session: Session): () => Promise<CanaryCleanup> {
   let first: Promise<CanaryCleanup> | null = null;
   return () => {
+    session.closed = true;
     first ??= finish(session).then((outcome) => outcome.cleanup);
     return first;
   };

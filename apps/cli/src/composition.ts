@@ -120,9 +120,13 @@ import {
   PrepareBriefPackageUseCase,
   PreparePullRequestFeedbackFixUseCase,
   PrepareFixAttemptUseCase,
+  type PreviewSeatSelectionUseCase,
+  type GatherSeatSelectionFactsResult,
+  type GatherSeatSelectionRequest,
   CancelPreparedAttemptUseCase,
   ProbeProjectUseCase,
   PullRequestFindingsReadAdapter,
+  type ReadSeatCatalogUseCase,
   ReconcileAttemptUseCase,
   ReconcileOrphanPullRequestsUseCase,
   OrphanPullRequestNoticeAdapter,
@@ -219,6 +223,8 @@ import {
   type LaneUsageLogFileAdapter,
   type SpendLedgerPort,
   type ExecutorForRecordedHostResult,
+  OwnerItemsReadAdapter,
+  ReadOwnerTodoUseCase,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -1094,6 +1100,9 @@ export interface FleetCliRuntime {
     readonly listAttentionItems: ListAttentionItemsUseCase;
     readonly recordOwnerItem: RecordOwnerItemUseCase;
     readonly listOwnerItems: ListOwnerItemsUseCase;
+    /** The two reads of `todo`: they never write, not even a quarantine copy. */
+    readonly listOwnerItemsReadOnly: ListOwnerItemsUseCase;
+    readonly listOwnerQuestionsReadOnly: ListOwnerQuestionsUseCase;
     readonly resolveOwnerItem: ResolveOwnerItemUseCase;
     readonly sendFleetRelay: SendFleetRelayUseCase;
     readonly recordRelayAcknowledgement: RecordRelayAcknowledgementUseCase;
@@ -1231,6 +1240,14 @@ export interface FleetCliRuntime {
     };
     /** CB17: the installation's seat catalogue, for the start's request-plan check. */
     readonly seatCatalog: Pick<SeatCatalogPort, 'readSeatCatalog'>;
+    /** The read-only seat catalogue and next-seat preview, as the API composes them. */
+    readonly readSeatCatalog: ReadSeatCatalogUseCase;
+    readonly previewSeatSelection: PreviewSeatSelectionUseCase;
+    /** The facts that preview selects from; `attempt next-seat` reads the latest attempt from them. */
+    readonly gatherSeatFacts: (request: GatherSeatSelectionRequest) => Promise<GatherSeatSelectionFactsResult>;
+    /** Attempt and work order reads that never write their stores; an unreadable one rejects. */
+    readonly readSeatAttempt: (attemptId: string) => ReturnType<AttemptRepositoryAdapter['findAttemptById']>;
+    readonly readSeatWorkOrder: (workOrderId: string) => ReturnType<WorkOrderRepositoryAdapter['findWorkOrderById']>;
     /** CO17c: one brief-author seat session per brief; the CLI never dispatches. */
     readonly authorBrief: AuthorBriefUseCase;
     readonly reserveExecutionCapacity: ReserveExecutionCapacityUseCase;
@@ -1298,6 +1315,8 @@ export interface FleetCliRuntime {
     readonly reviewThreadHelper: ReviewThreadHelperPort;
     /** SR6: `seats observe`; records one seat observation from outside the runner. */
     readonly recordSeatObservation: RecordSeatObservationUseCase;
+    /** The owner to-do read model behind `todo`; it writes nothing. */
+    readonly readOwnerTodo: ReadOwnerTodoUseCase;
   };
   readonly conductor: {
     readonly laneRunRepository: LaneRunRepositoryAdapter;
@@ -2668,6 +2687,18 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       reviewThreadHelper,
       /** SR6: `seats observe`; records one seat observation from outside the runner. */
       recordSeatObservation,
+      readOwnerTodo: new ReadOwnerTodoUseCase({
+        ownerItemsRead: new OwnerItemsReadAdapter(
+          {
+            listOwnerItems: (request) => coordination.listOwnerItemsReadOnly.listOwnerItems(request),
+            listOwnerQuestions: (request) => coordination.listOwnerQuestionsReadOnly.listOwnerQuestions(request),
+          },
+          () => new Date().toISOString(),
+          { isProxy: types.isProxy },
+        ),
+        nowIso: () => new Date().toISOString(),
+        isProxy: types.isProxy,
+      }),
       exportLegacyTrainState: new ExportLegacyTrainStateUseCase({
         listMergeQueue: execution.listMergeQueue,
         nowIso: () => new Date().toISOString(),

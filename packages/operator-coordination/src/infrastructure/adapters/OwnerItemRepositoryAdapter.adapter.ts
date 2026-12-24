@@ -42,13 +42,18 @@ import type {
   ChangeSignalPort,
 } from "../../application/ports/out/ChangeSignalPort.out-port.js";
 import { NoopChangeSignalAdapter } from "./NoopChangeSignalAdapter.adapter.js";
-import { withFileLock, writeJsonAtomically } from "./file-store.js";
+import { assertStoreWritable, withFileLock, writeJsonAtomically } from "./file-store.js";
 import { readRecordList, readRevisionedEntry } from "./record-list-store.js";
 
 export interface OwnerItemRepositoryAdapterOptions {
   /** When set, items are persisted here and reloaded on first use. */
   readonly stateDir?: string;
   readonly fileName?: string;
+  /**
+   * Read-only: nothing is ever written, locked, created or quarantined. An unreadable file throws
+   * `StateFileUnreadableReadOnlyError` and every save is refused.
+   */
+  readonly readOnly?: boolean;
   /** Emitter for post-save change signals; defaults to a no-op adapter. */
   readonly changeSignal?: ChangeSignalPort;
 }
@@ -140,6 +145,7 @@ export class OwnerItemRepositoryAdapter implements OwnerItemRepositoryPort {
     item: OwnerItemRecord,
     expectedRevision: number,
   ): Promise<StoredOwnerItem> {
+    assertStoreWritable(this.options.readOnly === true, "OwnerItemRepositoryAdapter");
     if (
       typeof expectedRevision !== "number" ||
       !Number.isSafeInteger(expectedRevision) ||
@@ -342,6 +348,7 @@ export class OwnerItemRepositoryAdapter implements OwnerItemRepositoryPort {
       path,
       "OwnerItemRepositoryAdapter",
       parseOwnerItemStateRecord,
+      this.options.readOnly === true,
     );
     const map = new Map<string, StoredOwnerItem>();
     for (const stored of records) {

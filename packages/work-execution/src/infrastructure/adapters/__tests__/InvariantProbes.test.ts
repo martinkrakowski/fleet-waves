@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { STORE_FILE_MAX_BYTES } from '../file-store.js';
 import { LaneRunRepositoryAdapter } from '../LaneRunRepositoryAdapter.adapter.js';
@@ -290,6 +290,53 @@ describe('proxyCreditTransport', () => {
   it('takes a body of exactly the bound', async () => {
     const body = TOTALS + ' '.repeat(LIMIT - TOTALS.length);
     expect((await read(body, { headers: { 'content-length': String(LIMIT) } })).usd).toBe(20);
+  });
+
+  const CHUNK = 16 * 1024;
+  /** An answer of 100 blank chunks with no declared length, counting what is taken and cancelled. */
+  const streamed = (status = 200, cancelFails = false) => {
+    const seen = { taken: 0, cancelled: 0 };
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull: (controller) => {
+          if (seen.taken === 100) return controller.close();
+          seen.taken += 1;
+          controller.enqueue(new Uint8Array(CHUNK).fill(32));
+        },
+        cancel: () => {
+          seen.cancelled += 1;
+          if (cancelFails) throw new Error('cancel failed');
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status })));
+    return seen;
+  };
+  const ask = () => proxyCreditTransport('https://proxy.example.invalid/v1')(1000);
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('stops reading a credit answer at the limit', async () => {
+    const seen = streamed();
+    expect(await ask()).toBeUndefined();
+    expect(seen).toEqual({ taken: LIMIT / CHUNK + 1, cancelled: 1 });
+  });
+
+  it('cancels the body of a refused credit answer', async () => {
+    const seen = streamed(500);
+    expect(await ask()).toBeUndefined();
+    expect(seen).toEqual({ taken: 0, cancelled: 1 });
+  });
+
+  it('gives no balance when cancelling the body fails', async () => {
+    const refused = streamed(500, true);
+    expect(await ask()).toBeUndefined();
+    expect(refused.cancelled).toBe(1);
+    const oversized = streamed(200, true);
+    expect(await readInvariantCredit(proxyCreditTransport('https://proxy.example.invalid/v1'), 1000)).toEqual(UNAVAILABLE);
+    expect(oversized.cancelled).toBe(1);
   });
 });
 

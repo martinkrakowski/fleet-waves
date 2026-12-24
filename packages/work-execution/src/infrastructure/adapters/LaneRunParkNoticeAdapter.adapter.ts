@@ -13,6 +13,7 @@
 
 import type {
   OwnerQuestionBlockRecord,
+  OwnerQuestionDefaultAnswerRecord,
   OwnerQuestionDoorKind,
   OwnerQuestionOptionRecord,
   OwnerQuestionRecommendationRecord,
@@ -65,6 +66,13 @@ export const PARK_QUESTION_REASONS: readonly string[] = [
   'escalation-seat-unavailable',
   'fix-no-progress',
   'ambiguous',
+];
+
+/** Stopping a run parked for one of these only leaves it parked, so that answer is harmless when nobody gives one. */
+export const PARK_STOP_DEFAULT_REASONS: readonly string[] = [
+  'blocker-after-round-2',
+  'seat-plan-exhausted',
+  'escalation-seat-unavailable',
 ];
 
 /** The reason code that opens a one-way door question; every other reason is two-way. */
@@ -169,6 +177,13 @@ const STOP_RECOMMENDATION: OwnerQuestionRecommendationRecord = {
 
 function doorKindFor(reason: string): OwnerQuestionDoorKind {
   return reason === ONE_WAY_REASON ? 'one-way' : 'two-way';
+}
+
+/** What the question does at expiry: apply `stop` for the closed list, else escalate the recommendation. */
+export function parkDefaultAnswer(reason: string, recommendedOptionId: string): OwnerQuestionDefaultAnswerRecord {
+  return PARK_STOP_DEFAULT_REASONS.includes(reason)
+    ? { optionId: 'stop', atExpiry: 'apply' }
+    : { optionId: recommendedOptionId, atExpiry: 'escalate' };
 }
 
 /** Map an owner-question record's state onto the conductor's three read states; null for unknown states. */
@@ -595,17 +610,19 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
     const blocks: readonly OwnerQuestionBlockRecord[] = [
       { kind: 'lane', ref: request.runId },
     ];
+    const stopOnly = request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted';
+    const recommendation = stopOnly ? STOP_RECOMMENDATION : PARK_RECOMMENDATION;
     const ask = {
       questionId: `park-question:${request.key}`,
       askedBy: PARK_ACTOR,
       title: texts.title,
       body: texts.body + findingsBlock + causesBlock,
-      options: request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted' ? STOP_ONLY_OPTIONS : PARK_OPTIONS,
-      recommendation: request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted' ? STOP_RECOMMENDATION : PARK_RECOMMENDATION,
+      options: stopOnly ? STOP_ONLY_OPTIONS : PARK_OPTIONS,
+      recommendation,
       doorKind: doorKindFor(request.reason),
       linkedRequestId: null,
       blocks,
-      expiresAt: null,
+      defaultAnswer: parkDefaultAnswer(request.reason, recommendation.optionId),
       idempotencyKey: request.key,
     };
     try {
