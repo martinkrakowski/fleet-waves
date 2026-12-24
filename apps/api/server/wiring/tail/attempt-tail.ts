@@ -13,6 +13,9 @@ import {
 import type { TailStreamReadResult } from './tail-stream.js';
 
 const MAX_EVENTS_PER_SOURCE = 128;
+// A session read may be costly, so it has its own pace, slower than the stream poll.
+const SESSION_WAIT_MIN_MS = 1_000;
+const SESSION_WAIT_MAX_MS = 8_000;
 /** Leading words of the detail the journal read returns in place of a withheld one. */
 const WITHHELD_DETAIL_PREFIX = '[detail withheld:';
 
@@ -26,6 +29,8 @@ export interface AttemptTailReaderOptions {
   readonly sessionEvents?: LaneSessionEventPort;
   readonly contentPolicy: 'summaries' | 'full';
   readonly onControl: (...control: AttemptTailControl) => void;
+  /** Milliseconds from a clock that never goes back; `performance.now` by default. */
+  readonly now?: () => number;
 }
 
 function journalEvent(entry: ActionJournalEntryRecord, seq: number): LaneSessionEvent {
@@ -49,13 +54,26 @@ function withoutText(event: LaneSessionEvent): LaneSessionEvent {
 }
 
 /**
+ * A full page ends in one gap standing for the events that did not fit. They
+ * can still be read, so that gap is dropped and the position stays before them.
+ * A gap that arrives alone reports events the source no longer holds.
+ */
+function withoutOverflowGap(page: readonly LaneSessionEvent[]): readonly LaneSessionEvent[] {
+  return page.length > 1 && page.at(-1)?.kind === 'gap' ? page.slice(0, -1) : page;
+}
+
+/**
  * Cost per read: one journal listing plus at most `MAX_EVENTS_PER_SOURCE`
- * events mapped from each source.
+ * events mapped from each source. The session source is read at most once per
+ * wait, which doubles while nothing new arrives.
  */
 export function createAttemptTailReader(
   options: AttemptTailReaderOptions,
 ): (after: string | null) => Promise<TailStreamReadResult> {
   const { attempt, listJournal, sessionEvents, contentPolicy, onControl } = options;
+  const now = options.now ?? (() => performance.now());
+  let sessionWaitMs = 0;
+  let sessionDueAt = Number.NEGATIVE_INFINITY;
   let started = false;
   let journalSeq = 0;
   let sessionSeq: number | null = null;
@@ -97,12 +115,9 @@ export function createAttemptTailReader(
     return [];
   }
 
-  async function readSession(): Promise<readonly LaneSessionEvent[]> {
-    if (sessionEvents === undefined) {
-      return sessionUnavailable();
-    }
+  async function readSessionPage(port: LaneSessionEventPort): Promise<readonly LaneSessionEvent[]> {
     try {
-      const result = await sessionEvents.readEvents({
+      const result = await port.readEvents({
         attempt,
         after: sessionSeq === null ? null : `runner:${sessionSeq}`,
         contentPolicy,
@@ -111,10 +126,26 @@ export function createAttemptTailReader(
       if (result.outcome !== 'read') {
         return sessionUnavailable();
       }
-      return result.events.slice(0, MAX_EVENTS_PER_SOURCE);
+      return withoutOverflowGap(result.events.slice(0, MAX_EVENTS_PER_SOURCE));
     } catch {
       return sessionUnavailable();
     }
+  }
+
+  async function readSession(): Promise<readonly LaneSessionEvent[]> {
+    if (sessionEvents === undefined) {
+      return sessionUnavailable();
+    }
+    if (now() < sessionDueAt) {
+      return [];
+    }
+    const page = await readSessionPage(sessionEvents);
+    const advanced = (page.at(-1)?.seq ?? 0) > (sessionSeq ?? 0);
+    sessionWaitMs = advanced
+      ? SESSION_WAIT_MIN_MS
+      : Math.min(SESSION_WAIT_MAX_MS, Math.max(SESSION_WAIT_MIN_MS, sessionWaitMs * 2));
+    sessionDueAt = now() + sessionWaitMs;
+    return page;
   }
 
   return async (after) => {

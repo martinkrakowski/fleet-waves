@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   ListAttemptJournalUseCase,
+  OpencodeSessionEventAdapter,
   type ActionJournalEntryRecord,
   type AttemptRecord,
   type LaneSessionEvent,
@@ -45,14 +46,30 @@ function sessionEvent(seq: number, text = `line ${seq}`): LaneSessionEvent {
   };
 }
 
-/** Serves the events after the requested cursor and records every request. */
+/**
+ * Serves the events after the requested cursor and records every request. Like
+ * the real adapter, a longer tail than `maxEvents` ends in one gap for the rest.
+ */
 function sessionPort(events: LaneSessionEvent[]) {
   const requests: ReadLaneSessionEventsRequest[] = [];
   const port: LaneSessionEventPort = {
     async readEvents(request) {
       requests.push(request);
       const after = Number(request.after?.split(':')[1] ?? 0);
-      return { outcome: 'read', events: events.filter((e) => e.seq > after), cursor: null };
+      const pending = events.filter((e) => e.seq > after);
+      const limit = request.maxEvents ?? pending.length;
+      if (pending.length <= limit) {
+        return { outcome: 'read', events: pending, cursor: null };
+      }
+      const kept = pending.slice(0, limit - 1);
+      const last = pending[pending.length - 1];
+      const gap: LaneSessionEvent = {
+        ...sessionEvent(last.seq),
+        kind: 'gap',
+        summary: { missing: pending.length - kept.length },
+        text: undefined,
+      };
+      return { outcome: 'read', events: [...kept, gap], cursor: null };
     },
   };
   return { port, requests };
@@ -60,11 +77,14 @@ function sessionPort(events: LaneSessionEvent[]) {
 
 function reader(overrides: Partial<AttemptTailReaderOptions> = {}) {
   const onControl = vi.fn();
+  // Every look at the clock is a minute later, so the session source is always due.
+  let clock = 0;
   const read = createAttemptTailReader({
     attempt: ATTEMPT,
     listJournal: journalOf([entry()]),
     contentPolicy: 'full',
     onControl,
+    now: () => (clock += 60_000),
     ...overrides,
   });
   return { read, onControl };
@@ -129,11 +149,82 @@ describe('createAttemptTailReader', () => {
     const session = sessionPort(Array.from({ length: 130 }, (_, i) => sessionEvent(i + 1)));
     const { read } = reader({ listJournal: journalOf(entries), sessionEvents: session.port });
     const first = await eventsOf(read);
-    expect(first).toHaveLength(256);
-    expect(cursors(await eventsOf(read))).toEqual(['conductor:129', 'conductor:130', 'runner:129', 'runner:130']);
+    expect(first).toHaveLength(255);
+    expect(cursors(await eventsOf(read))).toEqual([
+      'conductor:129',
+      'conductor:130',
+      'runner:128',
+      'runner:129',
+      'runner:130',
+    ]);
     expect(await eventsOf(read)).toEqual([]);
     entries.push(entry());
     expect(cursors(await eventsOf(read))).toEqual(['conductor:131']);
+  });
+
+  it('delivers every event of a session tail longer than one page', async () => {
+    const session = sessionPort(Array.from({ length: 300 }, (_, i) => sessionEvent(i + 1)));
+    const { read } = reader({ listJournal: journalOf([]), sessionEvents: session.port });
+    const seen = [...(await eventsOf(read)), ...(await eventsOf(read)), ...(await eventsOf(read))];
+    expect(seen.map((e) => e.seq)).toEqual(Array.from({ length: 300 }, (_, i) => i + 1));
+  });
+
+  it('delivers every event of a long tail from the session adapter', async () => {
+    const parts = Array.from({ length: 300 }, (_, i) => ({ type: 'text', text: `part ${i + 1}` }));
+    const stdout = `${JSON.stringify({ data: {} })}\n${JSON.stringify({ data: [{ parts }] })}\n`;
+    const adapter = new OpencodeSessionEventAdapter({
+      routeForAttempt: () => ({ ok: true, remotePort: 4096, sshHost: null, authFile: null, transport: 'local' }),
+      run: async () => ({ exitCode: 0, stdout, stderr: '' }),
+      ocmRunBin: 'ocm-run',
+    });
+    const { read } = reader({
+      attempt: { id: 'att-1', sessionId: 'ses_test' } as AttemptRecord,
+      listJournal: journalOf([]),
+      sessionEvents: adapter,
+    });
+    const seen = [...(await eventsOf(read)), ...(await eventsOf(read)), ...(await eventsOf(read))];
+    expect(seen.map((e) => e.text)).toEqual(parts.map((part) => part.text));
+  });
+
+  it('keeps a gap that the session source reports alone', async () => {
+    const gap: LaneSessionEvent = { ...sessionEvent(9), kind: 'gap', summary: { missing: 4 }, text: undefined };
+    const { read } = reader({
+      listJournal: journalOf([]),
+      sessionEvents: { readEvents: async () => ({ outcome: 'read', events: [gap], cursor: null }) },
+    });
+    expect(cursors(await eventsOf(read, 'runner:9'))).toEqual(['runner:9']);
+  });
+
+  it('backs off a quiet session source and returns to the short wait after new events', async () => {
+    const events: LaneSessionEvent[] = [];
+    const session = sessionPort(events);
+    let clock = 0;
+    const { read } = reader({ sessionEvents: session.port, now: () => clock });
+    const calledAt: number[] = [];
+    const pollUntil = async (end: number) => {
+      for (; clock < end; clock += 250) {
+        const before = session.requests.length;
+        await eventsOf(read);
+        if (session.requests.length > before) calledAt.push(clock);
+      }
+    };
+    await pollUntil(24_000);
+    expect(calledAt).toEqual([0, 1000, 3000, 7000, 15_000, 23_000]);
+    events.push(sessionEvent(1));
+    await pollUntil(34_000);
+    expect(calledAt.slice(6)).toEqual([31_000, 32_000]);
+  });
+
+  it('backs off a session source that stays unavailable', async () => {
+    const readEvents = vi.fn(async () => {
+      throw new Error('boom');
+    });
+    let clock = 0;
+    const { read } = reader({ sessionEvents: { readEvents }, now: () => clock });
+    for (; clock < 8000; clock += 250) {
+      await eventsOf(read);
+    }
+    expect(readEvents).toHaveBeenCalledTimes(4);
   });
 
   it('reads the cursor on the first call only', async () => {
