@@ -928,44 +928,78 @@ async function authorizeUnsealedRemovalWithScope(
   return result;
 }
 
-/** The synced question list, or the `unknown` reason it could not be read. */
+/** The ids one approval candidate is looked up and authorized by. */
+interface ApprovedQuestion {
+  readonly questionId: string;
+  readonly linkedRequestId: string;
+}
+
+/** The synced approval candidates, or the `unknown` reason they could not be read. */
 type SyncedOwnerQuestions =
-  | { readonly ok: true; readonly questions: readonly unknown[] }
+  | { readonly ok: true; readonly questions: readonly ApprovedQuestion[] }
   | {
       readonly ok: false;
       readonly reason: 'owner-question-sync-failed' | 'owner-question-list-too-large';
     };
 
 /**
- * Sync the one-way owner questions and return the listed questions; `ok:
- * false` when the listing is not a bounded array (the caller answers
- * `unknown` with the same reason).
+ * Sync the one-way owner questions and return the approval candidates among
+ * the answered ones; `ok: false` when the listing is not an array or either
+ * bound is passed (the caller answers `unknown` with the same reason).
  */
 async function syncOwnerQuestions(
   coordination: UnsealedRemovalAuthorizerDeps['coordination'],
 ): Promise<SyncedOwnerQuestions> {
   await coordination.syncOneWayOwnerQuestions.syncOneWayOwnerQuestions();
-  const listed = await coordination.listOwnerQuestions.listOwnerQuestions();
+  const listed = await coordination.listOwnerQuestions.listOwnerQuestions({ state: 'answered' });
   const questions: unknown = isRecordObject(listed) ? listed['questions'] : undefined;
   if (!Array.isArray(questions)) {
     return { ok: false, reason: 'owner-question-sync-failed' };
   }
-  if (questions.length > MAX_OWNER_QUESTIONS_SCAN) {
+  const approved = readApprovedQuestions(questions);
+  if (approved === null) {
     return { ok: false, reason: 'owner-question-list-too-large' };
   }
-  return { ok: true, questions };
+  return { ok: true, questions: approved };
+}
+
+/**
+ * The approval candidates in list order, each record read once; null when the
+ * list or the candidates pass their bound. The list length is checked before
+ * any element is read. A hole or a malformed record is skipped; a throwing
+ * element accessor throws, so the whole scan is unknown.
+ */
+function readApprovedQuestions(listed: readonly unknown[]): readonly ApprovedQuestion[] | null {
+  const total = listed.length;
+  if (total > MAX_OWNER_QUESTIONS_LIST) {
+    return null;
+  }
+  const approved: ApprovedQuestion[] = [];
+  for (let index = 0; index < total; index += 1) {
+    if (!Object.hasOwn(listed, index)) {
+      continue;
+    }
+    const question = readApprovedOneWayQuestion(listed[index]);
+    if (question === null) {
+      continue;
+    }
+    if (approved.length === MAX_OWNER_QUESTIONS_SCAN) {
+      return null;
+    }
+    approved.push(question);
+  }
+  return approved;
 }
 
 /** One matched question/request pairing the removal is authorized against. */
 interface SelectedOwnerQuestion {
-  readonly question: { readonly questionId: string; readonly linkedRequestId: string };
+  readonly question: ApprovedQuestion;
   readonly coordReq: CoordinationRequestSnapshot;
 }
 
 /**
- * The answered one-way owner questions whose linked coordination request is
- * bound to this exact removal scope (project, action scope, head, no policy
- * grant). A sparse array's hole is skipped, never read as a question.
+ * The approval candidates whose linked coordination request is bound to this
+ * exact removal scope (project, action scope, head, no policy grant).
  *
  * Yields lazily, in question order: each lookup happens only when the
  * consumer asks for the next candidate, so a rejection from a later
@@ -973,18 +1007,11 @@ interface SelectedOwnerQuestion {
  * qualifying match is used (the pre-refactor short-circuit behaviour).
  */
 async function* selectOwnerQuestions(
-  questions: readonly unknown[],
+  questions: readonly ApprovedQuestion[],
   scope: UnsealedRemovalScope,
   coordinationRequestRepository: CoordinationRequestRepositoryAdapter,
 ): AsyncGenerator<SelectedOwnerQuestion> {
-  for (let index = 0; index < questions.length; index += 1) {
-    if (!Object.hasOwn(questions, index)) {
-      continue;
-    }
-    const question = readApprovedOneWayQuestion(questions[index]);
-    if (question === null) {
-      continue;
-    }
+  for (const question of questions) {
     const coordReq = await coordinationRequestRepository.findRequestById(question.linkedRequestId);
     if (
       coordReq === null ||
@@ -1112,8 +1139,11 @@ async function freshConsume(
   };
 }
 
-/** The largest owner-question list one approval scan reads; more is unknown. */
+/** The most approval candidates one scan looks up; more is unknown. */
 const MAX_OWNER_QUESTIONS_SCAN = 4_096;
+
+/** The longest answered-question list one scan reads; more is unknown. */
+const MAX_OWNER_QUESTIONS_LIST = 100_000;
 
 function isRecordObject(value: unknown): value is Record<string, unknown> {
   return snapshotPlainDataRecordOrNull(value) !== null;
