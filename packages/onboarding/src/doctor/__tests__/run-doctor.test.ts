@@ -279,9 +279,12 @@ describe('runDoctor', () => {
 
   it('turns a v1 file into a schema line plus a FAIL-free D1 warning line', async () => {
     const model = sampleModel();
-    const result = loadedResult(model, [
-      'shelf: v1 shelf fields are accepted and ignored (D1); nothing consumes them today',
-    ]);
+    const result: DoctorableInstallation = {
+      ...loadedResult(model, [
+        'shelf: v1 shelf fields are accepted and ignored (D1); nothing consumes them today',
+      ]),
+      installation: { schemaVersion: 1 },
+    };
     const { probes } = fakeProbes();
     const lines = await collect(result, probes);
 
@@ -293,6 +296,23 @@ describe('runDoctor', () => {
     });
     expect(warningLine?.detail).toContain('D1');
     expect(lines.every((line) => line.status !== 'FAIL')).toBe(true);
+  });
+
+  it('names a warning of a version 2 file by its own check', async () => {
+    const warning = 'policy.mergeDaemon.example is ignored';
+    const { probes } = fakeProbes();
+    const lines = await collect(loadedResult(sampleModel(), [warning]), probes);
+
+    expect(lines.filter((doctorLine) => doctorLine.detail === warning)).toEqual([
+      {
+        scope: 'installation',
+        subject: 'file',
+        check: 'ignored-settings',
+        status: 'PASS',
+        detail: warning,
+      },
+    ]);
+    expect(lines.filter((doctorLine) => doctorLine.check === 'v1-ignored-fields')).toEqual([]);
   });
 
   it('reports FAIL for an unreachable host and a missing command', async () => {
@@ -352,7 +372,9 @@ describe('runDoctor', () => {
       sshExecutor: {
         async run(argv) {
           sshArgvs.push(argv);
-          return { exitCode: 0, signal: null, stdout: 'claude 1.2.3\n', stderr: '' };
+          // The login-shell canary is echoed unchanged; all else is a version.
+          const stdout = argv.join(' ').includes('printf') ? LOGIN_SHELL_CANARY : 'claude 1.2.3\n';
+          return { exitCode: 0, signal: null, stdout, stderr: '' };
         },
       },
     });
@@ -2086,6 +2108,119 @@ describe('runDoctor login-shell canary (SHP1)', () => {
     expect(calls.indexOf('serverProbe:local:4096')).toBeGreaterThan(0);
   });
 
+  const NOT_PROBED = 'not probed: login shell failed the canary';
+  const toolAndServerLines = (lines: readonly DoctorLine[]) =>
+    lines.filter(
+      (doctorLine) => doctorLine.check === 'version' || doctorLine.check === 'server-answers',
+    );
+  const mangledFor = (alias: string) =>
+    (async (host: string) => (host === alias ? 'mangled' : 'intact')) as NonNullable<
+      DoctorProbes['loginShell']
+    >;
+  const sshRunnerModel = () =>
+    sampleModel({
+      host: { transport: 'ssh', sshAlias: 'ci-alias' },
+      tools: ['opencode', 'claude-code'],
+    });
+  const toolAndServerCalls = (calls: readonly string[]) =>
+    calls.filter((call) => /^(toolVersion|serverProbe):/.test(call));
+
+  it('probes no tool version and no server on a host whose login shell failed the canary', async () => {
+    const intact = fakeProbes();
+    const intactLines = await collect(loadedResult(sshRunnerModel()), intact.probes);
+
+    const { probes, calls } = fakeProbes({ loginShell: mangledFor('ci-alias') });
+    const lines = await collect(loadedResult(sshRunnerModel()), probes);
+
+    expect(
+      toolAndServerLines(lines).map(
+        (doctorLine) =>
+          `${doctorLine.subject}:${doctorLine.check}:${doctorLine.status}:${doctorLine.detail}`,
+      ),
+    ).toEqual([
+      `main:server-answers:UNKNOWN:${NOT_PROBED}`,
+      `main/opencode:version:UNKNOWN:${NOT_PROBED}`,
+      `main/claude-code:version:UNKNOWN:${NOT_PROBED}`,
+      'verifier-host/opencode:version:PASS:version 1.2.3',
+      'verifier-host/claude-code:version:PASS:version 1.2.3',
+    ]);
+    expect(toolAndServerCalls(calls)).toEqual([
+      'toolVersion:verifier-host:opencode',
+      'toolVersion:verifier-host:claude-code',
+    ]);
+    const places = (all: readonly DoctorLine[]) =>
+      all.map((doctorLine) => `${doctorLine.scope}/${doctorLine.subject}/${doctorLine.check}`);
+    expect(places(lines)).toEqual(places(intactLines));
+    expect(doctorExitCode(lines)).toBe(1);
+  });
+
+  it('counts no model from a host whose login shell failed the canary', async () => {
+    const model: FleetInstallationModel = {
+      ...sshRunnerModel(),
+      seats: [
+        { id: 'good', tool: 'opencode', model: 'acme/good', roles: ['implementer'], costClass: 'paid' },
+        { id: 'bad', tool: 'opencode', model: 'acme/bad', roles: ['implementer'], costClass: 'paid' },
+      ],
+    };
+    const runner = model.hosts['main']?.runner;
+    const twoServers: FleetInstallationModel = {
+      ...model,
+      hosts: {
+        ...model.hosts,
+        second: {
+          transport: 'ssh',
+          sshAlias: 'good-alias',
+          roles: ['lane-runner'],
+          ...(runner !== undefined ? { runner } : {}),
+        },
+      },
+    };
+    const serverProbe: NonNullable<DoctorProbes['serverProbe']> = async (host) => ({
+      outcome: 'pass',
+      reason: 'answered',
+      models: host === 'ci-alias' ? ['acme/bad'] : ['acme/good'],
+    });
+    const modelLine = async (loginShell: NonNullable<DoctorProbes['loginShell']>) => {
+      const { probes } = fakeProbes({ serverProbe, loginShell });
+      const lines = await collect(loadedResult(twoServers), probes);
+      return lines.find((doctorLine) => doctorLine.check === 'model-listed');
+    };
+
+    expect((await modelLine(mangledFor('nobody')))?.status).toBe('PASS');
+    expect(await modelLine(mangledFor('ci-alias'))).toMatchObject({
+      status: 'FAIL',
+      detail: 'the opencode server does not list acme/bad',
+    });
+  });
+
+  it('still probes tools and the server when the canary gave no clear answer', async () => {
+    const throwing = async () => {
+      throw new Error('boom');
+    };
+    const withCanary = (loginShell: DoctorProbes['loginShell']) => fakeProbes({ loginShell });
+    for (const { probes, calls } of [
+      withCanary(answering('unknown')),
+      withCanary(throwing),
+      withCanary(undefined),
+    ]) {
+      const lines = await collect(loadedResult(sshRunnerModel()), probes);
+      expect(toolAndServerLines(lines).map((doctorLine) => doctorLine.status)).toEqual([
+        'PASS',
+        'PASS',
+        'PASS',
+        'PASS',
+        'PASS',
+      ]);
+      expect(toolAndServerCalls(calls)).toEqual([
+        'serverProbe:ci-alias:4096',
+        'toolVersion:ci-alias:opencode',
+        'toolVersion:ci-alias:claude-code',
+        'toolVersion:verifier-host:opencode',
+        'toolVersion:verifier-host:claude-code',
+      ]);
+    }
+  });
+
   it('reports FAIL, leaves the host remote lines UNKNOWN and unprobed, and exits 1', async () => {
     const model = sampleModel({
       host: {
@@ -2132,9 +2267,7 @@ describe('runDoctor login-shell canary (SHP1)', () => {
       'ci-runner-slot-1:UNKNOWN',
       'disk-quota:UNKNOWN',
       'gate-toolchain:UNKNOWN',
-      // The runner host's opencode server answer is not gated by the canary
-      // (that is SHP1b); it is a host line for `main` and follows the slots.
-      'server-answers:PASS',
+      'server-answers:UNKNOWN',
     ]);
     const mainShellLine = lines.find(
       (doctorLine) => doctorLine.scope === 'host' && doctorLine.subject === 'main' && doctorLine.check === 'login-shell',
