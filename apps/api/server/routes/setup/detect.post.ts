@@ -6,6 +6,7 @@ import { defineEventHandler, setResponseHeader, setResponseStatus } from "h3";
 import { createNodeDoctorExecutor, detectInitEnvironment } from "@fleet/onboarding";
 
 import { readObjectBody } from "../../wiring/http-input";
+import { MAX_SETUP_BODY_BYTES } from "../../wiring/setup-mode";
 
 function badRequest(event: H3Event, message: string): Record<string, unknown> {
   setResponseStatus(event, 400);
@@ -14,7 +15,7 @@ function badRequest(event: H3Event, message: string): Record<string, unknown> {
 }
 
 export default defineEventHandler(async (event: H3Event) => {
-  const body = await readObjectBody(event);
+  const body = await readObjectBody(event, { maxBytes: MAX_SETUP_BODY_BYTES });
   let enabledTools: readonly string[] = [];
   if (body.enabledTools !== undefined) {
     if (
