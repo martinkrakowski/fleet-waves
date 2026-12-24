@@ -372,6 +372,30 @@ function writtenBy(rule: (typeof SEAT_RULES)[number], seats: readonly FileSeat[]
   return answers;
 }
 
+/**
+ * A seat id or model can hold the words of another rule, so more than one rule
+ * can match a line: the one that wrote this very text answers it.
+ */
+function seatAnswer(
+  matching: readonly (typeof SEAT_RULES)[number][],
+  rule: string,
+  seats: readonly FileSeat[],
+  written: Written,
+): string {
+  for (const seatRule of matching) {
+    let answers = written.get(seatRule);
+    if (answers === undefined) {
+      answers = writtenBy(seatRule, seats);
+      written.set(seatRule, answers);
+    }
+    const answer = answers.get(rule);
+    if (answer !== undefined) {
+      return answer;
+    }
+  }
+  return matching[0].without('seat');
+}
+
 /** The rule as it may be answered, or undefined for a text that is not known. */
 export function positionedRule(
   rule: string,
@@ -381,14 +405,9 @@ export function positionedRule(
   if (FIXED_RULES.has(rule) || CONSTANT_RULES.some((pattern) => pattern.test(rule))) {
     return rule;
   }
-  const seatRule = SEAT_RULES.find(({ pattern }) => pattern.test(rule));
-  if (seatRule !== undefined) {
-    let answers = written.get(seatRule);
-    if (answers === undefined) {
-      answers = writtenBy(seatRule, seats);
-      written.set(seatRule, answers);
-    }
-    return answers.get(rule) ?? seatRule.without('seat');
+  const seatRules = SEAT_RULES.filter(({ pattern }) => pattern.test(rule));
+  if (seatRules.length > 0) {
+    return seatAnswer(seatRules, rule, seats, written);
   }
   const value = VALUE_RULES.find(([pattern]) => pattern.test(rule));
   return value === undefined ? undefined : rule.replace(value[0], value[1]);
@@ -477,6 +496,10 @@ function placeAt(walk: Walk, value: object, form: 'host' | 'key' | 'quoted' | 'i
   return place;
 }
 
+/** Where a chosen name can end: after a quoted name, and after any other. */
+const QUOTED_NAME_END = /\]/g;
+const NAME_END = /[.:[]/g;
+
 /** Each way the text at `at` can be a name chosen in the file. */
 function nameSteps(walk: Walk, node: Node, value: unknown, at: number): Step[] {
   const { line } = walk;
@@ -490,10 +513,17 @@ function nameSteps(walk: Walk, node: Node, value: unknown, at: number): Step[] {
   }
   const found: Step[] = [];
   const place = placeAt(walk, value, names.form);
-  for (let end = at + 1; end < line.length && walk.tries < MAX_TRIES; end += 1) {
-    if (!(quoted ? ']' : '.:[').includes(line[end])) {
-      continue;
+  const nameEnd = quoted ? QUOTED_NAME_END : NAME_END;
+  let from = at + 1;
+  nameEnd.lastIndex = from;
+  while (walk.tries < MAX_TRIES) {
+    const end = nameEnd.exec(line)?.index;
+    if (end === undefined) {
+      // What was searched after the last separator was read too.
+      walk.budget.left -= line.length - from;
+      break;
     }
+    from = end + 1;
     const name = line.slice(at + 1, end);
     spend(walk, name.length);
     const unnamed = quoted ? /^#(\d+)$/.exec(name) : null;
