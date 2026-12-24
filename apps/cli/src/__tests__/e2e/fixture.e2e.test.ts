@@ -9,6 +9,7 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { existsSync, promises as fs } from 'node:fs';
+import { connect } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -26,6 +27,19 @@ class ThrowingExecutor implements CommandExecutorPort {
   async run(): Promise<never> {
     throw new Error('legacy executor used despite a recorded host');
   }
+}
+
+/** Whether a TCP connection to the loopback port is accepted right now. */
+function loopbackPortAccepts(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect(port, '127.0.0.1');
+    const done = (accepted: boolean): void => {
+      socket.destroy();
+      resolve(accepted);
+    };
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+  });
 }
 
 describe.skipIf(process.env.FLEET_E2E_SSH !== '1')(
@@ -127,19 +141,29 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')(
         child.once('error', (error) => {
           early.failure = `ssh forwarder failed to spawn: ${error.message}`;
         });
+        // The fixture config multiplexes (ControlPersist): the process spawned
+        // here hands the forward to a background master and exits 0, possibly
+        // before the first scan. So only a signal or a non-zero exit is a
+        // failure, and readiness is the forwarded port accepting.
         child.once('exit', (code, signal) => {
+          if (code === 0) return;
           early.failure ??= `ssh forwarder exited before it was observed (code ${code}, signal ${signal})`;
         });
         const deadline = Date.now() + 20_000;
+        let listening = false;
         let pids: number[] = [];
         while (pids.length === 0 && early.failure === undefined && Date.now() < deadline) {
-          pids = await findProcessesWithArgument(config);
-          if (pids.length === 0 && early.failure === undefined) {
+          listening = await loopbackPortAccepts(port + 1);
+          // Scan only once the port answers: its owner exists by then. A scan
+          // that straddles the hand-over can miss both, so it is repeated.
+          if (listening) pids = await findProcessesWithArgument(config);
+          if (pids.length === 0) {
             await new Promise((resolve) => setTimeout(resolve, 50));
           }
         }
         if (pids.length === 0 && early.failure !== undefined) throw new Error(early.failure);
         // The forwarder is really running before the teardown is judged.
+        expect(listening).toBe(true);
         expect(pids.length).toBeGreaterThan(0);
         body();
       } finally {
