@@ -142,6 +142,7 @@ export function createAttemptTailReader(
       if (result.outcome !== 'read') {
         return sessionUnavailable();
       }
+      sessionReported = false;
       return withoutOverflowGap(result.events.slice(0, MAX_EVENTS_PER_SOURCE));
     } catch {
       return sessionUnavailable();

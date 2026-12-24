@@ -372,6 +372,27 @@ describe('createAttemptTailReader', () => {
     expect(onControl.mock.calls).toEqual([['unavailable', 'session-events-unavailable']]);
   });
 
+  it('reports a later outage again after the session source has answered', async () => {
+    const session = sessionPort([]);
+    let down = true;
+    const { read, onControl } = reader({
+      sessionEvents: {
+        readEvents: async (request) => {
+          if (down) throw new Error('boom');
+          return session.port.readEvents(request);
+        },
+      },
+    });
+    await eventsOf(read);
+    down = false;
+    await eventsOf(read);
+    down = true;
+    await eventsOf(read);
+    await eventsOf(read);
+    const notice = ['unavailable', 'session-events-unavailable'];
+    expect(onControl.mock.calls).toEqual([notice, notice]);
+  });
+
   it('keeps the session position while the session source is unavailable', async () => {
     const session = sessionPort([sessionEvent(1), sessionEvent(2)]);
     let down = false;
