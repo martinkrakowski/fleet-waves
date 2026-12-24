@@ -8,9 +8,13 @@
  * as the brief requires.
  */
 
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
+import { ListOwnerItemsUseCase, OwnerItemRepositoryAdapter } from '@fleet/operator-coordination';
 import { ReadOwnerTodoUseCase as PackageRootUseCase } from '@fleet/work-execution';
 
 import type { ReadOwnerTodoResult } from '../../ports/in/ReadOwnerTodoPort.in-port.js';
@@ -505,6 +509,86 @@ describe('ReadOwnerTodoUseCase refusals', () => {
       expect(todo.sources.find((s) => s.source === 'questions')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
       expect(JSON.stringify(result)).not.toContain(secret);
     }
+  });
+
+  it.each([
+    ['U+061C', '\u061c'],
+    ['U+200E', '\u200e'],
+    ['U+200F', '\u200f'],
+    ['U+FEFF', '\ufeff'],
+  ])('reads a subject or a question title carrying %s as unavailable and never echoes it', async (_name, mark) => {
+    const text = `which${mark}base?`;
+    const cases = [
+      { items: () => itemsOutcome([itemFact({ subject: text })]), questions: () => questionsOutcome(), source: 'owner-items' },
+      { items: () => itemsOutcome(), questions: () => questionsOutcome([questionFact({ title: text })]), source: 'questions' },
+    ];
+    for (const c of cases) {
+      const { useCase } = harness({ items: c.items, questions: c.questions });
+      const result = await useCase.readOwnerTodo();
+      expect(result).toMatchObject({ outcome: 'read', todo: { complete: false } });
+      const todo = (result as unknown as { todo: { sources: { source: string }[] } }).todo;
+      expect(todo.sources.find((s) => s.source === c.source)).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+      expect(JSON.stringify(result)).not.toContain(text);
+    }
+  });
+
+  it('shows a stored subject carrying a mark without it, beside the other stored items', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'owner-todo-'));
+    try {
+      const stored = (itemId: string, number: number, subject: string): Record<string, unknown> => ({
+        revision: 1,
+        item: {
+          version: 1,
+          itemId,
+          projectId: 'example-project',
+          kind: 'merge',
+          subject,
+          refs: [{ kind: 'pr', repository: 'example-org/example-repo', number }],
+          blocks: [],
+          createdAtIso: CREATED_AT,
+          createdBy: 'orch-example-1',
+          state: 'open',
+          resolution: null,
+          withdrawal: null,
+          history: [{ event: 'opened', atIso: CREATED_AT, reason: null }],
+        },
+      });
+      await writeFile(
+        join(stateDir, 'owner-items.json'),
+        JSON.stringify([stored('oi-marked', 1, 'merge\u200e first'), stored('oi-plain', 2, 'merge second')]),
+      );
+      const list = new ListOwnerItemsUseCase({ itemRepo: new OwnerItemRepositoryAdapter({ stateDir }) });
+      const useCase = new ReadOwnerTodoUseCase({
+        ownerItemsRead: new OwnerItemsReadAdapter(
+          {
+            listOwnerItems: (request: unknown) => list.listOwnerItems(request as never),
+            listOwnerQuestions: () => Promise.resolve({ questions: [] }),
+          } as never,
+          () => READ_AT,
+          { isProxy: types.isProxy },
+        ),
+        nowIso: () => NOW,
+        isProxy: types.isProxy,
+      });
+      const result = await useCase.readOwnerTodo();
+      expect(result).toMatchObject({ outcome: 'read', todo: { complete: true } });
+      expect(JSON.stringify(result)).toContain('merge first');
+      expect(JSON.stringify(result)).toContain('merge second');
+      expect(JSON.stringify(result)).not.toContain('\u200e');
+    } finally {
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('shows a question title written in right-to-left letters unchanged', async () => {
+    const title = '\u05d0\u05d9\u05d6\u05d4 \u0628\u0633\u064a\u0633?';
+    const { useCase } = harness({
+      items: () => itemsOutcome(),
+      questions: () => questionsOutcome([questionFact({ title })]),
+    });
+    const result = await useCase.readOwnerTodo();
+    expect(result).toMatchObject({ outcome: 'read', todo: { complete: true } });
+    expect(JSON.stringify(result)).toContain(title);
   });
 
   it('reads an enormous identifier or text as unavailable without throwing', async () => {
