@@ -6,6 +6,7 @@ import {
   FROZEN_SCOPES,
   normalizePath,
   requiredScope,
+  isRunnerClientRoute,
 } from "../route-scopes.js";
 
 const TESTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -195,6 +196,14 @@ describe("requiredScope route-table invariants", () => {
     expect(requiredScope("GET", "/v1/work-orders/")).toBe("read");
     expect(requiredScope("PATCH", "/v1/work-orders")).toBeNull();
     expect(requiredScope("DELETE", "/v1/work-orders")).toBeNull();
+  });
+
+  it("maps GET /v1/reaper/findings to read and no other method on that path", () => {
+    expect(requiredScope("GET", "/v1/reaper/findings")).toBe("read");
+    expect(requiredScope("GET", "/v1/reaper/findings/")).toBe("read");
+    expect(requiredScope("POST", "/v1/reaper/findings")).toBeNull();
+    expect(requiredScope("DELETE", "/v1/reaper/findings")).toBeNull();
+    expect(isRunnerClientRoute("GET", "/v1/reaper/findings")).toBe(false);
   });
 
   it("maps only the read for GET /v1/knowledge/candidates", () => {
