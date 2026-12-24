@@ -1,0 +1,15 @@
+# Left out of the image build context: history, installs, build output and local files.
+.git
+**/node_modules
+**/dist
+**/.next
+**/.output
+**/.nitro
+**/.turbo
+.worktrees
+.lane
+.fleet
+installation
+**/.env*
+coverage
+docs
