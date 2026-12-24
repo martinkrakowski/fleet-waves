@@ -250,29 +250,25 @@ function createSplitter(): Splitter {
   };
 }
 
-interface Queued {
-  readonly bytes: Uint8Array;
-  readonly gap: boolean;
-}
-
 const encoder = new TextEncoder();
-const overflowFrame = encoder.encode(controlFrame("gap", "queue-overflow", null));
 
-/** A bounded queue that drops its oldest frames and marks the loss with one gap at the front. */
+/**
+ * A bounded queue. A producer waits while it is full, so upstream reads follow
+ * the consumer and no frame is dropped.
+ */
 function createQueue() {
-  let items: Queued[] = [];
+  let items: Uint8Array[] = [];
   let size = 0;
   let waiter: ((bytes: Uint8Array | null) => void) | null = null;
+  let blocked: (() => void)[] = [];
   let closed = false;
-  const full = (extra: number): boolean => items.length >= MAX_QUEUE_FRAMES || size + extra > MAX_QUEUE_BYTES;
-  const dropOldest = (): void => {
-    const hadGap = items[0]?.gap === true;
-    const [dropped] = items.splice(hadGap ? 1 : 0, 1);
-    size -= dropped?.bytes.length ?? 0;
-    if (!hadGap) {
-      items.unshift({ bytes: overflowFrame, gap: true });
-      size += overflowFrame.length;
-    }
+  // An empty queue takes any frame, so one frame can never block for good.
+  const hasRoom = (extra: number): boolean =>
+    items.length === 0 || (items.length < MAX_QUEUE_FRAMES && size + extra <= MAX_QUEUE_BYTES);
+  const wake = (): void => {
+    const resume = blocked;
+    blocked = [];
+    resume.forEach((resolve) => resolve());
   };
   const hand = (bytes: Uint8Array | null): boolean => {
     const resolve = waiter;
@@ -281,18 +277,16 @@ function createQueue() {
     return resolve !== null;
   };
   return {
-    push(frame: string): void {
+    /** Resolves once the frame is taken in, or at once when the queue is closed. */
+    async push(frame: string): Promise<void> {
       const bytes = encoder.encode(frame);
+      while (!closed && !hasRoom(bytes.length)) {
+        await new Promise<void>((resolve) => blocked.push(resolve));
+      }
       if (closed || hand(bytes)) {
         return;
       }
-      while (items.length > 0 && full(bytes.length)) {
-        if (items.length === 1 && items[0]?.gap === true) {
-          break;
-        }
-        dropOldest();
-      }
-      items.push({ bytes, gap: false });
+      items.push(bytes);
       size += bytes.length;
     },
     /** Hands bytes to a waiting reader only; never queues them. */
@@ -305,8 +299,9 @@ function createQueue() {
     next(): Promise<Uint8Array | null> {
       const item = items.shift();
       if (item !== undefined) {
-        size -= item.bytes.length;
-        return Promise.resolve(item.bytes);
+        size -= item.length;
+        wake();
+        return Promise.resolve(item);
       }
       if (closed) {
         return Promise.resolve(null);
@@ -315,13 +310,14 @@ function createQueue() {
         waiter = resolve;
       });
     },
-    /** No more frames will be pushed; `discard` also drops the ones waiting. */
+    /** No more frames are taken in; `discard` also drops the ones waiting. */
     close(discard: boolean): void {
       closed = true;
       if (discard) {
         items = [];
         size = 0;
       }
+      wake();
       if (items.length === 0) {
         hand(null);
       }
@@ -361,16 +357,16 @@ async function openUpstream(upstream: Upstream, url: string, init: RequestInit, 
   }
 }
 
-/** Reads one upstream to its end, pushing a frame for every line. */
+/** Reads one upstream to its end, pushing a frame for every line and pausing while the queue is full. */
 async function pump(upstream: Upstream, reader: ReadableStreamDefaultReader<Uint8Array>, queue: Queue): Promise<void> {
   const { target } = upstream;
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const splitter = createSplitter();
   let ended = false;
   let idle = false;
-  const take = (bytes: Uint8Array | null): void => {
+  const take = async (bytes: Uint8Array | null): Promise<void> => {
     if (bytes === null) {
-      queue.push(controlFrame("gap", "line-too-long", target));
+      await queue.push(controlFrame("gap", "line-too-long", target));
       return;
     }
     if (bytes.length === 0) {
@@ -382,8 +378,8 @@ async function pump(upstream: Upstream, reader: ReadableStreamDefaultReader<Uint
     } catch {
       // Not UTF-8: handled as any other unreadable line.
     }
-    queue.push(relayed?.frame ?? controlFrame("gap", "malformed-line", target));
     ended ||= relayed?.ends === true;
+    await queue.push(relayed?.frame ?? controlFrame("gap", "malformed-line", target));
   };
   let failure = "stream-closed";
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -395,18 +391,22 @@ async function pump(upstream: Upstream, reader: ReadableStreamDefaultReader<Uint
         stopUpstream(upstream);
       }, IDLE_TIMEOUT_MS);
       const { done, value } = await reader.read();
+      // Silence is measured while reading only, never while waiting for the consumer.
+      clearTimeout(idleTimer);
       if (done) {
         break;
       }
-      splitter.push(value).forEach(take);
+      for (const line of splitter.push(value)) {
+        await take(line);
+      }
     }
-    take(splitter.rest());
+    await take(splitter.rest());
   } catch {
     failure = "stream-failed";
   }
   clearTimeout(idleTimer);
   if (!ended) {
-    queue.push(controlFrame("unavailable", idle ? "idle" : failure, target));
+    await queue.push(controlFrame("unavailable", idle ? "idle" : failure, target));
   }
   stopUpstream(upstream);
 }
@@ -467,8 +467,7 @@ function relayBody(upstreams: readonly Upstream[], signal: AbortSignal | undefin
   signal?.addEventListener("abort", stop, { once: true });
   const pumps = upstreams.map((upstream) => {
     if (upstream.reader === null) {
-      queue.push(controlFrame("unavailable", "open-failed", upstream.target));
-      return Promise.resolve();
+      return queue.push(controlFrame("unavailable", "open-failed", upstream.target));
     }
     return pump(upstream, upstream.reader, queue);
   });

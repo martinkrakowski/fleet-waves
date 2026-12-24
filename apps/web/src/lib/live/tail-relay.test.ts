@@ -1,3 +1,8 @@
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createTailRelay, type TailRelayOptions, type TailTarget } from "./tail-relay";
@@ -429,25 +434,117 @@ describe("createTailRelay failures", () => {
     await reader.cancel();
   });
 
-  it("replaces the oldest frames with one gap when the queue overflows", async () => {
-    const lines = Array.from({ length: 600 }, (_v, i) => event("a1", i + 1));
-    const body = await open({ fetchImpl: fakeFetch({ a1: upstream(lines) }) });
+  /** An open-ended upstream that produces one line each time it is read. */
+  function counted(total: number, extra: Record<string, unknown> = {}) {
+    const state = { reads: 0 };
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          state.reads += 1;
+          controller.enqueue(encoder.encode(line(event("a1", state.reads, extra))));
+          if (state.reads === total) {
+            controller.close();
+          }
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    return { response: new Response(body), state };
+  }
+
+  it.each([
+    ["256 frames", 600, {}, 250, 260],
+    ["256 KiB", 40, { text: "y ".repeat(20_000) }, 6, 9],
+  ])("stops reading at %s until the consumer reads, then delivers every frame", async (_name, total, extra, min, max) => {
+    const source = counted(total, extra);
+    const body = await open({ fetchImpl: fakeFetch({ a1: source.response }) });
     await settle();
+    expect(source.state.reads).toBeGreaterThanOrEqual(min);
+    expect(source.state.reads).toBeLessThanOrEqual(max);
     const all = await frames(body);
-    const overflow = controls(all).filter((c) => c.reason === "queue-overflow");
-    expect(overflow).toEqual([{ control: "gap", reason: "queue-overflow", target: null }]);
-    // The stream holds one frame ahead of the bounded queue of 256.
-    expect(all.length).toBeLessThanOrEqual(258);
-    expect(tails(all).at(-1)?.id).toBe("attempt:a1:runner:600");
+    expect(tails(all).map((f) => f.id)).toEqual(Array.from({ length: total }, (_v, i) => `attempt:a1:runner:${i + 1}`));
+    expect(controls(all).map((c) => c.reason)).toEqual(["stream-closed"]);
   });
 
-  it("bounds the queue by bytes", async () => {
-    const lines = Array.from({ length: 20 }, (_v, i) => event("a1", i + 1, { text: "y ".repeat(20_000) }));
-    const body = await open({ fetchImpl: fakeFetch({ a1: upstream(lines) }) });
-    await settle();
+  it("does not count the time spent waiting for the consumer as upstream silence", async () => {
+    vi.useFakeTimers();
+    const source = counted(600);
+    const body = await open({ fetchImpl: fakeFetch({ a1: source.response }) });
+    await vi.advanceTimersByTimeAsync(600_000);
     const all = await frames(body);
-    expect(tails(all).length).toBeLessThanOrEqual(8);
-    expect(controls(all).some((c) => c.reason === "queue-overflow")).toBe(true);
+    expect(tails(all)).toHaveLength(600);
+    expect(controls(all).map((c) => c.reason)).toEqual(["stream-closed"]);
+  });
+
+  it("delivers every event and every ending of 16 targets to a slow reader over HTTP", async () => {
+    const targets = Array.from({ length: 16 }, (_v, i) => attempt(`a${i}`));
+    const api = createServer((request, response) => {
+      const id = request.url?.split("/")[3] ?? "";
+      response.writeHead(200, { "content-type": "application/x-ndjson" });
+      for (let seq = 1; seq <= 20; seq += 1) {
+        response.write(line(event(id, seq, { text: "y ".repeat(2_000) })));
+      }
+      response.end(line({ control: "ended", reason: "ended" }));
+    });
+    const web = createServer((_request, response) => {
+      void (async () => {
+        const body = await open({ url: apiUrl, targets, fetchImpl: fetch });
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        await pipeline(Readable.fromWeb(body as Parameters<typeof Readable.fromWeb>[0]), response);
+      })();
+    });
+    const listen = async (server: Server): Promise<string> => {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    };
+    const apiUrl = await listen(api);
+    try {
+      const response = await fetch(await listen(web));
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+        text += decoder.decode(chunk.value, { stream: true });
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      const all = parseFrames(text);
+      expect(tails(all)).toHaveLength(320);
+      expect(
+        controls(all)
+          .map((c) => `${c.control} ${c.target?.id}`)
+          .sort(),
+      ).toEqual(targets.map((t) => `ended ${t.id}`).sort());
+    } finally {
+      for (const server of [web, api]) {
+        server.closeAllConnections();
+        server.close();
+      }
+    }
+  }, 30_000);
+
+  it("closes cleanly when the caller aborts while an upstream is still opening", async () => {
+    vi.useFakeTimers();
+    const opened = upstream([], { open: true });
+    const calls: Call[] = [];
+    const caller = new AbortController();
+    const added = vi.spyOn(caller.signal, "addEventListener");
+    const removed = vi.spyOn(caller.signal, "removeEventListener");
+    const pending = createTailRelay({
+      url: URL_BASE,
+      token: TOKEN,
+      targets: [attempt("a1"), attempt("a2")],
+      after: null,
+      fetchImpl: fakeFetch({ a1: opened }, calls),
+      signal: caller.signal,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    caller.abort();
+    expect(await pending).toEqual({ status: "unavailable", reason: "the request was abandoned" });
+    expect(opened.cancelled).toBe(true);
+    expect(calls.map((c) => c.init.signal?.aborted)).toEqual([true, true]);
+    expect(removed.mock.calls.map((c) => c[1])).toEqual(added.mock.calls.map((c) => c[1]));
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("aborts every upstream when the body is cancelled", async () => {
