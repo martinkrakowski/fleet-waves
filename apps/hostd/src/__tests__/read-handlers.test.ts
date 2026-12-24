@@ -468,7 +468,7 @@ describe('gate.list handler', () => {
   it('returns no entries when the state root does not exist', async () => {
     const missing = createGateListHandler({ config: configFor([], path.join(stateRoot, 'nope')) });
     const outcome = await missing.handle({ prefixes: [] });
-    expect(outcome).toEqual({ ok: true, result: { entries: [] } });
+    expect(outcome).toEqual({ ok: true, result: { entries: [], truncated: false, skipped: 0 } });
   });
 
   it('refuses malformed prefixes with invalid-args', async () => {
