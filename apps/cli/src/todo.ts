@@ -5,7 +5,12 @@
  * reported as not read and left as it is. Writes stay in `owner-items`.
  */
 
-import { OWNER_ITEM_KINDS, type OwnerItemKindValue } from '@fleet/operator-coordination';
+import {
+  OWNER_ITEM_KINDS,
+  ownerItemLeftAtIso,
+  type OwnerItemKindValue,
+  type OwnerItemRecord,
+} from '@fleet/operator-coordination';
 import {
   isOwnerItemSubject,
   isPlainText,
@@ -40,8 +45,8 @@ carry --state-dir: add it, or set FLEET_STATE_DIR.
 Merge, decision and secret items and every open question count as blocking, so
 'Clears on its own' is empty with today's data. The list is incomplete with more
 than 200 open items, or more than 10,000 questions (answered ones included), and
-with --all with more than 200 closed or 200 withdrawn items; --all then shows
-none of the closed and withdrawn items.
+with --all with more than 200 closed or 200 withdrawn items in those 14 days;
+--all then shows none of the closed and withdrawn items.
 
 Exit codes: 0 all read, 1 not read in full, 2 usage error, no such --state-dir or
 an installation file that is not valid.`;
@@ -219,18 +224,11 @@ function narrowed(todo: OwnerTodoList, flags: TodoFlags): OwnerTodoList {
   return { ...todo, counts: countsOf(entries), entries };
 }
 
-/** When a record left the open list: its resolution time, else its withdrawal. */
-function closingTime(item: Readonly<Record<string, unknown>>): unknown {
-  const resolution = isRecord(item['resolution']) ? item['resolution'] : {};
-  const withdrawal = isRecord(item['withdrawal']) ? item['withdrawal'] : {};
-  return resolution['observedAtIso'] ?? resolution['answeredAtIso'] ?? resolution['atIso'] ?? withdrawal['atIso'];
-}
-
 function closedRow(listed: unknown, state: ClosedRow['state']): ReadRow | null {
   const item = isRecord(listed) ? listed['item'] : undefined;
   if (!isRecord(item)) return null;
   const { itemId, projectId, kind, subject } = item;
-  const closedAt = closingTime(item);
+  const closedAt: unknown = ownerItemLeftAtIso(item as unknown as OwnerItemRecord) ?? undefined;
   const atIso = closedAt ?? item['createdAtIso'];
   if (typeof itemId !== 'string' || typeof projectId !== 'string' || !isKind(kind)) return null;
   if (typeof atIso !== 'string' || Number.isNaN(Date.parse(atIso))) return null;
@@ -238,15 +236,17 @@ function closedRow(listed: unknown, state: ClosedRow['state']): ReadRow | null {
   return { id: itemId, projectId, kind, subject: plain, state, atIso, timed: closedAt !== undefined };
 }
 
-/** Every row of one state, or null when the list was not read in full. */
+/** Every row of one state that left the open list since `leftSinceIso`, or null when the list was not read in full. */
 async function readState(
   runtime: FleetCliRuntime,
   flags: TodoFlags,
   state: ClosedRow['state'],
+  leftSinceIso: string,
 ): Promise<readonly ReadRow[] | null> {
   try {
     const result = await runtime.coordination.listOwnerItemsReadOnly.listOwnerItems({
       state,
+      leftSinceIso,
       ...(flags.project === undefined ? {} : { projectId: flags.project }),
       ...(flags.kind === undefined ? {} : { kind: flags.kind }),
     });
@@ -263,8 +263,9 @@ async function readRecentClosed(
   flags: TodoFlags,
   now: Date,
 ): Promise<RecentClosed | null> {
-  const closed = await readState(runtime, flags, 'closed');
-  const withdrawn = await readState(runtime, flags, 'withdrawn');
+  const since = new Date(now.getTime() - RECENT_WINDOW_MS).toISOString();
+  const closed = await readState(runtime, flags, 'closed', since);
+  const withdrawn = await readState(runtime, flags, 'withdrawn', since);
   if (closed === null || withdrawn === null) return null;
   const rows: ClosedRow[] = [];
   let leftOut = 0;
