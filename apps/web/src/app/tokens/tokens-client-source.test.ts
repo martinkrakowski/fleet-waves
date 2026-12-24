@@ -37,6 +37,17 @@ describe("tokens client source", () => {
     expect(clientSource).not.toMatch(/onClick=\{\(\) => \{[^}]*revokeApiToken/);
   });
 
+  it("the token list is read again only after an action succeeded", () => {
+    const start = clientSource.indexOf("async function perform(");
+    expect(start).toBeGreaterThan(-1);
+    const perform = clientSource.slice(start, clientSource.indexOf("async function copySecret("));
+    // After the refusal branch has returned, and nowhere else.
+    expect(perform).toMatch(
+      /if \(!result\.ok\) \{\s*setBanner\([^\n]*\);\s*setDialog\(null\);\s*return;\s*\}\s*(\/\/[^\n]*\s*)?router\.refresh\(\);/,
+    );
+    expect(clientSource.split("router.refresh()")).toHaveLength(2);
+  });
+
   it("the secret is shown once with a copy button and is not written to storage", () => {
     expect(clientSource).toContain("Copy secret");
     expect(clientSource).toContain("Dismiss secret");

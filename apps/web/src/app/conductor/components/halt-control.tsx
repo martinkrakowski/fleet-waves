@@ -45,10 +45,9 @@ export function HaltControl({
     try {
       const outcome = await submitConductorHalt();
       setResult(outcomeText(outcome));
+      setOpen(false);
       if (outcome.status === "ok") {
-        setOpen(false);
         onCompleted();
-        return;
       }
     } finally {
       setSubmitting(false);
@@ -79,6 +78,7 @@ export function HaltControl({
         tone="warn"
         title="Halt the conductor?"
         confirmLabel="Halt conductor"
+        busy={submitting}
         confirmDisabled={submitting}
         onConfirm={() => {
           void confirmHalt();

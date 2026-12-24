@@ -542,6 +542,45 @@ describe("POST /v1/reviews review transport wiring", () => {
     });
   });
 
+  it("reads the review settings from the environment the runtime was given", async () => {
+    const { dir: repoDir, base, head } = await makeGitRepo();
+    const stateDir = await makeTempDir();
+    await seedAttempt(stateDir, repoDir, base, head);
+    await seedAssessment(stateDir, head);
+    const ocmRunBin = join(stateDir, "given-ocm-run");
+    const { spy, calls } = makeSpy();
+    await withApiReviewEnv({}, async () => {
+      configureFleetApiRuntime({
+        stateDir,
+        installation: INSTALLATION_API_REVIEWER,
+        reviewSpawn: spy,
+        env: {
+          FLEET_REVIEW_API_BASE_URL: API_BASE_URL_OK,
+          FLEET_REVIEW_API_SCHEMA: "tool",
+        },
+      });
+
+      const response = await callReviews(
+        reviewRequest({ candidateHeadSha: head, reviewerModel: API_REVIEWER_MODEL }),
+      );
+
+      expect(response.envelope.result?.reason).toContain("must be one of");
+    });
+
+    // The runner binary comes from the same environment.
+    configureFleetApiRuntime({
+      stateDir,
+      installation: INSTALLATION,
+      reviewSpawn: spy,
+      env: { FLEET_OCM_RUN_BIN: ocmRunBin },
+    });
+
+    const response = await callReviews(reviewRequest({ candidateHeadSha: head }));
+
+    expect(response.envelope.result?.outcome).toBe("reviewed");
+    expect(calls.map((call) => call.file)).toEqual([ocmRunBin, ocmRunBin]);
+  });
+
   it("never echoes the rejected endpoint value of a configuration problem", async () => {
     const { dir: repoDir, base, head } = await makeGitRepo();
     const stateDir = await makeTempDir();
