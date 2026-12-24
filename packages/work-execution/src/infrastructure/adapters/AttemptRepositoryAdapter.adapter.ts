@@ -35,6 +35,8 @@ import {
   writeBytesAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { ATTEMPT_OUTCOMES } from '../../domain/value-objects/AttemptOutcome.vo.js';
+import { ATTEMPT_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import { noteStateRead, timeLockWait, timeStateWrite } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `attempts.json` (Q5a, D6). */
@@ -74,10 +76,45 @@ const immutableAttemptIdentityFields = [
   'baseCommit',
 ] as const;
 
+const RESERVED_RECORD_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+const isString = (value: unknown): boolean => typeof value === 'string';
+const isStringOrNull = (value: unknown): boolean => value === null || typeof value === 'string';
+
+/** The keys every writer stamps, each with the rule its stored value must meet. */
+const REQUIRED_ATTEMPT_KEY_RULES: ReadonlyArray<readonly [string, (value: unknown) => boolean]> = [
+  ['id', isString],
+  ['workOrderId', isString],
+  ['kind', (value) => value === 'initial' || value === 'fix'],
+  ['fixNumber', (value) => Number.isSafeInteger(value) && (value as number) >= 0],
+  ['priorAttemptId', isStringOrNull],
+  ['worktreePath', isString],
+  ['baseCommit', isString],
+  ['state', (value) => (ATTEMPT_STATES as readonly unknown[]).includes(value)],
+  ['outcome', (value) => value === null || (ATTEMPT_OUTCOMES as readonly unknown[]).includes(value)],
+  ['createdAtIso', isString],
+  ['updatedAtIso', isString],
+];
+
+/** Keys checked only when present; an unknown key is kept so an older build can read a newer one's records. */
+const OPTIONAL_ATTEMPT_KEY_RULES: ReadonlyArray<readonly [string, (value: unknown) => boolean]> = [
+  ['sessionId', isStringOrNull],
+  ['briefDigest', isStringOrNull],
+  ['briefPackagePath', isStringOrNull],
+  ['dispatchRevision', (value) => Number.isSafeInteger(value) && (value as number) >= 0],
+];
+
 function isAttemptRecord(value: unknown): value is AttemptRecord {
   if (typeof value !== 'object' || value === null) return false;
   const candidate = value as Record<string, unknown>;
-  return typeof candidate.id === 'string' && typeof candidate.workOrderId === 'string';
+  if (RESERVED_RECORD_KEYS.some((key) => Object.hasOwn(candidate, key))) return false;
+  const requiredHold = REQUIRED_ATTEMPT_KEY_RULES.every(
+    ([key, holds]) => Object.hasOwn(candidate, key) && holds(candidate[key]),
+  );
+  return (
+    requiredHold &&
+    OPTIONAL_ATTEMPT_KEY_RULES.every(([key, holds]) => !Object.hasOwn(candidate, key) || holds(candidate[key]))
+  );
 }
 
 /**

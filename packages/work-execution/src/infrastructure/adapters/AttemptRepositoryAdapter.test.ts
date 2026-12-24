@@ -479,10 +479,10 @@ describe('AttemptRepositoryAdapter parsed-snapshot reuse', () => {
     expect((await adapter.findAttemptById('att-c1'))?.state).toBe('ended');
     const file = path.join(tempDir, 'attempts.json');
     const text = await fs.readFile(file, 'utf8');
-    const sameSize = text.replace('"ended"', '"enxed"');
+    const sameSize = text.replace('10:00:01.000Z', '10:00:02.000Z');
     await fs.writeFile(file, sameSize, 'utf8');
     expect((await fs.stat(file)).size).toBe(Buffer.byteLength(text, 'utf8'));
-    expect((await adapter.findAttemptById('att-c1'))?.state).toBe('enxed');
+    expect((await adapter.findAttemptById('att-c1'))?.updatedAtIso).toBe('2026-10-15T10:00:02.000Z');
     await fs.writeFile(file, text.replace('"ended"', '"cancelled"'), 'utf8');
     expect((await adapter.findAttemptById('att-c1'))?.state).toBe('cancelled');
   });
