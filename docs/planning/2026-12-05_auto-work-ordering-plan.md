@@ -2,6 +2,9 @@
 
 Date: 2026-12-05. Status: draft plan for owner decisions. No code in this document.
 
+> Removed 2026-12-23: the work ordering and pins feature this plan describes is not part of the platform.
+> The text below is kept as a historical record.
+
 ## 1. Problem
 
 Queued and held units start in whatever order they were registered. `RunConductorPassUseCase`

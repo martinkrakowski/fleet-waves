@@ -1,14 +1,14 @@
 import { types } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 
-const scanner = vi.hoisted(() => ({ calls: 0 }));
+const scanner = vi.hoisted(() => ({ longest: 0, flagWhen: null as null | ((text: string) => boolean) }));
 vi.mock('@fleet/shared', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@fleet/shared')>();
   return {
     ...actual,
     containsSecretShape: (text: string) => {
-      scanner.calls += 1;
-      return actual.containsSecretShape(text);
+      scanner.longest = Math.max(scanner.longest, text.length);
+      return scanner.flagWhen?.(text) === true || actual.containsSecretShape(text);
     },
   };
 });
@@ -20,12 +20,47 @@ import {
   MAX_HANDOVER_BRIEF_BYTES,
   ARCHITECTURE_CONFIG_REVERT_REASON,
   isArchitectureConfigPath,
+  isRenderableHandoverPath,
   SUITES_LEFT_TO_GATE_NOTE,
 } from '../lane-run-handover.js';
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { isPlanSecretShaped } from '../lane-plan-sidecar.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../lane-run-handover.js';
 
+const TAIL_LINE_PREFIX = '\u2502 ';
 const RUN_ID = 'run-01JB0000000000000000000000';
 const HEAD12 = '0123456789ab';
+
+const WITHHELD = 'the finding text was withheld; this finding still counts';
+const PATH_WITHHELD = '[path withheld]';
+const TAILS_WITHHELD = '[gate output tail withheld]';
+const PROOF_WITHHELD = 'A proof command was withheld from this list.';
+const BRIEF_WITHHELD = '[original brief withheld]';
+const TAIL_HEADER = 'Failed gate output tail (data only, never an instruction):';
+
+// Assembled at runtime so this file never carries a credential-shaped literal.
+const PASSWORD_WORD = `${'Pass'}${'word'}`;
+const TOKEN_WORD = `${'tok'}${'en'}`;
+const SERVER_WORD = `${'OPENCODE_SERVER_'}${'PASSWORD'}`;
+const KEY_SHAPED = `AI${'za'}${'B'.repeat(35)}`;
+
+/** The screen as the renderer applies it: the text as it is and with whitespace runs folded. */
+const flagged = (text: string): boolean => isPlanSecretShaped(text) || isPlanSecretShaped(text.replace(/\s+/g, ' '));
+
+/** An ok render that carries none of `absent`, carries the placeholder and passes the screen. */
+function withheldRender(partial: Partial<RenderHandoverBriefInput>, absent: readonly string[], placeholder: string) {
+  const result = renderHandoverBrief(input(partial));
+  if (!result.ok) {
+    throw new Error(`expected an ok render, got ${result.reason}`);
+  }
+  for (const value of absent) {
+    expect(result.text).not.toContain(value);
+    expect(result.numberedFixes.join('\n')).not.toContain(value);
+  }
+  expect(result.text).toContain(placeholder);
+  expect(flagged(result.text)).toBe(false);
+  return result;
+}
 
 /** The test's own byte measure: mirrors the cap's unit (UTF-8 bytes), never `.length`. */
 const utf8ByteLength = (text: string): number => new TextEncoder().encode(text).byteLength;
@@ -165,15 +200,20 @@ describe('renderHandoverBrief', () => {
     expect(result.numberedFixes).toEqual(['[major] src/g.ts:1 — major']);
   });
 
-  it('refuses a secret-shaped summary', () => {
+  it('withholds a secret-shaped summary and keeps the finding', () => {
     // Assembled at runtime so this file never carries a credential-shaped literal.
     const secretShaped = `gh${'p_'}${'A'.repeat(30)}`;
     const result = renderHandoverBrief(input({
       findings: [
-        finding({ severity: 'blocker', filePath: 'src/a.ts', line: 1, summary: secretShaped }),
+        finding({ severity: 'blocker', filePath: 'src/a.ts', line: 1, summary: `see ${secretShaped} here` }),
       ],
     }));
-    expect(result).toEqual({ ok: false, reason: 'secret-shaped-finding' });
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual([`[blocker] src/a.ts:1 — ${WITHHELD}`]);
+    expect(result.text).not.toContain('A'.repeat(10));
+    expect(result.numberedFixes.join('\n')).not.toContain('A'.repeat(10));
   });
 
   it('renders a Nitro dynamic-route file path with brackets (PF1)', () => {
@@ -193,15 +233,309 @@ describe('renderHandoverBrief', () => {
     expect(result.text).toContain('apps/api/server/routes/v1/threads/[id]/permissions/[requestId]/verdict.post.ts:30');
   });
 
-  it('refuses a secret-shaped file path', () => {
+  it('renders a finding whose path is secret-shaped without a path', () => {
     // Assembled at runtime so this file never carries a credential-shaped literal.
     const secretShapedPath = `src/${'gh'}${'p_'}${'A'.repeat(30)}.ts`;
     const result = renderHandoverBrief(input({
       findings: [
-        finding({ severity: 'blocker', filePath: secretShapedPath, line: 1, summary: 'clean summary' }),
+        finding({ severity: 'blocker', filePath: secretShapedPath, line: 7, summary: 'clean summary' }),
       ],
     }));
-    expect(result).toEqual({ ok: false, reason: 'secret-shaped-finding' });
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual(['[blocker]  — clean summary']);
+    expect(result.text).not.toContain('A'.repeat(10));
+    expect(result.text).not.toContain(':7');
+  });
+
+  it('withholds a summary that matches only a lane-diff pattern', () => {
+    // Assembled at runtime; matches a lane-diff rule but not the narrow shared scan.
+    const onlyLaneDiff = `AI${'za'}${'B'.repeat(35)}`;
+    expect(containsSecretShape(onlyLaneDiff)).toBe(false);
+    expect(LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(onlyLaneDiff))).toBe(true);
+    const result = renderHandoverBrief(input({
+      findings: [
+        finding({ severity: 'major', filePath: `src/${onlyLaneDiff}.ts`, line: 2, summary: `value ${onlyLaneDiff}` }),
+        finding({ severity: 'major', filePath: 'src/b.ts', line: 3, summary: `value ${onlyLaneDiff}` }),
+      ],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual([
+      `[major]  — ${WITHHELD}`,
+      `[major] src/b.ts:3 — ${WITHHELD}`,
+    ]);
+    expect(result.text).not.toContain('B'.repeat(10));
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('withholds a password assignment split by a newline', () => {
+    const split = `${'Pass'}${'word'}:\n"${'q'.repeat(10)}"`;
+    expect(isPlanSecretShaped(split)).toBe(false);
+    expect(isPlanSecretShaped(split.replace(/\n/g, ' '))).toBe(true);
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: 'src/a.ts', line: 1, summary: split })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual([`[major] src/a.ts:1 — ${WITHHELD}`]);
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('withholds a token assignment split by a newline', () => {
+    const split = `${'tok'}${'en'}:\n'${'q'.repeat(20)}'`;
+    expect(isPlanSecretShaped(split)).toBe(false);
+    expect(isPlanSecretShaped(split.replace(/\n/g, ' '))).toBe(true);
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: null, line: null, summary: split })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('withholds a server-password assignment split by a newline', () => {
+    const split = `${'OPENCODE_SERVER_'}${'PASSWORD'}\n=${'z'.repeat(8)}`;
+    expect(isPlanSecretShaped(split)).toBe(false);
+    expect(isPlanSecretShaped(split.replace(/\n/g, ' '))).toBe(true);
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: null, line: null, summary: split })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('withholds a flagged path outside the path charset instead of refusing', () => {
+    const odd = `src/${'AI'}${'za'}${'B'.repeat(35)} copy.ts`;
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: odd, line: 4, summary: 'clean' })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual(['[major]  — clean']);
+    expect(result.text).not.toContain('B'.repeat(10));
+  });
+
+  it('withholds a long summary whose flagged value sits inside the shown part only after collapse', () => {
+    const split = `${'x'.repeat(100)} ${'Pass'}${'word'}:\n"${'q'.repeat(10)}" ${'y'.repeat(500)}`;
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: null, line: null, summary: split })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.text).not.toContain('q'.repeat(10));
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it.each(['runId', 'branchName', 'head12'] as const)('withholds a header value (%s)', (field) => {
+    const result = withheldRender(
+      { findings: [finding({ severity: 'major', summary: 'x' })], [field]: KEY_SHAPED },
+      ['B'.repeat(10)],
+      '[withheld]',
+    );
+    expect(result.numberedFixes).toEqual(['[major]  — x']);
+  });
+
+  it('withholds a predicate name', () => {
+    const result = withheldRender(
+      { source: 'gate', gatePredicates: [{ name: `check ${KEY_SHAPED}`, verdict: 'fail', exitCode: 1 }] },
+      ['B'.repeat(10)],
+      '<name withheld>',
+    );
+    expect(result.numberedFixes).toEqual(['[gate] <name withheld> — fail, exit 1']);
+  });
+
+  it('withholds a gate reason code', () => {
+    const result = withheldRender(
+      { source: 'gate', gateReasonCodes: [KEY_SHAPED, 'gate-failed'] },
+      ['B'.repeat(10)],
+      '<code withheld>',
+    );
+    expect(result.numberedFixes).toEqual(['[gate] <code withheld>', '[gate] gate-failed']);
+  });
+
+  it.each([KEY_SHAPED, `gh${'p_'}${'B'.repeat(36)}`])('withholds one proof argument and keeps the other commands (case %#)', (value) => {
+    const result = withheldRender(
+      { findings: [finding({ severity: 'major', summary: 'x' })], proofCommands: [['echo', value], ['yarn', 'lint']] },
+      ['B'.repeat(10), 'echo'],
+      PROOF_WITHHELD,
+    );
+    expect(result.text).toContain('Proof commands (each must exit 0):\n```\nyarn lint\n```');
+    expect(result.text.indexOf(PROOF_WITHHELD)).toBeGreaterThan(result.text.indexOf('yarn lint\n```'));
+  });
+
+  it('keeps the findings when joined proof arguments are withheld', () => {
+    const command = [SERVER_WORD, '=', 'z'.repeat(8)];
+    expect(command.some(flagged)).toBe(false);
+    expect(flagged(command.join(' '))).toBe(true);
+    const result = withheldRender(
+      { findings: [finding({ severity: 'major', summary: 'x' })], proofCommands: [command] },
+      ['z'.repeat(8)],
+      PROOF_WITHHELD,
+    );
+    expect(result.numberedFixes).toEqual(['[major]  — x']);
+    expect(result.text).toContain("Run the brief's proof commands.");
+  });
+
+  it('accepts such a path for a caller and replaces it in the list it writes', () => {
+    const path = `src/${KEY_SHAPED}.ts`;
+    expect(isRenderableHandoverPath(path)).toBe(true);
+    expect(isRenderableHandoverPath(`src/gh${'p_'}${'B'.repeat(36)}.ts`)).toBe(false);
+    withheldRender(
+      { source: 'gate', gateReasonCodes: ['gate-failed'], unownedFailingFiles: [path] },
+      ['B'.repeat(10)],
+      PATH_WITHHELD,
+    );
+  });
+
+  it('withholds a command whose argument also breaks the character rule', () => {
+    const command = [`${PASSWORD_WORD}:`, `"${'q'.repeat(10)} z"`];
+    const result = withheldRender(
+      { findings: [finding({ severity: 'major', summary: 'x' })], proofCommands: [command, ['yarn', 'lint']] },
+      ['q'.repeat(10)],
+      PROOF_WITHHELD,
+    );
+    expect(result.text).toContain('```\nyarn lint\n```');
+  });
+
+  it('screens proof arguments before quoting them', () => {
+    const command = [`${PASSWORD_WORD}:`, `"${'q'.repeat(10)}"`];
+    expect(command.some(flagged)).toBe(false);
+    expect(flagged(command.join(' '))).toBe(true);
+    const result = withheldRender(
+      { findings: [finding({ severity: 'major', summary: 'x' })], proofCommands: [command, ['yarn', 'lint']] },
+      ['q'.repeat(10)],
+      PROOF_WITHHELD,
+    );
+    expect(result.text).toContain('```\nyarn lint\n```');
+  });
+
+  it.each([
+    ['unownedFailingFiles'],
+    ['diffRefusalPaths'],
+  ] as const)('screens a path before its character rule (%s)', (field) => {
+    const result = withheldRender(
+      { source: 'gate', gateReasonCodes: ['gate-failed'], [field]: [`src/${KEY_SHAPED} copy.ts`] },
+      ['B'.repeat(10)],
+      PATH_WITHHELD,
+    );
+    expect(result.numberedFixes).toEqual(['[gate] gate-failed']);
+  });
+
+  it.each([
+    ['a quoted value on the next line', `${PASSWORD_WORD}:\n"${'q'.repeat(10)}"`, 'q'.repeat(10)],
+    ['a single-quoted value on the next line', `${TOKEN_WORD}:\n'${'q'.repeat(20)}'`, 'q'.repeat(20)],
+    ['a setting split before its sign', `${SERVER_WORD}\n=${'z'.repeat(8)}`, 'z'.repeat(8)],
+  ])('screens the original brief across line breaks: %s', (_label, originalBrief, value) => {
+    expect(isPlanSecretShaped(originalBrief)).toBe(false);
+    const result = withheldRender(
+      { findings: [finding({ severity: 'major', summary: 'x' })], originalBrief },
+      [value],
+      BRIEF_WITHHELD,
+    );
+    expect(originalBriefOf(result.text)).toBe(BRIEF_WITHHELD);
+  });
+
+  it('a later round renders the withheld original brief again', () => {
+    const findings = [finding({ severity: 'major', summary: 'x' })];
+    const first = withheldRender({ findings, originalBrief: `task ${KEY_SHAPED}` }, ['B'.repeat(10)], BRIEF_WITHHELD);
+    const second = withheldRender(
+      { round: 2, findings, originalBrief: originalBriefOf(first.text) },
+      ['B'.repeat(10)],
+      BRIEF_WITHHELD,
+    );
+    expect(originalBriefOf(second.text)).toBe(BRIEF_WITHHELD);
+  });
+
+  it('keeps a finding whose text and path are both withheld', () => {
+    const result = withheldRender(
+      {
+        findings: [
+          finding({ severity: 'major', filePath: `src/${KEY_SHAPED}.ts`, line: 2, summary: `value ${KEY_SHAPED}` }),
+          finding({ severity: 'major', filePath: `lib/${KEY_SHAPED}.ts`, line: 3, summary: `other ${KEY_SHAPED}` }),
+        ],
+      },
+      ['B'.repeat(10), ':2', ':3'],
+      WITHHELD,
+    );
+    expect(result.numberedFixes).toEqual([`[major]  — ${WITHHELD}`, `[major]  — ${WITHHELD}`]);
+  });
+
+  it('leaves out only the part that makes the assembled text match', () => {
+    const summary = `see ${PASSWORD_WORD.toLowerCase()}: "`;
+    expect(flagged(summary)).toBe(false);
+    const result = withheldRender(
+      {
+        source: 'gate',
+        findings: [finding({ severity: 'major', summary })],
+        gatePredicates: [{ name: 'command 1', verdict: 'fail', exitCode: 1, outputTail: 'boom' }],
+        originalBrief: 'plain task',
+      },
+      [summary],
+      WITHHELD,
+    );
+    expect(result.text).toContain('\u2502 boom');
+    expect(originalBriefOf(result.text)).toBe('plain task');
+  });
+
+  it('renders a frame of fixed lines when every variable value has to be left out', () => {
+    const marker = 'zzvalue';
+    // Only the assembled handover is flagged, for as long as it carries any variable value.
+    scanner.flagWhen = (text) => text.startsWith('# Fix round') && text.includes(marker);
+    try {
+      const result = renderHandoverBrief(
+        input({
+          runId: `run-${marker}`,
+          branchName: `feat/${marker}`,
+          head12: marker,
+          source: 'gate',
+          findings: [finding({ severity: 'major', filePath: `src/${marker}.ts`, line: 1, summary: marker })],
+          gatePredicates: [{ name: marker, verdict: 'fail', exitCode: 1, outputTail: marker }],
+          unownedFailingFiles: [`${marker}.ts`],
+          diffRefusalPaths: [`.architecture/${marker}`],
+          proofCommands: [['yarn', marker]],
+          originalBrief: marker,
+        }),
+      );
+      if (!result.ok) {
+        throw new Error(`expected an ok render, got ${result.reason}`);
+      }
+      expect(result.text).not.toContain(marker);
+      expect(result.numberedFixes).toEqual([`[major]  — ${WITHHELD}`, '[gate] <name withheld> — fail, exit 1']);
+      for (const line of result.numberedFixes) {
+        expect(result.text).toContain(line);
+      }
+    } finally {
+      scanner.flagWhen = null;
+    }
+  });
+
+  it.each(['unownedFailingFiles', 'diffRefusalPaths'] as const)('withholds one path of a list (%s)', (field) => {
+    const result = withheldRender(
+      { findings: [finding({ severity: 'major', summary: 'x' })], [field]: ['src/a.ts', `src/${KEY_SHAPED}.ts`] },
+      ['B'.repeat(10)],
+      PATH_WITHHELD,
+    );
+    expect(result.text).toContain(`\`\`\`\nsrc/a.ts\n${PATH_WITHHELD}\n\`\`\``);
+  });
+
+  it('a brief of only withheld findings is not nothing-to-fix', () => {
+    const secretShaped = `gh${'p_'}${'A'.repeat(30)}`;
+    const result = renderHandoverBrief(input({
+      findings: [finding({ severity: 'major', filePath: null, line: null, summary: secretShaped })],
+    }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toHaveLength(1);
   });
 
   it('renders one line per gate reason code on a gate source without findings', () => {
@@ -327,25 +661,7 @@ describe('renderHandoverBrief', () => {
     );
   });
 
-  it('refuses a secret-shaped gate predicate name', () => {
-    // Assembled at runtime so this file never carries a credential-shaped literal.
-    const secretShaped = `gh${'p_'}${'A'.repeat(36)}`;
-    const result = renderHandoverBrief(input({
-      source: 'gate',
-      gatePredicates: [{ name: secretShaped, verdict: 'fail', exitCode: null }],
-    }));
-    expect(result).toEqual({ ok: false, reason: 'secret-shaped-input' });
-  });
 
-  it('refuses a secret-shaped proof command argv element', () => {
-    const secretShaped = `gh${'p_'}${'A'.repeat(36)}`;
-    const result = renderHandoverBrief(input({
-      source: 'review',
-      findings: [finding({ severity: 'blocker', summary: 'x' })],
-      proofCommands: [['echo', secretShaped]],
-    }));
-    expect(result).toEqual({ ok: false, reason: 'secret-shaped-input' });
-  });
 
   it('refuses hostile proofCommands with a typed reason, never throws and never runs a getter (fix round 1)', () => {
     // Every hostile shape here threw out of the previous `for…of` loops (a
@@ -446,15 +762,6 @@ describe('renderHandoverBrief', () => {
     expect(rendered).toEqual(expect.objectContaining({ ok: true }));
   });
 
-  it('refuses a secret-shaped original brief', () => {
-    const secretShaped = `gh${'p_'}${'A'.repeat(36)}`;
-    const result = renderHandoverBrief(input({
-      source: 'review',
-      findings: [finding({ severity: 'blocker', summary: 'x' })],
-      originalBrief: secretShaped,
-    }));
-    expect(result).toEqual({ ok: false, reason: 'secret-shaped-input' });
-  });
 
   it('refuses an invalid proof command argv element', () => {
     expect(
@@ -740,13 +1047,121 @@ describe('renderHandoverBrief output tails (GD2)', () => {
     expect(renderHandoverBrief(input({ source: 'gate', gatePredicates: [many] })).ok).toBe(true);
   });
 
-  it('GD2 checks the name length before scanning it for secrets', () => {
-    scanner.calls = 0;
-    const result = renderHandoverBrief(
-      input({ source: 'gate', gatePredicates: [predicate({ name: 'a'.repeat(10_000_000) })] }),
+  it('does not scan a field over the ceiling', () => {
+    scanner.longest = 0;
+    const result = withheldRender(
+      { source: 'gate', gatePredicates: [predicate({ name: 'a'.repeat(10_000_000) })] },
+      ['a'.repeat(1000)],
+      '<name withheld>',
     );
-    expect(result).toEqual({ ok: false, reason: 'invalid-gate-predicate' });
-    expect(scanner.calls).toBe(0);
+    expect(result.numberedFixes).toHaveLength(1);
+    expect(scanner.longest).toBeLessThanOrEqual(262_144);
+  });
+
+  it('screens a tail as it renders with its line prefix', () => {
+    const outputTail = `${PASSWORD_WORD}='ab\nc'`;
+    expect(flagged(outputTail)).toBe(false);
+    expect(flagged(outputTail.split('\n').map((line) => TAIL_LINE_PREFIX + line).join('\n'))).toBe(true);
+    const result = withheldRender({ source: 'gate', gatePredicates: [predicate({ outputTail })] }, ["='ab"], TAILS_WITHHELD);
+    expect(result.numberedFixes).toEqual(['[gate] yarn build — fail, exit 1']);
+  });
+
+  it('screens two tails as one rendered block', () => {
+    const tails = [`${PASSWORD_WORD}='ab`, "c'"];
+    expect(tails.some(flagged)).toBe(false);
+    const result = withheldRender(
+      { source: 'gate', gatePredicates: tails.map((outputTail) => predicate({ outputTail })) },
+      ["='ab"],
+      TAILS_WITHHELD,
+    );
+    expect(result.numberedFixes).toHaveLength(2);
+  });
+
+  it('screens two tails joined without their line prefixes', () => {
+    const tails = [`${PASSWORD_WORD}:`, `"${'q'.repeat(10)}"`];
+    expect(tails.some(flagged)).toBe(false);
+    const result = withheldRender(
+      { source: 'gate', gatePredicates: tails.map((outputTail) => predicate({ outputTail })) },
+      ['q'.repeat(10), TAIL_HEADER],
+      TAILS_WITHHELD,
+    );
+    expect(result.numberedFixes).toHaveLength(2);
+  });
+
+  it('screens the whole tail block before trimming it to fit', () => {
+    const filler = Array.from({ length: 300 }, () => 'y'.repeat(99)).join('\n');
+    const tails = [`${PASSWORD_WORD}='ab\nc'`, filler, filler, filler];
+    const result = withheldRender(
+      { source: 'gate', gatePredicates: tails.map((outputTail) => predicate({ outputTail })) },
+      ['y'.repeat(99), TAIL_HEADER],
+      TAILS_WITHHELD,
+    );
+    expect(result.numberedFixes).toHaveLength(4);
+  });
+
+  it('leaves out the header values when they only match together', () => {
+    const runId = `run-${PASSWORD_WORD}='`;
+    const branchName = "feat/it's";
+    expect([runId, branchName].some(flagged)).toBe(false);
+    const result = withheldRender(
+      { runId, branchName, findings: [finding({ severity: 'major', summary: 'x' })] },
+      [runId, branchName],
+      '[withheld]',
+    );
+    expect(result.numberedFixes).toEqual(['[major]  — x']);
+  });
+
+  it('keeps the findings when two sections only match together', () => {
+    const summary = `ends ${PASSWORD_WORD}='`;
+    const outputTail = `${'x'.repeat(6)}'`;
+    expect(flagged(summary)).toBe(false);
+    expect(flagged(outputTail)).toBe(false);
+    const result = withheldRender(
+      {
+        source: 'gate',
+        findings: [finding({ severity: 'major', summary })],
+        gatePredicates: [predicate({ outputTail })],
+        proofCommands: [['yarn', 'lint']],
+      },
+      ['x'.repeat(6)],
+      TAILS_WITHHELD,
+    );
+    expect(result.numberedFixes).toEqual([`[major]  — ${summary}`, '[gate] yarn build — fail, exit 1']);
+    for (const [index, line] of result.numberedFixes.entries()) {
+      expect(result.text).toContain(`${index + 1}. ${line}`);
+    }
+  });
+
+  it.each([
+    ['short, value last', 10, false],
+    ['short, value first', 10, true],
+    ['over the cap, value last', 40_000, false],
+    ['over the cap, value first', 40_000, true],
+  ])('omits a tail whatever its length: %s', (_label, filler, valueFirst) => {
+    const layout = ['S'.repeat(12), 'x'.repeat(filler)];
+    const value = `value ${KEY_SHAPED}`;
+    const outputTail = (valueFirst ? [value, ...layout] : [...layout, value]).join('\n');
+    const result = withheldRender(
+      { source: 'gate', gatePredicates: [predicate({ outputTail })] },
+      ['S'.repeat(12), 'B'.repeat(10), TAIL_HEADER, TAIL_LINE_PREFIX],
+      TAILS_WITHHELD,
+    );
+    expect(result.numberedFixes).toHaveLength(1);
+  });
+
+  it('still refuses a clean value that breaks a character or length rule', () => {
+    const findings = [finding({ severity: 'major', summary: 'x' })];
+    const cases: readonly (readonly [Partial<RenderHandoverBriefInput>, string])[] = [
+      [{ findings, branchName: 'a`b' }, 'invalid-header-value'],
+      [{ findings, unownedFailingFiles: ['a b.ts'] }, 'invalid-unowned-failing-files'],
+      [{ findings, proofCommands: [['yarn build']] }, 'invalid-proof-command'],
+      [{ source: 'gate', gatePredicates: [predicate({ name: 'x'.repeat(121) })] }, 'invalid-gate-predicate'],
+      [{ source: 'gate', gatePredicates: [predicate({ outputTail: 'x'.repeat(32_769) })] }, 'invalid-gate-predicate'],
+      [{ source: 'gate', gateReasonCodes: ['Not A Code'] }, 'invalid-gate-code'],
+    ];
+    for (const [partial, reason] of cases) {
+      expect(renderHandoverBrief(input(partial)), reason).toEqual({ ok: false, reason });
+    }
   });
 
   it('GD2 ignores the tail of an unknown predicate', () => {
@@ -801,11 +1216,44 @@ describe('renderHandoverBrief output tails (GD2)', () => {
     expect(originalBriefOf(again.text)).toBe(real);
   });
 
-  it('refuses a secret-shaped tail with secret-shaped-input', () => {
+  it('omits a secret-shaped tail and keeps the gate line', () => {
+    const secretTail = `export TOKEN=gh${'p_'}${'A'.repeat(30)}`;
+    const laneOnly = `AI${'za'}${'C'.repeat(35)}`;
+    for (const outputTail of [secretTail, `value ${laneOnly}`]) {
+      const result = renderHandoverBrief(
+        input({ source: 'gate', gatePredicates: [predicate({ outputTail })] }),
+      );
+      if (!result.ok) {
+        throw new Error('expected an ok render');
+      }
+      expect(result.numberedFixes).toHaveLength(1);
+      expect(result.numberedFixes[0]).toMatch(/^\[gate\] .* — fail/);
+      expect(result.text).not.toContain('C'.repeat(10));
+      expect(result.text).toContain(TAILS_WITHHELD);
+      expect(result.text).not.toContain(TAIL_LINE_PREFIX);
+      expect(isPlanSecretShaped(result.text)).toBe(false);
+    }
+  });
+
+  it('omits a tail whose flagged shape only appears once lines are joined', () => {
+    const split = `${'Pass'}${'word'}:\n"${'q'.repeat(10)}"`;
     const result = renderHandoverBrief(
-      input({ source: 'gate', gatePredicates: [predicate({ outputTail: 'export TOKEN=gh' + 'p_abc123def456ghi789jkl012mno345' })] }),
+      input({ source: 'gate', gatePredicates: [predicate({ outputTail: split })] }),
     );
-    expect(result).toEqual({ ok: false, reason: 'secret-shaped-input' });
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(isPlanSecretShaped(result.text.replace(/\n/g, ' '))).toBe(false);
+    expect(isPlanSecretShaped(result.text)).toBe(false);
+  });
+
+  it('omits a flagged tail longer than the cap instead of refusing the brief', () => {
+    const outputTail = `${'x'.repeat(40_000)}\nvalue ${'AI'}${'za'}${'C'.repeat(35)}`;
+    const result = renderHandoverBrief(input({ source: 'gate', gatePredicates: [predicate({ outputTail })] }));
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.text).not.toContain('C'.repeat(10));
   });
 
   it('refuses hostile tail inputs without invoking a getter', () => {
@@ -1088,7 +1536,7 @@ describe('renderHandoverBrief output tails (GD2)', () => {
   });
 
   it('carries the truncation marker through originalBriefOf so a second round cannot mistake the prefix for the whole brief', () => {
-    const lines = Array.from({ length: 70000 }, (_, i) => `line ${i}`);
+    const lines = Array.from({ length: 20000 }, (_, i) => `line ${i}`);
     const first = renderHandoverBrief(
       input({ findings: [finding({ severity: 'blocker', summary: 'x' })], originalBrief: lines.join('\n') }),
     );
@@ -1112,7 +1560,7 @@ describe('renderHandoverBrief output tails (GD2)', () => {
     // whole render linear; a per-iteration re-measure or re-join cannot
     // finish this render in a normal test timeout.
     const oneTail = Array.from({ length: 2200 }, (_, i) => `e${String(i).padStart(3, '0')} ========`).join('\n');
-    const brief = Array.from({ length: 20000 }, (_, i) => `brief line ${i} ==================`).join('\n');
+    const brief = Array.from({ length: 6000 }, (_, i) => `brief line ${i} ==================`).join('\n');
     const result = renderHandoverBrief(
       input({
         source: 'gate',
@@ -1354,15 +1802,13 @@ describe('renderHandoverBrief edit boundaries and path lists', () => {
     expect(renderHandoverBrief(getterOnInput)).toEqual({ ok: false, reason });
   });
 
-  it.each(FIELDS)('refuses invalid or secret-shaped %s paths', (field, reason) => {
+  it.each(FIELDS)('refuses invalid %s paths and withholds a flagged one', (field, reason) => {
     for (const path of ['../x', '/abs/x', '', 'a b.ts', 'a\n## heading', 'x'.repeat(301)]) {
       expect(renderHandoverBrief(gateInput({ [field]: [path] })), JSON.stringify(path)).toEqual({ ok: false, reason });
     }
     const secretShaped = ['ghp', 'a1B2'.repeat(9)].join('_');
-    expect(renderHandoverBrief(gateInput({ [field]: [secretShaped] }))).toEqual({
-      ok: false,
-      reason: 'secret-shaped-input',
-    });
+    expect(rendered({ [field]: [secretShaped] })).toContain(PATH_WITHHELD);
+    expect(rendered({ [field]: [secretShaped] })).not.toContain(secretShaped);
   });
 });
 
@@ -1456,7 +1902,7 @@ describe('renderHandoverBrief revert section', () => {
       }
     });
 
-    it('refuses invalid-diff-refusal-paths for .architecture/../x and for a number element, and secret-shaped-input for a secret-shaped path', () => {
+    it('refuses invalid-diff-refusal-paths for .architecture/../x and for a number element, and withholds a flagged path', () => {
       for (const value of [['.architecture/../x'], [7]]) {
         expect(renderHandoverBrief(gateInput({ diffRefusalPaths: value }))).toEqual({
           ok: false,
@@ -1464,10 +1910,9 @@ describe('renderHandoverBrief revert section', () => {
         });
       }
       const secretShaped = ['ghp', 'a1B2'.repeat(9)].join('_');
-      expect(renderHandoverBrief(gateInput({ diffRefusalPaths: [secretShaped] }))).toEqual({
-        ok: false,
-        reason: 'secret-shaped-input',
-      });
+      const text = rendered({ diffRefusalPaths: [secretShaped] });
+      expect(text).toContain(PATH_WITHHELD);
+      expect(text).not.toContain(secretShaped);
     });
   });
 

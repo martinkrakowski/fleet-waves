@@ -63,7 +63,8 @@ function parseLaneBlockRef(text: string, projectId: string): LaneRef | null {
   return null;
 }
 
-function isClosedQuestion(question: BoardQuestionFact): boolean {
+/** A question answered or acknowledged with a usable answer: it asks for nothing more. */
+export function isClosedQuestion(question: BoardQuestionFact): boolean {
   if (question.state !== 'answered' && question.state !== 'acknowledged') return false;
   const answer = question.answer;
   if (!answer) return false;

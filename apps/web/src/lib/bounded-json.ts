@@ -3,7 +3,7 @@ const DEFAULT_MAX_BYTES = 65_536;
 /** Most `read` calls one answer may take, the closing one included. */
 const MAX_STREAM_READS = 4096;
 
-/** The same depth and key rules as the request-side reader in `write-proxy.ts`. */
+/** Depth and key rules for upstream answers and, in `write-proxy.ts`, request bodies. */
 const MAX_JSON_DEPTH = 8;
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -34,7 +34,7 @@ function ignore(): void {
 }
 
 /** Cancel without waiting, so a cancel that fails or never settles changes nothing. */
-function discard(target: Cancellable | null | undefined): void {
+export function discard(target: Cancellable | null | undefined): void {
   try {
     void Promise.resolve(target?.cancel()).catch(ignore);
   } catch {
@@ -50,7 +50,8 @@ function declaresMoreThan(header: unknown, maxBytes: number): boolean {
   return Number.isFinite(length) && length > maxBytes;
 }
 
-function hasSafeJsonStructure(value: unknown, depth: number): boolean {
+/** True when a parsed value has no reserved key and no nesting deeper than 8 levels. */
+export function hasSafeJsonStructure(value: unknown, depth = 1): boolean {
   if (value === null || typeof value !== "object") {
     return true;
   }
@@ -71,7 +72,7 @@ function decode(chunks: readonly Uint8Array[], totalBytes: number): BoundedUpstr
     offset += Reflect.apply(intrinsicByteLength, chunk, []) as number;
   }
   const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(merged)) as unknown;
-  return hasSafeJsonStructure(value, 1) ? { ok: true, value } : unreadable();
+  return hasSafeJsonStructure(value) ? { ok: true, value } : unreadable();
 }
 
 async function readWithin(
