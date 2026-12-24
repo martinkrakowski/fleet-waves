@@ -4239,8 +4239,16 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
   const ESCALATED_ATTEMPTS = ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'];
 
   /** A run parked at round 2 and escalated into fixing: the review failure, then the escalation-seat conduct. */
-  async function escalatedHarness(markerMode: 'escalation-seat' | null, options: Parameters<typeof makeHarness>[2] = {}): Promise<Harness> {
-    const harness = await makeHarness(runRecord({ round: 2, attemptIds: ESCALATED_ATTEMPTS }), [collectedAttempt()], options);
+  /** The seat-escalation payload an older build kept on the run record. */
+  const RECORDED_ESCALATION = { seat: 'seat-b', freshSession: true as const, findings: [] };
+
+  async function escalatedHarness(
+    markerMode: 'escalation-seat' | null,
+    options: Parameters<typeof makeHarness>[2] = {},
+    recorded: Partial<LaneRunRecord> = {},
+  ): Promise<Harness> {
+    const run = runRecord({ round: 2, attemptIds: ESCALATED_ATTEMPTS, ...recorded });
+    const harness = await makeHarness(run, [collectedAttempt()], options);
     await seedReviewFailure(harness, [blockerFinding()]);
     if (markerMode !== null) {
       const appended = await harness.runJournal.append(
@@ -4281,6 +4289,20 @@ describe('AdvanceLaneRunUseCase fix-round prepare: seat escalation round (R7b)',
     expect(harness.briefRequests).toHaveLength(0);
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(escalationRefusalOf(entries, RUN_ID)).toBe('escalation-seat-unconfigured');
+  });
+
+  it('keeps the recorded escalation on an escalation-seat-unavailable park', async () => {
+    const harness = await escalatedHarness('escalation-seat', {}, { seatEscalation: RECORDED_ESCALATION });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'escalation-seat-unavailable' });
+    expect((await harness.runRepo.get(RUN_ID))!.seatEscalation).toEqual(RECORDED_ESCALATION);
+  });
+
+  it('clears the recorded escalation on any other park', async () => {
+    const harness = await escalatedHarness(null, {}, { seatEscalation: RECORDED_ESCALATION });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'blocker-after-round-2' });
+    expect((await harness.runRepo.get(RUN_ID))!.seatEscalation).toBeNull();
   });
 
   it('refuses the dispatch of a fix attempt prepared by an older build for an escalated run', async () => {

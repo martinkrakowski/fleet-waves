@@ -281,6 +281,18 @@ describe('decideParkEscalation', () => {
     });
   });
 
+  it('accepts a history of exactly PARK_ESCALATION_HISTORY_MAX entries', () => {
+    const full = Array.from({ length: PARK_ESCALATION_HISTORY_MAX }, historyEntry);
+    expect(decideParkEscalation(PARKED_FIX, full, DIRTY)).toEqual({ kind: 'escalate', mode: 'commit-pending' });
+  });
+
+  it('returns already-escalated for the escalation-seat mode an older build journalled', () => {
+    expect(decideParkEscalation(PARKED_FIX, [historyEntry(), { mode: 'escalation-seat' }], DIRTY)).toEqual({
+      kind: 'stay-parked',
+      reason: 'already-escalated',
+    });
+  });
+
   it('returns already-escalated when commit-pending has already run once', () => {
     const byResult = { entryId: 'e1', kind: 'result', reasonCode: 'park-escalated', detail: 'commit-pending' };
     const byMode = { entryId: 'e2', kind: 'result', mode: 'commit-pending' };
