@@ -82,8 +82,7 @@ function isCleanPath(value: unknown): value is string {
   if (typeof value !== 'string' || value.length > MAX_PATH_CHARS || !value.startsWith('/')) {
     return false;
   }
-  // eslint-disable-next-line no-control-regex -- refusing control characters is the point
-  if (/[\u0000-\u001f\u007f]/.test(value)) return false;
+  if (/\p{Cc}/u.test(value)) return false;
   return value
     .slice(1)
     .split('/')
