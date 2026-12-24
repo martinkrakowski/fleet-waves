@@ -45,6 +45,12 @@ export interface CommandRunResult {
    * Optional: an executor may omit it, and it is never guessed from `error`.
    */
   readonly errorCode?: CommandRunErrorCode;
+  /**
+   * `true` only when the executor knows the command is no longer running
+   * anywhere. A remote executor that only ended its local client, or one
+   * whose child had not exited, leaves it unset.
+   */
+  readonly commandEnded?: boolean;
 }
 
 /** Run one argv array and return its completed outcome, fail closed. */

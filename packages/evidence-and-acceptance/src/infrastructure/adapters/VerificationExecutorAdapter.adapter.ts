@@ -271,14 +271,15 @@ function completedReceipt(
 }
 
 /**
- * The answer for a check that timed out while its request had a deadline: it
- * counts as not started, so nothing is recorded. `null` for every other run.
+ * The answer for a check that timed out while its request had a deadline and
+ * whose command is known to have ended: it counts as not started, so nothing
+ * is recorded. `null` for every other run, including one that may still run.
  */
 function deadlineTimeoutResult(
-  timedOut: boolean,
+  timedOutAndEnded: boolean,
   deadlineIso: string | undefined,
 ): ExecuteVerificationCheckResult | null {
-  if (!timedOut || deadlineIso === undefined) {
+  if (!timedOutAndEnded || deadlineIso === undefined) {
     return null;
   }
   return {
@@ -296,7 +297,12 @@ function interpretSpawnOutcome(
 ): ExecuteVerificationCheckResult {
   if (execution.error !== undefined) {
     const failure = execution.error as NodeJS.ErrnoException;
-    const notStarted = deadlineTimeoutResult(failure.code === 'ETIMEDOUT', request.deadlineIso);
+    // A local spawn returns after its child exited; over ssh only the local
+    // client was ended, so the remote command may still be running.
+    const notStarted = deadlineTimeoutResult(
+      failure.code === 'ETIMEDOUT' && sshHost === undefined,
+      request.deadlineIso,
+    );
     if (notStarted !== null) {
       return notStarted;
     }
@@ -457,7 +463,10 @@ export class VerificationExecutorAdapter implements VerificationExecutorPort {
     const executed = await executor.run([resolved.command, ...resolved.args, request.candidateHeadSha], {
       timeoutMs,
     });
-    const notStarted = deadlineTimeoutResult(executed.errorCode === 'timeout', request.deadlineIso);
+    const notStarted = deadlineTimeoutResult(
+      executed.errorCode === 'timeout' && executed.commandEnded === true,
+      request.deadlineIso,
+    );
     if (notStarted !== null) {
       return notStarted;
     }
