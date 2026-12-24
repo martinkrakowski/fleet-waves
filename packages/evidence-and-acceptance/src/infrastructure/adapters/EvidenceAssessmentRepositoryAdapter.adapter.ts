@@ -10,6 +10,10 @@
 import { promises as fs } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
+  declaredFindingDisposition,
+  declaredReceiptSubject,
+  declaredReviewFinding,
+  declaredVerificationReceipt,
   readReviewDiagnostics,
   type EvidenceAssessmentRecord,
   type ReviewReceiptRecord,
@@ -214,6 +218,8 @@ async function readWithinLimit(
 /**
  * A copy of a stored receipt. The optional `diagnostics` are kept only in the form `ReviewReceipt` accepts
  * (exactly the declared fields, on an unknown receipt); otherwise the key is left out and the receipt stays.
+ * The subject and each finding keep their declared fields only. A receipt that is not an object with findings
+ * throws here, which makes the store unreadable.
  */
 function copyReviewReceipt(receipt: ReviewReceiptRecord): ReviewReceiptRecord {
   const declared = dropUnknownReceiptKeys(receipt);
@@ -222,7 +228,8 @@ function copyReviewReceipt(receipt: ReviewReceiptRecord): ReviewReceiptRecord {
   return {
     // Kept diagnostics stay at their place among the keys: a receipt as `ReviewReceipt` stores it is written back unchanged.
     ...(diagnostics === null ? rest : { ...declared, diagnostics }),
-    findings: receipt.findings.map((finding) => ({ ...finding })),
+    ...(declared.subject === undefined ? {} : { subject: declaredReceiptSubject(declared.subject) }),
+    findings: receipt.findings.map(declaredReviewFinding),
   };
 }
 
@@ -230,9 +237,9 @@ function copyRecord(record: EvidenceAssessmentRecord): EvidenceAssessmentRecord 
   return {
     ...record,
     requiredChecks: [...record.requiredChecks],
-    verificationReceipts: record.verificationReceipts.map((receipt) => ({ ...receipt })),
+    verificationReceipts: record.verificationReceipts.map(declaredVerificationReceipt),
     reviewReceipts: record.reviewReceipts.map(copyReviewReceipt),
-    findingDispositions: record.findingDispositions.map((disposition) => ({ ...disposition })),
+    findingDispositions: record.findingDispositions.map(declaredFindingDisposition),
     blockers: [...record.blockers],
   };
 }

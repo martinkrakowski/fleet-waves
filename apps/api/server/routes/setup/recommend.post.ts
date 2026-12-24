@@ -7,6 +7,7 @@ import { recommendSeats } from "@fleet/tooling";
 import type { AllowedRouteRule, DetectedTool, ModelInfoList, RecommendPolicy } from "@fleet/tooling";
 
 import { isPlainObject, readObjectBody } from "../../wiring/http-input";
+import { MAX_SETUP_BODY_BYTES } from "../../wiring/setup-mode";
 
 function badRequest(event: H3Event, message: string): Record<string, unknown> {
   setResponseStatus(event, 400);
@@ -15,7 +16,7 @@ function badRequest(event: H3Event, message: string): Record<string, unknown> {
 }
 
 export default defineEventHandler(async (event: H3Event) => {
-  const body = await readObjectBody(event);
+  const body = await readObjectBody(event, { maxBytes: MAX_SETUP_BODY_BYTES });
   if (!Array.isArray(body.tools)) {
     return badRequest(event, "tools must be an array");
   }
