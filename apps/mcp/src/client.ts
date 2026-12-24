@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 
 /**
  * Loopback-only base URL. `FLEET_API_URL` must be http://127.0.0.1,
@@ -8,15 +8,18 @@ import { lstatSync, readFileSync } from "node:fs";
 const LOOPBACK_URL_PATTERN =
   /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+\/?$/;
 
+/** The first line holds the token; what follows it is ignored, so only the size limits it. */
+const MAX_TOKEN_FILE_BYTES = 16 * 1024;
+
 /**
  * Read the API bearer token from a file, with the same checks as
  * `readApiTokenFromFile` in apps/api/server/wiring/token.ts (copied, not
  * imported — apps/mcp is a client of `/v1`, not a second composition root).
  *
- * The file must be an absolute path to a regular file (not a symlink) with no
- * group/other permission bits; the token is the first line, trimmed, at least
- * 32 characters long and composed only of `A-Z a-z 0-9 _ -`. Returns null on
- * any failure.
+ * The file must be an absolute path to a regular file (not a symlink) of at
+ * most 16 KiB with no group/other permission bits; the token is the first
+ * line, trimmed, at least 32 characters long and composed only of
+ * `A-Z a-z 0-9 _ -`. Returns null on any failure.
  */
 export function readApiTokenFromFile(filePath: string): string | null {
   if (
@@ -27,16 +30,28 @@ export function readApiTokenFromFile(filePath: string): string | null {
   ) {
     return null;
   }
+  let fd: number | null = null;
   try {
-    const stats = lstatSync(filePath);
-    if (!stats.isFile() || stats.isSymbolicLink()) {
+    // Opened once, so that every check is about the bytes that are read. A link and a pipe do not open or do not pass.
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    const stats = fstatSync(fd);
+    if (!stats.isFile() || stats.size > MAX_TOKEN_FILE_BYTES) {
       return null;
     }
     // Must have no group/other mode bits: (stats.mode & 0o077) === 0
     if ((stats.mode & 0o077) !== 0) {
       return null;
     }
-    const content = readFileSync(filePath, "utf8");
+    // One byte more than allowed, so that a file that grew since then is noticed as well.
+    const bytes = Buffer.alloc(MAX_TOKEN_FILE_BYTES + 1);
+    const length = readSync(fd, bytes, 0, bytes.length, 0);
+    if (length > MAX_TOKEN_FILE_BYTES) {
+      return null;
+    }
+    const content = bytes.toString("utf8", 0, length);
     const firstLine = content.split(/\r?\n/)[0]?.trim() ?? "";
     if (!/^[A-Za-z0-9_-]{32,}$/.test(firstLine)) {
       return null;
@@ -44,6 +59,10 @@ export function readApiTokenFromFile(filePath: string): string | null {
     return firstLine;
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      closeSync(fd);
+    }
   }
 }
 
@@ -83,6 +102,10 @@ function failure(
   return operationId === undefined
     ? { ok: false, code, message }
     : { ok: false, code, message, operationId };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -185,6 +208,8 @@ export function createFleetApiClient(config: {
         Number.isFinite(declaredLength) &&
         declaredLength > MAX_RESPONSE_BYTES
       ) {
+        void response.body?.cancel().catch(() => undefined);
+        controller.abort();
         return failure(
           "response-too-large",
           "API response exceeds the 1 MiB limit.",
@@ -231,7 +256,8 @@ export function createFleetApiClient(config: {
       } catch {
         return failure("invalid-response", "API returned a non-JSON body.");
       }
-      const envelope = parsed as Partial<ApiEnvelope>;
+      // A value that is not a plain object has no envelope fields to read.
+      const envelope: Partial<ApiEnvelope> = isPlainObject(parsed) ? parsed : {};
       if (
         response.ok &&
         typeof envelope.operationId === "string" &&

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   mkdtempSync,
@@ -98,6 +99,22 @@ describe("readApiTokenFromFile", () => {
     expect(readApiTokenFromFile("relative/token")).toBeNull();
     expect(readApiTokenFromFile(join(dir, "missing"))).toBeNull();
   });
+
+  it("refuses a token file over 16 KiB", () => {
+    const path = join(dir, "large-token");
+    const atLimit = `${TOKEN}\n`.padEnd(16 * 1024, "x");
+    writeFileSync(path, atLimit);
+    chmodSync(path, 0o600);
+    expect(readApiTokenFromFile(path)).toBe(TOKEN);
+    writeFileSync(path, `${atLimit}x`);
+    expect(readApiTokenFromFile(path)).toBeNull();
+  });
+
+  it("refuses a pipe without waiting for a writer", () => {
+    const path = join(dir, "pipe");
+    execFileSync("mkfifo", ["-m", "600", path]);
+    expect(readApiTokenFromFile(path)).toBeNull();
+  }, 5_000);
 
   it("refuses a short token", () => {
     const path = join(dir, "short-token");
@@ -209,6 +226,57 @@ describe("createFleetApiClient", () => {
     expect(await api.get("/v1/coordination")).toMatchObject({
       ok: false,
       code: "response-too-large",
+    });
+  });
+
+  it("cancels the body when the declared length is over the limit", async () => {
+    let cancelled = false;
+    let signal: AbortSignal | null | undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+        return Promise.reject(new Error("cancel failed"));
+      },
+    });
+    const fetchLike: FetchLike = async (_url, init) => {
+      signal = init.signal;
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-length": String(2 * 1024 * 1024) },
+      });
+    };
+    const api = client({ tokenPath: writeTokenFile(0o600), fetch: fetchLike });
+    expect(await api.get("/v1/coordination")).toMatchObject({
+      ok: false,
+      code: "response-too-large",
+    });
+    expect(cancelled).toBe(true);
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("answers invalid-response for a JSON body that is not an object", async () => {
+    for (const body of [null, 7, "text", [OK_ENVELOPE]]) {
+      const api = client({
+        tokenPath: writeTokenFile(0o600),
+        fetch: async () => jsonResponse(200, body),
+      });
+      expect(await api.get("/v1/coordination")).toEqual({
+        ok: false,
+        code: "invalid-response",
+        message: expect.any(String),
+      });
+    }
+  });
+
+  it("answers http-error for a failed status with a null body", async () => {
+    const api = client({
+      tokenPath: writeTokenFile(0o600),
+      fetch: async () => jsonResponse(500, null),
+    });
+    expect(await api.get("/v1/coordination")).toEqual({
+      ok: false,
+      code: "http-error",
+      message: expect.any(String),
     });
   });
 
