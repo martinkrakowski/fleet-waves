@@ -407,6 +407,18 @@ describe('release canary API calls after the end', () => {
     expect(fake.urls).toHaveLength(before);
   });
 
+  it('sends nothing for a call once the handle shows the end, although the end is reported late', async () => {
+    const fake = makeFake();
+    const { start } = fake.deps;
+    fake.deps = { ...fake.deps, start: (spec) => ({ ...start(spec), exited: new Promise<void>(() => undefined) }) };
+    const api = await ready(fake);
+    const before = fake.urls.length;
+    fake.handle.exitCode = 0;
+    expect(await sendAll(api)).toEqual(nothing);
+    expect(fake.urls).toHaveLength(before);
+    await api.close();
+  });
+
   it('sends nothing for a call that is made after the child has ended', async () => {
     const fake = makeFake();
     const api = await ready(fake);

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   children,
   envelope,
+  type Fake,
   json,
   loginPath,
   makeFake,
@@ -270,11 +271,72 @@ describe('release canary API close', () => {
     const wrapped = original.deps;
     original.deps = {
       ...wrapped,
-      start: (spec) => ({ pid: wrapped.start(spec).pid, exited: new Promise<void>(() => undefined) }),
-      signal: () => undefined,
+      // Signals have no effect, and the end is never reported.
+      start: (spec) => ({
+        handle: { ...wrapped.start(spec).handle, kill: () => true },
+        exited: new Promise<void>(() => undefined),
+      }),
     };
     const result = await open(original);
     expect(result).toEqual({ ok: false, reason: 'not-ready', cleanup: 'incomplete', step: 'child' });
+  });
+});
+
+describe('release canary API signals', () => {
+  /** The fake child, but its end is never reported through `exited`. */
+  function reportedLate(fake: Fake): void {
+    const { start } = fake.deps;
+    fake.deps = { ...fake.deps, start: (spec) => ({ ...start(spec), exited: new Promise<void>(() => undefined) }) };
+  }
+
+  it.each([
+    ['an exit code', { exitCode: 0 }],
+    ['a signal code', { signalCode: 'SIGKILL' as const }],
+  ])('sends no signal to a child whose handle has %s although the end is reported late', async (_name, end) => {
+    const fake = makeFake();
+    reportedLate(fake);
+    const api = await ready(fake);
+    Object.assign(fake.handle, end);
+    expect(await api.close()).toBe('done');
+    expect(fake.signals).toEqual([]);
+  });
+
+  it('sends no second signal once the handle shows that the first one ended the child', async () => {
+    const fake = makeFake();
+    reportedLate(fake);
+    const api = await ready(fake);
+    expect(await api.close()).toBe('done');
+    expect(fake.signals).toEqual(['SIGTERM']);
+  });
+
+  it('reports done when the handle shows the end after the second signal', async () => {
+    const fake = makeFake({ ignoreTerm: true });
+    reportedLate(fake);
+    const api = await ready(fake);
+    expect(await api.close()).toBe('done');
+    expect(fake.signals).toEqual(['SIGTERM', 'SIGKILL']);
+  });
+
+  it.each([
+    ['0', 0],
+    ['-1', -1],
+    ['undefined, as after a failed spawn', undefined],
+  ])('refuses a child with the process id %s, and signals nothing', async (_name, pid) => {
+    const fake = makeFake();
+    const { start } = fake.deps;
+    fake.deps = {
+      ...fake.deps,
+      start: (spec) => {
+        const child = start(spec);
+        fake.handle.pid = pid;
+        return child;
+      },
+    };
+    expect(await open(fake)).toEqual({ ok: false, reason: 'not-ready', cleanup: 'done', step: null });
+    expect(fake.signals).toEqual([]);
+    expect(fake.urls).toEqual([]);
+    expect(existsSync(tokenPath())).toBe(false);
+    expect(existsSync(loginPath())).toBe(false);
   });
 });
 
@@ -312,6 +374,7 @@ describe('release canary API with a real child', () => {
   useChildren();
 
   it('starts a real server, reads from it and ends it on close with the first signal', async () => {
+    const byNumber = vi.spyOn(process, 'kill');
     const api = await openReal(false, 20_000);
     expect(existsSync(tokenPath())).toBe(false);
     expect(existsSync(loginPath())).toBe(false);
@@ -319,6 +382,9 @@ describe('release canary API with a real child', () => {
     expect(await api.close()).toBe('done');
     expect(children).toHaveLength(1);
     expect(children[0]?.signalCode).toBe('SIGTERM');
+    // The child was stopped through its handle, never by a process number.
+    expect(byNumber).not.toHaveBeenCalled();
+    byNumber.mockRestore();
   }, 90_000);
 
   it('ends a real server that ignores the first signal with the second one', async () => {
