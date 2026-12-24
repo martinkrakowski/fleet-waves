@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   AlertBox,
   Banner,
@@ -148,6 +149,7 @@ function TokenRows({
 }
 
 export function TokensClient({ data }: { readonly data: TokensData }) {
+  const router = useRouter();
   const [dialog, setDialog] = useState<Dialog>(null);
   const [selectedTokenId, setSelectedTokenId] = useState<string | null>(null);
   const [draft, setDraft] = useState<DraftState>({
@@ -203,6 +205,8 @@ export function TokensClient({ data }: { readonly data: TokensData }) {
         setDialog(null);
         return;
       }
+      // The list is read on the server; read it again so it shows the change.
+      router.refresh();
       if ("secret" in result && "expiresAt" in result) {
         setOnceShown({
           id: result.id,
