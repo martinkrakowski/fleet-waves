@@ -78,7 +78,7 @@ const LAND_ADOPTION_KEY = 'landAdoption';
 /** EV1a's GitHub login shape (brief-review correction): 1-39 characters of A-Za-z0-9 or '-', no leading or trailing hyphen. */
 const PREMERGE_POSTER_LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const PREMERGE_POSTER_LOGIN_MAX_LENGTH = 39;
-const CHAIN_REFRESH_MODES: ReadonlySet<string> = new Set(['shadow', 'invalid']);
+const CHAIN_REFRESH_MODES: ReadonlySet<string> = new Set(['shadow', 'off', 'invalid']);
 
 const UNREADABLE: MergePolicyAnswer = Object.freeze({
   outcome: 'unknown',
@@ -353,7 +353,7 @@ function readDaemon(value: unknown): MergePolicyDaemonSettings | undefined {
     intervalSeconds,
     budgetSeconds,
     settleSeconds,
-    chainRefresh: chainRefresh as 'shadow' | 'invalid',
+    chainRefresh: chainRefresh as MergePolicyDaemonSettings['chainRefresh'],
     // PT1a: never a refusal because of this key; an unusable value reads as the default.
     ...(hasStallAfter
       ? { stallAfterMinutes: isIntegerInRange(stallAfterMinutes, STALL_AFTER_RANGE) ? stallAfterMinutes : DEFAULT_STALL_AFTER_MINUTES }
