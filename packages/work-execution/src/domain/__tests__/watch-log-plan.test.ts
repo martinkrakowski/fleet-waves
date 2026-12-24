@@ -192,6 +192,31 @@ describe('planWatchLogAppend', () => {
     });
   });
 
+  it('charges the bytes already written against the cap', () => {
+    const written = 100;
+    const fits = planWatchLogAppend(
+      input({ chunk: 'one\ntwo\n', written, capBytes: written + 8 }),
+      DETECTOR,
+    );
+
+    expect(fits).toEqual({ ...appended('one\ntwo\n'), written: written + 8 });
+
+    const capBytes = written + bytes(`one\n${CUT_LINE}`);
+    const cut = planWatchLogAppend(
+      input({ chunk: `one\n${'x'.repeat(29)}\n`, written, capBytes }),
+      DETECTOR,
+    );
+
+    expect(cut).toEqual({
+      ok: true,
+      appendText: `one\n${CUT_LINE}`,
+      inPem: false,
+      written: capBytes,
+      cut: true,
+      dropped: 0,
+    });
+  });
+
   it('counts bytes of multi-byte text against the cap', () => {
     const capBytes = bytes(`界\n${CUT_LINE}`);
     const cut = planWatchLogAppend(input({ chunk: '界\n'.repeat(10), capBytes }), DETECTOR);
