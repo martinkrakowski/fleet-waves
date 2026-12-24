@@ -272,6 +272,19 @@ describe("LeaseStore leases", () => {
     expect(store.applyBatch("job-1", g.jobToken, [chunk(1)])).toBe("unknown");
     expect(store.applyBatch("job-1", next.jobToken, [chunk(1)])).toBe("ok");
   });
+  it("applyBatch refuses a batch for a lease that expired since the last call", () => {
+    const store = make();
+    store.enqueue(A, spec({ ttlMs: 10_000 }));
+    const g = grantOf(store.take(A));
+    clock = g.expiresAt;
+    const chunk = {
+      kind: "chunk" as const,
+      frame: { jobId: "job-1", leaseId: "lease-1", epoch: 1 },
+      chunk: { type: "log.chunk" as const, name: "s", offset: 0, data: new Uint8Array(1) },
+    };
+    expect(store.applyBatch("job-1", g.jobToken, [chunk])).toBe("unknown");
+    expect(store.sinkOf("job-1")).toEqual([]);
+  });
   it("a rejected batch does not end the previous token's grace, and a second renew past the cap makes the batch stale", () => {
     clock = 1_000_000;
     counter = 0;

@@ -340,12 +340,21 @@ export class LandChainUseCase implements LandChainPort {
     } catch {
       landingMark = 'unknown';
     }
+    let posted = premergePosted;
+    if (!posted) {
+      try {
+        const premerge = this.premergeStep(command, tip);
+        posted = (await this.stepAlreadyDone(command, premerge.key, premerge.digest)) === true;
+      } catch {
+        posted = false;
+      }
+    }
     return {
       outcome: 'refused',
       reason: 'halted',
       progress: {
         integrationPullRequestNumber,
-        premergeStatus: premergePosted ? 'posted' : 'not-recorded',
+        premergeStatus: posted ? 'posted' : 'not-recorded',
         landingMark,
       },
     };
@@ -907,18 +916,41 @@ export class LandChainUseCase implements LandChainPort {
     return { ok: true, value: opened.value.pullRequestNumber };
   }
 
-  /** Step 11: the keyed premerge intent, then the `premerge` status; `null` when posted. */
+  /** The journal key and intent digest of the `premerge` step for this head. */
+  private premergeStep(command: LandChainCommand, tip: string): { readonly key: string; readonly digest: string } {
+    return {
+      key: `chain-land/${command.chainName}/premerge@${tip.slice(0, 12)}`,
+      digest: this.deps.computeDigest(
+        canonicalLandChainPayload({ chainName: command.chainName, headSha: tip, dryRun: command.dryRun, step: 'premerge' }),
+      ),
+    };
+  }
+
+  /** Whether the step's `result` is journalled with this digest; a result with another digest is refused. */
+  private async stepAlreadyDone(command: LandChainCommand, key: string, digest: string): Promise<boolean | Fail> {
+    const entries = await this.journalEntries(command, key);
+    if (!entries.ok) {
+      return entries.fail;
+    }
+    if (entries.value.some((entry) => entry.kind === 'result' && entry.digest !== digest)) {
+      return refused('intent-digest-mismatch');
+    }
+    return entries.value.some((entry) => entry.kind === 'result' && entry.digest === digest);
+  }
+
+  /** Step 11: the keyed premerge intent, then the `premerge` status; `null` when posted, now or earlier. */
   private async postPremergeStatus(command: LandChainCommand, facts: LandFacts, pullRequestNumber: number, key: string): Promise<Fail | null> {
-    const head12 = facts.tip.slice(0, 12);
-    const premergeKey = `chain-land/${command.chainName}/premerge@${head12}`;
-    const premergeDigest = this.deps.computeDigest(
-      canonicalLandChainPayload({ chainName: command.chainName, headSha: facts.tip, dryRun: command.dryRun, step: 'premerge' }),
-    );
+    const { key: premergeKey, digest: premergeDigest } = this.premergeStep(command, facts.tip);
     const premergeIntent = await this.appendStepIntent(command, premergeKey, premergeDigest);
     if (premergeIntent !== null) {
       return premergeIntent;
     }
-    // The intent append above takes a lock and does disk I/O: the halt is read again after it, with
+    // A journalled result means an earlier run posted: the status is not written again.
+    const done = await this.stepAlreadyDone(command, premergeKey, premergeDigest);
+    if (done !== false) {
+      return done === true ? null : done;
+    }
+    // The intent append and the journal read above do disk I/O: the halt is read again after them, with
     // nothing awaited between this read and the post. The intent stays; a resume finds it and posts.
     const haltedAfterIntent = await isRequiredPassHalted(this.deps.halt, this.deps.isProxy);
     if (haltedAfterIntent) {
@@ -952,7 +984,8 @@ export class LandChainUseCase implements LandChainPort {
     if (status.value.outcome === 'ambiguous') {
       return FAIL_FORGE;
     }
-    return null;
+    // Recorded only after the forge answered success: a crash before this posts the same status again.
+    return this.appendJournalEntry(command, premergeKey, 'result', premergeDigest);
   }
 
   /** Step 13: links, receipts and batches read again after the mark; the re-checked highest tier, else the failure to withdraw on. */
