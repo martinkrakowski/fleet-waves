@@ -351,4 +351,25 @@ describe('AG-5: agy runner wiring in the CLI root', () => {
       expect(result.reason).toContain('agy-run --abort');
     }
   });
+
+  it('a stop through the composed runner reads the stored attempt', async () => {
+    const runtime = createFleetCliRuntime({ installation: makeInstallationWithAgy('edit-only') });
+    const stop = async (id: string, overrides: Partial<AttemptRecord>) => {
+      await runtime.execution.attemptRepository.saveAttempt(
+        storedAttempt({
+          id,
+          worktreePath: `/tmp/fleet-agy-worktrees/agy-example/${id}`,
+          sessionId: `agy-${id}`,
+          ...overrides,
+        }),
+      );
+      return runtime.execution.stopAttempt.stopAttempt({ attemptId: id });
+    };
+
+    const ended = await stop('attempt-ended-1', { agyRunUsage: { tokensTotal: 6, wallSeconds: 1.5 } });
+    // The configured agy-run does not exist, so only a stop that runs no command ends the attempt.
+    expect(ended.outcome).toBe('terminated');
+    const open = await stop('attempt-open-1', {});
+    expect(open).toMatchObject({ reason: expect.stringContaining('agy-run --abort') });
+  });
 });

@@ -27,13 +27,18 @@ import type {
 } from '../../application/ports/out/OwnerQuestionRepositoryPort.out-port.js';
 import type { ChangeSignal, ChangeSignalPort } from '../../application/ports/out/ChangeSignalPort.out-port.js';
 import { NoopChangeSignalAdapter } from './NoopChangeSignalAdapter.adapter.js';
-import { withFileLock, writeJsonAtomically } from './file-store.js';
+import { assertStoreWritable, withFileLock, writeJsonAtomically } from './file-store.js';
 import { readRecordList } from './record-list-store.js';
 
 export interface OwnerQuestionRepositoryAdapterOptions {
   /** When set, questions are persisted here and reloaded on first use. */
   readonly stateDir?: string;
   readonly fileName?: string;
+  /**
+   * Read-only: nothing is ever written, locked, created or quarantined. An unreadable file throws
+   * `StateFileUnreadableReadOnlyError` and every save is refused.
+   */
+  readonly readOnly?: boolean;
   /** Emitter for post-save change signals; defaults to a no-op adapter. */
   readonly changeSignal?: ChangeSignalPort;
 }
@@ -109,6 +114,7 @@ export class OwnerQuestionRepositoryAdapter implements OwnerQuestionRepositoryPo
   }
 
   async save(record: OwnerQuestionRecord, expectedRevision: number): Promise<void> {
+    assertStoreWritable(this.options.readOnly === true, 'OwnerQuestionRepositoryAdapter');
     const target = this.statePath;
     const validated = OwnerQuestion.fromRecord(record).toRecord();
 
@@ -262,6 +268,7 @@ export class OwnerQuestionRepositoryAdapter implements OwnerQuestionRepositoryPo
       path,
       'OwnerQuestionRepositoryAdapter',
       parseOwnerQuestionStateRecord,
+      this.options.readOnly === true,
     );
     const map = new Map<string, OwnerQuestionRecord>();
     for (const record of records) {
