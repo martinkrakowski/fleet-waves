@@ -108,6 +108,15 @@ function readCounts(connection: DatabaseSync): StateDatabaseFileCheck {
   return records === null ? { ok: false, reason: 'check-failed' } : { ok: true, records };
 }
 
+/** Everything was read by the time this runs, so a failed close must not replace the answer. */
+function closeQuietly(connection: DatabaseSync | undefined): void {
+  try {
+    connection?.close();
+  } catch {
+    // Nothing acts on a failed close.
+  }
+}
+
 /** Opens one database file, checks its integrity and counts its records. */
 export function checkStateDatabaseFile(
   filePath: string,
@@ -121,7 +130,7 @@ export function checkStateDatabaseFile(
     const reason = error instanceof StateDatabaseRefusedError ? error.reason : 'check-failed';
     return { ok: false, reason };
   } finally {
-    connection?.close();
+    closeQuietly(connection);
   }
 }
 
@@ -242,6 +251,8 @@ async function makeCopy(
     return { reason: error instanceof StateDatabaseRefusedError ? error.reason : 'copy-failed' };
   }
   try {
+    // Saves a whole copy; the link in `giveFinalName` still guards a name taken during the run.
+    if (lookUp(final) !== null) return { reason: 'target-exists' };
     const partial = `${final}${PARTIAL_SUFFIX}`;
     const refused = createPartial(partial);
     if (refused !== null) return { reason: refused };
@@ -249,7 +260,7 @@ async function makeCopy(
     if ('reason' in copied) removePartial(partial);
     return copied;
   } finally {
-    source.close();
+    closeQuietly(source);
   }
 }
 

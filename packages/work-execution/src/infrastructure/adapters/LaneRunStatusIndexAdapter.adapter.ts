@@ -86,6 +86,13 @@ interface LoggedEvents {
   readonly replacedAt: number;
 }
 
+/** What one append knows of its batch's runs; `older` is filled by the whole-log read. */
+interface BatchRuns {
+  readonly present: Set<string>;
+  readonly gone: Set<string>;
+  older?: ReadonlySet<string>;
+}
+
 /** One loaded index: the decoded value, whether it was absent, and its exact bytes. */
 type LoadedIndex =
   | {
@@ -144,7 +151,11 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           if (!base.ok) {
             return { outcome: 'refused' as const, reason: base.reason };
           }
-          const stamped = this.stampRevisions(batch.events, base.value);
+          const current = await this.dropGoneRunEvents(batch.events, base.value, logged.events);
+          if (current === null) {
+            return { outcome: 'refused' as const, reason: 'store-unreadable' as const };
+          }
+          const stamped = this.stampRevisions(current.events, base.value);
           // Only events that change the index are logged: an ignored one could
           // apply when the log is folded again, and its revision is not used up.
           const changes: StatusEventRecord[] = [];
@@ -154,26 +165,13 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           if (!reduced.ok) {
             return { outcome: 'refused' as const, reason: reduced.reason };
           }
-          const eventAppend = changes.length === 0 ? null : await this.appendEventLines(changes);
-          if (eventAppend !== null && !eventAppend.ok) {
-            return { outcome: 'refused' as const, reason: 'write-failed' as const };
-          }
-          try {
-            await writeFileDurably(this.indexPath, `${JSON.stringify(reduced.value, null, 2)}\n`);
-          } catch (error: unknown) {
-            const indexRestored = await this.indexMatchesPrevious(loaded.bytes).catch(() => false);
-            if (!indexRestored) {
-              throw error;
-            }
-            if (eventAppend !== null) {
-              await this.restoreEventAppend(eventAppend.state);
-            }
+          if (!(await this.writeAppend(changes, reduced.value, loaded.bytes))) {
             return { outcome: 'refused' as const, reason: 'write-failed' as const };
           }
           return {
             outcome: 'appended' as const,
             applied: reduced.applied,
-            ignored: reduced.ignored,
+            ignored: reduced.ignored + current.ignored,
             indexRevision: reduced.value.indexRevision,
             updatedAtMs: reduced.value.updatedAtMs,
           };
@@ -347,10 +345,127 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
 
   /**
    * The log's decodable events, oldest first: all of them, or those in its last
-   * STATUS_EVENTS_TAIL_BYTES. A torn or foreign line is skipped. A missing log
-   * holds none; `null` when the log cannot be read.
+   * STATUS_EVENTS_TAIL_BYTES. A missing log holds none; `null` when the log
+   * cannot be read.
    */
   private async readLoggedEvents(scope: 'all' | 'tail'): Promise<LoggedEvents | null> {
+    const events: StatusEventRecord[] = [];
+    let replacedAt = 0;
+    const read = await this.scanEventLog(
+      scope,
+      (event) => events.push(event),
+      () => {
+        replacedAt = events.length;
+      },
+    );
+    return read ? { events, replacedAt } : null;
+  }
+
+  /** The id of every run the whole log names; the events themselves are not kept. */
+  private async readLoggedRunIds(): Promise<ReadonlySet<string> | null> {
+    const runIds = new Set<string>();
+    const read = await this.scanEventLog('all', (event) => runIds.add(event.runId));
+    return read ? runIds : null;
+  }
+
+  /**
+   * Leaves out the events of runs that are gone. A run id is used once and never
+   * again, so an event for a gone run, a create included, is always a late one.
+   * A run created earlier in the batch is not gone, one removed earlier in it
+   * is. `null` when the log cannot be read.
+   */
+  private async dropGoneRunEvents(
+    events: readonly StatusEventRecord[],
+    base: StatusSnapshotIndex,
+    logged: readonly StatusEventRecord[],
+  ): Promise<{ readonly events: readonly StatusEventRecord[]; readonly ignored: number } | null> {
+    const runs: BatchRuns = {
+      present: new Set(Object.keys(base.runs)),
+      gone: new Set([...Object.keys(base.removedRevisions), ...logged.map((event) => event.runId)]),
+    };
+    const kept: StatusEventRecord[] = [];
+    for (const event of events) {
+      const late = await this.isLateEvent(event, runs);
+      if (late === null) {
+        return null;
+      }
+      if (!late) {
+        this.followRun(event, runs);
+        kept.push(event);
+      }
+    }
+    return { events: kept, ignored: events.length - kept.length };
+  }
+
+  /**
+   * Whether the event's run is gone. A run with no entry is gone when it has a
+   * tombstone or the lines already read name it; for an update only, also when
+   * the whole log names it, read at most once. An update for a run that nothing
+   * names is not late, so that the lost create is refused. `null` when the log
+   * cannot be read.
+   */
+  private async isLateEvent({ runId, kind }: StatusEventRecord, runs: BatchRuns): Promise<boolean | null> {
+    if (runs.present.has(runId)) {
+      return false;
+    }
+    if (runs.gone.has(runId)) {
+      return true;
+    }
+    if (kind === 'run-created' || kind === 'run-removed') {
+      return false;
+    }
+    runs.older ??= (await this.readLoggedRunIds()) ?? undefined;
+    return runs.older === undefined ? null : runs.older.has(runId);
+  }
+
+  /** Carries a kept event's create or removal over to the rest of the batch. */
+  private followRun({ runId, kind }: StatusEventRecord, runs: BatchRuns): void {
+    if (kind === 'run-created') {
+      runs.present.add(runId);
+    } else if (kind === 'run-removed' && runs.present.delete(runId)) {
+      runs.gone.add(runId);
+    }
+  }
+
+  /**
+   * Logs the changes and writes the index. `false` when the write failed and the
+   * log and index are as they were.
+   */
+  private async writeAppend(
+    changes: readonly StatusEventRecord[],
+    index: StatusSnapshotIndex,
+    previousBytes: Buffer | null,
+  ): Promise<boolean> {
+    const eventAppend = changes.length === 0 ? null : await this.appendEventLines(changes);
+    if (eventAppend !== null && !eventAppend.ok) {
+      return false;
+    }
+    try {
+      await writeFileDurably(this.indexPath, `${JSON.stringify(index, null, 2)}\n`);
+    } catch (error: unknown) {
+      const indexRestored = await this.indexMatchesPrevious(previousBytes).catch(() => false);
+      if (!indexRestored) {
+        throw error;
+      }
+      if (eventAppend !== null) {
+        await this.restoreEventAppend(eventAppend.state);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Passes each decodable event of the log, or of its last
+   * STATUS_EVENTS_TAIL_BYTES, to `onEvent` and each replace mark to
+   * `onReplaceMark`. A torn or foreign line is skipped. A missing log holds
+   * nothing; `false` when the log cannot be read.
+   */
+  private async scanEventLog(
+    scope: 'all' | 'tail',
+    onEvent: (event: StatusEventRecord) => void,
+    onReplaceMark: () => void = () => undefined,
+  ): Promise<boolean> {
     let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
       handle = await fs.open(
@@ -358,15 +473,13 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
         fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
       );
     } catch (error: unknown) {
-      return isENOENT(error) ? { events: [], replacedAt: 0 } : null;
+      return isENOENT(error);
     }
     try {
       const stat = await handle.stat();
       if (!stat.isFile()) {
-        return null;
+        return false;
       }
-      const events: StatusEventRecord[] = [];
-      let replacedAt = 0;
       const decode = (line: string): void => {
         let parsed: unknown;
         try {
@@ -375,12 +488,12 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           return;
         }
         if (typeof parsed === 'object' && parsed !== null && Object.hasOwn(parsed, 'replacedAtRevision')) {
-          replacedAt = events.length;
+          onReplaceMark();
           return;
         }
         const read = readStatusEvent(parsed, this.isProxy);
         if (read.ok) {
-          events.push(read.value);
+          onEvent(read.value);
         }
       };
       let position = scope === 'all' ? 0 : Math.max(0, stat.size - STATUS_EVENTS_TAIL_BYTES);
@@ -398,9 +511,9 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
         lines.forEach(decode);
       }
       decode(rest);
-      return { events, replacedAt };
+      return true;
     } catch {
-      return null;
+      return false;
     } finally {
       await handle.close().catch(() => undefined);
     }
