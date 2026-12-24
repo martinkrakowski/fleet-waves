@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { promises as fs } from 'node:fs';
+import { promises as fs, type Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { LaneStreamTailAdapter } from '../LaneStreamTailAdapter.adapter.js';
 import { WatchLogWriterAdapter, type WatchLogOpen } from '../WatchLogWriterAdapter.adapter.js';
@@ -42,7 +42,21 @@ function refused(reason: string): { outcome: 'refused'; reason: string } {
   return { outcome: 'refused', reason };
 }
 
+/** The real lstat, except that `change` answers for one path. */
+function lstatWith(path: string, change: (stat: Stats) => Stats): void {
+  const real = fs.lstat.bind(fs);
+  vi.spyOn(fs, 'lstat').mockImplementation((async (target: string) => {
+    const stat = (await real(target)) as Stats;
+    return target === path ? change(stat) : stat;
+  }) as typeof fs.lstat);
+}
+
+function failRead(): never {
+  throw Object.assign(new Error('denied'), { code: 'EACCES' });
+}
+
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(created.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
 });
 
@@ -120,6 +134,34 @@ describe('WatchLogWriterAdapter', () => {
       expect(await writer.removeForRun(RUN_ID)).toEqual(refused('unsafe-root'));
     }
     expect(await fs.readFile(join(real, LOG_NAME), 'utf8')).toBe('keep\n');
+  });
+
+  it('refuses to measure or remove a log owned by another user', async () => {
+    const { root, writer } = await makeRoot();
+    const log = join(root, LOG_NAME);
+    await fs.writeFile(log, 'theirs\n');
+    lstatWith(log, (stat) => {
+      stat.uid += 1;
+      return stat;
+    });
+
+    expect(await writer.size(RUN_ID)).toEqual(refused('unsafe-file'));
+    expect(await writer.removeForRun(RUN_ID)).toEqual(refused('unsafe-file'));
+    expect(await fs.readFile(log, 'utf8')).toBe('theirs\n');
+  });
+
+  it('answers refused, never absent, when the log or the root cannot be examined', async () => {
+    const { root, writer } = await makeRoot();
+    const log = join(root, LOG_NAME);
+    await fs.writeFile(log, 'kept\n');
+
+    for (const path of [log, root]) {
+      lstatWith(path, failRead);
+      expect(await writer.size(RUN_ID)).toEqual(refused('io-error'));
+      expect(await writer.removeForRun(RUN_ID)).toEqual(refused('io-error'));
+      vi.restoreAllMocks();
+    }
+    expect(await fs.readFile(log, 'utf8')).toBe('kept\n');
   });
 
   it('refuses a short write instead of reporting the requested size', async () => {
