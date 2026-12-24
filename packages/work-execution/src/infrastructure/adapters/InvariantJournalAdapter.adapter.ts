@@ -1,12 +1,14 @@
 /**
  * InvariantJournalAdapter implements InvariantJournalPort: an append-only JSON-lines file of invariant
- * results, one line per run holding the nine facts. Without a state directory the journal is in memory and
+ * results, one line per run holding one entry for each check of the build that wrote it. Without a state directory the journal is in memory and
  * dies with the process. It never rewrites or truncates the file, never takes a lock and stores only what
  * the use case validated: ids, counts, codes and ISO times.
  *
- * Hostile-input rule: results are validated again here (nine entries, known ids and verdicts, bounded
- * evidence) before one byte is written; the read side parses at most the last 64 KiB line and refuses a
- * line that is not exactly nine valid results.
+ * Hostile-input rule: results are validated again here (exactly one result for each check of this build, in
+ * order, known verdicts, bounded evidence) before one byte is written. The read side also takes a line written
+ * by a build with other checks: 1 to 64 valid entries, no id twice, at least one known check. It answers the
+ * known checks only, in `INVARIANT_IDS` order, and never fills in one the line lacks. Any other line is
+ * refused.
  *
  * Cost bound: one append is one bounded write; one read is one bounded read of the file tail.
  */
@@ -17,6 +19,7 @@ import {
   INVARIANT_EVIDENCE_MAX_CHARS,
   INVARIANT_EVIDENCE_MAX_ITEMS,
   INVARIANT_IDS,
+  isUnknownInvariantId,
   type InvariantResult,
 } from '../../domain/invariant-checks.js';
 import type {
@@ -31,20 +34,46 @@ const TAIL_BYTES = 64 * 1024;
 /** The tail read for recent history: 64 runs of at most about 16 KiB each. */
 const RECENT_TAIL_BYTES = 1024 * 1024;
 const RECENT_MAX_RUNS = 64;
+const MAX_LINE_ENTRIES = 64;
 const VERDICTS: readonly string[] = ['ok', 'fail', 'unknown'];
 
+/** True when the entry passes every field rule but the one for its id. */
+function validEntry(entry: unknown): entry is Record<string, unknown> & Omit<InvariantResult, 'id'> {
+  if (typeof entry !== 'object' || entry === null) return false;
+  const { verdict, evidence, observedAt } = entry as Record<string, unknown>;
+  if (typeof verdict !== 'string' || !VERDICTS.includes(verdict)) return false;
+  if (typeof observedAt !== 'string' || observedAt.length > 40) return false;
+  if (!Array.isArray(evidence) || evidence.length > INVARIANT_EVIDENCE_MAX_ITEMS) return false;
+  return evidence.every((line) => typeof line === 'string' && line.length <= INVARIANT_EVIDENCE_MAX_CHARS);
+}
+
+/** The strict shape of a run of this build, the only one that is appended. */
 function validResults(value: unknown): value is readonly InvariantResult[] {
   if (!Array.isArray(value) || value.length !== INVARIANT_IDS.length) return false;
   for (let i = 0; i < INVARIANT_IDS.length; i += 1) {
     const entry: unknown = Object.getOwnPropertyDescriptor(value, i)?.value;
-    if (typeof entry !== 'object' || entry === null) return false;
-    const { id, verdict, evidence, observedAt } = entry as Record<string, unknown>;
-    if (id !== INVARIANT_IDS[i] || typeof verdict !== 'string' || !VERDICTS.includes(verdict)) return false;
-    if (typeof observedAt !== 'string' || observedAt.length > 40) return false;
-    if (!Array.isArray(evidence) || evidence.length > INVARIANT_EVIDENCE_MAX_ITEMS) return false;
-    if (!evidence.every((line) => typeof line === 'string' && line.length <= INVARIANT_EVIDENCE_MAX_CHARS)) return false;
+    if (!validEntry(entry) || entry.id !== INVARIANT_IDS[i]) return false;
   }
   return true;
+}
+
+/** The known checks of one stored line, in `INVARIANT_IDS` order, or null when the line is refused. */
+function readRun(value: unknown): readonly InvariantResult[] | null {
+  if (!Array.isArray(value) || value.length > MAX_LINE_ENTRIES) return null;
+  const seen = new Set<string>();
+  const known = new Map<string, InvariantResult>();
+  for (const entry of value as readonly unknown[]) {
+    if (!validEntry(entry)) return null;
+    const { id, verdict, evidence, observedAt } = entry;
+    if (typeof id !== 'string' || seen.has(id)) return null;
+    seen.add(id);
+    if ((INVARIANT_IDS as readonly string[]).includes(id)) {
+      known.set(id, { id: id as InvariantResult['id'], verdict, evidence, observedAt });
+    } else if (!isUnknownInvariantId(id)) {
+      return null;
+    }
+  }
+  return known.size === 0 ? null : INVARIANT_IDS.flatMap((id) => known.get(id) ?? []);
 }
 
 export interface InvariantJournalAdapterOptions {
@@ -98,9 +127,9 @@ export class InvariantJournalAdapter implements InvariantJournalPort {
         if (size > length) lines = lines.slice(1);
         const runs: (readonly InvariantResult[])[] = [];
         for (const line of lines.filter((entry) => entry !== '').slice(-count)) {
-          const parsed: unknown = JSON.parse(line);
-          if (!validResults(parsed)) return { ok: false, reason: 'malformed' };
-          runs.push(parsed);
+          const run = readRun(JSON.parse(line));
+          if (run === null) return { ok: false, reason: 'malformed' };
+          runs.push(run);
         }
         return { ok: true, runs };
       } finally {
@@ -128,8 +157,8 @@ export class InvariantJournalAdapter implements InvariantJournalPort {
         const lines = buffer.toString('utf8').split('\n').filter((line) => line !== '');
         const last = lines.at(-1);
         if (last === undefined) return { ok: true, results: null };
-        const parsed: unknown = JSON.parse(last);
-        return validResults(parsed) ? { ok: true, results: parsed } : { ok: false, reason: 'malformed' };
+        const results = readRun(JSON.parse(last));
+        return results === null ? { ok: false, reason: 'malformed' } : { ok: true, results };
       } finally {
         await handle.close();
       }
