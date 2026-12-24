@@ -223,7 +223,7 @@ createServer((request, response) => {
 `;
 
 /** Only the two parts that a caller must supply: the child is stopped through its own handle, the port is default. */
-function realDeps(stopGraceMs: number): CanaryApiDeps {
+function realDeps(stopGraceMs: number, reported: (ended: Promise<void>) => Promise<void>): CanaryApiDeps {
   const start = (spec: CanaryChildSpec): CanaryChild => {
     const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: { ...spec.env }, stdio: 'ignore' });
     children.push(child);
@@ -231,19 +231,24 @@ function realDeps(stopGraceMs: number): CanaryApiDeps {
       child.once('exit', () => resolve());
       child.once('error', () => resolve());
     });
-    return { handle: child, exited };
+    return { handle: child, exited: reported(exited) };
   };
   return { start, fetch: (url, init) => fetch(url, init), timing: { pollMs: 20, stopGraceMs } };
 }
 
-export async function openReal(ignoreTerm: boolean, stopGraceMs: number): Promise<CanaryApi> {
+/** `reported` gives what the helper gets as `exited`; by default the real end of the child. */
+export async function openReal(
+  ignoreTerm: boolean,
+  stopGraceMs: number,
+  reported: (ended: Promise<void>) => Promise<void> = (ended) => ended,
+): Promise<CanaryApi> {
   writeFileSync(join(paths.build, 'apps/api/.output/server/index.mjs'), serverScript(ignoreTerm));
   const result = await openCanaryApi({
     build: paths.build,
     runDir: paths.runDir,
     installationFile: join(paths.root, 'installation.json'),
     baseEnv: { PATH: process.env['PATH'], HOME: paths.root, TMPDIR: paths.root },
-    deps: realDeps(stopGraceMs),
+    deps: realDeps(stopGraceMs, reported),
   });
   if (!result.ok) throw new Error(`not ready: ${result.reason}`);
   return result.api;

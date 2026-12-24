@@ -317,7 +317,126 @@ describe('release canary API signals', () => {
     expect(fake.signals).toEqual(['SIGTERM', 'SIGKILL']);
   });
 
+  /** The fake child with an `exited` that the test settles. */
+  function settledByHand(fake: Fake): { resolve: () => void; reject: () => void } {
+    const hand = { resolve: (): void => undefined, reject: (): void => undefined };
+    const { start } = fake.deps;
+    fake.deps = {
+      ...fake.deps,
+      start: (spec) => ({
+        ...start(spec),
+        exited: new Promise<void>((resolve, reject) => {
+          hand.resolve = () => resolve();
+          hand.reject = () => reject(new Error('no exit report'));
+        }),
+      }),
+    };
+    return hand;
+  }
+
+  it.each(['resolve', 'reject'] as const)('signals a running child whose end is reported early (%s), after ready', async (how) => {
+    const fake = makeFake();
+    const hand = settledByHand(fake);
+    const api = await ready(fake);
+    hand[how]();
+    await Promise.resolve();
+    expect(await api.close()).toBe('done');
+    expect(fake.signals).toEqual(['SIGTERM']);
+    expect(existsSync(tokenPath())).toBe(false);
+    expect(existsSync(loginPath())).toBe(false);
+  });
+
   it.each([
+    ['resolves', () => Promise.resolve()],
+    ['rejects', () => Promise.reject(new Error('no exit report'))],
+  ])('ends a running child and removes both files when `exited` %s before ready', async (_name, exited) => {
+    const fake = makeFake();
+    const { start } = fake.deps;
+    fake.deps = { ...fake.deps, start: (spec) => ({ ...start(spec), exited: exited() }) };
+    expect(await open(fake)).toEqual({ ok: false, reason: 'not-ready', cleanup: 'done', step: null });
+    expect(fake.signals).toEqual(['SIGTERM']);
+    // The token was not sent: only the health check was asked.
+    expect(fake.urls.map((url) => new URL(url).pathname)).toEqual(['/health']);
+    expect(existsSync(tokenPath())).toBe(false);
+    expect(existsSync(loginPath())).toBe(false);
+  });
+
+  it('handles a rejecting `exited` of a child that has no process id', async () => {
+    const fake = makeFake();
+    const { start } = fake.deps;
+    fake.deps = {
+      ...fake.deps,
+      start: (spec) => {
+        const child = start(spec);
+        fake.handle.pid = undefined;
+        return { ...child, exited: Promise.reject(new Error('spawn failed')) };
+      },
+    };
+    // A rejection without a handler would fail the test run.
+    expect(await open(fake)).toEqual({ ok: false, reason: 'not-ready', cleanup: 'done', step: null });
+    expect(fake.signals).toEqual([]);
+  });
+
+  it('asks nothing when the child has ended at once although the end is never reported', async () => {
+    const fake = makeFake();
+    reportedLate(fake);
+    const { start } = fake.deps;
+    fake.deps = {
+      ...fake.deps,
+      start: (spec) => {
+        const child = start(spec);
+        fake.handle.exitCode = 1;
+        return child;
+      },
+      timing: { ...TIMING, readyMs: 120_000 },
+    };
+    expect(await open(fake)).toEqual({ ok: false, reason: 'not-ready', cleanup: 'done', step: null });
+    expect(fake.urls).toEqual([]);
+    expect(fake.signals).toEqual([]);
+  }, 30_000);
+
+  it('sends no token when the child ends during the health check', async () => {
+    const fake = makeFake();
+    reportedLate(fake);
+    const inner = fake.deps.fetch;
+    fake.deps = {
+      ...fake.deps,
+      fetch: (url, init) => {
+        fake.handle.exitCode = 1;
+        return inner(url, init);
+      },
+      timing: { ...TIMING, readyMs: 120_000 },
+    };
+    expect(await open(fake)).toEqual({ ok: false, reason: 'not-ready', cleanup: 'done', step: null });
+    expect(fake.urls.map((url) => new URL(url).pathname)).toEqual(['/health']);
+    expect(fake.inits.every((init) => init.headers['authorization'] === undefined)).toBe(true);
+  }, 30_000);
+
+  it.each([
+    [
+      'throws',
+      (): boolean => {
+        throw new Error('kill failed');
+      },
+    ],
+    ['returns false', (): boolean => false],
+  ])('reports incomplete and removes both files when `kill` %s and the child runs on', async (_name, kill) => {
+    const fake = makeFake();
+    const api = await ready(fake);
+    let asked = 0;
+    fake.handle.kill = () => {
+      asked += 1;
+      return kill();
+    };
+    expect(await api.close()).toBe('incomplete');
+    expect(asked).toBe(2);
+    expect(existsSync(tokenPath())).toBe(false);
+    expect(existsSync(loginPath())).toBe(false);
+  });
+
+  it.each([
+    ['1.5', 1.5],
+    ['NaN', Number.NaN],
     ['0', 0],
     ['-1', -1],
     ['undefined, as after a failed spawn', undefined],
@@ -385,6 +504,20 @@ describe('release canary API with a real child', () => {
     // The child was stopped through its handle, never by a process number.
     expect(byNumber).not.toHaveBeenCalled();
     byNumber.mockRestore();
+  }, 90_000);
+
+  it.each([
+    ['ends on the first signal', false, 'SIGTERM'],
+    ['ignores the first signal', true, 'SIGKILL'],
+  ])('stops a real server that %s, although its end was reported early', async (_name, ignoreTerm, last) => {
+    let report = (): void => undefined;
+    const api = await openReal(ignoreTerm, 3000, () => new Promise<void>((resolve) => (report = () => resolve())));
+    report();
+    await Promise.resolve();
+    expect(children[0]?.exitCode).toBeNull();
+    expect(children[0]?.signalCode).toBeNull();
+    expect(await api.close()).toBe('done');
+    expect(children[0]?.signalCode).toBe(last);
   }, 90_000);
 
   it('ends a real server that ignores the first signal with the second one', async () => {

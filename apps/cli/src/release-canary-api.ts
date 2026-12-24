@@ -50,7 +50,10 @@ export interface CanaryHandle {
   kill(signal: 'SIGTERM' | 'SIGKILL'): boolean;
 }
 
-/** The started child: its handle and a promise that resolves, never rejects, when it has ended. */
+/**
+ * The started child: its handle and a promise for its end. The handle alone says whether the child is signalled; a
+ * promise that rejects counts as settled.
+ */
 export interface CanaryChild {
   readonly handle: CanaryHandle;
   readonly exited: Promise<void>;
@@ -133,8 +136,11 @@ interface Session {
   /** True when this run made the state folder, so that the login code file in it is this run's. */
   ownsState: boolean;
   child: CanaryChild | null;
+  /** True once `exited` has settled. */
   ended: boolean;
   closed: boolean;
+  /** `exited` with its settling recorded; it never rejects. */
+  settled: Promise<void> | null;
 }
 
 /** Tries both files, whatever the first one does; names the first step that failed. A file of others stays. */
@@ -146,12 +152,12 @@ function removeSecrets(session: Session): string | null {
 }
 
 /** Waits for the promise, `ms` at most, and leaves no timer behind. */
-async function waitAtMost(promise: Promise<void>, ms: number): Promise<void> {
+async function waitAtMost(promise: Promise<void> | null, ms: number): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const limit = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, ms);
   });
-  await Promise.race([promise, limit]);
+  await (promise === null ? limit : Promise.race([promise, limit]));
   clearTimeout(timer);
 }
 
@@ -164,15 +170,24 @@ function isRunning(handle: CanaryHandle): boolean {
   return handle.exitCode === null && handle.signalCode === null;
 }
 
-/** Whether the child has ended, as far as its handle or `exited` says so. */
+/** Whether the child has ended, as far as its handle or `exited` says so: nothing is asked of its port then. */
 function hasEnded(session: Session): boolean {
   return session.ended || (session.child !== null && !isRunning(session.child.handle));
 }
 
-/** SIGTERM, a grace period, SIGKILL, each only to a child that still runs. True when the child has ended. */
+/** Waits until the handle shows the end, `ms` at most. `exited` only cuts a wait short, it does not end it. */
+async function waitForEnd(session: Session, handle: CanaryHandle, ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (isRunning(handle) && Date.now() < deadline) {
+    const wake = session.ended ? null : session.settled;
+    await waitAtMost(wake, Math.min(session.timing.pollMs, deadline - Date.now()));
+  }
+}
+
+/** SIGTERM, a grace period, SIGKILL, each only to a child that still runs. True when the handle shows the end. */
 async function endChild(session: Session): Promise<boolean> {
   const { child } = session;
-  if (child === null || session.ended) return true;
+  if (child === null) return true;
   for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
     if (!isRunning(child.handle)) return true;
     try {
@@ -180,8 +195,7 @@ async function endChild(session: Session): Promise<boolean> {
     } catch {
       // The wait below shows whether the child ended.
     }
-    await waitAtMost(child.exited, session.timing.stopGraceMs);
-    if (session.ended) return true;
+    await waitForEnd(session, child.handle, session.timing.stopGraceMs);
   }
   return !isRunning(child.handle);
 }
@@ -216,7 +230,7 @@ async function isHealthy(ctx: CallContext, timeoutMs: number): Promise<boolean> 
  * server on that port that answers in the same shape passes. The ready check does not prove which process answers.
  */
 async function probeOnce(session: Session, ctx: CallContext, timeLeft: () => number): Promise<boolean> {
-  if (!(await isHealthy(ctx, timeLeft())) || session.ended) return false;
+  if (!(await isHealthy(ctx, timeLeft())) || hasEnded(session)) return false;
   const spec: CallSpec<true> = {
     method: 'GET',
     path: '/v1/projects',
@@ -231,9 +245,9 @@ async function probeOnce(session: Session, ctx: CallContext, timeLeft: () => num
 async function waitReady(session: Session, ctx: CallContext): Promise<boolean> {
   const deadline = Date.now() + session.timing.readyMs;
   const timeLeft = (): number => Math.min(session.timing.callMs, Math.max(1, deadline - Date.now()));
-  while (!session.ended && Date.now() < deadline) {
+  while (!hasEnded(session) && Date.now() < deadline) {
     try {
-      if (await probeOnce(session, ctx, timeLeft)) return !session.ended;
+      if (await probeOnce(session, ctx, timeLeft)) return !hasEnded(session);
     } catch {
       // Not up yet.
     }
@@ -323,6 +337,7 @@ export async function openCanaryApi(input: OpenCanaryApiInput): Promise<OpenCana
     child: null,
     ended: false,
     closed: false,
+    settled: null,
   };
   const token = randomBytes(32).toString('base64url');
   try {
@@ -337,12 +352,14 @@ export async function openCanaryApi(input: OpenCanaryApiInput): Promise<OpenCana
       env: childEnv(input, paths, port),
       cwd: input.build,
     });
+    // Before anything else, so that a rejection is never left without a handler.
+    const onSettled = (): void => {
+      session.ended = true;
+    };
+    session.settled = child.exited.then(onSettled, onSettled);
     // Without a process id nothing was started that could be signalled.
     if (!isProcessId(child.handle.pid)) return failed('not-ready', await finish(session));
     session.child = child;
-    void child.exited.then(() => {
-      session.ended = true;
-    });
     const ctx: CallContext = { baseUrl: `http://127.0.0.1:${String(port)}`, token, fetch: deps.fetch };
     const ready = await waitReady(session, ctx);
     if (!ready) return failed('not-ready', await finish(session));
