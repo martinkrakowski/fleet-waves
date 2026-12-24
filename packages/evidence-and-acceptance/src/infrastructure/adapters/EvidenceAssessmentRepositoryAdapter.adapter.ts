@@ -88,10 +88,18 @@ export interface EvidenceAssessmentRepositoryOptions {
    * {@link ASSESSMENT_SNAPSHOT_MAX_BYTES}. Set by tests.
    */
   readonly snapshotMaxBytes?: number;
+  /**
+   * Told once per instance when a snapshot that is read or about to be written is at 80 % of the limit or
+   * more, while there is still room to act. A failing listener never changes the store's answer.
+   */
+  readonly onSnapshotNearLimit?: (bytes: number, maxBytes: number) => void;
 }
 
 /** The largest snapshot that is read or written. */
 export const ASSESSMENT_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
+
+/** The share of the limit from which {@link EvidenceAssessmentRepositoryOptions.onSnapshotNearLimit} is told. */
+const SNAPSHOT_ALERT_SHARE = 0.8;
 
 /** The snapshot is, or would become, larger than the limit: it was neither read in full nor written. */
 export class AssessmentSnapshotTooLargeError extends Error {
@@ -250,7 +258,22 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
   private deltaCleanupFailureCount = 0;
   private lastCompactionFailureCode: AssessmentDeltaWarningCode | null = null;
 
+  private nearLimitReported = false;
+
   constructor(private readonly options: EvidenceAssessmentRepositoryOptions = {}) {}
+
+  private noteSnapshotSize(bytes: number): void {
+    const maxBytes = this.snapshotMaxBytes;
+    if (this.nearLimitReported || bytes < maxBytes * SNAPSHOT_ALERT_SHARE) {
+      return;
+    }
+    this.nearLimitReported = true;
+    try {
+      this.options.onSnapshotNearLimit?.(bytes, maxBytes);
+    } catch {
+      // The alert never affects the store.
+    }
+  }
 
   /** Compactions that failed after an acknowledged save (the save itself stood). */
   get compactionFailures(): number {
@@ -412,6 +435,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
     if (bytes.length > this.snapshotMaxBytes) {
       throw new AssessmentSnapshotTooLargeError();
     }
+    this.noteSnapshotSize(bytes.length);
     let postCommitFailure = false;
     try {
       try {
@@ -633,6 +657,7 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
       if (stat.size > this.snapshotMaxBytes) {
         throw new AssessmentSnapshotTooLargeError();
       }
+      this.noteSnapshotSize(stat.size);
       identity = { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs };
       const nowMs = Date.now();
       const big = await handle.stat({ bigint: true });
