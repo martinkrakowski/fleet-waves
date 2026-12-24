@@ -241,3 +241,25 @@ describe("request bodies over real HTTP", () => {
     expect(reached).toBe(0);
   }, 30_000);
 });
+
+describe("readObjectBody maxBytes", () => {
+  const limit = 2 * MAX_JSON_BODY_BYTES;
+  const bodyOf = (bytes: number): Buffer =>
+    Buffer.from(JSON.stringify({ pad: "x".repeat(bytes - JSON.stringify({ pad: "" }).length) }));
+  const read = (bytes: number, options?: { maxBytes: number }) => {
+    const source = Object.assign(new EventEmitter(), { pause: () => undefined, destroy: () => undefined });
+    const pending = readObjectBody(eventFor(fakeRequest({ "transfer-encoding": "chunked" }, source)), options);
+    source.emit("data", bodyOf(bytes));
+    source.emit("end");
+    return pending;
+  };
+
+  it("reads a body of exactly maxBytes and refuses one byte more", async () => {
+    await expect(read(limit, { maxBytes: limit })).resolves.toHaveProperty("pad");
+    await expect(read(limit + 1, { maxBytes: limit })).rejects.toMatchObject({ statusCode: 413 });
+  });
+
+  it("keeps the 64 KiB limit without maxBytes", async () => {
+    await expect(read(MAX_JSON_BODY_BYTES + 1)).rejects.toMatchObject({ statusCode: 413 });
+  });
+});
