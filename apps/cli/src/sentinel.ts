@@ -1049,7 +1049,8 @@ export function composeSentinelRun(
     }
   };
   // The failing files of recent failed gate checks, from the pass's shared run listing, the attempts and the action journal.
-  readers.gateRepeatFailures = async () => {
+  readers.gateRepeatFailures = async (ms) => {
+    const deadlineAtMs = performance.now() + ms;
     if (runRepo === undefined || runJournal === undefined || attemptRepo === undefined || actionJournal === undefined) {
       return unavailable;
     }
@@ -1057,7 +1058,7 @@ export function composeSentinelRun(
       const snapshot = await loadRuns();
       if (snapshot === null) return unavailable;
       const runs = snapshot.listing.runInfo.map(({ runId, attemptIds }) => ({ runId, attemptIds, entries: snapshot.journals.get(runId) }));
-      return (await readGateRepeatFailures({ runs, attemptStore: attemptRepo, actionJournal, nowMs: passNowMs() })) ?? unavailable;
+      return (await readGateRepeatFailures({ runs, attemptStore: attemptRepo, actionJournal, nowMs: passNowMs(), deadlineAtMs })) ?? unavailable;
     } catch {
       return unavailable;
     }

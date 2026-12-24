@@ -10,6 +10,7 @@ import { types } from 'node:util';
 import {
   isZonedIsoDateTime,
   nonPassingGatePredicatesOf,
+  parseStoredPredicateResult,
   type ActionJournalEntryRecord,
   type AttemptRepositoryAdapter,
   type ExecutionJournalAdapter,
@@ -24,6 +25,8 @@ const MAX_RUN_ID_CHARS = 256;
 const MAX_RUN_ENTRIES = 100_000;
 /** The stores bound their own files; no second limit is put on the number of records. */
 const STORE_LIST_MAX = Number.MAX_SAFE_INTEGER;
+/** The one `refused` result entry of the gate that is stored as plain text: its results did not match the spec. */
+const PLAIN_REFUSAL = 'Gate predicate results do not match the frozen acceptance spec';
 
 export function ownData(record: unknown, key: string): unknown {
   if (typeof record !== 'object' || record === null || types.isProxy(record)) return undefined;
@@ -61,6 +64,10 @@ export interface GateRepeatFailuresDeps {
   readonly attemptStore: Pick<AttemptRepositoryAdapter, 'listAllAttempts'>;
   readonly actionJournal: Pick<ExecutionJournalAdapter, 'listAllJournalEntries' | 'listJournalEntriesForAttempt'>;
   readonly nowMs: number;
+  /** When the reading must be done, on the same scale as `clock`. */
+  readonly deadlineAtMs: number;
+  /** Elapsed time, `performance.now` unless given. */
+  readonly clock?: () => number;
 }
 
 /** Whether a time lies in the window that ends at the pass's clock. */
@@ -174,7 +181,36 @@ function signatureOf(name: string, file: string): string {
   return `${safePart(name, 20)}:${hash}:${safePart(file.slice(file.lastIndexOf('/') + 1), 30)}`;
 }
 
-function failingSignatures(entries: readonly unknown[], attemptId: string, head: string): readonly string[] {
+/** The result entries of the latest gate run stored for a head, the ones the failing predicates are taken from. */
+function latestRunResults(entries: readonly unknown[], attemptId: string, head: string): readonly unknown[] {
+  const prefix = `${attemptId}:accept:${head}`;
+  let latest = -1;
+  let results: unknown[] = [];
+  for (const entry of entries) {
+    const id = String(ownData(entry, 'id'));
+    const match = id.startsWith(prefix) ? /^(?:\/g(\d+))?:(\d+)$/.exec(id.slice(prefix.length)) : null;
+    if (match === null || ownData(entry, 'action') !== 'accept') continue;
+    const run = Number(match[1] ?? 0);
+    if (run > latest) {
+      latest = run;
+      results = [];
+    }
+    // Index 0 is the run's intent, not a result.
+    if (run === latest && Number(match[2]) > 0) results.push(entry);
+  }
+  return results;
+}
+
+/** Whether a failed result cannot be read, or names only some of its failing files. */
+function losesFailingFiles(entry: unknown): boolean {
+  const parsed = parseStoredPredicateResult(entry as ActionJournalEntryRecord);
+  if (parsed !== null) return parsed.verdict === 'fail' && parsed.failingFilesTruncated === true;
+  return ownData(entry, 'status') === 'refused' && ownData(entry, 'detail') !== PLAIN_REFUSAL;
+}
+
+/** `null` when the rows of this head could not all be named. */
+function failingSignatures(entries: readonly unknown[], attemptId: string, head: string): readonly string[] | null {
+  if (latestRunResults(entries, attemptId, head).some(losesFailingFiles)) return null;
   const predicates = nonPassingGatePredicatesOf(entries as readonly ActionJournalEntryRecord[], attemptId, head);
   return predicates
     .filter((predicate) => predicate.verdict === 'fail')
@@ -201,7 +237,9 @@ async function runFailures(
     const failedAt = latestAcceptMs(entries);
     if (failedAt === null) return null;
     if (failedAt === undefined || !inWindow(failedAt.ms, nowMs)) continue;
-    for (const signature of failingSignatures(entries, attemptId, head)) {
+    const signatures = failingSignatures(entries, attemptId, head);
+    if (signatures === null) return null;
+    for (const signature of signatures) {
       const earlier = found.get(signature);
       if (earlier === undefined || failedAt.ms > earlier.ms) found.set(signature, failedAt);
     }
@@ -211,7 +249,7 @@ async function runFailures(
 
 /**
  * The failing files of failed gate checks in the last 60 minutes, newest first, at most 256 rows. `null` when a
- * store or a record cannot be read, never an empty list.
+ * store or a record cannot be read or the deadline has passed, never an empty or shorter list.
  */
 export async function readGateRepeatFailures(deps: GateRepeatFailuresDeps): Promise<readonly GateRepeatFailureRow[] | null> {
   try {
@@ -226,9 +264,17 @@ async function gateRepeatFailures(deps: GateRepeatFailuresDeps): Promise<readonl
   if (!Number.isFinite(nowMs)) return null;
   const runs = recentRuns(deps.runs, nowMs);
   if (runs === null) return null;
+  const clock = deps.clock ?? (() => performance.now());
+  const expired = (): boolean => clock() >= deps.deadlineAtMs;
+  if (expired()) return null;
   const attempts = await attemptsById(deps.attemptStore);
-  const entriesFor = await journalReader(deps.actionJournal);
-  if (attempts === null || entriesFor === null) return null;
+  if (attempts === null || expired()) return null;
+  const journal = await journalReader(deps.actionJournal);
+  if (journal === null || expired()) return null;
+  const entriesFor: EntriesFor = async (attemptId) => {
+    const entries = await journal(attemptId);
+    return expired() ? null : entries;
+  };
   const rows: (GateRepeatFailureRow & { readonly ms: number })[] = [];
   for (const { runId, attemptIds } of runs) {
     if (attemptIds === null || runId.length > MAX_RUN_ID_CHARS) return null;

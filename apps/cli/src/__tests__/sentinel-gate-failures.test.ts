@@ -93,6 +93,7 @@ function deps(
       listJournalEntriesForAttempt: async (id) => entries.filter((entry) => entry.attemptId === id),
     },
     nowMs: NOW_MS,
+    deadlineAtMs: Number.MAX_SAFE_INTEGER,
     ...over,
   };
 }
@@ -256,6 +257,64 @@ describe('readGateRepeatFailures', () => {
     expect(await readGateRepeatFailures(given)).toHaveLength(2);
     expect(listAll).toHaveBeenCalledTimes(1);
     expect(perAttempt).not.toHaveBeenCalled();
+  });
+
+  it('answers unavailable when a failed gate result cannot be read', async () => {
+    const good = accept('a1', minutesAgo(1), { files: ['a.test.ts'] });
+    const corrupt = { ...accept('a1', minutesAgo(1), {}, 2), detail: '{"predicate":' };
+    const run = (entries: ActionJournalEntryRecord[]) => readGateRepeatFailures(deps([laneRun('run-1', ['a1'])], [attempt('a1')], entries));
+    expect(await run([good, corrupt])).toBeNull();
+    expect(await run([good, { ...corrupt, detail: null }])).toBeNull();
+    const mismatch = { ...corrupt, detail: 'Gate predicate results do not match the frozen acceptance spec' };
+    expect(await run([good, mismatch])).toHaveLength(1);
+    // A later gate run replaces the earlier one, so only its results are read.
+    const later = { ...good, id: `a1:accept:${HEAD}/g1:1` };
+    expect(await run([corrupt, later])).toHaveLength(1);
+  });
+
+  it('answers unavailable when the failing file list of a result was cut', async () => {
+    const entry = accept('a1', minutesAgo(1), { files: ['a.test.ts'] });
+    const cut = { ...entry, detail: JSON.stringify({ ...JSON.parse(entry.detail!), truncated: true }) };
+    expect(await readGateRepeatFailures(single(cut))).toBeNull();
+    const long = accept('a1', minutesAgo(1), { files: Array.from({ length: 21 }, (_, i) => `f${i}.test.ts`) });
+    expect(await readGateRepeatFailures(single(long))).toBeNull();
+    expect(await readGateRepeatFailures(single(entry))).toHaveLength(1);
+  });
+
+  it('answers unavailable once the deadline passes, and reads no further', async () => {
+    const entries = ['a1', 'a2', 'a3'].map((id) => accept(id, minutesAgo(1), { files: ['a.test.ts'] }));
+    const read = async (slow: 'attempts' | 'journal' | 'per-attempt' | null) => {
+      let time = 0;
+      const spend = (store: string): void => {
+        time += slow === store ? 100 : 1;
+      };
+      const perAttempt = vi.fn(async (id: string) => {
+        spend('per-attempt');
+        return entries.filter((entry) => entry.attemptId === id);
+      });
+      const listAll = vi.fn(async () => {
+        spend('journal');
+        return { outcome: 'per-attempt-only' as const };
+      });
+      const rows = await readGateRepeatFailures(
+        deps([laneRun('run-1', ['a1', 'a2', 'a3'])], [], entries, {
+          attemptStore: {
+            listAllAttempts: async () => {
+              spend('attempts');
+              return ['a1', 'a2', 'a3'].map((id) => attempt(id));
+            },
+          },
+          actionJournal: { listAllJournalEntries: listAll, listJournalEntriesForAttempt: perAttempt },
+          deadlineAtMs: 50,
+          clock: () => time,
+        }),
+      );
+      return { rows, journalReads: listAll.mock.calls.length, attemptReads: perAttempt.mock.calls.length };
+    };
+    expect(await read('attempts')).toEqual({ rows: null, journalReads: 0, attemptReads: 0 });
+    expect(await read('journal')).toEqual({ rows: null, journalReads: 1, attemptReads: 0 });
+    expect(await read('per-attempt')).toEqual({ rows: null, journalReads: 1, attemptReads: 1 });
+    expect((await read(null)).rows).toHaveLength(1);
   });
 
   it('skips an attempt with no collected head', async () => {
