@@ -95,6 +95,7 @@ export interface CommitSeatSelectionDependencies {
   readonly runId?: GatherSeatSelectionDependencies['runId'];
   readonly seatCostClasses?: GatherSeatSelectionDependencies['seatCostClasses'];
   readonly profileRead?: GatherSeatSelectionDependencies['profileRead'];
+  readonly spendBudget?: GatherSeatSelectionDependencies['spendBudget'];
 }
 
 const MAX_CAS_RETRIES = 16;
@@ -290,6 +291,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         ...(deps.runId !== undefined ? { runId: deps.runId } : {}),
         ...(deps.seatCostClasses !== undefined ? { seatCostClasses: deps.seatCostClasses } : {}),
         ...(deps.profileRead !== undefined ? { profileRead: deps.profileRead } : {}),
+        ...(deps.spendBudget !== undefined ? { spendBudget: deps.spendBudget } : {}),
         seatsPolicy: policy,
       },
       {
