@@ -1320,7 +1320,8 @@ export class ResolveActionAuthorizationUseCase implements ResolveActionAuthoriza
    * A pending request may have an answer recorded since it was last read.
    * Returns the (possibly refreshed) record plus the answer's named
    * owner-key refusal, if any: the caller blocks on it before any grant
-   * state is consulted.
+   * state is consulted. A save that loses a revision race is reported the
+   * same way; the caller asks again.
    */
   private async refreshFromVerifiedAnswer(
     record: CoordinationRequestRecord,
@@ -1359,7 +1360,14 @@ export class ResolveActionAuthorizationUseCase implements ResolveActionAuthoriza
       revision: record.revision + 1,
       updatedAtIso: new Date().toISOString(),
     };
-    await (this.deps?.requestRepo.saveRequest(refreshed) ?? Promise.resolve());
+    try {
+      await (this.deps?.requestRepo.saveRequest(refreshed) ?? Promise.resolve());
+    } catch (error: unknown) {
+      if (error instanceof CoordinationRequestRevisionConflictError) {
+        return { record, refusalReason: `request ${record.id} moved while its answer was being recorded` };
+      }
+      throw error;
+    }
     return { record: refreshed };
   }
 

@@ -58,6 +58,7 @@ import {
   parseBaseBranch,
 } from "../../domain/base-branch.js";
 import { isPullRequestTierLabel } from "../../domain/pull-request-tier-label.js";
+import { readExactPlainRecord } from "../../domain/plain-record-reads.js";
 
 /** A safe branch name, the forge read's rule (KF-5b): one safe git ref, never all digits. */
 function isSafeBranchName(value: unknown): value is string {
@@ -149,6 +150,8 @@ const OPTIONAL_TEXT_FIELDS: readonly string[] = [
   "title",
   "body",
 ];
+
+const STATUS_FIELDS: readonly string[] = ["context", "state", "description"];
 
 const MAX_REQUEST_TEXT_CHARS = 256;
 const MAX_PULL_REQUEST_NUMBER = 999_999_999;
@@ -402,6 +405,34 @@ function requestSnapshotRefusal(snapshot: Record<string, unknown>): string | nul
   ) {
     return "pullRequestNumber must be a positive integer";
   }
+  return textAndStatusRefusal(snapshot);
+}
+
+/**
+ * `title` and `body` are absent or text for every kind; `status` belongs to
+ * `post-status` only and is required there. A valid status replaces the
+ * caller's object in the snapshot with a checked copy. Its values are the
+ * forge adapter's rule.
+ */
+function textAndStatusRefusal(snapshot: Record<string, unknown>): string | null {
+  for (const field of ["title", "body"]) {
+    const value = snapshot[field];
+    if (value !== undefined && typeof value !== "string") {
+      return `${field} must be a string`;
+    }
+  }
+  const status = snapshot["status"];
+  if (snapshot["kind"] !== "post-status") {
+    return status === undefined ? null : "status is only valid for post-status";
+  }
+  if (status === undefined) {
+    return "status is required for post-status";
+  }
+  const copy = readExactPlainRecord(status, STATUS_FIELDS);
+  if (copy === null || STATUS_FIELDS.some((field) => typeof copy[field] !== "string")) {
+    return "status must be a context, a state and a description";
+  }
+  snapshot["status"] = copy;
   return null;
 }
 
