@@ -165,6 +165,12 @@ export default defineEventHandler((event) => {
     return unauthorized(event, "Unauthorized");
   }
 
+  // Set before any answer below, refusals included; a route that sets its own value replaces these.
+  if (isV1Path(requestPath)) {
+    setResponseHeader(event, "cache-control", "no-store");
+    setResponseHeader(event, "x-content-type-options", "nosniff");
+  }
+
   // When the runtime is unconfigured, keep today's 501 behaviour (middleware does not need the token then).
   if (!isFleetApiRuntimeConfigured()) {
     return;

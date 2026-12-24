@@ -11,6 +11,7 @@ export function addedLinesByFile(git, mergeBase) {
     "-U0",
     "--no-color",
     "--no-ext-diff",
+    "--no-textconv",
     "--src-prefix=a/",
     "--dst-prefix=b/",
     mergeBase,

@@ -94,6 +94,9 @@ esac
 R=$T/testonly
 mk_root "$R"
 mk_workspace "$R/packages/a"
+fixture "$R/packages/a/src/index.ts" <<'EOF'
+export const ok = 1;
+EOF
 fixture "$R/packages/a/src/foo.test.ts" <<'EOF'
 import { one } from './one';
 EOF
@@ -513,6 +516,46 @@ if [ "$rc" -eq 0 ]; then
   ok 'prototype-polluting manifest keys do not derail the workspaces read'
 else
   bad 'prototype-polluting manifest keys do not derail the workspaces read'; printf '%s\n' "$rc"; printf '%s\n' "$err"
+fi
+
+# 13. A checked workspace in which no source file is found was not checked:
+#     no src folder, or a src folder holding only tests and non-TypeScript
+#     files. Each one is named; the workspace with a source file is not.
+R=$T/empty
+mk_root "$R"
+mk_workspace "$R/packages/a"
+fixture "$R/packages/a/src/index.ts" <<'EOF'
+export const a = 1;
+EOF
+mkdir -p "$R/packages/nosrc"
+mk_workspace "$R/packages/nosource"
+fixture "$R/packages/nosource/src/only.test.ts" <<'EOF'
+export const t = 1;
+EOF
+fixture "$R/packages/nosource/src/readme.md" <<'EOF'
+text
+EOF
+run --root "$R"
+if [ "$rc" -eq 1 ] \
+  && printf '%s\n' "$out" | grep -q '^packages/nosrc ' \
+  && printf '%s\n' "$out" | grep -q '^packages/nosource ' \
+  && ! printf '%s\n' "$out" | grep -q '^packages/a '; then
+  ok 'a checked workspace without a source file is a finding'
+else
+  bad 'a checked workspace without a source file is a finding'; printf '%s\n' "$rc"; printf '%s\n' "$out"
+fi
+
+# 13b. The API is bundler-built: its extensionless imports are not findings.
+R=$T/bundled-api
+mk_root "$R"
+fixture "$R/apps/api/server/index.ts" <<'EOF'
+import { one } from './one';
+EOF
+run --root "$R"
+if [ "$rc" -eq 0 ] && [ -z "$out" ]; then
+  ok 'the bundler-built API is excluded'
+else
+  bad 'the bundler-built API is excluded'; printf '%s\n' "$rc"; printf '%s\n' "$out"
 fi
 
 printf '\n'
