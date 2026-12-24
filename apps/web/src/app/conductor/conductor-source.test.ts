@@ -315,6 +315,8 @@ describe("Conductor source wiring", () => {
       "map-passes.ts",
       "timeline-scale.ts",
       "map-runs.ts",
+      "map-runs-fields.ts",
+      "map-run-journal.ts",
       "run-board-view.ts",
       "live.ts",
       "conductor-client.tsx",
