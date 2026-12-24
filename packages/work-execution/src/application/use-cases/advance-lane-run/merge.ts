@@ -26,7 +26,7 @@ import { mergeTrainPartnerInSight } from './merge-train-partner.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
-import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
+import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
 import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
 import { CI_OWED_DETAIL } from '../../../domain/park-causes.js';
 import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
@@ -1163,13 +1163,14 @@ async function checksOwedToCi(ctx: AdvanceStepContext, latest: AttemptRecord): P
   });
 }
 
-/** Whether the run's gate at this head passed with only its fast phase (the `phased` gate-passed detail). */
+/** Whether the run's gate at this head passed with only its fast phase (a `phased` gate-passed detail). */
 async function gatePassedFastOnly(ctx: AdvanceStepContext, record: LaneRunRecord, headSha: string): Promise<boolean> {
   try {
     const head12 = head12Of(headSha);
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
     return entries.some((entry) => {
-      if (entry.kind !== 'result' || entry.reasonCode !== 'gate-passed' || entry.detail !== PHASED_GATE_PASS_DETAIL) {
+      const fastOnly = entry.detail === PHASED_GATE_PASS_DETAIL || entry.detail === PHASED_RERUN_GATE_PASS_DETAIL;
+      if (entry.kind !== 'result' || entry.reasonCode !== 'gate-passed' || !fastOnly) {
         return false;
       }
       const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
