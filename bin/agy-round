@@ -24,7 +24,9 @@
 #   AGY_ROUND_SETTLE        optional seconds to wait after the last ssh before the "after" hash
 #                           check, default 20.
 #
-# Exit codes: 0 ok, 1 failure, 2 usage, 75 refused.
+# Exit codes: 0 ok, 1 failure, 2 usage, 75 refused (also a clone whose local git settings name a
+# program or a redirection, or cannot be read).
+# Every git command run in the clone carries fixed settings, so it does not take them from the clone.
 # The orchestrator runs the project's gate on the fetched branch before pushing it anywhere. This
 # script pushes only to the operator-configured AGY_ROUND_SSH/AGY_ROUND_ROOT clone; it has no forge
 # step of its own, and pointing those variables at a forge is an operator error it cannot detect.
@@ -50,6 +52,8 @@ Environment (no defaults; a missing one is a usage error, exit 2):
   AGY_ROUND_GUARD_SSH=<guard-host> ssh destination of the guard host
   AGY_ROUND_GUARD_CMD=<command>    guard command run on <guard-host>
   AGY_ROUND_SETTLE=<seconds>       optional settle delay before post-run guard (default 20)
+Exit codes: 0 ok, 1 failure, 2 usage, 75 refused (the clone already exists, or its local git
+settings are not allowed or cannot be read)
 USAGE
 }
 
@@ -165,6 +169,63 @@ validate_settle() {
   fi
 }
 
+# rgit: the start of every git command run in a clone. The -c settings win over the clone's own.
+rgit() { # $1: dir, $2: optional option that goes before -C
+  printf 'git %s-C %s' "${2:+$2 }" "$(shq "$1")"
+  printf ' -c %s' core.fsmonitor=false core.hooksPath=/dev/null core.untrackedCache=false \
+    core.attributesFile=/dev/null commit.gpgSign=false gc.auto=0 maintenance.auto=false
+}
+
+# Setting names a -c cannot switch off: a clone that carries one is refused. The first set is
+# HELPER_KEYS of scripts/lane-diff-check.sh.
+helper_keys='^core\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)$|^diff\.external$|^diff\..+\.(command|textconv)$|^merge\..+\.driver$|^credential\.helper$|^credential\..+\.helper$|^gpg\.program$|^gpg\..+\.program$|^sequence\.editor$|^uploadpack\.packobjectshook$|^remote\..+\.(uploadpack|receivepack)$|^pager\..+$|^url\..+\.(insteadof|pushinsteadof)$|^include\.path$|^includeif\..+\.path$'
+more_keys='^filter\..*\.(clean|smudge|process)$|^includeif\..*$|^extensions\.(worktreeconfig|partialclone)$|^gc\.recentobjectshook$|^remote\..+\.(promisor|vcs)$|^protocol\.(.*\.)?allow$|^core\.worktree$'
+max_listing=1048576
+
+# setting_kind: the name without its free-text middle part.
+setting_kind() { # $1: name
+  case "$1" in
+    [Pp][Aa][Gg][Ee][Rr].*) echo 'pager.<cmd>' ;;
+    [Ii][Nn][Cc][Ll][Uu][Dd][Ee][Ii][Ff].*) echo 'includeif.<sub>' ;;
+    *.*.*) printf '%s.<sub>.%s\n' "${1%%.*}" "${1##*.}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# judge_listing: 0 allowed, 1 a refused setting (its kind is printed), 2 not readable.
+judge_listing() { # $1: work dir holding rc and names
+  [ "$(cat "$1/rc" 2>/dev/null)" = 0 ] || return 2
+  size=$(wc -c < "$1/names") || return 2
+  [ "$size" -gt 0 ] && [ "$size" -le "$max_listing" ] || return 2
+  tr '\0' '\n' < "$1/names" > "$1/lines" || return 2
+  grep -aEi -e "$helper_keys" -e "$more_keys" "$1/lines" > "$1/found"
+  case $? in
+    0) ;;
+    1) return 0 ;;
+    *) return 2 ;;
+  esac
+  while IFS= read -r key; do
+    echo "agy-round: the clone carries a setting that is not allowed: $(setting_kind "$key")" >&2
+  done < "$1/found"
+  return 1
+}
+
+# check_settings: exit 75 unless the names of the clone's local settings are all allowed. Listing
+# the names starts no program named in them.
+check_settings() { # $1: dir
+  work=$(mktemp -d "${TMPDIR:-/tmp}/agy-round.XXXXXX") \
+    || { echo "agy-round: could not read the clone's settings" >&2; exit 75; }
+  {
+    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$1") config --local --includes --name-only --list -z"
+    echo "$?" > "$work/rc"
+  } | head -c "$((max_listing + 1))" > "$work/names"
+  judge_listing "$work"
+  verdict=$?
+  rm -rf -- "$work"
+  [ "$verdict" -ne 2 ] || echo "agy-round: could not read the clone's settings" >&2
+  [ "$verdict" -eq 0 ] || exit 75
+}
+
 fail_prepare() { # $1: dir, $2: message
   ssh -o BatchMode=yes "$AGY_ROUND_SSH" "rm -rf -- $(shq "$1")"
   echo "agy-round: $2" >&2
@@ -218,24 +279,24 @@ case "$cmd" in
       echo "agy-round: $dir already exists in the container" >&2
       exit 75
     fi
-    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "git init -q $(shq "$dir") && git -C $(shq "$dir") symbolic-ref HEAD refs/heads/agy-round-unborn" \
+    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "git init -q $(shq "$dir") && $(rgit "$dir") symbolic-ref HEAD refs/heads/agy-round-unborn" \
       || fail_prepare "$dir" "git init failed in the container"
     GIT_SSH_COMMAND='ssh -o BatchMode=yes' git -C "$from" -c core.hooksPath=/dev/null push -q "$AGY_ROUND_SSH:$dir" "refs/heads/$branch:refs/heads/$branch" \
       || fail_prepare "$dir" "push to the container failed"
-    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "git -C $(shq "$dir") -c core.hooksPath=/dev/null checkout -q $(shq "$branch")" \
+    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") checkout -q $(shq "$branch")" \
       || fail_prepare "$dir" "checkout in the container failed"
     ssh -o BatchMode=yes "$AGY_ROUND_SSH" "mkdir -p $(shq "$dir/.lane")" \
       || fail_prepare "$dir" "mkdir .lane in the container failed"
     scp -q -o BatchMode=yes "$brief" "$AGY_ROUND_SSH:$dir/.lane/$base" \
       || fail_prepare "$dir" "scp brief failed"
-    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "git -C $(shq "$dir") check-ignore -q $(shq ".lane/$base")"
+    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") check-ignore -q $(shq ".lane/$base")"
     ci_rc=$?
     if [ "$ci_rc" -eq 1 ]; then
       fail_prepare "$dir" "brief path is not gitignored"
     elif [ "$ci_rc" -ne 0 ]; then
       fail_prepare "$dir" "could not check the brief path"
     fi
-    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "git -C $(shq "$dir") log --oneline -1" \
+    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") log --oneline -1" \
       || fail_prepare "$dir" "git log in the container failed"
     echo ".lane/$base"
     ;;
@@ -295,7 +356,8 @@ case "$cmd" in
       echo "agy-round: hash check failed after the run" >&2
       exit 1
     fi
-    changes=$(ssh -o BatchMode=yes "$AGY_ROUND_SSH" "git -C $(shq "$dir") status --porcelain")
+    check_settings "$dir"
+    changes=$(ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") status --porcelain --ignore-submodules=all")
     status_rc=$?
     if [ "$status_rc" -ne 0 ]; then
       echo "agy-round: could not read the clone's status" >&2
@@ -305,7 +367,7 @@ case "$cmd" in
     echo '--- git status --porcelain ---'
     [ -z "$changes" ] || echo "$changes"
     echo '--- git diff --stat ---'
-    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "git -C $(shq "$dir") diff --stat"
+    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") diff --no-ext-diff --no-textconv --ignore-submodules=all --stat"
     [ "$rc" -eq 0 ] || exit "$rc"
     if [ -n "$changes" ]; then
       exit 0
@@ -364,26 +426,20 @@ case "$cmd" in
     require_env AGY_ROUND_SSH AGY_ROUND_ROOT
     validate_root
     dir="$AGY_ROUND_ROOT/$name"
-    add_cmd="git --literal-pathspecs -C $(shq "$dir") add --$quoted_paths"
-    msg_base='agy-round-msg.txt'
-    validate_filename "message temp name" "$msg_base"
-    tmp="$dir/.lane/$msg_base"
-    scp -q -o BatchMode=yes "$msg" "$AGY_ROUND_SSH:$tmp" \
-      || { echo "agy-round: scp message failed" >&2; exit 1; }
+    check_settings "$dir"
+    add_cmd="$(rgit "$dir" --literal-pathspecs) add --$quoted_paths"
     if ! ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$add_cmd"; then
-      ssh -o BatchMode=yes "$AGY_ROUND_SSH" "rm -f $(shq "$tmp")"
       echo "agy-round: git add in the container failed" >&2
       exit 1
     fi
-    if ssh -o BatchMode=yes "$AGY_ROUND_SSH" "git -C $(shq "$dir") diff --cached --quiet"; then
-      ssh -o BatchMode=yes "$AGY_ROUND_SSH" "rm -f $(shq "$tmp")"
+    if ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") diff --no-ext-diff --no-textconv --ignore-submodules=all --cached --quiet"; then
       echo "agy-round: nothing was staged" >&2
       exit 1
     fi
-    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "git -C $(shq "$dir") -c core.hooksPath=/dev/null commit -q -F $(shq "$tmp")" \
-      || { ssh -o BatchMode=yes "$AGY_ROUND_SSH" "rm -f $(shq "$tmp")"; echo "agy-round: commit in the container failed" >&2; exit 1; }
-    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "rm -f $(shq "$tmp")"
-    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "git -C $(shq "$dir") log --oneline -1" \
+    # The message travels on stdin, so no file is written into the clone.
+    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") commit --no-verify --cleanup=verbatim -q -F -" < "$msg" \
+      || { echo "agy-round: commit in the container failed" >&2; exit 1; }
+    ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$dir") log --oneline -1" \
       || { echo "agy-round: git log in the container failed" >&2; exit 1; }
     ;;
   fetch)
