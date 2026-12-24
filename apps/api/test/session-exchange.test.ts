@@ -44,6 +44,7 @@ import {
   WEB_LOGIN_PATH,
   WEB_LOGIN_SCOPES,
 } from "../server/wiring/web-login.js";
+import { GET_ROUTE_PATTERNS, MUTATION_ROUTE_RULES } from "../server/wiring/route-scopes.js";
 
 // Nitro auto-imports h3 utilities into the global scope at build time;
 // vitest does not, so stub them globally before loading route modules.
@@ -173,7 +174,7 @@ describe("T3b session exchange", () => {
     return `${baseUrl}${SESSION_EXCHANGE_PATH}`;
   }
 
-  async function mint(secret: string, scopes: string[]): Promise<{ token: string; tokenId: string }> {
+  async function mint(secret: string, scopes: string[]): Promise<{ token: string; tokenId: string; scopes: string[] }> {
     const res = await fetch(exchangeUrl(), {
       method: "POST",
       headers: { [SESSION_EXCHANGE_HEADER]: secret, "content-type": "application/json" },
@@ -245,6 +246,90 @@ describe("T3b session exchange", () => {
     });
     expect(noScopes.status).toBe(403);
     expect(await noScopes.json()).toEqual({ error: "Forbidden: scope requested is not mintable" });
+  });
+
+  function exchangeRaw(secret: string, body: string): Promise<Response> {
+    return fetch(exchangeUrl(), {
+      method: "POST",
+      headers: { [SESSION_EXCHANGE_HEADER]: secret, "content-type": "application/json" },
+      body,
+    });
+  }
+
+  it("a halt token reaches no mapped route", async () => {
+    configuredApi();
+    const { token } = await mint(sessionSecret(["halt"]), ["halt"]);
+    expect(GET_ROUTE_PATTERNS.length).toBeGreaterThan(0);
+    expect(MUTATION_ROUTE_RULES.length).toBeGreaterThan(0);
+    const routes = [
+      ...GET_ROUTE_PATTERNS.map((pattern) => ["GET", pattern] as const),
+      ...MUTATION_ROUTE_RULES.map(([method, pattern]) => [method, pattern] as const),
+    ];
+    for (const [method, pattern] of routes) {
+      const path = pattern.replace(/:[^/]+/g, "x1");
+      const res = await fetch(`${baseUrl}${path}`, { method, headers: { authorization: `Bearer ${token}` } });
+      expect(res.status, `${method} ${pattern}`).toBe(403);
+      expect(await res.json(), `${method} ${pattern}`).toEqual({ error: "Forbidden: scope required" });
+    }
+  });
+
+  it("mints halt only for a session that holds it", async () => {
+    configuredApi();
+    const without = sessionSecret(["read"]);
+    for (const scopes of [["halt"], ["read", "halt"]]) {
+      const res = await exchangeRaw(without, JSON.stringify({ scopes }));
+      expect(res.status, scopes.join(",")).toBe(403);
+      expect(await res.json()).toEqual({ error: "Forbidden: scope requested is not mintable" });
+    }
+    const held = await mint(sessionSecret(["halt"]), ["halt"]);
+    expect(held.scopes).toEqual(["halt"]);
+  });
+
+  it("refuses a missing or malformed scope list naming halt and mints nothing", async () => {
+    configuredApi();
+    const secret = sessionSecret(["halt"]);
+    const bodies = [
+      "{}",
+      '{"scopes":null}',
+      '{"scopes":"halt"}',
+      '{"scopes":["halt",1]}',
+      '{"scopes":{"0":"halt","length":1}}',
+    ];
+    for (const body of bodies) {
+      const res = await exchangeRaw(secret, body);
+      expect(res.status, body).toBe(403);
+      expect(await res.json(), body).toEqual({ error: "Forbidden: scope requested is not mintable" });
+    }
+    // Every place under the per-session limit is still free.
+    for (let i = 0; i < TOKENS_PER_SESSION_LIMIT; i++) {
+      expect((await exchangeRaw(secret, '{"scopes":["halt"]}')).status, String(i)).toBe(200);
+    }
+    expect((await exchangeRaw(secret, '{"scopes":["halt"]}')).status).toBe(403);
+  });
+
+  it("mints only the listed scope when other keys of the body name halt", async () => {
+    configuredApi();
+    const secret = sessionSecret(["read", "message", "halt"]);
+    for (const scope of ["read", "message"]) {
+      const body =
+        `{"scopes":["${scope}"],"prototype":{"scopes":["halt"]},"extra":["halt"]}`;
+      const res = await exchangeRaw(secret, body);
+      expect(res.status, scope).toBe(200);
+      expect((await res.json()).scopes, scope).toEqual([scope]);
+    }
+  });
+
+  it("refuses a body with a __proto__ or constructor key naming halt and mints nothing", async () => {
+    configuredApi();
+    const secret = sessionSecret(["read", "halt"]);
+    for (const extra of ['"__proto__":{"scopes":["halt"]}', '"constructor":["halt"]']) {
+      const res = await exchangeRaw(secret, `{"scopes":["read"],${extra}}`);
+      expect(res.status, extra).toBe(400);
+    }
+    // Every place under the per-session limit is still free.
+    for (let i = 0; i < TOKENS_PER_SESSION_LIMIT; i++) {
+      expect((await exchangeRaw(secret, '{"scopes":["read"]}')).status, String(i)).toBe(200);
+    }
   });
 
   it("refuses the on-disk bearer on the exchange", async () => {
@@ -479,6 +564,7 @@ describe("T3b session exchange", () => {
       },
       body: "not-json{",
     });
+    expect(res.status).toBe(400);
     expect(res.headers.get("cache-control")).toBe("no-store");
   });
 

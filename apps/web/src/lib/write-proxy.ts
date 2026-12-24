@@ -62,6 +62,8 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
 const SESSION_CALL_LIMIT_MS = 10_000;
 const WRITE_CALL_LIMIT_MS = 130_000;
 
+const SESSION_NOT_ESTABLISHED_ERROR = "Unauthorized: the web session is not established";
+
 const LATE_LOGIN_ERROR =
   "the api boundary did not answer the web login in time; the login code may be spent";
 const LATE_EXCHANGE_ERROR = "the api boundary did not answer the token exchange in time";
@@ -763,6 +765,11 @@ export type ScopedSessionTokenMint =
   | { readonly outcome: "unauthenticated" }
   | { readonly outcome: "unavailable" };
 
+/** The time of a first lookup moved on by what has passed since it: a passed `nowMs` moves on too. */
+function movedOnMs(checkedMs: number, startedMs: number): number {
+  return checkedMs + (Date.now() - startedMs);
+}
+
 /**
  * Mint one `read`- or `tail`-scoped bearer token from a live web session, for
  * the live relays. Reuses the single-flight mint and the dead-session
@@ -799,7 +806,7 @@ export async function mintScopedSessionToken(input: MintScopedSessionTokenInput)
   // The session may have been logged out (or expired) while the exchange was
   // pending; never hand out a bearer for a session that is no longer live.
   // A passed `nowMs` is moved on by the time the exchange took.
-  if (store.get(input.webSessionId, checkedMs + (Date.now() - startedMs)) !== session) {
+  if (store.get(input.webSessionId, movedOnMs(checkedMs, startedMs)) !== session) {
     return { outcome: "unauthenticated" };
   }
   if (mint.ok) {
@@ -896,9 +903,11 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
   if (webSessionId === null) {
     return { status: 401, body: { error: "Unauthorized: the web session header is missing" } };
   }
-  const session = store.get(webSessionId, input.nowMs ?? Date.now());
+  const startedMs = Date.now();
+  const checkedMs = input.nowMs ?? startedMs;
+  const session = store.get(webSessionId, checkedMs);
   if (session === null) {
-    return { status: 401, body: { error: "Unauthorized: the web session is not established" } };
+    return { status: 401, body: { error: SESSION_NOT_ESTABLISHED_ERROR } };
   }
 
   const op = lookupWriteOperation(input.body.operationId, registry);
@@ -939,6 +948,11 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
   if (!mint.ok) {
     // The write was never sent, and only here is that known for certain.
     return { status: mint.status, body: { error: mint.error, sent: false } };
+  }
+  // The session may have been logged out (or expired) while the exchange was
+  // pending; never forward a write for a session that is no longer live.
+  if (store.get(webSessionId, movedOnMs(checkedMs, startedMs)) !== session) {
+    return { status: 401, body: { error: SESSION_NOT_ESTABLISHED_ERROR } };
   }
 
   const signal = AbortSignal.timeout(input.limits?.writeMs ?? WRITE_CALL_LIMIT_MS);
