@@ -336,15 +336,10 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
         );
       }
       const stored = copyRecord(record);
-      view.map.set(record.id, stored);
       const liveDelta = view.state === 'applied' ? view.delta : null;
       if (!this.deltaAppendEnabled) {
         // Appends off: the layout never drifts. Fold any delta into the snapshot with this write.
-        const hadDelta = liveDelta !== null || view.state === 'consumed' || view.delta !== null;
-        const folded = await this.commitSnapshot(stateFilePath, view.map, view.identity, hadDelta);
-        if (folded === 'cleanup-failed') {
-          this.noteCleanupFailed();
-        }
+        await this.saveToSnapshot(stateFilePath, view, stored);
         return;
       }
       const line = JSON.stringify(stored);
@@ -354,17 +349,14 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
         // A delta that could not be read back is never written: this save goes into the snapshot instead.
         // If that fails the save is refused with a fixed reason and nothing grows past the cap.
         // Before the snapshot commit any failure is a refusal; after it the save stands (warning only).
-        let committed: 'done' | 'cleanup-failed';
         try {
-          committed = await this.commitSnapshot(stateFilePath, view.map, view.identity, true);
+          await this.saveToSnapshot(stateFilePath, view, stored);
         } catch (error: unknown) {
           throw fallbackRefusal(error);
         }
-        if (committed === 'cleanup-failed') {
-          this.noteCleanupFailed();
-        }
         return;
       }
+      view.map.set(record.id, stored);
       if (view.state === 'consumed') {
         // A compaction landed but its unlink did not: the delta holds nothing the snapshot lacks. It is removed
         // only here, before the append; a snapshot write removes it after its commit, so a refusal keeps it.
@@ -384,6 +376,23 @@ export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRe
         }
       }
     });
+  }
+
+  /**
+   * Saves `record` by writing the snapshot; the caller holds the lock. An older revision of it still in the
+   * delta is folded first, and the save is refused if the delta cannot be removed: a delta left beside a
+   * snapshot holding a newer revision would not match it, and the store would be unreadable.
+   */
+  private async saveToSnapshot(target: string, view: MergedAssessments, record: EvidenceAssessmentRecord): Promise<void> {
+    let base = view;
+    if (view.delta?.records.some((pending) => pending.id === record.id) === true) {
+      await this.foldIfPending(target);
+      base = await this.readMerged(target, 'exact');
+    }
+    base.map.set(record.id, record);
+    if ((await this.commitSnapshot(target, base.map, base.identity, base.delta !== null)) === 'cleanup-failed') {
+      this.noteCleanupFailed();
+    }
   }
 
   /** Runs `work` with the store's lock held and reports the wait for it. */

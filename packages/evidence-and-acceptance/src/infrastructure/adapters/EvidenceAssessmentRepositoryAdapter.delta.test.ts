@@ -476,6 +476,29 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
     expect(await fs.readFile(delta)).toEqual(deltaBytes);
   });
 
+  it.each([
+    { path: 'a record over the line limit', writer: on, next: () => ({ ...sizedRecord(KEYED_DELTA_MAX_LINE_BYTES + 1), revision: 3 }) },
+    { path: 'appends switched off', writer: off, next: () => record('a-0', 3) },
+  ])('stays readable when the delta holding an older revision cannot be removed: $path', async ({ writer, next }) => {
+    await seed(1);
+    await on().saveAssessment(record('a-0', 2));
+    const unlink = fs.unlink.bind(fs);
+    vi.spyOn(fs, 'unlink').mockImplementation((target) =>
+      String(target).endsWith('.delta') ? Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' })) : unlink(target),
+    );
+
+    await expect(writer().saveAssessment(next())).rejects.toThrow();
+
+    for (const reader of coldReaders()) {
+      expect((await reader.findAssessmentById('a-0'))?.revision).toBe(2);
+    }
+    vi.restoreAllMocks();
+    await writer().saveAssessment(next());
+    for (const reader of coldReaders()) {
+      expect((await reader.findAssessmentById('a-0'))?.revision).toBe(3);
+    }
+  });
+
   it('an older build that rewrote the snapshot with different content at the same revision is a mismatch, and the delta is kept', async () => {
     await seed(2);
     await on().saveAssessment({ ...record('a-0', 2), blockers: ['from the delta'] });
