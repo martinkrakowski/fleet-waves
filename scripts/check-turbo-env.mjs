@@ -140,6 +140,11 @@ const RUNTIME_ONLY = new Set([
   // value, because setup mode is started by an operator, never by a task.
   "FLEET_SETUP_MODE",
   "FLEET_DEPLOYMENT",
+  // The setup-mode web server's start-up inputs (apps/web/src/lib/setup/startup.ts): the API socket path and the
+  // descriptor for the port report are set by the operator command; NEXT_RUNTIME is set by Next itself at start. All are read once at runtime; no build or test output depends on them.
+  "FLEET_SETUP_API_SOCKET",
+  "FLEET_SETUP_PORT_FD",
+  "NEXT_RUNTIME",
   "NITRO_PORT",
   "PORT",
   "NITRO_UNIX_SOCKET",
