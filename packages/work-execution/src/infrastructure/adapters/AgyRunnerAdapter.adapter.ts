@@ -75,7 +75,11 @@ import type {
   WorktreeRunState,
 } from '../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { AgyGuardPort } from '../../application/ports/out/AgyGuardPort.out-port.js';
-import type { AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
+import type {
+  AgyRunUsageRecord,
+  AttemptRecord,
+  AttemptRunnerRecord,
+} from '../../domain/execution-records.js';
 import { classifyRunnerRefusal } from '../../domain/seat-selection.js';
 import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
 
@@ -284,10 +288,36 @@ export function agyRunArgv(options: {
 interface AgyRunResult {
   readonly conversationId: string | null;
   readonly response: string | null;
+  readonly usage: AgyRunUsageRecord;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function finiteNonNegativeOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/**
+ * The token total and wall time under `usage` in agy's parsed result. Only the
+ * two declared values enter the snapshot, so whatever else agy prints beside
+ * them neither reaches the record nor costs a number. A number that is missing
+ * or is not finite and non-negative reads as `null`; nothing is coerced.
+ */
+function readAgyRunUsageFields(usage: unknown): AgyRunUsageRecord {
+  if (!isPlainRecord(usage) || Object.hasOwn(usage, 'length')) {
+    return { tokensTotal: null, wallSeconds: null };
+  }
+  const wallKey = Object.hasOwn(usage, 'wall_seconds') ? 'wall_seconds' : 'wallSeconds';
+  const declared = readPlainRequest<{ readonly tokens: unknown; readonly wall: unknown }>({
+    tokens: usage['total_tokens'],
+    wall: usage[wallKey],
+  });
+  return {
+    tokensTotal: finiteNonNegativeOrNull(declared?.tokens),
+    wallSeconds: finiteNonNegativeOrNull(declared?.wall),
+  };
 }
 
 /**
@@ -305,6 +335,7 @@ export function parseAgyRunResult(stdout: string): AgyRunResult | null {
           ? conversationId.trim()
           : null,
       response: typeof response === 'string' ? response : null,
+      usage: readAgyRunUsageFields(record['usage']),
     };
   };
   const trimmed = stdout.trim();
@@ -739,6 +770,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     return {
       outcome: 'started',
       sessionId: agyResult.conversationId ?? `agy-${request.attemptId}`,
+      usage: agyResult.usage,
       runner: this.runnerRecord(model),
     };
   }
