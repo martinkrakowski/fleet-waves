@@ -156,6 +156,12 @@ export function composeCoordination(input: ComposeCoordinationInput) {
   const ownerQuestionClock: OwnerQuestionClock = { nowIso: () => new Date().toISOString() };
   const ownerItemRepository = new OwnerItemRepositoryAdapter({ stateDir });
   const attentionItemRepository = new AttentionItemRepositoryAdapter({ stateDir });
+  // `todo` reads through read-only instances, so a damaged file is left as it
+  // is. Without a state directory the stores are in memory and are shared.
+  const ownerItemReadRepository =
+    stateDir === undefined ? ownerItemRepository : new OwnerItemRepositoryAdapter({ stateDir, readOnly: true });
+  const ownerQuestionReadRepository =
+    stateDir === undefined ? ownerQuestionRepository : new OwnerQuestionRepositoryAdapter({ stateDir, readOnly: true });
   const attentionClock: AttentionClock = { nowIso: () => new Date().toISOString() };
 
   // O2c: the orchestrator-request store and the shared run-journal delegate.
@@ -327,6 +333,8 @@ export function composeCoordination(input: ComposeCoordinationInput) {
       ids: { newItemId: () => 'oi-' + newUlid() },
     }),
     listOwnerItems: new ListOwnerItemsUseCase({ itemRepo: ownerItemRepository }),
+    listOwnerItemsReadOnly: new ListOwnerItemsUseCase({ itemRepo: ownerItemReadRepository }),
+    listOwnerQuestionsReadOnly: new ListOwnerQuestionsUseCase({ ownerQuestionRepo: ownerQuestionReadRepository }),
     resolveOwnerItem: new ResolveOwnerItemUseCase({
       itemRepo: ownerItemRepository,
       ownerQuestionRepo: ownerQuestionRepository,
