@@ -72,7 +72,6 @@ export const PARK_QUESTION_REASONS: readonly string[] = [
 export const PARK_STOP_DEFAULT_REASONS: readonly string[] = [
   'blocker-after-round-2',
   'seat-plan-exhausted',
-  'escalation-seat-unavailable',
 ];
 
 /** The reason code that opens a one-way door question; every other reason is two-way. */
