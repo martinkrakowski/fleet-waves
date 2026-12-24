@@ -978,6 +978,125 @@ describe('ListOwnerQuestionsUseCase and ReadOwnerQuestionUseCase', () => {
 });
 
 /* ------------------------------------------------------------------ *
+ * Pages of the list
+ * ------------------------------------------------------------------ */
+
+describe('ListOwnerQuestionsUseCase pages', () => {
+  // `q-c` and `q-d` are asked at the same moment, and a page of two ends between them.
+  const ASKED: ReadonlyArray<readonly [string, string]> = [
+    ['q-d', '2026-10-16T09:00:00.000Z'],
+    ['q-a', '2026-10-16T07:00:00.000Z'],
+    ['q-e', '2026-10-16T10:00:00.000Z'],
+    ['q-c', '2026-10-16T09:00:00.000Z'],
+    ['q-b', '2026-10-16T08:00:00.000Z'],
+  ];
+
+  async function seeded() {
+    const repo = new OwnerQuestionRepositoryAdapter();
+    for (const [questionId, askedAt] of ASKED) {
+      await repo.save(twoWayRecord({ questionId, askedAt }), 0);
+    }
+    return { repo, useCase: new ListOwnerQuestionsUseCase({ ownerQuestionRepo: repo }) };
+  }
+
+  const ids = (questions: readonly OwnerQuestionRecord[]) => questions.map((question) => question.questionId);
+
+  it('walks every question once, newest first, across pages', async () => {
+    const { useCase } = await seeded();
+    const expected = ids((await useCase.execute()).questions).reverse();
+    const pages: string[][] = [];
+    let before: string | undefined;
+    // Bounded, so a cursor that never ends fails here instead of hanging.
+    for (let turn = 0; turn < ASKED.length; turn += 1) {
+      const result = await useCase.execute({ limit: 2, before });
+      pages.push(ids(result.questions));
+      if (result.page?.outcome !== 'page' || result.page.nextBefore === null) {
+        break;
+      }
+      before = result.page.nextBefore;
+    }
+    expect(expected).toEqual(['q-e', 'q-d', 'q-c', 'q-b', 'q-a']);
+    expect(pages).toEqual([expected.slice(0, 2), expected.slice(2, 4), expected.slice(4)]);
+  });
+
+  it('keeps the cursor of a question whose state changed', async () => {
+    const { repo, useCase } = await seeded();
+    const first = await useCase.execute({ limit: 2, state: 'open' });
+    expect(first.page).toEqual({ outcome: 'page', nextBefore: 'q-d' });
+    await repo.save(
+      twoWayRecord({ questionId: 'q-d', askedAt: '2026-10-16T09:00:00.000Z', revision: 2, state: 'expired' }),
+      1,
+    );
+    const second = await useCase.execute({ limit: 2, state: 'open', before: 'q-d' });
+    expect(ids(second.questions)).toEqual(['q-c', 'q-b']);
+    expect(second.page).toEqual({ outcome: 'page', nextBefore: 'q-b' });
+  });
+
+  it('names no next page when nothing older matches', async () => {
+    const { useCase } = await seeded();
+    const exact = await useCase.execute({ limit: 5 });
+    expect(exact.questions).toHaveLength(5);
+    expect(exact.page).toEqual({ outcome: 'page', nextBefore: null });
+    // Older questions exist, but `since` leaves them out.
+    const narrowed = await useCase.execute({ limit: 2, before: 'q-e', since: '2026-10-16T09:00:00Z' });
+    expect(ids(narrowed.questions)).toEqual(['q-d', 'q-c']);
+    expect(narrowed.page).toEqual({ outcome: 'page', nextBefore: null });
+    const oldest = await useCase.execute({ limit: 2, before: 'q-a' });
+    expect(oldest).toEqual({ questions: [], page: { outcome: 'page', nextBefore: null } });
+  });
+
+  it('answers the whole list as before when no page is asked for', async () => {
+    const repo = new FakeOwnerQuestionRepo();
+    repo.records.set('q-1', twoWayRecord({ questionId: 'q-1' }));
+    repo.records.set('q-2', twoWayRecord({ questionId: 'q-2' }));
+    const useCase = new ListOwnerQuestionsUseCase({ ownerQuestionRepo: repo });
+    const result = await useCase.execute({ state: 'open' });
+    expect(Object.keys(result)).toEqual(['questions']);
+    expect(ids(result.questions)).toEqual(['q-1', 'q-2']);
+    expect(repo.queries).toEqual([{ state: 'open', since: undefined }]);
+  });
+
+  it('refuses a page size that is not a whole number from 1 to 500', async () => {
+    const repo = new FakeOwnerQuestionRepo();
+    const useCase = new ListOwnerQuestionsUseCase({ ownerQuestionRepo: repo });
+    const refused = { questions: [], page: { outcome: 'refused', reason: 'invalid-limit' } };
+    for (const limit of [0, 501, 1.5, -1, Number.NaN, '2', '', 'two', null, [2], { 0: 2, length: 1 }]) {
+      expect(await useCase.execute({ limit })).toEqual(refused);
+    }
+    expect(await useCase.execute({ before: 'q-1' })).toEqual(refused);
+    expect(repo.queries).toHaveLength(0);
+    for (const limit of [1, 500]) {
+      expect((await useCase.execute({ limit })).page).toEqual({ outcome: 'page', nextBefore: null });
+    }
+  });
+
+  it('refuses a cursor that is not a question id', async () => {
+    const repo = new FakeOwnerQuestionRepo();
+    const useCase = new ListOwnerQuestionsUseCase({ ownerQuestionRepo: repo });
+    for (const before of ['', '   ', 'q'.repeat(257), 5, null, ['q-1'], { 0: 'q-1', length: 1 }]) {
+      expect(await useCase.execute({ limit: 2, before })).toEqual({
+        questions: [],
+        page: { outcome: 'refused', reason: 'invalid-cursor' },
+      });
+    }
+    expect(repo.queries).toHaveLength(0);
+    // 256 characters are still looked up.
+    expect((await useCase.execute({ limit: 2, before: 'q'.repeat(256) })).page).toEqual({
+      outcome: 'refused',
+      reason: 'unknown-cursor',
+    });
+  });
+
+  it('refuses a cursor that no stored question has', async () => {
+    const { useCase } = await seeded();
+    expect(await useCase.execute({ limit: 2, before: 'q-none' })).toEqual({
+      questions: [],
+      page: { outcome: 'refused', reason: 'unknown-cursor' },
+    });
+  });
+});
+
+/* ------------------------------------------------------------------ *
  * The real in-memory OwnerQuestionRepositoryAdapter (no stateDir)
  * ------------------------------------------------------------------ */
 

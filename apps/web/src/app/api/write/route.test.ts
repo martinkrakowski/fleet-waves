@@ -201,6 +201,15 @@ describe("POST /api/write", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
+  it.each(["http://127.0.0.1:8090/base", "http://127.0.0.1:8090/?a=1", "http://name@127.0.0.1:8090", "ftp://127.0.0.1:8090"])("answers 503 with a fixed reason when the api address is not a bare origin: %s", async (address) => {
+    process.env.FLEET_API_URL = address;
+    const response = await POST(writeRequest({ operationId: "anything" }));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.json()).resolves.toEqual({ error: "api boundary URL is invalid", sent: false });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
   const json = jsonResponse;
   const exchanged = () => json(200, { tokenId: "t", token: ["bearer", "1"].join("-"), scopes: ["operate"] });
   const rejected = (): Response => {
