@@ -100,7 +100,7 @@ export interface InvariantThresholds {
   readonly telemetryStallMinutes: number;
   /** INV18: one failure signature in at least this many different runs fails the check. */
   readonly gateRepeatMinRuns: number;
-  /** INV18: how far back a gate failure is counted, in minutes. */
+  /** INV18: how far back a gate failure is counted, in minutes; at most the 60 the reading covers. */
   readonly gateRepeatWindowMinutes: number;
 }
 
@@ -241,9 +241,16 @@ export interface InvariantSnapshot {
     readonly headSha: string;
     readonly state: "green" | "red" | "pending";
   }>;
-  /** INV18: one row for each failure signature of a failed gate check, with its run and time. */
+  /**
+   * INV18: one row for each failure signature of a failed gate check, with its run and time. A reading that
+   * left anything out is `{ rows, cut: true }`.
+   */
   readonly gateRepeatFailures?: InvariantProbe<
-    readonly { readonly signature: string; readonly runId: string; readonly failedAtIso: string }[]
+    | readonly { readonly signature: string; readonly runId: string; readonly failedAtIso: string }[]
+    | {
+        readonly rows: readonly { readonly signature: string; readonly runId: string; readonly failedAtIso: string }[];
+        readonly cut: true;
+      }
   >;
   /** INV19: whether the installation exports telemetry, the pending span count and the last export time. */
   readonly telemetryExport: InvariantProbe<{
@@ -929,6 +936,9 @@ function inv17(p: unknown): Outcome {
 const GATE_REPEAT_KEYS: readonly string[] = ["signature", "runId", "failedAtIso"];
 const GATE_SIGNATURE = /^[A-Za-z0-9._:/-]{1,64}$/;
 const GATE_RUN_ID_MAX_CHARS = 128;
+const GATE_CUT_KEYS: readonly string[] = ["rows", "cut"];
+/** A failure recorded while the pass was reading is this far ahead of the pass's clock at most. */
+const GATE_CLOCK_SLACK_MS = 60_000;
 
 interface GateRepeat {
   readonly signature: string;
@@ -947,14 +957,26 @@ function gateRepeatRow(raw: unknown): { readonly signature: string; readonly run
   return isZonedIsoDateTime(failedAtIso) ? { signature, runId, atMs: Date.parse(failedAtIso) } : null;
 }
 
-/** The rows of the window grouped by signature; `null` when any row, inside the window or not, is malformed. */
-function gateRepeats(rows: readonly unknown[], windowMs: number, nowMs: number): readonly GateRepeat[] | null {
+/** The rows of a reading and whether it left anything out; `null` for any other shape. */
+function gateRepeatReading(p: unknown): { readonly rows: readonly unknown[]; readonly cut: boolean } | null {
+  if (Array.isArray(p)) return { rows: p, cut: false };
+  if (!isRec(p) || Object.keys(p).some((key) => !GATE_CUT_KEYS.includes(key))) return null;
+  const rows = own(p, "rows");
+  return Array.isArray(rows) && own(p, "cut") === true ? { rows, cut: true } : null;
+}
+
+/**
+ * The rows of the window grouped by signature, or the refusal when any row, inside the window or not, is
+ * malformed or dated past the clock slack. A row within the slack counts.
+ */
+function gateRepeats(rows: readonly unknown[], windowMs: number, nowMs: number): readonly GateRepeat[] | Outcome {
   const groups = new Map<string, GateRepeat>();
   for (const raw of rows) {
     const row = gateRepeatRow(raw);
-    if (row === null) return null;
+    if (row === null) return MALFORMED;
     const { signature, runId, atMs } = row;
-    if (atMs < nowMs - windowMs || atMs > nowMs) continue;
+    if (atMs > nowMs + GATE_CLOCK_SLACK_MS) return { verdict: "unknown", evidence: ["refusal:future-failure-timestamp"] };
+    if (atMs < nowMs - windowMs) continue;
     const group = groups.get(signature) ?? { signature, runIds: new Set<string>(), oldestMs: atMs, newestMs: atMs };
     group.runIds.add(runId);
     group.oldestMs = Math.min(group.oldestMs, atMs);
@@ -977,11 +999,14 @@ function gateRepeatEntry(group: GateRepeat): string {
 
 /** INV18: one failure signature in at least the minimum number of different runs inside the window. */
 function inv18(p: unknown, t: Thresholds, nowMs: number): Outcome {
-  if (!Array.isArray(p)) return MALFORMED;
-  const groups = gateRepeats(p, t.gateRepeatWindowMinutes * 60_000, nowMs);
-  if (groups === null) return MALFORMED;
+  const reading = gateRepeatReading(p);
+  if (reading === null) return MALFORMED;
+  const groups = gateRepeats(reading.rows, t.gateRepeatWindowMinutes * 60_000, nowMs);
+  if ("verdict" in groups) return groups;
   const failing = groups.filter((group) => group.runIds.size >= t.gateRepeatMinRuns).sort(byRunsThenSignature);
   if (failing.length === 0) {
+    // What was left out could hold the failing signature, so a cut reading is never `ok`.
+    if (reading.cut) return { verdict: "unknown", evidence: ["refusal:incomplete-data"] };
     return {
       verdict: "ok",
       evidence: [`signatures=${groups.length}`, `minRuns=${t.gateRepeatMinRuns}`, `windowMin=${t.gateRepeatWindowMinutes}`],
@@ -1122,8 +1147,8 @@ function readThresholds(raw: unknown): Thresholds | null {
   const parkedRunsMaxCount = int(pick("parkedRunsMaxCount"), 3, 0, 255);
   const parkedRunsMinutes = int(pick("parkedRunsMinutes"), 30, 1, 10_080);
   const telemetryStallMinutes = int(pick("telemetryStallMinutes"), 60, 1, 10_080);
-  const gateRepeatMinRuns = int(pick("gateRepeatMinRuns"), 3, 1, 256);
-  const gateRepeatWindowMinutes = int(pick("gateRepeatWindowMinutes"), 60, 1, 10_080);
+  const gateRepeatMinRuns = int(pick("gateRepeatMinRuns"), 3, 1, 64);
+  const gateRepeatWindowMinutes = int(pick("gateRepeatWindowMinutes"), 60, 1, 60);
   if (
     gateRepeatMinRuns === null ||
     gateRepeatWindowMinutes === null ||

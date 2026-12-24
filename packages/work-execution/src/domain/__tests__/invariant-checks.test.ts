@@ -2059,11 +2059,26 @@ describe("INV18 repeated gate failure", () => {
     expect(inv18(edge(1)).verdict).toBe("ok");
   });
 
-  it("INV18 excludes a failure time after now", () => {
-    const at = (failedAtIso: string) => [row("run-a"), row("run-b"), { signature: SIG, runId: "run-c", failedAtIso }];
-    expect(inv18(at(NOW)).verdict).toBe("fail");
-    expect(inv18(at(new Date(NOW_MS + 1).toISOString())).verdict).toBe("ok");
-    expect(inv18([row("run-a", -1)]).evidence).toEqual(["signatures=0", "minRuns=3", "windowMin=60"]);
+  it("INV18 counts a failure within a minute after now and is unknown past that", () => {
+    const at = (extraMs: number) => [row("run-a"), row("run-b"), { signature: SIG, runId: "run-c", failedAtIso: new Date(NOW_MS + extraMs).toISOString() }];
+    expect(inv18(at(60_000)).verdict).toBe("fail");
+    onlyInv18Refused(at(60_001), "future-failure-timestamp", "past the slack");
+    onlyInv18Refused([row("run-a", -2)], "future-failure-timestamp", "a single future row");
+  });
+
+  it("INV18 is unknown for a cut reading with no failing signature and still fails with one", () => {
+    onlyInv18Refused({ rows: [], cut: true }, "incomplete-data", "empty and cut");
+    onlyInv18Refused({ rows: rowsFor(SIG, 2), cut: true }, "incomplete-data", "below the minimum and cut");
+    expect(inv18({ rows: rowsFor(SIG, 3), cut: true })).toMatchObject({ verdict: "fail" });
+    const cases: [string, unknown][] = [
+      ["rows not a list", { rows: {}, cut: true }],
+      ["no rows", { cut: true }],
+      ["no cut", { rows: [] }],
+      ["cut false", { rows: [], cut: false }],
+      ["extra key", { rows: [], cut: true, extra: 1 }],
+      ["bad row", { rows: [null], cut: true }],
+    ];
+    for (const [label, probe] of cases) onlyInv18Refused(probe, "malformed-field", label);
   });
 
   it("INV18 reports only the signature that reaches the minimum", () => {
@@ -2156,10 +2171,10 @@ describe("INV18 repeated gate failure", () => {
   it("INV18 accepts each threshold at its bounds and refuses every check for a value outside them", () => {
     const one = [row("run-a", 1)];
     expect(inv18(one, { gateRepeatMinRuns: 1 }).verdict).toBe("fail");
-    expect(inv18(one, { gateRepeatMinRuns: 256 }).evidence).toEqual(["signatures=1", "minRuns=256", "windowMin=60"]);
+    expect(inv18(one, { gateRepeatMinRuns: 64 }).evidence).toEqual(["signatures=1", "minRuns=64", "windowMin=60"]);
     expect(inv18(one, { gateRepeatWindowMinutes: 1 }).evidence).toEqual(["signatures=1", "minRuns=3", "windowMin=1"]);
-    expect(inv18(one, { gateRepeatWindowMinutes: 10_080 }).evidence).toEqual(["signatures=1", "minRuns=3", "windowMin=10080"]);
-    for (const [key, above] of [["gateRepeatMinRuns", 257], ["gateRepeatWindowMinutes", 10_081]] as const) {
+    expect(inv18(one, { gateRepeatWindowMinutes: 60 }).evidence).toEqual(["signatures=1", "minRuns=3", "windowMin=60"]);
+    for (const [key, above] of [["gateRepeatMinRuns", 65], ["gateRepeatWindowMinutes", 61]] as const) {
       for (const value of [0, above, 1.5, "3"]) {
         allRefused(run({}, { [key]: value }), "invalid-thresholds", `${key} ${value}`);
       }
