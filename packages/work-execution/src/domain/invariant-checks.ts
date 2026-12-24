@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV19 and INV23). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV19, INV23 and INV24). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -13,6 +13,7 @@
 import { snapshotPlainData } from "@fleet/shared";
 import type { IsProxy, PlainDataLimits } from "@fleet/shared";
 import { isZonedIsoDateTime } from "./conductor-halt.js";
+import { ID_TOKEN_PATTERN } from "./held-work-order.js";
 import { PHANTOM_GRACE_MINUTES_BOUNDS, PHANTOM_GRACE_MINUTES_DEFAULT, decidePhantomRun } from "./phantom-run-guard.js";
 
 export const INVARIANT_IDS = [
@@ -37,8 +38,18 @@ export const INVARIANT_IDS = [
   "INV19",
   // INV20 to INV22 are taken by checks that are planned or under review.
   "INV23",
+  "INV24",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
+
+/** A well formed check id that this build does not list, as a build with other checks writes it. */
+export function isUnknownInvariantId(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    /^INV[1-9][0-9]{0,2}$/.test(value) &&
+    !(INVARIANT_IDS as readonly string[]).includes(value)
+  );
+}
 
 export type InvariantVerdict = "ok" | "fail" | "unknown";
 
@@ -102,6 +113,8 @@ export interface InvariantThresholds {
   readonly gateRepeatMinRuns: number;
   /** INV18: how far back a gate failure is counted, in minutes; at most the 60 the reading covers. */
   readonly gateRepeatWindowMinutes: number;
+  /** INV24: a work order that never started counts as stranded only after this many minutes of waiting. */
+  readonly strandedOrderMinutes: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -127,6 +140,7 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   telemetryStallMinutes: 60,
   gateRepeatMinRuns: 3,
   gateRepeatWindowMinutes: 60,
+  strandedOrderMinutes: 60,
 });
 
 export interface InvariantSnapshot {
@@ -267,6 +281,14 @@ export interface InvariantSnapshot {
     readonly findingCount: number;
     readonly findings: readonly string[];
   }>;
+  /** INV24: the approved work orders that nothing will start, at most 64, each with the time its wait began. */
+  readonly strandedWorkOrders?: InvariantProbe<
+    readonly {
+      readonly workOrderId: string;
+      readonly code: "dead-prerequisite" | "never-started";
+      readonly sinceIso: string;
+    }[]
+  >;
 }
 
 export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
@@ -301,6 +323,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV18: "gateRepeatFailures",
   INV19: "telemetryExport",
   INV23: "scheduledJobs",
+  INV24: "strandedWorkOrders",
 };
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -1082,6 +1105,62 @@ function inv23(p: unknown): Outcome {
   };
 }
 
+const STRANDED_ROW_KEYS: readonly string[] = ["workOrderId", "code", "sinceIso"];
+const STRANDED_CODES: readonly string[] = ["dead-prerequisite", "never-started"];
+const STRANDED_MAX_ROWS = 64;
+const STRANDED_EVIDENCE_ROWS = 6;
+
+interface StrandedRow {
+  readonly workOrderId: string;
+  readonly code: string;
+  readonly sinceMs: number;
+}
+
+function strandedRow(raw: unknown): StrandedRow | null {
+  if (!isRec(raw) || Object.keys(raw).some((key) => !STRANDED_ROW_KEYS.includes(key))) return null;
+  const workOrderId = own(raw, "workOrderId");
+  const code = own(raw, "code");
+  const sinceIso = own(raw, "sinceIso");
+  if (typeof workOrderId !== "string" || !ID_TOKEN_PATTERN.test(workOrderId)) return null;
+  if (typeof code !== "string" || !STRANDED_CODES.includes(code)) return null;
+  return isZonedIsoDateTime(sinceIso) ? { workOrderId, code, sinceMs: Date.parse(sinceIso) } : null;
+}
+
+/** Oldest wait first, then the id in code unit order. */
+function byWaitThenId(a: StrandedRow, b: StrandedRow): number {
+  return a.sinceMs - b.sinceMs || Number(a.workOrderId > b.workOrderId) - Number(a.workOrderId < b.workOrderId);
+}
+
+/**
+ * INV24: approved work orders that nothing will start. A dead prerequisite counts at once; a never-started
+ * order counts from the configured minutes of waiting. One unreadable row makes the whole reading unknown.
+ * A never-started time up to the clock slack after now is a wait of zero, since the reading is taken after the
+ * pass's clock. Further ahead it is never `ok`: it is unknown, unless another row already fails the check.
+ */
+function inv24(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!Array.isArray(p) || p.length > STRANDED_MAX_ROWS) return MALFORMED;
+  const limitMs = t.strandedOrderMinutes * 60_000;
+  const counted: StrandedRow[] = [];
+  let future = false;
+  for (const raw of p as unknown[]) {
+    const row = strandedRow(raw);
+    if (row === null) return MALFORMED;
+    if (row.code === "dead-prerequisite") counted.push(row);
+    else if (row.sinceMs > nowMs + GATE_CLOCK_SLACK_MS) future = true;
+    else if (nowMs - row.sinceMs >= limitMs) counted.push(row);
+  }
+  if (future && counted.length === 0) return FUTURE_RUN;
+  counted.sort(byWaitThenId);
+  return {
+    verdict: counted.length > 0 ? "fail" : "ok",
+    evidence: [
+      `stranded=${counted.length}`,
+      `thresholdMin=${t.strandedOrderMinutes}`,
+      ...counted.slice(0, STRANDED_EVIDENCE_ROWS).map((row) => `${row.workOrderId}=${row.code}`),
+    ],
+  };
+}
+
 function readThresholds(raw: unknown): Thresholds | null {
   if (raw === undefined) return DEFAULT_INVARIANT_THRESHOLDS;
   if (!isRec(raw)) return null;
@@ -1149,7 +1228,9 @@ function readThresholds(raw: unknown): Thresholds | null {
   const telemetryStallMinutes = int(pick("telemetryStallMinutes"), 60, 1, 10_080);
   const gateRepeatMinRuns = int(pick("gateRepeatMinRuns"), 3, 1, 64);
   const gateRepeatWindowMinutes = int(pick("gateRepeatWindowMinutes"), 60, 1, 60);
+  const strandedOrderMinutes = int(pick("strandedOrderMinutes"), 60, 1, 10_080);
   if (
+    strandedOrderMinutes === null ||
     gateRepeatMinRuns === null ||
     gateRepeatWindowMinutes === null ||
     leaseLapse === null ||
@@ -1209,6 +1290,7 @@ function readThresholds(raw: unknown): Thresholds | null {
     telemetryStallMinutes,
     gateRepeatMinRuns,
     gateRepeatWindowMinutes,
+    strandedOrderMinutes,
   };
 }
 
@@ -1319,6 +1401,9 @@ export function evaluateInvariants(
             break;
           case "INV23":
             outcome = inv23(probe);
+            break;
+          case "INV24":
+            outcome = inv24(probe, t, nowMs);
             break;
         }
       }

@@ -24,8 +24,16 @@ export interface DoctorFindingRecord {
   readonly promptVersion: string | null;
 }
 
+/** A stored finding of a check that this build does not list. It is listed apart and never judged. */
+export type UnknownCheckFindingRecord = Omit<DoctorFindingRecord, 'invariantId'> & { readonly invariantId: string };
+
 export type ListFindingsResult =
-  | { readonly outcome: 'listed'; readonly findings: readonly DoctorFindingRecord[] }
+  | {
+      readonly outcome: 'listed';
+      readonly findings: readonly DoctorFindingRecord[];
+      /** Left out when there are none. */
+      readonly unknownCheckFindings?: readonly UnknownCheckFindingRecord[];
+    }
   | { readonly outcome: 'unreadable'; readonly reasonCode: string };
 
 export type AppendFindingResult =

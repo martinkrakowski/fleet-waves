@@ -10,6 +10,8 @@ import { hostname } from 'node:os';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 
 const STALE_AFTER_MS = 2 * 60 * 60 * 1000;
+/** The lock is level one, its claim level two; a claim met beyond the last level is left as it is. */
+const MAX_TAKEOVER_LEVELS = 3;
 const UNKNOWN = 'unknown';
 const OWNER_PATTERN =
   /^v1:([A-Za-z0-9._-]+):(\d+|unknown):([1-9]\d*):([A-Za-z0-9._-]+):(\d+):[A-Za-z0-9._-]+$/;
@@ -129,21 +131,40 @@ async function removeLink(context: LockContext, path: string): Promise<boolean> 
   return (await succeeded(context, ['rm', '-f', '--', path])) !== null;
 }
 
-function claimPathOf(lockPath: string, staleText: string): string {
-  return `${lockPath}.t-${createHash('sha256').update(staleText).digest('hex').slice(0, 16)}`;
+function claimPathOf(path: string, staleText: string): string {
+  return `${path}.t-${createHash('sha256').update(staleText).digest('hex').slice(0, 16)}`;
 }
 
-/** Replaces a gone owner's lock; only the creator of the claim link may remove it. */
-async function takeOver(context: LockContext, lockPath: string, staleText: string): Promise<boolean> {
-  const claimPath = claimPathOf(lockPath, staleText);
-  if (!(await createLink(context, claimPath))) {
+/**
+ * Creates the claim link. A claim whose owner is gone is replaced the same way as a lock, by a claim on the
+ * claim, as far as the last level.
+ */
+async function createClaim(context: LockContext, claimPath: string, level: number): Promise<boolean> {
+  if (await createLink(context, claimPath)) {
+    return true;
+  }
+  if (level >= MAX_TAKEOVER_LEVELS) {
+    return false;
+  }
+  const text = await readOwnerText(context, claimPath);
+  const owner = text === null ? null : parseOwner(text);
+  if (text === null || owner === null || !ownerIsGone(owner, context.identity)) {
+    return false;
+  }
+  return takeOver(context, claimPath, text, level + 1);
+}
+
+/** Replaces a gone owner's link; only the creator of the claim link may remove it. */
+async function takeOver(context: LockContext, path: string, staleText: string, level: number): Promise<boolean> {
+  const claimPath = claimPathOf(path, staleText);
+  if (!(await createClaim(context, claimPath, level))) {
     return false;
   }
   try {
-    if ((await readOwnerText(context, lockPath)) !== staleText) {
+    if ((await readOwnerText(context, path)) !== staleText) {
       return false;
     }
-    return (await removeLink(context, lockPath)) && (await createLink(context, lockPath));
+    return (await removeLink(context, path)) && (await createLink(context, path));
   } finally {
     await removeLink(context, claimPath);
   }
@@ -187,7 +208,7 @@ async function lockOnHost(context: LockContext, lockPath: string): Promise<Relay
   if (!ownerIsGone(owner, context.identity)) {
     return heldSince(context, owner);
   }
-  return (await takeOver(context, lockPath, text)) ? 'owned' : await afterFailedTakeOver(context, lockPath, text, owner);
+  return (await takeOver(context, lockPath, text, 1)) ? 'owned' : await afterFailedTakeOver(context, lockPath, text, owner);
 }
 
 /** Removes our own lock only. A failure here never changes the gate's result. */
