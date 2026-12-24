@@ -34,7 +34,9 @@ fleet-v2 login, fleet-v2 logout and fleet-v2 whoami are not registered in this t
 Every `/v1` route checks its scope on the server, so the client never decides
 authority. The frozen scopes are:
 
-read, message, hook, verdict, operate, orchestrate, tail
+read, message, hook, verdict, operate, orchestrate, tail, halt
+
+No route needs `halt` yet.
 
 - A call that lacks the scope its route needs is HTTP 403 with the body
   `{ error: "Forbidden: scope required" }`. The body does not name the scope
