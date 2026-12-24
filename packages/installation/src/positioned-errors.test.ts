@@ -64,17 +64,28 @@ function slots(value: unknown, above: readonly string[] = []): Slot[] {
   });
 }
 
-function rename(holder: Json, from: string, to: string): void {
-  const entries = Object.entries(holder);
-  for (const [key] of entries) {
+/** Sets `holder` to these entries, in this order. */
+function refill(holder: Json, entries: readonly (readonly [string, unknown])[]): void {
+  for (const key of Object.keys(holder)) {
     delete holder[key];
   }
   for (const [key, entry] of entries) {
-    holder[key === from ? to : key] = entry;
+    holder[key] = entry;
   }
 }
 
-type Marked = { readonly file: Json; readonly mark: readonly string[] };
+function rename(holder: Json, from: string, to: string): void {
+  refill(holder, Object.entries(holder).map(([key, entry]) => [key === from ? to : key, entry]));
+}
+
+/** `place` names the entry that was marked, and `nth` is the text's place in the list tried there. */
+type Marked = {
+  readonly file: Json;
+  readonly mark: readonly string[];
+  readonly text: string;
+  readonly place: string;
+  readonly nth: number;
+};
 
 /** The file, and one copy of it for each string value and chosen name, holding the marker there. */
 function marked(file: Json): Marked[] {
@@ -83,30 +94,31 @@ function marked(file: Json): Marked[] {
     sections.map((path) => path.reduce((holder, key) => (holder[key] ?? {}) as Json, copy));
   const values = slots(file).flatMap(({ holder, key, path }, at) =>
     typeof holder[key] === 'string'
-      ? [MARK, `${MARK}/${MARK}`, `${MARK}-free`].map((text) => {
+      ? [MARK, `${MARK}/${MARK}`, `${MARK}-free`].map((text, nth) => {
           const copy = structuredClone(file);
           slots(copy)[at].holder[key] = text;
-          return { file: copy, mark: path };
+          return { file: copy, mark: path, text, place: path.join('.'), nth };
         })
       : [],
   );
   const names = named(file).flatMap((holder, section) =>
     Object.keys(holder).flatMap((key) =>
-      [MARK, `${MARK}/${MARK}`, `a: ${MARK}`].map((text) => {
+      [MARK, `${MARK}/${MARK}`, `a: ${MARK}`].map((text, nth) => {
         const copy = structuredClone(file);
         rename(named(copy)[section], key, text);
-        return { file: copy, mark: [...sections[section], text] };
+        const place = [...sections[section], key].join('.');
+        return { file: copy, mark: [...sections[section], text], text, place, nth };
       }),
     ),
   );
-  return [{ file, mark: [] }, ...values, ...names];
+  return [{ file, mark: [], text: '', place: '', nth: 0 }, ...values, ...names];
 }
 
 /**
- * Whether to break the slot at `path` of the copy marked at `mark`: a slot at or
+ * Whether every break is tried at `path` of the copy marked at `mark`: at or
  * below the mark, one beside the mark or beside anything that holds it (removing
- * an earlier entry moves the marked one), or the same field of a neighbour. A
- * break further off repeats the lines of the other copies. Every slot of the
+ * an earlier entry moves the marked one), or the same field of a neighbour.
+ * Elsewhere one is tried, as all of them take too long. Every slot of the
  * unmarked file is below its empty mark.
  */
 function near(mark: readonly string[], path: readonly string[]): boolean {
@@ -129,14 +141,63 @@ const BREAKS: readonly ((slot: Slot) => void)[] = [
   ({ holder, key }) => delete holder[key],
 ];
 
+/** The kinds tried far from a mark, by mark text and slot and by marked place and slot. */
+type Far = { readonly texts: Map<string, number[]>; readonly places: Map<string, number[]> };
+
+function note(map: Map<string, number[]>, key: string, kind: number): void {
+  map.set(key, [...(map.get(key) ?? []), kind]);
+}
+
+/** The keys that got fewer different kinds than `least` asks of their number of tries. */
+function short(map: Map<string, number[]>, least: (tries: number) => number): string[] {
+  return [...map].filter(([, tried]) => new Set(tried).size < least(tried.length)).map(([key]) => key);
+}
+
+/**
+ * Checks the copy, then visits each of its slots: near the mark with every break,
+ * in turn on a fresh copy; further off with one, undone after it. Each copy with
+ * the same mark text gets the next kind at a slot, and the copies of one place
+ * start at different kinds. Returns the slots visited.
+ */
+function sweep(copy: Marked, check: (candidate: unknown) => void, far: Far): number {
+  const { file, mark, text, place, nth } = copy;
+  check(file);
+  const shared = structuredClone(file);
+  const sharedSlots = slots(shared);
+  let visited = 0;
+  for (const [at, { path }] of slots(file).entries()) {
+    if (near(mark, path)) {
+      const copy = structuredClone(file);
+      const slot = slots(copy)[at];
+      for (const broken of BREAKS) {
+        broken(slot);
+        check(copy);
+      }
+    } else {
+      const kind = (at + (far.texts.get(`${text} ${at}`)?.length ?? 0) + nth) % BREAKS.length;
+      note(far.texts, `${text} ${at}`, kind);
+      note(far.places, `${place} ${at}`, kind);
+      const entries = Object.entries(sharedSlots[at].holder);
+      BREAKS[kind](sharedSlots[at]);
+      check(shared);
+      refill(sharedSlots[at].holder, entries);
+    }
+    visited += 1;
+  }
+  // Key order included: each far break was undone.
+  expect(JSON.stringify(shared)).toBe(JSON.stringify(file));
+  return visited;
+}
+
 describe('positionedErrors', () => {
   it.each([
-    ['version 1', () => example('v1')],
-    ['version 2', fullV2],
-  ])('answers every error of a broken %s file, with nothing from the file', (_label, build) => {
+    ['version 1', () => example('v1'), 82, 8_600, 70],
+    ['version 2', fullV2, 346, 190_000, 487],
+  ])('answers every error of a broken %s file, with nothing from the file', (_label, build, count, floor, distinct) => {
     let covered = 0;
     const leaked = new Set<string>();
     const unknown = new Set<string>();
+    const pairs = new Set<string>();
     const check = (candidate: unknown): void => {
       const errors = errorsOf(candidate);
       const answers = positionedErrors(candidate, errors);
@@ -146,6 +207,7 @@ describe('positionedErrors', () => {
       }
       covered += errors.length;
       answers.forEach((answer, at) => {
+        pairs.add(`${errors[at]} => ${answer}`);
         if (FRAGMENTS.some((fragment) => answer.includes(fragment))) {
           leaked.add(`${errors[at]} => ${answer}`);
         }
@@ -155,24 +217,19 @@ describe('positionedErrors', () => {
       });
     };
     expect(errorsOf(build())).toEqual([]);
-    for (const { file, mark } of marked(build())) {
-      check(file);
-      for (const [at, { path }] of slots(file).entries()) {
-        if (!near(mark, path)) {
-          continue;
-        }
-        const copy = structuredClone(file);
-        const slot = slots(copy)[at];
-        for (const broken of BREAKS) {
-          broken(slot);
-          check(copy);
-        }
-      }
-    }
+    const copies = marked(build());
+    expect(copies).toHaveLength(count);
+    const far: Far = { texts: new Map(), places: new Map() };
+    const visited = copies.reduce((sum, copy) => sum + sweep(copy, check, far), 0);
+    expect(visited).toBe(copies.length * slots(build()).length);
+    expect(short(far.texts, (tries) => Math.min(tries, BREAKS.length))).toEqual([]);
+    expect(short(far.places, (tries) => (tries < 3 ? 0 : 2))).toEqual([]);
+    expect(far.places.size).toBeGreaterThan(0);
+    expect(pairs.size).toBe(distinct);
     expect([...leaked]).toEqual([]);
     expect([...unknown]).toEqual([]);
-    expect(covered).toBeGreaterThan(1000);
-  }, 40_000);
+    expect(covered).toBeGreaterThan(floor);
+  }, 60_000);
 
   it('answers the closed default when reading the file fails', () => {
     const hosts = new Proxy(
