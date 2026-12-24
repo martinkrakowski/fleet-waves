@@ -507,6 +507,38 @@ describe('ReadOwnerTodoUseCase refusals', () => {
     }
   });
 
+  it.each([
+    ['U+061C', '\u061c'],
+    ['U+200E', '\u200e'],
+    ['U+200F', '\u200f'],
+    ['U+FEFF', '\ufeff'],
+  ])('reads a subject or a question title carrying %s as unavailable and never echoes it', async (_name, mark) => {
+    const text = `which${mark}base?`;
+    const cases = [
+      { items: () => itemsOutcome([itemFact({ subject: text })]), questions: () => questionsOutcome(), source: 'owner-items' },
+      { items: () => itemsOutcome(), questions: () => questionsOutcome([questionFact({ title: text })]), source: 'questions' },
+    ];
+    for (const c of cases) {
+      const { useCase } = harness({ items: c.items, questions: c.questions });
+      const result = await useCase.readOwnerTodo();
+      expect(result).toMatchObject({ outcome: 'read', todo: { complete: false } });
+      const todo = (result as unknown as { todo: { sources: { source: string }[] } }).todo;
+      expect(todo.sources.find((s) => s.source === c.source)).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+      expect(JSON.stringify(result)).not.toContain(text);
+    }
+  });
+
+  it('shows a question title written in right-to-left letters unchanged', async () => {
+    const title = '\u05d0\u05d9\u05d6\u05d4 \u0628\u0633\u064a\u0633?';
+    const { useCase } = harness({
+      items: () => itemsOutcome(),
+      questions: () => questionsOutcome([questionFact({ title })]),
+    });
+    const result = await useCase.readOwnerTodo();
+    expect(result).toMatchObject({ outcome: 'read', todo: { complete: true } });
+    expect(JSON.stringify(result)).toContain(title);
+  });
+
   it('reads an enormous identifier or text as unavailable without throwing', async () => {
     const huge = 'z'.repeat(1_000_000);
     const cases = [
