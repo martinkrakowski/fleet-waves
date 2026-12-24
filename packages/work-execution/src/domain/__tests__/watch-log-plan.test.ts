@@ -1,0 +1,348 @@
+import { types } from 'node:util';
+
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('../watch-stream.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../watch-stream.js')>();
+  return {
+    ...actual,
+    redactInPemContext: vi.fn(actual.redactInPemContext),
+  };
+});
+
+import { redactInPemContext, WATCH_BUFFER_LIMITS } from '../watch-stream.js';
+import { planWatchLogAppend, type WatchLogAppendInput } from '../watch-log-plan.js';
+
+const DETECTOR = types.isProxy;
+const CAP = 2_097_152;
+const MAX_CHUNK_CHARS = 262_144;
+const INVALID_INPUT = { ok: false, reason: 'invalid-input' } as const;
+const CUT_LINE = '[watch log cut: size limit]\n';
+
+/** Secret-shaped fixtures are assembled at run time, never stored literally. */
+const SECRET = 'gh' + 'p_' + 'x'.repeat(36);
+const KEY_HEADER = '-----' + 'BEGIN RSA ' + 'PRIVATE KEY' + '-----';
+const KEY_FOOTER = '-----' + 'END RSA ' + 'PRIVATE KEY' + '-----';
+const KEY_BODY = 'MIIEowIBAAKCAQEAx7' + 'Q'.repeat(40);
+const CANONICAL_HEADER = '-----[REDACTED:private-key-block]-----';
+const BODY_MARKER = '[REDACTED:private-key-body]';
+
+function input(overrides: Partial<WatchLogAppendInput> = {}): WatchLogAppendInput {
+  return {
+    chunk: '',
+    inPem: false,
+    written: 0,
+    capBytes: CAP,
+    ...overrides,
+  };
+}
+
+function bytes(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+/** A plan that appended `appendText` to an empty log without cutting or dropping. */
+function appended(appendText: string, inPem = false) {
+  return {
+    ok: true,
+    appendText,
+    inPem,
+    written: bytes(appendText),
+    cut: false,
+    dropped: 0,
+  };
+}
+
+function expectAccepted(candidate: unknown): void {
+  expect(planWatchLogAppend(candidate, DETECTOR)).toEqual(appended('kept\n'));
+}
+
+describe('planWatchLogAppend', () => {
+  it('splits a chunk of whole lines and drops the carriage return before a line feed', () => {
+    const result = planWatchLogAppend(input({ chunk: 'alpha\r\nbe\rta\n\ngamma\n' }), DETECTOR);
+
+    expect(result).toEqual(appended('alpha\nbe\rta\n\ngamma\n'));
+  });
+
+  it('plans nothing for an empty chunk and keeps the key context', () => {
+    for (const inPem of [true, false]) {
+      expect(planWatchLogAppend(input({ inPem, written: 7 }), DETECTOR)).toEqual({
+        ok: true,
+        appendText: '',
+        inPem,
+        written: 7,
+        cut: false,
+        dropped: 0,
+      });
+    }
+  });
+
+  it('refuses a chunk that does not end in a line feed', () => {
+    for (const chunk of ['alpha', 'alpha\nbeta', 'alpha\r', '\nx']) {
+      expect(planWatchLogAppend(input({ chunk }), DETECTOR)).toEqual(INVALID_INPUT);
+      expect(planWatchLogAppend(input({ chunk, written: CAP }), DETECTOR)).toEqual(INVALID_INPUT);
+    }
+  });
+
+  it('refuses a chunk with a line over the line limit', () => {
+    const long = 'x'.repeat(WATCH_BUFFER_LIMITS.maxLineChars + 1);
+    for (const chunk of [`${long}\n`, `kept\n${long}\n`, `${long}\r\nkept\n`]) {
+      expect(planWatchLogAppend(input({ chunk }), DETECTOR)).toEqual(INVALID_INPUT);
+      expect(planWatchLogAppend(input({ chunk, written: CAP }), DETECTOR)).toEqual(INVALID_INPUT);
+    }
+  });
+
+  it('accepts a line of exactly the line limit', () => {
+    const line = 'x'.repeat(WATCH_BUFFER_LIMITS.maxLineChars);
+
+    expect(planWatchLogAppend(input({ chunk: `${line}\n` }), DETECTOR)).toEqual(
+      appended(`${line}\n`),
+    );
+    expect(planWatchLogAppend(input({ chunk: `${line}\r\n` }), DETECTOR)).toEqual(
+      appended(`${line}\n`),
+    );
+  });
+
+  it('redacts every line before it becomes append text', () => {
+    const result = planWatchLogAppend(
+      input({ chunk: `before ${SECRET}\nafter ${SECRET}\n` }),
+      DETECTOR,
+    );
+
+    expect(result).toEqual(
+      appended('before [REDACTED:github-token]\nafter [REDACTED:github-token]\n'),
+    );
+  });
+
+  it('drops a line the redaction refuses, counts it and treats the key context as open', () => {
+    vi.mocked(redactInPemContext).mockImplementationOnce(() => ({ ok: false }));
+    const followed = planWatchLogAppend(input({ chunk: `refused\n${KEY_BODY}\n` }), DETECTOR);
+
+    expect(followed).toEqual({ ...appended(`${BODY_MARKER}\n`, true), dropped: 1 });
+
+    vi.mocked(redactInPemContext).mockImplementationOnce(() => ({ ok: false }));
+    const alone = planWatchLogAppend(input({ chunk: 'refused\n' }), DETECTOR);
+
+    expect(alone).toEqual({ ...appended('', true), dropped: 1 });
+  });
+
+  it('redacts the base64 body lines of a private key block inside one chunk', () => {
+    const result = planWatchLogAppend(
+      input({ chunk: `${KEY_HEADER}\n${KEY_BODY}\n${KEY_FOOTER}\n` }),
+      DETECTOR,
+    );
+
+    expect(result).toEqual(appended(`${CANONICAL_HEADER}\n${BODY_MARKER}\n${KEY_FOOTER}\n`));
+  });
+
+  it('keeps the private key context across calls so a body line in the next chunk stays redacted', () => {
+    const first = planWatchLogAppend(input({ chunk: `${KEY_HEADER}\n` }), DETECTOR);
+
+    expect(first).toEqual(appended(`${CANONICAL_HEADER}\n`, true));
+
+    const second = planWatchLogAppend(
+      input({ chunk: `${KEY_BODY}\n${KEY_FOOTER}\n`, inPem: true }),
+      DETECTOR,
+    );
+
+    expect(second).toEqual(appended(`${BODY_MARKER}\n${KEY_FOOTER}\n`));
+  });
+
+  it('stops at the cap with one cut sign and then appends nothing', () => {
+    const capBytes = bytes(`one\n${CUT_LINE}`);
+    const cut = planWatchLogAppend(
+      input({ chunk: `one\n${'x'.repeat(29)}\n`, capBytes }),
+      DETECTOR,
+    );
+
+    expect(cut).toEqual({
+      ok: true,
+      appendText: `one\n${CUT_LINE}`,
+      inPem: false,
+      written: capBytes,
+      cut: true,
+      dropped: 0,
+    });
+
+    const after = planWatchLogAppend(
+      input({ chunk: 'three\n', inPem: true, written: capBytes, capBytes }),
+      DETECTOR,
+    );
+
+    expect(after).toEqual({
+      ok: true,
+      appendText: '',
+      inPem: true,
+      written: capBytes,
+      cut: true,
+      dropped: 0,
+    });
+  });
+
+  it('never exceeds the cap when the cut sign cannot fit', () => {
+    const result = planWatchLogAppend(input({ chunk: 'one\ntwo\n', capBytes: 7 }), DETECTOR);
+
+    expect(result).toEqual({
+      ok: true,
+      appendText: '',
+      inPem: false,
+      written: 7,
+      cut: true,
+      dropped: 0,
+    });
+  });
+
+  it('counts bytes of multi-byte text against the cap', () => {
+    const capBytes = bytes(`界\n${CUT_LINE}`);
+    const cut = planWatchLogAppend(input({ chunk: '界\n'.repeat(10), capBytes }), DETECTOR);
+
+    expect(cut).toEqual({
+      ok: true,
+      appendText: `界\n${CUT_LINE}`,
+      inPem: false,
+      written: capBytes,
+      cut: true,
+      dropped: 0,
+    });
+    expect(planWatchLogAppend(input({ chunk: '界\n界\n', capBytes: 8 }), DETECTOR)).toEqual(
+      appended('界\n界\n'),
+    );
+  });
+
+  it('refuses a hostile input as invalid-input', () => {
+    const cases: unknown[] = [
+      null,
+      undefined,
+      42,
+      true,
+      'input',
+      () => undefined,
+      {},
+      [],
+      new Array(2),
+      { length: Number.MAX_SAFE_INTEGER, 0: 'x' },
+      { ...input(), extra: true },
+    ];
+
+    for (const candidate of cases) {
+      expect(planWatchLogAppend(candidate, DETECTOR)).toEqual(INVALID_INPUT);
+    }
+    expectAccepted(input({ chunk: 'kept\n' }));
+  });
+
+  it('refuses a getter-bearing input without invoking the getter', () => {
+    let invoked = false;
+    const candidate = { ...input({ chunk: 'kept\n' }) };
+    expectAccepted(candidate);
+    Object.defineProperty(candidate, 'chunk', {
+      enumerable: true,
+      get() {
+        invoked = true;
+        return 'kept\n';
+      },
+    });
+
+    expect(planWatchLogAppend(candidate, DETECTOR)).toEqual(INVALID_INPUT);
+    expect(invoked).toBe(false);
+  });
+
+  it('refuses a Proxy input before any trap runs', () => {
+    let traps = 0;
+    const count = (): void => {
+      traps += 1;
+    };
+    const target = input({ chunk: 'kept\n' });
+    const candidate = new Proxy(target, {
+      get(...args) {
+        count();
+        return Reflect.get(...args);
+      },
+      ownKeys(object) {
+        count();
+        return Reflect.ownKeys(object);
+      },
+      getPrototypeOf(object) {
+        count();
+        return Reflect.getPrototypeOf(object);
+      },
+      getOwnPropertyDescriptor(object, key) {
+        count();
+        return Reflect.getOwnPropertyDescriptor(object, key);
+      },
+    });
+
+    expect(planWatchLogAppend(candidate, DETECTOR)).toEqual(INVALID_INPUT);
+    expect(traps).toBe(0);
+    expectAccepted(target);
+  });
+
+  it('refuses prototype-polluting keys as invalid-input', () => {
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const candidate = { ...input({ chunk: 'kept\n' }) };
+      expectAccepted(candidate);
+      Object.defineProperty(candidate, key, {
+        value: 'polluted',
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+
+      expect(planWatchLogAppend(candidate, DETECTOR)).toEqual(INVALID_INPUT);
+    }
+  });
+
+  it('refuses a missing or throwing detector as invalid-input', () => {
+    const throwing = () => {
+      throw new Error('detector must not be trusted');
+    };
+    const valid = input({ chunk: 'kept\n' });
+
+    expect(planWatchLogAppend(valid, undefined as unknown as typeof DETECTOR)).toEqual(
+      INVALID_INPUT,
+    );
+    expect(planWatchLogAppend(valid, throwing)).toEqual(INVALID_INPUT);
+    expectAccepted(valid);
+  });
+
+  it('refuses invalid counters and field types as invalid-input', () => {
+    const invalidCounters: unknown[] = [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      '0',
+      null,
+      undefined,
+    ];
+
+    for (const value of invalidCounters) {
+      expect(planWatchLogAppend(input({ written: value as number }), DETECTOR)).toEqual(
+        INVALID_INPUT,
+      );
+      expect(planWatchLogAppend(input({ capBytes: value as number }), DETECTOR)).toEqual(
+        INVALID_INPUT,
+      );
+    }
+    expect(planWatchLogAppend(input({ chunk: 42 as unknown as string }), DETECTOR)).toEqual(
+      INVALID_INPUT,
+    );
+    expect(planWatchLogAppend(input({ inPem: 'false' as unknown as boolean }), DETECTOR)).toEqual(
+      INVALID_INPUT,
+    );
+
+    // Short lines only, so that the size of the chunk is the sole difference.
+    const largest = 'x\n'.repeat(MAX_CHUNK_CHARS / 2);
+    expect(planWatchLogAppend(input({ chunk: largest }), DETECTOR)).toEqual(appended(largest));
+    expect(planWatchLogAppend(input({ chunk: `${largest}x\n` }), DETECTOR)).toEqual(INVALID_INPUT);
+  });
+
+  it('refuses a private key context that is not a boolean as invalid-input', () => {
+    for (const value of ['true', 1, null, undefined]) {
+      expect(planWatchLogAppend(input({ inPem: value as unknown as boolean }), DETECTOR)).toEqual(
+        INVALID_INPUT,
+      );
+    }
+    expectAccepted(input({ chunk: 'kept\n' }));
+  });
+});
