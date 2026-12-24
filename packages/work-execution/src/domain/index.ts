@@ -122,6 +122,7 @@ export * from "./park-restart-loop.js";
 export * from "./park-triage.js";
 export * from "./phantom-run-guard.js";
 export * from "./plain-record-reads.js";
+export * from "./pre-merge-outcome.js";
 export * from "./premerge-carry.js";
 export * from "./project-host-scope.js";
 export * from "./pull-request-tier-label.js";
