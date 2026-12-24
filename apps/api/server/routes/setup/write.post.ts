@@ -8,9 +8,10 @@ import { writeInstallation } from "@fleet/onboarding";
 import type { HostDraftCandidate } from "@fleet/onboarding";
 
 import { isPlainObject, readObjectBody } from "../../wiring/http-input";
+import { MAX_SETUP_BODY_BYTES } from "../../wiring/setup-mode";
 
 export default defineEventHandler(async (event: H3Event) => {
-  const body = await readObjectBody(event);
+  const body = await readObjectBody(event, { maxBytes: MAX_SETUP_BODY_BYTES });
   if (!isPlainObject(body.candidate)) {
     setResponseStatus(event, 400);
     setResponseHeader(event, "content-type", "application/json");
