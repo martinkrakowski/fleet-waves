@@ -7,7 +7,6 @@ import {
 } from '../execution-record-readers.js';
 import {
   readJournalPullRequestRef,
-  resolveAttemptFanOutRole,
   runnerMinutesOf,
 } from '../execution-records.js';
 import type { ActionJournalEntryRecord } from '../execution-records.js';
@@ -1569,47 +1568,5 @@ describe('execution-record-readers: attempt fan-out metadata', () => {
     const revoked = Proxy.revocable(clone(validAttempt), {});
     revoked.revoke();
     expect(readAttemptRecord(revoked.proxy)).toEqual({ ok: false, reason: 'malformed' });
-  });
-
-  it('resolveAttemptFanOutRole returns off when absent, declared role when valid, and unknown on hostile input', () => {
-    expect(resolveAttemptFanOutRole({})).toBe('off');
-    expect(resolveAttemptFanOutRole({ fanOutRole: undefined })).toBe('off');
-    expect(resolveAttemptFanOutRole(Object.create(null))).toBe('off');
-    for (const role of ['candidate', 'winner', 'loser'] as const) {
-      expect(resolveAttemptFanOutRole({ fanOutRole: role })).toBe(role);
-    }
-    expect(resolveAttemptFanOutRole({ fanOutRole: 'other' })).toBe('unknown');
-    for (const input of [null, undefined, 42, 'candidate', [], new Date()]) {
-      expect(resolveAttemptFanOutRole(input)).toBe('unknown');
-    }
-
-    Object.defineProperty(Object.prototype, 'fanOutRole', {
-      configurable: true,
-      value: 'winner',
-    });
-    let inherited: ReturnType<typeof resolveAttemptFanOutRole> | undefined;
-    try {
-      inherited = resolveAttemptFanOutRole({});
-    } finally {
-      delete (Object.prototype as { fanOutRole?: unknown }).fanOutRole;
-    }
-    expect(inherited).toBe('off');
-
-    const getterInput = Object.defineProperty({}, 'fanOutRole', {
-      enumerable: true,
-      get: () => {
-        throw new Error('getter ran');
-      },
-    });
-    expect(resolveAttemptFanOutRole(getterInput)).toBe('unknown');
-
-    const trap = (): never => {
-      throw new Error('trap ran');
-    };
-    const proxy = new Proxy({}, { getOwnPropertyDescriptor: trap });
-    expect(resolveAttemptFanOutRole(proxy)).toBe('unknown');
-    const revoked = Proxy.revocable({}, {});
-    revoked.revoke();
-    expect(resolveAttemptFanOutRole(revoked.proxy)).toBe('unknown');
   });
 });

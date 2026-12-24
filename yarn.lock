@@ -420,11 +420,25 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@fleet-waves/contracts@workspace:*, @fleet-waves/contracts@workspace:packages/contracts":
+  version: 0.0.0-use.local
+  resolution: "@fleet-waves/contracts@workspace:packages/contracts"
+  dependencies:
+    "@eslint/js": "npm:^9.0.0"
+    "@types/node": "npm:^22.0.0"
+    eslint: "npm:^9.0.0"
+    typescript: "npm:^5.5.4"
+    typescript-eslint: "npm:^8.0.0"
+    vitest: "npm:^4.1.9"
+  languageName: unknown
+  linkType: soft
+
 "@fleet/api@workspace:apps/api":
   version: 0.0.0-use.local
   resolution: "@fleet/api@workspace:apps/api"
   dependencies:
     "@eslint/js": "npm:^9.0.0"
+    "@fleet-waves/contracts": "workspace:*"
     "@fleet/brief-knowledge": "workspace:*"
     "@fleet/evidence-and-acceptance": "workspace:*"
     "@fleet/hostd": "workspace:*"
