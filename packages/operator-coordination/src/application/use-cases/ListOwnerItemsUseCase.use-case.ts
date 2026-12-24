@@ -1,15 +1,21 @@
 /**
  * ListOwnerItemsUseCase implements ListOwnerItemsPort. It is a thin read over
- * the owner item repository, optionally narrowed by project, state and kind,
+ * the owner item repository, optionally narrowed by project, state, kind and
+ * the time an item left the open list (applied before the cut at the limit),
  * one entry per item id. Gating and gated blocks are derived from the record,
  * never stored. An invalid filter, a non-object filter or an unreadable filter
  * is refused; an unreadable store is reported as unknown. Reading writes
  * nothing.
  */
 
-import { isOwnerItemGating, ownerItemGatedBlocks } from '../../domain/entities/OwnerItem.js';
+import {
+  isOwnerItemGating,
+  ownerItemGatedBlocks,
+  ownerItemLeftAtIso,
+  timestampErrorValue,
+} from '../../domain/entities/OwnerItem.js';
 import { OWNER_ITEM_KINDS, type OwnerItemKindValue } from '../../domain/value-objects/OwnerItemKind.vo.js';
-import { OWNER_ITEM_STATES, type OwnerItemState } from '../../domain/owner-item-records.js';
+import { OWNER_ITEM_STATES, type OwnerItemRecord, type OwnerItemState } from '../../domain/owner-item-records.js';
 import type { OwnerItemRepositoryPort, StoredOwnerItem } from '../ports/out/OwnerItemRepositoryPort.out-port.js';
 import { LIST_OWNER_ITEMS_LIMIT } from '../ports/in/ListOwnerItemsPort.in-port.js';
 import type {
@@ -26,7 +32,22 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /** The only keys a filter may carry; any other key is a malformed filter, never an unfiltered read. */
-const FILTER_KEYS: ReadonlySet<string | symbol> = new Set(['projectId', 'state', 'kind']);
+const FILTER_KEYS: ReadonlySet<string | symbol> = new Set(['projectId', 'state', 'kind', 'leftSinceIso']);
+
+/** The refusal reason for a `leftSinceIso`, or null when it is absent or usable with this state. */
+function leftSinceError(leftSinceIso: unknown, state: unknown): string | null {
+  if (leftSinceIso === undefined) return null;
+  if (timestampErrorValue(leftSinceIso as string) !== null) return 'ListOwnerItems a filter field is invalid';
+  if (state === 'closed' || state === 'withdrawn') return null;
+  return 'ListOwnerItems leftSinceIso needs the state closed or withdrawn';
+}
+
+/** True without a `leftSinceIso`; else whether the item left the open list at that instant or later. */
+function leftSince(item: OwnerItemRecord, leftSinceIso: string | undefined): boolean {
+  if (leftSinceIso === undefined) return true;
+  const leftAtIso = ownerItemLeftAtIso(item);
+  return leftAtIso !== null && Date.parse(leftAtIso) >= Date.parse(leftSinceIso);
+}
 
 export interface ListOwnerItemsDependencies {
   readonly itemRepo: OwnerItemRepositoryPort;
@@ -68,12 +89,14 @@ export class ListOwnerItemsUseCase implements ListOwnerItemsPort {
     let projectId: unknown;
     let state: unknown;
     let kind: unknown;
+    let leftSinceIso: unknown;
     let unknownKey = false;
     try {
       unknownKey = Reflect.ownKeys(request).some((key) => !FILTER_KEYS.has(key));
       projectId = request.projectId;
       state = request.state;
       kind = request.kind;
+      leftSinceIso = request.leftSinceIso;
     } catch {
       return {
         outcome: 'refused',
@@ -99,6 +122,10 @@ export class ListOwnerItemsUseCase implements ListOwnerItemsPort {
         reason: 'ListOwnerItems a filter field is invalid',
       };
     }
+    const sinceError = leftSinceError(leftSinceIso, state);
+    if (sinceError !== null) {
+      return { outcome: 'refused', code: 'request', reason: sinceError };
+    }
     let stored: readonly StoredOwnerItem[];
     try {
       stored = await this.deps.itemRepo.list({
@@ -116,6 +143,9 @@ export class ListOwnerItemsUseCase implements ListOwnerItemsPort {
         continue;
       }
       seen.add(item.itemId);
+      if (!leftSince(item, leftSinceIso as string | undefined)) {
+        continue;
+      }
       items.push({
         item,
         revision,
