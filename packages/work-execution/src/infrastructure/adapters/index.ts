@@ -209,6 +209,7 @@ export * from "./SystemdUserSchedulerAdapter.adapter.js";
 export * from "./TelemetryDispositionAdapter.adapter.js";
 export * from "./TrainHealthAttentionAdapter.adapter.js";
 export * from "./TrainHealthStateReadAdapter.adapter.js";
+export * from "./WatchLogSourceAdapter.adapter.js";
 export * from "./WorkOrderRepositoryAdapter.adapter.js";
 export * from "./WorkspaceAdapter.adapter.js";
 export * from "./WorkspaceRequests.helper.js";
