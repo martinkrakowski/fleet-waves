@@ -51,14 +51,17 @@ function errorsOf(candidate: unknown): readonly string[] {
   return parsed.ok ? checkInstallationModel(parsed.installation).errors : parsed.errors;
 }
 
-type Slot = { readonly holder: Json; readonly key: string };
+type Slot = { readonly holder: Json; readonly key: string; readonly path: readonly string[] };
 
 /** Every property and list entry below `value`, outermost first. */
-function slots(value: unknown): Slot[] {
+function slots(value: unknown, above: readonly string[] = []): Slot[] {
   if (typeof value !== 'object' || value === null) {
     return [];
   }
-  return Object.entries(value).flatMap(([key, entry]) => [{ holder: value as Json, key }, ...slots(entry)]);
+  return Object.entries(value).flatMap(([key, entry]) => {
+    const path = [...above, key];
+    return [{ holder: value as Json, key, path }, ...slots(entry, path)];
+  });
 }
 
 function rename(holder: Json, from: string, to: string): void {
@@ -71,19 +74,19 @@ function rename(holder: Json, from: string, to: string): void {
   }
 }
 
-/** One copy of the file for each string value and chosen name, holding the marker there. */
-function marked(file: Json): Json[] {
-  const named = (copy: Json): Json[] => [
-    (copy.hosts ?? {}) as Json,
-    ((copy.verification as Json | undefined)?.procedures ?? {}) as Json,
-    ((((copy.policy as Json | undefined)?.merge as Json | undefined)?.repos ?? {}) as Json),
-  ];
-  const values = slots(file).flatMap(({ holder, key }, at) =>
+type Marked = { readonly file: Json; readonly mark: readonly string[] };
+
+/** The file, and one copy of it for each string value and chosen name, holding the marker there. */
+function marked(file: Json): Marked[] {
+  const sections = [['hosts'], ['verification', 'procedures'], ['policy', 'merge', 'repos']];
+  const named = (copy: Json): Json[] =>
+    sections.map((path) => path.reduce((holder, key) => (holder[key] ?? {}) as Json, copy));
+  const values = slots(file).flatMap(({ holder, key, path }, at) =>
     typeof holder[key] === 'string'
       ? [MARK, `${MARK}/${MARK}`, `${MARK}-free`].map((text) => {
           const copy = structuredClone(file);
           slots(copy)[at].holder[key] = text;
-          return copy;
+          return { file: copy, mark: path };
         })
       : [],
   );
@@ -92,11 +95,25 @@ function marked(file: Json): Json[] {
       [MARK, `${MARK}/${MARK}`, `a: ${MARK}`].map((text) => {
         const copy = structuredClone(file);
         rename(named(copy)[section], key, text);
-        return copy;
+        return { file: copy, mark: [...sections[section], text] };
       }),
     ),
   );
-  return [file, ...values, ...names];
+  return [{ file, mark: [] }, ...values, ...names];
+}
+
+/**
+ * Whether to break the slot at `path` of the copy marked at `mark`: a slot at or
+ * below the mark, one beside the mark or beside anything that holds it (removing
+ * an earlier entry moves the marked one), or the same field of a neighbour. A
+ * break further off repeats the lines of the other copies. Every slot of the
+ * unmarked file is below its empty mark.
+ */
+function near(mark: readonly string[], path: readonly string[]): boolean {
+  const below = mark.every((key, at) => key === path[at]);
+  const beside = path.slice(0, -1).every((key, at) => key === mark[at]);
+  const sameField = path.length === mark.length && path.filter((key, at) => key !== mark[at]).length === 1;
+  return below || beside || sameField;
 }
 
 /**
@@ -138,10 +155,12 @@ describe('positionedErrors', () => {
       });
     };
     expect(errorsOf(build())).toEqual([]);
-    for (const file of marked(build())) {
+    for (const { file, mark } of marked(build())) {
       check(file);
-      const count = slots(file).length;
-      for (let at = 0; at < count; at += 1) {
+      for (const [at, { path }] of slots(file).entries()) {
+        if (!near(mark, path)) {
+          continue;
+        }
         const copy = structuredClone(file);
         const slot = slots(copy)[at];
         for (const broken of BREAKS) {
@@ -153,7 +172,7 @@ describe('positionedErrors', () => {
     expect([...leaked]).toEqual([]);
     expect([...unknown]).toEqual([]);
     expect(covered).toBeGreaterThan(1000);
-  }, 60_000);
+  }, 40_000);
 
   it('answers the closed default when reading the file fails', () => {
     const hosts = new Proxy(
