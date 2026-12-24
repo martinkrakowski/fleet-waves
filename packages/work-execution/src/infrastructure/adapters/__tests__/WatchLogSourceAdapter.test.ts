@@ -458,14 +458,40 @@ describe('WatchLogSourceAdapter', () => {
     );
   });
 
-  it('treats the alignment character as outside the window and counts a full window from maxBytes minus 4', async () => {
-    const f = await fixture('z\nabcdefg');
+  it('treats the alignment character as outside the window and counts a window as full only at maxBytes', async () => {
+    const f = await fixture('z\nabcdefghijk');
     expect(await f.adapter.readNew(f.request({ offset: 2, maxBytes: 12 }))).toEqual(
       ok({ nextOffset: 2 }),
     );
-    await fs.appendFile(f.log, 'h');
+    await fs.appendFile(f.log, 'l');
     expect(await f.adapter.readNew(f.request({ offset: 2, maxBytes: 12 }))).toEqual(
       ok({ skipped: 'abcdefgh', nextOffset: 10, overlong: true }),
+    );
+  });
+
+  it('waits for the rest of a line that still fits the window', async () => {
+    const f = await fixture('abcd');
+    expect(await f.adapter.readNew(f.request({ maxBytes: 8 }))).toEqual(ok({ nextOffset: 0 }));
+    await fs.appendFile(f.log, 'efg\n');
+    expect(await f.adapter.readNew(f.request({ maxBytes: 8 }))).toEqual(
+      ok({ text: 'abcdefg\n', nextOffset: 8 }),
+    );
+  });
+
+  it('gets past an over-long line that is still being written and then waits at its end', async () => {
+    const f = await fixture('abcdefghijklmnopqrst');
+    const offsets: number[] = [];
+    let offset = 0;
+    for (let reads = 0; reads < 6; reads += 1) {
+      const read = await f.adapter.readNew(f.request({ offset, maxBytes: 8 }));
+      if (read.outcome !== 'ok' || read.reset) throw new Error('bad read');
+      offset = read.nextOffset;
+      offsets.push(offset);
+    }
+    expect(offsets).toEqual([4, 8, 12, 16, 16, 16]);
+    await fs.appendFile(f.log, '\nok\n');
+    expect(await f.adapter.readNew(f.request({ offset, maxBytes: 8 }))).toEqual(
+      ok({ text: 'ok\n', skipped: 'qrst\n', nextOffset: 24, misaligned: true }),
     );
   });
 

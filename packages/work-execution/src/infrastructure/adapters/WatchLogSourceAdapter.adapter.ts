@@ -216,8 +216,9 @@ function readWindow(bytes: Buffer, offset: number, maxBytes: number): ReadOk {
   const window = bytes.subarray(lead);
   const end = window.lastIndexOf(LINE_FEED) + 1;
   if (end === 0) {
+    // A shorter window ends at the file's end: the rest of that line may still fit.
+    if (window.length < maxBytes) return answer({ nextOffset: offset, misaligned });
     const advance = maxBytes - CUT_BYTES;
-    if (window.length < advance) return answer({ nextOffset: offset, misaligned });
     const skipped = window.toString('utf8', 0, advance);
     return answer({ nextOffset: offset + advance, skipped, misaligned, overlong: true });
   }
