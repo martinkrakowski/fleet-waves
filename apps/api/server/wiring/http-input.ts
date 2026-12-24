@@ -17,7 +17,7 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The largest JSON request body any /v1 route reads, in bytes. */
+/** The largest JSON request body a route reads unless it passes its own `maxBytes`, in bytes. */
 export const MAX_JSON_BODY_BYTES = 64 * 1024;
 
 const PAYLOAD_METHODS: ReadonlySet<string> = new Set(["PATCH", "POST", "PUT", "DELETE"]);
@@ -189,14 +189,14 @@ export async function readBoundedRawBody(event: H3Event, limit: number): Promise
  * configured runtime answers the use case's own validation; a non-object body
  * (primitive or array) or a body that is not valid JSON is a client error (400),
  * never a silent empty request. A body
- * over `MAX_JSON_BODY_BYTES` is refused with 413 before it is parsed. `nowIso` is stripped unless
+ * over `options.maxBytes` (default `MAX_JSON_BODY_BYTES`) is refused with 413 before it is parsed. `nowIso` is stripped unless
  * `options.keepNowIso` is set.
  */
 export async function readObjectBody(
   event: H3Event,
-  options: { readonly keepNowIso?: boolean } = {},
+  options: { readonly keepNowIso?: boolean; readonly maxBytes?: number } = {},
 ): Promise<Record<string, unknown>> {
-  const raw = await readBoundedRawBody(event, MAX_JSON_BODY_BYTES);
+  const raw = await readBoundedRawBody(event, options.maxBytes ?? MAX_JSON_BODY_BYTES);
   if (raw === undefined || raw.byteLength === 0) {
     return {};
   }

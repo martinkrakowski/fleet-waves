@@ -126,6 +126,15 @@ describe("setup session and proxy routes", () => {
           res.end(`${SYNTHETIC_TOKEN.slice(7)}"}`);
           return;
         }
+        if (req.url === "/setup/doctor" && body.startsWith('{"cutAfter":')) {
+          // What the API does with an interrupted report: the lines, then a dropped connection.
+          const { cutAfter } = JSON.parse(body) as { cutAfter: number };
+          res.writeHead(200, { "content-type": "application/x-ndjson" });
+          res.flushHeaders();
+          res.write('{"line":true}\n'.repeat(cutAfter));
+          setImmediate(() => res.destroy());
+          return;
+        }
         if (req.url === "/setup/state" && raw.length > 0) {
           res.writeHead(200, { "content-type": "application/octet-stream" });
           res.end(raw);
@@ -465,6 +474,38 @@ describe("setup session and proxy routes", () => {
     const text = await response.text();
     expect(text).toContain("[redacted]");
     expect(text).not.toContain(SYNTHETIC_TOKEN);
+  });
+
+  async function interruptedDoctor(cutAfter: number): Promise<Response> {
+    await openSession();
+    return proxyPost(
+      request("/settings/proxy/doctor", {
+        method: "POST",
+        headers: sessionHeaders(),
+        body: JSON.stringify({ cutAfter }),
+      }),
+      context("doctor"),
+    );
+  }
+
+  it("answers 502 for a doctor report cut before its first line", async () => {
+    const response = await interruptedDoctor(0);
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ error: "setup-api-unavailable" });
+  });
+
+  it("passes on the lines of a cut doctor report and then errors the stream", async () => {
+    const response = await interruptedDoctor(2);
+    expect(response.status).toBe(200);
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let text = "";
+    const readAll = async (): Promise<void> => {
+      for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+        text += chunk.value;
+      }
+    };
+    await expect(readAll()).rejects.toThrow("setup-api-unavailable");
+    expect(text).toBe('{"line":true}\n'.repeat(2));
   });
 
   it("exchanges the token once, without a cookie, and refuses a second exchange", async () => {
