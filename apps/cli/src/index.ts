@@ -102,6 +102,7 @@ import { relaunchCommands } from './relaunch.js';
 import { releaseCommands } from './release.js';
 import { cutoverCommands } from './commands/cutover.js';
 import { scorecardCommands } from './commands/scorecard.js';
+import { spendCommands } from './commands/spend.js';
 import { laneCommand } from './commands/lane.js';
 import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
 
@@ -521,6 +522,7 @@ const COMMANDS: Readonly<Record<string, Readonly<Record<string, CommandHandler>>
   release: releaseCommands,
   cutover: cutoverCommands,
   scorecard: scorecardCommands,
+  spend: spendCommands,
 };
 
 // ---------------------------------------------------------------------------
@@ -1144,6 +1146,12 @@ The report group prints read-only JSON reports: 'weekly' is the run-journal
 service report for the trailing 7 days, 'lane-usage' is the lane usage cost
 report over a bounded window and 'change-cost' is the cost of each merged change. Run 'fleet-v2 report --help'.
 
+The spend group works on the spend ledger's pending markers: 'markers' lists a
+month's appends still marked as pending and whether each has a stored row, and
+'clear-marker' removes one that is at least five minutes old, so that the
+month is counted from its stored rows; one with no stored row needs
+--allow-unrecorded. Each removal is recorded in the state directory.
+
 The relaunch group reports what a relaunch would find and, under an owner
 grant, applies it. relaunch inventory lists, per lane host, the registered
 clones' worktrees, the runner's state per worktree directory, the conductor's
@@ -1210,6 +1218,8 @@ Commands:
   scorecard append --run-id <id> [--now-iso <iso>]
   scorecard compare --split <date|iso> [--from <date|iso>] [--to <date|iso>] [--budget-ms <ms>]
   scorecard seats [--min-sample <n>]
+  spend markers --month <YYYY-MM>
+  spend clear-marker --month <YYYY-MM> --marker <64 hex> [--allow-unrecorded]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
