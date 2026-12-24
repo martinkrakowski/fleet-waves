@@ -25,7 +25,7 @@ export const OWNER_ITEMS_READ_LIMIT = 200 as const;
 export const OWNER_QUESTIONS_READ_LIMIT = 10_000 as const;
 /** The most refs one owner item may name (the supplier's own item limit). */
 export const OWNER_ITEM_REFS_READ_LIMIT = 16 as const;
-/** The most blocks one owner item or question may carry (the supplier's own limit). */
+/** The most blocks one owner item may carry (the supplier's own item limit). */
 export const OWNER_ITEM_BLOCKS_READ_LIMIT = 16 as const;
 
 export type OwnerItemsReadOutcome =
