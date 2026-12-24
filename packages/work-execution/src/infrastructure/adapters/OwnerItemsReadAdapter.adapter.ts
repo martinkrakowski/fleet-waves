@@ -14,9 +14,14 @@
  * validated like every other record and then left out of the answer: nothing
  * reads them, and the store keeps every one. The free text the board renders verbatim — an
  * owner-item subject and a question title — is screened like the supplier's
- * own writers screen it: bounded single-line plain text with no control code
- * points and no secret shape; a record carrying such a value is malformed and
- * reads as `unavailable`, never as a fact to emit. A delegate call is waited
+ * own writers screen it. An owner-item subject is bounded single-line plain
+ * text with no control code points and no secret shape; a record carrying
+ * anything else reads as `unavailable`. A question title is stored under a
+ * wider rule (`storedTitleFact`): one the writer accepts but that is not plain
+ * shows as `FALLBACK_QUESTION_TITLE`, and the stored text goes nowhere. A
+ * question id and its block refs are passed on as stored, because an answer
+ * names the question by them; a surface that cannot render them safely screens
+ * them itself. A delegate call is waited
  * for at most `OWNER_ITEMS_READ_DELEGATE_DEADLINE_MS` (overridable per
  * adapter); a call that never settles is a timed-out refusal (`unavailable`),
  * never a hang.
@@ -32,12 +37,15 @@ import {
 import {
   LIST_OWNER_ITEMS_LIMIT,
   OWNER_ITEM_LIMITS,
+  OWNER_QUESTION_MAX_BLOCKS,
+  OWNER_QUESTION_TITLE_MAX_BYTES,
   type ListOwnerItemsPort,
   type ListOwnerQuestionsPort,
 } from '@fleet/operator-coordination';
+import { containsSecretShape } from '@fleet/shared';
 
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
-import { isClosedQuestion } from '../../domain/owner-entries.js';
+import { FALLBACK_QUESTION_TITLE, isClosedQuestion } from '../../domain/owner-entries.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { BOARD_OWNER_ITEM_KINDS } from '../../domain/work-board-facts.js';
 import type {
@@ -354,6 +362,20 @@ function validatedAnswerFact(value: unknown, isProxy: ProxyDetector): BoardQuest
   };
 }
 
+/**
+ * The title to show for a stored one, or null when the writer cannot have
+ * stored it: not a string, blank, over its byte bound or secret-shaped.
+ */
+function storedTitleFact(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > OWNER_QUESTION_TITLE_MAX_BYTES || value.trim() === '') {
+    return null;
+  }
+  if (new TextEncoder().encode(value).byteLength > OWNER_QUESTION_TITLE_MAX_BYTES || containsSecretShape(value)) {
+    return null;
+  }
+  return isQuestionTitle(value) ? value : FALLBACK_QUESTION_TITLE;
+}
+
 /** One validated owner-question record, mapped to the board's fact. */
 function validatedQuestionFact(value: unknown, isProxy: ProxyDetector): BoardQuestionFact | null {
   const snapped = snap(value, isProxy);
@@ -363,7 +385,8 @@ function validatedQuestionFact(value: unknown, isProxy: ProxyDetector): BoardQue
   if (!QUESTION_RECORD_REQUIRED_KEYS.every((key) => Object.hasOwn(snapped, key))) {
     return null;
   }
-  if (!isNonEmptyString(snapped.questionId) || !isQuestionTitle(snapped.title)) {
+  const title = storedTitleFact(snapped.title);
+  if (!isNonEmptyString(snapped.questionId) || title === null) {
     return null;
   }
   if (!(QUESTION_STATES as readonly string[]).includes(snapped.state as string)) {
@@ -372,7 +395,7 @@ function validatedQuestionFact(value: unknown, isProxy: ProxyDetector): BoardQue
   if (!isCanonicalIso(snapped.askedAt)) {
     return null;
   }
-  const blocks = validatedBlocks(snapped.blocks, OWNER_ITEM_LIMITS.blocks, isProxy);
+  const blocks = validatedBlocks(snapped.blocks, OWNER_QUESTION_MAX_BLOCKS, isProxy);
   if (blocks === null) {
     return null;
   }
@@ -385,7 +408,7 @@ function validatedQuestionFact(value: unknown, isProxy: ProxyDetector): BoardQue
   }
   return {
     questionId: snapped.questionId,
-    title: snapped.title,
+    title,
     state: snapped.state as BoardQuestionFact['state'],
     askedAtIso: snapped.askedAt,
     blocks,
