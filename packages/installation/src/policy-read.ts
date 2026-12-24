@@ -30,6 +30,16 @@ export function hasUnknownKeys(
   return false;
 }
 
+/**
+ * Append one item at a time. Spreading a list into `push` passes each item as an
+ * argument, and a list from a large file is longer than one call can take.
+ */
+export function appendAll<T>(into: T[], from: readonly T[]): void {
+  for (const item of from) {
+    into.push(item);
+  }
+}
+
 /** An integer within the inclusive bounds, else undefined. */
 export function readBoundedInteger(
   value: unknown,
