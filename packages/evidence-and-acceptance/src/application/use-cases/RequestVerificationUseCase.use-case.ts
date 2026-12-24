@@ -14,7 +14,10 @@ import { isCheckCoverage } from '../../domain/check-coverage.js';
 import { EvidenceAssessment } from '../../domain/entities/EvidenceAssessment.js';
 import { AssessmentState } from '../../domain/value-objects/AssessmentState.vo.js';
 import { placeholderEvidenceRefusal, placeholderVerificationReceiptField } from '../../domain/placeholder-evidence.js';
-import type { EvidenceAssessmentRepositoryPort } from '../ports/out/EvidenceAssessmentRepositoryPort.out-port.js';
+import {
+  EvidenceAssessmentRevisionConflictError,
+  type EvidenceAssessmentRepositoryPort,
+} from '../ports/out/EvidenceAssessmentRepositoryPort.out-port.js';
 import type { EvidenceArchivePort } from '../ports/out/EvidenceArchivePort.out-port.js';
 import type {
   ExecuteVerificationCheckReceipt,
@@ -36,6 +39,8 @@ export interface RequestVerificationDependencies {
 }
 
 const NOT_IMPLEMENTED = 'Not implemented: RequestVerificationUseCase';
+/** Saves of one finished verification in all, the first included. */
+const MAX_SAVE_ATTEMPTS = 3;
 
 function isNonEmptyTrimmedString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
@@ -266,22 +271,63 @@ export class RequestVerificationUseCase implements RequestVerificationPort {
       };
     }
 
-    const merged: EvidenceAssessmentRecord = {
-      ...base,
-      verificationReceipts: mergeReceiptsByProcedure(base.verificationReceipts, receipts),
-      revision: base.revision + 1,
-      updatedAtIso: nowIso,
-    };
-    // Blockers and state are derived from the merged evidence, never assumed:
-    // pending, unknown and failing checks all keep the assessment open.
-    const blockers = EvidenceAssessment.fromRecord(merged).collectBlockers();
-    const assessment: EvidenceAssessmentRecord = {
-      ...merged,
-      state: blockers.length > 0 ? 'blocked' : 'pending',
-      blockers: [...blockers],
-    };
-    await deps.repo.saveAssessment(assessment);
-    return { outcome: 'completed', assessment, receipts };
+    return saveFinishedVerification(deps, request, base, receipts, nowIso);
+  }
+}
+
+/** The assessment with the new receipts merged in, its blockers and state derived from that merged evidence. */
+function withVerificationReceipts(
+  base: EvidenceAssessmentRecord,
+  receipts: readonly VerificationReceiptRecord[],
+  nowIso: string,
+): EvidenceAssessmentRecord {
+  const merged: EvidenceAssessmentRecord = {
+    ...base,
+    verificationReceipts: mergeReceiptsByProcedure(base.verificationReceipts, receipts),
+    revision: base.revision + 1,
+    updatedAtIso: nowIso,
+  };
+  // Blockers and state are derived from the merged evidence, never assumed:
+  // pending, unknown and failing checks all keep the assessment open.
+  const blockers = EvidenceAssessment.fromRecord(merged).collectBlockers();
+  return {
+    ...merged,
+    state: blockers.length > 0 ? 'blocked' : 'pending',
+    blockers: [...blockers],
+  };
+}
+
+/**
+ * Save finished checks. When another save moved the assessment first, it is read again, checked as before the
+ * run, and the receipts are merged into it; no check runs again. The third conflict is passed on.
+ */
+async function saveFinishedVerification(
+  deps: RequestVerificationDependencies,
+  request: RequestVerificationRequest,
+  loaded: EvidenceAssessmentRecord,
+  receipts: readonly VerificationReceiptRecord[],
+  nowIso: string,
+): Promise<RequestVerificationResult> {
+  let base = loaded;
+  for (let attempt = 1; ; attempt += 1) {
+    const assessment = withVerificationReceipts(base, receipts, nowIso);
+    try {
+      await deps.repo.saveAssessment(assessment);
+      return { outcome: 'completed', assessment, receipts };
+    } catch (error) {
+      if (!(error instanceof EvidenceAssessmentRevisionConflictError) || attempt >= MAX_SAVE_ATTEMPTS) {
+        throw error;
+      }
+      const current = await deps.repo.findAssessmentById(request.assessmentId);
+      if (current === null) {
+        throw error;
+      }
+      const refusal = validateExistingAssessment(current, request);
+      if (refusal !== null) {
+        return { outcome: 'rejected', reason: refusal };
+      }
+      base = current;
+    }
   }
 }
 

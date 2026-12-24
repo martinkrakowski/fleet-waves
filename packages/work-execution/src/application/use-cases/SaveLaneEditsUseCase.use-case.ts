@@ -224,6 +224,7 @@ export class SaveLaneEditsUseCase {
       const state = await inspect.call(this.deps.runner, {
         attemptId: request.attemptId ?? request.laneId,
         worktreePath: request.worktreePath,
+        ...(request.recordedHost !== null ? { runner: request.recordedHost } : {}),
       });
       if (state.state === 'idle') return null;
       return refused(state.state === 'running' ? 'worktree-busy' : 'worktree-state-unknown');
