@@ -1536,14 +1536,19 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     // (no await boundary between the throwing await and `stop()`), then
     // rethrows: a sibling worker resuming in that turn starts no new step.
     try {
+      // The record as the last lease write returned it: newer than the pass's run list.
+      let leasedRecord = record;
+      const keepLeased = (result: Awaited<ReturnType<typeof this.deps.runRepo.renewLease>>) => {
+        if (result.outcome !== 'saved') {
+          return null;
+        }
+        leasedRecord = result.record;
+        return result.record.lease;
+      };
       const renewRun = (renew: LeaseRenewRequest) =>
-        this.deps.runRepo.renewLease(record.runId, renew).then((result) =>
-          result.outcome === 'saved' ? result.record.lease : null,
-        );
+        this.deps.runRepo.renewLease(record.runId, renew).then(keepLeased);
       const acquireRun = (acquire: LeaseAcquireRequest) =>
-        this.deps.runRepo.acquireLease(record.runId, acquire).then((result) =>
-          result.outcome === 'saved' ? result.record.lease : null,
-        );
+        this.deps.runRepo.acquireLease(record.runId, acquire).then(keepLeased);
 
       // Fresh time for this run's first lease decision: earlier runs' steps and
       // the dispatch stagger can make the pass-start time stale. The first live
@@ -1592,10 +1597,12 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         const haltState = await ctx.timings.measure('halt-read', async () => await this.deps.halt.read());
         resumeHeld = await ctx.timings.measure('halt-read', async () => await this.isCreditHalt(haltState));
       }
-      // A set or unreadable stop-everything marker holds it too: applying a resume can rebuild a worktree and fetch.
-      resumeHeld ||= await ctx.timings.measure('killall-halt-read', async () =>
-        await isKillallHalted(this.deps.killallHalt, this.proxyDetector()),
-      );
+      // A set or unreadable stop-everything marker holds it too: resuming a parked run can rebuild a worktree and fetch.
+      resumeHeld ||=
+        leasedRecord.parked !== null &&
+        (await ctx.timings.measure('killall-halt-read', async () =>
+          await isKillallHalted(this.deps.killallHalt, this.proxyDetector()),
+        ));
       const resumed = resumeHeld
         ? null
         : await ctx.timings.measure('resume-apply', async () =>

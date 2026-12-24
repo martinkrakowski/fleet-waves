@@ -36,8 +36,7 @@ const PARKED_RECORD = {
 type Marker = 'clear' | 'set' | 'unreadable';
 
 /** One parked run with a requested resume, over the real resume step. */
-async function parkedRun(initial: Marker) {
-  const repo = new LaneRunRepositoryAdapter();
+async function parkedRun(initial: Marker, repo = new LaneRunRepositoryAdapter()) {
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const created = LaneRun.create(PARKED_RECORD);
   if (!created.success) {
@@ -96,7 +95,23 @@ async function parkedRun(initial: Marker) {
   };
 }
 
+/** A run list taken before the run was parked; every other read and write sees the stored record. */
+class ListedBeforeParkRepository extends LaneRunRepositoryAdapter {
+  override async list() {
+    return (await super.list()).map((record) => ({ ...record, parked: null }));
+  }
+}
+
 describe('a requested resume and the stop marker', () => {
+  it('a run parked after the pass listed it keeps its requested resume pending', async () => {
+    const parked = await parkedRun('set', new ListedBeforeParkRepository());
+
+    await parked.run();
+    expect(parked.applied).toEqual([]);
+    expect(await parked.isParked()).toBe(true);
+  });
+
+
   it('a requested resume stays pending while the stop marker is set', async () => {
     const parked = await parkedRun('set');
     const before = await parked.entries();
