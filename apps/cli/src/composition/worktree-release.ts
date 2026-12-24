@@ -50,7 +50,8 @@ export function buildWorktreeRelease(input: WorktreeReleaseInput): ReleaseParked
     }),
     // Null is the policy's explicit "no lane archive".
     laneArchive: input.laneArchive,
-    ...(input.laneArchive !== null ? { savedEdits: new WorktreeRecreateAdapter({ executorForRecordedHost: input.executorForRecordedHost }) } : {}),
+    // Wired with or without an archive: a release that stops after taking edits out puts them back.
+    savedEdits: new WorktreeRecreateAdapter({ executorForRecordedHost: input.executorForRecordedHost }),
     isProxy: types.isProxy,
     storeCallTimeoutMs: WORKTREE_RELEASE_CALL_TIMEOUT_MS,
   });

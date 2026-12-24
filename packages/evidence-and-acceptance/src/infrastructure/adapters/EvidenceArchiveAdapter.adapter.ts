@@ -1,25 +1,28 @@
 // @generated adapter stub — signature-matched for step 4 (no behaviour).
 /**
  * EvidenceArchiveAdapter implements EvidenceArchivePort.
- * Behaviour lands with the station implementation; every method refuses.
+ * With `archiveDir` each text is written atomically, readable by its owner only,
+ * and is returned only while its bytes match the digest in the reference.
+ * Without it the text is kept in memory for the life of the adapter.
  */
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   ArchiveEvidenceRequest,
   ArchiveEvidenceResult,
   EvidenceArchivePort,
 } from '../../application/ports/out/EvidenceArchivePort.out-port.js';
+import { writeBytesAtomically } from './file-store.js';
 
 export interface EvidenceArchiveOptions {
-  /** When set, archived artifacts are also written as `<sha256>.txt`. */
+  /** When set, archived artifacts are written as `<sha256>.txt`. */
   readonly archiveDir?: string;
 }
 
-function sha256Hex(content: string): string {
-  return createHash('sha256').update(content, 'utf8').digest('hex');
+function sha256Hex(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex');
 }
 
 function digestFromEvidenceRef(evidenceRef: string): string | null {
@@ -37,12 +40,17 @@ export class EvidenceArchiveAdapter implements EvidenceArchivePort {
   constructor(private readonly options: EvidenceArchiveOptions = {}) {}
 
   async archiveEvidence(request: ArchiveEvidenceRequest): Promise<ArchiveEvidenceResult> {
-    const digest = sha256Hex(request.content);
+    const bytes = Buffer.from(request.content, 'utf8');
+    const digest = sha256Hex(bytes);
     // The reference carries the digest, so identical content is stored once
     // and a reference can be re-verified against its bytes later.
     const evidenceRef = `evidence://${request.artifactId}@${digest}`;
-    this.artifacts.set(digest, request.content);
-    this.persist(digest, request.content);
+    const path = this.pathFor(digest);
+    if (path === null) {
+      this.artifacts.set(digest, request.content);
+    } else if (this.read(path, digest) === null) {
+      await writeBytesAtomically(path, bytes);
+    }
     return { evidenceRef, digest };
   }
 
@@ -51,11 +59,11 @@ export class EvidenceArchiveAdapter implements EvidenceArchivePort {
     if (digest === null) {
       return null;
     }
-    const inMemory = this.artifacts.get(digest);
-    if (inMemory !== undefined) {
-      return inMemory;
+    const path = this.pathFor(digest);
+    if (path === null) {
+      return this.artifacts.get(digest) ?? null;
     }
-    return this.read(digest);
+    return this.read(path, digest);
   }
 
   private pathFor(digest: string): string | null {
@@ -63,22 +71,11 @@ export class EvidenceArchiveAdapter implements EvidenceArchivePort {
     return archiveDir === undefined ? null : join(archiveDir, `${digest}.txt`);
   }
 
-  private persist(digest: string, content: string): void {
-    const path = this.pathFor(digest);
-    if (path === null) {
-      return;
-    }
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, content, 'utf8');
-  }
-
-  private read(digest: string): string | null {
-    const path = this.pathFor(digest);
-    if (path === null) {
-      return null;
-    }
+  /** The text of the file, or null when it is unreadable or does not match the digest. */
+  private read(path: string, digest: string): string | null {
     try {
-      return readFileSync(path, 'utf8');
+      const bytes = readFileSync(path);
+      return sha256Hex(bytes) === digest ? bytes.toString('utf8') : null;
     } catch {
       return null;
     }
