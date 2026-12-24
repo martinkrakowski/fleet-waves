@@ -1475,8 +1475,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     timeLimitSeconds: number,
   ): Promise<RunningSaveOutcome> {
     const deps = this.deps!;
-    const alreadyRecorded = (record: AttemptRecord): Promise<RunningSaveOutcome> =>
-      this.saveUsageOnRecordedSession(record, sessionId, runningAttempt.agyRunUsage, nowIso);
+    const alreadyRecorded = async (record: AttemptRecord): Promise<RunningSaveOutcome> =>
+      (await this.saveUsageOnRecordedSession(record, sessionId, runningAttempt.agyRunUsage, nowIso)) ??
+      // The record moved off this session while the numbers were added.
+      handleSecondConflict();
     const handleSecondConflict = async (): Promise<RunningSaveOutcome> => {
       // A second revision conflict while a started session is live must not
       // leave it running and unrecorded: stop it once and journal the id,
@@ -1667,6 +1669,8 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
    * terminal one is reported as unknown, never as started, and is not written.
    * The numbers never cost the start: a conflict while adding them is retried
    * once on the fresh record, and a second one leaves that record as it is.
+   * `null` means a conflict showed that the record no longer holds this
+   * session, so the caller must not report it as started.
    */
   private async saveUsageOnRecordedSession(
     record: AttemptRecord,
@@ -1674,7 +1678,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     usage: AttemptRecord['agyRunUsage'],
     nowIso: string,
     retryOnConflict = true,
-  ): Promise<RunningSaveOutcome> {
+  ): Promise<RunningSaveOutcome | null> {
     if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
       return {
         kind: 'conflict',
@@ -1701,7 +1705,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       }
       const latest = await this.deps!.attemptRepo.findAttemptById(record.id);
       if (latest?.sessionId !== sessionId) {
-        return { kind: 'saved', stored: record };
+        return null;
       }
       const usageToRetry = retryOnConflict ? usage : undefined;
       return this.saveUsageOnRecordedSession(latest, sessionId, usageToRetry, nowIso, false);

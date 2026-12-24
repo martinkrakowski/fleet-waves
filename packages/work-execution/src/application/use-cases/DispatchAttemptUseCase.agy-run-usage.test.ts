@@ -94,12 +94,14 @@ interface Dispatched {
   readonly result: DispatchAttemptResult;
   readonly saved: readonly AttemptRecord[];
   readonly journal: readonly unknown[];
+  readonly stopped: readonly string[];
 }
 
 async function dispatch(scenario: Scenario): Promise<Dispatched> {
   const kind = scenario.kind ?? 'agy';
   const saved: AttemptRecord[] = [];
   const journal: unknown[] = [];
+  const stopped: string[] = [];
   let stored: AttemptRecord | null = scenario.existing ?? null;
   const conflicts = [...(scenario.conflicts ?? [])];
 
@@ -114,6 +116,10 @@ async function dispatch(scenario: Scenario): Promise<Dispatched> {
       artifactPersistence: true,
     }),
     startSession: async () => scenario.start(),
+    stopSession: async (request: { sessionId: string }) => {
+      stopped.push(request.sessionId);
+      return { outcome: 'stopped' };
+    },
   };
 
   const deps = {
@@ -170,7 +176,7 @@ async function dispatch(scenario: Scenario): Promise<Dispatched> {
   } as unknown as DispatchAttemptDependencies;
 
   const result = await new DispatchAttemptUseCase(deps).dispatchAttempt(REQUEST);
-  return { result, saved, journal };
+  return { result, saved, journal, stopped };
 }
 
 const started = (usage?: AttemptRecord['agyRunUsage']): StartRunnerSessionResult => ({
@@ -306,6 +312,27 @@ describe('DispatchAttemptUseCase agy-run usage', () => {
     const moved: StoreChange = (stored) => ({ ...stored, sessionId: 'session-2', revision: 8 });
     const foreign = await dispatch({ start: () => started(USAGE), conflicts: [adopted, moved] });
     expect(foreign.saved.filter(carriesUsage)).toEqual([]);
+  });
+
+  it('a record that moved on while the numbers were added is never reported as started', async () => {
+    const adopted: StoreChange = (stored) => ({ ...stored, state: 'running', sessionId: 'session-1', revision: 7 });
+    const updated: StoreChange = (stored) => ({ ...stored, revision: (stored.revision ?? 0) + 1 });
+    const moves: readonly StoreChange[] = [
+      (stored) => ({ ...stored, sessionId: 'session-2', revision: 9 }),
+      (stored) => ({ ...stored, state: 'cancelled', sessionId: null, revision: 9 }),
+      () => null,
+    ];
+
+    for (const move of moves) {
+      // On the first addition of the numbers, and on its retry.
+      for (const conflicts of [[adopted, move], [adopted, updated, move]]) {
+        const { result, saved, journal, stopped } = await dispatch({ start: () => started(USAGE), conflicts });
+        expect(result.outcome).toBe('unknown');
+        expect(stopped).toEqual(['session-1']);
+        expect(journal.at(-1)).toMatchObject({ status: 'uncertain', sessionId: 'session-1' });
+        expect(saved.map((attempt) => attempt.state)).toEqual(['dispatching']);
+      }
+    }
   });
 
   it('a finished record that holds this session is not saved again for the numbers', async () => {
