@@ -222,3 +222,103 @@ describe('questions answer and acknowledge usage validation', () => {
     expect(acknowledgeCalls[0]).toEqual({ questionId: 'q-1', by: 'alice' });
   });
 });
+
+describe('questions list page flags', () => {
+  const harness = () => {
+    const listCalls: Record<string, unknown>[] = [];
+    const base = createFleetCliRuntime({});
+    const runtime = {
+      ...base,
+      coordination: {
+        ...base.coordination,
+        listOwnerQuestions: {
+          listOwnerQuestions: async (request: Record<string, unknown>) => {
+            listCalls.push({ ...request });
+            return { questions: [] };
+          },
+        },
+      },
+    } as unknown as FleetCliRuntime;
+    return { runtime, listCalls };
+  };
+
+  const list = (runtime: FleetCliRuntime, flags: readonly string[]): Promise<Invocation> =>
+    runWith(runtime, ['questions', 'list', ...flags]);
+
+  it('list refuses a --limit that is not a plain whole number from 1 to 500 without calling the use case', async () => {
+    const { runtime, listCalls } = harness();
+    for (const flags of [
+      ['--limit'],
+      ['--limit='],
+      ['--limit', '0'],
+      ['--limit', '-1'],
+      ['--limit', '501'],
+      ['--limit', '1.5'],
+      ['--limit', 'two'],
+      ['--limit', '1e2'],
+      ['--limit', '0x10'],
+      ['--limit', ' 2 '],
+      ['--limit', '2', '--limit', '3'],
+      ['--json', '{"limit":0}'],
+      ['--json', '{"limit":1.5}'],
+      ['--json', '{"limit":501}'],
+      ['--json', '{"limit":null}'],
+      ['--json', '{"limit":true}'],
+      ['--json', '{"limit":[2]}'],
+      ['--json', '{"limit":" 2"}'],
+    ]) {
+      const invocation = await list(runtime, flags);
+      expect(invocation.code, `exit code for ${flags.join(' ')}`).toBe(2);
+      expect(invocation.stderr, `stderr for ${flags.join(' ')}`).toContain("'--limit' must be a whole number");
+    }
+    expect(listCalls).toHaveLength(0);
+  });
+
+  it('list refuses a --before that is bare, blank, repeated or not a string without calling the use case', async () => {
+    const { runtime, listCalls } = harness();
+    for (const flags of [
+      ['--limit', '2', '--before'],
+      ['--before', '--limit', '2'],
+      ['--limit', '2', '--before='],
+      ['--limit', '2', '--before', '   '],
+      ['--limit', '2', '--before', 'q-1', '--before'],
+      ['--limit', '2', '--before', 'q-1', '--before', 'q-2'],
+      ['--json', '{"limit":2,"before":7}'],
+      ['--json', '{"limit":2,"before":null}'],
+      ['--json', '{"limit":2,"before":["q-1"]}'],
+    ]) {
+      const invocation = await list(runtime, flags);
+      expect(invocation.code, `exit code for ${flags.join(' ')}`).toBe(2);
+      expect(invocation.stderr, `stderr for ${flags.join(' ')}`).toContain("'--before' must be a question id");
+    }
+    expect(listCalls).toHaveLength(0);
+  });
+
+  it('list refuses --before without --limit without calling the use case', async () => {
+    const { runtime, listCalls } = harness();
+    const invocation = await list(runtime, ['--before', 'q-1']);
+    expect(invocation.code).toBe(2);
+    expect(invocation.stderr).toContain("'--before' needs '--limit <n>'");
+    expect(listCalls).toHaveLength(0);
+  });
+
+  it('list forwards only state, since, limit and before, with the limit as a number', async () => {
+    const { runtime, listCalls } = harness();
+    for (const flags of [
+      ['--limit', '500', '--before', 'q-1', '--state', 'open', '--since', '2026-01-01T00:00:00Z', '--other', 'x'],
+      ['--json', '{"limit":1,"before":"q-2","constructor":"x"}'],
+    ]) {
+      expect((await list(runtime, flags)).code).toBe(0);
+    }
+    expect(listCalls).toStrictEqual([
+      { state: 'open', since: '2026-01-01T00:00:00Z', limit: 500, before: 'q-1' },
+      { limit: 1, before: 'q-2' },
+    ]);
+  });
+
+  it('list without the page flags forwards neither limit nor before', async () => {
+    const { runtime, listCalls } = harness();
+    expect((await list(runtime, [])).code).toBe(0);
+    expect(listCalls).toStrictEqual([{}]);
+  });
+});

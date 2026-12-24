@@ -468,11 +468,17 @@ const OUTCOME_LESS_COMMANDS: ReadonlySet<string> = new Set([
   'merge list',
 ]);
 
+/** True for a list result whose page request the use case refused. */
+function isRefusedPage(result: object): boolean {
+  const page = 'page' in result ? (result as { page: unknown }).page : undefined;
+  return typeof page === 'object' && page !== null && 'outcome' in page && page.outcome === 'refused';
+}
+
 /**
  * The process exit code for one command result: only an outcome in
  * SUCCESS_OUTCOMES completes (0). A missing or non-string outcome and any
  * unrecognised outcome exit 1; the four outcome-less read/list subcommands
- * complete (0) when they return a plain object. Exported for the CLI's
+ * complete (0) when they return a plain object without a refused page. Exported for the CLI's
  * exit-code tests, like the helpers around it.
  */
 export function exitCodeForResult(result: unknown, group?: string, subcommand?: string): number {
@@ -480,7 +486,7 @@ export function exitCodeForResult(result: unknown, group?: string, subcommand?: 
   const outcome = 'outcome' in result ? (result as { outcome: unknown }).outcome : undefined;
   if (typeof outcome !== 'string') {
     return !Array.isArray(result) && group !== undefined && subcommand !== undefined &&
-      OUTCOME_LESS_COMMANDS.has(`${group} ${subcommand}`)
+      OUTCOME_LESS_COMMANDS.has(`${group} ${subcommand}`) && !isRefusedPage(result)
       ? 0
       : 1;
   }
@@ -1050,12 +1056,15 @@ fires no action and touches no coordination request.
                                  doorKind ('two-way' is the only door this
                                  CLI can answer), linkedRequestId, blocks
                                  and expiresAt
-  list [--state <s>] [--since <iso>]
+  list [--state <s>] [--since <iso>] [--limit <n> [--before <id>]]
                                  list questions, optionally only one state
                                  (open, answered, rejected, expired,
                                  acknowledged) and/or asked at or after an
                                  ISO timestamp with an explicit zone
-                                 (e.g. 2026-10-16T08:00:00Z or +02:00)
+                                 (e.g. 2026-10-16T08:00:00Z or +02:00).
+                                 --limit (1 to 500) prints one page, newest
+                                 first; page.nextBefore is the --before value
+                                 of the next page, or null at the end
   show <id>                      print one question's full record
   answer <id> --revision <n>     answer a two-way question at the revision
                                  you saw, with exactly one of:
@@ -1657,6 +1666,10 @@ export async function runCli(
       rejectDuplicateFlags: group === 'scorecard',
       ...(group === 'owner-items' && subcommand === 'add'
         ? { repeatableKeys: new Set(['ref']) }
+        : {}),
+      // A repeated page flag collects into an array, which the handler refuses.
+      ...(group === 'questions' && subcommand === 'list'
+        ? { repeatableKeys: new Set(['limit', 'before']) }
         : {}),
     });
     refuseUnknownKeys(`${group} ${subcommand}`, payload);

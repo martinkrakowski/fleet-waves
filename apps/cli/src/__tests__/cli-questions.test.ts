@@ -251,6 +251,72 @@ describe('fleet-v2 questions command group', () => {
     expect(jsonOf<{ outcome: string }>(missing).outcome).toBe('not-found');
   });
 
+  const askThree = async (): Promise<OwnerQuestionRecord[]> => {
+    const records: OwnerQuestionRecord[] = [];
+    for (const id of ['q-1', 'q-2', 'q-3']) {
+      const asked = await cli(['questions', 'ask', '--file', writeQuestionFile(`${id}.json`, twoWayQuestion(id))]);
+      records.push(jsonOf<{ question: OwnerQuestionRecord }>(asked).question);
+      // Keeps the asked-at instants distinct, so a --since bound can separate them.
+      await delay(5);
+    }
+    return records;
+  };
+
+  interface Listing {
+    readonly questions: readonly { readonly questionId: string }[];
+    readonly page?: unknown;
+  }
+
+  const idsAndPage = (invocation: Invocation): { ids: string[]; page: unknown } => {
+    const body = jsonOf<Listing>(invocation);
+    return { ids: body.questions.map((question) => question.questionId), page: body.page };
+  };
+
+  it('list --limit prints the newest questions with a cursor, and --before prints the rest', async () => {
+    await askThree();
+
+    const whole = await cli(['questions', 'list']);
+    expect(Object.keys(jsonOf<Listing>(whole))).toEqual(['questions']);
+
+    const first = await cli(['questions', 'list', '--limit', '2']);
+    expect(first.code).toBe(0);
+    expect(idsAndPage(first)).toEqual({ ids: ['q-3', 'q-2'], page: { outcome: 'page', nextBefore: 'q-2' } });
+
+    const second = await cli(['questions', 'list', '--limit', '2', '--before', 'q-2']);
+    expect(second.code).toBe(0);
+    expect(idsAndPage(second)).toEqual({ ids: ['q-1'], page: { outcome: 'page', nextBefore: null } });
+  });
+
+  it('list --limit narrows by --state and --since together', async () => {
+    const [, second] = await askThree();
+    await cli(['questions', 'answer', 'q-3', '--revision', '1', '--accept']);
+
+    const listed = await cli([
+      'questions',
+      'list',
+      '--limit',
+      '5',
+      '--state',
+      'open',
+      '--since',
+      second.askedAt,
+    ]);
+    expect(listed.code).toBe(0);
+    expect(idsAndPage(listed)).toEqual({ ids: ['q-2'], page: { outcome: 'page', nextBefore: null } });
+  });
+
+  it('list prints a refused page and exits 1 for an unknown or overlong cursor', async () => {
+    await askThree();
+    for (const [before, reason] of [
+      ['q-never-asked', 'unknown-cursor'],
+      ['q'.repeat(257), 'invalid-cursor'],
+    ]) {
+      const refused = await cli(['questions', 'list', '--limit', '2', '--before', before]);
+      expect(refused.code, reason).toBe(1);
+      expect(jsonOf<Listing>(refused)).toEqual({ questions: [], page: { outcome: 'refused', reason } });
+    }
+  });
+
   it('ask refuses a malformed record and reports file problems as usage errors', async () => {
     const oneOption = twoWayQuestion('q-bad', {
       options: [{ id: 'only', label: 'Only choice', consequence: 'None' }],
