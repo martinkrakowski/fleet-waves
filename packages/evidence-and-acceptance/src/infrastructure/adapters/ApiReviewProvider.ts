@@ -99,6 +99,17 @@ function reportTelemetry(
     .finally(() => clearTimeout(timer));
 }
 
+/** Only the token counts the provider reported: a missing one is left out, never zero. */
+function reportedUsage(usage: { readonly inputTokens?: unknown; readonly outputTokens?: unknown } | undefined): {
+  inputTokens?: number;
+  outputTokens?: number;
+} {
+  return {
+    ...(typeof usage?.inputTokens === 'number' ? { inputTokens: usage.inputTokens } : {}),
+    ...(typeof usage?.outputTokens === 'number' ? { outputTokens: usage.outputTokens } : {}),
+  };
+}
+
 export function createSdkApiReviewGenerate(options: SdkApiReviewGenerateOptions): ApiReviewGenerate {
   // The provider library is imported lazily, on first call of the returned
   // function. This prevents loading the SDK when the package root is imported
@@ -160,10 +171,17 @@ export function createSdkApiReviewGenerate(options: SdkApiReviewGenerateOptions)
       // classified as a transport failure (pre-merge finding 5). Every other
       // error keeps propagating so the transport can classify it.
       if (NoObjectGeneratedError!.isInstance(error)) {
-        reportTelemetry(options.onTelemetry, { model: options.model, outcome: 'no-object', wallSeconds: wallSeconds() });
+        const usage = reportedUsage(error.usage);
+        reportTelemetry(options.onTelemetry, { model: options.model, outcome: 'no-object', wallSeconds: wallSeconds(), ...usage });
         // The length only: it tells an empty reply from one that was not readable.
         const noObjectChars = typeof error.text === 'string' ? error.text.length : 0;
-        return { object: undefined, noObject: true, noObjectChars };
+        return {
+          object: undefined,
+          noObject: true,
+          noObjectChars,
+          ...(error.finishReason === undefined ? {} : { finishReason: error.finishReason }),
+          ...(Object.keys(usage).length === 0 ? {} : { usage }),
+        };
       }
       reportTelemetry(options.onTelemetry, { model: options.model, outcome: 'error', wallSeconds: wallSeconds() });
       throw error;
@@ -183,10 +201,7 @@ export function createSdkApiReviewGenerate(options: SdkApiReviewGenerateOptions)
       return feature === '' ? type : `${type}:${feature}`;
     });
 
-    const usage = {
-      ...(typeof generated.usage?.inputTokens === 'number' ? { inputTokens: generated.usage.inputTokens } : {}),
-      ...(typeof generated.usage?.outputTokens === 'number' ? { outputTokens: generated.usage.outputTokens } : {}),
-    };
+    const usage = reportedUsage(generated.usage);
     reportTelemetry(options.onTelemetry, { model: options.model, outcome: 'ok', wallSeconds: wallSeconds(), ...usage });
 
     return {
@@ -194,6 +209,7 @@ export function createSdkApiReviewGenerate(options: SdkApiReviewGenerateOptions)
       // This call declares no tools and spawns no process, so nothing it did
       // could have written. The transport reports read-only only on this.
       readOnly: true,
+      finishReason: generated.finishReason,
       warnings,
       usage,
     };
