@@ -2663,6 +2663,39 @@ describe('the code review beside the brief check (policy.conductor.codeReviewBes
     expect(asked).toEqual([BRIEF_AT_HEAD]);
   });
 
+  it('on: a run parked while its reviews started records no gate result', async () => {
+    const { harness } = await besideRun({ 'brief-check': 'passed', 'code-review': 'passed' }, { on: true });
+    harness.setGateAnswer({ verdict: 'passed' });
+    const deps = harness.deps as { -readonly [K in keyof AdvanceLaneRunDependencies]: AdvanceLaneRunDependencies[K] };
+    const review = deps.reviewRequest!;
+    let parks = 0;
+    deps.reviewRequest = {
+      ...review,
+      requestReview: async (request: ReviewRequest): Promise<ReviewRequestResult> => {
+        const answer = await review.requestReview(request);
+        const stored = (await harness.runRepo.get(RUN_ID))!;
+        if (stored.parked === null) {
+          const saved = await harness.runRepo.save(
+            {
+              ...stored,
+              revision: stored.revision + 1,
+              parked: { reason: 'stop-unconfirmed', qualifier: null, parkedFrom: 'gating', questionId: null, class: 'other' },
+              parkCount: stored.parkCount + 1,
+            },
+            { holderId: HOLDER, fence: 1, nowIso: LATER },
+          );
+          expect(saved.outcome).toBe('saved');
+          parks += 1;
+        }
+        return answer;
+      },
+    };
+
+    expect(await advance(harness)).toEqual({ outcome: 'refused', reason: 'save-refused' });
+    expect(parks).toBe(1);
+    expect((await resultsOf(harness)).filter((line) => line.startsWith(`${gateKey()} `))).toEqual([]);
+  });
+
   it('on: a failed code review after a passed brief check ends the wait for the gate', async () => {
     const { harness, asked } = await besideRun({ 'brief-check': 'passed', 'code-review': 'failed' }, { on: true });
 
