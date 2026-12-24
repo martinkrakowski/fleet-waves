@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { OwnerItem } from '@fleet/operator-coordination';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
@@ -124,6 +125,9 @@ function record(itemId: string, over: Row = {}): Row {
 const listedItems = (items: unknown, truncated = false): Row => ({ outcome: 'listed', items, truncated });
 
 const ago = (ms: number): string => new Date(NOW.getTime() - ms).toISOString();
+
+/** The age limit both list calls carry. */
+const SINCE = ago(WINDOW_MS);
 
 const doneAt = (atIso: string): Row => ({ resolution: { kind: 'done', via: 'cli', by: 'cli', atIso } });
 
@@ -306,7 +310,10 @@ describe('todo --all', () => {
       null,
       'subject of edge',
     ]);
-    expect(listItems.mock.calls).toEqual([[{ state: 'closed' }], [{ state: 'withdrawn' }]]);
+    expect(listItems.mock.calls).toEqual([
+      [{ state: 'closed', leftSinceIso: SINCE }],
+      [{ state: 'withdrawn', leftSinceIso: SINCE }],
+    ]);
     const text = (await run(['--all'], runtime)).out;
     const start = text.indexOf('Closed and withdrawn (last 14 days) (7)');
     expect(start).toBeGreaterThan(text.indexOf('Clears on its own'));
@@ -332,8 +339,8 @@ describe('todo --all', () => {
     const result = await run(['--all', '--project', 'beta', '--kind', 'backup'], runtime);
     expect(result.out.endsWith('Closed and withdrawn (last 14 days) (0)\n  (none)\n')).toBe(true);
     expect(listItems.mock.calls).toEqual([
-      [{ state: 'closed', projectId: 'beta', kind: 'backup' }],
-      [{ state: 'withdrawn', projectId: 'beta', kind: 'backup' }],
+      [{ state: 'closed', leftSinceIso: SINCE, projectId: 'beta', kind: 'backup' }],
+      [{ state: 'withdrawn', leftSinceIso: SINCE, projectId: 'beta', kind: 'backup' }],
     ]);
   });
 
@@ -540,6 +547,27 @@ describe('todo through the composed runtime', () => {
     expect(snapshot(stateDir)).toEqual(resolved);
     expect(ids(printed.entries)).toEqual(['q-1']);
     expect(printed.recentClosed!.map((row) => [row['id'], row['state']])).toEqual([[itemId, 'closed']]);
+  });
+
+  it('still shows an item closed today when more than 200 were closed long before', async () => {
+    const closedRecord = (itemId: string, createdMs: number, closedMs: number): unknown => {
+      const open = OwnerItem.open(
+        { itemId, projectId: 'alpha', kind: 'other', subject: itemId, refs: [], blocks: [], createdBy: 'cli' },
+        ago(createdMs),
+      );
+      if (!open.success) throw open.error;
+      const done = open.value.markDone({ via: 'cli', by: 'cli', atIso: ago(closedMs) });
+      if (!done.success) throw done.error;
+      return { revision: 1, item: done.value.toRecord() };
+    };
+    const old = Array.from({ length: 201 }, (_, i) => closedRecord(`old-${i}`, 30 * DAY_MS, 20 * DAY_MS));
+    const stateDir = tempStateDir();
+    writeFileSync(join(stateDir, 'owner-items.json'), JSON.stringify([...old, closedRecord('today', DAY_MS, 1000)]));
+
+    const result = await run(['--all', '--json'], createFleetCliRuntime({ stateDir }));
+
+    expect([result.code, result.err]).toEqual([0, '']);
+    expect(ids(json(result.out).recentClosed!)).toEqual(['today']);
   });
 
   it('is listed in the command help, and runCli passes its clock option to the command', async () => {
