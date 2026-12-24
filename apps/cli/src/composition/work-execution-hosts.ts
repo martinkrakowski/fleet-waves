@@ -9,6 +9,7 @@ import { isValidBriefPackageDigest, isValidBriefProjectId } from '@fleet/evidenc
 import {
   AgyGuardAdapter,
   AgyRunnerAdapter,
+  AgyRunUsageAdapter,
   AttemptArtifactAdapter,
   AttemptRepositoryAdapter,
   AttemptReviewLocator,
@@ -885,10 +886,13 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
   // installation host's alias, port and auth file, or the legacy environment
   // route. A route that cannot be built refuses, which the adapter reports as
   // `unavailable` without running anything.
-  const opencodeUsage = new OpencodeApiUsageAdapter({
-    ocmRunBin,
-    routeForAttempt: buildOpencodeRouteForAttempt(reviewLocatorRef),
-  });
+  // An agy attempt is answered from the measurement on its own record instead.
+  const opencodeUsage = new AgyRunUsageAdapter(
+    new OpencodeApiUsageAdapter({
+      ocmRunBin,
+      routeForAttempt: buildOpencodeRouteForAttempt(reviewLocatorRef),
+    }),
+  );
   // Hand-written brief files arrive per request; no default prose is assumed.
   const briefAuthoring = new BriefAuthoringAdapter();
   // The reviewed GitHub CLI subprocess behind a host-side delegate; every
