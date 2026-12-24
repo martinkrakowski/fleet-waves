@@ -57,7 +57,9 @@ export interface BriefAuthoringPort {
   authorBrief(request: AuthoredBriefRequest): Promise<AuthoredBriefResult>;
   /**
    * One read-only brief-author seat session per brief. The raw answer is
-   * untrusted text. The method is optional so a port that cannot seat a
+   * untrusted text. A recorded answer is replayed only for the request that
+   * produced it (same prompt, model, variant, agent and base commit); a
+   * secret-shaped answer is returned but never recorded. The method is optional so a port that cannot seat a
    * brief author still compiles; the use case refuses when it is absent.
    */
   authorBriefSession?(request: BriefAuthorSessionRequest): Promise<BriefAuthorSessionResult>;
