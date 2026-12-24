@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { readFile, rm } from 'node:fs/promises';
 
@@ -1358,32 +1359,68 @@ describe('bounded settlement of killed runs (spawn-run)', () => {
   };
 
   it('settles at the timeout when a new-session grandchild holds the pipes open', async () => {
-    const started = Date.now();
-    let grandchild: number | undefined;
+    // Each process prints its pid; the grandchild prints its own only once it
+    // runs in its new session. The timeout is faked, so it cannot fire before
+    // both lines have arrived.
+    const script = "echo $$; setsid sh -c 'echo $$; exec sleep 20' & exec sleep 30";
+    let child: ChildProcess | undefined;
+    let pids: number[] = [];
+    vi.resetModules();
+    vi.doMock('node:child_process', async () => {
+      const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+      return {
+        ...actual,
+        spawn: (file: string, args: string[], options: SpawnOptions) => {
+          child = actual.spawn(file, args, options);
+          return child;
+        },
+      };
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const result = await runSpawnOutcome(
-        '/bin/sh',
-        ['-c', 'echo $$; setsid sleep 20 & echo $!; exec sleep 30'],
-        { timeoutMs: 300 },
-      );
-      const [first, second] = result.stdout.trim().split('\n').map(Number);
-      grandchild = second;
+      const { runSpawnOutcome: run } = await import('../spawn-run.js');
+      let done = false;
+      const pending = run('/bin/sh', ['-c', script], { timeoutMs: 300 }).then((outcome) => {
+        done = true;
+        return outcome;
+      });
+      const spawned = child!;
+      const exited = new Promise((resolve) => spawned.once('exit', resolve));
+      await new Promise<void>((resolve) => {
+        let seen = '';
+        spawned.stdout!.on('data', (chunk) => {
+          seen += String(chunk);
+          const lines = seen.split('\n').slice(0, -1);
+          if (lines.length < 2) return;
+          pids = lines.map(Number);
+          resolve();
+        });
+      });
+
+      await vi.advanceTimersByTimeAsync(300);
+      await exited;
+      await vi.advanceTimersByTimeAsync(499);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toBe(true);
+
+      const result = await pending;
+      const [first, second] = pids;
       expect(result.errorCode).toBe('timeout');
       expect(result.exitCode).toBeNull();
-      expect(Date.now() - started).toBeLessThan(4000);
-      for (let waited = 0; waited < 2000 && isAlive(first); waited += 50) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      expect(isAlive(first)).toBe(false);
-      expect(isAlive(second)).toBe(true);
+      expect(result.stdout).toBe(`${String(first)}\n${String(second)}\n`);
+      expect(isAlive(first!)).toBe(false);
+      expect(isAlive(second!)).toBe(true);
     } finally {
-      if (grandchild !== undefined && Number.isFinite(grandchild)) {
-        try {
-          process.kill(grandchild, 'SIGKILL');
-        } catch {
-          // Already gone.
-        }
+      vi.useRealTimers();
+      vi.doUnmock('node:child_process');
+      vi.resetModules();
+      // The group of the direct child if it is still running, then the grandchild.
+      if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        process.kill(-child.pid, 'SIGKILL');
       }
+      const grandchild = pids[1];
+      if (grandchild !== undefined && isAlive(grandchild)) process.kill(grandchild, 'SIGKILL');
     }
   }, 10_000);
 
