@@ -1005,6 +1005,42 @@ describe("validateAllowedPathPrefix (brief prepare)", () => {
   ])("refuses %s (%j)", (_label, prefix) => {
     expect(validateAllowedPathPrefix(prefix)).not.toBeNull();
   });
+
+  it("refuses a reserved folder in any spelling and at any depth", () => {
+    for (const prefix of [
+      "./.git",
+      ".//.git",
+      ".GIT",
+      "./.lane/brief.md",
+      ".Lane",
+      "packages/x/.git",
+      "packages/x/.LANE/notes",
+    ]) {
+      expect(validateAllowedPathPrefix(prefix)).toBe(
+        `allowedPathPrefixes entry must not name .git or .lane: ${prefix}`,
+      );
+    }
+  });
+
+  it("refuses a prefix that names the whole tree", () => {
+    for (const prefix of [".", "./", ".//", "./."]) {
+      expect(validateAllowedPathPrefix(prefix)).toBe(
+        `allowedPathPrefixes entry must not name the whole tree: ${prefix}`,
+      );
+    }
+  });
+
+  it("keeps an ordinary prefix with a dot folder", () => {
+    for (const prefix of [
+      ".github",
+      "./.github/workflows",
+      "packages//x/./src",
+      ".gitignore",
+      "docs/.lanes",
+    ]) {
+      expect(validateAllowedPathPrefix(prefix)).toBeNull();
+    }
+  });
 });
 
 describe("pathUnderPrefix", () => {
