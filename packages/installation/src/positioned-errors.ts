@@ -14,7 +14,7 @@ import { screenHostKey } from './parse.js';
 import { readOwnDataProperty } from './policy-read.js';
 import { RUNNER_AVAILABILITY_VALUES } from './types.js';
 
-interface Node {
+export interface Node {
   readonly keys?: ReadonlyMap<string, Node>;
   readonly item?: Node;
   /** The step is a name chosen in the file: `.name`, `["name"]`, or `.id` of a list entry. */
@@ -93,7 +93,7 @@ const SEAT = obj(K.V2_SEAT_KEYS, { roles: list() });
 const CHAIN = list(obj(K.CHAIN_STEP_KEYS, { triggers: list() }));
 
 /** Both schema versions, and `installation`, the label of the file as a whole. */
-const ROOT = obj([...K.V1_ROOT_KEYS, ...K.V2_ROOT_KEYS, 'installation'], {
+export const ROOT = obj([...K.V1_ROOT_KEYS, ...K.V2_ROOT_KEYS, 'installation'], {
   tools: list(),
   hosts: { names: { form: 'host', node: HOST } },
   seats: { item: SEAT, names: { form: 'id', node: LEAF } },
@@ -397,6 +397,18 @@ export function positionedRule(
 /** The most steps tried for one line before it is given up. */
 const MAX_TRIES = 4000;
 const MAX_LINE_LENGTH = 2048;
+/**
+ * The most work for one list of errors, in characters read; a step counts as
+ * STEP_WORK of them. The lines left when it is used up are answered as unknown.
+ */
+const MAX_CALL_WORK = 100_000_000;
+const STEP_WORK = 64;
+/**
+ * No name chosen in the file holds another one below it, so every place a name
+ * stands for reads the rest of a line alike: two of them already show that no
+ * reading is the only one, and where the readings part.
+ */
+const PLACES_TRIED = 2;
 
 /** One place of the file that holds chosen names: its keys, and the positions each written name stands for. */
 interface Place {
@@ -405,16 +417,24 @@ interface Place {
 }
 
 /** What is read from the file once and used for every line. */
-type Shared = Pick<Walk, 'seats' | 'places' | 'written'>;
+type Shared = Pick<Walk, 'seats' | 'places' | 'written' | 'budget'>;
 
 interface Walk {
   readonly line: string;
   readonly seats: readonly FileSeat[];
   readonly written: Written;
   readonly places: Map<object, Place>;
+  /** The work left for the whole list of errors. */
+  readonly budget: { left: number };
   readonly answers: Set<string>;
   readonly ends: (readonly string[])[];
   tries: number;
+}
+
+/** One more step of the line, of `length` characters read. */
+function spend(walk: Walk, length: number): void {
+  walk.tries += 1;
+  walk.budget.left -= STEP_WORK + length;
 }
 
 interface Step {
@@ -474,11 +494,12 @@ function nameSteps(walk: Walk, node: Node, value: unknown, at: number): Step[] {
     if (!(quoted ? ']' : '.:[').includes(line[end])) {
       continue;
     }
-    walk.tries += 1;
     const name = line.slice(at + 1, end);
+    spend(walk, name.length);
     const unnamed = quoted ? /^#(\d+)$/.exec(name) : null;
     const positions = unnamed === null ? (place.names.get(name) ?? []) : [Number(unnamed[1])];
-    for (const position of positions) {
+    for (const position of positions.slice(0, PLACES_TRIED)) {
+      spend(walk, 0);
       found.push({
         end: quoted ? end + 1 : end,
         shown: `[${position}]`,
@@ -514,12 +535,13 @@ function steps(walk: Walk, node: Node, value: unknown, at: number): Step[] {
 }
 
 function visit(walk: Walk, node: Node, value: unknown, at: number, path: readonly string[]): void {
-  walk.tries += 1;
+  spend(walk, 0);
   if (walk.tries >= MAX_TRIES) {
     return;
   }
   const atRule = at > 0 && walk.line.startsWith(': ', at);
   if (atRule) {
+    walk.budget.left -= walk.line.length - at;
     const rule = positionedRule(walk.line.slice(at + 2), walk.seats, walk.written);
     if (rule !== undefined) {
       walk.answers.add(`${path.join('')}: ${rule}`);
@@ -545,9 +567,8 @@ function sharedPath(paths: readonly (readonly string[])[]): string {
 
 function positionedLine(line: string, raw: unknown, shared: Shared): string {
   const walk: Walk = { line, ...shared, answers: new Set(), ends: [], tries: 0 };
-  if (line.length <= MAX_LINE_LENGTH) {
-    visit(walk, ROOT, raw, 0, []);
-  }
+  walk.budget.left -= line.length;
+  visit(walk, ROOT, raw, 0, []);
   if (walk.tries >= MAX_TRIES) {
     return 'installation: not valid';
   }
@@ -565,10 +586,14 @@ export function positionedErrors(raw: unknown, errors: readonly string[], file?:
   let shared: Shared | undefined;
   return errors.map((error) => {
     try {
-      shared ??= { seats: fileSeats(raw), places: new Map(), written: new Map() };
+      shared ??= { seats: fileSeats(raw), places: new Map(), written: new Map(), budget: { left: MAX_CALL_WORK } };
+      if (shared.budget.left <= 0) {
+        return 'installation: not valid';
+      }
       const line =
         prefix !== undefined && error.startsWith(prefix) ? `installation: ${error.slice(prefix.length)}` : error;
-      return positionedLine(line, raw, shared);
+      // A line too long to walk is not read at all.
+      return line.length > MAX_LINE_LENGTH ? 'installation: not valid' : positionedLine(line, raw, shared);
     } catch {
       return 'installation: not valid';
     }

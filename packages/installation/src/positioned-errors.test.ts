@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import * as K from './keys.js';
 import { checkInstallationModel } from './load.js';
 import { parseInstallation } from './parse.js';
-import { positionedErrors, positionedRule } from './positioned-errors.js';
+import { type Node, positionedErrors, positionedRule, ROOT } from './positioned-errors.js';
 import { RUNNER_AVAILABILITY_VALUES } from './types.js';
 
 type Json = Record<string, unknown>;
@@ -305,6 +305,13 @@ describe('positionedErrors', () => {
       },
     ],
     [
+      'many host names that are written alike',
+      (file: Json) => {
+        const bad = { transport: 0, roles: Array(8).fill(0), tmpDir: 0 };
+        file.hosts = Object.fromEntries(Array.from({ length: 3000 }, (_, at) => [`${'k'.repeat(20)}${at}`, bad]));
+      },
+    ],
+    [
       'one long name over many errors',
       (file: Json) => {
         const procedures = (file.verification as { procedures: Json }).procedures;
@@ -316,13 +323,73 @@ describe('positionedErrors', () => {
     shape(candidate);
     expect(JSON.stringify(candidate).length).toBeLessThanOrEqual(256 * 1024);
     const errors = errorsOf(candidate);
-    expect(errors.length).toBeGreaterThan(80_000);
+    expect(errors.length).toBeGreaterThan(30_000);
     const start = performance.now();
     const answers = positionedErrors(candidate, errors);
     expect(performance.now() - start).toBeLessThan(5000);
     expect(answers).toHaveLength(errors.length);
   }, 60_000);
+
+  it('answers the recognised path for a name that thousands of places share', () => {
+    const hosts = Object.fromEntries(Array.from({ length: 5000 }, (_, at) => [`${'k'.repeat(20)}${at}`, {}]));
+    const line = 'hosts.<host key withheld>.transport: required';
+    expect(positionedErrors({ hosts }, [line])).toEqual(['hosts: not valid']);
+  });
+
+  it('does not read a line longer than the limit', () => {
+    const answer = (length: number): string[] => {
+      const name = 'a'.repeat(length);
+      return positionedErrors({ verification: { procedures: { [name]: {} } } }, [
+        `verification.procedures.${name}.command: required`,
+      ]);
+    };
+    expect(answer(2000)).toEqual(['verification.procedures[0].command: required']);
+    expect(answer(2048)).toEqual(['installation: not valid']);
+  });
+
+  it('gives a line up when the steps it takes reach the limit', () => {
+    const answer = (count: number): string[] => {
+      // Each name is the start of the next one, so every one of them is a step of the longest.
+      const names = Array.from({ length: count }, (_, at) => `a${':'.repeat(at)}`);
+      const procedures = Object.fromEntries(names.map((name) => [name, {}]));
+      return positionedErrors({ verification: { procedures } }, [
+        `verification.procedures.${names[count - 1]}.command: required`,
+      ]);
+    };
+    expect(answer(1000)).toEqual(['verification.procedures[999].command: required']);
+    expect(answer(1400)).toEqual(['installation: not valid']);
+  });
+
+  it('answers the lines left as unknown when the work for one list is used up', () => {
+    const raw = { verification: { procedures: { ['a'.repeat(1950)]: {} } } };
+    const errors = Array.from(
+      { length: 40_000 },
+      (_, at) => `verification.procedures.${'a'.repeat(1950)}.args[${at}]: must be a non-empty string`,
+    );
+    const answers = positionedErrors(raw, errors);
+    const used = answers.indexOf('installation: not valid');
+    expect(used).toBeGreaterThan(5000);
+    expect(used).toBeLessThan(20_000);
+    expect(answers).toEqual(
+      errors.map((_, at) =>
+        at < used ? `verification.procedures[0].args[${at}]: must be a non-empty string` : 'installation: not valid',
+      ),
+    );
+    // The work is counted for one call, not for the process.
+    expect(positionedErrors(raw, [errors[used]])).toEqual([
+      `verification.procedures[0].args[${used}]: must be a non-empty string`,
+    ]);
+  }, 30_000);
 });
+
+/** Whether a name chosen in the file holds another one below it. */
+function holdsChosenBelow(node: Node, inside: boolean): boolean {
+  if (node.names !== undefined && (inside || holdsChosenBelow(node.names.node, true))) {
+    return true;
+  }
+  const further = [...(node.keys?.values() ?? []), ...(node.item === undefined ? [] : [node.item])];
+  return further.some((next) => holdsChosenBelow(next, inside));
+}
 
 /** Sample text for the parts of a template that are not numbers or names. */
 const SAMPLES: Readonly<Record<string, string>> = {
@@ -440,6 +507,10 @@ const COVERED: Readonly<Record<string, readonly string[]>> = {
 };
 
 describe('the schema of positionedErrors', () => {
+  it('has no chosen name below another one, as trying two places for a shared name needs', () => {
+    expect(holdsChosenBelow(ROOT, false)).toBe(false);
+  });
+
   it('holds every key list of the parser', () => {
     const module = readFileSync(new URL('./positioned-errors.ts', import.meta.url), 'utf8');
     const lists = Object.entries(K as Readonly<Record<string, readonly string[]>>);
