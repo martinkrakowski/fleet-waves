@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { isConductorHalted, readConductorHaltRecord } from '../../domain/conductor-halt.js';
 import { ConductorHaltAdapter } from './ConductorHaltAdapter.adapter.js';
@@ -367,6 +367,55 @@ describe('ConductorHaltAdapter read-only mode', () => {
 
 });
 
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { open, opened };
+}
+
+/**
+ * Pauses `first` at its read of the marker, then starts `second`, which must find the lock held and must
+ * not have read the marker: the whole of `first` runs before `second` decides anything.
+ */
+async function inLockOrder<A, B>(marker: string, first: () => Promise<A>, second: () => Promise<B>): Promise<[A, B]> {
+  const openFile = fs.open.bind(fs);
+  const readFile = fs.readFile.bind(fs);
+  const reading = gate();
+  const release = gate();
+  const contended = gate();
+  let markerReads = 0;
+  vi.spyOn(fs, 'readFile').mockImplementation((async (file: string) => {
+    if (file === marker && (markerReads += 1) === 1) {
+      reading.open();
+      await release.opened;
+    }
+    return readFile(file);
+  }) as unknown as typeof fs.readFile);
+  vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+    try {
+      return await openFile(file, flags, mode);
+    } catch (error: unknown) {
+      if (file === `${marker}.lock`) contended.open();
+      throw error;
+    }
+  });
+  try {
+    const one = first();
+    await reading.opened;
+    const two = second();
+    const secondIs = await Promise.race([contended.opened.then(() => 'waiting'), two.then(() => 'finished')]);
+    expect(secondIs).toBe('waiting');
+    expect(markerReads).toBe(1);
+    release.open();
+    return await Promise.all([one, two]);
+  } finally {
+    release.open();
+    vi.restoreAllMocks();
+  }
+}
+
 describe('ConductorHaltAdapter compare-and-lift over one state directory', () => {
   let tempDir: string;
   beforeEach(async () => {
@@ -387,18 +436,43 @@ describe('ConductorHaltAdapter compare-and-lift over one state directory', () =>
     expect(await fs.readFile(file, 'utf8')).toBe('not json at all');
   });
 
+  /** Our own halt, and a re-halt and a compare-and-lift of it from two adapters, not yet started. */
+  async function haltThenContenders() {
+    const a = new ConductorHaltAdapter({ stateDir: tempDir });
+    const b = new ConductorHaltAdapter({ stateDir: tempDir });
+    await a.set({ halted: true, nowIso: NOW });
+    const later = '2026-10-27T10:30:00.000Z';
+    return {
+      marker: path.join(tempDir, 'conductor-halt.json'),
+      reHalt: () => b.set({ halted: true, nowIso: later }),
+      lift: () => a.liftIfChangedAt({ expectedChangedAtIso: NOW, nowIso: later }),
+      read: () => a.read(),
+    };
+  }
+
+  it('a re-halt that holds the lock first writes nothing, and the waiting lift lifts the halt', async () => {
+    const { marker, reHalt, lift, read } = await haltThenContenders();
+    const [halted, lifted] = await inLockOrder(marker, reHalt, lift);
+    expect(halted).toEqual({ outcome: 'unchanged', record: HALTED_RECORD });
+    expect(lifted.outcome).toBe('lifted');
+    expect((await read()).state).toBe('clear');
+  });
+
+  it('a lift that holds the lock first lifts, and the waiting re-halt is a new halt that stays', async () => {
+    const { marker, reHalt, lift, read } = await haltThenContenders();
+    const [lifted, halted] = await inLockOrder(marker, lift, reHalt);
+    expect(lifted.outcome).toBe('lifted');
+    expect(halted.outcome).toBe('changed');
+    expect((await read()).state).toBe('halted');
+  });
+
   it('a concurrent re-halt (unchanged, no write) never leaves a halted marker the caller lifted over a newer halt', async () => {
-    for (let round = 0; round < 40; round += 1) {
+    // Unsteered rounds: whichever call wins the lock. The two tests above pin each order.
+    for (let round = 0; round < 5; round += 1) {
       await fs.rm(path.join(tempDir, 'conductor-halt.json'), { force: true });
-      const a = new ConductorHaltAdapter({ stateDir: tempDir });
-      const b = new ConductorHaltAdapter({ stateDir: tempDir });
-      const ours = await a.set({ halted: true, nowIso: NOW });
-      const stamp = ours.outcome === 'changed' ? ours.record.changedAtIso : NOW;
-      const [halt, lift] = await Promise.all([
-        b.set({ halted: true, nowIso: '2026-10-27T10:30:00.000Z' }),
-        a.liftIfChangedAt({ expectedChangedAtIso: stamp, nowIso: '2026-10-27T10:30:00.000Z' }),
-      ]);
-      const final = await a.read();
+      const contenders = await haltThenContenders();
+      const [halt, lift] = await Promise.all([contenders.reHalt(), contenders.lift()]);
+      const final = await contenders.read();
       if (halt.outcome === 'unchanged') {
         // The re-halt ran first: nothing was written, so the stamp is ours and the lift succeeds.
         expect(lift.outcome).toBe('lifted');

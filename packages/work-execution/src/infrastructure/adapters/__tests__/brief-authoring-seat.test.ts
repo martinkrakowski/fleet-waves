@@ -1,11 +1,11 @@
 // Lane CO17: BriefAuthoringAdapter seat session tests (fake executor, real temp directories).
 import { createHash } from 'node:crypto';
-import { constants as fsConstants, promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs, mkdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { containsSecretShape } from '@fleet/shared';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BriefAuthorSessionRequest } from '../../../application/ports/out/BriefAuthoringPort.out-port.js';
 import type {
@@ -957,6 +957,57 @@ describe('BriefAuthoringAdapter replay scope', () => {
     await fs.writeFile(intentOf(s), intentText('0'.repeat(64), OLD_START), 'utf8');
     expect(await adapter.authorBriefSession(s.request)).toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
   });
+
+  it('an answer recorded between the first look and the claim is replayed without a seat run', async () => {
+    const s = await setup();
+    const intent = intentText(provenanceOf(s.request));
+    let looked = false;
+    let plantedAfterLook = false;
+    const stat = fs.stat.bind(fs);
+    const spy = vi.spyOn(fs, 'stat').mockImplementation((async (file: string) => {
+      looked ||= file === s.briefsDir;
+      return stat(file);
+    }) as typeof fs.stat);
+    // The seat command is read after the first look at the record and before the claim.
+    const adapter = new BriefAuthoringAdapter({
+      executor: s.executor,
+      get seatCommand() {
+        plantedAfterLook = looked;
+        mkdirSync(s.briefsDir, { recursive: true });
+        writeFileSync(answerOf(s), 'RECORDED');
+        writeFileSync(intentOf(s), intent);
+        return SEAT_COMMAND;
+      },
+    });
+    try {
+      expect(await adapter.authorBriefSession(s.request)).toEqual({ outcome: 'answered', answer: 'RECORDED' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(plantedAfterLook).toBe(true);
+    expect(s.executor.calls).toHaveLength(0);
+    expect(await fs.readFile(intentOf(s), 'utf8')).toBe(intent);
+    expect(await fs.readFile(answerOf(s), 'utf8')).toBe('RECORDED');
+  });
+
+  it('looking for a recorded answer does not create a briefs directory', async () => {
+    const s = await setup();
+    const result = await new BriefAuthoringAdapter().authorBriefSession(s.request);
+    expect(result).toEqual({ outcome: 'unavailable', reason: 'seat-command-not-configured' });
+    expect(await fs.readdir(s.root)).toEqual(['checkout']);
+  });
+
+  it('an intent over the size limit is not read, so its answer is not replayed', async () => {
+    const s = await setup();
+    await fs.mkdir(s.briefsDir, { recursive: true });
+    await fs.writeFile(answerOf(s), 'OLD ANSWER', 'utf8');
+    // Trailing spaces keep the first bytes a whole, matching record.
+    await fs.writeFile(intentOf(s), `${intentText(provenanceOf(s.request))}${' '.repeat(5000)}`, 'utf8');
+    const result = await adapterFor(s.executor).authorBriefSession(s.request);
+    expect(result).toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
+    expect(s.executor.seatCalls).toHaveLength(1);
+    expect(await fs.readFile(answerOf(s), 'utf8')).toBe(s.executor.seat.stdout);
+  });
 });
 
 async function exists(file: string): Promise<boolean> {
@@ -1079,6 +1130,19 @@ describe('BriefAuthoringAdapter claim ownership', () => {
     expect(await running).toEqual({ outcome: 'answered', answer: 'NEWER' });
   });
 
+  it.each(LATE_OUTPUTS)('a session whose intent is gone when %s arrives records and removes nothing', async (_name, stdout) => {
+    const s = await setup();
+    s.executor.seat = answering(stdout);
+    const hold = holdAt(s.executor, 'seat');
+    const running = adapterFor(s.executor).authorBriefSession(s.request);
+    await hold.reached;
+    await fs.rm(intentOf(s));
+    hold.release();
+    expect(await running).toEqual(REFUSED);
+    expect(await fs.readdir(s.briefsDir)).toEqual([`${STEM}.prompt.md`]);
+    expect(await fs.readFile(promptOf(s), 'utf8')).toBe('FACT PACK PROMPT');
+  });
+
   it('a late session that has not written its prompt leaves the newer prompt and does not run the seat', async () => {
     const s = await setup();
     const late = await lapsedSession(s, 'checkout', 'LATE');
@@ -1155,6 +1219,76 @@ describe('BriefAuthoringAdapter claim ownership', () => {
         .toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
     },
   );
+
+  describe('claim window around a fixed clock', () => {
+    const NOW = Date.parse('2030-01-01T00:00:00.000Z');
+    const YEARS = 50 * 365 * 86_400_000;
+    const useClock = (now: number): void => {
+      vi.useFakeTimers({ toFake: ['Date'], now });
+    };
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const FORMATS = [
+      ['current', 960_000, { provenance: '0'.repeat(64), claimId: '00000000-0000-4000-8000-000000000000', windowMs: 960_000 }],
+      ['older', 3_660_000, {}],
+    ] as const;
+    /** The start of the claim relative to now, and whether the claim holds. */
+    const starts = (windowMs: number) => [
+      ['ahead by one less than the window', windowMs - 1, true],
+      ['ahead by the window', windowMs, false],
+      ['ahead by years', YEARS, false],
+      ['behind by one less than the window', 1 - windowMs, true],
+      ['behind by the window', -windowMs, false],
+    ] as const;
+    const ROWS = FORMATS.flatMap(([format, windowMs, fields]) =>
+      starts(windowMs).map(([name, offset, holds]) => [format, name, offset, holds, fields] as const));
+
+    it.each(ROWS)('an intent of the %s format that starts %s', async (_format, _name, offset, holds, fields) => {
+      const s = await setup();
+      useClock(NOW);
+      await fs.mkdir(s.briefsDir, { recursive: true });
+      const planted = `${JSON.stringify({ sessionKey: SESSION_KEY, startedAt: new Date(NOW + offset).toISOString(), ...fields })}\n`;
+      await fs.writeFile(intentOf(s), planted, 'utf8');
+      const result = await adapterFor(s.executor).authorBriefSession(s.request);
+      expect(result).toEqual(holds ? REFUSED : { outcome: 'answered', answer: s.executor.seat.stdout });
+      expect(s.executor.seatCalls).toHaveLength(holds ? 0 : 1);
+      expect(await fs.readFile(intentOf(s), 'utf8') === planted).toBe(holds);
+    });
+
+    it('a running session keeps its claim when the clock steps back', async () => {
+      const s = await setup();
+      useClock(NOW);
+      const hold = holdAt(s.executor, 'seat');
+      const running = adapterFor(s.executor).authorBriefSession(s.request);
+      await hold.reached;
+      vi.setSystemTime(NOW - 300_000);
+      const newer = new FakeExecutor();
+      expect(await adapterFor(newer).authorBriefSession(s.request)).toEqual(REFUSED);
+      expect(newer.calls).toHaveLength(0);
+      hold.release();
+      expect(await running).toEqual({ outcome: 'answered', answer: s.executor.seat.stdout });
+    });
+
+    it.each(LATE_OUTPUTS)('a session with %s whose claim was taken over after a long step back changes nothing', async (_name, stdout) => {
+      const s = await setup();
+      useClock(NOW);
+      s.executor.seat = answering(stdout);
+      const hold = holdAt(s.executor, 'seat');
+      const late = adapterFor(s.executor).authorBriefSession(s.request);
+      await hold.reached;
+      vi.setSystemTime(NOW - 86_400_000);
+      const newer = new FakeExecutor();
+      newer.seat = answering('NEWER');
+      expect(await adapterFor(newer).authorBriefSession(s.request)).toEqual({ outcome: 'answered', answer: 'NEWER' });
+      const before = await filesOfStem(s);
+      hold.release();
+      expect(await late).toEqual(REFUSED);
+      expect(await filesOfStem(s)).toEqual(before);
+      expect(before[0]).toBe('NEWER');
+    });
+  });
 
   it('a stale retry answer is removed while the lock of the first attempt and of the retry are held', async () => {
     const s = await setup();
