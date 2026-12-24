@@ -44,6 +44,7 @@ export interface SpendLedgerPendingEntry {
 export type SpendLedgerPendingRefusal =
   | 'invalid-month'
   | 'invalid-marker'
+  | 'recent-marker'
   | 'no-state-directory'
   | 'store-unreadable';
 

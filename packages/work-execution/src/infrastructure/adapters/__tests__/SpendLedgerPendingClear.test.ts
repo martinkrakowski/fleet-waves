@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { promises as fsPromises } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -48,6 +48,12 @@ const entryName = (id: string): string => createHash('sha256').update(id).digest
 const pendingDir = (stateDir: string): string =>
   join(stateDir, 'telemetry', `spend-ledger-${MONTH}.pending`);
 
+/** Make a marker old enough to be cleared. */
+async function age(stateDir: string, id: string): Promise<void> {
+  const old = new Date(Date.now() - 60 * 60 * 1000);
+  await utimes(join(pendingDir(stateDir), entryName(id)), old, old);
+}
+
 /** Fail the first `count` opens of the month's temporary file. */
 function failMonthWrites(count: number): { readonly failed: () => number } {
   const realOpen = fsPromises.open.bind(fsPromises);
@@ -83,7 +89,81 @@ describe('SpendLedgerFileAdapter append retry', () => {
   });
 });
 
+describe('SpendLedgerFileAdapter append durability', () => {
+  /** Fail every sync of the telemetry directory once the month file is renamed into place. */
+  function failMonthDirectorySync(stateDir: string): () => void {
+    const directory = join(stateDir, 'telemetry');
+    const month = join(directory, `spend-ledger-${MONTH}.jsonl`);
+    const realOpen = fsPromises.open.bind(fsPromises);
+    let failing = true;
+    vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (String(args[0]) === directory) {
+        const realSync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          if (failing && (await fsPromises.stat(month).catch(() => null)) !== null) {
+            throw new Error('injected sync failure');
+          }
+          await realSync();
+        };
+      }
+      return handle;
+    });
+    return () => {
+      failing = false;
+    };
+  }
+
+  it('keeps the marker while the stored row cannot be synced', async () => {
+    const stateDir = await tempStateDir();
+    const restore = failMonthDirectorySync(stateDir);
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    expect(await adapter.append(ROW)).toEqual({ outcome: 'refused', reason: 'store-unreadable' });
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
+    restore();
+    expect(await adapter.append(ROW)).toEqual({ outcome: 'duplicate' });
+    expect(await readdir(pendingDir(stateDir))).toEqual([]);
+  });
+
+  it('records a gap when a removed marker cannot be written again', async () => {
+    const stateDir = await tempStateDir();
+    const marker = join(pendingDir(stateDir), entryName('attempt-1'));
+    const realOpen = fsPromises.open.bind(fsPromises);
+    let removed = false;
+    vi.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      const path = String(args[0]);
+      if (path.includes(`${MONTH}.jsonl.`) && path.endsWith('.tmp')) {
+        removed = true;
+        await unlink(marker).catch(() => undefined);
+        throw new Error('injected write failure');
+      }
+      if (removed && path === marker) {
+        throw new Error('injected arm failure');
+      }
+      return realOpen(...args);
+    });
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    expect(await adapter.append(ROW)).toEqual({ outcome: 'refused', reason: 'store-unreadable' });
+    expect(await readdir(pendingDir(stateDir))).toEqual([]);
+    expect(await adapter.hasGap(MONTH, [])).toBe(true);
+  });
+});
+
 describe('SpendLedgerFileAdapter pending list and clear', () => {
+  it('keeps a recent marker, including an old one armed again', async () => {
+    const stateDir = await tempStateDir();
+    await mkdir(pendingDir(stateDir), { recursive: true });
+    await writeFile(join(pendingDir(stateDir), entryName('attempt-1')), '');
+    const adapter = new SpendLedgerFileAdapter({ stateDir });
+    const recent = { outcome: 'refused', reason: 'recent-marker' };
+    expect(await adapter.clearPending(MONTH, entryName('attempt-1'))).toEqual(recent);
+    await age(stateDir, 'attempt-1');
+    failMonthWrites(10);
+    await adapter.append(ROW);
+    expect(await adapter.clearPending(MONTH, entryName('attempt-1'))).toEqual(recent);
+    expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-1')]);
+  });
+
   it('lists markers, says which are stored, and counts other entries', async () => {
     const stateDir = await tempStateDir();
     const adapter = new SpendLedgerFileAdapter({ stateDir });
@@ -125,6 +205,7 @@ describe('SpendLedgerFileAdapter pending list and clear', () => {
     await mkdir(pendingDir(stateDir), { recursive: true });
     await writeFile(join(pendingDir(stateDir), entryName('attempt-1')), '');
     await writeFile(join(pendingDir(stateDir), entryName('attempt-2')), '');
+    await age(stateDir, 'attempt-1');
     const adapter = new SpendLedgerFileAdapter({ stateDir });
     expect(await adapter.clearPending(MONTH, entryName('attempt-1'))).toEqual({ outcome: 'cleared' });
     expect(await readdir(pendingDir(stateDir))).toEqual([entryName('attempt-2')]);

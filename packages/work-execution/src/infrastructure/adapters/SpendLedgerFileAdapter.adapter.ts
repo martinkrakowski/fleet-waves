@@ -45,6 +45,7 @@ import {
   SPEND_MARKER_PATTERN,
   spendPendingMarker,
   spendPendingPath,
+  syncDirectory,
 } from './spend-pending.js';
 
 /** The store's byte budget: 4 MiB per month file, header included. */
@@ -137,8 +138,8 @@ interface MemoryMonth {
 
 /**
  * Attempt ids by pending directory path, held when an append was refused and
- * arming failed twice: no entry could be written, or it exists but a sync
- * failed both times. Held by this process only: not shared, and gone at
+ * could not be armed afterwards: no entry could be written, or it exists but
+ * a sync failed. Held by this process only: not shared, and gone at
  * restart. A second process is covered by the write probe of `hasGap` for as
  * long as the disk refuses writes.
  */
@@ -239,11 +240,11 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
     }
     const { month, attemptId } = validRow;
     // Armed before the month lock: an append waiting for it is already a gap.
-    const armed = await armSpendPending(stateDir, month, attemptId);
+    await armSpendPending(stateDir, month, attemptId);
     const result = await this.appendWithRetry(stateDir, target, validRow);
     if (result.outcome !== 'refused' || result.reason === 'invalid-row') {
       await disarmSpendPending(stateDir, month, attemptId);
-    } else if (!(await armSpendPending(stateDir, month, attemptId)) && !armed) {
+    } else if (!(await armSpendPending(stateDir, month, attemptId))) {
       addGap(unrecordedGaps, spendPendingPath(stateDir, month), attemptId);
     }
     return result;
@@ -281,7 +282,10 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
     }
     try {
       const removed = await removeSpendPending(this.stateDir, month, marker);
-      return { outcome: removed ? 'cleared' : 'not-found' };
+      if (removed === 'recent') {
+        return { outcome: 'refused', reason: 'recent-marker' };
+      }
+      return { outcome: removed === 'removed' ? 'cleared' : 'not-found' };
     } catch {
       return { outcome: 'refused', reason: 'store-unreadable' };
     }
@@ -372,6 +376,8 @@ export class SpendLedgerFileAdapter implements SpendLedgerPort {
             return { outcome: 'refused', reason: 'store-unreadable' };
           }
           if (parsed.rows.some((stored) => stored.attemptId === validRow.attemptId)) {
+            // An earlier write may have renamed the file and then failed to sync it.
+            await syncDirectory(join(stateDir, DIRECTORY_NAME));
             return { outcome: 'duplicate' };
           }
           const separator = parsed.endsWithLineFeed ? Buffer.alloc(0) : Buffer.from('\n', 'utf8');

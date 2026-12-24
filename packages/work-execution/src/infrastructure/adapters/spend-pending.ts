@@ -26,6 +26,9 @@ function entryName(attemptId: string): string {
 /** An entry's name, the only form an operator may list or remove. */
 export const SPEND_MARKER_PATTERN = /^[0-9a-f]{64}$/;
 
+/** A marker younger than this may belong to an append still running and is not removed. */
+const CLEAR_MIN_AGE_MS = 5 * 60 * 1000;
+
 /** The listing's bound. */
 const MAX_LISTED_ENTRIES = 1_000;
 
@@ -77,25 +80,39 @@ export async function listSpendPendingNames(stateDir: string, month: string): Pr
       }
     }
   }
-  return { markers: markers.sort(), otherEntries, truncated };
+  markers.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  return { markers, otherEntries, truncated };
 }
 
-/** Remove one entry durably; `false` when there is none. Throws on any other failure. */
-export async function removeSpendPending(stateDir: string, month: string, marker: string): Promise<boolean> {
+/** Sync a directory's entries to disk. Throws when it cannot. */
+export async function syncDirectory(directory: string): Promise<void> {
+  await syncAndClose(directory, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+}
+
+/** Remove one entry durably, unless it is recent. Throws on any failure but absence. */
+export async function removeSpendPending(
+  stateDir: string,
+  month: string,
+  marker: string,
+): Promise<'removed' | 'absent' | 'recent'> {
   const directory = spendPendingPath(stateDir, month);
   if (!SPEND_MARKER_PATTERN.test(marker) || !(await hasPendingDirectory(directory))) {
-    return false;
+    return 'absent';
   }
+  const entry = join(directory, marker);
   try {
-    await fs.unlink(join(directory, marker));
+    if (Date.now() - (await fs.lstat(entry)).mtimeMs < CLEAR_MIN_AGE_MS) {
+      return 'recent';
+    }
+    await fs.unlink(entry);
   } catch (error: unknown) {
     if ((error as { code?: unknown } | null)?.code === 'ENOENT') {
-      return false;
+      return 'absent';
     }
     throw error;
   }
-  await syncAndClose(directory, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
-  return true;
+  await syncDirectory(directory);
+  return 'removed';
 }
 
 async function syncAndClose(path: string, flags: number): Promise<void> {
@@ -122,6 +139,9 @@ export async function armSpendPending(
       if ((error as { code?: unknown } | null)?.code !== 'EEXIST') {
         return false;
       }
+      // An append arming an existing entry makes it recent again.
+      const now = new Date();
+      await fs.utimes(join(directory, entryName(attemptId)), now, now);
     }
     // Without these a power loss could keep the month write and lose the marker.
     for (const parent of [directory, join(stateDir, 'telemetry'), stateDir]) {

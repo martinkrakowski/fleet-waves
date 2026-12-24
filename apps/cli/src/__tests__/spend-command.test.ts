@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -47,6 +47,12 @@ describe('fleet-v2 spend', () => {
       otherEntries: 0,
       truncated: false,
     });
+
+    const early = await cli([...base, 'clear-marker', '--month', '2026-11', '--marker', marker]);
+    expect(early.code).toBe(1);
+    expect(JSON.parse(early.stdout)).toEqual({ outcome: 'refused', reason: 'recent-marker' });
+    const old = new Date(Date.now() - 60 * 60 * 1000);
+    await utimes(join(pending, marker), old, old);
 
     const cleared = await cli([...base, 'clear-marker', '--month', '2026-11', '--marker', marker]);
     expect(cleared.code).toBe(0);

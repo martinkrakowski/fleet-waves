@@ -1148,7 +1148,8 @@ report over a bounded window and 'change-cost' is the cost of each merged change
 
 The spend group works on the spend ledger's pending markers: 'markers' lists a
 month's appends still marked as pending and whether each has a stored row, and
-'clear-marker' removes one, so that the month is counted from its stored rows.
+'clear-marker' removes one that is at least five minutes old, so that the
+month is counted from its stored rows.
 
 The relaunch group reports what a relaunch would find and, under an owner
 grant, applies it. relaunch inventory lists, per lane host, the registered
