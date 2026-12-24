@@ -729,6 +729,49 @@ describe("LeaseStore completed outcomes", () => {
   });
 });
 
+describe("LeaseStore batch clock", () => {
+  /** A store whose clock counts its reads and moves `step` on each one. */
+  const counted = () => {
+    const time = { at: 1_000_000, step: 0, reads: 0 };
+    let tokens = 0;
+    const store = new LeaseStore({
+      now: () => {
+        time.reads += 1;
+        time.at += time.step;
+        return time.at;
+      },
+      randomToken: () => `token-${(tokens += 1)}-${"x".repeat(40)}`,
+    });
+    store.enqueue(A, spec({ ttlMs: 2_000 }));
+    return { store, time, first: grantOf(store.take(A)) };
+  };
+  const base = { jobId: "job-1", leaseId: "lease-1", epoch: 1 };
+  const logChunk: BatchFrame = { kind: "chunk", frame: base, chunk: { type: "log.chunk", name: "s", offset: 0, data: new Uint8Array([1]) } };
+  const renewWith = (jobToken: string): BatchFrame => ({ kind: "renew", frame: { v: 1, type: "lease.renew", ...base, jobToken, requestedTtlMs: 5_000 } });
+
+  it("the number of clock reads does not grow with the frames of a batch", () => {
+    const readsFor = (pairs: number): number => {
+      const { store, time, first } = counted();
+      store.renew({ v: 1, type: "lease.renew", ...base, jobToken: first.jobToken, requestedTtlMs: 5_000 });
+      const second = grantOf(store.take(A));
+      // Renewals under the previous token are judged against the clock.
+      const frames = Array.from({ length: pairs }, () => [renewWith(first.jobToken), logChunk]).flat();
+      time.reads = 0;
+      expect(store.applyBatch("job-1", second.jobToken, frames)).toBe("ok");
+      expect(store.sinkOf("job-1")).toHaveLength(pairs);
+      return time.reads;
+    };
+    expect(readsFor(16)).toBe(readsFor(1));
+  });
+  it("a lease that ends while a batch is applied keeps the whole batch", () => {
+    const { store, time, first } = counted();
+    time.at = first.expiresAt - 3;
+    time.step = 1;
+    expect(store.applyBatch("job-1", first.jobToken, [logChunk, logChunk, logChunk])).toBe("ok");
+    expect(store.sinkOf("job-1")).toHaveLength(3);
+  });
+});
+
 describe("job token verifier", () => {
   it("answers ok only for the live token of that job; everything else is unknown", () => {
     const store = make();

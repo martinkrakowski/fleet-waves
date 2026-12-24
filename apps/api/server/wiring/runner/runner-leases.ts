@@ -300,11 +300,11 @@ export class LeaseStore {
     this.sweep();
     const lease = typeof jobId === "string" ? this.live.get(jobId) : undefined;
     // Read-only: a request the guard accepts but whose body is then refused must not end the previous token's grace.
-    return this.peekToken(lease, typeof token === "string" ? token : "") !== null;
+    return this.peekToken(lease, typeof token === "string" ? token : "", this.now()) !== null;
   }
 
   /** Non-mutating: which of the lease's digests `token` matches. Both are always compared in constant time. */
-  private peekToken(lease: Live | undefined, token: string): "current" | "previous" | null {
+  private peekToken(lease: Live | undefined, token: string, now: number): "current" | "previous" | null {
     const presented = digestOf(token);
     const current = timingSafeEqual(presented, lease?.digest ?? DUMMY_DIGEST);
     const previous = timingSafeEqual(presented, lease?.previousDigest ?? DUMMY_DIGEST);
@@ -314,13 +314,13 @@ export class LeaseStore {
     if (current) {
       return "current";
     }
-    return previous && lease.previousDigest !== null && this.now() < lease.previousUntil ? "previous" : null;
+    return previous && lease.previousDigest !== null && now < lease.previousUntil ? "previous" : null;
   }
 
   /** Using the current token ends the previous token's grace. */
-  private tokenMatches(lease: Live | undefined, token: string): boolean {
-    const which = this.peekToken(lease, token);
-    if (which === "current" && lease !== undefined) {
+  private tokenMatches(lease: Live, token: string, now: number): boolean {
+    const which = this.peekToken(lease, token, now);
+    if (which === "current") {
       lease.previousDigest = null;
     }
     return which !== null;
@@ -336,13 +336,20 @@ export class LeaseStore {
   renew(frame: LeaseRenewFrame): RenewResult {
     this.sweep();
     const lease = this.live.get(frame.jobId);
-    if (lease === undefined || !this.tokenMatches(lease, frame.jobToken)) {
+    if (lease === undefined) {
+      return "unknown";
+    }
+    return this.renewLease(lease, frame, this.now());
+  }
+
+  /** The renewal of one live lease at `now`; the caller has swept. */
+  private renewLease(lease: Live, frame: LeaseRenewFrame, now: number): RenewResult {
+    if (!this.tokenMatches(lease, frame.jobToken, now)) {
       return "unknown";
     }
     if (lease.leaseId !== frame.leaseId || lease.epoch !== frame.epoch) {
       return "stale";
     }
-    const now = this.now();
     const capAt = lease.grantedAt + LEASE_MAX_LIFE_MS;
     if (lease.expiresAt >= capAt) {
       return "stale";
@@ -361,6 +368,11 @@ export class LeaseStore {
     if (lease === undefined || lease.leaseId !== leaseId || lease.epoch !== epoch) {
       return "stale";
     }
+    return this.appendChunk(lease, chunk);
+  }
+
+  /** Record one chunk on a live lease; the caller has swept. */
+  private appendChunk(lease: Live, chunk: SinkChunk): SinkResult {
     const charge = chargeOf(chunk);
     if (
       lease.sink.length >= MAX_SINK_CHUNKS_PER_JOB ||
@@ -383,11 +395,11 @@ export class LeaseStore {
   applyBatch(jobId: string, bearer: string, frames: readonly BatchFrame[]): BatchResult {
     this.sweep();
     const lease = this.live.get(jobId);
-    const bearerKind = this.peekToken(lease, bearer);
+    const now = this.now();
+    const bearerKind = this.peekToken(lease, bearer, now);
     if (lease === undefined || bearerKind === null) {
       return "unknown";
     }
-    const now = this.now();
     const capAt = lease.grantedAt + LEASE_MAX_LIFE_MS;
     // Validation is read-only: nothing, including the previous token's grace, changes until every check has passed.
     let simulatedExpiry = lease.expiresAt;
@@ -399,7 +411,7 @@ export class LeaseStore {
         return "stale";
       }
       if (item.kind === "renew") {
-        if (this.peekToken(lease, item.frame.jobToken) === null) {
+        if (this.peekToken(lease, item.frame.jobToken, now) === null) {
           return "unknown";
         }
         if (simulatedExpiry >= capAt) {
@@ -421,9 +433,9 @@ export class LeaseStore {
     }
     for (const item of frames) {
       if (item.kind === "renew") {
-        this.renew(item.frame);
+        this.renewLease(lease, item.frame, now);
       } else {
-        this.append(jobId, lease.leaseId, lease.epoch, item.chunk);
+        this.appendChunk(lease, item.chunk);
       }
     }
     if (bearerKind === "current") {
