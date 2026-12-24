@@ -173,9 +173,11 @@ interface ParseFlagsOptions {
    * in `--json` and as a flag.
    */
   readonly rejectDuplicateFlags?: boolean;
+  /** Refuse `--json` more than once, and leave every other repeat as it is. */
+  readonly singleJson?: boolean;
   /**
-   * Keys that take one source: refused when repeated inside `--json`, given by
-   * two `--json` payloads, or given both in `--json` and as a flag.
+   * Keys that take one source: refused when repeated inside `--json`, or given
+   * both in `--json` and as a flag.
    */
   readonly singleSourceKeys?: ReadonlySet<string>;
 }
@@ -223,15 +225,13 @@ function repeatedOption(key: string): CliUsageError {
 
 /**
  * Record which single-source keys one `--json` object carries, refusing a key
- * the text repeats or an earlier `--json` object already carried.
+ * the text repeats.
  */
 function claimJsonKeys(raw: string, parsed: object, keys: ReadonlySet<string>, claimed: Set<string>): void {
   const repeated = firstDuplicateJsonKey(raw, keys);
   if (repeated !== undefined) throw repeatedOption(repeated);
   for (const key of keys) {
-    if (!Object.hasOwn(parsed, key)) continue;
-    if (claimed.has(key)) throw repeatedOption(key);
-    claimed.add(key);
+    if (Object.hasOwn(parsed, key)) claimed.add(key);
   }
 }
 
@@ -278,6 +278,15 @@ const EXACT_PAYLOAD_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   'work-order held': new Set(['nowIso', 'projectId']),
   'work-order drop-held': new Set(['workOrderId', 'yes']),
   'work-order inspect': new Set(['workOrderId']),
+  // `questions digest` stays unlisted: its own refusal names the flag.
+  'questions ask': new Set(['file']),
+  'questions list': new Set(['state', 'since', 'limit', 'before']),
+  'questions show': new Set(['positional']),
+  'questions answer': new Set(['positional', 'revision', 'accept', 'reject', 'option', 'text', 'reason']),
+  'questions sync': new Set(),
+  'questions expire': new Set(),
+  'questions acknowledge': new Set(['positional', 'by']),
+  'questions wait': new Set(['positional', 'max', 'interval']),
 };
 
 /** Refuse a key outside the command's list; the message never echoes the key or a value. */
@@ -299,6 +308,7 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
   const positionals: string[] = [];
   let jsonPayload: Payload | undefined;
   const rejectDuplicates = options?.rejectDuplicateFlags === true;
+  const singleJson = rejectDuplicates || options?.singleJson === true;
   const flagKeys = new Set<string>();
   const singleSourceKeys = options?.singleSourceKeys ?? new Set<string>();
   const jsonSourceKeys = new Set<string>();
@@ -321,7 +331,7 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
         throw new CliUsageError('--json requires a JSON payload argument');
       }
       refuseOversizedJson(raw);
-      if (rejectDuplicates && jsonPayload !== undefined) {
+      if (singleJson && jsonPayload !== undefined) {
         throw new CliUsageError('Option --json must not be specified more than once.');
       }
       index += 1;
@@ -1097,6 +1107,8 @@ fires no action and touches no coordination request.
                                  --limit (1 to 500) prints one page, newest
                                  first; page.nextBefore is the --before value
                                  of the next page, or null at the end
+  digest                         print a short list of the open questions
+                                 that still need the owner; takes no flags
   show <id>                      print one question's full record
   answer <id> --revision <n>     answer a two-way question at the revision
                                  you saw, with exactly one of:
@@ -1105,9 +1117,13 @@ fires no action and touches no coordination request.
     --option <id> [--text <text>]  answer with another option and free text
   sync                           re-read every open one-way question's linked
                                  signed decision and settle answered/rejected
-  expire                         move open two-way questions past their
-                                 expiry to expired; they stay blocking and
-                                 are re-asked, never dropped
+  expire                         settle two-way questions past their expiry:
+                                 one with a default that applies is answered
+                                 with it, one whose default waits for the
+                                 owner stays open and is listed as overdue,
+                                 and one without a default moves to expired,
+                                 stays blocking and is re-asked. A one-way
+                                 question is never expired
   acknowledge <id> --by <name>   record that the asker acted on the answer
   wait <id> [--max 30m] [--interval 15s]
                                  poll until the question settles, syncing
@@ -1282,7 +1298,7 @@ Commands:
   coordination register-profile|capabilities-grant|capabilities|request-decision|resolve-auth|consume-auth|publish-observation|attention|attention-items|attention-dismiss|send-relay|ack-relay|outstanding|sign-decision|owner-key
     (sign-decision --pre-sign --action-scope merge:import-shadow --repository <owner/repo> --project <id> --expires-at <iso> --key <path> --yes pre-signs the standing grant before request-decision)
     (owner-key init --out <path> generates a 0600 Ed25519 owner key file; owner-key public --key <path> derives the public key)
-  questions ask|list|show|answer|sync|expire|acknowledge|wait
+  questions ask|list|show|digest|answer|sync|expire|acknowledge|wait
   owner-items add|list|resolve|withdraw
   todo [--project <id>] [--kind <kind>] [--all] [--json]
   plan import|check|link-pr|declare|brief-check|list
@@ -1696,6 +1712,7 @@ export async function runCli(
     const payload = parseFlags(rest, {
       allowPositional,
       rejectDuplicateFlags: group === 'scorecard',
+      singleJson: group === 'questions',
       ...(group === 'owner-items' && subcommand === 'add'
         ? { repeatableKeys: new Set(['ref']) }
         : {}),
