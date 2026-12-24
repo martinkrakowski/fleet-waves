@@ -59,13 +59,13 @@ function fakeExecutor(
   };
 }
 
-/** Reads succeed via git/test/cat; nothing exists (test exits 1). */
+/** Reads succeed via git/test/sh; nothing exists (test exits 1). */
 function readingFake(): { executor: CommandExecutorPort; calls: RunCall[] } {
   return fakeExecutor((call) => {
     switch (call.argv[0]) {
       case 'test':
         return { exitCode: 1 };
-      case 'cat':
+      case 'sh':
         return { exitCode: 0, stdout: '# brief prose\n' };
       default:
         return {};
@@ -160,7 +160,7 @@ describe('alias-only recorded host routing (SEC-1)', () => {
       expect(content).toBe('# brief prose\n');
       expect(recorder.seen).toEqual([ALIAS_ONLY_RECORD]);
       expect(configured.calls).toEqual([]);
-      expect(resolved.calls.map((call) => call.argv[0])).toContain('cat');
+      expect(resolved.calls.map((call) => call.argv[0])).toContain('sh');
     });
   });
 
@@ -254,7 +254,7 @@ describe('alias-only recorded host routing (SEC-1)', () => {
       const content = await adapter.readBriefFile(WORKTREE, '.lane/brief.md', LEGACY_RECORD);
 
       expect(content).toBe('# brief prose\n');
-      expect(configured.calls.map((call) => call.argv[0])).toContain('cat');
+      expect(configured.calls.map((call) => call.argv[0])).toContain('sh');
     });
 
     it('(regression guard) no recorded block (undefined) runs on the configured executor and never calls the helper', async () => {

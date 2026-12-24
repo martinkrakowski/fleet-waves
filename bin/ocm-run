@@ -946,7 +946,7 @@ ocm_create_session() {
 
 # The detached log in a local worktree is written only to an absent or plain file in a real
 # .lane folder, never through a link: what is there came from a lane, and is judged by type
-# alone. Asked before every launch.
+# and link count alone. Asked before every launch.
 ocm_detach_log_plain() {
   [ -n "$ocm_logdir" ] || return 0
   if [ -h "$ocm_logdir" ] || [ ! -d "$ocm_logdir" ]; then
@@ -955,6 +955,16 @@ ocm_detach_log_plain() {
   fi
   if [ -h "$ocm_log" ] || { [ -e "$ocm_log" ] && [ ! -f "$ocm_log" ]; }; then
     echo "ocm-run: $ocm_log is not a plain file; not writing the detached log" >&2
+    return 1
+  fi
+  [ -e "$ocm_log" ] || return 0
+  # find, not stat: the stat options differ between hosts.
+  ocm_links=$(find "$ocm_log" -prune -links +1 2>/dev/null) || {
+    echo "ocm-run: could not read the link count of $ocm_log; not writing the detached log" >&2
+    return 1
+  }
+  if [ -n "$ocm_links" ]; then
+    echo "ocm-run: $ocm_log has another name; not writing the detached log" >&2
     return 1
   fi
 }
