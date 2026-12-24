@@ -455,6 +455,15 @@
     ]
   },
   {
+    "method": "GET",
+    "path": "/v1/reaper/findings",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
     "method": "POST",
     "path": "/v1/relays",
     "envelope": [
@@ -466,6 +475,24 @@
   {
     "method": "POST",
     "path": "/v1/relays/[id]/acknowledgement",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/v1/requests",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/v1/requests/[id]",
     "envelope": [
       "operationId",
       "code",
@@ -700,6 +727,15 @@
   {
     "method": "POST",
     "path": "/v1/verifications/[id]/receipt",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/v1/work-orders",
     "envelope": [
       "operationId",
       "code",

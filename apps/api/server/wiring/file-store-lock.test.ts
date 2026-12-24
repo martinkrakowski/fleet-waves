@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FileLockTimeoutError, withFileLock, writeJsonAtomically, type LockTakeoverInfo } from './file-store.js';
 
-const DEAD_PID = 4242;
+// Above every id Linux gives out, and the largest a lock record may carry: no test worker has it.
+const DEAD_PID = 4_194_304;
 const HOST = 'test.host';
 const BOOT = 'boot-current';
 const HEX = '0123456789abcdef';
@@ -53,6 +54,14 @@ describe('withFileLock takeover of a gone holder (copy-parity suite)', () => {
     expect(seen).toEqual([
       expect.objectContaining({ deadPid: DEAD_PID, reason: 'dead-pid', format: 'legacy-host', lockPath }),
     ]);
+  });
+
+  it('takes over a lock whose dead process id is plausible and is not the id of this test run', async () => {
+    expect(DEAD_PID).toBeGreaterThan(process.pid);
+    await fs.writeFile(lockPath, json(), 'utf8');
+    const seen: LockTakeoverInfo[] = [];
+    await withFileLock(lockPath, () => undefined, { ...probes, onTakeover: (i) => void seen.push(i) });
+    expect(seen).toEqual([expect.objectContaining({ deadPid: DEAD_PID, reason: 'dead-pid' })]);
   });
 
   // red-first

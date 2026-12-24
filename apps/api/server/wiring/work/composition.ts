@@ -17,6 +17,8 @@ import {
   LaneUsageLogFileAdapter,
   MergeRecordRepositoryAdapter,
   ExecutionRunnerAdapter,
+  InMemoryReaperFindingRepositoryAdapter,
+  ReaperFindingRepositoryAdapter,
   ForgeActionAdapter,
   OpencodeApiUsageAdapter,
   ConductorHaltAdapter,
@@ -88,7 +90,9 @@ import {
   ListAttemptsUseCase,
   ListAttemptJournalUseCase,
   ListConductorPassesUseCase,
+  ListReaperFindingsUseCase,
   ListUnregisteredProjectsUseCase,
+  ListWorkOrdersUseCase,
   PrepareBriefPackageUseCase,
   PrepareFixAttemptUseCase,
   PreparePullRequestFeedbackFixUseCase,
@@ -145,6 +149,8 @@ export interface WorkComposition {
    */
   attemptExecutorFor?: (attempt: AttemptRecord) => CommandExecutorPort | null;
   listAttempts: ListAttemptsUseCase;
+  // GET /v1/work-orders: the read-only list over a read-only repository
+  listWorkOrders: ListWorkOrdersUseCase;
   // GET /v1/runs: the read-only conductor schedule (A-R-1)
   listLaneRuns: ListLaneRunsUseCase;
   // GET /v1/runs*: the read-only board, detail and keyed journal reads (A-R)
@@ -153,6 +159,8 @@ export interface WorkComposition {
   watchLaneRun: Pick<WatchLaneRunUseCase, "watchLaneRun" | "execute">;
   // GET /v1/runs/passes: the recorded conductor pass traces (VZ6)
   listConductorPasses: ListConductorPassesUseCase;
+  // GET /v1/reaper/findings: the bounded list of open findings
+  listReaperFindings: ListReaperFindingsUseCase;
   listAttemptJournal: ListAttemptJournalUseCase;
   probeProject: ProbeProjectUseCase;
   /**
@@ -388,10 +396,12 @@ function unconfiguredWorkComposition(): WorkComposition {
     inspectWorkOrder: new InspectWorkOrderUseCase(),
     inspectAttempt: new InspectAttemptUseCase(),
     listAttempts: new ListAttemptsUseCase(),
+    listWorkOrders: new ListWorkOrdersUseCase(),
     listLaneRuns: new ListLaneRunsUseCase(),
     laneRunReads: new LaneRunBoardReads(),
     watchLaneRun: new WatchLaneRunUseCase(),
     listConductorPasses: new ListConductorPassesUseCase(),
+    listReaperFindings: new ListReaperFindingsUseCase(),
     listAttemptJournal: new ListAttemptJournalUseCase(),
     probeProject: new ProbeProjectUseCase(),
     probeLimiter: new ProbeLimiter(),
@@ -799,6 +809,10 @@ export function createConfiguredWorkComposition(
       return resolved.ok ? resolved.executor : null;
     },
     listAttempts: new ListAttemptsUseCase({ attemptRepo, workOrderRepo, journal }),
+    listWorkOrders: new ListWorkOrdersUseCase({
+      workOrderRepo: readOnlyWorkOrderRepo,
+      isProxy: types.isProxy,
+    }),
     listLaneRuns: new ListLaneRunsUseCase({
       runRepo: laneRunRepo,
       runJournal: laneRunJournal,
@@ -821,6 +835,13 @@ export function createConfiguredWorkComposition(
     }),
     watchLaneRun: new WatchLaneRunUseCase({ streamTail, isProxy: types.isProxy }),
     listConductorPasses: new ListConductorPassesUseCase({ passTrace: conductorPassTrace }),
+    listReaperFindings: new ListReaperFindingsUseCase({
+      // The list only reads; the store has no read-only mode to ask for.
+      findings: hasDurableStateDir
+        ? new ReaperFindingRepositoryAdapter({ stateDir: stateDir as string })
+        : new InMemoryReaperFindingRepositoryAdapter(),
+      isProxy: types.isProxy,
+    }),
     listAttemptJournal: new ListAttemptJournalUseCase({ attemptRepo, journal }),
     readOwnerTodo: new ReadOwnerTodoUseCase({
       ownerItemsRead: new OwnerItemsReadAdapter(

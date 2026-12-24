@@ -11,6 +11,7 @@
 
 import { randomBytes } from "node:crypto";
 import { describeFailure } from "./api/describe-failure";
+import { discard, hasSafeJsonStructure, readBoundedUpstreamJson } from "./bounded-json";
 import {
   WRITE_OPERATIONS,
   isSafeTargetPath,
@@ -33,7 +34,10 @@ export const MAX_WEB_SESSIONS = 16;
 export const DEFAULT_WEB_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 
 const MAX_JSON_BODY_BYTES = 65_536;
-const MAX_JSON_DEPTH = 8;
+
+/** Byte limit for one write answer; the login answer takes the reader's default. */
+const MAX_WRITE_ANSWER_BYTES = 1_048_576;
+const OVERSIZED_ANSWER_ERROR = "the api boundary answer exceeded the allowed size";
 
 /**
  * Hard byte bound for one token-exchange answer. The answer is read through a
@@ -271,25 +275,6 @@ export type BoundedJsonBody =
   | { readonly ok: true; readonly body: Record<string, unknown> }
   | { readonly ok: false; readonly status: number; readonly error: string };
 
-function hasSafeJsonStructure(value: unknown, depth: number): boolean {
-  if (value === null || typeof value !== "object") {
-    return true;
-  }
-  if (depth > MAX_JSON_DEPTH) {
-    return false;
-  }
-  const record = value as Record<string, unknown>;
-  for (const key of Object.keys(record)) {
-    if (FORBIDDEN_KEYS.has(key)) {
-      return false;
-    }
-    if (!hasSafeJsonStructure(record[key], depth + 1)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /**
  * Read the request body under a hard byte bound. The body is streamed chunk by
  * chunk (never buffered whole first), the reader is cancelled as soon as the
@@ -305,6 +290,7 @@ export async function readBoundedJsonBody(
   if (contentLength !== null) {
     const parsedLength = Number(contentLength);
     if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      discard(request.body);
       return { ok: false, status: 413, error: "Payload Too Large: the request body exceeds the allowed size" };
     }
   }
@@ -367,7 +353,7 @@ export async function readBoundedJsonBody(
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { ok: false, status: 400, error: "Bad Request: the request body must be a JSON object" };
   }
-  if (!hasSafeJsonStructure(parsed, 1)) {
+  if (!hasSafeJsonStructure(parsed)) {
     return {
       ok: false,
       status: 400,
@@ -470,12 +456,11 @@ async function loginIntoReservedSlot(
     return { status: 502, body: { error: "the api boundary refused the web login" } };
   }
 
-  let parsed: unknown;
-  try {
-    parsed = await response.json();
-  } catch {
-    return { status: 502, body: { error: "the api boundary web login answer was unreadable" } };
+  const answer = await readBoundedUpstreamJson(response);
+  if (!answer.ok && answer.reason === "too-large") {
+    return { status: 502, body: { error: OVERSIZED_ANSWER_ERROR } };
   }
+  const parsed = answer.ok ? answer.value : null;
   if (!isWebLoginSuccessBody(parsed)) {
     return { status: 502, body: { error: "the api boundary web login answer was unreadable" } };
   }
@@ -522,7 +507,7 @@ function isExchangeTokenSuccessBody(value: unknown, scope: MintCacheKey): value 
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return false;
   }
-  if (!hasSafeJsonStructure(value, 1)) {
+  if (!hasSafeJsonStructure(value)) {
     return false;
   }
   const record = value as Record<string, unknown>;
@@ -879,11 +864,12 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
     };
   }
 
-  let upstreamBody: unknown;
-  try {
-    upstreamBody = await upstream.json();
-  } catch {
-    upstreamBody = { error: "the api boundary answer was unreadable" };
+  const answer = await readBoundedUpstreamJson(upstream, MAX_WRITE_ANSWER_BYTES);
+  if (answer.ok) {
+    return { status: upstream.status, body: answer.value };
   }
-  return { status: upstream.status, body: upstreamBody };
+  if (answer.reason === "too-large") {
+    return { status: 502, body: { error: OVERSIZED_ANSWER_ERROR } };
+  }
+  return { status: upstream.status, body: { error: "the api boundary answer was unreadable" } };
 }
