@@ -96,6 +96,9 @@ run_one() {
           [ -f "__T__/config-fail" ] && exit 255
           if [ -f "__T__/config-listing" ]; then cat "__T__/config-listing"; else git "$@"; fi
           ;;
+        ls-files)
+          if [ -f "__T__/index-listing" ]; then cat "__T__/index-listing"; else git "$@"; fi
+          ;;
         *) git "$@" ;;
       esac
       ;;
@@ -572,9 +575,105 @@ check 'run and commit use only the git folder of the named clone' '[ -z "$why" ]
 
 why=''
 fresh g1; mkdir "$T/container/g1/src"; git init -q "$T/container/g1/src/n"; shape g1 nested-repository
-fresh g2; git -C "$T/container/g2" update-index --add --cacheinfo "160000,$before,src/n"; shape g2 gitlink
+fresh g2; git -C "$T/container/g2" update-index --add --cacheinfo "160000,$before,src/n"
+git -C "$T/container/g2" -c commit.gpgsign=false commit -q -m link; shape g2 entry-mode
 [ -z "$why" ] || echo "not as expected:$why"
 check 'run and commit refuse a nested repository or a gitlink' '[ -z "$why" ]'
+
+why=''
+for miss in head:HEAD objects:objects refs:refs config:config; do
+  part=${miss#*:}; miss=${miss%:*}
+  fresh "m-$miss"; rm -rf "$T/container/m-$miss/.git/$part"
+  # A repository at the folder above the clones must never be used instead.
+  git init -q "$T/container"
+  git -C "$T/container" -c commit.gpgsign=false commit -q --allow-empty -m above
+  above=$(git -C "$T/container" rev-parse HEAD)
+  shape "m-$miss" incomplete-git-folder
+  [ "$(git -C "$T/container" rev-parse HEAD)" = "$above" ] || why="$why above-moved-$miss"
+  rm -rf "$T/container/.git"
+done
+fresh pin; : > "$T/ssh-decoded.log"; : > "$T/guard-count"
+run run --name pin --model m --brief .lane/x.md
+run commit --name pin --message-file "$T/msg" -- a.ts
+calls=$(grep -cx git "$T/ssh-decoded.log")
+[ "$calls" -gt 5 ] || why="$why few-calls"
+[ "$(grep -cx -- "--git-dir=$T/container/pin/.git" "$T/ssh-decoded.log")" = "$calls" ] || why="$why git-dir"
+[ "$(grep -cx -- "--work-tree=$T/container/pin" "$T/ssh-decoded.log")" = "$calls" ] || why="$why work-tree"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'every git command names the git folder and work tree of the clone' '[ -z "$why" ]'
+
+# An index file written by hand, with one entry whose path leaves the clone.
+craft_index() { # $1: clone name, $2: four mode bytes as printf escapes, $3: path
+  len=${#3}
+  {
+    printf 'DIRC\000\000\000\002\000\000\000\001'
+    head -c 24 /dev/zero
+    printf "$2"
+    head -c 31 /dev/zero
+    printf '\001\000'
+    printf "\\$(printf '%03o' "$len")"
+    printf '%s' "$3"
+    head -c "$((8 - (62 + len) % 8))" /dev/zero
+    head -c 20 /dev/zero
+  } > "$T/container/$1/.git/index"
+}
+why=''
+git init -q "$T/away"
+(
+  cd "$T/away" || exit 1
+  echo i > f
+  git add f
+  git -c commit.gpgsign=false commit -q -m i
+)
+git -C "$T/away" config filter.mark.clean "$T/mark"
+git -C "$T/away" config core.fsmonitor "$T/mark"
+echo 'f filter=mark' > "$T/away/.git/info/attributes"
+touch -t 200001010000 "$T/away/f"
+echo 'outside content' > "$T/outside-file"
+blob=$(git hash-object "$T/outside-file")
+rm -f "$marker"
+for spec in 'x1|\000\000\340\001|src/../../../away' 'x2|\000\000\201\244|src/../../../outside-file'; do
+  n=${spec%%|*}; rest=${spec#*|}
+  fresh "$n"; mkdir "$T/container/$n/src"; echo s > "$T/container/$n/src/s"
+  craft_index "$n" "${rest%%|*}" "${rest#*|}"
+  git -C "$T/container/$n" ls-files --stage | grep -q '\.\./' || why="$why not-crafted-$n"
+  : > "$T/guard-count"
+  run run --name "$n" --model m --brief .lane/x.md
+  craft_index "$n" "${rest%%|*}" "${rest#*|}"
+  run commit --name "$n" --message-file "$T/msg" -- src
+  [ "$(rc)" = 0 ] || why="$why commit-$n"
+  [ "$(git -C "$T/container/$n" ls-tree -r --name-only HEAD | tr '\n' ' ')" = ".gitignore a.ts src/s " ] || why="$why tree-$n"
+  git -C "$T/container/$n" cat-file -e "$blob" 2>/dev/null && why="$why read-$n"
+done
+[ ! -e "$marker" ] || why="$why ran"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit build a new index from HEAD and never read the one in the clone' '[ -z "$why" ]'
+
+why=''
+fresh e1
+h=0000000000000000000000000000000000000001
+for spec in "160000 $h 0|a|entry-mode" "160001 $h 0|a|entry-mode" "040000 $h 0|a|entry-mode" \
+  "100644 $h 0|../a|entry-path" "100644 $h 0|a/../../b|entry-path" "100644 $h 0|a/..|entry-path" \
+  "100644 $h 0|/a|entry-path" "100644 $h 0|\"../a b\"|entry-path"; do
+  meta=${spec%%|*}; rest=${spec#*|}
+  printf '%s\t%s\n' "$meta" "${rest%|*}" > "$T/index-listing"
+  shape e1 "${rest##*|}"
+done
+printf '100644 %s 0\t..a/b..\n100755 %s 0\tc\n120000 %s 0\td\n' "$h" "$h" "$h" > "$T/index-listing"
+: > "$T/guard-count"
+run commit --name e1 --message-file "$T/msg" -- a.ts
+[ "$(rc)" = 0 ] || why="$why plain-entries"
+rm -f "$T/index-listing"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit accept only plain, executable and link entries with paths inside the clone' '[ -z "$why" ]'
+
+fresh o1
+echo 'staged by the lane' > "$T/container/o1/extra"
+git -C "$T/container/o1" add extra
+# A replace ref that swaps the tree of HEAD for an empty one.
+git -C "$T/container/o1" replace "$(git -C "$T/container/o1" rev-parse 'HEAD^{tree}')" "$(git -C "$T/container/o1" mktree </dev/null)"
+run commit --name o1 --message-file "$T/msg" -- a.ts
+check 'commit records only the given paths on top of the real HEAD' '[ "$(rc)" = 0 ] && [ "$(git -C "$T/container/o1" --no-replace-objects diff --name-status HEAD~1 HEAD | tr "\t" " ")" = "M a.ts" ]'
 
 fresh id1
 git -C "$T/container/id1" config user.name 'name from the clone'

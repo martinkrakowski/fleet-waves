@@ -28,6 +28,7 @@
 # setting outside the allowed names, or cannot be read; or a clone whose layout is not the expected one).
 # Every git command run in the clone carries fixed settings, so it does not take them from the clone.
 # commit records the git identity of the machine that runs this script.
+# run and commit build the clone's index again from HEAD, so commit records the given paths only.
 # The orchestrator runs the project's gate on the fetched branch before pushing it anywhere. This
 # script pushes only to the operator-configured AGY_ROUND_SSH/AGY_ROUND_ROOT clone; it has no forge
 # step of its own, and pointing those variables at a forge is an operator error it cannot detect.
@@ -63,6 +64,7 @@ die_usage() { echo "agy-round: $1" >&2; usage >&2; exit 2; }
 nl='
 '
 cr=$(printf '\r')
+tab=$(printf '\t')
 at=$(printf '\100')
 
 reject_nl() { # $1: label, $2: value
@@ -170,11 +172,13 @@ validate_settle() {
   fi
 }
 
-# rgit: the start of every git command run in a clone. The -c settings win over the clone's own.
+# rgit: the start of every git command run in a clone. The git folder and work tree are named, so
+# git never looks for them, and the -c settings win over the clone's own.
 rgit() { # $1: dir, $2: optional option that goes before -C
-  printf 'git %s-C %s' "${2:+$2 }" "$(shq "$1")"
+  printf 'git %s-C %s --git-dir=%s --work-tree=%s' "${2:+$2 }" "$(shq "$1")" "$(shq "$1/.git")" "$(shq "$1")"
   printf ' -c %s' core.fsmonitor=false core.hooksPath=/dev/null core.untrackedCache=false \
-    core.attributesFile=/dev/null commit.gpgSign=false gc.auto=0 maintenance.auto=false
+    core.attributesFile=/dev/null core.useReplaceRefs=false commit.gpgSign=false gc.auto=0 \
+    maintenance.auto=false
 }
 
 # The only local setting names a clone may carry. Anything else is refused.
@@ -234,6 +238,7 @@ d=$1
 [ -d "$d" ] && [ ! -L "$d" ] || no clone-folder
 g=$d/.git
 [ -d "$g" ] && [ ! -L "$g" ] || no git-folder
+[ -f "$g/HEAD" ] && [ -f "$g/config" ] && [ -d "$g/objects" ] && [ -d "$g/refs" ] || no incomplete-git-folder
 # Only plain folders and files with one name each.
 found=$(find "$g" \( ! -type f ! -type d \) -o \( -type f ! -links 1 \)) || exit 1
 [ -z "$found" ] || no linked-entry
@@ -257,24 +262,36 @@ refuse_layout() { # $1: what is not as expected
   exit 75
 }
 
-# check_clone: exit 75 unless the clone has the expected layout, only allowed setting names, and no
-# gitlink in its index. Run before the first git command that works on the clone's content.
+# fresh_index: the index of the clone is never read. It is removed and built again from HEAD, and
+# may then hold only plain, executable and link entries with paths inside the clone.
+fresh_index() { # $1: dir
+  staged=$(ssh -o BatchMode=yes "$AGY_ROUND_SSH" \
+    "rm -f -- $(shq "$1/.git/index") && $(rgit "$1") read-tree HEAD && $(rgit "$1") ls-files --stage") \
+    || { echo "agy-round: could not read the clone's index" >&2; exit 75; }
+  [ -n "$staged" ] || return 0
+  if printf '%s\n' "$staged" | grep -aqEv '^(100644|100755|120000) '; then
+    refuse_layout entry-mode
+  fi
+  # A path is quoted by git when it holds unusual characters.
+  if printf '%s\n' "$staged" | grep -aqE "$tab\"?(/|(.*/)?\\.\\.(/|\"?\$))"; then
+    refuse_layout entry-path
+  fi
+}
+
+# check_clone: exit 75 unless the clone has the expected layout and only allowed setting names, then
+# build a fresh index. Run before the first git command that works on the clone's content.
 check_clone() { # $1: dir
   shape=$(layout_script | ssh -o BatchMode=yes "$AGY_ROUND_SSH" "sh -s -- $(shq "$1")") \
     || { echo "agy-round: could not read the clone's settings" >&2; exit 75; }
   case "$shape" in
     ok) ;;
-    clone-folder | git-folder | linked-entry | unknown-entry | borrowed-objects | nested-repository)
+    clone-folder | git-folder | incomplete-git-folder | linked-entry | unknown-entry | borrowed-objects | nested-repository)
       refuse_layout "$shape"
       ;;
     *) refuse_layout unreadable ;;
   esac
   check_settings "$1"
-  staged=$(ssh -o BatchMode=yes "$AGY_ROUND_SSH" "$(rgit "$1") ls-files --stage") \
-    || { echo "agy-round: could not read the clone's index" >&2; exit 75; }
-  case "$nl$staged" in
-    *"${nl}160000 "*) refuse_layout gitlink ;;
-  esac
+  fresh_index "$1"
 }
 
 # The identity of this machine: the clone's own is never used.
