@@ -4,14 +4,15 @@
  * the time an item left the open list (applied before the cut at the limit),
  * one entry per item id. Gating and gated blocks are derived from the record,
  * never stored. An invalid filter, a non-object filter or an unreadable filter
- * is refused; an unreadable store is reported as unknown. Reading writes
- * nothing.
+ * is refused; an unreadable store is reported as unknown. Each text field is
+ * listed as it is shown, without direction marks; reading writes nothing.
  */
 
 import {
   isOwnerItemGating,
   ownerItemGatedBlocks,
   ownerItemLeftAtIso,
+  shownOwnerItem,
   timestampErrorValue,
 } from '../../domain/entities/OwnerItem.js';
 import { OWNER_ITEM_KINDS, type OwnerItemKindValue } from '../../domain/value-objects/OwnerItemKind.vo.js';
@@ -147,7 +148,7 @@ export class ListOwnerItemsUseCase implements ListOwnerItemsPort {
         continue;
       }
       items.push({
-        item,
+        item: shownOwnerItem(item),
         revision,
         gating: isOwnerItemGating(item),
         gatedBlocks: ownerItemGatedBlocks(item),

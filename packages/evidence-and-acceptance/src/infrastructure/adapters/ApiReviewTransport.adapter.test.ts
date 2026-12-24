@@ -170,6 +170,116 @@ describe('decodeApiVerdict: a malformed verdict is unknown with a reason, never 
     expect(parsed.result).toBe('fail');
     expect(parsed.findings[0]?.summary.length).toBe(2000);
   });
+
+  it('an unsafe path is dropped and its finding kept', () => {
+    const up = '.'.repeat(2);
+    const unsafe = [
+      ['', 'etc', 'a.ts'].join('/'),
+      ['C:', 'a.ts'].join('/'),
+      ['src', 'a.ts'].join('\\'),
+      [up, 'a.ts'].join('/'),
+      ['src', up, 'a.ts'].join('/'),
+      ['.', 'a.ts'].join('/'),
+      ['src', '', 'a.ts'].join('/'),
+      'src/',
+      ['src/a', 'ts'].join(String.fromCharCode(0)),
+      ['src/a', 'ts'].join(String.fromCharCode(10)),
+      ['-', 'a.ts'].join(''),
+      ['~', 'a.ts'].join('/'),
+      ['https:', '', 'example.test', 'a.ts'].join('/'),
+      ['src', ['ghp', 'a'.repeat(30)].join('_')].join('/'),
+      'a'.repeat(501),
+    ];
+    for (const filePath of unsafe) {
+      const parsed = decodeApiVerdict({ result: 'fail', findings: [{ severity: 'major', summary: 'x', filePath, line: 3 }] });
+      expect(parsed.result).toBe('fail');
+      expect(parsed.findings).toHaveLength(1);
+      expect(parsed.findings[0]).toMatchObject({ severity: 'major', summary: 'x', filePath: null, line: 3 });
+    }
+    for (const filePath of ['src/a.ts', '.github/a.yml', 'src/a..b.ts', 'a'.repeat(500)]) {
+      const parsed = decodeApiVerdict({ result: 'fail', findings: [{ severity: 'major', summary: 'x', filePath, line: 3 }] });
+      expect(parsed.findings[0]?.filePath).toBe(filePath);
+    }
+  });
+
+  it('a summary with a known shape is withheld and the finding still counts', () => {
+    const shaped = ['ghp', 'a'.repeat(30)].join('_');
+    const summaries = [
+      `value ${shaped} in the diff`,
+      `value ${shaped.slice(0, 8)} ${shaped.slice(8)}`,
+      `value ${shaped.slice(0, 8)}${String.fromCharCode(0)}${shaped.slice(8)}`,
+      `${'y '.repeat(900)}${shaped}`,
+    ];
+    const parsed = decodeApiVerdict({
+      result: 'fail',
+      findings: [...summaries, 'naming'].map((summary) => ({ severity: 'blocker', summary, filePath: 'a.ts', line: 1 })),
+    });
+    expect(parsed.result).toBe('fail');
+    expect(parsed.findings.map((f) => f.summary)).toEqual([...summaries.map(() => 'finding text withheld'), 'naming']);
+    expect(parsed.findings.map((f) => f.severity)).toEqual(Array.from({ length: 5 }, () => 'blocker'));
+  });
+
+  const decodeSummary = (summary: string) =>
+    decodeApiVerdict({ result: 'fail', findings: [{ severity: 'major', summary, filePath: null, line: null }] }).findings[0]
+      ?.summary;
+
+  it('ordinary review prose is kept as written', () => {
+    const prose = [
+      'A disk-full error is swallowed, so the caller reads an empty file as a success.',
+      'The disk-full-condition-is-never-reported branch has no test.',
+      'This task-level retry hides the failure and the mask-handling code never sees it.',
+      '[resolved] rcpt-01ARZ3NDEKTSV4RRFFQ69G5FAV:review-1',
+      '[resolved] task-12:review-2 the disk-space check now returns its error to the caller',
+      '[unresolved] rcpt-prior:f-1 a risk-weighted score is still computed twice',
+      'The task-12 retry is never counted by the caller of this function.',
+      'A disk-IO failure is reported to nobody and the run continues.',
+      'Please ask-before-deleting is ignored by the cleanup step here.',
+    ];
+    expect(prose.map(decodeSummary)).toEqual(prose);
+  });
+
+  it('a key that starts a word is withheld', () => {
+    const key = ['sk', 'a1'.repeat(12)].join('-');
+    const summaries = [key, `value ${key}`, `value=${key}`, `value ${key.slice(0, 9)} ${key.slice(9)}`];
+    expect(summaries.map(decodeSummary)).toEqual(summaries.map(() => 'finding text withheld'));
+  });
+
+  it('a key that follows other characters is withheld', () => {
+    const body = 'a1B2'.repeat(6);
+    const key = ['sk', body].join('-');
+    const project = ['sk', 'proj', body].join('-');
+    const backslash = String.fromCharCode(92);
+    const lead = ['%20', '%3D', '%2F', `${backslash}n`, `${backslash}t`, 'x', 'key', 'disk', '7'];
+    const summaries = lead.flatMap((before) => [`value ${before}${key} here`, `value ${before}${project} here`]);
+    summaries.push(`value %20${['sk', 'a'.repeat(24)].join('-')}`, `value ${backslash}n${['sk', 'a'.repeat(24)].join('-')}`);
+    expect(summaries.map(decodeSummary)).toEqual(summaries.map(() => 'finding text withheld'));
+  });
+
+  it('a shape that crosses the length cap is withheld', () => {
+    const shaped = ['ghp', 'a'.repeat(30)].join('_');
+    expect(decodeSummary(`${'y '.repeat(995)}${shaped}`)).toBe('finding text withheld');
+  });
+
+  it('only a bounded part of a long summary is checked', () => {
+    const shaped = ['ghp', 'a'.repeat(30)].join('_');
+    expect(decodeSummary(`${'y '.repeat(5000)}${shaped}`)).toBe('y '.repeat(1000));
+    const units = [['BEGIN', ' '].join(''), ['eyJ', '-'].join(''), ['https:', '', 'a:'].join('/'), 'a '];
+    const started = performance.now();
+    for (const unit of units) {
+      expect(decodeSummary(unit.repeat(Math.ceil(200_000 / unit.length)))).toBeDefined();
+    }
+    expect(performance.now() - started).toBeLessThan(5000);
+  });
+
+  it('control characters in a summary become spaces', () => {
+    const controls = [0, 9, 10, 27, 127, 155, 0x202e].map((code) => String.fromCharCode(code));
+    const decode = (summary: string) =>
+      decodeApiVerdict({ result: 'fail', findings: [{ severity: 'minor', summary, filePath: null, line: null }] })
+        .findings[0]?.summary;
+    expect(decode(`a${controls.join('b')}c`)).toBe(`a ${'b '.repeat(6)}c`);
+    expect(decode(`${controls[0]}${'y'.repeat(2500)}`)).toBe('y'.repeat(2000));
+    expect(decode(controls[0] ?? '')).toBe('finding text withheld');
+  });
 });
 
 describe('createApiReviewTransport: configuration is declared, never inferred', () => {
