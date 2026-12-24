@@ -40,6 +40,7 @@ export * from "./InspectWorkOrderPort.in-port.js";
 export * from "./InventoryRelaunchPort.in-port.js";
 export * from "./LabelLaneRunParkPort.in-port.js";
 export * from "./LandChainPort.in-port.js";
+export * from "./LifecycleStatusPort.in-port.js";
 export * from "./ListAttemptJournalPort.in-port.js";
 export * from "./ListAttemptsPort.in-port.js";
 export * from "./ListConductorPassesPort.in-port.js";
