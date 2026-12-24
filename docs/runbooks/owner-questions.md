@@ -39,7 +39,7 @@ fleet-v2 questions sync
 
 ```sh
 fleet-v2 questions ask --file <path>        # one JSON question record
-fleet-v2 questions list [--state open|answered|rejected|expired|acknowledged] [--since <iso-with-zone>]
+fleet-v2 questions list [--state open|answered|rejected|expired|acknowledged] [--since <iso-with-zone>] [--limit <n> [--before <question-id>]]
 fleet-v2 questions show <question-id>
 fleet-v2 questions wait <question-id> [--max <duration>] [--interval <duration>]
 fleet-v2 questions expire
@@ -48,6 +48,7 @@ fleet-v2 questions sync
 ```
 
 - `--since` must be an ISO timestamp with an explicit zone (e.g. `2026-10-16T08:00:00Z` or `+02:00`).
+- `--limit <n>` (a whole number from 1 to 500) prints one page, newest first, with `page.nextBefore`: pass it as `--before` to read the next page; `null` means nothing older matches. `--before` needs `--limit`. A cursor that is unknown or longer than 256 characters is reported in `page` and exits `1`.
 - `wait` polls (defaulting per the CLI's `--max`/`--interval` durations) and **syncs first on every round**: a one-way question is settled by the signed owner decision its linked request carries, never by the poll. Exit `0` on a terminal answer, `1` on rejected, expired or timeout (the result says which), `2` on a usage error. A timeout fails closed — it is not an answer.
 - `acknowledge` records that the orchestrator acted on the answer; only the orchestrator's own composition writes it, never the answer path.
 
@@ -57,7 +58,7 @@ fleet-v2 questions sync
 
 | Operation | Route |
 |---|---|
-| list | `GET /v1/questions[?state=...&since=...]` |
+| list | `GET /v1/questions[?state=...&since=...&limit=...&before=...]` |
 | show | `GET /v1/questions/:id` (`404` when absent) |
 | answer | `POST /v1/questions/:id/answers` |
 
