@@ -45,9 +45,22 @@ describe("evaluateSetupStartup", () => {
 
   it("stays in normal mode unless the switch is exactly 1", () => {
     const unsafe = { FLEET_DEPLOYMENT: "staging", FLEET_API_TOKEN_FILE: "/tmp/x", PORT: "nope" };
-    for (const value of [undefined, "0", "", " 1", "1 ", "true", "01"]) {
+    for (const value of [undefined, "0", "", " 0 ", "true", "01", "11", "1 1"]) {
       expect(evaluateSetupStartup(safeEnv({ ...unsafe, FLEET_SETUP_MODE: value }))).toEqual({ mode: "normal" });
     }
+  });
+
+  it("refuses a switch that is 1 only after trimming", () => {
+    for (const value of [" 1", "1 ", "\t1\n", `1${" ".repeat(MAX_BYTES)}`]) {
+      expect(evaluateSetupStartup(safeEnv({ FLEET_SETUP_MODE: value }))).toEqual({
+        mode: "refused",
+        variable: "FLEET_SETUP_MODE",
+      });
+    }
+  });
+
+  it("goes on when the api service token file variable is blank", () => {
+    expect(evaluateSetupStartup(safeEnv({ FLEET_API_SERVICE_TOKEN_FILE: "  " }))).toMatchObject({ mode: "setup" });
   });
 
   it("ignores an oversize value of a variable when the mode is normal", () => {
@@ -57,6 +70,12 @@ describe("evaluateSetupStartup", () => {
   const REFUSALS: ReadonlyArray<readonly [string, Record<string, string | undefined>, string]> = [
     ["a deployment name", { FLEET_DEPLOYMENT: "staging" }, "FLEET_DEPLOYMENT"],
     ["an api token file", { FLEET_API_TOKEN_FILE: "/tmp/api-token" }, "FLEET_API_TOKEN_FILE"],
+    ["an api service token file", { FLEET_API_SERVICE_TOKEN_FILE: "/tmp/service-token" }, "FLEET_API_SERVICE_TOKEN_FILE"],
+    [
+      "an oversize api service token file path",
+      { FLEET_API_SERVICE_TOKEN_FILE: "s".repeat(MAX_BYTES + 1) },
+      "FLEET_API_SERVICE_TOKEN_FILE",
+    ],
     ["no origin", { __NEXT_PRIVATE_ORIGIN: undefined }, "__NEXT_PRIVATE_ORIGIN"],
     ["a localhost origin", { __NEXT_PRIVATE_ORIGIN: "http://localhost:4173" }, "__NEXT_PRIVATE_ORIGIN"],
     ["a wildcard origin", { __NEXT_PRIVATE_ORIGIN: "http://0.0.0.0:4173" }, "__NEXT_PRIVATE_ORIGIN"],
@@ -128,9 +147,57 @@ describe("readSetupToken", () => {
     return file;
   }
 
-  it("reads a private regular file once and returns the token text", () => {
+  it("returns the token text of a private regular file", () => {
     expect(readSetupToken(tokenFile("ok", GENERATED_TOKEN))).toBe(GENERATED_TOKEN);
     expect(readSetupToken(tokenFile("ok-nl", `${GENERATED_TOKEN}\n`))).toBe(GENERATED_TOKEN);
+  });
+
+  function countingFiles(overrides: Partial<SetupFileAccess> = {}): { files: SetupFileAccess; calls: string[] } {
+    const calls: string[] = [];
+    const inner: SetupFileAccess = {
+      open: () => 9,
+      fstat: () => ({ isFile: true, mode: 0o100600, size: GENERATED_TOKEN.length }),
+      read: (_fd, buffer) => buffer.write(GENERATED_TOKEN),
+      close: () => undefined,
+      ...overrides,
+    };
+    const files: SetupFileAccess = {
+      open: (file) => {
+        calls.push(`open ${file}`);
+        return inner.open(file);
+      },
+      fstat: (fd) => {
+        calls.push(`fstat ${fd}`);
+        return inner.fstat(fd);
+      },
+      read: (fd, buffer) => {
+        calls.push(`read ${fd}`);
+        return inner.read(fd, buffer);
+      },
+      close: (fd) => {
+        calls.push(`close ${fd}`);
+        inner.close(fd);
+      },
+    };
+    return { files, calls };
+  }
+
+  it("opens, reads and closes the token file once", () => {
+    const { files, calls } = countingFiles();
+    expect(readSetupToken("/fixture", files)).toBe(GENERATED_TOKEN);
+    expect(calls).toEqual(["open /fixture", "fstat 9", "read 9", "close 9"]);
+  });
+
+  it("closes the descriptor when the check or the read throws", () => {
+    const fail = (): never => {
+      throw new Error("fixture failure");
+    };
+    const check = countingFiles({ fstat: fail });
+    expect(readSetupToken("/fixture", check.files)).toBeNull();
+    expect(check.calls).toEqual(["open /fixture", "fstat 9", "close 9"]);
+    const read = countingFiles({ read: fail });
+    expect(readSetupToken("/fixture", read.files)).toBeNull();
+    expect(read.calls).toEqual(["open /fixture", "fstat 9", "read 9", "close 9"]);
   });
 
   it("refuses a file that is absent, a link, a directory or a pipe", () => {

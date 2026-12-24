@@ -165,15 +165,20 @@ const PARK_RECOMMENDATION: OwnerQuestionRecommendationRecord = {
   because: 'The parked run should continue once the owner has seen the notice.',
 };
 
-/** `fix-no-progress` cannot resume (the same head would park again): stop is the only option. */
-const STOP_ONLY_OPTIONS: readonly OwnerQuestionOptionRecord[] = [
+/**
+ * A run parked for `fix-no-progress` or `fix-seats-exhausted` cannot continue, so resume is not
+ * offered. A question needs two options: `leave` is the second one and changes nothing.
+ */
+const CANNOT_CONTINUE_OPTIONS: readonly OwnerQuestionOptionRecord[] = [
   { id: 'stop', label: 'Stop the run', consequence: 'The lane run stops; its work order is released once no slot or other run still holds it, and the lane is re-run under a new work order.' },
+  { id: 'leave', label: 'Leave the run parked', consequence: 'Nothing changes; the work order stays held until the run is stopped.' },
 ];
 
-const STOP_RECOMMENDATION: OwnerQuestionRecommendationRecord = {
-  optionId: 'stop',
-  because: 'A resume re-collects the same unchanged head and parks again.',
-};
+/** Why stop is recommended, per reason that cannot continue. */
+const CANNOT_CONTINUE_BECAUSE: ReadonlyMap<string, string> = new Map([
+  ['fix-no-progress', 'A resume re-collects the same unchanged head and parks again.'],
+  ['fix-seats-exhausted', 'Every fix seat in the plan was tried this round; a resume would fail at once.'],
+]);
 
 function doorKindFor(reason: string): OwnerQuestionDoorKind {
   return reason === ONE_WAY_REASON ? 'one-way' : 'two-way';
@@ -610,14 +615,15 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
     const blocks: readonly OwnerQuestionBlockRecord[] = [
       { kind: 'lane', ref: request.runId },
     ];
-    const stopOnly = request.reason === 'fix-no-progress' || request.reason === 'fix-seats-exhausted';
-    const recommendation = stopOnly ? STOP_RECOMMENDATION : PARK_RECOMMENDATION;
+    const stopBecause = CANNOT_CONTINUE_BECAUSE.get(request.reason);
+    const recommendation: OwnerQuestionRecommendationRecord =
+      stopBecause === undefined ? PARK_RECOMMENDATION : { optionId: 'stop', because: stopBecause };
     const ask = {
       questionId: `park-question:${request.key}`,
       askedBy: PARK_ACTOR,
       title: texts.title,
       body: texts.body + findingsBlock + causesBlock,
-      options: stopOnly ? STOP_ONLY_OPTIONS : PARK_OPTIONS,
+      options: stopBecause === undefined ? PARK_OPTIONS : CANNOT_CONTINUE_OPTIONS,
       recommendation,
       doorKind: doorKindFor(request.reason),
       linkedRequestId: null,
