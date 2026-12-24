@@ -66,6 +66,11 @@ function isValidFindingAction(action: unknown): action is ReaperFindingAction {
   return action === 'report' || action === 'repair' || action === 'wait';
 }
 
+/** A project id is a non-empty string without a credential shape, or absent entirely. */
+function isValidProjectId(value: unknown): boolean {
+  return value === undefined || (typeof value === 'string' && value !== '' && !containsSecretShape(value));
+}
+
 /** A sighting timestamp is present and parsable, or absent entirely. */
 function isValidSightingIso(value: unknown): boolean {
   if (value === null || value === undefined) {
@@ -90,6 +95,7 @@ function isValidFinding(value: unknown): value is ReaperFinding {
     isValidFindingAction(candidate.action) &&
     isValidSightingIso(candidate.firstSightingIso) &&
     isValidSightingIso(candidate.lastSightingIso) &&
+    isValidProjectId(candidate.projectId) &&
     typeof candidate.sightings === 'number' &&
     Number.isFinite(candidate.sightings) &&
     candidate.sightings >= 0
@@ -198,6 +204,7 @@ export class ReaperFindingRepositoryAdapter implements ReaperFindingRepositoryPo
           record.finding.subject === finding.subject,
       );
       if (stored !== undefined) {
+        const projectId = finding.projectId ?? stored.finding.projectId;
         const merged: ReaperFinding = {
           schemaVersion: REAPER_FINDING_SCHEMA_VERSION,
           kind: finding.kind,
@@ -206,6 +213,7 @@ export class ReaperFindingRepositoryAdapter implements ReaperFindingRepositoryPo
           firstSightingIso: stored.finding.firstSightingIso ?? finding.firstSightingIso ?? null,
           lastSightingIso: finding.lastSightingIso ?? null,
           sightings: Math.max(stored.finding.sightings, finding.sightings),
+          ...(projectId === undefined ? {} : { projectId }),
         };
         const record: StoredRecord = {
           schemaVersion: REAPER_FINDING_SCHEMA_VERSION,
@@ -304,6 +312,9 @@ export function validateFindingInput(finding: ReaperFinding, findingId: string):
     !isValidSightingIso(finding.lastSightingIso)
   ) {
     return 'invalid-sighting-time';
+  }
+  if (!isValidProjectId(finding.projectId)) {
+    return 'invalid-project-id';
   }
   if (
     typeof finding.sightings !== 'number' ||

@@ -38,6 +38,7 @@ export class InMemoryReaperFindingRepositoryAdapter implements ReaperFindingRepo
     const mapKey = finding.kind + '\u0000' + finding.subject;
     const stored = this.openByKey.get(mapKey);
     if (stored !== undefined) {
+      const projectId = finding.projectId ?? stored.finding.projectId;
       const merged: ReaperFinding = {
         schemaVersion: REAPER_FINDING_SCHEMA_VERSION,
         kind: finding.kind,
@@ -46,6 +47,7 @@ export class InMemoryReaperFindingRepositoryAdapter implements ReaperFindingRepo
         firstSightingIso: stored.finding.firstSightingIso ?? finding.firstSightingIso ?? null,
         lastSightingIso: finding.lastSightingIso ?? null,
         sightings: Math.max(stored.finding.sightings, finding.sightings),
+        ...(projectId === undefined ? {} : { projectId }),
       };
       const record: ReaperFindingStoreRecord = {
         findingId: stored.findingId,
@@ -157,6 +159,9 @@ function validateFindingInput(finding: ReaperFinding, findingId: string): string
   ) {
     return 'invalid-sighting-time';
   }
+  if (!isValidProjectId(finding.projectId)) {
+    return 'invalid-project-id';
+  }
   if (
     typeof finding.sightings !== 'number' ||
     !Number.isFinite(finding.sightings) ||
@@ -165,6 +170,11 @@ function validateFindingInput(finding: ReaperFinding, findingId: string): string
     return 'invalid-sightings';
   }
   return null;
+}
+
+/** A project id is a non-empty string without a credential shape, or absent entirely. */
+function isValidProjectId(value: unknown): boolean {
+  return value === undefined || (typeof value === 'string' && value !== '' && !containsSecretShape(value));
 }
 
 /** A sighting timestamp is present and parsable, or absent entirely. */

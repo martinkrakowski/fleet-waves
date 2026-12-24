@@ -771,11 +771,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       // Report only (D6): no worktree is removed, no branch is touched.
       gather = await this.gatherWorktreeAndDisk(built, projectId, facts, nowMs, graceMs, policy);
       findings = classifyZombies({ observations: built.observations, openFindings: openRecords.map((r) => r.finding) }, nowIso, policy).map(
-        // The reaper never releases capacity: a leaked slot is report-only whatever the policy says.
-        (finding) =>
-          finding.kind === 'leaked-slot'
-            ? (finding.action === 'repair' ? { ...finding, action: 'report' as const } : finding)
-            : finding,
+        (finding) => ofPass(finding, projectId),
       );
     }
     const gatherReadsComplete = gather === null || gather.readsComplete;
@@ -2058,16 +2054,12 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         });
         return repairView(key, finding, 'refused', 'intent-digest-mismatch');
       }
-      // Crash recovery: release any leftover hold, inspect read-only and journal
+      // Crash recovery: release an abandoned hold, inspect read-only and journal
       // `reconciled`; a second removal never runs under this key.
-      const releaseState = await this.bestEffortReleaseHold(findingId, ctx.nowIso, ctx.unknown);
-      if (releaseState === 'failed') {
-        pushBounded(ctx.unknown, {
-          subject: finding.subject,
-          kind: 'merged-worktree',
-          reason: 'hold-release-failed',
-        });
-        return repairView(key, finding, 'skipped', 'hold-release-failed');
+      const refusal = await this.releaseAbandonedHold(findingId, target.worktreePath, ctx);
+      if (refusal !== null) {
+        pushBounded(ctx.unknown, { subject: finding.subject, kind: 'merged-worktree', reason: refusal });
+        return repairView(key, finding, 'refused', refusal);
       }
       const inspected = await this.inspectWorktreeUnderHold(target);
       if (inspected !== null && inspected.outcome === 'refused' && inspected.reason === 'not-a-linked-worktree') {
@@ -2109,35 +2101,11 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
 
     // A crashed earlier pass may have left a hold before its intent; release it
-    // so the hold can be re-acquired fresh — but only while it is still the
-    // hold this pass read. The release is fenced on the record the check read
-    // (KW4ba fix round 3): a hold a concurrent pass acquires between the
-    // listing and the release fails the fence, is never released by this pass,
-    // and this pass proceeds toward no removal. An unreadable hold state
-    // releases nothing.
-    const ownership = await this.holdOwnership(findingId, target, ctx);
-    if (ownership.outcome !== 'free') {
-      const reason = ownership.outcome === 'live' ? 'hold-held-concurrent' : 'hold-state-unknown';
-      pushBounded(ctx.unknown, { subject: finding.subject, kind: 'merged-worktree', reason });
-      return repairView(key, finding, 'refused', reason);
-    }
-    if (ownership.staleHold !== null) {
-      const fenced = await this.fencedReleaseHold(findingId, ownership.staleHold, ctx.nowIso, ctx.unknown);
-      if (fenced === 'changed') {
-        // The fence failed: the held reservation is no longer the one this
-        // pass read, so a concurrent pass owns the hold now and this pass
-        // releases nothing and removes nothing.
-        pushBounded(ctx.unknown, { subject: finding.subject, kind: 'merged-worktree', reason: 'hold-held-concurrent' });
-        return repairView(key, finding, 'refused', 'hold-held-concurrent');
-      }
-      if (fenced !== 'released' && fenced !== 'not-held') {
-        // `unresolved`: the hold state cannot be established, so this pass
-        // releases nothing and removes nothing. The stale leftover stays
-        // recoverable: a later pass re-reads it and fence-releases it once
-        // the hold state reads again — no pass is blocked for ever.
-        pushBounded(ctx.unknown, { subject: finding.subject, kind: 'merged-worktree', reason: 'hold-state-unknown' });
-        return repairView(key, finding, 'refused', 'hold-state-unknown');
-      }
+    // so the hold can be re-acquired fresh.
+    const refusal = await this.releaseAbandonedHold(findingId, target.worktreePath, ctx);
+    if (refusal !== null) {
+      pushBounded(ctx.unknown, { subject: finding.subject, kind: 'merged-worktree', reason: refusal });
+      return repairView(key, finding, 'refused', refusal);
     }
 
     const holdId = mintedUlid(this.deps.newId);
@@ -2288,6 +2256,36 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
   }
 
   /**
+   * Release the `reaper-<findingId>` hold a crashed pass left behind, and no
+   * other. Null when no hold remains; otherwise the reason nothing was
+   * released. The release is fenced on the record the check read (KW4ba fix
+   * round 3): a hold a concurrent pass acquires between the listing and the
+   * release fails the fence. An unreadable hold state releases nothing, and a
+   * later pass reads it again.
+   */
+  private async releaseAbandonedHold(
+    findingId: string,
+    worktreePath: string | null,
+    ctx: SettleContext,
+  ): Promise<'hold-held-concurrent' | 'hold-state-unknown' | null> {
+    const ownership = await this.holdOwnership(findingId, worktreePath, ctx);
+    if (ownership.outcome === 'live') {
+      return 'hold-held-concurrent';
+    }
+    if (ownership.outcome === 'unknown') {
+      return 'hold-state-unknown';
+    }
+    if (ownership.staleHold === null) {
+      return null;
+    }
+    const fenced = await this.fencedReleaseHold(findingId, ownership.staleHold, ctx.nowIso, ctx.unknown);
+    if (fenced === 'released' || fenced === 'not-held') {
+      return null;
+    }
+    return fenced === 'changed' ? 'hold-held-concurrent' : 'hold-state-unknown';
+  }
+
+  /**
    * Whether the `reaper-<findingId>` hold is free to release before this pass
    * acquires its own: `free` when no hold names it, or only a stale leftover
    * from a crashed pass (reserved longer ago than a whole pass budget plus the
@@ -2295,11 +2293,13 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
    * reservation id the check read; `live` when a fresh hold shows a concurrent
    * pass still owns it; `unknown` when the listing is unreadable, not an
    * array, or the holder's reservation time cannot be read. A hold this pass
-   * does not own is never released.
+   * does not own is never released. A null `worktreePath` (the worktree is no
+   * longer listed) matches the hold by its attempt id alone, which names this
+   * finding only.
    */
   private async holdOwnership(
     findingId: string,
-    target: MergedWorktreeTarget,
+    worktreePath: string | null,
     ctx: SettleContext,
   ): Promise<
     | { readonly outcome: 'free'; readonly staleHold: CapacityReservationRecord | null }
@@ -2319,7 +2319,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       (reservation): reservation is CapacityReservationRecord =>
         isPlainObject(reservation) &&
         (reservation as { attemptId?: unknown }).attemptId === holdAttemptId &&
-        (reservation as { worktreePath?: unknown }).worktreePath === target.worktreePath,
+        (worktreePath === null || (reservation as { worktreePath?: unknown }).worktreePath === worktreePath),
     );
     const holdReservedAtMs = holds.length === 0 ? undefined : msOfSafe(holds[0].reservedAtIso);
     if (holdReservedAtMs === undefined) {
@@ -3100,7 +3100,11 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
 
   /** Decide and perform the close or recovery of one unseen open finding. */
   private async settleOne(record: ReaperFindingStoreRecord, ctx: SettleContext): Promise<void> {
-    const { kind, subject } = record.finding;
+    const { kind, subject, projectId } = record.finding;
+    // This pass listed one project's worktrees: it says nothing about another's, or about an unnamed one.
+    if (kind === 'merged-worktree' && projectId !== ctx.projectId) {
+      return;
+    }
     const reparables =
       kind === 'dead-attempt' ||
       kind === 'leaked-slot' ||
@@ -3189,7 +3193,12 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         ) {
           return false;
         }
-        await this.bestEffortReleaseHold(findingId, ctx.nowIso, ctx.unknown);
+        const worktreePath = ctx.targetsBySubject.get(subject)?.worktreePath ?? null;
+        const refusal = await this.releaseAbandonedHold(findingId, worktreePath, ctx);
+        if (refusal !== null) {
+          pushBounded(ctx.unknown, { subject, kind, reason: refusal });
+          return false;
+        }
         // The worktree is gone from the list: journal `reconciled` and close.
         if (ctx.gatherRan && !ctx.listedSubjects.has(subject)) {
           return await this.journalResult(key, ctx.nowIso, 'reconciled', null, ctx.unknown, subject, kind);
@@ -3312,6 +3321,19 @@ function attemptStateOf(state: string): 'ended' | 'collected' | 'cancelled' | 'a
     return state;
   }
   return 'live';
+}
+
+/** The finding as this pass stores and acts on it. */
+function ofPass(finding: ReaperFinding, projectId: string): ReaperFinding {
+  // Worktrees are listed for one project, so the finding names it.
+  if (finding.kind === 'merged-worktree') {
+    return { ...finding, projectId };
+  }
+  // The reaper never releases capacity: a leaked slot is report-only whatever the policy says.
+  if (finding.kind === 'leaked-slot' && finding.action === 'repair') {
+    return { ...finding, action: 'report' };
+  }
+  return finding;
 }
 
 function isReaperAttentionOutcome(value: unknown): value is ReaperAttentionOutcome {

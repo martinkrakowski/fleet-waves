@@ -56,6 +56,8 @@ export interface ReaperFinding {
   readonly firstSightingIso?: string | null;
   readonly lastSightingIso?: string | null;
   readonly sightings: number;
+  /** The project whose pass saw a `merged-worktree` finding; only that project's pass settles it. */
+  readonly projectId?: string;
 }
 
 /** A tri-state fact of §3.10.2. `unknown` is never true. */
