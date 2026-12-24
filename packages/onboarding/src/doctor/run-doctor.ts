@@ -240,7 +240,7 @@ function renderNotificationsStatus(model: FleetInstallationModel, platform?: str
   return 'on (desktop notifications on macOS; headless no-op otherwise)';
 }
 
-/** Installation-level lines: schema version and any accepted-and-ignored v1 fields. */
+/** Installation-level lines: schema version and any accepted-and-ignored settings. */
 async function installationLines(
   result: DoctorableInstallation,
   platform?: string,
@@ -308,12 +308,14 @@ async function installationLines(
       ),
     );
   }
+  const [subject, check] =
+    result.installation.schemaVersion === 2
+      ? (['file', 'ignored-settings'] as const)
+      : (['shelf', 'v1-ignored-fields'] as const);
   for (const warning of result.warnings) {
-    // The loader's warnings name accepted-and-ignored v1 fields (D1); they
-    // are never failures because nothing consumes those fields today.
-    lines.push(
-      line('installation', 'shelf', 'v1-ignored-fields', 'PASS', warning),
-    );
+    // The loader's warnings name accepted-and-ignored settings (for v1, D1);
+    // they are never failures because nothing consumes those settings.
+    lines.push(line('installation', subject, check, 'PASS', warning));
   }
   return lines;
 }
@@ -857,32 +859,42 @@ async function hostLines(
   return lines;
 }
 
+async function toolVersionLine(
+  subject: string,
+  probeHost: string,
+  toolId: ToolId,
+  probes: DoctorProbes,
+): Promise<DoctorLine> {
+  const version = await safely(() => probes.toolVersion(probeHost, toolId));
+  return line(
+    'tool',
+    subject,
+    'version',
+    version === undefined ? 'UNKNOWN' : 'PASS',
+    version === undefined ? 'version absent or unparsable' : `version ${version}`,
+  );
+}
+
 /**
  * Per configured tool on every host in the installation: its version, probed
  * through the same host mapping the other host checks use, or UNKNOWN when
- * absent or unparsable. Each line's subject names the host and the tool.
+ * absent or unparsable. A host whose login shell failed the canary is not
+ * probed. Each line's subject names the host and the tool.
  */
 async function toolLines(
   model: FleetInstallationModel,
   probes: DoctorProbes,
+  shells: ReadonlyMap<string, unknown>,
 ): Promise<DoctorLine[]> {
   const lines: DoctorLine[] = [];
   for (const [name, host] of Object.entries(model.hosts)) {
     const probeHost = probeHostOf(name, host);
     for (const toolId of model.tools ?? []) {
-      const version = await safely(() =>
-        probes.toolVersion(probeHost, toolId as ToolId),
-      );
+      const subject = `${name}/${toolId}`;
       lines.push(
-        line(
-          'tool',
-          `${name}/${toolId}`,
-          'version',
-          version === undefined ? 'UNKNOWN' : 'PASS',
-          version === undefined
-            ? 'version absent or unparsable'
-            : `version ${version}`,
-        ),
+        shells.get(name) === 'mangled'
+          ? line('tool', subject, 'version', 'UNKNOWN', NOT_PROBED_DETAIL)
+          : await toolVersionLine(subject, probeHost, toolId as ToolId, probes),
       );
     }
   }
@@ -1103,15 +1115,21 @@ function opencodeServers(model: FleetInstallationModel): DoctorServer[] {
 
 /**
  * One `server-answers` line per opencode server, probed on the host that
- * runs it, plus the union of the model ids the servers list.
+ * runs it, plus the union of the model ids the servers list. A server on a
+ * host whose login shell failed the canary is not probed and lists no model.
  */
 async function serverLines(
   model: FleetInstallationModel,
   probes: DoctorProbes,
+  shells: ReadonlyMap<string, unknown>,
 ): Promise<{ lines: DoctorLine[]; models: readonly string[] }> {
   const lines: DoctorLine[] = [];
   const models = new Set<string>();
   for (const server of opencodeServers(model)) {
+    if (shells.get(server.name) === 'mangled') {
+      lines.push(line('host', server.name, 'server-answers', 'UNKNOWN', NOT_PROBED_DETAIL));
+      continue;
+    }
     const outcome = await safely(() =>
       probes.serverProbe(server.probeHost, server.port),
     );
@@ -1267,6 +1285,7 @@ async function resolveServerChecks(
   model: FleetInstallationModel,
   probes: DoctorProbes,
   probeServers: boolean,
+  shells: ReadonlyMap<string, unknown>,
 ): Promise<{
   serverAnswers: Awaited<ReturnType<typeof serverLines>> | undefined;
   seatModelCheck: DoctorLine | undefined;
@@ -1274,7 +1293,7 @@ async function resolveServerChecks(
   if (!probeServers) {
     return { serverAnswers: undefined, seatModelCheck: undefined };
   }
-  const serverAnswers = await serverLines(model, probes);
+  const serverAnswers = await serverLines(model, probes, shells);
   const seatModelCheck = seatModelLine(model, serverAnswers.models);
   return { serverAnswers, seatModelCheck };
 }
@@ -1324,6 +1343,7 @@ export async function* runDoctor(
     result.model,
     probes,
     probeServers,
+    shells,
   );
   const stages: Array<() => DoctorLine[] | Promise<DoctorLine[]>> = [
     () => installationLines(result, options.platform),
@@ -1332,7 +1352,7 @@ export async function* runDoctor(
     () => (seatModelCheck !== undefined ? [seatModelCheck] : []),
     () => hostLines(result.model, probes, shells),
     () => (serverAnswers !== undefined ? serverAnswers.lines : []),
-    () => toolLines(result.model, probes),
+    () => toolLines(result.model, probes, shells),
     () => credentialLines(result.model, probes),
     () => runnerBinaryLines(probes),
     () => ghBinaryLines(probes),
