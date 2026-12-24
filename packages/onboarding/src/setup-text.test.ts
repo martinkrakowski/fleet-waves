@@ -196,12 +196,21 @@ describe('boundSetupDetection', () => {
     const bounded = boundSetupDetection({
       ...detection,
       platform: `Linux ${GITHUB}`,
-      platformTools: [{ name: 'git', present: true, version: 'v'.repeat(300) }],
+      platformTools: [{ name: 'git', present: true, version: 'v'.repeat(400) }],
       enabledTools: [{ ...tool, detectOutput: `\n  \n tool ${GITHUB}\nsecond line` }],
     });
     expect(bounded.platform).toBe('Linux <redacted>');
-    expect(bounded.platformTools[0]?.version).toHaveLength(200);
+    expect(bounded.platformTools[0]?.version).toHaveLength(300);
     expect(bounded.enabledTools[0]?.detectOutput).toBe('tool <redacted>');
+  });
+
+  it('keeps a long version line whole', () => {
+    const version =
+      'curl 8.5.0 (x86_64-pc-linux-gnu) libcurl/8.5.0 OpenSSL/3.0.13 zlib/1.3 brotli/1.1.0 zstd/1.5.5 libidn2/2.3.7 ' +
+      'libpsl/0.21.2 (+libidn2/2.3.7) libssh/0.10.6/openssl/zlib nghttp2/1.59.0 librtmp/2.3 OpenLDAP/2.6.7';
+    expect(version.length).toBeGreaterThan(200);
+    const bounded = boundSetupDetection({ ...detection, platformTools: [{ name: 'curl', present: true, version }] });
+    expect(bounded.platformTools[0]?.version).toBe(version);
   });
 
   it('takes the first line from no more than the input limit', () => {
@@ -403,10 +412,10 @@ describe('boundSetupRecommendation and boundSetupDoctorLine', () => {
     expect(none.reasons).toEqual(['no <redacted>']);
   });
 
-  it('bounds a subject to 200 characters, and nothing else of the line', () => {
+  it('bounds a subject to 300 characters, and nothing else of the line', () => {
     const reported = { subject: `host ${GITHUB}`, detail: GITHUB };
     expect(boundSetupDoctorLine(reported)).toEqual({ subject: 'host <redacted>', detail: GITHUB });
-    expect(boundSetupDoctorLine({ subject: 's '.repeat(200) }).subject).toHaveLength(200);
+    expect(boundSetupDoctorLine({ subject: 's '.repeat(200) }).subject).toHaveLength(300);
     expect(boundSetupDoctorLine({ detail: 'd' } as { subject?: string; detail: string })).toEqual({ detail: 'd' });
   });
 });
