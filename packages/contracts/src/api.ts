@@ -6,7 +6,7 @@
  * would break every client each time the server adds one.
  */
 
-export const SCOPES = ['read', 'message', 'hook', 'verdict', 'operate', 'orchestrate', 'tail'] as const;
+export const SCOPES = ['read', 'message', 'hook', 'verdict', 'operate', 'orchestrate', 'tail', 'halt'] as const;
 export type Scope = (typeof SCOPES)[number];
 
 export const ROUTES = [
