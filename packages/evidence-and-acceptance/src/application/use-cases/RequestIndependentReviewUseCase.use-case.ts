@@ -50,6 +50,8 @@ export interface RequestIndependentReviewDependencies {
 }
 
 const NOT_IMPLEMENTED = 'Not implemented: RequestIndependentReviewUseCase';
+/** Saves of one finished review in all, the first included. */
+const MAX_SAVE_ATTEMPTS = 3;
 
 function isNonEmptyTrimmedString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
@@ -436,6 +438,32 @@ async function replayStep(
   return { result: { outcome: 'reviewed', receipt: found } };
 }
 
+/** The head, identity and terminal-state checks of an assessment that is to take a review, in their order. */
+function assessmentStateRefusal(
+  existing: EvidenceAssessmentRecord,
+  request: RequestIndependentReviewRequest,
+): RequestIndependentReviewResult | null {
+  if (existing.candidateHeadSha !== request.candidateHeadSha) {
+    return rejectedFor(
+      request,
+      'assessment-mismatch',
+      `Assessment '${request.assessmentId}' exists for candidate head '${existing.candidateHeadSha}', not '${request.candidateHeadSha}'`,
+    );
+  }
+  const mismatch = assessmentIdentityRefusal(existing, request);
+  if (mismatch !== null) {
+    return mismatch;
+  }
+  if (AssessmentState.create(existing.state).value?.isTerminal()) {
+    return rejectedFor(
+      request,
+      'assessment-terminal',
+      `Assessment '${existing.id}' is in terminal state '${existing.state}'`,
+    );
+  }
+  return null;
+}
+
 /** The seat policy, the assessment read, and the head, identity and terminal-state checks, in their order. */
 async function loadReviewableAssessment(
   deps: RequestIndependentReviewDependencies,
@@ -452,27 +480,9 @@ async function loadReviewableAssessment(
   if (existing === null) {
     return { result: noAssessmentRejection(request) };
   }
-  if (existing.candidateHeadSha !== request.candidateHeadSha) {
-    return {
-      result: rejectedFor(
-        request,
-        'assessment-mismatch',
-        `Assessment '${request.assessmentId}' exists for candidate head '${existing.candidateHeadSha}', not '${request.candidateHeadSha}'`,
-      ),
-    };
-  }
-  const mismatch = assessmentIdentityRefusal(existing, request);
-  if (mismatch !== null) {
-    return { result: mismatch };
-  }
-  if (AssessmentState.create(existing.state).value?.isTerminal()) {
-    return {
-      result: rejectedFor(
-        request,
-        'assessment-terminal',
-        `Assessment '${existing.id}' is in terminal state '${existing.state}'`,
-      ),
-    };
+  const refusal = assessmentStateRefusal(existing, request);
+  if (refusal !== null) {
+    return { result: refusal };
   }
   return { value: existing };
 }
@@ -635,6 +645,60 @@ async function appendAndSaveReceipt(
   return { outcome: 'reviewed', receipt };
 }
 
+/**
+ * The assessment as it stands after another save moved it: a request id already recorded on it answers from the
+ * stored receipt, and the record passes the same checks as before a review. The seat is not asked again.
+ */
+async function rereadAssessment(
+  deps: RequestIndependentReviewDependencies,
+  request: RequestIndependentReviewRequest,
+  subject: ReceiptSubject | undefined,
+): Promise<Step<EvidenceAssessmentRecord>> {
+  const replay = await replayStep(deps, request, subject);
+  if ('result' in replay) {
+    return replay;
+  }
+  const existing = replay.value ?? (await deps.repo.findAssessmentById(request.assessmentId));
+  if (existing === null) {
+    return { result: noAssessmentRejection(request) };
+  }
+  const refusal = assessmentStateRefusal(existing, request);
+  return refusal === null ? { value: existing } : { result: refusal };
+}
+
+/**
+ * Save a finished review. When another save moved the assessment first, it is read again and the receipt is
+ * rebuilt from that record and appended to it; the reviewer is not called again. The third conflict is passed on.
+ */
+async function saveFinishedReview(
+  deps: RequestIndependentReviewDependencies,
+  request: RequestIndependentReviewRequest,
+  subject: ReceiptSubject | undefined,
+  loaded: EvidenceAssessmentRecord,
+  receiptFor: (existing: EvidenceAssessmentRecord) => Step<ReviewReceiptRecord>,
+  nowIso: string,
+): Promise<RequestIndependentReviewResult> {
+  let existing = loaded;
+  for (let attempt = 1; ; attempt += 1) {
+    const receipt = receiptFor(existing);
+    if ('result' in receipt) {
+      return receipt.result;
+    }
+    try {
+      return await appendAndSaveReceipt(deps, request, existing, receipt.value, nowIso);
+    } catch (error) {
+      if (!(error instanceof EvidenceAssessmentRevisionConflictError) || attempt >= MAX_SAVE_ATTEMPTS) {
+        throw error;
+      }
+    }
+    const reread = await rereadAssessment(deps, request, subject);
+    if ('result' in reread) {
+      return reread.result;
+    }
+    existing = reread.value;
+  }
+}
+
 export class RequestIndependentReviewUseCase implements RequestIndependentReviewPort {
   constructor(private readonly deps?: RequestIndependentReviewDependencies) {}
 
@@ -738,11 +802,8 @@ export class RequestIndependentReviewUseCase implements RequestIndependentReview
       candidateHeadSha: request.candidateHeadSha,
       content: run.rawOutput,
     });
-    const candidate = receiptCandidateOf(request, run, archived.evidenceRef, subject, existing);
-    const validated = validatedReceipt(request, candidate);
-    if ('result' in validated) {
-      return validated.result;
-    }
-    return appendAndSaveReceipt(deps, request, existing, validated.value, nowIso);
+    const receiptFor = (record: EvidenceAssessmentRecord): Step<ReviewReceiptRecord> =>
+      validatedReceipt(request, receiptCandidateOf(request, run, archived.evidenceRef, subject, record));
+    return saveFinishedReview(deps, request, subject, existing, receiptFor, nowIso);
   }
 }

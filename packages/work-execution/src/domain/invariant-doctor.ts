@@ -86,6 +86,7 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV15: 'Checks the Tier 2 runs waiting on the pre-merge review; fails when one has waited longer than the configured minutes, usually a pre-merge seat that never answered or a receipt that was never read.',
   INV16: 'Checks the parked runs; fails when more runs than the configured maximum have been parked longer than the configured minutes, usually runs left parked with no one rescuing them.',
   INV17: 'Checks the base branch head commit against its required checks on the forge; fails when a required check is red, usually a broken commit on the default branch, and is unknown when the forge cannot answer.',
+  INV18: 'Checks the recent gate failures; fails when one failure signature appears in at least the configured number of different runs inside the window, usually a test or a check that fails on the lane hosts whatever the change, so fix rounds cannot clear it.',
   INV19: 'Checks the run telemetry export; fails when spans are pending and none was exported for the configured minutes, usually a sender timer that is off, a wrong endpoint or token, or a collector that is down.',
   INV23: 'Checks the scheduled jobs of the hosts against the list the operator keeps; fails when a job keeps failing, only skips, is on or off against the list, runs without being listed or needs a job that is off, and is unknown when the list cannot be read or a listed host was not checked.',
 });
@@ -109,6 +110,7 @@ export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly Do
   INV15: Object.freeze(['none'] as const),
   INV16: Object.freeze(['none'] as const),
   INV17: Object.freeze(['none'] as const),
+  INV18: Object.freeze(['none'] as const),
   INV19: Object.freeze(['none'] as const),
   INV23: Object.freeze(['none'] as const),
 });

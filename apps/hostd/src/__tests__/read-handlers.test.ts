@@ -70,6 +70,32 @@ describe('worktree.inspect handler', () => {
     expect(outcome.result['exists']).toEqual([true, true, false]);
   });
 
+  it('worktree.inspect reads the asked worktree whatever the environment names', async () => {
+    const root = tempDir('wt-root-');
+    const repo = path.join(root, 'repo');
+    const head = initRepo(repo, 'tracked.txt');
+    const other = path.join(tempDir('wt-other-'), 'repo');
+    expect(initRepo(other, 'elsewhere.txt')).not.toBe(head);
+    const tools = tempDir('tools-');
+    writeFileSync(path.join(tools, 'git'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const handler = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')) });
+    const saved = { GIT_DIR: process.env['GIT_DIR'], PATH: process.env['PATH'] };
+    let outcome: VerbHandlerOutcome;
+    try {
+      process.env['GIT_DIR'] = path.join(other, '.git');
+      process.env['PATH'] = tools;
+      outcome = await handler.handle({ worktree: repo, existsPaths: [] });
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    fail(outcome);
+    expect(outcome.result['head']).toBe(head);
+    expect((outcome.result['status'] as { bytes: number }).bytes).toBe(0);
+  });
+
   it('refuses a worktree outside every configured root with path-refused', async () => {
     const root = tempDir('wt-root-');
     const elsewhere = tempDir('wt-other-');

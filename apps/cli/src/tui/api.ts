@@ -125,7 +125,10 @@ interface RawResponse {
   readonly json: unknown;
 }
 
-type RawResult = { readonly ok: true; readonly response: RawResponse } | TuiApiFailure;
+/** `status` is set when a response arrived but its body could not be used. */
+type RawResult =
+  | { readonly ok: true; readonly response: RawResponse }
+  | (TuiApiFailure & { readonly status?: number });
 
 function isAbort(error: unknown): boolean {
   return typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError';
@@ -217,16 +220,16 @@ async function send(
     return fail('invalid-response');
   }
   if (read.tooLarge) {
-    return fail('response-too-large');
+    return { ...fail('response-too-large'), status };
   }
   const text = read.text;
   if (text.trim().length === 0) {
-    return fail('invalid-response');
+    return { ...fail('invalid-response'), status };
   }
   try {
     return { ok: true, response: { status, json: JSON.parse(text) as unknown } };
   } catch {
-    return fail('invalid-response');
+    return { ...fail('invalid-response'), status };
   }
 }
 
@@ -347,6 +350,24 @@ function authHeaders(token: string | undefined, json: boolean): Record<string, s
   return { authorization: `Bearer ${token}`, ...(json ? { 'content-type': 'application/json' } : {}) };
 }
 
+/** The exchange failures after which the same secret may be sent again. */
+export const RETRYABLE_EXCHANGE_REASONS: readonly string[] = [
+  'network-error',
+  'request-timeout',
+  'session-exchange-unavailable',
+];
+
+/** The refusal for an exchange that gave no usable response. */
+function exchangeFailure(reason: string, status: number | undefined): TuiApiFailure {
+  if (status !== undefined && status >= 500) {
+    return fail('session-exchange-unavailable');
+  }
+  if (reason === 'api-not-configured' || RETRYABLE_EXCHANGE_REASONS.includes(reason)) {
+    return fail(reason);
+  }
+  return fail('session-exchange-refused');
+}
+
 /** Exchanges the interactive session secret once for an in-memory scoped token. */
 export async function exchangeSessionToken(
   baseUrl: string,
@@ -365,7 +386,10 @@ export async function exchangeSessionToken(
     { scopes },
   );
   if (!raw.ok) {
-    return raw.reason === 'api-not-configured' ? raw : fail('session-exchange-refused');
+    return exchangeFailure(raw.reason, raw.status);
+  }
+  if (raw.response.status >= 500) {
+    return fail('session-exchange-unavailable');
   }
   try {
     const token = own(raw.response.json, 'token');
@@ -395,7 +419,7 @@ export function createTuiApiClient(options: TuiApiClientOptions): TuiApiClient {
     }
     const raw = await send(options, method, path, headers, body);
     if (!raw.ok) {
-      return raw;
+      return fail(raw.reason);
     }
     try {
       const failure = statusFailure(raw.response, allowConflict);

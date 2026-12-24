@@ -1,7 +1,7 @@
 // @generated inbound contract scaffold — refined for lane WB3a-3-1.
 /**
- * ListOwnerItemsPort: list owner items, optionally by project, state and kind,
- * one entry per item id. Gating is derived, never stored; reading writes
+ * ListOwnerItemsPort: list owner items, optionally by project, state, kind and
+ * the time they left the open list, one entry per item id. Gating is derived, never stored; reading writes
  * nothing.
  */
 
@@ -12,6 +12,8 @@ export interface ListOwnerItemsRequest {
   readonly projectId?: string;
   readonly state?: OwnerItemState;
   readonly kind?: OwnerItemKindValue;
+  /** Keeps only items that left the open list at this time or later; needs `state` closed or withdrawn. */
+  readonly leftSinceIso?: string;
 }
 
 export interface ListOwnerItemsEntry {
