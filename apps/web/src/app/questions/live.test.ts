@@ -34,9 +34,12 @@ type Reply =
 
 type QuestionQuery = {
   readonly state?: "open" | "answered" | "rejected" | "expired" | "acknowledged";
+  readonly limit?: number;
+  readonly before?: string;
 };
 
-function fakeClient(reply: Reply) {
+/** A function replies by query: the open read asks for a state, the page read does not. */
+function fakeClient(reply: Reply | ((query: QuestionQuery) => Reply)) {
   const queries: QuestionQuery[] = [];
   const client = {
     queries,
@@ -45,11 +48,12 @@ function fakeClient(reply: Reply) {
       fallback: T,
     ): Promise<LiveEndpointResult<T>> => {
       queries.push(query);
-      if (reply.source === "api") {
+      const answer = typeof reply === "function" ? reply(query) : reply;
+      if (answer.source === "api") {
         return {
           source: "api",
           status: 200,
-          data: reply.data as T,
+          data: answer.data as T,
           fallbackReason: null,
         };
       }
@@ -57,21 +61,40 @@ function fakeClient(reply: Reply) {
         source: "fixture-fallback",
         status: 501,
         data: fallback,
-        fallbackReason: reply.fallbackReason,
+        fallbackReason: answer.fallbackReason,
       };
     },
   };
   return client;
 }
 
+const [BASE] = QUESTIONS_ENVELOPE.result.questions;
+
+function record(questionId: string, revision = 1, state = "open") {
+  return { ...BASE, questionId, revision, state };
+}
+
+function answer(result: Record<string, unknown>): Reply {
+  return { source: "api", data: { operationId: "op", code: "OK", result } };
+}
+
+/** The open read gets `open`; the page read gets `paged`. */
+function twoReads(open: Reply, paged: Reply) {
+  return fakeClient((query) => (query.state === "open" ? open : paged));
+}
+
+function page(nextBefore: string | null) {
+  return { outcome: "page", nextBefore };
+}
+
 describe("loadQuestions", () => {
   const now = () => new Date("2026-10-27T12:00:00Z");
 
-  it("sends an empty query and lists the parsed questions", async () => {
+  it("reads the open questions and one page of all states, and lists a question once", async () => {
     const client = fakeClient({ source: "api", data: QUESTIONS_ENVELOPE });
     const data = await loadQuestions(client, now);
 
-    expect(client.queries).toEqual([{}]);
+    expect(client.queries).toEqual([{ state: "open" }, { limit: 100 }]);
     expect(data.view).toBe("listed");
     expect(data.source).toBe("api");
     expect(data.fallbackReason).toBeNull();
@@ -144,5 +167,167 @@ describe("loadQuestions", () => {
     );
 
     expect(data.observedAtIso).toBe("2026-10-27T13:00:00.000Z");
+  });
+
+  const listedIds = (data: Awaited<ReturnType<typeof loadQuestions>>) =>
+    data.view === "listed" ? data.questions.map((q) => q.questionId).sort() : null;
+
+  it("shows an open question that is older than the loaded page", async () => {
+    const client = twoReads(
+      answer({ questions: [record("q_old_open")] }),
+      answer({ questions: [record("q_new_done", 2, "answered")], page: page("q_new_done") }),
+    );
+    const data = await loadQuestions(client, now);
+
+    expect(listedIds(data)).toEqual(["q_new_done", "q_old_open"]);
+    expect(data).toMatchObject({ allLoaded: false, nextBefore: "q_new_done", fromCursor: false });
+  });
+
+  it("asks for the page before the cursor of the address", async () => {
+    const client = twoReads(
+      answer({ questions: [] }),
+      answer({ questions: [], page: page(null) }),
+    );
+    const data = await loadQuestions(client, now, "q_cursor");
+
+    expect(client.queries).toEqual([{ state: "open" }, { limit: 100, before: "q_cursor" }]);
+    expect(data).toMatchObject({ view: "listed", fromCursor: true, allLoaded: false, nextBefore: null });
+  });
+
+  it("keeps the newer revision when both reads hold a question", async () => {
+    const client = twoReads(
+      answer({ questions: [record("q_a", 1, "open"), record("q_b", 3, "open")] }),
+      answer({
+        questions: [record("q_a", 2, "answered"), record("q_b", 2, "expired")],
+        page: page(null),
+      }),
+    );
+    const data = await loadQuestions(client, now);
+
+    expect(data.view).toBe("listed");
+    if (data.view === "listed") {
+      expect(data.questions.map((q) => [q.questionId, q.revision, q.state]).sort()).toEqual([
+        ["q_a", 2, "answered"],
+        ["q_b", 3, "open"],
+      ]);
+    }
+  });
+
+  it("keeps the record of the open read when both reads hold the same revision", async () => {
+    const client = twoReads(
+      answer({ questions: [{ ...record("q_a", 2), title: "from the open read" }] }),
+      answer({
+        questions: [{ ...record("q_a", 2), title: "from the page read" }],
+        page: page(null),
+      }),
+    );
+    const data = await loadQuestions(client, now);
+
+    expect(data).toMatchObject({ questions: [{ title: "from the open read" }] });
+  });
+
+  it("sends the cursor as the address has it, without trimming", async () => {
+    const client = fakeClient({ source: "api", data: QUESTIONS_ENVELOPE });
+    await loadQuestions(client, now, " q_a ");
+
+    expect(client.queries).toContainEqual({ limit: 100, before: " q_a " });
+  });
+
+  it("says that the cursor of the address cannot be a question id", async () => {
+    const client = fakeClient({ source: "api", data: QUESTIONS_ENVELOPE });
+    const data = await loadQuestions(client, now, "");
+
+    expect(data).toMatchObject({
+      view: "error",
+      reason: "the before in the page address cannot be a question id",
+    });
+  });
+
+  it("shows the reason when either read fails", async () => {
+    const good = answer({ questions: [record("q_a")], page: page(null) });
+    const failed: Reply = { source: "fixture-fallback", fallbackReason: "api boundary returned 500" };
+    const unreadable = answer({ questions: { length: 0 } });
+    const cases: ReadonlyArray<readonly [Reply, Reply, string]> = [
+      [failed, good, "api boundary returned 500"],
+      [good, failed, "api boundary returned 500"],
+      [unreadable, good, "api boundary returned an unexpected questions shape for /v1/questions"],
+      [good, unreadable, "api boundary returned an unexpected questions shape for /v1/questions"],
+    ];
+    for (const [open, paged, reason] of cases) {
+      const data = await loadQuestions(twoReads(open, paged), now);
+      expect(data).toMatchObject({ view: "error", reason });
+      expect(data).not.toHaveProperty("questions");
+    }
+  });
+
+  it("refuses an answer whose page has the wrong form", async () => {
+    const wrong: unknown[] = [
+      null,
+      undefined,
+      "page",
+      7,
+      [],
+      {},
+      { outcome: "refused", reason: "invalid-limit" },
+      { outcome: "refused", nextBefore: null },
+      { nextBefore: null },
+      { outcome: "page" },
+      { outcome: "page", nextBefore: 5 },
+      { outcome: "page", nextBefore: ["q_a"] },
+    ];
+    for (const value of wrong) {
+      const client = twoReads(
+        answer({ questions: [] }),
+        answer({ questions: [record("q_a")], page: value }),
+      );
+      const data = await loadQuestions(client, now);
+      expect([value, data.view]).toEqual([value, "error"]);
+      expect(data).not.toHaveProperty("questions");
+    }
+  });
+
+  it("accepts a page that carries a key it does not know", async () => {
+    const client = twoReads(
+      answer({ questions: [], total: 9 }),
+      answer({ questions: [record("q_a")], page: { ...page("q_a"), total: 9 }, total: 9 }),
+    );
+    const data = await loadQuestions(client, now);
+
+    expect(data).toMatchObject({ view: "listed", nextBefore: "q_a" });
+  });
+
+  it("asks nothing for a cursor that cannot be a question id", async () => {
+    for (const before of ["", "   ", ["q_a", "q_b"], ["q_a"], "q".repeat(257)]) {
+      const client = fakeClient({ source: "api", data: QUESTIONS_ENVELOPE });
+      const data = await loadQuestions(client, now, before);
+
+      expect(client.queries).toEqual([]);
+      expect(data).toMatchObject({ view: "error", fromCursor: true });
+    }
+  });
+
+  it("sends a cursor of 256 characters", async () => {
+    const client = fakeClient({ source: "api", data: QUESTIONS_ENVELOPE });
+    await loadQuestions(client, now, "q".repeat(256));
+
+    expect(client.queries).toHaveLength(2);
+  });
+
+  it("takes an answer without a page as the whole list", async () => {
+    const client = fakeClient({ source: "api", data: QUESTIONS_ENVELOPE });
+    for (const before of [undefined, "q_cursor"]) {
+      const data = await loadQuestions(client, now, before);
+      expect(data).toMatchObject({ view: "listed", allLoaded: true, nextBefore: null });
+    }
+  });
+
+  it("takes a first page with nothing older as everything", async () => {
+    const client = twoReads(
+      answer({ questions: [] }),
+      answer({ questions: [record("q_a")], page: page(null) }),
+    );
+    const data = await loadQuestions(client, now);
+
+    expect(data).toMatchObject({ allLoaded: true, nextBefore: null, fromCursor: false });
   });
 });

@@ -13,14 +13,18 @@ import type { QuestionsData } from "./live";
 import type { QuestionView } from "./map-question";
 import {
   STATE_FILTERS,
+  emptyText,
+  filterCounts,
+  filterOptionText,
   filterQuestions,
   newestFirst,
   parseStateFilter,
-  stateCounts,
+  readText,
   summaryText,
   type StateFilter,
 } from "./question-view";
 import { useAutoRefresh } from "../lanes/use-auto-refresh";
+import { OlderQuestions } from "./components/older-questions";
 import { QuestionCard } from "./components/question-card";
 import styles from "./questions.module.css";
 
@@ -35,26 +39,19 @@ export function QuestionsClient({ data }: { data: QuestionsData }) {
 
   const questions: readonly QuestionView[] =
     data.view === "listed" ? data.questions : [];
+  const allLoaded = data.view === "listed" && data.allLoaded;
   const ordered = newestFirst(questions);
   const visible = filterQuestions(ordered, {
     state: stateFilter,
     blockingOnly,
     oneWayOnly,
   });
-  const counts = stateCounts(questions);
+  const counts = filterCounts(questions, allLoaded);
 
   let body: ReactNode;
   if (data.view === "listed") {
-    if (questions.length === 0) {
-      body = (
-        <EmptyState title="No owner questions recorded on this station." />
-      );
-    } else if (visible.length === 0) {
-      body = (
-        <EmptyState
-          title={`Nothing matches this filter: ${questions.length} questions are recorded; the filter hides them.`}
-        />
-      );
+    if (visible.length === 0) {
+      body = <EmptyState title={emptyText(questions.length, allLoaded)} />;
     } else {
       body = (
         <ol className={styles.list} aria-label="Owner questions, newest first">
@@ -81,7 +78,7 @@ export function QuestionsClient({ data }: { data: QuestionsData }) {
   if (data.view === "listed") {
     actions = (
       <RouteChip>
-        live · GET /v1/questions · {questions.length} recorded
+        live · GET /v1/questions · {readText(questions.length, allLoaded)}
       </RouteChip>
     );
   } else if (data.view === "error") {
@@ -116,7 +113,7 @@ export function QuestionsClient({ data }: { data: QuestionsData }) {
           >
             {STATE_FILTERS.map((f) => (
               <option key={f} value={f}>
-                {f} ({counts[f]})
+                {filterOptionText(f, counts[f])}
               </option>
             ))}
           </Select>
@@ -133,6 +130,11 @@ export function QuestionsClient({ data }: { data: QuestionsData }) {
         </div>
       ) : null}
       {body}
+      <OlderQuestions
+        state={stateFilter}
+        nextBefore={data.view === "listed" ? data.nextBefore : null}
+        fromCursor={data.fromCursor}
+      />
     </div>
   );
 }
