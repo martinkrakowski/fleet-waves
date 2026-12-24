@@ -344,9 +344,14 @@ describe('GatePredicateAdapter gate sequence', { timeout: 30_000 }, () => {
   });
 
   it('ends the whole sequence of a stopped worktree and leaves another one running', async () => {
-    const commands = [step('a', 'sleep 20'), step('b')];
+    // The stop signals one process at a time, in no useful order. A command that TERM ends can be reached before its
+    // wrapper, which then records exit 143; one that ignores TERM leaves no record in any order, and needs the KILL.
+    // The trap is set before the name is written, so it holds when the stop begins.
+    const command = ['sh', '-c', `trap '' TERM; echo $$ > "${base}/command-pid"; echo a >> "${base}/log"; sleep 20`];
+    const commands = [command, step('b')];
     await pass(commands);
     await started('a');
+    const commandPid = Number(readFileSync(join(base, 'command-pid'), 'utf8'));
     const other = makeWorktree('worktree2');
     const bystander = execFileSync('sh', ['-c', `cd "${other}" && { sleep 20 >/dev/null 2>&1 & echo $!; }`], { encoding: 'utf8' }).trim();
     const supervisor = await pidOf('c900');
@@ -355,6 +360,7 @@ describe('GatePredicateAdapter gate sequence', { timeout: 30_000 }, () => {
     expect(() => process.kill(Number(bystander), 0)).not.toThrow();
     process.kill(Number(bystander), 'SIGKILL');
     await sleep(500);
+    expect(() => process.kill(commandPid, 0)).toThrow();
     expect(log()).toEqual(['a']);
     later();
     expect(await settle(commands)).toEqual([['unknown', null], ['skipped', null]]);
