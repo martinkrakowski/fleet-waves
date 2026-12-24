@@ -8,8 +8,10 @@
  * Lane CO17 adds `authorBriefSession`: one read-only seat session per brief, an
  * argv array through the executor (never a shell) in a checkout pinned at the
  * base commit. Only `<stem>.intent.json`, `.prompt.md` and `.answer.md` are
- * written (plus a short-lived `.intent.json.lock`), inside the briefs directory. A repeat returns the recorded answer;
- * a cut-short session leaves its intent and no answer, so the next call re-runs.
+ * written (plus a short-lived `.intent.json.lock`), inside the briefs directory. The intent also records a
+ * hash of the request (prompt, model, variant, agent, base commit); a repeat returns the recorded answer only
+ * when that hash matches, otherwise the old answer is removed and the seat runs again. A cut-short session
+ * leaves its intent and no answer, so the next call re-runs. A secret-shaped seat answer is returned but never recorded.
  * Results carry codes only: never a path, the answer or a secret.
  *
  * A single retry session uses the `__retry` stem, is admitted only after the
@@ -17,11 +19,12 @@
  * BEFORE that attempt checks the checkout or runs the seat.
  */
 
+import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { types } from 'node:util';
 
-import { snapshotPlainData } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
 
 import type {
   AuthoredBriefRequest,
@@ -56,10 +59,15 @@ const STDERR_HEADROOM_BYTES = 65_536;
 /** Slack added to the session timeout when judging an intent claim stale. */
 const INTENT_CLAIM_SLACK_MS = 60_000;
 const GIT_TIMEOUT_MS = 30_000;
+/** The intent record is three short fields; anything larger is not one. */
+const MAX_INTENT_BYTES = 4_096;
+const PROVENANCE_PATTERN = /^[0-9a-f]{64}$/;
+const INTENT_KEYS = ['provenance', 'sessionKey', 'startedAt'] as const;
 /** Mirrors the fact pack's prompt cap. */
 const MAX_PROMPT_BYTES = 300_000;
 const MAX_STEM_LENGTH = 120;
 const RETRY_STEM_SUFFIX = '__retry';
+const UNREADABLE_ANSWER = 'recorded brief answer is unreadable';
 /** The ids go into file names as written, so anything else is refused, never rewritten. */
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$/;
 /** A session request is a flat record; the longest string it may hold is the prompt. */
@@ -87,6 +95,13 @@ const GIT_ARGV_PREFIX = [
 
 const unavailable = (reason: BriefAuthorSessionUnavailable): BriefAuthorSessionResult =>
   ({ outcome: 'unavailable', reason });
+
+/** The result for a replayable record: its text, or the over-limit refusal. */
+function replayResult(recorded: RecordedAnswer): BriefAuthorSessionResult {
+  return recorded.kind === 'text'
+    ? { outcome: 'answered', answer: recorded.text }
+    : unavailable('session-output-too-large');
+}
 
 function isNonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
@@ -259,113 +274,207 @@ async function pathCrossesSymbolicLink(absolutePath: string): Promise<boolean> {
 }
 
 /**
- * The recorded answer, or null when none exists, or 'too-large' when the
- * recorded answer itself exceeds the answer limit. A symlinked answer file is
- * refused like any other unreadable answer: it may point outside the briefs
- * directory.
+ * Open a regular file without following a link and read at most `maxBytes`
+ * plus one byte, so an oversize file is noticed without being read whole.
+ * Rejects for anything that is not a regular file.
  */
-async function readRecordedAnswer(
-  answerPath: string,
-  maxAnswerBytes: number,
-): Promise<string | null | 'too-large'> {
-  const stat = await fs.lstat(answerPath).catch(() => null);
-  if (stat === null) {
-    return null;
-  }
-  if (stat.isSymbolicLink()) {
-    throw new Error('recorded brief answer is unreadable');
-  }
-  let text: string;
+async function readBounded(filePath: string, maxBytes: number): Promise<{ readonly text: string; readonly oversize: boolean }> {
+  const handle = await fs.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
   try {
-    text = await readFileNoFollow(answerPath);
-  } catch {
-    throw new Error('recorded brief answer is unreadable');
+    if (!(await handle.stat()).isFile()) {
+      throw new Error('not a regular file');
+    }
+    const bytes = Buffer.alloc(maxBytes + 1);
+    let length = 0;
+    for (let read = -1; read !== 0 && length < bytes.length; length += read) {
+      read = (await handle.read(bytes, length, bytes.length - length, null)).bytesRead;
+    }
+    return { text: bytes.toString('utf8', 0, Math.min(length, maxBytes)), oversize: length > maxBytes };
+  } finally {
+    await handle.close();
   }
-  if (text.trim().length === 0) {
-    throw new Error('recorded brief answer is unreadable');
-  }
-  return Buffer.byteLength(text, 'utf8') > maxAnswerBytes ? 'too-large' : text;
 }
 
-/** Write the answer and read it back; a failed record is removed so it is never reused. */
+type RecordedAnswer =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'too-large' }
+  | { readonly kind: 'text'; readonly text: string };
+
+/**
+ * The recorded answer: none, over the answer limit, or its text. A symlinked
+ * answer file is refused like any other unreadable answer: it may point
+ * outside the briefs directory.
+ */
+async function readRecordedAnswer(answerPath: string, maxAnswerBytes: number): Promise<RecordedAnswer> {
+  const stat = await fs.lstat(answerPath).catch(() => null);
+  if (stat === null) {
+    return { kind: 'none' };
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error(UNREADABLE_ANSWER);
+  }
+  let read: { readonly text: string; readonly oversize: boolean };
+  try {
+    read = await readBounded(answerPath, maxAnswerBytes);
+  } catch {
+    throw new Error(UNREADABLE_ANSWER);
+  }
+  if (read.oversize) {
+    return { kind: 'too-large' };
+  }
+  if (read.text.trim().length === 0) {
+    throw new Error(UNREADABLE_ANSWER);
+  }
+  return { kind: 'text', text: read.text };
+}
+
+/**
+ * Write the answer under another name in the same directory, read it back and
+ * rename it into place, so no other call can read half of it. A failed record
+ * leaves nothing behind.
+ */
 async function recordAnswer(answerPath: string, answer: string): Promise<boolean> {
   if (await isSymbolicLink(answerPath)) {
     return false;
   }
-  const recorded = await writeFileNoFollow(answerPath, answer)
-    .then(() => readFileNoFollow(answerPath))
-    .then((text) => text === answer, () => false);
+  const temporary = path.join(path.dirname(answerPath), `.${randomUUID()}.${path.basename(answerPath)}`);
+  const recorded = await writeFileNoFollow(temporary, answer)
+    .then(() => readFileNoFollow(temporary))
+    .then((text) => text === answer, () => false)
+    .then(async (matches) => matches && await fs.rename(temporary, answerPath).then(() => true, () => false));
   if (!recorded) {
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
     await fs.rm(answerPath, { force: true }).catch(() => undefined);
   }
   return recorded;
 }
 
-/**
- * True when the intent file records this key and a start time inside the claim
- * window. The path is inspected with lstat first: a symlink is never followed,
- * so a planted link cannot redirect the read outside the briefs directory.
- */
-async function intentIsLive(intentPath: string, sessionKey: string, windowMs: number): Promise<boolean> {
-  const stat = await fs.lstat(intentPath).catch(() => null);
-  if (stat === null || !stat.isFile()) {
-    return false;
-  }
-  const text = await readFileNoFollow(intentPath).catch(() => null);
-  if (text === null) {
-    return false;
-  }
+/** The hash of everything about the request that decides the answer; never the prompt itself. */
+function requestProvenance(request: BriefAuthorSessionRequest): string {
+  const parts = [request.prompt, request.model, request.variant ?? null, request.agent ?? null, request.baseCommit];
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+interface IntentRecord {
+  readonly sessionKey: string;
+  readonly startedAt: string;
+  readonly provenance: string;
+}
+
+/** The intent when its text is exactly the three expected fields of the right types; otherwise null. */
+function parseIntent(text: string): IntentRecord | null {
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(text) as { sessionKey?: unknown; startedAt?: unknown };
-    if (parsed.sessionKey !== sessionKey || typeof parsed.startedAt !== 'string') {
-      return false;
-    }
-    const startedAt = Date.parse(parsed.startedAt);
-    return Number.isFinite(startedAt) && Date.now() - startedAt < windowMs;
+    parsed = JSON.parse(text);
   } catch {
-    return false;
+    return null;
   }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as Readonly<Record<string, unknown>>;
+  const keys = Object.keys(record).sort();
+  if (keys.length !== INTENT_KEYS.length || keys.some((key, index) => key !== INTENT_KEYS[index])) {
+    return null;
+  }
+  const { sessionKey, startedAt, provenance } = record;
+  if (typeof sessionKey !== 'string' || typeof startedAt !== 'string'
+    || typeof provenance !== 'string' || !PROVENANCE_PATTERN.test(provenance)) {
+    return null;
+  }
+  return { sessionKey, startedAt, provenance };
 }
 
 /**
- * Claim the session by creating the intent file exclusively. When one already
- * exists without an answer, it is another call's session while it is fresh for
- * this key; a stale or foreign intent is replaced so an interrupted session
- * stays recoverable on the next call. The whole check-and-set runs under the
- * store's exclusive file lock, so concurrent retries can never both replace
- * the same stale intent and both run the seat.
+ * The intent file's record, or null when it is missing, not a regular file,
+ * oversize, unreadable or not exactly the expected shape. The path is inspected
+ * with lstat first and opened without following a link: a planted link never
+ * redirects the read outside the briefs directory.
  */
-async function claimIntent(
-  briefsDir: string,
-  intentPath: string,
+async function readIntent(intentPath: string): Promise<IntentRecord | null> {
+  const stat = await fs.lstat(intentPath).catch(() => null);
+  if (stat === null || !stat.isFile()) {
+    return null;
+  }
+  const read = await readBounded(intentPath, MAX_INTENT_BYTES).catch(() => null);
+  return read === null || read.oversize ? null : parseIntent(read.text);
+}
+
+/** True when the intent records this key and a start time inside the claim window. */
+function intentIsLive(intent: IntentRecord | null, sessionKey: string, windowMs: number): boolean {
+  if (intent === null || intent.sessionKey !== sessionKey) {
+    return false;
+  }
+  const startedAt = Date.parse(intent.startedAt);
+  return Number.isFinite(startedAt) && Date.now() - startedAt < windowMs;
+}
+
+/** A recorded answer is this request's own only when its intent names this key and provenance and it screens clean. */
+function replayable(
+  answer: RecordedAnswer,
+  intent: IntentRecord | null,
   sessionKey: string,
-  windowMs: number,
-): Promise<boolean> {
-  const intent = `${JSON.stringify({ sessionKey, startedAt: new Date().toISOString() })}\n`;
-  return withFileLock(`${intentPath}.lock`, async () => {
-    try {
-      await fs.mkdir(briefsDir, { recursive: true });
-      await fs.writeFile(intentPath, intent, { encoding: 'utf8', flag: 'wx' });
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-        return false;
-      }
+  provenance: string,
+): boolean {
+  return answer.kind !== 'none' && intent !== null && intent.sessionKey === sessionKey && intent.provenance === provenance
+    && (answer.kind !== 'text' || !containsSecretShape(answer.text));
+}
+
+type Claim =
+  | { readonly kind: 'replay'; readonly answer: RecordedAnswer }
+  | { readonly kind: 'claimed' }
+  | { readonly kind: 'refused' }
+  | { readonly kind: 'unreadable' };
+
+interface ClaimInput {
+  readonly briefsDir: string;
+  readonly base: string;
+  readonly sessionKey: string;
+  readonly provenance: string;
+  readonly windowMs: number;
+  readonly maxAnswerBytes: number;
+}
+
+/**
+ * Claim the session. The whole check-and-set runs under the store's exclusive
+ * file lock, so concurrent calls can never both take a claim and both run the
+ * seat. In order: a recorded answer that is this request's own is replayed; a
+ * live intent with no answer is another call's session and refuses; an answer
+ * that is not this request's is removed BEFORE the new intent is written (an
+ * old answer beside a new intent would be replayed as this request's answer),
+ * and a failed removal refuses and leaves the old intent. A stale, foreign or
+ * planted intent is replaced; unlink removes only the directory entry, never a
+ * linked target.
+ */
+async function claimIntent(input: ClaimInput): Promise<Claim> {
+  const { briefsDir, base, sessionKey, provenance, windowMs, maxAnswerBytes } = input;
+  const intentPath = `${base}.intent.json`;
+  const answerPath = `${base}.answer.md`;
+  return withFileLock(`${intentPath}.lock`, async (): Promise<Claim> => {
+    await fs.mkdir(briefsDir, { recursive: true });
+    const answer = await readRecordedAnswer(answerPath, maxAnswerBytes).catch(() => null);
+    if (answer === null) {
+      return { kind: 'unreadable' };
     }
-    if (await intentIsLive(intentPath, sessionKey, windowMs)) {
-      return false;
+    const existing = await readIntent(intentPath);
+    if (replayable(answer, existing, sessionKey, provenance)) {
+      return { kind: 'replay', answer };
     }
-    // Stale, foreign or planted (symlinked) intent: clear the entry and
-    // re-claim exclusively. Unlink removes only the directory entry, never a
-    // linked target, so a planted symlink is neutralised, not followed.
+    if (answer.kind === 'none' && intentIsLive(existing, sessionKey, windowMs)) {
+      return { kind: 'refused' };
+    }
+    if (answer.kind !== 'none' && !(await fs.rm(answerPath).then(() => true, () => false))) {
+      return { kind: 'refused' };
+    }
+    const intent = `${JSON.stringify({ sessionKey, startedAt: new Date().toISOString(), provenance })}\n`;
     try {
       await fs.rm(intentPath, { force: true });
       await fs.writeFile(intentPath, intent, { encoding: 'utf8', flag: 'wx' });
-      return true;
+      return { kind: 'claimed' };
     } catch {
-      return false;
+      return { kind: 'refused' };
     }
-  }).catch(() => false);
+  }).catch((): Claim => ({ kind: 'refused' }));
 }
 
 interface SeatSession {
@@ -481,13 +590,13 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
     }
     const base = path.join(request.briefsDir, retry ? `${baseStem}${RETRY_STEM_SUFFIX}` : baseStem);
     const maxAnswerBytes = this.options?.maxAnswerBytes ?? DEFAULT_MAX_ANSWER_BYTES;
-    // Recorded outcome first: a completed session replays without any seat
-    // configuration, executor or checkout check.
+    const provenance = requestProvenance(request);
+    // Recorded outcome first: a completed session of THIS request replays
+    // without any seat configuration, executor or checkout check.
     const recorded = await readRecordedAnswer(`${base}.answer.md`, maxAnswerBytes);
-    if (recorded !== null) {
-      return recorded === 'too-large'
-        ? unavailable('session-output-too-large')
-        : { outcome: 'answered', answer: recorded };
+    const recordedIntent = recorded.kind === 'none' ? null : await readIntent(`${base}.intent.json`);
+    if (replayable(recorded, recordedIntent, request.sessionKey, provenance)) {
+      return replayResult(recorded);
     }
     const { seatCommand, executor } = this.options ?? {};
     if (seatCommand === undefined || executor === undefined) {
@@ -502,7 +611,17 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
     // The exclusive intent claim is what grants the seat run: a concurrent
     // call sees a fresh claim for the same key and refuses instead of also
     // running the seat.
-    if (!(await claimIntent(request.briefsDir, `${base}.intent.json`, request.sessionKey, timeoutMs + INTENT_CLAIM_SLACK_MS))) {
+    const claim = await claimIntent({
+      briefsDir: request.briefsDir, base, sessionKey: request.sessionKey, provenance,
+      windowMs: timeoutMs + INTENT_CLAIM_SLACK_MS, maxAnswerBytes,
+    });
+    if (claim.kind === 'unreadable') {
+      throw new Error(UNREADABLE_ANSWER);
+    }
+    if (claim.kind === 'replay') {
+      return replayResult(claim.answer);
+    }
+    if (claim.kind === 'refused') {
       return unavailable('session-failed');
     }
     // A first attempt that is about to run the seat removes any stale retry
@@ -532,6 +651,12 @@ export class BriefAuthoringAdapter implements BriefAuthoringPort {
     const refusal = classifySeatRun(run, maxAnswerBytes);
     if (refusal !== null || run === null) {
       return unavailable(refusal ?? 'session-failed');
+    }
+    // A secret-shaped answer is handed back for the caller to refuse, never
+    // recorded; the prompt and intent go too, so the next call runs the seat.
+    if (containsSecretShape(run.stdout)) {
+      await Promise.all([promptPath, `${base}.intent.json`].map((file) => fs.rm(file, { force: true }).catch(() => undefined)));
+      return { outcome: 'answered', answer: run.stdout };
     }
     // recordAnswer is async: the write must be awaited, and a rejection or a
     // false result is a failed write, never an answer.
