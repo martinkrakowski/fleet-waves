@@ -480,7 +480,7 @@ describe('LaneRunStatusIndexPort results', () => {
     await expect(port.readIndex()).resolves.toEqual({ outcome: 'absent' });
     await expect(port.readRun(RUN_ID)).resolves.toMatchObject({ outcome: 'found' });
     await expect(port.readRun('run-01BX5ZZKBKACTAV9WEVGEMMVRZ')).resolves.toMatchObject({ outcome: 'not-found' });
-    await expect(port.replaceIndex(index)).resolves.toEqual({
+    await expect(port.replaceIndex(index, null)).resolves.toEqual({
       outcome: 'replaced',
       indexRevision: 1,
       updatedAtMs: 1_000,
