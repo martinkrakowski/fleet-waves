@@ -9,8 +9,10 @@ import { types } from 'node:util';
 import {
   AdvisoryStoreAdapter,
   acknowledgeAdvisory,
+  isUnknownInvariantId,
   isZonedIsoDateTime,
   type AdvisoryCondition,
+  type AdvisoryStoreLoadResult,
   type AdvisoryStoreSaveResult,
 } from '@fleet/work-execution';
 
@@ -47,7 +49,12 @@ interface AdvisoryItem {
   readonly askCount: number;
   readonly lastAskedAtIso: string | null;
   readonly acknowledgedAtIso: string | null;
+  /** Present on a record of a check that this build does not list. */
+  readonly unknownCheck?: true;
 }
+
+/** A stored record of a known or an unknown check. */
+type ListedRecord = Omit<AdvisoryCondition, 'invariantId'> & { readonly invariantId: string };
 
 interface AckArgs {
   readonly id: string;
@@ -78,7 +85,7 @@ function stateDirOf(options: SentinelCliOptions): string | null {
   return value;
 }
 
-function advisoryId(record: AdvisoryCondition): string {
+function advisoryId(record: ListedRecord): string {
   return `${record.projectId}:${record.invariantId}`;
 }
 
@@ -93,7 +100,7 @@ function compareIds(a: string, b: string): number {
   return 0;
 }
 
-function compareConditions(a: AdvisoryCondition, b: AdvisoryCondition): number {
+function compareConditions(a: ListedRecord, b: ListedRecord): number {
   const byState = stateRank(a.state) - stateRank(b.state);
   if (byState !== 0) return byState;
   const byTime = Date.parse(b.lastVerdictAtIso) - Date.parse(a.lastVerdictAtIso);
@@ -101,7 +108,7 @@ function compareConditions(a: AdvisoryCondition, b: AdvisoryCondition): number {
   return compareIds(advisoryId(a), advisoryId(b));
 }
 
-function projectItem(record: AdvisoryCondition): AdvisoryItem {
+function projectItem(record: ListedRecord): AdvisoryItem {
   return {
     id: advisoryId(record),
     projectId: record.projectId,
@@ -115,6 +122,7 @@ function projectItem(record: AdvisoryCondition): AdvisoryItem {
     askCount: record.askCount,
     lastAskedAtIso: record.lastAskedAtIso,
     acknowledgedAtIso: record.acknowledgedAtIso,
+    ...(isUnknownInvariantId(record.invariantId) ? { unknownCheck: true as const } : {}),
   };
 }
 
@@ -159,6 +167,11 @@ function saveRefusalCode(saved: AdvisoryStoreSaveResult): string {
   return saved.reasonCode;
 }
 
+/** Why `id` cannot be acknowledged when no record of a known check has it. */
+function missingCode(loaded: Extract<AdvisoryStoreLoadResult, { outcome: 'loaded' }>, id: string): string {
+  return (loaded.unknownCheckRecords ?? []).some((record) => advisoryId(record) === id) ? 'unknown-check' : 'not-found';
+}
+
 /** `sentinel advisories [--json]`: read-only listing of stored advisory conditions. */
 export async function advisoriesCommand(
   rest: readonly string[],
@@ -176,16 +189,17 @@ export async function advisoriesCommand(
     if (loaded.outcome !== 'loaded') {
       return refuse(io, 'advisories', json, loaded.reasonCode, 'unreadable');
     }
-    const items = [...loaded.records].sort(compareConditions).slice(0, MAX_ITEMS).map(projectItem);
+    const records: ListedRecord[] = [...loaded.records, ...(loaded.unknownCheckRecords ?? [])];
+    const items = [...records].sort(compareConditions).slice(0, MAX_ITEMS).map(projectItem);
     if (json) {
-      io.stdout(`${JSON.stringify({ outcome: 'listed', exitCode: 0, advisories: items, total: loaded.records.length })}\n`);
+      io.stdout(`${JSON.stringify({ outcome: 'listed', exitCode: 0, advisories: items, total: records.length })}\n`);
       return 0;
     }
     const lines = items.map(
       (item) =>
-        `advisory ${item.id} ${item.state} opened=${item.openedAtIso} last=${item.lastVerdictAtIso} fails=${item.consecutiveFails} asked=${item.askCount}`,
+        `advisory ${item.id} ${item.state} opened=${item.openedAtIso} last=${item.lastVerdictAtIso} fails=${item.consecutiveFails} asked=${item.askCount}${item.unknownCheck === true ? ' unknown-check' : ''}`,
     );
-    lines.push(`advisories shown=${items.length} total=${loaded.records.length}`);
+    lines.push(`advisories shown=${items.length} total=${records.length}`);
     io.stdout(`${lines.join('\n')}\n`);
     return 0;
   } catch {
@@ -214,7 +228,7 @@ export async function advisoryCommand(
     if (loaded.outcome !== 'loaded') return refuse(io, 'advisory', args.json, loaded.reasonCode);
 
     const index = loaded.records.findIndex((record) => advisoryId(record) === args.id);
-    if (index < 0) return refuse(io, 'advisory', args.json, 'not-found');
+    if (index < 0) return refuse(io, 'advisory', args.json, missingCode(loaded, args.id));
     const ack = acknowledgeAdvisory({ condition: loaded.records[index], nowIso }, types.isProxy);
     if (!ack.ok) return refuse(io, 'advisory', args.json, ack.reason);
     const next = ack.condition;

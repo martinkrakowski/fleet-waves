@@ -21,6 +21,23 @@ function makeRepo(): WorkOrderRepositoryPort & { readonly saves: WorkOrderRecord
   };
 }
 
+function makeCountingRepo(): {
+  readonly repo: ReturnType<typeof makeRepo>;
+  readonly reads: string[];
+} {
+  const reads: string[] = [];
+  const repo = makeRepo();
+  repo.findWorkOrderById = async () => {
+    reads.push('find');
+    return null;
+  };
+  repo.listWorkOrdersByProject = async () => {
+    reads.push('list');
+    return [];
+  };
+  return { repo, reads };
+}
+
 function validRequest(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     workOrderId: 'wo-invalid-field-1',
@@ -198,6 +215,99 @@ describe('RegisterWorkOrderUseCase invalid-request field', () => {
       const result = await useCase.registerWorkOrder(asRequest(input));
       expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request', field });
     }
+    expect(repo.saves).toEqual([]);
+  });
+
+  it('a work order id with outer spaces is refused by field name and nothing is stored', async () => {
+    const { repo, reads } = makeCountingRepo();
+    const useCase = new RegisterWorkOrderUseCase({ workOrderRepo: repo });
+    for (const pad of [' ', '\t', '\n', '\u00a0']) {
+      for (const workOrderId of [`${pad}wo-pad`, `wo-pad${pad}`]) {
+        const result = await useCase.registerWorkOrder(asRequest(validRequest({ workOrderId })));
+        expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request', field: 'workOrderId' });
+        expect(JSON.stringify(result)).not.toContain('wo-pad');
+      }
+    }
+    const earlier = await useCase.registerWorkOrder(
+      asRequest(validRequest({ workOrderId: ' wo-pad ', taskId: 5 })),
+    );
+    expect(earlier).toEqual({ outcome: 'refused', reason: 'invalid-request', field: 'taskId' });
+    expect(reads).toEqual([]);
+    expect(repo.saves).toEqual([]);
+  });
+
+  it('a blank work order id still counts as missing', async () => {
+    const repo = makeRepo();
+    const useCase = new RegisterWorkOrderUseCase({ workOrderRepo: repo });
+    for (const workOrderId of [undefined, '', '   ', '\t\n\u00a0']) {
+      const result = await useCase.registerWorkOrder(asRequest(validRequest({ workOrderId })));
+      expect(result).toEqual({
+        outcome: 'rejected',
+        reason: 'Missing required work order fields: workOrderId',
+      });
+    }
+    expect(repo.saves).toEqual([]);
+  });
+
+  it('a work order id of 128 characters without spaces registers as it was sent', async () => {
+    const repo = makeRepo();
+    const useCase = new RegisterWorkOrderUseCase({ workOrderRepo: repo });
+    const workOrderId = `wo-${'a'.repeat(125)}`;
+    const result = await useCase.registerWorkOrder(asRequest(validRequest({ workOrderId })));
+    expect(result.outcome).toBe('registered');
+    expect(repo.saves.map((record) => record.id)).toEqual([workOrderId]);
+  });
+
+  it('a padded project id still registers under the trimmed project', async () => {
+    const repo = makeRepo();
+    const useCase = new RegisterWorkOrderUseCase({ workOrderRepo: repo });
+    const result = await useCase.registerWorkOrder(
+      asRequest(validRequest({ projectId: ' example-project ' })),
+    );
+    expect(result.outcome).toBe('registered');
+    expect(repo.saves.map((record) => record.projectId)).toEqual(['example-project']);
+  });
+
+  it('a work order id that is not a plain bounded string is refused without running caller code', async () => {
+    const { repo, reads } = makeCountingRepo();
+    const useCase = new RegisterWorkOrderUseCase({ workOrderRepo: repo });
+    let getCalls = 0;
+    const getter = validRequest();
+    Object.defineProperty(getter, 'workOrderId', {
+      enumerable: true,
+      get() {
+        getCalls += 1;
+        throw new Error('getter ran');
+      },
+    });
+    const passThrough = new Proxy(validRequest({ workOrderId: ' wo-pad ' }), {
+      get() {
+        getCalls += 1;
+        throw new Error('get trap ran');
+      },
+    });
+    const throwing = new Proxy(validRequest(), {
+      ownKeys() {
+        throw new Error('trap ran');
+      },
+    });
+    const revoked = Proxy.revocable(validRequest(), {});
+    revoked.revoke();
+    const cases: ReadonlyArray<readonly [unknown, string]> = [
+      [validRequest({ workOrderId: null }), 'workOrderId'],
+      [validRequest({ workOrderId: 7 }), 'workOrderId'],
+      [validRequest({ workOrderId: 'a'.repeat(129) }), 'workOrderId'],
+      [getter, 'request'],
+      [passThrough, 'workOrderId'],
+      [throwing, 'request'],
+      [revoked.proxy, 'request'],
+    ];
+    for (const [input, field] of cases) {
+      const result = await useCase.registerWorkOrder(asRequest(input));
+      expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request', field });
+    }
+    expect(getCalls).toBe(0);
+    expect(reads).toEqual([]);
     expect(repo.saves).toEqual([]);
   });
 });
