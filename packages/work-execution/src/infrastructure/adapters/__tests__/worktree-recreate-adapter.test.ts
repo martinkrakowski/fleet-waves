@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -17,6 +17,7 @@ import type {
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import {
   WORKTREE_INSTALL_TIMEOUT_MS,
   WORKTREE_RECREATE_CALL_TIMEOUT_MS,
@@ -254,6 +255,217 @@ describe('applySavedPatch', () => {
     writeFileSync(subPatch, readFileSync(patch));
     const answer = await workspaceOver(local()).applySavedPatch({ worktreePath: sub, patchPath: subPatch, recordedHost: HOST });
     expect(answer).toEqual({ outcome: 'refused', reason: 'not-a-worktree-toplevel' });
+  });
+});
+
+describe('registerForcedFiles', () => {
+  const patchOf = (env: Env, name = 'saved') => `${env.worktree}.${name}.park.patch`;
+  const request = (env: Env, name?: string) => ({ worktreePath: env.worktree, patchPath: patchOf(env, name), recordedHost: HOST });
+
+  /** A worktree of a commit that ignores `*.log`, with the files a lane edits and forces in it. */
+  function ignoring(committed: Record<string, string> = {}): Env {
+    const env = setup();
+    writeFileSync(path.join(env.clone, '.gitignore'), '*.log\n');
+    for (const [name, content] of Object.entries(committed)) {
+      mkdirSync(path.dirname(path.join(env.clone, name)), { recursive: true });
+      writeFileSync(path.join(env.clone, name), content);
+    }
+    git(env.clone, 'add', '-f', '.');
+    git(env.clone, 'commit', '-q', '-m', 'ignore');
+    git(env.clone, 'branch', '-f', BRANCH);
+    git(env.clone, 'worktree', 'add', '-q', env.worktree, BRANCH);
+    return env;
+  }
+  const force = (env: Env, name: string, content = `${name}\n`) => {
+    writeFileSync(path.join(env.worktree, name), content);
+    git(env.worktree, '--literal-pathspecs', 'add', '-f', '--', name);
+  };
+  const save = async (env: Env, name = 'saved') =>
+    (await new WorkspaceAdapter({ executor: new LocalExecutor() }).preserveWorktreeEdits({ worktreePath: env.worktree, patchPath: patchOf(env, name) })).outcome;
+  /** Save, clear the worktree as a release does, and apply the patch again. */
+  async function savedAndApplied(env: Env): Promise<void> {
+    expect(await save(env)).toBe('preserved');
+    git(env.worktree, 'reset', '-q', '--hard');
+    git(env.worktree, 'clean', '-qfd');
+    expect(await workspaceOver(local()).applySavedPatch(request(env))).toEqual({ outcome: 'applied' });
+  }
+  const indexed = (env: Env) => git(env.worktree, 'ls-files', '-z').split('\0').filter((name) => name !== '');
+  const register = (env: Env, executor: CommandExecutorPort = local()) => workspaceOver(executor).registerForcedFiles(request(env));
+
+  it('registers the ignored files of an applied patch, so a second patch is identical', async () => {
+    const env = ignoring();
+    writeFileSync(path.join(env.worktree, 'a.txt'), 'two\n');
+    force(env, 'forced.log');
+    force(env, 'empty.log', '');
+    await savedAndApplied(env);
+    expect(indexed(env)).not.toContain('forced.log');
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    expect(indexed(env)).toEqual(expect.arrayContaining(['forced.log', 'empty.log']));
+    expect(await save(env, 'again')).toBe('preserved');
+    expect(readFileSync(patchOf(env, 'again'), 'utf8')).toBe(readFileSync(patchOf(env), 'utf8'));
+  });
+
+  it('registers nothing twice and leaves other index entries as they are', async () => {
+    const env = ignoring();
+    force(env, 'forced.log');
+    await savedAndApplied(env);
+    writeFileSync(path.join(env.worktree, 'staged.txt'), 'staged\n');
+    git(env.worktree, 'add', 'staged.txt');
+    writeFileSync(path.join(env.worktree, 'local.log'), 'never added\n');
+    const others = () => git(env.worktree, 'ls-files', '-s', '--', 'a.txt', 'staged.txt', '.gitignore');
+    const before = others();
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    const once = git(env.worktree, 'ls-files', '-s');
+    const rec = local();
+    expect(await register(env, rec)).toEqual({ outcome: 'registered' });
+    expect(rec.calls.some((argv) => argv.includes('add'))).toBe(false);
+    expect(git(env.worktree, 'ls-files', '-s')).toBe(once);
+    expect(others()).toBe(before);
+    expect(indexed(env)).not.toContain('local.log');
+  });
+
+  it('registers a forced file whose name starts with a colon', async () => {
+    const env = ignoring({ 'n1.log': 'committed\n' });
+    const names = [':colon.log', ':!bang.log', 'n[1].log', 'line\nfeed.log'];
+    for (const name of names) {
+      force(env, name);
+    }
+    await savedAndApplied(env);
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    expect(indexed(env)).toEqual(expect.arrayContaining(names));
+  });
+
+  it('registers the new name of a renamed file that git ignores', async () => {
+    const env = ignoring({ 'before.txt': 'one\ntwo\nthree\nfour\n' });
+    git(env.worktree, 'mv', 'before.txt', 'after.log');
+    await savedAndApplied(env);
+    expect(readFileSync(patchOf(env), 'utf8')).toContain('rename to after.log');
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    expect(indexed(env)).toContain('after.log');
+  });
+
+  it('puts back a deleted file that git ignores', async () => {
+    const env = ignoring({ 'tracked.log': 'committed\n' });
+    git(env.worktree, 'rm', '-q', 'tracked.log');
+    force(env, 'forced.log');
+    expect(await save(env)).toBe('preserved');
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    expect(indexed(env)).toContain('forced.log');
+    expect(indexed(env)).not.toContain('tracked.log');
+  });
+
+  it('adds nothing below a path of the patch that has become a folder', async () => {
+    const env = ignoring();
+    force(env, 'forced.log');
+    expect(await save(env)).toBe('preserved');
+    git(env.worktree, 'rm', '-qf', 'forced.log');
+    mkdirSync(path.join(env.worktree, 'forced.log'));
+    writeFileSync(path.join(env.worktree, 'forced.log', 'inside.log'), 'never added\n');
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    expect(indexed(env)).not.toContain('forced.log/inside.log');
+  });
+
+  it('leaves a committed file out of the index that the lane removed from it', async () => {
+    const env = ignoring({ 'env.log': 'committed\n' });
+    git(env.worktree, 'rm', '-q', '--cached', 'env.log');
+    writeFileSync(path.join(env.worktree, 'env.log'), 'changed\n');
+    writeFileSync(path.join(env.worktree, 'a.txt'), 'two\n');
+    expect(await save(env)).toBe('preserved');
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    expect(indexed(env)).not.toContain('env.log');
+  });
+
+  it('puts back a folder that was replaced by a link', async () => {
+    const env = ignoring({ 'd/x.txt': 'd\n', 'e/x.txt': 'e\n' });
+    rmSync(path.join(env.worktree, 'd'), { recursive: true });
+    symlinkSync('e', path.join(env.worktree, 'd'));
+    git(env.worktree, 'add', '-A');
+    expect(await save(env)).toBe('preserved');
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    expect(readlinkSync(path.join(env.worktree, 'd'))).toBe('e');
+  });
+
+  it('registers a forced link', async () => {
+    const env = ignoring();
+    symlinkSync('a.txt', path.join(env.worktree, 'link.log'));
+    git(env.worktree, 'add', '-f', 'link.log');
+    await savedAndApplied(env);
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    expect(indexed(env)).toContain('link.log');
+  });
+
+  it('registers without content, and only the files that git ignores', async () => {
+    const env = ignoring();
+    force(env, 'forced.log');
+    writeFileSync(path.join(env.worktree, 'new.txt'), 'new\n');
+    await savedAndApplied(env);
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    expect(indexed(env)).not.toContain('new.txt');
+    // The id of the empty blob: the entry names no content.
+    expect(git(env.worktree, 'ls-files', '-s', 'forced.log')).toContain('e69de29bb2d1d6434b8b29ae775ad8c2e48c5391');
+  });
+
+  it('registers the other files when one of the patch is not on disk', async () => {
+    const env = ignoring();
+    force(env, 'forced.log');
+    force(env, 'gone.log');
+    await savedAndApplied(env);
+    rmSync(path.join(env.worktree, 'gone.log'));
+    expect(await register(env)).toEqual({ outcome: 'registered' });
+    expect(indexed(env)).toContain('forced.log');
+    expect(indexed(env)).not.toContain('gone.log');
+  });
+
+  const answered = (exitCode: number, stdout = ''): CommandRunResult => ({ exitCode, signal: null, stdout, stderr: '' });
+
+  it.each([
+    ['git refuses the add', 'add', answered(1), 'refused'],
+    ['the paths of the patch cannot be read', '--numstat', answered(1), 'refused'],
+    ['a record of the patch is not one', '--numstat', answered(0, 'garbage\0'), 'refused'],
+    ['the files on disk cannot be read', 'fleet-present', answered(1), 'unknown'],
+    ['the committed paths cannot be read', 'ls-tree', answered(128), 'unknown'],
+  ])('does not answer registered when %s', async (_label, word, result, outcome) => {
+    const env = ignoring();
+    force(env, 'forced.log');
+    await savedAndApplied(env);
+    const executor = new Recording(new LocalExecutor(), (argv) => (argv.includes(word) ? result : null));
+    expect((await register(env, executor)).outcome).toBe(outcome);
+    expect(indexed(env)).not.toContain('forced.log');
+  });
+
+  it.each([
+    ['the committed paths', (argv: readonly string[]) => argv.includes('ls-tree')],
+    ['the paths of the patch', (argv: readonly string[]) => argv.includes('--numstat')],
+    ['the index', (argv: readonly string[]) => argv.includes('ls-files')],
+    ['the files on disk', (argv: readonly string[]) => argv.includes('fleet-present')],
+    ['the ignore rules', (argv: readonly string[]) => argv.includes('check-ignore')],
+    ['the add', (argv: readonly string[]) => argv.includes('add')],
+  ])('answers unknown when a step of registering is not answered: %s', async (_label, chosen) => {
+    const env = ignoring();
+    force(env, 'forced.log');
+    await savedAndApplied(env);
+    let hit = 0;
+    const executor = new Recording(new LocalExecutor(), (argv) => (chosen(argv) && ++hit > 0 ? failed : null));
+    expect((await register(env, executor)).outcome).toBe('unknown');
+    expect(hit).toBe(1);
+    expect(indexed(env)).not.toContain('forced.log');
+  });
+
+  it('answers unknown when the ignore rules cannot be read', async () => {
+    const env = ignoring();
+    force(env, 'forced.log');
+    await savedAndApplied(env);
+    const fatal: CommandRunResult = { exitCode: 128, signal: null, stdout: '', stderr: '' };
+    const executor = new Recording(new LocalExecutor(), (argv) => (argv.includes('check-ignore') ? fatal : null));
+    expect((await register(env, executor)).outcome).toBe('unknown');
+  });
+
+  it('refuses a patch path of the wrong shape with no command run', async () => {
+    const env = ignoring();
+    const rec = local();
+    const answer = await workspaceOver(rec).registerForcedFiles({ worktreePath: env.worktree, patchPath: '/tmp/other.park.patch', recordedHost: HOST });
+    expect(answer).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(rec.calls).toHaveLength(0);
   });
 });
 
