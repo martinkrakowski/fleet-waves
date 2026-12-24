@@ -209,6 +209,8 @@ async function send(
       method,
       headers,
       signal: controller.signal,
+      // The API sends no redirect, and the request may carry a token.
+      redirect: 'error',
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch (error) {
