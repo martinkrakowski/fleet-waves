@@ -7,6 +7,7 @@
  */
 
 import type {
+  AgyRunUsageRecord,
   AttemptRunnerRecord,
   AttemptSeatOverrideRecord,
   CommandCompletionReceipt,
@@ -97,6 +98,8 @@ export type StartRunnerSessionResult =
   | {
       readonly outcome: 'started';
       readonly sessionId: string;
+      /** The numbers agy-run printed for this start; absent for every other runner. */
+      readonly usage?: AgyRunUsageRecord;
       readonly runner?: AttemptRunnerRecord;
     }
   | {
