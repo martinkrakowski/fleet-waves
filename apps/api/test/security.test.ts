@@ -104,6 +104,13 @@ describe("API Security and Hardening", () => {
         return { ok: true, body, query };
       }),
     );
+    app.use(
+      "/v1/own",
+      eventHandler((event) => {
+        h3.setResponseHeader(event, "cache-control", "private, max-age=5");
+        return { ok: true };
+      }),
+    );
     const router = createRouter();
     router.post("/v1/attempts/:id/reconcile", reconcilePostHandler);
     router.post("/v1/heads/:sha/assessment", assessmentPostHandler);
@@ -300,6 +307,45 @@ describe("API Security and Hardening", () => {
       });
       expect(res.status).toBe(200);
       expect((await res.json()).ok).toBe(true);
+    });
+
+    it("a v1 answer carries the storage headers", async () => {
+      setActiveApiToken(VALID_TOKEN);
+      configureFleetApiRuntime({ stateDir: tempDir });
+      const headers = { authorization: `Bearer ${VALID_TOKEN}` };
+
+      for (const path of ["/v1/test", "/%761/test"]) {
+        const res = await fetch(`${baseUrl}${path}`, { headers });
+        expect(res.headers.get("cache-control")).toBe("no-store");
+        expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      }
+
+      // A route that sets its own value keeps it.
+      const own = await fetch(`${baseUrl}/v1/own`, { headers });
+      expect(own.headers.get("cache-control")).toBe("private, max-age=5");
+
+      const outside = await fetch(`${baseUrl}/health`);
+      expect(outside.headers.get("cache-control")).toBeNull();
+      expect(outside.headers.get("x-content-type-options")).toBeNull();
+    });
+
+    it("a refused v1 request carries the storage headers", async () => {
+      setActiveApiToken(VALID_TOKEN);
+      configureFleetApiRuntime({ stateDir: tempDir });
+
+      for (const path of ["/v1/test", "/%761/test"]) {
+        const res = await fetch(`${baseUrl}${path}`);
+        expect(res.status).toBe(401);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+        expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      }
+    });
+
+    it("a v1 answer of an unconfigured runtime carries the storage headers", async () => {
+      const res = await fetch(`${baseUrl}/v1/test`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     });
 
     it("refuses non-whitelisted Origin with 403", async () => {
