@@ -101,8 +101,11 @@ export function handlerScopeProblems(method: string, path: string, scopes: strin
   return problems;
 }
 
-/** The one GET route whose scope is not "read". */
-const GET_READ_EXCEPTION = "/v1/threads/:id/permissions";
+/** The GET routes whose scope is not "read", with the scope each needs. */
+const GET_READ_EXCEPTIONS: ReadonlyMap<string, string> = new Map([
+  ["/v1/threads/:id/permissions", "verdict"],
+  ["/v1/attempts/:id/tail", "tail"],
+]);
 /** The one non-GET route whose scope is "read". */
 const POST_READ_EXCEPTION = "/v1/briefs/preview";
 
@@ -149,18 +152,14 @@ describe("requiredScope route-table invariants", () => {
     }
   });
 
-  it("defaults every GET route in the table to read except the permissions list route", () => {
+  it("defaults every GET route in the table to read except the permissions list and attempt tail routes", () => {
     const { entries } = walkRouteFiles(ROUTES_ROOT);
     const getRoutes = entries.filter((route) => route.method === "GET");
     expect(getRoutes.length).toBeGreaterThan(0);
     for (const route of getRoutes) {
       const scope = requiredScope("GET", route.path);
       expect(scope, `GET ${route.path}`).not.toBeNull();
-      if (route.path === GET_READ_EXCEPTION) {
-        expect(scope, `GET ${route.path}`).toBe("verdict");
-      } else {
-        expect(scope, `GET ${route.path}`).toBe("read");
-      }
+      expect(scope, `GET ${route.path}`).toBe(GET_READ_EXCEPTIONS.get(route.path) ?? "read");
     }
   });
 

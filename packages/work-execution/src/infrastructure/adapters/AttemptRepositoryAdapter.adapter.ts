@@ -12,6 +12,8 @@
  * A marker in `attempts.json` (see `store-marker.ts`) says the same of the
  * state directory: the records are in its `work-execution.db`. The file alone
  * decides, on every read and save.
+ * While the database's row says shadow, the file stays the truth and each saved
+ * record is also written to the database (see `attempt-shadow-writer.ts`).
  */
 
 import { promises as fs, lstatSync, statSync } from 'node:fs';
@@ -50,6 +52,7 @@ import {
   writeAttemptRow,
   type AttemptRowSource,
 } from '../state-database/sqlite-attempt-rows.js';
+import { writeAttemptShadow } from '../state-database/attempt-shadow-writer.js';
 import { StateDatabaseRefusedError } from '../state-database/open-state-connection.js';
 import { openStateDatabase, type StateDatabase, type StateStatements } from '../state-database/state-database.js';
 import {
@@ -525,6 +528,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   private readonly changeSignal: ChangeSignalPort;
   private readonly maxBytes: number;
   private signalEmitFailuresCount = 0;
+  private shadowFailuresCount = 0;
 
   constructor(private readonly options?: AttemptRepositoryAdapterOptions) {
     if (options?.database !== undefined && options.stateDir !== undefined) {
@@ -536,6 +540,17 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
 
   get signalEmitFailures(): number {
     return this.signalEmitFailuresCount;
+  }
+
+  /** Saves that reached the file but not the shadow database. */
+  get shadowFailures(): number {
+    return this.shadowFailuresCount;
+  }
+
+  private shadow(stateDir: string, record: AttemptRecord): void {
+    if (writeAttemptShadow(stateDir, record).kind === 'failed') {
+      this.shadowFailuresCount += 1;
+    }
   }
 
   private signal(sig: ChangeSignal): void {
@@ -614,7 +629,8 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       if (existing !== undefined) {
         guardExisting(existing);
       }
-      records.set(record.id, normalizeRecord(record));
+      const saved = normalizeRecord(record);
+      records.set(record.id, saved);
       const bytes = Buffer.from(`${JSON.stringify([...records.values()], null, 2)}\n`, 'utf8');
       if (bytes.length > this.maxBytes) {
         throw new Error(`attempts.json would exceed ${this.maxBytes} bytes: attempt ${record.id} was not saved`);
@@ -626,6 +642,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       } catch {
         written = null;
       }
+      this.shadow(stateDir, saved);
     }));
 
     this.signal({
