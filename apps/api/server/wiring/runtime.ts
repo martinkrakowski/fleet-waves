@@ -46,7 +46,7 @@ import type {
   InspectWorkOrderUseCase,
 } from "@fleet/work-execution/use-cases";
 
-import { requireValidInstallationModel, type FleetInstallation } from "@fleet/installation";
+import { requireValidInstallationModel, type FleetInstallation, type LoadResult } from "@fleet/installation";
 
 import { configureEvidenceUseCases, createConfiguredEvidenceUseCases } from "./evidence/composition";
 import {
@@ -64,6 +64,7 @@ import {
   type WorkCrossContextDelegates,
 } from "./work/composition";
 import { configureTelemetryReadComposition } from "./telemetry/composition";
+import { configureSettingsComposition } from "./settings/composition";
 import { AttemptDiffFactsAdapter, cloneForAttemptFromProfiles } from "@fleet/work-execution";
 import type { AttemptDiffFactsPort } from "@fleet/evidence-and-acceptance";
 import { readOwnerDecisionReferencesFromAttempt } from "@fleet/work-execution";
@@ -73,6 +74,8 @@ export interface FleetApiRuntimeOptions {
   /** Shared persistence directory for every context's file-backed adapters. */
   readonly stateDir?: string;
   readonly installation?: FleetInstallation;
+  /** The load result the start-up produced; the settings route summarises it. */
+  readonly loadResult?: LoadResult;
   /** The runtime's own environment object; the owner key is resolved from it against the pinned installation key. */
   readonly env?: Record<string, string | undefined>;
   /** Spy transport for the review subprocess (tests only); production runs ocm-run. */
@@ -382,6 +385,7 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
   watcher?.stop();
   watcher = null;
   changeFeed = null;
+  configureSettingsComposition(options?.loadResult ?? null);
 
   if (options === null) {
     runtimeConfigured = false;

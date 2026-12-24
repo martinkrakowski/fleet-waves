@@ -50,6 +50,7 @@ export function bootstrapFleetApiFromEnv(env: NodeJS.ProcessEnv = process.env): 
   configureFleetApiRuntime({
     stateDir,
     installation: loadResult.installation,
+    loadResult,
     env: env as Record<string, string | undefined>,
   });
   // A null return means the login stays closed; the API still serves reads.
