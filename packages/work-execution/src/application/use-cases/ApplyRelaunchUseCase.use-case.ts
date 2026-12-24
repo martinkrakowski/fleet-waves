@@ -1028,16 +1028,30 @@ async function probeConductedLane(
   return null;
 }
 
-/** Bound on the run records one preflight reconciliation reads (cost: O(runs)). */
-const MAX_RECONCILED_RUNS = MAX_RELAUNCH_APPLY_LANES;
+/** Bound on the run list one preflight reconciliation reads (cost: O(runs)). */
+const MAX_LISTED_RUNS = 20_000;
 /** Bound on the journal entries one run's reconciliation reads (cost: O(entries)). */
-const MAX_RECONCILED_ENTRIES = 200;
+const MAX_RECONCILED_ENTRIES = 4096;
 
 /** The fields of a `LaneRunRecord` the hand-off reconciliation reads. */
 interface ReconciledRun {
   readonly runId: string;
   readonly workOrderId: string;
   readonly attemptIds: readonly string[];
+}
+
+/**
+ * The work order id of one listed run, read through its own descriptor only;
+ * `null` for any entry it cannot be read from (not a plain object, an
+ * accessor, a missing, empty or non-string value, or a throwing trap).
+ */
+function readListedWorkOrderId(value: unknown): string | null {
+  try {
+    const id = own(value, 'workOrderId');
+    return typeof id === 'string' && id !== '' ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1169,8 +1183,19 @@ interface RunReconciliation {
   readonly matchedByLane: ReadonlyMap<string, LaneHandoff>;
 }
 
+/** The work order id of a participant: the plan's own, else the adopt input's. */
+function participantWorkOrderId(lane: PlanLane, adoptInputs: LiveApplyArgs['adoptInputs']): string | null {
+  return lane.workOrderId ?? readAdoptWorkOrderId(adoptInputs.get(lane.laneId));
+}
+
+/**
+ * The listed runs of the `wanted` work orders, each validated in full. The
+ * other runs of the store are read for their work order id only; an entry
+ * whose id cannot be read refuses the whole list, since it might be wanted.
+ */
 async function listReconciledRuns(
   runRepo: NonNullable<ApplyRelaunchDependencies['runRepo']>,
+  wanted: ReadonlySet<string | null>,
 ): Promise<ReconciledRun[] | null> {
   let listed: unknown;
   try {
@@ -1178,10 +1203,13 @@ async function listReconciledRuns(
   } catch {
     return null;
   }
-  const dense = readBoundedDenseArray(listed, MAX_RECONCILED_RUNS);
+  const dense = readBoundedDenseArray(listed, MAX_LISTED_RUNS);
   if (dense === null) return null;
   const runs: ReconciledRun[] = [];
   for (const item of dense.array) {
+    const workOrderId = readListedWorkOrderId(item);
+    if (workOrderId === null) return null;
+    if (!wanted.has(workOrderId)) continue;
     const run = readReconciledRun(item);
     if (run === null) return null;
     runs.push(run);
@@ -1205,7 +1233,7 @@ function matchParticipantRuns(
 ): Map<string, LaneHandoff> | ApplyRelaunchResult {
   const matchedByLane = new Map<string, LaneHandoff>();
   for (const lane of participants) {
-    const workOrderId = lane.workOrderId ?? readAdoptWorkOrderId(adoptInputs.get(lane.laneId));
+    const workOrderId = participantWorkOrderId(lane, adoptInputs);
     const matched = workOrderId === null ? [] : runs.filter((run) => run.workOrderId === workOrderId);
     if (matched.length > 1) return refusedLane('stale-plan-state', lane.laneId);
     matchedByLane.set(lane.laneId, { matchedRun: matched[0] ?? null, terminal: false });
@@ -1334,7 +1362,8 @@ function participantAdoptRefusal(
  * AR3b: reconcile redispatch hand-offs against the run repository before the
  * grant is spent. A lane whose redispatch is `intent-only` or `completed` may
  * have a live run the plan's own record no longer names: the run repository
- * is the authority. `list()` is read once and validated; for each
+ * is the authority. `list()` is read once, and the runs of the participating
+ * lanes' work orders are validated; for each
  * participating lane the runs matching the lane's work order id are found,
  * more than one is a stale plan, and one match's journal decides whether the
  * run is terminal (the hand-off is over and the capacity is free) or still
@@ -1348,9 +1377,10 @@ async function reconcileRedispatchRuns(
 ): Promise<RunReconciliation | ApplyRelaunchResult> {
   const { deps, storedPlan, adoptInputs } = args;
   if (deps.runRepo === undefined || deps.runJournal === undefined) return refusal('stale-plan-state');
-  const runs = await listReconciledRuns(deps.runRepo);
-  if (runs === null) return refusal('stale-plan-state');
   const participants = redispatchParticipants(storedPlan, statusOf);
+  const wanted = new Set(participants.map((lane) => participantWorkOrderId(lane, adoptInputs)));
+  const runs = await listReconciledRuns(deps.runRepo, wanted);
+  if (runs === null) return refusal('stale-plan-state');
   const unresolvable = participantAdoptRefusal(args, snapshot, participants, statusOf);
   if (unresolvable !== null) return unresolvable;
   const matchedByLane = matchParticipantRuns(participants, runs, adoptInputs);
