@@ -201,6 +201,7 @@ export * from "./SpendLedgerFileAdapter.adapter.js";
 export * from "./SshExecutor.adapter.js";
 export * from "./StallAttentionAdapter.adapter.js";
 export * from "./state-files.js";
+export * from "./StatusRebuildSource.helper.js";
 export * from "./SystemdUserConductorSupervisorAdapter.adapter.js";
 export * from "./SystemdUserSchedulerAdapter.adapter.js";
 export * from "./TelemetryDispositionAdapter.adapter.js";
