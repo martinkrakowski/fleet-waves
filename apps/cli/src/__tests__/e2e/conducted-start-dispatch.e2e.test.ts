@@ -235,8 +235,8 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted start + dispatch o
         && tokens.every((token) => call.argv.includes(token)));
     expect(sawCommand(['worktree', 'add'])).toBe(true);
     expect(sawCommand(['check-ignore'])).toBe(true);
-    expect(sawCommand(['mkdir'])).toBe(true);
-    expect(sawCommand(['tee'])).toBe(true);
+    expect(sawCommand(['sh', 'brief.md'])).toBe(true);
+    expect(sawCommand(['sh', 'brief-manifest.json'])).toBe(true);
     expect(sawCommand(['rev-parse'])).toBe(true);
   }, TEST_TIMEOUT_MS);
 

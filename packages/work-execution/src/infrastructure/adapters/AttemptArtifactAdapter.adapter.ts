@@ -6,13 +6,14 @@
  * The collected record reports facts (missing notes included), never prose.
  *
  * Every command runs through the configured `CommandExecutorPort` (local or
- * ssh) with an explicit wall-clock budget: git commands, existence probes,
- * reads and `mkdir` each get 60 s, and each `tee` stdin write gets 120 s; a
- * run that exceeds its budget is killed and reported as a failure, never a
- * success. The former direct `sshHost` seam is gone: transport selection is the
- * executor's job. The brief bytes travel on the executor's stdin (`tee`,
- * bounded by an explicit wall-clock timeout), so no remote shell ever sees
- * operator-authored prose.
+ * ssh) with an explicit wall-clock budget: git commands, existence probes
+ * and reads each get 60 s, and each brief write gets 120 s; a run that exceeds
+ * its budget is killed and reported as a failure, never a success. The former
+ * direct `sshHost` seam is gone: transport selection is the executor's job.
+ * Each brief file is written by a fixed `sh` script whose arguments are paths
+ * and names only: the brief bytes travel on the executor's stdin, so no shell
+ * ever parses operator-authored prose. The script writes a new temporary file
+ * in `.lane` and renames it into place.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -63,7 +64,7 @@ import {
 export interface AttemptArtifactAdapterOptions {
   /**
    * Executor owning the worktree's host commands. Frozen brief bytes travel
-   * on the executor's stdin (`tee`), so no remote shell ever sees
+   * on the executor's stdin, so no remote shell ever parses
    * operator-authored prose.
    */
   readonly executor?: CommandExecutorPort;
@@ -80,9 +81,9 @@ export interface AttemptArtifactAdapterOptions {
   ) => ExecutorForRecordedHostResult;
   /**
    * Optional pass-scoped memo of the two frozen-brief reads (`readBriefFile`,
-   * `readBriefManifest`). A hit replaces one `cat` with the stdout of an
-   * earlier successful read in the same pass; the caller still compares the
-   * bytes. Omitted, every read cats.
+   * `readBriefManifest`). A hit replaces one read command with the stdout of
+   * an earlier successful read in the same pass; the caller still compares the
+   * bytes. Omitted, every read runs the command.
    */
   readonly passScopedMemo?: PassScopedArtifactMemo;
 }
@@ -96,10 +97,10 @@ class UnresolvableRecordedHostError extends Error {
   override readonly name = 'UnresolvableRecordedHostError';
 }
 
-/** Wall-clock budget for one brief-placement command (`mkdir`). */
+/** Wall-clock budget for one manifest-sealing command (`mkdir`, `mv`, `rm`). */
 const BRIEF_WRITE_TIMEOUT_MS = 60 * 1000;
 
-/** Wall-clock budget for one `tee` stdin write of brief bytes. */
+/** Wall-clock budget for one stdin write of brief or manifest bytes. */
 const TEE_TIMEOUT_MS = 120 * 1000;
 
 /** Wall-clock budget for one read-only git command in the worktree. */
@@ -108,7 +109,7 @@ const GIT_TIMEOUT_MS = 60 * 1000;
 /** Wall-clock budget for one existence probe (`test -e`). */
 const PROBE_TIMEOUT_MS = 60 * 1000;
 
-/** Wall-clock budget for one file read (`cat`). */
+/** Wall-clock budget for one file read. */
 const CAT_TIMEOUT_MS = 60 * 1000;
 
 /** Wall-clock budget for one hash/size command (`wc`, `sha256sum`). */
@@ -116,6 +117,58 @@ const HASH_TIMEOUT_MS = 120 * 1000;
 
 /** Most distinct brief reads in flight at once that share a promise. */
 const BRIEF_READ_IN_FLIGHT_MAX = 64;
+
+/** Script exit: the lane folder, or a path to be read, is not the plain entry it must be. */
+const NOT_PLAIN_EXIT = 45;
+
+/** Script exit: a folder holds the name a brief file is to be placed at. */
+const FOLDER_AT_NAME_EXIT = 46;
+
+const LANE_FOLDER_REFUSAL = 'the lane folder is not a plain folder';
+
+const BRIEF_LINK_REFUSAL = 'the brief path is a link';
+
+/** `$1` is the lane folder: absent, or a real folder and not a link. */
+const CHECK_LANE_FOLDER = `if [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; then exit ${NOT_PLAIN_EXIT}; fi`;
+
+/**
+ * Place stdin at `.lane/$2` of the worktree `$1` by way of the new file `.lane/$3`. The shell stands in the lane folder
+ * and checks where it really stands before writing. The rename replaces what holds the name instead of writing through it.
+ */
+const PLACE_BRIEF_FILE = [
+  'root=$(cd -- "$1" && pwd -P) || exit 1',
+  CHECK_LANE_FOLDER.replaceAll('"$1"', '"$1/.lane"'),
+  '[ -d "$1/.lane" ] || mkdir "$1/.lane" || exit 1',
+  'cd -- "$1/.lane" || exit 1',
+  `[ "$(pwd -P)" = "\${root%/}/.lane" ] || exit ${NOT_PLAIN_EXIT}`,
+  'set -C',
+  'tmp=$3',
+  ': > "./$tmp" || exit 1',
+  'trap \'rm -f -- "./$tmp"\' EXIT',
+  'trap \'exit 1\' HUP INT TERM',
+  'cat >> "./$tmp" || exit 1',
+  'if [ -L "./$2" ]; then rm -f -- "./$2" || exit 1; fi',
+  `if [ -d "./$2" ]; then exit ${FOLDER_AT_NAME_EXIT}; fi`,
+  'mv -f -- "./$tmp" "./$2" || exit 1',
+].join('\n');
+
+/**
+ * Print the file `$2`. A link at `$2`, or at the lane folder `$1` on the way to it, is refused; anything else that is not
+ * a regular file reads as absent.
+ */
+const PRINT_BRIEF_FILE = [
+  `case $2 in "$1"/*) if [ -L "$1" ]; then exit ${NOT_PLAIN_EXIT}; fi ;; esac`,
+  `if [ -L "$2" ]; then exit ${NOT_PLAIN_EXIT}; fi`,
+  '[ -f "$2" ] || exit 1',
+  'exec cat -- "$2"',
+].join('\n');
+
+/** The refusal reason of one brief write, or null when the file was placed. */
+function briefWriteRefusal(label: 'prose' | 'manifest', write: CommandRunResult): string | null {
+  if (write.exitCode === 0) return null;
+  if (write.exitCode === NOT_PLAIN_EXIT || write.exitCode === FOLDER_AT_NAME_EXIT) return LANE_FOLDER_REFUSAL;
+  return `Unable to place brief ${label}: ${write.error ?? write.stderr.trim()}`;
+}
 
 /** A valid SHA-256 hex digest: 64 lowercase hexadecimal characters. */
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -221,6 +274,20 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     }
     const executor = this.executorFor(request.recordedHost);
     const briefTargets = ['.lane/brief.md', '.lane/brief-manifest.json'];
+    // The lane folder is checked before git is asked about paths inside it.
+    const laneDirectory = path.join(request.worktreePath, '.lane');
+    const laneCheck = await executor.run(['sh', '-c', CHECK_LANE_FOLDER, 'sh', laneDirectory], {
+      timeoutMs: PROBE_TIMEOUT_MS,
+    });
+    if (laneCheck.exitCode === NOT_PLAIN_EXIT) {
+      return { outcome: 'refused', reason: LANE_FOLDER_REFUSAL };
+    }
+    if (laneCheck.exitCode !== 0) {
+      return {
+        outcome: 'refused',
+        reason: `Unable to check the lane folder: ${laneCheck.error ?? laneCheck.stderr.trim()}`,
+      };
+    }
     // The ignored-path check runs through the same executor as the writes:
     // with a recorded host the placement resolves, the worktree lives on
     // that host, so the git check-ignore must run there too.
@@ -233,44 +300,27 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
     if (offendingPaths.length > 0) {
       return { outcome: 'refused', reason: 'Brief target paths are not gitignored' };
     }
-    const laneDirectory = path.join(request.worktreePath, '.lane');
     const prosePath = path.join(laneDirectory, 'brief.md');
     const manifestPath = path.join(laneDirectory, 'brief-manifest.json');
-    const mkdir = await executor.run(['mkdir', '-p', laneDirectory], {
-      timeoutMs: BRIEF_WRITE_TIMEOUT_MS,
-    });
-    if (mkdir.exitCode !== 0) {
-      return {
-        outcome: 'refused',
-        reason: `Unable to create lane directory: ${mkdir.error ?? mkdir.stderr.trim()}`,
-      };
-    }
+    const writes = [
+      { label: 'prose', name: 'brief.md', input: request.proseMarkdown },
+      { label: 'manifest', name: 'brief-manifest.json', input: request.manifestJson },
+    ] as const;
     // Any brief bytes a pass memo holds are about to be replaced; drop them
     // before the first write and again once the writes are over, so a read
     // that raced a write cannot leave the old bytes behind.
     this.dropMemoizedBrief(briefTargets, request.worktreePath, request.recordedHost);
     try {
-      // `tee` overwrites the target with exactly the bytes on stdin, so the
-      // frozen brief stays byte-identical without any shell redirection.
-      const proseWrite = await executor.run(['tee', prosePath], {
-        input: request.proseMarkdown,
-        timeoutMs: TEE_TIMEOUT_MS,
-      });
-      if (proseWrite.exitCode !== 0) {
-        return {
-          outcome: 'refused',
-          reason: `Unable to place brief prose: ${proseWrite.error ?? proseWrite.stderr.trim()}`,
-        };
-      }
-      const manifestWrite = await executor.run(['tee', manifestPath], {
-        input: request.manifestJson,
-        timeoutMs: TEE_TIMEOUT_MS,
-      });
-      if (manifestWrite.exitCode !== 0) {
-        return {
-          outcome: 'refused',
-          reason: `Unable to place brief manifest: ${manifestWrite.error ?? manifestWrite.stderr.trim()}`,
-        };
+      for (const { label, name, input } of writes) {
+        const temporaryName = `.brief-${randomBytes(16).toString('hex')}.tmp`;
+        const write = await executor.run(
+          ['sh', '-c', PLACE_BRIEF_FILE, 'sh', request.worktreePath, name, temporaryName],
+          { input, timeoutMs: TEE_TIMEOUT_MS },
+        );
+        const reason = briefWriteRefusal(label, write);
+        if (reason !== null) {
+          return { outcome: 'refused', reason };
+        }
       }
       return { outcome: 'placed', prosePath, manifestPath };
     } finally {
@@ -630,6 +680,31 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
       throw new Error(
         `Unable to read ${targetPath}` + (result.error !== undefined ? `: ${result.error}` : ''),
       );
+    }
+    return result.exitCode === 0 ? result.stdout : null;
+  }
+
+  /**
+   * One contained brief read: null for an absent file, a throw for a link, a
+   * spawn failure or a timeout.
+   */
+  private async readBriefContained(
+    worktreePath: string,
+    targetPath: string,
+    recordedHost?: AttemptRunnerRecord | null,
+  ): Promise<string | null> {
+    const executor = this.executorFor(recordedHost);
+    const laneDirectory = path.join(worktreePath, '.lane');
+    const result = await executor.run(['sh', '-c', PRINT_BRIEF_FILE, 'sh', laneDirectory, targetPath], {
+      timeoutMs: CAT_TIMEOUT_MS,
+    });
+    if (result.exitCode === null) {
+      throw new Error(
+        `Unable to read ${targetPath}` + (result.error !== undefined ? `: ${result.error}` : ''),
+      );
+    }
+    if (result.exitCode === NOT_PLAIN_EXIT) {
+      throw new Error(BRIEF_LINK_REFUSAL);
     }
     return result.exitCode === 0 ? result.stdout : null;
   }
@@ -1298,21 +1373,21 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
         : callerPath;
     const memoKey = memo === undefined ? null : this.briefMemoKey(worktreePath, relativePath, recordedHost);
     if (memo === undefined || memoKey === null) {
-      return this.readContainedFile(worktreePath, targetPath, recordedHost);
+      return this.readBriefContained(worktreePath, targetPath, recordedHost);
     }
     let looked: ReturnType<PassScopedArtifactMemo['lookup']>;
     try {
       looked = memo.lookup(memoKey);
     } catch {
-      return this.readContainedFile(worktreePath, targetPath, recordedHost);
+      return this.readBriefContained(worktreePath, targetPath, recordedHost);
     }
     if (looked.outcome === 'hit' && typeof looked.text === 'string') return looked.text;
     if (looked.outcome !== 'miss') {
-      return this.readContainedFile(worktreePath, targetPath, recordedHost);
+      return this.readBriefContained(worktreePath, targetPath, recordedHost);
     }
     const generation = memoGeneration(memo);
     const readAndStore = async (): Promise<string | null> => {
-      const text = await this.readContainedFile(worktreePath, targetPath, recordedHost);
+      const text = await this.readBriefContained(worktreePath, targetPath, recordedHost);
       if (typeof text === 'string' && memoGeneration(memo) === generation) {
         try {
           memo.store(memoKey, text);
