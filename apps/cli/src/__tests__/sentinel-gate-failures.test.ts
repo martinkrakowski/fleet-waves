@@ -141,7 +141,7 @@ describe('readGateRepeatFailures', () => {
   it('dates a failure by the results of its own gate run and not by a later entry of another head', async () => {
     const files = ['a.test.ts'];
     const results = [accept('a1', minutesAgo(70), { files }), accept('a1', minutesAgo(30), { verdict: 'pass' }, 2)];
-    const rows = await readGateRepeatFailures(withEntries([...results, otherHead(minutesAgo(5))]));
+    const rows = await rowsOf(withEntries([...results, otherHead(minutesAgo(5))]));
     expect(rows?.map((row) => row.failedAtIso)).toEqual([minutesAgo(30)]);
   });
 
