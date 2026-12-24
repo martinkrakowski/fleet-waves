@@ -36,21 +36,34 @@ export interface CanaryChildSpec {
   readonly cwd: string;
 }
 
-/** The started child: its process id and a promise that resolves, never rejects, when it has ended. */
+/** The part of a `ChildProcess` that the helper uses; the object that `spawn` returns fits. */
+export interface CanaryHandle {
+  /** `undefined` when the spawn failed. */
+  readonly pid?: number | undefined;
+  /** Both are `null` as long as Node has not seen the child end. */
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  /** Signals this child only, and does nothing once Node has seen it end. */
+  kill(signal: 'SIGTERM' | 'SIGKILL'): boolean;
+}
+
+/** The started child: its handle and a promise that resolves, never rejects, when it has ended. */
 export interface CanaryChild {
-  readonly pid: number | undefined;
+  readonly handle: CanaryHandle;
   readonly exited: Promise<void>;
 }
 
 export interface CanaryApiDeps {
   /**
    * The caller must supply this: the helper has no default. The function also decides what happens to the output of
-   * the child, which must be read or discarded; a pipe that nothing reads fills up and stops the child.
+   * the child, which must be read or discarded; a pipe that nothing reads fills up and stops the child. It listens
+   * for the `error` event of the child, so that a failed spawn does not end the CLI.
+   *
+   * For whoever writes the caller: if the CLI process itself is killed, the token file, the login code file and the
+   * child stay behind. `HOME` and the installation file of the caller are passed on to the child.
    */
   readonly start: (spec: CanaryChildSpec) => CanaryChild;
   readonly fetch: CanaryFetch;
-  /** Sends a signal to one process id. Default: `process.kill`. */
-  readonly signal?: (pid: number, signal: 'SIGTERM' | 'SIGKILL') => void;
   /** A free loopback port. Default: ask the system for one. */
   readonly freePort?: () => Promise<number>;
   readonly timing?: Partial<CanaryTiming>;
@@ -59,7 +72,7 @@ export interface CanaryApiDeps {
 export type CanaryCleanup = 'done' | 'incomplete';
 
 export interface CanaryApi {
-  /** Ends the child by its process id and removes the two files. A second call returns the first answer. */
+  /** Ends the child through its handle and removes the two files. A second call returns the first answer. */
   close(): Promise<CanaryCleanup>;
 }
 
@@ -75,10 +88,6 @@ export type OpenCanaryApiResult =
 
 // ---------------------------------------------------------------------------------------------------------------
 // Start, ready check and removal
-
-function defaultSignal(pid: number, signal: 'SIGTERM' | 'SIGKILL'): void {
-  process.kill(pid, signal);
-}
 
 function defaultFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -142,26 +151,30 @@ async function waitAtMost(promise: Promise<void>, ms: number): Promise<void> {
   clearTimeout(timer);
 }
 
-/** SIGTERM, a grace period, SIGKILL. True when the child has ended. */
+function isProcessId(value: unknown): boolean {
+  return Number.isSafeInteger(value) && (value as number) > 0;
+}
+
+/** Whether the handle still says that the child runs. It can know of the end before `exited` has settled. */
+function isRunning(handle: CanaryHandle): boolean {
+  return handle.exitCode === null && handle.signalCode === null;
+}
+
+/** SIGTERM, a grace period, SIGKILL, each only to a child that still runs. True when the child has ended. */
 async function endChild(session: Session): Promise<boolean> {
   const { child } = session;
   if (child === null || session.ended) return true;
-  const { pid } = child;
-  if (pid === undefined) return false;
-  const send = session.deps.signal ?? defaultSignal;
-  const waitEnd = async (): Promise<boolean> => {
-    await waitAtMost(child.exited, session.timing.stopGraceMs);
-    return session.ended;
-  };
   for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+    if (!isRunning(child.handle)) return true;
     try {
-      send(pid, signal);
+      child.handle.kill(signal);
     } catch {
-      // The process may be gone already; the wait below shows it.
+      // The wait below shows whether the child ended.
     }
-    if (await waitEnd()) return true;
+    await waitAtMost(child.exited, session.timing.stopGraceMs);
+    if (session.ended) return true;
   }
-  return false;
+  return !isRunning(child.handle);
 }
 
 async function finish(session: Session): Promise<{ readonly cleanup: CanaryCleanup; readonly step: string | null }> {
@@ -191,7 +204,7 @@ async function isHealthy(ctx: CallContext, timeoutMs: number): Promise<boolean> 
 /**
  * `/health`, then the project list with the token, read like any other answer, so that a server that merely answers
  * 200 on the chosen port is not taken for the API. This checks the shape of the answer, not who gives it: another
- * server on that port that answers in the same shape passes.
+ * server on that port that answers in the same shape passes. The ready check does not prove which process answers.
  */
 async function probeOnce(session: Session, ctx: CallContext, timeLeft: () => number): Promise<boolean> {
   if (!(await isHealthy(ctx, timeLeft())) || session.ended) return false;
@@ -314,6 +327,8 @@ export async function openCanaryApi(input: OpenCanaryApiInput): Promise<OpenCana
       env: childEnv(input, paths, port),
       cwd: input.build,
     });
+    // Without a process id nothing was started that could be signalled.
+    if (!isProcessId(child.handle.pid)) return failed('not-ready', await finish(session));
     session.child = child;
     void child.exited.then(() => {
       session.ended = true;

@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, expect, vi } from 'vitest';
+import { afterEach, beforeEach, vi } from 'vitest';
 
 import type { CanaryFetch, CanaryResponse } from '../release-canary-answer.js';
 import {
@@ -27,7 +27,9 @@ export interface Fake {
   /** The API's answers by path; a missing path is a 404 with the NOT_FOUND code. */
   routes: Map<string, () => CanaryResponse | Promise<CanaryResponse>>;
   up: boolean;
-  endChild: (signal: string) => void;
+  endChild: (signal: 'SIGTERM' | 'SIGKILL') => void;
+  /** The handle of the fake child, as the start function returns it. */
+  handle: FakeHandle;
   deps: Parameters<typeof openCanaryApi>[0]['deps'];
 }
 
@@ -37,6 +39,13 @@ export function json(body: unknown, status = 200): CanaryResponse {
 
 export function envelope(result: unknown, code = 'OK'): CanaryResponse {
   return json({ operationId: 'op-1', code, result });
+}
+
+export interface FakeHandle {
+  pid: number | undefined;
+  exitCode: number | null;
+  signalCode: 'SIGTERM' | 'SIGKILL' | null;
+  kill: (signal: 'SIGTERM' | 'SIGKILL') => boolean;
 }
 
 export interface FakeOptions {
@@ -60,6 +69,7 @@ export function makeFake(options: FakeOptions = {}): Fake {
     routes: new Map(),
     up: !options.neverReady && !options.dies,
     endChild: () => undefined,
+    handle: undefined as never,
     deps: undefined as never,
   };
   const fetchFake: CanaryFetch = async (url, init) => {
@@ -86,19 +96,30 @@ export function makeFake(options: FakeOptions = {}): Fake {
       const exited = new Promise<void>((resolve) => {
         resolveExit = resolve;
       });
-      if (options.dies) resolveExit();
+      const handle: FakeHandle = {
+        pid: 4242,
+        exitCode: null,
+        signalCode: null,
+        kill: (signal) => {
+          fake.endChild(signal);
+          return true;
+        },
+      };
+      if (options.dies) {
+        handle.exitCode = 1;
+        resolveExit();
+      }
       fake.signals.length = 0;
       fake.endChild = (signal) => {
         fake.signals.push(signal);
-        if (signal === 'SIGKILL' || !options.ignoreTerm) resolveExit();
+        if (signal !== 'SIGKILL' && options.ignoreTerm) return;
+        handle.signalCode = signal;
+        resolveExit();
       };
-      return { pid: 4242, exited };
+      fake.handle = handle;
+      return { handle, exited };
     },
     fetch: fetchFake,
-    signal: (pid, signal) => {
-      expect(pid).toBe(4242);
-      fake.endChild(signal);
-    },
     freePort: () => Promise.resolve(45123),
     timing: TIMING,
   };
@@ -201,7 +222,7 @@ createServer((request, response) => {
 }).listen(Number(process.env.PORT), process.env.HOST);
 `;
 
-/** Only the two parts that a caller must supply: the default signal and the default port are used. */
+/** Only the two parts that a caller must supply: the child is stopped through its own handle, the port is default. */
 function realDeps(stopGraceMs: number): CanaryApiDeps {
   const start = (spec: CanaryChildSpec): CanaryChild => {
     const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: { ...spec.env }, stdio: 'ignore' });
@@ -210,7 +231,7 @@ function realDeps(stopGraceMs: number): CanaryApiDeps {
       child.once('exit', () => resolve());
       child.once('error', () => resolve());
     });
-    return { pid: child.pid, exited };
+    return { handle: child, exited };
   };
   return { start, fetch: (url, init) => fetch(url, init), timing: { pollMs: 20, stopGraceMs } };
 }
