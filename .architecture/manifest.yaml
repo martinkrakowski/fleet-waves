@@ -385,6 +385,7 @@ bounded_contexts:
           - ListUnregisteredProjectsUseCase
           - ExportRunTelemetryUseCase
           - CloseWorkOrderUseCase
+          - JudgeDoneEvidenceUseCase
           - ListStaleWorkOrdersUseCase
           - RecommendUnitSizeUseCase
           - ListReadyUnitsUseCase
@@ -486,6 +487,7 @@ bounded_contexts:
             - ListUnregisteredProjectsPort
             - ExportRunTelemetryPort
             - CloseWorkOrderPort
+            - JudgeDoneEvidencePort
             - ListStaleWorkOrdersPort
             - RecommendUnitSizePort
             - ListReadyUnitsPort
@@ -833,6 +835,7 @@ bounded_contexts:
       ExportRunTelemetryPort: "For a selection of conducted runs and hand-run attempts, map the records to closed spans, apply sampling, record every span not yet final as pending before sending, send, and record each returned disposition; a span becomes final only on an HTTP result, a different salt fingerprint refuses the whole export before any send, and nothing outside the disposition store is written; a backlog selection resends the oldest traces with pending spans up to a bound, never a final span, and records a pending span no record yields any more as expired."
       RecordSeatCallPort: "Record one plan-billed seat call (agy, grok or claude) as a single metadata-only seat-call span through the run telemetry port: tool, outcome, wall seconds and an optional salted digest of an opaque seat label, always billed as plan and never carrying tokens, cost, a model, a provider, a prompt, an output, a path, a branch or a session id; a dry run sends nothing, and an unconfigured use case, an invalid request, a failed span build or a failed send is a typed result, never a throw; ids and codes only."
       CloseWorkOrderPort: "Close one active work order as merged or stopped on the operator's explicit confirmation, releasing its owned paths; refused while any lane run naming it is not terminal, any of its attempts is outside the capacity-release states or holds a reservation, or it is already terminal; closing as merged needs a lane run naming it that ended merged; an unknown id is not-found; a stale revision is refused, never overwritten."
+      JudgeDoneEvidencePort: "Report whether one work order's merged forge evidence covers its owned paths; an unreadable work order or forge answer is unknown; it writes nothing and closes nothing."
       CheckDrainPort: "Report, read-only, whether it is safe to stop the conductor driver or move the control plane: not drained while a run is gating, merging or collecting, a state-store lock lingers, a non-terminal work order has a run that ended merged, or the driver holds its per-phase lock; a missing or unreadable store and an unanswered probe are blockers, never a drain; ids, states, relative paths and store names only; never writes."
       DrainFactsPort: "Host facts for the drain check: which store files exist, which settled lock files linger in the state directory, and whether the conductor locks are held, read passively; unknown rather than a guess, never writes or creates a file."
       RecommendUnitSizePort: "Answer, read-only, the size budget of one planned work unit (brief line, installation setting, shipped default), where the unit is over it, and per implementer model the size that finished runs or the declared context size of its seat support; advice only, it never refuses a unit for its size and writes nothing."
