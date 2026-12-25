@@ -38,6 +38,7 @@ export * from "./InspectLaneRunsPort.in-port.js";
 export * from "./InspectMergeReadinessPort.in-port.js";
 export * from "./InspectWorkOrderPort.in-port.js";
 export * from "./InventoryRelaunchPort.in-port.js";
+export * from "./JudgeDoneEvidencePort.in-port.js";
 export * from "./LabelLaneRunParkPort.in-port.js";
 export * from "./LandChainPort.in-port.js";
 export * from "./LifecycleStatusPort.in-port.js";
