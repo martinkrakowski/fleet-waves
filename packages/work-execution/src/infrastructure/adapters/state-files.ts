@@ -5,12 +5,11 @@
 import { promises as fs } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { types } from 'node:util';
+import type { DatabaseSync } from 'node:sqlite';
 
-import {
-  openStateDatabase,
-  type StateStatements,
-} from '../state-database/state-database.js';
-import { checkStateDatabaseFile } from '../state-database/state-backup.js';
+import { stateDatabaseOver, type StateStatements } from '../state-database/state-database.js';
+import { installSqliteWarningFilter, loadNodeSqlite } from '../state-database/node-sqlite.js';
+import { StateDatabaseRefusedError, stateDatabaseReasonOf } from '../state-database/open-state-connection.js';
 import { readAllAttemptRows } from '../state-database/sqlite-attempt-rows.js';
 import {
   readStoreMarker,
@@ -18,7 +17,7 @@ import {
   STORE_MARKER_MAX_BYTES,
   StateStoreMovedRefusedError,
 } from '../state-database/store-marker.js';
-import { ensureWorkExecutionSchema } from '../state-database/work-execution-schema.js';
+import { ensureWorkExecutionSchema, StateSchemaRefusedError } from '../state-database/work-execution-schema.js';
 import {
   describeJsonlProjection,
   describeRecordGlob,
@@ -435,6 +434,8 @@ export async function readAttemptStoreMarker(stateDir: string): Promise<string |
   }
 }
 
+const MOVED_CHECK_BUSY_TIMEOUT_MS = 5_000;
+
 const SELECT_ATTEMPT_STORE_STATE =
   "SELECT substr(mode, 1, 16) AS mode, substr(generation, 1, 33) AS generation FROM store_state WHERE store = 'attempts'";
 
@@ -445,19 +446,49 @@ function assertRowMatches(statements: StateStatements, generation: string): void
   if (row.generation !== generation) throw new StateStoreMovedRefusedError('generation-differs');
 }
 
+/** Exactly one row holding the text `ok`; the limit of 2 is enough to tell that from anything else. */
+function isIntact(connection: DatabaseSync): boolean {
+  const rows = connection.prepare('PRAGMA integrity_check(2)').all() as { integrity_check?: unknown }[];
+  return rows.length === 1 && rows[0]?.integrity_check === 'ok';
+}
+
+/** A read-only connection: it cannot create the file, change its journal mode or write a schema. */
+function openReadOnly(filePath: string): DatabaseSync {
+  installSqliteWarningFilter();
+  const sqlite = loadNodeSqlite();
+  if (sqlite === null) throw new StateDatabaseRefusedError('sqlite-missing', filePath);
+  return new sqlite.DatabaseSync(filePath, { readOnly: true, timeout: MOVED_CHECK_BUSY_TIMEOUT_MS });
+}
+
 /** How many records a moved store holds, every row read through the store's parser. */
 function countMovedAttempts(filePath: string, generation: string): number {
-  const database = openStateDatabase({ filePath, create: false });
+  const connection = openReadOnly(filePath);
   try {
-    // The caller has counted the `attempt` rows, so the schema is there and this only reads.
+    if (!isIntact(connection)) throw new StateDatabaseRefusedError('file-damaged', filePath);
+    const database = stateDatabaseOver(connection, filePath);
+    const version = database.read((statements) => statements.get('PRAGMA user_version'));
+    // Version 0 would ask the schema check to create the tables.
+    if ((version as { user_version?: unknown } | undefined)?.user_version === 0) {
+      throw new StateSchemaRefusedError('schema-version-unknown');
+    }
+    // With a version set this only reads.
     ensureWorkExecutionSchema(database);
     return database.read((statements) => {
       assertRowMatches(statements, generation);
       return readAllAttemptRows(statements, { parse: parseVersionedAttemptStateRecord, filePath }).length;
     });
   } finally {
-    database.close();
+    connection.close();
   }
+}
+
+/** The named reason a moved store was refused, or `null` when its rows are what failed. */
+function movedRefusalOf(error: unknown): string | null {
+  const named =
+    error instanceof StateStoreMovedRefusedError ||
+    error instanceof StateDatabaseRefusedError ||
+    error instanceof StateSchemaRefusedError;
+  return named ? error.reason : stateDatabaseReasonOf(error);
 }
 
 const unreadableStore = (detail: string): StateFileInspection => ({ status: 'unreadable', detail, recordIndex: null });
@@ -469,16 +500,14 @@ async function inspectMovedAttempts(stateDir: string, generation: string): Promi
   if (status === null) return unreadableStore('the database is missing');
   // Opening an empty file would write to it.
   if (!status.isFile() || status.size === 0) return unreadableStore('the database is empty or not a file');
-  const checked = checkStateDatabaseFile(filePath);
-  if (!checked.ok) return unreadableStore(`the database was refused (${checked.reason})`);
+  if ((status.mode & 0o7777) !== 0o600) return unreadableStore('the database was refused (file-permissions)');
   try {
     const recordCount = countMovedAttempts(filePath, generation);
     return { status: 'ok', recordCount, schemaVersions: recordCount === 0 ? [] : [ATTEMPT_RECORD_SCHEMA_VERSION] };
   } catch (error) {
+    const reason = movedRefusalOf(error);
     return unreadableStore(
-      error instanceof StateStoreMovedRefusedError
-        ? `the database was refused (${error.reason})`
-        : 'the database rows could not be read',
+      reason === null ? 'the database rows could not be read' : `the database was refused (${reason})`,
     );
   }
 }

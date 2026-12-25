@@ -642,6 +642,8 @@ interface CompactPlan {
   readonly stores: readonly CompactStore<{ readonly id: string }>[];
   readonly keepLists: readonly (readonly string[])[];
   readonly removable: readonly ReadonlySet<string>[];
+  /** The attempts whose entries the plan removes; a moved store keeps the attempts themselves. */
+  readonly releasedAttemptIds: ReadonlySet<string>;
 }
 
 /** The attempt ids a live lane run lists; throws when the runs cannot be read. */
@@ -654,7 +656,7 @@ async function readLiveRunAttemptIds(stateDir: string): Promise<readonly string[
 }
 
 /** Read the three stores and plan; a string is a refusal message. */
-async function planCompaction(stateDir: string): Promise<CompactPlan | string> {
+export async function planCompaction(stateDir: string): Promise<CompactPlan | string> {
   const attempts = await readCompactAttempts(stateDir);
   if (!attempts.ok) {
     return attempts.message;
@@ -682,26 +684,27 @@ async function planCompaction(stateDir: string): Promise<CompactPlan | string> {
       journalEntries: journal.store.records,
       liveRunAttemptIds: await readLiveRunAttemptIds(stateDir),
     });
+    const releasedAttemptIds = new Set(plan.removableAttemptIds);
     const removable = [
-      new Set(plan.removableAttemptIds),
+      attempts.store.inDatabase === true ? new Set<string>() : releasedAttemptIds,
       new Set(plan.removableJournalEntryIds),
       new Set(plan.removableReservationIds),
     ];
     const stores = [attempts.store, journal.store, reservations.store];
     const keepLists = stores.map((store, index) =>
-      store.records.map((record) => record.id).filter((id) => store.inDatabase === true || !removable[index]!.has(id)),
+      store.records.map((record) => record.id).filter((id) => !removable[index]!.has(id)),
     );
-    return { stores, keepLists, removable };
+    return { stores, keepLists, removable, releasedAttemptIds };
   } catch {
     return 'the lane runs could not be read';
   }
 }
 
-/** True when a run now lists an attempt the plan is about to remove (the lane runs moved after the plan was made). */
+/** True when a run now lists an attempt the plan is about to remove, or whose entries it removes (the lane runs moved after the plan was made). */
 async function liveRunsMovedUnderPlan(stateDir: string, plan: CompactPlan): Promise<boolean> {
   try {
     const live = await readLiveRunAttemptIds(stateDir);
-    return live.some((id) => plan.removable[0]!.has(id));
+    return live.some((id) => plan.releasedAttemptIds.has(id));
   } catch {
     return true;
   }

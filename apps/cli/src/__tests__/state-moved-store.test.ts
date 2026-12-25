@@ -16,6 +16,7 @@ import {
 } from '@fleet/work-execution';
 
 import { runCli, type CliIo } from '../index.js';
+import { planCompaction, stateCommand } from '../state.js';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
 
@@ -112,6 +113,23 @@ function rowIds(dir: string): unknown[] {
   }
 }
 
+const LIVE_RUN = {
+  version: 1,
+  runId: `run-01J${'0'.repeat(23)}`,
+  workOrderId: 'w1',
+  tier: 1,
+  seatPlanRef: 'a'.repeat(64),
+  cursors: { 'first-pass': null, fix: null, review: null },
+  round: 0,
+  attemptIds: ['att-done'],
+  prNumber: null,
+  parked: null,
+  parkCount: 0,
+  lease: null,
+  revision: 1,
+  runPolicyRevision: 'policy@1',
+};
+
 const TWO = [attempt('att-done', 'collected'), attempt('att-live', 'running')];
 
 /** Each way a marker's database can be unusable, with the detail `state check` gives. */
@@ -125,6 +143,11 @@ const BROKEN: readonly (readonly [string, (dir: string) => void, string])[] = [
       chmodSync(databaseFile(dir), 0o600);
     },
     'the database was refused (file-damaged)',
+  ],
+  [
+    'readable by others',
+    (dir) => chmodSync(databaseFile(dir), 0o644),
+    'the database was refused (file-permissions)',
   ],
   [
     'another generation',
@@ -225,7 +248,48 @@ describe('state commands over a moved attempt store', () => {
     expect(read(dir, 'attempts.json')).toBe(marker);
   });
 
-  it('leaves a store without a marker as before', async () => {
+  it('state check leaves the database as it is: no mode switch and no schema', async () => {
+    const dir = switched(TWO);
+    change(dir, 'PRAGMA journal_mode = DELETE');
+    const before = readFileSync(databaseFile(dir));
+    expect((await run(dir, 'check')).out).toContain('attempts.json: ok (2 records, schemaVersion 1)\n');
+    expect(readFileSync(databaseFile(dir))).toEqual(before);
+
+    change(dir, 'PRAGMA user_version = 0');
+    const unversioned = readFileSync(databaseFile(dir));
+    const result = await run(dir, 'check');
+    expect(result.out).toContain('attempts.json: unreadable: the database was refused (schema-version-unknown)\n');
+    expect(readFileSync(databaseFile(dir))).toEqual(unversioned);
+  });
+
+  it('the compaction plan of a moved store lists no attempt as removable', async () => {
+    const dir = switched(TWO);
+    seed(dir, 'journal.json', [journalEntry('j-done', 'att-done', 'completed')]);
+    const plan = await planCompaction(dir);
+    if (typeof plan === 'string') throw new Error(plan);
+    expect([...plan.removable[0]!]).toEqual([]);
+    expect([...plan.removable[1]!]).toEqual(['j-done']);
+    expect(plan.keepLists[0]).toHaveLength(2);
+  });
+
+  it('state compact still refuses when a run takes up an attempt whose entries it would remove', async () => {
+    const dir = switched(TWO);
+    seed(dir, 'journal.json', [journalEntry('j-done', 'att-done', 'completed')]);
+    const journal = read(dir, 'journal.json');
+    const err: string[] = [];
+    const code = await stateCommand(['compact'], { stdout: () => {}, stderr: (t) => err.push(t) }, {
+      stateDir: dir,
+      confirm: async () => {
+        seed(dir, 'lane-runs.json', [LIVE_RUN]);
+        return true;
+      },
+    });
+    expect(err.join('')).toBe('state compact refused: the lane runs changed while the plan was being made\n');
+    expect(code).toBe(1);
+    expect(read(dir, 'journal.json')).toBe(journal);
+  });
+
+  it('guard of old behaviour: leaves a store without a marker as before', async () => {
     const dir = makeDir();
     seed(dir, 'attempts.json', TWO);
     seed(dir, 'journal.json', [journalEntry('j-done', 'att-done', 'completed')]);
