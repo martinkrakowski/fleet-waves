@@ -126,7 +126,7 @@ describe('brief admit', () => {
   });
 
   it('the brief command map lists admit', () => {
-    expect(Object.keys(briefCommands).sort()).toEqual(['admit', 'author', 'prepare']);
+    expect(Object.keys(briefCommands).sort()).toEqual(['admit', 'author', 'backlog', 'prepare']);
   });
 
   it('the composed runtime stores a record and does not admit a brief it cannot check', async () => {
