@@ -76,6 +76,10 @@ describe('judgeDoneEvidence', () => {
     expect(judge(input)).toEqual(covered);
   });
 
+  it('strips the lane prefix whatever its case', () => {
+    expect(judge(facts({}, { laneId: 'Lane-Demo' }))).toEqual(covered);
+  });
+
   it('an empty lane token matches no head', () => {
     expect(judge(facts({ candidates: [candidate({ headRef: 'a--b' })] }, { laneId: 'lane-' }))).toEqual(notDone);
   });
@@ -181,7 +185,7 @@ describe('judgeDoneEvidence', () => {
     ['a constructor key', () => ({ ...facts(), constructor: 1 })],
     ['a prototype key on a candidate', () => facts({ candidates: [{ ...candidate(), prototype: 1 } as DoneEvidenceCandidate] })],
     ['a __proto__ key', () => JSON.parse(`{"__proto__":{},${JSON.stringify(facts()).slice(1)}`) as unknown],
-    ['a missing key', () => ({ ...facts(), claimedNumbers: undefined })],
+    ['a missing key', () => Object.fromEntries(Object.entries(facts()).filter(([key]) => key !== 'claimedNumbers'))],
     ['a number for a string', () => facts({}, { laneId: 1 as unknown as string })],
     ['a string for a number', () => facts({ boundNumbers: ['7'] as unknown as number[] })],
     ['a non-iterable list', () => facts({ candidates: 3 as unknown as [] })],

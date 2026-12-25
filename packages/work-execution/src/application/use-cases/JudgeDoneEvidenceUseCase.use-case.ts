@@ -178,7 +178,7 @@ export class JudgeDoneEvidenceUseCase implements JudgeDoneEvidencePort {
       id: workOrderId,
       laneId: text(record.laneId),
       state: text(record.state),
-      baseBranch: resolveWorkOrderBaseBranch(record),
+      baseBranch: text(resolveWorkOrderBaseBranch(record)),
       ownedPaths: list(record.ownedPaths).map(ownedPath),
       hasMergeEvidence: record.mergeEvidence !== undefined && record.mergeEvidence !== null,
       createdAtIso: text(record.createdAtIso),

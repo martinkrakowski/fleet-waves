@@ -79,7 +79,7 @@ export function doneEvidenceDecision(verdict: AdmissionVerdict, reason: DoneEvid
 
 /** The lane token on a boundary of the head branch: `lane-x` matches `helper/x-fix`. */
 export function matchesLaneToken(laneId: string, headRef: string): boolean {
-  const token = laneId.replace(/^lane-/, '').toLowerCase();
+  const token = laneId.replace(/^lane-/i, '').toLowerCase();
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return token.length > 0 && new RegExp(`(^|[/_-])${escaped}($|[/_-])`).test(headRef.toLowerCase());
 }
