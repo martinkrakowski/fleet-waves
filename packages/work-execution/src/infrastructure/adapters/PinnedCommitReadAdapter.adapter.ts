@@ -1,6 +1,7 @@
 /**
- * Read-only kind and text of one path at one pinned commit. Every git call is an argv array through
- * `CommandExecutorPort.run`: only `cat-file` and `ls-tree` run, with no shell, no write, no fetch and no network transport. A blob
+ * Read-only kind and text of one path at one pinned commit. A token search reads the
+ * commit messages reachable from that commit. Every git call is an argv array through
+ * `CommandExecutorPort.run`: only `cat-file`, `ls-tree` and `log` run, with no shell, no write, no fetch and no network transport. A blob
  * above 1 MiB is reported `oversized` before its content is read. Every read first requires the pinned id to be a commit object. A path is
  * `absent` only when that commit's tree has no entry there; every other failure is `unreadable`. A request that is not well formed runs
  * nothing.
@@ -13,8 +14,10 @@ import { createCodec } from '@fleet/shared';
 import type {
   PinnedCommitReadPort,
   PinnedCommitReadRequest,
+  PinnedCommitTokenRequest,
   PinnedPathKind,
   PinnedTextRead,
+  PinnedTokenMention,
 } from '../../application/ports/out/PinnedCommitReadPort.out-port.js';
 import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 
@@ -61,6 +64,37 @@ const SIZE_OUTPUT = createCodec(
   { isProxy: types.isProxy },
 );
 
+/** The hash `log --format=%H` printed, or empty when no commit matched. */
+const LOG_OUTPUT = createCodec(
+  'pinned-commit-log-match',
+  {
+    kind: 'object',
+    exact: true,
+    fields: { hash: { kind: 'string', maxLength: 64, pattern: '^([0-9a-f]{40}|[0-9a-f]{64})?$' } },
+  },
+  { isProxy: types.isProxy },
+);
+
+const MAX_TOKEN_LENGTH = 128;
+/** `[A-Z][A-Z0-9-]*[0-9][A-Za-z0-9-]*`, written as two linear tests. */
+const TOKEN_CHARACTERS = /^[A-Za-z0-9-]+$/;
+const TOKEN_START = /^[A-Z][A-Z-]*[0-9]/;
+
+function isSearchToken(token: unknown): token is string {
+  return (
+    typeof token === 'string' &&
+    token.length <= MAX_TOKEN_LENGTH &&
+    TOKEN_CHARACTERS.test(token) &&
+    TOKEN_START.test(token)
+  );
+}
+
+/** The token as a whole word: neither neighbour is a letter, a digit or a hyphen. */
+function wholeWordPattern(token: string): string {
+  const escaped = token.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return `(^|[^A-Za-z0-9-])${escaped}($|[^A-Za-z0-9-])`;
+}
+
 function hasControlCharacter(value: string): boolean {
   return [...value].some((character) => {
     const code = character.codePointAt(0) ?? 0;
@@ -68,12 +102,16 @@ function hasControlCharacter(value: string): boolean {
   });
 }
 
-function isReadableRequest(request: PinnedCommitReadRequest): boolean {
-  const { repositoryPath, commit, path } = request;
-  if (typeof commit !== 'string' || !COMMIT_PATTERN.test(commit) || typeof path !== 'string') {
+function isPinnedCheckout(repositoryPath: unknown, commit: unknown): boolean {
+  if (typeof commit !== 'string' || !COMMIT_PATTERN.test(commit)) {
     return false;
   }
-  if (typeof repositoryPath !== 'string' || !repositoryPath.startsWith('/') || hasControlCharacter(repositoryPath)) {
+  return typeof repositoryPath === 'string' && repositoryPath.startsWith('/') && !hasControlCharacter(repositoryPath);
+}
+
+function isReadableRequest(request: PinnedCommitReadRequest): boolean {
+  const { repositoryPath, commit, path } = request;
+  if (!isPinnedCheckout(repositoryPath, commit) || typeof path !== 'string') {
     return false;
   }
   return path.length > 0 && !path.startsWith('/') && !path.includes('..') && !hasControlCharacter(path);
@@ -120,7 +158,7 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
   }
 
   /** Whether the pinned id names a commit object itself, not a tree, blob or tag. */
-  private async isCommit(request: PinnedCommitReadRequest): Promise<boolean> {
+  private async isCommit(request: Pick<PinnedCommitReadRequest, 'repositoryPath' | 'commit'>): Promise<boolean> {
     const run = await this.runGit(request.repositoryPath, ['cat-file', '-t', request.commit]);
     return run !== null && readType(run) === 'commit';
   }
@@ -160,6 +198,33 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
       return { status: 'unreadable' };
     }
     return { status: 'read', text: content.stdout };
+  }
+
+  public async commitMentionsToken(request: PinnedCommitTokenRequest): Promise<PinnedTokenMention> {
+    const { repositoryPath, commit, token } = request;
+    if (!isSearchToken(token) || !isPinnedCheckout(repositoryPath, commit) || !(await this.isCommit(request))) {
+      return 'unreadable';
+    }
+    const run = await this.runGit(repositoryPath, [
+      'log',
+      commit,
+      '-i',
+      '--extended-regexp',
+      '-n',
+      '1',
+      '--format=%H',
+      '--no-show-signature',
+      '--grep',
+      wholeWordPattern(token),
+    ]);
+    if (run === null || !succeeded(run)) {
+      return 'unreadable';
+    }
+    const decoded = LOG_OUTPUT.decode({ hash: run.stdout.trim() });
+    if (!decoded.ok) {
+      return 'unreadable';
+    }
+    return decoded.value.hash === '' ? 'not-mentioned' : 'mentioned';
   }
 
   private async readSize(request: PinnedCommitReadRequest): Promise<number | null> {
