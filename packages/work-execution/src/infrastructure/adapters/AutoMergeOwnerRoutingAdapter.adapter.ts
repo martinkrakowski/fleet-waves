@@ -7,6 +7,13 @@
  * 'not-configured'.
  */
 
+import { createHash } from 'node:crypto';
+
+import {
+  CONTROL_CHARACTER,
+  OWNER_QUESTION_KEY_PATTERN,
+  OWNER_QUESTION_TITLE_MAX_BYTES,
+} from '@fleet/operator-coordination';
 import type {
   AskOwnerQuestionPort,
   AskOwnerQuestionRequest,
@@ -15,6 +22,7 @@ import type {
   RecordAttentionItemPort,
   RecordAttentionItemResult,
 } from '@fleet/operator-coordination';
+import { containsSecretShape } from '@fleet/shared';
 
 import type {
   AutoMergeNotice,
@@ -57,6 +65,43 @@ function bodyOf(notice: AutoMergeNotice): string {
     lines.push('- ' + oneLine(line));
   }
   return lines.join('\n').slice(0, 8000);
+}
+
+/**
+ * The owner-question title. A composed title the ask would refuse gives way to
+ * a fixed one, so the question that gates the work order is still asked.
+ */
+function questionTitle(notice: AutoMergeNotice): string {
+  const title = ('Auto-merge held attempt ' + notice.attemptId + ': ' + notice.reason).slice(0, 200);
+  const askable =
+    !CONTROL_CHARACTER.test(title) &&
+    !containsSecretShape(title) &&
+    new TextEncoder().encode(title).byteLength <= OWNER_QUESTION_TITLE_MAX_BYTES;
+  return askable ? title : 'Auto-merge held an attempt';
+}
+
+/**
+ * The key the question is found again by. The routing key embeds the attempt
+ * id; one the question store would not take is replaced by its digest, which is
+ * the same on every repeat.
+ */
+function questionKey(key: string): string {
+  if (OWNER_QUESTION_KEY_PATTERN.test(key) && !containsSecretShape(key)) return key;
+  return 'auto-merge/sha256:' + createHash('sha256').update(key).digest('hex');
+}
+
+/** The most characters an escaped block ref keeps: the question's byte bound on a ref. */
+const BLOCK_REF_MAX_CHARS = 256;
+
+/**
+ * The work order as a block ref the ask takes. An id with characters a new
+ * question may not show is named with each of them escaped.
+ */
+function workOrderRef(workOrderId: string): string {
+  if (!CONTROL_CHARACTER.test(workOrderId)) return workOrderId;
+  return workOrderId
+    .replace(new RegExp(CONTROL_CHARACTER, 'g'), (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'))
+    .slice(0, BLOCK_REF_MAX_CHARS);
 }
 
 export class AutoMergeOwnerRoutingAdapter implements AutoMergeOwnerRoutingPort {
@@ -105,17 +150,15 @@ export class AutoMergeOwnerRoutingAdapter implements AutoMergeOwnerRoutingPort {
     } catch {
       return { outcome: 'refused', reason: 'owner question id could not be minted' };
     }
-    const title = (
-      'Auto-merge held attempt ' + notice.attemptId + ': ' + notice.reason
-    ).slice(0, 200);
+    const title = questionTitle(notice);
     const request: AskOwnerQuestionRequest = {
       questionId,
       askedBy: 'auto-merge',
       title,
       body: bodyOf(notice),
       doorKind: 'two-way',
-      blocks: [{ kind: 'work-order', ref: notice.workOrderId }],
-      idempotencyKey: notice.key,
+      blocks: [{ kind: 'work-order', ref: workOrderRef(notice.workOrderId) }],
+      idempotencyKey: questionKey(notice.key),
       options: [
         {
           id: 'merge-by-hand',

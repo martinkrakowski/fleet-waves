@@ -86,6 +86,16 @@ describe('LegacyTrainStateReadAdapter', () => {
     expect(result.batch).toEqual({ status: 'absent' });
   });
 
+  it('reads a queue file of exactly one mebibyte and reports a larger one unreadable', async () => {
+    const dir = await makeTempDir();
+    const adapter = new LegacyTrainStateReadAdapter();
+
+    await fs.writeFile(join(dir, 'queue'), 'x'.repeat(1_048_576));
+    expect((await adapter.readLegacyTrainState({ stateDir: dir })).queue.status).toBe('read');
+    await fs.writeFile(join(dir, 'queue'), 'x'.repeat(1_048_577));
+    expect((await adapter.readLegacyTrainState({ stateDir: dir })).queue).toEqual({ status: 'unreadable' });
+  });
+
   it('ignores non-tsv files in the chains directory', async () => {
     const dir = await makeTempDir();
     await fs.mkdir(join(dir, 'chains'));
@@ -409,6 +419,59 @@ describe('LegacyTrainStateReadAdapter', () => {
 
     it('refuses an events file-name option that collides with an existing source', () => {
       expect(() => new LegacyTrainStateReadAdapter({ eventsFileName: 'queue' })).toThrow();
+    });
+  });
+
+  describe('readLegacyTrainPause', () => {
+    const adapter = new LegacyTrainStateReadAdapter();
+
+    it('reads a regular pause marker as paused and its absence as clear', async () => {
+      const dir = await makeTempDir();
+
+      await expect(adapter.readLegacyTrainPause({ stateDir: dir })).resolves.toEqual({ status: 'clear' });
+
+      await fs.writeFile(join(dir, 'paused'), 'free text that must not reach the result\n');
+
+      await expect(adapter.readLegacyTrainPause({ stateDir: dir })).resolves.toStrictEqual({ status: 'paused' });
+    });
+
+    it('answers unreadable for a missing state directory', async () => {
+      const dir = await makeTempDir();
+      await fs.writeFile(join(dir, 'plain-file'), '');
+      const read = (stateDir: unknown) => adapter.readLegacyTrainPause({ stateDir: stateDir as string });
+
+      for (const stateDir of [join(dir, 'missing'), join(dir, 'plain-file')]) {
+        await expect(read(stateDir)).resolves.toEqual({ status: 'unreadable' });
+      }
+
+      // A value that names no directory must never be resolved against the working directory.
+      const open = vi.spyOn(fs, 'open');
+      try {
+        for (const stateDir of ['', undefined, null, 5]) {
+          await expect(read(stateDir)).resolves.toEqual({ status: 'unreadable' });
+        }
+        expect(open).not.toHaveBeenCalled();
+      } finally {
+        open.mockRestore();
+      }
+    });
+
+    it('answers unreadable for a marker that is not a regular file', async () => {
+      const target = join(await makeTempDir(), 'target');
+      await fs.writeFile(target, '');
+      const makers: ((marker: string) => Promise<unknown>)[] = [
+        (marker) => fs.symlink(target, marker),
+        (marker) => fs.symlink(`${target}-missing`, marker),
+        (marker) => fs.mkdir(marker),
+        (marker) => execFileAsync('mkfifo', [marker]),
+      ];
+
+      for (const make of makers) {
+        const dir = await makeTempDir();
+        await make(join(dir, 'paused'));
+
+        await expect(adapter.readLegacyTrainPause({ stateDir: dir })).resolves.toEqual({ status: 'unreadable' });
+      }
     });
   });
 });

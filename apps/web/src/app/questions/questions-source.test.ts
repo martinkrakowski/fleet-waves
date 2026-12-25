@@ -17,10 +17,45 @@ describe("Questions source wiring", () => {
   const client = read("questions-client.tsx");
   const card = read("components", "question-card.tsx");
   const map = read("map-question.ts");
+  const older = read("components", "older-questions.tsx");
+  const flat = (source: string) => source.replace(/\s+/g, " ");
+
+  it("hands what is loaded to the counts, the chip and the empty text", () => {
+    const source = flat(client);
+    expect(source).toContain(
+      'const allLoaded = data.view === "listed" && data.allLoaded;',
+    );
+    expect(source).toContain("const counts = filterCounts(questions, allLoaded);");
+    expect(source).toContain("{filterOptionText(f, counts[f])}");
+    expect(source).toContain("{readText(questions.length, allLoaded)}");
+    expect(source).toContain(
+      "<EmptyState title={emptyText(questions.length, allLoaded)} />",
+    );
+  });
+
+  it("gives the older links the filter, the cursor and the address", () => {
+    expect(flat(client)).toContain(
+      '<OlderQuestions state={stateFilter} nextBefore={data.view === "listed" ? data.nextBefore : null} fromCursor={data.fromCursor} />',
+    );
+  });
+
+  it("writes each older link with its own address and hides an empty pair", () => {
+    const source = flat(older);
+    expect(source).toContain("const cursor = olderCursor(state, nextBefore);");
+    expect(source).toContain(
+      "if (cursor === null && !fromCursor) { return null; }",
+    );
+    expect(source).toContain(
+      "{fromCursor ? ( <Link href={questionsHref(state, null)}> Back to the newest questions </Link> ) : null}",
+    );
+    expect(source).toContain(
+      "{cursor !== null ? ( <Link href={questionsHref(state, cursor)}>Show older questions</Link> ) : null}",
+    );
+  });
 
   it("keeps /questions a dynamic server page", () => {
     expect(page).toContain('export const dynamic = "force-dynamic"');
-    expect(page).toContain("loadQuestions()");
+    expect(page).toContain("loadQuestions(undefined, undefined, before)");
     expect(page).not.toContain('"use client"');
   });
 

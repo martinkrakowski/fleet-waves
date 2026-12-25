@@ -33,7 +33,61 @@ export type SpendLedgerReadMonthResult =
       readonly lineNumber?: number;
     };
 
+/** One append still marked as pending. */
+export interface SpendLedgerPendingEntry {
+  /** The entry's opaque name; `clearPending` takes it. */
+  readonly marker: string;
+  /** Whether a stored row belongs to it; `null` when the month cannot be read. */
+  readonly recorded: boolean | null;
+}
+
+export type SpendLedgerPendingRefusal =
+  | 'invalid-month'
+  | 'invalid-marker'
+  | 'recent-marker'
+  | 'unrecorded-row'
+  | 'no-state-directory'
+  | 'store-unreadable';
+
+export type SpendLedgerListPendingResult =
+  | {
+      readonly outcome: 'listed';
+      readonly entries: readonly SpendLedgerPendingEntry[];
+      /** Entries that are not markers and cannot be cleared through the port. */
+      readonly otherEntries: number;
+      readonly truncated: boolean;
+    }
+  | { readonly outcome: 'refused'; readonly reason: SpendLedgerPendingRefusal };
+
+export type SpendLedgerClearPendingResult =
+  | { readonly outcome: 'cleared' }
+  | { readonly outcome: 'not-found' }
+  | { readonly outcome: 'refused'; readonly reason: SpendLedgerPendingRefusal };
+
+export interface SpendLedgerClearPendingOptions {
+  /** Also remove a marker with no stored row, or whose month cannot be read. */
+  readonly allowUnrecorded?: boolean;
+}
+
 export interface SpendLedgerPort {
   append(row: SpendLedgerRow): Promise<SpendLedgerAppendResult>;
   readMonth(month: string): Promise<SpendLedgerReadMonthResult>;
+  /**
+   * Whether the month may be missing a row of an attempt that is not in
+   * `settledAttemptIds`. Never throws; what cannot be established is `true`.
+   */
+  hasGap?(month: string, settledAttemptIds: readonly string[]): Promise<boolean>;
+  /** The month's pending entries. Never throws and changes nothing. */
+  listPending?(month: string): Promise<SpendLedgerListPendingResult>;
+  /**
+   * Remove one pending entry, by operator decision: the month then counts only
+   * the stored rows for it. An entry without a stored row is kept unless
+   * `allowUnrecorded` is set, and every removal is recorded durably first.
+   * Never throws.
+   */
+  clearPending?(
+    month: string,
+    marker: string,
+    options?: SpendLedgerClearPendingOptions,
+  ): Promise<SpendLedgerClearPendingResult>;
 }

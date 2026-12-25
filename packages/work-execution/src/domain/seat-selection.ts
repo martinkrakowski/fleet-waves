@@ -13,6 +13,7 @@ import {
   type SeatPlanRole,
   type SeatPlanSeat,
 } from './value-objects/SeatPlan.vo.js';
+import type { ProviderBudgetDecision } from './spend-ledger.js';
 import { offeredSteps, type SeatAvailabilityFacts } from './seat-availability.js';
 import {
   MODEL_REFUSAL_CLASSES,
@@ -41,7 +42,13 @@ export type SeatSelectionResult =
  */
 export const FREE_SEATS_NOT_ALLOWED_REASON = 'free-seats-not-allowed-for-project';
 
-export type SeatUnavailableReason = 'unhealthy' | 'cooling' | 'cooling-observed' | 'busy';
+export type SeatUnavailableReason =
+  | 'unhealthy'
+  | 'cooling'
+  | 'cooling-observed'
+  | 'busy'
+  | 'budget-exhausted'
+  | 'budget-unknown';
 
 export interface SeatUnavailability {
   readonly reason: SeatUnavailableReason;
@@ -49,6 +56,17 @@ export interface SeatUnavailability {
   readonly until?: string;
   /** cooling-observed only: the window's first observation. */
   readonly observationId?: string;
+}
+
+/** A spend budget port's answer as data; anything but its two declared shapes is `budget-unknown`. */
+export function readSpendBudgetVerdict(verdict: unknown): ProviderBudgetDecision {
+  const record: { readonly allowed?: unknown; readonly reason?: unknown } =
+    typeof verdict === 'object' && verdict !== null ? verdict : {};
+  if (record.allowed === true) {
+    return { allowed: true };
+  }
+  const exhausted = record.allowed === false && record.reason === 'budget-exhausted';
+  return { allowed: false, reason: exhausted ? 'budget-exhausted' : 'budget-unknown' };
 }
 
 /** Compares two model ids; true means "same family" (callers fail closed). */
@@ -775,6 +793,8 @@ export interface SeatCatalogSeat {
   readonly health?: string;
   /** `free`, `plan-quota` or `paid` when the installation declares it; absent for a seat mapped from a v1 file. */
   readonly costClass?: string;
+  /** Model requests the seat may use in one UTC day; absent means no budget. A soft limit (see seat-daily-budget). */
+  readonly dailyRequestBudget?: number;
   /** `inactive` turns the seat off in every chain until `until`. */
   readonly state?: string;
   readonly until?: string;

@@ -23,7 +23,11 @@ import type {
   ChangeSignal,
   ChangeSignalPort,
 } from '../../../application/ports/out/ChangeSignalPort.out-port.js';
-import { StateFileUnreadableError } from '../file-store.js';
+import {
+  ReadOnlyStateStoreError,
+  StateFileUnreadableError,
+  StateFileUnreadableReadOnlyError,
+} from '../file-store.js';
 import {
   OwnerItemRepositoryAdapter,
   parseOwnerItemStateRecord,
@@ -91,6 +95,56 @@ class RecordingChangeSignalPort implements ChangeSignalPort {
 }
 
 describe('OwnerItemRepositoryAdapter', () => {
+  it('keeps a stored subject carrying a mark byte for byte when another item is saved', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'owner-item-marks-'));
+    try {
+      const file = path.join(tempDir, 'owner-items.json');
+      const entry = (itemId: string, number: number, subject: string): string => {
+        const record: OwnerItemRecord = {
+          version: 1,
+          itemId,
+          projectId: 'example-project',
+          kind: 'merge',
+          subject,
+          refs: [prRef(number)],
+          blocks: [],
+          createdAtIso: NOW,
+          createdBy: 'orch-example-1',
+          state: 'open',
+          resolution: null,
+          withdrawal: null,
+          history: [{ event: 'opened', atIso: NOW, reason: null }],
+        };
+        return JSON.stringify([{ revision: 1, item: record }], null, 2).slice(2, -2);
+      };
+      const marked = [entry('oi-a-marked', 1, 'merge\u200e first'), entry('oi-b-marks-only', 2, '\u200e\u200f')];
+      await fs.writeFile(file, `[\n${marked.join(',\n')}\n]\n`, 'utf8');
+      const adapter = new OwnerItemRepositoryAdapter({ stateDir: tempDir });
+      const other = mustSucceed(
+        OwnerItem.open(
+          {
+            itemId: 'oi-c-other',
+            projectId: 'example-project',
+            kind: 'merge',
+            subject: 'merge third',
+            refs: [prRef(3)],
+            blocks: [],
+            createdBy: 'orch-example-1',
+          },
+          NOW,
+        ),
+      );
+      await adapter.save(other.toRecord(), 0);
+      const written = await fs.readFile(file, 'utf8');
+      expect(written).toContain('merge third');
+      for (const bytes of marked) {
+        expect(Buffer.from(written, 'utf8').includes(Buffer.from(bytes, 'utf8'))).toBe(true);
+      }
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   let tempDir: string;
 
   beforeEach(async () => {
@@ -164,6 +218,18 @@ describe('OwnerItemRepositoryAdapter', () => {
 
     const entries = await fs.readdir(tempDir);
     expect(entries.filter((name) => name.endsWith('.tmp') || name.endsWith('.lock'))).toEqual([]);
+  });
+
+  it('keeps a finding, options and a recommendation through a save and a reload', async () => {
+    const fields = {
+      finding: 'the check was dropped',
+      options: ['fix it', 'revert it'],
+      recommendation: 'fix it',
+    };
+    await new OwnerItemRepositoryAdapter({ stateDir: tempDir }).save({ ...openItem(), ...fields }, 0);
+
+    const reloaded = await new OwnerItemRepositoryAdapter({ stateDir: tempDir }).get('oi-example-1');
+    expect(reloaded).toEqual({ revision: 1, item: { ...openItem(), ...fields } });
   });
 
   it('refuses . and .. as a state file name', async () => {
@@ -403,5 +469,32 @@ describe('OwnerItemRepositoryAdapter', () => {
     await expect(adapter.save(openItem(), Number.MAX_SAFE_INTEGER)).rejects.toThrow(
       /expected revision must be a non-negative integer/,
     );
+  });
+
+  it('read-only: reports a damaged file as unreadable and copies, moves and locks nothing', async () => {
+    const file = path.join(tempDir, 'owner-items.json');
+    await fs.writeFile(file, '{ not json', 'utf8');
+    const reader = new OwnerItemRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+    await expect(reader.list()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(reader.get('oi-example-1')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(reader.findByKey('any')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(await fs.readFile(file, 'utf8')).toBe('{ not json');
+    expect(await fs.readdir(tempDir)).toEqual(['owner-items.json']);
+  });
+
+  it('read-only: refuses a save and creates nothing, with or without a state directory', async () => {
+    for (const options of [{ stateDir: tempDir, readOnly: true }, { readOnly: true }]) {
+      const reader = new OwnerItemRepositoryAdapter(options);
+      await expect(reader.save(openItem(), 0)).rejects.toBeInstanceOf(ReadOnlyStateStoreError);
+    }
+    expect(await fs.readdir(tempDir)).toEqual([]);
+  });
+
+  it('read-only: reads what a writer stored, and a missing file as empty', async () => {
+    const reader = new OwnerItemRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+    expect(await reader.list()).toEqual([]);
+    expect(await fs.readdir(tempDir)).toEqual([]);
+    await new OwnerItemRepositoryAdapter({ stateDir: tempDir }).save(openItem(), 0);
+    expect(await reader.list()).toHaveLength(1);
   });
 });

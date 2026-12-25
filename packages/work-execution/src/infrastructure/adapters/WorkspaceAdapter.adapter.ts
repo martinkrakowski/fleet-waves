@@ -41,7 +41,7 @@ import type {
   VerifyArtifactManifestRequest,
 } from '../../application/ports/out/AttemptArtifactPort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
-import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape, isSafeSshHost, snapshotPlainData } from '@fleet/shared';
+import { isSafeSshHost } from '@fleet/shared';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
@@ -50,6 +50,7 @@ import { isFixedProtectedPath, pathUnderPrefix } from '../../domain/lane-diff-ch
 import { isSyncGeneratedBarrelPath } from '../../domain/lane-run-packages.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
+import { readCommittedPathCover } from './CommittedPathCover.helper.js';
 import {
   checkCloneConfigTrusted,
   pinnedLocalGitArgv,
@@ -87,11 +88,6 @@ import type {
   ReadFilesystemSpaceResult,
   RemoveLaneWorktreeRequest,
   RemoveLaneWorktreeResult,
-  RemoveFanOutCandidateWorktreeRequest,
-  RemoveFanOutCandidateWorktreeResult,
-  DeleteSiblingBranchRequest,
-  DeleteSiblingBranchResult,
-  RemoveWorktreeManifestCheck,
   RemoveOrphanWorktreeRequest,
   RemoveOrphanWorktreeResult,
   RemoveWorktreeRequest,
@@ -103,11 +99,33 @@ import type {
   WorktreeRootEntry,
   WorktreeStatusCounts,
 } from '../../application/ports/out/WorkspacePort.out-port.js';
-import { runnerHasHostName } from '../../domain/execution-records.js';
-import { SEALED_MANIFEST_PATH_PATTERN } from '../../domain/artifact-manifest.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
-import { types } from 'node:util';
 import { AttemptArtifactAdapter } from './AttemptArtifactAdapter.adapter.js';
+import {
+  worktreeRootRefusal,
+  BASE_COMMIT_PATTERN,
+  isAbsoluteNormalisedPath,
+  prepareLaneWorktreeRequestIsValid,
+  removeLaneWorktreeRequestIsValid,
+  removeWorktreePathRefusal,
+  removeWorktreeRequestIsValid,
+  removeWorktreeManifestIsValid,
+  snapshotRemoveWorktreeRequest,
+  snapshotRemoveUntrackedRequest,
+  isCommitSha,
+  snapshotStrictDescendantRequest,
+  readBundleProtectedRoots,
+  isBoundedAbsolutePath,
+  snapshotInspectRequest,
+  snapshotRefreshFromMainRequest,
+} from './WorkspaceRequests.helper.js';
+
+export {
+  isAbsoluteNormalisedPath,
+  prepareLaneWorktreeRequestIsValid,
+  removeLaneWorktreeRequestIsValid,
+  worktreeRootRefusal,
+} from './WorkspaceRequests.helper.js';
 
 /**
  * Adapter-layer helper for resolving one caller-supplied path against a
@@ -143,21 +161,6 @@ export function resolveWorktreeTarget(worktreePath: string, candidate: string): 
     throw new WorktreePathRefusedError(candidate, refusedReason);
   }
   return path.join(worktreePath, relative);
-}
-
-/**
- * The worktree-root check alone: returns a reason string when `worktreePath`
- * is not an absolute path that is not the filesystem root, and null when the
- * containment prefix is sound. Callers that never derive a file target from
- * the worktree (for example brief placement, which joins only fixed `.lane`
- * names) use this instead of the full resolution.
- */
-export function worktreeRootRefusal(worktreePath: string): string | null {
-  const trimmed = worktreePath.replace(/\/+$/, '');
-  if (trimmed === '' || !worktreePath.startsWith('/')) {
-    return 'worktree path must be an absolute path that is not the filesystem root';
-  }
-  return null;
 }
 
 function stripTrailingSlashes(entry: string): string {
@@ -279,388 +282,6 @@ const COMMIT_GIT_CONFIG: readonly string[] = [
 ];
 
 /**
- * K7-5a: the branch a lane run's worktree is created on — 'fleet/' + runId,
- * where the run id is 'run-' + a 25-character ULID (Crockford alphabet,
- * first character 0–7).
- */
-const LANE_RUN_BRANCH_PATTERN = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
-
-/** K7-5a: the branch a lane run's worktree is created on, allowing -c1 or -c2 sibling candidates. */
-const LANE_RUN_PREPARE_BRANCH_PATTERN = /^fleet\/run-[0-7][0-9A-HJKMNP-TV-Z]{25}(?:-c[1-2])?$/;
-
-/** K7-5a: the work order's base commit, 40 lowercase hex. */
-const BASE_COMMIT_PATTERN = /^[0-9a-f]{40}$/;
-
-/**
- * K7-5a validation: whether `value` is an absolute, normalised path — no
- * `..` or `.` segments, no doubled or trailing slash, no NUL, not the
- * filesystem root. Fixed refusal reasons only; the path is never echoed.
- */
-export function isAbsoluteNormalisedPath(value: string): boolean {
-  if (typeof value !== 'string' || !value.startsWith('/') || value === '/' || value.includes('\0')) {
-    return false;
-  }
-  if (value.includes('//') || value.endsWith('/')) {
-    return false;
-  }
-  return value
-    .slice(1)
-    .split('/')
-    .every((segment) => segment !== '' && segment !== '.' && segment !== '..');
-}
-
-/**
- * K7-5a validation of one `prepareLaneWorktree` request, before any command
- * runs: both paths absolute and normalised, the worktree path outside the
- * clone, the branch a lane-run branch and the base a 40-hex commit.
- */
-export function prepareLaneWorktreeRequestIsValid(request: PrepareLaneWorktreeRequest): boolean {
-  const { clonePath, worktreePath, branch, baseCommit } = request;
-  if (!isAbsoluteNormalisedPath(clonePath) || !isAbsoluteNormalisedPath(worktreePath)) {
-    return false;
-  }
-  if (worktreePath === clonePath || worktreePath.startsWith(`${clonePath}/`)) {
-    return false;
-  }
-  return LANE_RUN_PREPARE_BRANCH_PATTERN.test(branch) && BASE_COMMIT_PATTERN.test(baseCommit);
-}
-
-/**
- * EX-2a validation of one `removeLaneWorktree` request, before any command
- * runs: the recorded host is named, all three paths are absolute and
- * normalised, the worktree path sits directly under the worktree root, it is
- * neither equal to nor inside the clone, and the branch is a lane-run
- * branch.
- */
-export function removeLaneWorktreeRequestIsValid(request: RemoveLaneWorktreeRequest): boolean {
-  const { clonePath, worktreeRoot, worktreePath, branch, recordedHost } = request;
-  if (!runnerHasHostName(recordedHost)) {
-    return false;
-  }
-  if (
-    !isAbsoluteNormalisedPath(clonePath) ||
-    !isAbsoluteNormalisedPath(worktreeRoot) ||
-    !isAbsoluteNormalisedPath(worktreePath)
-  ) {
-    return false;
-  }
-  if (!worktreePath.startsWith(`${worktreeRoot}/`)) {
-    return false;
-  }
-  if (worktreePath === clonePath || worktreePath.startsWith(`${clonePath}/`)) {
-    return false;
-  }
-  return LANE_RUN_BRANCH_PATTERN.test(branch);
-}
-
-/**
- * KW3' (conductor plan §3.10.3) path validation of one `removeWorktree`
- * request, before any command runs: all three paths are absolute and
- * normalised, the worktree path sits strictly under the worktree root, and it
- * is neither equal to nor inside the clone. A path problem is refused as
- * `path-refused`. This is the lexical pre-command check; containment against
- * the resolved physical paths is enforced again in `removeCheckedListedWorktree`
- * after the listed entry is found, so a symlink inside the root pointing at a
- * worktree outside it is still refused.
- */
-function removeWorktreePathRefusal(request: RemoveWorktreeRequest): boolean {
-  const { repositoryRoot, worktreeRoot, worktreePath } = request;
-  if (
-    !isAbsoluteNormalisedPath(repositoryRoot) ||
-    !isAbsoluteNormalisedPath(worktreeRoot) ||
-    !isAbsoluteNormalisedPath(worktreePath)
-  ) {
-    return true;
-  }
-  if (!worktreePath.startsWith(`${worktreeRoot}/`)) {
-    return true;
-  }
-  return worktreePath === repositoryRoot || worktreePath.startsWith(`${repositoryRoot}/`);
-}
-
-/**
- * KW3' (conductor plan §3.10.3) non-path validation of one `removeWorktree`
- * request: the recorded host is named, `expectedHead` is a real commit sha
- * (40 or 64 lowercase hex, not all zeros), `expectedBranch` is a non-empty
- * branch that is not `main`, and `expectedLastActivityIso` is either null (no
- * activity was readable under the caller's hold) or an ISO-8601 UTC instant with milliseconds (the form `toISOString` writes). Any
- * other malformed request is refused as `invalid-request`.
- */
-/** True when `value` is exactly what `toISOString` writes, so no calendar date was normalised. */
-function isCanonicalIsoInstant(value: string): boolean {
-  const parsed = new Date(value);
-  return !Number.isNaN(parsed.getTime()) && parsed.toISOString() === value;
-}
-
-function removeWorktreeRequestIsValid(request: RemoveWorktreeRequest): boolean {
-  const { expectedHead, expectedBranch, expectedLastActivityIso, recordedHost, repositoryRoot, worktreeRoot, worktreePath } = request;
-  if (!runnerHasHostName(recordedHost)) {
-    return false;
-  }
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(expectedHead) || /^0+$/.test(expectedHead)) {
-    return false;
-  }
-  if (typeof expectedBranch !== 'string' || expectedBranch === '' || expectedBranch === 'main') {
-    return false;
-  }
-  if (
-    expectedLastActivityIso !== null &&
-    (typeof expectedLastActivityIso !== 'string' ||
-      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(expectedLastActivityIso) ||
-      !isCanonicalIsoInstant(expectedLastActivityIso))
-  ) {
-    return false;
-  }
-  // C2': every input is size-bounded before any command runs.
-  if (
-    typeof repositoryRoot !== 'string' ||
-    repositoryRoot.length > 4096 ||
-    typeof worktreeRoot !== 'string' ||
-    worktreeRoot.length > 4096 ||
-    typeof worktreePath !== 'string' ||
-    worktreePath.length > 4096 ||
-    expectedBranch.length > 256
-  ) {
-    return false;
-  }
-  return true;
-}
-
-/**
- * C2': a bounded, path-free approval reference: non-empty, at most 256
- * characters, no `/`, no `\`, no whitespace or control characters, and never
- * a secret-shaped string.
- */
-function isValidApprovalReference(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    value.length <= 256 &&
-    !value.includes('/') &&
-    !value.includes('\\') &&
-    !/[\s\p{C}]/u.test(value) &&
-    !containsSecretShape(value) &&
-    !LANE_DIFF_SECRET_PATTERNS.some((entry) => entry.regex.test(value))
-  );
-}
-
-/**
- * C2': validation of the manifest coordinates one `removeWorktree` request is
- * gated on. `uncollected` is valid as-is; `sealed` must carry a
- * content-addressed manifest path whose embedded digest slice matches the
- * recorded digest; `force-unsealed` must carry a bounded attempt id and a
- * clean approval reference; anything else is `invalid-request`.
- */
-function removeWorktreeManifestIsValid(manifest: unknown): boolean {
-  let snap: Partial<Record<keyof RemoveWorktreeManifestCheck, unknown>> & Record<string, unknown>;
-  try {
-    // Descriptor-safe snapshot: an accessor or a throwing getter reads as invalid.
-    const read = snapshotPlainDataRecord(manifest);
-    if (read === null) {
-      return false;
-    }
-    snap = read;
-  } catch {
-    return false;
-  }
-  const attemptIdOk = (value: unknown): value is string =>
-    typeof value === 'string' && value.length > 0 && value.length <= 128 &&
-    !value.includes('/') && !value.includes('\0');
-  if (snap.kind === 'uncollected') {
-    return true;
-  }
-  if (snap.kind === 'sealed') {
-    const match =
-      typeof snap.manifestPath === 'string' ? SEALED_MANIFEST_PATH_PATTERN.exec(snap.manifestPath) : null;
-    return (
-      attemptIdOk(snap.attemptId) &&
-      typeof snap.manifestPath === 'string' &&
-      match !== null &&
-      typeof snap.expectedManifestSha256 === 'string' &&
-      /^[0-9a-f]{64}$/.test(snap.expectedManifestSha256) &&
-      match[1] === snap.expectedManifestSha256.slice(0, 16)
-    );
-  }
-  if (snap.kind === 'force-unsealed') {
-    return attemptIdOk(snap.attemptId) && isValidApprovalReference(snap.approvalReference);
-  }
-  return false;
-}
-
-/**
- * C2': a descriptor-safe snapshot of one `removeWorktree` request. A null, a
- * non-object or a request with a throwing getter reads as null; the caller
- * answers `invalid-request` and never throws.
- */
-function snapshotRemoveWorktreeRequest(request: unknown): RemoveWorktreeRequest | null {
-  let snap: Record<string, unknown> | null;
-  try {
-    snap = snapshotPlainDataRecord(request);
-  } catch {
-    return null;
-  }
-  if (snap === null) {
-    return null;
-  }
-  return snap as unknown as RemoveWorktreeRequest;
-}
-
-/**
- * SN1: a descriptor-safe snapshot of one `removeUntrackedFiles` request. A
- * null, a non-object or a request with a throwing getter reads as null; the
- * caller answers `invalid-request` and never throws. `recordedHost` must be
- * absent, null or a plain record.
- */
-function snapshotRemoveUntrackedRequest(request: unknown): RemoveUntrackedFilesRequest | null {
-  let snap: Record<string, unknown> | null;
-  try {
-    snap = snapshotPlainDataRecord(request);
-  } catch {
-    return null;
-  }
-  if (snap === null) {
-    return null;
-  }
-  const host = snap['recordedHost'];
-  if (host !== undefined && host !== null && typeof host !== 'object') {
-    return null;
-  }
-  const worktreePath = snap['worktreePath'];
-  if (typeof worktreePath !== 'string' || worktreeRootRefusal(worktreePath) !== null) {
-    return null;
-  }
-  return snap as unknown as RemoveUntrackedFilesRequest;
-}
-
-/**
- * SN2: a bound, typed git commit SHA: 40 or 64 lowercase hex, never all
- * zeros. Anything else cannot name a commit object.
- */
-const COMMIT_SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-
-function isCommitSha(value: unknown): value is string {
-  return typeof value === 'string' && COMMIT_SHA_PATTERN.test(value) && !/^0+$/.test(value);
-}
-
-/** Sentinel: the recorded host block was not a plain, bounded data record. */
-const INVALID_RECORDED_HOST = Symbol('invalid-recorded-host');
-
-const RECORDED_HOST_STRING_KEYS = ['host', 'hostName', 'agent', 'model', 'variant'] as const;
-const RECORDED_HOST_MAX_STRING = 512;
-const RECORDED_HOST_KEYS: ReadonlySet<string> = new Set([
-  'kind',
-  'remotePort',
-  'useFreeSeats',
-  ...RECORDED_HOST_STRING_KEYS,
-]);
-
-/** A bounded string or null (or undefined when `allowAbsent`). */
-function isBoundedStringOrNull(value: unknown, allowAbsent: boolean): boolean {
-  if (value === undefined) {
-    return allowAbsent;
-  }
-  return value === null || (typeof value === 'string' && value.length <= RECORDED_HOST_MAX_STRING);
-}
-
-/** Whether the snapshot's non-string fields (`kind`, `remotePort`, `useFreeSeats`) are well formed. */
-function hasValidRecordedHostScalars(snap: Record<string, unknown>): boolean {
-  const port = snap['remotePort'];
-  const portOk = port === undefined || port === null || (typeof port === 'number' && Number.isSafeInteger(port));
-  const free = snap['useFreeSeats'];
-  const freeOk = free === undefined || typeof free === 'boolean';
-  return portOk && freeOk && (snap['kind'] === 'opencode' || snap['kind'] === 'agy');
-}
-
-/**
- * FANOUT-6 fix round: the one existence probe a removal decision may trust.
- * `test -e` alone reads a dangling symlink and a path under an unreadable
- * parent as absent, so the probe adds `-L` (lstat) and the parent's
- * readability and searchability. Exit 0: present. Exit 1: absent,
- * conclusively — the parent is both readable and searchable, so a failed
- * `test -e`/`test -L` cannot be a permission problem. Any other exit, error
- * or unanswered run: inconclusive. The paths travel as `sh` operands, never
- * interpolated into the script text.
- */
-const PATH_EXISTENCE_PROBE_SCRIPT =
-  'if test -e "$1" || test -L "$1"; then exit 0; fi;' +
-  ' if test -r "$2" && test -x "$2"; then exit 1; fi; exit 2';
-
-/**
- * SN2: the explicit bounds of one fan-out cleanup request snapshot. The own
- * key bound is the point: validation work is O(16) own keys, never
- * proportional to a hostile request's width. A request carries no arrays and
- * no string over 4096 characters.
- */
-const FANOUT_REQUEST_SNAPSHOT_LIMITS = {
-  maxDepth: 2,
-  maxKeys: 16,
-  maxArrayLength: 0,
-  maxNodes: 16,
-  maxStringLength: 4096,
-} as const;
-
-/**
- * SN2: a bounded hostile-input snapshot of one fan-out cleanup request
- * (`removeFanOutCandidateWorktree`, `deleteSiblingBranch`). A Proxy (never
- * trapped), an own accessor, a non-plain value, a cycle, a request wider
- * than `FANOUT_REQUEST_SNAPSHOT_LIMITS.maxKeys`, or a request carrying a key
- * outside the field set (a prototype-polluting key included) reads as null;
- * the caller answers `invalid-request` before any executor call, and no
- * getter ever runs. `snapshotPlainDataRecord` is deliberately not used
- * here: it has no own-key bound.
- */
-function snapshotFanOutCleanupRequest(
-  value: unknown,
-  allowedKeys: readonly string[],
-): Record<string, unknown> | null {
-  const snap = snapshotPlainData(value, types.isProxy, FANOUT_REQUEST_SNAPSHOT_LIMITS);
-  if (!snap.ok) {
-    return null;
-  }
-  if (typeof snap.value !== 'object' || snap.value === null || Array.isArray(snap.value)) {
-    return null;
-  }
-  const record = snap.value as Record<string, unknown>;
-  if (!Object.keys(record).every((key) => allowedKeys.includes(key))) {
-    return null;
-  }
-  return record;
-}
-
-const FANOUT_REMOVAL_REQUEST_KEYS = ['clonePath', 'worktreeRoot', 'worktreePath', 'expectedBranch', 'recordedHost'];
-
-const FANOUT_BRANCH_REQUEST_KEYS = ['clonePath', 'runId', 'branch', 'recordedHost'];
-
-/**
- * SN2: a data-only snapshot of the recorded host block before it reaches the
- * executor resolver. Absent and null pass through; anything else must be a
- * plain object whose own keys are enumerable data properties from the known
- * set (no getter ever runs, `snapshotPlainDataRecord`), with bounded string
- * fields. Cost: `O(K)` own keys plus `O(1)` field checks.
- */
-function snapshotRecordedHost(value: unknown): AttemptRunnerRecord | null | undefined | typeof INVALID_RECORDED_HOST {
-  if (value === undefined || value === null) {
-    return value;
-  }
-  let snap: Record<string, unknown> | null;
-  try {
-    snap = snapshotPlainDataRecord(value);
-  } catch {
-    return INVALID_RECORDED_HOST;
-  }
-  if (snap === null || Object.keys(snap).some((key) => !RECORDED_HOST_KEYS.has(key))) {
-    return INVALID_RECORDED_HOST;
-  }
-  if (!hasValidRecordedHostScalars(snap)) {
-    return INVALID_RECORDED_HOST;
-  }
-  if (!RECORDED_HOST_STRING_KEYS.every((key) => isBoundedStringOrNull(snap[key], true))) {
-    return INVALID_RECORDED_HOST;
-  }
-  return { ...snap } as unknown as AttemptRunnerRecord;
-}
-
-/**
  * SN2: the hardened git prefix of the ancestry probe, the same replace-ref
  * and grafts override the lane diff check uses (`env GIT_NO_REPLACE_OBJECTS=1
  * GIT_GRAFT_FILE=<never-existing path> git --no-replace-objects`), plus the
@@ -692,37 +313,6 @@ function ancestryGitArgv(worktreePath: string, argv: readonly string[]): string[
     ...CLONE_GIT_CONFIG_PINS,
     ...argv,
   ];
-}
-
-/**
- * SN2: a descriptor-safe snapshot of one `isStrictDescendant` request. A
- * null, a non-object, a request with a throwing getter, a non-enumerable or
- * accessor key, or a prototype-polluting key reads as null; the caller
- * answers `invalid-request` and never throws. Cost: `O(K)` own-key count
- * plus `O(1)` field checks.
- */
-function snapshotStrictDescendantRequest(request: unknown): IsStrictDescendantRequest | null {
-  let snap: Record<string, unknown> | null;
-  try {
-    snap = snapshotPlainDataRecord(request);
-  } catch {
-    return null;
-  }
-  if (snap === null) {
-    return null;
-  }
-  if (!isBoundedAbsolutePath(snap['worktreePath'])) {
-    return null;
-  }
-  if (!isCommitSha(snap['ancestorCommit']) || !isCommitSha(snap['descendantCommit'])) {
-    return null;
-  }
-  const host = snapshotRecordedHost(snap['recordedHost']);
-  if (host === INVALID_RECORDED_HOST) {
-    return null;
-  }
-  snap['recordedHost'] = host;
-  return snap as unknown as IsStrictDescendantRequest;
 }
 
 /**
@@ -1194,9 +784,74 @@ export function parseUntrackedListing(stdoutA: string, stdoutB: string): string[
   ].sort((a, b) => a.localeCompare(b));
 }
 
+/** The paths of one NUL-separated index listing; null when git does not answer it. */
+async function readIndexPaths(executor: CommandExecutorPort, argv: readonly string[]): Promise<ReadonlySet<string> | null> {
+  const run = await executor.run(argv, { timeoutMs: GIT_TIMEOUT_MS });
+  if (run.exitCode !== 0 || run.error !== undefined) {
+    return null;
+  }
+  return new Set(run.stdout.split('\0').filter((entry) => entry !== ''));
+}
+
 /**
- * The one diff generator of a worktree's change set (tracked edits and
- * untracked files against HEAD, from a TEMPORARY index) written to a fresh
+ * The paths of the worktree's own index, and those of them with no file there any more. `diff-files` also lists a path
+ * that is now a folder or lies behind a link, which `ls-files --deleted` counts as present; only the latter lists a
+ * missing file of a conflict that has no version of our side. Null when git does not answer.
+ */
+async function readOwnIndex(
+  executor: CommandExecutorPort,
+  ownGit: (...args: readonly string[]) => string[],
+): Promise<{ readonly own: ReadonlySet<string>; readonly gone: ReadonlySet<string> } | null> {
+  const own = await readIndexPaths(executor, ownGit('ls-files', '-z'));
+  const deleted = await readIndexPaths(executor, ownGit('ls-files', '-z', '--deleted'));
+  const replaced = await readIndexPaths(executor, ownGit('diff-files', '-z', '--name-only', '--no-renames', '--diff-filter=D'));
+  return own === null || deleted === null || replaced === null ? null : { own, gone: new Set([...deleted, ...replaced]) };
+}
+
+/**
+ * Stage the worktree as it stands into the temporary index: HEAD, `add -A`, then by name the ignored files that were
+ * added by force, which only the worktree's own index knows (it is read, never written). A path that HEAD holds is
+ * not one of them, since `add -A` dropped it because no file is there, and neither is a path that is gone, so nothing
+ * below a folder is added by name. False when git does not answer or refuses, or when adding by name took in anything
+ * but those paths.
+ */
+async function stageWorktree(
+  executor: CommandExecutorPort,
+  indexGit: (...args: readonly string[]) => string[],
+  ownGit: (...args: readonly string[]) => string[],
+): Promise<boolean> {
+  const succeeds = async (argv: readonly string[], input?: string): Promise<boolean> => {
+    const run = await executor.run(argv, { timeoutMs: GIT_TIMEOUT_MS, ...(input === undefined ? {} : { input }) });
+    return run.exitCode === 0 && run.error === undefined;
+  };
+  if (!(await succeeds(indexGit('read-tree', 'HEAD')))) {
+    return false;
+  }
+  const committed = await readIndexPaths(executor, indexGit('ls-files', '-z'));
+  if (committed === null || !(await succeeds(indexGit('add', '-A', '--', '.')))) {
+    return false;
+  }
+  const staged = await readIndexPaths(executor, indexGit('ls-files', '-z'));
+  const index = await readOwnIndex(executor, ownGit);
+  if (staged === null || index === null) {
+    return false;
+  }
+  const forced = [...index.own].filter((entry) => !staged.has(entry) && !index.gone.has(entry) && !committed.has(entry));
+  if (forced.length === 0) {
+    return true;
+  }
+  const byName = indexGit('--literal-pathspecs', 'add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul');
+  if (!(await succeeds(byName, forced.join('\0')))) {
+    return false;
+  }
+  const after = await readIndexPaths(executor, indexGit('ls-files', '-z'));
+  const expected = new Set([...staged, ...forced]);
+  return after !== null && after.size === expected.size && [...after].every((entry) => expected.has(entry));
+}
+
+/**
+ * The one diff generator of a worktree's change set (tracked edits,
+ * untracked files and ignored files added by force against HEAD, from a TEMPORARY index) written to a fresh
  * temp file beside `physicalParent`. `writeAndVerifyPatch` saves its output
  * and `verifySavedPatchExact` compares it with a saved patch, so the two can
  * never differ in argv or configuration. The caller owns `tempPath`
@@ -1250,12 +905,11 @@ async function generateWorktreeDiff(
     ...filterOverrides,
     ...args,
   ];
-  for (const stage of [['read-tree', 'HEAD'], ['add', '-A', '--', '.']]) {
-    const run = await executor.run(indexGit(...stage), { timeoutMs: GIT_TIMEOUT_MS });
-    if (run.exitCode !== 0 || run.error !== undefined) {
-      await cleanupTemps();
-      return { outcome: 'git-refused' };
-    }
+  const ownGit = (...args: readonly string[]): string[] =>
+    pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, ...filterOverrides, ...args]);
+  if (!(await stageWorktree(executor, indexGit, ownGit))) {
+    await cleanupTemps();
+    return { outcome: 'git-refused' };
   }
   const diffRun = await executor.run(
     indexGit('diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD', `--output=${tempPath}`),
@@ -1313,25 +967,6 @@ export async function writeAndVerifyPatch(
   return 'preserved';
 }
 
-/**
- * A bounded, typed absolute path: a string of at most 4096 characters that is
- * absolute and normalised. Anything else is not a path.
- */
-/** The protected roots of a bundle request: a bounded list of absolute paths, or null. */
-function readBundleProtectedRoots(raw: unknown): readonly string[] | null {
-  if (!Array.isArray(raw) || raw.length > 256) {
-    return null;
-  }
-  const roots: string[] = [];
-  for (const item of raw as unknown[]) {
-    if (typeof item !== 'string' || !isBoundedAbsolutePath(item)) {
-      return null;
-    }
-    roots.push(item);
-  }
-  return roots;
-}
-
 /** The ref whose commits a run bundle leaves out: every clone of the repository already has them. */
 const BUNDLE_DEFAULT_REF = 'refs/remotes/origin/main';
 
@@ -1367,76 +1002,19 @@ async function resolvePhysicalPaths(
   return resolved;
 }
 
-function isBoundedAbsolutePath(value: unknown): value is string {
-  return typeof value === 'string' && value.length <= 4096 && isAbsoluteNormalisedPath(value);
-}
-
-/**
- * C2': the validated request of one `inspectWorktreeForRemoval`. The request
- * is snapshotted without running any getter, so a null, a primitive or a
- * throwing getter reads as null (the caller answers `invalid-request`). The
- * ref is bounded and can never read as an option (`--upload-pack=...`).
- */
-function snapshotInspectRequest(request: unknown): InspectWorktreeForRemovalRequest | null {
-  let snap: Record<string, unknown> | null;
-  try {
-    snap = snapshotPlainDataRecord(request);
-  } catch {
-    return null;
+/** The clone's own settings, read by name before a refresh runs its first git command. */
+async function refreshConfigRefusal(
+  executor: CommandExecutorPort,
+  worktreePath: string,
+): Promise<RefreshFromMainResult | null> {
+  const check = await checkCloneConfigTrusted(executor, worktreePath, GIT_TIMEOUT_MS);
+  if (check.outcome === 'refused') {
+    return { outcome: 'refused', reason: 'git-refused' };
   }
-  if (snap === null) {
-    return null;
+  if (check.outcome === 'unknown') {
+    return { outcome: 'unknown', reason: 'worktree configuration could not be read' };
   }
-  const { repositoryRoot, worktreePath, defaultRef } = snap;
-  if (!isBoundedAbsolutePath(repositoryRoot) || !isBoundedAbsolutePath(worktreePath)) {
-    return null;
-  }
-  if (
-    typeof defaultRef !== 'string' ||
-    defaultRef.length === 0 ||
-    defaultRef.length > 256 ||
-    defaultRef.startsWith('-') ||
-    /\s/.test(defaultRef) ||
-    defaultRef.includes('\0')
-  ) {
-    return null;
-  }
-  return snap as unknown as InspectWorktreeForRemovalRequest;
-}
-
-/**
- * BASE1b: a descriptor-safe snapshot of one `refreshFromMain` request. A null,
- * a non-object, a throwing getter, a relative or root worktree path, or a
- * commit that is not 40 lowercase hex reads as null; the caller answers
- * `invalid-request` before any command runs.
- */
-function snapshotRefreshFromMainRequest(request: unknown): RefreshFromMainRequest | null {
-  let snap: Record<string, unknown> | null;
-  try {
-    snap = snapshotPlainDataRecord(request);
-  } catch {
-    return null;
-  }
-  if (snap === null) {
-    return null;
-  }
-  const { worktreePath, oldBaseCommit, headCommit, recordedHost, refreshedHeadCommit } = snap;
-  if (typeof worktreePath !== 'string' || !isBoundedAbsolutePath(worktreePath)) {
-    return null;
-  }
-  if (typeof oldBaseCommit !== 'string' || !BASE_COMMIT_PATTERN.test(oldBaseCommit)) {
-    return null;
-  }
-  if (headCommit !== undefined && (typeof headCommit !== 'string' || !BASE_COMMIT_PATTERN.test(headCommit))) {
-    return null;
-  }
-  if (refreshedHeadCommit !== undefined && (typeof refreshedHeadCommit !== 'string' || !BASE_COMMIT_PATTERN.test(refreshedHeadCommit))) {
-    return null;
-  }
-  if (recordedHost !== undefined && recordedHost !== null && typeof recordedHost !== 'object') {
-    return null;
-  }
-  return snap as unknown as RefreshFromMainRequest;
+  return null;
 }
 
 function parseWorktreeStatusCounts(stdout: string): WorktreeStatusCounts {
@@ -1609,93 +1187,6 @@ async function walkTreeActivity(
   }
   const unknown = walkRun.exitCode === null || walkRun.error !== undefined || walkRun.exitCode !== 0;
   return { newestMs, unknown, coarse };
-}
-
-type FanOutRefusal = {
-  readonly refusal:
-    | { readonly outcome: 'refused'; readonly reason: 'invalid-request' }
-    | { readonly outcome: 'unknown'; readonly reason: string };
-};
-
-const FAN_OUT_INVALID_REQUEST = { outcome: 'refused', reason: 'invalid-request' } as const;
-
-function recordedHostHasName(recordedHost: unknown): boolean {
-  return (
-    recordedHost !== undefined &&
-    recordedHost !== null &&
-    runnerHasHostName(recordedHost as AttemptRunnerRecord | null | undefined)
-  );
-}
-
-/** Field checks of a fan-out candidate worktree removal request. */
-function validateFanOutRemovalFields(
-  snap: Readonly<Record<string, unknown>>,
-):
-  | FanOutRefusal
-  | {
-      readonly clonePath: string;
-      readonly worktreeRoot: string;
-      readonly worktreePath: string;
-      readonly expectedBranch: string;
-      readonly recordedHost: unknown;
-    } {
-  const clonePath = snap['clonePath'];
-  const worktreeRoot = snap['worktreeRoot'];
-  const worktreePath = snap['worktreePath'];
-  const expectedBranch = snap['expectedBranch'];
-  const recordedHost = snap['recordedHost'];
-  if (!isBoundedAbsolutePath(clonePath) || !isBoundedAbsolutePath(worktreeRoot)) {
-    return { refusal: FAN_OUT_INVALID_REQUEST };
-  }
-  if (
-    !isBoundedAbsolutePath(worktreePath) ||
-    !worktreePath.startsWith(worktreeRoot + '/') ||
-    worktreePath.startsWith(clonePath + '/')
-  ) {
-    return { refusal: FAN_OUT_INVALID_REQUEST };
-  }
-  if (
-    typeof expectedBranch !== 'string' ||
-    expectedBranch.length > 256 ||
-    !expectedBranch.startsWith('fleet/run-') ||
-    !LANE_RUN_PREPARE_BRANCH_PATTERN.test(expectedBranch)
-  ) {
-    return { refusal: FAN_OUT_INVALID_REQUEST };
-  }
-  if (!recordedHostHasName(recordedHost)) {
-    return { refusal: { outcome: 'unknown', reason: 'no executor for the recorded host' } };
-  }
-  return { clonePath, worktreeRoot, worktreePath, expectedBranch, recordedHost };
-}
-
-/** Field checks of a sibling branch deletion request. */
-function validateFanOutBranchFields(
-  snap: Readonly<Record<string, unknown>>,
-): FanOutRefusal | { readonly clonePath: string; readonly branch: string; readonly recordedHost: unknown } {
-  const clonePath = snap['clonePath'];
-  const runId = snap['runId'];
-  const branch = snap['branch'];
-  const recordedHost = snap['recordedHost'];
-  if (!isBoundedAbsolutePath(clonePath)) {
-    return { refusal: FAN_OUT_INVALID_REQUEST };
-  }
-  if (typeof runId !== 'string' || !/^run-[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(runId)) {
-    return { refusal: FAN_OUT_INVALID_REQUEST };
-  }
-  if (!recordedHostHasName(recordedHost)) {
-    return { refusal: { outcome: 'unknown', reason: 'no executor for the recorded host' } };
-  }
-  // The branch must match ^fleet/<runId>-c[1-2]$ and must never equal fleet/<runId> or main.
-  const expectedBranchPattern = new RegExp(`^fleet\\/${runId}-c[1-2]$`);
-  if (
-    typeof branch !== 'string' ||
-    !expectedBranchPattern.test(branch) ||
-    branch === `fleet/${runId}` ||
-    branch === 'main'
-  ) {
-    return { refusal: FAN_OUT_INVALID_REQUEST };
-  }
-  return { clonePath, branch, recordedHost };
 }
 
 export class WorkspaceAdapter implements WorkspacePort {
@@ -1975,44 +1466,6 @@ export class WorkspaceAdapter implements WorkspacePort {
       );
     }
     return result.exitCode === 0;
-  }
-
-  /**
-   * FANOUT-6 fix round: a three-valued existence probe for removal
-   * decisions. `test -e` answers exit 1 both for a genuinely absent path and
-   * for a path it cannot see — a dangling symlink, or a path whose parent it
-   * cannot search — so a bare `test -e` must never decide `already-removed`.
-   * One `sh -c` probe disambiguates: `-e` or `-L` (lstat, so a dangling
-   * symlink reads as present) answers present; otherwise a readable and
-   * searchable parent makes the absence conclusive — searchability matters,
-   * because a parent that is readable but not searchable still refuses the
-   * stat of its children — and anything less is inconclusive. Exit 0 is
-   * present, exit 1 is absent, anything else (including a rejected or
-   * unanswered run) is unknown — never a thrown rejection.
-   */
-  private async probePathExists(
-    targetPath: string,
-    executor: CommandExecutorPort,
-  ): Promise<'exists' | 'absent' | 'unknown'> {
-    let result: CommandRunResult;
-    try {
-      result = await executor.run(
-        ['sh', '-c', PATH_EXISTENCE_PROBE_SCRIPT, 'sh', targetPath, path.dirname(targetPath)],
-        { timeoutMs: PROBE_TIMEOUT_MS },
-      );
-    } catch {
-      return 'unknown';
-    }
-    if (result.exitCode === null || result.error !== undefined) {
-      return 'unknown';
-    }
-    if (result.exitCode === 0) {
-      return 'exists';
-    }
-    if (result.exitCode === 1) {
-      return 'absent';
-    }
-    return 'unknown';
   }
 
   async readWorktreeFile(
@@ -2556,6 +2009,10 @@ export class WorkspaceAdapter implements WorkspacePort {
     } catch {
       return { outcome: 'unknown', reason: 'worktree host could not be resolved' };
     }
+    const configRefusal = await refreshConfigRefusal(executor, worktreePath);
+    if (configRefusal !== null) {
+      return configRefusal;
+    }
     const git = async (
       args: readonly string[],
       remote = false,
@@ -3022,8 +2479,9 @@ export class WorkspaceAdapter implements WorkspacePort {
    * (`git reset --hard`, no ref argument — HEAD and the branch cannot move),
    * leaving untracked files untouched. Refuses before resetting when restoring
    * or clearing a tracked path (HEAD's tree or the index) would overwrite or
-   * remove an untracked path, and verifies after resetting that the untracked
-   * paths are unchanged.
+   * remove an untracked path, or when a folder stands at a committed file or
+   * link and when a committed folder is replaced or is a repository of its own,
+   * and verifies after resetting that the untracked paths are unchanged.
    */
   async resetWorktreeToHead(request: ResetWorktreeToHeadRequest): Promise<ResetWorktreeToHeadResult> {
     // 1. Validate before any command runs (no executor call on a bad request).
@@ -3083,7 +2541,12 @@ export class WorkspaceAdapter implements WorkspacePort {
       if (filterOverrides === null) {
         return { outcome: 'refused', reason: 'git-refused' };
       }
-      await runGitInWorktree([...RECOVERY_GIT_CONFIG, ...filterOverrides, 'reset', '--hard']);
+      // Asked directly before the reset: is a committed path covered by something the reset would replace?
+      const cover = await readCommittedPathCover(executor, request.worktreePath);
+      if (cover !== 'none') {
+        return { outcome: 'refused', reason: cover === 'covered' ? 'untracked-obstructs' : 'git-refused' };
+      }
+      await runGitInWorktree([...RECOVERY_GIT_CONFIG, ...filterOverrides, 'reset', '--hard', '--no-recurse-submodules']);
 
       // 5. Verify the untracked paths are unchanged.
       const afterUntracked = await queryUntrackedPaths(runGitInWorktree, pathspecs);
@@ -3160,35 +2623,6 @@ export class WorkspaceAdapter implements WorkspacePort {
    * list` check: git itself lists the path as a worktree of this clone (E6).
    */
   /**
-   * Resolve the recorded host's executor and confirm the clone configuration is
-   * trusted. Returns the executor, or the refusal or unknown result to report.
-   */
-  private async trustedRecordedHostExecutor(
-    recordedHost: unknown,
-    clonePath: string,
-  ): Promise<
-    | { readonly executor: CommandExecutorPort }
-    | {
-        readonly failure:
-          | { readonly outcome: 'refused'; readonly reason: 'git-refused' }
-          | { readonly outcome: 'unknown'; readonly reason: string };
-      }
-  > {
-    const executor = this.recordedHostExecutor(recordedHost as AttemptRunnerRecord | null | undefined);
-    if (executor === null) {
-      return { failure: { outcome: 'unknown', reason: 'no executor for the recorded host' } };
-    }
-    const configCheck = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
-    if (configCheck.outcome === 'refused') {
-      return { failure: { outcome: 'refused', reason: 'git-refused' } };
-    }
-    if (configCheck.outcome === 'unknown') {
-      return { failure: { outcome: 'unknown', reason: 'clone configuration unreadable' } };
-    }
-    return { executor };
-  }
-
-  /**
    * Step 2 of `removeLaneWorktree`: the write runs on the recorded host's
    * executor and nowhere else — never the configured or legacy fallback.
    * No host executor configured, a refusal or a throw yields `null` —
@@ -3228,348 +2662,6 @@ export class WorkspaceAdapter implements WorkspacePort {
     } catch {
       return { outcome: 'unknown' };
     }
-  }
-
-  /**
-   * SN1: remove one fan-out candidate worktree even when it is dirty or
-   * uncollected, never touches a branch. Runs on the recorded host's
-   * executor.
-   */
-  async removeFanOutCandidateWorktree(
-    rawRequest: RemoveFanOutCandidateWorktreeRequest,
-  ): Promise<RemoveFanOutCandidateWorktreeResult> {
-    // 1. Snapshot the request once with a bounded hostile-input snapshot.
-    //     Proxy detection plus an explicit own-key bound of 16: a hostile
-    //     request is refused before any executor call, and the validation
-    //     work below is O(16) own keys, never unbounded.
-    const snap = snapshotFanOutCleanupRequest(rawRequest, FANOUT_REMOVAL_REQUEST_KEYS);
-    if (snap === null) {
-      return { outcome: 'refused', reason: 'invalid-request' };
-    }
-
-    const fields = validateFanOutRemovalFields(snap);
-    if ('refusal' in fields) {
-      return fields.refusal;
-    }
-    const { clonePath, worktreeRoot, worktreePath, expectedBranch, recordedHost } = fields;
-
-    // 2. Resolve executor and 3. check clone configuration is trusted.
-    const trusted = await this.trustedRecordedHostExecutor(recordedHost, clonePath);
-    if ('failure' in trusted) {
-      return trusted.failure;
-    }
-    const executor = trusted.executor;
-
-    // 4. List worktrees through the hardened, bounded, exception-safe read
-    //    helper: the output buffer is capped and a thrown executor rejection
-    //    reads as an unanswered run, never an escaped rejection.
-    const listRun = await runRemovalGitRead(executor, clonePath, ['worktree', 'list', '--porcelain']);
-    if (listRun.exitCode === null || listRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'git-list-failed' };
-    }
-    if (listRun.exitCode !== 0) {
-      return { outcome: 'refused', reason: 'git-refused' };
-    }
-    const entries = parseWorktreeList(listRun.stdout);
-    if (entries === null) {
-      return { outcome: 'unknown', reason: 'git-parse-failed' };
-    }
-
-    const targetEntry = listedWorktreeAt(entries, worktreePath);
-    if (targetEntry === null) {
-      // Not listed: decide on the path itself. An inconclusive probe (an
-      // unreadable parent, an unreadable path) is unknown — never
-      // already-removed.
-      const probe = await this.probePathExists(worktreePath, executor);
-      if (probe === 'absent') {
-        return { outcome: 'already-removed' };
-      }
-      if (probe === 'unknown') {
-        return { outcome: 'unknown', reason: 'path probe inconclusive' };
-      }
-      return { outcome: 'refused', reason: 'not-a-worktree' };
-    }
-
-    // 5. Verify physical containment, branch and lock.
-    const blocked = await this.checkCandidateWorktreeEligible(
-      executor,
-      { clonePath, worktreeRoot, worktreePath, expectedBranch },
-      targetEntry,
-    );
-    if (blocked !== null) {
-      return blocked;
-    }
-
-    // 6. Remove the worktree, then 7. verify it is gone.
-    return this.removeCandidateWorktreeAndVerify(executor, clonePath, worktreePath);
-  }
-
-  /** Physical containment, branch and lock checks for a fan-out candidate worktree. */
-  private async checkCandidateWorktreeEligible(
-    executor: CommandExecutorPort,
-    request: {
-      readonly clonePath: string;
-      readonly worktreeRoot: string;
-      readonly worktreePath: string;
-      readonly expectedBranch: string;
-    },
-    targetEntry: { readonly branch: string | null; readonly locked: boolean },
-  ): Promise<RemoveFanOutCandidateWorktreeResult | null> {
-    const { clonePath, worktreeRoot, worktreePath, expectedBranch } = request;
-    const physicalWorktreeRoot = await resolvePhysicalPath(executor, worktreeRoot, GIT_TIMEOUT_MS);
-    const physicalWorktreePath = await resolvePhysicalPath(executor, worktreePath, GIT_TIMEOUT_MS);
-    const physicalClonePath = await resolvePhysicalPath(executor, clonePath, GIT_TIMEOUT_MS);
-
-    if (
-      physicalWorktreeRoot === null ||
-      physicalWorktreePath === null ||
-      physicalClonePath === null
-    ) {
-      return { outcome: 'unknown', reason: 'physical-path-unresolvable' };
-    }
-
-    // Use the already-resolved physical paths from the awaited calls above.
-    const resolvedWorktreeRoot = physicalWorktreeRoot!;
-    const resolvedWorktreePath = physicalWorktreePath!;
-    const resolvedClonePath = physicalClonePath!;
-
-    // Physical containment: worktreePath must be under worktreeRoot, clonePath must not be inside worktreePath
-    const worktreeRootPathStr = resolvedWorktreeRoot.replace(/\/+$/, '');
-    const clonePathPathStr = resolvedClonePath.replace(/\/+$/, '');
-
-    if (
-      !resolvedWorktreePath.startsWith(worktreeRootPathStr + '/') ||
-      resolvedWorktreePath === resolvedClonePath ||
-      resolvedWorktreePath.startsWith(clonePathPathStr + '/')
-    ) {
-      return { outcome: 'refused', reason: 'not-a-worktree' };
-    }
-
-    // Branch check
-    if (targetEntry.branch !== expectedBranch) {
-      if (targetEntry.branch === null || targetEntry.branch === '') {
-        return { outcome: 'refused', reason: 'detached' };
-      }
-      return { outcome: 'refused', reason: 'branch-mismatch' };
-    }
-
-    // Lock check
-    if (targetEntry.locked) {
-      return { outcome: 'refused', reason: 'locked' };
-    }
-
-    return null;
-  }
-
-  /** Remove the candidate worktree forcefully, then verify the entry, path and admin entry are gone. */
-  private async removeCandidateWorktreeAndVerify(
-    executor: CommandExecutorPort,
-    clonePath: string,
-    worktreePath: string,
-  ): Promise<RemoveFanOutCandidateWorktreeResult> {
-    // 6. Remove the worktree forcefully (never rm, never branch delete).
-    //     A rejected executor run is an unanswered command: unknown, never
-    //     an escape.
-    let removeRun: CommandRunResult;
-    try {
-      removeRun = await executor.run(
-        pinnedLocalGitArgv(clonePath, ['worktree', 'remove', '--force', worktreePath]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-    } catch {
-      return { outcome: 'unknown', reason: 'git-remove-failed' };
-    }
-    if (removeRun.exitCode === null || removeRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'git-remove-failed' };
-    }
-    if (removeRun.exitCode !== 0) {
-      return { outcome: 'refused', reason: 'git-refused' };
-    }
-
-    // 7. Post-removal verification: the admin entry, the path and the
-    //    worktree list must all be gone. An unreadable check is unknown and
-    //    an unparseable list is unknown — never a silent success.
-    const postListRun = await runRemovalGitRead(executor, clonePath, ['worktree', 'list', '--porcelain']);
-    if (postListRun.exitCode === null || postListRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'post-removal list unreadable' };
-    }
-    if (postListRun.exitCode !== 0) {
-      // The removal command has already run: a non-zero post-check is an
-      // unreadable check, unknown — never refused.
-      return { outcome: 'unknown', reason: 'post-removal list unreadable' };
-    }
-    const postEntries = parseWorktreeList(postListRun.stdout);
-    if (postEntries === null) {
-      return { outcome: 'unknown', reason: 'post-removal list unreadable' };
-    }
-    if (listedWorktreeAt(postEntries, worktreePath) !== null) {
-      return { outcome: 'partial', detail: 'directory-present' };
-    }
-
-    const pathProbe = await this.probePathExists(worktreePath, executor);
-    if (pathProbe === 'unknown') {
-      return { outcome: 'unknown', reason: 'post-removal path probe inconclusive' };
-    }
-    if (pathProbe === 'exists') {
-      return { outcome: 'partial', detail: 'directory-present' };
-    }
-
-    const adminEntryPath = path.join(clonePath, '.git', 'worktrees', path.basename(worktreePath));
-    const adminProbe = await this.probePathExists(adminEntryPath, executor);
-    if (adminProbe === 'unknown') {
-      return { outcome: 'unknown', reason: 'post-removal admin entry probe inconclusive' };
-    }
-    if (adminProbe === 'exists') {
-      return { outcome: 'partial', detail: 'admin-entry-present' };
-    }
-
-    return { outcome: 'removed' };
-  }
-
-  /** Run `git branch -D` for the sibling branch and re-probe that the ref is gone. */
-  private async deleteBranchAndConfirm(
-    executor: CommandExecutorPort,
-    clonePath: string,
-    branch: string,
-  ): Promise<DeleteSiblingBranchResult> {
-    // 5. Run `pinnedLocalGitArgv(clonePath, ['branch', '-D', '--', branch])`,
-    //    re-probe rev-verify expecting exit 1, and return { outcome: 'deleted' }.
-    //    A rejected executor run is an unanswered command: unknown.
-    let branchRun: CommandRunResult;
-    try {
-      branchRun = await executor.run(
-        pinnedLocalGitArgv(clonePath, ['branch', '-D', '--', branch]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-    } catch {
-      return { outcome: 'unknown', reason: 'branch delete command failed' };
-    }
-    if (branchRun.exitCode === null || branchRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'branch delete command failed' };
-    }
-    if (branchRun.exitCode !== 0) {
-      return { outcome: 'unknown', reason: 'branch delete command exited non-zero' };
-    }
-
-    // Re-probe: the branch ref must be confirmed gone.
-    const reProbe = await this.probeBranchRef(executor, clonePath, branch);
-    if (reProbe === 'absent') {
-      return { outcome: 'deleted' };
-    }
-    if (reProbe === 'present') {
-      return { outcome: 'unknown', reason: 'branch still exists after delete' };
-    }
-    return { outcome: 'unknown', reason: 're-probe failed' };
-  }
-
-  /**
-   * SN1: delete only `fleet/<runId>-c<k>` (k=1 or 2), never `fleet/<runId>`
-   * and never `main`. Runs on the recorded host's executor.
-   */
-  async deleteSiblingBranch(
-    rawRequest: DeleteSiblingBranchRequest,
-  ): Promise<DeleteSiblingBranchResult> {
-    // 1. Snapshot the request once with a bounded hostile-input snapshot.
-    //     Proxy detection plus an explicit own-key bound of 16: a hostile
-    //     request is refused before any executor call.
-    const snap = snapshotFanOutCleanupRequest(rawRequest, FANOUT_BRANCH_REQUEST_KEYS);
-    if (snap === null) {
-      return { outcome: 'refused', reason: 'invalid-request' };
-    }
-
-    const fields = validateFanOutBranchFields(snap);
-    if ('refusal' in fields) {
-      return fields.refusal;
-    }
-    const { clonePath, branch, recordedHost } = fields;
-
-    // 2. Resolve executor and check clone configuration is trusted.
-    const trusted = await this.trustedRecordedHostExecutor(recordedHost, clonePath);
-    if ('failure' in trusted) {
-      return trusted.failure;
-    }
-    const executor = trusted.executor;
-
-    // 3. Probe the branch ref. Absent is reported only when the ref itself
-    //    is confirmed missing; an unanswered probe is unknown, never an escape.
-    const probe = await this.probeBranchRef(executor, clonePath, branch);
-    if (probe === 'unknown') {
-      return { outcome: 'unknown', reason: 'git probe failed' };
-    }
-    if (probe === 'refused') {
-      return { outcome: 'refused', reason: 'git-refused' };
-    }
-    if (probe === 'absent') {
-      return { outcome: 'already-deleted' };
-    }
-
-    // 4. List worktrees through the hardened, bounded, exception-safe read
-    //    helper: if any entry has branch === request.branch, the branch is
-    //    still checked out.
-    const listRun = await runRemovalGitRead(executor, clonePath, ['worktree', 'list', '--porcelain']);
-    if (listRun.exitCode === null || listRun.error !== undefined) {
-      return { outcome: 'unknown', reason: 'git-list-failed' };
-    }
-    if (listRun.exitCode !== 0) {
-      return { outcome: 'refused', reason: 'git-refused' };
-    }
-    const listEntries = parseWorktreeList(listRun.stdout);
-    if (listEntries === null) {
-      return { outcome: 'unknown', reason: 'git-parse-failed' };
-    }
-
-    for (const entry of listEntries) {
-      if (entry.branch === branch) {
-        return { outcome: 'refused', reason: 'branch-in-use' };
-      }
-    }
-
-    // 5. Delete the branch and confirm the ref is gone.
-    return this.deleteBranchAndConfirm(executor, clonePath, branch);
-  }
-
-  /**
-   * Whether `refs/heads/<branch>` exists. `rev-parse --verify` exits 1 both
-   * for a missing ref and for a ref whose object is missing or corrupt, so an
-   * exit 1 is confirmed with `show-ref --exists`, which answers on the ref
-   * alone (exit 2 means the ref is absent).
-   */
-  private async probeBranchRef(
-    executor: CommandExecutorPort,
-    clonePath: string,
-    branch: string,
-  ): Promise<'present' | 'absent' | 'refused' | 'unknown'> {
-    const ref = `refs/heads/${branch}`;
-    const run = async (args: readonly string[]): Promise<CommandRunResult | null> => {
-      try {
-        const result = await executor.run(pinnedLocalGitArgv(clonePath, args), {
-          timeoutMs: GIT_TIMEOUT_MS,
-        });
-        return result.exitCode === null || result.error !== undefined ? null : result;
-      } catch {
-        return null;
-      }
-    };
-
-    const verify = await run(['rev-parse', '--verify', '--quiet', ref]);
-    if (verify === null) {
-      return 'unknown';
-    }
-    if (verify.exitCode === 0) {
-      return 'present';
-    }
-    if (verify.exitCode !== 1) {
-      return 'refused';
-    }
-
-    const exists = await run(['show-ref', '--exists', ref]);
-    if (exists === null) {
-      return 'unknown';
-    }
-    if (exists.exitCode === 2) {
-      return 'absent';
-    }
-    return exists.exitCode === 0 ? 'present' : 'unknown';
   }
 
   /**

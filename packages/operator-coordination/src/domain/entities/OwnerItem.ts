@@ -46,7 +46,7 @@ export type OwnerItemResult =
   | { readonly success: true; readonly value: OwnerItem }
   | { readonly success: false; readonly error: Error; readonly code: OwnerItemRefusalCode };
 
-const RECORD_KEYS: readonly string[] = [
+const RECORD_REQUIRED_KEYS: readonly string[] = [
   'version',
   'itemId',
   'projectId',
@@ -62,7 +62,14 @@ const RECORD_KEYS: readonly string[] = [
   'history',
 ];
 
+/** Allowed on a record, never required, never defaulted. */
+const OPTIONAL_KEYS: readonly string[] = ['finding', 'options', 'recommendation'];
+
+const RECORD_KEYS: readonly string[] = [...RECORD_REQUIRED_KEYS, ...OPTIONAL_KEYS];
+
 const OPEN_KEYS: readonly string[] = ['itemId', 'projectId', 'kind', 'subject', 'refs', 'blocks', 'createdBy'];
+
+const OPEN_ALLOWED_KEYS: readonly string[] = [...OPEN_KEYS, ...OPTIONAL_KEYS];
 
 const REF_ALLOWED_KEYS: readonly string[] = [
   'kind',
@@ -111,6 +118,60 @@ function isForbiddenControlCodePoint(codePoint: number): boolean {
   );
 }
 
+/**
+ * The direction marks and the byte order mark. A new item may not carry one in
+ * its text; a stored item that does is still read and kept as it is.
+ */
+const TEXT_MARK_PATTERN = /[\u061c\u200e\u200f\ufeff]/u;
+const UNSHOWN_TEXT = '(text not shown)';
+
+function hasTextMark(value: unknown): boolean {
+  return typeof value === 'string' && TEXT_MARK_PATTERN.test(value);
+}
+
+/**
+ * A stored text as it is shown: without its marks. When nothing is left to
+ * show, or what is left is secret-shaped, a fixed text stands in for it.
+ */
+function readableText(text: string): string {
+  if (!hasTextMark(text)) {
+    return text;
+  }
+  const stripped = text.replace(new RegExp(TEXT_MARK_PATTERN, 'gu'), '');
+  return stripped.trim() === '' || isSecretShaped(stripped) ? UNSHOWN_TEXT : stripped;
+}
+
+/** The text fields of a record or of its optional fields, the absent ones included. */
+function itemTexts(subject: unknown, optional: OwnerItemOptionalFields): readonly unknown[] {
+  return [subject, optional.finding, optional.recommendation, ...(optional.options ?? [])];
+}
+
+/**
+ * The record as it is returned or listed, every text field without its marks.
+ * For output only: the stored record keeps its texts as they are. A record
+ * with no mark is returned as it is.
+ */
+export function shownOwnerItem(record: OwnerItemRecord): OwnerItemRecord {
+  if (!itemTexts(record.subject, record).some(hasTextMark)) {
+    return record;
+  }
+  const { subject, finding, options, recommendation } = record;
+  return {
+    ...record,
+    subject: subject === null ? null : readableText(subject),
+    ...(finding === undefined ? {} : { finding: readableText(finding) }),
+    ...(options === undefined ? {} : { options: options.map(readableText) }),
+    ...(recommendation === undefined ? {} : { recommendation: readableText(recommendation) }),
+  };
+}
+
+/** The refusal of a new item whose text carries a mark, or null. It never echoes the text. */
+export function newTextMarkError(record: OwnerItemRecord): string | null {
+  return itemTexts(record.subject, record).some(hasTextMark)
+    ? 'OwnerItem text must not carry a direction mark or a byte order mark'
+    : null;
+}
+
 function idFieldError(field: string, value: unknown): string | null {
   if (typeof value !== 'string') {
     return `OwnerItem ${field} must be a non-empty id of at most 256 bytes`;
@@ -133,6 +194,31 @@ function idFieldError(field: string, value: unknown): string | null {
   return null;
 }
 
+/**
+ * The shared check for one bounded single-line plain-text field: a string,
+ * not blank, at most `maxChars` code points, with no forbidden control code
+ * point and no secret shape. The refusal names the field and the bound only,
+ * never the value; `field` is a fixed name chosen by the caller.
+ */
+function boundedTextError(field: string, value: unknown, maxChars: number): string | null {
+  const message = `OwnerItem ${field} must be single-line plain text of at most ${maxChars} characters`;
+  if (typeof value !== 'string') {
+    return message;
+  }
+  if (isSecretShaped(value)) {
+    return `OwnerItem ${field} contains a secret-shaped value and was refused`;
+  }
+  if (value.trim() === '' || [...value].length > maxChars) {
+    return message;
+  }
+  for (const char of value) {
+    if (isForbiddenControlCodePoint(char.codePointAt(0) as number)) {
+      return message;
+    }
+  }
+  return null;
+}
+
 function subjectErrorValue(subject: unknown, kind: OwnerItemKindValue): string | null {
   if (kind === 'other' && (subject === null || subject === undefined)) {
     return 'OwnerItem other requires a subject';
@@ -140,21 +226,86 @@ function subjectErrorValue(subject: unknown, kind: OwnerItemKindValue): string |
   if (subject === null) {
     return null;
   }
-  if (typeof subject !== 'string') {
-    return 'OwnerItem subject must be single-line plain text of at most 120 characters';
+  return boundedTextError('subject', subject, OWNER_ITEM_LIMITS.subjectChars);
+}
+
+/** The optional fields of a record; an absent one has no key. */
+interface OwnerItemOptionalFields {
+  readonly finding?: string;
+  readonly options?: readonly string[];
+  readonly recommendation?: string;
+}
+
+type OwnerItemOptionalRead =
+  | { readonly ok: true; readonly fields: OwnerItemOptionalFields }
+  | { readonly ok: false; readonly error: string };
+
+const OPTIONS_MESSAGE = 'OwnerItem options must be 1 to 6 distinct single-line plain text entries of at most 120 characters';
+
+type OwnerItemOptionsRead =
+  | { readonly ok: true; readonly options: readonly string[] }
+  | { readonly ok: false; readonly error: string };
+
+/**
+ * Reads `options` as a dense array of 1 to `OWNER_ITEM_LIMITS.options`
+ * distinct bounded texts. The length is bounded before the copy, a hole reads
+ * as `undefined` and is refused, and the result is a fresh frozen array.
+ */
+function readOptions(options: unknown): OwnerItemOptionsRead {
+  if (!Array.isArray(options)) {
+    return { ok: false, error: OPTIONS_MESSAGE };
   }
-  if (isSecretShaped(subject)) {
-    return 'OwnerItem subject contains a secret-shaped value and was refused';
+  const length = options.length;
+  if (length < 1 || length > OWNER_ITEM_LIMITS.options) {
+    return { ok: false, error: OPTIONS_MESSAGE };
   }
-  if (subject.trim() === '' || [...subject].length > OWNER_ITEM_LIMITS.subjectChars) {
-    return 'OwnerItem subject must be single-line plain text of at most 120 characters';
-  }
-  for (const char of subject) {
-    if (isForbiddenControlCodePoint(char.codePointAt(0) as number)) {
-      return 'OwnerItem subject must be single-line plain text of at most 120 characters';
+  const copy = plainArrayCopy(options, length) as unknown[];
+  for (const option of copy) {
+    const error = boundedTextError('option', option, OWNER_ITEM_LIMITS.optionChars);
+    if (error !== null) {
+      return { ok: false, error };
     }
   }
-  return null;
+  if (new Set(copy).size !== copy.length) {
+    return { ok: false, error: 'OwnerItem options must be different from each other' };
+  }
+  return { ok: true, options: Object.freeze(copy as string[]) };
+}
+
+/**
+ * Checks each optional field only when its key is present: an absent field
+ * stays absent with no default, while a present one must hold a non-blank
+ * bounded text (or 1 to 6 distinct option texts). `options` is copied once.
+ */
+function readOptionalFields(record: Record<string, unknown>): OwnerItemOptionalRead {
+  const fields: { finding?: string; options?: readonly string[]; recommendation?: string } = {};
+  if (Object.hasOwn(record, 'finding')) {
+    const error = boundedTextError('finding', record.finding, OWNER_ITEM_LIMITS.findingChars);
+    if (error !== null) {
+      return { ok: false, error };
+    }
+    fields.finding = record.finding as string;
+  }
+  if (Object.hasOwn(record, 'options')) {
+    const read = readOptions(record.options);
+    if (!read.ok) {
+      return { ok: false, error: read.error };
+    }
+    fields.options = read.options;
+  }
+  if (Object.hasOwn(record, 'recommendation')) {
+    const error = boundedTextError('recommendation', record.recommendation, OWNER_ITEM_LIMITS.recommendationChars);
+    if (error !== null) {
+      return { ok: false, error };
+    }
+    fields.recommendation = record.recommendation as string;
+  }
+  return { ok: true, fields };
+}
+
+/** The optional fields a record holds, as they are and only the ones present; no check, no default. */
+function presentOptionalFields(record: object): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([key]) => OPTIONAL_KEYS.includes(key)));
 }
 
 function projectIdErrorValue(value: unknown): string | null {
@@ -187,7 +338,7 @@ function repositoryError(repository: string): string | null {
   return null;
 }
 
-function timestampErrorValue(value: string): string | null {
+export function timestampErrorValue(value: string): string | null {
   if (typeof value !== 'string') {
     return 'invalid';
   }
@@ -759,6 +910,19 @@ export function isOwnerItemGating(record: OwnerItemRecord): boolean {
   return record.blocks.some((block) => block.kind === 'lane' || block.kind === 'work-order');
 }
 
+/**
+ * When a closed or withdrawn record left the open list; null for an open one.
+ * A record that `OwnerItem.create` accepts always carries this time.
+ */
+export function ownerItemLeftAtIso(record: OwnerItemRecord): string | null {
+  if (record.state === 'open') return null;
+  if (record.state === 'withdrawn') return record.withdrawal?.atIso ?? null;
+  const resolution = record.resolution;
+  if (resolution === null) return null;
+  if ('observedAtIso' in resolution) return resolution.observedAtIso;
+  return 'answeredAtIso' in resolution ? resolution.answeredAtIso : resolution.atIso;
+}
+
 /** The `lane` and `work-order` blocks of a gating item (input order); empty for a non-gating or non-open item. */
 export function ownerItemGatedBlocks(record: OwnerItemRecord): readonly OwnerItemBlockRecord[] {
   if (!isOwnerItemGating(record)) {
@@ -860,7 +1024,9 @@ export class OwnerItem {
   }
 
   private static createUnchecked(input: unknown): OwnerItemResult {
-    const record = readPlainObject(input, RECORD_KEYS);
+    const record = readPlainObjectWithOptional(input, RECORD_REQUIRED_KEYS, RECORD_KEYS, {
+      refuseOptionalAccessors: true,
+    });
     if (record === null) {
       return fail('OwnerItem requires a record with exactly its fields');
     }
@@ -905,6 +1071,10 @@ export class OwnerItem {
     if (historyErrorValue(historyCopy, createdAtIso, state, record.resolution, record.withdrawal, kind) !== null) {
       return fail('OwnerItem history is not a valid sequence for its state');
     }
+    const optional = readOptionalFields(record);
+    if (!optional.ok) {
+      return fail(optional.error);
+    }
     const finalRecord: OwnerItemRecord = {
       version: 1,
       itemId: record.itemId as string,
@@ -919,6 +1089,7 @@ export class OwnerItem {
       resolution: freezeResolution(record.resolution),
       withdrawal: freezeWithdrawal(record.withdrawal),
       history: freezeHistory(historyCopy),
+      ...optional.fields,
     };
     if (JSON.stringify(finalRecord).length > OWNER_ITEM_LIMITS.recordJsonChars) {
       return fail('OwnerItem record exceeds its size limit');
@@ -926,11 +1097,31 @@ export class OwnerItem {
     return { success: true, value: new OwnerItem(Object.freeze(finalRecord)) };
   }
 
-  /** Builds and validates a new item from its open fields and the injected clock. Never throws. */
+  /**
+   * A new item from its open fields, as `draft` builds it, refused when a text
+   * carries a direction mark or a byte order mark. Never throws.
+   */
   static open(input: unknown, nowIso: string): OwnerItemResult {
+    const drafted = OwnerItem.draft(input, nowIso);
+    if (!drafted.success) {
+      return drafted;
+    }
+    const markError = newTextMarkError(drafted.value.record);
+    return markError === null ? drafted : fail(markError);
+  }
+
+  /**
+   * Builds and validates a new item from its open fields and the injected
+   * clock, without the mark check: for finding the item already recorded under
+   * the same keys. Never throws. The optional fields are passed on as they are;
+   * `create` validates them.
+   */
+  static draft(input: unknown, nowIso: string): OwnerItemResult {
     let parsed: Record<string, unknown> | null;
     try {
-      parsed = readPlainObject(input, OPEN_KEYS);
+      parsed = readPlainObjectWithOptional(input, OPEN_KEYS, OPEN_ALLOWED_KEYS, {
+        refuseOptionalAccessors: true,
+      });
     } catch {
       return unreadableInputResult();
     }
@@ -951,6 +1142,7 @@ export class OwnerItem {
       resolution: null,
       withdrawal: null,
       history: [{ event: 'opened', atIso: nowIso, reason: null }],
+      ...presentOptionalFields(parsed),
     };
     return OwnerItem.create(record);
   }
@@ -1322,6 +1514,7 @@ export class OwnerItem {
       resolution: changes.resolution,
       withdrawal: changes.withdrawal,
       history,
+      ...presentOptionalFields(this.record),
     };
     return OwnerItem.create(next);
   }
@@ -1366,6 +1559,9 @@ export class OwnerItem {
           (entry: OwnerItemHistoryEntryRecord): OwnerItemHistoryEntryRecord => Object.freeze({ ...entry }),
         ),
       ),
+      ...(this.record.finding === undefined ? {} : { finding: this.record.finding }),
+      ...(this.record.options === undefined ? {} : { options: Object.freeze([...this.record.options]) }),
+      ...(this.record.recommendation === undefined ? {} : { recommendation: this.record.recommendation }),
     } as OwnerItemRecord);
   }
 }

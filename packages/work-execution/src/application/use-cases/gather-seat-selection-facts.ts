@@ -18,10 +18,15 @@
  *   stored counter is corruption; the counter is never rewound or repaired);
  * - cooling: `coolingSeatIds` over every stored attempt and observation under
  *   the installation's `policy.seats`;
+ * - daily budget: a seat whose `budgetRestingSeats` sum of today reached its
+ *   budget is reported as cooling until the next 00:00 UTC;
  * - busy (D6): a seat is busy only when every host whose runner kind equals the
  *   seat's tool is at its `maxLanes`, counting live held reservations; when the
  *   reservations cannot be read or a matching host declares no `maxLanes`, no
  *   seat is marked busy and `busyUnknown` is reported instead;
+ * - provider budget (first-pass only, when a `spendBudget` port is wired): a seat
+ *   whose provider is not allowed is unavailable as `budget-exhausted` or
+ *   `budget-unknown`;
  * - review pins (§3.5.7): a recorded fail pins its seat (`recorded-fail`),
  *   a no-receipt with `retries === 0` pins its seat once (`retry-once`).
  *
@@ -63,7 +68,12 @@ import {
   type SeatCatalog,
   type SeatHistoryEntry,
   type SeatUnavailability,
+  type SeatUnavailableReason,
+  readSpendBudgetVerdict,
 } from '../../domain/seat-selection.js';
+import { providerOfModel } from '../../domain/spend-ledger.js';
+import type { SpendBudgetPort } from '../ports/out/SpendBudgetPort.out-port.js';
+import { budgetRestingSeats } from '../../domain/seat-daily-budget.js';
 import {
   laneRunAttemptPlacement,
   laneRunAttemptPlacedBeforeLastResume,
@@ -140,7 +150,7 @@ export interface SeatRunnerHost {
 /** Why a seat is skipped right now (plan §3.5.4, D6). */
 export interface SeatSkipped {
   readonly id: string;
-  readonly reason: 'unhealthy' | 'cooling' | 'cooling-observed' | 'busy';
+  readonly reason: SeatUnavailableReason;
   readonly until?: string;
   readonly observationId?: string;
 }
@@ -188,6 +198,8 @@ export interface GatherSeatSelectionDependencies {
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /** The owner's cost class per seat id, from the installation's seats (§3.5.8). */
   readonly seatCostClasses?: ReadonlyMap<string, SeatCostClass>;
+  /** The provider spend cap check, asked for a first pass only; absent skips no seat for budget. */
+  readonly spendBudget?: SpendBudgetPort;
   /** Fresh clock, read only when the request carries no `nowIso`. */
   readonly nowIso?: () => string;
 }
@@ -198,6 +210,8 @@ export interface GatherSeatSelectionRequest {
   readonly kind?: LaneRunReviewKind;
   readonly workOrderId?: string;
   readonly nowIso?: string;
+  /** Seats of a request's own plan for this role: they get the budget check too. */
+  readonly requestSeats?: readonly SeatPlanSeat[];
 }
 
 /** The gathered seat facts, ready for a pure selector. */
@@ -666,6 +680,54 @@ function lanePreMergeSeatOf(input: {
   return selected.ok ? { ok: true, seatIndex: selected.seatIndex } : { ok: false };
 }
 
+/** Add the seats whose daily budget is spent; an entry that ends later stays. */
+function addBudgetResting(
+  unavailable: Map<string, SeatUnavailability>,
+  resting: ReadonlyMap<string, SeatUnavailability>,
+): void {
+  for (const [seatId, entry] of resting) {
+    if ((unavailable.get(seatId)?.until ?? '') < (entry.until ?? '')) {
+      unavailable.set(seatId, entry);
+    }
+  }
+}
+
+/** One provider's budget answer; a check that throws is `budget-unknown`. */
+async function budgetVerdictOf(port: SpendBudgetPort, provider: string, nowIso: string) {
+  try {
+    return readSpendBudgetVerdict(await port.checkProvider({ provider, nowIso }));
+  } catch {
+    return readSpendBudgetVerdict(undefined);
+  }
+}
+
+/**
+ * Add the seats of a provider whose budget does not allow a new first pass. A seat that is
+ * unhealthy or already unavailable keeps its reason and is not asked for; a provider is asked once.
+ */
+async function addBudgetUnavailable(
+  unavailable: Map<string, SeatUnavailability>,
+  input: {
+    readonly port: SpendBudgetPort;
+    readonly seats: readonly SeatPlanSeat[];
+    readonly unhealthySeatIds: readonly string[];
+    readonly nowIso: string;
+  },
+): Promise<void> {
+  const verdicts = new Map<string, Awaited<ReturnType<typeof budgetVerdictOf>>>();
+  for (const seat of input.seats) {
+    if (unavailable.has(seat.id) || input.unhealthySeatIds.includes(seat.id)) {
+      continue;
+    }
+    const provider = providerOfModel(seat.model);
+    const verdict = verdicts.get(provider) ?? (await budgetVerdictOf(input.port, provider, input.nowIso));
+    verdicts.set(provider, verdict);
+    if (!verdict.allowed) {
+      unavailable.set(seat.id, { reason: verdict.reason });
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The async gathering.
 // ---------------------------------------------------------------------------
@@ -834,6 +896,8 @@ export async function gatherSeatSelectionFacts(
     }),
   );
 
+  addBudgetResting(unavailable, budgetRestingSeats({ seats: catalog.seats ?? [], attempts: allAttempts, nowIso }));
+
   // Busy (D6): every host of the seat's tool at its maxLanes, counting held reservations.
   const roleSeats = plan.getSeats(request.role);
   const { busySeatIds, busyUnknown } = await busySeatIdsOf(deps, roleSeats);
@@ -841,6 +905,16 @@ export async function gatherSeatSelectionFacts(
     if (!unavailable.has(seatId)) {
       unavailable.set(seatId, { reason: 'busy' });
     }
+  }
+
+  // Last, so that a cooling, resting or busy seat keeps its reason.
+  if (request.role === 'first-pass' && deps.spendBudget !== undefined) {
+    await addBudgetUnavailable(unavailable, {
+      port: deps.spendBudget,
+      seats: [...roleSeats, ...(request.requestSeats ?? [])],
+      unhealthySeatIds,
+      nowIso,
+    });
   }
 
   // The lane's history, with the run journal's timeout overrides when wired.

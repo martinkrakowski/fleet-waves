@@ -24,6 +24,7 @@ import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHan
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
 import type { FixProofCommands } from '../../../domain/fix-proof-commands.js';
+import { isOutsideMinorPreMergeFail } from '../../../domain/pre-merge-outcome.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
@@ -67,12 +68,19 @@ import {
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { AcceptanceSpec } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
+import {
+  fixingFailureSourceOf,
+  isPreMergeFixingEntry,
+  NORMALIZED_COLLECT_REFUSAL_REASON_CODES,
+} from './fixing-source.js';
+import type { FixingSource } from './fixing-source.js';
 import { citationDecisionOf } from './review-citation.js';
 import { REVIEW_CITATION_INVALID_DETAIL, REVIEW_CITATION_STANDS_DETAIL } from '../../../domain/review-citation.js';
 import { readFrozenBriefVerified } from './frozen-manifest.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
+import { keyRecordedSeat } from './fix-seat-key.js';
 import { lastDispatchLeftDirtyWorktree } from './dirty-handover.js';
 import { nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { prepareBriefRejectionDetail, simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
@@ -1577,6 +1585,17 @@ async function reviewIntentWithinDeadline(ctx: AdvanceStepContext, key: string, 
   return Date.parse(nowIso) - Date.parse(intent?.recordedAtIso ?? '') < REVIEW_JOB_DEADLINE_MAX_SECONDS * 1000;
 }
 
+/**
+ * The outcome of a job that ended without recording one. A driver stop ends every running job (`died`) and
+ * says nothing about the reviewer, so it is an unreachable reviewer: the one retry stays unspent, and the
+ * backoff and the busy window bound the repeats. A job that reached its deadline used a whole review's time,
+ * so it is a timed-out review and spends the retry, as an inline one does.
+ */
+const UNRECORDED_JOB_EXIT: Readonly<Record<'died' | 'timeout', ReviewJobExit>> = {
+  died: { kind: 'no-receipt', reason: 'review-unavailable', detail: 'transport' },
+  timeout: { kind: 'no-receipt', reason: 'review-unavailable', detail: 'timeout' },
+};
+
 async function readDetachedReview(
   ctx: AdvanceStepContext,
   jobs: ReviewJobPort,
@@ -1612,8 +1631,8 @@ async function readDetachedReview(
   if (last.outcome === 'unavailable') {
     return undecided(last);
   }
-  return last.outcome === 'not-found' && status.state === 'finished'
-    ? { kind: 'exit', exit: status.exit }
+  return last.outcome === 'not-found'
+    ? { kind: 'exit', exit: status.state === 'finished' ? status.exit : UNRECORDED_JOB_EXIT[status.state] }
     : { kind: 'receipt', found: last };
 }
 
@@ -1864,342 +1883,6 @@ function reviewKeysAtHead(
     candidates.push({ key: entry.key, step: parsed.step });
   }
   return candidates;
-}
-
-type FixingSource = {
-  readonly key: string | null;
-  readonly acceptHead12: string | null;
-  readonly source: 'review' | 'gate';
-  readonly reasonCode: string;
-  /** The failure is the latest `pre-merge` receipt at the head, whoever recorded it; no journal key names it. */
-  readonly preMerge?: true;
-};
-
-const PRE_MERGE_FIXING_SOURCE: FixingSource = {
-  key: null, acceptHead12: null, source: 'review', reasonCode: 'review-failed', preMerge: true,
-};
-
-/**
- * The commit refusals whose collect normalized the worktree (SN1, CB8); mirrors
- * `NORMALIZED_COLLECT_REFUSAL_REASON_CODES` in the domain step facts.
- */
-const NORMALIZED_COLLECT_REFUSAL_REASON_CODES: readonly string[] = [
-  'edit-only-diff-findings',
-  'edits-outside-owned-paths',
-  'staged-content-findings',
-];
-
-type FixingSourceOfEntryVerdict =
-  | { readonly kind: 'skip' }
-  | { readonly kind: 'stop' }
-  | { readonly kind: 'source'; readonly source: FixingSource };
-
-/** A failed merge hold, or any journalled `pre-merge` result: the entries behind `PRE_MERGE_FIXING_SOURCE`. */
-function isPreMergeFixingEntry(step: string, reasonCode: string | null): boolean {
-  return (step === 'premerge' && reasonCode === 'premerge-failure') || (step === 'pre-merge' && reasonCode !== null);
-}
-
-/**
- * One journal entry's contribution to the fix source: a source object when
- * this entry sent the run fixing, `skip` when it is not a candidate, and
- * `stop` when the walk must end with no source (an accept rejection whose key
- * carries no head).
- */
-function fixingSourceOfEntry(
-  entry: LaneRunJournalEntryRecord,
-  parsed: ReturnType<typeof parseLaneRunKey>,
-  runId: string,
-): FixingSourceOfEntryVerdict {
-  if (entry.kind !== 'result' || entry.outcome === 'ambiguous' || entry.key === null || entry.runId !== runId) {
-    return { kind: 'skip' };
-  }
-  if (parsed === null || parsed.kind !== 'step') {
-    return { kind: 'skip' };
-  }
-  if (
-    (parsed.step === 'brief-check' || parsed.step === 'code-review') &&
-    entry.reasonCode === 'review-failed'
-  ) {
-    return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'review', reasonCode: entry.reasonCode } };
-  }
-  if (parsed.step === 'gate' && entry.reasonCode === 'gate-failed') {
-    return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
-  }
-  if (parsed.step === 'ci' && entry.reasonCode === 'ci-failed') {
-    // GB4: a CI failure is a gate-shaped source with its bare reason code;
-    // the gate-predicate refusal (gate-failed only) never fires for it.
-    return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
-  }
-  if (
-    parsed.step === 'collect' &&
-    entry.outcome === 'refused' &&
-    typeof entry.reasonCode === 'string' &&
-    NORMALIZED_COLLECT_REFUSAL_REASON_CODES.includes(entry.reasonCode)
-  ) {
-    // A normalized collect refusal is a gate-shaped source with its bare reason code.
-    return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
-  }
-  if (isPreMergeFixingEntry(parsed.step, entry.reasonCode)) {
-    // The merge hold is read from the latest pre-merge receipt, and a receipt recorded from outside
-    // (`evidence record-review`) can fail a head whose own journalled review passed. So the journalled
-    // reason never names the failure here: `preMergeReviewFindings` reads the receipt itself.
-    return { kind: 'source', source: PRE_MERGE_FIXING_SOURCE };
-  }
-  if (parsed.step === 'accept' && entry.reasonCode === 'acceptance-rejected' && entry.detail === 'slow-gate') {
-    // GATEPHASE: the slow half of the gate failed after the reviews passed. The failing commands are
-    // journalled with the gate's predicates, so this is a gate source and the fix round names them.
-    return { kind: 'source', source: { key: entry.key, acceptHead12: null, source: 'gate', reasonCode: entry.reasonCode } };
-  }
-  if (
-    parsed.step === 'accept' &&
-    entry.reasonCode === 'acceptance-rejected' &&
-    (entry.detail === 'review-findings' || entry.detail === null)
-  ) {
-    // AR1/MX7: the review source of an accept rejection is receipt-driven.
-    // No key is picked from the journal result alone: `performFixPrepare`
-    // lists the review results at this head and walks their receipts.
-    if (parsed.head12 === null) {
-      return { kind: 'stop' };
-    }
-    return { kind: 'source', source: { key: null, acceptHead12: parsed.head12, source: 'review', reasonCode: 'review-failed' } };
-  }
-  return { kind: 'skip' };
-}
-
-/**
- * Why the run is `fixing`: the LATEST final result entry of this run whose
- * key's step sent it there — a `brief-check`/`code-review` result with reason
- * `review-failed` (a review source), a `gate` result with reason `gate-failed`
- * (a gate source), the GB4 keyed `ci` failure (a gate-shaped source with its
- * reason code), or a failed merge hold or K6 `pre-merge` result (a review
- * source read from the latest pre-merge receipt).
- * AR1/F61 add the review-blocked acceptance rejection: an `accept` result with
- * reason `acceptance-rejected` and detail `review-findings` (AR1), or a null
- * detail (F61, a pre-AR1 rejection classified from the assessment), hands the
- * review results at that head to the fix round; `performFixPrepare` then picks
- * the candidate whose receipt carries unresolved findings (MX7).
- */
-/** The entry fields the backwards walk reads; an accessor on any of them skips the entry. */
-const FIXING_WALK_ENTRY_FIELDS = ['kind', 'key', 'outcome', 'runId', 'reasonCode', 'detail'] as const;
-
-/**
- * Upper bound on the journal entries the fix-source walk will inspect. A
- * hostile `listForRun` may return a sparse array whose `length` is enormous
- * (e.g. `Number.MAX_SAFE_INTEGER`): without a cap the backward walk would
- * iterate billions of times. Real run journals are far smaller, so exceeding
- * this bound is malformed input and the walk refuses (`null`) instead. Cost:
- * O(min(entries.length, FIXING_WALK_MAX_ENTRIES)) — each per-entry check is
- * O(1) plus the O(fields × prototype depth) descriptor scan.
- */
-const FIXING_WALK_MAX_ENTRIES = 10_000;
-
-/**
- * True when any field the walk reads is not a plain OWN data property. The
- * walk never runs a getter — hostile input may throw or lie — so an accessor
- * on any read field refuses the whole entry before any field is read. A field
- * with no own descriptor is refused too: an entry shaped with
- * `Object.create(proto)` could otherwise supply `kind`, `key`, `outcome`,
- * `runId` or `reasonCode` through inherited data fields and pass as a failure
- * source it never recorded. When every read field is an own data property the
- * reads below never touch the prototype chain, so inherited accessors are
- * unreachable. Every trap-reachable operation (the descriptor lookup) is
- * guarded: a throwing `Proxy` trap means hostile input, and the entry is
- * refused, never a throw to the caller. Cost: O(fields) own descriptor
- * lookups per entry, each O(1); no prototype walk is needed.
- */
-/**
- * A plain snapshot of the walk fields, built ONLY from the entry's own data
- * descriptors' values: a getter is never invoked and a Proxy `get` trap is
- * never consulted, so the walk classifies exactly what the descriptors say.
- * A missing, inherited or accessor field, or a throwing trap, yields null.
- */
-function snapshotWalkEntry(entry: object): LaneRunJournalEntryRecord | null {
-  const snapshot: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-  for (const field of FIXING_WALK_ENTRY_FIELDS) {
-    let descriptor: PropertyDescriptor | undefined;
-    try {
-      descriptor = Object.getOwnPropertyDescriptor(entry, field);
-    } catch {
-      return null;
-    }
-    if (descriptor === undefined || !('value' in descriptor) || descriptor.get !== undefined || descriptor.set !== undefined) {
-      return null;
-    }
-    snapshot[field] = descriptor.value;
-  }
-  return snapshot as unknown as LaneRunJournalEntryRecord;
-}
-
-/**
- * The journal listing's length, or null when the listing is not a readable
- * array (a non-array, a revoked Proxy, a throwing or non-integer `length`) or
- * exceeds FIXING_WALK_MAX_ENTRIES. Never throws.
- */
-function readWalkLength(entries: unknown): number | null {
-  let isArray: boolean;
-  try {
-    isArray = Array.isArray(entries);
-  } catch {
-    return null;
-  }
-  if (!isArray) {
-    return null;
-  }
-  let length: unknown;
-  try {
-    length = (entries as readonly unknown[]).length;
-  } catch {
-    return null;
-  }
-  if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0 || length > FIXING_WALK_MAX_ENTRIES) {
-    return null;
-  }
-  return length;
-}
-
-/**
- * The entry object at `index`, read only from the slot's own data descriptor
- * (an accessor at an index is never invoked), or null for a hole, an accessor,
- * a non-object, an array, a revoked Proxy or a throwing trap. Never throws.
- */
-function readWalkSlot(entries: unknown, index: number): object | null {
-  let value: unknown;
-  try {
-    const slot = Object.getOwnPropertyDescriptor(entries as object, index);
-    if (slot === undefined || !('value' in slot) || slot.get !== undefined || slot.set !== undefined) {
-      return null;
-    }
-    value = slot.value;
-  } catch {
-    return null;
-  }
-  if (value === null || typeof value !== 'object') {
-    return null;
-  }
-  try {
-    if (Array.isArray(value)) {
-      return null;
-    }
-  } catch {
-    return null;
-  }
-  return value;
-}
-
-function fixingFailureSourceOf(
-  entries: readonly LaneRunJournalEntryRecord[],
-  runId: string,
-): FixingSource | null {
-  const length = readWalkLength(entries);
-  if (length === null) {
-    return null;
-  }
-  // CB9: walk state. `passedGateHeads` holds `round:head12` keys of gate
-  // passes met LATER on the walk (composed strings only, so no entry value
-  // ever becomes an object key); `supersededRound` is the round of the most
-  // recent gate failure a later pass superseded.
-  const walk: FixingWalkState = { passedGateHeads: new Set<string>(), supersededRound: null };
-  for (let index = length - 1; index >= 0; index -= 1) {
-    const step = fixingWalkStep(entries, index, runId, walk);
-    if (step.kind === 'continue') {
-      continue;
-    }
-    return step.source;
-  }
-  return null;
-}
-
-interface FixingWalkState {
-  readonly passedGateHeads: Set<string>;
-  supersededRound: number | null;
-}
-
-type FixingWalkStepResult = { readonly kind: 'continue' } | { readonly kind: 'done'; readonly source: FixingSource | null };
-
-const WALK_CONTINUE: FixingWalkStepResult = { kind: 'continue' };
-
-/**
- * One backward step of the fix-source walk. A hole, an accessor slot, a
- * hostile entry or a throwing trap continues the walk; it never throws.
- */
-function fixingWalkStep(entries: unknown, index: number, runId: string, walk: FixingWalkState): FixingWalkStepResult {
-  const entry = readWalkSlot(entries, index);
-  if (entry === null) {
-    return WALK_CONTINUE;
-  }
-  const record = snapshotWalkEntry(entry);
-  if (record === null) {
-    return WALK_CONTINUE;
-  }
-  const parsed = parseLaneRunKey(record.key);
-  if (noteGateSupersession(record, parsed, runId, walk)) {
-    return WALK_CONTINUE;
-  }
-  const verdict = fixingSourceOfEntry(record, parsed, runId);
-  if (verdict.kind === 'skip') {
-    return WALK_CONTINUE;
-  }
-  if (verdict.kind === 'stop') {
-    return { kind: 'done', source: null };
-  }
-  return { kind: 'done', source: boundedFixingSource(verdict.source, parsed, walk.supersededRound) };
-}
-
-/**
- * CB9: records a final gate pass, or skips a gate failure that a LATER pass
- * on the same `(round, head12)` superseded (the retried gate recovered it).
- * An ambiguous or non-result gate entry never counts as a pass. Walking
- * backward, the FIRST superseded failure met is the most recent: its round
- * is kept as the bound, and an older one never widens it. Returns true when
- * the entry was consumed here.
- */
-function noteGateSupersession(
-  record: LaneRunJournalEntryRecord,
-  parsed: ReturnType<typeof parseLaneRunKey>,
-  runId: string,
-  walk: FixingWalkState,
-): boolean {
-  if (
-    parsed === null ||
-    parsed.kind !== 'step' ||
-    parsed.step !== 'gate' ||
-    parsed.head12 === null ||
-    record.kind !== 'result' ||
-    record.outcome === 'ambiguous' ||
-    record.runId !== runId
-  ) {
-    return false;
-  }
-  const headKey = parsed.round + ':' + parsed.head12;
-  if (record.reasonCode === 'gate-passed') {
-    walk.passedGateHeads.add(headKey);
-    return true;
-  }
-  if (record.reasonCode === 'gate-failed' && walk.passedGateHeads.has(headKey)) {
-    if (walk.supersededRound === null) {
-      walk.supersededRound = parsed.round;
-    }
-    return true;
-  }
-  return false;
-}
-
-/**
- * CB9 (bounded walk): after a superseded gate failure, only a source in the
- * superseded round may take over the fix trigger.
- */
-function boundedFixingSource(
-  source: FixingSource,
-  parsed: ReturnType<typeof parseLaneRunKey>,
-  supersededRound: number | null,
-): FixingSource | null {
-  if (supersededRound === null) {
-    return source;
-  }
-  if (parsed === null || parsed.kind !== 'step' || parsed.round !== supersededRound) {
-    return null;
-  }
-  return source;
 }
 
 /** Receipt findings map one-to-one onto the renderer's typed findings. */
@@ -2666,9 +2349,10 @@ function preMergeHoldOwnerOf(
 
 /**
  * The in-scope blocking findings of the latest pre-merge receipt at the prior's exact head: the receipt
- * the merge hold failed on, whether the conductor requested it or an operator recorded it. Without a
+ * the merge hold failed on, whether the conductor requested it or an operator recorded it. An outside
+ * minor-only fail hands over its minor and nit findings instead, all of them when no minor is in scope. Without a
  * failed receipt there is nothing to hand over, so the prepare refuses rather than spend a round on a
- * brief that names no finding; only the escalation round goes on, with the findings its park carried.
+ * brief that names no finding.
  */
 async function preMergeReviewFindings(
   shared: FixPrepareWired,
@@ -2690,17 +2374,20 @@ async function preMergeReviewFindings(
       found = { outcome: 'unavailable', reason: 'unreadable' };
     }
   }
-  if (found.outcome !== 'found' || decideConductorReviewOutcome(found.receipt).outcome !== 'failed') {
-    if (escalationParkFindingsOf(shared).length > 0) {
-      return { status: 'ok', value: [] };
-    }
+  const outsideMinor = found.outcome === 'found' && isOutsideMinorPreMergeFail(found.receipt, shared.record.runId, entries);
+  if (found.outcome !== 'found' || (!outsideMinor && decideConductorReviewOutcome(found.receipt).outcome !== 'failed')) {
     const detail = found.outcome === 'unavailable' ? 'prepare-review-receipt-unavailable' : 'prepare-no-review-findings';
     return { status: 'refused', result: await shared.refuse('prepare-refused', detail) };
   }
-  const blocking = found.receipt.findings.filter(
-    (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+  const toFix = found.receipt.findings.filter(
+    (finding) => outsideMinor || finding.severity === 'blocker' || finding.severity === 'major',
   );
-  const inScope = await inScopeFindingsOf(shared.ctx, prior, headCommit, blocking, changed);
+  let inScope = await inScopeFindingsOf(shared.ctx, prior, headCommit, toFix, changed);
+  // An outside fail asked for this round: when the changed-path scope leaves nothing, hand over what was
+  // recorded rather than park a run whose findings never blocked.
+  if (outsideMinor && !inScope.some((finding) => finding.severity === 'minor')) {
+    inScope = toFix.filter((finding) => finding.state !== 'out-of-scope');
+  }
   if (inScope.length === 0) {
     return { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
   }
@@ -3292,18 +2979,6 @@ async function fixRenderHandoverStep(
   return { status: 'ok', value: { briefText: brief.text, numberedFixes: brief.numberedFixes } };
 }
 
-/**
- * The findings the handover renders: the receipts' when there are any, else (escalation round only)
- * the park's bounded findings, so an escalated park prepares cleanly instead of refusing
- * `prepare-nothing-to-fix`.
- */
-function receiptOrParkFindingsOf(
-  shared: FixPrepareShared,
-  receiptFindings: readonly HandoverFinding[],
-): readonly HandoverFinding[] {
-  return receiptFindings.length > 0 ? receiptFindings : escalationParkFindingsOf(shared);
-}
-
 /** The inputs of the dispatch step. */
 interface FixDispatchInput {
   readonly prior: AttemptRecord;
@@ -3315,36 +2990,12 @@ interface FixDispatchInput {
   readonly numberedFixes: readonly string[];
 }
 
-/** R7b: the configured escalation seat id when this fix round is the escalation round, else undefined. */
-function escalationSeatIdOf(shared: FixPrepareWired): string | undefined {
-  if (shared.gathered.facts.seatEscalated !== true) {
-    return undefined;
-  }
-  const seat = shared.ctx.deps.escalationSeat;
-  const configured = typeof seat === 'string' ? seat.trim() : '';
-  if (configured === '') {
-    return undefined;
-  }
-  // R7b2a: the seat the escalation decision recorded must still be the configured one.
-  const recorded = shared.record.seatEscalation?.seat;
-  return recorded === undefined || recorded === configured ? configured : undefined;
-}
-
-/**
- * R7b2a: the park's bounded findings the escalation decision handed to the seat, as the renderer's
- * findings. Empty unless this is the escalation round and the record carries them. Pure, O(findings).
- */
-function escalationParkFindingsOf(shared: FixPrepareShared): readonly HandoverFinding[] {
-  if (shared.gathered.facts.seatEscalated !== true) {
-    return [];
-  }
-  return (shared.record.seatEscalation?.findings ?? []).map((finding) => ({
-    findingId: finding.findingId,
-    severity: finding.severity,
-    summary: finding.summary,
-    filePath: finding.filePath,
-    line: finding.line,
-  }));
+/** The seats the prepare request marks unhealthy. */
+function unexpressibleFixSeatsField(
+  shared: FixPrepareWired,
+): Pick<PrepareFixAttemptRequest, 'unhealthySeatIds'> {
+  const ids = shared.gathered.inexpressibleSeatIds ?? [];
+  return ids.length > 0 ? { unhealthySeatIds: ids } : {};
 }
 
 /**
@@ -3389,11 +3040,8 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
   if (briefRequest === null) {
     return refusePrepared('prepare-brief-request-incomplete');
   }
-  // R7b: the escalation round binds its fix attempt to the configured
-  // escalation seat. An escalated run whose seat is no longer configured never
-  // falls back to the round-robin seat.
-  const escalationSeatId = escalationSeatIdOf(shared);
-  if (shared.gathered.facts.seatEscalated === true && escalationSeatId === undefined) {
+  // A run journalled as escalated to a named seat never falls back to the round-robin seat.
+  if (shared.gathered.facts.seatEscalated === true) {
     return refusePrepared('prepare-fix-refused');
   }
   let briefResult: PrepareBriefPackageResult;
@@ -3418,7 +3066,8 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
     briefDigest: briefResult.prepared.briefDigest,
     briefPackagePath: briefResult.prepared.prosePath,
     ...(noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
-    ...(escalationSeatId === undefined ? {} : { escalationSeatId }),
+    // The use case selects the seat again, so it has to skip the same seats.
+    ...unexpressibleFixSeatsField(shared),
   };
   let prepared: PrepareFixAttemptResult;
   try {
@@ -3428,6 +3077,10 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
   }
   if (prepared.outcome !== 'prepared' || prepared.attempt.id !== fixRequest.fixAttemptId) {
     return refusePrepared('prepare-fix-refused');
+  }
+  const keyRefusal = await keyRecordedSeat(shared.ctx, shared.request, shared.decision.key, prepared.attempt);
+  if (keyRefusal !== null) {
+    return refusedResult(keyRefusal);
   }
   const saved = await saveOrRefuse(shared.ctx,
     { ...shared.record, attemptIds: [...shared.record.attemptIds, prepared.attempt.id], revision: shared.record.revision + 1 },
@@ -3503,7 +3156,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   }
   const ciIssues = await fixPrepareCiIssuesStep(wired, context);
   const findings = relativeWorktreeFindingsOf(
-    receiptOrParkFindingsOf(wired, [...review.value, ...gateFindings.value, ...ciIssues]),
+    [...review.value, ...gateFindings.value, ...ciIssues],
     context.prior.worktreePath,
   );
   const proof = await fixPrepareProofCommandsStep(wired, context, verified.value.manifest, gate.value, findings);

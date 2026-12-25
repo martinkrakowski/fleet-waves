@@ -309,6 +309,8 @@ export interface SeatSection {
   readonly reviewApiModel?: string;
   /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
   readonly contextTokens?: number;
+  /** The number of model requests the seat may serve in one UTC day; absent means no budget. */
+  readonly dailyRequestBudget?: number;
 }
 
 /**
@@ -438,6 +440,14 @@ export interface ConductorReaperArchivePolicy {
   readonly retentionDays?: number;
   /** Project ids (as the bundle names them) left out of the nightly bundle; default none. */
   readonly excludeProjects?: readonly string[];
+  /**
+   * Opt-in lane archive: the absolute folder, on each lane's own host, a parked or stopped lane's full state is saved
+   * and proven in before its worktree is released. Absent: no lane archive. Never `/`, and never a host's
+   * `worktreeRoot`, an extra root or its clone, nor a folder inside or around one.
+   */
+  readonly lanes?: string;
+  /** How long a run must be parked before it is archived and released (minutes, default 120); needs `lanes`. */
+  readonly laneParkedMinutes?: number;
 }
 
 /** The v2 `policy.conductor.reaper` section as written; only `enabled` is required. */
@@ -521,17 +531,6 @@ export interface ConductorPolicy {
   /** Whether a head's code review runs in the same step as its brief check, whatever the brief check says; default false. */
   readonly codeReviewBesideBriefCheck?: boolean;
   readonly premergeMode?: ConductorPremergeMode;
-  /**
-   * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
-   * feature is off. Its seat's model must differ from every reviewer seat's model.
-   */
-  readonly escalationSeat?: string;
-  /** Whether automatic escalation triage is enabled; absent means off. */
-  readonly escalationTriage?: 'off' | 'on';
-  /** Maximum escalation spend in USD; absent or null means no cap. */
-  readonly escalationCostCapUsd?: number | null;
-  /** Automatic landing classes, at most two distinct entries; absent means none. */
-  readonly autoLandClasses?: readonly ('tier-1' | 'tier-2')[];
   /**
    * CB41: how many CI-fix rounds a run gets when its required CI fails only on non-test quality
    * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
@@ -644,6 +643,8 @@ export interface ResolvedConductorReaperArchivePolicy {
   readonly destination: string | null;
   readonly retentionDays: number;
   readonly excludeProjects: readonly string[];
+  /** Present only when the lane archive is switched on. */
+  readonly lanes?: { readonly root: string; readonly parkedMinutes: number };
 }
 
 /** The effective reaper policy: every field present. */
@@ -693,12 +694,6 @@ export interface ResolvedConductorPolicy {
   /** Whether a head's code review runs in the same step as its brief check (default false). */
   readonly codeReviewBesideBriefCheck: boolean;
   readonly premergeMode: ConductorPremergeMode;
-  /** Whether automatic escalation triage is enabled (default off). */
-  readonly escalationTriage: 'off' | 'on';
-  /** Maximum escalation spend in USD (default null, no cap). */
-  readonly escalationCostCapUsd: number | null;
-  /** Automatic landing classes (default empty). */
-  readonly autoLandClasses: readonly ('tier-1' | 'tier-2')[];
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
   /** Where the slow test suites run (default `local`). */
@@ -864,11 +859,12 @@ export interface MergeDaemonSection {
   readonly budgetSeconds?: number;
   readonly settleSeconds?: number;
   /**
-   * Chain refresh mode as written. Only `shadow` is valid; `live` and any
-   * unknown value load with a `chain-refresh-mode-invalid` warning and are
-   * kept verbatim so a write round-trips the operator's own text.
+   * Chain refresh mode as written. The parser accepts `shadow` and `off` without a warning, and
+   * each resolves to itself. Any other value, `live` included, loads with a
+   * `chain-refresh-mode-invalid` warning and resolves to `invalid`. Every value is kept verbatim
+   * so a write round-trips the operator's own text.
    */
-  readonly chainRefresh?: 'shadow' | 'live' | (string & {});
+  readonly chainRefresh?: 'shadow' | 'off' | 'live' | (string & {});
   /**
    * PT1a: minutes a run may sit parked before the conductor raises its stall attention; 1..1440,
    * default 30. As written: a value outside that range or not an integer loads with a
@@ -925,9 +921,10 @@ export interface ResolvedMergeDaemonPolicy {
   readonly settleSeconds: number;
   /**
    * The effective chain-refresh mode: `shadow` when written `shadow` or absent,
-   * `invalid` when written `live` or anything unknown. Never `live`.
+   * `off` when written `off`, `invalid` when written `live` or anything unknown.
+   * Never `live`.
    */
-  readonly chainRefresh: 'shadow' | 'invalid';
+  readonly chainRefresh: 'shadow' | 'off' | 'invalid';
   /** PT1a: the stall threshold in minutes with the default (30) applied. */
   readonly stallAfterMinutes: number;
   /** PT1b1: the auto-resume budget with the default (2) applied. */
@@ -987,55 +984,6 @@ export interface ProviderBudget {
   readonly monthlyUsd: number;
 }
 
-export type OrderingMode = 'off' | 'shadow' | 'live';
-
-/** A per-project ordering weight: an integer from 0 to 100 (`ORDERING_BOUNDS`). */
-export interface OrderingWeightsPolicy {
-  readonly relief?: number;
-  readonly criticalPath?: number;
-  readonly unblocks?: number;
-  readonly cost?: number;
-  readonly age?: number;
-}
-
-export interface OrderingBandsPolicy {
-  readonly reliefStep?: number;
-  readonly criticalPathMinutes?: number;
-  readonly unblocksStep?: number;
-  readonly costMinutes?: number;
-  readonly maxWavesPassedOver?: number;
-}
-
-export interface OrderingThrottlePolicy {
-  readonly slowPassSeconds?: number;
-  readonly gateQueueDepth?: number;
-  readonly maxStartsWhenThrottled?: number;
-}
-
-/** One project's `policy.ordering` entry as written. Absent fields take the defaults in `ordering-policy.ts`. */
-export interface ProjectOrderingPolicy {
-  /** An unknown string is kept as written and resolves to `off`. */
-  readonly mode?: OrderingMode | (string & {});
-  readonly staleAfterMinutes?: number;
-  readonly weights?: OrderingWeightsPolicy;
-  readonly bands?: OrderingBandsPolicy;
-  readonly throttle?: OrderingThrottlePolicy;
-}
-
-/** The `policy.ordering` block as written, keyed by project id. */
-export type OrderingPolicySection = Readonly<Record<string, ProjectOrderingPolicy>>;
-
-/** The effective ordering policy for one project: every field present (`resolveProjectOrderingPolicy`). */
-export interface ResolvedProjectOrderingPolicy {
-  readonly mode: OrderingMode;
-  readonly staleAfterMinutes: number;
-  readonly weights: Readonly<Required<OrderingWeightsPolicy>>;
-  readonly bands: Readonly<Required<OrderingBandsPolicy>>;
-  readonly throttle: Readonly<Required<OrderingThrottlePolicy>>;
-}
-
-export type ResolvedOrderingPolicySection = Readonly<Record<string, ResolvedProjectOrderingPolicy>>;
-
 export interface PolicySection {
   readonly forbiddenRoutes?: readonly ForbiddenRouteRule[];
   /** Absent means no cap anywhere; read it through `providerBudgets`. */
@@ -1067,10 +1015,6 @@ export interface PolicySection {
   readonly merge?: MergePolicySection;
   /** Absent means the D-DT9 defaults 60 / 45 / 20; read it through `resolveMergePolicy`. */
   readonly daemon?: MergeDaemonSection;
-  /** Absent means every project is off (`DEFAULT_PROJECT_ORDERING_POLICY`); read it through `resolveProjectOrderingPolicy`. */
-  readonly ordering?: OrderingPolicySection;
-  /** Absent means off (`DEFAULT_FAN_OUT_POLICY`); read it through `resolveFanOutPolicy`. */
-  readonly fanOut?: FanOutPolicy;
   /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
   readonly unitSize?: UnitSizePolicy;
   readonly dispatch?: DispatchPolicy;
@@ -1094,50 +1038,6 @@ export interface UnitSizeTierPolicy {
 export interface UnitSizePolicy {
   readonly tier1?: UnitSizeTierPolicy;
   readonly tier2?: UnitSizeTierPolicy;
-}
-
-/** The `policy.fanOut.bestOfN` block as written; absent fields resolve to the defaults. */
-export interface FanOutBestOfNPolicy {
-  readonly enabled: boolean;
-  readonly n?: 2 | 3;
-  readonly tiers?: readonly (1 | 2)[];
-  readonly budgetUsd?: number;
-}
-
-/** The `policy.fanOut.autoSplit` block as written; absent fields resolve to the defaults. */
-export interface FanOutAutoSplitPolicy {
-  readonly enabled: boolean;
-  readonly maxSubLanes?: 2 | 3;
-  readonly tiers?: readonly (1 | 2)[];
-}
-
-/** The optional `policy.fanOut` block as written. Absent means off. */
-export interface FanOutPolicy {
-  readonly mode: 'off' | 'on';
-  readonly bestOfN?: FanOutBestOfNPolicy;
-  readonly autoSplit?: FanOutAutoSplitPolicy;
-}
-
-/** The `policy.fanOut.bestOfN` child with every field filled. */
-export interface ResolvedFanOutBestOfN {
-  readonly enabled: boolean;
-  readonly n: 2 | 3;
-  readonly tiers: readonly (1 | 2)[];
-  readonly budgetUsd?: number;
-}
-
-/** The `policy.fanOut.autoSplit` child with every field filled. */
-export interface ResolvedFanOutAutoSplit {
-  readonly enabled: boolean;
-  readonly maxSubLanes: 2 | 3;
-  readonly tiers: readonly (1 | 2)[];
-}
-
-/** The effective fan-out policy: every field present (`resolveFanOutPolicy`). */
-export interface ResolvedFanOutPolicy {
-  readonly mode: 'off' | 'on';
-  readonly bestOfN: ResolvedFanOutBestOfN;
-  readonly autoSplit: ResolvedFanOutAutoSplit;
 }
 
 /** The v2 `shelf` section with the local provider (D1, default). */
@@ -1394,6 +1294,8 @@ export interface SeatModel {
   readonly reviewApiModel?: string;
   /** The model's context window in tokens, for the unit size recommendation; it limits nothing. */
   readonly contextTokens?: number;
+  /** The number of model requests the seat may serve in one UTC day; absent means no budget. */
+  readonly dailyRequestBudget?: number;
 }
 
 /**

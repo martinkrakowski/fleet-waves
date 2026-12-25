@@ -63,7 +63,11 @@ function parseLaneBlockRef(text: string, projectId: string): LaneRef | null {
   return null;
 }
 
-function isClosedQuestion(question: BoardQuestionFact): boolean {
+/** Shown in place of a question title that is not plain single-line text. */
+export const FALLBACK_QUESTION_TITLE = 'Owner question' as const;
+
+/** A question answered or acknowledged with a usable answer: it asks for nothing more. */
+export function isClosedQuestion(question: BoardQuestionFact): boolean {
   if (question.state !== 'answered' && question.state !== 'acknowledged') return false;
   const answer = question.answer;
   if (!answer) return false;
@@ -150,7 +154,7 @@ function draftForQuestion(
     id: question.questionId,
     projectId: null,
     kind: 'decision',
-    subject: isPlainText(question.title) ? question.title : 'Owner question',
+    subject: isPlainText(question.title) ? question.title : FALLBACK_QUESTION_TITLE,
     sinceIso: question.askedAtIso,
     gating: true,
     namesLanes: names,

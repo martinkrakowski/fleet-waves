@@ -7,6 +7,7 @@ import type { ApiClientResult, FleetApiClient } from "./client.js";
 import {
   buildRegistry,
   FLEET_TOOL_NAMES,
+  toolAnnotationsFor,
   type FleetRegistry,
 } from "./registry.js";
 
@@ -613,6 +614,96 @@ describe("fleet_work_order", () => {
   });
 });
 
+describe("fleet seat read tools", () => {
+  it("seat tools refuse invalid input without calling the client", async () => {
+    const client = fakeClient({});
+    const registry = buildRegistry(client);
+    const invalidCases: ReadonlyArray<readonly [string, unknown]> = [
+      ["fleet_seat_catalog", { extra: true }],
+      ["fleet_seat_catalog", null],
+      ["fleet_seat_next", { projectId: PROJECT_ID }],
+      ["fleet_seat_next", { projectId: PROJECT_ID, role: "owner" }],
+      ["fleet_seat_next", { projectId: PROJECT_ID, role: "review", kind: "other" }],
+      [
+        "fleet_seat_next",
+        { projectId: PROJECT_ID, role: "first-pass", kind: "code-review" },
+      ],
+      ["fleet_seat_next", { projectId: PROJECT_ID, role: "review", round: -1 }],
+      ["fleet_seat_next", { projectId: PROJECT_ID, role: "review", round: 101 }],
+      ["fleet_seat_next", { projectId: PROJECT_ID, role: "review", round: 1.5 }],
+      ["fleet_seat_next", { projectId: PROJECT_ID, role: "review", extra: true }],
+      ["fleet_seat_next", { projectId: "project..example", role: "review" }],
+      ["fleet_seat_assignments", {}],
+      ["fleet_seat_assignments", { workOrderId: "wo..example" }],
+      ["fleet_seat_assignments", { workOrderId: null }],
+      ["fleet_seat_assignments", { workOrderId: WORK_ORDER_ID, extra: true }],
+    ];
+
+    for (const [name, input] of invalidCases) {
+      const result = await toolNamed(registry, name).handler(input);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(textOf(result))).toEqual({
+        code: "invalid-input",
+        message: "Input does not match the tool schema.",
+      });
+    }
+    expect(client.calls).toEqual([]);
+  });
+
+  it("seat tools map a client failure to an error result", async () => {
+    const failure: ApiClientResult = {
+      ok: false,
+      code: "SEAT_FAILURE",
+      message: "The seat read failed.",
+      operationId: "op-seat-fail",
+    };
+    const client = fakeClient({
+      "/v1/seats": failure,
+      "/v1/seats/next?projectId=project-example-1&role=review&kind=code-review":
+        failure,
+      "/v1/work-orders/wo-example-1/seats": failure,
+    });
+    const registry = buildRegistry(client);
+    const calls = [
+      ["fleet_seat_catalog", {}],
+      [
+        "fleet_seat_next",
+        {
+          projectId: PROJECT_ID,
+          role: "review",
+          kind: "code-review",
+        },
+      ],
+      ["fleet_seat_assignments", { workOrderId: WORK_ORDER_ID }],
+    ] as const;
+
+    for (const [name, input] of calls) {
+      const result = await toolNamed(registry, name).handler(input);
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(textOf(result))).toEqual({
+        code: "SEAT_FAILURE",
+        message: "The seat read failed.",
+        operationId: "op-seat-fail",
+      });
+    }
+    expect(client.calls).toHaveLength(3);
+  });
+
+  it("seat tools declare read-only metadata", () => {
+    const registry = buildRegistry(fakeClient({}));
+    for (const name of [
+      "fleet_seat_catalog",
+      "fleet_seat_next",
+      "fleet_seat_assignments",
+    ]) {
+      const tool = toolNamed(registry, name);
+      expect(tool.kind).toBe("read");
+      expect(tool.scope).toBe("read");
+      expect(tool.annotations).toEqual(toolAnnotationsFor("read"));
+    }
+  });
+});
+
 describe("new read tool names", () => {
   it("are present in FLEET_TOOL_NAMES in order", () => {
     expect([...FLEET_TOOL_NAMES]).toEqual([
@@ -632,6 +723,9 @@ describe("new read tool names", () => {
       "fleet_owner_ask",
       "fleet_owner_answer_wait",
       "fleet_context_propose",
+      "fleet_seat_catalog",
+      "fleet_seat_next",
+      "fleet_seat_assignments",
     ]);
   });
 });

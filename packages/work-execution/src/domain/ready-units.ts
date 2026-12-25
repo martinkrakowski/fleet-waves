@@ -2,7 +2,7 @@
  * Which briefs can be dispatched now, and why not the others. Pure: the caller reads the brief
  * folder, the records, main and the open pull requests; this module gives every unit one reason.
  *
- * It selects nothing for dispatch (`evaluateQueueCandidates` does); it explains. Whether two units
+ * It selects nothing for dispatch; it explains. Whether two units
  * overlap is decided only by the admission predicate `laneRunOwnedPathsOverlap`, so a unit called
  * ready here is not turned away there for its paths. What cannot be known is `unknown`, never ready.
  */
@@ -313,7 +313,7 @@ export function listReadyUnits(facts: ReadyUnitFacts): ReadyUnitsReport {
       ? { reason: 'unknown', detail: `the merged pull requests could not be read; depends on ${names}` }
       : { reason: 'depends', detail: `no proof of a merge: ${names}` };
   };
-  // As the conductor's escalation cost cap: at the budget is over it, and an unknown cost is never within it.
+  // At the budget is over it, and an unknown cost is never within it.
   const budgetVerdict = (unitId: string): Verdict | null => {
     const { usd, unmeasured } = spendOf(unitId);
     if (facts.unitBudgetUsd === null || (usd < facts.unitBudgetUsd && unmeasured === 0)) {

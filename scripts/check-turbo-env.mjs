@@ -49,6 +49,8 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // API process switch that lets a named service caller answer a question, read once at start; no build or test output depends on it.
+  "FLEET_API_SERVICE_ANSWERS",
   // Operator-host settings of the conductor worktree gc's grace-period reap (grace hours, bundle directory), read once when the
   // conductor is composed (apps/cli/src/composition/conductor.ts); no build or test output depends on them.
   "FLEET_GC_GRACE_HOURS",
@@ -56,7 +58,10 @@ const RUNTIME_ONLY = new Set([
   // Operator-host switch of the two-phase conducted gate, read once when the conductor is composed
   // (apps/cli/src/composition/work-execution.ts, apps/cli/src/conductor-wiring.ts); a runtime setting, not a build or test input.
   "FLEET_GATE_PHASES",
+  // Operator-host switch of the merge train title suffix and the train's state directory, read once when the conductor is
+  // composed (apps/cli/src/conductor-wiring.ts); runtime settings, not build or test inputs.
   "FLEET_TRAIN_TITLE_CODE",
+  "FLEET_TRAIN_STATE",
   // Operator directory of the premerge receipt files `receipt-<pr>` (one directory per repository), read once at the
   // `conductor land adopt` CLI boundary (apps/cli/src/conductor-land.ts); no build or test output depends on it.
   "FLEET_LAND_RECEIPT_DIR",
@@ -135,6 +140,11 @@ const RUNTIME_ONLY = new Set([
   // value, because setup mode is started by an operator, never by a task.
   "FLEET_SETUP_MODE",
   "FLEET_DEPLOYMENT",
+  // The setup-mode web server's start-up inputs (apps/web/src/lib/setup/startup.ts): the API socket path and the
+  // descriptor for the port report are set by the operator command; NEXT_RUNTIME is set by Next itself at start. All are read once at runtime; no build or test output depends on them.
+  "FLEET_SETUP_API_SOCKET",
+  "FLEET_SETUP_PORT_FD",
+  "NEXT_RUNTIME",
   "NITRO_PORT",
   "PORT",
   "NITRO_UNIX_SOCKET",
@@ -155,6 +165,8 @@ const RUNTIME_ONLY = new Set([
   "YARN_NM_MODE",
   // The speech runtime dir the spd-say adapter forwards to its child at runtime; never a build input.
   "XDG_RUNTIME_DIR",
+  // The session bus address the CLI's keychain helper process is given at runtime (apps/cli/src/credential-keychain.ts); never a build input.
+  "DBUS_SESSION_BUS_ADDRESS",
   // Operator opt-in for spoken train-health alerts on the operator host; never a build input.
   "FLEET_AUDIBLE_ALERT",
   // Passed through by the release runner's child allowlist; never a build input.

@@ -170,7 +170,26 @@ describe('a reply that holds no object (REVCAPTURE-1)', () => {
       baseURL: 'http://127.0.0.1:4176', model: 'test-model', schemaEnforcement: 'native-json-schema', maxRetries: 0,
     });
     const answer = await generate({ system: 's', prompt: 'p', abortSignal: AbortSignal.timeout(5_000) });
-    expect(answer).toEqual({ object: undefined, noObject: true, noObjectChars: content.length });
+    expect(answer).toEqual({ object: undefined, noObject: true, noObjectChars: content.length, finishReason: 'stop' });
+  });
+});
+
+describe('a reply that carries no finish reason', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('accepts a readable reply without a finish reason and records it as other', async () => {
+    const verdict = { result: 'pass', findings: [] };
+    vi.stubGlobal('fetch', async () => Response.json({
+      id: 'c1', object: 'chat.completion', created: 1, model: 'test-model',
+      choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(verdict) } }],
+    }));
+    const generate = createSdkApiReviewGenerate({
+      baseURL: 'http://127.0.0.1:4176', model: 'test-model', schemaEnforcement: 'native-json-schema', maxRetries: 0,
+    });
+    const answer = await generate({ system: 's', prompt: 'p', abortSignal: AbortSignal.timeout(5_000) });
+    expect(answer.object).toEqual(verdict);
+    expect(answer.noObject).toBeUndefined();
+    expect(answer.finishReason).toBe('other');
   });
 });
 

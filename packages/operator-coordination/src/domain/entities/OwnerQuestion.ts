@@ -30,14 +30,16 @@ const ANSWER_SHAPES: readonly string[] = ['accept', 'reject', 'answer'];
 const ANSWER_VIAS: readonly string[] = ['web', 'cli', 'signed-decision', 'default'];
 const BLOCK_KINDS: readonly string[] = ['plan', 'pr', 'lane', 'work-order'];
 
-const TITLE_MAX_CHARS = 200;
+/** The most UTF-8 bytes a question title may take; readers bound by the same number. */
+export const OWNER_QUESTION_TITLE_MAX_BYTES = 200;
 const BODY_MAX_CHARS = 8192;
 const ID_MAX_CHARS = 256;
 const OPTION_ID_MAX_CHARS = 64;
 const OPTION_TEXT_MAX_CHARS = 1024;
 const ANSWER_TEXT_MAX_CHARS = 4096;
 const RECORD_JSON_MAX_CHARS = 32768;
-const IDEMPOTENCY_KEY_PATTERN = /^[\x21-\x7e]{1,256}$/;
+/** The shape of an idempotency key; an asker that derives its key from free text checks it first. */
+export const OWNER_QUESTION_KEY_PATTERN = /^[\x21-\x7e]{1,256}$/;
 
 /**
  * The smallest JSON a valid option can serialize to (one non-empty character
@@ -53,7 +55,8 @@ const MAX_OPTION_COUNT = Math.floor((RECORD_JSON_MAX_CHARS + 1) / (MIN_OPTION_JS
 
 /** The same bound for `blocks`, from the smallest valid block (`kind: 'plan'`). */
 const MIN_BLOCK_JSON_CHARS = JSON.stringify({ kind: 'plan', ref: 'a' }).length;
-const MAX_BLOCK_COUNT = Math.floor((RECORD_JSON_MAX_CHARS + 1) / (MIN_BLOCK_JSON_CHARS + 1));
+/** The most blocks a question may carry; readers bound by the same number. */
+export const OWNER_QUESTION_MAX_BLOCKS = Math.floor((RECORD_JSON_MAX_CHARS + 1) / (MIN_BLOCK_JSON_CHARS + 1));
 
 /**
  * Who answered: the literal 'owner' or `agent:<id>` with 1 to 128 id
@@ -61,6 +64,9 @@ const MAX_BLOCK_COUNT = Math.floor((RECORD_JSON_MAX_CHARS + 1) / (MIN_BLOCK_JSON
  * character-class regex linear-time with no backtracking.
  */
 export const OWNER_QUESTION_ACTOR_PATTERN = /^agent:[A-Za-z0-9._-]{1,128}$/;
+
+/** Who answered, for a signed-in person: `user:` and the opaque account id. */
+export const OWNER_QUESTION_USER_ACTOR_PATTERN = /^user:acc_[0-9a-f]{32}$/;
 
 /**
  * Every own key a record may carry (19). `readPlainObjectWithOptional` refuses
@@ -233,8 +239,9 @@ function normaliseTimestamp(field: string, value: string): string {
  * absent actor reads as 'owner' and anything else is refused. A default answer
  * is always `default-rule`, and `default-rule` is valid on no other route, so a
  * default is never recorded as the owner's or an agent's answer. Every other
- * answer accepts 'owner' or `agent:<id>`; a missing actor reads as 'owner' at
- * every schema version until FVM2b tightens the writers. The thrown error
+ * answer accepts 'owner' or `agent:<id>`, and a web answer also
+ * `user:<account id>`; a missing actor reads as 'owner' at every schema
+ * version until FVM2b tightens the writers. The thrown error
  * never echoes the refused value.
  */
 export function validateAnswerActor(
@@ -265,7 +272,9 @@ export function validateAnswerActor(
   }
   if (
     typeof actor !== 'string' ||
-    (actor !== 'owner' && !OWNER_QUESTION_ACTOR_PATTERN.test(actor)) ||
+    (actor !== 'owner' &&
+      !OWNER_QUESTION_ACTOR_PATTERN.test(actor) &&
+      !(answeredVia === 'web' && OWNER_QUESTION_USER_ACTOR_PATTERN.test(actor))) ||
     containsSecretShape(actor)
   ) {
     throw new Error('OwnerQuestion answer actor must be owner or agent:<id>');
@@ -334,7 +343,7 @@ export class OwnerQuestion {
     }
     const questionId = readText('questionId', safeInput.questionId, ID_MAX_CHARS);
     const askedBy = readText('askedBy', safeInput.askedBy, ID_MAX_CHARS);
-    const title = readText('title', safeInput.title, TITLE_MAX_CHARS);
+    const title = readText('title', safeInput.title, OWNER_QUESTION_TITLE_MAX_BYTES);
     const body = readText('body', safeInput.body, BODY_MAX_CHARS);
     if (!Number.isInteger(safeInput.revision) || safeInput.revision < 1) {
       throw new Error('OwnerQuestion requires a positive integer revision of at least 1');
@@ -535,7 +544,7 @@ export class OwnerQuestion {
   private static readBlocks(
     blocks: readonly OwnerQuestionBlockRecord[] | undefined,
   ): readonly OwnerQuestionBlockRecord[] {
-    const bounded = readBoundedArray(blocks ?? [], 'blocks', MAX_BLOCK_COUNT);
+    const bounded = readBoundedArray(blocks ?? [], 'blocks', OWNER_QUESTION_MAX_BLOCKS);
     if (bounded === null) {
       throw new Error('OwnerQuestion blocks must be an array');
     }
@@ -844,7 +853,7 @@ function readIdempotencyKey(input: OwnerQuestionRecordInput): string | undefined
   }
   if (
     typeof value !== 'string' ||
-    !IDEMPOTENCY_KEY_PATTERN.test(value) ||
+    !OWNER_QUESTION_KEY_PATTERN.test(value) ||
     containsSecretShape(value)
   ) {
     throw new Error('OwnerQuestion idempotencyKey must be 1 to 256 printable ASCII characters without spaces');

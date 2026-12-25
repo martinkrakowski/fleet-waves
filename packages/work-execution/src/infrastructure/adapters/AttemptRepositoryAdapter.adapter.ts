@@ -7,18 +7,28 @@
  * JSON via atomic temp-file-then-rename writes under an exclusive lock when `stateDir` is configured.
  * With `readOnly` the store never writes: an unreadable file is a read
  * error with no quarantine copy, and every save is refused.
+ * With `database` the records live in the `attempt` table of a state database
+ * instead, under the same rules.
+ * A marker in `attempts.json` (see `store-marker.ts`) says the same of the
+ * state directory: the records are in its `work-execution.db`. The file alone
+ * decides, on every read and save.
+ * While the database's row says shadow, the file stays the truth and each saved
+ * record is also written to the database (see `attempt-shadow-writer.ts`).
  */
 
-import { promises as fs } from 'node:fs';
+import { promises as fs, lstatSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 
-import type { AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
+import type { AttemptKind, AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
 import { ATTEMPT_RECORD_SCHEMA_VERSION, readAttemptHandoff } from '../../domain/execution-records.js';
-import { readStoredSeatSelection } from '../../domain/execution-record-readers.js';
+import { readStoredAgyRunFields, readStoredSeatSelection } from '../../domain/execution-record-readers.js';
 import {
   AttemptRevisionConflictError,
   type AttemptRepositoryPort,
 } from '../../application/ports/out/AttemptRepositoryPort.out-port.js';
+import { ATTEMPT_OUTCOMES } from '../../domain/value-objects/AttemptOutcome.vo.js';
+import { ATTEMPT_STATES } from '../../domain/value-objects/AttemptState.vo.js';
+import { STOP_REASONS } from '../../domain/value-objects/StopReason.vo.js';
 import type { ChangeSignal, ChangeSignalPort } from '../../application/ports/out/ChangeSignalPort.out-port.js';
 import { NoopChangeSignalAdapter } from './NoopChangeSignalAdapter.adapter.js';
 import {
@@ -35,6 +45,23 @@ import {
   writeBytesAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import {
+  listAllAttemptRows,
+  readAttemptRow,
+  readWorkOrderAttemptRows,
+  writeAttemptRow,
+  type AttemptRowSource,
+} from '../state-database/sqlite-attempt-rows.js';
+import { writeAttemptShadow } from '../state-database/attempt-shadow-writer.js';
+import { StateDatabaseRefusedError } from '../state-database/open-state-connection.js';
+import { openStateDatabase, type StateDatabase, type StateStatements } from '../state-database/state-database.js';
+import {
+  readStoreMarker,
+  STATE_DATABASE_FILE_NAME,
+  StateStoreMovedRefusedError,
+  STORE_MARKER_MAX_BYTES,
+} from '../state-database/store-marker.js';
+import { ensureWorkExecutionSchema } from '../state-database/work-execution-schema.js';
 import { noteStateRead, timeLockWait, timeStateWrite } from './PassPhaseRecorder.adapter.js';
 
 /** The schema-version policy of `attempts.json` (Q5a, D6). */
@@ -62,6 +89,11 @@ export interface AttemptRepositoryAdapterOptions {
   readonly readOnly?: boolean;
   /** The most bytes of `attempts.json` to read or write; defaults to `ATTEMPT_STORE_MAX_BYTES`. */
   readonly maxBytes?: number;
+  /**
+   * Keep the records in this state database instead of a file; the caller has already prepared
+   * its schema, and `filePath` is only used in errors. Cannot be combined with `stateDir`.
+   */
+  readonly database?: { readonly handle: StateDatabase; readonly filePath: string };
 }
 
 /** Identity established at dispatch time; lifecycle fields may change, these may not. */
@@ -74,10 +106,207 @@ const immutableAttemptIdentityFields = [
   'baseCommit',
 ] as const;
 
+type AttemptDatabase = NonNullable<AttemptRepositoryAdapterOptions['database']> & {
+  /** Runs first in every transaction and refuses it by throwing. */
+  readonly check?: (statements: StateStatements) => void;
+};
+
+const SELECT_STORE_STATE =
+  'SELECT substr(mode, 1, 16) AS mode, substr(generation, 1, 33) AS generation FROM store_state WHERE store = ?';
+
+/** The database is the truth only while its own row says so, under the generation the marker names. */
+function assertSwitched(statements: StateStatements, generation: string): void {
+  const row = statements.get(SELECT_STORE_STATE, 'attempts') as { mode?: unknown; generation?: unknown } | undefined;
+  if (row?.mode !== 'database') {
+    throw new StateStoreMovedRefusedError('not-switched');
+  }
+  if (row.generation !== generation) {
+    throw new StateStoreMovedRefusedError('generation-differs');
+  }
+}
+
+/** Opens an existing database that already holds a schema; a reader never creates a file or a table. */
+function openMovedDatabase(filePath: string): StateDatabase {
+  // An empty file is refused before it is opened, because opening it would write its header.
+  if (statSync(filePath, { throwIfNoEntry: false })?.size === 0) {
+    throw new StateStoreMovedRefusedError('database-empty');
+  }
+  let handle: StateDatabase;
+  try {
+    handle = openStateDatabase({ filePath, create: false });
+  } catch (error) {
+    if (error instanceof StateDatabaseRefusedError && error.reason === 'file-missing') {
+      throw new StateStoreMovedRefusedError('database-missing');
+    }
+    throw error;
+  }
+  try {
+    const answer = handle.read((statements) => statements.get('PRAGMA user_version'));
+    if ((answer as { user_version?: unknown } | undefined)?.user_version === 0) {
+      throw new StateStoreMovedRefusedError('database-empty');
+    }
+    ensureWorkExecutionSchema(handle);
+  } catch (error) {
+    handle.close();
+    throw error;
+  }
+  return handle;
+}
+
+/** One handle per state directory and generation, shared by every adapter of the process. */
+const MOVED_DATABASES = new Map<string, { readonly identity: string; readonly handle: StateDatabase }>();
+
+/**
+ * The kept handle, as long as the path still names the file it was opened on. A removed file is refused and a
+ * replaced one is opened again: a save through the old handle would reach a file that nothing reads.
+ */
+function liveHandle(filePath: string, generation: string): StateDatabase {
+  const key = JSON.stringify([filePath, generation]);
+  const status = lstatSync(filePath, { throwIfNoEntry: false, bigint: true });
+  const identity = `${status?.dev}:${status?.ino}`;
+  const kept = MOVED_DATABASES.get(key);
+  if (kept?.identity === identity) return kept.handle;
+  MOVED_DATABASES.delete(key);
+  kept?.handle.close();
+  const handle = openMovedDatabase(filePath);
+  MOVED_DATABASES.set(key, { identity, handle });
+  return handle;
+}
+
+function movedDatabase(stateDir: string, generation: string): AttemptDatabase {
+  const filePath = path.resolve(stateDir, STATE_DATABASE_FILE_NAME);
+  return {
+    filePath,
+    check: (statements) => assertSwitched(statements, generation),
+    // Resolved at each use, so that no `await` lies between looking at the file and the transaction.
+    get handle() {
+      return liveHandle(filePath, generation);
+    },
+  };
+}
+
+/**
+ * The generation a marker at `target` names. Anything else, a failed read included, is `undefined`: the file
+ * path then reads the file again and judges it.
+ */
+async function markerGenerationAt(target: string): Promise<string | undefined> {
+  try {
+    const read = await readBoundedStoreBytes(target, STORE_MARKER_MAX_BYTES);
+    if (read.status !== 'ok') return undefined;
+    const marker = readStoreMarker(read.bytes, 'attempts');
+    return marker.kind === 'marker' ? marker.generation : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function rowSource(database: AttemptDatabase): AttemptRowSource {
+  return { parse: parseVersionedAttemptStateRecord, filePath: database.filePath };
+}
+
+/** One transaction: the stored row is read, checked by `guardExisting` and written. */
+function saveToDatabase(
+  database: AttemptDatabase,
+  record: AttemptRecord,
+  guardExisting: (existing: AttemptRecord) => void,
+): void {
+  database.handle.write((statements) => {
+    database.check?.(statements);
+    const existing = readAttemptRow(statements, record.id, rowSource(database));
+    if (existing !== null) {
+      guardExisting(existing);
+    }
+    writeAttemptRow(statements, normalizeRecord(record));
+  });
+}
+
+const byCreation = (a: AttemptRecord, b: AttemptRecord): number => a.createdAtIso.localeCompare(b.createdAtIso);
+const byNewestUpdate = (a: AttemptRecord, b: AttemptRecord): number => b.updatedAtIso.localeCompare(a.updatedAtIso);
+
+type FieldRule = (value: unknown) => boolean;
+
+const RESERVED_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+const REQUIRED_KEYS = ['id', 'workOrderId'] as const;
+const ATTEMPT_KINDS: readonly AttemptKind[] = ['initial', 'fix'];
+
+const isString: FieldRule = (value) => typeof value === 'string';
+const isStringOrNull: FieldRule = (value) => value === null || isString(value);
+const isCount: FieldRule = (value) => Number.isSafeInteger(value) && (value as number) >= 0;
+const isObjectOrNull: FieldRule = (value) => typeof value === 'object' && !Array.isArray(value);
+const oneOf = (known: readonly unknown[]): FieldRule => (value) => known.includes(value);
+
+/** The keys that may be absent, each with the rule its value meets when the key is there. */
+const OPTIONAL_KEY_RULES: readonly (readonly [string, FieldRule])[] = [
+  ['kind', oneOf(ATTEMPT_KINDS)],
+  ['state', oneOf(ATTEMPT_STATES)],
+  ['outcome', oneOf([null, ...ATTEMPT_OUTCOMES])],
+  ['stopReason', oneOf(STOP_REASONS)],
+  ['worktreePath', isString],
+  ['baseCommit', isString],
+  ['createdAtIso', isString],
+  ['updatedAtIso', isString],
+  ['priorAttemptId', isStringOrNull],
+  ['sessionId', isStringOrNull],
+  ['briefDigest', isStringOrNull],
+  ['briefPackagePath', isStringOrNull],
+  ['fixNumber', isCount],
+  ['dispatchRevision', isCount],
+  ['completionReceipt', isObjectOrNull],
+  ['artifacts', isObjectOrNull],
+  ['usage', isObjectOrNull],
+  ['runner', isObjectOrNull],
+];
+
+/**
+ * The first key of a parsed JSON object that breaks a rule, or `undefined` when none does. Only `id` and
+ * `workOrderId` are required; an unknown key is kept, so that an older build can read what a newer one wrote.
+ */
+function brokenField(candidate: Record<string, unknown>): string | undefined {
+  return (
+    RESERVED_KEYS.find((key) => Object.hasOwn(candidate, key)) ??
+    REQUIRED_KEYS.find((key) => !Object.hasOwn(candidate, key) || !isString(candidate[key])) ??
+    OPTIONAL_KEY_RULES.find(([key, holds]) => Object.hasOwn(candidate, key) && !holds(candidate[key]))?.[0]
+  );
+}
+
 function isAttemptRecord(value: unknown): value is AttemptRecord {
   if (typeof value !== 'object' || value === null) return false;
-  const candidate = value as Record<string, unknown>;
-  return typeof candidate.id === 'string' && typeof candidate.workOrderId === 'string';
+  return brokenField(value as Record<string, unknown>) === undefined;
+}
+
+/** A save refused for one field. It names the attempt and the field, never the value. */
+class AttemptRecordFieldError extends Error {
+  constructor(field: string, attemptId: string | null) {
+    const attempt = attemptId === null ? '' : ` on attempt ${attemptId}`;
+    super(`Invalid field ${field}${attempt}: the record was not saved`);
+    this.name = 'AttemptRecordFieldError';
+  }
+}
+
+/** A store gives an id back unchanged only when it is non-empty, well-formed text without a NUL character. */
+function isStorableId(id: string): boolean {
+  return id !== '' && !id.includes('\u0000') && !/\p{Surrogate}/u.test(id);
+}
+
+/** The JSON form of a record, which is what the stores write. */
+function jsonForm(record: AttemptRecord): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(record)) as Record<string, unknown>;
+}
+
+/** The read rules applied to what a save would write, so that no save writes what the next read refuses. */
+function assertFieldsForSave(record: AttemptRecord): void {
+  const written = jsonForm(record);
+  const { id, workOrderId } = written;
+  if (typeof id !== 'string' || !isStorableId(id)) {
+    throw new AttemptRecordFieldError('id', null);
+  }
+  if (typeof workOrderId !== 'string' || !isStorableId(workOrderId)) {
+    throw new AttemptRecordFieldError('workOrderId', id);
+  }
+  const field = brokenField(written);
+  if (field !== undefined) {
+    throw new AttemptRecordFieldError(field, id);
+  }
 }
 
 /**
@@ -200,7 +429,7 @@ function normalizeRecordBody(record: AttemptRecord): AttemptRecord {
 
 /**
  * The versioned reader's record parser, shared with `fleet-v2 state check`:
- * the `schemaVersion` check runs first, then the body's identity check.
+ * the `schemaVersion` check runs first, then the body's field rules.
  */
 export function parseVersionedAttemptStateRecord(raw: unknown): VersionedRecordParseResult<AttemptRecord> {
   const versionCheck = readStoreRecordSchemaVersion(raw, ATTEMPT_STORE_VERSION_POLICY);
@@ -227,6 +456,7 @@ export function parseVersionedAttemptStateRecord(raw: unknown): VersionedRecordP
     }
     record = { ...record, seatSelection: seat.selection };
   }
+  record = readStoredAgyRunFields(record);
   return { status: 'ok', record: normalizeRecord(record), schemaVersion: versionCheck.schemaVersion };
 }
 
@@ -271,6 +501,8 @@ interface ParsedSnapshot {
   identity?: FileIdentity;
   settled?: boolean;
   readonly records: Map<string, AttemptRecord>;
+  /** Set when the file is a marker: the records are in the database of this generation, and none are here. */
+  readonly movedTo?: string;
   /** Each record's JSON text, made on first use, so a copy is one small parse. */
   readonly texts: Map<string, string>;
 }
@@ -296,14 +528,29 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   private readonly changeSignal: ChangeSignalPort;
   private readonly maxBytes: number;
   private signalEmitFailuresCount = 0;
+  private shadowFailuresCount = 0;
 
   constructor(private readonly options?: AttemptRepositoryAdapterOptions) {
+    if (options?.database !== undefined && options.stateDir !== undefined) {
+      throw new Error('AttemptRepositoryAdapter takes either a database or a state directory, not both');
+    }
     this.changeSignal = options?.changeSignal ?? new NoopChangeSignalAdapter();
     this.maxBytes = options?.maxBytes ?? ATTEMPT_STORE_MAX_BYTES;
   }
 
   get signalEmitFailures(): number {
     return this.signalEmitFailuresCount;
+  }
+
+  /** Saves that reached the file but not the shadow database. */
+  get shadowFailures(): number {
+    return this.shadowFailuresCount;
+  }
+
+  private shadow(stateDir: string, record: AttemptRecord): void {
+    if (writeAttemptShadow(stateDir, record).kind === 'failed') {
+      this.shadowFailuresCount += 1;
+    }
   }
 
   private signal(sig: ChangeSignal): void {
@@ -317,6 +564,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
   async saveAttempt(input: AttemptRecord): Promise<void> {
     assertStoreWritable(this.options?.readOnly === true, 'AttemptRepositoryAdapter');
     const record = validateSeatSelectionForSave(validateHandoffForSave(input));
+    assertFieldsForSave(record);
     const stateDir = this.options?.stateDir;
     const guardExisting = (existing: AttemptRecord): void => {
       // Immutable identity fields are guarded first: a stale revision must
@@ -340,17 +588,24 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     };
 
     if (stateDir === undefined) {
-      const existing = this.inMemoryRecords.get(record.id);
-      if (existing !== undefined) {
-        guardExisting(existing);
-      }
-      this.inMemoryRecords.set(record.id, normalizeRecord(record));
+      this.saveWithoutFile(record, guardExisting);
       this.signal({ kind: 'attempt', id: record.id, stateFile: null, before: null, written: null });
       return;
     }
 
     const target = path.join(stateDir, 'attempts.json');
     const lockPath = path.join(stateDir, 'attempts.json.lock');
+
+    const saveToMoved = (generation: string): void => {
+      saveToDatabase(movedDatabase(stateDir, generation), record, guardExisting);
+    };
+    const movedBeforeLock = await markerGenerationAt(target);
+    if (movedBeforeLock !== undefined) {
+      saveToMoved(movedBeforeLock);
+      this.signal({ kind: 'attempt', id: record.id, stateFile: null, before: null, written: null });
+      return;
+    }
+    let movedUnderLock = false;
 
     let before: ChangeSignal['before'] = null;
     let written: ChangeSignal['written'] = null;
@@ -363,12 +618,19 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       } catch {
         before = null;
       }
-      const records = new Map((await this.readRecordsFromDisk(target, 'exact')).records);
+      const current = await this.readRecordsFromDisk(target, 'exact');
+      if (current.movedTo !== undefined) {
+        movedUnderLock = true;
+        saveToMoved(current.movedTo);
+        return;
+      }
+      const records = new Map(current.records);
       const existing = records.get(record.id);
       if (existing !== undefined) {
         guardExisting(existing);
       }
-      records.set(record.id, normalizeRecord(record));
+      const saved = normalizeRecord(record);
+      records.set(record.id, saved);
       const bytes = Buffer.from(`${JSON.stringify([...records.values()], null, 2)}\n`, 'utf8');
       if (bytes.length > this.maxBytes) {
         throw new Error(`attempts.json would exceed ${this.maxBytes} bytes: attempt ${record.id} was not saved`);
@@ -380,57 +642,89 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       } catch {
         written = null;
       }
+      this.shadow(stateDir, saved);
     }));
 
     this.signal({
       kind: 'attempt',
       id: record.id,
-      stateFile: path.resolve(target),
-      before,
+      stateFile: movedUnderLock ? null : path.resolve(target),
+      before: movedUnderLock ? null : before,
       written,
     });
   }
 
-  async findAttemptById(attemptId: string): Promise<AttemptRecord | null> {
+  /** The stores with no state file: the database when one is given, else memory. */
+  private saveWithoutFile(record: AttemptRecord, guardExisting: (existing: AttemptRecord) => void): void {
+    const database = this.options?.database;
+    if (database !== undefined) {
+      saveToDatabase(database, record, guardExisting);
+      return;
+    }
+    const existing = this.inMemoryRecords.get(record.id);
+    if (existing !== undefined) {
+      guardExisting(existing);
+    }
+    this.inMemoryRecords.set(record.id, normalizeRecord(record));
+  }
+
+  /** Where this call reads from: a database, the parsed state file, or (neither) memory. */
+  private async readSource(): Promise<{ database?: AttemptDatabase; snapshot?: ParsedSnapshot }> {
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
+      return { database: this.options?.database };
+    }
+    const snapshot = await this.readRecordsFromDisk(path.join(stateDir, 'attempts.json'));
+    return snapshot.movedTo === undefined ? { snapshot } : { database: movedDatabase(stateDir, snapshot.movedTo) };
+  }
+
+  async findAttemptById(attemptId: string): Promise<AttemptRecord | null> {
+    const { database, snapshot } = await this.readSource();
+    if (database !== undefined) {
+      return database.handle.read((statements) => {
+        database.check?.(statements);
+        return readAttemptRow(statements, attemptId, rowSource(database));
+      });
+    }
+    if (snapshot === undefined) {
       const stored = this.inMemoryRecords.get(attemptId);
       return stored === undefined ? null : copyHandoff(stored);
     }
-    const target = path.join(stateDir, 'attempts.json');
-    const snapshot = await this.readRecordsFromDisk(target);
     const found = snapshot.records.get(attemptId);
     return found === undefined ? null : detach(snapshot, found);
   }
 
   async listAttemptsByWorkOrder(workOrderId: string): Promise<readonly AttemptRecord[]> {
-    const stateDir = this.options?.stateDir;
-    if (stateDir === undefined) {
+    const { database, snapshot } = await this.readSource();
+    if (database !== undefined) {
+      return database.handle
+        .read((statements) => {
+          database.check?.(statements);
+          return readWorkOrderAttemptRows(statements, workOrderId, rowSource(database));
+        })
+        .sort(byCreation);
+    }
+    if (snapshot === undefined) {
       return [...this.inMemoryRecords.values()]
         .filter((record) => record.workOrderId === workOrderId)
         .map(copyHandoff)
-        .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
+        .sort(byCreation);
     }
-    const target = path.join(stateDir, 'attempts.json');
-    const snapshot = await this.readRecordsFromDisk(target);
     return [...snapshot.records.values()]
       .filter((record) => record.workOrderId === workOrderId)
       .map((record) => detach(snapshot, record))
-      .sort((a, b) => a.createdAtIso.localeCompare(b.createdAtIso));
+      .sort(byCreation);
   }
 
   async listAllAttempts(): Promise<readonly AttemptRecord[]> {
-    const stateDir = this.options?.stateDir;
-    if (stateDir === undefined) {
-      return [...this.inMemoryRecords.values()].map(copyHandoff).sort((a, b) =>
-        b.updatedAtIso.localeCompare(a.updatedAtIso),
-      );
+    const { database, snapshot } = await this.readSource();
+    if (database !== undefined) {
+      return listAllAttemptRows(database.handle, rowSource(database), database.check).sort(byNewestUpdate);
     }
-    const target = path.join(stateDir, 'attempts.json');
-    const snapshot = await this.readRecordsFromDisk(target);
-    return [...snapshot.records.values()].map((record) => detach(snapshot, record)).sort((a, b) =>
-      b.updatedAtIso.localeCompare(a.updatedAtIso),
-    );
+    if (snapshot === undefined) {
+      return [...this.inMemoryRecords.values()].map(copyHandoff).sort(byNewestUpdate);
+    }
+    return [...snapshot.records.values()].map((record) => detach(snapshot, record)).sort(byNewestUpdate);
   }
 
   /** A file that was not read at all: no quarantine copy is made of it, and nothing overwrites it. */
@@ -478,6 +772,10 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
           return { bytes: Buffer.alloc(0), records: map, texts: new Map() };
         }
         throw error;
+      }
+      const marker = readStoreMarker(buffer, 'attempts');
+      if (marker.kind === 'marker') {
+        return { bytes: buffer, records: map, texts: new Map(), movedTo: marker.generation };
       }
       const snapshot = PARSED_SNAPSHOTS.get(target);
       if (snapshot !== undefined && snapshot.bytes.equals(buffer)) {

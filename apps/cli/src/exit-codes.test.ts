@@ -58,6 +58,16 @@ describe('exitCodeForResult allow-list', () => {
     expect(exitCodeForResult({ items: [] }, 'attempt', 'list')).toBe(1);
   });
 
+  it('returns 1 for a question list whose page was refused, and 0 for a served page', () => {
+    for (const reason of ['invalid-limit', 'invalid-cursor', 'unknown-cursor']) {
+      const refused = { questions: [], page: { outcome: 'refused', reason } };
+      expect(exitCodeForResult(refused, 'questions', 'list'), reason).toBe(1);
+    }
+    const served = { questions: [], page: { outcome: 'page', nextBefore: null } };
+    expect(exitCodeForResult(served, 'questions', 'list')).toBe(0);
+    expect(exitCodeForResult({ questions: [] }, 'questions', 'list')).toBe(0);
+  });
+
   it('keeps the special-cased subcommands', () => {
     expect(exitCodeForResult({ outcome: 'answered' }, 'questions', 'wait')).toBe(0);
     expect(exitCodeForResult({ outcome: 'expired' }, 'questions', 'wait')).toBe(1);
@@ -74,6 +84,8 @@ const UNREACHABLE_FROM_GENERIC = new Set<string>([
   'suggested', // work-order register: a suggestion shape the generic handler does not return
   'previewed', // PrepareBriefPackagePort.previewBriefPackage: not exposed by the brief group
   'receipts-passed', // AssessHeadAcceptancePort.assessHeadReceipts: not exposed by the evidence group
+  'pinned', // PreviewSeatSelectionPort: `attempt next-seat` answers it as `selected`
+  'exhausted', // PreviewSeatSelectionPort: `attempt next-seat` answers it as `refused`
 ]);
 
 const HANDLER_SOURCES = [

@@ -4,7 +4,7 @@
  * merged changes and the usage outside the platform come from `--input`; the run journal is not read.
  */
 
-import { readFileSync } from 'node:fs';
+import { closeSync, openSync, readSync } from 'node:fs';
 import { types } from 'node:util';
 
 import { buildChangeCostReport, isZonedIsoDateTime, parseChangeCostInput } from '@fleet/work-execution';
@@ -132,6 +132,25 @@ function tableLine(row: ChangeCostRow): string {
   return `| ${cells.join(' | ')} |`;
 }
 
+/** What each model cost per merged change; nothing at all when no model is on record. */
+function modelTable({ byModel }: ChangeCostPeriod): readonly string[] {
+  if (byModel.length === 0) {
+    return [];
+  }
+  const columns = ['Model', 'Changes', 'Metered cost per change', 'Tokens per change'];
+  return [
+    'Lanes by model:',
+    '',
+    `| ${columns.join(' | ')} |`,
+    `|${' --- |'.repeat(columns.length)}`,
+    ...byModel.map((one) => {
+      const tokens = averageText(one.tokensPerChange, (value) => tokenCell(value, 'unknown'));
+      return `| ${one.model} | ${one.changes} | ${averageText(one.usdPerChange, usd)} | ${tokens} |`;
+    }),
+    '',
+  ];
+}
+
 export function renderChangeCostMarkdown(report: ChangeCostReport): string {
   const { period } = report;
   const columns = [
@@ -160,6 +179,7 @@ export function renderChangeCostMarkdown(report: ChangeCostReport): string {
     `|${' --- |'.repeat(columns.length)}`,
     ...report.rows.map(tableLine),
     '',
+    ...modelTable(period),
   ].join('\n');
 }
 
@@ -233,6 +253,32 @@ async function readNotStarted(runtime: FleetCliRuntime, planSeats: readonly stri
     .map((attempt) => attempt.id));
 }
 
+/** The largest input file that is read. */
+const INPUT_MAX_BYTES = 16 * 1024 * 1024;
+
+/** The file's text, or null past the limit. Read in pieces, so a pipe is bounded as well as a file. */
+function readInput(path: string): string | null {
+  const handle = openSync(path, 'r');
+  try {
+    const pieces: Buffer[] = [];
+    const piece = Buffer.alloc(64 * 1024);
+    let length = 0;
+    for (;;) {
+      const bytesRead = readSync(handle, piece, 0, piece.length, null);
+      if (bytesRead === 0) {
+        return Buffer.concat(pieces).toString('utf8');
+      }
+      length += bytesRead;
+      if (length > INPUT_MAX_BYTES) {
+        return null;
+      }
+      pieces.push(Buffer.from(piece.subarray(0, bytesRead)));
+    }
+  } finally {
+    closeSync(handle);
+  }
+}
+
 export async function changeCostCommand(
   argv: readonly string[],
   io: CliIo,
@@ -251,7 +297,11 @@ export async function changeCostCommand(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(flags.input, 'utf8'));
+    const text = readInput(flags.input);
+    if (text === null) {
+      return refuse('input-too-large');
+    }
+    parsed = JSON.parse(text);
   } catch {
     return refuse('input-unreadable');
   }

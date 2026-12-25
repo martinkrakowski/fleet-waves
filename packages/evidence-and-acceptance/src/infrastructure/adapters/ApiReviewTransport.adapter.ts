@@ -40,7 +40,11 @@ import type {
   ReviewUnknownReason,
 } from '../../domain/evidence-records.js';
 import { REVIEW_FINISH_REASONS } from '../../domain/evidence-records.js';
-import { containsReviewSecretShape } from '../../domain/review-answer-schema.js';
+import {
+  containsDisallowedControlCharacters,
+  containsReviewSecretShape,
+  isSafeRelativeFilePath,
+} from '../../domain/review-answer-schema.js';
 import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
@@ -256,6 +260,7 @@ const SYSTEM_PROMPT = [
   'Report only defects you can prove from the diff shown. Do not report style preferences.',
   'When the change is sound, answer with result "pass" and an empty findings array.',
   'When you cannot tell, answer with result "unknown" rather than guessing.',
+  'A result "fail" must list at least one finding of severity "blocker" or "major" that gives the reason. When no single file or line fits, write it with filePath null and line null.',
   UNTRUSTED_INPUT_RULE,
 ].join('\n');
 
@@ -338,7 +343,10 @@ function readLine(value: unknown): number | null | 'invalid' {
   return value;
 }
 
-/** A non-blank string path, or null. */
+/**
+ * A non-blank string path, or null. A string that is not a safe repo-relative
+ * path also reads as null, so the finding is kept without its location.
+ */
 function readPath(value: unknown): string | null | 'invalid' {
   if (value === null || value === undefined) {
     return null;
@@ -346,7 +354,40 @@ function readPath(value: unknown): string | null | 'invalid' {
   if (typeof value !== 'string' || value.trim() === '') {
     return 'invalid';
   }
-  return value.trim();
+  const path = value.trim();
+  return isSafeRelativeFilePath(path) ? path : null;
+}
+
+/** Stored in place of a summary whose text is not kept. */
+const WITHHELD_FINDING_SUMMARY = 'finding text withheld';
+
+/**
+ * How much of a summary is read: the kept part and a margin, so a shape that
+ * crosses the cut is seen whole.
+ */
+const SUMMARY_SCAN_LENGTH = MAX_API_FINDING_SUMMARY + 512;
+
+/**
+ * The `sk-` of a hyphenated word such as `disk-full` or `task-12`: letters
+ * before it, then only segments that are all lower case, all capitals or all
+ * digits. It is read as prose.
+ */
+const HYPHENATED_WORD_SK =
+  /sk-(?<=(?<![A-Za-z0-9\\%])[A-Za-z]+sk-)(?=(?:[a-z]+|[A-Z]+|[0-9]+)(?:-(?:[a-z]+|[A-Z]+|[0-9]+))*(?![A-Za-z0-9_-]))/g;
+
+/**
+ * The stored form of a summary. Control characters become spaces before the
+ * shape check and the cut, so both see the text as it would be stored.
+ */
+function storedSummary(summary: string): string {
+  const head = summary.trimStart().slice(0, SUMMARY_SCAN_LENGTH);
+  const spaced = Array.from(head, (char) => (containsDisallowedControlCharacters(char) ? ' ' : char))
+    .join('')
+    .trim();
+  if (spaced === '' || containsReviewSecretShape(spaced.replace(HYPHENATED_WORD_SK, 'sk '))) {
+    return WITHHELD_FINDING_SUMMARY;
+  }
+  return spaced.slice(0, MAX_API_FINDING_SUMMARY);
 }
 
 const FINDING_KEYS = ['severity', 'summary', 'filePath', 'line'] as const;
@@ -415,7 +456,7 @@ function decodeFinding(raw: unknown, index: number): ReviewFindingRecord | 'inva
   return {
     findingId: `review-${index + 1}`,
     severity: severity as ReviewFindingRecord['severity'],
-    summary: summary.trim().slice(0, MAX_API_FINDING_SUMMARY),
+    summary: storedSummary(summary),
     filePath: decodedPath,
     line: decodedLine,
     state: 'unresolved',
@@ -639,20 +680,57 @@ export function findStatusCode(error: unknown, depth: number): number | undefine
   return undefined;
 }
 
+/**
+ * The name of an error. A platform `DOMException` carries it on the prototype,
+ * so it is read with the platform's own getter; any other object is read by own
+ * descriptor only. A value that throws while being looked at has no name.
+ */
+function readErrorName(error: object): unknown {
+  try {
+    if (error instanceof DOMException) {
+      return Reflect.get(DOMException.prototype, 'name', error);
+    }
+  } catch {
+    return undefined;
+  }
+  const own = readOwn(error, 'name');
+  return own.kind === 'value' ? own.value : undefined;
+}
+
+function isTimeLimit(error: object): boolean {
+  const name = readErrorName(error);
+  return name === 'AbortError' || name === 'TimeoutError';
+}
+
+/** True when an error further down the `cause` chain is a time limit. */
+function hasTimeLimitCause(error: object): boolean {
+  let current: object = error;
+  for (let depth = 1; depth <= 4; depth += 1) {
+    const cause = readOwn(current, 'cause');
+    if (cause.kind !== 'value' || typeof cause.value !== 'object' || cause.value === null) {
+      return false;
+    }
+    if (isTimeLimit(cause.value)) {
+      return true;
+    }
+    current = cause.value;
+  }
+  return false;
+}
+
 function classifyProviderFailure(error: unknown): { readonly reason: string; readonly code: 'timeout' | 'seat-busy' | 'transport-failed' | 'transport' } {
   // Round 2: these fields were read directly, so a provider-controlled getter
   // could run and throw, escaping the catch with the original error and its
-  // text. Both reads now go through the descriptor helper, which cannot run a
+  // text. Foreign fields go through the descriptor helper, which cannot run a
   // getter, and an own `name`/`statusCode` that IS accessor-backed is simply
   // not classified rather than trusted.
   if (typeof error !== 'object' || error === null) {
     return { reason: 'the reviewer endpoint could not be reached', code: 'transport' };
   }
 
-  const nameRead = readOwn(error, 'name');
-  const name = nameRead.kind === 'value' ? nameRead.value : undefined;
-  if (name === 'AbortError' || name === 'TimeoutError') {
-    return { reason: 'the review call exceeded its time limit', code: 'timeout' };
+  const timeLimit = { reason: 'the review call exceeded its time limit', code: 'timeout' } as const;
+  if (isTimeLimit(error)) {
+    return timeLimit;
   }
 
   const status = findStatusCode(error, 0);
@@ -662,6 +740,9 @@ function classifyProviderFailure(error: unknown): { readonly reason: string; rea
   if (status === 402 || status === 401 || status === 403) {
     // The class only: a provider message may carry a key prefix or an account id.
     return { reason: 'the reviewer endpoint refused the request', code: 'transport-failed' };
+  }
+  if (hasTimeLimitCause(error)) {
+    return timeLimit;
   }
   return { reason: 'the reviewer endpoint could not be reached', code: 'transport' };
 }
@@ -749,7 +830,7 @@ function buildPrompt(
     }
   }
   if (request.diffSummary !== undefined && request.diffSummary.trim() !== '') {
-    sections.push(`Scope: ${request.diffSummary.trim()}`);
+    sections.push(`Scope:\n${wrapUntrusted({ label: 'diff summary', text: request.diffSummary.trim(), nonce })}`);
   }
   if (request.reReview !== undefined && kind === 'code-review') {
     sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));

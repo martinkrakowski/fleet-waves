@@ -1,11 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 
-import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
-import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
-import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
-import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
+import { boundedFixDiff } from '../../domain/review-rereview.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
-import type { FindingSeverity, ReviewFindingRecord, ReviewKind, ReviewUnknownReason } from '../../domain/evidence-records.js';
+import type { FindingSeverity, ReviewFindingRecord, ReviewUnknownReason } from '../../domain/evidence-records.js';
 import { isWholeValuePlaceholder } from '../../domain/placeholder-evidence.js';
 import {
   MAX_REVIEW_REPLY_LENGTH,
@@ -23,114 +20,63 @@ import type { UnreadableReviewAnswerLabel } from '../../domain/review-answer-sch
 import { checkJsonDuplicateKeys } from '../../domain/json-duplicate-keys.js';
 import { parseReviewStreamGrammar, MAX_REVIEW_STREAM_LENGTH } from '../../domain/review-stream-grammar.js';
 import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceResult.vo.js';
-import type { ReviewTransportDiagnostic, ReviewUnavailableCode, RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
+import type { ReviewTransportDiagnostic, RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import type { ReviewRunnerRoute } from './ReviewTransportRouter.js';
 import { runSpawnOutcome, DEFAULT_MAX_BUFFER_BYTES } from './spawn-run.js';
+import {
+  classifySpawnErrorCode,
+  capUtf8Bytes,
+  MAX_TRANSPORT_STDERR_BYTES,
+  PERMANENT_SPAWN_ERRNOS,
+  ReviewTransportError,
+  safeRead,
+  transportFailureDiagnostic,
+} from './transport-errors.js';
+import {
+  BRIEF_VERIFY_HEAD_BASE_MISMATCH_REASON,
+  BRIEF_VERIFY_BASE_UNKNOWN_REASON,
+  requireKindPromptPlan,
+  DIFF_UNAVAILABLE_REASON,
+  MAX_OCM_PROMPT_BYTES,
+  PROMPT_TOO_LARGE_REASON,
+  classifyDiffForEmbedding,
+  buildReviewPrompt,
+  type KindPromptPlan,
+} from './review-prompt-builder.js';
 
-/**
- * A typed transport failure (KF-14a): the code is one fixed `ReviewUnavailableCode`,
- * never transport or forge text. Every refusal of the opencode review transport throws
- * `ReviewTransportError`; the router throws it for seat and tool refusals, and
- * `IndependentReviewAdapter` maps any other throw to `transport-failed`.
- */
-/**
- * True when `error` carries a timeout shape: an `AbortError` name, an
- * `ETIMEDOUT` code, or a timeout phrase in its message. A throwing getter is
- * a non-timeout, never a crash. Defined beside the transport error it
- * classifies and re-exported here for the adapter's callers.
- */
-export function isTimeoutError(error: unknown): boolean {
-  try {
-    if (typeof error !== 'object' || error === null || Array.isArray(error)) {
-      return false;
-    }
-    const candidate = error as { readonly name?: unknown; readonly code?: unknown; readonly message?: unknown };
-    if (candidate.name === 'AbortError' || candidate.code === 'ETIMEDOUT') {
-      return true;
-    }
-    return typeof candidate.message === 'string' && /timed?\s*out|timeout/i.test(candidate.message);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Spawn errnos that are permanent OS failures: the same command cannot
- * succeed on a retry. Classified `transport-failed` — journalled downstream
- * as `review-no-receipt` and counted against the review retry budget (never
- * described as non-retryable).
- */
-const PERMANENT_SPAWN_ERRNOS: ReadonlySet<string> = new Set([
-  'E2BIG',
-  'ENOENT',
-  'EACCES',
-  'ENOEXEC',
-]);
-
-/**
- * Classify a thrown spawn error. A timeout shape is `timeout`; a permanent
- * spawn errno is `transport-failed` (journalled downstream as
- * `review-no-receipt` and counted against the review retry budget); anything
- * else is `transport`. Hostile shapes (null, primitives, arrays, non-string
- * codes, throwing getters) read as `transport` without ever throwing.
- */
-export function classifySpawnErrorCode(error: unknown): 'timeout' | 'transport-failed' | 'transport' {
-  try {
-    if (isTimeoutError(error)) {
-      return 'timeout';
-    }
-    if (typeof error !== 'object' || error === null || Array.isArray(error)) {
-      return 'transport';
-    }
-    const code = safeRead(() => (error as { readonly code?: unknown }).code);
-    if (typeof code === 'string' && PERMANENT_SPAWN_ERRNOS.has(code)) {
-      return 'transport-failed';
-    }
-    return 'transport';
-  } catch {
-    return 'transport';
-  }
-}
-
-export class ReviewTransportError extends Error {
-  readonly code: ReviewUnavailableCode;
-  /** The bounded transport diagnostic (RV4); absent when the failure carried none. */
-  readonly diagnostic?: ReviewTransportDiagnostic;
-
-  constructor(message: string, code: ReviewUnavailableCode, diagnostic?: ReviewTransportDiagnostic) {
-    super(message);
-    this.name = 'ReviewTransportError';
-    this.code = code;
-    if (diagnostic !== undefined) {
-      this.diagnostic = diagnostic;
-    }
-  }
-}
-
-/** The bound on stderr that leaves the transport (RV4): 2048 bytes. */
-export const MAX_TRANSPORT_STDERR_BYTES = 2048;
-
-/** A data read that never throws: a throwing getter reads as `null`. */
-function safeRead<T>(read: () => T): T | null {
-  try {
-    return read();
-  } catch {
-    return null;
-  }
-}
-
-/** Cap a string at `maxBytes` UTF-8 bytes without throwing. */
-function capUtf8Bytes(text: string, maxBytes: number): string {
-  try {
-    if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
-      return text;
-    }
-    return Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8');
-  } catch {
-    return text.slice(0, maxBytes);
-  }
-}
+export {
+  classifySpawnErrorCode,
+  isTimeoutError,
+  MAX_TRANSPORT_STDERR_BYTES,
+  ReviewTransportError,
+  transportFailureDiagnostic,
+} from './transport-errors.js';
+export {
+  KIND_PROMPT_DIFF_COMPLETE,
+  KIND_PROMPT_TOOLS_ONLY,
+  REVIEW_REPLY_CONTRACT,
+  BRIEF_NOT_JUDGED_NOTE,
+  reviewChecklist,
+  BRIEF_CHECK_QUESTION,
+  BRIEF_VERIFY_CHECKLIST,
+  reviewKnownFalsePositives,
+  UNSUPPORTED_REVIEW_KIND_REASON,
+  BRIEF_VERIFY_HEAD_BASE_MISMATCH_REASON,
+  BRIEF_VERIFY_BASE_UNKNOWN_REASON,
+  kindPromptPlanOf,
+  requireKindPromptPlan,
+  MAX_OCM_EMBEDDED_DIFF_BYTES,
+  DIFF_UNAVAILABLE_REASON,
+  DIFF_TRUNCATED_REASON,
+  MAX_OCM_PROMPT_BYTES,
+  PROMPT_TOO_LARGE_REASON,
+  classifyDiffForEmbedding,
+  buildReviewPrompt,
+  briefInstructions,
+  type KindPromptPlan,
+  type DiffEmbedding,
+} from './review-prompt-builder.js';
 
 /** The bounded diagnostic of a spawn result; a throwing getter reads as null. */
 function spawnDiagnosticOf(result: OcmReviewTransportSpawnResult): ReviewTransportDiagnostic {
@@ -145,26 +91,6 @@ function spawnDiagnosticOf(result: OcmReviewTransportSpawnResult): ReviewTranspo
     timedOut,
     stderr: typeof stderr === 'string' ? capUtf8Bytes(stderr, MAX_TRANSPORT_STDERR_BYTES) : null,
     stdoutEmpty: typeof stdout === 'string' ? stdout.trim() === '' : null,
-  };
-}
-
-/**
- * The diagnostic of a failure that carried no spawn result (a spawn that
- * threw, or a refusal before any spawn): no exit code, the timeout shape, the
- * error class name (never the message), and no stdout reading. Never throws.
- */
-export function transportFailureDiagnostic(error: unknown): ReviewTransportDiagnostic {
-  // The thrown message is never copied: it may carry a secret or a path, and
-  // this package has no screen. Only the error class name travels.
-  const name = safeRead(() => {
-    const named = (error as { readonly name?: unknown } | null)?.name;
-    return typeof named === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(named) ? named : 'Error';
-  });
-  return {
-    exitCode: null,
-    timedOut: isTimeoutError(error),
-    stderr: capUtf8Bytes(`${name ?? 'Error'}: spawn threw`, MAX_TRANSPORT_STDERR_BYTES),
-    stdoutEmpty: null,
   };
 }
 
@@ -301,15 +227,6 @@ const FORBIDDEN_COMMAND_CHARACTERS: ReadonlySet<string> = new Set([
   '?',
   '[',
 ]);
-
-/** The kind prompt's statement that the embedded diff is the whole change. */
-export const KIND_PROMPT_DIFF_COMPLETE =
-  'The embedded diff above is the complete change between the base and the candidate head.';
-
-/** The kind prompt's tools sentence: read-only tools only, never a shell command. */
-export const KIND_PROMPT_TOOLS_ONLY =
-  'Inspect the candidate head only with the read-only tools (read, grep, glob, list). ' +
-  'Do not run any shell command: a bash or shell call voids this review whatever the command.';
 
 /** Longest shell command accepted as read-only proof. */
 export const MAX_REVIEW_COMMAND_LENGTH = 1000;
@@ -786,309 +703,6 @@ function extractToolName(record: Record<string, unknown>): string | null {
     return null;
   }
   return names.every((name) => name === names[0]) ? names[0] : null;
-}
-
-// Lane-written text is a prompt-injection surface: any future embedded
-// lane-written text (a full diff, file contents) must go through
-// `wrapUntrusted` with a per-prompt nonce, never pasted in directly.
-// The 200 characters asked for stay below the parser's `MAX_FINDING_SUMMARY_LENGTH`
-// on purpose: a reviewer that runs over a little is still read.
-export const REVIEW_REPLY_CONTRACT: string =
-  'When your review is complete, end your reply with exactly ONE fenced ```json block, placed at the very end of your reply:\n\n' +
-  '```json\n' +
-  '{"verdict":"PASS"|"FAIL","findings":[{"severity":"blocker"|"major"|"minor"|"nit","file":"<repo-relative path>","line":<positive int or null>,"summary":"<= 200 chars"}]}\n' +
-  '```\n\n' +
-  'Reply-contract rules:\n' +
-  '- Place this single ```json block at the very end of the reply, with no text after the closing fence and no other ```json block anywhere in the reply.\n' +
-  '- Close it with three backticks on their own line.\n' +
-  '- Use "findings":[] when there are no findings (at most 100 entries).\n' +
-  '- Include exact keys only: "verdict" and "findings" at the top level, and "severity", "file", "line", "summary" on each finding.\n' +
-  '- "file" must be a safe repo-relative path (no leading "/", "-", "~", or "..").\n' +
-  '- "line" must be a positive integer or null.\n' +
-  '- "summary" must be one non-empty sentence, at most 200 characters, and free of secrets.\n' +
-  '- Do not emit free-text VERDICT: or FINDING: lines: the outcome is read only from the validated ```json block.';
-
-/**
- * What a review whose prompt carries no brief is told about the brief. It is
- * the only trusted text of such a prompt that may name the brief at all.
- */
-export const BRIEF_NOT_JUDGED_NOTE: string =
-  'This review carries no brief. Whether the change does what its brief asks, or more than it asks, is judged by the separate brief-check review: ' +
-  'do not report that here. This excuses no real defect in the change: report one as usual.';
-
-/**
- * Failure-mode checklist of the review kinds that judge the change itself
- * (§3.3). Only a prompt that carries the brief asks about the brief; without
- * it the reviewer gets `BRIEF_NOT_JUDGED_NOTE` and is held to the claims it can see.
- */
-export function reviewChecklist(carriesBrief: boolean): string {
-  const items = [
-    ...(carriesBrief ? ['the change does what the brief asks, nothing more (scope drift);'] : []),
-    'claimed checks really pass, or are not claimed' +
-      (carriesBrief ? ';' : ' (judge the claims you can see; a claim you were not shown is not a finding);'),
-    'imports, APIs and files that do not exist;',
-    'state cleared on every exit path;',
-    'permissive defaults and fail-open branches;',
-    'the architecture rules: the domain is pure, ports live in application, I/O lives in infrastructure;',
-    'each finding names a concrete failure scenario.',
-  ];
-  return [
-    ...(carriesBrief ? [] : [BRIEF_NOT_JUDGED_NOTE]),
-    'Check every item below and report each item that fails as a finding:',
-    ...items.map((item, index) => `(${'abcdefg'.charAt(index)}) ${item}`),
-  ].join('\n');
-}
-
-/** The question a brief-check review answers, and how it reads the input-boundary line of the brief. */
-export const BRIEF_CHECK_QUESTION: string =
-  'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.\n\n' +
-  INPUT_BOUNDARY_RULE;
-
-/** The checklist of a pre-dispatch brief verification (CO18): the brief is checked against the code, no change exists yet. */
-export const BRIEF_VERIFY_CHECKLIST: string = [
-  'This is a pre-dispatch verification of the brief itself: no change exists yet, and the candidate head is the base commit the brief was written against.',
-  'Check every item below against the repository at the candidate head and report each item that fails as a finding:',
-  '(a) the contracts, ports and use-case types the brief names match the code at the base commit;',
-  '(b) the keys, request ids, digests and store shapes the brief specifies are deterministic;',
-  '(c) the brief keeps the domain pure and makes every refusal fail closed;',
-  '(d) every file, symbol, line range and gate command the brief cites exists at the base commit as stated;',
-  '(e) the exports and the production composition the brief describes leave no integration gap;',
-  '(f) each finding names a concrete defect of the brief, and its "file" is the repository file the brief cites wrongly or would change.',
-].join('\n');
-
-/**
- * Known false positives every conductor review prompt (a request with `kind`)
- * carries (RVP1). Trusted, constant text: never interpolated from a request,
- * never placed inside an untrusted block. The CLI and api transports call this
- * one function, so the three transports cannot drift. Without a brief the
- * reviewer cannot know who owns the generated barrel, so that rule does not ask.
- */
-export function reviewKnownFalsePositives(carriesBrief: boolean): string {
-  return [
-    'Known false positive (a fixed reviewer rule, not part of the change under review):',
-    'In JavaScript, `$` without the `m` flag matches only at the very end of the input. It does not match before a final newline: /^a$/.test("a\\n") is false. (Python and PCRE differ; with the `m` flag `$` does match before a newline.)',
-    'So never report that an exact end-anchored literal pattern, such as /^a$/ or /^foo$/, accepts a trailing newline merely for lacking the `m` flag: that one claim is false. Do report a pattern whose own quantifier or character class consumes the newline before `$`, such as /^[^/]+$/.test("name\\n") or /^[\\s\\S]+$/.test("a\\n") (both true without `m`): state the exact input string and the flags that prove it.',
-    carriesBrief
-      ? 'A generated barrel (`src/domain/index.ts`) outside the owned files of the brief is wired by the orchestrator: never report a missing re-export there. Report an edit to it only if the brief did not own it.'
-      : 'A generated barrel (`src/domain/index.ts`) may be wired by the orchestrator: never report a missing re-export there, nor the mere fact that the change edits it. Do report a defect inside such an edit.',
-  ].join('\n');
-}
-
-/** The fixed reason a kind with no prompt plan is refused; it never carries the kind value. */
-export const UNSUPPORTED_REVIEW_KIND_REASON = 'unsupported review kind';
-
-/**
- * The fixed reason a brief-verify review whose candidate head is not the
- * brief's base commit is refused; it carries no request text.
- */
-export const BRIEF_VERIFY_HEAD_BASE_MISMATCH_REASON =
-  'a pre-dispatch brief verification requires the candidate head to be the base commit the brief was written against';
-
-/**
- * The fixed reason a brief-verify review with no known base commit is refused;
- * it carries no request text. Without a base commit the head/base comparison
- * cannot run, so the prompt's claim that the candidate head is the brief's
- * base cannot be verified and the review can never pass.
- */
-export const BRIEF_VERIFY_BASE_UNKNOWN_REASON =
-  'a pre-dispatch brief verification requires a known base commit';
-
-/**
- * What one review kind's prompt needs: the brief, the base..head diff, and its
- * instruction text. `brief` also selects the wording of the checklist and of the
- * known false positives, so no prompt asks about a brief it does not carry.
- */
-export interface KindPromptPlan {
-  readonly brief: boolean;
-  readonly diff: boolean;
-  /**
-   * Whether the kind's review checks the repository at the candidate head, so
-   * the head must be the base commit the brief was written against; a
-   * different head, or an unknown base commit, is refused before any read or
-   * spawn.
-   */
-  readonly headIsBase: boolean;
-  readonly instructions: string;
-}
-
-/** The plan of a kind that judges the change itself: its checklist follows its brief flag. */
-function changeReviewPlan(brief: boolean): KindPromptPlan {
-  return { brief, diff: true, headIsBase: false, instructions: reviewChecklist(brief) };
-}
-
-// `Record<ReviewKind, ...>`: adding a kind to REVIEW_KINDS fails the build here until it gets its own plan.
-const KIND_PROMPT_PLANS: Readonly<Record<ReviewKind, KindPromptPlan>> = {
-  'brief-check': { brief: true, diff: true, headIsBase: false, instructions: BRIEF_CHECK_QUESTION },
-  'brief-verify': { brief: true, diff: false, headIsBase: true, instructions: BRIEF_VERIFY_CHECKLIST },
-  'code-review': changeReviewPlan(false),
-  'pre-merge': changeReviewPlan(false),
-};
-
-/** The plan of a kind, or `null` for anything that is not one of the four kinds (own keys only). */
-export function kindPromptPlanOf(kind: unknown): KindPromptPlan | null {
-  if (typeof kind !== 'string' || !Object.hasOwn(KIND_PROMPT_PLANS, kind)) {
-    return null;
-  }
-  return KIND_PROMPT_PLANS[kind as ReviewKind];
-}
-
-/** The plan of a kind, or the typed refusal: an unknown kind never gets another kind's prompt. */
-export function requireKindPromptPlan(kind: unknown): KindPromptPlan {
-  const plan = kindPromptPlanOf(kind);
-  if (plan === null) {
-    throw new ReviewTransportError(UNSUPPORTED_REVIEW_KIND_REASON, 'transport-failed');
-  }
-  return plan;
-}
-
-/** Byte cap for the diff embedded in a kind review prompt. */
-export const MAX_OCM_EMBEDDED_DIFF_BYTES = 119_000;
-
-/** The fixed reason a review is refused because the diff under review could not be read. */
-export const DIFF_UNAVAILABLE_REASON = 'diff-unavailable';
-/** The fixed reason a review is refused because the diff under review exceeded the embedding limit. */
-export const DIFF_TRUNCATED_REASON = 'diff-truncated';
-
-/**
- * Byte cap for the whole review prompt (instructions + brief + diff) before it
- * travels as a single `argv` element to `ocm-run` / `opencode run`. Linux caps
- * one argv element at 131,072 bytes; this leaves headroom below that limit.
- */
-export const MAX_OCM_PROMPT_BYTES = 125_000;
-
-/** The fixed reason a review is refused because the built prompt exceeded the single-argument limit. */
-export const PROMPT_TOO_LARGE_REASON = 'prompt-too-large';
-
-export type DiffEmbedding =
-  | { readonly kind: 'embedded'; readonly diff: string }
-  | { readonly kind: 'refused'; readonly reason: string };
-
-/**
- * Pure classification of a read diff before a review is sent. A throw, a
- * null, a non-string or a blank read means the change could not be seen; a
- * diff over the embedding cap means the review would judge only part of the
- * change. Either way the review is refused (`unknown`), never sent.
- */
-export function classifyDiffForEmbedding(diff: string | null): DiffEmbedding {
-  if (typeof diff !== 'string' || diff.trim() === '') {
-    return { kind: 'refused', reason: DIFF_UNAVAILABLE_REASON };
-  }
-  if (Buffer.byteLength(diff, 'utf8') > MAX_OCM_EMBEDDED_DIFF_BYTES) {
-    return { kind: 'refused', reason: DIFF_TRUNCATED_REASON };
-  }
-  return { kind: 'embedded', diff };
-}
-
-export function buildReviewPrompt(
-  request: RunIndependentReviewRequest,
-  nonce: string,
-  embeddedDiff?: string | null,
-  diffUnavailable?: boolean,
-  fixDiff: string | null = null,
-): string {
-  if (request.kind === undefined) {
-    return buildManualReviewPrompt(request, nonce);
-  }
-  return buildKindReviewPrompt(request, nonce, embeddedDiff, diffUnavailable, fixDiff);
-}
-
-/** The prompt a manual review (no kind) receives; byte-for-byte the pre-kind text. */
-function buildManualReviewPrompt(request: RunIndependentReviewRequest, nonce: string): string {
-  const sections: string[] = [
-    `Independent read-only code review for attempt "${request.attemptId}" at candidate head "${request.candidateHeadSha}".`,
-    'This review session is strictly read-only. Do not edit, create, delete, or modify any files.',
-    UNTRUSTED_INPUT_RULE,
-  ];
-
-  if (typeof request.diffSummary === 'string' && request.diffSummary.trim() !== '') {
-    const wrappedDiffSummary = wrapUntrusted({
-      label: 'diff summary',
-      text: request.diffSummary.trim(),
-      nonce,
-    });
-    sections.push(`Diff summary:\n${wrappedDiffSummary}`);
-  }
-
-  sections.push('Inspect the code changes and candidate head using read-only tools (read, grep, glob, list).\n' + REVIEW_REPLY_CONTRACT);
-
-  return sections.join('\n\n');
-}
-
-/** The brief block of a kind that carries the brief; a missing or blank brief is refused. */
-export function briefInstructions(request: RunIndependentReviewRequest, nonce: string, instructions: string): string {
-  if (typeof request.briefText !== 'string' || request.briefText.trim() === '') {
-    throw new ReviewTransportError(`a ${request.kind} review requires the brief text`, 'transport-failed');
-  }
-  const wrappedBrief = wrapUntrusted({ label: 'brief', text: request.briefText, nonce });
-  return `${BRIEF_INPUT_RULE}\n\nBrief:\n${wrappedBrief}\n\n${instructions}`;
-}
-
-/**
- * The prompt a conductor review (a request with `kind`) receives: the header
- * names the kind, the instructions come from the kind's plan, and a kind with
- * no plan is refused. `brief-check` and `brief-verify` carry the frozen brief
- * wrapped as untrusted; `brief-verify` never carries a diff, even when a
- * caller offers one — the worktree sits at the base commit, so there is no
- * change to embed.
- */
-function buildKindReviewPrompt(
-  request: RunIndependentReviewRequest,
-  nonce: string,
-  embeddedDiff?: string | null,
-  diffUnavailable?: boolean,
-  fixDiff: string | null = null,
-): string {
-  const plan = requireKindPromptPlan(request.kind);
-  const sections: string[] = [
-    `Independent read-only ${request.kind} review for attempt "${request.attemptId}" at candidate head "${request.candidateHeadSha}".`,
-    'This review session is strictly read-only. Do not edit, create, delete, or modify any files.',
-    UNTRUSTED_INPUT_RULE,
-    reviewKnownFalsePositives(plan.brief),
-  ];
-
-  if (typeof request.diffSummary === 'string' && request.diffSummary.trim() !== '') {
-    const wrappedDiffSummary = wrapUntrusted({
-      label: 'diff summary',
-      text: request.diffSummary.trim(),
-      nonce,
-    });
-    sections.push(`Diff summary:\n${wrappedDiffSummary}`);
-  }
-
-  sections.push(plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions);
-  if (request.kind === 'code-review' && request.reReview !== undefined) {
-    sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
-  }
-  sections.push(...reservedScopeSections(request, nonce));
-  const offeredDiff = plan.diff ? embeddedDiff : null;
-
-  let diffEmbedded = false;
-  if (typeof offeredDiff === 'string' && offeredDiff.trim() !== '') {
-    if (Buffer.byteLength(offeredDiff, 'utf8') > MAX_OCM_EMBEDDED_DIFF_BYTES) {
-      sections.push('The diff was too large to embed; the read-only tools still work against the candidate head.');
-    } else {
-      const wrappedDiff = wrapUntrusted({
-        label: 'diff',
-        text: chunkLongLines(offeredDiff),
-        nonce,
-      });
-      const lineNote = longLineNoteFor(offeredDiff, chunkLongLines(offeredDiff));
-      sections.push(`Diff:\n${wrappedDiff}` + (lineNote === '' ? '' : `\n${lineNote}`));
-      diffEmbedded = true;
-    }
-  } else if (plan.diff && diffUnavailable === true) {
-    sections.push('The diff was not available; the read-only tools still work against the candidate head.');
-  }
-
-  // KF-14f: the prompt never invites the shell. A reviewer that ran one anyway
-  // voided its proof on any flag outside the grammar (the first forge-github
-  // run parked twice on `not-read-only`); the grammar stays as the safety net.
-  sections.push(
-    (diffEmbedded ? KIND_PROMPT_DIFF_COMPLETE + ' ' : '') +
-      KIND_PROMPT_TOOLS_ONLY + '\n' + REVIEW_REPLY_CONTRACT,
-  );
-
-  return sections.join('\n\n');
 }
 
 export interface ParsedReviewReply {

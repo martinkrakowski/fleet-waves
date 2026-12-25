@@ -592,7 +592,8 @@ export class RequestScopedDecisionUseCase implements RequestScopedDecisionPort {
     recorded: CoordinationRequestRecord,
   ): Promise<RequestScopedDecisionResult> {
     const answer = await this.readVerifiedAnswer(recorded);
-    if (answer === undefined || answer.state === 'awaiting-decision') {
+    // An answer that carries a refusal reason decides nothing, whatever its state.
+    if (answer === undefined || answer.refusalReason !== undefined || answer.state === 'awaiting-decision') {
       return { outcome: 'requested', request: recorded };
     }
     if (answer.state === 'approved' && answer.grantId === null) {

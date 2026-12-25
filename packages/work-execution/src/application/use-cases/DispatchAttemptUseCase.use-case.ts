@@ -19,12 +19,18 @@ import type {
   AttemptRunnerRecord,
 } from '../../domain/execution-records.js';
 import { parseSeatTool } from '../../domain/execution-records.js';
+import {
+  readRequestedSeatOverride,
+  readStoredSeatOverride,
+} from '../../domain/execution-record-readers.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import {
   classifyRunnerRefusal,
+  readSpendBudgetVerdict,
   seatMatchesAssignment,
   seatSelectionRecord,
 } from '../../domain/seat-selection.js';
+import { providerOfModel } from '../../domain/spend-ledger.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
 import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
@@ -42,7 +48,7 @@ import {
 } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { ExecutionObservationPort } from '../ports/out/ExecutionObservationPort.out-port.js';
-import type { ExecutionRunnerPort } from '../ports/out/ExecutionRunnerPort.out-port.js';
+import type { ExecutionRunnerPort, WorktreeRunRef } from '../ports/out/ExecutionRunnerPort.out-port.js';
 import type { ProcessTreeTerminationPort } from '../ports/out/ProcessTreeTerminationPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type {
@@ -52,6 +58,7 @@ import type {
 import type { RunnerSelectorPort } from '../ports/out/RunnerSelectorPort.out-port.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AllowedSeatPort } from '../ports/out/AllowedSeatPort.out-port.js';
+import type { SpendBudgetPort } from '../ports/out/SpendBudgetPort.out-port.js';
 import type { LaneDiffCheckPort, LaneDiffCommitRangeResult } from '../ports/out/LaneDiffCheckPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
@@ -91,6 +98,11 @@ export interface DispatchAttemptDependencies {
   readonly runnerSelector?: RunnerSelectorPort;
   /** Free-seat check (plan F3): refuses a free or unknown seat when wired. */
   readonly allowedSeats?: AllowedSeatPort;
+  /**
+   * Provider spend cap: asked once for an attempt that is not a fix, before
+   * the dispatch intent. Unwired means no budget check.
+   */
+  readonly spendBudget?: SpendBudgetPort;
   /**
    * CB17: the project profile read for `allowFreeSeats`. With `allowedSeats` wired, a project whose
    * profile does not say true (or cannot be read) never dispatches on a free seat; unwired reads as
@@ -219,6 +231,9 @@ type RunningSaveOutcome =
   | { readonly kind: 'saved'; readonly stored: AttemptRecord }
   | { readonly kind: 'conflict'; readonly result: DispatchAttemptResult };
 
+/** A conflict showed that the record no longer holds the started session; `record` is what the store held. */
+type MovedRecord = { readonly kind: 'moved'; readonly record: AttemptRecord | null };
+
 /**
  * Owner decision references as frozen in the brief package. An absent field is
  * an empty list; anything present that is not an array of non-empty strings is
@@ -281,6 +296,19 @@ async function appendJournalEntry(
   return entry;
 }
 
+/**
+ * `record` with the agy-run numbers of the start it now records, and never the
+ * ones it held before. A start that returned none leaves the key absent.
+ */
+function withStartUsage(
+  record: AttemptRecord,
+  usage: AttemptRecord['agyRunUsage'],
+): AttemptRecord {
+  const { agyRunUsage: _earlierUsage, ...rest } = record;
+  void _earlierUsage;
+  return usage ? { ...rest, agyRunUsage: usage } : rest;
+}
+
 export class DispatchAttemptUseCase implements DispatchAttemptPort {
   constructor(private readonly deps?: DispatchAttemptDependencies) {}
 
@@ -307,6 +335,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         };
       }
     }
+
+    // The override is read once, before the first await: only this new record is used from here on.
+    const requestedOverride = readRequestedSeatOverride(request.seatOverride);
+    if (!requestedOverride.ok) {
+      return { outcome: 'refused', reason: requestedOverride.reason };
+    }
+    const seatOverride = requestedOverride.override;
 
     // D3: a dispatch must carry the digest the frozen brief package was
     // prepared with; without it nothing can prove the brief did not change
@@ -795,22 +830,22 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         : null;
 
     // Validate seat override if provided
-    if (request.seatOverride) {
-      if (!request.seatOverride.reason || request.seatOverride.reason.trim() === '') {
+    if (seatOverride) {
+      if (!seatOverride.reason || seatOverride.reason.trim() === '') {
         return { outcome: 'refused', reason: 'Seat override requires an explicit reason' };
       }
-      if (!request.seatOverride.setBy || request.seatOverride.setBy.trim() === '') {
+      if (!seatOverride.setBy || seatOverride.setBy.trim() === '') {
         return { outcome: 'refused', reason: 'Seat override requires an explicit setBy operator' };
       }
-      if (!request.seatOverride.expiresAtIso || request.seatOverride.expiresAtIso.trim() === '') {
+      if (!seatOverride.expiresAtIso || seatOverride.expiresAtIso.trim() === '') {
         return { outcome: 'refused', reason: 'Seat override requires an explicit expiresAtIso timestamp' };
       }
-      const expiresMs = Date.parse(request.seatOverride.expiresAtIso);
+      const expiresMs = Date.parse(seatOverride.expiresAtIso);
       const nowMs = Date.parse(nowIso);
       if (Number.isNaN(expiresMs) || expiresMs <= nowMs) {
         return {
           outcome: 'refused',
-          reason: `Seat override expired at ${request.seatOverride.expiresAtIso}`,
+          reason: `Seat override expired at ${seatOverride.expiresAtIso}`,
         };
       }
       const candidateReviewers = [
@@ -822,16 +857,25 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       for (const recordedReviewer of candidateReviewers) {
         if (
           isSameModelFamily(
-            underlyingModelFamily(request.seatOverride.model),
+            underlyingModelFamily(seatOverride.model),
             underlyingModelFamily(recordedReviewer),
           )
         ) {
           return {
             outcome: 'refused',
-            reason: `Seat override model '${request.seatOverride.model}' shares underlying model family with recorded reviewer seat '${recordedReviewer}'`,
+            reason: `Seat override model '${seatOverride.model}' shares underlying model family with recorded reviewer seat '${recordedReviewer}'`,
           };
         }
       }
+    }
+
+    // A stored override that this dispatch takes over is read again, which keeps its declared fields only.
+    const carried = readStoredSeatOverride(seatOverride ?? existingAttempt?.seatOverride ?? null);
+    if (!carried.ok) {
+      return {
+        outcome: 'refused',
+        reason: 'The seat override stored with this attempt cannot be read; dispatch with a new seat override',
+      };
     }
 
     const rawBindTool = manifestModelAssignment.seatTool;
@@ -844,15 +888,15 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         variant: manifestModelAssignment.variant,
         agent: manifestModelAssignment.agent,
       },
-      request.seatOverride !== undefined,
+      seatOverride !== undefined,
     );
     if (!seatBinding.ok) {
       return { outcome: 'refused', reason: seatBinding.reason };
     }
 
-    const effectiveModel = request.seatOverride?.model ?? manifestModelAssignment.model;
-    const effectiveAgent = request.seatOverride?.agent ?? manifestModelAssignment.agent;
-    const effectiveVariant = request.seatOverride?.variant ?? manifestModelAssignment.variant;
+    const effectiveModel = seatOverride?.model ?? manifestModelAssignment.model;
+    const effectiveAgent = seatOverride?.agent ?? manifestModelAssignment.agent;
+    const effectiveVariant = seatOverride?.variant ?? manifestModelAssignment.variant;
 
     if (!effectiveModel || effectiveModel.trim() === '') {
       return { outcome: 'refused', reason: 'No model specified for dispatch' };
@@ -898,6 +942,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       seatPolicyFlag = verdict.useFreeSeats;
     }
 
+    if (existingAttempt?.kind !== 'fix') {
+      const overBudget = await this.refuseOverBudget(request, effectiveModel.trim(), nowIso);
+      if (overBudget !== null) {
+        return overBudget;
+      }
+    }
+
     // Durable intent first: the journal records the dispatch before the
     // runner subprocess is contacted.
     await appendJournalEntry(this.deps.journal, {
@@ -925,7 +976,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       });
     }
 
-    if (request.seatOverride) {
+    if (seatOverride) {
       await appendJournalEntry(this.deps.journal, {
         attemptId: request.attemptId,
         workOrderId: request.workOrderId,
@@ -934,7 +985,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         recordedAtIso: nowIso,
         status: 'intent-recorded',
         sessionId: null,
-        detail: `Seat override recorded: ${request.seatOverride.model} (by ${request.seatOverride.setBy}, reason: ${request.seatOverride.reason}, expires: ${request.seatOverride.expiresAtIso})`,
+        detail: `Seat override recorded: ${seatOverride.model} (by ${seatOverride.setBy}, reason: ${seatOverride.reason}, expires: ${seatOverride.expiresAtIso})`,
       });
     }
 
@@ -960,10 +1011,14 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     const {
       dispatchedTimeLimitSeconds: _staleDispatchedTimeLimitSeconds,
       adoptedHeadCommit: _staleAdoptedHeadCommit,
+      agyRunUsage: _staleAgyRunUsage,
       ...previousAttemptBase
     } = existingAttempt ?? ({} as AttemptRecord);
     void _staleDispatchedTimeLimitSeconds;
     void _staleAdoptedHeadCommit;
+    // The agy-run numbers belong to one start, so an earlier start's never
+    // reach this one's record, whatever its outcome.
+    void _staleAgyRunUsage;
     // SN2: the adopted head is recorded so collection treats it as the
     // expected head; a re-dispatch that adopts nothing leaves it absent.
     const adoptedHeadField = adoptedHead !== null ? { adoptedHeadCommit: adoptedHead } : {};
@@ -984,7 +1039,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           briefPackagePath: request.briefPackagePath,
           sessionId: null,
           runner: initialRunner,
-          seatOverride: request.seatOverride ?? existingAttempt.seatOverride ?? null,
+          seatOverride: carried.override,
           reviewerSeat: request.reviewerSeat ?? existingAttempt.reviewerSeat ?? fallbackReviewer,
           ownerDecisionReferences,
           ...seatBinding.fields,
@@ -1010,7 +1065,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           completionReceipt: null,
           artifacts: null,
           runner: initialRunner,
-          seatOverride: request.seatOverride ?? null,
+          seatOverride: carried.override,
           reviewerSeat: request.reviewerSeat ?? fallbackReviewer,
           ownerDecisionReferences,
           ...seatBinding.fields,
@@ -1038,7 +1093,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         model: effectiveModel,
         agent: effectiveAgent,
         variant: effectiveVariant,
-        seatOverride: request.seatOverride,
+        seatOverride,
       });
     } catch (error) {
       // A thrown start has an unknown outcome: a session may exist.
@@ -1050,14 +1105,17 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       const runnerValue = startResult.runner
         ? { ...startResult.runner, ...(seatPolicyFlag !== undefined ? { useFreeSeats: seatPolicyFlag } : {}) }
         : dispatchingAttempt.runner ?? null;
-      const runningAttempt: AttemptRecord = {
-        ...dispatchingAttempt,
-        revision: nextAttemptRevision(dispatchingAttempt),
-        state: 'running',
-        sessionId: startResult.sessionId,
-        runner: runnerValue,
-        updatedAtIso: nowIso,
-      };
+      const runningAttempt = withStartUsage(
+        {
+          ...dispatchingAttempt,
+          revision: nextAttemptRevision(dispatchingAttempt),
+          state: 'running',
+          sessionId: startResult.sessionId,
+          runner: runnerValue,
+          updatedAtIso: nowIso,
+        },
+        startResult.usage,
+      );
       // The started session must never be lost: journal the completed start
       // BEFORE the running save so a conflict or crash still records the id.
       // If that journal write fails, the running save still proceeds, so the
@@ -1114,21 +1172,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       };
       // Record what ran at block time (brief-fix2 item 2a): session ids seen
       // running in the worktree are evidence only, never proof of ownership.
-      // An unknown answer or a runner without inspectWorktreeRun omits the
-      // field; the ids stay out of the entry's detail.
-      let observedSessionIds: readonly string[] | undefined;
-      if (runner.inspectWorktreeRun) {
-        const observed = await runner.inspectWorktreeRun({
-          attemptId: request.attemptId,
-          worktreePath: request.worktreePath,
-          runner: blockedAttempt.runner,
-        });
-        if (observed.state === 'running') {
-          observedSessionIds = [observed.sessionId];
-        } else if (observed.state === 'idle') {
-          observedSessionIds = [];
-        }
-      }
+      // An unknown answer, a look that throws or a runner without
+      // inspectWorktreeRun omits the field; the ids stay out of the entry's detail.
+      const observedSessionIds = await this.observeSessionIds(runner, {
+        attemptId: request.attemptId,
+        worktreePath: request.worktreePath,
+        runner: blockedAttempt.runner,
+      });
       // Journal the ambiguous start first: the worktree may hold a live lane,
       // and the evidence must survive a conflicting save. Capacity is never
       // released.
@@ -1184,6 +1234,25 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       : { outcome: 'refused', reason: startResult.reason };
   }
 
+  /** The session ids seen running in the worktree; `undefined` when that cannot be told. */
+  private async observeSessionIds(
+    runner: ExecutionRunnerPort,
+    ref: WorktreeRunRef,
+  ): Promise<readonly string[] | undefined> {
+    if (!runner.inspectWorktreeRun) {
+      return undefined;
+    }
+    try {
+      const observed = await runner.inspectWorktreeRun(ref);
+      if (observed.state === 'running') {
+        return [observed.sessionId];
+      }
+      return observed.state === 'idle' ? [] : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * An unknown start keeps the reservation and enters `reconciling`, but only
    * once the `uncertain` entry is written: reconciliation relies on that entry
@@ -1227,6 +1296,49 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       return reconcilingConflict;
     }
     return { outcome: 'unknown', attempt: reconcilingAttempt, reason };
+  }
+
+  /**
+   * The provider budget refusal of a first pass, or null when it may run. A
+   * check that throws or answers anything else is `budget-unknown`. A refusal
+   * is durable and saves no attempt, as the free-seat refusal does.
+   */
+  private async refuseOverBudget(
+    request: DispatchAttemptRequest,
+    model: string,
+    nowIso: string,
+  ): Promise<DispatchAttemptResult | null> {
+    const port = this.deps?.spendBudget;
+    const journal = this.deps?.journal;
+    if (port === undefined || journal === undefined) {
+      return null;
+    }
+    // The port reads the month from a canonical instant; a caller may give another spelling.
+    const instant = Date.parse(nowIso);
+    let answer: unknown;
+    try {
+      answer = await port.checkProvider({
+        provider: providerOfModel(model),
+        nowIso: Number.isNaN(instant) ? nowIso : new Date(instant).toISOString(),
+      });
+    } catch {
+      answer = undefined;
+    }
+    const verdict = readSpendBudgetVerdict(answer);
+    if (verdict.allowed) {
+      return null;
+    }
+    await appendJournalEntry(journal, {
+      attemptId: request.attemptId,
+      workOrderId: request.workOrderId,
+      action: 'dispatch',
+      baseCommit: request.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'refused',
+      sessionId: null,
+      detail: `Provider spend budget refused dispatch: model ${model}: ${verdict.reason}`,
+    });
+    return { outcome: 'refused', reason: verdict.reason };
   }
 
   /**
@@ -1437,7 +1549,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
    * or `reconciling` with no session; a vanished record rebuilds from the
    * pre-conflict record. Anything else is someone else's move: the state is
    * never overwritten — with a null session id the session is recorded on
-   * the fresh record so reconcile can find it, and with a session id already
+   * the fresh record so reconcile can find it, and with another session's id
    * present nothing is saved. Either foreign-state case returns an `unknown`
    * result naming the session id, with a journal entry carrying it so the
    * session is never lost; a non-authoritative `ended` is never written
@@ -1455,40 +1567,31 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     timeLimitSeconds: number,
   ): Promise<RunningSaveOutcome> {
     const deps = this.deps!;
-    const alreadyRecorded = (record: AttemptRecord): RunningSaveOutcome => {
-      // The record already carries the session this dispatch started: nothing
-      // to stop and nothing to save. A non-terminal record is the started
-      // attempt; a terminal one is reported as unknown, never as started.
-      if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
-        return {
-          kind: 'conflict',
-          result: {
-            outcome: 'unknown',
-            attempt: record,
-            reason: `Attempt ${record.id} is in state ${record.state} with session ${sessionId} already recorded`,
-          },
-        };
+    // A stop that throws is an unknown stop: what follows it still runs.
+    const stopStarted = async (): Promise<string> => {
+      try {
+        const stopResult = await runner.stopSession({
+          attemptId: runningAttempt.id,
+          sessionId,
+          gracePeriodSeconds: 10,
+          worktreePath: runningAttempt.worktreePath,
+          runner: runnerValue,
+        });
+        return stopResult.outcome;
+      } catch {
+        return 'unknown';
       }
-      return { kind: 'saved', stored: record };
     };
-    const handleSecondConflict = async (): Promise<RunningSaveOutcome> => {
-      // A second revision conflict while a started session is live must not
-      // leave it running and unrecorded: stop it once and journal the id,
-      // unless the winning write already recorded this very session.
-      const winner = await deps.attemptRepo.findAttemptById(runningAttempt.id);
-      if (winner !== null && winner.sessionId === sessionId) {
-        return alreadyRecorded(winner);
-      }
-      const stopResult = await runner.stopSession({
-        attemptId: runningAttempt.id,
-        sessionId,
-        gracePeriodSeconds: 10,
-        worktreePath: runningAttempt.worktreePath,
-        runner: runnerValue,
-      });
+    // Stop the started session, which is on no record, and journal why. An
+    // `undefined` winner is a record that could not be read.
+    const stopUnrecorded = async (
+      winner: AttemptRecord | null | undefined,
+      describe: (stopOutcome: string) => string,
+    ): Promise<string> => {
+      const stopOutcome = await stopStarted();
       // The worktree's process tree is killed only when the winning record
       // holds no other live session: a foreign session there is not ours.
-      if (winner === null || winner.sessionId === null) {
+      if (winner === null || winner?.sessionId === null) {
         await terminateAttemptProcessTree(
           deps.processTreeTermination,
           deps.journal,
@@ -1498,7 +1601,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           nowIso,
         );
       }
-      const reason = `second revision conflict; started session ${sessionId} stopped (${stopResult.outcome})`;
+      const reason = describe(stopOutcome);
       // UN2: the session ran before it was stopped, so what it did is unknown:
       // the post-start conflict entry is `uncertain`, never retried blindly.
       await appendJournalEntry(deps.journal, {
@@ -1511,8 +1614,40 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         sessionId,
         detail: reason,
       });
-      const freshAgain = await deps.attemptRepo.findAttemptById(runningAttempt.id);
+      return reason;
+    };
+    // The stored record, or `undefined` when the store cannot be read.
+    const readStored = async (): Promise<AttemptRecord | null | undefined> => {
+      try {
+        return await deps.attemptRepo.findAttemptById(runningAttempt.id);
+      } catch {
+        return undefined;
+      }
+    };
+    const stopAfterSecondConflict = async (
+      winner: AttemptRecord | null | undefined,
+    ): Promise<RunningSaveOutcome> => {
+      const reason = await stopUnrecorded(
+        winner,
+        (outcome) => `second revision conflict; started session ${sessionId} stopped (${outcome})`,
+      );
+      const freshAgain = await readStored();
       return { kind: 'conflict', result: { outcome: 'unknown', attempt: freshAgain ?? runningAttempt, reason } };
+    };
+    const alreadyRecorded = async (record: AttemptRecord): Promise<RunningSaveOutcome> => {
+      const added = await this.saveUsageOnRecordedSession(record, sessionId, runningAttempt.agyRunUsage, nowIso);
+      // The record may have moved off this session while the numbers were added.
+      return added.kind === 'moved' ? stopAfterSecondConflict(added.record) : added;
+    };
+    const handleSecondConflict = async (): Promise<RunningSaveOutcome> => {
+      // A second revision conflict while a started session is live must not
+      // leave it running and unrecorded: stop it once and journal the id,
+      // unless the winning write already recorded this very session.
+      const winner = await readStored();
+      if (winner && winner.sessionId === sessionId) {
+        return alreadyRecorded(winner);
+      }
+      return stopAfterSecondConflict(winner);
     };
     const saveRebuiltOrHandleConflict = async (rebuilt: AttemptRecord): Promise<RunningSaveOutcome> => {
       try {
@@ -1555,14 +1690,17 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         (fresh.state === 'reconciling' && fresh.sessionId === null)
       ) {
         const base = fresh ?? runningAttempt;
-        const rebuilt: AttemptRecord = {
-          ...base,
-          revision: nextAttemptRevision(base),
-          state: 'running',
-          sessionId,
-          runner: runnerValue,
-          updatedAtIso: nowIso,
-        };
+        const rebuilt = withStartUsage(
+          {
+            ...base,
+            revision: nextAttemptRevision(base),
+            state: 'running',
+            sessionId,
+            runner: runnerValue,
+            updatedAtIso: nowIso,
+          },
+          runningAttempt.agyRunUsage,
+        );
         return saveRebuiltOrHandleConflict(rebuilt);
       }
       if (fresh.sessionId === sessionId) {
@@ -1575,41 +1713,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         // this call started one. The new session is never attached to that
         // record (reconcile would demote a terminal state or release capacity
         // twice); it is stopped instead, once, and the outcome journalled.
-        const stopResult = await runner.stopSession({
-          attemptId: runningAttempt.id,
-          sessionId,
-          gracePeriodSeconds: 10,
-          worktreePath: runningAttempt.worktreePath,
-          runner: runnerValue,
-        });
-        // Same guard: with another session recorded on the fresh record, the
-        // worktree's processes belong to it and stay.
-        if (fresh.sessionId === null) {
-          await terminateAttemptProcessTree(
-            deps.processTreeTermination,
-            deps.journal,
-            runningAttempt,
-            'dispatch',
-            10,
-            nowIso,
-          );
-        }
-        const reason =
-          `Attempt ${runningAttempt.id} is in state ${fresh.state}` +
-          (fresh.sessionId !== null ? ` with session ${fresh.sessionId}` : '') +
-          `; started session ${sessionId} was not recorded and its stop was ${stopResult.outcome}`;
-        // UN2: the session ran before it was stopped, so what it did is
-        // unknown: the post-start conflict entry is `uncertain`.
-        await appendJournalEntry(deps.journal, {
-          attemptId: runningAttempt.id,
-          workOrderId: runningAttempt.workOrderId,
-          action: 'dispatch',
-          baseCommit: runningAttempt.baseCommit,
-          recordedAtIso: nowIso,
-          status: 'uncertain',
-          sessionId,
-          detail: reason,
-        });
+        const reason = await stopUnrecorded(
+          fresh,
+          (outcome) =>
+            `Attempt ${runningAttempt.id} is in state ${fresh.state}` +
+            (fresh.sessionId !== null ? ` with session ${fresh.sessionId}` : '') +
+            `; started session ${sessionId} was not recorded and its stop was ${outcome}`,
+        );
         return { kind: 'conflict', result: { outcome: 'unknown', attempt: fresh, reason } };
       }
       {
@@ -1622,16 +1732,19 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         // limit cannot disagree on this save.
         const { dispatchedTimeLimitSeconds: _staleDispatchedTimeLimitSeconds, ...freshBase } = fresh;
         void _staleDispatchedTimeLimitSeconds;
-        const preserved: AttemptRecord = {
-          ...freshBase,
-          sessionId,
-          runner: runnerValue,
-          ...(Number.isSafeInteger(timeLimitSeconds) && timeLimitSeconds > 0
-            ? { dispatchedTimeLimitSeconds: timeLimitSeconds }
-            : {}),
-          revision: nextAttemptRevision(fresh),
-          updatedAtIso: nowIso,
-        };
+        const preserved = withStartUsage(
+          {
+            ...freshBase,
+            sessionId,
+            runner: runnerValue,
+            ...(Number.isSafeInteger(timeLimitSeconds) && timeLimitSeconds > 0
+              ? { dispatchedTimeLimitSeconds: timeLimitSeconds }
+              : {}),
+            revision: nextAttemptRevision(fresh),
+            updatedAtIso: nowIso,
+          },
+          runningAttempt.agyRunUsage,
+        );
         const reason = `Attempt ${runningAttempt.id} is in state ${fresh.state} while dispatching; session ${sessionId} recorded on it`;
         await appendJournalEntry(deps.journal, {
           attemptId: runningAttempt.id,
@@ -1645,6 +1758,71 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         });
         return savePreservedOrHandleConflict(preserved, reason);
       }
+    }
+  }
+
+  /**
+   * The outcome for a record that already carries the session this dispatch
+   * started: there is nothing to stop. A non-terminal record is the started
+   * attempt and gets this start's agy-run numbers, when there are any; a
+   * terminal one is reported as unknown, never as started, and is not written.
+   * The numbers never cost the start: a conflict while adding them is retried
+   * once on the fresh record, a second one leaves that record as it is, and any
+   * other store error answers with the record as it is stored. A record that
+   * cannot be read after a conflict is stale and is reported as unknown.
+   * `moved` means a conflict showed that the record no longer holds this
+   * session, so the caller must not report it as started.
+   */
+  private async saveUsageOnRecordedSession(
+    record: AttemptRecord,
+    sessionId: string,
+    usage: AttemptRecord['agyRunUsage'],
+    nowIso: string,
+    retryOnConflict = true,
+  ): Promise<RunningSaveOutcome | MovedRecord> {
+    if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
+      return {
+        kind: 'conflict',
+        result: {
+          outcome: 'unknown',
+          attempt: record,
+          reason: `Attempt ${record.id} is in state ${record.state} with session ${sessionId} already recorded`,
+        },
+      };
+    }
+    if (!usage) {
+      return { kind: 'saved', stored: record };
+    }
+    const measured = withStartUsage(
+      { ...record, revision: nextAttemptRevision(record), updatedAtIso: nowIso },
+      usage,
+    );
+    try {
+      await this.deps!.attemptRepo.saveAttempt(measured);
+      return { kind: 'saved', stored: measured };
+    } catch (error) {
+      if (!(error instanceof AttemptRevisionConflictError)) {
+        // The session is recorded already: only the numbers are lost.
+        return { kind: 'saved', stored: record };
+      }
+      let latest: AttemptRecord | null;
+      try {
+        latest = await this.deps!.attemptRepo.findAttemptById(record.id);
+      } catch {
+        return {
+          kind: 'conflict',
+          result: {
+            outcome: 'unknown',
+            attempt: record,
+            reason: `Attempt ${record.id} could not be read after a conflict; session ${sessionId} was not stopped`,
+          },
+        };
+      }
+      if (latest?.sessionId !== sessionId) {
+        return { kind: 'moved', record: latest };
+      }
+      const usageToRetry = retryOnConflict ? usage : undefined;
+      return this.saveUsageOnRecordedSession(latest, sessionId, usageToRetry, nowIso, false);
     }
   }
 

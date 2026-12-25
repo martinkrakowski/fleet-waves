@@ -11,10 +11,10 @@
  * rename over the target stays atomic. The lock is released in a `finally`,
  * on every outcome.
  *
- * The candidate is validated by the real `parseInstallation` and
- * `checkInstallationModel` again here, at the moment of writing, so a caller
- * cannot bypass the loader by calling this directly. The file is written to a
- * temporary name in the same directory and renamed over the target, with mode
+ * The candidate is validated by `checkWritableInstallation` again here, at the
+ * moment of writing, so a caller cannot bypass the loader by calling this
+ * directly. A kept setting is taken from the read the hash was compared with,
+ * under the same lock. The file is written to a temporary name in the same directory and renamed over the target, with mode
  * 600 from creation, so a reader never sees a half-written installation file.
  * After the rename the parent directory is synced on a best-effort basis.
  */
@@ -23,14 +23,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { open, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import {
-  checkInstallationModel,
-  isFleetInstallationV2,
-  parseInstallation,
-  writeInstallationV2,
-} from "@fleet/installation";
+import { writeInstallationV2 } from "@fleet/installation";
 
 import type { HostDraftCandidate } from "./draft.js";
+import { keepWithheldSetting } from "./keep.js";
+import type { WithheldSetting } from "./keep.js";
+import { checkWritableInstallation } from "./validate.js";
 import { readHashOf } from "./write.js";
 import type { ExpectedFileHash, InstallationFileRead } from "./write.js";
 
@@ -77,6 +75,12 @@ export interface WriteInstallationRequest {
    * any other value must equal the file's current sha256.
    */
   readonly expectedHash: ExpectedFileHash;
+  /**
+   * Settings that a draft was answered without, to be taken from the file that
+   * is replaced. A client sends this only while the user has not chosen to
+   * remove or replace the setting.
+   */
+  readonly keep?: readonly WithheldSetting[];
 }
 
 /** The outcome of a compare-and-swap write. */
@@ -91,7 +95,7 @@ export type WriteInstallationResult =
       readonly status: "refused";
       readonly file: string;
       /** The hash the file holds now, so a caller can reload and re-confirm. */
-      /** `unknown` when the refusal came before the file could be read (a held lock, a lock that could not be taken). */
+      /** `unknown` when the file was not read (a held lock, a lock that could not be taken, an unreadable file). */
       readonly currentHash: ExpectedFileHash | "unknown";
       readonly reason:
         "changed" | "invalid" | "unreadable" | "locked" | "write-failed";
@@ -115,7 +119,7 @@ export type WriteInstallationResult =
 export async function writeInstallation(
   request: WriteInstallationRequest,
 ): Promise<WriteInstallationResult> {
-  const { file, candidate, expectedHash } = request;
+  const { file, candidate, expectedHash, keep = [] } = request;
 
   const lockFile = `${file}.lock`;
   let lock: Awaited<ReturnType<typeof open>>;
@@ -154,7 +158,7 @@ export async function writeInstallation(
       return {
         status: "refused",
         file,
-        currentHash: "absent",
+        currentHash: "unknown",
         reason: "unreadable",
         errors: [`${file}: unreadable`],
       };
@@ -174,28 +178,14 @@ export async function writeInstallation(
 
     // Re-validate at the moment of writing: the loader is the only authority on
     // what the file may contain, and this is the last point before it lands.
-    const parsed = parseInstallation(candidate);
-    if (!parsed.ok) {
-      return {
-        status: "refused",
-        file,
-        currentHash,
-        reason: "invalid",
-        errors: parsed.errors,
-      };
-    }
-    if (!isFleetInstallationV2(parsed.installation)) {
-      return {
-        status: "refused",
-        file,
-        currentHash,
-        reason: "invalid",
-        errors: ["installation: the candidate is not a schema version 2 file"],
-      };
-    }
-
-    const checked = checkInstallationModel(parsed.installation);
-    if (checked.errors.length > 0) {
+    const kept =
+      keep.length > 0
+        ? keepWithheldSetting(current, candidate)
+        : { ok: true as const, candidate };
+    const checked = kept.ok
+      ? checkWritableInstallation(kept.candidate)
+      : { ok: false as const, errors: [kept.error] };
+    if (!checked.ok) {
       return {
         status: "refused",
         file,
@@ -207,7 +197,7 @@ export async function writeInstallation(
 
     // Already loader-accepted and narrowed to v2 above, so these are the exact
     // bytes the file will hold and the hash the caller gets back.
-    const bytes = Buffer.from(writeInstallationV2(parsed.installation), "utf8");
+    const bytes = Buffer.from(writeInstallationV2(checked.installation), "utf8");
     const temporary = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
     try {
       const handle = await open(temporary, "wx", 0o600);

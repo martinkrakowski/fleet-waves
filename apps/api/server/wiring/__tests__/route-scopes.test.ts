@@ -6,6 +6,7 @@ import {
   FROZEN_SCOPES,
   normalizePath,
   requiredScope,
+  isRunnerClientRoute,
 } from "../route-scopes.js";
 
 const TESTS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -100,8 +101,11 @@ export function handlerScopeProblems(method: string, path: string, scopes: strin
   return problems;
 }
 
-/** The one GET route whose scope is not "read". */
-const GET_READ_EXCEPTION = "/v1/threads/:id/permissions";
+/** The GET routes whose scope is not "read", with the scope each needs. */
+const GET_READ_EXCEPTIONS: ReadonlyMap<string, string> = new Map([
+  ["/v1/threads/:id/permissions", "verdict"],
+  ["/v1/attempts/:id/tail", "tail"],
+]);
 /** The one non-GET route whose scope is "read". */
 const POST_READ_EXCEPTION = "/v1/briefs/preview";
 
@@ -148,18 +152,14 @@ describe("requiredScope route-table invariants", () => {
     }
   });
 
-  it("defaults every GET route in the table to read except the permissions list route", () => {
+  it("defaults every GET route in the table to read except the permissions list and attempt tail routes", () => {
     const { entries } = walkRouteFiles(ROUTES_ROOT);
     const getRoutes = entries.filter((route) => route.method === "GET");
     expect(getRoutes.length).toBeGreaterThan(0);
     for (const route of getRoutes) {
       const scope = requiredScope("GET", route.path);
       expect(scope, `GET ${route.path}`).not.toBeNull();
-      if (route.path === GET_READ_EXCEPTION) {
-        expect(scope, `GET ${route.path}`).toBe("verdict");
-      } else {
-        expect(scope, `GET ${route.path}`).toBe("read");
-      }
+      expect(scope, `GET ${route.path}`).toBe(GET_READ_EXCEPTIONS.get(route.path) ?? "read");
     }
   });
 
@@ -188,6 +188,38 @@ describe("requiredScope route-table invariants", () => {
     // Case-insensitivity never widens coverage: an unknown casing of an
     // unsupported method still fails closed.
     expect(requiredScope("put", "/v1/questions")).toBeNull();
+  });
+
+  it("maps GET /v1/work-orders to read and leaves other methods on that path to the mutation table", () => {
+    expect(requiredScope("GET", "/v1/work-orders")).toBe("read");
+    expect(requiredScope("GET", "/v1/work-orders/")).toBe("read");
+    expect(requiredScope("PATCH", "/v1/work-orders")).toBeNull();
+    expect(requiredScope("DELETE", "/v1/work-orders")).toBeNull();
+    expect(requiredScope("POST", "/v1/work-orders")).toBe("operate");
+    expect(requiredScope("PUT", "/v1/work-orders")).toBeNull();
+  });
+
+  it("maps GET /v1/reaper/findings to read and no other method on that path", () => {
+    expect(requiredScope("GET", "/v1/reaper/findings")).toBe("read");
+    expect(requiredScope("GET", "/v1/reaper/findings/")).toBe("read");
+    expect(requiredScope("POST", "/v1/reaper/findings")).toBeNull();
+    expect(requiredScope("DELETE", "/v1/reaper/findings")).toBeNull();
+    expect(isRunnerClientRoute("GET", "/v1/reaper/findings")).toBe(false);
+  });
+
+  it("maps the request reads to read and no other method on those paths", () => {
+    for (const path of ["/v1/requests", "/v1/requests/01J0000000000000000000000A"]) {
+      expect(requiredScope("GET", path), path).toBe("read");
+      expect(requiredScope("POST", path), path).toBeNull();
+      expect(requiredScope("DELETE", path), path).toBeNull();
+      expect(isRunnerClientRoute("GET", path), path).toBe(false);
+    }
+  });
+
+  it("maps only the read for GET /v1/knowledge/candidates", () => {
+    expect(requiredScope("GET", "/v1/knowledge/candidates")).toBe("read");
+    expect(requiredScope("POST", "/v1/knowledge/candidates")).toBeNull();
+    expect(requiredScope("PATCH", "/v1/knowledge/candidates")).toBeNull();
   });
 
   it("maps the six knowledge mutation routes to operate", () => {
@@ -231,7 +263,7 @@ describe("requiredScope route-table invariants", () => {
     expect(requiredScope("POST", "/v1/questions/sync/extra")).toBeNull();
   });
 
-  it("keeps the frozen seven scopes intact", () => {
+  it("keeps the frozen eight scopes intact", () => {
     expect(FROZEN_SCOPES).toEqual([
       "read",
       "message",
@@ -240,6 +272,7 @@ describe("requiredScope route-table invariants", () => {
       "operate",
       "orchestrate",
       "tail",
+      "halt",
     ]);
   });
 });

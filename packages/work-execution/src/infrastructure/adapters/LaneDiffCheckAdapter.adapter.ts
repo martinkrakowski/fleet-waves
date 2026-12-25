@@ -5,7 +5,7 @@
  * changed paths (`git status --porcelain=v1 -z --untracked-files=all`, the
  * name status against the base and the staged `--cached` name status), then
  * scans the WHOLE CONTENT of every changed path that is not deleted — the
- * worktree bytes (`cat --`) and the index blob (`git cat-file blob :<path>`,
+ * worktree bytes (`cat --`) and the index blob (`git cat-file blob :0:<path>`,
  * which needs no diff, textconv or clean filter) — with the secret patterns,
  * and calls the pure `checkLaneDiff`. Content scanning, not added-line diff
  * parsing, is the reference approach: a filename with a space, a `* -diff`
@@ -556,8 +556,9 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
 
     // Scan the WHOLE CONTENT of every changed path that is not deleted: the
     // worktree bytes (`cat --`) and, whenever the index has the path, the
-    // index blob (`git cat-file blob :<path>` — stage 0, no diff, no
-    // textconv, no filter). `deleted` means the INDEX no longer has the
+    // index blob (`git cat-file blob :0:<path>` — no diff, no textconv, no
+    // filter; this reads the stage 0 entry of exactly the named path).
+    // `deleted` means the INDEX no longer has the
     // path (porcelain X is `D`); a staged change whose worktree copy was
     // then removed (porcelain `MD` or `AD`) still has its index blob —
     // exactly the blob `write-tree` would commit — so it is scanned from
@@ -647,7 +648,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
         // Scan the index blob whenever the index has the path; `cat-file -e`
         // is the existence probe, and its failure fails closed.
         const probe = await git(
-          ["cat-file", "-e", `:${entry.path}`],
+          ["cat-file", "-e", `:0:${entry.path}`],
           "probe a changed file's index blob",
         );
         if (!probe.ok)
@@ -657,7 +658,7 @@ export class LaneDiffCheckAdapter implements LaneDiffCheckPort {
               "lane diff check: could not probe a changed file's index blob",
           };
         const index = await git(
-          ["cat-file", "blob", `:${entry.path}`],
+          ["cat-file", "blob", `:0:${entry.path}`],
           "read a changed file's index blob",
         );
         if (!index.ok) return { outcome: "error", reason: index.reason };

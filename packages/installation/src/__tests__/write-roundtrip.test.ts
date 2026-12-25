@@ -28,13 +28,10 @@ import {
   PROVIDER_BUDGET_KEYS,
   GATE_SLOT_KEYS,
   GITHUB_FORGE_KEYS,
-  FAN_OUT_AUTO_SPLIT_KEYS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS,
   DISPATCH_POLICY_KEYS,
   UNIT_SIZE_KEYS,
   UNIT_SIZE_TIER_KEYS,
-  FAN_OUT_BEST_OF_N_KEYS,
-  FAN_OUT_KEYS,
   GIT_SHELF_KEYS,
   HOST_KEYS,
   HOSTD_KEYS,
@@ -201,6 +198,7 @@ const fullV2File = {
       until: '2000-01-01T00:00:00Z',
       reviewApiModel: 'example-provider/example-api-model',
       contextTokens: 200_000,
+      dailyRequestBudget: 500,
     },
     {
       id: 'escalation',
@@ -242,10 +240,6 @@ const fullV2File = {
       reviewSeatUnavailableWindowMinutes: 90,
       codeReviewBesideBriefCheck: true,
       premergeMode: 'auto-attest',
-      escalationSeat: 'escalation',
-      escalationTriage: 'on',
-      escalationCostCapUsd: 3,
-      autoLandClasses: ['tier-1', 'tier-2'],
       ciFixRounds: 1,
       slowSuites: 'ci',
       reviewFixRounds: { tier1: 2, tier2: 1 },
@@ -343,11 +337,6 @@ const fullV2File = {
       },
     },
     daemon: { intervalSeconds: 90, budgetSeconds: 60, settleSeconds: 30, chainRefresh: 'shadow', stallAfterMinutes: 45, autoResumeMax: 3 },
-    fanOut: {
-      mode: 'on',
-      bestOfN: { enabled: true, n: 2, tiers: [1, 2], budgetUsd: 3 },
-      autoSplit: { enabled: false, maxSubLanes: 2, tiers: [1] },
-    },
     unitSize: { tier1: { maxOwnedFiles: 4, maxChangedLines: 450 }, tier2: { maxOwnedFiles: 3, maxChangedLines: 300 } },
     dispatch: { holdOnRedBase: true },
   },
@@ -535,9 +524,8 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
       [fullWritten, CHAIN_KEYS, ['chains']],
       [fixtureRoot, CHAIN_STEP_KEYS, ['chains', 'implementer', '0']],
       [fullWritten, CHAIN_STEP_KEYS, ['chains', 'implementer', '0']],
-      // policy.ordering is serialized by WO3b; drop this filter with that change.
-      [fixtureRoot, POLICY_KEYS.filter((key) => key !== 'ordering'), ['policy']],
-      [fullWritten, POLICY_KEYS.filter((key) => key !== 'ordering'), ['policy']],
+      [fixtureRoot, POLICY_KEYS, ['policy']],
+      [fullWritten, POLICY_KEYS, ['policy']],
       [fixtureRoot, FORBIDDEN_ROUTE_KEYS, ['policy', 'forbiddenRoutes', '0']],
       [fullWritten, FORBIDDEN_ROUTE_KEYS, ['policy', 'forbiddenRoutes', '0']],
       [fixtureRoot, PROVIDER_BUDGET_KEYS, ['policy', 'providerBudgets', '0']],
@@ -584,12 +572,6 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
       [fullWritten, MERGE_VETO_KEYS, ['policy', 'merge', 'repos', 'example-owner/example-repo', 'veto']],
       [fixtureRoot, POLICY_DAEMON_KEYS, ['policy', 'daemon']],
       [fullWritten, POLICY_DAEMON_KEYS, ['policy', 'daemon']],
-      [fixtureRoot, FAN_OUT_KEYS, ['policy', 'fanOut']],
-      [fullWritten, FAN_OUT_KEYS, ['policy', 'fanOut']],
-      [fixtureRoot, FAN_OUT_BEST_OF_N_KEYS, ['policy', 'fanOut', 'bestOfN']],
-      [fullWritten, FAN_OUT_BEST_OF_N_KEYS, ['policy', 'fanOut', 'bestOfN']],
-      [fixtureRoot, FAN_OUT_AUTO_SPLIT_KEYS, ['policy', 'fanOut', 'autoSplit']],
-      [fullWritten, FAN_OUT_AUTO_SPLIT_KEYS, ['policy', 'fanOut', 'autoSplit']],
       [fullWritten, DISPATCH_POLICY_KEYS, ['policy', 'dispatch']],
       [fullWritten, UNIT_SIZE_KEYS, ['policy', 'unitSize']],
       [fullWritten, UNIT_SIZE_TIER_KEYS, ['policy', 'unitSize', 'tier2']],
@@ -631,32 +613,6 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
     for (const [source, keys, path] of cases) {
       expect(Object.keys(block(source, path))).toStrictEqual([...keys]);
     }
-  });
-
-  it('writes and re-reads the three new keys unchanged in the full-policy round trip', () => {
-    const parsed = parseV2(fullV2File);
-    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
-    const conductor = block(written, ['policy', 'conductor']);
-    expect(conductor.escalationTriage).toBe('on');
-    expect(conductor.escalationCostCapUsd).toBe(3);
-    expect(conductor.autoLandClasses).toEqual(['tier-1', 'tier-2']);
-    expect(parseInstallation(written)).toEqual({ ok: true, installation: parsed });
-  });
-
-  it('writes and re-reads an explicit null escalation cost cap unchanged', () => {
-    const withNullCap = {
-      ...fullV2File,
-      policy: {
-        ...fullV2File.policy,
-        conductor: { ...fullV2File.policy.conductor, escalationCostCapUsd: null },
-      },
-    };
-    const parsed = parseV2(withNullCap);
-    const written = JSON.parse(writeInstallationV2(parsed)) as Record<string, unknown>;
-    const conductor = block(written, ['policy', 'conductor']);
-    expect(Object.hasOwn(conductor, 'escalationCostCapUsd')).toBe(true);
-    expect(conductor.escalationCostCapUsd).toBeNull();
-    expect(parseInstallation(written)).toEqual({ ok: true, installation: parsed });
   });
 
   it('writes host roleAliases in HOST_ROLES order', () => {

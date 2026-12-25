@@ -161,15 +161,16 @@ describe('CiFailureDetailsAdapter', () => {
 });
 
 describe('ciIssueFindingsOf', () => {
-  it('numbers the issues, drops a secret-shaped one and an unrenderable path, and keeps the rest', () => {
+  it('numbers the issues, replaces withheld text with a fixed line and drops an unrenderable path', () => {
     const findings = ciIssueFindingsOf([
       { rule: 'S1', filePath: 'src/a.ts', line: 3, message: 'fine' },
-      { rule: 'S2', filePath: null, line: 4, message: 'token ghp_abcdefghijklmnopqrstuvwxyz0123456789' },
+      { rule: 'S2', filePath: null, line: 4, message: `value gh${'p_'}${'a'.repeat(36)}` },
       { rule: '', filePath: '../escape.ts', line: 5, message: 'bad path' },
     ]);
     expect(findings).toEqual([
       { findingId: 'ci-1', severity: 'major', filePath: 'src/a.ts', line: 3, summary: '[S1] fine' },
-      { findingId: 'ci-2', severity: 'major', filePath: null, line: null, summary: 'bad path' },
+      { findingId: 'ci-2', severity: 'major', filePath: null, line: null, summary: 'the finding text was withheld; this finding still counts' },
+      { findingId: 'ci-3', severity: 'major', filePath: null, line: null, summary: 'bad path' },
     ]);
   });
 });

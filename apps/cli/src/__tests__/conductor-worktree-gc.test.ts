@@ -18,7 +18,7 @@ import { types } from 'node:util';
 
 import { readSweepHaltStatus } from '@fleet/work-execution';
 
-import { conductorCommand, maybeSweepWorktrees } from '../conductor.js';
+import { conductorCommand, maybeCleanUpMerged, maybeSweepWorktrees } from '../conductor.js';
 import { FileLockTimeoutError, lockHostTag, withFileLock } from '../file-store.js';
 import {
   ORPHAN_SWEEP_HOST_NAMES,
@@ -35,6 +35,8 @@ import {
   worktreeSweepIsNotable,
   reaperPolicyForSweep,
   sweepWorktrees,
+  MERGED_CLEANUP_MAX_WAIT_MS,
+  mergedRunIdsOf,
 } from '../conductor-worktree-gc.js';
 import { RELEASE_LEASE_MS } from '../conductor-lease-heartbeat.js';
 import { WORKTREE_GC_MAX_MEMO_ENTRIES, WORKTREE_GC_STATE_FILE, fileWorktreeGcScheduleStore, WorktreeGcStateUnreadableError } from '../conductor-worktree-gc-state.js';
@@ -232,8 +234,24 @@ describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
       maxExamined: 16,
       deadlineAtMs: expect.any(Number),
     });
-    expect(summary.parkedRelease).toEqual({ outcome: 'completed', released: 1, refused: 1, skipped: 2, journalFailed: 0, journalFailedRuns: [] });
+    expect(summary.parkedRelease).toEqual({ outcome: 'completed', released: 1, refused: 1, skipped: 2, journalFailed: 0, journalFailedRuns: [], refusedByCode: { busy: 1 } });
     expect(summary.retrySoon).toBe(false);
+  });
+
+  it('with the lane archive on: the policy sets the wait, the hourly job releases more, and the size is reported', async () => {
+    const reaper = { ...RELEASE_ON, archive: { ...RELEASE_ON.archive, lanes: { root: '/srv/lane-archive', parkedMinutes: 120 } } };
+    const release = vi.fn(async () => released());
+    const runtime = fakeRuntime({ release });
+    (runtime.conductor as unknown as Record<string, unknown>)['laneArchiveUsage'] = async () => [
+      { outcome: 'measured', archives: 2, bytes: 300 }, { outcome: 'unknown' }, { outcome: 'measured', archives: 1, bytes: 50 },
+    ];
+    const summary = await sweepWorktrees({ runtime, reaper, nowIso: NOW, dryRun: false, renewFor: async () => true });
+    expect(release).toHaveBeenCalledWith({ dryRun: false, nowIso: NOW, maxReleases: 8, maxExamined: 256, graceMinutes: 120, deadlineAtMs: expect.any(Number) });
+    expect(summary.laneArchives).toEqual({ archives: 3, bytes: 350, hostsUnknown: 1 });
+    // The driver's own sweep leaves parked lanes to the hourly job.
+    const inPass = await sweepWorktrees({ runtime, reaper, nowIso: NOW, dryRun: false, renewFor: async () => true, leaveParked: true });
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(inPass).not.toHaveProperty('laneArchives');
   });
 
   it('a dry run asks for a dry run, so nothing is released', async () => {
@@ -2473,5 +2491,111 @@ describe('finished runs whose folder is overdue', () => {
     const dry = await sweepWorktrees({ runtime: runtime as unknown as FleetCliRuntime, reaper: OFF, nowIso: NOW, dryRun: true });
     expect(dry.overdue).toEqual([overdueRun('a', 'dirty')]);
     expect(record).not.toHaveBeenCalled();
+  });
+});
+
+describe('the final clean-up of the runs a pass saw merge', () => {
+  const RUN_A = 'run-01JB000000000000000000000A';
+  const RUN_B = 'run-01JB000000000000000000000B';
+  const passOf = (...runs: [string, string][]) =>
+    ({ outcome: 'completed', halted: false, progressed: true, attention: [], runs: runs.map(([runId, state]) => ({ runId, outcome: 'advanced', steps: [{ outcome: 'entered', state }] })) }) as never;
+  const phase = async (runtime: FleetCliRuntime, pass: never, gate = new WorktreeGcGate(), reaper: ResolvedConductorReaperPolicy = REAPER) => {
+    const lines: string[] = [];
+    await maybeCleanUpMerged({ stdout: () => undefined, stderr: (text) => { lines.push(text); } }, runtime, { now: () => NOW } as never, reaper, gate, pass);
+    return lines.map((line) => (JSON.parse(line) as { mergedCleanup: unknown }).mergedCleanup);
+  };
+
+  it('names only the runs that entered merged', () => {
+    const runs = (passOf([RUN_A, 'merged'], [RUN_B, 'stopped']) as { runs: Parameters<typeof mergedRunIdsOf>[0] }).runs;
+    expect(mergedRunIdsOf([...runs, { runId: 'x', outcome: 'advanced', steps: [{ outcome: 'entered', state: 'merged' }] }])).toEqual([RUN_A]);
+  });
+
+  it('a pass without a merge, or without the merged-worktree repair, asks nothing and prints nothing', async () => {
+    const reap = vi.fn(async () => reaped([]));
+    const update = vi.fn();
+    const gate = new WorktreeGcGate(undefined, undefined, undefined, { load: () => null, update } as never);
+    expect(await phase(fakeRuntime({ reap }), passOf([RUN_A, 'stopped']), gate)).toEqual([]);
+    expect(await phase(fakeRuntime({ reap }), passOf([RUN_A, 'merged']), gate, { ...REAPER, repairs: { ...REAPER.repairs, 'merged-worktree': false } })).toEqual([]);
+    expect(await phase(fakeRuntime({ reap }), passOf([RUN_A, 'merged']), gate, { ...REAPER, enabled: false })).toEqual([]);
+    expect(reap).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('cleans up one run at a time through the hourly reap, records the phase, and leaves the hourly schedule alone', async () => {
+    let running = 0;
+    const reap = vi.fn(async (request: { runIds: string[] }) => {
+      running += 1;
+      expect(running).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      running -= 1;
+      return request.runIds[0] === RUN_A ? { ...reaped([RUN_A]), skipped: [] } : { ...reaped([], [RUN_B]), skipped: [] };
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'merged-cleanup-'));
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, store);
+      const at = Date.parse(NOW);
+      expect(await gate.claim(at - 60_000, false, 1_000)).toBeNull();
+      await gate.release();
+      const due = store.load()?.nextDueMs;
+      expect(await phase(fakeRuntime({ reap: reap as never }), passOf([RUN_A, 'merged'], [RUN_B, 'merged']), gate)).toEqual([
+        { merged: 2, removed: 1, left: 1, refusedByCode: { dirty: 1 } },
+      ]);
+      expect(reap.mock.calls.map(([request]) => request)).toEqual(
+        [RUN_A, RUN_B].map((runId) => ({ dryRun: false, nowIso: NOW, archiveUncollected: true, recordCleanup: true, runIds: [runId] })),
+      );
+      expect(store.load()).toMatchObject({ nextDueMs: due, runningUntilMs: 0 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does nothing while another sweep holds the lease', async () => {
+    const reap = vi.fn(async () => reaped([RUN_A]));
+    const dir = mkdtempSync(join(tmpdir(), 'merged-cleanup-'));
+    try {
+      const store = fileWorktreeGcScheduleStore(dir);
+      expect(await new WorktreeGcGate(undefined, undefined, undefined, store).claim(Date.parse(NOW), false, 60_000)).toBeNull();
+      expect(await phase(fakeRuntime({ reap }), passOf([RUN_A, 'merged']), new WorktreeGcGate(undefined, undefined, undefined, store))).toEqual([
+        { merged: 1, removed: 0, left: 1, stopped: 'lease' },
+      ]);
+      expect(reap).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('removes nothing under a halt', async () => {
+    const reap = vi.fn(async () => reaped([RUN_A]));
+    const halt = { read: vi.fn(async () => ({ state: 'halted', record: null })) };
+    expect(await phase(fakeRuntime({ reap, halt }), passOf([RUN_A, 'merged']))).toEqual([{ merged: 1, removed: 0, left: 1, stopped: 'halted' }]);
+    expect(reap).not.toHaveBeenCalled();
+  });
+
+  it('a host that never answers holds the pass for 30 seconds at most, and a slow one starts no further run after 10', async () => {
+    vi.useFakeTimers();
+    try {
+      let ended = false;
+      const hung = phase(fakeRuntime({ reap: vi.fn(() => new Promise(() => undefined)) }), passOf([RUN_A, 'merged'])).then((lines) => { ended = true; return lines; });
+      await vi.advanceTimersByTimeAsync(MERGED_CLEANUP_MAX_WAIT_MS - 1);
+      expect(ended).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await hung).toEqual([{ merged: 1, removed: 0, left: 1, stopped: 'timeout' }]);
+      const reap = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 11_000));
+        return { ...reaped([RUN_A]), skipped: [] };
+      });
+      const slow = phase(fakeRuntime({ reap: reap as never }), passOf([RUN_A, 'merged'], [RUN_B, 'merged']));
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(await slow).toEqual([{ merged: 2, removed: 1, left: 1, stopped: 'window' }]);
+      expect(reap).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a throwing reap is one code, never a message', async () => {
+    const lines = await phase(fakeRuntime({ reap: vi.fn(async () => { throw new Error('secret /srv/path'); }) }), passOf([RUN_A, 'merged']));
+    expect(lines).toEqual([{ merged: 1, removed: 0, left: 1, refusedByCode: { 'threw:Error': 1 } }]);
   });
 });

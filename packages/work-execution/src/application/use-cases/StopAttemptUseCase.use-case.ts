@@ -55,6 +55,14 @@ export interface StopAttemptDependencies {
   readonly spendLedger?: Partial<Pick<SpendLedgerPort, 'append'>>;
   /** The trusted Proxy detector; without it the spend ledger row is skipped. */
   readonly isProxy?: IsProxy;
+  /**
+   * Optional. Cancels the start still queued for a `dispatching` attempt that
+   * has a dispatch revision, before its worktree is aborted and again after the
+   * cancelled record is saved. Best effort: a failure never changes the stop. A
+   * cancel covers only a start the server already holds, so the second one
+   * reaches a start submitted while the record still read `dispatching`.
+   */
+  readonly cancelPendingStart?: (attempt: AttemptRecord) => Promise<void>;
 }
 
 type JournalEntryDraft = Omit<ActionJournalEntryRecord, 'id'>;
@@ -145,6 +153,33 @@ function isTerminalAttempt(record: AttemptRecord): boolean {
   );
 }
 
+/** What a save of the cancelled transition answers. */
+interface CancelledSave {
+  readonly record: AttemptRecord;
+  readonly ownsReservation: boolean;
+  /** Another writer had already finished the attempt when this save conflicted. */
+  readonly finishedElsewhere?: boolean;
+  readonly reason?: string;
+}
+
+/**
+ * True only when the attempts can be read and every one in this worktree is
+ * finished. An unfinished one may have processes there, or be about to.
+ */
+async function isWorktreeShownFree(
+  attemptRepo: AttemptRepositoryPort,
+  attempt: AttemptRecord,
+): Promise<boolean> {
+  try {
+    const attempts = await attemptRepo.listAttemptsByWorkOrder(attempt.workOrderId);
+    return attempts.every(
+      (other) => other.worktreePath !== attempt.worktreePath || isTerminalAttempt(other),
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Session-less states a stop resolves by aborting whatever runs in the
  * attempt's worktree directory, not by session id (brief-fix2 item 1b). Any
@@ -161,6 +196,29 @@ function isSessionLessRefused(record: AttemptRecord): boolean {
   return !record.sessionId && !SESSION_LESS_ABORTABLE_STATES.includes(record.state);
 }
 
+/** One best-effort cancel of a dispatching attempt's pending start. Never throws. */
+async function cancelPendingStartOf(
+  cancel: StopAttemptDependencies['cancelPendingStart'],
+  attempt: AttemptRecord,
+): Promise<void> {
+  // Only the fields the cancel uses are checked: a start can be queued for a record that other readers refuse.
+  const revision = attempt.dispatchRevision;
+  if (
+    typeof attempt.id !== 'string' ||
+    attempt.id === '' ||
+    attempt.state !== 'dispatching' ||
+    !Number.isSafeInteger(revision) ||
+    Number(revision) < 0
+  ) {
+    return;
+  }
+  try {
+    await cancel?.(attempt);
+  } catch {
+    // The stop goes on: the queue age limit still ends a start that was not cancelled.
+  }
+}
+
 export class StopAttemptUseCase implements StopAttemptPort {
   constructor(private readonly deps?: StopAttemptDependencies) {}
 
@@ -175,6 +233,54 @@ export class StopAttemptUseCase implements StopAttemptPort {
     }
 
     return this.stopAttemptOnce(request, attempt);
+  }
+
+  /**
+   * End the worktree's processes, then release the reservation: while it is
+   * held no new lane can take the worktree and lose its processes to this
+   * stop. The release also runs when the process step throws.
+   *
+   * An attempt finished by another writer may have released that reservation
+   * long ago, so its processes are ended only in a worktree shown to be free.
+   */
+  private async endProcessesThenRelease(
+    request: StopAttemptRequest,
+    attempt: AttemptRecord,
+    nowIso: string,
+    finishedElsewhere: boolean | undefined,
+  ): Promise<boolean> {
+    const deps = this.deps!;
+    let released = false;
+    try {
+      const leaveAlone =
+        finishedElsewhere &&
+        deps.processTreeTermination !== undefined &&
+        !(await isWorktreeShownFree(deps.attemptRepo, attempt));
+      if (leaveAlone) {
+        await appendJournalEntry(deps.journal, {
+          attemptId: attempt.id,
+          workOrderId: attempt.workOrderId,
+          action: 'stop',
+          baseCommit: attempt.baseCommit,
+          recordedAtIso: nowIso,
+          status: 'ambiguous',
+          sessionId: attempt.sessionId,
+          detail: 'Process tree left alone: the worktree is not shown to be free',
+        });
+      } else {
+        await terminateAttemptProcessTree(
+          deps.processTreeTermination,
+          deps.journal,
+          attempt,
+          'stop',
+          request.gracePeriodSeconds ?? 10,
+          nowIso,
+        );
+      }
+    } finally {
+      released = await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+    }
+    return released;
   }
 
   /**
@@ -238,6 +344,7 @@ export class StopAttemptUseCase implements StopAttemptPort {
         sessionId: null,
         detail: 'Stop intent recorded before worktree abort',
       });
+      await cancelPendingStartOf(deps.cancelPendingStart, attempt);
 
       const abortResult = await runner.abortWorktreeRun({
         attemptId: attempt.id,
@@ -247,10 +354,8 @@ export class StopAttemptUseCase implements StopAttemptPort {
       });
 
       if (abortResult.outcome === 'aborted') {
-        const { record: cancelled, ownsReservation, reason } = await this.saveCancelledAfterWorktreeAbort(
-          attempt,
-          nowIso,
-        );
+        const { record: cancelled, ownsReservation, finishedElsewhere, reason } =
+          await this.saveCancelledAfterWorktreeAbort(attempt, nowIso);
         if (!ownsReservation) {
           // The fresh record is neither terminal nor ours (a concurrent
           // reconcile adopted another session, or a re-dispatch took the
@@ -270,16 +375,13 @@ export class StopAttemptUseCase implements StopAttemptPort {
           });
           return { outcome: 'unknown', attempt: cancelled, reason: detail };
         }
-        const capacityReleased = ownsReservation
-          ? await deps.journal.releaseCapacityReservation(attempt.id, nowIso)
-          : false;
-        await terminateAttemptProcessTree(
-          deps.processTreeTermination,
-          deps.journal,
+        // A start submitted since the first cancel, before the save above, is queued by now.
+        await cancelPendingStartOf(deps.cancelPendingStart, attempt);
+        const capacityReleased = await this.endProcessesThenRelease(
+          request,
           attempt,
-          'stop',
-          request.gracePeriodSeconds ?? 10,
           nowIso,
+          finishedElsewhere,
         );
         await appendJournalEntry(deps.journal, {
           attemptId: attempt.id,
@@ -346,31 +448,17 @@ export class StopAttemptUseCase implements StopAttemptPort {
     });
 
     if (stopResult.outcome === 'terminated' && stopResult.receipt.authoritative === true) {
-      const { record: cancelled, ownsReservation, reason } = await this.saveCancelledOrSkip(
-        attempt,
-        stopResult.receipt,
-        nowIso,
-      );
+      const { record: cancelled, ownsReservation, finishedElsewhere, reason } =
+        await this.saveCancelledOrSkip(attempt, stopResult.receipt, nowIso);
       // Capacity release and the completion entry run after a terminated
       // stop whether the save went in on the first try, went in on the
       // rebuilt record, or was skipped as already terminal. The one exception:
       // the fresh record holds a different session (a re-dispatch), whose
-      // reservation is not this stop's to release.
+      // reservation is not this stop's to release, and whose process tree in
+      // the same worktree is not this stop's to kill.
       const capacityReleased = ownsReservation
-        ? await deps.journal.releaseCapacityReservation(attempt.id, nowIso)
+        ? await this.endProcessesThenRelease(request, attempt, nowIso, finishedElsewhere)
         : false;
-      // A re-dispatched attempt leaves a foreign live session in the same
-      // worktree: its process tree is not this stop's to kill.
-      if (ownsReservation) {
-        await terminateAttemptProcessTree(
-          deps.processTreeTermination,
-          deps.journal,
-          attempt,
-          'stop',
-          request.gracePeriodSeconds ?? 10,
-          nowIso,
-        );
-      }
       // After the release and the process-tree end, so a slow usage read never
       // holds either. A record this stop did not cancel is left alone.
       const { attempt: recorded, gap } =
@@ -461,11 +549,7 @@ export class StopAttemptUseCase implements StopAttemptPort {
     attempt: AttemptRecord,
     receipt: NonNullable<AttemptRecord['completionReceipt']>,
     nowIso: string,
-  ): Promise<{
-    readonly record: AttemptRecord;
-    readonly ownsReservation: boolean;
-    readonly reason?: string;
-  }> {
+  ): Promise<CancelledSave> {
     const build = (base: AttemptRecord): AttemptRecord => ({
       ...base,
       revision: nextAttemptRevision(base),
@@ -484,7 +568,7 @@ export class StopAttemptUseCase implements StopAttemptPort {
       }
       const fresh = await this.deps!.attemptRepo.findAttemptById(attempt.id);
       if (fresh && isTerminalAttempt(fresh)) {
-        return { record: fresh, ownsReservation: true };
+        return { record: fresh, ownsReservation: true, finishedElsewhere: true };
       }
       if (fresh && fresh.sessionId !== null && fresh.sessionId !== attempt.sessionId) {
         // A re-dispatch recorded another live session: the stopped session's
@@ -521,11 +605,7 @@ export class StopAttemptUseCase implements StopAttemptPort {
   private async saveCancelledAfterWorktreeAbort(
     attempt: AttemptRecord,
     nowIso: string,
-  ): Promise<{
-    readonly record: AttemptRecord;
-    readonly ownsReservation: boolean;
-    readonly reason?: string;
-  }> {
+  ): Promise<CancelledSave> {
     const build = (base: AttemptRecord): AttemptRecord => ({
       ...base,
       revision: nextAttemptRevision(base),
@@ -543,7 +623,7 @@ export class StopAttemptUseCase implements StopAttemptPort {
       }
       const fresh = await this.deps!.attemptRepo.findAttemptById(attempt.id);
       if (fresh && isTerminalAttempt(fresh)) {
-        return { record: fresh, ownsReservation: true };
+        return { record: fresh, ownsReservation: true, finishedElsewhere: true };
       }
       if (fresh && fresh.sessionId !== null && fresh.sessionId !== attempt.sessionId) {
         // A re-dispatch recorded another live session: its reservation is

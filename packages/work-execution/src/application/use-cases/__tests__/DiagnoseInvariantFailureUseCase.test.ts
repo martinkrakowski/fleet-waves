@@ -9,7 +9,7 @@ import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import { computeMaterialSignature } from '../../../domain/advisory-condition.js';
-import { PROBE_UNAVAILABLE_MARKER, computeEvidenceDigest } from '../../../domain/invariant-doctor.js';
+import { INSPECT_HOST_CHECKLIST, PROBE_UNAVAILABLE_MARKER, computeEvidenceDigest } from '../../../domain/invariant-doctor.js';
 import type { AdvisoryStorePort } from '../../ports/out/AdvisoryStorePort.out-port.js';
 import type { DoctorAttentionBody, DoctorClearAttentionBody } from '../../ports/out/AttentionRecordPort.out-port.js';
 import type { DoctorDiagnosisPortResult } from '../../ports/out/DoctorDiagnosisPort.out-port.js';
@@ -123,7 +123,7 @@ describe('DiagnoseInvariantFailureUseCase', () => {
 
   it('accepts a request carrying every invariant result, every one failing', async () => {
     const h = harness({ notifier: 'ok' });
-    const ids = ['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17', 'INV19', 'INV23'];
+    const ids = [...INVARIANT_IDS];
     const out = await h.useCase.diagnoseInvariantFailures(request(ids.map((id) => result(id, 'fail'))));
     expect(out).toMatchObject({ outcome: 'completed', diagnosed: 1, escalated: ids.length - 1 });
     expect(h.bundles.map((b) => (b as { invariantId: string }).invariantId)).toEqual(ids);
@@ -131,9 +131,9 @@ describe('DiagnoseInvariantFailureUseCase', () => {
 
   it('refuses a request carrying more results than there are invariants, with no port call', async () => {
     const h = harness({ notifier: 'ok' });
-    const eighteen = [...INVARIANT_IDS, INVARIANT_IDS[0]].map((id) => result(id, 'fail'));
-    expect(eighteen).toHaveLength(INVARIANT_IDS.length + 1);
-    const out = await h.useCase.diagnoseInvariantFailures(request(eighteen));
+    const tooMany = [...INVARIANT_IDS, INVARIANT_IDS[0]].map((id) => result(id, 'fail'));
+    expect(tooMany).toHaveLength(INVARIANT_IDS.length + 1);
+    const out = await h.useCase.diagnoseInvariantFailures(request(tooMany));
     expect(out).toEqual({ outcome: 'refused', exitCode: 1, reasonCode: 'invalid-request' });
     expect(h.calls).toEqual([]);
   });
@@ -465,6 +465,76 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     expect(inv4.appended.at(-1)).toMatchObject({ action: 'none', escalated: true, reasonCode: 'answer-disallowed-action' });
   });
 
+  it('a DA-inspect-host suggestion shows the checklist and runs nothing', async () => {
+    const answer = { ...GOOD_ANSWER, action: 'DA-inspect-host', nextCheck: 'check-ssh-latency', category: 'slow-pass', summary: 'Slow pass on the lane host.' };
+    const h = harness({ answer: { outcome: 'answered', answer }, notifier: 'ok' });
+    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV11', 'fail')]));
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1, escalated: 0 });
+    expect(h.attention[0].summary).toBe(
+      `Lane Doctor suggestion for INV11: DA-inspect-host. Next check: check-ssh-latency. ${INSPECT_HOST_CHECKLIST} Slow pass on the lane host.`,
+    );
+    expect(h.calls).toEqual(['list', 'append', 'diagnose', 'append', 'attention', 'notify']);
+  });
+
+  it('an escalated finding carries no checklist', async () => {
+    const inspectHost = { ...GOOD_ANSWER, action: 'DA-inspect-host', nextCheck: 'check-ssh-latency', category: 'slow-pass' };
+    const cases: Options[] = [
+      { answer: { outcome: 'unavailable', reasonCode: 'transport-failed' } },
+      { answer: { outcome: 'timeout' } },
+      { answer: { outcome: 'answered', answer: undefined } },
+      { answer: async () => { throw new Error('boom'); } },
+      { answer: { outcome: 'answered', answer: null } },
+      { answer: { outcome: 'answered', answer: { ...inspectHost, action: null } } },
+      { answer: { outcome: 'answered', answer: { ...inspectHost, summary: 'y'.repeat(281) } } },
+    ];
+    for (const options of cases) {
+      const h = harness(options);
+      const out = await h.useCase.diagnoseInvariantFailures(request([result('INV11', 'fail')]));
+      expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, escalated: 1, diagnosed: 0 });
+      expect(h.appended.at(-1)).toMatchObject({ action: 'none', escalated: true });
+      expect(h.attention[0].summary).toContain('suggested action none');
+      expect(h.attention[0].summary).not.toContain(INSPECT_HOST_CHECKLIST);
+    }
+    const exhausted = harness();
+    expect(await exhausted.useCase.diagnoseInvariantFailures(request([result('INV11', 'fail')], { deadlineIso: '2026-12-02T11:59:00.000Z' }))).toMatchObject({
+      outcome: 'budget-exhausted',
+      exitCode: 1,
+    });
+    expect(exhausted.attention).toEqual([]);
+  });
+
+  it('no other action carries the checklist', async () => {
+    const valid: readonly [string, string][] = [
+      ['INV1', 'DA-resume'],
+      ['INV1', 'DA-orphan-label'],
+      ['INV3', 'DA-gc'],
+      ['INV7', 'DA-dup-driver'],
+      ['INV11', 'none'],
+    ];
+    for (const [id, action] of valid) {
+      const h = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, action } } });
+      await h.useCase.diagnoseInvariantFailures(request([result(id, 'fail')]));
+      expect(h.appended.at(-1)).toMatchObject({ action, escalated: false });
+      expect(h.attention[0].summary).not.toContain(INSPECT_HOST_CHECKLIST);
+    }
+    for (const action of [null, undefined, 'DA-inspect-host ', 'DA-restart']) {
+      const h = harness({ answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, action } } });
+      await h.useCase.diagnoseInvariantFailures(request([result('INV11', 'fail')]));
+      expect(h.appended.at(-1)).toMatchObject({ action: 'none', escalated: true });
+      expect(h.attention[0].summary).not.toContain(INSPECT_HOST_CHECKLIST);
+    }
+  });
+
+  it('the checklist survives a long diagnosis text within 600 characters', async () => {
+    const h = harness({
+      answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, action: 'DA-inspect-host', nextCheck: 'check-ssh-latency', category: 'slow-pass', summary: 'y'.repeat(280) } },
+    });
+    await h.useCase.diagnoseInvariantFailures(request([result('INV11', 'fail')]));
+    expect(h.attention[0].summary).toBe(`Lane Doctor suggestion for INV11: DA-inspect-host. Next check: check-ssh-latency. ${INSPECT_HOST_CHECKLIST} ${'y'.repeat(280)}`.slice(0, 600));
+    expect(h.attention[0].summary).toContain(INSPECT_HOST_CHECKLIST);
+    expect(h.attention[0].summary.length).toBeLessThanOrEqual(600);
+  });
+
   it('allows only none for a blind-driven failure', async () => {
     const blindEvidence = ['kind:probe-unavailable', 'sentinel-blind', 'consecutive-unknown=6'];
     const resume = harness();
@@ -767,6 +837,27 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
       revision: 2,
       records: [{ state: 'open', askCount: 1 }],
     });
+  });
+
+  it('the advisory path suggestion carries no checklist', async () => {
+    const answer = {
+      ...GOOD_ANSWER,
+      action: 'DA-inspect-host',
+      nextCheck: 'check-ssh-latency',
+      category: 'slow-pass',
+      summary: 'Slow pass on the lane host.',
+    };
+    const h = advisoryHarness({ answer: { outcome: 'answered', answer }, notifier: 'ok' });
+
+    const out = await h.useCase.diagnoseInvariantFailures(
+      advisoryRequest([result('INV11', 'fail', ['pass-ms=900'])], { verdictHistoryByInvariant: { INV11: ['fail', 'fail', 'fail'] } }),
+    );
+
+    expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1 });
+    expect(h.attention[0].summary).toBe(
+      'Lane Doctor suggestion for INV11: DA-inspect-host. Next check: check-ssh-latency. Slow pass on the lane host.',
+    );
+    expect(h.attention[0].summary).not.toContain(INSPECT_HOST_CHECKLIST);
   });
 
   it('opens advisory only on 3 consecutive failed verdicts, writes no finding row and sends no notice before opening', async () => {

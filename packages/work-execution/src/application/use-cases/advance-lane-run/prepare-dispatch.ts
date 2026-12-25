@@ -9,10 +9,9 @@ import {
   dispatchEndpointKey,
 } from '../../../domain/dispatch-stagger.js';
 import type { LaneRunDecision, LaneRunFacts } from '../../../domain/lane-run-decider.js';
-import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
+import { laneRunSeatEscalated, type LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunCursorsRecord, LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
-import { fixRoundSpentOf } from '../gather-seat-selection-facts.js';
 import { seatMatchesAssignment, seatSelectionRecord, pickNextSeat, seatOutcomeOfStopReason } from '../../../domain/seat-selection.js';
 import type { SeatFailureOutcome, NextSeatResult } from '../../../domain/seat-selection.js';
 import type { SeatPlanRole } from '../../../domain/value-objects/SeatPlan.vo.js';
@@ -23,11 +22,13 @@ import { conductedRunnerOf } from './conducted-host.js';
 import type { AdvanceStepContext, AdvanceStepRefusal, GatheredLaneRunFacts } from './step-context.js';
 import { SeatBarUnreadableError } from '../free-seat-eligibility.js';
 import { appendConduct, appendRunIntent, appendRunResult, ceilingPark, performPark, recordProviderRefusal, refusedResult, saveOrRefuse } from './step-context.js';
-import { manifestExpectedArtifacts, manifestPositiveInteger, manifestTimeLimitSeconds, classifyCollectManifestRead, frozenManifestUnreadableRetryOf, FROZEN_MANIFEST_UNREADABLE_DETAIL } from './frozen-manifest.js';
+import { manifestExpectedArtifacts, manifestPositiveInteger, manifestTimeLimitSeconds, classifyCollectManifestRead, frozenManifestUnreadableRetryOf, FROZEN_MANIFEST_UNREADABLE_DETAIL, readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { performFixPrepare } from './review-fix.js';
 import { parkSpentOneWayKey } from './merge.js';
 import { isDirtyWorktreeDetail, lastDispatchLeftDirtyWorktree, lastStopLeftTimedOutSeat } from './dirty-handover.js';
 import { fixSeatExpressible } from '../../../domain/fix-seat-expressibility.js';
+import { fixRoundSpentOf, runSeatPlanOf } from '../gather-seat-selection-facts.js';
+import { inexpressibleFixSeatIdsOf, runAssignmentOfManifest } from './run-assignment.js';
 
 function latestAttemptRecordOf(gathered: GatheredLaneRunFacts): AttemptRecord | null {
   for (let index = gathered.attemptRecords.length - 1; index >= 0; index -= 1) {
@@ -332,10 +333,7 @@ export function fixSeatForDispatch(
   // `variant: 'default'` explicitly (KF-26).
   const raw = manifest?.['modelAssignment'];
   const assignment = typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
-  const assignmentTool = typeof assignment['seatTool'] === 'string' && assignment['seatTool'].trim() !== ''
-    ? assignment['seatTool'].trim()
-    : 'opencode';
-  const assignmentAgent = typeof assignment['agent'] === 'string' ? assignment['agent'].trim() : '';
+  const { tool: assignmentTool, agent: assignmentAgent } = runAssignmentOfManifest(manifest);
   const assignmentVariant = typeof assignment['variant'] === 'string' ? assignment['variant'] : null;
   const expressibility = fixSeatExpressible(
     { tool: assignmentTool, agent: assignmentAgent },
@@ -361,36 +359,15 @@ export function fixSeatForDispatch(
 }
 
 /**
- * R7b2a: the escalation round (the run's journal holds the escalation conduct) dispatches ONLY on
- * the configured escalation seat, and only as a fresh session. A seat that is not the configured one
- * (or not the one the escalation decision recorded), an attempt that carries no fix seat, or a
- * non-null `sessionId` is refused with the fixed details `seat-not-in-plan` / `seat-not-expressible`;
- * `dispatchAttempt` is never called. Any other round passes through unchanged. O(1).
+ * A run journalled as escalated to a named seat (written by older builds) has no seat to run on:
+ * its fix attempt is refused with `seat-not-in-plan` and never dispatched. Any other round, or a
+ * seat already refused, passes through unchanged. O(1).
  */
-function escalationGuardedSeat(
-  ctx: AdvanceStepContext,
-  record: LaneRunRecord,
-  facts: LaneRunFacts,
-  latest: AttemptRecord,
-  fixSeat: FixSeatForDispatch,
-): FixSeatForDispatch {
+function escalationGuardedSeat(facts: LaneRunFacts, fixSeat: FixSeatForDispatch): FixSeatForDispatch {
   if (facts.seatEscalated !== true || fixSeat.kind === 'refused') {
     return fixSeat;
   }
-  const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
-  const recorded = record.seatEscalation?.seat;
-  if (
-    fixSeat.kind !== 'seat' ||
-    configured === '' ||
-    fixSeat.seat.seatId !== configured ||
-    (recorded !== undefined && recorded !== configured)
-  ) {
-    return { kind: 'refused', detail: 'seat-not-in-plan' };
-  }
-  if (latest.sessionId !== null) {
-    return { kind: 'refused', detail: 'seat-not-expressible' };
-  }
-  return fixSeat;
+  return { kind: 'refused', detail: 'seat-not-in-plan' };
 }
 
 function isWorktreePathValid(worktreePath: unknown): worktreePath is string {
@@ -797,7 +774,7 @@ export async function performDispatch(ctx: AdvanceStepContext,
   // dispatches then (inputs are unreadable); the wait below applies to a fix attempt on any seat
   // tool, and the park after the budget is `dispatch-inputs-unreadable`, never `seat-not-expressible`.
   const fixSeat = escalationGuardedSeat(
-    ctx, record, facts, latest,
+    facts,
     classified.kind === 'manifest-unreadable' ? fixSeatPlanCheck(latest) : fixSeatForDispatch(latest, manifest, ctx.deps.isProxy),
   );
   // RSTPARK1a: a read that threw or returned null (an ssh exit 255 does) is
@@ -1514,11 +1491,46 @@ export async function dirtyHandoverRequested(
     (latest.kind === 'fix' && lastStopLeftTimedOutSeat(entries, record.runId));
 }
 
+/** The fix seats the run cannot express, for a run that has not escalated. */
+async function inexpressibleBarOf(
+  ctx: AdvanceStepContext,
+  latest: AttemptRecord,
+  record: LaneRunRecord,
+): Promise<readonly string[]> {
+  const entries = await ctx.deps.runJournal.listForRun(record.runId);
+  if (laneRunSeatEscalated(entries, record.runId)) {
+    return [];
+  }
+  const attempts = await runAttemptsOf(ctx, record, latest);
+  const plan = runSeatPlanOf(attempts);
+  if (plan === null) {
+    return [];
+  }
+  return inexpressibleFixSeatIdsOf(
+    plan,
+    attempts,
+    (attempt) => readVerifiedFrozenManifest(attempt, ctx.deps.artifactPort, ctx.deps.computeDigest),
+    ctx.deps.isProxy,
+  );
+}
+
+/** The run's attempts in record order, with `latest` in its own place. */
+function runAttemptsOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+): Promise<readonly (AttemptRecord | null)[]> {
+  return Promise.all(
+    record.attemptIds.map((id) => (id === latest.id ? Promise.resolve(latest) : ctx.deps.attemptRepo.findAttemptById(id))),
+  );
+}
+
 /** The seats the next-seat walk of this failed turn may not pick. */
 async function nextSeatBar(ctx: AdvanceStepContext, latest: AttemptRecord, record: LaneRunRecord): Promise<readonly string[]> {
   const role = latest.seatSelection?.role === 'fix' ? 'fix' : 'implementer';
   try {
-    return ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId, role);
+    const bar = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId, role);
+    return role === 'fix' ? [...bar, ...(await inexpressibleBarOf(ctx, latest, record))] : bar;
   } catch (error) {
     if (!(error instanceof SeatBarUnreadableError)) {
       throw error;

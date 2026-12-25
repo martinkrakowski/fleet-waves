@@ -11,7 +11,10 @@ import { describe, expect, it } from 'vitest';
 import type {
   CoordinationRequestRecord,
 } from '../../../domain/coordination-records.js';
-import type { OwnerQuestionRecord } from '../../../domain/owner-question-records.js';
+import {
+  OWNER_QUESTION_RECORD_VERSION,
+  type OwnerQuestionRecord,
+} from '../../../domain/owner-question-records.js';
 import { OwnerQuestion } from '../../../domain/entities/OwnerQuestion.js';
 import type { OwnerQuestionClock } from '../../ports/in/AskOwnerQuestionPort.in-port.js';
 import type {
@@ -158,6 +161,11 @@ class StubDecisionTransport implements DecisionTransportPort {
 /* ------------------------------------------------------------------ *
  * Record factories
  * ------------------------------------------------------------------ */
+
+const ANY_AUDIENCE = {
+  schemaVersion: OWNER_QUESTION_RECORD_VERSION,
+  audience: 'any' as const,
+};
 
 function twoWayRecord(overrides: Partial<OwnerQuestionRecord> = {}): OwnerQuestionRecord {
   return {
@@ -476,6 +484,142 @@ describe('AnswerOwnerQuestionUseCase', () => {
     );
     expect(result.outcome).toBe('refused');
   });
+
+  it('records an agent answer on a question open to any answerer', async () => {
+    const { repo, useCase } = setup(twoWayRecord(ANY_AUDIENCE));
+    const result = await useCase.answerOwnerQuestion(
+      answerRequest({ actor: 'agent:relay-1' }),
+    );
+    expect(result.outcome).toBe('answered');
+    if (result.outcome !== 'answered') return;
+    expect(result.question.answer?.actor).toBe('agent:relay-1');
+    expect(repo.saveCalls).toBe(1);
+    expect(repo.records.get('q-two-way')?.answer?.actor).toBe('agent:relay-1');
+  });
+
+  const person = `user:acc_${'0123456789abcdef'.repeat(2)}`;
+
+  it("records a signed-in person's answer on an owner-only question", async () => {
+    const { repo, useCase } = setup(twoWayRecord({ audience: 'owner-only' }));
+    const result = await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    expect(result).toMatchObject({ outcome: 'answered', replayed: false });
+    expect(repo.records.get('q-two-way')?.answer?.actor).toBe(person);
+  });
+
+  it('replays the same answer of the same account without a second save', async () => {
+    const { repo, useCase } = setup(twoWayRecord());
+    await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    const again = await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    expect(again).toMatchObject({ outcome: 'answered', replayed: true });
+    expect(repo.saveCalls).toBe(1);
+  });
+
+  it('refuses the identical answer of another account', async () => {
+    const { repo, useCase } = setup(twoWayRecord());
+    await useCase.answerOwnerQuestion(answerRequest({ actor: person }));
+    const other = await useCase.answerOwnerQuestion(
+      answerRequest({ actor: `user:acc_${'f'.repeat(32)}` }),
+    );
+    expect(other).toEqual({
+      outcome: 'refused',
+      reason: 'this question revision already carries a different answer',
+    });
+    expect(repo.saveCalls).toBe(1);
+  });
+
+  it('refuses a signed-in person on a one-way question', async () => {
+    const { repo, useCase } = setup(oneWayRecord());
+    const result = await useCase.answerOwnerQuestion(
+      answerRequest({ questionId: 'q-one-way', actor: person }),
+    );
+    expect(result.outcome).toBe('refused');
+    expect(repo.saveCalls).toBe(0);
+  });
+
+  it('records the owner when no actor was named', async () => {
+    const { repo, useCase } = setup(twoWayRecord());
+    const result = await useCase.answerOwnerQuestion(answerRequest());
+    expect(result.outcome).toBe('answered');
+    if (result.outcome !== 'answered') return;
+    expect(result.question.answer?.actor).toBe('owner');
+    expect(repo.records.get('q-two-way')?.answer?.actor).toBe('owner');
+  });
+
+  it('refuses an answering identity of an unknown form', async () => {
+    for (const actor of [null, '', 'default-rule']) {
+      const { repo, useCase } = setup(twoWayRecord(ANY_AUDIENCE));
+      const result = await useCase.answerOwnerQuestion(
+        answerRequest({ actor: actor as unknown as string }),
+      );
+      expect(result).toEqual({
+        outcome: 'refused',
+        reason: 'the answering identity is not valid',
+      });
+      expect(repo.saveCalls).toBe(0);
+    }
+  });
+
+  it('refuses an agent on a question that is not open to any answerer', async () => {
+    const open = setup(twoWayRecord({ audience: 'owner-only' }));
+    const openResult = await open.useCase.answerOwnerQuestion(
+      answerRequest({ actor: 'agent:relay-1' }),
+    );
+    expect(openResult).toEqual({
+      outcome: 'refused',
+      reason: 'this question is answered by the owner only',
+    });
+    expect(open.repo.saveCalls).toBe(0);
+
+    const answered = setup(
+      twoWayRecord({
+        audience: 'owner-only',
+        state: 'answered',
+        answer: {
+          shape: 'accept',
+          optionId: 'a',
+          text: null,
+          reason: null,
+          questionRevision: 1,
+          answeredVia: 'web',
+          answeredAt: NOW_ISO,
+          sessionId: null,
+          actor: 'owner',
+        },
+      }),
+    );
+    const answeredResult = await answered.useCase.answerOwnerQuestion(
+      answerRequest({ actor: 'agent:relay-1' }),
+    );
+    expect(answeredResult).toEqual({
+      outcome: 'refused',
+      reason: 'this question is answered by the owner only',
+    });
+    expect(answered.repo.saveCalls).toBe(0);
+  });
+
+  it('refuses an agent on a one-way question', async () => {
+    const { repo, useCase } = setup(oneWayRecord(ANY_AUDIENCE));
+    const result = await useCase.answerOwnerQuestion(
+      answerRequest({ questionId: 'q-one-way', actor: 'agent:relay-1' }),
+    );
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'one-way questions are answered only by a signed owner decision',
+    });
+    expect(repo.saveCalls).toBe(0);
+  });
+
+  it('does not replay an answer given by another identity', async () => {
+    const { repo, useCase } = setup(twoWayRecord(ANY_AUDIENCE));
+    const first = await useCase.answerOwnerQuestion(answerRequest({ actor: 'agent:relay-1' }));
+    expect(first.outcome).toBe('answered');
+    const second = await useCase.answerOwnerQuestion(answerRequest({ actor: 'agent:relay-2' }));
+    expect(second).toEqual({
+      outcome: 'refused',
+      reason: 'this question revision already carries a different answer',
+    });
+    expect(repo.saveCalls).toBe(1);
+  });
 });
 
 /* ------------------------------------------------------------------ *
@@ -740,6 +884,21 @@ describe('SyncOneWayOwnerQuestionsUseCase', () => {
     expect(repo.records.get('q-one-way')?.state).toBe('open');
   });
 
+  it('leaves a one-way question unchanged when its answer carries a refusal reason', async () => {
+    const { repo, useCase } = setup(oneWayRecord(), {
+      state: 'approved',
+      decisionRevision: 'd-1',
+      grantId: null,
+      signature: null,
+      refusalReason: 'owner-key-unpinned',
+    });
+    const result = await useCase.syncOneWayOwnerQuestions();
+    expect(result.answered).toHaveLength(0);
+    expect(result.unchanged).toHaveLength(1);
+    expect(repo.saveCalls).toBe(0);
+    expect(repo.records.get('q-one-way')?.state).toBe('open');
+  });
+
   it('leaves a one-way question unchanged when the transport fails', async () => {
     const { repo, useCase } = setup(oneWayRecord(), new Error('transport down'));
     const result = await useCase.syncOneWayOwnerQuestions();
@@ -830,6 +989,125 @@ describe('ListOwnerQuestionsUseCase and ReadOwnerQuestionUseCase', () => {
     expect(found).toEqual({ outcome: 'found', question: twoWayRecord() });
     const missing = await useCase.readOwnerQuestion({ questionId: 'q-none' });
     expect(missing).toEqual({ outcome: 'not-found', questionId: 'q-none' });
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * Pages of the list
+ * ------------------------------------------------------------------ */
+
+describe('ListOwnerQuestionsUseCase pages', () => {
+  // `q-c` and `q-d` are asked at the same moment, and a page of two ends between them.
+  const ASKED: ReadonlyArray<readonly [string, string]> = [
+    ['q-d', '2026-10-16T09:00:00.000Z'],
+    ['q-a', '2026-10-16T07:00:00.000Z'],
+    ['q-e', '2026-10-16T10:00:00.000Z'],
+    ['q-c', '2026-10-16T09:00:00.000Z'],
+    ['q-b', '2026-10-16T08:00:00.000Z'],
+  ];
+
+  async function seeded() {
+    const repo = new OwnerQuestionRepositoryAdapter();
+    for (const [questionId, askedAt] of ASKED) {
+      await repo.save(twoWayRecord({ questionId, askedAt }), 0);
+    }
+    return { repo, useCase: new ListOwnerQuestionsUseCase({ ownerQuestionRepo: repo }) };
+  }
+
+  const ids = (questions: readonly OwnerQuestionRecord[]) => questions.map((question) => question.questionId);
+
+  it('walks every question once, newest first, across pages', async () => {
+    const { useCase } = await seeded();
+    const expected = ids((await useCase.execute()).questions).reverse();
+    const pages: string[][] = [];
+    let before: string | undefined;
+    // Bounded, so a cursor that never ends fails here instead of hanging.
+    for (let turn = 0; turn < ASKED.length; turn += 1) {
+      const result = await useCase.execute({ limit: 2, before });
+      pages.push(ids(result.questions));
+      if (result.page?.outcome !== 'page' || result.page.nextBefore === null) {
+        break;
+      }
+      before = result.page.nextBefore;
+    }
+    expect(expected).toEqual(['q-e', 'q-d', 'q-c', 'q-b', 'q-a']);
+    expect(pages).toEqual([expected.slice(0, 2), expected.slice(2, 4), expected.slice(4)]);
+  });
+
+  it('keeps the cursor of a question whose state changed', async () => {
+    const { repo, useCase } = await seeded();
+    const first = await useCase.execute({ limit: 2, state: 'open' });
+    expect(first.page).toEqual({ outcome: 'page', nextBefore: 'q-d' });
+    await repo.save(
+      twoWayRecord({ questionId: 'q-d', askedAt: '2026-10-16T09:00:00.000Z', revision: 2, state: 'expired' }),
+      1,
+    );
+    const second = await useCase.execute({ limit: 2, state: 'open', before: 'q-d' });
+    expect(ids(second.questions)).toEqual(['q-c', 'q-b']);
+    expect(second.page).toEqual({ outcome: 'page', nextBefore: 'q-b' });
+  });
+
+  it('names no next page when nothing older matches', async () => {
+    const { useCase } = await seeded();
+    const exact = await useCase.execute({ limit: 5 });
+    expect(exact.questions).toHaveLength(5);
+    expect(exact.page).toEqual({ outcome: 'page', nextBefore: null });
+    // Older questions exist, but `since` leaves them out.
+    const narrowed = await useCase.execute({ limit: 2, before: 'q-e', since: '2026-10-16T09:00:00Z' });
+    expect(ids(narrowed.questions)).toEqual(['q-d', 'q-c']);
+    expect(narrowed.page).toEqual({ outcome: 'page', nextBefore: null });
+    const oldest = await useCase.execute({ limit: 2, before: 'q-a' });
+    expect(oldest).toEqual({ questions: [], page: { outcome: 'page', nextBefore: null } });
+  });
+
+  it('answers the whole list as before when no page is asked for', async () => {
+    const repo = new FakeOwnerQuestionRepo();
+    repo.records.set('q-1', twoWayRecord({ questionId: 'q-1' }));
+    repo.records.set('q-2', twoWayRecord({ questionId: 'q-2' }));
+    const useCase = new ListOwnerQuestionsUseCase({ ownerQuestionRepo: repo });
+    const result = await useCase.execute({ state: 'open' });
+    expect(Object.keys(result)).toEqual(['questions']);
+    expect(ids(result.questions)).toEqual(['q-1', 'q-2']);
+    expect(repo.queries).toEqual([{ state: 'open', since: undefined }]);
+  });
+
+  it('refuses a page size that is not a whole number from 1 to 500', async () => {
+    const repo = new FakeOwnerQuestionRepo();
+    const useCase = new ListOwnerQuestionsUseCase({ ownerQuestionRepo: repo });
+    const refused = { questions: [], page: { outcome: 'refused', reason: 'invalid-limit' } };
+    for (const limit of [0, 501, 1.5, -1, Number.NaN, '2', '', 'two', null, [2], { 0: 2, length: 1 }]) {
+      expect(await useCase.execute({ limit })).toEqual(refused);
+    }
+    expect(await useCase.execute({ before: 'q-1' })).toEqual(refused);
+    expect(repo.queries).toHaveLength(0);
+    for (const limit of [1, 500]) {
+      expect((await useCase.execute({ limit })).page).toEqual({ outcome: 'page', nextBefore: null });
+    }
+  });
+
+  it('refuses a cursor that is not a question id', async () => {
+    const repo = new FakeOwnerQuestionRepo();
+    const useCase = new ListOwnerQuestionsUseCase({ ownerQuestionRepo: repo });
+    for (const before of ['', '   ', 'q'.repeat(257), 5, null, ['q-1'], { 0: 'q-1', length: 1 }]) {
+      expect(await useCase.execute({ limit: 2, before })).toEqual({
+        questions: [],
+        page: { outcome: 'refused', reason: 'invalid-cursor' },
+      });
+    }
+    expect(repo.queries).toHaveLength(0);
+    // 256 characters are still looked up.
+    expect((await useCase.execute({ limit: 2, before: 'q'.repeat(256) })).page).toEqual({
+      outcome: 'refused',
+      reason: 'unknown-cursor',
+    });
+  });
+
+  it('refuses a cursor that no stored question has', async () => {
+    const { useCase } = await seeded();
+    expect(await useCase.execute({ limit: 2, before: 'q-none' })).toEqual({
+      questions: [],
+      page: { outcome: 'refused', reason: 'unknown-cursor' },
+    });
   });
 });
 

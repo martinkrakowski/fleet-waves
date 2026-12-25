@@ -16,10 +16,10 @@
  * then the strict score validator. Authorization, request bodies and response
  * bodies never appear in thrown errors or returned values.
  *
- * Receipt: the port result type carries no request id or cost, so the per-call
- * receipt (`requestId`, `costUsd`, `servedModel`, `stateSha256`) is exposed on
- * the `lastReceipt` getter for the D4/D5 receipt journal to append after each
- * call; it is `null` until an advised call completes.
+ * Receipt: the port result type carries no request id or cost, so
+ * `adviseRankingWithReceipt` returns the advice with that call's own receipt
+ * (`requestId`, `costUsd`, `servedModel`, `stateSha256`) for the receipt
+ * journal; it is `null` when no answer body was parsed.
  */
 
 import { open } from 'node:fs/promises';
@@ -116,7 +116,6 @@ export class JevRankingAdviceAdapter implements KnowledgeRankingAdvicePort {
   private readonly fetchFn: typeof fetch;
   private readonly readKey: (path: string) => Promise<string>;
   private readonly timeoutMs: number | undefined;
-  private lastReceiptValue: JevDecisionReceipt | null = null;
 
   constructor(deps: JevRankingAdviceAdapterDependencies) {
     if (!deps || typeof deps !== 'object') {
@@ -143,25 +142,34 @@ export class JevRankingAdviceAdapter implements KnowledgeRankingAdvicePort {
     this.timeoutMs = deps.timeoutMs;
   }
 
-  /** Receipt of the last advised call, for the decision receipt journal. */
-  get lastReceipt(): JevDecisionReceipt | null {
-    return this.lastReceiptValue;
+  async adviseRanking(req: AdviseRankingQuery): Promise<RankingAdvice> {
+    const { advice } = await this.adviseRankingWithReceipt(req);
+    return advice;
   }
 
-  async adviseRanking(req: AdviseRankingQuery): Promise<RankingAdvice> {
-    // Every call starts from a clean slate: an unknown call after an advised
-    // call must not leave a stale receipt behind.
-    this.lastReceiptValue = null;
+  /**
+   * The advice together with the receipt of this very call, for the decision
+   * receipt journal; the receipt is null when no answer body was parsed.
+   */
+  async adviseRankingWithReceipt(
+    req: AdviseRankingQuery,
+  ): Promise<{ advice: RankingAdvice; receipt: JevDecisionReceipt | null }> {
+    // One holder per call: nothing about a call is kept on the adapter.
+    const call: { receipt: JevDecisionReceipt | null } = { receipt: null };
     try {
-      return await this.adviseRankingInner(req);
+      const advice = await this.adviseRankingInner(req, call);
+      return { advice, receipt: call.receipt };
     } catch {
       // The port never throws: any unexpected error is an opaque transport
       // failure. Errors never carry keys, bodies or response content.
-      return { status: 'unknown', reason: 'transport' };
+      return { advice: { status: 'unknown', reason: 'transport' }, receipt: call.receipt };
     }
   }
 
-  private async adviseRankingInner(req: AdviseRankingQuery): Promise<RankingAdvice> {
+  private async adviseRankingInner(
+    req: AdviseRankingQuery,
+    call: { receipt: JevDecisionReceipt | null },
+  ): Promise<RankingAdvice> {
     // A non-finite threshold is a configuration error, never a low-confidence
     // answer: the kernel's gate would accept everything, so it is refused
     // before the state is built and before any key is read or fetch is made.
@@ -200,10 +208,10 @@ export class JevRankingAdviceAdapter implements KnowledgeRankingAdvicePort {
       return { status: 'unknown', reason: result.reason };
     }
 
-    // The receipt is set as soon as the body parses as JSON — before
-    // validation — so a paid call that fails validation still exposes its
+    // The receipt is taken as soon as the body parses as JSON — before
+    // validation — so a paid call that fails validation still returns its
     // cost for the receipt journal.
-    this.lastReceiptValue = result.receipt;
+    call.receipt = result.receipt;
 
     const validated = validateScoreAnswers(
       result.parsed,

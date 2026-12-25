@@ -4,6 +4,7 @@ import type { CollectAttemptArtifactsRequest, CollectAttemptArtifactsResult } fr
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { classifyGateCommandInfrastructureFailure, type GateInfrastructureCheckResult } from '../../../domain/lane-run-decider.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { GatePredicateResult } from '../../ports/out/GatePredicatePort.out-port.js';
 import type { WorkspacePort } from '../../ports/out/WorkspacePort.out-port.js';
@@ -13,7 +14,7 @@ import type { TargetedGateRerunResult } from '../AdvanceLaneRunUseCase.use-case.
 import { REVIEW_PROMPT_FRAMING_RESERVE_BYTES, screenFailingFile } from '@fleet/evidence-and-acceptance';
 import type { ReviewEmbedLimits, ReviewRoleEmbedLimits } from '@fleet/evidence-and-acceptance';
 import { containsSecretShape, snapshotPlainData, type IsProxy } from '@fleet/shared';
-import { LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES, readLaneRunGateFailure } from '../../../domain/lane-run-journal.js';
+import { LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES, laneRunJournalState, readLaneRunGateFailure } from '../../../domain/lane-run-journal.js';
 import type { LaneRunGateFailure } from '../../../domain/lane-run-journal.js';
 import { classifyQuarantinedGateFailure } from '../../../domain/gate-flake-quarantine.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
@@ -638,6 +639,9 @@ export function manifestAcceptanceChecks(manifest: Record<string, unknown> | nul
 /** The `gate-passed` detail of a gate that covered only its fast phase (GATEPHASE). */
 export const PHASED_GATE_PASS_DETAIL = 'phased';
 
+/** The same, for a fast phase that passed only on its targeted rerun. */
+export const PHASED_RERUN_GATE_PASS_DETAIL = 'phased-after-targeted-rerun';
+
 /** The id a gate intent carries when the run takes its test suites from CI; a gate intent has none otherwise. */
 export const SUITES_IN_CI_ID = 'suites-in-ci';
 
@@ -863,6 +867,28 @@ export async function gatePreCheck(ctx: AdvanceStepContext,
 }
 
 /**
+ * The run record as it is after the reviews started beside the gate, which may
+ * have saved it. Null when it cannot be read, or the run is no longer in the
+ * same state and round.
+ */
+async function recordAfterReviews(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  state: LaneRunStateValue,
+): Promise<LaneRunRecord | null> {
+  try {
+    const current = await ctx.deps.runRepo.get(record.runId);
+    if (current === null || current.round !== record.round || current.parked !== null) {
+      return null;
+    }
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    return laneRunJournalState(entries, record.runId) === state ? current : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The gate body after its intent (K4-6): evaluate the frozen acceptance
  * spec at the collected head and record the typed verdict's mapping. The
  * decision key's retry names the gate run (`/retry<n>`; none = run 0) and
@@ -925,6 +951,13 @@ export async function runGateBody(ctx: AdvanceStepContext,
     // reconciles this gate by polling the same jobs (never a second run).
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
+  if (startReview) {
+    const current = await recordAfterReviews(ctx, record, gathered.facts.state);
+    if (current === null) {
+      return { outcome: 'refused', reason: 'save-refused' };
+    }
+    record = current;
+  }
   // AB-CB17B (fix round 2): the infrastructure classifier runs BEFORE any
   // receipt is recorded. The receipts inspect `verdict.results` as given,
   // so a malformed results array (a throwing Proxy above all) used to make
@@ -967,7 +1000,9 @@ export async function runGateBody(ctx: AdvanceStepContext,
     }
   }
   if (verdict.verdict === 'failed' && infra !== null && infra.ok && !infra.infrastructureFailure) {
-    const targeted = await runTargetedRerun(ctx, record, latest, decision, request, gathered, key, verdict.results ?? []);
+    const targeted = await runTargetedRerun(
+      ctx, record, latest, decision, request, gathered, key, verdict.results ?? [], verdict.commandIndexes,
+    );
     if (targeted !== null) {
       return targeted;
     }
@@ -1265,6 +1300,7 @@ async function runTargetedRerun(
   gathered: GatheredLaneRunFacts,
   key: string,
   results: readonly GatePredicateResult[],
+  commandIndexes: readonly number[] | undefined,
 ): Promise<AdvanceLaneRunResult | null> {
   const rerun = ctx.deps.targetedGateRerun;
   if (rerun === undefined || latest.artifacts === null) {
@@ -1308,11 +1344,14 @@ async function runTargetedRerun(
     return unknown();
   }
   if (answer.verdict === 'passed' && wellFormed && rerunResults.every((result) => result.verdict === 'pass')) {
-    const recorded = await recordGateReceipts(ctx, record, latest, key, request, rerunResults);
+    const recorded = await recordGateReceipts(ctx, record, latest, key, request, rerunResults, commandIndexes);
     if (recorded !== null) {
       return unknown(recorded);
     }
-    const passedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-passed', 'passed-after-targeted-rerun');
+    // Without command numbers the phase is unclear while phases are on: the slow commands then count as owed.
+    const owed = commandIndexes !== undefined || ctx.deps.gatePhases === true;
+    const detail = owed ? PHASED_RERUN_GATE_PASS_DETAIL : 'passed-after-targeted-rerun';
+    const passedRefusal = await appendRunResult(ctx, request, key, 'completed', 'gate-passed', detail);
     if (passedRefusal !== null) {
       return refusedResult(passedRefusal);
     }

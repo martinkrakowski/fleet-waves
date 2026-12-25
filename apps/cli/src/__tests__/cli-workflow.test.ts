@@ -139,6 +139,7 @@ describe('Fleet CLI workflow', { timeout: 60_000 }, () => {
   let testOwnerPrivateKey: KeyObject;
   let originalOcmRemotePort: string | undefined;
   let originalOcmWaitConfirm: string | undefined;
+  let originalInstallationFileSetting: string | undefined;
 
   function signDecisionForWorkflow(fields: {
     requestId: string;
@@ -260,6 +261,9 @@ describe('Fleet CLI workflow', { timeout: 60_000 }, () => {
   }
 
   beforeAll(() => {
+    // The suite runs without an installation file, whatever the shell has set.
+    originalInstallationFileSetting = process.env.FLEET_INSTALLATION_FILE;
+    delete process.env.FLEET_INSTALLATION_FILE;
     suiteDir = mkdtempSync(path.join(tmpdir(), 'fleet-cli-workflow-'));
     binDir = path.join(suiteDir, 'bin');
     stateDir = path.join(suiteDir, 'state');
@@ -382,6 +386,11 @@ describe('Fleet CLI workflow', { timeout: 60_000 }, () => {
       process.env.FLEET_OCM_RUN_BIN = originalOcmRunBin;
     } else {
       delete process.env.FLEET_OCM_RUN_BIN;
+    }
+    if (originalInstallationFileSetting !== undefined) {
+      process.env.FLEET_INSTALLATION_FILE = originalInstallationFileSetting;
+    } else {
+      delete process.env.FLEET_INSTALLATION_FILE;
     }
     rmSync(suiteDir, { recursive: true, force: true });
   });

@@ -1,18 +1,19 @@
 /**
- * Pure sentinel invariant checks (INV1..INV17, INV19 and INV23). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV19, INV23 and INV24). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
  * reported as `ok`: it is `unknown` with a code-only refusal in the evidence.
  *
  * Cost bound: the snapshot and thresholds are each copied once through
- * `snapshotPlainData` with tight limits (at most 2048 nodes, 512 items per
+ * `snapshotPlainData` with tight limits (at most 4096 nodes, 512 items per
  * array), so every check below runs in time linear in at most 512 items.
  */
 
 import { snapshotPlainData } from "@fleet/shared";
 import type { IsProxy, PlainDataLimits } from "@fleet/shared";
 import { isZonedIsoDateTime } from "./conductor-halt.js";
+import { ID_TOKEN_PATTERN } from "./held-work-order.js";
 import { PHANTOM_GRACE_MINUTES_BOUNDS, PHANTOM_GRACE_MINUTES_DEFAULT, decidePhantomRun } from "./phantom-run-guard.js";
 
 export const INVARIANT_IDS = [
@@ -33,12 +34,22 @@ export const INVARIANT_IDS = [
   "INV15",
   "INV16",
   "INV17",
-  // INV18 is reserved for the advisory escalation check (docs/planning/2026-12-14_peer-shadow-bus-plan.md).
+  "INV18",
   "INV19",
   // INV20 to INV22 are taken by checks that are planned or under review.
   "INV23",
+  "INV24",
 ] as const;
 export type InvariantId = (typeof INVARIANT_IDS)[number];
+
+/** A well formed check id that this build does not list, as a build with other checks writes it. */
+export function isUnknownInvariantId(value: unknown): boolean {
+  return (
+    typeof value === "string" &&
+    /^INV[1-9][0-9]{0,2}$/.test(value) &&
+    !(INVARIANT_IDS as readonly string[]).includes(value)
+  );
+}
 
 export type InvariantVerdict = "ok" | "fail" | "unknown";
 
@@ -98,6 +109,12 @@ export interface InvariantThresholds {
   readonly parkedRunsMinutes: number;
   /** INV19: telemetry spans pending while none was exported for this many minutes fails the check. */
   readonly telemetryStallMinutes: number;
+  /** INV18: one failure signature in at least this many different runs fails the check. */
+  readonly gateRepeatMinRuns: number;
+  /** INV18: how far back a gate failure is counted, in minutes; at most the 60 the reading covers. */
+  readonly gateRepeatWindowMinutes: number;
+  /** INV24: a work order that never started counts as stranded only after this many minutes of waiting. */
+  readonly strandedOrderMinutes: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -121,6 +138,9 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   parkedRunsMaxCount: 3,
   parkedRunsMinutes: 30,
   telemetryStallMinutes: 60,
+  gateRepeatMinRuns: 3,
+  gateRepeatWindowMinutes: 60,
+  strandedOrderMinutes: 60,
 });
 
 export interface InvariantSnapshot {
@@ -235,6 +255,17 @@ export interface InvariantSnapshot {
     readonly headSha: string;
     readonly state: "green" | "red" | "pending";
   }>;
+  /**
+   * INV18: one row for each failure signature of a failed gate check, with its run and time. A reading that
+   * left anything out is `{ rows, cut: true }`.
+   */
+  readonly gateRepeatFailures?: InvariantProbe<
+    | readonly { readonly signature: string; readonly runId: string; readonly failedAtIso: string }[]
+    | {
+        readonly rows: readonly { readonly signature: string; readonly runId: string; readonly failedAtIso: string }[];
+        readonly cut: true;
+      }
+  >;
   /** INV19: whether the installation exports telemetry, the pending span count and the last export time. */
   readonly telemetryExport: InvariantProbe<{
     readonly configured: boolean;
@@ -250,6 +281,14 @@ export interface InvariantSnapshot {
     readonly findingCount: number;
     readonly findings: readonly string[];
   }>;
+  /** INV24: the approved work orders that nothing will start, at most 64, each with the time its wait began. */
+  readonly strandedWorkOrders?: InvariantProbe<
+    readonly {
+      readonly workOrderId: string;
+      readonly code: "dead-prerequisite" | "never-started";
+      readonly sinceIso: string;
+    }[]
+  >;
 }
 
 export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
@@ -259,7 +298,7 @@ const LIMITS: PlainDataLimits = {
   maxDepth: 5,
   maxKeys: 32,
   maxArrayLength: 512,
-  maxNodes: 2048,
+  maxNodes: 4096,
   maxStringLength: 256,
 };
 
@@ -281,8 +320,10 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV15: "premergePendingRuns",
   INV16: "parkedRuns",
   INV17: "defaultBranchCi",
+  INV18: "gateRepeatFailures",
   INV19: "telemetryExport",
   INV23: "scheduledJobs",
+  INV24: "strandedWorkOrders",
 };
 
 type Rec = Readonly<Record<string, unknown>>;
@@ -915,6 +956,94 @@ function inv17(p: unknown): Outcome {
   return { verdict: "ok", evidence: [`branch=${baseBranch}`, head, `state=${state}`] };
 }
 
+const GATE_REPEAT_KEYS: readonly string[] = ["signature", "runId", "failedAtIso"];
+const GATE_SIGNATURE = /^[A-Za-z0-9._:/-]{1,64}$/;
+const GATE_RUN_ID_MAX_CHARS = 128;
+const GATE_CUT_KEYS: readonly string[] = ["rows", "cut"];
+/** A failure recorded while the pass was reading is this far ahead of the pass's clock at most. */
+const GATE_CLOCK_SLACK_MS = 60_000;
+
+interface GateRepeat {
+  readonly signature: string;
+  readonly runIds: Set<string>;
+  oldestMs: number;
+  newestMs: number;
+}
+
+function gateRepeatRow(raw: unknown): { readonly signature: string; readonly runId: string; readonly atMs: number } | null {
+  if (!isRec(raw) || Object.keys(raw).some((key) => !GATE_REPEAT_KEYS.includes(key))) return null;
+  const signature = own(raw, "signature");
+  const runId = own(raw, "runId");
+  const failedAtIso = own(raw, "failedAtIso");
+  if (typeof signature !== "string" || !GATE_SIGNATURE.test(signature)) return null;
+  if (typeof runId !== "string" || runId === "" || runId.length > GATE_RUN_ID_MAX_CHARS || printable(runId) !== runId) return null;
+  return isZonedIsoDateTime(failedAtIso) ? { signature, runId, atMs: Date.parse(failedAtIso) } : null;
+}
+
+/** The rows of a reading and whether it left anything out; `null` for any other shape. */
+function gateRepeatReading(p: unknown): { readonly rows: readonly unknown[]; readonly cut: boolean } | null {
+  if (Array.isArray(p)) return { rows: p, cut: false };
+  if (!isRec(p) || Object.keys(p).some((key) => !GATE_CUT_KEYS.includes(key))) return null;
+  const rows = own(p, "rows");
+  return Array.isArray(rows) && own(p, "cut") === true ? { rows, cut: true } : null;
+}
+
+/**
+ * The rows of the window grouped by signature, or the refusal when any row, inside the window or not, is
+ * malformed or dated past the clock slack. A row within the slack counts.
+ */
+function gateRepeats(rows: readonly unknown[], windowMs: number, nowMs: number): readonly GateRepeat[] | Outcome {
+  const groups = new Map<string, GateRepeat>();
+  for (const raw of rows) {
+    const row = gateRepeatRow(raw);
+    if (row === null) return MALFORMED;
+    const { signature, runId, atMs } = row;
+    if (atMs > nowMs + GATE_CLOCK_SLACK_MS) return { verdict: "unknown", evidence: ["refusal:future-failure-timestamp"] };
+    if (atMs < nowMs - windowMs) continue;
+    const group = groups.get(signature) ?? { signature, runIds: new Set<string>(), oldestMs: atMs, newestMs: atMs };
+    group.runIds.add(runId);
+    group.oldestMs = Math.min(group.oldestMs, atMs);
+    group.newestMs = Math.max(group.newestMs, atMs);
+    groups.set(signature, group);
+  }
+  return [...groups.values()];
+}
+
+/** Most runs first, then the signature in code unit order; signatures are unique. */
+function byRunsThenSignature(a: GateRepeat, b: GateRepeat): number {
+  return b.runIds.size - a.runIds.size || (a.signature < b.signature ? -1 : 1);
+}
+
+function gateRepeatEntry(group: GateRepeat): string {
+  const oldest = new Date(group.oldestMs).toISOString();
+  const newest = new Date(group.newestMs).toISOString();
+  return `sig=${group.signature} runs=${group.runIds.size} oldest=${oldest} newest=${newest}`;
+}
+
+/** INV18: one failure signature in at least the minimum number of different runs inside the window. */
+function inv18(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  const reading = gateRepeatReading(p);
+  if (reading === null) return MALFORMED;
+  const groups = gateRepeats(reading.rows, t.gateRepeatWindowMinutes * 60_000, nowMs);
+  if ("verdict" in groups) return groups;
+  const failing = groups.filter((group) => group.runIds.size >= t.gateRepeatMinRuns).sort(byRunsThenSignature);
+  if (failing.length === 0) {
+    // What was left out could hold the failing signature, so a cut reading is never `ok`.
+    if (reading.cut) return { verdict: "unknown", evidence: ["refusal:incomplete-data"] };
+    return {
+      verdict: "ok",
+      evidence: [`signatures=${groups.length}`, `minRuns=${t.gateRepeatMinRuns}`, `windowMin=${t.gateRepeatWindowMinutes}`],
+    };
+  }
+  const entries = failing.slice(0, INVARIANT_EVIDENCE_MAX_ITEMS).map(gateRepeatEntry);
+  // `bound` keeps eight entries, so above that the count takes the first one.
+  const evidence =
+    failing.length > INVARIANT_EVIDENCE_MAX_ITEMS
+      ? [`failingSignatures=${failing.length}`, ...entries.slice(0, INVARIANT_EVIDENCE_MAX_ITEMS - 1)]
+      : entries;
+  return { verdict: "fail", evidence };
+}
+
 /** An export may start while a pass is reading, so a last export this far ahead of the pass's clock is no clock error. */
 const TELEMETRY_CLOCK_SLACK_MS = 60_000;
 const TELEMETRY_EXPORT_KEYS: readonly string[] = ["configured", "pending", "lastExportAtIso"];
@@ -972,6 +1101,62 @@ function inv23(p: unknown): Outcome {
       `hostsUnread=${String(hostsUnread)}`,
       `hostsNotChecked=${hostsNotChecked.length} ${hostsNotChecked.join(" ")}`.trimEnd(),
       ...(findings as string[]).slice(0, SCHEDULED_JOBS_EVIDENCE_FINDINGS),
+    ],
+  };
+}
+
+const STRANDED_ROW_KEYS: readonly string[] = ["workOrderId", "code", "sinceIso"];
+const STRANDED_CODES: readonly string[] = ["dead-prerequisite", "never-started"];
+const STRANDED_MAX_ROWS = 64;
+const STRANDED_EVIDENCE_ROWS = 6;
+
+interface StrandedRow {
+  readonly workOrderId: string;
+  readonly code: string;
+  readonly sinceMs: number;
+}
+
+function strandedRow(raw: unknown): StrandedRow | null {
+  if (!isRec(raw) || Object.keys(raw).some((key) => !STRANDED_ROW_KEYS.includes(key))) return null;
+  const workOrderId = own(raw, "workOrderId");
+  const code = own(raw, "code");
+  const sinceIso = own(raw, "sinceIso");
+  if (typeof workOrderId !== "string" || !ID_TOKEN_PATTERN.test(workOrderId)) return null;
+  if (typeof code !== "string" || !STRANDED_CODES.includes(code)) return null;
+  return isZonedIsoDateTime(sinceIso) ? { workOrderId, code, sinceMs: Date.parse(sinceIso) } : null;
+}
+
+/** Oldest wait first, then the id in code unit order. */
+function byWaitThenId(a: StrandedRow, b: StrandedRow): number {
+  return a.sinceMs - b.sinceMs || Number(a.workOrderId > b.workOrderId) - Number(a.workOrderId < b.workOrderId);
+}
+
+/**
+ * INV24: approved work orders that nothing will start. A dead prerequisite counts at once; a never-started
+ * order counts from the configured minutes of waiting. One unreadable row makes the whole reading unknown.
+ * A never-started time up to the clock slack after now is a wait of zero, since the reading is taken after the
+ * pass's clock. Further ahead it is never `ok`: it is unknown, unless another row already fails the check.
+ */
+function inv24(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!Array.isArray(p) || p.length > STRANDED_MAX_ROWS) return MALFORMED;
+  const limitMs = t.strandedOrderMinutes * 60_000;
+  const counted: StrandedRow[] = [];
+  let future = false;
+  for (const raw of p as unknown[]) {
+    const row = strandedRow(raw);
+    if (row === null) return MALFORMED;
+    if (row.code === "dead-prerequisite") counted.push(row);
+    else if (row.sinceMs > nowMs + GATE_CLOCK_SLACK_MS) future = true;
+    else if (nowMs - row.sinceMs >= limitMs) counted.push(row);
+  }
+  if (future && counted.length === 0) return FUTURE_RUN;
+  counted.sort(byWaitThenId);
+  return {
+    verdict: counted.length > 0 ? "fail" : "ok",
+    evidence: [
+      `stranded=${counted.length}`,
+      `thresholdMin=${t.strandedOrderMinutes}`,
+      ...counted.slice(0, STRANDED_EVIDENCE_ROWS).map((row) => `${row.workOrderId}=${row.code}`),
     ],
   };
 }
@@ -1041,7 +1226,13 @@ function readThresholds(raw: unknown): Thresholds | null {
   const parkedRunsMaxCount = int(pick("parkedRunsMaxCount"), 3, 0, 255);
   const parkedRunsMinutes = int(pick("parkedRunsMinutes"), 30, 1, 10_080);
   const telemetryStallMinutes = int(pick("telemetryStallMinutes"), 60, 1, 10_080);
+  const gateRepeatMinRuns = int(pick("gateRepeatMinRuns"), 3, 1, 64);
+  const gateRepeatWindowMinutes = int(pick("gateRepeatWindowMinutes"), 60, 1, 60);
+  const strandedOrderMinutes = int(pick("strandedOrderMinutes"), 60, 1, 10_080);
   if (
+    strandedOrderMinutes === null ||
+    gateRepeatMinRuns === null ||
+    gateRepeatWindowMinutes === null ||
     leaseLapse === null ||
     seatMinSample === null ||
     missingJobGrace === null ||
@@ -1097,6 +1288,9 @@ function readThresholds(raw: unknown): Thresholds | null {
     parkedRunsMaxCount,
     parkedRunsMinutes,
     telemetryStallMinutes,
+    gateRepeatMinRuns,
+    gateRepeatWindowMinutes,
+    strandedOrderMinutes,
   };
 }
 
@@ -1199,11 +1393,17 @@ export function evaluateInvariants(
           case "INV17":
             outcome = inv17(probe);
             break;
+          case "INV18":
+            outcome = inv18(probe, t, nowMs);
+            break;
           case "INV19":
             outcome = inv19(probe, t, nowMs);
             break;
           case "INV23":
             outcome = inv23(probe);
+            break;
+          case "INV24":
+            outcome = inv24(probe, t, nowMs);
             break;
         }
       }

@@ -78,7 +78,8 @@ export class SyncOneWayOwnerQuestionsUseCase implements SyncOneWayOwnerQuestions
           actionScope: linked.actionScope,
           expectedHeadSha: linked.expectedHeadSha,
         });
-        state = answer.state;
+        // An answer that carries a refusal reason decides nothing, whatever its state.
+        state = answer.refusalReason === undefined ? answer.state : 'awaiting-decision';
       } catch {
         // An unreadable decision is unchanged, never an approval or refusal.
         unchanged.push(record);

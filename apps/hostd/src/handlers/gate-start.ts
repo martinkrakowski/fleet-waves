@@ -176,7 +176,7 @@ function acquireWorktreeLock(flock: string, stateRoot: string, worktree: string)
       child = spawn(
         flock,
         ['-x', '-w', String(LOCK_WAIT_SECONDS), worktreeLockFile(stateRoot, worktree), '/bin/sh', '-c', 'echo locked; cat >/dev/null'],
-        { shell: false, stdio: ['pipe', 'pipe', 'ignore'] },
+        { shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: gateChildEnv(process.env) },
       );
     } catch {
       resolve(null);

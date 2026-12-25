@@ -32,6 +32,7 @@ import {
   latestWorktreeReleasedFactOf,
   snapshotWorktreeJournal,
   unfinishedWorktreeRecreateOf,
+  unfinishedWorktreeReleaseOf,
   worktreeRecreateStateOfItems,
 } from '../../domain/park-release.js';
 import type { WorktreeRecreateRefusalReason, WorktreeReleasedFact } from '../../domain/park-release.js';
@@ -69,6 +70,12 @@ export interface ResumeRecreateWorkspace {
     readonly patchPath: string;
     readonly recordedHost: AttemptRunnerRecord;
   }): Promise<{ readonly outcome: 'applied' } | { readonly outcome: 'refused'; readonly reason: string } | { readonly outcome: 'unknown'; readonly reason: string }>;
+  /** Register again the ignored files of an applied patch, which applying it leaves out of the index. */
+  registerForcedFiles?(request: {
+    readonly worktreePath: string;
+    readonly patchPath: string;
+    readonly recordedHost: AttemptRunnerRecord;
+  }): Promise<{ readonly outcome: 'registered' } | { readonly outcome: 'refused'; readonly reason: string } | { readonly outcome: 'unknown'; readonly reason: string }>;
   /** Install the worktree's dependencies. */
   installWorktreeDependencies?(request: {
     readonly worktreePath: string;
@@ -155,6 +162,12 @@ async function recreate(
   if (!Array.isArray(journal)) {
     return journal as Refused;
   }
+  // A release cut short may have left the worktree without its edits: the next clean-up sweep puts them back, or
+  // records the removal it finds done, and only then may anything run on the worktree.
+  const begun = unfinishedWorktreeReleaseOf(journal, run.runId);
+  if (begun !== null) {
+    return refuse(begun === 'refused' ? 'record-malformed' : 'release-unfinished');
+  }
   const latest = latestWorktreeReleasedFactOf(journal, run.runId);
   if (latest.kind === 'none') {
     return NOT_RELEASED;
@@ -238,7 +251,7 @@ function configuredWorkspace(ws: ResumeRecreateWorkspace | undefined, fact: Work
     typeof ws.createWorktreeFromRef !== 'function' ||
     typeof ws.installWorktreeDependencies !== 'function' ||
     typeof ws.resolveContainedPath !== 'function' ||
-    (fact.patchPath !== null && typeof ws.applySavedPatch !== 'function')
+    (fact.patchPath !== null && (typeof ws.applySavedPatch !== 'function' || typeof ws.registerForcedFiles !== 'function'))
   ) {
     return null;
   }
@@ -301,7 +314,7 @@ async function checkRefHead(
   return headSha === fact.headSha ? null : refuse('head-mismatch');
 }
 
-/** Create the worktree, apply the saved patch (when there is one), install; a refusal or null. */
+/** Create the worktree, apply the saved patch and register its forced files (when there is one), install; a refusal or null. */
 async function mutateWorktree(
   deps: ResumeRecreateDependencies,
   ws: ConfiguredWorkspace,
@@ -323,6 +336,11 @@ async function mutateWorktree(
     const patchRefusal = stepRefusal(patch, 'applied', 'patch-apply-failed');
     if (patchRefusal !== null) {
       return patchRefusal;
+    }
+    const registered = await answerOf(limit, deps.isProxy, () => ws.registerForcedFiles({ worktreePath: fact.worktreePath, patchPath, recordedHost }));
+    const registerRefusal = stepRefusal(registered, 'registered', 'patch-apply-failed');
+    if (registerRefusal !== null) {
+      return registerRefusal;
     }
   }
   const installed = await answerOf(limit, deps.isProxy, () => ws.installWorktreeDependencies({ worktreePath: fact.worktreePath, recordedHost }));

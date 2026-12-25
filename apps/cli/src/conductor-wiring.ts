@@ -44,12 +44,12 @@ import {
   RUN_JOURNAL_LOCK_WAIT_MS,
   type LaneRunRepositoryAdapter,
   type KillallHaltMarkerPort,
+  type LegacyTrainStateReadPort,
   type ReserveExecutionCapacityCandidateHost,
   type RunConductorPassPort,
   type StartLaneRunPort,
   type WorkOrderRepositoryAdapter,
   parkCausesOf,
-  isSeatInactive,
   proxyCreditTransport,
   readInvariantCredit,
   creditFloorUnusableCount,
@@ -59,6 +59,7 @@ import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from
 
 import { baseBranchCiQuestion } from './base-branch-ci.js';
 import { createDryRunFakes } from './conductor-dry-run.js';
+import { isSafeCreditProxyUrl } from './credit-proxy.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
 import { newUlid } from './ulid.js';
@@ -76,21 +77,6 @@ type CreditFloorOption = Pick<ConductorCreditFloor, 'minUsd' | 'readCredit' | 'c
 export function parseCreditFloorUsd(raw: string): number | null {
   const minUsd = /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : Number.NaN;
   return minUsd > 0 && minUsd <= CREDIT_FLOOR_MAX_USD ? minUsd : null;
-}
-
-/** True for an HTTP(S) proxy URL without user information, a query or a fragment. */
-function isSafeCreditProxyUrl(baseUrl: string): boolean {
-  try {
-    const parsed = new URL(baseUrl);
-    return (
-      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
-      parsed.username === '' &&
-      parsed.password === '' &&
-      !/[?#]/.test(baseUrl)
-    );
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -414,35 +400,26 @@ export async function raiseRolesWithoutSeat(deps: {
 }
 
 /**
- * R7b2b: the park-escalation wiring: `policy.conductor.escalationSeat` and the primary
- * reviewer's model. Both are omitted when the key is absent or blank; the seat is also
- * omitted when it names no installation seat or a seat with a blank model (never
- * fabricated), and the reviewer model when no reviewer seat resolves a non-blank one.
+ * Merge train candidates: off unless the operator host sets `FLEET_TRAIN_TITLE_CODE=1`. The train's queue file is
+ * read from `FLEET_TRAIN_STATE`, the variable the train itself uses; unset, only the runs are looked at.
  */
-export function escalationWiringOf(installation?: FleetInstallation): {
-  readonly escalationSeat?: string;
-  readonly reviewerModel?: string;
-} {
-  const configured = installation?.policy?.conductor?.escalationSeat;
-  if (typeof configured !== 'string' || configured.trim() === '') {
+function mergeTrainPartnerWiringOf(
+  legacyTrainState: Pick<LegacyTrainStateReadPort, 'readLegacyTrainState'>,
+): { readonly mergeTrainPartner?: { readonly readQueueLines: () => Promise<readonly string[]> } } {
+  if (process.env['FLEET_TRAIN_TITLE_CODE'] !== '1') {
     return {};
   }
-  const seats = installation?.seats ?? [];
-  // A turned-off escalation seat is skipped: a park simply does not escalate.
-  const nowIso = new Date().toISOString();
-  const escalation = seats.find(
-    (seat) =>
-      seat.id === configured.trim() &&
-      !isSeatInactive(seat, nowIso) &&
-      !(installation?.chains?.fix ?? []).some((step) => step.seatId === seat.id && isSeatInactive(step, nowIso)),
-  );
-  const reviewerSeatId = installation?.chains?.reviewer?.[0]?.seatId;
-  const chainModel = seats.find((seat) => seat.id === reviewerSeatId)?.model?.trim() ?? '';
-  const v1Model = installation?.reviewer?.model?.trim() ?? '';
-  const reviewerModel = chainModel !== '' ? chainModel : v1Model;
+  const stateDir = process.env['FLEET_TRAIN_STATE']?.trim() ?? '';
   return {
-    ...(escalation !== undefined && escalation.model?.trim() !== '' ? { escalationSeat: escalation.id } : {}),
-    ...(reviewerModel !== '' ? { reviewerModel } : {}),
+    mergeTrainPartner: {
+      readQueueLines: async () => {
+        if (!stateDir.startsWith('/')) {
+          return [];
+        }
+        const { queue } = await legacyTrainState.readLegacyTrainState({ stateDir });
+        return queue.status === 'read' ? queue.lines : [];
+      },
+    },
   };
 }
 
@@ -584,6 +561,7 @@ export function buildLiveConductorDriver(
     evaluateAttemptGate: instrumentPort(conductorGateOf(runtime), passRecorder, { '*': 'gate-poll' }),
     // GATEPHASE: two-phase conducted gate, off unless the operator host sets `FLEET_GATE_PHASES=1`.
     gatePhases: process.env['FLEET_GATE_PHASES'] === '1',
+    ...mergeTrainPartnerWiringOf(execution.legacyTrainState),
     slowSuitesInCi: slowSuitesInCiOf(policy),
     runnerForAttempt: execution.runnerForAttempt,
     reviewRequest: conductor.reviewRequest,
@@ -596,6 +574,7 @@ export function buildLiveConductorDriver(
     sameModelFamily: (left, right) =>
       isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
     workOrderRepo: execution.workOrderRepository,
+    lanePlanRepo: execution.lanePlanRepository,
     // The fix round re-resolves the project's shellTestRunner gate opt-in from the stored profile.
     profileRead: conductor.profileRead,
     workOrderRelease: execution.workOrderRepository,
@@ -632,8 +611,6 @@ export function buildLiveConductorDriver(
     // carry across a clean base merge. Both need the installation's state
     // directory and forge repository; absent either, the hold keeps waiting.
     ...carryWiringOf(runtime, options.stateDir),
-    // R7b2b: the park escalation seat and the primary reviewer model; absent policy key passes neither.
-    ...escalationWiringOf(runtime.installation),
   });
   const baseBranchCi = baseBranchCiQuestion(runtime.installation, execution.forgeRead);
   const start = new StartLaneRunUseCase({

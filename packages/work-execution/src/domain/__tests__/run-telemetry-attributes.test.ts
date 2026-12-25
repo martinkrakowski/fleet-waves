@@ -211,6 +211,11 @@ function meteredLlmAttributes(): Record<string, unknown> {
 }
 
 describe('filterTelemetryAttributes', () => {
+  it('keeps the agy-run usage source on a plan-billed LLM span', () => {
+    const input = { ...meteredLlmAttributes(), 'fleet.seat.billing': 'plan', 'fleet.usage.source': 'agy-run' };
+    expect(filterTelemetryAttributes(input, 'LLM')['fleet.usage.source']).toBe('agy-run');
+  });
+
   it('keeps every key of a full metered LLM span', () => {
     const input = meteredLlmAttributes();
     const kept = filterTelemetryAttributes(input, 'LLM');

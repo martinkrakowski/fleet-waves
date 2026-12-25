@@ -14,6 +14,7 @@ tests/check-matcherless-expect.test.sh 1 1
 tests/check-public-safety.test.sh 2 2
 tests/check-relative-import-extensions.test.sh 1 1
 tests/cli-built-smoke.test.sh 1 1
+tests/dockerfile.test.sh 1 1
 tests/e2e-ssh-fixture.test.sh 1 1
 tests/fleet-host-bootstrap-chmod.test.sh 1 1
 tests/fleet-host-bootstrap.test.sh 3 3
@@ -30,3 +31,4 @@ tests/shell-interpreter.test.sh 2 2
 tests/test-bin-jobs.test.sh 12 12
 tests/test-bin-shard.test.sh 5 5
 tests/e2e-daemon-tick.test.sh 98 98
+tests/gate-workflow-train-code.test.sh 1 1

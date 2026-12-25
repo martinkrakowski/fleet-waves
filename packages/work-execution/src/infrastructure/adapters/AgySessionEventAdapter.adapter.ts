@@ -1,0 +1,359 @@
+/**
+ * AgySessionEventAdapter implements LaneSessionEventPort for agy attempts: it
+ * reads the four texts of the lane's run directory on the recorded host with one
+ * fixed script through `CommandExecutorPort` (explicit argv, never a shell) and
+ * maps them with `mapAgyRunFiles`. The directory is the one `bin/agy-run` writes:
+ * `<state home>/agy-run/runs/<sha256 of the physical worktree path>`. Symlinks
+ * are refused, every read is capped on the host, and every failure path is a
+ * typed `unavailable` result; the adapter never throws.
+ *
+ * Attempts may share a worktree, and the directory holds its latest run only,
+ * so a run is returned only to the attempt it can be tied to. While a lane
+ * runs only its lock is read: the other files are still being written, and
+ * event numbers must not move under a reader's cursor.
+ *
+ * Cost per read: one host command under one time limit, and output bounded by
+ * the file limits.
+ */
+
+import { types } from 'node:util';
+
+import { snapshotPlainData, type PlainDataLimits } from '@fleet/shared';
+
+import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import type {
+  LaneSessionEventPort,
+  ReadLaneSessionEventsRequest,
+  ReadLaneSessionEventsResult,
+} from '../../application/ports/out/LaneSessionEventPort.out-port.js';
+import { laneWorktreeOf, type AttemptRecord } from '../../domain/execution-records.js';
+import {
+  createLaneSessionGapEvent,
+  formatLaneSessionCursor,
+  parseLaneSessionCursor,
+  type LaneSessionEvent,
+  type LaneSessionEventSource,
+} from '../../domain/value-objects/LaneSessionEvent.vo.js';
+import { mapAgyRunFiles, type AgyRunEventFiles } from './AgyRunEventMapper.helper.js';
+import {
+  AGY_RUN_FILES_OUTPUT_BYTES,
+  AGY_RUN_FILES_SCRIPT,
+  decodeAgyRunFiles,
+  ERR_TAIL_BYTES,
+} from './AgyRunFiles.helper.js';
+
+const DEFAULT_TIMEOUT_MS = 20_000;
+const DEFAULT_MAX_EVENTS = 500;
+const MAX_MAX_EVENTS = 2000;
+const MAX_PATH_LENGTH = 4096;
+/** Recorded run times have whole seconds, on a clock that may not be the attempt's. */
+const START_SLACK_MS = 2000;
+const END_SLACK_MS = 1000;
+/** The states in which an attempt with no receipt can have a run of its own. */
+const RUNNING_STATES: readonly unknown[] = ['dispatching', 'running', 'reconciling'];
+/** `ps -o lstart=` under `TZ=UTC`, as line 2 of the lock. */
+const LOCK_START_PATTERN = /^[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/;
+const LAST_RUN_PATTERN = /^end=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) exit=\d{1,3} secs=(\d{1,9}) /;
+
+const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 8,
+  maxKeys: 64,
+  maxArrayLength: 4096,
+  maxNodes: 262_144,
+  maxStringLength: 65_536,
+});
+
+export interface AgySessionEventAdapterOptions {
+  /** The executor for the host that recorded the attempt, or null when none is configured. */
+  readonly executorForAttempt: (attempt: AttemptRecord) => CommandExecutorPort | null;
+  /** The installation's live-tail content policy; the default is `summaries`. */
+  readonly liveTailContent?: 'summaries' | 'full';
+  /** Absolute state directory on the lane host; asked from the host when omitted. */
+  readonly stateHome?: string;
+  /** Wall-clock budget of the host command; defaults to 20 000 ms. */
+  readonly timeoutMs?: number;
+  /**
+   * Lowers the read bounds of `lock`, `out` and `last` (64 KiB, 256 KiB and 64 KiB). A longer `lock` or `out`
+   * is refused; of a longer `last` the whole lines at its end are used, and it is refused when none is left.
+   * The `err` tail is not affected.
+   */
+  readonly maxReadBytes?: number;
+  /** The bounded page size; defaults to 500 and is clamped into 1..2000. */
+  readonly maxEvents?: number;
+  /** Clock for event timestamps; defaults to the system clock. */
+  readonly now?: () => Date;
+}
+
+/** A named refusal; its message is always one of this module's fixed codes. */
+class Refusal extends Error {}
+
+function refuse(reason: string): never {
+  throw new Refusal(reason);
+}
+
+/** One own data property of a caller-supplied object; a Proxy or accessor refuses. */
+function ownData(source: object, key: string): unknown {
+  if (types.isProxy(source)) refuse('malformed');
+  const descriptor = Object.getOwnPropertyDescriptor(source, key);
+  if (descriptor === undefined) return undefined;
+  if (!('value' in descriptor)) refuse('malformed');
+  return descriptor.value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function snapshotRecord(value: unknown): Record<string, unknown> {
+  const snapshot = snapshotPlainData(value, types.isProxy, REQUEST_LIMITS);
+  if (!snapshot.ok || !isRecord(snapshot.value)) refuse('malformed');
+  return snapshot.value;
+}
+
+function isAbsolutePath(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.startsWith('/') &&
+    value.length <= MAX_PATH_LENGTH &&
+    // eslint-disable-next-line no-control-regex
+    !/[\u0000-\u001f\u007f]/.test(value)
+  );
+}
+
+/** True with no `.` or `..` segment and no double slash. */
+function isNormalised(path: string): boolean {
+  return !path.includes('//') && !path.split('/').some((part) => part === '.' || part === '..');
+}
+
+function positiveInteger(value: unknown, fallback: number): number {
+  const effective = value ?? fallback;
+  if (typeof effective !== 'number' || !Number.isSafeInteger(effective) || effective < 1) refuse('malformed');
+  return effective;
+}
+
+function policyOf(value: unknown): 'summaries' | 'full' {
+  const effective = value ?? 'summaries';
+  if (effective !== 'summaries' && effective !== 'full') refuse('malformed');
+  return effective;
+}
+
+function pageSizeOf(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) refuse('malformed');
+  return Math.min(Math.max(value, 1), MAX_MAX_EVENTS);
+}
+
+interface ResolvedOptions {
+  readonly executorForAttempt: AgySessionEventAdapterOptions['executorForAttempt'];
+  readonly liveTailContent: 'summaries' | 'full';
+  readonly stateHome: string | null;
+  readonly timeoutMs: number;
+  readonly maxReadBytes: number;
+  readonly maxEvents: number;
+  readonly now: () => Date;
+}
+
+/** Copies the options once through own data properties; null when any is malformed. */
+function resolveOptions(options: AgySessionEventAdapterOptions): ResolvedOptions | null {
+  try {
+    const executorForAttempt = ownData(options, 'executorForAttempt');
+    const stateHome = ownData(options, 'stateHome') ?? null;
+    const now = ownData(options, 'now') ?? (() => new Date());
+    if (typeof executorForAttempt !== 'function' || typeof now !== 'function') return null;
+    if (stateHome !== null && !(isAbsolutePath(stateHome) && isNormalised(stateHome))) return null;
+    return Object.freeze({
+      executorForAttempt: executorForAttempt as ResolvedOptions['executorForAttempt'],
+      liveTailContent: policyOf(ownData(options, 'liveTailContent')),
+      stateHome,
+      timeoutMs: positiveInteger(ownData(options, 'timeoutMs'), DEFAULT_TIMEOUT_MS),
+      maxReadBytes: positiveInteger(ownData(options, 'maxReadBytes'), ERR_TAIL_BYTES),
+      maxEvents: pageSizeOf(ownData(options, 'maxEvents') ?? DEFAULT_MAX_EVENTS),
+      now: now as () => Date,
+    });
+  } catch {
+    return null;
+  }
+}
+
+interface ParsedRequest {
+  readonly attempt: AttemptRecord;
+  readonly attemptId: string;
+  readonly afterSeq: number;
+  readonly contentPolicy: 'summaries' | 'full';
+  readonly maxEvents: number;
+}
+
+function afterSeqOf(after: unknown): number {
+  if (after === null || after === undefined) return 0;
+  const parsed = parseLaneSessionCursor(after);
+  if (!parsed.ok || parsed.kind !== 'runner') refuse('invalid cursor');
+  return parsed.seq;
+}
+
+function parseRequest(request: unknown, options: ResolvedOptions): ParsedRequest {
+  const record = snapshotRecord(request);
+  const attempt = snapshotRecord(record.attempt);
+  if (typeof attempt.id !== 'string') refuse('malformed');
+  // The request may only narrow the configured content policy.
+  const asked = record.contentPolicy === undefined ? options.liveTailContent : policyOf(record.contentPolicy);
+  return {
+    attempt: attempt as unknown as AttemptRecord,
+    attemptId: attempt.id,
+    afterSeq: afterSeqOf(record.after),
+    contentPolicy: options.liveTailContent === 'full' ? asked : 'summaries',
+    maxEvents: record.maxEvents === undefined ? options.maxEvents : pageSizeOf(record.maxEvents),
+  };
+}
+
+/** The physical lane worktree of an agy attempt, the handoff's coordinates first. */
+function agyWorktreeOf(attempt: AttemptRecord): string {
+  const handoff: unknown = attempt.handoff;
+  if (handoff !== null && handoff !== undefined && !(isRecord(handoff) && isRecord(handoff.laneHost))) {
+    refuse('malformed');
+  }
+  const lane = laneWorktreeOf(attempt);
+  if (!isRecord(lane.runner) || lane.runner.kind !== 'agy') refuse('unsupported runner kind');
+  if (!isAbsolutePath(lane.worktreePath)) refuse('no worktree path');
+  return lane.worktreePath;
+}
+
+/** The texts of one run, read by one host command. */
+async function readRunFiles(
+  executor: CommandExecutorPort,
+  worktree: string,
+  options: ResolvedOptions,
+): Promise<AgyRunEventFiles> {
+  const argv = ['python3', '-I', '-c', AGY_RUN_FILES_SCRIPT, worktree, options.stateHome ?? ''];
+  const result = await executor.run(argv, {
+    timeoutMs: options.timeoutMs,
+    maxBufferBytes: AGY_RUN_FILES_OUTPUT_BYTES,
+  });
+  if (result.errorCode === 'timeout') refuse('timeout');
+  if (result.exitCode !== 0 || typeof result.stdout !== 'string') refuse('executor error');
+  const decoded = decodeAgyRunFiles(result.stdout, options.maxReadBytes);
+  if (!decoded.ok) refuse(decoded.reason);
+  return decoded.files;
+}
+
+/** When the run whose files these are started, or NaN when they do not say. */
+function runStartOf(files: AgyRunEventFiles): number {
+  if (files.lock !== null) {
+    const line = files.lock.split('\n')[1] ?? '';
+    return LOCK_START_PATTERN.test(line) ? Date.parse(`${line} UTC`) : Number.NaN;
+  }
+  const lines = (files.last ?? '').split('\n').filter((line) => line !== '');
+  const run = LAST_RUN_PATTERN.exec(lines.at(-1) ?? '');
+  return run === null ? Number.NaN : Date.parse(run[1]) - Number(run[2]) * 1000;
+}
+
+/** agy's conversation id in a finished run's `out`, or null. */
+function conversationOf(out: string | null): string | null {
+  try {
+    const parsed: unknown = JSON.parse(out ?? '');
+    const id = isRecord(parsed) && Object.hasOwn(parsed, 'conversation_id') ? parsed.conversation_id : null;
+    return typeof id === 'string' ? id.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True when the run is the attempt's own. A recorded conversation id settles a
+ * finished run. Otherwise the run must have started after the attempt was
+ * created (after its dispatch was saved, while it is dispatching), and before
+ * its receipt, or while its state can have a run; a running lane belongs only
+ * to such an attempt with no session and no receipt.
+ */
+function ownsRun(attempt: AttemptRecord, files: AgyRunEventFiles): boolean {
+  const session: unknown = attempt.sessionId ?? null;
+  const conversation = files.lock === null ? conversationOf(files.out) : null;
+  if (session !== null && session !== `agy-${attempt.id}`) {
+    return conversation !== null && session === conversation;
+  }
+  const started = runStartOf(files);
+  const since: unknown = attempt.state === 'dispatching' ? attempt.updatedAtIso : attempt.createdAtIso;
+  if (!(started >= Date.parse(String(since)) - START_SLACK_MS)) return false;
+  const receipt: unknown = attempt.completionReceipt ?? null;
+  const active = RUNNING_STATES.includes(attempt.state);
+  if (files.lock !== null) return session === null && receipt === null && active;
+  if (receipt === null) return active;
+  return isRecord(receipt) && started <= Date.parse(String(receipt.endedAtIso)) + END_SLACK_MS;
+}
+
+function gapAfter(source: LaneSessionEventSource, afterSeq: number, missing: number, at: string): LaneSessionEvent {
+  const gap = createLaneSessionGapEvent({ source, afterSeq, missing, at }, types.isProxy);
+  if (!gap.ok) refuse('malformed');
+  return gap.event;
+}
+
+/** The clock's time; an invalid date is refused. */
+function instantOf(now: () => Date): string {
+  try {
+    return now().toISOString();
+  } catch {
+    refuse('malformed');
+  }
+}
+
+/** The events after the cursor, bounded; what cannot be delivered becomes one gap. */
+function pageOf(
+  events: readonly LaneSessionEvent[],
+  source: LaneSessionEventSource,
+  request: ParsedRequest,
+  at: string,
+): ReadLaneSessionEventsResult {
+  const { afterSeq, maxEvents } = request;
+  const tail = events.at(-1)?.seq ?? 0;
+  let page: LaneSessionEvent[] = events.filter((event) => event.seq > afterSeq);
+  if (afterSeq > tail) {
+    page = [gapAfter(source, tail, afterSeq - tail, at)];
+  } else if (page.length > maxEvents) {
+    const kept = page.slice(0, maxEvents - 1);
+    const seq = kept.at(-1)?.seq ?? afterSeq;
+    page = [...kept, gapAfter(source, seq, tail - seq, at)];
+  }
+  const last = page.at(-1);
+  if (last === undefined) return { outcome: 'read', events: Object.freeze([]), cursor: null };
+  const cursor = formatLaneSessionCursor(source, last.seq, types.isProxy);
+  if (!cursor.ok) refuse('malformed');
+  return { outcome: 'read', events: Object.freeze(page), cursor: cursor.cursor };
+}
+
+export class AgySessionEventAdapter implements LaneSessionEventPort {
+  private readonly options: ResolvedOptions | null;
+
+  constructor(options: AgySessionEventAdapterOptions) {
+    this.options = resolveOptions(options);
+  }
+
+  async readEvents(request: ReadLaneSessionEventsRequest): Promise<ReadLaneSessionEventsResult> {
+    try {
+      return await this.readGuarded(request);
+    } catch (error) {
+      const reason = error instanceof Refusal ? error.message : 'executor error';
+      return { outcome: 'unavailable', reason, events: Object.freeze([]), cursor: null };
+    }
+  }
+
+  private async readGuarded(request: ReadLaneSessionEventsRequest): Promise<ReadLaneSessionEventsResult> {
+    const options = this.options;
+    if (options === null) refuse('malformed');
+    const parsed = parseRequest(request, options);
+    const worktree = agyWorktreeOf(parsed.attempt);
+    const executor = options.executorForAttempt(parsed.attempt);
+    if (executor === null) refuse('no executor');
+    const at = instantOf(options.now);
+    const source: LaneSessionEventSource = { attemptId: parsed.attemptId, kind: 'runner' };
+    // The event schema refuses an attempt id outside its limits, before any host command.
+    gapAfter(source, 0, 1, at);
+    const files = await readRunFiles(executor, worktree, options);
+    if (!ownsRun(parsed.attempt, files)) refuse('run of another attempt');
+    const mapped = mapAgyRunFiles({
+      attemptId: parsed.attemptId,
+      files,
+      contentPolicy: parsed.contentPolicy,
+      observedAtIso: at,
+    });
+    if (mapped.outcome !== 'mapped') refuse(mapped.reason);
+    return pageOf(mapped.events, source, parsed, at);
+  }
+}

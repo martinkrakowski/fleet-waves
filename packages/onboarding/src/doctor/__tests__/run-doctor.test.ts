@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import type {
@@ -275,9 +279,12 @@ describe('runDoctor', () => {
 
   it('turns a v1 file into a schema line plus a FAIL-free D1 warning line', async () => {
     const model = sampleModel();
-    const result = loadedResult(model, [
-      'shelf: v1 shelf fields are accepted and ignored (D1); nothing consumes them today',
-    ]);
+    const result: DoctorableInstallation = {
+      ...loadedResult(model, [
+        'shelf: v1 shelf fields are accepted and ignored (D1); nothing consumes them today',
+      ]),
+      installation: { schemaVersion: 1 },
+    };
     const { probes } = fakeProbes();
     const lines = await collect(result, probes);
 
@@ -289,6 +296,23 @@ describe('runDoctor', () => {
     });
     expect(warningLine?.detail).toContain('D1');
     expect(lines.every((line) => line.status !== 'FAIL')).toBe(true);
+  });
+
+  it('names a warning of a version 2 file by its own check', async () => {
+    const warning = 'policy.mergeDaemon.example is ignored';
+    const { probes } = fakeProbes();
+    const lines = await collect(loadedResult(sampleModel(), [warning]), probes);
+
+    expect(lines.filter((doctorLine) => doctorLine.detail === warning)).toEqual([
+      {
+        scope: 'installation',
+        subject: 'file',
+        check: 'ignored-settings',
+        status: 'PASS',
+        detail: warning,
+      },
+    ]);
+    expect(lines.filter((doctorLine) => doctorLine.check === 'v1-ignored-fields')).toEqual([]);
   });
 
   it('reports FAIL for an unreachable host and a missing command', async () => {
@@ -348,7 +372,9 @@ describe('runDoctor', () => {
       sshExecutor: {
         async run(argv) {
           sshArgvs.push(argv);
-          return { exitCode: 0, signal: null, stdout: 'claude 1.2.3\n', stderr: '' };
+          // The login-shell canary is echoed unchanged; all else is a version.
+          const stdout = argv.join(' ').includes('printf') ? LOGIN_SHELL_CANARY : 'claude 1.2.3\n';
+          return { exitCode: 0, signal: null, stdout, stderr: '' };
         },
       },
     });
@@ -802,6 +828,41 @@ describe('runDoctor', () => {
     expect(firstIndex('credential')).toBeLessThan(firstIndex('runner-binary'));
     expect(firstIndex('runner-binary')).toBeLessThan(firstIndex('gh-binary'));
     expect(firstIndex('gh-binary')).toBeLessThan(firstIndex('seat'));
+  });
+});
+
+describe('runDoctor worktree root check', () => {
+  it('tests the root that the host names', async () => {
+    const tested: string[] = [];
+    const { probes } = fakeProbes({
+      worktreeRootWritable: async (host, worktreeRoot) => {
+        tested.push(`${host}:${worktreeRoot}`);
+        return true;
+      },
+    });
+    await collect(loadedResult(sampleModel()), probes);
+
+    expect(tested).toEqual(['local:/work', 'verifier-host:/verify']);
+  });
+
+  it('a missing root is not writable', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'doctor-root-'));
+    try {
+      const missing = join(dir, 'absent');
+      const { probes } = fakeProbes({
+        worktreeRootWritable: createNodeDoctorProbes().worktreeRootWritable,
+      });
+      const lines = await collect(
+        loadedResult(sampleModel({ host: { worktreeRoot: missing } })),
+        probes,
+      );
+
+      expect(
+        lines.find((line) => line.check === 'worktree-root-writable' && line.subject === 'main'),
+      ).toMatchObject({ status: 'FAIL', detail: `${missing} not writable` });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1358,6 +1419,81 @@ describe('runDoctor server probes (P1)', () => {
         detail: 'no opencode server listed its models; the seats could not be checked',
       }),
     );
+  });
+
+  const twoServerModel = (wanted: readonly string[]): FleetInstallationModel => {
+    const base = sampleModel({
+      seats: wanted.map((model, index) => ({
+        id: `seat-${index}`,
+        tool: 'opencode' as const,
+        model,
+        roles: ['implementer' as const],
+        costClass: 'paid' as const,
+      })),
+    });
+    const runner = base.hosts['main']?.runner;
+    return {
+      ...base,
+      hosts: {
+        ...base.hosts,
+        second: {
+          transport: 'ssh',
+          sshAlias: 'second-alias',
+          roles: ['lane-runner'],
+          ...(runner !== undefined ? { runner } : {}),
+        },
+      },
+    };
+  };
+  type ServerAnswer = Awaited<ReturnType<DoctorProbes['serverProbe']>>;
+  const lists = (...models: string[]): ServerAnswer => ({ outcome: 'pass', reason: 'answered', models });
+  const modelListedLine = async (
+    wanted: readonly string[],
+    second: () => Promise<ServerAnswer>,
+  ) => {
+    const { probes } = fakeProbes({
+      serverProbe: async (host) => (host === 'second-alias' ? second() : lists('acme/here')),
+    });
+    const lines = await collect(loadedResult(twoServerModel(wanted)), probes);
+    return lines.find((doctorLine) => doctorLine.check === 'model-listed');
+  };
+  const unchecked = {
+    status: 'UNKNOWN',
+    detail: 'not every opencode server listed its models; these seats could not be checked: acme/gone',
+  };
+
+  it('reports UNKNOWN naming only the unlisted model when one server probe throws', async () => {
+    const result = await modelListedLine(['acme/here', 'acme/gone'], async () => {
+      throw new Error('boom');
+    });
+    expect(result).toMatchObject(unchecked);
+  });
+
+  it.each(['pass', 'fail', 'unknown'] as const)(
+    'reports UNKNOWN for an unlisted model when one server answers %s without a list',
+    async (outcome) => {
+      const result = await modelListedLine(['acme/gone'], async () => ({ outcome, reason: 'answered' }));
+      expect(result).toMatchObject(unchecked);
+    },
+  );
+
+  it.each([
+    ['another model', ['acme/other']],
+    ['no model', []],
+  ])('reports FAIL when both servers give a list and one lists %s', async (_label, models) => {
+    const result = await modelListedLine(['acme/gone'], async () => lists(...models));
+    expect(result).toMatchObject({
+      status: 'FAIL',
+      detail: 'the opencode server does not list acme/gone',
+    });
+  });
+
+  it('reports PASS when one server gives no list but the other lists every seat model', async () => {
+    const result = await modelListedLine(['acme/here'], async () => ({ outcome: 'unknown', reason: 'silent' }));
+    expect(result).toMatchObject({
+      status: 'PASS',
+      detail: 'the opencode server lists all 1 opencode seat(s)',
+    });
   });
 
   it('emits no model-listed line when the installation names no opencode seat', async () => {
@@ -2047,6 +2183,125 @@ describe('runDoctor login-shell canary (SHP1)', () => {
     expect(calls.indexOf('serverProbe:local:4096')).toBeGreaterThan(0);
   });
 
+  const NOT_PROBED = 'not probed: login shell failed the canary';
+  const toolAndServerLines = (lines: readonly DoctorLine[]) =>
+    lines.filter(
+      (doctorLine) => doctorLine.check === 'version' || doctorLine.check === 'server-answers',
+    );
+  const mangledFor = (alias: string) =>
+    (async (host: string) => (host === alias ? 'mangled' : 'intact')) as NonNullable<
+      DoctorProbes['loginShell']
+    >;
+  const sshRunnerModel = () =>
+    sampleModel({
+      host: { transport: 'ssh', sshAlias: 'ci-alias' },
+      tools: ['opencode', 'claude-code'],
+    });
+  const toolAndServerCalls = (calls: readonly string[]) =>
+    calls.filter((call) => /^(toolVersion|serverProbe):/.test(call));
+
+  it('probes no tool version and no server on a host whose login shell failed the canary', async () => {
+    const intact = fakeProbes();
+    const intactLines = await collect(loadedResult(sshRunnerModel()), intact.probes);
+
+    const { probes, calls } = fakeProbes({ loginShell: mangledFor('ci-alias') });
+    const lines = await collect(loadedResult(sshRunnerModel()), probes);
+
+    expect(
+      toolAndServerLines(lines).map(
+        (doctorLine) =>
+          `${doctorLine.subject}:${doctorLine.check}:${doctorLine.status}:${doctorLine.detail}`,
+      ),
+    ).toEqual([
+      `main:server-answers:UNKNOWN:${NOT_PROBED}`,
+      `main/opencode:version:UNKNOWN:${NOT_PROBED}`,
+      `main/claude-code:version:UNKNOWN:${NOT_PROBED}`,
+      'verifier-host/opencode:version:PASS:version 1.2.3',
+      'verifier-host/claude-code:version:PASS:version 1.2.3',
+    ]);
+    expect(toolAndServerCalls(calls)).toEqual([
+      'toolVersion:verifier-host:opencode',
+      'toolVersion:verifier-host:claude-code',
+    ]);
+    const places = (all: readonly DoctorLine[]) =>
+      all.map((doctorLine) => `${doctorLine.scope}/${doctorLine.subject}/${doctorLine.check}`);
+    expect(places(lines)).toEqual(places(intactLines));
+    expect(doctorExitCode(lines)).toBe(1);
+  });
+
+  it('counts no model from a host whose login shell failed the canary', async () => {
+    const model: FleetInstallationModel = {
+      ...sshRunnerModel(),
+      seats: [
+        { id: 'good', tool: 'opencode', model: 'acme/good', roles: ['implementer'], costClass: 'paid' },
+        { id: 'bad', tool: 'opencode', model: 'acme/bad', roles: ['implementer'], costClass: 'paid' },
+      ],
+    };
+    const runner = model.hosts['main']?.runner;
+    const twoServers: FleetInstallationModel = {
+      ...model,
+      hosts: {
+        ...model.hosts,
+        second: {
+          transport: 'ssh',
+          sshAlias: 'good-alias',
+          roles: ['lane-runner'],
+          ...(runner !== undefined ? { runner } : {}),
+        },
+      },
+    };
+    const serverProbe: NonNullable<DoctorProbes['serverProbe']> = async (host) => ({
+      outcome: 'pass',
+      reason: 'answered',
+      models: host === 'ci-alias' ? ['acme/bad'] : ['acme/good'],
+    });
+    const modelLine = async (loginShell: NonNullable<DoctorProbes['loginShell']>) => {
+      const { probes } = fakeProbes({ serverProbe, loginShell });
+      const lines = await collect(loadedResult(twoServers), probes);
+      return lines.find((doctorLine) => doctorLine.check === 'model-listed');
+    };
+
+    expect((await modelLine(mangledFor('nobody')))?.status).toBe('PASS');
+    expect(await modelLine(mangledFor('ci-alias'))).toMatchObject({
+      status: 'UNKNOWN',
+      detail: 'not every opencode server listed its models; these seats could not be checked: acme/bad',
+    });
+  });
+
+  it('still probes tools and the server when the canary gave no clear answer', async () => {
+    const throwing = async () => {
+      throw new Error('boom');
+    };
+    const withCanary = (loginShell: DoctorProbes['loginShell']) => fakeProbes({ loginShell });
+    for (const { probes, calls } of [
+      withCanary(answering('unknown')),
+      withCanary(throwing),
+      withCanary(undefined),
+    ]) {
+      const lines = await collect(loadedResult(sshRunnerModel()), probes);
+      expect(toolAndServerLines(lines).map((doctorLine) => doctorLine.status)).toEqual([
+        'PASS',
+        'PASS',
+        'PASS',
+        'PASS',
+        'PASS',
+      ]);
+      // Hosts are probed side by side, so the order is fixed per host only.
+      const callsTo = (host: string) =>
+        toolAndServerCalls(calls).filter((call) => call.split(':')[1] === host);
+      expect(callsTo('ci-alias')).toEqual([
+        'serverProbe:ci-alias:4096',
+        'toolVersion:ci-alias:opencode',
+        'toolVersion:ci-alias:claude-code',
+      ]);
+      expect(callsTo('verifier-host')).toEqual([
+        'toolVersion:verifier-host:opencode',
+        'toolVersion:verifier-host:claude-code',
+      ]);
+      expect(toolAndServerCalls(calls)).toHaveLength(5);
+    }
+  });
+
   it('reports FAIL, leaves the host remote lines UNKNOWN and unprobed, and exits 1', async () => {
     const model = sampleModel({
       host: {
@@ -2093,9 +2348,7 @@ describe('runDoctor login-shell canary (SHP1)', () => {
       'ci-runner-slot-1:UNKNOWN',
       'disk-quota:UNKNOWN',
       'gate-toolchain:UNKNOWN',
-      // The runner host's opencode server answer is not gated by the canary
-      // (that is SHP1b); it is a host line for `main` and follows the slots.
-      'server-answers:PASS',
+      'server-answers:UNKNOWN',
     ]);
     const mainShellLine = lines.find(
       (doctorLine) => doctorLine.scope === 'host' && doctorLine.subject === 'main' && doctorLine.check === 'login-shell',
@@ -2758,5 +3011,201 @@ describe('runDoctor gh pr checks --json check', () => {
       ghBinary: async () => ({ resolved: '/usr/bin/gh', candidates: GH_CANDIDATES }),
     });
     expect(jsonLines(await collect(loadedResult(sampleModel()), probes))).toEqual([]);
+  });
+});
+
+describe('runDoctor hosts side by side', () => {
+  /** An ssh host that is asked by every host stage, the servers and the tools. */
+  const remote = (alias: string): HostModel => ({
+    transport: 'ssh',
+    sshAlias: alias,
+    worktreeRoot: '/work',
+    roles: ['lane-runner'],
+    runner: {
+      kind: 'opencode',
+      port: 4096,
+      capabilities: {
+        source: 'declared',
+        filesystemScope: 'scoped-worktree',
+        networkEgressRestricted: true,
+        cpuAndMemoryLimited: true,
+        processTreeTermination: true,
+      },
+    },
+  });
+
+  /** A model of one ssh host per entry, `[host name, ssh alias]`. */
+  const fleet = (...hosts: Array<readonly [string, string]>): DoctorableInstallation =>
+    loadedResult({
+      schemaVersion: 2,
+      hosts: Object.fromEntries(hosts.map(([name, alias]) => [name, remote(alias)])),
+      tools: ['opencode', 'gh'],
+      forge: { mode: 'none' },
+    });
+
+  interface Held {
+    readonly kind: string;
+    readonly host: string;
+    readonly release: () => void;
+  }
+
+  /** Probes that answer only when the test releases them. */
+  function heldProbes(): { probes: DoctorProbes; held: Held[] } {
+    const held: Held[] = [];
+    const hold = <T>(kind: string, host: string, answer: T): Promise<T> =>
+      new Promise((resolve) => {
+        held.push({ kind, host, release: () => resolve(answer) });
+      });
+    const { probes } = fakeProbes({
+      loginShell: (host) => hold('loginShell', host, 'intact' as const),
+      hostReachable: (host) => hold('hostReachable', host, true),
+      commandAvailable: (host) => hold('commandAvailable', host, true),
+      worktreeRootWritable: (host) => hold('worktreeRootWritable', host, true),
+      diskQuotaUsage: (host) => hold('diskQuotaUsage', host, { usedBytes: 1, totalBytes: 10 }),
+      serverProbe: (host) =>
+        hold('serverProbe', host, { outcome: 'pass' as const, reason: `answered on ${host}`, models: [] }),
+      toolVersion: (host) => hold('toolVersion', host, '1.2.3'),
+    });
+    return { probes, held };
+  }
+
+  /** Let every pending promise step run; no clock is involved. */
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  /**
+   * Run the doctor to its end. Each round records what is held, then releases
+   * what `choose` picks.
+   */
+  async function drive(
+    result: DoctorableInstallation,
+    { probes, held }: ReturnType<typeof heldProbes>,
+    choose: (waiting: Held[]) => Held[],
+  ): Promise<{ lines: DoctorLine[]; rounds: Held[][] }> {
+    const rounds: Held[][] = [];
+    let done = false;
+    const run = collect(result, probes).finally(() => {
+      done = true;
+    });
+    await settle();
+    while (!done) {
+      expect(held.length).toBeGreaterThan(0);
+      rounds.push([...held]);
+      for (const probe of choose([...held])) {
+        held.splice(held.indexOf(probe), 1);
+        probe.release();
+      }
+      await settle();
+    }
+    return { lines: await run, rounds };
+  }
+
+  const releaseAll = (waiting: Held[]) => waiting;
+  const releaseLast = (waiting: Held[]) => waiting.slice(-1);
+  const hostsOf = (round: Held[]) => round.map((probe) => probe.host);
+  const kindsOf = (rounds: Held[][]) => new Set(rounds.flat().map((probe) => probe.kind));
+  const EVERY_KIND = new Set([
+    'loginShell',
+    'serverProbe',
+    'hostReachable',
+    'commandAvailable',
+    'worktreeRootWritable',
+    'diskQuotaUsage',
+    'toolVersion',
+  ]);
+
+  it('probes the second host while the first one is still waiting', async () => {
+    const gate = heldProbes();
+    const { rounds } = await drive(fleet(['a', 'a'], ['b', 'b']), gate, releaseAll);
+
+    expect(kindsOf(rounds)).toEqual(EVERY_KIND);
+    for (const round of rounds) {
+      expect(hostsOf(round)).toEqual(['a', 'b']);
+      expect(new Set(round.map((probe) => probe.kind)).size).toBe(1);
+    }
+  });
+
+  it('gives the lines in the order of the installation whatever host answers first', async () => {
+    const result = fleet(['a', 'a'], ['b', 'b'], ['c', 'c']);
+    const inOrder = await drive(result, heldProbes(), (waiting) => waiting.slice(0, 1));
+    const reversed = await drive(result, heldProbes(), releaseLast);
+
+    expect(reversed.lines).toEqual(inOrder.lines);
+    const subjects = (scope: DoctorLine['scope']) => [
+      ...new Set(
+        reversed.lines.filter((line) => line.scope === scope).map((line) => line.subject),
+      ),
+    ];
+    expect(subjects('host')).toEqual(['a', 'b', 'c']);
+    expect(subjects('tool')).toEqual([
+      'a/opencode',
+      'a/gh',
+      'b/opencode',
+      'b/gh',
+      'c/opencode',
+      'c/gh',
+    ]);
+    expect(
+      reversed.lines.filter((line) => line.check === 'server-answers').map((line) => line.subject),
+    ).toEqual(['a', 'b', 'c']);
+  });
+
+  it('probes at most four hosts at once', async () => {
+    const names = ['a', 'b', 'c', 'd', 'e', 'f'];
+    const result = fleet(...names.map((name) => [name, name] as const));
+    const { rounds } = await drive(result, heldProbes(), releaseLast);
+
+    expect(kindsOf(rounds)).toEqual(EVERY_KIND);
+    expect(Math.max(...rounds.map((round) => round.length))).toBe(4);
+    expect(hostsOf(rounds[0] ?? [])).toEqual(['a', 'b', 'c', 'd']);
+    expect(new Set(rounds.flatMap(hostsOf))).toEqual(new Set(names));
+  });
+
+  it('never runs two probes at once on one ssh alias', async () => {
+    const result = fleet(['first', 'shared'], ['other', 'other'], ['second', 'shared']);
+    const { rounds, lines } = await drive(result, heldProbes(), releaseAll);
+
+    expect(kindsOf(rounds)).toEqual(EVERY_KIND);
+    for (const round of rounds) {
+      expect(new Set(hostsOf(round)).size).toBe(round.length);
+    }
+    const asked = rounds.flat().filter((probe) => probe.kind === 'hostReachable');
+    expect(asked.filter((probe) => probe.host === 'shared')).toHaveLength(2);
+    expect(
+      lines.filter((line) => line.check === 'reachable').map((line) => line.subject),
+    ).toEqual(['first', 'other', 'second']);
+  });
+
+  it('keeps the lines of every other host when the probes of one host throw', async () => {
+    const result = fleet(['a', 'a'], ['b', 'b']);
+    const healthy = await collect(result, fakeProbes().probes);
+    const failing = <T>(host: string, answer: T): Promise<T> => {
+      if (host === 'a') {
+        throw new Error('boom');
+      }
+      return Promise.resolve(answer);
+    };
+    const { probes } = fakeProbes({
+      loginShell: (host) => failing(host, 'intact' as const),
+      hostReachable: (host) => failing(host, true),
+      commandAvailable: (host) => failing(host, true),
+      worktreeRootWritable: (host) => failing(host, true),
+      diskQuotaUsage: async (host) => failing(host, { usedBytes: 100, totalBytes: 1000 }),
+      serverProbe: async (host, port) =>
+        failing(host, {
+          outcome: 'pass' as const,
+          reason: `the opencode server on 127.0.0.1:${port} answered`,
+          models: [],
+        }),
+      toolVersion: (host) => failing(host, '1.2.3'),
+    });
+    const lines = await collect(result, probes);
+
+    const of = (all: DoctorLine[], name: string) =>
+      all.filter((line) => line.subject === name || line.subject.startsWith(`${name}/`));
+    expect(of(lines, 'b')).toEqual(of(healthy, 'b'));
+    expect(lines).toHaveLength(healthy.length);
+    const probed = of(lines, 'a').filter((line) => !line.check.startsWith('runner-') && line.check !== 'gate-slot');
+    expect(probed.length).toBeGreaterThan(0);
+    expect(new Set(probed.map((line) => line.status))).toEqual(new Set(['UNKNOWN']));
   });
 });

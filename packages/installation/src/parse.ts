@@ -44,7 +44,6 @@ import type {
   DecisionConsumers,
   DecisionsSectionV2,
   FallbackSeat,
-  FanOutPolicy,
   DispatchPolicy,
   UnitSizePolicy,
   UnitSizeTierPolicy,
@@ -66,7 +65,6 @@ import type {
   MergeRepositoryPolicy,
   MergeVetoConsumerSettings,
   MergeVetoPolicy,
-  OrderingPolicySection,
   OwnerSection,
   PolicySection,
   ProcedureCoverage,
@@ -101,7 +99,6 @@ import {
   BOARD_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS,
-  CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX,
@@ -113,6 +110,7 @@ import {
   CONDUCTOR_REAPER_ARCHIVE_BOUNDS,
   CONDUCTOR_REAPER_DISK_BOUNDS,
   isArchiveDestination,
+  isExtraRootPath,
   isConductorOrchestratorTickCloneDir,
   readExtraRoots,
   isArchiveProjectIdList,
@@ -123,12 +121,11 @@ import {
   PREPARE_PARENT_TRAVERSAL_RE,
   isValidGithubLogin,
   parseMergeRepositoryKey,
-  readFanOutBlock,
   SEAT_CONTEXT_TOKENS_BOUNDS,
   UNIT_SIZE_BOUNDS,
-  readSentinelPolicyBlock,
 } from './policy.js';
-import { hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
+import { readSentinelPolicyBlock } from './sentinel-policy.js';
+import { appendAll, hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
   AGY_GUARD_KEYS,
@@ -199,8 +196,7 @@ import {
 export { POLICY_KEYS };
 import { readTelemetryPolicyBlock } from './telemetry-policy.js';
 import { readSeatsPolicyBlock } from './seats-policy.js';
-import { isInactiveAt, readSeatAvailability } from './seat-availability.js';
-import { readOrderingPolicyBlock } from './ordering-policy.js';
+import { readSeatAvailability, SEAT_DAILY_REQUEST_BUDGET_BOUNDS } from './seat-availability.js';
 
 export type ParseResult =
   | { ok: true; installation: FleetInstallation; warnings?: string[] }
@@ -2393,7 +2389,8 @@ function parseV2Tools(
     errors.push('tools: must be an array');
     return undefined;
   }
-  const tools: string[] = [];
+  // A set keeps the file's order and finds a repeat at once, however long the list is.
+  const tools = new Set<string>();
   let repeated = false;
   for (let index = 0; index < section.length; index += 1) {
     const entry = section[index];
@@ -2402,16 +2399,13 @@ function parseV2Tools(
       continue;
     }
     const tool = entry.trim();
-    if (tools.includes(tool)) {
-      repeated = true;
-      continue;
-    }
-    tools.push(tool);
+    repeated ||= tools.has(tool);
+    tools.add(tool);
   }
   if (repeated) {
     errors.push('tools: entries must be unique');
   }
-  return tools;
+  return [...tools];
 }
 
 function parseV2Seats(
@@ -2486,6 +2480,7 @@ function parseV2Seats(
     const availability = readSeatAvailability(entry, seatPath, errors, false);
     const reviewApiModel = parseSeatReviewApiModel(entry, seatPath, errors);
     const contextTokens = readConductorMinutes(entry, 'contextTokens', seatPath, SEAT_CONTEXT_TOKENS_BOUNDS, errors);
+    const dailyRequestBudget = readConductorMinutes(entry, 'dailyRequestBudget', seatPath, SEAT_DAILY_REQUEST_BUDGET_BOUNDS, errors);
     if (id !== undefined) {
       if (seenIds.has(id)) {
         repeated = true;
@@ -2514,6 +2509,7 @@ function parseV2Seats(
       ...(availability as Pick<SeatSection, 'state' | 'reason' | 'until'>),
       ...(reviewApiModel !== undefined ? { reviewApiModel } : {}),
       ...(contextTokens !== undefined ? { contextTokens } : {}),
+      ...(dailyRequestBudget !== undefined ? { dailyRequestBudget } : {}),
     });
   }
   if (repeated) {
@@ -2716,17 +2712,6 @@ function parseV2Policy(
   const sentinel: SentinelPolicy | undefined = parsePolicyBlock(section, 'sentinel', readSentinelPolicyBlock, errors);
   const merge = parseMergePolicy(section, errors);
   const daemon = parseMergeDaemonPolicy(section, errors, warnings);
-  let ordering: OrderingPolicySection | undefined;
-  if (Object.hasOwn(section, 'ordering')) {
-    const read = readOrderingPolicyBlock(section.ordering);
-    if (read.ok) {
-      ordering = read.policy;
-      warnings.push(...read.warnings);
-    } else {
-      errors.push(...read.errors);
-    }
-  }
-  const fanOut = parseFanOutPolicy(section, errors);
   const unitSize = parseUnitSizePolicy(section, errors);
   const dispatch = parseDispatchPolicy(section, errors);
   return {
@@ -2744,8 +2729,6 @@ function parseV2Policy(
     ...(sentinel !== undefined ? { sentinel } : {}),
     ...(merge !== undefined ? { merge } : {}),
     ...(daemon !== undefined ? { daemon } : {}),
-    ...(ordering !== undefined ? { ordering } : {}),
-    ...(fanOut !== undefined ? { fanOut } : {}),
     ...(unitSize !== undefined ? { unitSize } : {}),
     ...(dispatch !== undefined ? { dispatch } : {}),
   };
@@ -2905,81 +2888,6 @@ function parseAutoMergePolicy(
   return { enabled, allowHighRisk, onBlocked };
 }
 
-/**
- * The optional `policy.fanOut` block (FANOUT-1): read through
- * `readOptionalDataField` so an accessor is refused rather than mistaken for
- * an absent field, then validated and mapped by the shared
- * `readFanOutBlock` reader. Only the block's written fields are stored; a
- * throwing trap becomes a field refusal and never escapes to
- * `parseInstallation`'s `'installation: unreadable'`.
- */
-function parseFanOutPolicy(
-  section: JsonObject,
-  errors: string[],
-): FanOutPolicy | undefined {
-  const field = readOptionalDataField(section, 'fanOut');
-  if (field.kind === 'absent') {
-    return undefined;
-  }
-  if (field.kind === 'accessor') {
-    errors.push('policy.fanOut: must be a plain data property');
-    return undefined;
-  }
-  let read: ReturnType<typeof readFanOutBlock>;
-  try {
-    read = readFanOutBlock(field.value);
-  } catch {
-    errors.push('policy.fanOut: must be a plain object');
-    return undefined;
-  }
-  if (!read.ok) {
-    errors.push(...read.errors);
-    return undefined;
-  }
-  const written = field.value as Record<string, unknown>;
-  const bestOfNField = readOptionalDataField(written, 'bestOfN');
-  const autoSplitField = readOptionalDataField(written, 'autoSplit');
-  let bestOfN: FanOutPolicy['bestOfN'];
-  if (bestOfNField.kind === 'value' && isJsonObject(bestOfNField.value)) {
-    const child = bestOfNField.value as Record<string, unknown>;
-    const nField = readOptionalDataField(child, 'n');
-    const tiersField = readOptionalDataField(child, 'tiers');
-    const budgetField = readOptionalDataField(child, 'budgetUsd');
-    bestOfN = {
-      enabled: read.policy.bestOfN.enabled,
-      ...(nField.kind === 'value'
-        ? { n: read.policy.bestOfN.n }
-        : {}),
-      ...(tiersField.kind === 'value'
-        ? { tiers: [...read.policy.bestOfN.tiers] }
-        : {}),
-      ...(budgetField.kind === 'value'
-        ? { budgetUsd: read.policy.bestOfN.budgetUsd }
-        : {}),
-    };
-  }
-  let autoSplit: FanOutPolicy['autoSplit'];
-  if (autoSplitField.kind === 'value' && isJsonObject(autoSplitField.value)) {
-    const child = autoSplitField.value as Record<string, unknown>;
-    const maxField = readOptionalDataField(child, 'maxSubLanes');
-    const tiersField = readOptionalDataField(child, 'tiers');
-    autoSplit = {
-      enabled: read.policy.autoSplit.enabled,
-      ...(maxField.kind === 'value'
-        ? { maxSubLanes: read.policy.autoSplit.maxSubLanes }
-        : {}),
-      ...(tiersField.kind === 'value'
-        ? { tiers: [...read.policy.autoSplit.tiers] }
-        : {}),
-    };
-  }
-  return {
-    mode: read.policy.mode,
-    ...(bestOfN !== undefined ? { bestOfN } : {}),
-    ...(autoSplit !== undefined ? { autoSplit } : {}),
-  };
-}
-
 function readConductorBoolean(
   record: JsonObject,
   field: string,
@@ -3099,158 +3007,6 @@ function readConductorSlowSuites(record: JsonObject, errors: string[]): Conducto
     return undefined;
   }
   return value;
-}
-
-const ESCALATION_SEAT_ID_MAX_LENGTH = 128;
-
-/** The optional escalation seat id: a bounded, whitespace-free, secret-free string; a value is never echoed. */
-function readConductorEscalationSeat(
-  record: JsonObject,
-  errors: string[],
-): string | undefined {
-  if (!Object.hasOwn(record, 'escalationSeat')) {
-    return undefined;
-  }
-  const value = record.escalationSeat;
-  if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    value.length > ESCALATION_SEAT_ID_MAX_LENGTH ||
-    /\s/u.test(value)
-  ) {
-    errors.push('policy.conductor.escalationSeat: must be a non-empty seat identifier');
-    return undefined;
-  }
-  if (containsSecretShape(value)) {
-    errors.push('policy.conductor.escalationSeat: refused');
-    return undefined;
-  }
-  return value;
-}
-
-/** The optional escalation triage switch: exactly `off` or `on`. */
-function readConductorEscalationTriage(
-  record: JsonObject,
-  errors: string[],
-): 'off' | 'on' | undefined {
-  if (!Object.hasOwn(record, 'escalationTriage')) {
-    return undefined;
-  }
-  const value = readOwnDataProperty(record as Record<string, unknown>, 'escalationTriage');
-  if (value !== 'off' && value !== 'on') {
-    errors.push('policy.conductor.escalationTriage: must be one of off, on');
-    return undefined;
-  }
-  return value;
-}
-
-/** The optional escalation cost cap: null or a finite USD amount within the inclusive bounds. */
-function readConductorEscalationCostCapUsd(
-  record: JsonObject,
-  errors: string[],
-): number | null | undefined {
-  if (!Object.hasOwn(record, 'escalationCostCapUsd')) {
-    return undefined;
-  }
-  const value = readOwnDataProperty(record as Record<string, unknown>, 'escalationCostCapUsd');
-  if (
-    value !== null &&
-    (typeof value !== 'number' ||
-      !Number.isFinite(value) ||
-      value < CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.min ||
-      value > CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.max)
-  ) {
-    errors.push(
-      'policy.conductor.escalationCostCapUsd: must be a finite number 0.5..50 or null',
-    );
-    return undefined;
-  }
-  return value;
-}
-
-/** The optional auto-landing classes: at most two distinct `tier-1` or `tier-2` entries. */
-function readConductorAutoLandClasses(
-  record: JsonObject,
-  errors: string[],
-): readonly ('tier-1' | 'tier-2')[] | undefined {
-  if (!Object.hasOwn(record, 'autoLandClasses')) {
-    return undefined;
-  }
-  const value = readOwnDataProperty(record as Record<string, unknown>, 'autoLandClasses');
-  if (!Array.isArray(value) || types.isProxy(value) || value.length > 2) {
-    errors.push(
-      'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-    );
-    return undefined;
-  }
-  const classes: ('tier-1' | 'tier-2')[] = [];
-  const seen = new Set<string>();
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-    if (descriptor === undefined || !('value' in descriptor)) {
-      errors.push(
-        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-      );
-      return undefined;
-    }
-    const item = descriptor.value;
-    if (item !== 'tier-1' && item !== 'tier-2') {
-      errors.push(
-        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-      );
-      return undefined;
-    }
-    if (seen.has(item)) {
-      errors.push(
-        'policy.conductor.autoLandClasses: must be an array of at most 2 distinct tier-1 or tier-2 strings',
-      );
-      return undefined;
-    }
-    seen.add(item);
-    classes.push(item);
-  }
-  return classes;
-}
-
-/**
- * Refuses an escalation seat that names no declared seat, is not a member of `chains.fix`, or whose model is a reviewer's model:
- * a reviewer seat is one holding a reviewer role or listed in the reviewer chains. The seat id is
- * never echoed.
- */
-function checkEscalationSeat(
-  escalationSeat: string,
-  seats: readonly SeatSection[] | undefined,
-  chains: ChainsSection | undefined,
-  errors: string[],
-): void {
-  const seat = (seats ?? []).find((candidate) => candidate.id === escalationSeat);
-  if (seat === undefined) {
-    errors.push('policy.conductor.escalationSeat: unknown-escalation-seat');
-    return;
-  }
-  // A seat turned off is skipped wherever it is named, so nothing about it can make the file invalid.
-  if (isInactiveAt(seat.state, seat.until, Date.now())) {
-    return;
-  }
-  // The conductor escalates only to a fix seat of the run's plan, which is built from `chains.fix`.
-  if (!(chains?.fix ?? []).some((step) => step.seatId === escalationSeat)) {
-    errors.push('policy.conductor.escalationSeat: escalation-seat-not-in-fix-chain');
-    return;
-  }
-  const chainSeatIds = new Set<string>(
-    [...(chains?.reviewer ?? []), ...(chains?.['high-risk-reviewer'] ?? [])].map((step) => step.seatId),
-  );
-  const normalise = (model: string): string => model.trim().toLowerCase();
-  const equalsReviewer = (seats ?? []).some(
-    (candidate) =>
-      normalise(candidate.model) === normalise(seat.model) &&
-      (candidate.roles.includes('reviewer') ||
-        candidate.roles.includes('high-risk-reviewer') ||
-        chainSeatIds.has(candidate.id)),
-  );
-  if (equalsReviewer) {
-    errors.push('policy.conductor.escalationSeat: escalation-seat-equals-reviewer');
-  }
 }
 
 function parseConductorRepairs(
@@ -3462,7 +3218,63 @@ function parseConductorArchive(
     ...(destination !== undefined ? { destination } : {}),
     ...(retentionDays !== undefined ? { retentionDays } : {}),
     ...(excludeProjects !== undefined ? { excludeProjects } : {}),
+    ...parseLaneArchive(value, errors),
   };
+}
+
+/** The opt-in lane archive keys; their relation to other folders is judged by `refuseUnsafeLaneArchive`. */
+function parseLaneArchive(
+  archive: JsonObject,
+  errors: string[],
+): Pick<ConductorReaperArchivePolicy, 'lanes' | 'laneParkedMinutes'> {
+  const path = 'policy.conductor.reaper.archive';
+  let lanes: string | undefined;
+  if (Object.hasOwn(archive, 'lanes')) {
+    const raw = readOwnDataProperty(archive as Record<string, unknown>, 'lanes');
+    if (isExtraRootPath(raw)) {
+      lanes = raw;
+    } else {
+      errors.push(`${path}.lanes: must be an absolute directory path other than "/", with no empty, "." or ".." segment`);
+    }
+  }
+  const laneParkedMinutes = readConductorReaperNumber(
+    archive,
+    'laneParkedMinutes',
+    path,
+    CONDUCTOR_REAPER_ARCHIVE_BOUNDS.laneParkedMinutes,
+    errors,
+  );
+  if (Object.hasOwn(archive, 'laneParkedMinutes') && !Object.hasOwn(archive, 'lanes')) {
+    errors.push(`${path}.laneParkedMinutes: needs lanes`);
+  }
+  return {
+    ...(lanes !== undefined ? { lanes } : {}),
+    ...(laneParkedMinutes !== undefined ? { laneParkedMinutes } : {}),
+  };
+}
+
+/**
+ * Refuses a lane archive that equals, lies inside or contains a folder the clean-up removes worktrees from, or the
+ * clone of one. Project clones are not in this file: the archive itself checks those, and every link, on the host.
+ */
+function refuseUnsafeLaneArchive(
+  reaper: ConductorReaperPolicy | undefined,
+  hosts: Readonly<Record<string, HostSection>> | undefined,
+  errors: string[],
+): void {
+  const lanes = reaper?.archive?.lanes;
+  if (lanes === undefined) {
+    return;
+  }
+  const folders = [
+    ...Object.values(hosts ?? {}).map((host) => host.worktreeRoot),
+    ...(reaper?.worktrees?.extraRoots ?? []).flatMap((root) => [root.path, root.repository]),
+  ].map((folder) => folder.replace(/\/+$/, ''));
+  if (folders.some((folder) => `${lanes}/`.startsWith(`${folder}/`) || `${folder}/`.startsWith(`${lanes}/`))) {
+    errors.push(
+      'policy.conductor.reaper.archive.lanes: must not be, lie inside or contain a worktreeRoot, an extra root or its repository',
+    );
+  }
 }
 
 function parseConductorReaper(
@@ -3935,10 +3747,6 @@ function parseConductorPolicy(
     ? readRequiredBoolean(value, 'codeReviewBesideBriefCheck', 'policy.conductor.codeReviewBesideBriefCheck', errors)
     : undefined;
   const premergeMode = readConductorPremergeMode(value, errors);
-  const escalationSeat = readConductorEscalationSeat(value, errors);
-  const escalationTriage = readConductorEscalationTriage(value, errors);
-  const escalationCostCapUsd = readConductorEscalationCostCapUsd(value, errors);
-  const autoLandClasses = readConductorAutoLandClasses(value, errors);
   const ciFixRounds = readConductorMinutes(
     value,
     'ciFixRounds',
@@ -3969,6 +3777,7 @@ function parseConductorPolicy(
     : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
+  refuseUnsafeLaneArchive(reaper, hosts, errors);
   const reviewFixRounds = parseConductorReviewFixRounds(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
   if (errors.length !== before || enabled === undefined) {
@@ -3982,10 +3791,6 @@ function parseConductorPolicy(
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
     ...(codeReviewBesideBriefCheck !== undefined ? { codeReviewBesideBriefCheck } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
-    ...(escalationSeat !== undefined ? { escalationSeat } : {}),
-    ...(escalationTriage !== undefined ? { escalationTriage } : {}),
-    ...(escalationCostCapUsd !== undefined ? { escalationCostCapUsd } : {}),
-    ...(autoLandClasses !== undefined ? { autoLandClasses } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(slowSuites !== undefined ? { slowSuites } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
@@ -4604,11 +4409,11 @@ function parseMergeDaemonPolicy(
   ) {
     warnings.push('policy.daemon.autoResumeMax: auto-resume-max-invalid');
   }
-  // CO8a: an unknown or `live` `chainRefresh` is a warning, never an error:
+  // CO8a: a `chainRefresh` other than `shadow` or `off` is a warning, never an error:
   // the file still parses and the raw value round-trips so the operator sees
   // and fixes their own text. The warning names the key and the reason code
   // only, never the value.
-  if (Object.hasOwn(value, 'chainRefresh') && value.chainRefresh !== 'shadow') {
+  if (Object.hasOwn(value, 'chainRefresh') && value.chainRefresh !== 'shadow' && value.chainRefresh !== 'off') {
     warnings.push('policy.daemon.chainRefresh: chain-refresh-mode-invalid');
   }
   if (
@@ -4648,7 +4453,7 @@ function parsePolicyBlock<T>(
   }
   const result = read(section[key]);
   if (!result.ok) {
-    errors.push(...result.errors);
+    appendAll(errors, result.errors);
     return undefined;
   }
   return result.policy;
@@ -5355,10 +5160,6 @@ function parseInstallationV2(value: JsonObject): ParseResult {
   const knownSeatIds = new Set<string>((seats ?? []).map((seat) => seat.id));
   const chains = parseV2Chains(value, knownSeatIds, errors);
   const policy = parseV2Policy(value, errors, warnings, seats, hosts);
-  const escalationSeat = policy?.conductor?.escalationSeat;
-  if (escalationSeat !== undefined) {
-    checkEscalationSeat(escalationSeat, seats, chains, errors);
-  }
   const shelf = parseV2Shelf(value, errors);
   const forge = parseV2Forge(value, errors);
   const verification = parseV2Verification(value, errors);

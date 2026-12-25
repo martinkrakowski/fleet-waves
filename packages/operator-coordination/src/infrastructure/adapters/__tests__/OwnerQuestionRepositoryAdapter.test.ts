@@ -7,7 +7,11 @@ import type { CoordinationRequestRecord } from '../../../domain/coordination-rec
 import { CoordinationRequestRepositoryAdapter } from '../CoordinationRequestRepositoryAdapter.adapter.js';
 import { OwnerQuestionRepositoryAdapter } from '../OwnerQuestionRepositoryAdapter.adapter.js';
 import { OwnerQuestionRevisionConflictError } from '../../../application/ports/out/OwnerQuestionRepositoryPort.out-port.js';
-import { StateFileUnreadableError } from '../file-store.js';
+import {
+  ReadOnlyStateStoreError,
+  StateFileUnreadableError,
+  StateFileUnreadableReadOnlyError,
+} from '../file-store.js';
 import type { OwnerQuestionRecord } from '../../../domain/owner-question-records.js';
 
 /**
@@ -90,6 +94,33 @@ describe('OwnerQuestionRepositoryAdapter', () => {
     expect(await other.get('q-1')).not.toBeNull();
 
     expect(await fs.readFile(path.join(tempDir, 'owner-questions.json'), 'utf8')).toContain('q-1');
+  });
+
+  it("keeps the user actor through save and a new adapter's read", async () => {
+    const actor = `user:acc_${'0123456789abcdef'.repeat(2)}`;
+    const adapter = new OwnerQuestionRepositoryAdapter({ stateDir: tempDir });
+    await adapter.save(
+      questionRecord({
+        doorKind: 'two-way',
+        linkedRequestId: null,
+        state: 'answered',
+        answer: {
+          shape: 'accept',
+          optionId: 'a',
+          text: null,
+          reason: null,
+          questionRevision: 1,
+          answeredVia: 'web',
+          answeredAt: '2026-10-16T11:00:00.000Z',
+          sessionId: null,
+          actor,
+        },
+      }),
+      0,
+    );
+
+    const other = new OwnerQuestionRepositoryAdapter({ stateDir: tempDir });
+    expect((await other.get('q-1'))?.answer?.actor).toBe(actor);
   });
 
   it('refuses a save whose expected revision does not match the stored revision', async () => {
@@ -230,5 +261,32 @@ describe('OwnerQuestionRepositoryAdapter', () => {
     const listed = await adapter.list({ since: '2026-10-16T13:00:00+02:00' });
     expect(listed.map((record) => record.questionId)).toEqual(['q-late']);
     await expect(adapter.list({ since: 'not-a-time' })).rejects.toThrow(/ISO timestamp/);
+  });
+
+  it('read-only: reports a damaged file as unreadable and copies, moves and locks nothing', async () => {
+    const file = path.join(tempDir, 'owner-questions.json');
+    await fs.writeFile(file, '{ not json', 'utf8');
+    const reader = new OwnerQuestionRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+    await expect(reader.list()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(reader.get('q-1')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(reader.findByIdempotencyKey('any')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(await fs.readFile(file, 'utf8')).toBe('{ not json');
+    expect(await fs.readdir(tempDir)).toEqual(['owner-questions.json']);
+  });
+
+  it('read-only: refuses a save and creates nothing, with or without a state directory', async () => {
+    for (const options of [{ stateDir: tempDir, readOnly: true }, { readOnly: true }]) {
+      const reader = new OwnerQuestionRepositoryAdapter(options);
+      await expect(reader.save(questionRecord(), 0)).rejects.toBeInstanceOf(ReadOnlyStateStoreError);
+    }
+    expect(await fs.readdir(tempDir)).toEqual([]);
+  });
+
+  it('read-only: reads what a writer stored, and a missing file as empty', async () => {
+    const reader = new OwnerQuestionRepositoryAdapter({ stateDir: tempDir, readOnly: true });
+    expect(await reader.list()).toEqual([]);
+    expect(await fs.readdir(tempDir)).toEqual([]);
+    await new OwnerQuestionRepositoryAdapter({ stateDir: tempDir }).save(questionRecord(), 0);
+    expect(await reader.list()).toHaveLength(1);
   });
 });

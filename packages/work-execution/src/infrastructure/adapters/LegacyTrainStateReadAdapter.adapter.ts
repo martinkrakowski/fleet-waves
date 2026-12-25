@@ -6,6 +6,7 @@ import type {
   LegacyTrainChainsRead,
   LegacyTrainEventsRead,
   LegacyTrainFileRead,
+  LegacyTrainPauseRead,
   LegacyTrainStateRead,
   LegacyTrainStateReadOptions,
   LegacyTrainStateReadPort,
@@ -21,6 +22,12 @@ export interface LegacyTrainStateReadAdapterOptions {
   readonly eventsFileName?: string;
   readonly eventsMaxBytes?: number;
 }
+
+/** The queue, parked, batch and chain files hold one short line per pull request; a larger one is `unreadable`. */
+const SOURCE_FILE_MAX_BYTES = 1_048_576;
+
+/** The shell merge train stops while this entry exists in its state directory. */
+const PAUSE_FILE_NAME = 'paused';
 
 /** A configured file name may not escape the state directory it belongs to. */
 const SAFE_FILE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
@@ -131,6 +138,37 @@ export class LegacyTrainStateReadAdapter implements LegacyTrainStateReadPort {
   }
 
   /**
+   * Report the pause marker from the type of its directory entry alone. `clear`
+   * needs an existing state directory: a missing one is `unreadable`.
+   */
+  async readLegacyTrainPause(options: LegacyTrainStateReadOptions): Promise<LegacyTrainPauseRead> {
+    const stateDir: unknown = options.stateDir;
+    if (typeof stateDir !== 'string' || stateDir === '') {
+      return { status: 'unreadable' };
+    }
+    let handle: fs.FileHandle;
+    try {
+      handle = await fs.open(
+        join(stateDir, PAUSE_FILE_NAME),
+        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+      );
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT' && (await isDirectory(stateDir))) {
+        return { status: 'clear' };
+      }
+      return { status: 'unreadable' };
+    }
+    try {
+      const stats = await handle.stat();
+      return { status: stats.isFile() ? 'paused' : 'unreadable' };
+    } catch {
+      return { status: 'unreadable' };
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+
+  /**
    * Read `batches/enabled`, refusing it the same way an unreadable file is
    * refused today when the `batches` directory COMPONENT itself is not a
    * real directory, or is swapped to something else during the read.
@@ -227,10 +265,15 @@ export class LegacyTrainStateReadAdapter implements LegacyTrainStateReadPort {
     }
     try {
       const stats = await handle.stat();
-      if (!stats.isFile()) {
+      if (!stats.isFile() || stats.size > SOURCE_FILE_MAX_BYTES) {
         return { status: 'unreadable' };
       }
-      return { status: 'read', lines: Object.freeze(splitLines((await readHandleBytes(handle)).toString('utf8'))) };
+      // Bounded again while reading: the writer may append after the size check.
+      const buffer = await readHandleBytes(handle, SOURCE_FILE_MAX_BYTES + 1);
+      if (buffer.length > SOURCE_FILE_MAX_BYTES) {
+        return { status: 'unreadable' };
+      }
+      return { status: 'read', lines: Object.freeze(splitLines(buffer.toString('utf8'))) };
     } catch {
       return { status: 'unreadable' };
     } finally {
@@ -261,6 +304,14 @@ export class LegacyTrainStateReadAdapter implements LegacyTrainStateReadPort {
     }
     chains.sort((a, b) => a.name.localeCompare(b.name));
     return { status: 'read', chains: Object.freeze(chains) };
+  }
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await fs.stat(path)).isDirectory();
+  } catch {
+    return false;
   }
 }
 

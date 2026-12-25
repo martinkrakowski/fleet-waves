@@ -562,6 +562,42 @@ describe('gate.start handler', () => {
     expect(output).not.toContain(FLEET_TEST_CANARY_A);
   });
 
+  it('the lock helper receives the same environment names as the gate command', async () => {
+    const fx = await fixture();
+    const toolDir = path.join(fx.dir, 'tools');
+    await mkdir(toolDir);
+    for (const name of ['timeout', 'setsid']) {
+      await copyFile(sourceOf(name), path.join(toolDir, name));
+      await chmod(path.join(toolDir, name), 0o755);
+    }
+    // `/proc/$$/environ` is what the helper was started with, before the shell adds anything of its own.
+    const lockEnv = path.join(fx.dir, 'lock-env');
+    await writeFile(path.join(toolDir, 'flock'), `#!/bin/sh\ncat /proc/$$/environ > '${lockEnv}'\nexec ${sourceOf('flock')} "$@"\n`);
+    await chmod(path.join(toolDir, 'flock'), 0o755);
+    const allowed = ['PATH', 'HOME', 'TMPDIR', 'LANG'];
+    const saved = Object.fromEntries([...allowed, 'FLEET_TEST_PLAIN_ONE'].map((name) => [name, process.env[name]]));
+    Object.assign(process.env, { TMPDIR: '/tmp/opencode', LANG: 'C', PATH: '/usr/bin:/bin', HOME: fx.dir, FLEET_TEST_PLAIN_ONE: 'x1' });
+    try {
+      const handler = handlerFor(fx, ['/usr/bin/env'], { toolDirs: [toolDir] });
+      expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
+      await until(() => existsSync(path.join(fx.stateDir, JOB_REF, 'exit')));
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    const namesOf = (text: string, separator: string): string[] =>
+      text
+        .split(separator)
+        .filter((line) => line.includes('='))
+        .map((line) => line.slice(0, line.indexOf('=')))
+        .sort();
+    const gateNames = namesOf(readFileSync(path.join(fx.stateDir, JOB_REF, 'stdout'), 'utf8'), '\n');
+    expect(gateNames).toEqual([...allowed].sort());
+    expect(namesOf(readFileSync(lockEnv, 'utf8'), '\u0000')).toEqual(gateNames);
+  });
+
   it('the pid recorded for the job is the leader of its own process group and session', async () => {
     const fx = await fixture();
     const handler = handlerFor(fx, ['/bin/sh', '-c', 'sleep 3']);

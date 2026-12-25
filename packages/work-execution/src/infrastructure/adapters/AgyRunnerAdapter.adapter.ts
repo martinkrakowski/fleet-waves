@@ -75,7 +75,11 @@ import type {
   WorktreeRunState,
 } from '../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { AgyGuardPort } from '../../application/ports/out/AgyGuardPort.out-port.js';
-import type { AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-records.js';
+import type {
+  AgyRunUsageRecord,
+  AttemptRecord,
+  AttemptRunnerRecord,
+} from '../../domain/execution-records.js';
 import { classifyRunnerRefusal } from '../../domain/seat-selection.js';
 import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
 
@@ -284,10 +288,34 @@ export function agyRunArgv(options: {
 interface AgyRunResult {
   readonly conversationId: string | null;
   readonly response: string | null;
+  readonly usage: AgyRunUsageRecord;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function finiteNonNegativeOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/**
+ * The token total and wall time under `usage` in agy's parsed result. Only
+ * these two own keys are read, so whatever else agy prints beside them neither
+ * reaches the record nor costs a number. Each value is judged on its own: one
+ * that is missing or is not a finite, non-negative number reads as `null`
+ * without affecting the other; nothing is coerced.
+ */
+function readAgyRunUsageFields(usage: unknown): AgyRunUsageRecord {
+  if (!isPlainRecord(usage) || Object.hasOwn(usage, 'length')) {
+    return { tokensTotal: null, wallSeconds: null };
+  }
+  const wallKey = Object.hasOwn(usage, 'wall_seconds') ? 'wall_seconds' : 'wallSeconds';
+  const own = (key: string): unknown => (Object.hasOwn(usage, key) ? usage[key] : undefined);
+  return {
+    tokensTotal: finiteNonNegativeOrNull(own('total_tokens')),
+    wallSeconds: finiteNonNegativeOrNull(own(wallKey)),
+  };
 }
 
 /**
@@ -305,6 +333,7 @@ export function parseAgyRunResult(stdout: string): AgyRunResult | null {
           ? conversationId.trim()
           : null,
       response: typeof response === 'string' ? response : null,
+      usage: readAgyRunUsageFields(record['usage']),
     };
   };
   const trimmed = stdout.trim();
@@ -485,6 +514,11 @@ function capabilitiesWellFormed(value: object): boolean {
   );
 }
 
+/** The read of the recorded attempt failed, which says nothing about the lane. */
+const LOOKUP_FAILED = Symbol('attempt lookup failed');
+
+const LOOKUP_FAILED_REASON = 'The recorded attempt could not be read';
+
 /** Nothing observed, nothing concluded: the fail-closed session status. */
 function unknownStatus(): RunnerSessionStatus {
   return {
@@ -496,9 +530,29 @@ function unknownStatus(): RunnerSessionStatus {
   };
 }
 
+/**
+ * A confirmed stop. It records exitStatus null and stoppedByRequest, never the 143 of the signal
+ * the script may have had to escalate to.
+ */
+function stoppedByRequestResult(request: StopRunnerSessionRequest): StopRunnerSessionResult {
+  return {
+    outcome: 'terminated',
+    receipt: {
+      attemptId: request.attemptId,
+      sessionId: request.sessionId,
+      endedAtIso: new Date().toISOString(),
+      authoritative: true,
+      exitStatus: null,
+      stoppedByRequest: true,
+    },
+  };
+}
+
 export class AgyRunnerAdapter implements ExecutionRunnerPort {
   /** Locator for status/abort calls: the attempt's worktree when known. */
   private readonly worktreeByAttemptId = new Map<string, string>();
+  /** The session id of each attempt's latest run that this instance returned as started. */
+  private readonly finishedSessionByAttemptId = new Map<string, string>();
   /** True while a guarded start is running; one agy lane at a time. */
   private guardedStartInFlight = false;
 
@@ -597,16 +651,61 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
 
     const guard = this.options.guard;
     if (guard === undefined) {
-      return this.runAgy(request, model);
+      return this.rememberFinished(request.attemptId, await this.runAgy(request, model));
     }
     if (this.guardedStartInFlight) {
       return { outcome: 'runner-unavailable', reason: 'one agy lane at a time' };
     }
     this.guardedStartInFlight = true;
     try {
-      return await this.runGuarded(request, model, guard);
+      return this.rememberFinished(request.attemptId, await this.runGuarded(request, model, guard));
     } finally {
       this.guardedStartInFlight = false;
+    }
+  }
+
+  private rememberFinished(
+    attemptId: string,
+    result: StartRunnerSessionResult,
+  ): StartRunnerSessionResult {
+    if (result.outcome === 'started') {
+      this.finishedSessionByAttemptId.set(attemptId, result.sessionId);
+    }
+    return result;
+  }
+
+  /**
+   * True when the session's run has ended. `startSession` waits for the whole run and agy prints
+   * the conversation id in its last output, so any id other than the attempt-bound one belongs to
+   * a finished run. The attempt-bound id also names a lane that may still be running, so it counts
+   * only when this instance saw that run finish or the stored attempt shows that it did. An abort
+   * goes by worktree, so for a finished session it could only reach a later lane there.
+   */
+  private async isFinishedSession(attemptId: string, sessionId: unknown): Promise<boolean> {
+    if (typeof sessionId !== 'string' || sessionId === '') return false;
+    if (sessionId !== `agy-${attemptId}`) return true;
+    if (this.finishedSessionByAttemptId.get(attemptId) === sessionId) return true;
+    return this.storedRunEnded(attemptId, sessionId);
+  }
+
+  /**
+   * True when the stored attempt holds the numbers of the asked session's run. They are stored
+   * only for a start that answered `started`, after the whole run, and every new dispatch removes
+   * them. A read that fails shows nothing.
+   */
+  private async storedRunEnded(attemptId: string, sessionId: string): Promise<boolean> {
+    try {
+      const record = await this.options.resolveAttempt?.(attemptId);
+      if (record === null || record === undefined) return false;
+      return (
+        record.id === attemptId &&
+        record.sessionId === sessionId &&
+        record.runner?.kind === 'agy' &&
+        record.agyRunUsage !== null &&
+        record.agyRunUsage !== undefined
+      );
+    } catch {
+      return false;
     }
   }
 
@@ -686,6 +785,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       return { outcome: 'refused', reason: 'Worktree path is invalid' };
     }
     this.worktreeByAttemptId.set(request.attemptId, request.worktreePath);
+    this.finishedSessionByAttemptId.delete(request.attemptId);
     const mode = this.options.mode ?? 'edit-only';
     const argv = agyRunArgv({
       bin: this.binPath(),
@@ -739,6 +839,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     return {
       outcome: 'started',
       sessionId: agyResult.conversationId ?? `agy-${request.attemptId}`,
+      usage: agyResult.usage,
       runner: this.runnerRecord(model),
     };
   }
@@ -746,10 +847,15 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   async inspectSession(rawSession: RunnerSessionRef): Promise<RunnerSessionStatus> {
     const session = readPlainRequest<RunnerSessionRef>(rawSession);
     if (session === null) return unknownStatus();
-    const worktreePath = await this.agyWorktreePath(session);
-    if (worktreePath === null) return unknownStatus();
+    const worktreePath = await this.readAgyWorktreePath(session);
+    if (typeof worktreePath !== 'string') return unknownStatus();
 
-    const result = await this.run([this.binPath(), '--status', '--dir', worktreePath]);
+    let result: { readonly exitCode: number | null };
+    try {
+      result = await this.run([this.binPath(), '--status', '--dir', worktreePath]);
+    } catch {
+      return unknownStatus();
+    }
     if (result.exitCode === 3) {
       return {
         runnerReachable: 'reachable',
@@ -786,26 +892,26 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (request === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
     }
-    const worktreePath = await this.agyWorktreePath(request);
+    const worktreePath = await this.readAgyWorktreePath(request);
+    if (worktreePath === LOOKUP_FAILED) {
+      return { outcome: 'unknown', reason: LOOKUP_FAILED_REASON };
+    }
     if (worktreePath === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
     }
 
-    const result = await this.run([this.binPath(), '--abort', '--dir', worktreePath]);
+    if (await this.isFinishedSession(request.attemptId, request.sessionId)) {
+      return stoppedByRequestResult(request);
+    }
+
+    let result: Awaited<ReturnType<CommandExecutorPort['run']>>;
+    try {
+      result = await this.run([this.binPath(), '--abort', '--dir', worktreePath]);
+    } catch {
+      return { outcome: 'unknown', reason: 'agy-run --abort could not be run' };
+    }
     if (result.exitCode === 0) {
-      // An abort records exitStatus null and stoppedByRequest, never the 143
-      // of the signal the script had to escalate to.
-      return {
-        outcome: 'terminated',
-        receipt: {
-          attemptId: request.attemptId,
-          sessionId: request.sessionId,
-          endedAtIso: new Date().toISOString(),
-          authoritative: true,
-          exitStatus: null,
-          stoppedByRequest: true,
-        },
-      };
+      return stoppedByRequestResult(request);
     }
     if (result.exitCode === null) {
       return {
@@ -830,7 +936,8 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   async inspectWorktreeRun(rawRef: WorktreeRunRef): Promise<WorktreeRunState> {
     const ref = readPlainRequest<WorktreeRunRef>(rawRef);
     if (ref === null) return { state: 'unknown', reason: 'Not an agy lane worktree' };
-    const worktreePath = await this.agyWorktreePath(ref);
+    const worktreePath = await this.readAgyWorktreePath(ref);
+    if (worktreePath === LOOKUP_FAILED) return { state: 'unknown', reason: LOOKUP_FAILED_REASON };
     if (worktreePath === null) {
       return { state: 'unknown', reason: 'Not an agy lane worktree' };
     }
@@ -870,7 +977,10 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (request === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
     }
-    const worktreePath = await this.agyWorktreePath(request);
+    const worktreePath = await this.readAgyWorktreePath(request);
+    if (worktreePath === LOOKUP_FAILED) {
+      return { outcome: 'unknown', reason: LOOKUP_FAILED_REASON };
+    }
     if (worktreePath === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
     }
@@ -923,6 +1033,17 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       (await this.options.resolveAttempt?.(session.attemptId))?.worktreePath ??
       null;
     return isSafeAgyWorktreePath(resolved) ? resolved : null;
+  }
+
+  /** `agyWorktreePath`, with a failed or rejected lookup as its own answer. */
+  private async readAgyWorktreePath(
+    session: Pick<RunnerSessionRef, 'attemptId' | 'worktreePath' | 'runner'>,
+  ): Promise<string | null | typeof LOOKUP_FAILED> {
+    try {
+      return await this.agyWorktreePath(session);
+    } catch {
+      return LOOKUP_FAILED;
+    }
   }
 
   private binPath(): string {

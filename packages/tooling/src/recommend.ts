@@ -47,6 +47,7 @@ import {
   type PolicySection,
   type SeatSection,
 } from '@fleet/installation';
+import { foldWildcardCase, wildcardMatcher, wildcardWorkWithinLimit } from '@fleet/shared';
 
 import { agyCapabilitiesFor } from './agy.js';
 import { BUILT_IN_TOOLS } from './descriptors.js';
@@ -212,19 +213,15 @@ function seatId(candidate: Candidate, used: ReadonlySet<string>): string {
   return unique;
 }
 
-/** Compile a forbidden-route glob (`*`, `?`) into a case-insensitive RegExp. */
-function globToRegExp(pattern: string): RegExp {
-  let source = '';
-  for (const character of pattern) {
-    if (character === '*') {
-      source += '.*';
-    } else if (character === '?') {
-      source += '.';
-    } else {
-      source += character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
-  }
-  return new RegExp(`^${source}$`, 'i');
+/** A test of one candidate against routes whose model globs (`*`, `?`) match in any case. */
+function routeMatcher(
+  routes: readonly { readonly tool: string; readonly modelPattern: string }[],
+): (candidate: Candidate, folded: string) => boolean {
+  const compiled = routes.map((route) => ({
+    tool: route.tool,
+    matches: wildcardMatcher(foldWildcardCase(route.modelPattern)),
+  }));
+  return (candidate, folded) => compiled.some(({ tool, matches }) => tool === candidate.tool && matches(folded));
 }
 
 /** True when a model id or variant looks free (the F2 backstop pattern). */
@@ -442,33 +439,34 @@ export function recommendSeats(input: {
     }
   }
 
-  // Forbidden routes refuse matching seats outright.
-  const forbidden = (input.policy.forbiddenRoutes ?? []).map((route) => ({
-    route,
-    matcher: globToRegExp(route.modelPattern),
-  }));
-  const notForbidden = candidates.filter(
-    (candidate) =>
-      !forbidden.some(
-        ({ route, matcher }) => route.tool === candidate.tool && matcher.test(candidate.modelId),
-      ),
-  );
+  // Past the work limit nothing is matched and no model is admitted: a candidate left unchecked could be a
+  // forbidden one.
+  const forbiddenRoutes = input.policy.forbiddenRoutes ?? [];
+  const patterns = [...forbiddenRoutes, ...(input.allowedRoutes ?? [])].map((route) => route.modelPattern);
+  if (!wildcardWorkWithinLimit(patterns, candidates.map((candidate) => candidate.modelId))) {
+    return {
+      version: RECOMMENDER_VERSION,
+      outcome: 'no-valid-catalogue',
+      reasons: [
+        'no model is admitted: the forbidden routes and the allow-list hold too many or too long patterns to check',
+      ],
+      skipped,
+    };
+  }
 
-  // The allow-list, when the input names one, admits only matching
-  // candidates. The gate runs here, before any ranking or role selection:
-  // a disallowed candidate is skipped with a reason and can never re-enter
-  // the output as a lower-ranked entry, an extra reviewer seat or any other
-  // seat.
-  const allowList = input.allowedRoutes?.map((rule) => ({
-    tool: rule.tool,
-    matcher: globToRegExp(rule.modelPattern),
-  }));
+  // Forbidden routes refuse matching seats outright. The allow-list, when the input names one, admits only
+  // matching candidates. The gate runs here, before any ranking or role selection: a disallowed candidate is
+  // skipped with a reason and can never re-enter the output as a lower-ranked entry, an extra reviewer seat
+  // or any other seat.
+  const isForbidden = routeMatcher(forbiddenRoutes);
+  const isAllowed = input.allowedRoutes === undefined ? undefined : routeMatcher(input.allowedRoutes);
   const allowed: Candidate[] = [];
-  for (const candidate of notForbidden) {
-    if (
-      allowList !== undefined &&
-      !allowList.some(({ tool, matcher }) => tool === candidate.tool && matcher.test(candidate.modelId))
-    ) {
+  for (const candidate of candidates) {
+    const folded = foldWildcardCase(candidate.modelId);
+    if (isForbidden(candidate, folded)) {
+      continue;
+    }
+    if (isAllowed !== undefined && !isAllowed(candidate, folded)) {
       skipped.push(
         `model ${candidate.modelId} on ${candidate.displayName} skipped: it is not on the policy allow-list`,
       );

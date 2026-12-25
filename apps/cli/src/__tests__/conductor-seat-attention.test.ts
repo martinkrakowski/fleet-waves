@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import type { FleetInstallation } from '@fleet/installation';
 
-import { escalationWiringOf, raiseRolesWithoutSeat } from '../conductor-wiring.js';
+import { raiseRolesWithoutSeat } from '../conductor-wiring.js';
 
 const raise = async (off: readonly string[]) => {
   const bodies: unknown[] = [];
@@ -29,17 +28,3 @@ describe('raiseRolesWithoutSeat', () => {
   });
 });
 
-describe('escalationWiringOf with a turned-off seat', () => {
-  const installation = (seat: object, step: object) =>
-    ({
-      policy: { conductor: { escalationSeat: 'e' } },
-      seats: [{ id: 'e', model: 'model-example', ...seat }],
-      chains: { fix: [{ seatId: 'e', ...step }] },
-    }) as unknown as FleetInstallation;
-
-  it('skips it, whether the seat or its fix step is off', () => {
-    expect(escalationWiringOf(installation({}, {}))).toEqual({ escalationSeat: 'e' });
-    expect(escalationWiringOf(installation({ state: 'inactive' }, {}))).toEqual({});
-    expect(escalationWiringOf(installation({}, { state: 'inactive' }))).toEqual({});
-  });
-});

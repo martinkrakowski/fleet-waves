@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Badge,
   Banner,
@@ -27,6 +28,7 @@ import {
 import { attemptIdHref } from "../lanes/derive";
 import { announcementFor, cliHints } from "./live-view";
 import { isAttemptOffline } from "./attempt-actions";
+import { announcementOn, attemptWrites, useAttemptWrite } from "./attempt-write-state";
 import { LiveAttemptRecord } from "./components/live-attempt-record";
 import { LiveOperationsCard } from "./components/live-operations-card";
 import { AttemptHeader } from "./components/attempt-header";
@@ -78,17 +80,16 @@ function renderSidebar(
   data: AttemptPageData,
   context: AttemptContext,
   onCopied: (message: string) => void,
-  onActionComplete: (announcement: string) => void,
 ): ReactNode {
   const offline = isAttemptOffline(data);
   const operationsCard = () => (
     <LiveOperationsCard
+      key={data.attemptId}
       data={data}
       attempt={data.view === "found" ? data.attempt : null}
       hints={cliHints(data)}
       isOffline={offline}
       onCopied={onCopied}
-      onActionComplete={onActionComplete}
     />
   );
   switch (data.view) {
@@ -119,12 +120,12 @@ function renderSidebar(
             reasonWhenNotRead="Work order not read on this page."
           />
           <LiveOperationsCard
+            key={data.attemptId}
             data={data}
             attempt={data.attempt}
             hints={cliHints(data)}
             isOffline={offline}
             onCopied={onCopied}
-            onActionComplete={onActionComplete}
           />
         </>
       );
@@ -151,7 +152,6 @@ function renderRecord(
   data: AttemptPageData,
   context: AttemptContext,
   onCopied: (message: string) => void,
-  onActionComplete: (announcement: string) => void,
 ): ReactNode {
   switch (data.view) {
     case "sample": {
@@ -248,12 +248,12 @@ function renderRecord(
           </p>
         </Banner>
           <LiveOperationsCard
+            key={data.attemptId}
             data={data}
             attempt={null}
             hints={cliHints(data)}
             isOffline={isAttemptOffline(data)}
             onCopied={onCopied}
-            onActionComplete={onActionComplete}
           />
         </>
       );
@@ -287,11 +287,34 @@ export default function AttemptPage({
   useAutoRefresh(data.source, data.fallbackReason, ATTEMPT_REFRESH_MS);
   const [copied, setCopied] = useState<string | null>(null);
   const [actionNote, setActionNote] = useState<string | null>(null);
-  // A copy confirmation lasts until the next data update, so later state changes are announced.
+  // A copy confirmation lasts until the next data update. An action note stays
+  // over updates, until the next write, a copy or another attempt.
   useEffect(() => {
     setCopied(null);
-    setActionNote(null);
   }, [data]);
+  useEffect(() => {
+    setActionNote(null);
+  }, [data.attemptId]);
+  const onCopied = (message: string) => {
+    setActionNote(null);
+    setCopied(message);
+  };
+  const router = useRouter();
+  const write = useAttemptWrite(data.attemptId);
+  useEffect(
+    () =>
+      attemptWrites.onResult((writtenId, text) => {
+        setCopied(null);
+        setActionNote(announcementOn(data.attemptId, writtenId, text));
+      }),
+    [data.attemptId],
+  );
+  // Only the written attempt is loaded again: at once if it is shown, else when it next is.
+  useEffect(() => {
+    if (write.reload && attemptWrites.takeReload(data.attemptId)) {
+      void router.refresh();
+    }
+  }, [write, data.attemptId, router]);
 
   return (
     <div className={styles.layout} data-contained-scroll>
@@ -301,7 +324,7 @@ export default function AttemptPage({
         role="region"
         aria-label="Work order and operations"
       >
-        {renderSidebar(data, context, setCopied, setActionNote)}
+        {renderSidebar(data, context, onCopied)}
       </div>
 
       <section
@@ -311,10 +334,11 @@ export default function AttemptPage({
         aria-label="Attempt record"
       >
         <p className={styles.liveStatus} aria-live="polite">
-          {copied ?? actionNote ?? announcementFor(data)}
+          <span>{copied ?? actionNote}</span>
+          <span>{announcementFor(data)}</span>
         </p>
         {routeLine(data)}
-        {renderRecord(data, context, setCopied, setActionNote)}
+        {renderRecord(data, context, onCopied)}
       </section>
     </div>
   );

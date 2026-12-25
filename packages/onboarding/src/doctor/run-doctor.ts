@@ -153,6 +153,39 @@ async function safely<T>(probe: () => Promise<T>): Promise<T | undefined> {
   }
 }
 
+/** The most probe hosts that are asked at the same time. */
+const MAX_HOSTS_AT_ONCE = 4;
+
+/**
+ * Run `run` over every entry and give the results back in the order of the
+ * entries. Entries of one probe host run in turn; at most four probe hosts
+ * run at once. `run` must not reject: its probes go through `safely`.
+ */
+async function sideBySide<T, R>(
+  entries: readonly T[],
+  probeHostOfEntry: (entry: T) => string,
+  run: (entry: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(entries.length);
+  const byHost = new Map<string, number[]>();
+  entries.forEach((entry, index) => {
+    const probeHost = probeHostOfEntry(entry);
+    byHost.set(probeHost, [...(byHost.get(probeHost) ?? []), index]);
+  });
+  const waiting = [...byHost.values()];
+  const worker = async (): Promise<void> => {
+    for (let turn = waiting.shift(); turn !== undefined; turn = waiting.shift()) {
+      for (const index of turn) {
+        results[index] = await run(entries[index]);
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(MAX_HOSTS_AT_ONCE, waiting.length) }, worker),
+  );
+  return results;
+}
+
 function line(
   scope: DoctorLine['scope'],
   subject: string,
@@ -168,6 +201,11 @@ function line(
 /** The host string probes address: the ssh alias for ssh hosts, `local` otherwise. */
 function probeHostOf(name: string, host: HostModel): string {
   return host.transport === 'ssh' ? (host.sshAlias ?? name) : 'local';
+}
+
+/** The probe host of one `[name, host]` entry of the installation. */
+function entryProbeHost([name, host]: readonly [string, HostModel]): string {
+  return probeHostOf(name, host);
 }
 
 /** What a detail prints in place of an ssh alias the transport refuses. */
@@ -240,7 +278,7 @@ function renderNotificationsStatus(model: FleetInstallationModel, platform?: str
   return 'on (desktop notifications on macOS; headless no-op otherwise)';
 }
 
-/** Installation-level lines: schema version and any accepted-and-ignored v1 fields. */
+/** Installation-level lines: schema version and any accepted-and-ignored settings. */
 async function installationLines(
   result: DoctorableInstallation,
   platform?: string,
@@ -308,12 +346,14 @@ async function installationLines(
       ),
     );
   }
+  const [subject, check] =
+    result.installation.schemaVersion === 2
+      ? (['file', 'ignored-settings'] as const)
+      : (['shelf', 'v1-ignored-fields'] as const);
   for (const warning of result.warnings) {
-    // The loader's warnings name accepted-and-ignored v1 fields (D1); they
-    // are never failures because nothing consumes those fields today.
-    lines.push(
-      line('installation', 'shelf', 'v1-ignored-fields', 'PASS', warning),
-    );
+    // The loader's warnings name accepted-and-ignored settings (for v1, D1);
+    // they are never failures because nothing consumes those settings.
+    lines.push(line('installation', subject, check, 'PASS', warning));
   }
   return lines;
 }
@@ -579,19 +619,17 @@ async function loginShellStates(
   model: FleetInstallationModel,
   probes: DoctorProbes,
 ): Promise<ReadonlyMap<string, unknown>> {
-  const states = new Map<string, unknown>();
-  for (const [name, host] of Object.entries(model.hosts)) {
-    if (host.transport !== 'ssh') {
-      continue;
-    }
-    const probeHost = probeHostOf(name, host);
+  const remote = Object.entries(model.hosts).filter(([, host]) => host.transport === 'ssh');
+  const answers = await sideBySide(remote, entryProbeHost, async (entry) => {
     const state: unknown = await safely(async () => {
       const probe = probes.loginShell;
-      return typeof probe === 'function' ? await probe.call(probes, probeHost) : NO_SHELL_PROBE;
+      return typeof probe === 'function'
+        ? await probe.call(probes, entryProbeHost(entry))
+        : NO_SHELL_PROBE;
     });
-    states.set(name, state);
-  }
-  return states;
+    return [entry[0], state] as const;
+  });
+  return new Map<string, unknown>(answers);
 }
 
 /** Status and detail of the login-shell line; the answer is only compared with `===`. */
@@ -786,10 +824,11 @@ async function worktreeWritableLine(
   probeHost: string,
   probes: DoctorProbes,
 ): Promise<DoctorLine | undefined> {
-  if (host.worktreeRoot === undefined) {
+  const { worktreeRoot } = host;
+  if (worktreeRoot === undefined) {
     return undefined;
   }
-  const writable = await safely(() => probes.worktreeRootWritable(probeHost));
+  const writable = await safely(() => probes.worktreeRootWritable(probeHost, worktreeRoot));
   if (writable === undefined) {
     return line(
       'host',
@@ -849,43 +888,59 @@ async function hostLines(
   probes: DoctorProbes,
   shells: ReadonlyMap<string, unknown>,
 ): Promise<DoctorLine[]> {
-  const lines: DoctorLine[] = [];
-  for (const [name, host] of Object.entries(model.hosts)) {
-    lines.push(...(await singleHostLines(name, host, probes, shells)));
-  }
-  return lines;
+  const perHost = await sideBySide(
+    Object.entries(model.hosts),
+    entryProbeHost,
+    ([name, host]) => singleHostLines(name, host, probes, shells),
+  );
+  return perHost.flat();
+}
+
+async function toolVersionLine(
+  subject: string,
+  probeHost: string,
+  toolId: ToolId,
+  probes: DoctorProbes,
+): Promise<DoctorLine> {
+  const version = await safely(() => probes.toolVersion(probeHost, toolId));
+  return line(
+    'tool',
+    subject,
+    'version',
+    version === undefined ? 'UNKNOWN' : 'PASS',
+    version === undefined ? 'version absent or unparsable' : `version ${version}`,
+  );
 }
 
 /**
  * Per configured tool on every host in the installation: its version, probed
  * through the same host mapping the other host checks use, or UNKNOWN when
- * absent or unparsable. Each line's subject names the host and the tool.
+ * absent or unparsable. A host whose login shell failed the canary is not
+ * probed. Each line's subject names the host and the tool.
  */
 async function toolLines(
   model: FleetInstallationModel,
   probes: DoctorProbes,
+  shells: ReadonlyMap<string, unknown>,
 ): Promise<DoctorLine[]> {
-  const lines: DoctorLine[] = [];
-  for (const [name, host] of Object.entries(model.hosts)) {
-    const probeHost = probeHostOf(name, host);
-    for (const toolId of model.tools ?? []) {
-      const version = await safely(() =>
-        probes.toolVersion(probeHost, toolId as ToolId),
-      );
-      lines.push(
-        line(
-          'tool',
-          `${name}/${toolId}`,
-          'version',
-          version === undefined ? 'UNKNOWN' : 'PASS',
-          version === undefined
-            ? 'version absent or unparsable'
-            : `version ${version}`,
-        ),
-      );
-    }
-  }
-  return lines;
+  const perHost = await sideBySide(
+    Object.entries(model.hosts),
+    entryProbeHost,
+    async ([name, host]) => {
+      const probeHost = probeHostOf(name, host);
+      const lines: DoctorLine[] = [];
+      for (const toolId of model.tools ?? []) {
+        const subject = `${name}/${toolId}`;
+        lines.push(
+          shells.get(name) === 'mangled'
+            ? line('tool', subject, 'version', 'UNKNOWN', NOT_PROBED_DETAIL)
+            : await toolVersionLine(subject, probeHost, toolId as ToolId, probes),
+        );
+      }
+      return lines;
+    },
+  );
+  return perHost.flat();
 }
 
 function collectCredentialPaths(
@@ -1100,50 +1155,68 @@ function opencodeServers(model: FleetInstallationModel): DoctorServer[] {
   return servers;
 }
 
+/** One server's line, the model ids it lists and whether it gave a list at all. */
+async function singleServerLine(
+  server: DoctorServer,
+  probes: DoctorProbes,
+  shells: ReadonlyMap<string, unknown>,
+): Promise<{ line: DoctorLine; models: readonly string[]; gaveList: boolean }> {
+  const answered = (status: DoctorStatus, detail: string, models?: readonly string[]) => ({
+    line: line('host', server.name, 'server-answers', status, detail),
+    models: models ?? [],
+    gaveList: models !== undefined,
+  });
+  if (shells.get(server.name) === 'mangled') {
+    return answered('UNKNOWN', NOT_PROBED_DETAIL);
+  }
+  // The answer is read inside `safely` too, so an unreadable one stays on this host.
+  const read = await safely(async () => {
+    const outcome = await probes.serverProbe(server.probeHost, server.port);
+    const models = outcome.models === undefined ? undefined : [...outcome.models];
+    return answered(seatOutcomeStatus(outcome.outcome), outcome.reason, models);
+  });
+  return read ?? answered('UNKNOWN', 'the server probe failed');
+}
+
+/** What the opencode servers said about their models. */
+interface ServerModels {
+  /** The union of the model ids the servers list. */
+  readonly models: readonly string[];
+  /** True when every server gave a list, even an empty one. */
+  readonly allGaveList: boolean;
+}
+
 /**
  * One `server-answers` line per opencode server, probed on the host that
- * runs it, plus the union of the model ids the servers list.
+ * runs it, plus what the servers said about their models. A server on a
+ * host whose login shell failed the canary is not probed and gives no list.
  */
 async function serverLines(
   model: FleetInstallationModel,
   probes: DoctorProbes,
-): Promise<{ lines: DoctorLine[]; models: readonly string[] }> {
-  const lines: DoctorLine[] = [];
-  const models = new Set<string>();
-  for (const server of opencodeServers(model)) {
-    const outcome = await safely(() =>
-      probes.serverProbe(server.probeHost, server.port),
-    );
-    if (outcome === undefined) {
-      lines.push(
-        line('host', server.name, 'server-answers', 'UNKNOWN', 'the server probe failed'),
-      );
-      continue;
-    }
-    lines.push(
-      line(
-        'host',
-        server.name,
-        'server-answers',
-        outcome.outcome === 'pass' ? 'PASS' : outcome.outcome === 'fail' ? 'FAIL' : 'UNKNOWN',
-        outcome.reason,
-      ),
-    );
-    for (const modelId of outcome.models ?? []) {
-      models.add(modelId);
-    }
-  }
-  return { lines, models: [...models] };
+  shells: ReadonlyMap<string, unknown>,
+): Promise<ServerModels & { lines: DoctorLine[] }> {
+  const answers = await sideBySide(
+    opencodeServers(model),
+    (server) => server.probeHost,
+    (server) => singleServerLine(server, probes, shells),
+  );
+  return {
+    lines: answers.map((answer) => answer.line),
+    models: [...new Set(answers.flatMap((answer) => answer.models))],
+    allGaveList: answers.every((answer) => answer.gaveList),
+  };
 }
 
 /**
  * One installation line about the opencode seats the installation names:
  * does some server the installation runs actually list each seat's model?
- * No opencode seat means no line at all.
+ * A model in no list is a FAIL only when every server gave a list. No
+ * opencode seat means no line at all.
  */
 function seatModelLine(
   model: FleetInstallationModel,
-  listedModels: readonly string[],
+  { models: listedModels, allGaveList }: ServerModels,
 ): DoctorLine | undefined {
   const freeOff = model.policy?.useFreeSeats === false;
   const seats = (model.seats ?? []).filter(
@@ -1172,6 +1245,15 @@ function seatModelLine(
       'model-listed',
       'PASS',
       `the opencode server lists all ${seats.length} opencode seat(s)`,
+    );
+  }
+  if (!allGaveList) {
+    return line(
+      'installation',
+      'seats',
+      'model-listed',
+      'UNKNOWN',
+      `not every opencode server listed its models; these seats could not be checked: ${missingModels.join(', ')}`,
     );
   }
   return line(
@@ -1266,6 +1348,7 @@ async function resolveServerChecks(
   model: FleetInstallationModel,
   probes: DoctorProbes,
   probeServers: boolean,
+  shells: ReadonlyMap<string, unknown>,
 ): Promise<{
   serverAnswers: Awaited<ReturnType<typeof serverLines>> | undefined;
   seatModelCheck: DoctorLine | undefined;
@@ -1273,8 +1356,8 @@ async function resolveServerChecks(
   if (!probeServers) {
     return { serverAnswers: undefined, seatModelCheck: undefined };
   }
-  const serverAnswers = await serverLines(model, probes);
-  const seatModelCheck = seatModelLine(model, serverAnswers.models);
+  const serverAnswers = await serverLines(model, probes, shells);
+  const seatModelCheck = seatModelLine(model, serverAnswers);
   return { serverAnswers, seatModelCheck };
 }
 
@@ -1284,9 +1367,11 @@ async function resolveServerChecks(
  * servers' answers, configured tools, credential files, the bundled runner
  * binary, the reviewed gh binary, the pinned build's freshness, then seats.
  * Each yielded line is one
- * check; the generator awaits probes sequentially so output order is
- * stable. The login-shell canary of every ssh host is probed before
- * anything else. The server answers are computed before the `model-listed` line is
+ * check. The login-shell, host, server and tool stages run one after the
+ * other; inside a stage up to four probe hosts are asked side by side, one
+ * probe at a time on each, and the lines keep the order of the installation.
+ * Every other probe runs in turn. The login-shell canary of every ssh host
+ * is answered before anything else is probed. The server answers are computed before the `model-listed` line is
  * yielded (that line needs the union of the servers' model ids), but the
  * host lines are yielded before the server lines so every `host` line stays
  * together. When `options.probeServers` is `false`, server probing and the
@@ -1323,6 +1408,7 @@ export async function* runDoctor(
     result.model,
     probes,
     probeServers,
+    shells,
   );
   const stages: Array<() => DoctorLine[] | Promise<DoctorLine[]>> = [
     () => installationLines(result, options.platform),
@@ -1331,7 +1417,7 @@ export async function* runDoctor(
     () => (seatModelCheck !== undefined ? [seatModelCheck] : []),
     () => hostLines(result.model, probes, shells),
     () => (serverAnswers !== undefined ? serverAnswers.lines : []),
-    () => toolLines(result.model, probes),
+    () => toolLines(result.model, probes, shells),
     () => credentialLines(result.model, probes),
     () => runnerBinaryLines(probes),
     () => ghBinaryLines(probes),

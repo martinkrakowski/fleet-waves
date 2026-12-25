@@ -413,8 +413,8 @@ describe('conductor run live loop (K7-7)', () => {
     expect(parseDocument(result.stdout)).toMatchObject({ pass: 1, outcome: 'completed' });
   });
 
-  /** One live run whose first pass saw a run merge, and the worktree sweep's first call, recorded. */
-  async function runAfterMerge(extra: readonly string[]): Promise<{ result: RunResult; sweeps: number; scheduled: boolean }> {
+  /** One live run whose first pass saw a run merge, with the worktree sweep's first call recorded. */
+  async function runAfterMerge(extra: readonly string[]) {
     const dir = tempStateDir();
     const runtime = runtimeOf(dir);
     const sweep = vi
@@ -427,24 +427,25 @@ describe('conductor run live loop (K7-7)', () => {
       stopSignal: controller.signal,
       sleep: recorderSleep([], 1, controller),
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    return { result, sweeps: sweep.mock.calls.length, scheduled: existsSync(join(dir, WORKTREE_GC_STATE_FILE)) };
+    return { result, sweep, scheduled: () => existsSync(join(dir, WORKTREE_GC_STATE_FILE)) };
   }
 
   it('--once starts no worktree sweep after a run merged, so the process ends with its pass', async () => {
-    const { result, sweeps, scheduled } = await runAfterMerge(['--once']);
+    // The run has fully ended once it resolves: a pass claims the schedule before it returns.
+    const { result, sweep, scheduled } = await runAfterMerge(['--once']);
     expect(result.code).toBe(0);
-    expect(sweeps).toBe(0);
+    expect(sweep).not.toHaveBeenCalled();
     // It does not claim the hourly schedule either: `conductor worktrees gc` finds the lease free.
-    expect(scheduled).toBe(false);
+    expect(scheduled()).toBe(false);
     expect(result.stderr.join('')).not.toContain('worktreeGc');
   });
 
   it('a looping driver still starts the worktree sweep after a run merged', async () => {
-    const { result, sweeps, scheduled } = await runAfterMerge([]);
+    const { result, sweep, scheduled } = await runAfterMerge([]);
     expect(result.code).toBe(0);
-    expect(sweeps).toBe(1);
-    expect(scheduled).toBe(true);
+    // The sweep is detached from the pass, so it can begin after the run has returned.
+    await vi.waitFor(() => expect(sweep).toHaveBeenCalledTimes(1), { timeout: 4_000 });
+    expect(scheduled()).toBe(true);
   });
 
   it('prints one installation-untrusted attention line per pass while the file is refused as untrusted (PF4)', async () => {

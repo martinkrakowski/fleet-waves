@@ -16,6 +16,7 @@ import {
 import answersPostHandler from "../../routes/v1/questions/[id]/answers.post.js";
 
 const VALID_TOKEN = "a".repeat(32);
+const ACCOUNT = `acc_${"0123456789abcdef".repeat(2)}`;
 
 interface EnvelopeBody {
   operationId?: string;
@@ -128,6 +129,49 @@ describe("answers route attribution", () => {
     const arg = execute.mock.calls[0][0] as Record<string, unknown>;
     expect(arg.answeredVia).toBe("cli");
     expect("sessionId" in arg).toBe(false);
+  });
+
+  it("never passes an actor from the body", async () => {
+    execute.mockResolvedValue({ outcome: "answered" });
+
+    const res = await postAnswer({ ...answerBody(), actor: "agent:spoofed" });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as EnvelopeBody;
+    expect(body.code).toBe("OK");
+    expect(execute).toHaveBeenCalledTimes(1);
+    const arg = execute.mock.calls[0][0] as Record<string, unknown>;
+    expect("actor" in arg).toBe(false);
+  });
+
+  async function postAsNamedCaller(body: unknown): Promise<Record<string, unknown>> {
+    execute.mockResolvedValue({ outcome: "answered" });
+    configurePresentedTokenResolver(() => ({
+      tokenId: `service:${ACCOUNT}`,
+      scopes: ["message"],
+      answerActor: ACCOUNT,
+    }));
+    const res = await fetch(`${baseUrl}/v1/questions/q-1/answers`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    expect(res.status).toBe(200);
+    return execute.mock.calls[0][0] as Record<string, unknown>;
+  }
+
+  it("records answeredVia web and the account actor, without a session", async () => {
+    const arg = await postAsNamedCaller(answerBody());
+
+    expect(arg.answeredVia).toBe("web");
+    expect(arg.actor).toBe(`user:${ACCOUNT}`);
+    expect("sessionId" in arg).toBe(false);
+  });
+
+  it("ignores a body actor beside a named caller", async () => {
+    const arg = await postAsNamedCaller({ ...answerBody(), actor: "owner" });
+
+    expect(arg.actor).toBe(`user:${ACCOUNT}`);
   });
 
   it("returns 400 BAD_REQUEST when the request body is not a JSON object", async () => {

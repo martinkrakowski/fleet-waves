@@ -18,8 +18,9 @@ import type { HostdTransport } from './transport.js';
 
 /**
  * Exit code when any posted frame (any job's outcome, a renewal or a log chunk, not only the last job's) was
- * refused or failed in flight. It wins over the transport-failure code, because a failed post is what makes
- * the next receive and send fail, and the operator needs to know a result never arrived.
+ * refused or failed in flight, or was still queued when `close()` dropped it. It wins over the transport-failure
+ * code, because a failed post is what makes the next receive and send fail, and the operator needs to know a
+ * result never arrived. A run ended by a signal exits 0 all the same.
  */
 export const EXIT_UNDELIVERED = 3;
 
@@ -195,7 +196,7 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
     try {
       group.killAll();
     } catch {
-      // The loop's own cleanup kills the group again.
+      // `killAll` tries every group before it throws and then forgets them all, so there is nothing to retry.
     }
     void Promise.resolve(transport.close()).catch(() => undefined);
   });

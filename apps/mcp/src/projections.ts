@@ -415,7 +415,11 @@ export function projectUsageSum(
       }
       const source = asString(safeOwnProp(usage, "source"));
       const costUsd = safeOwnProp(usage, "costUsd");
-      if (source !== "opencode-db" && source !== "opencode-api") {
+      if (
+        source !== "opencode-db" &&
+        source !== "opencode-api" &&
+        source !== "agy-run"
+      ) {
         notMeasured += 1;
         continue;
       }
@@ -1052,7 +1056,7 @@ export function projectLaneRunList(result: unknown): LaneRunListProjection {
 
 /** Count occurrences of non-empty keys: `["a", "a", "b"]` → `{ a: 2, b: 1 }`. */
 function tally(keys: string[]): Record<string, number> {
-  const counts: Record<string, number> = {};
+  const counts: Record<string, number> = Object.create(null);
   for (const key of keys) {
     counts[key] = (counts[key] ?? 0) + 1;
   }
@@ -1135,7 +1139,7 @@ function countMap(value: unknown): Record<string, number> {
   if (record === null) {
     return {};
   }
-  const counts: Record<string, number> = {};
+  const counts: Record<string, number> = Object.create(null);
   for (const [key, item] of Object.entries(record)) {
     if (typeof item === "number" && Number.isFinite(item)) {
       counts[key] = item;
@@ -1395,4 +1399,439 @@ export function projectAskOwnerQuestion(
     };
   }
   return { outcome: asString(record?.outcome) ?? "unknown", question: null };
+}
+
+const SEAT_REASON_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+function seatReasonCode(value: unknown): string | null {
+  const reason = asString(value);
+  if (reason === null || reason.length > 64) {
+    return null;
+  }
+  return SEAT_REASON_PATTERN.test(reason) ? reason : null;
+}
+
+function projectSeatCatalogSeat(value: unknown) {
+  const seat = asRecord(value);
+  if (!seat) {
+    return null;
+  }
+  return {
+    id: asString(seat.id),
+    tool: asString(seat.tool),
+    model: asString(seat.model),
+    variant: asString(seat.variant),
+    agent: asString(seat.agent),
+    costClass: asString(seat.costClass),
+    health: asString(seat.health),
+    state: asString(seat.state),
+    until: asString(seat.until),
+  };
+}
+
+function projectSeatCatalogChainStep(value: unknown) {
+  const step = asRecord(value);
+  if (!step) {
+    return null;
+  }
+  return {
+    seatId: asString(step.seatId),
+    triggers: stringList(step.triggers),
+  };
+}
+
+function projectSeatCatalogChains(value: unknown) {
+  const chains = asRecord(value);
+  if (!chains) {
+    return null;
+  }
+  const projectSteps = (steps: unknown) => {
+    if (!Array.isArray(steps)) {
+      return [];
+    }
+    return steps.flatMap((raw) => {
+      const projected = projectSeatCatalogChainStep(raw);
+      return projected ? [projected] : [];
+    });
+  };
+  return {
+    implementer: projectSteps(chains.implementer),
+    fix: projectSteps(chains.fix),
+    reviewer: projectSteps(chains.reviewer),
+  };
+}
+
+function unknownSeatCatalogProjection() {
+  return {
+    outcome: "unknown",
+    reason: null,
+    unhealthySeatIds: [],
+    policy: null,
+    seats: [],
+    chains: null,
+  };
+}
+
+/** Project the seat catalogue. Dropped: plan, seat reason text and every other field. */
+export function projectSeatCatalog(result: unknown) {
+  try {
+    const record = asRecord(result);
+    const catalog = asRecord(record?.catalog);
+    const policy = asRecord(record?.policy);
+    const seats = Array.isArray(catalog?.seats) ? catalog.seats : [];
+    return {
+      outcome: asString(record?.outcome) ?? "unknown",
+      reason: seatReasonCode(record?.reason),
+      unhealthySeatIds: stringList(record?.unhealthySeatIds),
+      policy: policy
+        ? {
+            rotate: stringList(policy.rotate),
+            cooldownMinutes: asNumber(policy.cooldownMinutes),
+            observationCooldownMinutes: asNumber(
+              policy.observationCooldownMinutes,
+            ),
+          }
+        : null,
+      seats: seats.flatMap((raw) => {
+        const projected = projectSeatCatalogSeat(raw);
+        return projected ? [projected] : [];
+      }),
+      chains: projectSeatCatalogChains(catalog?.chains),
+    };
+  } catch {
+    return unknownSeatCatalogProjection();
+  }
+}
+
+function projectSeatNextInput(value: unknown) {
+  const input = asRecord(value);
+  if (!input) {
+    return null;
+  }
+  return {
+    projectId: asString(input.projectId),
+    role: asString(input.role),
+    kind: asString(input.kind),
+    workOrderId: asString(input.workOrderId),
+    attemptId: asString(input.attemptId),
+    round: asNumber(input.round),
+    nowIso: asString(input.nowIso),
+  };
+}
+
+function projectSeatNextSummary(value: unknown) {
+  const seat = asRecord(value);
+  if (!seat) {
+    return null;
+  }
+  const mismatch = asRecord(seat.billingMismatch);
+  return {
+    id: asString(seat.id),
+    model: asString(seat.model),
+    tool: asString(seat.tool),
+    variant: asString(seat.variant),
+    agent: asString(seat.agent),
+    on: stringList(seat.on),
+    costClass: asString(seat.costClass),
+    billing: asString(seat.billing),
+    billingMismatch: mismatch
+      ? {
+          costClass: asString(mismatch.costClass),
+          billing: asString(mismatch.billing),
+        }
+      : null,
+  };
+}
+
+function projectSeatNextSkipped(value: unknown) {
+  const skipped = asRecord(value);
+  if (!skipped) {
+    return null;
+  }
+  return {
+    id: asString(skipped.id),
+    reason: asString(skipped.reason),
+    until: asString(skipped.until),
+    observationId: asString(skipped.observationId),
+  };
+}
+
+function projectSeatNextTicket(value: unknown) {
+  const ticket = asRecord(value);
+  if (!ticket) {
+    return null;
+  }
+  return {
+    read: asNumber(ticket.read),
+    revision: asNumber(ticket.revision),
+    advisory: asBoolean(ticket.advisory),
+  };
+}
+
+function unknownSeatNextProjection() {
+  return {
+    outcome: "unknown",
+    asOfIso: null,
+    input: null,
+    reason: null,
+    pinReason: null,
+    seatIndex: null,
+    seat: null,
+    fallbackChain: [],
+    skipped: [],
+    ticket: null,
+    busyUnknown: null,
+    startingSeatLine: null,
+  };
+}
+
+/** Project the next-seat preview. Dropped: every field outside the named allow-list. */
+export function projectSeatNext(result: unknown) {
+  try {
+    const record = asRecord(result);
+    const fallbackChain = Array.isArray(record?.fallbackChain)
+      ? record.fallbackChain
+      : [];
+    const skipped = Array.isArray(record?.skipped) ? record.skipped : [];
+    return {
+      outcome: asString(record?.outcome) ?? "unknown",
+      asOfIso: asString(record?.asOfIso),
+      input: projectSeatNextInput(record?.input),
+      reason: seatReasonCode(record?.reason),
+      pinReason: asString(record?.pinReason),
+      seatIndex: asNumber(record?.seatIndex),
+      seat: projectSeatNextSummary(record?.seat),
+      fallbackChain: fallbackChain.flatMap((raw) => {
+        const projected = projectSeatNextSummary(raw);
+        return projected ? [projected] : [];
+      }),
+      skipped: skipped.flatMap((raw) => {
+        const projected = projectSeatNextSkipped(raw);
+        return projected ? [projected] : [];
+      }),
+      ticket: projectSeatNextTicket(record?.ticket),
+      busyUnknown: asBoolean(record?.busyUnknown),
+      startingSeatLine: asString(record?.startingSeatLine),
+    };
+  } catch {
+    return unknownSeatNextProjection();
+  }
+}
+
+function projectSeatAssignmentBilling(value: unknown) {
+  const billing = asRecord(value);
+  if (!billing) {
+    return null;
+  }
+  return {
+    status: asString(billing.status),
+    billing: asString(billing.billing),
+    costClass: asString(billing.costClass),
+  };
+}
+
+function projectSeatAssignmentCooling(value: unknown) {
+  const cooling = asRecord(value);
+  if (!cooling) {
+    return null;
+  }
+  return {
+    reason: asString(cooling.reason),
+    until: asString(cooling.until),
+    observationId: asString(cooling.observationId),
+  };
+}
+
+function projectSeatAssignmentImplementer(value: unknown) {
+  const implementer = asRecord(value);
+  if (!implementer) {
+    return null;
+  }
+  return {
+    attemptId: asString(implementer.attemptId),
+    role: asString(implementer.role),
+    round: asNumber(implementer.round),
+    seatId: asString(implementer.seatId),
+    tool: asString(implementer.tool),
+    model: asString(implementer.model),
+    variant: asString(implementer.variant),
+    agent: asString(implementer.agent),
+    familyCheck: asString(implementer.familyCheck),
+    billing: projectSeatAssignmentBilling(implementer.billing),
+    cooling: projectSeatAssignmentCooling(implementer.cooling),
+  };
+}
+
+function projectSeatAssignmentReview(value: unknown) {
+  const review = asRecord(value);
+  if (!review) {
+    return null;
+  }
+  return {
+    attemptId: asString(review.attemptId),
+    candidateHeadSha: asString(review.candidateHeadSha),
+    kind: asString(review.kind),
+    seatId: asString(review.seatId),
+    model: asString(review.model),
+    receiptId: asString(review.receiptId),
+    requestId: asString(review.requestId),
+    verdict: asString(review.verdict),
+    familyCheck: asString(review.familyCheck),
+  };
+}
+
+function seatFamilyRuleHolds(value: unknown): boolean | "unknown" | null {
+  if (typeof value === "boolean") {
+    return value;
+  }
+  return value === "unknown" ? "unknown" : null;
+}
+
+function unknownSeatAssignmentsProjection() {
+  return {
+    outcome: "unknown",
+    workOrderId: null,
+    projectId: null,
+    familyRuleHolds: null,
+    implementers: [],
+    reviews: [],
+  };
+}
+
+/** Project one work order's seat assignments through the named allow-list. */
+export function projectSeatAssignments(result: unknown) {
+  try {
+    const record = asRecord(result);
+    const implementers = Array.isArray(record?.implementers)
+      ? record.implementers
+      : [];
+    const reviews = Array.isArray(record?.reviews) ? record.reviews : [];
+    return {
+      outcome: asString(record?.outcome) ?? "unknown",
+      workOrderId: asString(record?.workOrderId),
+      projectId: asString(record?.projectId),
+      familyRuleHolds: seatFamilyRuleHolds(record?.familyRuleHolds),
+      implementers: implementers.flatMap((raw) => {
+        const projected = projectSeatAssignmentImplementer(raw);
+        return projected ? [projected] : [];
+      }),
+      reviews: reviews.flatMap((raw) => {
+        const projected = projectSeatAssignmentReview(raw);
+        return projected ? [projected] : [];
+      }),
+    };
+  } catch {
+    return unknownSeatAssignmentsProjection();
+  }
+}
+
+export interface CoordinationRequestProjection {
+  readonly id: string | null;
+  readonly projectId: string | null;
+  readonly kind: string | null;
+  readonly state: string | null;
+  readonly actionScope: string | null;
+  readonly expectedHeadSha: string | null;
+  readonly policyRevision: string | null;
+  readonly deliveryStatus: string | null;
+  readonly revision: number | null;
+  readonly createdAtIso: string | null;
+  readonly updatedAtIso: string | null;
+  readonly consumptionCount: number | null;
+  readonly acknowledgementCount: number | null;
+}
+
+export interface CoordinationObservationProjection {
+  readonly observationId: string | null;
+  readonly projectId: string | null;
+  readonly eventKind: string | null;
+  readonly sourceAttemptId: string | null;
+  readonly recordedAtIso: string | null;
+  readonly payloadSummary: string | null;
+}
+
+export interface OutstandingCoordinationProjection {
+  readonly undecidedProposals: CoordinationRequestProjection[] | null;
+  readonly unknownActions: CoordinationRequestProjection[] | null;
+  readonly unacknowledgedRelays: CoordinationRequestProjection[] | null;
+  readonly undeliveredObservations: CoordinationObservationProjection[] | null;
+}
+
+function listLength(value: unknown): number | null {
+  return Array.isArray(value) ? value.length : null;
+}
+
+/** Project each object entry of a list; a value that is not a list is null. */
+function projectRecords<T>(
+  value: unknown,
+  project: (record: Record<string, unknown>) => T,
+): T[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  return value.flatMap((raw) => {
+    const record = asRecord(raw);
+    return record ? [project(record)] : [];
+  });
+}
+
+function projectCoordinationRequest(
+  record: Record<string, unknown>,
+): CoordinationRequestProjection {
+  return {
+    id: asString(record.id),
+    projectId: asString(record.projectId),
+    kind: asString(record.kind),
+    state: asString(record.state),
+    actionScope: asString(record.actionScope),
+    expectedHeadSha: asString(record.expectedHeadSha),
+    policyRevision: asString(record.policyRevision),
+    deliveryStatus: asString(record.deliveryStatus),
+    revision: asNumber(record.revision),
+    createdAtIso: asString(record.createdAtIso),
+    updatedAtIso: asString(record.updatedAtIso),
+    consumptionCount: listLength(record.consumptions),
+    acknowledgementCount: listLength(record.acknowledgements),
+  };
+}
+
+function projectCoordinationObservation(
+  record: Record<string, unknown>,
+): CoordinationObservationProjection {
+  return {
+    observationId: asString(record.observationId),
+    projectId: asString(record.projectId),
+    eventKind: asString(record.eventKind),
+    sourceAttemptId: asString(record.sourceAttemptId),
+    recordedAtIso: asString(record.recordedAtIso),
+    payloadSummary: asString(record.payloadSummary)?.slice(0, 500) ?? null,
+  };
+}
+
+/**
+ * Project the outstanding-coordination result: four lists of listed fields. A
+ * list that cannot be read is null, never empty. Never throws.
+ */
+export function projectOutstandingCoordination(
+  result: unknown,
+): OutstandingCoordinationProjection {
+  const record = asRecord(result);
+  return {
+    undecidedProposals: projectRecords(
+      record?.undecidedProposals,
+      projectCoordinationRequest,
+    ),
+    unknownActions: projectRecords(
+      record?.unknownActions,
+      projectCoordinationRequest,
+    ),
+    unacknowledgedRelays: projectRecords(
+      record?.unacknowledgedRelays,
+      projectCoordinationRequest,
+    ),
+    undeliveredObservations: projectRecords(
+      record?.undeliveredObservations,
+      projectCoordinationObservation,
+    ),
+  };
 }

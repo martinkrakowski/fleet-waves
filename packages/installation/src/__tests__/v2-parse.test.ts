@@ -970,6 +970,16 @@ describe('parseInstallation v2', () => {
     });
   });
 
+  it('rejects a repeated tool that other tools follow', () => {
+    const result = parseInstallation({
+      schemaVersion: 2,
+      forge: { mode: 'none' },
+      hosts: validV2.hosts,
+      tools: ['a', 'a', 'b'],
+    });
+    expect(result).toEqual({ ok: false, errors: ['tools: entries must be unique'] });
+  });
+
   it('collects seat errors and refuses duplicate seat ids', () => {
     const result = parseInstallation({
       schemaVersion: 2,
@@ -1775,5 +1785,29 @@ describe('parseInstallation v2 secret-shaped host keys', () => {
         'hosts.lane-host-2: must be an object',
       );
     }
+  });
+});
+
+describe('parseInstallation policy keys', () => {
+  const file = (policy: object) => ({
+    schemaVersion: 2,
+    hosts: {
+      main: {
+        roles: ['orchestrator', 'lane-runner'],
+        transport: 'local',
+        worktreeRoot: '/srv/worktrees',
+        runner: { kind: 'opencode', port: 4166 },
+      },
+    },
+    forge: { mode: 'none' },
+    policy,
+  });
+
+  it('accepts the file with an empty policy', () => {
+    expect(parseInstallation(file({})).ok).toBe(true);
+  });
+
+  it.each(['inventedKey', 'ordering', 'fanOut'])('refuses a policy with the unknown key %s', (key) => {
+    expect(parseInstallation(file({ [key]: {} }))).toEqual({ ok: false, errors: ['policy: unknown key'] });
   });
 });

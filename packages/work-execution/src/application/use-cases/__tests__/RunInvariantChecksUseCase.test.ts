@@ -36,7 +36,9 @@ function healthySnapshot(): Record<string, unknown> {
     parkedRuns: [],
     defaultBranchCi: { baseBranch: 'main', headSha: '0123456789abcdef0123456789abcdef01234567', state: 'green' },
     telemetryExport: { configured: false, pending: 0, lastExportAtIso: null },
+    gateRepeatFailures: [],
     scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
+    strandedWorkOrders: [],
   };
 }
 
@@ -84,13 +86,23 @@ const okSnapshot = (over: Record<string, unknown> = {}) => () => ({
 const REQUEST = { nowIso: NOW, deadlineMs: 5000, thresholds: { minFreeDiskGiB: { '/a': 10 } } };
 
 describe('RunInvariantChecksUseCase', () => {
+  it('the first seventeen invariant ids keep their names and order, and no id occurs twice', () => {
+    expect(INVARIANT_IDS.slice(0, 17)).toEqual([
+      'INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9',
+      'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17',
+    ]);
+    expect(INVARIANT_IDS).toContain('INV19');
+    expect(INVARIANT_IDS).toContain('INV23');
+    expect(new Set(INVARIANT_IDS).size).toBe(INVARIANT_IDS.length);
+  });
+
   it('returns exit code 0 and journals one fact per check when all checks are ok', async () => {
     const { useCase, journal, snapshotPort } = build(okSnapshot());
     const r = await useCase.runInvariantChecks(REQUEST);
     expect(r.outcome).toBe('ok');
     if (r.outcome !== 'ok') return;
     expect(r.exitCode).toBe(0);
-    expect(r.results.map((x) => x.id)).toEqual(['INV1', 'INV2', 'INV3', 'INV4', 'INV5', 'INV6', 'INV7', 'INV8', 'INV9', 'INV10', 'INV11', 'INV12', 'INV13', 'INV14', 'INV15', 'INV16', 'INV17', 'INV19', 'INV23']);
+    expect(r.results.map((x) => x.id)).toEqual([...INVARIANT_IDS]);
     expect(r.results.every((x) => x.verdict === 'ok')).toBe(true);
     expect(snapshotPort.calls).toEqual([5000]);
     expect(journal.journal).toHaveLength(1);

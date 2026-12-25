@@ -23,19 +23,11 @@ export interface PrepareFixAttemptRequest {
   readonly briefDigest?: string;
   readonly briefPackagePath?: string;
   /**
-   * Seat ids the installation currently marks unhealthy (S1). They are only
-   * ever skipped, never added; absent means none. Used only when the prior
-   * attempt carries a seat plan.
+   * Seat ids the installation currently marks unhealthy (S1), and the fix seats
+   * this run cannot express. They are only ever skipped, never added; absent
+   * means none. Used only when the prior attempt carries a seat plan.
    */
   readonly unhealthySeatIds?: readonly string[];
-  /**
-   * R7b: the id of the plan's `fix` seat the escalation round must run on. When
-   * given, the fix attempt is bound to that seat and to no other (no
-   * round-robin); a prior without a seat plan, a seat not among the plan's fix
-   * seats or an unhealthy seat refuses. The attempt is still a fresh identity
-   * and never resumes the prior session.
-   */
-  readonly escalationSeatId?: string;
   /**
    * CB42: fix seat indexes that already made no progress in the current round
    * (`no-commit` or ended with `seat-no-progress`) and must be skipped.

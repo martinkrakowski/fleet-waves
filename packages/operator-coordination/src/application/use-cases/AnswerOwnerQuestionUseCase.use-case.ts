@@ -1,8 +1,11 @@
 /**
- * AnswerOwnerQuestionUseCase implements AnswerOwnerQuestionPort. It records the
- * owner's answer on a two-way question at its current revision and saves with
- * the expected revision the use case last read, bumping the stored record to
- * that revision + 1.
+ * AnswerOwnerQuestionUseCase implements AnswerOwnerQuestionPort. It records an
+ * answer on a two-way question at its current revision and saves with the
+ * expected revision the use case last read, bumping the stored record to
+ * that revision + 1. The owner answers by default; a caller that names an
+ * `agent:<id>` actor is answered only when the question is open to any
+ * answerer, and never on a one-way question. A `user:<account id>` actor is a
+ * signed-in person: any audience, never a one-way question.
  *
  * A one-way question is refused: it is answered only by a signed owner
  * decision, never through this port. An answer whose revision is not the
@@ -13,7 +16,11 @@
  */
 
 import type { OwnerQuestionAnswerRecord, OwnerQuestionRecord } from '../../domain/owner-question-records.js';
-import { OwnerQuestion } from '../../domain/entities/OwnerQuestion.js';
+import {
+  OwnerQuestion,
+  OWNER_QUESTION_ACTOR_PATTERN,
+  OWNER_QUESTION_USER_ACTOR_PATTERN,
+} from '../../domain/entities/OwnerQuestion.js';
 import type { OwnerQuestionClock } from '../ports/in/AskOwnerQuestionPort.in-port.js';
 import type {
   AnswerOwnerQuestionPort,
@@ -45,7 +52,10 @@ function sameAnswer(
     (recorded.text ?? null) === (request.text ?? null) &&
     (recorded.reason ?? null) === (request.reason ?? null) &&
     recorded.answeredVia === request.answeredVia &&
-    (recorded.sessionId ?? null) === (request.sessionId ?? null)
+    (recorded.sessionId ?? null) === (request.sessionId ?? null) &&
+    // An answer by another identity is a different answer, not a replay;
+    // an absent actor on either side reads as the owner's.
+    (recorded.actor ?? 'owner') === (request.actor ?? 'owner')
   );
 }
 
@@ -88,6 +98,16 @@ export class AnswerOwnerQuestionUseCase implements AnswerOwnerQuestionPort {
         reason: 'a two-way answer is answered via web or cli; only a signed owner decision answers a one-way question',
       };
     }
+    // The actor arrives as a trusted input from the composition boundary,
+    // never from a request body; absent means the owner.
+    if (
+      request.actor !== undefined &&
+      request.actor !== 'owner' &&
+      !OWNER_QUESTION_ACTOR_PATTERN.test(request.actor) &&
+      !OWNER_QUESTION_USER_ACTOR_PATTERN.test(request.actor)
+    ) {
+      return { outcome: 'refused', reason: 'the answering identity is not valid' };
+    }
 
     const stored = await this.deps.ownerQuestionRepo.get(questionId);
     if (stored === null) {
@@ -99,6 +119,13 @@ export class AnswerOwnerQuestionUseCase implements AnswerOwnerQuestionPort {
         outcome: 'refused',
         reason: 'one-way questions are answered only by a signed owner decision',
       };
+    }
+
+    // An agent answers only where the asker opened the door to any audience.
+    // This stands before the replay check, so an agent learns nothing about a
+    // recorded answer. The domain keeps the same rule as a backstop.
+    if (request.actor?.startsWith('agent:') && stored.audience !== 'any') {
+      return { outcome: 'refused', reason: 'this question is answered by the owner only' };
     }
 
     if (stored.state !== 'open') {
@@ -141,6 +168,9 @@ export class AnswerOwnerQuestionUseCase implements AnswerOwnerQuestionPort {
         answeredVia: request.answeredVia,
         answeredAt: this.deps.clock.nowIso(),
         sessionId: request.sessionId ?? null,
+        // The entity stores 'owner' when none was named; the use case never
+        // writes that itself.
+        ...(request.actor !== undefined ? { actor: request.actor } : {}),
       };
       const transitioned = current.transitionTo(
         request.shape === 'reject' ? 'rejected' : 'answered',

@@ -14,7 +14,12 @@ import { createHash } from 'node:crypto';
 // Proxy slot and runs no trap, no getter and no I/O.
 import { types } from 'node:util';
 
-import { containsSecretShape } from '@fleet/shared';
+import {
+  containsSecretShape,
+  foldWildcardCase,
+  wildcardMatcher,
+  wildcardWorkWithinLimit,
+} from '@fleet/shared';
 
 import type {
   AutoMergePolicy,
@@ -45,19 +50,18 @@ import type {
   ConductorReaperExtraRoot,
   ResolvedConductorReaperPolicy,
   ResolvedConductorReaperWorktreePolicy,
-  ResolvedFanOutAutoSplit,
-  ResolvedFanOutBestOfN,
-  ResolvedFanOutPolicy,
   ResolvedMergeDaemonPolicy,
   ResolvedMergeRepositoryPolicy,
-  ResolvedSentinelInvariantsPolicy,
-  ResolvedSentinelPolicy,
   SeatModel,
   SeatRole,
-  SentinelInvariantsPolicy,
-  SentinelPolicy,
 } from './types.js';
-import { hasUnknownKeys, isPlainRecord, readBoundedInteger, readOwnDataProperty } from './policy-read.js';
+import {
+  appendAll,
+  hasUnknownKeys,
+  isPlainRecord,
+  readBoundedInteger,
+  readOwnDataProperty,
+} from './policy-read.js';
 import {
   BOARD_KEYS,
   CHAIN_KEYS,
@@ -74,18 +78,13 @@ import {
   CONDUCTOR_REAPER_EXTRA_ROOT_FORGE_KEYS,
   CONDUCTOR_REAPER_EXTRA_ROOT_KEYS,
   CONDUCTOR_REAPER_WORKTREE_KEYS,
-  FAN_OUT_AUTO_SPLIT_KEYS,
-  FAN_OUT_BEST_OF_N_KEYS,
-  FAN_OUT_KEYS,
   MERGE_KEYS,
   MERGE_REPO_KEYS,
   MERGE_VETO_KEYS,
   POLICY_DAEMON_KEYS,
-  SENTINEL_INVARIANTS_KEYS,
-  SENTINEL_POLICY_KEYS,
 } from './keys.js';
 
-export { CONDUCTOR_REAPER_REPAIR_KINDS, SENTINEL_INVARIANTS_KEYS, SENTINEL_POLICY_KEYS };
+export { CONDUCTOR_REAPER_REPAIR_KINDS };
 
 /** Roles whose chain must not share a family with the implementer chain. */
 const REVIEWER_ROLES: readonly Exclude<SeatRole, 'implementer'>[] = [
@@ -136,19 +135,40 @@ export function underlyingModelFamily(model: string): string {
   return letters === null ? '' : letters[0];
 }
 
-/** Compile a glob (`*`, `?`) on a model id into a case-insensitive RegExp. */
-function globToRegExp(pattern: string): RegExp {
-  let source = '';
-  for (const character of pattern) {
-    if (character === '*') {
-      source += '.*';
-    } else if (character === '?') {
-      source += '.';
-    } else {
-      source += character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/**
+ * The most errors one seat-policy check lists. Past it one more line says that there are more. A check stops
+ * only once it holds more than this, so a file with an error is refused whether or not it stopped.
+ */
+const MAX_LISTED_ERRORS = 1_000;
+
+/**
+ * Adds one error per seat a forbidden route matches, in any case. Past the work limit the file is refused with one
+ * fixed error and nothing is matched: a pair left unchecked could let a forbidden seat pass. The errors are
+ * added one by one, and matching stops once more errors are held than are listed.
+ */
+function addForbiddenRouteErrors(
+  errors: string[],
+  policy: PolicySection | undefined,
+  seats: readonly SeatModel[],
+): void {
+  const routes = policy?.forbiddenRoutes ?? [];
+  const patterns = routes.map((route) => route.modelPattern);
+  if (!wildcardWorkWithinLimit(patterns, seats.map((seat) => seat.model))) {
+    errors.push('policy.forbiddenRoutes: too many or too long patterns to check');
+    return;
+  }
+  const models = seats.map((seat) => ({ seat, folded: foldWildcardCase(seat.model) }));
+  for (const [index, route] of routes.entries()) {
+    const matches = wildcardMatcher(foldWildcardCase(route.modelPattern));
+    for (const { seat, folded } of models) {
+      if (errors.length > MAX_LISTED_ERRORS) return;
+      if (seat.tool === route.tool && matches(folded)) {
+        errors.push(
+          `policy.forbiddenRoutes[${index}]: seat "${seat.id}" matches the forbidden route (${seat.model})`,
+        );
+      }
     }
   }
-  return new RegExp(`^${source}$`, 'i');
 }
 
 function seatSteps(chains: ChainsSection | undefined, role: ChainRole): readonly ChainStep[] {
@@ -309,16 +329,7 @@ export function validateSeatPolicy(
   }
 
   // Forbidden routes refuse matching seats.
-  for (const [index, route] of (policy?.forbiddenRoutes ?? []).entries()) {
-    const matcher = globToRegExp(route.modelPattern);
-    for (const seat of seats) {
-      if (seat.tool === route.tool && matcher.test(seat.model)) {
-        errors.push(
-          `policy.forbiddenRoutes[${index}]: seat "${seat.id}" matches the forbidden route (${seat.model})`,
-        );
-      }
-    }
-  }
+  addForbiddenRouteErrors(errors, policy, seats);
 
   // The per-lane cost ceiling is a positive number when present.
   const ceiling = policy?.perLaneCostCeiling;
@@ -326,16 +337,15 @@ export function validateSeatPolicy(
     errors.push('policy.perLaneCostCeiling: must be a positive number');
   }
 
-  // Fan-out (FANOUT-1): a present block is re-read through the same reader
-  // the parser uses, so a hand-edited object cannot bypass it; absent adds
-  // no error.
-  errors.push(...fanOutPolicyErrors(policy));
-
   // Provider budgets (CL2): every entry is re-read through its own data
   // properties, so a hand-edited object with a getter or an unknown key is
   // refused here too; an error names the field and never echoes a value.
-  errors.push(...providerBudgetPolicyErrors(policy));
+  appendAll(errors, providerBudgetPolicyErrors(policy));
 
+  if (errors.length > MAX_LISTED_ERRORS) {
+    errors.length = MAX_LISTED_ERRORS;
+    errors.push(`installation: only the first ${MAX_LISTED_ERRORS} errors are listed`);
+  }
   return errors;
 }
 
@@ -433,9 +443,14 @@ export const V1_FAMILY_WARNING_PREFIX = 'policy: v1 reviewer shares the implemen
 export function v1FamilyWarnings(installation: FleetInstallationModel): string[] {
   const seats = installation.seats ?? [];
   const chains = installation.chains;
+  // The first seat of an id, looked up once: a long chain against many seats is slow to search.
+  const seatsById = new Map<string, SeatModel>();
+  for (const seat of seats) {
+    if (!seatsById.has(seat.id)) seatsById.set(seat.id, seat);
+  }
   const implementerFamilies = new Set(
     seatSteps(chains, 'implementer')
-      .map((step) => seats.find((seat) => seat.id === step.seatId))
+      .map((step) => seatsById.get(step.seatId))
       .filter((seat): seat is SeatModel => seat !== undefined)
       .map((seat) => underlyingModelFamily(seat.model)),
   );
@@ -445,7 +460,7 @@ export function v1FamilyWarnings(installation: FleetInstallationModel): string[]
   const warnings: string[] = [];
   for (const role of REVIEWER_ROLES) {
     for (const step of seatSteps(chains, role)) {
-      const seat = seats.find((candidate) => candidate.id === step.seatId);
+      const seat = seatsById.get(step.seatId);
       if (seat !== undefined) {
         const seatFamily = underlyingModelFamily(seat.model);
         const shares = [...implementerFamilies].some(
@@ -504,461 +519,6 @@ export function resolveAutoMergePolicy(policy: PolicySection | undefined): AutoM
     allowHighRisk: block.allowHighRisk,
     onBlocked: block.onBlocked,
   });
-}
-
-// ---------------------------------------------------------------------------
-// `policy.fanOut` (FANOUT-1). Absent means off. The block and both children
-// are read only through their own data properties, so a getter never runs and
-// a Proxy — transparent or trap-throwing — is refused, never accepted.
-// ---------------------------------------------------------------------------
-
-/** The read result for a fan-out block: the resolved policy, or the refusals. */
-export type FanOutPolicyRead =
-  | { readonly ok: true; readonly policy: ResolvedFanOutPolicy }
-  | { readonly ok: false; readonly errors: readonly string[] };
-
-/** The largest number of own string names one fan-out block or child may carry. */
-const FAN_OUT_MAX_KEYS = 8;
-
-function freezeFanOutPolicy(
-  mode: 'off' | 'on',
-  bestOfN: ResolvedFanOutBestOfN,
-  autoSplit: ResolvedFanOutAutoSplit,
-): ResolvedFanOutPolicy {
-  return Object.freeze({
-    mode,
-    bestOfN: Object.freeze({
-      enabled: bestOfN.enabled,
-      n: bestOfN.n,
-      tiers: Object.freeze([...bestOfN.tiers]),
-      ...(bestOfN.budgetUsd !== undefined ? { budgetUsd: bestOfN.budgetUsd } : {}),
-    }),
-    autoSplit: Object.freeze({
-      enabled: autoSplit.enabled,
-      maxSubLanes: autoSplit.maxSubLanes,
-      tiers: Object.freeze([...autoSplit.tiers]),
-    }),
-  });
-}
-
-/** Fan-out for an installation without `policy.fanOut`: off (FANOUT-1). */
-export const DEFAULT_FAN_OUT_POLICY: ResolvedFanOutPolicy = freezeFanOutPolicy(
-  'off',
-  { enabled: false, n: 2, tiers: [1] },
-  { enabled: false, maxSubLanes: 3, tiers: [1, 2] },
-);
-
-/** A fresh frozen copy of the default, so callers can never mutate the constant. */
-function defaultFanOutPolicy(): ResolvedFanOutPolicy {
-  return freezeFanOutPolicy(
-    'off',
-    { enabled: false, n: 2, tiers: [1] },
-    { enabled: false, maxSubLanes: 3, tiers: [1, 2] },
-  );
-}
-
-/**
- * The own string names of one fan-out block or child, bounded: more names
- * than `FAN_OUT_MAX_KEYS`, or any own symbol, refuses the object before a
- * single value is read. A Proxy is refused without running a trap.
- */
-function readFanOutNames(
-  value: object,
-): { readonly ok: true; readonly names: readonly string[] } | { readonly ok: false; readonly tooMany: boolean } {
-  try {
-    if (types.isProxy(value)) {
-      return { ok: false, tooMany: false };
-    }
-    if (Object.getOwnPropertySymbols(value).length > 0) {
-      return { ok: false, tooMany: false };
-    }
-    const names = Object.getOwnPropertyNames(value);
-    if (names.length > FAN_OUT_MAX_KEYS) {
-      return { ok: false, tooMany: true };
-    }
-    return { ok: true, names };
-  } catch {
-    return { ok: false, tooMany: false };
-  }
-}
-
-type FanOutChildRead =
-  | { readonly kind: 'absent' }
-  | { readonly kind: 'error'; readonly error: string }
-  | { readonly kind: 'present'; readonly raw: Record<string, unknown> };
-
-/** Read and shape-check one fan-out child block without running any getter. */
-function readFanOutChild(
-  parent: Record<string, unknown>,
-  name: 'bestOfN' | 'autoSplit',
-  allowedKeys: readonly string[],
-): FanOutChildRead {
-  const read = ownDataReadSafe(parent, name);
-  if (read.kind === 'absent') {
-    return { kind: 'absent' };
-  }
-  if (read.kind !== 'value') {
-    return { kind: 'error', error: `policy.fanOut.${name}: must be a plain data property` };
-  }
-  const raw = read.value;
-  if (!isPlainRecordSafe(raw)) {
-    return { kind: 'error', error: `policy.fanOut.${name}: must be a plain object` };
-  }
-  const names = readFanOutNames(raw);
-  if (!names.ok) {
-    return {
-      kind: 'error',
-      error: names.tooMany
-        ? `policy.fanOut.${name}: too many keys`
-        : `policy.fanOut.${name}: must be a plain object`,
-    };
-  }
-  for (const key of names.names) {
-    if (!allowedKeys.includes(key)) {
-      return { kind: 'error', error: `policy.fanOut.${name}: unknown key` };
-    }
-  }
-  return { kind: 'present', raw };
-}
-
-/** Read one own property of a tier array through the descriptor, failing closed. */
-function readArrayField(
-  array: readonly unknown[],
-  key: string,
-):
-  | { kind: 'absent' }
-  | { kind: 'accessor' }
-  | { kind: 'unreadable' }
-  | { kind: 'value'; value: unknown } {
-  try {
-    return ownDataRead(array as unknown as Record<string, unknown>, key);
-  } catch {
-    return { kind: 'unreadable' };
-  }
-}
-
-type FanOutTiersRead =
-  | { readonly kind: 'absent' }
-  | { readonly kind: 'value'; readonly tiers: readonly (1 | 2)[] }
-  | { readonly kind: 'error'; readonly error: string };
-
-/**
- * Read one child's `tiers` array: the `length` is read once and at most two
- * indexes are read; a length outside 1..2 refuses before any index read.
- */
-function readFanOutTiers(
-  record: Record<string, unknown>,
-  name: 'bestOfN' | 'autoSplit',
-): FanOutTiersRead {
-  const prefix = `policy.fanOut.${name}.tiers`;
-  const unreadable = (): FanOutTiersRead => ({
-    kind: 'error',
-    error: `${prefix}: must be an array of 1 or 2 tiers`,
-  });
-  const read = ownDataReadSafe(record, 'tiers');
-  if (read.kind === 'absent') {
-    return { kind: 'absent' };
-  }
-  if (read.kind !== 'value') {
-    return unreadable();
-  }
-  const raw = read.value;
-  try {
-    if (types.isProxy(raw)) {
-      return unreadable();
-    }
-  } catch {
-    return unreadable();
-  }
-  if (!Array.isArray(raw)) {
-    return unreadable();
-  }
-  const lengthRead = readArrayField(raw, 'length');
-  if (lengthRead.kind !== 'value') {
-    return unreadable();
-  }
-  const length = lengthRead.value;
-  if (typeof length !== 'number' || !Number.isInteger(length) || length < 1 || length > 2) {
-    return unreadable();
-  }
-  const tiers: (1 | 2)[] = [];
-  for (let index = 0; index < length; index += 1) {
-    const element = readArrayField(raw, String(index));
-    if (element.kind === 'absent') {
-      return { kind: 'error', error: `${prefix}[${index}]: must be present (no array hole)` };
-    }
-    if (element.kind !== 'value') {
-      return { kind: 'error', error: `${prefix}[${index}]: must be a plain data property` };
-    }
-    if (element.value !== 1 && element.value !== 2) {
-      return { kind: 'error', error: `${prefix}[${index}]: must be 1 or 2` };
-    }
-    tiers.push(element.value);
-  }
-  if (tiers.length === 2 && tiers[0] === tiers[1]) {
-    return { kind: 'error', error: `${prefix}: tiers must not repeat` };
-  }
-  return { kind: 'value', tiers };
-}
-
-type FanOutBestOfNRead =
-  | { readonly kind: 'error'; readonly error: string }
-  | {
-      readonly kind: 'value';
-      readonly enabled: boolean;
-      readonly n: 2 | 3;
-      readonly tiers: readonly (1 | 2)[];
-      readonly budgetUsd?: number;
-    };
-
-/** Read one `policy.fanOut.bestOfN` child, filling the omitted fields' defaults. */
-function readFanOutBestOfN(record: Record<string, unknown>): FanOutBestOfNRead {
-  const enabledRead = ownDataReadSafe(record, 'enabled');
-  if (enabledRead.kind === 'absent') {
-    return { kind: 'error', error: 'policy.fanOut.bestOfN.enabled: required' };
-  }
-  if (enabledRead.kind !== 'value') {
-    return { kind: 'error', error: 'policy.fanOut.bestOfN.enabled: must be a plain data property' };
-  }
-  if (typeof enabledRead.value !== 'boolean') {
-    return { kind: 'error', error: 'policy.fanOut.bestOfN.enabled: must be a boolean' };
-  }
-  const enabled = enabledRead.value;
-
-  const nRead = ownDataReadSafe(record, 'n');
-  let n: 2 | 3 = 2;
-  if (nRead.kind === 'value') {
-    if (nRead.value !== 2 && nRead.value !== 3) {
-      return { kind: 'error', error: 'policy.fanOut.bestOfN.n: must be an integer 2..3' };
-    }
-    n = nRead.value;
-  } else if (nRead.kind !== 'absent') {
-    return { kind: 'error', error: 'policy.fanOut.bestOfN.n: must be a plain data property' };
-  }
-
-  const tiersRead = readFanOutTiers(record, 'bestOfN');
-  if (tiersRead.kind === 'error') {
-    return { kind: 'error', error: tiersRead.error };
-  }
-  const tiers: readonly (1 | 2)[] = tiersRead.kind === 'value' ? tiersRead.tiers : [1];
-
-  const budgetRead = ownDataReadSafe(record, 'budgetUsd');
-  let budgetUsd: number | undefined;
-  if (budgetRead.kind === 'value') {
-    const value = budgetRead.value;
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-      return {
-        kind: 'error',
-        error: 'policy.fanOut.bestOfN.budgetUsd: must be a positive finite number',
-      };
-    }
-    budgetUsd = value;
-  } else if (budgetRead.kind !== 'absent') {
-    return {
-      kind: 'error',
-      error: 'policy.fanOut.bestOfN.budgetUsd: must be a plain data property',
-    };
-  }
-
-  if (enabled && budgetUsd === undefined) {
-    return {
-      kind: 'error',
-      error: 'policy.fanOut.bestOfN.budgetUsd: must be a positive finite number',
-    };
-  }
-  return { kind: 'value', enabled, n, tiers, budgetUsd };
-}
-
-type FanOutAutoSplitRead =
-  | { readonly kind: 'error'; readonly error: string }
-  | {
-      readonly kind: 'value';
-      readonly enabled: boolean;
-      readonly maxSubLanes: 2 | 3;
-      readonly tiers: readonly (1 | 2)[];
-    };
-
-/** Read one `policy.fanOut.autoSplit` child, filling the omitted fields' defaults. */
-function readFanOutAutoSplit(record: Record<string, unknown>): FanOutAutoSplitRead {
-  const enabledRead = ownDataReadSafe(record, 'enabled');
-  if (enabledRead.kind === 'absent') {
-    return { kind: 'error', error: 'policy.fanOut.autoSplit.enabled: required' };
-  }
-  if (enabledRead.kind !== 'value') {
-    return {
-      kind: 'error',
-      error: 'policy.fanOut.autoSplit.enabled: must be a plain data property',
-    };
-  }
-  if (typeof enabledRead.value !== 'boolean') {
-    return { kind: 'error', error: 'policy.fanOut.autoSplit.enabled: must be a boolean' };
-  }
-  const enabled = enabledRead.value;
-
-  const maxRead = ownDataReadSafe(record, 'maxSubLanes');
-  let maxSubLanes: 2 | 3 = 3;
-  if (maxRead.kind === 'value') {
-    if (maxRead.value !== 2 && maxRead.value !== 3) {
-      return {
-        kind: 'error',
-        error: 'policy.fanOut.autoSplit.maxSubLanes: must be an integer 2..3',
-      };
-    }
-    maxSubLanes = maxRead.value;
-  } else if (maxRead.kind !== 'absent') {
-    return {
-      kind: 'error',
-      error: 'policy.fanOut.autoSplit.maxSubLanes: must be a plain data property',
-    };
-  }
-
-  const tiersRead = readFanOutTiers(record, 'autoSplit');
-  if (tiersRead.kind === 'error') {
-    return { kind: 'error', error: tiersRead.error };
-  }
-  const tiers: readonly (1 | 2)[] = tiersRead.kind === 'value' ? tiersRead.tiers : [1, 2];
-
-  return { kind: 'value', enabled, maxSubLanes, tiers };
-}
-
-/**
- * Read one present `policy.fanOut` block: shape, key bounds, `mode`, both
- * children, and the mode/child cross-rules. Every refusal names the field and
- * never echoes a value; nothing throws and nothing resolves enabled unless a
- * child's `enabled` was the boolean `true` and every check passed.
- */
-export function readFanOutBlock(value: unknown): FanOutPolicyRead {
-  if (!isPlainRecordSafe(value)) {
-    return { ok: false, errors: ['policy.fanOut: must be a plain object'] };
-  }
-  const names = readFanOutNames(value);
-  if (!names.ok) {
-    return {
-      ok: false,
-      errors: [
-        names.tooMany ? 'policy.fanOut: too many keys' : 'policy.fanOut: must be a plain object',
-      ],
-    };
-  }
-  for (const key of names.names) {
-    if (!FAN_OUT_KEYS.includes(key)) {
-      return { ok: false, errors: ['policy.fanOut: unknown key'] };
-    }
-  }
-  const modeRead = ownDataReadSafe(value, 'mode');
-  if (modeRead.kind === 'absent') {
-    return { ok: false, errors: ['policy.fanOut.mode: required'] };
-  }
-  if (modeRead.kind !== 'value') {
-    return { ok: false, errors: ['policy.fanOut.mode: must be a plain data property'] };
-  }
-  if (modeRead.value !== 'off' && modeRead.value !== 'on') {
-    return { ok: false, errors: ['policy.fanOut.mode: must be one of off, on'] };
-  }
-  const mode: 'off' | 'on' = modeRead.value;
-
-  const errors: string[] = [];
-  let bestOfN:
-    | { enabled: boolean; n: 2 | 3; tiers: readonly (1 | 2)[]; budgetUsd?: number }
-    | undefined;
-  const bestOfNChild = readFanOutChild(value, 'bestOfN', FAN_OUT_BEST_OF_N_KEYS);
-  if (bestOfNChild.kind === 'error') {
-    errors.push(bestOfNChild.error);
-  } else if (bestOfNChild.kind === 'present') {
-    const read = readFanOutBestOfN(bestOfNChild.raw);
-    if (read.kind === 'error') {
-      errors.push(read.error);
-    } else {
-      bestOfN = {
-        enabled: read.enabled,
-        n: read.n,
-        tiers: read.tiers,
-        ...(read.budgetUsd !== undefined ? { budgetUsd: read.budgetUsd } : {}),
-      };
-    }
-  }
-  let autoSplit: { enabled: boolean; maxSubLanes: 2 | 3; tiers: readonly (1 | 2)[] } | undefined;
-  const autoSplitChild = readFanOutChild(value, 'autoSplit', FAN_OUT_AUTO_SPLIT_KEYS);
-  if (autoSplitChild.kind === 'error') {
-    errors.push(autoSplitChild.error);
-  } else if (autoSplitChild.kind === 'present') {
-    const read = readFanOutAutoSplit(autoSplitChild.raw);
-    if (read.kind === 'error') {
-      errors.push(read.error);
-    } else {
-      autoSplit = { enabled: read.enabled, maxSubLanes: read.maxSubLanes, tiers: read.tiers };
-    }
-  }
-  if (errors.length > 0) {
-    return { ok: false, errors };
-  }
-  const bestOfNEnabled = bestOfN?.enabled ?? false;
-  const autoSplitEnabled = autoSplit?.enabled ?? false;
-  if (bestOfNEnabled && autoSplitEnabled) {
-    return {
-      ok: false,
-      errors: ['policy.fanOut: best-of-n and auto-split cannot both be enabled'],
-    };
-  }
-  if (mode === 'off' && bestOfNEnabled) {
-    return { ok: false, errors: ['policy.fanOut.bestOfN.enabled: allowed only when mode is on'] };
-  }
-  if (mode === 'off' && autoSplitEnabled) {
-    return {
-      ok: false,
-      errors: ['policy.fanOut.autoSplit.enabled: allowed only when mode is on'],
-    };
-  }
-  return {
-    ok: true,
-    policy: freezeFanOutPolicy(
-      mode,
-      bestOfN ?? { enabled: false, n: 2, tiers: [1] },
-      autoSplit ?? { enabled: false, maxSubLanes: 3, tiers: [1, 2] },
-    ),
-  };
-}
-
-/**
- * The effective fan-out policy: the present block through `readFanOutBlock`,
- * or the off default when `policy` is absent or carries no own data
- * `fanOut`. Never throws; an unreadable `policy` is a refusal, not a crash.
- */
-export function resolveFanOutPolicy(policy: PolicySection | undefined): FanOutPolicyRead {
-  if (policy === undefined) {
-    return { ok: true, policy: defaultFanOutPolicy() };
-  }
-  if (!isPlainRecordSafe(policy)) {
-    return { ok: false, errors: ['policy: must be a plain object'] };
-  }
-  const read = ownDataReadSafe(policy as unknown as Record<string, unknown>, 'fanOut');
-  if (read.kind === 'absent') {
-    return { ok: true, policy: defaultFanOutPolicy() };
-  }
-  if (read.kind !== 'value') {
-    return { ok: false, errors: ['policy.fanOut: must be a plain data property'] };
-  }
-  return readFanOutBlock(read.value);
-}
-
-/**
- * The `policy.fanOut` part of `validateSeatPolicy`: absent adds no error; an
- * accessor or unreadable read is refused; a present block contributes
- * `readFanOutBlock`'s errors.
- */
-function fanOutPolicyErrors(policy: PolicySection | undefined): readonly string[] {
-  if (policy === undefined) {
-    return [];
-  }
-  const read = ownDataReadSafe(policy as unknown as Record<string, unknown>, 'fanOut');
-  if (read.kind === 'absent') {
-    return [];
-  }
-  if (read.kind !== 'value') {
-    return ['policy.fanOut: must be a plain data property'];
-  }
-  const blockRead = readFanOutBlock(read.value);
-  return blockRead.ok ? [] : blockRead.errors;
 }
 
 /**
@@ -1177,18 +737,6 @@ export const UNIT_SIZE_BOUNDS = Object.freeze({
   maxChangedLines: Object.freeze({ min: 50, max: 5000 }),
 });
 
-/** Default of `policy.conductor.escalationTriage`: automatic escalation triage is off. */
-export const DEFAULT_CONDUCTOR_ESCALATION_TRIAGE = 'off' as const;
-
-/** Inclusive bounds of `policy.conductor.escalationCostCapUsd`, in USD. */
-export const CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS = Object.freeze({ min: 0.5, max: 50 });
-
-/** Default of `policy.conductor.escalationCostCapUsd`: no escalation cost cap. */
-export const DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD = null;
-
-/** Default of `policy.conductor.autoLandClasses`: no automatic landing classes. */
-export const DEFAULT_CONDUCTOR_AUTO_LAND_CLASSES: readonly ('tier-1' | 'tier-2')[] = Object.freeze([]);
-
 /** Inclusive bounds and default of `policy.conductor.maxSeatParks`: seat-unavailable parks of one run before it escalates. */
 export const CONDUCTOR_MAX_SEAT_PARKS_BOUNDS = Object.freeze({ min: 1, max: 20 });
 export const DEFAULT_CONDUCTOR_MAX_SEAT_PARKS = 3;
@@ -1278,7 +826,12 @@ export const CONDUCTOR_REAPER_ARCHIVE_BOUNDS: Readonly<
   Record<string, Readonly<{ min: number; max: number }>>
 > = Object.freeze({
   retentionDays: Object.freeze({ min: 1, max: 3650 }),
+  // One minute to seven days: the range a parked release accepts.
+  laneParkedMinutes: Object.freeze({ min: 1, max: 10_080 }),
 });
+
+/** How long a run is parked before its lane is archived and released, when the policy names no time. */
+export const DEFAULT_LANE_PARKED_MINUTES = 120;
 
 /** The bundle destination rule: an absolute directory with no NUL, no `..` segment, at most 4096 characters. */
 export function isArchiveDestination(value: unknown): value is string {
@@ -1501,10 +1054,24 @@ function readConductorArchive(value: unknown): ResolvedConductorReaperArchivePol
     }
     excludeProjects = Object.freeze([...raw]);
   }
+  const lanes = readOwnDataProperty(value, 'lanes');
+  const laneParkedMinutes = readBoundedInteger(
+    readOwnDataProperty(value, 'laneParkedMinutes'),
+    CONDUCTOR_REAPER_ARCHIVE_BOUNDS.laneParkedMinutes,
+  );
+  if (
+    (Object.hasOwn(value, 'lanes') && !isExtraRootPath(lanes)) ||
+    (Object.hasOwn(value, 'laneParkedMinutes') && (laneParkedMinutes === undefined || !Object.hasOwn(value, 'lanes')))
+  ) {
+    return undefined;
+  }
   return Object.freeze({
     destination: typeof destination === 'string' ? destination : null,
     retentionDays: retentionDays ?? 30,
     excludeProjects,
+    ...(typeof lanes === 'string'
+      ? { lanes: Object.freeze({ root: lanes, parkedMinutes: laneParkedMinutes ?? DEFAULT_LANE_PARKED_MINUTES }) }
+      : {}),
   });
 }
 
@@ -1880,37 +1447,6 @@ function readResolvedConductorOrchestratorTick(
   });
 }
 
-function freshDefaultConductorAutoLandClasses(): readonly ('tier-1' | 'tier-2')[] {
-  return Object.freeze([...DEFAULT_CONDUCTOR_AUTO_LAND_CLASSES]);
-}
-
-/** The valid auto-landing classes, read from own data properties; a hole, accessor or Proxy is invalid. */
-function readResolvedConductorAutoLandClasses(
-  value: unknown,
-): readonly ('tier-1' | 'tier-2')[] | undefined {
-  if (!Array.isArray(value) || types.isProxy(value) || value.length > 2) {
-    return undefined;
-  }
-  const classes: ('tier-1' | 'tier-2')[] = [];
-  const seen = new Set<string>();
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-    if (descriptor === undefined || !('value' in descriptor)) {
-      return undefined;
-    }
-    const item = descriptor.value;
-    if (item !== 'tier-1' && item !== 'tier-2') {
-      return undefined;
-    }
-    if (seen.has(item)) {
-      return undefined;
-    }
-    seen.add(item);
-    classes.push(item);
-  }
-  return Object.freeze(classes);
-}
-
 function freshDefaultConductorReviewFixRounds(): ResolvedConductorReviewFixRoundsPolicy {
   return Object.freeze({ tier1: DEFAULT_CONDUCTOR_REVIEW_FIX_ROUNDS, tier2: DEFAULT_CONDUCTOR_REVIEW_FIX_ROUNDS });
 }
@@ -1942,9 +1478,6 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     reviewSeatUnavailableWindowMinutes: 120,
     codeReviewBesideBriefCheck: false,
     premergeMode: 'human-gate',
-    escalationTriage: DEFAULT_CONDUCTOR_ESCALATION_TRIAGE,
-    escalationCostCapUsd: DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD,
-    autoLandClasses: freshDefaultConductorAutoLandClasses(),
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     slowSuites: 'local',
     reviewFixRounds: freshDefaultConductorReviewFixRounds(),
@@ -2024,49 +1557,6 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   const slowSuites = Object.hasOwn(block, 'slowSuites') ? readOwnDataProperty(block, 'slowSuites') : 'local';
   if (slowSuites !== 'local' && slowSuites !== 'ci') {
     return freshDefaultConductorPolicy();
-  }
-  const escalationTriageRead = ownDataReadSafe(block, 'escalationTriage');
-  if (escalationTriageRead.kind === 'accessor' || escalationTriageRead.kind === 'unreadable') {
-    return freshDefaultConductorPolicy();
-  }
-  let escalationTriage: 'off' | 'on' = DEFAULT_CONDUCTOR_ESCALATION_TRIAGE;
-  if (escalationTriageRead.kind === 'value') {
-    if (escalationTriageRead.value !== 'off' && escalationTriageRead.value !== 'on') {
-      return freshDefaultConductorPolicy();
-    }
-    escalationTriage = escalationTriageRead.value;
-  }
-  const escalationCostCapUsdRead = ownDataReadSafe(block, 'escalationCostCapUsd');
-  if (escalationCostCapUsdRead.kind === 'accessor' || escalationCostCapUsdRead.kind === 'unreadable') {
-    return freshDefaultConductorPolicy();
-  }
-  let escalationCostCapUsd: number | null = DEFAULT_CONDUCTOR_ESCALATION_COST_CAP_USD;
-  if (escalationCostCapUsdRead.kind === 'value') {
-    const value = escalationCostCapUsdRead.value;
-    if (value === null) {
-      escalationCostCapUsd = null;
-    } else if (
-      typeof value === 'number' &&
-      Number.isFinite(value) &&
-      value >= CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.min &&
-      value <= CONDUCTOR_ESCALATION_COST_CAP_USD_BOUNDS.max
-    ) {
-      escalationCostCapUsd = value;
-    } else {
-      return freshDefaultConductorPolicy();
-    }
-  }
-  const autoLandClassesRead = ownDataReadSafe(block, 'autoLandClasses');
-  if (autoLandClassesRead.kind === 'accessor' || autoLandClassesRead.kind === 'unreadable') {
-    return freshDefaultConductorPolicy();
-  }
-  let autoLandClasses = freshDefaultConductorAutoLandClasses();
-  if (autoLandClassesRead.kind === 'value') {
-    const classes = readResolvedConductorAutoLandClasses(autoLandClassesRead.value);
-    if (classes === undefined) {
-      return freshDefaultConductorPolicy();
-    }
-    autoLandClasses = classes;
   }
   const ciFixRounds = readBoundedInteger(
     readOwnDataProperty(block, 'ciFixRounds'),
@@ -2197,9 +1687,6 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     codeReviewBesideBriefCheck: codeReviewBesideBriefCheck === true,
     premergeMode,
-    escalationTriage,
-    escalationCostCapUsd,
-    autoLandClasses,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     slowSuites,
     reviewFixRounds,
@@ -2810,11 +2297,13 @@ function readDaemonSection(
     return DAEMON_INVALID;
   }
   // The chain-refresh mode resolves, never refuses: `shadow` (written or
-  // absent) is valid, and `live` or any unknown value becomes `invalid` so a
-  // typo in this optional key can never stop the whole merge policy (CO8a).
-  let chainRefresh: 'shadow' | 'invalid' = 'shadow';
+  // absent) and `off` are valid, and `live` or any unknown value becomes
+  // `invalid` so a typo in this optional key can never stop the whole merge
+  // policy (CO8a).
+  let chainRefresh: ResolvedMergeDaemonPolicy['chainRefresh'] = 'shadow';
   if (Object.hasOwn(block, 'chainRefresh')) {
-    chainRefresh = readOwnDataProperty(block, 'chainRefresh') === 'shadow' ? 'shadow' : 'invalid';
+    const written = readOwnDataProperty(block, 'chainRefresh');
+    chainRefresh = written === 'shadow' || written === 'off' ? written : 'invalid';
   }
   if (budgetSeconds.value >= intervalSeconds.value) {
     return DAEMON_INVALID;
@@ -2855,8 +2344,9 @@ function compareRepositoryKeys(
  * configuration and an absent `policy.daemon` is the D-DT9 defaults; anything malformed anywhere
  * in either section (wrong type, unknown key or enum, out-of-range number, bad repository key,
  * missing `projectId`, empty or sparse `requiredContexts`, secret-shaped text, more than 256
- * repositories) refuses the whole section. `policy.daemon.chainRefresh` is never a refusal: only
- * `shadow` (or absent) is `shadow`; `live` and any unknown value resolve to `invalid` (CO8a).
+ * repositories) refuses the whole section. `policy.daemon.chainRefresh` is never a refusal:
+ * `shadow` (or absent) is `shadow`, `off` is `off`; `live` and any unknown value resolve to
+ * `invalid` (CO8a).
  * `policy.daemon.autoResumeMax` is likewise never a refusal, but an invalid written value
  * resolves fail-closed to `0` (never auto-resume), never to the permissive default.
  * Never salvages a field, never substitutes a default for a written value, never throws and never
@@ -3020,241 +2510,5 @@ export function readProjectPrepareArgv(
     });
   } catch {
     return Object.freeze({ outcome: 'invalid', reason: 'policy-unreadable' });
-  }
-}
-
-// ---------------------------------------------------------------------------
-// policy.sentinel (invariant checks)
-// ---------------------------------------------------------------------------
-
-/** Inclusive bounds of every `policy.sentinel.invariants` field. */
-export const SENTINEL_INVARIANTS_BOUNDS = Object.freeze({
-  gatingStallMinutes: Object.freeze({ min: 1, max: 1440 }),
-  gatingStallMinCount: Object.freeze({ min: 1, max: 1000 }),
-  worktreeMargin: Object.freeze({ min: 0, max: 1000 }),
-  creditMinUsd: Object.freeze({ min: 0, max: 1_000_000 }),
-  seatErrorRateMax: Object.freeze({ min: 0, max: 1 }),
-  driverRestartWindow: Object.freeze({ min: 1, max: 1440 }),
-  driverLeaseLapseMinutes: Object.freeze({ min: 1, max: 1440 }),
-  seatMinSample: Object.freeze({ min: 1, max: 1000 }),
-  missingJobGraceMinutes: Object.freeze({ min: 0, max: 60 }),
-  slowPassP50Seconds: Object.freeze({ min: 1, max: 86_400 }),
-  slowPassMaxSeconds: Object.freeze({ min: 1, max: 86_400 }),
-  slowPassWindow: Object.freeze({ min: 1, max: 32 }),
-  blindAfterRuns: Object.freeze({ min: 2, max: 64 }),
-  doctorUnchangedDebounceMinutes: Object.freeze({ min: 30, max: 1440 }),
-  minFreeDiskGiB: Object.freeze({ min: 0, max: 1_000_000 }),
-});
-
-/** At most this many roots are read from `minFreeDiskGiB`. */
-export const SENTINEL_MIN_FREE_DISK_ROOTS_MAX = 32;
-const SENTINEL_ROOT_PATH_MAX_LENGTH = 256;
-
-export const DEFAULT_SENTINEL_INVARIANTS_POLICY: ResolvedSentinelInvariantsPolicy = Object.freeze({
-  gatingStallMinutes: 30,
-  gatingStallMinCount: 5,
-  worktreeMargin: 2,
-  minFreeDiskGiB: Object.freeze({}),
-  creditMinUsd: 5,
-  seatErrorRateMax: 0.5,
-  driverRestartWindow: 60,
-  driverLeaseLapseMinutes: 15,
-  seatMinSample: 10,
-  missingJobGraceMinutes: 2,
-  slowPassP50Seconds: 120,
-  slowPassMaxSeconds: 900,
-  slowPassWindow: 10,
-  blindAfterRuns: 6,
-  doctorUnchangedDebounceMinutes: 360,
-});
-
-export const DEFAULT_SENTINEL_POLICY: ResolvedSentinelPolicy = Object.freeze({
-  invariants: DEFAULT_SENTINEL_INVARIANTS_POLICY,
-});
-
-export type SentinelPolicyRead =
-  | { readonly ok: true; readonly policy: SentinelPolicy }
-  | { readonly ok: false; readonly errors: readonly string[] };
-
-function readBoundedFinite(value: unknown, bounds: Readonly<{ min: number; max: number }>): number | undefined {
-  if (typeof value !== 'number' || !Number.isFinite(value) || Object.is(value, -0)) {
-    return undefined;
-  }
-  return value >= bounds.min && value <= bounds.max ? value : undefined;
-}
-
-function isSafeSentinelRoot(path: string): boolean {
-  if (path.length === 0 || path.length > SENTINEL_ROOT_PATH_MAX_LENGTH || !path.startsWith('/')) {
-    return false;
-  }
-  if (path.includes('\0') || path.includes('\\')) {
-    return false;
-  }
-  if (path.split('/').includes('..')) {
-    return false;
-  }
-  return !containsSecretShape(path);
-}
-
-/** A plain record of at most 32 safe absolute roots mapped to bounded finite numbers, else undefined. */
-function readMinFreeDiskGiB(value: unknown): Readonly<Record<string, number>> | undefined {
-  if (!isPlainRecord(value)) {
-    return undefined;
-  }
-  let count = 0;
-  for (const key in value) {
-    if (!Object.hasOwn(value, key)) {
-      continue;
-    }
-    count += 1;
-    if (count > SENTINEL_MIN_FREE_DISK_ROOTS_MAX) {
-      return undefined;
-    }
-  }
-  const out: Record<string, number> = {};
-  for (const key of Object.keys(value)) {
-    if (!isSafeSentinelRoot(key)) {
-      return undefined;
-    }
-    const number = readBoundedFinite(readOwnDataProperty(value, key), SENTINEL_INVARIANTS_BOUNDS.minFreeDiskGiB);
-    if (number === undefined) {
-      return undefined;
-    }
-    Object.defineProperty(out, key, { value: number, enumerable: true, writable: true, configurable: true });
-  }
-  return Object.freeze(out);
-}
-
-function readSentinelInvariantsBlock(value: unknown): SentinelInvariantsPolicy | readonly string[] {
-  if (!isPlainRecord(value)) {
-    return ['policy.sentinel.invariants: must be an object'];
-  }
-  const errors: string[] = [];
-  if (hasUnknownKeys(value, SENTINEL_INVARIANTS_KEYS)) {
-    errors.push('policy.sentinel.invariants: unknown key');
-  }
-  const out: { -readonly [K in keyof SentinelInvariantsPolicy]: SentinelInvariantsPolicy[K] } = {};
-  const integerFields = [
-    'gatingStallMinutes',
-    'gatingStallMinCount',
-    'worktreeMargin',
-    'driverRestartWindow',
-    'driverLeaseLapseMinutes',
-    'seatMinSample',
-    'missingJobGraceMinutes',
-    'slowPassP50Seconds',
-    'slowPassMaxSeconds',
-    'slowPassWindow',
-    'blindAfterRuns',
-    'doctorUnchangedDebounceMinutes',
-  ] as const;
-  for (const field of integerFields) {
-    const raw = readOwnDataProperty(value, field);
-    if (raw === undefined) {
-      continue;
-    }
-    const number = readBoundedInteger(raw, SENTINEL_INVARIANTS_BOUNDS[field]);
-    if (number === undefined) {
-      errors.push(`policy.sentinel.invariants.${field}: must be an integer from ${SENTINEL_INVARIANTS_BOUNDS[field].min} to ${SENTINEL_INVARIANTS_BOUNDS[field].max}`);
-    } else {
-      out[field] = number;
-    }
-  }
-  const finiteFields = ['creditMinUsd', 'seatErrorRateMax'] as const;
-  for (const field of finiteFields) {
-    const raw = readOwnDataProperty(value, field);
-    if (raw === undefined) {
-      continue;
-    }
-    const number = readBoundedFinite(raw, SENTINEL_INVARIANTS_BOUNDS[field]);
-    if (number === undefined) {
-      errors.push(`policy.sentinel.invariants.${field}: must be a number from ${SENTINEL_INVARIANTS_BOUNDS[field].min} to ${SENTINEL_INVARIANTS_BOUNDS[field].max}`);
-    } else {
-      out[field] = number;
-    }
-  }
-  const disk = readOwnDataProperty(value, 'minFreeDiskGiB');
-  if (disk !== undefined) {
-    const read = readMinFreeDiskGiB(disk);
-    if (read === undefined) {
-      errors.push('policy.sentinel.invariants.minFreeDiskGiB: must map at most 32 safe absolute root paths to numbers from 0 to 1000000');
-    } else {
-      out.minFreeDiskGiB = read;
-    }
-  }
-  return errors.length > 0 ? errors : out;
-}
-
-/**
- * The v2 `policy.sentinel` validator. Pure, never throws, reads only own data properties (a getter never
- * runs), and its errors are fixed strings naming a path and a rule, never a value.
- */
-export function readSentinelPolicyBlock(value: unknown): SentinelPolicyRead {
-  try {
-    if (!isPlainRecord(value)) {
-      return { ok: false, errors: ['policy.sentinel: must be an object'] };
-    }
-    if (hasUnknownKeys(value, SENTINEL_POLICY_KEYS)) {
-      return { ok: false, errors: ['policy.sentinel: unknown key'] };
-    }
-    const invariants = readOwnDataProperty(value, 'invariants');
-    if (invariants === undefined) {
-      return { ok: true, policy: {} };
-    }
-    const read = readSentinelInvariantsBlock(invariants);
-    if (Array.isArray(read)) {
-      return { ok: false, errors: read as readonly string[] };
-    }
-    return { ok: true, policy: { invariants: read as SentinelInvariantsPolicy } };
-  } catch {
-    return { ok: false, errors: ['policy.sentinel: must be an object'] };
-  }
-}
-
-function freshDefaultSentinelPolicy(): ResolvedSentinelPolicy {
-  return Object.freeze({
-    invariants: Object.freeze({
-      ...DEFAULT_SENTINEL_INVARIANTS_POLICY,
-      minFreeDiskGiB: Object.freeze({}),
-    }),
-  });
-}
-
-/**
- * The effective sentinel policy: the file's values with absent fields defaulted, or the whole default when
- * the block is absent or malformed. A fresh, deeply frozen object.
- */
-export function resolveSentinelPolicy(policy: unknown): ResolvedSentinelPolicy {
-  try {
-    if (!isPlainRecord(policy) || !Object.hasOwn(policy, 'sentinel')) {
-      return freshDefaultSentinelPolicy();
-    }
-    const read = readSentinelPolicyBlock(readOwnDataProperty(policy, 'sentinel'));
-    if (!read.ok) {
-      return freshDefaultSentinelPolicy();
-    }
-    const block = read.policy.invariants ?? {};
-    const defaults = DEFAULT_SENTINEL_INVARIANTS_POLICY;
-    return Object.freeze({
-      invariants: Object.freeze({
-        gatingStallMinutes: block.gatingStallMinutes ?? defaults.gatingStallMinutes,
-        gatingStallMinCount: block.gatingStallMinCount ?? defaults.gatingStallMinCount,
-        worktreeMargin: block.worktreeMargin ?? defaults.worktreeMargin,
-        minFreeDiskGiB: Object.freeze({ ...(block.minFreeDiskGiB ?? {}) }),
-        creditMinUsd: block.creditMinUsd ?? defaults.creditMinUsd,
-        seatErrorRateMax: block.seatErrorRateMax ?? defaults.seatErrorRateMax,
-        driverRestartWindow: block.driverRestartWindow ?? defaults.driverRestartWindow,
-        driverLeaseLapseMinutes: block.driverLeaseLapseMinutes ?? defaults.driverLeaseLapseMinutes,
-        seatMinSample: block.seatMinSample ?? defaults.seatMinSample,
-        missingJobGraceMinutes: block.missingJobGraceMinutes ?? defaults.missingJobGraceMinutes,
-        slowPassP50Seconds: block.slowPassP50Seconds ?? defaults.slowPassP50Seconds,
-        slowPassMaxSeconds: block.slowPassMaxSeconds ?? defaults.slowPassMaxSeconds,
-        slowPassWindow: block.slowPassWindow ?? defaults.slowPassWindow,
-        blindAfterRuns: block.blindAfterRuns ?? defaults.blindAfterRuns,
-        doctorUnchangedDebounceMinutes: block.doctorUnchangedDebounceMinutes ?? defaults.doctorUnchangedDebounceMinutes,
-      }),
-    });
-  } catch {
-    return freshDefaultSentinelPolicy();
   }
 }

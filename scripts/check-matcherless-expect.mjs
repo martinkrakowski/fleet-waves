@@ -23,6 +23,17 @@ import { fileURLToPath } from "node:url";
 import { addedLinesByFile } from "./added-lines.mjs";
 
 const NAME = "check-matcherless-expect";
+// The Git settings listed below are fixed for every call.
+const GIT_SETTINGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.untrackedCache=false",
+  "-c",
+  "core.attributesFile=/dev/null",
+];
 const TEST_FILE = /(?:\.(?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$)|(?:(?:^|\/)(?:__tests__|tests)\/.+\.(?:[cm]?[jt]s|[jt]sx)$)/;
 const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -95,7 +106,7 @@ function main(argv) {
   const gitDir = () => (rootArg ? path.resolve(rootArg) : process.cwd());
   const gitOrDie = (args) => {
     try {
-      return execFileSync("git", ["-C", gitDir(), ...args], { maxBuffer: 1 << 28, encoding: "utf8" }).trim();
+      return execFileSync("git", ["-C", gitDir(), ...GIT_SETTINGS, ...args], { maxBuffer: 1 << 28, encoding: "utf8" }).trim();
     } catch {
       console.error(`${NAME}: git ${args[0]} failed under ${gitDir()}`);
       process.exit(2);
@@ -118,7 +129,7 @@ function main(argv) {
   const untracked = new Set(nulNames(["ls-files", "-z", "--others", "--exclude-standard"]));
   const deleted = new Set(nulNames(["ls-files", "-z", "--deleted"]));
   const changed = [
-    ...new Set([...nulNames(["diff", "--name-only", "-z", "--diff-filter=AMR", mergeBase]), ...untracked]),
+    ...new Set([...nulNames(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--diff-filter=AMR", mergeBase]), ...untracked]),
   ]
     .filter((rel) => TEST_FILE.test(rel) && !deleted.has(rel) && !rel.split("/").includes("node_modules"))
     .sort(byCodeUnit);

@@ -19,6 +19,7 @@ import { PARK_PATCH_SUFFIX } from '../../application/use-cases/advance-lane-run/
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { isSafeParkBranchName } from '../../domain/park-release.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
+import { readCommittedPathCover } from './CommittedPathCover.helper.js';
 import { checkCloneConfigTrusted, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
 import { RECOVERY_GIT_CONFIG } from './WorkspaceAdapter.adapter.js';
@@ -46,6 +47,12 @@ type Unknown = { readonly outcome: 'unknown'; readonly reason: string };
 type Refused = { readonly outcome: 'refused'; readonly reason: string };
 const unknown = (reason: string): Unknown => ({ outcome: 'unknown', reason });
 const refused = (reason: string): Refused => ({ outcome: 'refused', reason });
+
+interface SavedPatchRequest {
+  readonly worktreePath: string;
+  readonly patchPath: string;
+  readonly recordedHost: AttemptRunnerRecord;
+}
 
 export interface WorktreeRecreateAdapterOptions {
   readonly executorForRecordedHost: (recorded: AttemptRunnerRecord) => ExecutorForRecordedHostResult;
@@ -94,6 +101,32 @@ const ANCESTOR_ARGV = (path: string): string[] => [
   'fleet-ancestor',
   path,
 ];
+/**
+ * Reads NUL-separated paths on stdin and prints those that are a file or a link below "$1", still NUL-separated. The
+ * worktree is a parameter and the paths are data: neither is script text.
+ */
+const PRESENT_FILES_ARGV = (worktreePath: string): string[] => [
+  'sh',
+  '-c',
+  'cd -- "$1" && exec xargs -0 sh -c \'for p do if [ -L "$p" ] || [ -f "$p" ]; then printf "%s\\0" "$p"; fi; done\' fleet-present',
+  'fleet-present',
+  worktreePath,
+];
+/** A porcelain status record with both columns set: staged, and the file differs from what is staged. */
+const stagedAndChanged = (record: string): boolean => record[0] !== ' ' && record[1] !== ' ';
+/** What `git check-attr` answers when nothing names a filter. `set` and `unset` can also be the name of a driver. */
+const NO_FILTER = 'unspecified';
+/** An attributes file in any folder. */
+const ATTRIBUTES_FILE = /(?:^|\/)\.gitattributes$/;
+const FILTER_DRIVER_KEYS = '^filter\\..*\\.(clean|smudge|process)$';
+const NUMSTAT_RECORD = /^(?:\d+|-)\t(?:\d+|-)\t([\s\S]+)$/;
+const nulList = (stdout: string): string[] => stdout.split('\0').filter((entry) => entry !== '');
+
+/** The paths a `git apply --numstat -z` names (a renamed file by its new name), or null when a record is not one. */
+function numstatPaths(stdout: string): string[] | null {
+  const paths = nulList(stdout).map((record) => NUMSTAT_RECORD.exec(record)?.[1]);
+  return paths.every((entry): entry is string => entry !== undefined) ? paths : null;
+}
 const INSTALL_ARGV = (path: string): string[] => [
   'sh',
   '-c',
@@ -318,61 +351,318 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
     return top.exitCode === 0 && top.stdout.trim() === physical ? null : refused('not-a-worktree-toplevel');
   }
 
-  async applySavedPatch(request: {
+  async applySavedPatch(request: SavedPatchRequest): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
+    return this.runSavedPatch(request, 'apply');
+  }
+
+  /**
+   * Take exactly the edits of a saved patch out of the worktree, new files included. git checks every file against the
+   * patch first and changes nothing when one differs, so an edit or a file the patch does not hold is never lost. The
+   * index is then set to HEAD (no file is written), so staged edits do not linger in it. Before any of that the
+   * worktree is asked what `readStagedDifference` asks, and anything but `none` answers `patch-does-not-apply`.
+   */
+  async revertSavedPatch(request: SavedPatchRequest): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
+    return this.runSavedPatch(request, 'revert');
+  }
+
+  /**
+   * Whether the worktree holds what a saved patch cannot take out and bring back as it is. `present` covers five
+   * cases: a changed or new `.gitattributes` (it rules how the other files are written), a changed path that goes through
+   * a configured filter driver is kept as it is, a path whose staged content differs from the file on disk (the patch holds the file, not the staged content),
+   * a staged removal whose file or link is still on disk (the patch holds no removal), and a committed path that
+   * something stands in the place of (`readCommittedPathCover`; the reverse patch could not write it back there). An
+   * entry with intent to add has no staged content. Nothing is changed.
+   */
+  async readStagedDifference(request: {
     readonly worktreePath: string;
-    readonly patchPath: string;
     readonly recordedHost: AttemptRunnerRecord;
-  }): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
+  }): Promise<{ readonly outcome: 'none' | 'present' } | Unknown> {
     try {
-      const { worktreePath, patchPath } = request;
-      if (
-        !isCleanAbsolutePath(worktreePath) ||
-        !isCleanAbsolutePath(patchPath) ||
-        within(worktreePath, patchPath) ||
-        dirnameOf(patchPath) !== dirnameOf(worktreePath) ||
-        !basenameOf(patchPath).startsWith(basenameOf(worktreePath) + '.') ||
-        !patchPath.endsWith(PARK_PATCH_SUFFIX)
-      ) {
-        return refused('invalid-request');
+      if (!isCleanAbsolutePath(request.worktreePath)) {
+        return unknown('invalid-request');
       }
       const executor = this.executorFor(request.recordedHost);
       if (executor === null) {
         return unknown('host-unresolved');
       }
-      const checked = await this.checkWorktree(executor, worktreePath);
-      if (checked !== null) {
-        return checked;
+      if ((await this.checkWorktree(executor, request.worktreePath)) !== null) {
+        return unknown('worktree-unread');
       }
-      const file = await executor.run(REGULAR_FILE_ARGV(patchPath), { timeoutMs: PROBE_TIMEOUT_MS });
-      if (file.exitCode === null || file.error !== undefined) {
-        return unknown('probe-failed');
+      const outcome = await this.stagedDifference(executor, request.worktreePath);
+      return outcome === 'unknown' ? unknown('difference-unread') : { outcome };
+    } catch {
+      return unknown('difference-unread');
+    }
+  }
+
+  /**
+   * One status read, which leaves the index as it is, then the disk for the staged removals and the covered committed
+   * paths. An entry with intent to add has its first column empty. No answer and an exception are `unknown`.
+   */
+  private async stagedDifference(executor: CommandExecutorPort, worktreePath: string): Promise<'none' | 'present' | 'unknown'> {
+    try {
+      const status = await executor.run(
+        pinnedLocalGitArgv(worktreePath, [
+          ...RECOVERY_GIT_CONFIG,
+          '--no-optional-locks',
+          'status',
+          '--porcelain=v1',
+          '-z',
+          '--no-renames',
+          '--untracked-files=all',
+        ]),
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      if (status.exitCode !== 0 || status.error !== undefined) {
+        return 'unknown';
       }
-      if (file.exitCode !== 0) {
-        return refused('patch-not-a-regular-file');
+      const listed = nulList(status.stdout);
+      const paths = listed.map((record) => record.slice(3));
+      // An untracked file has nothing staged: its two columns say only that it is new.
+      const records = listed.filter((record) => !record.startsWith('??'));
+      if (paths.some((entry) => ATTRIBUTES_FILE.test(entry)) || records.some(stagedAndChanged)) {
+        return 'present';
+      }
+      const filtered = await this.anyFiltered(executor, worktreePath, paths);
+      if (filtered !== 'none') {
+        return filtered;
+      }
+      // A removed path has left the index, so its record says nothing about the file: the disk is asked.
+      const removed = records.filter((record) => record.startsWith('D ')).map((record) => record.slice(3));
+      const stillThere = await this.anyOnDisk(executor, worktreePath, removed);
+      if (stillThere !== 'none') {
+        return stillThere;
+      }
+      const cover = await readCommittedPathCover(executor, worktreePath);
+      return cover === 'covered' ? 'present' : cover;
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  /** `present` when one of the paths names, in its attributes, a filter driver that is configured. */
+  private async anyFiltered(
+    executor: CommandExecutorPort,
+    worktreePath: string,
+    paths: readonly string[],
+  ): Promise<'none' | 'present' | 'unknown'> {
+    if (paths.length === 0) {
+      return 'none';
+    }
+    const git = (args: readonly string[], input?: string) =>
+      executor.run(pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, ...args]), {
+        timeoutMs: GIT_TIMEOUT_MS,
+        ...(input === undefined ? {} : { input }),
+      });
+    const attributes = await git(['check-attr', '-z', '--stdin', 'filter'], paths.map((entry) => `${entry}\0`).join(''));
+    if (attributes.exitCode !== 0 || attributes.error !== undefined) {
+      return 'unknown';
+    }
+    // Each answer is a path, the attribute and its value.
+    const named = attributes.stdout.split('\0').filter((_field, index) => index % 3 === 2 && _field !== NO_FILTER);
+    if (named.length === 0) {
+      return 'none';
+    }
+    const keys = await git(['config', '-z', '--includes', '--name-only', '--get-regexp', FILTER_DRIVER_KEYS]);
+    // Exit 1: no driver is configured.
+    if (keys.error !== undefined || (keys.exitCode !== 0 && keys.exitCode !== 1)) {
+      return 'unknown';
+    }
+    const configured = new Set(nulList(keys.stdout).map((key) => key.slice('filter.'.length, key.lastIndexOf('.'))));
+    return named.some((driver) => configured.has(driver)) ? 'present' : 'none';
+  }
+
+  /** `present` when any of the paths is a file or a link in the worktree. */
+  private async anyOnDisk(
+    executor: CommandExecutorPort,
+    worktreePath: string,
+    paths: readonly string[],
+  ): Promise<'none' | 'present' | 'unknown'> {
+    if (paths.length === 0) {
+      return 'none';
+    }
+    const run = await executor.run(PRESENT_FILES_ARGV(worktreePath), {
+      timeoutMs: PROBE_TIMEOUT_MS,
+      input: paths.map((entry) => `${entry}\0`).join(''),
+    });
+    if (run.exitCode !== 0 || run.error !== undefined) {
+      return 'unknown';
+    }
+    return run.stdout === '' ? 'none' : 'present';
+  }
+
+  /** The host of a saved patch, once the patch and its worktree pass every check a use of them starts with. */
+  private async openSavedPatch(
+    request: SavedPatchRequest,
+  ): Promise<{ readonly outcome: 'open'; readonly executor: CommandExecutorPort } | Refused | Unknown> {
+    const { worktreePath, patchPath } = request;
+    if (
+      !isCleanAbsolutePath(worktreePath) ||
+      !isCleanAbsolutePath(patchPath) ||
+      within(worktreePath, patchPath) ||
+      dirnameOf(patchPath) !== dirnameOf(worktreePath) ||
+      !basenameOf(patchPath).startsWith(basenameOf(worktreePath) + '.') ||
+      !patchPath.endsWith(PARK_PATCH_SUFFIX)
+    ) {
+      return refused('invalid-request');
+    }
+    const executor = this.executorFor(request.recordedHost);
+    if (executor === null) {
+      return unknown('host-unresolved');
+    }
+    const checked = await this.checkWorktree(executor, worktreePath);
+    if (checked !== null) {
+      return checked;
+    }
+    const file = await executor.run(REGULAR_FILE_ARGV(patchPath), { timeoutMs: PROBE_TIMEOUT_MS });
+    if (file.exitCode === null || file.error !== undefined) {
+      return unknown('probe-failed');
+    }
+    return file.exitCode === 0 ? { outcome: 'open', executor } : refused('patch-not-a-regular-file');
+  }
+
+  /**
+   * Register again, with intent to add, the files of an applied patch that git ignores: applying writes such a file
+   * but not the index, and git would then not know it. Only paths of the patch that are files or links on disk, are
+   * in neither the index nor HEAD and are ignored are added. Running it again changes nothing.
+   */
+  async registerForcedFiles(request: SavedPatchRequest): Promise<{ readonly outcome: 'registered' } | Refused | Unknown> {
+    try {
+      const opened = await this.openSavedPatch(request);
+      if (opened.outcome !== 'open') {
+        return opened;
+      }
+      const ignored = await this.unregisteredIgnored(opened.executor, request);
+      if (ignored.outcome !== 'listed') {
+        return ignored;
+      }
+      if (ignored.paths.length === 0) {
+        return { outcome: 'registered' };
+      }
+      const added = await opened.executor.run(
+        pinnedLocalGitArgv(request.worktreePath, [
+          ...RECOVERY_GIT_CONFIG,
+          '--literal-pathspecs',
+          'add',
+          '-f',
+          '-N',
+          '--pathspec-from-file=-',
+          '--pathspec-file-nul',
+        ]),
+        { timeoutMs: GIT_TIMEOUT_MS, input: ignored.paths.join('\0') },
+      );
+      if (added.exitCode === null || added.error !== undefined) {
+        return unknown('add-unanswered');
+      }
+      return added.exitCode === 0 ? { outcome: 'registered' } : refused('git-refused');
+    } catch {
+      return unknown('register-failed');
+    }
+  }
+
+  /** The files of the patch that are on disk, in neither the index nor HEAD, and ignored by git. */
+  private async unregisteredIgnored(
+    executor: CommandExecutorPort,
+    { worktreePath, patchPath }: SavedPatchRequest,
+  ): Promise<{ readonly outcome: 'listed'; readonly paths: readonly string[] } | Refused | Unknown> {
+    const git = (args: readonly string[], input?: string) =>
+      executor.run(pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, ...args]), {
+        timeoutMs: GIT_TIMEOUT_MS,
+        ...(input === undefined ? {} : { input }),
+      });
+    const numstat = await git(['apply', '--numstat', '-z', '--', patchPath]);
+    if (numstat.exitCode === null || numstat.error !== undefined) {
+      return unknown('patch-paths-unread');
+    }
+    const named = numstat.exitCode === 0 ? numstatPaths(numstat.stdout) : null;
+    if (named === null) {
+      return refused('patch-paths-unreadable');
+    }
+    const index = await git(['ls-files', '-z']);
+    if (index.exitCode !== 0 || index.error !== undefined) {
+      return unknown('index-unread');
+    }
+    // A committed path the lane took out of its index stays out of it.
+    const committed = await git(['ls-tree', '-r', '-z', '--name-only', 'HEAD']);
+    if (committed.exitCode !== 0 || committed.error !== undefined) {
+      return unknown('head-unread');
+    }
+    const known = new Set([...nulList(index.stdout), ...nulList(committed.stdout)]);
+    const unregistered = named.filter((entry) => !known.has(entry));
+    if (unregistered.length === 0) {
+      return { outcome: 'listed', paths: [] };
+    }
+    const present = await executor.run(PRESENT_FILES_ARGV(worktreePath), {
+      timeoutMs: PROBE_TIMEOUT_MS,
+      input: unregistered.map((entry) => `${entry}\0`).join(''),
+    });
+    if (present.exitCode !== 0 || present.error !== undefined) {
+      return unknown('files-unread');
+    }
+    const onDisk = nulList(present.stdout);
+    if (onDisk.length === 0) {
+      return { outcome: 'listed', paths: [] };
+    }
+    // `./` keeps a leading colon from being read as pathspec magic; `--no-index` keeps a name with pattern
+    // characters from matching an index entry. `check-ignore` does not accept `--literal-pathspecs`.
+    const ignored = await git(['check-ignore', '--no-index', '-z', '--stdin'], onDisk.map((entry) => `./${entry}\0`).join(''));
+    if (ignored.error !== undefined || (ignored.exitCode !== 0 && ignored.exitCode !== 1)) {
+      return unknown('ignore-rules-unread');
+    }
+    return { outcome: 'listed', paths: nulList(ignored.stdout).map((entry) => entry.slice(2)) };
+  }
+
+  private async runSavedPatch(
+    request: SavedPatchRequest,
+    direction: 'apply' | 'revert',
+  ): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
+    const forward = direction === 'apply' ? [] : ['-R'];
+    const backward = direction === 'apply' ? ['-R'] : [];
+    try {
+      const { worktreePath, patchPath } = request;
+      const opened = await this.openSavedPatch(request);
+      if (opened.outcome !== 'open') {
+        return opened;
+      }
+      const { executor } = opened;
+      // No answer refuses too: nothing has been changed yet.
+      if (direction === 'revert' && (await this.stagedDifference(executor, worktreePath)) !== 'none') {
+        return refused('patch-does-not-apply');
       }
       const git = (args: readonly string[]) =>
         executor.run(pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, 'apply', ...args, '--', patchPath]), {
           timeoutMs: GIT_TIMEOUT_MS,
         });
-      const check = await git(['--check']);
+      const check = await git(['--check', ...forward]);
       if (check.exitCode === null || check.error !== undefined) {
         return unknown('apply-check-unanswered');
       }
       if (check.exitCode !== 0) {
         return refused('patch-does-not-apply');
       }
-      const applied = await git([]);
+      const applied = await git(forward);
       if (applied.exitCode === null || applied.error !== undefined) {
         return unknown('apply-unanswered');
       }
       if (applied.exitCode !== 0) {
         return refused('git-refused');
       }
-      const reverse = await git(['--check', '-R']);
+      const reverse = await git(['--check', ...backward]);
       if (reverse.exitCode === null || reverse.error !== undefined) {
         return unknown('verify-unanswered');
       }
-      return reverse.exitCode === 0 ? { outcome: 'applied' } : refused('patch-not-applied');
+      if (reverse.exitCode !== 0) {
+        return refused('patch-not-applied');
+      }
+      if (direction === 'revert') {
+        const unstaged = await executor.run(pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, 'reset', '--mixed', '-q']), {
+          timeoutMs: GIT_TIMEOUT_MS,
+        });
+        if (unstaged.exitCode !== 0 || unstaged.error !== undefined) {
+          return unknown('index-not-reset');
+        }
+      }
+      return { outcome: 'applied' };
     } catch {
       return unknown('apply-failed');
     }

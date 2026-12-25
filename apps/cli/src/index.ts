@@ -56,7 +56,7 @@ import {
 } from './composition.js';
 import { ProjectProfileRepositoryAdapter } from '@fleet/operator-coordination';
 import { hostsCommand, type HostsCliOptions } from './hosts.js';
-import { seatsCommand, type SeatsCliOptions } from './seats.js';
+import { seatsCommand, seatsSelectionNeedsRuntime, type SeatsCliOptions } from './seats.js';
 import { policyCommand, type PolicyCliOptions } from './policy.js';
 import { initCommand, type InitCliOptions } from './init.js';
 import { projectsCommand, type ProjectsCliOptions } from './projects.js';
@@ -77,6 +77,7 @@ import {
   type OrchestratorCliOptions,
 } from './orchestrator.js';
 import { killallCommand, type KillallCliOptions } from './commands/killall.js';
+import { lifecycleCommand, type LifecycleCliOptions } from './commands/lifecycle.js';
 import { reportCommand, type ReportCliOptions } from './report.js';
 import {
   CliUsageError,
@@ -102,8 +103,10 @@ import { relaunchCommands } from './relaunch.js';
 import { releaseCommands } from './release.js';
 import { cutoverCommands } from './commands/cutover.js';
 import { scorecardCommands } from './commands/scorecard.js';
+import { spendCommands } from './commands/spend.js';
 import { laneCommand } from './commands/lane.js';
 import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
+import { todoCommand, type TodoCliOptions } from './todo.js';
 
 export { resolveRunnerSettings };
 
@@ -148,6 +151,9 @@ function kebabToCamel(key: string): string {
   return key.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
 }
 
+/** The page inputs of `questions list`. */
+const PAGE_KEYS: ReadonlySet<string> = new Set(['limit', 'before']);
+
 /** Options for `parseFlags`; only the `questions` id subcommands opt in today. */
 interface ParseFlagsOptions {
   /**
@@ -167,15 +173,22 @@ interface ParseFlagsOptions {
    * in `--json` and as a flag.
    */
   readonly rejectDuplicateFlags?: boolean;
+  /** Refuse `--json` more than once, and leave every other repeat as it is. */
+  readonly singleJson?: boolean;
+  /**
+   * Keys that take one source: refused when repeated inside `--json`, or given
+   * both in `--json` and as a flag.
+   */
+  readonly singleSourceKeys?: ReadonlySet<string>;
 }
 
 /**
  * The first top-level key that a syntactically valid JSON object text repeats,
- * or undefined. `JSON.parse` keeps the last duplicate silently, so the text
+ * among `only` when given, or undefined. `JSON.parse` keeps the last duplicate silently, so the text
  * itself is scanned: strings are skipped with escapes honoured and only the
  * keys at depth one are decoded.
  */
-function firstDuplicateJsonKey(raw: string): string | undefined {
+function firstDuplicateJsonKey(raw: string, only?: ReadonlySet<string>): string | undefined {
   const seen = new Set<string>();
   let depth = 0;
   let expectKey = false;
@@ -188,7 +201,7 @@ function firstDuplicateJsonKey(raw: string): string | undefined {
       }
       if (depth === 1 && expectKey) {
         const key = JSON.parse(raw.slice(index, end + 1)) as string;
-        if (seen.has(key)) return key;
+        if (seen.has(key) && (only?.has(key) ?? true)) return key;
         seen.add(key);
         expectKey = false;
       }
@@ -203,6 +216,23 @@ function firstDuplicateJsonKey(raw: string): string | undefined {
     }
   }
   return undefined;
+}
+
+/** The refusal for an input given more than once. */
+function repeatedOption(key: string): CliUsageError {
+  return new CliUsageError(`Option ${key} must not be specified more than once.`);
+}
+
+/**
+ * Record which single-source keys one `--json` object carries, refusing a key
+ * the text repeats.
+ */
+function claimJsonKeys(raw: string, parsed: object, keys: ReadonlySet<string>, claimed: Set<string>): void {
+  const repeated = firstDuplicateJsonKey(raw, keys);
+  if (repeated !== undefined) throw repeatedOption(repeated);
+  for (const key of keys) {
+    if (Object.hasOwn(parsed, key)) claimed.add(key);
+  }
 }
 
 /** Assign one flag value; a repeatable key accumulates successive values as an array. */
@@ -227,6 +257,48 @@ function setFlagValue(
 }
 
 /**
+ * The largest `--json` text accepted, in UTF-8 bytes: the Linux limit for one
+ * argument, so no shell call can pass more.
+ */
+const MAX_JSON_PAYLOAD_BYTES = 131_072;
+
+/** Refuse an oversized `--json` text before anything reads it; the message never echoes it. */
+function refuseOversizedJson(raw: string): void {
+  if (Buffer.byteLength(raw, 'utf8') > MAX_JSON_PAYLOAD_BYTES) {
+    throw new CliUsageError(`--json payload is larger than ${MAX_JSON_PAYLOAD_BYTES} bytes`);
+  }
+}
+
+/**
+ * The payload keys a command accepts, by `group subcommand`. A command without
+ * an entry takes its keys unchecked.
+ */
+const EXACT_PAYLOAD_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  // `projectId` stays listed so that the handler answers it with its own refusal.
+  'work-order held': new Set(['nowIso', 'projectId']),
+  'work-order drop-held': new Set(['workOrderId', 'yes']),
+  'work-order inspect': new Set(['workOrderId']),
+  // `questions digest` stays unlisted: its own refusal names the flag.
+  'questions ask': new Set(['file']),
+  'questions list': new Set(['state', 'since', 'limit', 'before']),
+  'questions show': new Set(['positional']),
+  'questions answer': new Set(['positional', 'revision', 'accept', 'reject', 'option', 'text', 'reason']),
+  'questions sync': new Set(),
+  'questions expire': new Set(),
+  'questions acknowledge': new Set(['positional', 'by']),
+  'questions wait': new Set(['positional', 'max', 'interval']),
+};
+
+/** Refuse a key outside the command's list; the message never echoes the key or a value. */
+function refuseUnknownKeys(command: string, payload: Payload): void {
+  if (!Object.hasOwn(EXACT_PAYLOAD_KEYS, command)) return;
+  const allowed = EXACT_PAYLOAD_KEYS[command];
+  if (Object.keys(payload).some((key) => !allowed.has(key))) {
+    throw new CliUsageError(`${command} was given an option it does not accept`);
+  }
+}
+
+/**
  * Parse remaining tokens into a payload: flags first, `--json` overlay last.
  * Bare positional tokens are a usage error unless `allowPositional` is set,
  * so a mistyped argument never silently disappears.
@@ -236,14 +308,19 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
   const positionals: string[] = [];
   let jsonPayload: Payload | undefined;
   const rejectDuplicates = options?.rejectDuplicateFlags === true;
+  const singleJson = rejectDuplicates || options?.singleJson === true;
   const flagKeys = new Set<string>();
+  const singleSourceKeys = options?.singleSourceKeys ?? new Set<string>();
+  const jsonSourceKeys = new Set<string>();
   const setFlag = (key: string, value: unknown): void => {
-    if (rejectDuplicates) {
-      if (flagKeys.has(key)) {
-        throw new CliUsageError(`Option ${key} must not be specified more than once.`);
-      }
-      flagKeys.add(key);
+    // Plain assignment of this name makes no own key, so no later key check could see it.
+    if (key === '__proto__') {
+      throw new CliUsageError('A reserved option name is not accepted');
     }
+    if (rejectDuplicates && flagKeys.has(key)) {
+      throw repeatedOption(key);
+    }
+    flagKeys.add(key);
     setFlagValue(payload, key, value, options?.repeatableKeys);
   };
   for (let index = 0; index < tokens.length; index += 1) {
@@ -253,7 +330,8 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
       if (raw === undefined) {
         throw new CliUsageError('--json requires a JSON payload argument');
       }
-      if (rejectDuplicates && jsonPayload !== undefined) {
+      refuseOversizedJson(raw);
+      if (singleJson && jsonPayload !== undefined) {
         throw new CliUsageError('Option --json must not be specified more than once.');
       }
       index += 1;
@@ -274,6 +352,7 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
           throw new CliUsageError(`Option ${duplicate} must not be specified more than once.`);
         }
       }
+      claimJsonKeys(raw, parsed, singleSourceKeys, jsonSourceKeys);
       jsonPayload = parsed as Payload;
       continue;
     }
@@ -298,6 +377,10 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
     }
     setFlag(key, next);
     index += 1;
+  }
+  const twoSources = [...jsonSourceKeys].find((key) => flagKeys.has(key));
+  if (twoSources !== undefined) {
+    throw repeatedOption(twoSources);
   }
   if (jsonPayload !== undefined) {
     if (rejectDuplicates) {
@@ -427,11 +510,17 @@ const OUTCOME_LESS_COMMANDS: ReadonlySet<string> = new Set([
   'merge list',
 ]);
 
+/** True for a list result whose page request the use case refused. */
+function isRefusedPage(result: object): boolean {
+  const page = 'page' in result ? (result as { page: unknown }).page : undefined;
+  return typeof page === 'object' && page !== null && 'outcome' in page && page.outcome === 'refused';
+}
+
 /**
  * The process exit code for one command result: only an outcome in
  * SUCCESS_OUTCOMES completes (0). A missing or non-string outcome and any
  * unrecognised outcome exit 1; the four outcome-less read/list subcommands
- * complete (0) when they return a plain object. Exported for the CLI's
+ * complete (0) when they return a plain object without a refused page. Exported for the CLI's
  * exit-code tests, like the helpers around it.
  */
 export function exitCodeForResult(result: unknown, group?: string, subcommand?: string): number {
@@ -439,7 +528,7 @@ export function exitCodeForResult(result: unknown, group?: string, subcommand?: 
   const outcome = 'outcome' in result ? (result as { outcome: unknown }).outcome : undefined;
   if (typeof outcome !== 'string') {
     return !Array.isArray(result) && group !== undefined && subcommand !== undefined &&
-      OUTCOME_LESS_COMMANDS.has(`${group} ${subcommand}`)
+      OUTCOME_LESS_COMMANDS.has(`${group} ${subcommand}`) && !isRefusedPage(result)
       ? 0
       : 1;
   }
@@ -483,6 +572,7 @@ const COMMANDS: Readonly<Record<string, Readonly<Record<string, CommandHandler>>
   release: releaseCommands,
   cutover: cutoverCommands,
   scorecard: scorecardCommands,
+  spend: spendCommands,
 };
 
 // ---------------------------------------------------------------------------
@@ -1008,12 +1098,17 @@ fires no action and touches no coordination request.
                                  doorKind ('two-way' is the only door this
                                  CLI can answer), linkedRequestId, blocks
                                  and expiresAt
-  list [--state <s>] [--since <iso>]
+  list [--state <s>] [--since <iso>] [--limit <n> [--before <id>]]
                                  list questions, optionally only one state
                                  (open, answered, rejected, expired,
                                  acknowledged) and/or asked at or after an
                                  ISO timestamp with an explicit zone
-                                 (e.g. 2026-10-16T08:00:00Z or +02:00)
+                                 (e.g. 2026-10-16T08:00:00Z or +02:00).
+                                 --limit (1 to 500) prints one page, newest
+                                 first; page.nextBefore is the --before value
+                                 of the next page, or null at the end
+  digest                         print a short list of the open questions
+                                 that still need the owner; takes no flags
   show <id>                      print one question's full record
   answer <id> --revision <n>     answer a two-way question at the revision
                                  you saw, with exactly one of:
@@ -1022,9 +1117,13 @@ fires no action and touches no coordination request.
     --option <id> [--text <text>]  answer with another option and free text
   sync                           re-read every open one-way question's linked
                                  signed decision and settle answered/rejected
-  expire                         move open two-way questions past their
-                                 expiry to expired; they stay blocking and
-                                 are re-asked, never dropped
+  expire                         settle two-way questions past their expiry:
+                                 one with a default that applies is answered
+                                 with it, one whose default waits for the
+                                 owner stays open and is listed as overdue,
+                                 and one without a default moves to expired,
+                                 stays blocking and is re-asked. A one-way
+                                 question is never expired
   acknowledge <id> --by <name>   record that the asker acted on the answer
   wait <id> [--max 30m] [--interval 15s]
                                  poll until the question settles, syncing
@@ -1059,7 +1158,9 @@ section.
 The seats group lists the installation file's seats, checks them with the
 loader and the doctor's seat probes (seats list, seats check), and shows or
 changes policy.useFreeSeats: seats free-tier status|on|off, each change
-confirmed and compare-and-swapped.
+confirmed and compare-and-swapped. seats show prints the seat catalogue and
+seats next the seat the next selection would take, both without writing; seats
+take takes one rotation ticket and prints the seat for a review.
 
 The policy group shows or changes policy.autoMerge: policy auto-merge status|on|off,
 each change confirmed and compare-and-swapped.
@@ -1080,7 +1181,8 @@ pre-compaction copies in quarantine and checks the stores before and after.
 A seat plan lists ordered seats per role (first-pass, fix, review). brief
 prepare --seatPlanFromInstallation builds it from the installation's chains;
 attempt fix rotates to the next eligible fix seat and skips seats whose
-health is unhealthy; attempt next-seat --role fix|review shows the next one.
+health is unhealthy; attempt next-seat --role fix|review shows the next one,
+and only the latest attempt of a work order may be named.
 
 The conductor group shows lane runs and records a halt, a run stop or a
 resume; the driver obeys the records. Run 'fleet-v2 conductor --help'.
@@ -1097,6 +1199,10 @@ The killall group stops every running lane, pauses the merge train and sets the
 killall halt marker; --lift clears the pause then the marker. Run
 'fleet-v2 killall --help'.
 
+The lifecycle group reports, read-only, the drain marker, the last lifecycle
+operation of each scope and the two halt markers. No admission path reads the
+drain marker yet. Run 'fleet-v2 lifecycle --help'.
+
 The cutover group reports the shadow comparison of the fleet-v2 merge queue
 against the shell train's recorded queue for one repository (read-only, ids and
 codes only), and moves the cutover record: 'switch' is the one-way door through
@@ -1105,6 +1211,12 @@ rollback window. Run 'fleet-v2 cutover --help'.
 The report group prints read-only JSON reports: 'weekly' is the run-journal
 service report for the trailing 7 days, 'lane-usage' is the lane usage cost
 report over a bounded window and 'change-cost' is the cost of each merged change. Run 'fleet-v2 report --help'.
+
+The spend group works on the spend ledger's pending markers: 'markers' lists a
+month's appends still marked as pending and whether each has a stored row, and
+'clear-marker' removes one that is at least five minutes old, so that the
+month is counted from its stored rows; one with no stored row needs
+--allow-unrecorded. Each removal is recorded in the state directory.
 
 The relaunch group reports what a relaunch would find and, under an owner
 grant, applies it. relaunch inventory lists, per lane host, the registered
@@ -1140,11 +1252,14 @@ Commands:
   doctor [--probe-seats] [--host <name>] [--json]
   hosts list|add|edit|remove|rename|daemon|show
   seats list|check|free-tier [status|on|off] [--yes] | observe --seat <seatId> --outcome <outcome> (--attempt <id> | --review-request <id>) [--dry-run]
+  seats show [--json] | next --projectId <id> --role <first-pass|fix|review> [--kind <kind>] [--workOrderId <id>] [--attemptId <id>] [--round <n>] [--json]
+  seats take --role <review|pre-merge> --workOrder <id> --kind <kind> [--json]
   policy auto-merge [status|on|off] [--allow-high-risk true|false] [--on-blocked ask-owner|hold] [--yes]
   projects list|show|probe|add|adopt|edit|retire
   init [--profile single|multi] [--tools <a,b>] ... [--yes]
   state check|restore|compact
   conductor status|halt|stop|resume|start|run
+  conductor watch <runId>
   daemon tick|status|pause|resume
   sentinel invariants [--json] [--doctor]
   optimizer plan [--json]
@@ -1154,6 +1269,7 @@ Commands:
   telemetry export|status
   orchestrator attach|status|pending
   killall [--lift]
+  lifecycle status
   report weekly
   report lane-usage [--since <ISO>] [--until <ISO>] [--infra-usd-per-hour <n>] [--infra-rate-source <label>] [--infra-usd-measured <n>] [--infra-minutes <n>]
   report change-cost --input <file> [--since <ISO>] [--until <ISO>]
@@ -1172,6 +1288,8 @@ Commands:
   scorecard append --run-id <id> [--now-iso <iso>]
   scorecard compare --split <date|iso> [--from <date|iso>] [--to <date|iso>] [--budget-ms <ms>]
   scorecard seats [--min-sample <n>]
+  spend markers --month <YYYY-MM>
+  spend clear-marker --month <YYYY-MM> --marker <64 hex> [--allow-unrecorded]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
   tui [--thread-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
@@ -1185,8 +1303,9 @@ Commands:
   coordination register-profile|capabilities-grant|capabilities|request-decision|resolve-auth|consume-auth|publish-observation|attention|attention-items|attention-dismiss|send-relay|ack-relay|outstanding|sign-decision|owner-key
     (sign-decision --pre-sign --action-scope merge:import-shadow --repository <owner/repo> --project <id> --expires-at <iso> --key <path> --yes pre-signs the standing grant before request-decision)
     (owner-key init --out <path> generates a 0600 Ed25519 owner key file; owner-key public --key <path> derives the public key)
-  questions ask|list|show|answer|sync|expire|acknowledge|wait
+  questions ask|list|show|digest|answer|sync|expire|acknowledge|wait
   owner-items add|list|resolve|withdraw
+  todo [--project <id>] [--kind <kind>] [--all] [--json]
   plan import|check|link-pr|declare|brief-check|list
   help | --help
 
@@ -1200,6 +1319,27 @@ function compareCodeUnits(a: string, b: string): number {
 function groupHelp(group: string): string {
   const subcommands = Object.keys(COMMANDS[group] ?? {}).sort(compareCodeUnits);
   return `Usage: fleet-v2 ${group} <subcommand> [--json '<payload>'] [--flag value ...]\nSubcommands: ${subcommands.join(', ')}\nSee: fleet-v2 --help`;
+}
+
+interface TableCommand {
+  readonly subcommand: string;
+  readonly handler: CommandHandler;
+  readonly rest: readonly string[];
+}
+
+/** Pick the subcommand of a `COMMANDS` group; `null` after reporting a usage error. Needs no runtime. */
+function selectTableCommand(group: string, tokens: readonly string[], io: CliIo): TableCommand | null {
+  if (tokens.length === 0 || tokens[0].startsWith('--')) {
+    io.stderr(`${groupHelp(group)}\n`);
+    return null;
+  }
+  const [subcommand, ...rest] = tokens;
+  const subcommands = COMMANDS[group];
+  if (!Object.hasOwn(subcommands, subcommand)) {
+    io.stderr(`Unknown ${group} subcommand: ${subcommand}\n${groupHelp(group)}\n`);
+    return null;
+  }
+  return { subcommand, handler: subcommands[subcommand], rest };
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,6 +1374,41 @@ export function composeDaemonRuntimeFromInstallation(
   );
 }
 
+function composeInstalledRuntime(stateDir: string | undefined, io: CliIo): FleetCliRuntime | null {
+  const loadResult = loadInstallation();
+  if (loadResult.status === 'invalid') {
+    io.stderr(`installation invalid (${loadResult.file}):\n`);
+    for (const error of loadResult.errors) {
+      io.stderr(`${error}\n`);
+    }
+    return null;
+  }
+  return createFleetCliRuntime({
+    stateDir,
+    installation: loadResult.installation,
+    onOwnerKeyWarning: (message) => io.stderr(`${message}\n`),
+  });
+}
+
+/** `todo` refuses a missing state directory rather than creating it and reading it as an empty list. */
+function openTodoRuntime(
+  stateDir: string | undefined,
+  io: CliIo,
+  injected: FleetCliRuntime | undefined,
+): FleetCliRuntime | null {
+  if (stateDir !== undefined && !(existsSync(stateDir) && statSync(stateDir).isDirectory())) {
+    io.stderr('--state-dir must name an existing directory\n');
+    return null;
+  }
+  if (injected !== undefined) {
+    return injected;
+  }
+  if (stateDir === undefined) {
+    io.stderr('todo: no state directory is set: the list is held in memory and is therefore empty\n');
+  }
+  return composeInstalledRuntime(stateDir, io);
+}
+
 export async function runCli(
   argv: readonly string[],
   io: CliIo = processIo,
@@ -1257,6 +1432,8 @@ export async function runCli(
   sentinelOptions?: SentinelCliOptions,
   runnersOptions?: RunnersCliOptions,
   optimizerOptions?: OptimizerCliOptions,
+  lifecycleOptions?: LifecycleCliOptions,
+  todoOptions?: TodoCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1271,6 +1448,11 @@ export async function runCli(
     // The doctor reads the installation itself and refuses a missing or
     // invalid one with exit 1; it never composes the state-backed runtime.
     const group = restArgv[0];
+    // The top-level help needs no file, state or runtime.
+    if (isHelpToken(group)) {
+      io.stdout(`${HELP_TEXT}\n`);
+      return 0;
+    }
     if (group === 'doctor') {
       return await doctorCommand(restArgv.slice(1), io, { ...doctorOptions, stateDir: doctorOptions?.stateDir ?? stateDir });
     }
@@ -1287,11 +1469,13 @@ export async function runCli(
       return await initCommand(restArgv.slice(1), io, initOptions ?? {});
     }
     // The seats group manages the free-tier flag on the shared onboarding
-    // engine; `seats observe` (SR6) alone records through the composed
-    // runtime's execution stack. A help request for it, and an
-    // already-provided recorder (tests), compose nothing.
+    // engine; `seats observe` (SR6) records through the composed runtime's
+    // execution stack, and `show`, `next` and `take` answer through it. A help
+    // request, a usage error of those three and already-provided ports (tests)
+    // compose nothing.
     if (
       group === "seats" &&
+      !seatsSelectionNeedsRuntime(restArgv.slice(1), seatsOptions) &&
       (restArgv[1] !== "observe" ||
         restArgv.length === 2 ||
         restArgv.slice(2).some(isHelpToken) ||
@@ -1332,6 +1516,12 @@ export async function runCli(
         ...killallOptions,
         stateDir: killallOptions?.stateDir ?? stateDir,
       });
+    }
+    if (group === 'lifecycle') {
+      return await lifecycleCommand(restArgv.slice(1), io, { stateDir: lifecycleOptions?.stateDir ?? stateDir });
+    }
+    if (group === 'todo') {
+      return await todoCommand(restArgv.slice(1), io, () => openTodoRuntime(stateDir, io, runtime), todoOptions);
     }
     // The hostd group prints one host's agent configuration from the installation; it composes no runtime and opens no connection.
     if (group === 'hostd') {
@@ -1448,37 +1638,30 @@ export async function runCli(
         return 2;
       }
     }
+    // A missing or unknown subcommand of a table group is a usage error whatever the installation says.
+    const tableCommand = Object.hasOwn(COMMANDS, group)
+      ? selectTableCommand(group, restArgv.slice(1), io)
+      : undefined;
+    if (tableCommand === null) {
+      return 2;
+    }
     // An explicitly injected runtime stays authoritative; only a call without
     // one composes a fresh runtime bound to the resolved state directory.
-    let activeRuntime: FleetCliRuntime;
-    if (runtime !== undefined) {
-      activeRuntime = runtime;
-    } else {
-      const loadResult = loadInstallation();
-      if (loadResult.status === 'invalid') {
-        io.stderr(`installation invalid (${loadResult.file}):\n`);
-        for (const error of loadResult.errors) {
-          io.stderr(`${error}\n`);
-        }
-        return 2;
-      }
-      activeRuntime = createFleetCliRuntime({
-        stateDir,
-        installation: loadResult.installation,
-        onOwnerKeyWarning: (message) => io.stderr(`${message}\n`),
-      });
+    const activeRuntime = runtime ?? composeInstalledRuntime(stateDir, io);
+    if (activeRuntime === null) {
+      return 2;
     }
     // The projects group manages its profiles through the composed runtime
     // (the state-backed pattern), not the installation file itself.
     if (group === 'projects') {
       return await projectsCommand(restArgv.slice(1), io, activeRuntime, projectsOptions ?? {});
     }
-    // `seats observe` (SR6): the only seats subcommand that records through
-    // the execution stack.
+    // The seats subcommands that need the execution stack.
     if (group === 'seats') {
       return await seatsCommand(restArgv.slice(1), io, {
         ...seatsOptions,
         recordSeatObservation: activeRuntime.execution.recordSeatObservation,
+        selection: seatsOptions?.selection ?? activeRuntime.execution,
       });
     }
     // The plan group manages imported lane plans through the composed runtime
@@ -1520,32 +1703,11 @@ export async function runCli(
         ...(tuiOptions?.timeoutMs !== undefined ? { timeoutMs: tuiOptions.timeoutMs } : {}),
       });
     }
-    if (group === 'help' || group === '--help' || group === '-h') {
-      io.stdout(`${HELP_TEXT}\n`);
-      return 0;
-    }
-    const subcommands = COMMANDS[group];
-    if (subcommands === undefined) {
+    if (tableCommand === undefined) {
       io.stderr(`Unknown command: ${group}\nRun 'fleet-v2 --help' for the available commands.\n`);
       return 2;
     }
-    let subcommand: string | null = null;
-    let rest: readonly string[] = [];
-    if (restArgv.length > 1 && !restArgv[1].startsWith('--')) {
-      subcommand = restArgv[1];
-      rest = restArgv.slice(2);
-    } else {
-      rest = restArgv.slice(1);
-    }
-    if (subcommand === null) {
-      io.stderr(`${groupHelp(group)}\n`);
-      return 2;
-    }
-    const handler = subcommands[subcommand];
-    if (handler === undefined) {
-      io.stderr(`Unknown ${group} subcommand: ${subcommand}\n${groupHelp(group)}\n`);
-      return 2;
-    }
+    const { subcommand, handler, rest } = tableCommand;
     // `questions` id subcommands and `knowledge candidates` take one bare
     // positional id; every other group keeps the strict flags-only shape.
     const allowPositional =
@@ -1557,10 +1719,17 @@ export async function runCli(
     const payload = parseFlags(rest, {
       allowPositional,
       rejectDuplicateFlags: group === 'scorecard',
+      singleJson: group === 'questions',
       ...(group === 'owner-items' && subcommand === 'add'
         ? { repeatableKeys: new Set(['ref']) }
         : {}),
+      // A repeated page flag collects into an array, which the handler refuses.
+      // A page input given by both a flag and `--json` is refused while parsing.
+      ...(group === 'questions' && subcommand === 'list'
+        ? { repeatableKeys: PAGE_KEYS, singleSourceKeys: PAGE_KEYS }
+        : {}),
     });
+    refuseUnknownKeys(`${group} ${subcommand}`, payload);
     // `owner-items withdraw` is intercepted before the table handler so it
     // can receive the `CliIo` and the injected confirm gate directly.
     if (group === 'owner-items' && subcommand === 'withdraw') {

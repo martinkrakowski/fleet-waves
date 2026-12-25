@@ -9,7 +9,7 @@ import type { AttemptStateValue } from './value-objects/AttemptState.vo.js';
 import type { AttemptOutcomeValue } from './value-objects/AttemptOutcome.vo.js';
 import type { StopReasonValue } from './value-objects/StopReason.vo.js';
 import type { SeatPlanProps, SeatPlanRole } from './value-objects/SeatPlan.vo.js';
-import { INITIAL_RECORD_SCHEMA_VERSION, isPlainRecordObject } from './record-schema-version.js';
+import { INITIAL_RECORD_SCHEMA_VERSION } from './record-schema-version.js';
 import { pullRequestRefError } from './lane-plan-sidecar.js';
 import { readExactPlainRecord, readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
 import { isSafeSshHost, isValidHostName } from '@fleet/shared';
@@ -102,27 +102,6 @@ export type AttemptFanOutRole = (typeof ATTEMPT_FAN_OUT_ROLES)[number];
 /** Classify a value as a declared fan-out role; anything else is `undefined`. */
 export function parseAttemptFanOutRole(value: unknown): AttemptFanOutRole | undefined {
   return value === 'candidate' || value === 'winner' || value === 'loser' ? value : undefined;
-}
-
-/**
- * The effective fan-out role of an attempt. A plain record without the own
- * `fanOutRole` key (or with an explicit `undefined`) reads as `off`; a declared
- * role reads as itself; every other value or hostile shape reads as `unknown`.
- * Total: never throws and never reads an inherited role.
- */
-export function resolveAttemptFanOutRole(record: unknown): AttemptFanOutRole | 'off' | 'unknown' {
-  try {
-    if (!isPlainRecordObject(record)) {
-      return 'unknown';
-    }
-    if (!Object.hasOwn(record, 'fanOutRole')) {
-      return 'off';
-    }
-    const value = record.fanOutRole;
-    return value === undefined ? 'off' : (parseAttemptFanOutRole(value) ?? 'unknown');
-  } catch {
-    return 'unknown';
-  }
 }
 
 /** Serializable record of one registered, approved bounded work unit. */
@@ -539,6 +518,12 @@ export function classifyFinishReason(finish: unknown): SessionFinishReason | nul
   return 'other';
 }
 
+/** The token total and wall time printed by agy-run when an agy lane started. */
+export interface AgyRunUsageRecord {
+  readonly tokensTotal: number | null;
+  readonly wallSeconds: number | null;
+}
+
 /**
  * Usage measurement for one attempt's opencode session (S3). `costUsd` is
  * what opencode recorded: a free seat records 0 and an unreadable value is
@@ -546,7 +531,7 @@ export function classifyFinishReason(finish: unknown): SessionFinishReason | nul
  * is `null` and `reason` names why.
  */
 export interface AttemptUsageRecord {
-  readonly source: 'opencode-db' | 'opencode-api' | 'unavailable';
+  readonly source: 'opencode-db' | 'opencode-api' | 'agy-run' | 'unavailable';
   readonly readAtIso: string;
   readonly sessionId: string | null;
   readonly steps: number | null;
@@ -559,6 +544,8 @@ export interface AttemptUsageRecord {
   readonly runnerMinutes?: number | null;
   readonly tokensInput: number | null;
   readonly tokensOutput: number | null;
+  /** The agy-run token total; never a copy of `tokensOutput`. */
+  readonly tokensTotal?: number | null;
   readonly tokensReasoning: number | null;
   readonly tokensCacheRead: number | null;
   readonly tokensCacheWrite: number | null;
@@ -699,6 +686,11 @@ export interface AttemptRecord {
    * 'unavailable'`.
    */
   readonly usage?: AttemptUsageRecord | null;
+  /**
+   * The agy-run token total and wall time printed when the lane started, kept
+   * so a later usage read does not need the runner. Absent means not recorded.
+   */
+  readonly agyRunUsage?: AgyRunUsageRecord | null;
   /**
    * Why the attempt stopped (S1). Absent on records written before the
    * field existed; `stopReasonOf` reads that as `unknown`.

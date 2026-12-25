@@ -39,7 +39,7 @@ python3 -m json.tool "$registry.new" >/dev/null && chmod 600 "$registry.new" && 
 | Conductor | `FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE`, `FLEET_SHADOW_PULL_READ_TOKEN_FILE` | absolute 0600 files, no link in the path |
 | API | `FLEET_STATE_DIR` | must be the conductor's: a submitted job is compared with the attempt recorded there |
 | API | `FLEET_RUNNER_DIGEST_FILE` | digests of the runners' credentials |
-| API | `FLEET_RUNNER_CLIENT_DIGEST_FILE` | digests of the conductor's two tokens, scopes `operate` and `read` |
+| API | `FLEET_RUNNER_CLIENT_DIGEST_FILE` | digests of the conductor's two tokens, scopes `operate` and `read`; submit and cancel accept only an `operate` token listed here |
 | API | `runner-registry` in its state directory, 0600 | one `<repository> <runnerId> <hostScope>` per line, one space between fields |
 | Agent | `FLEET_PULL_SHADOW=1` | answers shadow jobs; starts nothing, also when the config has a `laneLauncher` |
 | Agent | `laneLauncher` in its config file | lets the agent start lanes |
@@ -50,6 +50,10 @@ on the attempt. A repository served on two hosts has two lines. A repository kno
 `laneLauncher` has these fields and no others: `runnerScript` and `authFile` (absolute paths outside every worktree root; `authFile`
 is optional), `runnerScriptSha256`, `remotePort` (the session server's port on that host) and `allowedModels` (exact names). A new
 version of the script needs a new hash here, or every start is refused with `lane-runner-script-unverified`.
+
+The repositories a pull start accepts are the keys of `gateCommands` in that same config. A `laneLauncher` with no `gateCommands`
+accepts none, and every start is refused `not-registered`. The `repositories` list printed by `fleet-v2 hostd render-config` is not
+that set.
 
 Run the agent as a service that ends only its main process when it stops (for systemd, `KillMode=process`). Otherwise a restart of
 the agent also ends the clients of lanes it started.

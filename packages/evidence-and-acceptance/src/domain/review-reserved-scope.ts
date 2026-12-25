@@ -7,12 +7,14 @@
  */
 
 import type { ReviewKind } from './evidence-records.js';
-import { wrapUntrusted } from './untrusted-input.js';
+import { INPUT_BOUNDARY_RULE, wrapUntrusted } from './untrusted-input.js';
 
-/** A short extract of the frozen brief: what other units deliver, and what this change owns. */
+/** A short extract of the frozen brief: what other units deliver, what this change owns, and its input boundary line. */
 export interface ReviewReservedScope {
   readonly reservedParts: readonly string[];
   readonly ownedPaths: readonly string[];
+  /** The brief's one `Input-boundary:` line; absent when the brief carries none. */
+  readonly inputBoundary?: string;
 }
 
 /** How a reviewer names a reserved part, as a nit: it is on record and never blocks. */
@@ -35,21 +37,41 @@ export function carriesReservedScope(kind: unknown): boolean {
   return KINDS_WITH_RESERVED_SCOPE.includes(kind);
 }
 
-/** The section of one prompt; empty for another kind, and when the brief reserved nothing. */
+/**
+ * The sections of one prompt; empty for another kind, and when the brief
+ * reserved nothing. The reserved-parts section is rendered only when the brief
+ * has parts, byte for byte as it always was; the input boundary line, when the
+ * brief carries one, adds `INPUT_BOUNDARY_RULE` — the one rule the brief check
+ * also reads, never a second version — followed by the line fenced as data.
+ *
+ * Prompt size: these sections stand outside `REVIEW_PROMPT_FRAMING_RESERVE_BYTES`,
+ * as the reserved-parts section always has; that constant covers a prompt
+ * without a scope. They are bounded by the extract's own limits (the line at
+ * most `MAX_RESERVED_LINE_LENGTH` characters) and by the length of the rule,
+ * and a diff so close to the limit that they do not fit is refused by the
+ * transport's own prompt check, as today.
+ */
 export function reservedScopeSections(
   request: { readonly kind?: ReviewKind; readonly reservedScope?: ReviewReservedScope },
   nonce: string,
 ): readonly string[] {
   const scope = request.reservedScope;
-  if (scope === undefined || scope.reservedParts.length === 0 || !carriesReservedScope(request.kind)) {
+  if (scope === undefined || !carriesReservedScope(request.kind)) {
     return [];
   }
-  const list = (entries: readonly string[]): string[] => entries.map((entry) => `- ${entry}`);
-  const text = [
-    'Reserved for other units:',
-    ...list(scope.reservedParts),
-    'Owned by this change:',
-    ...list(scope.ownedPaths),
-  ].join('\n');
-  return [`${RESERVED_SCOPE_RULE}\n${wrapUntrusted({ label: 'reserved scope', text, nonce })}`];
+  const sections: string[] = [];
+  if (scope.reservedParts.length > 0) {
+    const list = (entries: readonly string[]): string[] => entries.map((entry) => `- ${entry}`);
+    const text = [
+      'Reserved for other units:',
+      ...list(scope.reservedParts),
+      'Owned by this change:',
+      ...list(scope.ownedPaths),
+    ].join('\n');
+    sections.push(`${RESERVED_SCOPE_RULE}\n${wrapUntrusted({ label: 'reserved scope', text, nonce })}`);
+  }
+  if (scope.inputBoundary !== undefined) {
+    sections.push(`${INPUT_BOUNDARY_RULE}\n${wrapUntrusted({ label: 'input boundary', text: scope.inputBoundary, nonce })}`);
+  }
+  return sections;
 }

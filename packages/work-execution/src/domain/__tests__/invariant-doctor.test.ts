@@ -17,6 +17,7 @@ import {
   DOCTOR_ACTION_MENU,
   DOCTOR_CATEGORIES,
   DOCTOR_NEXT_CHECKS,
+  INSPECT_HOST_CHECKLIST,
   INVARIANT_ALLOWED_ACTIONS,
   INVARIANT_GLOSSARY,
   isBlindDrivenEvidence,
@@ -59,6 +60,16 @@ function pollutedKey(key: string): unknown {
 
 const CTX = { invariantId: 'INV1', blindDriven: false } as const;
 const ANSWER = { category: 'stalled-gate', confidence: 0.8, action: 'DA-resume', nextCheck: 'none', summary: 'Runs are gating with no job.' };
+
+describe('INSPECT_HOST_CHECKLIST', () => {
+  it('is short fixed text naming the host checks and no host-specific detail', () => {
+    expect(INSPECT_HOST_CHECKLIST.length).toBeLessThanOrEqual(300);
+    for (const term of ['disk space', 'memory', 'swap', "lane server's health", 'stale locks', 'clock drift']) {
+      expect(INSPECT_HOST_CHECKLIST.toLowerCase()).toContain(term);
+    }
+    expect(INSPECT_HOST_CHECKLIST).not.toMatch(/[/\\]|\b(ssh|systemctl|journalctl|sudo)\b|@|:/);
+  });
+});
 
 describe('buildDoctorEvidenceBundle', () => {
   it('builds a bundle of the invariant id, the time and the redacted excerpts', () => {

@@ -11,14 +11,13 @@
  * can later supply exactly the same answers to the same function.
  *
  * No rule of the file format is decided here: the candidate is checked with
- * the real `parseInstallation` before it is returned, so a plan can only
- * ever propose what the loader would accept.
+ * `checkWritableInstallation`, the check of the write itself, before it is
+ * returned, so a plan can only ever propose what a write would accept.
  */
 
 import { join } from "node:path";
 
 import {
-  parseInstallation,
   type ChainsSection,
   type HostSection,
   type RunnerCapabilityDeclaration,
@@ -35,6 +34,7 @@ import type {
 
 import type { HostDraftCandidate, HostDraftInput } from "../hosts/draft.js";
 import { draftHost } from "../hosts/draft.js";
+import { checkWritableInstallation } from "../hosts/validate.js";
 import { serialiseInstallationCandidate } from "../hosts/write.js";
 import type { InitDetection } from "./detect.js";
 
@@ -433,11 +433,11 @@ export function buildInitPlan(
     ...(answers.waves !== undefined ? { waves: answers.waves } : {}),
   };
 
-  // The loader has the last word, here as everywhere: a plan the real
-  // parser refuses is a refusal with the loader's own text.
-  const parsed = parseInstallation(candidate);
-  if (!parsed.ok) {
-    return { ok: false, errors: parsed.errors };
+  // The write's rules have the last word: a plan the write would refuse is a
+  // refusal with the same text.
+  const checked = checkWritableInstallation(candidate);
+  if (!checked.ok) {
+    return { ok: false, errors: checked.errors };
   }
 
   const credentials: InitCredentialEntry[] = [];

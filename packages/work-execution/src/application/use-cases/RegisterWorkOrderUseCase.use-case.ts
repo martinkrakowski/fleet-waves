@@ -459,6 +459,15 @@ function isCleanIdToken(value: unknown): boolean {
   return trimmed === '' || (trimmed.length <= MAX_ID_LENGTH && ID_TOKEN_PATTERN.test(trimmed) && !containsAnySecretPattern(trimmed));
 }
 
+/** A work order id, own or prerequisite, is stored as sent, so one with outer spaces is refused. Blank is not padding. */
+function isPaddedId(value: unknown): boolean {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const trimmed = value.trim();
+  return trimmed !== '' && trimmed !== value;
+}
+
 type RegisterRequestRead =
   | { readonly ok: true; readonly request: RegisterWorkOrderRequest }
   | { readonly ok: false; readonly field: RegisterWorkOrderInvalidField };
@@ -481,7 +490,7 @@ function readRegisterRequest(request: unknown): RegisterRequestRead {
       return { ok: false, field };
     }
   }
-  if (!isCleanIdToken(snapshot.workOrderId)) {
+  if (!isCleanIdToken(snapshot.workOrderId) || isPaddedId(snapshot.workOrderId)) {
     return { ok: false, field: 'workOrderId' };
   }
   if (!isCleanIdToken(snapshot.projectId)) {
@@ -531,7 +540,7 @@ function readRegisterRequest(request: unknown): RegisterRequestRead {
   let prerequisites: readonly unknown[] | undefined;
   if (snapshot.prerequisiteWorkOrderIds !== undefined) {
     const read = readDenseUnknownArray(snapshot.prerequisiteWorkOrderIds, MAX_PREREQUISITE_WORK_ORDER_IDS);
-    if (read === null || !read.every((entry) => isCleanIdToken(entry) && typeof entry === 'string')) {
+    if (read === null || !read.every((entry) => typeof entry === 'string' && isCleanIdToken(entry) && !isPaddedId(entry))) {
       return { ok: false, field: 'prerequisiteWorkOrderIds' };
     }
     prerequisites = read;

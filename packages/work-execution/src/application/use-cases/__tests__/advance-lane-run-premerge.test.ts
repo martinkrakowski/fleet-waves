@@ -23,6 +23,7 @@ import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { buildLaneRunStepKey, laneRunPremergeKey, laneRunStopForceKey, laneRunStopKey } from '../../../domain/lane-run-keys.js';
 import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
+import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import { laneRunJournalPendingIntent, laneRunJournalState } from '../../../domain/lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
@@ -800,6 +801,83 @@ describe('AdvanceLaneRunUseCase premerge act (KS7a-2)', () => {
       state: 'success',
       description: 'pre-merge receipt recorded',
     });
+  });
+
+  /** A minor-only `failed` receipt that names a request (`requestId`). */
+  function minorFailFor(requestId: string): FindLatestReceiptOfKindResult {
+    const answer = failedReceipt([
+      { findingId: 'finding-1', severity: 'minor', summary: 'a minor to fix', filePath: 'src/ex.ts', line: 4 },
+    ]);
+    return answer.outcome === 'found' ? { outcome: 'found', receipt: { ...answer.receipt, requestId } } : answer;
+  }
+
+  async function seedConductorPreMerge(harness: Harness, requestId: string): Promise<void> {
+    const built = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: 'pre-merge', seatIndex: 0, attemptOrdinal: null, head12: HEAD12, retry: null,
+    });
+    if (!built.ok) throw new Error('key');
+    await appendIntent(harness, built.key, requestId, NOW);
+    await appendResult(harness, built.key, 'completed', 'review-passed', NOW);
+  }
+
+  it('a minor-only fail from a review the run did not request posts failure and sends the run to fixing', async () => {
+    const harness = await mergingHarness();
+    await seedConductorPreMerge(harness, 'review-conductor-1');
+    harness.setReceiptAnswer(minorFailFor('review-external-1'));
+    expect(await advance(harness)).toMatchObject({ step: 'premerge', reasonCode: 'premerge-failure' });
+    expect(harness.forgeRequests[0]!.status).toMatchObject({ state: 'failure', description: 'findings: 1' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+  });
+
+  it("a minor-only fail answering the run's own pre-merge request is no failure: the hold waits for the owner receipt", async () => {
+    const harness = await mergingHarness(runRecord(), { premergeMode: 'auto-attest' });
+    await seedConductorPreMerge(harness, 'review-conductor-1');
+    harness.setReceiptAnswer(minorFailFor('review-conductor-1'));
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    expect(harness.forgeRequests.map((request) => request.status?.state)).toEqual(['pending']);
+  });
+
+  it('a run already waiting on a pending premerge intent posts failure and enters fixing once an outside fail is recorded', async () => {
+    const harness = await mergingHarness();
+    await seedConductorPreMerge(harness, 'review-conductor-1');
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'premerge-pending' });
+    harness.setReceiptAnswer(minorFailFor('review-external-1'));
+    expect(await advance(harness)).toMatchObject({ step: 'premerge', reasonCode: 'premerge-failure' });
+    expect(harness.forgeRequests.map((request) => request.status?.state)).toEqual(['pending', 'failure']);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+  });
+
+  it('a nit-only outside fail reads passed: a fix brief would name nothing', () => {
+    const answer = failedReceipt([{ findingId: 'finding-1', severity: 'nit', summary: 'a nit', filePath: null, line: null }]);
+    if (answer.outcome !== 'found') throw new Error('fixture');
+    const receipt = { ...answer.receipt, requestId: 'review-external-1' };
+    expect(preMergeOutcomeOf(receipt, { runId: RUN_ID, tier: 2, round: 0 }, [])).toBe('passed');
+  });
+
+  it('an outside minor-only fail reads passed when no fix round is left, and for tier 1', () => {
+    const answer = minorFailFor('review-external-1');
+    if (answer.outcome !== 'found') throw new Error('fixture');
+    const outcome = (tier: 1 | 2, round: number, fixRoundLimit?: 1) =>
+      preMergeOutcomeOf(answer.receipt, { runId: RUN_ID, tier, round, fixRoundLimit }, []);
+    expect([outcome(2, 0), outcome(2, 1), outcome(2, 2), outcome(1, 0)]).toEqual(['failed', 'failed', 'passed', 'passed']);
+    expect([outcome(2, 0, 1), outcome(2, 1, 1)]).toEqual(['failed', 'passed']);
+  });
+
+  it('after premerge success was posted, a later outside minor-only fail changes nothing', async () => {
+    const harness = await mergingHarness(runRecord(), { premergeMode: 'auto-attest' });
+    await appendIntent(harness, premergeKey(), 'forge-earlier', NOW);
+    await appendResult(harness, premergeKey(), 'completed', 'premerge-success', NOW);
+    harness.setReceiptAnswer(minorFailFor('review-external-1'));
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'owner-merge' });
+  });
+
+  it('a success posted for another head of the round does not release the fail', async () => {
+    const harness = await mergingHarness(runRecord(), { premergeMode: 'auto-attest' });
+    await appendIntent(harness, premergeKey(OTHER_HEAD12), 'forge-earlier', NOW);
+    await appendResult(harness, premergeKey(OTHER_HEAD12), 'completed', 'premerge-success', NOW);
+    harness.setReceiptAnswer(minorFailFor('review-external-1'));
+    expect(await advance(harness)).toMatchObject({ step: 'premerge', reasonCode: 'premerge-failure' });
+    expect(harness.forgeRequests.map((request) => request.status?.state)).toEqual(['failure']);
   });
 
   it('RV3: a zero-finding failed pre-merge receipt is an unparseable verdict and parks ambiguous pre-merge, posting nothing', async () => {

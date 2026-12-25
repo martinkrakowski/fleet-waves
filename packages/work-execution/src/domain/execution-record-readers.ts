@@ -8,7 +8,7 @@
  */
 
 import { containsSecretShape } from '@fleet/shared';
-import { snapshotPlainDataRecord } from './plain-record-reads.js';
+import { findInheritedPropertyDescriptor, snapshotPlainDataRecord } from './plain-record-reads.js';
 import {
   readRecordSchemaVersion,
   isPlainRecordObject,
@@ -34,6 +34,7 @@ import {
   type AttemptSeatPlanRefreshRecord,
   type AttemptSeatSelectionRecord,
   type AttemptUsageRecord,
+  type AgyRunUsageRecord,
   type SessionFinishReason,
   type TerminalErrorClass,
   SESSION_FINISH_REASONS,
@@ -478,6 +479,58 @@ function readTerminalFields(snap: Record<string, unknown>): Partial<AttemptUsage
   return out;
 }
 
+/** A finite, non-negative number, or `null` for anything else. */
+function nonNegativeFiniteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/**
+ * The agy-run start measurement as a fresh record holding only the two declared
+ * numbers. Anything but a plain, not array-like object reads as absent rather
+ * than making the whole attempt malformed.
+ */
+function readAgyRunUsage(value: unknown): AgyRunUsageRecord | undefined {
+  if (!isPlainRecordObject(value) || Object.hasOwn(value, 'length')) {
+    return undefined;
+  }
+  return {
+    tokensTotal: nonNegativeFiniteOrNull(Object.getOwnPropertyDescriptor(value, 'tokensTotal')?.value),
+    wallSeconds: nonNegativeFiniteOrNull(Object.getOwnPropertyDescriptor(value, 'wallSeconds')?.value),
+  };
+}
+
+/** `record` with a stored `agyRunUsage` read as `readAttemptRecord` reads it. */
+function withStoredAgyRunUsage(record: AttemptRecord): AttemptRecord {
+  if (record.agyRunUsage === undefined) {
+    return record;
+  }
+  const { agyRunUsage, ...rest } = record;
+  const read = readAgyRunUsage(agyRunUsage);
+  return read === undefined ? rest : { ...rest, agyRunUsage: read };
+}
+
+/** `record` without a stored `usage.tokensTotal` that is not a finite, non-negative number. */
+function withStoredTokensTotal(record: AttemptRecord): AttemptRecord {
+  const usage: unknown = record.usage;
+  if (!isPlainRecordObject(usage) || !Object.hasOwn(usage, 'tokensTotal')) {
+    return record;
+  }
+  if (nonNegativeFiniteOrNull(usage.tokensTotal) !== null) {
+    return record;
+  }
+  const copy = { ...usage };
+  delete copy.tokensTotal;
+  return { ...record, usage: copy as unknown as AttemptUsageRecord };
+}
+
+/**
+ * The agy-run fields of a stored attempt, for a store that keeps the rest of the record as it is: a
+ * malformed value is dropped, never a reason to refuse the record. Nothing else is checked.
+ */
+export function readStoredAgyRunFields(record: AttemptRecord): AttemptRecord {
+  return withStoredTokensTotal(withStoredAgyRunUsage(record));
+}
+
 /** The usage block: null, or a plain data record matching `AttemptUsageRecord`. */
 function readAttemptUsage(value: unknown): AttemptUsageRecord | null {
   if (value === null) {
@@ -488,10 +541,16 @@ function readAttemptUsage(value: unknown): AttemptUsageRecord | null {
     malformed();
   }
   const source = snap.source;
-  if (source !== 'opencode-db' && source !== 'opencode-api' && source !== 'unavailable') {
+  if (
+    source !== 'opencode-db' &&
+    source !== 'opencode-api' &&
+    source !== 'agy-run' &&
+    source !== 'unavailable'
+  ) {
     malformed();
   }
   const runnerMinutes = readOptionalRunnerMinutes(snap.runnerMinutes);
+  const tokensTotal = nonNegativeFiniteOrNull(snap.tokensTotal);
   return {
     source: source as AttemptUsageRecord['source'],
     readAtIso: requiredString(snap, 'readAtIso'),
@@ -501,6 +560,7 @@ function readAttemptUsage(value: unknown): AttemptUsageRecord | null {
     ...(runnerMinutes === undefined ? {} : { runnerMinutes }),
     tokensInput: nullableNonNegativeSafeInt(snap, 'tokensInput'),
     tokensOutput: nullableNonNegativeSafeInt(snap, 'tokensOutput'),
+    ...(tokensTotal === null ? {} : { tokensTotal }),
     tokensReasoning: nullableNonNegativeSafeInt(snap, 'tokensReasoning'),
     tokensCacheRead: nullableNonNegativeSafeInt(snap, 'tokensCacheRead'),
     tokensCacheWrite: nullableNonNegativeSafeInt(snap, 'tokensCacheWrite'),
@@ -619,6 +679,87 @@ function readAttemptSeatOverride(value: unknown): AttemptSeatOverrideRecord | nu
   };
 }
 
+/** The stored override with only its declared fields, or unreadable. Never throws and never echoes the value. */
+export function readStoredSeatOverride(
+  value: unknown,
+): { readonly ok: true; readonly override: AttemptSeatOverrideRecord | null } | { readonly ok: false } {
+  try {
+    return { ok: true, override: readAttemptSeatOverride(value) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+const SEAT_OVERRIDE_FIELDS: readonly string[] = ['model', 'agent', 'variant', 'reason', 'setBy', 'expiresAtIso'];
+const UNDECLARED_SEAT_OVERRIDE_FIELD =
+  'Seat override accepts only model, agent, variant, reason, setBy and expiresAtIso';
+
+/** A requested seat override as a new record (`undefined` for none), or a fixed refusal reason. */
+export type RequestedSeatOverrideRead =
+  | { readonly ok: true; readonly override: AttemptSeatOverrideRecord | undefined }
+  | { readonly ok: false; readonly reason: string };
+
+/** Why a requested override is not plain data: a declared field that is not, else a further key. */
+function hiddenSeatOverrideReason(value: object): string {
+  const hidden = SEAT_OVERRIDE_FIELDS.find((field) => {
+    const own = findInheritedPropertyDescriptor(value, field, 1);
+    return own !== undefined && !isPlainDataDescriptor(own.descriptor);
+  });
+  return hidden === undefined
+    ? UNDECLARED_SEAT_OVERRIDE_FIELD
+    : `Seat override field '${hidden}' must be a plain data value`;
+}
+
+/**
+ * The record of the declared fields of a plain data snapshot. An absent `reason`,
+ * `setBy` or `expiresAtIso` is kept empty, for the caller's own check of that field.
+ */
+function seatOverrideFromSnapshot(snap: Record<string, unknown>): RequestedSeatOverrideRead {
+  const entries = Object.entries(snap).filter(([, entry]) => entry !== undefined);
+  if (entries.some(([key]) => !SEAT_OVERRIDE_FIELDS.includes(key))) {
+    return { ok: false, reason: UNDECLARED_SEAT_OVERRIDE_FIELD };
+  }
+  const notText = entries.find(([, entry]) => typeof entry !== 'string');
+  if (notText !== undefined) {
+    return { ok: false, reason: `Seat override field '${notText[0]}' must be text` };
+  }
+  const fields = Object.fromEntries(entries) as Partial<AttemptSeatOverrideRecord>;
+  const { model = '', agent, variant, reason = '', setBy = '', expiresAtIso = '' } = fields;
+  if (model.trim() === '') {
+    return { ok: false, reason: "Seat override requires a non-empty 'model'" };
+  }
+  const blank = (['agent', 'variant'] as const).find((key) => fields[key]?.trim() === '');
+  if (blank !== undefined) {
+    return { ok: false, reason: `Seat override field '${blank}' must not be empty when present` };
+  }
+  const optional = { ...(agent === undefined ? {} : { agent }), ...(variant === undefined ? {} : { variant }) };
+  return { ok: true, override: { model, reason, setBy, expiresAtIso, ...optional } };
+}
+
+/**
+ * The seat override of a dispatch request: a plain object holding only the
+ * declared fields, all text. Anything else is refused rather than dropped, so a
+ * misspelt key never changes what runs. A key with the value `undefined` counts
+ * as absent, and so does an override of `undefined` or `null`. Never throws,
+ * never runs an accessor, never echoes an input value.
+ */
+export function readRequestedSeatOverride(value: unknown): RequestedSeatOverrideRead {
+  if (value === undefined || value === null) {
+    return { ok: true, override: undefined };
+  }
+  try {
+    if (!isPlainRecordObject(value)) {
+      return { ok: false, reason: 'Seat override must be a plain object' };
+    }
+    const snap = snapshotPlainDataRecord(value);
+    return snap === null
+      ? { ok: false, reason: hiddenSeatOverrideReason(value) }
+      : seatOverrideFromSnapshot(snap);
+  } catch {
+    return { ok: false, reason: 'Seat override cannot be read' };
+  }
+}
+
 /** The seat plan block: null, or a descriptor-safe copy parsed and cleaned by `SeatPlan`. */
 function readAttemptSeatPlan(value: unknown): SeatPlanProps | null {
   if (value === null) {
@@ -663,6 +804,7 @@ interface AttemptOptionalFields {
   dispatchRevision?: number;
   seatOverride?: AttemptSeatOverrideRecord | null;
   usage?: AttemptUsageRecord | null;
+  agyRunUsage?: AgyRunUsageRecord;
   seatPlan?: SeatPlanProps | null;
   seatPlanRefresh?: AttemptSeatPlanRefreshRecord | null;
   seatSelection?: AttemptSeatSelectionRecord | null;
@@ -716,6 +858,10 @@ function assignAttemptRecordFields(snap: Record<string, unknown>): AttemptOption
   }
   if (snap.usage !== undefined) {
     out.usage = readAttemptUsage(snap.usage);
+  }
+  const agyRunUsage = readAgyRunUsage(snap.agyRunUsage);
+  if (agyRunUsage !== undefined) {
+    out.agyRunUsage = agyRunUsage;
   }
   if (snap.seatSelection !== undefined) {
     out.seatSelection = readAttemptSeatSelection(snap.seatSelection);

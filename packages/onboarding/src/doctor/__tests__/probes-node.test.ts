@@ -10,7 +10,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 // `resolveRepoRoot` walks up from this module's own URL; pointing
 // `fileURLToPath` at a path with no `bin/ocm-run` ancestor makes the
@@ -132,12 +132,9 @@ describe('createNodeDoctorProbes', () => {
 
   it('refuses an unsafe ssh host or a NUL-bearing argv without reaching the executor', async () => {
     const ssh = fakeExecutor({});
-    const probes = createNodeDoctorProbes({
-      localExecutor: ssh.executor,
-      worktreeRoot: '/worktrees',
-    });
+    const probes = createNodeDoctorProbes({ localExecutor: ssh.executor });
     await expect(probes.hostReachable('bad host')).resolves.toBe(false);
-    await expect(probes.worktreeRootWritable('-dash-alias')).resolves.toBe(false);
+    await expect(probes.worktreeRootWritable('-dash-alias', '/worktrees')).resolves.toBe(false);
     await expect(probes.fileMode('lane-host', '/bad\0path')).resolves.toBeUndefined();
     expect(ssh.calls).toHaveLength(0);
   });
@@ -260,15 +257,57 @@ describe('createNodeDoctorProbes', () => {
     ]);
   });
 
-  it('tests worktree root writability with `test -w`', async () => {
+  it('tests the root that the host names', async () => {
     const local = fakeExecutor({});
-    const probes = createNodeDoctorProbes({
-      localExecutor: local.executor,
-      worktreeRoot: '/worktrees',
-    });
-    await expect(probes.worktreeRootWritable('local')).resolves.toBe(true);
-    expect(local.calls[0]?.argv).toEqual(['test', '-w', '/worktrees']);
-    expect(local.calls[0]?.options?.timeoutMs).toBe(10_000);
+    const probes = createNodeDoctorProbes({ localExecutor: local.executor });
+    await expect(probes.worktreeRootWritable('local', '/srv/my work')).resolves.toBe(true);
+    await expect(probes.worktreeRootWritable('lane-host', '/srv/my work')).resolves.toBe(true);
+    const overSsh = (flag: string): string[] => [
+      'ssh',
+      '-o',
+      'BatchMode=yes',
+      '-o',
+      'ConnectTimeout=10',
+      'lane-host',
+      '--',
+      'sh',
+      '-c',
+      posixQuote(['test', flag, '/srv/my work'].map(posixQuote).join(' ')),
+    ];
+    expect(local.calls.map((call) => call.argv)).toEqual([
+      ['test', '-d', '/srv/my work'],
+      ['test', '-w', '/srv/my work'],
+      overSsh('-d'),
+      overSsh('-w'),
+    ]);
+    expect(local.calls.map((call) => call.options?.timeoutMs)).toEqual([
+      10_000, 10_000, 10_000, 10_000,
+    ]);
+  });
+
+  it('answers not writable when the write test fails on a directory', async () => {
+    const local = fakeExecutor(({ argv }) => ({
+      exitCode: argv[1] === '-w' ? 1 : 0,
+      signal: null,
+      stdout: '',
+      stderr: '',
+    }));
+    const probes = createNodeDoctorProbes({ localExecutor: local.executor });
+    await expect(probes.worktreeRootWritable('local', '/work')).resolves.toBe(false);
+  });
+
+  it('answers not writable for a path that is not a directory or does not exist', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'doctor-root-'));
+    try {
+      const file = join(dir, 'file');
+      writeFileSync(file, '');
+      const probes = createNodeDoctorProbes();
+      await expect(probes.worktreeRootWritable('local', dir)).resolves.toBe(true);
+      await expect(probes.worktreeRootWritable('local', file)).resolves.toBe(false);
+      await expect(probes.worktreeRootWritable('local', join(dir, 'absent'))).resolves.toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('passes a configured timeout budget to every platform probe', async () => {
@@ -581,6 +620,12 @@ describe('createNodeDoctorProbes', () => {
   });
 
   it('honours a serviceEnv function and treats null or undefined env as no token', async () => {
+    // A null `serviceEnv` reads the process environment, which may hold a token on the host.
+    vi.stubEnv('GH_TOKEN', '');
+    vi.stubEnv('GITHUB_TOKEN', '');
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
     const local = fakeExecutor({});
     const probes = createNodeDoctorProbes({
       localExecutor: local.executor,
@@ -1440,7 +1485,7 @@ describe('createNodeDoctorProbes untrusted executor answers', () => {
     expect(await probes.commandAvailable('lane-host', 'git')).toBe(false);
     expect(await probes.toolVersion('lane-host', toolId)).toBeUndefined();
     expect(await probes.fileMode('lane-host', '/etc/x')).toBeUndefined();
-    expect(await probes.worktreeRootWritable('lane-host')).toBe(false);
+    expect(await probes.worktreeRootWritable('lane-host', '/work')).toBe(false);
     expect(await probes.ciRunnerSlot!('lane-host', 'runner.service')).toBe('unknown');
     expect(await probes.loginShell!('lane-host')).toBe('unknown');
     expect((await probes.serverProbe('lane-host', 4096)).outcome).toBe('unknown');

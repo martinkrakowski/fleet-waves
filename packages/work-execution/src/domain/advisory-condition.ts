@@ -475,10 +475,26 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
     }
     return tokens;
   },
+  // `sig=<signature> ...`: the signatures; run counts and times are jitter. Above eight failing
+  // signatures the shown ones depend on the run counts, so the whole set is one fixed token.
+  INV18: (evidence) => {
+    if (evidence.some((line) => /^failingSignatures=[0-9]+$/.test(line))) return ['failingSignatures>8'];
+    const tokens = evidence.flatMap((line) => line.match(/^sig=[^ ]+/) ?? []);
+    return [...new Set(tokens)].sort((a, b) => Number(a > b) - Number(a < b));
+  },
   // `state=<state>`: the pending count and the age are jitter.
   INV19: (evidence) => evidence.filter((line) => /^state=[a-z-]+$/.test(line)),
   // The finding lines `<code> <host>/<unit>`; the counts are jitter.
   INV23: (evidence) => evidence.filter((line) => /^[a-z-]+ [a-z0-9-]+\//.test(line)),
+  // `stranded=<n>` and `<order id>=<code>`: the count bucket and the distinct codes; never an order id.
+  INV24: (evidence) => {
+    const counts = evidence.flatMap((line) => {
+      const match = line.match(/^stranded=(\d+)$/);
+      return match ? [`stranded${bucketDigitRun(match[1] ?? '0')}`] : [];
+    });
+    const codes = evidence.flatMap((line) => line.match(/(?<==)(?:dead-prerequisite|never-started)$/) ?? []);
+    return [...counts, ...[...new Set(codes)].sort((a, b) => Number(a > b) - Number(a < b))];
+  },
 });
 
 /**
@@ -486,7 +502,8 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
  * tokens, but wrong for tokens whose digits are labels, not magnitudes: unescaped, it
  * collapses `branch=release-1` and `branch=release-2` (INV17) and the distinct p50
  * buckets `121-300s` and `301-600s` (INV11) onto the same digest text, so a material
- * change between those labels would be missed. For those two invariants each digit is
+ * change between those labels would be missed. The same holds for the line numbers in
+ * the signatures of INV18 and the unit names of INV23. For those invariants each digit is
  * therefore escaped as `~` + a letter before digesting. The escape character itself is
  * doubled (`~` → `~~`) so a literal `~` in a label can never read as an escaped digit:
  * the mapping is decodable left to right, hence injective, and label digits keep being
@@ -522,11 +539,11 @@ export function computeMaterialSignature(input: unknown, isProxy: IsProxy): Mate
   const projectedTokens: readonly string[] = isBlindDrivenEvidence(lines)
     ? ['blind', invariantId]
     : SIGNATURE_PROJECTIONS[invariantId](lines);
-  // INV11, INV17 and INV23 tokens carry label digits, not magnitudes, so they are escaped
+  // INV11, INV17, INV18 and INV23 tokens carry label digits, not magnitudes, so they are escaped
   // before digesting (see `escapeDigestLabelDigits`); every other invariant keeps the
   // magnitude bucketing of its count tokens.
   const digestTokens =
-    invariantId === 'INV11' || invariantId === 'INV17' || invariantId === 'INV23'
+    invariantId === 'INV11' || invariantId === 'INV17' || invariantId === 'INV18' || invariantId === 'INV23'
       ? escapeDigestLabelDigits(projectedTokens)
       : projectedTokens;
   const signature = computeEvidenceDigest(invariantId, digestTokens);
