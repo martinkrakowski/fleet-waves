@@ -52,6 +52,32 @@ describe('checkBriefDepends', () => {
     expect(run(input({ notes: 'DEPENDS: None (after BA-9)', dispatch: 'DEPENDS: NONE' }))).toEqual(none);
   });
 
+  it('ids on a none line are ignored on both sides', () => {
+    const none = { verdict: 'ready', reason: 'depends-none' };
+    expect(run(both('DEPENDS: none (after BA-9)'))).toEqual(none);
+    expect(run(input({ notes: 'DEPENDS: none', dispatch: 'DEPENDS: none, was BA-9' }))).toEqual(none);
+  });
+
+  it('none on either side with ids anywhere returns format', () => {
+    const pairs = [
+      ['DEPENDS: none', 'DEPENDS: BA-1'],
+      ['DEPENDS: BA-1', 'DEPENDS: none (BA-1)'],
+      ['DEPENDS: none\nDEPENDS: BA-1', 'DEPENDS: BA-1'],
+      ['DEPENDS: BA-1', 'DEPENDS: BA-1\nDEPENDS: none'],
+      ['DEPENDS: none', 'DEPENDS: none\nSee DEPENDS: of BA-1'],
+    ];
+    for (const [notes, dispatch] of pairs) {
+      expect(run(input({ notes, dispatch }))).toEqual(disagree);
+    }
+  });
+
+  it('none needs a boundary after it', () => {
+    expect(run(input({ notes: 'DEPENDS: nonetheless BA-1' }))).toEqual(resolved);
+    for (const line of ['DEPENDS: nonesuch', 'DEPENDS: none-yet', 'DEPENDS: none2']) {
+      expect(run(both(line))).toEqual(missing);
+    }
+  });
+
   it('a dispatch without a declaration is not ready when the notes say none', () => {
     expect(run(input({ notes: 'DEPENDS: none', dispatch: 'no declaration' }))).toEqual(missing);
   });

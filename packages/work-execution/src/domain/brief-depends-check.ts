@@ -55,7 +55,9 @@ const RESERVED_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype
 const FENCE_OPEN = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t\r]*$/;
 const WORD = /[A-Za-z0-9-]+/g;
-const ID = /^[A-Z][A-Z0-9-]*[0-9][A-Za-z0-9-]*$/;
+/** `[A-Z][A-Z0-9-]*[0-9]...` over a word; the two classes are disjoint, so matching is linear. */
+const ID = /^[A-Z][A-Z-]*[0-9]/;
+const NONE = /^none(?![A-Za-z0-9-])/i;
 const NOTES_FIELD = 'DEPENDS:';
 /** A dispatch line that declares dependencies, as opposed to prose that names the field. */
 const DISPATCH_DECLARATION = /^[ \t>*-]*DEPENDS:/;
@@ -91,33 +93,47 @@ function declaredIds(value: string): readonly string[] | null {
 }
 
 function isNone(value: string): boolean {
-  return value.trim().toLowerCase().startsWith('none');
+  return NONE.test(value.trim());
 }
 
-/** The ids of the column-0 `DEPENDS` lines, or null when there is none or one cannot be read. */
-function notesIds(lines: readonly string[]): ReadonlySet<string> | null {
-  const values = lines.filter((line) => line.startsWith(NOTES_FIELD)).map((line) => line.slice(NOTES_FIELD.length));
-  const read = values.map((value) => (isNone(value) ? [] : declaredIds(value)));
-  const usable = read.filter((ids) => ids !== null);
-  return values.length === 0 || usable.length !== read.length ? null : new Set(usable.flat());
-}
-
-interface DispatchDepends {
+interface Side {
   readonly ids: ReadonlySet<string>;
   /** True when a declaration exists. */
   readonly declared: boolean;
+  /** True when a declaration says `none`; the ids on that line are ignored. */
+  readonly saysNone: boolean;
 }
 
-/** Every id on a line that names the field, or null when a declaration cannot be read. */
-function dispatchIds(lines: readonly string[]): DispatchDepends | null {
+/** The declarations and the other ids of one side, or null when a declaration cannot be read. */
+function readSide(values: readonly string[], others: readonly string[]): Side | null {
+  const read = values.filter((value) => !isNone(value)).map(declaredIds);
+  const usable = read.filter((ids) => ids !== null);
+  if (usable.length !== read.length) {
+    return null;
+  }
+  const ids = new Set([...usable.flat(), ...others.flatMap(idsIn)]);
+  return { ids, declared: values.length > 0, saysNone: values.some(isNone) };
+}
+
+/** The column-0 `DEPENDS` lines. */
+function notesSide(lines: readonly string[]): Side | null {
+  const values = lines.filter((line) => line.startsWith(NOTES_FIELD)).map((line) => line.slice(NOTES_FIELD.length));
+  return readSide(values, []);
+}
+
+/** Every line that names the field: a declaration, or prose whose ids count too. */
+function dispatchSide(lines: readonly string[]): Side | null {
   const naming = lines.filter((line) => line.includes(NOTES_FIELD));
   const values = naming
     .filter((line) => DISPATCH_DECLARATION.test(line))
     .map((line) => line.replace(DISPATCH_DECLARATION, ''));
-  if (values.some((value) => !isNone(value) && declaredIds(value) === null)) {
-    return null;
-  }
-  return { ids: new Set(naming.flatMap(idsIn)), declared: values.length > 0 };
+  return readSide(values, naming.filter((line) => !DISPATCH_DECLARATION.test(line)));
+}
+
+/** Unequal id sets, or `none` on either side while either side names an id. */
+function disagrees(notes: Side, dispatch: Side): boolean {
+  const none = notes.saysNone || dispatch.saysNone;
+  return !sameIds(notes.ids, dispatch.ids) || (none && notes.ids.size > 0);
 }
 
 function sameIds(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
@@ -174,14 +190,15 @@ function judge(ids: ReadonlySet<string>, input: BriefDependsCheckInput): BriefDe
 }
 
 function compare(notes: readonly string[], dispatch: readonly string[], input: BriefDependsCheckInput): BriefDependsCheckResult {
-  const wanted = notesIds(notes);
-  const sent = dispatchIds(dispatch);
-  if (wanted === null || sent === null) {
+  const noted = notesSide(notes);
+  const sent = dispatchSide(dispatch);
+  if (noted === null || !noted.declared || sent === null) {
     return result('format', 'depends-missing');
   }
-  if (!sameIds(wanted, sent.ids)) {
+  if (disagrees(noted, sent)) {
     return result('format', 'depends-disagree');
   }
+  const wanted = noted.ids;
   if (wanted.size > MAX_IDS) {
     return result('unknown', 'invalid-input');
   }

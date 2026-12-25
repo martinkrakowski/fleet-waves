@@ -75,7 +75,19 @@ const LOG_OUTPUT = createCodec(
   { isProxy: types.isProxy },
 );
 
-const TOKEN_PATTERN = /^[A-Z][A-Z0-9-]*[0-9][A-Za-z0-9-]*$/;
+const MAX_TOKEN_LENGTH = 128;
+/** `[A-Z][A-Z0-9-]*[0-9][A-Za-z0-9-]*`, written as two linear tests. */
+const TOKEN_CHARACTERS = /^[A-Za-z0-9-]+$/;
+const TOKEN_START = /^[A-Z][A-Z-]*[0-9]/;
+
+function isSearchToken(token: unknown): token is string {
+  return (
+    typeof token === 'string' &&
+    token.length <= MAX_TOKEN_LENGTH &&
+    TOKEN_CHARACTERS.test(token) &&
+    TOKEN_START.test(token)
+  );
+}
 
 /** The token as a whole word: neither neighbour is a letter or a digit. */
 function wholeWordPattern(token: string): string {
@@ -190,8 +202,7 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
 
   public async commitMentionsToken(request: PinnedCommitTokenRequest): Promise<PinnedTokenMention> {
     const { repositoryPath, commit, token } = request;
-    const searchable = typeof token === 'string' && TOKEN_PATTERN.test(token);
-    if (!searchable || !isPinnedCheckout(repositoryPath, commit) || !(await this.isCommit(request))) {
+    if (!isSearchToken(token) || !isPinnedCheckout(repositoryPath, commit) || !(await this.isCommit(request))) {
       return 'unreadable';
     }
     const run = await this.runGit(repositoryPath, [

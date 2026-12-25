@@ -215,6 +215,13 @@ describe('PinnedCommitReadAdapter', () => {
     expect(recorded.filter((argv) => argv.includes('log'))).toEqual([]);
   });
 
+  it('searches a token of 128 characters and runs no git for 129', async () => {
+    const { adapter, recorded } = scripted(HIT);
+    expect(await adapter.commitMentionsToken({ ...SEARCH, token: `A${'1'.repeat(128)}` })).toBe('unreadable');
+    expect(recorded).toEqual([]);
+    expect(await adapter.commitMentionsToken({ ...SEARCH, token: `A${'1'.repeat(127)}` })).toBe('mentioned');
+  });
+
   it('a malformed dependency id never reaches git', async () => {
     const { adapter, recorded } = scripted(HIT);
     for (const token of ['', 'ba-1', 'BA', '-BA1', 'BA-1|x', 'BA-1;x', 'BA-1.*', 'BA-1\nx']) {
