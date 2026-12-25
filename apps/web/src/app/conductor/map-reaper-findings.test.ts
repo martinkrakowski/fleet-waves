@@ -35,7 +35,7 @@ function envelope(result: unknown): unknown {
 }
 
 function withFinding(finding: unknown): unknown {
-  return envelope({ ...RESULT, findings: [FINDING, finding], total: 2 });
+  return envelope({ ...RESULT, findings: [FINDING, finding], total: 3, truncated: true });
 }
 
 function findingList(count: number): unknown {
@@ -92,8 +92,9 @@ describe("parseReaperFindingsEnvelope", () => {
     ["negative sightings", { ...FINDING, sightings: -1 }],
     ["a text revision", { ...FINDING, revision: "1" }],
     ["a non-time sighting", { ...FINDING, firstSightingIso: "yesterday" }],
-    ["an overlong sighting", { ...FINDING, lastSightingIso: `${FINDING.firstSightingIso}${" ".repeat(64)}` }],
+    ["an overlong sighting", { ...FINDING, lastSightingIso: `2026-10-13T14:02:10.${"0".repeat(64)}Z` }],
     ["an array", Object.values(FINDING)],
+    ["an array carrying the finding keys", Object.assign([], FINDING)],
     ["null", null],
   ])("refuses the whole envelope for one bad finding: %s", (_name, finding) => {
     expect(parseReaperFindingsEnvelope(withFinding(finding))).toBeNull();
