@@ -56,6 +56,7 @@ import {
   LaneRunRepositoryAdapter,
   WorkOrderRepositoryAdapter,
   isLeaseLapsed,
+  type WatchLaneRunPort,
   type LaneRunJournalEntryRecord,
   type ConductorDriverLeaseRecord,
   type RunConductorPassResult,
@@ -146,6 +147,9 @@ export interface ConductorCliOptions {
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** The signal that ends the polling loop (SIGINT/SIGTERM in production). */
   readonly stopSignal?: AbortSignal;
+  /** Test seams for `conductor watch`; production reads the runtime's port and run status. */
+  readonly watch?: WatchLaneRunPort;
+  readonly isRunEnded?: (runId: string) => Promise<boolean>;
   /** Replaces the driver builder (tests only); production builds the live driver. */
   readonly buildDriver?: (
     runtime: FleetCliRuntime,
