@@ -689,7 +689,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
         await sleep(2800);
         // The static job is gone from the host, so its result is unknown while the test job is still running.
         rmSync(join(stateRoot, 'jobs', jobs[0]?.jobRef ?? 'missing'), { recursive: true, force: true });
-        const next = await subject.evaluateGatePredicates(request(commands, { jobKey, knownJobs: [...jobs, test] }));
+        const next = await subject.evaluateGatePredicates(request([...commands, STATIC], { jobKey, knownJobs: [...jobs, test] }));
         expect(jobsOf(next).map((job) => job.jobRef)).toContain(test.jobRef);
       } finally {
         child.kill('SIGKILL');
