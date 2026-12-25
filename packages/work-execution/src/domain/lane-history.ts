@@ -34,7 +34,7 @@ type ReceiptResult = 'pending' | 'pass' | 'fail' | 'unknown' | 'not-applicable';
 const RECEIPT_REVIEW_KINDS: readonly string[] = ['brief-check', 'code-review', 'pre-merge'];
 const RECEIPT_RESULTS: readonly string[] = ['pending', 'pass', 'fail', 'unknown', 'not-applicable'];
 const RECEIPT_OUTCOMES: readonly string[] = ['found', 'none', 'unavailable'];
-const USAGE_MEASURED_SOURCES: readonly string[] = ['opencode-db', 'opencode-api'];
+const USAGE_MEASURED_SOURCES: readonly string[] = ['opencode-db', 'opencode-api', 'agy-run'];
 const SEAT_ROLE_VALUES: readonly string[] = SEAT_PLAN_ROLES;
 const ATTEMPT_STATE_VALUES: readonly string[] = ATTEMPT_STATES;
 

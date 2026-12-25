@@ -37,6 +37,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor release-due [--checkout <abs>] [--min-interval-minutes <n>]
        fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>
        fleet-v2 conductor status --summary
+       fleet-v2 conductor watch <runId> [--once] [--json] [--cursor <n>] [--poll-ms <n>]
 
 conductor close-work-order closes a hand-merged work order as merged against a
 pull request the forge confirms, and records a graceful stop for its parked
@@ -109,6 +110,13 @@ held and the configured lane limits. An unfinished run is not a busy lane: only 
 counts as one. The field line holds the same numbers as one sentence. It takes no other argument,
 prints one JSON document and exits 0, or 2 on a usage error. conductor status --live lists the
 unfinished runs themselves.
+
+conductor watch is read-only: it prints the redacted output lines of one lane run
+as they arrive, until the run ends or the command is interrupted; --once reads one
+batch, --cursor starts after a byte position, --poll-ms sets the wait between reads
+(50 to 60000, default 1000, never under 501) and --json prints each answer as one JSON document. It
+exits 0 at the end of the run or on interrupt, 1 when the stream is refused, not
+found, expired, unavailable or over its call budget and 2 on a usage error.
 
 conductor status --stalled lists the runs held longer than
 policy.daemon.stallAfterMinutes (default 30), oldest first: a parked row is
@@ -237,6 +245,16 @@ describe('conductor subcommand table', () => {
     const code = await conductorCommand(argv, io, {} as FleetCliRuntime, options);
     return { code, out, err };
   }
+
+  it('routes watch through the subcommand table before the generic help shortcut', async () => {
+    expect(findConductorSubcommand('watch', [])?.name).toBe('watch');
+    const help = await route(['watch', '--help'], {} as ConductorCliOptions);
+    expect(help.code).toBe(0);
+    expect(help.out.join('')).not.toBe(`${CONDUCTOR_HELP}\n`);
+    expect(help.out.join('')).toContain('conductor watch <runId>');
+    const bad = await route(['watch'], {} as ConductorCliOptions);
+    expect(bad.code).toBe(2);
+  });
 
   it('routes drain-check through the table: usage error 2 for an argument or no state dir', async () => {
     const withArg = await route(['drain-check', '--zz-unknown'], { stateDir: '/x' } as ConductorCliOptions);
