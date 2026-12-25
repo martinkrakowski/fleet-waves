@@ -415,7 +415,11 @@ export function projectUsageSum(
       }
       const source = asString(safeOwnProp(usage, "source"));
       const costUsd = safeOwnProp(usage, "costUsd");
-      if (source !== "opencode-db" && source !== "opencode-api") {
+      if (
+        source !== "opencode-db" &&
+        source !== "opencode-api" &&
+        source !== "agy-run"
+      ) {
         notMeasured += 1;
         continue;
       }
