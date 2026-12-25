@@ -641,6 +641,15 @@ describe("fan-out cost projections", () => {
     );
   });
 
+  it("counts an agy-run attempt that carries a cost as measured", () => {
+    const projection = projectUsageSum([
+      { usage: { source: "agy-run", costUsd: 0.25 } },
+    ]);
+    expect(projection.measured).toBe(1);
+    expect(projection.notMeasured).toBe(0);
+    expect(projection.measuredUsd).toBe(0.25);
+  });
+
   it("returns null fanOut and costLine when fanOut is absent, off, or invalid", () => {
     expect(projectFanOutCost(undefined)).toBeNull();
     expect(projectFanOutCost(null)).toBeNull();
