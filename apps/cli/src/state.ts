@@ -13,6 +13,8 @@ import * as path from 'node:path';
 import { boundDoctorDetail, type DoctorLine } from '@fleet/onboarding';
 import {
   WORK_EXECUTION_STATE_FILES,
+  AttemptRepositoryAdapter,
+  readAttemptStoreMarker,
   backupStateDatabase,
   ConductorDriverLeaseAdapter,
   LaneRunJournalAdapter,
@@ -43,6 +45,7 @@ import { OPERATOR_COORDINATION_STATE_FILES } from '@fleet/operator-coordination'
 
 import { confirmFromStdin } from './hosts.js';
 import { lockClearCommand, type LockClearHooks } from './lock-clear.js';
+import { stateDbCommand } from './state-db.js';
 import type { CliIo } from './index.js';
 
 export interface StateCliOptions {
@@ -62,7 +65,7 @@ export const STATE_FILE_DESCRIPTORS: readonly StateFileDescriptor[] = [
   ...OPERATOR_COORDINATION_STATE_FILES,
 ];
 
-export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state backup | state lock-clear <lock or guard path> --yes --sole-writer
+export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state backup | state db shadow attempts | state db verify attempts | state lock-clear <lock or guard path> --yes --sole-writer
 
 Read-only check of every JSON state store under the state directory
 (--state-dir or FLEET_STATE_DIR): one line per store file (ok, missing,
@@ -104,6 +107,11 @@ Exit codes: 0 folded or nothing pending; 1 failed.
 backup copies work-execution.db into <state dir>/backups while the conductor runs, checks the copy and keeps
 the newest seven; it prints one line. An unfinished copy (.partial) is counted and never removed. Exit
 codes: 0 backed up or no database; 1 refused; 2 usage.
+
+db shadow attempts creates work-execution.db if absent, imports every attempt from attempts.json and puts the
+store into shadow; running it again imports again. db verify attempts compares the file and the database in
+both directions, changes no record and prints counts and ids. Both hold the lock of attempts.json, which is
+never written. Exit codes: 0 done or equal; 1 a difference or a refusal; 2 usage.
 
 migrate-journal converts the legacy journal.json array into the segmented
 journal: journal/ holds sealed and active segments and MANIFEST.json, and
@@ -422,6 +430,11 @@ async function stateRestore(
     return 2;
   }
   const { from, yes, file, descriptor } = inputs;
+  if (file === 'attempts.json' && (await readAttemptStoreMarker(stateDir)) !== undefined) {
+    io.stderr(`${file} holds a marker: the records are in the database; switch back before restoring\n`);
+    io.stdout('nothing changed\n');
+    return 1;
+  }
   const read = await descriptor.readQuarantineCopy(stateDir, from);
   if (read.status === 'refused') {
     io.stderr(`${read.reason}\n`);
@@ -501,6 +514,8 @@ interface CompactStore<T> {
   readonly basename: CompactBasename;
   readonly sha256: string | null;
   readonly records: readonly T[];
+  /** The records are in the database, which keeps every one of them; the file is not rewritten. */
+  readonly inDatabase?: boolean;
 }
 
 type CompactStoreRead<T> =
@@ -546,6 +561,21 @@ async function readCompactStore<T>(
     return { ok: false, message: `${basename} has a duplicate record id` };
   }
   return { ok: true, store: { basename, sha256: sha256Hex(bytes), records: inspection.records } };
+}
+
+const ATTEMPTS_KEPT_LINE = 'attempts.json: kept (in the database)\n';
+
+/** The attempt records of the plan: from the file, or from the database when the file is a marker. */
+async function readCompactAttempts(stateDir: string): Promise<CompactStoreRead<AttemptRecord>> {
+  if ((await readAttemptStoreMarker(stateDir)) === undefined) {
+    return readCompactStore<AttemptRecord>(stateDir, 'attempts.json', parseVersionedAttemptStateRecord);
+  }
+  try {
+    const records = await new AttemptRepositoryAdapter({ stateDir, readOnly: true }).listAllAttempts();
+    return { ok: true, store: { basename: 'attempts.json', sha256: null, records, inDatabase: true } };
+  } catch {
+    return { ok: false, message: 'attempts.json could not be read from the database' };
+  }
 }
 
 async function lstatOrNull(target: string): Promise<Awaited<ReturnType<typeof fs.lstat>> | null> {
@@ -618,6 +648,8 @@ interface CompactPlan {
   readonly stores: readonly CompactStore<{ readonly id: string }>[];
   readonly keepLists: readonly (readonly string[])[];
   readonly removable: readonly ReadonlySet<string>[];
+  /** The attempts whose entries the plan removes; a moved store keeps the attempts themselves. */
+  readonly releasedAttemptIds: ReadonlySet<string>;
 }
 
 /** The attempt ids a live lane run lists; throws when the runs cannot be read. */
@@ -630,8 +662,8 @@ async function readLiveRunAttemptIds(stateDir: string): Promise<readonly string[
 }
 
 /** Read the three stores and plan; a string is a refusal message. */
-async function planCompaction(stateDir: string): Promise<CompactPlan | string> {
-  const attempts = await readCompactStore<AttemptRecord>(stateDir, 'attempts.json', parseVersionedAttemptStateRecord);
+export async function planCompaction(stateDir: string): Promise<CompactPlan | string> {
+  const attempts = await readCompactAttempts(stateDir);
   if (!attempts.ok) {
     return attempts.message;
   }
@@ -658,8 +690,9 @@ async function planCompaction(stateDir: string): Promise<CompactPlan | string> {
       journalEntries: journal.store.records,
       liveRunAttemptIds: await readLiveRunAttemptIds(stateDir),
     });
+    const releasedAttemptIds = new Set(plan.removableAttemptIds);
     const removable = [
-      new Set(plan.removableAttemptIds),
+      attempts.store.inDatabase === true ? new Set<string>() : releasedAttemptIds,
       new Set(plan.removableJournalEntryIds),
       new Set(plan.removableReservationIds),
     ];
@@ -667,17 +700,17 @@ async function planCompaction(stateDir: string): Promise<CompactPlan | string> {
     const keepLists = stores.map((store, index) =>
       store.records.map((record) => record.id).filter((id) => !removable[index]!.has(id)),
     );
-    return { stores, keepLists, removable };
+    return { stores, keepLists, removable, releasedAttemptIds };
   } catch {
     return 'the lane runs could not be read';
   }
 }
 
-/** True when a run now lists an attempt the plan is about to remove (the lane runs moved after the plan was made). */
+/** True when a run now lists an attempt the plan is about to remove, or whose entries it removes (the lane runs moved after the plan was made). */
 async function liveRunsMovedUnderPlan(stateDir: string, plan: CompactPlan): Promise<boolean> {
   try {
     const live = await readLiveRunAttemptIds(stateDir);
-    return live.some((id) => plan.removable[0]!.has(id));
+    return live.some((id) => plan.releasedAttemptIds.has(id));
   } catch {
     return true;
   }
@@ -784,6 +817,10 @@ async function applyCompaction(
 ): Promise<{ readonly compactedCount: number; readonly failed: boolean }> {
   let compactedCount = 0;
   for (const [index, store] of plan.stores.entries()) {
+    if (store.inDatabase === true) {
+      io.stdout(ATTEMPTS_KEPT_LINE);
+      continue;
+    }
     if (store.sha256 === null) {
       io.stdout(`missing ${store.basename}: nothing to compact\n`);
       continue;
@@ -836,6 +873,9 @@ async function stateCompact(
     return compactRefusal(io, plan);
   }
   if (plan.stores.every((store, index) => plan.keepLists[index]!.length === store.records.length)) {
+    if (plan.stores[0]!.inDatabase === true) {
+      io.stdout(ATTEMPTS_KEPT_LINE);
+    }
     io.stdout('state compact: nothing to compact\n');
     return 0;
   }
@@ -1028,6 +1068,7 @@ export async function stateCommand(
     subcommand !== 'compact-run-journal' &&
     subcommand !== 'compact-assessments' &&
     subcommand !== 'backup' &&
+    subcommand !== 'db' &&
     subcommand !== 'lock-clear'
   ) {
     io.stderr(`Unknown state subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${STATE_HELP}\n`);
@@ -1049,6 +1090,9 @@ export async function stateCommand(
       ...(options.lockClearHooks !== undefined ? { hooks: options.lockClearHooks } : {}),
       defaultConfirm: confirmFromStdin,
     });
+  }
+  if (subcommand === 'db') {
+    return stateDbCommand(argv.slice(1), io, options.stateDir);
   }
   if (subcommand === 'backup') {
     return stateBackup(argv.slice(1), io, options.stateDir);
