@@ -233,6 +233,8 @@ import {
   type ExecutorForRecordedHostResult,
   OwnerItemsReadAdapter,
   ReadOwnerTodoUseCase,
+  listClonesOnce,
+  worktreeHostNameOf,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -2073,7 +2075,14 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
             if (entries.length === 0) {
               return { status: 'unreadable' };
             }
-            for (const [cloneHost, clone] of entries) {
+            const installation = options?.installation;
+            const hosts = installation?.schemaVersion === 2 ? installation.hosts : undefined;
+            const listing = listClonesOnce(profile.clones, (name) => worktreeHostNameOf(hosts, name));
+            // A homed host's entry that matches nothing is a declared clone the inventory cannot read.
+            if (listing.unmatched.length > 0) {
+              return { status: 'unreadable' };
+            }
+            for (const [cloneHost, clone] of listing.listed) {
               const cloneKey = `${cloneHost}\u0000${clone.path}\u0000${clone.worktreeRoot}`;
               if (seenClones.has(cloneKey)) {
                 continue;
