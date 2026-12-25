@@ -109,12 +109,13 @@ function readOrders(value: unknown, isProxy: IsProxy): ReadOrders {
 
 function hasNewerOrder(order: WorkOrderRecord, orders: readonly WorkOrderRecord[]): boolean {
   const created = Date.parse(order.createdAtIso);
-  return orders.some(
-    (other) =>
-      other.projectId === order.projectId &&
-      other.laneId === order.laneId &&
-      Date.parse(other.createdAtIso) > created,
-  );
+  return orders.some((other) => {
+    if (other.projectId !== order.projectId || other.laneId !== order.laneId) {
+      return false;
+    }
+    const otherCreated = Date.parse(other.createdAtIso);
+    return otherCreated > created || (otherCreated === created && other.id > order.id);
+  });
 }
 
 function decideApproved(order: WorkOrderRecord, orders: readonly WorkOrderRecord[]): WaitingStartDecision {
