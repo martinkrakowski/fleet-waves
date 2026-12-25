@@ -161,6 +161,7 @@ const fullV2File = {
           command: 'scripts/agy-lanes-host.sh --check-hashes',
           settleSeconds: 20,
         },
+        worktreeHost: 'sshfull',
       },
     },
     agyedit: {
