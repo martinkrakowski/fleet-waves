@@ -16,6 +16,7 @@ export * from "./AgyRunnerAdapter.adapter.js";
 export * from "./AgyRunUsageAdapter.adapter.js";
 export * from "./AgySessionEventAdapter.adapter.js";
 export * from "./AgyTransfer.helper.js";
+export * from "./AgyWorktreeRunnerAdapter.adapter.js";
 export * from "./AllowedSeatAdapter.adapter.js";
 export * from "./ArchiveBundleAdapter.adapter.js";
 export * from "./ArchiveBundleJournalAdapter.adapter.js";

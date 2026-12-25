@@ -4,7 +4,7 @@
  * (the copy). Bytes move as base64 text. Every git argv is `hardenedGitArgv`;
  * every other command is a fixed argv with no shell. The copy's own `.git` is
  * never read: a collect builds the patch in a fresh git directory outside the
- * copy. The adapter is not called by any use case.
+ * copy.
  */
 
 import { randomBytes } from "node:crypto";

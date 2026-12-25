@@ -7,9 +7,11 @@ import { existsSync } from 'node:fs';
 
 import { isValidBriefPackageDigest, isValidBriefProjectId } from '@fleet/evidence-and-acceptance';
 import {
+  AgyEditTransferAdapter,
   AgyGuardAdapter,
   AgyRunnerAdapter,
   AgyRunUsageAdapter,
+  AgyWorktreeRunnerAdapter,
   AttemptArtifactAdapter,
   AttemptRepositoryAdapter,
   AttemptReviewLocator,
@@ -43,6 +45,9 @@ import {
   type UsageRoute,
   type UsageRouteRefusal,
   forgeActionPushesBranch,
+  isSafeAbsolutePath,
+  type AgyStartsInFlight,
+  type ExecutionRunnerPort,
 } from '@fleet/work-execution';
 import type { FleetInstallationModel } from '@fleet/installation';
 import type {
@@ -341,6 +346,60 @@ export function buildAgyGuardOptions(
   };
 }
 
+/** Where the edit transfer keeps its temporary files on the host holding the worktree. */
+const AGY_TRANSFER_HOME_TEMP_DIR = '/tmp';
+
+/** Puts the runner a homed agy host needs around its agy runner; null refuses the host. */
+type WrapAgyRunner = (hostName: string, inner: AgyRunnerAdapter) => ExecutionRunnerPort | null;
+
+/**
+ * For an agy host that names a `worktreeHost`: its agy runner works on a copy
+ * of the worktree the named host holds. Every other host keeps the agy runner
+ * itself. A homed host whose named host does not resolve, or that declares no
+ * usable worktree root, gets no runner. The starts in flight are shared by
+ * every runner this one function wraps.
+ */
+function buildAgyWrap(
+  hosts: FleetInstallationModel['hosts'] | undefined,
+  executorForHost: ExecutorForHost,
+  agyExecutorForHost: (name: string) => CommandExecutorPort | null,
+  resolvers: ReturnType<typeof buildAttemptResolvers>,
+): WrapAgyRunner {
+  const startsInFlight: AgyStartsInFlight = new Map();
+  return (name, inner) => {
+    const spec = hosts?.[name];
+    if (spec?.runner?.kind !== 'agy' || spec.runner.worktreeHost === undefined) {
+      return inner;
+    }
+    const home = executorForHost.executorForRecordedHost({
+      kind: 'agy',
+      remotePort: null,
+      host: spec.transport === 'ssh' ? (spec.sshAlias ?? null) : null,
+      hostName: name,
+      agent: null,
+      model: null,
+      variant: null,
+    });
+    const agy = agyExecutorForHost(name);
+    const agyRoot = spec.worktreeRoot;
+    if (!home.ok || agy === null || agyRoot === undefined || !isSafeAbsolutePath(agyRoot)) {
+      return null;
+    }
+    return new AgyWorktreeRunnerAdapter({
+      inner,
+      transfer: new AgyEditTransferAdapter({
+        home: home.executor,
+        agy,
+        homeTempDir: AGY_TRANSFER_HOME_TEMP_DIR,
+        agyRoot,
+      }),
+      agyRoot,
+      startsInFlight,
+      ...resolvers,
+    });
+  };
+}
+
 /**
  * AG-5: the agy runner of the installation's agy lane-runner host. Its
  * executor runs `bin/agy-run` on that host; its mode is the host's declared
@@ -352,7 +411,8 @@ function buildAgyRunner(
   executorForHostName: ComposeExecutionHostsInput['executorForHostName'],
   installationModel: FleetInstallationModel | undefined,
   resolvers: ReturnType<typeof buildAttemptResolvers>,
-): AgyRunnerAdapter | undefined {
+  wrapAgyRunner: WrapAgyRunner,
+): ExecutionRunnerPort | undefined {
   if (agyHost === undefined) {
     return undefined;
   }
@@ -367,7 +427,7 @@ function buildAgyRunner(
     installationModel?.hosts[agyHost.name]?.runner,
     new LocalExecutor(),
   );
-  return new AgyRunnerAdapter({
+  const inner = new AgyRunnerAdapter({
     executor: agyExecutor.executor,
     ...(guardOptions ?? {}),
     hostName: agyHost.name,
@@ -379,6 +439,7 @@ function buildAgyRunner(
     resolveWorktreePath: resolvers.resolveWorktreePath,
     resolveAttempt: resolvers.resolveAttempt,
   });
+  return wrapAgyRunner(agyHost.name, inner) ?? undefined;
 }
 
 /**
@@ -862,12 +923,26 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
     const resolved = executorForHostName(name);
     return resolved.ok ? resolved.executor : null;
   };
+  const wrapAgyRunner = buildAgyWrap(
+    installationModel?.hosts,
+    executorForHost,
+    agyExecutorForHost,
+    attemptResolvers,
+  );
   const runnerForAttempt = new RunnerForAttemptAdapter({
     hosts: options?.installation?.hosts,
     legacyRunner: runner,
     ocmRunBin,
     executor: roleExecutors.orchestrator,
     agyExecutorForHost,
+    wrapAgyRunner,
+    // Only a homed host's runner here takes its host's guard.
+    agyGuardForHost: (name) => {
+      const runnerSection = installationModel?.hosts[name]?.runner;
+      return runnerSection?.kind === 'agy' && runnerSection.worktreeHost !== undefined
+        ? buildAgyGuardOptions(runnerSection, new LocalExecutor())
+        : undefined;
+    },
     runSubprocess: options?.runSubprocess,
     ...buildRunnerProfileFields(runnerProfile),
     resolveWorktreePath: attemptResolvers.resolveWorktreePath,
@@ -876,7 +951,13 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
   // AG-5: the agy runner of the installation's agy lane-runner host. Absent
   // host or executor: no agy runner, and an agy reservation is refused as
   // runner-not-available.
-  const agyRunner = buildAgyRunner(agyHost, executorForHostName, installationModel, attemptResolvers);
+  const agyRunner = buildAgyRunner(
+    agyHost,
+    executorForHostName,
+    installationModel,
+    attemptResolvers,
+    wrapAgyRunner,
+  );
   // AG-5: the selector implements both runner kinds for dispatch. The single
   // agy runner is handed to dispatch; a second agy host is never dispatched to
   // (its recorded attempts still resolve through runnerForAttempt per host).
