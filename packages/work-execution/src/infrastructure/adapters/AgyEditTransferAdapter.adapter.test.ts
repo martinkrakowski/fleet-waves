@@ -157,6 +157,8 @@ describe("seed", () => {
       { homeWorktreePath: "home", containerPath: copy },
       { homeWorktreePath: `${home}/../home`, containerPath: copy },
       { homeWorktreePath: path.join(home, ".lane"), containerPath: copy },
+      { homeWorktreePath: path.join(home, ".git"), containerPath: copy },
+      { homeWorktreePath: path.join(base, "nowhere"), containerPath: copy },
       { homeWorktreePath: home, containerPath: path.join(agyRoot, "name") },
       { homeWorktreePath: home, containerPath: path.join(agyRoot, "sub", COPY_NAME) },
       { homeWorktreePath: home, containerPath: path.join(base, COPY_NAME) },
@@ -187,6 +189,16 @@ describe("seed", () => {
     symlinkSync(path.join(home, ".lane", "other.md"), brief);
     expect(await adapter().seed(request())).toEqual(refused("brief-unreadable"));
     expect(existsSync(copy)).toBe(false);
+  });
+
+  test("leaves out other .lane files and ignored files", async () => {
+    writeFileSync(path.join(home, ".git", "info", "exclude"), "local.env\n");
+    writeFileSync(path.join(home, "local.env"), "x\n");
+    writeFileSync(path.join(home, ".lane", "other.md"), "x\n");
+    await seeded(adapter());
+
+    expect(readdirSync(path.join(copy, ".lane"))).toEqual(["brief.md"]);
+    expect(existsSync(path.join(copy, "local.env"))).toBe(false);
   });
 
   test("refuses a bundle over the cap and removes the copy and the temporary ref", async () => {
@@ -272,6 +284,43 @@ describe("collect", () => {
     expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("invalid-path"));
   });
 
+  test("leaves its own brief out when only a local rule ignores .lane", async () => {
+    git(home, "rm", "--quiet", ".gitignore");
+    git(home, "commit", "--quiet", "-m", "no committed rule");
+    writeFileSync(path.join(home, ".git", "info", "exclude"), ".lane/\n");
+    const transfer = adapter();
+    const seedTree = await seeded(transfer);
+    expect(await collectUnwritten(transfer, seedTree)).toEqual({ status: "no-edits" });
+  });
+
+  test("refuses a missing or non-directory copy before anything is made", async () => {
+    const seedTree = git(home, "rev-parse", "HEAD^{tree}").trim();
+    mkdirSync(homeTmp);
+    expect(await collectUnwritten(adapter(), seedTree)).toEqual(refused("invalid-path"));
+    expect(existsSync(agyRoot)).toBe(false);
+    mkdirSync(agyRoot);
+    writeFileSync(copy, "a file\n");
+    expect(await collectUnwritten(adapter(), seedTree)).toEqual(refused("invalid-path"));
+    expect(readdirSync(agyRoot)).toEqual([COPY_NAME]);
+  });
+
+  test("refuses when the home tree moves while the patch is on its way", async () => {
+    let moved = false;
+    const agy = new Intercepting(undefined, (argv) => {
+      if (moved || !argv.some((arg) => arg.startsWith("--output="))) return;
+      moved = true;
+      writeFileSync(path.join(home, "moved.txt"), "x\n");
+      git(home, "add", "moved.txt");
+      git(home, "commit", "--quiet", "-m", "moved");
+    });
+    const transfer = adapter({ agy });
+    const seedTree = await seeded(transfer);
+    writeFileSync(path.join(copy, "edit.txt"), "three\n");
+
+    expect(await transfer.collect({ ...request(), seedTree })).toEqual(refused("home-moved"));
+    expect(git(home, "status", "--porcelain")).toBe("");
+  });
+
   test("refuses when the home tree is no longer the seeded one", async () => {
     const transfer = adapter();
     const seedTree = await seeded(transfer);
@@ -292,6 +341,30 @@ describe("collect", () => {
       expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("forbidden-path"));
     },
   );
+
+  test("refuses a patch touching a path under .lane", async () => {
+    const transfer = adapter({ agy: patchReplacedBy(newFilePatch(".lane/other.md", "100644", "x")) });
+    const seedTree = await seeded(transfer);
+    expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("forbidden-path"));
+    expect(existsSync(path.join(home, ".lane", "other.md"))).toBe(false);
+  });
+
+  test("refuses a patch path that climbs out of the worktree", async () => {
+    const transfer = adapter({ agy: patchReplacedBy(newFilePatch("../outside.txt", "100644", "x")) });
+    const seedTree = await seeded(transfer);
+    expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("apply-rejected"));
+    expect(existsSync(path.join(base, "outside.txt"))).toBe(false);
+  });
+
+  test("refuses a patch path under an untracked link in the home worktree", async () => {
+    const transfer = adapter({ agy: patchReplacedBy(newFilePatch("linked/added.txt", "100644", "x")) });
+    const seedTree = await seeded(transfer);
+    const outside = path.join(base, "outside");
+    mkdirSync(outside);
+    symlinkSync(outside, path.join(home, "linked"));
+    expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("apply-rejected"));
+    expect(readdirSync(outside)).toEqual([]);
+  });
 
   test("refuses a symlink made in the copy", async () => {
     const transfer = adapter();
@@ -330,11 +403,20 @@ describe("collect", () => {
   });
 
   test("reports a failed transfer as unknown, never as refused", async () => {
-    const agy = new Intercepting((argv) => (argv.includes("add") ? { exitCode: 255 } : undefined));
-    const transfer = adapter({ agy });
+    // Exit 255 at a step whose ordinary failure is a refusal: the connection failed, not the step.
+    const dropped = new Intercepting((argv) => (argv.includes("apply") ? { exitCode: 255 } : undefined));
+    const transfer = adapter({ home: dropped });
     const seedTree = await seeded(transfer);
+    writeFileSync(path.join(copy, "edit.txt"), "three\n");
     expect(await collectUnwritten(transfer, seedTree)).toEqual({ status: "unknown", reason: "transport" });
   });
+});
+
+test("refuses a byte cap the transfer cannot carry", () => {
+  for (const bad of [0, Number.NaN, 64 * 1024 * 1024]) {
+    expect(() => adapter({ maxPatchBytes: bad })).toThrow(RangeError);
+    expect(() => adapter({ seedMaxBundleBytes: bad })).toThrow(RangeError);
+  }
 });
 
 describe("discard and exists", () => {
@@ -348,10 +430,16 @@ describe("discard and exists", () => {
     expect(await transfer.discard({ containerPath: copy })).toEqual({ status: "discarded" });
   });
 
+  test("accepts a discard before the agy root exists", async () => {
+    expect(await adapter().discard({ containerPath: copy })).toEqual({ status: "discarded" });
+    expect(existsSync(agyRoot)).toBe(false);
+  });
+
   test("removes a link at the copy path without entering it", async () => {
     mkdirSync(agyRoot);
     symlinkSync(home, copy);
     expect(await adapter().discard({ containerPath: copy })).toEqual({ status: "discarded" });
+    expect(readdirSync(agyRoot)).toEqual([]);
     expect(existsSync(path.join(home, "edit.txt"))).toBe(true);
   });
 

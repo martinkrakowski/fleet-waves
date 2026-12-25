@@ -33,6 +33,7 @@ import {
   parentOf,
 } from "./AgyBranchHandoffAdapter.adapter.js";
 import {
+  BASE64_MAX_BUFFER_BYTES,
   PYTHON_CREATE_EXCLUSIVE_SCRIPT,
   PYTHON_DECODE_SCRIPT,
   PYTHON_MKDIR_SCRIPT,
@@ -60,6 +61,12 @@ const TEMP_ID_PATTERN = /^[0-9a-f]{32}$/;
 /** Exit codes of a command that did not run as asked: not found, not runnable, ssh failure. */
 const TRANSPORT_EXIT_CODES: ReadonlySet<number> = new Set([126, 127, 255]);
 const SEED_BRANCH = "refs/heads/seed";
+/** The largest file whose base64 text (plus its newline) fits the capture limit. */
+const TRANSFER_BYTES_LIMIT = Math.floor((BASE64_MAX_BUFFER_BYTES - 1) / 4) * 3;
+
+function isTransferCap(value: number): boolean {
+  return Number.isInteger(value) && value >= 1 && value <= TRANSFER_BYTES_LIMIT;
+}
 
 export interface AgyEditTransferAdapterDeps {
   /** Runs commands on the host holding the worktree. */
@@ -137,6 +144,9 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
     this.agyRoot = deps.agyRoot;
     this.seedMaxBundleBytes = deps.seedMaxBundleBytes ?? DEFAULT_SEED_MAX_BUNDLE_BYTES;
     this.maxPatchBytes = deps.maxPatchBytes ?? MAX_EDIT_PATCH_BYTES;
+    if (!isTransferCap(this.seedMaxBundleBytes) || !isTransferCap(this.maxPatchBytes)) {
+      throw new RangeError("AgyEditTransferAdapter: a byte cap is outside the supported range");
+    }
     this.tempId = deps.tempId ?? (() => randomBytes(16).toString("hex"));
   }
 
@@ -286,8 +296,12 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
   /** The home path must be the root of a worktree, so a patch path means the same path there. */
   private async requireHomeRoot(homeWorktreePath: string): Promise<void> {
     if (!isSafeAbsolutePath(homeWorktreePath)) return refuse("invalid-path");
-    const prefix = await this.must(this.home, hardenedGitArgv(homeWorktreePath, ["rev-parse", "--show-prefix"]));
-    if (prefix.trim() !== "") return refuse("invalid-path");
+    // A git directory also has an empty prefix, so the answer must say it is a work tree too.
+    const answer = await this.exec(
+      this.home,
+      hardenedGitArgv(homeWorktreePath, ["rev-parse", "--is-inside-work-tree", "--show-prefix"]),
+    );
+    if (answer.exitCode !== 0 || answer.stdout.trim() !== "true") return refuse("invalid-path");
   }
 
   private async headTree(homeWorktreePath: string): Promise<string> {
@@ -393,6 +407,9 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
     const { homeWorktreePath, containerPath, seedTree } = request;
     await this.requireCopyPath(containerPath);
     await this.requireHomeRoot(homeWorktreePath);
+    const copy = await this.exec(this.agy, ["test", "-d", containerPath]);
+    if (copy.exitCode === 1) return refuse("invalid-path");
+    if (copy.exitCode !== 0) return unknown();
     if ((await this.headTree(homeWorktreePath)) !== seedTree) return refuse("home-moved");
     const id = this.newTempId();
 
@@ -405,6 +422,8 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
     await this.sendTree(homeWorktreePath, seedTree, id, agyDir, fresh, state);
     await this.must(this.agy, fresh(["read-tree", seedTree]));
     await this.must(this.agy, fresh(["add", "-A"]));
+    // The brief this adapter placed is not an edit, whether or not the tree ignores it.
+    await this.must(this.agy, fresh(["reset", "--quiet", seedTree, "--", ".lane/brief.md"]));
     const patchPath = `${agyDir}/edits.patch`;
     await this.must(
       this.agy,
@@ -420,12 +439,13 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
     const base64 = await fileAsBase64(this.steps, this.agy, patchPath, size, this.maxPatchBytes, () =>
       refuse("patch-too-large"),
     );
-    return this.applyPatch(homeWorktreePath, base64, id);
+    return this.applyPatch(homeWorktreePath, seedTree, base64, id);
   }
 
   /** Judges the patch that arrived, in a temporary index, and only then applies it to the worktree. */
   private async applyPatch(
     homeWorktreePath: string,
+    seedTree: string,
     base64: string,
     id: string,
   ): Promise<AgyEditCollectResult> {
@@ -451,6 +471,7 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
       if (refusal !== undefined) return refuse(refusal);
     }
 
+    if ((await this.headTree(homeWorktreePath)) !== seedTree) return refuse("home-moved");
     const applied = await this.exec(this.home, git(["apply", "--whitespace=nowarn", patchPath]));
     if (applied.exitCode !== 0) return refuse("apply-rejected");
     return { status: "applied" };
