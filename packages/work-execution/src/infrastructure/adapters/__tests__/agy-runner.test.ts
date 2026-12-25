@@ -289,6 +289,30 @@ describe('AgyRunnerAdapter argv (both modes)', () => {
     await expect(fs.access(path.join(lane.dir, 'args.log'))).rejects.toThrow();
   });
 
+  it.each(['default', ' default '])('starts a seat whose variant is %j as one with no variant', async (variant) => {
+    const lane = await makeFakeLane();
+    const adapter = makeAdapter(lane);
+
+    const result = await adapter.startSession(makeStartRequest({ variant }));
+
+    expect(result).toMatchObject({ outcome: 'started', runner: { variant: null } });
+    const argv = await recordedArgv(lane);
+    expect(argv).not.toContain('--variant');
+    expect(argv.map((word) => word.trim())).not.toContain('default');
+  });
+
+  it("refuses the agent 'lane' before agy-run is invoked", async () => {
+    const lane = await makeFakeLane();
+
+    const result = await makeAdapter(lane).startSession(makeStartRequest({ agent: 'lane' }));
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: "agy has no agent flag; the seat's agent 'lane' cannot be honoured",
+    });
+    expect(await wasInvoked(lane)).toBe(false);
+  });
+
   it('refuses a session with no model and a session whose isolation is unsatisfied', async () => {
     const lane = await makeFakeLane();
     const adapter = makeAdapter(lane, {
@@ -749,6 +773,68 @@ describe('AgyRunnerAdapter failed runs', () => {
     });
     await adapter.startSession(makeStartRequest({ timeLimitSeconds: 900 }));
     expect(timeouts).toEqual([900_000]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A guarded host: throwaway home, agy-run's own time limit, no detach
+// ---------------------------------------------------------------------------
+
+describe('AgyRunnerAdapter guarded argv and time limit', () => {
+  async function startRecorded(options: { guarded: boolean; timeLimitSeconds: number }) {
+    const calls: { argv: readonly string[]; timeoutMs: number | undefined }[] = [];
+    const adapter = new AgyRunnerAdapter({
+      executor: {
+        async run(argv: readonly string[], runOptions?: { timeoutMs?: number }) {
+          calls.push({ argv, timeoutMs: runOptions?.timeoutMs });
+          return { exitCode: 0, signal: null, stdout: '{"response":"done"}', stderr: '' };
+        },
+      },
+      agyRunBin: '/opt/agy-run',
+      transport: 'ssh',
+      sshAlias: 'lane-host',
+      ...(options.guarded
+        ? { guard: { check: () => Promise.resolve({ outcome: 'clean' as const }) } }
+        : {}),
+    });
+    const result = await adapter.startSession(
+      makeStartRequest({ timeLimitSeconds: options.timeLimitSeconds }),
+    );
+    expect(result.outcome).toBe('started');
+    expect(calls).toHaveLength(1);
+    return calls[0];
+  }
+
+  const pinned = ['/opt/agy-run', '--dir', '/lanes/att-1', '--model', 'gemini-3.1-pro', '--mode', 'accept-edits'];
+
+  it('a guarded host runs with an ephemeral home, --timeout and no --detach, the executor 120 s longer', async () => {
+    const call = await startRecorded({ guarded: true, timeLimitSeconds: 900 });
+    expect(call?.argv).toEqual([...pinned, '--timeout', '900s', '--ephemeral-home']);
+    expect(call?.timeoutMs).toBe(1_020_000);
+  });
+
+  it('a host with no guard keeps --detach, with no --ephemeral-home and no --timeout', async () => {
+    const call = await startRecorded({ guarded: false, timeLimitSeconds: 900 });
+    expect(call?.argv).toEqual([...pinned, '--detach']);
+    expect(call?.timeoutMs).toBe(900_000);
+  });
+
+  it('a guarded run with a time limit of 0 passes no --timeout and keeps the default budget', async () => {
+    const call = await startRecorded({ guarded: true, timeLimitSeconds: 0 });
+    expect(call?.argv).toEqual([...pinned, '--ephemeral-home']);
+    expect(call?.timeoutMs).toBe(45 * 60 * 1000);
+  });
+
+  it.each([undefined, 0, -5, 1.5, Number.NaN])('agyRunArgv passes no --timeout for %s', (timeoutSeconds) => {
+    const argv = agyRunArgv({
+      bin: 'agy-run',
+      worktreePath: '/lanes/att-1',
+      model: 'gemini-3.1-pro',
+      mode: 'edit-only',
+      ephemeralHome: true,
+      ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }),
+    });
+    expect(argv).not.toContain('--timeout');
   });
 });
 

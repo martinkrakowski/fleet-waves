@@ -20,7 +20,11 @@
  *    keeps the agy child alive when the dispatching ssh client dies, which is
  *    what makes the wall-clock budget below safe: an exceeded budget kills the
  *    dispatcher, not the lane, and the lane is still reachable through
- *    `agy-run --status` / `--abort`.
+ *    `agy-run --status` / `--abort`. A guarded host runs with
+ *    `--ephemeral-home` and without `--detach` (agy-run refuses the two
+ *    together), with agy-run's own `--timeout` set to the time limit and the
+ *    executor's budget 120 s longer. An exceeded budget there still returns
+ *    `blocked`, and `--status` / `--abort` still apply.
  *  - **The model is a value, never a flag.** The seat's model must match
  *    `^[A-Za-z0-9][A-Za-z0-9._/:#@-]{0,127}$` or the run is refused before
  *    anything is spawned: a model such as `--dangerously-skip-permissions`
@@ -100,6 +104,9 @@ const AGY_RUN_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
 /** Fallback wall-clock budget when a request carries no time limit. */
 const AGY_RUN_DEFAULT_TIMEOUT_MS = 45 * 60 * 1000;
+
+/** How much longer than agy-run's own `--timeout` the executor waits for a guarded run. */
+const AGY_RUN_TIMEOUT_MARGIN_SECONDS = 120;
 
 /**
  * The only host environment variables the lane's executor process may inherit
@@ -260,6 +267,10 @@ export function agyRunArgv(options: {
   readonly worktreePath: string;
   readonly model: string;
   readonly mode: AgyRunnerMode;
+  /** agy-run's own time limit; anything but a positive integer passes no flag. */
+  readonly timeoutSeconds?: number;
+  /** A throwaway HOME for the run. agy-run refuses it together with `--detach`. */
+  readonly ephemeralHome?: boolean;
 }): string[] {
   // The model is one value beside --model, never a flag of its own: refuse
   // anything that could be read as one before any argv is built.
@@ -280,7 +291,12 @@ export function agyRunArgv(options: {
     // agy-run refuses `full` without agy's sandbox: the agent runs as the same user as agy-run,
     // and only the sandbox keeps it out of agy-run's run directory (Fable review of #151).
     ...(options.mode === 'full' ? ['--sandbox'] : []),
-    '--detach',
+    ...(options.timeoutSeconds !== undefined &&
+    Number.isSafeInteger(options.timeoutSeconds) &&
+    options.timeoutSeconds > 0
+      ? ['--timeout', `${String(options.timeoutSeconds)}s`]
+      : []),
+    options.ephemeralHome === true ? '--ephemeral-home' : '--detach',
   ];
 }
 
@@ -638,7 +654,8 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (agent !== undefined && agent.trim() !== '') {
       return { outcome: 'refused', reason: `agy has no agent flag; the seat's agent '${agent}' cannot be honoured` };
     }
-    if (variant !== undefined && variant.trim() !== '') {
+    // `default` names no variant, so it asks for nothing agy cannot do.
+    if (variant !== undefined && variant.trim() !== '' && variant.trim() !== 'default') {
       return { outcome: 'refused', reason: `agy has no variant flag; the seat's variant '${variant}' cannot be honoured` };
     }
 
@@ -787,23 +804,27 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     this.worktreeByAttemptId.set(request.attemptId, request.worktreePath);
     this.finishedSessionByAttemptId.delete(request.attemptId);
     const mode = this.options.mode ?? 'edit-only';
+    const guarded = this.options.guard !== undefined;
     const argv = agyRunArgv({
       bin: this.binPath(),
       worktreePath: request.worktreePath,
       model,
       mode,
+      ...(guarded ? { timeoutSeconds: request.timeLimitSeconds, ephemeralHome: true } : {}),
     });
 
+    // A guarded run gets a margin so agy-run's own `--timeout` answers first.
     const timeoutMs =
       request.timeLimitSeconds > 0
-        ? request.timeLimitSeconds * 1000
+        ? (request.timeLimitSeconds + (guarded ? AGY_RUN_TIMEOUT_MARGIN_SECONDS : 0)) * 1000
         : AGY_RUN_DEFAULT_TIMEOUT_MS;
     const result = await this.run(argv, { timeoutMs });
 
     // No exit code at all: the budget expired, the process tree was signalled,
-    // or the script never started. `--detach` means the lane may still be
-    // running in the worktree, so the start is blocked: the reservation is
-    // kept and reconcile or stop resolve the worktree.
+    // or the script never started. The lane may still be running in the
+    // worktree (with `--detach` it outlives the dispatcher), so the start is
+    // blocked: the reservation is kept and reconcile or stop resolve the
+    // worktree.
     if (result.exitCode === null) {
       const recovery =
         '; the lane may still be running in the worktree, so inspect it with agy-run --status before retrying';
