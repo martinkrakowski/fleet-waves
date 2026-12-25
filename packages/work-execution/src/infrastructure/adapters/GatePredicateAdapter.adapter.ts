@@ -10,7 +10,8 @@
  * lane diff check; a command never runs after either did not pass (those
  * commands are reported skipped). The fixed argv commands then run
  * concurrently (KS3), bounded by the host's in-process slot budget (the
- * declared gate-slot count). With one slot, or none declared, the run is the
+ * declared gate-slot count), the static checks first and the other commands only
+ * once every static one passed. With one slot, or none declared, the run is the
  * sequential gate of old: the first non-pass stops it and later commands are
  * reported skipped, never executed. Results come back in declared order, each as that
  * predicate really ended: one predicate's failure or timeout never cancels,
@@ -1003,6 +1004,17 @@ function isLintArchCommand(command: GateCommand): boolean {
 /** Whether one gate command's argv invokes `typecheck` at the package-script position. */
 function isTypecheckCommand(command: GateCommand): boolean {
   return invokesScript(command, 'typecheck');
+}
+
+/** The package scripts that check sources without running tests. */
+const STATIC_GATE_SCRIPTS: readonly string[] = ['build', 'typecheck', 'lint', 'lint:arch', 'sync:check', 'check:turbo-env'];
+
+/** Whether one gate command is a static check: a concurrent gate runs these before any other command. */
+function isStaticGateCommand(command: GateCommand): boolean {
+  return (
+    STATIC_GATE_SCRIPTS.some((script) => invokesPackageScript(command.argv, script)) ||
+    (command.argv[0] === 'node' && command.argv[1] === 'scripts/check-turbo-env.mjs')
+  );
 }
 
 /**
@@ -2108,14 +2120,23 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (early !== undefined && request.spec.commands.length > 0) {
       allStarted = true;
       let anyStarted = false;
-      for (let index = 0; index < request.spec.commands.length; index += 1) {
+      // A concurrent gate starts no other command before the static ones end, so a static phase whose
+      // jobs are all started (and no other job) blocks every later command, as a sequential set does.
+      let staticPhaseStarted = false;
+      let testStarted = false;
+      let staticUnstarted = false;
+      for (const [index, command] of request.spec.commands.entries()) {
+        const isStatic = isStaticGateCommand(command);
         if (early.known.has(early.keyHash + '-c' + String(index))) {
           anyStarted = true;
+          staticPhaseStarted ||= isStatic;
+          testStarted ||= !isStatic;
         } else {
           allStarted = false;
+          staticUnstarted ||= isStatic;
         }
       }
-      if (allStarted || (sequentialSet && anyStarted)) {
+      if (allStarted || (sequentialSet && anyStarted) || (staticPhaseStarted && !staticUnstarted && !testStarted)) {
         await this.holdWhileKnownJobsRun(early, true);
         if (early.running.length > 0) {
           return { outcome: 'pending', jobs: [...early.running] };
@@ -2582,7 +2603,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     };
   }
 
-  /** The commands' results in declared order: sequential with one slot (first non-pass skips the rest), concurrent otherwise. */
+  /** The commands' results in declared order: sequential with one slot (first non-pass skips the rest); otherwise concurrent, static commands first. */
   private async runCommands(
     executor: CommandExecutorPort,
     request: EvaluateGatePredicatesRequest,
@@ -2624,16 +2645,37 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return result;
     };
     if (!sequential) {
-      // Every command starts at once; the budget decides how many really run. Each
-      // predicateForCommand call settles on its own and never throws, so one
-      // command's failure or timeout cannot cancel or relabel another's result.
-      return Promise.all(
-        commands.map((command, index) =>
-          gateReason !== null
-            ? Promise.resolve(skipped(commandName(command, index), 'command', gateReason))
-            : runOne(command, index),
-        ),
-      );
+      if (gateReason !== null) {
+        return commands.map((command, index) => skipped(commandName(command, index), 'command', gateReason));
+      }
+      // Static commands start at once, then the rest once every static one passed; the budget decides how
+      // many really run. Each predicateForCommand call settles on its own and never throws, so one
+      // command's failure or timeout cannot cancel or relabel another's result within its phase.
+      const results: GatePredicateResult[] = new Array<GatePredicateResult>(commands.length);
+      const entries = commands.map((command, index) => ({ command, index, isStatic: isStaticGateCommand(command) }));
+      const runAll = async (selected: typeof entries): Promise<void> => {
+        await Promise.all(
+          selected.map(async ({ command, index }) => {
+            results[index] = await runOne(command, index);
+          }),
+        );
+      };
+      const staticEntries = entries.filter((entry) => entry.isStatic);
+      const testEntries = entries.filter((entry) => !entry.isStatic);
+      await runAll(staticEntries);
+      if (staticEntries.every(({ index }) => results[index]!.verdict === 'pass')) {
+        await runAll(testEntries);
+        return results;
+      }
+      // A job journalled by an earlier call is already started: it is still read (never started anew), so a
+      // gate with a running job stays pending.
+      const detached = ciRunState.detached;
+      const started = testEntries.filter(({ index }) => detached?.known.has(detached.keyHash + '-c' + String(index)));
+      for (const { command, index } of testEntries) {
+        results[index] = skipped(commandName(command, index), 'command', 'earlier-command');
+      }
+      await runAll(started);
+      return results;
     }
     if (
       gateReason === null &&
