@@ -233,8 +233,8 @@ describe('brief author', () => {
     expect(stdout).toHaveLength(0);
   });
 
-  it('the brief command map is exactly admit, author and prepare', () => {
-    expect(Object.keys(briefCommands).sort()).toEqual(['admit', 'author', 'prepare']);
+  it('the brief command map lists backlog', () => {
+    expect(Object.keys(briefCommands).sort()).toEqual(['admit', 'author', 'backlog', 'prepare']);
   });
 
   it('a missing workOrderId is a usage error naming that flag', async () => {
