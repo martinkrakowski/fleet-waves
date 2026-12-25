@@ -120,6 +120,7 @@ export * from "./OwnerItemsReadPort.out-port.js";
 export * from "./OwnerItemsWritePort.out-port.js";
 export * from "./ParkedWorktreeRemotePort.out-port.js";
 export * from "./PatchIdentityPort.out-port.js";
+export * from "./PinnedCommitReadPort.out-port.js";
 export * from "./PlaybookProbePort.out-port.js";
 export * from "./PolicyMergeGrantPort.out-port.js";
 export * from "./ProcessTreeTerminationPort.out-port.js";
