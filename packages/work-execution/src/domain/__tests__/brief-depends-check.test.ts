@@ -31,7 +31,6 @@ describe('checkBriefDepends', () => {
   it('disagreeing depends lines return format', () => {
     expect(run(input({ notes: 'DEPENDS: BA-1, BA-2' }))).toEqual(disagree);
     expect(run(input({ dispatch: 'DEPENDS: BA-2' }))).toEqual(disagree);
-    expect(run(input({ dispatch: 'no declaration' }))).toEqual(disagree);
   });
 
   it('an unresolved dependency returns stale-facts', () => {
@@ -80,6 +79,13 @@ describe('checkBriefDepends', () => {
 
   it('a dispatch without a declaration is not ready when the notes say none', () => {
     expect(run(input({ notes: 'DEPENDS: none', dispatch: 'no declaration' }))).toEqual(missing);
+  });
+
+  it('ids named only in dispatch prose are never ready', () => {
+    for (const dispatch of ['no declaration', 'See `DEPENDS:` of BA-1.']) {
+      expect(run(input({ dispatch }))).toEqual(missing);
+      expect(run(input({ dispatch, batch: ['BA-1'] }))).toEqual(missing);
+    }
   });
 
   it('a value with no id and no none, or ending in a comma, returns format', () => {

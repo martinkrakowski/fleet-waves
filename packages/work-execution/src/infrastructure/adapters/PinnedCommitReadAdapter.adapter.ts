@@ -89,10 +89,10 @@ function isSearchToken(token: unknown): token is string {
   );
 }
 
-/** The token as a whole word: neither neighbour is a letter or a digit. */
+/** The token as a whole word: neither neighbour is a letter, a digit or a hyphen. */
 function wholeWordPattern(token: string): string {
   const escaped = token.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return `(^|[^A-Za-z0-9])${escaped}($|[^A-Za-z0-9])`;
+  return `(^|[^A-Za-z0-9-])${escaped}($|[^A-Za-z0-9-])`;
 }
 
 function hasControlCharacter(value: string): boolean {

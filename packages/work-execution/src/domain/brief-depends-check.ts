@@ -192,7 +192,7 @@ function judge(ids: ReadonlySet<string>, input: BriefDependsCheckInput): BriefDe
 function compare(notes: readonly string[], dispatch: readonly string[], input: BriefDependsCheckInput): BriefDependsCheckResult {
   const noted = notesSide(notes);
   const sent = dispatchSide(dispatch);
-  if (noted === null || !noted.declared || sent === null) {
+  if (noted === null || !noted.declared || sent === null || !sent.declared) {
     return result('format', 'depends-missing');
   }
   if (disagrees(noted, sent)) {
@@ -205,7 +205,7 @@ function compare(notes: readonly string[], dispatch: readonly string[], input: B
   if (wanted.size > 0) {
     return judge(wanted, input);
   }
-  return sent.declared ? result('ready', 'depends-none') : result('format', 'depends-missing');
+  return result('ready', 'depends-none');
 }
 
 /**

@@ -192,7 +192,7 @@ describe('PinnedCommitReadAdapter', () => {
       '--format=%H',
       '--no-show-signature',
       '--grep',
-      '(^|[^A-Za-z0-9])BA-3a($|[^A-Za-z0-9])',
+      '(^|[^A-Za-z0-9-])BA-3a($|[^A-Za-z0-9-])',
     ]);
     expect(argv.filter((part) => part === '--grep')).toHaveLength(1);
     expect(argv.slice(0, -1).filter((part) => /[|;]/.test(part))).toEqual([]);
