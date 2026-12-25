@@ -158,6 +158,11 @@ type LoadedIndex =
     }
   | { readonly ok: false; readonly reason: 'store-unreadable' | StatusValidationReason };
 
+/** The last `count` of the removals, which are kept oldest first. */
+function newestRemovals(removed: readonly [string, number][], count: number): Record<string, number> {
+  return Object.fromEntries(removed.slice(Math.max(0, removed.length - Math.max(0, count))));
+}
+
 function isENOENT(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -541,6 +546,9 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
    * The rebuilt index with what the old one knows and the stores do not: the
    * removed runs and the revision each run had reached. An old index that is
    * missing or cannot be read adds nothing.
+   *
+   * The oldest removals are shed, as a replace sheds them, to leave room below
+   * the cap for every rebuilt run, or one full batch if that is more, to be removed.
    */
   private async carryRevisionFloors(next: StatusSnapshotIndex): Promise<StatusSnapshotIndex> {
     const loaded = await this.loadIndex();
@@ -553,7 +561,12 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     const folded = this.foldLoggedEvents(loaded.index, events.slice(logged?.replacedAt ?? 0));
     const current = folded.ok ? folded.value : loaded.index;
     const removed = Object.entries(current.removedRevisions).filter(([runId]) => !Object.hasOwn(next.runs, runId));
-    return this.keepRevisionFloors({ ...next, removedRevisions: Object.fromEntries(removed) }, current, events);
+    const limit = STATUS_INDEX_MAX_RUNS - Math.max(Object.keys(next.runs).length, STATUS_REDUCE_MAX_EVENTS_PER_CHUNK);
+    // Runs the stores no longer hold are the newest removals: make room for them first.
+    const dropped = Object.keys(current.runs).filter((runId) => !Object.hasOwn(next.runs, runId)).length;
+    const seeded = { ...next, removedRevisions: newestRemovals(removed, limit - dropped) };
+    const kept = this.keepRevisionFloors(seeded, current, events);
+    return { ...kept, removedRevisions: newestRemovals(Object.entries(kept.removedRevisions), limit) };
   }
 
   /** Folds the runs, the journal snapshot and the journal tail, in that order. */

@@ -507,6 +507,57 @@ describe('rebuilding the status index from the stores', () => {
     expect(Object.keys(await readRuns())).toEqual([runId(2)]);
   });
 
+  /** An old index written directly, with `runs` live runs and `gone` removals, oldest first. */
+  async function seedIndex(runs: readonly number[], gone: readonly number[]): Promise<void> {
+    const entry = { updatedAtMs: NOW, state: 'ready', round: 0, tier: 1, baseBranch: 'main', stopMode: null, prNumber: null };
+    await writeSource(STATUS_INDEX_FILE_NAME, {
+      version: 1,
+      indexRevision: 5,
+      updatedAtMs: NOW,
+      runs: Object.fromEntries(runs.map((n) => [runId(n), { ...entry, runId: runId(n), revision: 1 }])),
+      removedRevisions: Object.fromEntries(gone.map((n) => [runId(n), 2])),
+    });
+  }
+
+  async function removedIds(): Promise<string[]> {
+    const index = JSON.parse(await fs.readFile(at(STATUS_INDEX_FILE_NAME), 'utf8')) as StatusSnapshotIndex;
+    return Object.keys(index.removedRevisions);
+  }
+
+  const numbered = (count: number): number[] => Array.from({ length: count }, (_, i) => i + 1);
+
+  it('lets runs be removed after a rebuild of an index at the removal cap', async () => {
+    await seedIndex([], numbered(4096));
+    await writeSource(RUNS, [runRecord(5000)]);
+
+    expect(await adapter().rebuildFromStores()).toMatchObject({ outcome: 'rebuilt', runCount: 1 });
+
+    const kept = await removedIds();
+    expect([kept.length, kept[0], kept.at(-1)]).toEqual([3072, runId(1025), runId(4096)]);
+    const batch = [removed(5000), created(5001), removed(5001)];
+    expect(await adapter().appendEvents(batch)).toMatchObject({ outcome: 'appended', applied: 3 });
+  });
+
+  it('keeps the runs the stores no longer hold as the newest removals at the cap', async () => {
+    await seedIndex([5000], numbered(4096));
+
+    expect(await adapter().rebuildFromStores()).toMatchObject({ outcome: 'rebuilt', runCount: 0 });
+
+    const kept = await removedIds();
+    expect([kept.length, kept.at(-1)]).toEqual([3072, runId(5000)]);
+    expect(await adapter().appendEvents([stateChanged(5000)])).toMatchObject({ outcome: 'appended', ignored: 1 });
+  });
+
+  it('stays under the removal cap when every run of a full index is gone', async () => {
+    await seedIndex(numbered(4096), []);
+
+    expect(await adapter().rebuildFromStores()).toMatchObject({ outcome: 'rebuilt' });
+
+    expect(await removedIds()).toHaveLength(3072);
+    const batch = [created(5001), removed(5001)];
+    expect(await adapter().appendEvents(batch)).toMatchObject({ outcome: 'appended', applied: 2 });
+  });
+
   it('refuses a rebuild with lock-busy while another writer holds the lock', async () => {
     await writeSource(RUNS, [runRecord(1)]);
     await seedOldPair();
