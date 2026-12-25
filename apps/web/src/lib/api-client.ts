@@ -25,6 +25,7 @@ import { createCoordinationReaders, type CoordinationReaders } from "./api/coord
 import { createEvidenceReaders, type EvidenceReaders } from "./api/evidence";
 import { createOrchestratorReaders, type OrchestratorReaders } from "./api/orchestrators";
 import { createProjectReaders, type ProjectReaders } from "./api/projects";
+import { createReaperReaders, type ReaperReaders } from "./api/reaper";
 import { createRunReaders, type RunReaders } from "./api/runs";
 import { createSeatReaders, type SeatReaders } from "./api/seats";
 import {
@@ -58,6 +59,7 @@ export type FleetWebApiClient = WorkOrderReaders &
   CoordinationReaders &
   ConductorPassReaders &
   ProjectReaders &
+  ReaperReaders &
   RunReaders &
   OrchestratorReaders &
   SeatReaders &
@@ -130,6 +132,7 @@ export function createFleetWebApiClient(
     ...createCoordinationReaders(read),
     ...createConductorPassReaders(read),
     ...createProjectReaders(read),
+    ...createReaperReaders(read),
     ...createRunReaders(read),
     ...createOrchestratorReaders(read),
     ...createSeatReaders(read),
