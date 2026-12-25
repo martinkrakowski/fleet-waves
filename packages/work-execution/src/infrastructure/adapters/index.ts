@@ -159,6 +159,7 @@ export * from "./ParkedWorktreeRemoteAdapter.adapter.js";
 export * from "./PassMetrics.helper.js";
 export * from "./PassPhaseRecorder.adapter.js";
 export * from "./PassScopedArtifactMemo.helper.js";
+export * from "./PinnedCommitReadAdapter.adapter.js";
 export * from "./PlaybookProbeAdapter.adapter.js";
 export * from "./PolicyMergeGrantAdapter.adapter.js";
 export * from "./ProcessTreeTerminationAdapter.adapter.js";
