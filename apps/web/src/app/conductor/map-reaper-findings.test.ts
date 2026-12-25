@@ -46,6 +46,12 @@ function findingList(count: number): unknown {
   });
 }
 
+function withoutKey(record: Record<string, unknown>, key: string): unknown {
+  const copy = { ...record };
+  delete copy[key];
+  return copy;
+}
+
 describe("parseReaperFindingsEnvelope", () => {
   it("returns the listed findings of a readable store", () => {
     expect(parseReaperFindingsEnvelope(envelope(RESULT))).toEqual({
@@ -80,7 +86,7 @@ describe("parseReaperFindingsEnvelope", () => {
     ["an unknown kind", { ...FINDING, kind: "other" }],
     ["an unknown action", { ...FINDING, action: "delete" }],
     ["a state other than open", { ...FINDING, state: "closed" }],
-    ["a missing key", { ...FINDING, revision: undefined }],
+    ["a missing key", withoutKey(FINDING, "revision")],
     ["an extra key", { ...FINDING, extra: 1 }],
     ["a reserved key", JSON.parse(`{"__proto__":1,${JSON.stringify(FINDING).slice(1)}`)],
     ["a constructor key", { ...FINDING, constructor: 1 }],
@@ -106,6 +112,9 @@ describe("parseReaperFindingsEnvelope", () => {
 
   it.each<[string, unknown]>([
     ["a non-OK code", { operationId: "op-1", code: "INTERNAL_ERROR", result: RESULT }],
+    ["an empty operation id", { operationId: "", code: "OK", result: RESULT }],
+    ["an overlong operation id", { operationId: "a".repeat(129), code: "OK", result: RESULT }],
+    ["a missing operation id", { code: "OK", result: RESULT }],
     ["an extra envelope key", { operationId: "op-1", code: "OK", result: RESULT, extra: 1 }],
     ["another outcome", envelope({ ...RESULT, outcome: "rejected" })],
     ["an unknown store", envelope({ ...RESULT, store: "mystery" })],
@@ -121,6 +130,16 @@ describe("parseReaperFindingsEnvelope", () => {
     ["unparsed text", "{"],
   ])("refuses %s", (_name, value) => {
     expect(parseReaperFindingsEnvelope(value)).toBeNull();
+  });
+
+  it("accepts an operation id at the length limit", () => {
+    const value = { operationId: "a".repeat(128), code: "OK", result: RESULT };
+    expect(parseReaperFindingsEnvelope(value)).toEqual({
+      store: "readable",
+      findings: [FINDING],
+      total: 1,
+      truncated: false,
+    });
   });
 
   it("accepts 200 findings and refuses 201", () => {
