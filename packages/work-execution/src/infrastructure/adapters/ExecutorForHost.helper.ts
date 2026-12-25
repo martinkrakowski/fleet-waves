@@ -16,6 +16,10 @@
  *   host gets an `SshExecutor` with the host's alias. One executor is built
  *   and cached per host name.
  *
+ * A record of an agy host that names a `worktreeHost` resolves, once
+ * confirmed, to the named host's executor and spec: that host holds the
+ * run's worktree.
+ *
  * A record that names a host alias while carrying no `hostName` (an older
  * hand-run ssh record on a v2 installation) resolves through the one
  * installation ssh host with that alias, or is refused; it never falls back
@@ -30,6 +34,7 @@ import { sshOrHostdExecutor, type HostdHostSpec } from "./ExecutorSelector.adapt
 import {
   confirmRecordedHost,
   hasRecordedHostName,
+  resolveWorktreeHost,
   type RunnerForAttemptHostSpec,
 } from "./ConfirmRecordedHost.js";
 
@@ -57,6 +62,11 @@ export type ExecutorForRecordedHostResult =
       readonly executor: CommandExecutorPort;
       /** The confirmed installation host spec; absent for a legacy record. */
       readonly hostSpec?: RunnerForAttemptHostSpec;
+      /**
+       * Set when the recorded host names a `worktreeHost`: the named host,
+       * which `executor` and `hostSpec` belong to.
+       */
+      readonly worktreeHostName?: string;
     }
   | { readonly ok: false; readonly reason: string };
 
@@ -107,7 +117,7 @@ export class ExecutorForHost {
           };
         }
         const [name, spec] = matches[0]!;
-        return this.executorForConfirmedHost(name, spec, "ssh");
+        return this.executorForWorktreeOf(name, spec, "ssh");
       }
       return { ok: true, executor: this.options.legacyExecutor };
     }
@@ -115,11 +125,32 @@ export class ExecutorForHost {
     if (!confirmed.ok) {
       return { ok: false, reason: confirmed.reason };
     }
-    return this.executorForConfirmedHost(
+    return this.executorForWorktreeOf(
       confirmed.name,
       confirmed.spec as ExecutorForHostSpec,
       confirmed.transport,
     );
+  }
+
+  /** The executor of the host holding a confirmed host's worktrees: itself unless it names another. */
+  private executorForWorktreeOf(
+    name: string,
+    spec: ExecutorForHostSpec,
+    transport: "local" | "ssh",
+  ): ExecutorForRecordedHostResult {
+    const named = resolveWorktreeHost(spec, this.options.hosts);
+    if (named === null) {
+      return this.executorForConfirmedHost(name, spec, transport);
+    }
+    if (!named.ok) {
+      return { ok: false, reason: named.reason };
+    }
+    const resolved = this.executorForConfirmedHost(
+      named.name,
+      named.spec as ExecutorForHostSpec,
+      named.transport,
+    );
+    return resolved.ok ? { ...resolved, worktreeHostName: named.name } : resolved;
   }
 
   /** Build (or reuse the cached) executor for a resolved installation host. */

@@ -179,11 +179,16 @@ export interface GateReceiptReuseWiring {
 
 /**
  * The key of the machine a request runs on. The ssh alias names the machine for both a v2 record and a legacy
- * one, so it wins; the host name is the key only for a host with no alias (a local one).
+ * one, so it wins; the host name is the key only for a host with no alias (a local one). A record whose
+ * worktrees another host holds is keyed by that host, as that host's own records are.
  */
-function hostKeyFor(request: EvaluateGatePredicatesRequest): string {
-  const hostName = request.runner?.hostName;
-  const alias = request.runner?.host;
+function hostKeyFor(
+  request: EvaluateGatePredicatesRequest,
+  resolved: Extract<ExecutorForRecordedHostResult, { readonly ok: true }>,
+): string {
+  const named = resolved.worktreeHostName;
+  const hostName = named ?? request.runner?.hostName;
+  const alias = named === undefined ? request.runner?.host : resolved.hostSpec?.sshAlias;
   return typeof alias === 'string' && alias.length > 0
     ? 'alias:' + alias
     : typeof hostName === 'string' && hostName.length > 0
@@ -1653,11 +1658,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
   }
 
   /** The budget of the request's host: the declared gate-slot count (one when none), cut by the adapter's own cap. */
-  private budgetFor(request: EvaluateGatePredicatesRequest, gateSlot: GateSlotConfiguration | undefined): GateSlotBudget {
+  private budgetFor(id: string, gateSlot: GateSlotConfiguration | undefined): GateSlotBudget {
     const declared = gateSlot === undefined ? 1 : readGateSlotCapacity(gateSlot.slots);
     const capacity =
       this.maxConcurrentPredicates === undefined ? declared : Math.min(declared, this.maxConcurrentPredicates);
-    const id = hostKeyFor(request);
     const existing = this.budgets.get(id);
     if (existing !== undefined) {
       existing.reconcile(capacity);
@@ -2083,13 +2087,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
       return await this.evaluateRelay(request, relay);
     }
-    if (requestRunner.kind === 'agy') {
-      return { outcome: 'unavailable', reason: 'agy gate requires a relay target' };
-    }
     const resolved =
       preResolved ?? this.executorForRecordedHost(requestRunner.record);
     if (!resolved.ok) {
       return { outcome: 'unavailable', reason: boundedDetail(resolved.reason) };
+    }
+    // An agy record is evaluated directly only when another host holds its worktree.
+    if (requestRunner.kind === 'agy' && resolved.worktreeHostName === undefined) {
+      return { outcome: 'unavailable', reason: 'agy gate requires a relay target' };
     }
     const executor = resolved.executor;
     // KF-30b: the host's declared gate-slot throttle. Absent means the
@@ -2101,7 +2106,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
             path: resolved.hostSpec.runner.gateSlot.path,
             slots: resolved.hostSpec.runner.gateSlot.slots,
           };
-    const budget = this.budgetFor(request, gateSlot);
+    const hostKey = hostKeyFor(request, resolved);
+    const budget = this.budgetFor(hostKey, gateSlot);
 
     // H51: a gate whose every command job is already journalled and still running decides nothing this
     // call, so poll the jobs and answer pending without re-running the commit and diff predicates (the
@@ -2197,7 +2203,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       commit.verdict !== 'pass' ? 'commit' : diff.verdict !== 'pass' ? 'diff-check' : null;
     let receiptContext: Promise<ReceiptContext | null> | null = null;
     const contextOnce = (): Promise<ReceiptContext | null> => {
-      receiptContext ??= this.readReceiptContext(executor, request, budget);
+      receiptContext ??= this.readReceiptContext(executor, request, budget, hostKey);
       return receiptContext;
     };
     // Per-gate-run environment readiness, memoized: the worktree's dependency
@@ -2778,6 +2784,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     executor: CommandExecutorPort,
     request: EvaluateGatePredicatesRequest,
     budget: GateSlotBudget,
+    hostKey: string,
   ): Promise<ReceiptContext | null> {
     const wiring = this.receiptReuse;
     if (wiring === undefined) {
@@ -2795,7 +2802,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
             executor,
             request.worktreePath,
             request.candidateHeadSha,
-            hostKeyFor(request),
+            hostKey,
             this.probeCache,
             this.nowMs,
           );
