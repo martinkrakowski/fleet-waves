@@ -529,12 +529,16 @@ describe('AttemptReviewLocator with a worktreeHost', () => {
     return (await locator.locate('att-1')).route;
   };
 
-  it("gives a homed record the named host's route", async () => {
+  it("gives a homed record the named host's route, and no other agy record", async () => {
     expect(await routeWith(copyHost)).toEqual({
       kind: 'installation',
       remotePort: 46000,
       remoteHost: 'lane-host-auth.example',
       authFile: '/srv/fleet/auth/lane-host-auth.json',
+    });
+    expect(await routeWith({ ...copyHost, runner: { kind: 'agy' } })).toMatchObject({
+      kind: 'none',
+      code: 'route-not-opencode',
     });
   });
 
@@ -547,10 +551,5 @@ describe('AttemptReviewLocator with a worktreeHost', () => {
     const spec: RunnerForAttemptHostSpec = { ...copyHost, runner: { kind: 'agy', worktreeHost: 'gone' } };
     const locator = makeLocator({ attempt, hosts: { ...hosts, copy: spec } });
     expect(locator.routeFor(attempt.runner)).toMatchObject({ kind: 'none', code: 'route-host-changed' });
-  });
-
-  it('keeps an agy record without worktreeHost as route-not-opencode', async () => {
-    const route = await routeWith({ ...copyHost, runner: { kind: 'agy' } });
-    expect(route).toMatchObject({ kind: 'none', code: 'route-not-opencode' });
   });
 });

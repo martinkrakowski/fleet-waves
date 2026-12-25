@@ -371,13 +371,6 @@ describe('v2 agy runners with a worktreeHost', () => {
     return base;
   }
 
-  it('refuses worktreeHost on an opencode runner', () => {
-    expect(parseRunner({ kind: 'opencode', port: 46000, worktreeHost: 'other' })).toEqual({
-      ok: false,
-      errors: ['hosts.lane.runner: unknown key'],
-    });
-  });
-
   it.each([
     ['a value that is not a string', 7, 'must be a string'],
     ['its own host', 'copy', 'must not name its own host'],
@@ -391,7 +384,11 @@ describe('v2 agy runners with a worktreeHost', () => {
     });
   });
 
-  it('refuses worktreeHost without a guard', () => {
+  it('accepts the key only on a guarded agy runner', () => {
+    expect(parseRunner({ kind: 'opencode', port: 46000, worktreeHost: 'other' })).toEqual({
+      ok: false,
+      errors: ['hosts.lane.runner: unknown key'],
+    });
     const unguarded = { kind: 'agy', port: 46010, agyMode: 'edit-only', worktreeHost: 'lane' };
     expect(parseInstallation(file(unguarded))).toEqual({
       ok: false,

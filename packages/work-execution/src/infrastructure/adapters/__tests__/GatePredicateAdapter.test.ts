@@ -2874,13 +2874,6 @@ describe("GatePredicateAdapter with a worktreeHost", () => {
     roles: ["lane-runner"],
     runner: { kind: "opencode", port: 4096, gateSlot: { path: "/usr/local/bin/gate-slot", slots: 2 } },
   };
-  const COPY: RunnerForAttemptHostSpec = {
-    transport: "ssh",
-    sshAlias: "copy.example",
-    roles: ["lane-runner"],
-    runner: { kind: "agy", worktreeHost: "home" },
-  };
-
   function homedRequest(): EvaluateGatePredicatesRequest {
     return {
       ...REQUEST,
@@ -2900,15 +2893,20 @@ describe("GatePredicateAdapter with a worktreeHost", () => {
     expect(executor.argvRecords.find((argv) => argv[0] === "sh")).toContain("FLEET_V2_GATE_SLOTS=2");
   });
 
-  it("refuses an agy record that resolves to an agy host", async () => {
+  it("refuses an agy record that names no worktree host, whatever host it resolves to", async () => {
     const executor = new ScriptedExecutor(() => ({ exitCode: 0 }));
+    const resolved: unknown[] = [];
     const adapter = new GatePredicateAdapter({
-      executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { ...COPY, runner: { kind: "agy" } } }),
+      executorForRecordedHost: (runner) => {
+        resolved.push(runner);
+        return { ok: true, executor, hostSpec: HOME };
+      },
     });
     expect(await adapter.evaluateGatePredicates(homedRequest())).toEqual({
       outcome: "unavailable",
       reason: "agy gate requires a relay target",
     });
+    expect(resolved).toHaveLength(1);
     expect(executor.argvRecords).toHaveLength(0);
   });
 

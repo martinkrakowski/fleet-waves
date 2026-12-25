@@ -2093,10 +2093,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return { outcome: 'unavailable', reason: boundedDetail(resolved.reason) };
     }
     // An agy record is evaluated directly only when another host holds its worktree.
-    if (
-      requestRunner.kind === 'agy' &&
-      (resolved.hostSpec === undefined || resolved.hostSpec.runner?.kind === 'agy')
-    ) {
+    if (requestRunner.kind === 'agy' && resolved.worktreeHostName === undefined) {
       return { outcome: 'unavailable', reason: 'agy gate requires a relay target' };
     }
     const executor = resolved.executor;

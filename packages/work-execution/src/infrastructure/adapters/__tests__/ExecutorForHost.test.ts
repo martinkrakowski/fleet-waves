@@ -205,10 +205,14 @@ describe("ExecutorForHost with a worktreeHost", () => {
     return new ExecutorForHost({ hosts, legacyExecutor: LEGACY_EXECUTOR }).executorForRecordedHost(runner);
   }
 
-  it("gives a homed record the named host's executor and spec", () => {
+  it("gives a homed record the named host's executor and spec, and no other agy record", () => {
     const result = resolve({ copy: copyHost, home: homeHost });
     expect(result).toMatchObject({ ok: true, hostSpec: homeHost, worktreeHostName: "home" });
     expect(result.ok && (result.executor as SshExecutor).sshHost).toBe("home.example");
+
+    const unhomed = resolve({ copy: { ...copyHost, runner: { kind: "agy" } }, home: homeHost });
+    expect(unhomed.ok && (unhomed.executor as SshExecutor).sshHost).toBe("copy.example");
+    expect(unhomed.ok && unhomed.worktreeHostName).toBe(undefined);
   });
 
   it.each<[string, RunnerForAttemptHostSpec | undefined]>([
@@ -221,12 +225,6 @@ describe("ExecutorForHost with a worktreeHost", () => {
       ok: false,
       reason: "recorded host home changed or was removed",
     });
-  });
-
-  it("leaves an agy record without worktreeHost on its own host", () => {
-    const result = resolve({ copy: { ...copyHost, runner: { kind: "agy" } }, home: homeHost });
-    expect(result.ok && (result.executor as SshExecutor).sshHost).toBe("copy.example");
-    expect(result.ok && result.worktreeHostName).toBe(undefined);
   });
 
   it("resolves an alias-only record of the agy host to the named host", () => {
