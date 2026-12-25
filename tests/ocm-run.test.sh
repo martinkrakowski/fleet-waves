@@ -22,6 +22,7 @@ finish() {
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
   # Only a pid that still belongs to this test run: a recorded pid may have ended and been reused.
   for p in $(cat "$T/pids" "$T/fakepids" 2>/dev/null); do
+    kill -0 "$p" 2>/dev/null || continue
     case "$(ps -o args= -p "$p" 2>/dev/null)" in
       *"$T"* | *ocm-run.test*) kill -9 "$p" 2>/dev/null ;;
     esac
@@ -454,7 +455,11 @@ busy() { printf '%s\n%s\n' "${3:-busy}" "$2" > "$T/sessions/$1"; }
 # A fake client outlives its test when only the session was aborted (--abort stops the
 # session, not the watching client): left running, it deletes its session file when it ends,
 # which can be the next test's id. Every test therefore starts with no fake client alive.
+# "$T/fakepids" only grows and nearly every pid in it has ended. "kill -0" is a shell builtin that
+# rules those out at no cost; one ps per ended pid makes the run take past 30 minutes on a host
+# with thousands of processes.
 fake_alive() {
+  kill -0 "$1" 2>/dev/null || return 1
   case "$(ps -o args= -p "$1" 2>/dev/null)" in
     *"$T/bin/opencode"*) return 0 ;;
   esac
