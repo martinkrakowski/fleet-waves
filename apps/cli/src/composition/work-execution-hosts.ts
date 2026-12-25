@@ -919,7 +919,10 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
       verifyCurrentHeadSha: createVerifyCurrentHeadSha({
         isWorktreeHeldElsewhere: (recorded) => {
           const resolved = executorForHost.executorForRecordedHost(recorded);
-          return resolved.ok && resolved.worktreeHostName !== undefined;
+          if (resolved.ok) return resolved.worktreeHostName !== undefined;
+          // A host that names a worktreeHost never reads a relay: the head check refuses with the reason.
+          const runner = options?.installation?.hosts?.[recorded.hostName?.trim() ?? '']?.runner;
+          return runner?.kind === 'agy' && runner.worktreeHost !== undefined;
         },
         attemptRepository,
         executorForHost,
