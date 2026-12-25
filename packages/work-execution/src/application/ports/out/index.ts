@@ -18,6 +18,7 @@ export * from "./AttentionRecordPort.out-port.js";
 export * from "./AuthorityEventSinkPort.out-port.js";
 export * from "./AutoMergeOwnerRoutingPort.out-port.js";
 export * from "./AutoMergeSettingsPort.out-port.js";
+export * from "./BriefAdmissionStorePort.out-port.js";
 export * from "./BriefAuthoringPort.out-port.js";
 export * from "./BriefKnowledgePort.out-port.js";
 export * from "./BriefReadRepositoryPort.out-port.js";

@@ -26,6 +26,7 @@ export * from "./AttemptUsageRoute.helper.js";
 export * from "./AuthorityEventJournalAdapter.adapter.js";
 export * from "./AutoMergeOwnerRoutingAdapter.adapter.js";
 export * from "./brief-notes-reader.js";
+export * from "./BriefAdmissionStoreAdapter.adapter.js";
 export * from "./BriefAuthoringAdapter.adapter.js";
 export * from "./BriefKnowledgeAdapter.adapter.js";
 export * from "./BriefReadRepositoryAdapter.adapter.js";
