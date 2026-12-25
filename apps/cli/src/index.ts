@@ -1255,6 +1255,7 @@ Commands:
   init [--profile single|multi] [--tools <a,b>] ... [--yes]
   state check|restore|compact
   conductor status|halt|stop|resume|start|run
+  conductor watch <runId>
   daemon tick|status|pause|resume
   sentinel invariants [--json] [--doctor]
   optimizer plan [--json]
