@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { createFleetCliRuntime } from '../composition.js';
 import type { FleetInstallation } from '@fleet/installation';
@@ -203,84 +203,89 @@ describe('spend budget wiring at the CLI composition boundary', () => {
   });
 
   it('the CLI composition wires the spend budget into the seat commit', async () => {
-    const commitStateDir = path.join(suiteDir, 'state-seat-commit');
-    mkdirSync(commitStateDir);
-    const nowIso = new Date().toISOString();
-    const appended = await new SpendLedgerFileAdapter({ stateDir: commitStateDir }).append({
-      attemptId: 'att-seat-commit-earlier',
-      workOrderId: 'wo-seat-commit-earlier',
-      runId: null,
-      seatId: null,
-      seatRole: null,
-      provider: 'provider-a',
-      model: MODEL,
-      month: nowIso.slice(0, 7),
-      tokensInput: null,
-      tokensOutput: null,
-      tokensReasoning: null,
-      tokensCacheRead: null,
-      tokensCacheWrite: null,
-      costUsd: 5,
-      costBasis: 'metered',
-      recordedAtIso: nowIso,
-    });
-    expect(appended).toEqual({ outcome: 'appended' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(NOW));
+    try {
+      const commitStateDir = path.join(suiteDir, 'state-seat-commit');
+      mkdirSync(commitStateDir);
+      const appended = await new SpendLedgerFileAdapter({ stateDir: commitStateDir }).append({
+        attemptId: 'att-seat-commit-earlier',
+        workOrderId: 'wo-seat-commit-earlier',
+        runId: null,
+        seatId: null,
+        seatRole: null,
+        provider: 'provider-a',
+        model: MODEL,
+        month: NOW.slice(0, 7),
+        tokensInput: null,
+        tokensOutput: null,
+        tokensReasoning: null,
+        tokensCacheRead: null,
+        tokensCacheWrite: null,
+        costUsd: 5,
+        costBasis: 'metered',
+        recordedAtIso: NOW,
+      });
+      expect(appended).toEqual({ outcome: 'appended' });
 
-    const commitRepoDir = path.join(suiteDir, 'seat-commit-repo');
-    const commitBaseCommit = initGitRepo(commitRepoDir);
-    mkdirSync(path.join(commitRepoDir, '.lane'));
-    const rt = createFleetCliRuntime({ installation, stateDir: commitStateDir });
-    await rt.execution.workOrderRepository.saveWorkOrder(makeWorkOrder());
+      const commitRepoDir = path.join(suiteDir, 'seat-commit-repo');
+      const commitBaseCommit = initGitRepo(commitRepoDir);
+      mkdirSync(path.join(commitRepoDir, '.lane'));
+      const rt = createFleetCliRuntime({ installation, stateDir: commitStateDir });
+      await rt.execution.workOrderRepository.saveWorkOrder(makeWorkOrder());
 
-    const committed = await rt.execution.commitSeatSelection.commitSeatSelection({
-      projectId: 'proj-cli-test',
-      role: 'first-pass',
-    });
-    expect(committed).toEqual({
-      outcome: 'exhausted',
-      role: 'first-pass',
-      ticket: 0,
-      availableCount: 0,
-      reason: 'no available first-pass seat',
-    });
+      const committed = await rt.execution.commitSeatSelection.commitSeatSelection({
+        projectId: 'proj-cli-test',
+        role: 'first-pass',
+      });
+      expect(committed).toEqual({
+        outcome: 'exhausted',
+        role: 'first-pass',
+        ticket: 0,
+        availableCount: 0,
+        reason: 'no available first-pass seat',
+      });
 
-    const result = await rt.execution.prepareBriefPackage.prepareBriefPackage({
-      workOrderId: WORK_ORDER_ID,
-      projectId: 'proj-cli-test',
-      taskId: 'task-cli-test',
-      laneId: 'lane-cli-test',
-      repository: 'github.com/org/repo',
-      baseCommit: commitBaseCommit,
-      policyRevision: 'pol-1',
-      modelAssignment: { model: '', variant: 'default', fallbackModel: '', seatTool: 'opencode' },
-      independentReviewer: 'provider-b/reviewer',
-      ownedPaths: ['src/'],
-      allowedPathPrefixes: ['src/'],
-      permissions: [],
-      acceptanceChecks: [],
-      acceptanceSpec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['node', '-v'] }] },
-      stepLimit: 40,
-      timeLimitSeconds: 3600,
-      resourceBounds: {},
-      expectedArtifacts: [],
-      ownerDecisionReferences: [],
-      contextDecisions: [],
-      proseMarkdown: '# Frozen brief\n',
-      worktreePath: commitRepoDir,
-      firstPassSeat: 'auto',
-      seatPlan: {
-        version: 1,
-        'first-pass': [{ id: 'impl-paid', tool: 'opencode', model: MODEL }],
-        fix: [{ id: 'impl-paid', tool: 'opencode', model: MODEL }],
-        review: [],
-      },
-    });
+      const result = await rt.execution.prepareBriefPackage.prepareBriefPackage({
+        workOrderId: WORK_ORDER_ID,
+        projectId: 'proj-cli-test',
+        taskId: 'task-cli-test',
+        laneId: 'lane-cli-test',
+        repository: 'github.com/org/repo',
+        baseCommit: commitBaseCommit,
+        policyRevision: 'pol-1',
+        modelAssignment: { model: '', variant: 'default', fallbackModel: '', seatTool: 'opencode' },
+        independentReviewer: 'provider-b/reviewer',
+        ownedPaths: ['src/'],
+        allowedPathPrefixes: ['src/'],
+        permissions: [],
+        acceptanceChecks: [],
+        acceptanceSpec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['node', '-v'] }] },
+        stepLimit: 40,
+        timeLimitSeconds: 3600,
+        resourceBounds: {},
+        expectedArtifacts: [],
+        ownerDecisionReferences: [],
+        contextDecisions: [],
+        proseMarkdown: '# Frozen brief\n',
+        worktreePath: commitRepoDir,
+        firstPassSeat: 'auto',
+        seatPlan: {
+          version: 1,
+          'first-pass': [{ id: 'impl-paid', tool: 'opencode', model: MODEL }],
+          fix: [{ id: 'impl-paid', tool: 'opencode', model: MODEL }],
+          review: [],
+        },
+      });
 
-    expect(result).toEqual({
-      outcome: 'rejected',
-      reason: 'seat commit exhausted: no available first-pass seat',
-    });
-    expect(readdirSync(path.join(commitRepoDir, '.lane'))).toEqual([]);
-    expect(await rt.execution.attemptRepository.listAllAttempts()).toEqual([]);
+      expect(result).toEqual({
+        outcome: 'rejected',
+        reason: 'seat commit exhausted: no available first-pass seat',
+      });
+      expect(readdirSync(path.join(commitRepoDir, '.lane'))).toEqual([]);
+      expect(await rt.execution.attemptRepository.listAllAttempts()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
