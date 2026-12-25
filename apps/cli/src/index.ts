@@ -56,7 +56,7 @@ import {
 } from './composition.js';
 import { ProjectProfileRepositoryAdapter } from '@fleet/operator-coordination';
 import { hostsCommand, type HostsCliOptions } from './hosts.js';
-import { seatsCommand, type SeatsCliOptions } from './seats.js';
+import { seatsCommand, seatsSelectionNeedsRuntime, type SeatsCliOptions } from './seats.js';
 import { policyCommand, type PolicyCliOptions } from './policy.js';
 import { initCommand, type InitCliOptions } from './init.js';
 import { projectsCommand, type ProjectsCliOptions } from './projects.js';
@@ -1158,7 +1158,9 @@ section.
 The seats group lists the installation file's seats, checks them with the
 loader and the doctor's seat probes (seats list, seats check), and shows or
 changes policy.useFreeSeats: seats free-tier status|on|off, each change
-confirmed and compare-and-swapped.
+confirmed and compare-and-swapped. seats show prints the seat catalogue and
+seats next the seat the next selection would take, both without writing; seats
+take takes one rotation ticket and prints the seat for a review.
 
 The policy group shows or changes policy.autoMerge: policy auto-merge status|on|off,
 each change confirmed and compare-and-swapped.
@@ -1250,6 +1252,8 @@ Commands:
   doctor [--probe-seats] [--host <name>] [--json]
   hosts list|add|edit|remove|rename|daemon|show
   seats list|check|free-tier [status|on|off] [--yes] | observe --seat <seatId> --outcome <outcome> (--attempt <id> | --review-request <id>) [--dry-run]
+  seats show [--json] | next --projectId <id> --role <first-pass|fix|review> [--kind <kind>] [--workOrderId <id>] [--attemptId <id>] [--round <n>] [--json]
+  seats take --role <review|pre-merge> --workOrder <id> --kind <kind> [--json]
   policy auto-merge [status|on|off] [--allow-high-risk true|false] [--on-blocked ask-owner|hold] [--yes]
   projects list|show|probe|add|adopt|edit|retire
   init [--profile single|multi] [--tools <a,b>] ... [--yes]
@@ -1464,11 +1468,13 @@ export async function runCli(
       return await initCommand(restArgv.slice(1), io, initOptions ?? {});
     }
     // The seats group manages the free-tier flag on the shared onboarding
-    // engine; `seats observe` (SR6) alone records through the composed
-    // runtime's execution stack. A help request for it, and an
-    // already-provided recorder (tests), compose nothing.
+    // engine; `seats observe` (SR6) records through the composed runtime's
+    // execution stack, and `show`, `next` and `take` answer through it. A help
+    // request, a usage error of those three and already-provided ports (tests)
+    // compose nothing.
     if (
       group === "seats" &&
+      !seatsSelectionNeedsRuntime(restArgv.slice(1), seatsOptions) &&
       (restArgv[1] !== "observe" ||
         restArgv.length === 2 ||
         restArgv.slice(2).some(isHelpToken) ||
@@ -1649,12 +1655,12 @@ export async function runCli(
     if (group === 'projects') {
       return await projectsCommand(restArgv.slice(1), io, activeRuntime, projectsOptions ?? {});
     }
-    // `seats observe` (SR6): the only seats subcommand that records through
-    // the execution stack.
+    // The seats subcommands that need the execution stack.
     if (group === 'seats') {
       return await seatsCommand(restArgv.slice(1), io, {
         ...seatsOptions,
         recordSeatObservation: activeRuntime.execution.recordSeatObservation,
+        selection: seatsOptions?.selection ?? activeRuntime.execution,
       });
     }
     // The plan group manages imported lane plans through the composed runtime
