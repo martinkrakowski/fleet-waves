@@ -87,6 +87,9 @@ const LINES_PHRASE = /\blines?\s+\d+/g;
 const SPAN_RANGE = /^(?:\( ?)?lines? \d+(?: ?[-–] ?\d+)? ?\)?$/;
 const SYMBOL = /^[A-Za-z_$][A-Za-z0-9_$]{2,}$/;
 const FILLER = new Set(['the', 'for', 'of', 'how', 'see', 'current', 'existing', 'exported', 'type', 'function', 'const']);
+/** A fence marker captured at its opening; a backtick fence takes no backtick after it. */
+const FENCE_OPEN = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
+const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t\r]*$/;
 
 interface LineRef {
   readonly path: string;
@@ -111,15 +114,16 @@ interface Parsed {
   readonly citations: readonly Citation[];
 }
 
+/** The lines outside fences; a block closes only on a marker of the same character and at least as long. */
 function unfencedLines(text: string): readonly string[] {
   const kept: string[] = [];
-  let fenced = false;
+  let fence = '';
   for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      fenced = !fenced;
-    } else if (!fenced) {
-      kept.push(line);
+    if (fence === '') {
+      fence = FENCE_OPEN.exec(line)?.[1] ?? '';
+      if (fence === '') kept.push(line);
+    } else if (FENCE_CLOSE.exec(line)?.[1]?.startsWith(fence) === true) {
+      fence = '';
     }
   }
   return kept;
