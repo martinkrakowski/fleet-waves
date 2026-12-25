@@ -173,6 +173,26 @@ describe("capacity reserve refusals and host selection", () => {
     expect(String(out["detail"])).toContain("hosts.<name>.runner.projects");
   });
 
+  it("a reserve whose work order is not on record offers no agy host", async () => {
+    const agyOnly = {
+      ...laneRunnerInstallation,
+      hosts: {
+        "host-c": {
+          transport: "local",
+          worktreeRoot: "/srv/fleet/worktrees",
+          roles: ["lane-runner"],
+          runner: { kind: "agy" },
+        },
+      },
+    } as unknown as FleetInstallation;
+    expect(laneRunnerCandidateHosts(agyOnly)?.map((h) => h.kind)).toEqual(["agy"]);
+    const { runtime, fake } = compose(agyOnly, undefined, reservedResult);
+    const { code, stdout } = await reserve(runtime, { seatTool: "agy" });
+    expect(code).toBe(1);
+    expect(fake.calls).toEqual([]);
+    expect((JSON.parse(stdout) as Record<string, unknown>)["reason"]).toBe("no-project-host");
+  });
+
   it("v2 installation: refuses --hostId with exit 2 and never calls reserveExecutionCapacity", async () => {
     const { runtime, fake } = compose(laneRunnerInstallation, undefined, reservedResult);
     const { code, stderr } = await reserve(runtime, { seatTool: "opencode", hostId: "host-x" });
