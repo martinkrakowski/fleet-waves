@@ -1232,10 +1232,11 @@ function agyLaneRunnerHostOf(
 
 /**
  * The recorded host's agy mode (D7): edit-only commits here; full and opencode
- * lanes commit themselves. Unknown when the attempt is not recorded on a
- * current agy lane-runner host.
+ * lanes commit themselves. A host that names a `worktreeHost` is edit-only in
+ * either mode: the platform commits there. Unknown when the attempt is not
+ * recorded on a current agy lane-runner host.
  */
-function editOnlyModeOf(
+export function editOnlyModeOf(
   attempt: AttemptRecord,
   hosts: FleetInstallationModel['hosts'] | undefined,
 ): 'edit-only' | 'not-edit-only' | 'unknown' {
@@ -1244,6 +1245,7 @@ function editOnlyModeOf(
   if (hostName === undefined || hostName === '') return 'unknown';
   const host = hosts?.[hostName];
   if (host === undefined || host.runner?.kind !== 'agy') return 'unknown';
+  if (host.runner.worktreeHost !== undefined) return 'edit-only';
   return host.runner.agyMode === 'edit-only' ? 'edit-only' : 'not-edit-only';
 }
 

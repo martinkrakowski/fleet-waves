@@ -682,19 +682,22 @@ async function verifyAndPushAgyRelayHead(
 /**
  * The reviewed GitHub CLI subprocess verifies the live HEAD of the attempt's
  * own worktree before anything is pushed or merged, so a moved branch head is
- * never pushed or merged on stale readiness.
+ * never pushed or merged on stale readiness. An agy record is read from its
+ * relay instead, unless another host holds its worktree.
  */
 export function createVerifyCurrentHeadSha(deps: {
   readonly attemptRepository: BriefAttemptStore;
   readonly executorForHost: ExecutorForHost;
   readonly headRouteForExecutor: typeof headRouteForExecutor;
+  /** Whether another host holds this record's worktree; absent means none does. */
+  readonly isWorktreeHeldElsewhere?: (recorded: AttemptRunnerRecord) => boolean;
 } & VerifyHeadDeps): (branchName: string, request: ForgeActionRequest) => Promise<string> {
   return async (branchName, request) => {
     const attempt = await deps.attemptRepository.findAttemptById(request.attemptId);
     if (attempt === null) {
       throw new Error(`No attempt is recorded for ${request.attemptId}`);
     }
-    if (attempt.runner?.kind === 'agy') {
+    if (attempt.runner?.kind === 'agy' && deps.isWorktreeHeldElsewhere?.(attempt.runner) !== true) {
       return verifyAndPushAgyRelayHead(attempt, branchName, request, deps);
     }
     // H9b2: the recorded host is the truth. Every recorded runner block is
@@ -914,6 +917,10 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
           timeoutMs,
         ),
       verifyCurrentHeadSha: createVerifyCurrentHeadSha({
+        isWorktreeHeldElsewhere: (recorded) => {
+          const resolved = executorForHost.executorForRecordedHost(recorded);
+          return resolved.ok && resolved.worktreeHostName !== undefined;
+        },
         attemptRepository,
         executorForHost,
         headRouteForExecutor,
