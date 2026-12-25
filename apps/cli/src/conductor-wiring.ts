@@ -123,6 +123,8 @@ async function resolveCreditFloorItems(runtime: FleetCliRuntime): Promise<void> 
  * (H9a2). Only hosts carrying the lane-runner role with a runner block are
  * offered; `maxLanes` defaults to 1 inside the use case when absent. A v1 or
  * absent installation yields `undefined` and keeps the legacy request path.
+ * An agy host that names a `worktreeHost` takes its worktree root and review
+ * route from that host; everything else is its own.
  */
 export function laneRunnerCandidateHosts(
   installation?: FleetInstallation,
@@ -134,12 +136,15 @@ export function laneRunnerCandidateHosts(
   for (const name of Object.keys(installation.hosts)) {
     const host = installation.hosts[name];
     if (!host.roles?.includes('lane-runner') || host.runner === undefined) continue;
+    const worktreeHostName = host.runner.kind === 'agy' ? host.runner.worktreeHost : undefined;
+    const home = worktreeHostName === undefined ? host : installation.hosts[worktreeHostName];
+    if (home?.runner === undefined) continue;
     // KF-14b: a remote review route needs `runner.authFile` over ssh (a
     // deliberate rule of `AttemptReviewLocator.routeFor`); an ssh host
     // without one is marked so the start refuses it before any run.
     const transport = host.transport === 'ssh' ? 'ssh' : 'local';
-    const authFile = host.runner.authFile?.trim() ?? '';
-    const reviewRoute = transport === 'ssh' && authFile === '' ? 'no-auth-file' : 'available';
+    const authFile = home.runner.authFile?.trim() ?? '';
+    const reviewRoute = home.transport === 'ssh' && authFile === '' ? 'no-auth-file' : 'available';
     candidates.push({
       name,
       kind: host.runner.kind,
@@ -150,7 +155,7 @@ export function laneRunnerCandidateHosts(
           : null,
       port: typeof host.runner.port === 'number' ? host.runner.port : null,
       maxLanes: host.runner.maxLanes,
-      worktreeRoot: host.worktreeRoot,
+      worktreeRoot: home.worktreeRoot,
       reviewRoute,
       // AB-TP3B: rank and availability pass through only when present, so an
       // unranked installation keeps the exact candidate shape it had before.
