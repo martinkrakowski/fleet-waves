@@ -1,6 +1,9 @@
 /** The `brief` command group of the CLI driver; its entries moved verbatim from the command table. */
 
 import { resolve as resolvePath } from 'node:path';
+import { types } from 'node:util';
+
+import { createCodec } from '@fleet/shared';
 
 import { parseSeatTool, unhealthySeatIdsFromCatalog, type RunnerKind } from '@fleet/work-execution';
 import type { AdmitBriefRequest, AuthorBriefRequest, BuildFactPackFact, AcceptanceSpecProps, BriefContextDecision, BriefModelAssignment } from '@fleet/work-execution';
@@ -9,8 +12,17 @@ import { str, optStr, strOrNull, num, strArr, nested, nestedArr, jsonStrArr, jso
 import type { CommandHandler, Payload } from './payload.js';
 import type { FleetCliRuntime } from '../composition.js';
 
+/** `brief backlog` reads no field: any plain object is accepted and its keys are dropped. */
+const BACKLOG_PAYLOAD = createCodec('fleet.brief.backlog', { kind: 'open-object', fields: {} }, { isProxy: types.isProxy });
+
 export const briefCommands: Readonly<Record<string, CommandHandler>> = {
     admit: (p, rt) => rt.execution.admitBrief.execute(readAdmitRequest(p)),
+    backlog: async (p, rt) => {
+      if (!BACKLOG_PAYLOAD.decode(p).ok) {
+        throw new CliUsageError('brief backlog requires a JSON object payload');
+      }
+      return rt.execution.reportAdmissionBacklog.execute();
+    },
     prepare: async (p, rt) => {
       const contextDecisions = nestedArr<BriefContextDecision>(p, 'contextDecisions') ?? [];
       for (const decision of contextDecisions) {

@@ -429,6 +429,7 @@ bounded_contexts:
           - SweepChainsUseCase
           - AuthorBriefUseCase
           - AdmitBriefUseCase
+          - ReportAdmissionBacklogUseCase
           - VerifyBriefUseCase
           - AppendScorecardUseCase
           - CompareScorecardUseCase
@@ -533,6 +534,7 @@ bounded_contexts:
             - SweepChainsPort
             - AuthorBriefPort
             - AdmitBriefPort
+            - ReportAdmissionBacklogPort
             - VerifyBriefPort
             - AppendScorecardPort
             - CompareScorecardPort
@@ -918,6 +920,7 @@ bounded_contexts:
       SweepChainsPort: "Run the daemon's chain-sweep job once within nowIso and deadlineIso: for each landing chain whose integration pull request has merged, delete each link's branch and then chain/<name> through the forge's delete-branch kind, keyed chain-sweep/<name>/<branch>@<tip12>, only when the branch's current forge tip is an ancestor of main; a link not on main or a moved or unreadable tip keeps its row and raises an attention item; a closed unmerged integration pull request clears the landing mark and deletes nothing; worktrees are left to the reaper; the record is archived only when every row is handled, so a failed deletion is retried next tick; unknown never deletes; ids and codes only."
       ChainAttentionPort: "Raise or clear one chain attention item (chain-refresh-conflict, link-not-landed or branch-moved), keyed by project, chain name, kind and link pull request, through operator coordination's attention store; a repeat refreshes the open item, the item grants and blocks nothing (the chain record's own mark is what blocks landing), and a failed raise is reported, never retried blindly; ids and codes only."
       AdmitBriefPort: "Run the five admission checks of one brief and store one record for a digest and base, returning the stored record on a repeat; an unknown check is never ready; it starts no model."
+      ReportAdmissionBacklogPort: "Count stored admission verdicts and write nothing; an unreadable store is unknown, never six zeros."
       BriefAdmissionStorePort: "Find, save and list admission records keyed by digest and base; a stored verdict other than unknown is never replaced, and an unreadable file is unreadable, never an empty list."
       AuthorBriefPort: "Author one lane's brief: build the fact pack at the pinned base commit, run one brief-author seat session for the brief through the brief authoring port, then parse the answer into dispatch and notes, lint it and freeze only the dispatch text through PrepareBriefPackage; a parse or lint violation, a secret-shaped answer or a seat that answers nothing refuses with a typed reason and freezes nothing, and the notes never enter the dispatch text; the session is keyed brief-author/<workOrderId>/<laneId>@<base12> so a repeat returns the recorded outcome; it dispatches no lane; ids and codes only."
       VerifyBriefPort: "Before dispatch, request one read-only review of kind brief-verify of a frozen brief package by a seat whose model family differs from the lane's implementer's, on the receipt subject brief (project, brief package digest, base commit), keyed brief-verify/<workOrderId>@<digest12>; a dispatch without a passing brief-verify receipt for the frozen digest is refused, a changed digest makes an earlier receipt stale, and no receipt, an unknown verdict or an unreadable store is never a pass; ids and codes only."

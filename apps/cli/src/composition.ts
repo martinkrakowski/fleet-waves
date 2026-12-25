@@ -60,6 +60,7 @@ import {
   AttemptRepositoryAdapter,
   AttestShadowFactUseCase,
   AdmitBriefUseCase,
+  ReportAdmissionBacklogUseCase,
   AuthorBriefUseCase,
   BriefAdmissionStoreAdapter,
   JudgeDoneEvidenceUseCase,
@@ -1015,6 +1016,8 @@ export interface FleetCliRuntime {
     readonly authorBrief: AuthorBriefUseCase;
     /** `brief admit`: one stored admission verdict per brief digest and base commit. */
     readonly admitBrief: AdmitBriefUseCase;
+    /** `brief backlog`: the stored admission verdicts, counted; it writes nothing. */
+    readonly reportAdmissionBacklog: ReportAdmissionBacklogUseCase;
     readonly reserveExecutionCapacity: ReserveExecutionCapacityUseCase;
     readonly dispatchAttempt: DispatchAttemptUseCase;
     /** AG-5: the edit-only commit step for a recorded agy edit-only attempt. */
@@ -1632,6 +1635,8 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
 
   // The done check reads the forge, which is bound in forge mode `github` only; unbound it
   // answers unavailable, so that check is unknown and no brief is admitted.
+  const briefAdmissionStore = new BriefAdmissionStoreAdapter({ stateDir });
+  const reportAdmissionBacklog = new ReportAdmissionBacklogUseCase({ isProxy: types.isProxy, store: briefAdmissionStore });
   const admitBrief = new AdmitBriefUseCase({
     isProxy: types.isProxy,
     digestText: sha256HexDigest,
@@ -1642,7 +1647,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       laneRunRepo: laneRunRepository,
       isProxy: types.isProxy,
     }),
-    store: new BriefAdmissionStoreAdapter({ stateDir }),
+    store: briefAdmissionStore,
   });
 
   const reviewApiSettings = resolveApiReviewSettings(options?.env ?? process.env);
@@ -2439,6 +2444,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
       ...execution,
       authorBrief,
       admitBrief,
+      reportAdmissionBacklog,
       registerWorkOrder,
       closeWorkOrder,
       listStaleWorkOrders,
