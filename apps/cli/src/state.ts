@@ -43,6 +43,7 @@ import { OPERATOR_COORDINATION_STATE_FILES } from '@fleet/operator-coordination'
 
 import { confirmFromStdin } from './hosts.js';
 import { lockClearCommand, type LockClearHooks } from './lock-clear.js';
+import { stateDbCommand } from './state-db.js';
 import type { CliIo } from './index.js';
 
 export interface StateCliOptions {
@@ -62,7 +63,7 @@ export const STATE_FILE_DESCRIPTORS: readonly StateFileDescriptor[] = [
   ...OPERATOR_COORDINATION_STATE_FILES,
 ];
 
-export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state backup | state lock-clear <lock or guard path> --yes --sole-writer
+export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state backup | state db shadow attempts | state db verify attempts | state lock-clear <lock or guard path> --yes --sole-writer
 
 Read-only check of every JSON state store under the state directory
 (--state-dir or FLEET_STATE_DIR): one line per store file (ok, missing,
@@ -104,6 +105,11 @@ Exit codes: 0 folded or nothing pending; 1 failed.
 backup copies work-execution.db into <state dir>/backups while the conductor runs, checks the copy and keeps
 the newest seven; it prints one line. An unfinished copy (.partial) is counted and never removed. Exit
 codes: 0 backed up or no database; 1 refused; 2 usage.
+
+db shadow attempts creates work-execution.db if absent, imports every attempt from attempts.json and puts the
+store into shadow; running it again imports again. db verify attempts compares the file and the database in
+both directions, changes no record and prints counts and ids. Both hold the lock of attempts.json, which is
+never written. Exit codes: 0 done or equal; 1 a difference or a refusal; 2 usage.
 
 migrate-journal converts the legacy journal.json array into the segmented
 journal: journal/ holds sealed and active segments and MANIFEST.json, and
@@ -1028,6 +1034,7 @@ export async function stateCommand(
     subcommand !== 'compact-run-journal' &&
     subcommand !== 'compact-assessments' &&
     subcommand !== 'backup' &&
+    subcommand !== 'db' &&
     subcommand !== 'lock-clear'
   ) {
     io.stderr(`Unknown state subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${STATE_HELP}\n`);
@@ -1049,6 +1056,9 @@ export async function stateCommand(
       ...(options.lockClearHooks !== undefined ? { hooks: options.lockClearHooks } : {}),
       defaultConfirm: confirmFromStdin,
     });
+  }
+  if (subcommand === 'db') {
+    return stateDbCommand(argv.slice(1), io, options.stateDir);
   }
   if (subcommand === 'backup') {
     return stateBackup(argv.slice(1), io, options.stateDir);
