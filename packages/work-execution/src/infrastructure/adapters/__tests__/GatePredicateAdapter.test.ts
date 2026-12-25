@@ -2188,7 +2188,7 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     expect(fakeDiff.requests).toHaveLength(0);
   });
 
-  it("refuses agy attempt without a relay target before calling executorForRecordedHost", async () => {
+  it("refuses agy attempt without a relay target when its own host holds the worktree", async () => {
     const executor = new ScriptedExecutor(() => ({ exitCode: 0 }));
     let resolverCalls = 0;
     const adapter = new GatePredicateAdapter({
@@ -2206,7 +2206,7 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
       outcome: "unavailable",
       reason: "agy gate requires a relay target",
     });
-    expect(resolverCalls).toBe(0);
+    expect(resolverCalls).toBe(1);
     expect(executor.argvRecords).toHaveLength(0);
   });
 
@@ -2864,5 +2864,89 @@ describe('regression: already passing before this change', () => {
     expect(results[2]).toMatchObject({ kind: 'command', verdict: 'unknown' });
     expect(results[2]).not.toHaveProperty('cause');
     expect((results[2] as { detail?: string }).detail).not.toBe('lint:arch timed out before it finished');
+  });
+});
+
+describe("GatePredicateAdapter with a worktreeHost", () => {
+  const HOME: RunnerForAttemptHostSpec = {
+    transport: "ssh",
+    sshAlias: "home.example",
+    roles: ["lane-runner"],
+    runner: { kind: "opencode", port: 4096, gateSlot: { path: "/usr/local/bin/gate-slot", slots: 2 } },
+  };
+  const COPY: RunnerForAttemptHostSpec = {
+    transport: "ssh",
+    sshAlias: "copy.example",
+    roles: ["lane-runner"],
+    runner: { kind: "agy", worktreeHost: "home" },
+  };
+
+  function homedRequest(): EvaluateGatePredicatesRequest {
+    return {
+      ...REQUEST,
+      runner: { ...AGY_RUNNER, host: "copy.example", hostName: "copy" },
+    } as unknown as EvaluateGatePredicatesRequest;
+  }
+
+  it("evaluates a homed record on the named host with its gate slot", async () => {
+    const executor = new ScriptedExecutor((argv) => (argv[0] === "sh" ? { exitCode: 0 } : happyGit(argv)));
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor, hostSpec: HOME, worktreeHostName: "home" }),
+      laneDiffCheckFor: () => new FakeLaneDiffCheck({ outcome: "clean" }),
+      nowMs: () => 1,
+    });
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(homedRequest()));
+    expect(results.map((result) => result.verdict)).toEqual(["pass", "pass", "pass"]);
+    expect(executor.argvRecords.find((argv) => argv[0] === "sh")).toContain("FLEET_V2_GATE_SLOTS=2");
+  });
+
+  it("refuses an agy record that resolves to an agy host", async () => {
+    const executor = new ScriptedExecutor(() => ({ exitCode: 0 }));
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor, hostSpec: { ...COPY, runner: { kind: "agy" } } }),
+    });
+    expect(await adapter.evaluateGatePredicates(homedRequest())).toEqual({
+      outcome: "unavailable",
+      reason: "agy gate requires a relay target",
+    });
+    expect(executor.argvRecords).toHaveLength(0);
+  });
+
+  it("shares one slot budget between a homed record and the named host own records", async () => {
+    let running = 0;
+    let peak = 0;
+    class SlowExecutor extends ScriptedExecutor {
+      override async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
+        if (argv[0] !== "sh") {
+          return super.run(argv, options);
+        }
+        running += 1;
+        peak = Math.max(peak, running);
+        await new Promise((done) => setTimeout(done, 20));
+        running -= 1;
+        return super.run(argv, options);
+      }
+    }
+    const executor = new SlowExecutor((argv) => (argv[0] === "sh" ? { exitCode: 0 } : happyGit(argv)));
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: (runner) => ({
+        ok: true,
+        executor,
+        hostSpec: { ...HOME, runner: { ...HOME.runner, gateSlot: { path: "/usr/local/bin/gate-slot", slots: 1 } } },
+        ...(runner?.hostName === "copy" ? { worktreeHostName: "home" } : {}),
+      }),
+      laneDiffCheckFor: () => new FakeLaneDiffCheck({ outcome: "clean" }),
+      nowMs: () => 1,
+    });
+    const own = {
+      ...REQUEST,
+      runner: { ...AGY_RUNNER, kind: "opencode", remotePort: 4096, host: "home.example", hostName: "home" },
+    } as unknown as EvaluateGatePredicatesRequest;
+    const outcomes = await Promise.all([
+      adapter.evaluateGatePredicates(homedRequest()),
+      adapter.evaluateGatePredicates(own),
+    ]);
+    expect(outcomes.map((outcome) => outcome.outcome)).toEqual(["evaluated", "evaluated"]);
+    expect(peak).toBe(1);
   });
 });

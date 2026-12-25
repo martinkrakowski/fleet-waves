@@ -1652,6 +1652,64 @@ function parseRunnerProjects(
   return ids;
 }
 
+/**
+ * The optional `runner.worktreeHost` of an agy runner. Which host it names is
+ * checked once every host is parsed; here only its shape and the guard.
+ */
+function parseRunnerWorktreeHost(
+  runner: JsonObject,
+  runnerPath: string,
+  errors: string[],
+): string | undefined {
+  const fieldPath = `${runnerPath}.worktreeHost`;
+  const field = readOptionalDataField(runner, 'worktreeHost');
+  if (field.kind === 'absent') {
+    return undefined;
+  }
+  if (field.kind === 'accessor' || typeof field.value !== 'string') {
+    errors.push(`${fieldPath}: must be a string`);
+    return undefined;
+  }
+  if (!Object.hasOwn(runner, 'guard')) {
+    errors.push(`${fieldPath}: requires runner.guard`);
+  }
+  return field.value;
+}
+
+/** Every declared `runner.worktreeHost` names another, non-agy lane-runner host. */
+function checkWorktreeHosts(
+  hosts: Readonly<Record<string, HostSection>>,
+  declared: JsonObject,
+  errors: string[],
+): void {
+  for (const [name, host] of Object.entries(hosts)) {
+    const runner = host.runner;
+    if (runner?.kind !== 'agy' || runner.worktreeHost === undefined) {
+      continue;
+    }
+    const fieldPath = `hosts.${screenHostKey(name)}.runner.worktreeHost`;
+    const target = runner.worktreeHost;
+    if (target === name) {
+      errors.push(`${fieldPath}: must not name its own host`);
+      continue;
+    }
+    if (!Object.hasOwn(declared, target)) {
+      errors.push(`${fieldPath}: must name a declared host`);
+      continue;
+    }
+    // A declared host that did not parse already carries its own errors.
+    const named = hosts[target];
+    if (named === undefined) {
+      continue;
+    }
+    if (!named.roles.includes('lane-runner')) {
+      errors.push(`${fieldPath}: must name a host with the lane-runner role`);
+    } else if (named.runner?.kind === 'agy') {
+      errors.push(`${fieldPath}: must name a host whose runner is not agy`);
+    }
+  }
+}
+
 function parseHostRunner(
   runner: JsonObject,
   runnerPath: string,
@@ -1706,8 +1764,10 @@ function parseHostRunner(
   let agyAcknowledgement:
     { textVersion: string; acceptedAt: string } | undefined;
   let guard: AgyGuardSection | undefined;
+  let worktreeHost: string | undefined;
   if (kind === 'agy') {
     guard = parseAgyGuard(runner, runnerPath, errors);
+    worktreeHost = parseRunnerWorktreeHost(runner, runnerPath, errors);
     agyMode = readRequiredEnum(
       runner,
       'agyMode',
@@ -1763,6 +1823,7 @@ function parseHostRunner(
       agyMode,
       ...(agyAcknowledgement !== undefined ? { agyAcknowledgement } : {}),
       ...(guard !== undefined ? { guard } : {}),
+      ...(worktreeHost !== undefined ? { worktreeHost } : {}),
     };
   }
   return {
@@ -2374,6 +2435,7 @@ function parseV2Hosts(
   if (laneRunners < 1) {
     errors.push('hosts: at least one host must hold the lane-runner role');
   }
+  checkWorktreeHosts(hosts, section, errors);
   return hosts;
 }
 

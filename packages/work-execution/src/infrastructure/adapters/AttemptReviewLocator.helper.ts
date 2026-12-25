@@ -6,7 +6,8 @@
  * The recorded host is the truth (H9b2 rule): a v2 attempt's route comes only
  * from the host it was recorded on, confirmed against the current
  * installation. A changed or removed recorded host refuses; there is never a
- * fallback to another host. Legacy attempts (no recorded host name) keep the
+ * fallback to another host. An agy host that names a `worktreeHost` routes
+ * through the named host, which holds the worktree. Legacy attempts (no recorded host name) keep the
  * root-resolved legacy route.
  *
  * The reads are read-only git commands with no external diff or textconv
@@ -21,6 +22,7 @@ import { ExecutorForHost } from './ExecutorForHost.helper.js';
 import {
   confirmRecordedHost,
   hasRecordedHostName,
+  resolveWorktreeHost,
   type RunnerForAttemptHostSpec,
 } from './ConfirmRecordedHost.js';
 
@@ -107,7 +109,10 @@ export class AttemptReviewLocator {
   /** The ocm-run route for a recorded runner: a review and the usage read (KF-15b) dial the same one. */
   routeFor(runner: AttemptRunnerRecord | null | undefined): AttemptReviewRoute {
     if (runner !== null && runner !== undefined && hasRecordedHostName(runner)) {
-      const confirmed = confirmRecordedHost(runner, this.options.hosts);
+      const recordedOn = confirmRecordedHost(runner, this.options.hosts);
+      const confirmed = recordedOn.ok
+        ? (resolveWorktreeHost(recordedOn.spec, this.options.hosts) ?? recordedOn)
+        : recordedOn;
       if (!confirmed.ok) {
         return { kind: 'none', reason: confirmed.reason, code: 'route-host-changed' };
       }

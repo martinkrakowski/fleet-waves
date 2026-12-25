@@ -349,3 +349,74 @@ describe('v2 agy runners through the loader and writer', () => {
     expect(written.hosts.lane.runner).toEqual({ kind: 'opencode', port: 46000, maxLanes: 2 });
   });
 });
+
+describe('v2 agy runners with a worktreeHost', () => {
+  const guard = { sshAlias: 'guard.example', command: '/opt/guard/run --check-hashes' };
+  const agy = { kind: 'agy', port: 46010, agyMode: 'edit-only', guard };
+  const fieldPath = 'hosts.copy.runner.worktreeHost';
+
+  function file(copyRunner: Record<string, unknown>, extra: Record<string, unknown> = {}) {
+    const base = baseFile({ kind: 'opencode', port: 46000 });
+    const hosts = base['hosts'] as Record<string, unknown>;
+    const host = (roles: readonly string[], runner?: Record<string, unknown>) => ({
+      transport: 'local',
+      worktreeRoot: '/srv/fleet/other',
+      roles,
+      ...(runner === undefined ? {} : { runner }),
+    });
+    hosts['copy'] = host(['lane-runner'], copyRunner);
+    hosts['check'] = host(['verifier']);
+    hosts['second'] = host(['lane-runner'], { ...agy, port: 46020 });
+    Object.assign(hosts, extra);
+    return base;
+  }
+
+  it('refuses worktreeHost on an opencode runner', () => {
+    expect(parseRunner({ kind: 'opencode', port: 46000, worktreeHost: 'other' })).toEqual({
+      ok: false,
+      errors: ['hosts.lane.runner: unknown key'],
+    });
+  });
+
+  it.each([
+    ['a value that is not a string', 7, 'must be a string'],
+    ['its own host', 'copy', 'must not name its own host'],
+    ['a missing host', 'nowhere-host', 'must name a declared host'],
+    ['a host without the lane-runner role', 'check', 'must name a host with the lane-runner role'],
+    ['an agy host', 'second', 'must name a host whose runner is not agy'],
+  ])('refuses %s without echoing the value', (_label, worktreeHost, rule) => {
+    expect(parseInstallation(file({ ...agy, worktreeHost }))).toEqual({
+      ok: false,
+      errors: [`${fieldPath}: ${rule}`],
+    });
+  });
+
+  it('refuses worktreeHost without a guard', () => {
+    const unguarded = { kind: 'agy', port: 46010, agyMode: 'edit-only', worktreeHost: 'lane' };
+    expect(parseInstallation(file(unguarded))).toEqual({
+      ok: false,
+      errors: [`${fieldPath}: requires runner.guard`],
+    });
+  });
+
+  it('round-trips a valid value through load and write', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'fleet-agy-home-test-'));
+    try {
+      const path = join(tempDir, 'fleet.json');
+      writeFileSync(path, JSON.stringify(file({ ...agy, worktreeHost: 'lane' })));
+      const loaded = loadInstallation({ file: path, cwd: tempDir });
+      expect(loaded.status).toBe('loaded');
+      if (loaded.status !== 'loaded') return;
+      expect(loaded.model.hosts['copy']?.runner).toMatchObject({ kind: 'agy', worktreeHost: 'lane' });
+
+      const parsed = parseInstallation(file({ ...agy, worktreeHost: 'lane' }));
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      const written = JSON.parse(writeInstallationV2(parsed.installation as FleetInstallationV2));
+      expect(written.hosts.copy.runner.worktreeHost).toBe('lane');
+      expect(parseInstallation(written)).toEqual(parsed);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});

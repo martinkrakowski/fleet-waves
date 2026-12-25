@@ -105,6 +105,7 @@ const KEPT_RUNNER_FIELDS: {
     agyMode: true,
     agyAcknowledgement: true,
     guard: true,
+    worktreeHost: true,
   },
 };
 /**

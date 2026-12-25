@@ -250,6 +250,11 @@ export interface AgyHostRunnerSection extends HostRunnerCommon {
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
   readonly guard?: AgyGuardSection;
+  /**
+   * The lane host that holds the worktrees of this runner's runs: their git,
+   * file, gate and review work runs there. Needs `guard`.
+   */
+  readonly worktreeHost?: string;
 }
 
 export type HostRunnerSection = OpencodeHostRunnerSection | AgyHostRunnerSection;
@@ -1248,6 +1253,7 @@ export interface AgyHostRunnerModel {
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
   readonly guard?: AgyGuardSection;
+  readonly worktreeHost?: string;
 }
 
 /** The `runner` block of a model host; capabilities are always derived. */
