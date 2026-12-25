@@ -3,7 +3,7 @@
  * root inputs; called by the CLI composition root.
  */
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
@@ -33,6 +33,7 @@ import {
   ListConductorPassesUseCase,
   LocalExecutor,
   LabelLaneRunParkUseCase,
+  LaneStreamTailAdapter,
   ListLaneRunsUseCase,
   ListStalledRunsUseCase,
   StallAttentionAdapter,
@@ -56,6 +57,9 @@ import {
   ReviewRequestAdapter,
   WorkspaceAdapter,
   WorkOrderRepositoryAdapter,
+  WatchLaneRunUseCase,
+  parseWatchLaneRunRequest,
+  type WatchLaneRunPort,
   sha256HexDigest,
   isCalendarDateTime,
   snapshotPlainDataRecord,
@@ -255,6 +259,27 @@ export function resolveGraceReapConfig(
     ...(rawDir !== undefined ? { bundleDir: rawDir } : {}),
     ...(protectedRoots.length > 0 ? { protectedRoots } : {}),
   };
+}
+
+/**
+ * The read-only lane stream view over `<stateDir>/watch-logs`. Without a state directory there is no stream
+ * to read, so a valid request is `unavailable`, never an empty `ok`.
+ */
+function composeWatchLaneRun(stateDir: string | undefined): WatchLaneRunPort {
+  if (stateDir === undefined || stateDir.trim() === '') {
+    return {
+      watchLaneRun: async (request) => {
+        const parsed = parseWatchLaneRunRequest(request, types.isProxy);
+        return parsed.ok
+          ? { outcome: 'unavailable', exitCode: 1, reason: 'unreadable' }
+          : { outcome: 'refused', exitCode: 1, reasonCode: parsed.reason };
+      },
+    };
+  }
+  return new WatchLaneRunUseCase({
+    streamTail: new LaneStreamTailAdapter({ rootDir: resolve(stateDir, 'watch-logs') }),
+    isProxy: types.isProxy,
+  });
 }
 
 export function composeConductor(input: ComposeConductorInput) {
@@ -567,6 +592,7 @@ export function composeConductor(input: ComposeConductorInput) {
       executionJournal,
       workOrderRepo: workOrderRepository,
     }),
+    watchLaneRun: composeWatchLaneRun(stateDir),
     // PT1a (SN3): `conductor status --stalled`, over the same stores and threshold as the pass.
     listStalledRuns: new ListStalledRunsUseCase({
       runRepo: laneRunRepository,

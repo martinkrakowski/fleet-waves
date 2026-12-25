@@ -289,7 +289,7 @@ describe("setup session and proxy routes", () => {
     expect(ok.status).toBe(200);
   });
 
-  it("forwards only the six operations", async () => {
+  it("forwards only the seven operations", async () => {
     await openSession();
     const state = await proxyGet(request("/settings/proxy/state", { headers: sessionHeaders() }), context("state"));
     expect(state.status).toBe(200);
@@ -311,8 +311,23 @@ describe("setup session and proxy routes", () => {
         authorization: `Bearer ${SYNTHETIC_TOKEN}`,
       });
     }
+    const draft = await proxyGet(request("/settings/proxy/draft", { headers: sessionHeaders() }), context("draft"));
+    expect(draft.status).toBe(200);
+    expect(calls.at(-1)).toEqual({
+      method: "GET",
+      path: "/setup/draft",
+      authorization: `Bearer ${SYNTHETIC_TOKEN}`,
+    });
     const beforeRefusals = calls.length;
 
+    expect(
+      (
+        await proxyPost(
+          request("/settings/proxy/draft", { method: "POST", headers: sessionHeaders(), body: "{}" }),
+          context("draft"),
+        )
+      ).status,
+    ).toBe(404);
     for (const operation of ["__proto__", "constructor", "prototype", "unknown", "/setup/state"]) {
       expect(
         (await proxyGet(request("/settings/proxy/state", { headers: sessionHeaders() }), context(operation))).status,
@@ -340,6 +355,20 @@ describe("setup session and proxy routes", () => {
       ).status,
     ).toBe(404);
     expect(calls).toHaveLength(beforeRefusals);
+  });
+
+  it("refuses the draft without a session", async () => {
+    await openSession();
+    const missing = sessionHeaders();
+    missing.delete("x-fleet-setup-session");
+    const wrong = sessionHeaders({ "x-fleet-setup-session": "wrong-session-id-0123456789abcdef" });
+    for (const used of [missing, wrong]) {
+      const response = await proxyGet(request("/settings/proxy/draft", { headers: used }), context("draft"));
+      expect(response.status).toBe(401);
+      expect(await response.json()).toEqual({ error: "unauthorized" });
+    }
+    expect(calls).toHaveLength(0);
+    expect(onActivity).not.toHaveBeenCalled();
   });
 
   it("requires the session on every proxied call", async () => {
