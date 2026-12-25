@@ -5,7 +5,7 @@
 
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -606,6 +606,52 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
   });
 
   describe('static commands before tests', () => {
+    /**
+     * A detached job keeps writing into its directory for a moment after the gate has read its
+     * exit record. A job writer is alive when its recorded pid answers and its cmdline still
+     * names its job directory (an unreadable cmdline is never a positive match, as in the job
+     * script itself). Cleanup waits for every such writer, bounded, before the state tree is removed.
+     */
+    const drainJobWriters = async (): Promise<void> => {
+      const jobsRoot = join(stateRoot, 'jobs');
+      const writerRefs = (): string[] => {
+        const writers: string[] = [];
+        for (const name of existsSync(jobsRoot) ? readdirSync(jobsRoot) : []) {
+          const dir = join(jobsRoot, name);
+          const pidFile = join(dir, 'pid');
+          if (!existsSync(pidFile)) continue;
+          const pid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+          if (!Number.isInteger(pid) || pid <= 0) continue;
+          try {
+            process.kill(pid, 0);
+          } catch {
+            continue;
+          }
+          try {
+            if (!readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').includes(dir)) continue;
+          } catch {
+            continue;
+          }
+          writers.push(`${name} (pid ${pid})`);
+        }
+        return writers;
+      };
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const writers = writerRefs();
+        if (writers.length === 0) return;
+        if (Date.now() > deadline) {
+          // The test already fails with the named error below; the removal stays tolerant so the
+          // original failure is reported, not an ENOTEMPTY from a still-writing job.
+          drainFailed = true;
+          throw new Error(`gate job writers still running at cleanup: ${writers.join(', ')}`);
+        }
+        await sleep(50);
+      }
+    };
+    // The hook bound outruns the drain bound, so a stuck writer surfaces as the named error, not a hook timeout.
+    afterEach(drainJobWriters, 20_000);
+
     const STATIC = ['node', 'scripts/check-turbo-env.mjs'];
     const fixture = (exitCode: number) => {
       const marker = join(worktree, 'test-ran');
