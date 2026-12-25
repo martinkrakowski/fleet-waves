@@ -859,9 +859,10 @@ export interface MergeDaemonSection {
   readonly budgetSeconds?: number;
   readonly settleSeconds?: number;
   /**
-   * Chain refresh mode as written. `shadow` and `off` resolve to themselves;
-   * the parser accepts only `shadow`, so `off`, `live` and any other value load with a `chain-refresh-mode-invalid` warning and are
-   * kept verbatim so a write round-trips the operator's own text.
+   * Chain refresh mode as written. The parser accepts `shadow` and `off` without a warning, and
+   * each resolves to itself. Any other value, `live` included, loads with a
+   * `chain-refresh-mode-invalid` warning and resolves to `invalid`. Every value is kept verbatim
+   * so a write round-trips the operator's own text.
    */
   readonly chainRefresh?: 'shadow' | 'off' | 'live' | (string & {});
   /**
