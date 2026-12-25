@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -35,6 +36,39 @@ vi.mock('../node-sqlite.js', async (importOriginal) => {
 });
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+
+/** Watchers of the synchronous calls the writer makes on the error file's descriptor. */
+const fileCalls = vi.hoisted(() => ({
+  opened: [] as { readonly fd: number; readonly append: boolean }[],
+  written: [] as { readonly fd: number; readonly bytes: number; readonly text?: string }[],
+  closed: [] as number[],
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const watched = {
+    ...actual,
+    openSync: (...args: Parameters<typeof actual.openSync>) => {
+      const fd = actual.openSync(...args);
+      fileCalls.opened.push({ fd, append: Boolean((args[1] as number) & actual.constants.O_APPEND) });
+      return fd;
+    },
+    writeSync: (...args: Parameters<typeof actual.writeSync>) => {
+      const bytes = actual.writeSync(...args);
+      fileCalls.written.push({
+        fd: args[0] as number,
+        bytes,
+        text: typeof args[1] === 'string' ? args[1] : undefined,
+      });
+      return bytes;
+    },
+    closeSync: (fd: number) => {
+      fileCalls.closed.push(fd);
+      return actual.closeSync(fd);
+    },
+  };
+  return { ...watched, default: watched };
+});
 
 const GENERATION = '0123456789abcdef0123456789abcdef';
 
@@ -335,5 +369,61 @@ describe('the attempt shadow writer', () => {
     writeFileSync(errorFile(dir), 'x'.repeat(SHADOW_ERROR_FILE_MAX_BYTES));
     expect(writeAttemptShadow(dir, record('a-2')).kind).toBe('failed');
     expect(readFileSync(errorFile(dir)).length).toBe(SHADOW_ERROR_FILE_MAX_BYTES);
+  });
+
+  it('closes the error file descriptor after writing to it', () => {
+    const dir = stateDir();
+    writeFileSync(databaseFile(dir), 'not a database '.repeat(100), { mode: 0o600 });
+    fileCalls.opened.length = 0;
+    fileCalls.written.length = 0;
+    fileCalls.closed.length = 0;
+
+    expect(writeAttemptShadow(dir, record('a-1'))).toEqual({ kind: 'failed', reason: 'file-damaged' });
+
+    const opened = fileCalls.opened.find((entry) => entry.append);
+    expect(opened).toBeDefined();
+    const writes = fileCalls.written.filter((entry) => entry.fd === opened!.fd);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.bytes).toBeGreaterThan(0);
+    expect(writes[0]!.text).toContain('"attemptId":"a-1"');
+    // The descriptor of the append-only error file is closed, and after the line is written.
+    const closedAt = fileCalls.closed.lastIndexOf(opened!.fd);
+    expect(closedAt).toBeGreaterThan(fileCalls.written.indexOf(writes[0]!));
+    expect(logged(dir)).toMatchObject([{ attemptId: 'a-1', reason: 'file-damaged' }]);
+  });
+
+  it('closes the earlier database handle when the file is replaced', async () => {
+    const dir = stateDir();
+    makeDatabase(dir, 'shadow');
+    handles.pop()?.close();
+    expect(writeAttemptShadow(dir, record('a-1'))).toEqual({ kind: 'written' });
+
+    const other = stateDir();
+    makeDatabase(other, 'shadow');
+    handles.pop()?.close();
+    copyFileSync(databaseFile(other), join(dir, 'next.db'));
+    chmodSync(join(dir, 'next.db'), 0o600);
+    for (const suffix of ['-wal', '-shm']) rmSync(`${databaseFile(dir)}${suffix}`, { force: true });
+    renameSync(join(dir, 'next.db'), databaseFile(dir));
+
+    expect(writeAttemptShadow(dir, record('a-2'))).toEqual({ kind: 'written' });
+
+    const replaced = openStateDatabase({ filePath: databaseFile(dir), create: false });
+    handles.push(replaced);
+    expect((await rows(replaced)).map((item) => item.id)).toEqual(['a-2']);
+
+    // The replaced file is unlinked, so any descriptor still naming it belongs to the
+    // handle `handleFor` was meant to release.
+    const descriptors: string[] = [];
+    for (const entry of readdirSync('/proc/self/fd')) {
+      try {
+        descriptors.push(readlinkSync(join('/proc/self/fd', entry)));
+      } catch {
+        // The descriptor disappeared between the listing and the link read.
+      }
+    }
+    const kept = descriptors.filter((link) => link.includes(dir) && link.includes('work-execution.db'));
+    expect(kept).toContain(databaseFile(dir));
+    expect(kept.filter((link) => link.includes('(deleted)'))).toEqual([]);
   });
 });
