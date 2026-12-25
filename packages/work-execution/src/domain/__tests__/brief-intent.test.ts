@@ -21,6 +21,10 @@ function compare(left: unknown, right: unknown) {
   return compareBriefIntent(left, right, types.isProxy);
 }
 
+function change(reason: string) {
+  return { verdict: 'needs-owner', reason };
+}
+
 /** Both argument orders, so neither side can be left unread. */
 function bothSides(value: unknown) {
   return [compare(value, NOTES), compare(NOTES, value)];
@@ -142,6 +146,50 @@ describe('compareBriefIntent', () => {
         });
       }
     }
+  });
+
+  it('a fenced line is neither a field nor a heading', () => {
+    for (const fence of ['```', '~~~~']) {
+      const notes = ['## Goal', fence, '## Other', fence, 'last line'].join('\n');
+      expect(compare(notes, notes.replace('last line', 'changed'))).toEqual(change('intent-goal'));
+      const fenced = `${NOTES}\n${fence}sh\nTIER: 2\n${fence}`;
+      expect(compare(NOTES, fenced)).toEqual(READY);
+    }
+  });
+
+  it('a fence closes only on its own marker at full length', () => {
+    for (const inner of ['~~~~', '```', '```` x']) {
+      const notes = ['TIER: 1', '````', inner, 'TIER: 2', '````'].join('\n');
+      expect(compare(notes, notes.replace('TIER: 2', 'TIER: 3'))).toEqual(READY);
+    }
+  });
+
+  it('an unclosed fence never returns ready', () => {
+    const open = `${NOTES}\n\`\`\`\nTIER: 2`;
+    for (const outcome of [...bothSides(open), compare(open, open)]) {
+      expect(outcome).toEqual({ verdict: 'format', reason: 'open-fence' });
+    }
+  });
+
+  it('a fenced gate command is compared, also across blank lines', () => {
+    for (const head of ['GATE:\n', 'GATE:\n\n', 'GATE: see below\n\n']) {
+      const notes = `${head}\`\`\`\n# build\n\nTIER: x\nyarn test\n\`\`\`\nDEPENDS: none`;
+      expect(compare(notes, notes.replace('yarn test', 'yarn lint'))).toEqual(change('intent-gate'));
+    }
+  });
+
+  it('a goal section ends only at a heading of the same or a higher level', () => {
+    for (const end of ['## Next', '# Top']) {
+      const notes = ['## Goal', '### Detail', 'inner', end, 'after'].join('\n');
+      expect(compare(notes, notes.replace('inner', 'changed'))).toEqual(change('intent-goal'));
+      expect(compare(notes, notes.replace('after', 'changed'))).toEqual(READY);
+    }
+  });
+
+  it('an indented hash line continues the gate block', () => {
+    const notes = 'GATE: yarn build\n  # lint\n  yarn lint\n\n  yarn test';
+    expect(compare(notes, notes.replace('yarn lint', 'yarn e2e'))).toEqual(change('intent-gate'));
+    expect(compare(notes, notes.replace('yarn test', 'yarn e2e'))).toEqual(change('intent-gate'));
   });
 
   it('an absent goal matches an absent goal', () => {
