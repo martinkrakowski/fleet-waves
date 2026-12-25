@@ -5,9 +5,11 @@
  * never a source of truth: `lane-runs.json` and `run-journal.json` are, and
  * neither their locks nor their files are ever taken or touched here.
  */
+import { createHash } from 'node:crypto';
+import type { Hash } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import * as path from 'node:path';
-import { types } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 
 import type { IsProxy } from '@fleet/shared';
 
@@ -32,8 +34,35 @@ import type {
   LaneRunStatusRunReadResult,
 } from '../../application/ports/out/LaneRunStatusIndexPort.out-port.js';
 import { parseLaneRunStatusRunId, parseStatusEventBatch } from '../../application/ports/out/LaneRunStatusIndexPort.out-port.js';
-import { FileLockTimeoutError, STORE_FILE_MAX_BYTES, readBoundedStoreBytes, withFileLock } from './file-store.js';
+import {
+  FileLockTimeoutError,
+  STORE_FILE_MAX_BYTES,
+  StateFileUnknownVersionError,
+  readBoundedStoreBytes,
+  withFileLock,
+} from './file-store.js';
+import type { VersionedRecordParseResult } from './file-store.js';
 import { writeFileDurably } from './journal-segments/manifest.js';
+import { parseVersionedLaneRunJournalStateRecord } from './LaneRunJournalAdapter.adapter.js';
+import { parseVersionedLaneRunStateRecord } from './LaneRunRepositoryAdapter.adapter.js';
+import { readRunJournalTail, relateRunJournalTail } from './run-journal-tail.js';
+import type { RunJournalTailRead } from './run-journal-tail.js';
+import {
+  createStagedStatusPath,
+  publishStatusPair,
+  settleStatusPublication,
+  statusPublicationPending,
+} from './StatusPublication.helper.js';
+import type { StagedFileIdentity, StatusPairPaths } from './StatusPublication.helper.js';
+import {
+  STATUS_REBUILD_MAX_ELEMENT_BYTES,
+  STATUS_REBUILD_MAX_SOURCE_BYTES,
+  StatusRebuildAbort,
+  StatusRebuildAccumulator,
+  streamJsonArrayElements,
+} from './StatusRebuildSource.helper.js';
+import type { LaneRunStatusRebuildRefusalReason } from './StatusRebuildSource.helper.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 
 /** The event log's file name inside the state directory. */
 export const STATUS_EVENTS_FILE_NAME = 'status-events.jsonl';
@@ -54,6 +83,10 @@ const STATUS_EVENTS_TAIL_BYTES = 2 * 1024 * 1024;
 
 const STATUS_EVENTS_READ_CHUNK_BYTES = 64 * 1024;
 
+/** The two stores a rebuild reads; it never writes them or takes their locks. */
+const RUNS_STORE_FILE_NAME = 'lane-runs.json';
+const JOURNAL_STORE_FILE_NAME = 'run-journal.json';
+
 const EMPTY_STATUS_INDEX: StatusSnapshotIndex = Object.freeze({
   version: STATUS_PROJECTION_VERSION,
   indexRevision: 0,
@@ -67,6 +100,28 @@ export interface LaneRunStatusIndexAdapterOptions {
   readonly readOnly?: boolean;
   readonly lockTimeoutMs?: number;
   readonly isProxy?: IsProxy;
+  /** The time a rebuild records on its events. */
+  readonly nowMs?: () => number;
+  /** The largest store file a rebuild reads. */
+  readonly maxSourceBytes?: number;
+}
+
+export type LaneRunStatusRebuildResult =
+  | {
+      readonly outcome: 'rebuilt';
+      readonly indexRevision: number;
+      readonly updatedAtMs: number;
+      readonly runCount: number;
+      readonly eventCount: number;
+      /** False when the new pair is in place but the next write still has to remove its marker. */
+      readonly markerRemoved: boolean;
+    }
+  | { readonly outcome: 'refused'; readonly reason: LaneRunStatusRebuildRefusalReason };
+
+/** The new index and the number of events the stores produced. */
+interface RebuiltIndex {
+  readonly index: StatusSnapshotIndex;
+  readonly eventCount: number;
 }
 
 /** The event log's state before one append, so a refused pair can put it back. */
@@ -103,12 +158,74 @@ type LoadedIndex =
     }
   | { readonly ok: false; readonly reason: 'store-unreadable' | StatusValidationReason };
 
+/** The last `count` of the removals, which are kept oldest first. */
+function newestRemovals(removed: readonly [string, number][], count: number): Record<string, number> {
+  return Object.fromEntries(removed.slice(Math.max(0, removed.length - Math.max(0, count))));
+}
+
 function isENOENT(error: unknown): boolean {
   return (
     typeof error === 'object' &&
     error !== null &&
     (error as { code?: unknown }).code === 'ENOENT'
   );
+}
+
+/** A rebuild's event log, written beside the old one until the pair is published. */
+class StagedEventLog {
+  private constructor(
+    readonly filePath: string,
+    private readonly handle: Awaited<ReturnType<typeof fs.open>>,
+    private readonly digest: Hash,
+    private size: number,
+  ) {}
+
+  /** Opens an owner-only staged log that starts with the header. */
+  static async create(target: string): Promise<StagedEventLog> {
+    return StagedEventLog.writing(async () => {
+      const filePath = await createStagedStatusPath(target);
+      const log = new StagedEventLog(filePath, await fs.open(filePath, 'wx', 0o600), createHash('sha256'), 0);
+      await log.append(STATUS_EVENTS_HEADER).catch(async (error: unknown) => {
+        await log.discard();
+        throw error;
+      });
+      return log;
+    });
+  }
+
+  /** Any failure to write the staged log is the refusal `write-failed`. */
+  private static async writing<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation();
+    } catch {
+      throw new StatusRebuildAbort('write-failed');
+    }
+  }
+
+  async add(event: StatusEventRecord): Promise<void> {
+    await StagedEventLog.writing(() => this.append(`${JSON.stringify(event)}\n`));
+  }
+
+  /** Syncs and closes the log and returns what its bytes are. */
+  async seal(): Promise<StagedFileIdentity> {
+    await StagedEventLog.writing(async () => {
+      await this.handle.sync();
+      await this.handle.close();
+    });
+    return { size: this.size, digest: this.digest.digest('hex') };
+  }
+
+  async discard(): Promise<void> {
+    await this.handle.close().catch(() => undefined);
+    await fs.rm(this.filePath, { force: true }).catch(() => undefined);
+  }
+
+  private async append(line: string): Promise<void> {
+    const bytes = Buffer.from(line, 'utf8');
+    await this.handle.writeFile(bytes);
+    this.digest.update(bytes);
+    this.size += bytes.length;
+  }
 }
 
 export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
@@ -123,7 +240,10 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     this.isProxy = options.isProxy ?? types.isProxy;
   }
 
-  /** Appends one validated batch under the projection's lock; every event's revision is raised above the run's current one. */
+  /**
+   * Appends one validated batch under the projection's lock; every event's revision is raised above the run's current one.
+   * An interrupted publication is finished first; one that cannot be finished is `store-unreadable`.
+   */
   async appendEvents(events: readonly StatusEventRecord[]): Promise<LaneRunStatusAppendResult> {
     if (this.options.readOnly === true) {
       return { outcome: 'refused', reason: 'read-only' };
@@ -136,6 +256,9 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
       return await withFileLock(
         `${this.indexPath}.lock`,
         async () => {
+          if ((await settleStatusPublication(this.publicationPaths)) === 'blocked') {
+            return { outcome: 'refused' as const, reason: 'store-unreadable' as const };
+          }
           const loaded = await this.loadIndex();
           if (!loaded.ok) {
             return { outcome: 'refused' as const, reason: loaded.reason };
@@ -186,8 +309,17 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     }
   }
 
-  /** The compact snapshot index, read-only; an unreadable store is never an empty index. */
+  /**
+   * The compact snapshot index, read-only; an unreadable store is never an empty index.
+   *
+   * While a publication is pending this answers `io-error` and writes nothing:
+   * the next append, replace or rebuild finishes it. A consumer that only reads
+   * gets `io-error` until some writer runs, and falls back to the stores.
+   */
   async readIndex(): Promise<LaneRunStatusIndexReadResult> {
+    if (await this.publicationPending()) {
+      return { outcome: 'unreadable', reason: 'io-error' };
+    }
     const loaded = await this.loadIndex();
     if (!loaded.ok) {
       return { outcome: 'unreadable', reason: loaded.reason === 'store-unreadable' ? 'io-error' : loaded.reason };
@@ -198,11 +330,19 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     return { outcome: 'read', index: loaded.index };
   }
 
-  /** One run's snapshot entry, read-only; `runId` is decoded once through the port's parser. */
+  /**
+   * One run's snapshot entry, read-only; `runId` is decoded once through the port's parser.
+   *
+   * While a publication is pending this answers `io-error` and writes nothing,
+   * as `readIndex` does; a consumer that only reads falls back to the stores.
+   */
   async readRun(runId: string): Promise<LaneRunStatusRunReadResult> {
     const parsed = parseLaneRunStatusRunId(runId, this.isProxy);
     if (!parsed.ok) {
       return { outcome: 'refused', reason: parsed.reason };
+    }
+    if (await this.publicationPending()) {
+      return { outcome: 'unreadable', reason: 'io-error' };
     }
     const loaded = await this.loadIndex();
     if (!loaded.ok) {
@@ -253,6 +393,9 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
       return await withFileLock(
         `${this.indexPath}.lock`,
         async () => {
+          if ((await settleStatusPublication(this.publicationPaths)) === 'blocked') {
+            return { outcome: 'refused' as const, reason: 'store-unreadable' as const };
+          }
           // The old bytes decide whether a failed write is a clean refusal;
           // an unreadable old index counts as not confirmed.
           const previousBytes = await this.readPreviousIndexBytes();
@@ -333,6 +476,180 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
       }
       throw error;
     }
+  }
+
+  /**
+   * Makes a new event log and index from `lane-runs.json`, `run-journal.json`
+   * and its tail, under the projection's lock, and publishes them as one pair.
+   * A publication that cannot be finished is superseded. A refusal leaves the
+   * old pair as it was. The removals and run revisions of an old index that can
+   * be read are carried over.
+   */
+  async rebuildFromStores(): Promise<LaneRunStatusRebuildResult> {
+    if (this.options.readOnly === true) {
+      return { outcome: 'refused', reason: 'read-only' };
+    }
+    try {
+      return await withFileLock(
+        `${this.indexPath}.lock`,
+        async () => {
+          // `blocked` does not stop a rebuild: it needs nothing of the old pair.
+          await settleStatusPublication(this.publicationPaths);
+          return this.stageAndPublish();
+        },
+        { timeoutMs: this.options.lockTimeoutMs ?? STATUS_INDEX_DEFAULT_LOCK_WAIT_MS },
+      );
+    } catch (error: unknown) {
+      if (error instanceof FileLockTimeoutError) {
+        return { outcome: 'refused', reason: 'lock-busy' };
+      }
+      if (error instanceof StatusRebuildAbort) {
+        return { outcome: 'refused', reason: error.reason };
+      }
+      throw error;
+    }
+  }
+
+  private async stageAndPublish(): Promise<LaneRunStatusRebuildResult> {
+    const staged = await StagedEventLog.create(this.eventsPath);
+    let rebuilt: RebuiltIndex;
+    let index: StatusSnapshotIndex;
+    let eventsIdentity: StagedFileIdentity;
+    try {
+      rebuilt = await this.readStores(staged);
+      index = await this.carryRevisionFloors(rebuilt.index);
+      eventsIdentity = await staged.seal();
+    } catch (error: unknown) {
+      await staged.discard();
+      throw error;
+    }
+    // From here the publication owns the staged log: it removes or keeps it.
+    const published = await publishStatusPair(this.publicationPaths, {
+      eventsTemp: staged.filePath,
+      eventsIdentity,
+      indexText: `${JSON.stringify(index, null, 2)}\n`,
+    });
+    if (!published.ok) {
+      return { outcome: 'refused', reason: published.reason };
+    }
+    return {
+      outcome: 'rebuilt',
+      indexRevision: index.indexRevision,
+      updatedAtMs: index.updatedAtMs,
+      runCount: Object.keys(index.runs).length,
+      eventCount: rebuilt.eventCount,
+      markerRemoved: published.markerRemoved,
+    };
+  }
+
+  /**
+   * The rebuilt index with what the old one knows and the stores do not: the
+   * removed runs and the revision each run had reached. An old index that is
+   * missing or cannot be read adds nothing.
+   *
+   * The oldest removals are shed, as a replace sheds them, to leave room below
+   * the cap for every rebuilt run, or one full batch if that is more, to be removed.
+   */
+  private async carryRevisionFloors(next: StatusSnapshotIndex): Promise<StatusSnapshotIndex> {
+    const loaded = await this.loadIndex();
+    if (!loaded.ok || loaded.absent) {
+      return next;
+    }
+    // Logged events the old index does not hold yet count too, as in a replace.
+    const logged = await this.readLoggedEvents('tail');
+    const events = logged?.events ?? [];
+    const folded = this.foldLoggedEvents(loaded.index, events.slice(logged?.replacedAt ?? 0));
+    const current = folded.ok ? folded.value : loaded.index;
+    const removed = Object.entries(current.removedRevisions).filter(([runId]) => !Object.hasOwn(next.runs, runId));
+    const limit = STATUS_INDEX_MAX_RUNS - Math.max(Object.keys(next.runs).length, STATUS_REDUCE_MAX_EVENTS_PER_CHUNK);
+    // Runs the stores no longer hold are the newest removals: make room for them first.
+    const dropped = Object.keys(current.runs).filter((runId) => !Object.hasOwn(next.runs, runId)).length;
+    const seeded = { ...next, removedRevisions: newestRemovals(removed, limit - dropped) };
+    const kept = this.keepRevisionFloors(seeded, current, events);
+    return { ...kept, removedRevisions: newestRemovals(Object.entries(kept.removedRevisions), limit) };
+  }
+
+  /** Folds the runs, the journal snapshot and the journal tail, in that order. */
+  private async readStores(staged: StagedEventLog): Promise<RebuiltIndex> {
+    // The tail is read before the snapshot and again after it.
+    const tail = await this.readTail();
+    const nowMs = (this.options.nowMs ?? Date.now)();
+    const accumulator = new StatusRebuildAccumulator(this.isProxy, nowMs, (event) => staged.add(event));
+    await this.readStore(RUNS_STORE_FILE_NAME, parseVersionedLaneRunStateRecord, (record) =>
+      accumulator.addRun(record),
+    );
+    const entryIds: string[] = [];
+    await this.readStore(JOURNAL_STORE_FILE_NAME, parseVersionedLaneRunJournalStateRecord, (entry) => {
+      entryIds.push(entry.entryId);
+      return accumulator.addJournalEntry(entry);
+    });
+    for (const entry of await this.unconsumedTail(tail, entryIds)) {
+      await accumulator.addJournalEntry(entry);
+    }
+    return { index: accumulator.finish(), eventCount: accumulator.events };
+  }
+
+  private async readStore<T>(
+    fileName: string,
+    parse: (raw: unknown) => VersionedRecordParseResult<T>,
+    add: (record: T) => Promise<void>,
+  ): Promise<void> {
+    const read = await streamJsonArrayElements(
+      path.join(this.stateDir, fileName),
+      this.options.maxSourceBytes ?? STATUS_REBUILD_MAX_SOURCE_BYTES,
+      STATUS_REBUILD_MAX_ELEMENT_BYTES,
+      async (element) => {
+        const parsed = parse(element);
+        if (parsed.status !== 'ok') {
+          throw new StatusRebuildAbort(parsed.status === 'unknown-version' ? 'unknown-version' : 'malformed');
+        }
+        await add(parsed.record);
+      },
+    );
+    if (!read.ok) {
+      throw new StatusRebuildAbort(read.reason);
+    }
+  }
+
+  private async readTail(): Promise<RunJournalTailRead | null> {
+    try {
+      return await readRunJournalTail(
+        path.join(this.stateDir, JOURNAL_STORE_FILE_NAME),
+        parseVersionedLaneRunJournalStateRecord,
+      );
+    } catch (error: unknown) {
+      const unknown = error instanceof StateFileUnknownVersionError;
+      throw new StatusRebuildAbort(unknown ? 'unknown-version' : 'store-unreadable');
+    }
+  }
+
+  /** The tail's records that the snapshot does not hold; a tail that moved is refused. */
+  private async unconsumedTail(
+    before: RunJournalTailRead | null,
+    entryIds: readonly string[],
+  ): Promise<readonly LaneRunJournalEntryRecord[]> {
+    if (!isDeepStrictEqual(before, await this.readTail())) {
+      throw new StatusRebuildAbort('store-unreadable');
+    }
+    if (before === null) {
+      return [];
+    }
+    // Only the length and the entry ids of the snapshot are compared.
+    const snapshot = entryIds.map((entryId) => ({ entryId }) as LaneRunJournalEntryRecord);
+    const relation = relateRunJournalTail(snapshot, before);
+    if (relation === 'mismatch') {
+      throw new StatusRebuildAbort('store-unreadable');
+    }
+    return relation === 'applied' ? before.records : [];
+  }
+
+  /** Whether a publication is pending; a marker that cannot be looked at counts as one. */
+  private async publicationPending(): Promise<boolean> {
+    return statusPublicationPending(this.publicationPaths).catch(() => true);
+  }
+
+  private get publicationPaths(): StatusPairPaths {
+    return { eventsPath: this.eventsPath, indexPath: this.indexPath };
   }
 
   private get eventsPath(): string {

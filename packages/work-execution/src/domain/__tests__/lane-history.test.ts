@@ -121,6 +121,21 @@ describe('deriveLaneHistory', () => {
     });
   });
 
+  it('keeps usage measured by agy-run', () => {
+    const history = historyOf(
+      [attempt({ usage: { source: 'agy-run', costUsd: null, steps: null, tokensInput: null, tokensOutput: null, runnerMinutes: 1 } })],
+      [],
+    );
+    expect(history.attempts[0]?.usage).toEqual({
+      status: 'measured',
+      costUsd: null,
+      steps: null,
+      tokensInput: null,
+      tokensOutput: null,
+      runnerMinutes: 1,
+    });
+  });
+
   it('keeps a plain seat role and model', () => {
     const attempts = [attempt({ id: 'a', seatSelection: { role: 'fix', model: 'gpt-4o' } })];
     const history = historyOf(attempts, []);

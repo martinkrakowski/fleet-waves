@@ -26,9 +26,11 @@ import {
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import {
   classifyRunnerRefusal,
+  readSpendBudgetVerdict,
   seatMatchesAssignment,
   seatSelectionRecord,
 } from '../../domain/seat-selection.js';
+import { providerOfModel } from '../../domain/spend-ledger.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
 import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
@@ -56,6 +58,7 @@ import type {
 import type { RunnerSelectorPort } from '../ports/out/RunnerSelectorPort.out-port.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AllowedSeatPort } from '../ports/out/AllowedSeatPort.out-port.js';
+import type { SpendBudgetPort } from '../ports/out/SpendBudgetPort.out-port.js';
 import type { LaneDiffCheckPort, LaneDiffCommitRangeResult } from '../ports/out/LaneDiffCheckPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
@@ -95,6 +98,11 @@ export interface DispatchAttemptDependencies {
   readonly runnerSelector?: RunnerSelectorPort;
   /** Free-seat check (plan F3): refuses a free or unknown seat when wired. */
   readonly allowedSeats?: AllowedSeatPort;
+  /**
+   * Provider spend cap: asked once for an attempt that is not a fix, before
+   * the dispatch intent. Unwired means no budget check.
+   */
+  readonly spendBudget?: SpendBudgetPort;
   /**
    * CB17: the project profile read for `allowFreeSeats`. With `allowedSeats` wired, a project whose
    * profile does not say true (or cannot be read) never dispatches on a free seat; unwired reads as
@@ -934,6 +942,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       seatPolicyFlag = verdict.useFreeSeats;
     }
 
+    if (existingAttempt?.kind !== 'fix') {
+      const overBudget = await this.refuseOverBudget(request, effectiveModel.trim(), nowIso);
+      if (overBudget !== null) {
+        return overBudget;
+      }
+    }
+
     // Durable intent first: the journal records the dispatch before the
     // runner subprocess is contacted.
     await appendJournalEntry(this.deps.journal, {
@@ -1281,6 +1296,49 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       return reconcilingConflict;
     }
     return { outcome: 'unknown', attempt: reconcilingAttempt, reason };
+  }
+
+  /**
+   * The provider budget refusal of a first pass, or null when it may run. A
+   * check that throws or answers anything else is `budget-unknown`. A refusal
+   * is durable and saves no attempt, as the free-seat refusal does.
+   */
+  private async refuseOverBudget(
+    request: DispatchAttemptRequest,
+    model: string,
+    nowIso: string,
+  ): Promise<DispatchAttemptResult | null> {
+    const port = this.deps?.spendBudget;
+    const journal = this.deps?.journal;
+    if (port === undefined || journal === undefined) {
+      return null;
+    }
+    // The port reads the month from a canonical instant; a caller may give another spelling.
+    const instant = Date.parse(nowIso);
+    let answer: unknown;
+    try {
+      answer = await port.checkProvider({
+        provider: providerOfModel(model),
+        nowIso: Number.isNaN(instant) ? nowIso : new Date(instant).toISOString(),
+      });
+    } catch {
+      answer = undefined;
+    }
+    const verdict = readSpendBudgetVerdict(answer);
+    if (verdict.allowed) {
+      return null;
+    }
+    await appendJournalEntry(journal, {
+      attemptId: request.attemptId,
+      workOrderId: request.workOrderId,
+      action: 'dispatch',
+      baseCommit: request.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'refused',
+      sessionId: null,
+      detail: `Provider spend budget refused dispatch: model ${model}: ${verdict.reason}`,
+    });
+    return { outcome: 'refused', reason: verdict.reason };
   }
 
   /**
