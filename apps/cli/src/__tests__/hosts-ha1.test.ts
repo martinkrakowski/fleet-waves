@@ -218,6 +218,21 @@ describe("hosts add and edit: agy runner", () => {
     expect(hostsIn(file)["agy-lanes"].runner).not.toHaveProperty("agyAcknowledgement");
   });
 
+  for (const [from, to, flags] of [
+    ["opencode", "agy", ["--runner", "agy", "--agy-mode", "edit-only"]],
+    ["agy", "opencode", ["--runner", "opencode"]],
+  ] as const) {
+    it(`keeps rank and availability when the runner changes from ${from} to ${to}`, async () => {
+      const declared = { rank: 7, availability: "draining" };
+      const { file } = fixture((root) =>
+        agyEntry(root, from === "agy" ? declared : { kind: "opencode", agyMode: undefined, ...declared }),
+      );
+      const result = await runHosts(["edit", "agy-lanes", ...flags, "--yes"], file);
+      expect(result.code, result.stderr).toBe(0);
+      expect(hostsIn(file)["agy-lanes"].runner).toMatchObject({ kind: to, ...declared });
+    });
+  }
+
   it("answers usage errors without writing", async () => {
     const { root, file } = fixture(solstice);
     const before = readFileSync(file, "utf8");
