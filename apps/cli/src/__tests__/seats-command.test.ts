@@ -629,5 +629,8 @@ describe("fleet-v2 seats group usage", () => {
     expect(stdout).toContain("list");
     expect(stdout).toContain("check");
     expect(stdout).toContain("free-tier");
+    expect(stdout).toContain("show");
+    expect(stdout).toContain("next");
+    expect(stdout).toContain("take");
   });
 });
