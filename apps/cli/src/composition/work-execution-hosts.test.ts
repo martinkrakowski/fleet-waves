@@ -209,6 +209,7 @@ function composedHarness(options: {
   readonly relayExecutor?: ReturnType<typeof makeExecutor>;
   readonly resolveRelayTarget?: RelayTargetResolver;
   readonly pullRequestReads?: readonly unknown[];
+  readonly options?: ComposeExecutionHostsInput['options'];
 }): ComposedHarness {
   const relayExecutor = options.relayExecutor ?? makeExecutor();
   hostMock.resolve = () => ({ ok: true, executor: relayExecutor, hostSpec: {} });
@@ -224,6 +225,7 @@ function composedHarness(options: {
   const readGitHeadOverSsh = vi.fn(async () => HEAD_A);
   const readGitHeadLocally = vi.fn(async () => HEAD_A);
   const input: ComposeExecutionHostsInput = {
+    ...(options.options === undefined ? {} : { options: options.options }),
     roleExecutors: { worktree: {} as never, orchestrator: {} as never, verifier: {} as never },
     reviewLocatorRef: { locator: undefined },
     runnerProfile: undefined as never,
@@ -706,6 +708,74 @@ describe('agy relay head verification and push', () => {
     expect(unsafeNested.relayExecutor.run).not.toHaveBeenCalled();
     expect(unsafeNested.runGh).not.toHaveBeenCalled();
     expect(unsafeNested.runGitCommand).not.toHaveBeenCalled();
+  });
+
+  it('an agy attempt whose worktree another host holds verifies HEAD there and pushes it', async () => {
+    const attempt = makeAttempt('att-1', AGY_RUNNER, false);
+    const composed = composedHarness({});
+    hostMock.resolve = () => ({
+      ok: true,
+      executor: composed.relayExecutor,
+      hostSpec: {},
+      worktreeHostName: 'lane-host',
+    });
+    await composed.attemptRepository.saveAttempt(attempt);
+
+    const result = await composed.forgeAction.performForgeAction(request('push-and-open-pr'));
+
+    expect(result).toEqual({ outcome: 'executed', pullRequestNumber: 12, headSha: HEAD_A });
+    expect(composed.readGitHeadOverSsh).toHaveBeenCalledWith(CONTAINER_WORKTREE, SSH_ALIAS);
+    expect(composed.relayExecutor.run).not.toHaveBeenCalled();
+    expect(composed.runGitCommand.mock.calls).toEqual([
+      [['fetch', '--force', '--', `${SSH_ALIAS}:${CONTAINER_WORKTREE}`, `${HEAD_A}:refs/heads/${BRANCH}`]],
+      [['push', '-f', 'origin', `${HEAD_A}:refs/heads/${BRANCH}`]],
+    ]);
+  });
+
+  it('an agy attempt whose worktree another host holds is not pushed after its HEAD moved', async () => {
+    const composed = composedHarness({});
+    hostMock.resolve = () => ({
+      ok: true,
+      executor: composed.relayExecutor,
+      hostSpec: {},
+      worktreeHostName: 'lane-host',
+    });
+    composed.readGitHeadOverSsh.mockResolvedValue(HEAD_B);
+    await composed.attemptRepository.saveAttempt(makeAttempt('att-1', AGY_RUNNER, false));
+
+    const result = await composed.forgeAction.performForgeAction(request('push-and-open-pr'));
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      refusalKind: 'other',
+      reason: `Moved head: branch ${BRANCH} is at ${HEAD_B}, expected ${HEAD_A}`,
+    });
+    expect(composed.runGitCommand).not.toHaveBeenCalled();
+  });
+
+  it('an agy attempt whose named worktree host does not resolve is refused and never read from a relay', async () => {
+    const composed = composedHarness({
+      options: {
+        installation: {
+          schemaVersion: 2,
+          hosts: { 'agy-lanes': { roles: ['lane-runner'], runner: { kind: 'agy', worktreeHost: 'lane-host' } } },
+        },
+      } as unknown as ComposeExecutionHostsInput['options'],
+      resolveRelayTarget: relayTargetFromHandoff,
+    });
+    const reason = 'recorded host lane-host changed or was removed';
+    hostMock.resolve = (recorded) =>
+      (recorded as AttemptRunnerRecord).hostName === LANE_HOST.hostName
+        ? { ok: true, executor: composed.relayExecutor, hostSpec: {} }
+        : { ok: false, reason };
+    await composed.attemptRepository.saveAttempt(makeAttempt('att-1', AGY_RUNNER, true));
+
+    const result = await composed.forgeAction.performForgeAction(request('push-and-open-pr'));
+
+    expect(result.outcome).toBe('ambiguous');
+    expect(composed.relayExecutor.run).not.toHaveBeenCalled();
+    expect(composed.runGitCommand).not.toHaveBeenCalled();
+    expect(composed.runGh).not.toHaveBeenCalled();
   });
 
   it('opencode and legacy attempts keep existing worktree head check and seed behaviour unchanged', async () => {
