@@ -1,8 +1,9 @@
 // Spend budget wiring at the CLI composition boundary: a month file at the
-// provider's cap under the state directory makes the composed dispatch refuse
-// before any runner starts.
+// provider's cap under the state directory makes both the composed dispatch
+// and the composed seat commit refuse, and an unreadable ledger refuses
+// dispatch before any runner starts.
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
@@ -155,5 +156,131 @@ describe('spend budget wiring at the CLI composition boundary', () => {
 
     expect(result).toEqual({ outcome: 'refused', reason: 'budget-exhausted' });
     expect(runnerStarts).toBe(0);
+  });
+
+  it('an unreadable spend ledger refuses dispatch with the typed budget-unknown reason', async () => {
+    const unknownStateDir = path.join(suiteDir, 'state-unreadable');
+    mkdirSync(path.join(unknownStateDir, 'telemetry'), { recursive: true });
+    writeFileSync(path.join(unknownStateDir, 'telemetry', 'spend-ledger-2026-10.jsonl'), '{ damaged\n');
+    let runnerStarts = 0;
+    const runSubprocess = async () => {
+      runnerStarts += 1;
+      return { exitCode: 0, stdout: JSON.stringify({ sessionID: 'ses_spend_unknown' }), stderr: '' };
+    };
+    const rt = createFleetCliRuntime({ installation, stateDir: unknownStateDir, runSubprocess });
+    const prosePath = path.join(laneRepoDir, '.lane', 'brief.md');
+    const prose = '# Frozen brief\n';
+    const manifest = JSON.stringify({ modelAssignment: { model: MODEL } });
+    writeFileSync(prosePath, prose);
+    writeFileSync(path.join(laneRepoDir, '.lane', 'brief-manifest.json'), manifest);
+    await rt.execution.workOrderRepository.saveWorkOrder(makeWorkOrder());
+    const reserve = await rt.execution.reserveExecutionCapacity.reserveExecutionCapacity({
+      reservationId: 'res-spend-budget-unknown',
+      attemptId: ATTEMPT_ID,
+      workOrderId: WORK_ORDER_ID,
+      hostId: 'here',
+      worktreePath: laneRepoDir,
+      maxSlots: 1,
+      seatTool: 'opencode',
+      nowIso: NOW,
+    });
+    expect(reserve.outcome).toBe('reserved');
+
+    const result = await rt.execution.dispatchAttempt.dispatchAttempt({
+      attemptId: ATTEMPT_ID,
+      workOrderId: WORK_ORDER_ID,
+      worktreePath: laneRepoDir,
+      briefPackagePath: prosePath,
+      briefDigest: sha256HexDigest(`${prose}\n${manifest}`),
+      baseCommit,
+      stepLimit: 40,
+      timeLimitSeconds: 3600,
+      nowIso: NOW,
+    });
+
+    expect(result).toEqual({ outcome: 'refused', reason: 'budget-unknown' });
+    expect(runnerStarts).toBe(0);
+  });
+
+  it('the CLI composition wires the spend budget into the seat commit', async () => {
+    const commitStateDir = path.join(suiteDir, 'state-seat-commit');
+    mkdirSync(commitStateDir);
+    const nowIso = new Date().toISOString();
+    const appended = await new SpendLedgerFileAdapter({ stateDir: commitStateDir }).append({
+      attemptId: 'att-seat-commit-earlier',
+      workOrderId: 'wo-seat-commit-earlier',
+      runId: null,
+      seatId: null,
+      seatRole: null,
+      provider: 'provider-a',
+      model: MODEL,
+      month: nowIso.slice(0, 7),
+      tokensInput: null,
+      tokensOutput: null,
+      tokensReasoning: null,
+      tokensCacheRead: null,
+      tokensCacheWrite: null,
+      costUsd: 5,
+      costBasis: 'metered',
+      recordedAtIso: nowIso,
+    });
+    expect(appended).toEqual({ outcome: 'appended' });
+
+    const commitRepoDir = path.join(suiteDir, 'seat-commit-repo');
+    const commitBaseCommit = initGitRepo(commitRepoDir);
+    mkdirSync(path.join(commitRepoDir, '.lane'));
+    const rt = createFleetCliRuntime({ installation, stateDir: commitStateDir });
+    await rt.execution.workOrderRepository.saveWorkOrder(makeWorkOrder());
+
+    const committed = await rt.execution.commitSeatSelection.commitSeatSelection({
+      projectId: 'proj-cli-test',
+      role: 'first-pass',
+    });
+    expect(committed).toEqual({
+      outcome: 'exhausted',
+      role: 'first-pass',
+      ticket: 0,
+      availableCount: 0,
+      reason: 'no available first-pass seat',
+    });
+
+    const result = await rt.execution.prepareBriefPackage.prepareBriefPackage({
+      workOrderId: WORK_ORDER_ID,
+      projectId: 'proj-cli-test',
+      taskId: 'task-cli-test',
+      laneId: 'lane-cli-test',
+      repository: 'github.com/org/repo',
+      baseCommit: commitBaseCommit,
+      policyRevision: 'pol-1',
+      modelAssignment: { model: '', variant: 'default', fallbackModel: '', seatTool: 'opencode' },
+      independentReviewer: 'provider-b/reviewer',
+      ownedPaths: ['src/'],
+      allowedPathPrefixes: ['src/'],
+      permissions: [],
+      acceptanceChecks: [],
+      acceptanceSpec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['node', '-v'] }] },
+      stepLimit: 40,
+      timeLimitSeconds: 3600,
+      resourceBounds: {},
+      expectedArtifacts: [],
+      ownerDecisionReferences: [],
+      contextDecisions: [],
+      proseMarkdown: '# Frozen brief\n',
+      worktreePath: commitRepoDir,
+      firstPassSeat: 'auto',
+      seatPlan: {
+        version: 1,
+        'first-pass': [{ id: 'impl-paid', tool: 'opencode', model: MODEL }],
+        fix: [{ id: 'impl-paid', tool: 'opencode', model: MODEL }],
+        review: [],
+      },
+    });
+
+    expect(result).toEqual({
+      outcome: 'rejected',
+      reason: 'seat commit exhausted: no available first-pass seat',
+    });
+    expect(readdirSync(path.join(commitRepoDir, '.lane'))).toEqual([]);
+    expect(await rt.execution.attemptRepository.listAllAttempts()).toEqual([]);
   });
 });
