@@ -1,17 +1,18 @@
-// Types of the setup-mode browser client. They follow the answers of the six
+// Types of the setup-mode browser client. They follow the answers of the seven
 // setup API routes as the web proxy forwards them. The web app does not depend
 // on the packages that produce those answers, so the shapes are declared here.
 
-/** The six operations the setup proxy serves. */
+/** The seven operations the setup proxy serves. */
 export type SetupOperationName =
   | "state"
   | "detect"
   | "recommend"
   | "validate"
   | "write"
-  | "doctor";
+  | "doctor"
+  | "draft";
 
-/** The five operations that answer with one JSON document. */
+/** The six operations that answer with one JSON document. */
 export type SetupCallName = Exclude<SetupOperationName, "doctor">;
 
 /** The installation file on disk; its contents are never part of the answer. */
@@ -134,6 +135,27 @@ export type SetupDoctorLine = {
   readonly detail: string;
 };
 
+/** A setting a draft is answered without; `keep` takes it from the current file. */
+export type SetupWithheldSetting = "policy.telemetry.salt";
+
+/** The editable draft of the installation file, and the hash of that file. */
+export type SetupCurrentDraft = {
+  readonly hash: string;
+  /** For the API to check: only its being a JSON object is checked here. */
+  readonly candidate: Readonly<Record<string, unknown>>;
+  /** Send this as `keep` with a validate or a write of the candidate. */
+  readonly withheld: readonly SetupWithheldSetting[];
+} & (
+  | { readonly kind: "current" }
+  | {
+      /** Made from a file of an older version. */
+      readonly kind: "converted";
+      readonly isolationRequired: true;
+      /** Names of the sections of the old file that the draft does not hold. */
+      readonly notCarried: readonly string[];
+    }
+);
+
 /** The answer of each non-stream operation. */
 export type SetupAnswers = {
   readonly state: SetupState;
@@ -141,6 +163,7 @@ export type SetupAnswers = {
   readonly recommend: SetupRecommendation;
   readonly validate: SetupValidation;
   readonly write: SetupWrite;
+  readonly draft: SetupCurrentDraft;
 };
 
 export type SetupFailureReason =
@@ -150,6 +173,7 @@ export type SetupFailureReason =
   | "invalid"
   | "malformed"
   | "missing-session"
+  | "no-installation-file"
   | "not-setup-mode"
   | "refused"
   | "server-error"

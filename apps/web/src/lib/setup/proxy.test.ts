@@ -69,10 +69,10 @@ describe("proxySetupRequest", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("forwards all six operations to their fixed paths with the bearer token", async () => {
+  it("forwards all seven operations to their fixed paths with the bearer token", async () => {
     expect(Object.isFrozen(SETUP_OPERATIONS)).toBe(true);
     expect(Object.values(SETUP_OPERATIONS).every((operation) => Object.isFrozen(operation))).toBe(true);
-    expect(Object.keys(SETUP_OPERATIONS)).toEqual(["state", "detect", "recommend", "validate", "write", "doctor"]);
+    expect(Object.keys(SETUP_OPERATIONS)).toEqual(["state", "detect", "recommend", "validate", "write", "doctor", "draft"]);
     for (const operation of Object.keys(SETUP_OPERATIONS)) {
       const spec = SETUP_OPERATIONS[operation as keyof typeof SETUP_OPERATIONS];
       const body = spec.method === "POST" ? Buffer.from('{"probe":true}') : Buffer.alloc(0);
