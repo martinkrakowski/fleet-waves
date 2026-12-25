@@ -53,7 +53,6 @@ const INDENTED = /^[ \t]/;
 interface Line {
   readonly text: string;
   readonly code: boolean;
-  readonly opensFence: boolean;
 }
 
 function result(verdict: AdmissionVerdict, reason: BriefIntentReason): BriefIntentResult {
@@ -66,12 +65,12 @@ function readLines(text: string): { readonly lines: readonly Line[]; readonly un
   const lines = text.split('\n').map((raw): Line => {
     if (fence === '') {
       fence = FENCE_OPEN.exec(raw)?.[1] ?? '';
-      return { text: raw, code: fence !== '', opensFence: fence !== '' };
+      return { text: raw, code: fence !== '' };
     }
     if (FENCE_CLOSE.exec(raw)?.[1]?.startsWith(fence) === true) {
       fence = '';
     }
-    return { text: raw, code: true, opensFence: false };
+    return { text: raw, code: true };
   });
   return { lines, unclosed: fence !== '' };
 }
