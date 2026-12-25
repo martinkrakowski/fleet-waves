@@ -3,15 +3,29 @@
  * (E1b). Each parser is the one the store's reader uses.
  */
 import { promises as fs } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { types } from 'node:util';
 
+import {
+  openStateDatabase,
+  type StateStatements,
+} from '../state-database/state-database.js';
+import { checkStateDatabaseFile } from '../state-database/state-backup.js';
+import { readAllAttemptRows } from '../state-database/sqlite-attempt-rows.js';
+import {
+  readStoreMarker,
+  STATE_DATABASE_FILE_NAME,
+  STORE_MARKER_MAX_BYTES,
+  StateStoreMovedRefusedError,
+} from '../state-database/store-marker.js';
+import { ensureWorkExecutionSchema } from '../state-database/work-execution-schema.js';
 import {
   describeJsonlProjection,
   describeRecordGlob,
   describeRecordListStore,
   describeSingleRecordStore,
   describeVersionedRecordListStore,
+  readBoundedStoreBytes,
   restoreRecordListStore,
   StateFileUnknownVersionError,
   StateFileUnreadableReadOnlyError,
@@ -43,6 +57,7 @@ import {
 import { readDaemonEventLine } from '../../domain/daemon-events.js';
 import { parseVersionedConductorPassTraceStateRecord } from '../../domain/conductor-pass-trace.js';
 import { parseVersionedAttemptStateRecord } from './AttemptRepositoryAdapter.adapter.js';
+import { ATTEMPT_RECORD_SCHEMA_VERSION } from '../../domain/execution-records.js';
 import { parseConductorDriverLeaseStateRecord } from './ConductorDriverLeaseAdapter.adapter.js';
 import { parseConductorHaltStateRecord } from './ConductorHaltAdapter.adapter.js';
 import { parseKillallHaltMarkerStateRecord } from './KillallHaltMarkerAdapter.adapter.js';
@@ -405,9 +420,85 @@ async function containsLinkEntry(dirPath: string): Promise<boolean> {
   return false;
 }
 
+/**
+ * The generation named by a marker in `attempts.json`, or `undefined` when the file is not a marker. A file
+ * that cannot be read is not one either; the store's own check judges it.
+ */
+export async function readAttemptStoreMarker(stateDir: string): Promise<string | undefined> {
+  try {
+    const read = await readBoundedStoreBytes(join(stateDir, 'attempts.json'), STORE_MARKER_MAX_BYTES);
+    if (read.status !== 'ok') return undefined;
+    const marker = readStoreMarker(read.bytes, 'attempts');
+    return marker.kind === 'marker' ? marker.generation : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const SELECT_ATTEMPT_STORE_STATE =
+  "SELECT substr(mode, 1, 16) AS mode, substr(generation, 1, 33) AS generation FROM store_state WHERE store = 'attempts'";
+
+/** The database holds the store only while its row says so, under the generation the marker names. */
+function assertRowMatches(statements: StateStatements, generation: string): void {
+  const row = statements.get(SELECT_ATTEMPT_STORE_STATE) as { mode?: unknown; generation?: unknown } | undefined;
+  if (row?.mode !== 'database') throw new StateStoreMovedRefusedError('not-switched');
+  if (row.generation !== generation) throw new StateStoreMovedRefusedError('generation-differs');
+}
+
+/** How many records a moved store holds, every row read through the store's parser. */
+function countMovedAttempts(filePath: string, generation: string): number {
+  const database = openStateDatabase({ filePath, create: false });
+  try {
+    // The caller has counted the `attempt` rows, so the schema is there and this only reads.
+    ensureWorkExecutionSchema(database);
+    return database.read((statements) => {
+      assertRowMatches(statements, generation);
+      return readAllAttemptRows(statements, { parse: parseVersionedAttemptStateRecord, filePath }).length;
+    });
+  } finally {
+    database.close();
+  }
+}
+
+const unreadableStore = (detail: string): StateFileInspection => ({ status: 'unreadable', detail, recordIndex: null });
+
+/** What a marker's database answers: the record count, or why the moved store cannot be read. Creates no database. */
+async function inspectMovedAttempts(stateDir: string, generation: string): Promise<StateFileInspection> {
+  const filePath = resolve(stateDir, STATE_DATABASE_FILE_NAME);
+  const status = await fs.lstat(filePath).catch(() => null);
+  if (status === null) return unreadableStore('the database is missing');
+  // Opening an empty file would write to it.
+  if (!status.isFile() || status.size === 0) return unreadableStore('the database is empty or not a file');
+  const checked = checkStateDatabaseFile(filePath);
+  if (!checked.ok) return unreadableStore(`the database was refused (${checked.reason})`);
+  try {
+    const recordCount = countMovedAttempts(filePath, generation);
+    return { status: 'ok', recordCount, schemaVersions: recordCount === 0 ? [] : [ATTEMPT_RECORD_SCHEMA_VERSION] };
+  } catch (error) {
+    return unreadableStore(
+      error instanceof StateStoreMovedRefusedError
+        ? `the database was refused (${error.reason})`
+        : 'the database rows could not be read',
+    );
+  }
+}
+
+/** The `attempts.json` descriptor: the record list, or the database a marker in it points at. */
+function describeAttemptStore(): StateFileDescriptor {
+  const base = describeVersionedRecordListStore('attempts.json', parseVersionedAttemptStateRecord);
+  return {
+    ...base,
+    check: async (stateDir: string): Promise<StateFileCheck> => {
+      const file = await base.check(stateDir);
+      const generation = await readAttemptStoreMarker(stateDir);
+      return generation === undefined ? file : { ...file, result: await inspectMovedAttempts(stateDir, generation) };
+    },
+  };
+}
+
 export const WORK_EXECUTION_STATE_FILES: readonly StateFileDescriptor[] = [
   describeRecordListStore('work-orders.json', parseWorkOrderStateRecord),
-  describeVersionedRecordListStore('attempts.json', parseVersionedAttemptStateRecord),
+  describeAttemptStore(),
   describeJournalJsonStore(),
   describeVersionedRecordListStore('reservations.json', parseVersionedReservationStateRecord),
   describeVersionedRecordListStore('lane-runs.json', parseVersionedLaneRunStateRecord),
