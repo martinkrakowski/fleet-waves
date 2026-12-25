@@ -85,6 +85,44 @@ describe('decideWaitingStart', () => {
     expect(decide([order('wo-b'), newer])).toEqual({ kind: 'drop', code: 'superseded' });
   });
 
+  it('breaks a tie between same-lane orders with equal creation times by id', () => {
+    const smaller = order('wo-a', { laneId: 'lane-shared' });
+    const greater = order('wo-b', { laneId: 'lane-shared' });
+
+    expect(decide([smaller, greater], [], 'wo-a')).toEqual({ kind: 'drop', code: 'superseded' });
+    expect(decide([smaller, greater], [], 'wo-b')).toEqual({ kind: 'promote' });
+  });
+
+  it('breaks a tie across equivalent ISO timestamps with different offsets', () => {
+    const utc = order('wo-a', {
+      laneId: 'lane-shared',
+      createdAtIso: '2026-12-01T10:00:00.000Z',
+    });
+    const offset = order('wo-b', {
+      laneId: 'lane-shared',
+      createdAtIso: '2026-12-01T12:00:00.000+02:00',
+    });
+
+    expect(decide([utc, offset], [], 'wo-a')).toEqual({ kind: 'drop', code: 'superseded' });
+    expect(decide([utc, offset], [], 'wo-b')).toEqual({ kind: 'promote' });
+  });
+
+  it('does not let an older order with a greater id supersede a newer one', () => {
+    const older = order('wo-z', { laneId: 'lane-shared', createdAtIso: EARLIER });
+    const newer = order('wo-a', { laneId: 'lane-shared', createdAtIso: LATER });
+
+    expect(decide([older, newer], [], 'wo-z')).toEqual({ kind: 'drop', code: 'superseded' });
+    expect(decide([older, newer], [], 'wo-a')).toEqual({ kind: 'promote' });
+  });
+
+  it('ignores equal-timestamp orders with a greater id in another lane or another project', () => {
+    const target = order('wo-a', { laneId: 'lane-shared' });
+    const otherLane = order('wo-z', { laneId: 'lane-other' });
+    const otherProject = order('wo-y', { laneId: 'lane-shared', projectId: 'project-b' });
+
+    expect(decide([target, otherLane, otherProject], [], 'wo-a')).toEqual({ kind: 'promote' });
+  });
+
   it('keeps an order when the other order is older, in another lane or in another project', () => {
     const older = order('wo-o', { laneId: 'lane-wo-b', createdAtIso: '2026-11-01T10:00:00.000Z' });
     const otherLane = order('wo-l', { createdAtIso: LATER });
