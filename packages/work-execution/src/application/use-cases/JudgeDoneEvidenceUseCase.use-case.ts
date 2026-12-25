@@ -239,20 +239,26 @@ export class JudgeDoneEvidenceUseCase implements JudgeDoneEvidencePort {
     return repository === null || repositoryKey(repository) === key;
   }
 
-  /** The listed numbers worth reading: a head carrying the lane token, or a number bound to this work order. */
+  /**
+   * The numbers to read: every one a run of this work order carries, listed or not, and every listed one whose head
+   * carries the lane token. More than the listing bound is unreadable, never a shorter set.
+   */
   private async listNumbers(workOrder: WorkOrderFacts, bound: ReadonlySet<number>): Promise<ReadonlySet<number>> {
     const raw = await this.deps.forgeRead.listMergedPullRequests?.({ repository: workOrder.repository });
     const answer = fields(this.decode(raw, LIST_LIMITS));
     if (answer.outcome !== 'listed') {
       throw new Unreadable();
     }
-    const numbers = new Set<number>();
+    const numbers = new Set<number>(bound);
     for (const entry of list(answer.pullRequests)) {
       const summary = fields(entry);
       const number = positive(summary.number);
-      if (matchesLaneToken(workOrder.laneId, text(summary.headRef)) || bound.has(number)) {
+      if (matchesLaneToken(workOrder.laneId, text(summary.headRef))) {
         numbers.add(number);
       }
+    }
+    if (numbers.size > MAX_MERGED_PULL_REQUESTS) {
+      throw new Unreadable();
     }
     return numbers;
   }

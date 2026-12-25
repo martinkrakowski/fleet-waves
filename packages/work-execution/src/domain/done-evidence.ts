@@ -140,20 +140,75 @@ function isTraversal(path: string): boolean {
   return path === '..' || path.startsWith('../') || path.endsWith('/..') || path.includes('/../') || path.includes('\\');
 }
 
-/** The owned paths that hold one file: the file itself or any of its folders. */
-function ownersOf(file: string, owned: ReadonlySet<string>): readonly string[] {
+/** The owned paths as a tree of segments, so one file is matched in a single walk of its own text. */
+interface OwnedNode {
+  readonly children: Map<string, OwnedNode>;
+  owned: boolean;
+  /** Owned only with a trailing slash: it holds what is inside it, never a file of that name. */
+  folderOnly: boolean;
+}
+
+interface OwnedTree {
+  readonly root: OwnedNode;
+  /** The distinct owned nodes, each of which a covering change must reach. */
+  readonly size: number;
+}
+
+const emptyNode = (): OwnedNode => ({ children: new Map(), owned: false, folderOnly: true });
+
+function withoutTrailingSlashes(path: string): string {
+  let end = path.length;
+  while (end > 0 && path[end - 1] === '/') {
+    end -= 1;
+  }
+  return path.slice(0, end);
+}
+
+function nodeAt(root: OwnedNode, path: string): OwnedNode {
+  let node = root;
+  for (const segment of path.split('/')) {
+    const child = node.children.get(segment) ?? emptyNode();
+    node.children.set(segment, child);
+    node = child;
+  }
+  return node;
+}
+
+function ownedTree(ownedPaths: readonly string[]): OwnedTree {
+  const root = emptyNode();
+  let size = 0;
+  for (const path of ownedPaths) {
+    const trimmed = withoutTrailingSlashes(path);
+    const node = nodeAt(root, trimmed);
+    size += node.owned ? 0 : 1;
+    node.owned = true;
+    node.folderOnly &&= trimmed !== path;
+  }
+  return { root, size };
+}
+
+/** The owned nodes that hold one file: the file itself or any of its folders. */
+function ownersOf(file: string, root: OwnedNode): readonly OwnedNode[] {
   if (isTraversal(file)) {
     return [];
   }
-  const parts = file.split('/');
-  return parts.map((_part, index) => parts.slice(0, index + 1).join('/')).filter((prefix) => owned.has(prefix));
+  const segments = file.split('/');
+  const owners: OwnedNode[] = [];
+  let node: OwnedNode | undefined = root;
+  for (let index = 0; index < segments.length && node !== undefined; index += 1) {
+    node = node.children.get(segments[index] as string);
+    if (node?.owned === true && (!node.folderOnly || index < segments.length - 1)) {
+      owners.push(node);
+    }
+  }
+  return owners;
 }
 
 /** Every file inside an owned path, and every owned path holding a file. */
-function coversExactly(files: readonly string[], owned: ReadonlySet<string>): boolean {
-  const hit = new Set<string>();
+function coversExactly(files: readonly string[], owned: OwnedTree): boolean {
+  const hit = new Set<OwnedNode>();
   for (const file of files) {
-    const owners = ownersOf(file, owned);
+    const owners = ownersOf(file, owned.root);
     if (owners.length === 0) {
       return false;
     }
@@ -192,6 +247,8 @@ interface Tally {
   readonly partial: number;
   readonly claimedFull: number;
   readonly claimedPartial: number;
+  /** Partial changes carried both by a run of this work order and by another's. */
+  readonly contestedOwn: number;
   /** Covering changes no run of this work order carries, merged before it was registered. */
   readonly early: number;
 }
@@ -199,28 +256,35 @@ interface Tally {
 type Bucket = keyof Tally;
 
 function bucketOf(candidate: DoneEvidenceCandidate, input: DoneEvidenceInput, covers: boolean): Bucket {
+  const own = input.boundNumbers.includes(candidate.number);
   if (input.claimedNumbers.includes(candidate.number)) {
-    return covers ? 'claimedFull' : 'claimedPartial';
+    if (covers) {
+      return 'claimedFull';
+    }
+    return own ? 'contestedOwn' : 'claimedPartial';
   }
   if (!covers) {
     return 'partial';
   }
-  const early = !input.boundNumbers.includes(candidate.number)
+  const early = !own
     && timeOf(candidate.mergedAtIso) < timeOf(input.workOrder.createdAtIso);
   return early ? 'early' : 'full';
 }
 
-function tallyCandidates(input: DoneEvidenceInput, merges: readonly DoneEvidenceCandidate[], owned: ReadonlySet<string>): Tally {
-  const tally = { full: 0, partial: 0, claimedFull: 0, claimedPartial: 0, early: 0 };
+function tallyCandidates(input: DoneEvidenceInput, merges: readonly DoneEvidenceCandidate[], owned: OwnedTree): Tally {
+  const tally = { full: 0, partial: 0, claimedFull: 0, claimedPartial: 0, contestedOwn: 0, early: 0 };
   for (const candidate of merges) {
     tally[bucketOf(candidate, input, coversExactly(candidate.files, owned))] += 1;
   }
   return tally;
 }
 
-/** A claimed change counts if it covers, or if it stands beside a change that would otherwise settle the order. */
-function isClaimContested({ full, claimedFull, claimedPartial }: Tally): boolean {
-  return claimedFull > 0 || (full > 0 && claimedPartial > 0);
+/**
+ * A claimed change counts if it covers, if a run of this work order carries it too, or if it stands beside a change
+ * that would otherwise settle the order.
+ */
+function isClaimContested({ full, claimedFull, claimedPartial, contestedOwn }: Tally): boolean {
+  return claimedFull > 0 || contestedOwn > 0 || (full > 0 && claimedPartial > 0);
 }
 
 /** First match wins. */
@@ -247,7 +311,7 @@ function verdictOf(tally: Tally, workOrder: DoneEvidenceInput['workOrder']): Don
 }
 
 function decide(input: DoneEvidenceInput): DoneEvidenceDecision {
-  const owned = new Set(input.workOrder.ownedPaths);
+  const owned = ownedTree(input.workOrder.ownedPaths);
   if (owned.size === 0) {
     return doneEvidenceDecision('needs-owner', 'no-owned-paths');
   }

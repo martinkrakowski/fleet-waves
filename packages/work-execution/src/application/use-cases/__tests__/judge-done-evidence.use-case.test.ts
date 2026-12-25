@@ -140,6 +140,20 @@ describe('JudgeDoneEvidenceUseCase', () => {
     await expectUnreadable({ runs: [{ workOrderId: 'wo-1', prNumber: '7' }] });
   });
 
+  it('reads a number bound to the work order that the listing does not hold', async () => {
+    const { useCase, forge } = setup({
+      listed: { outcome: 'listed', pullRequests: [] },
+      runs: [{ workOrderId: 'wo-1', prNumber: 900 }],
+    });
+    expect(await useCase.execute({ workOrderId: 'wo-1' })).toEqual(covered);
+    expect(forge.readPullRequest.mock.calls.map(([request]) => request.ref.number)).toEqual([900]);
+  });
+
+  it('more numbers to read than the listing bound returns unknown', async () => {
+    const runs = Array.from({ length: 501 }, (_, i) => ({ workOrderId: 'wo-1', prNumber: i + 1 }));
+    await expectUnreadable({ runs });
+  });
+
   it('reads only heads with the lane token or numbers bound to the work order', async () => {
     const { useCase, forge } = setup({
       listed: { outcome: 'listed', pullRequests: [summary(5, 'helper/other'), summary(6, 'helper/else')] },

@@ -98,6 +98,29 @@ describe('judgeDoneEvidence', () => {
     expect(judge(input)).toEqual({ verdict: 'needs-owner', reason: 'claimed-elsewhere' });
   });
 
+  it('a partial change carried by its own run and by another needs the owner', () => {
+    const input = facts({ candidates: [candidate({ files: ['src/a/x'] })], boundNumbers: [7], claimedNumbers: [7] });
+    expect(judge(input)).toEqual({ verdict: 'needs-owner', reason: 'claimed-elsewhere' });
+  });
+
+  it.each<[string, string[], string[], object]>([
+    ['a folder owned with a trailing slash holds its files', ['src/a//'], ['src/a/x', 'src/a/y/z'], covered],
+    ['a folder owned with a trailing slash does not hold a file of its name', ['src/a/'], ['src/a'], partial],
+    ['a path owned both ways is one path', ['src/a', 'src/a/'], ['src/a'], covered],
+    ['nested owned paths are each reached', ['src', 'src/a/b'], ['src/a/b/c'], covered],
+    ['a nested owned path left untouched is partial', ['src', 'src/a/b'], ['src/a/x'], partial],
+  ])('%s', (_label, ownedPaths, files, expected) => {
+    expect(judge(facts({ candidates: [candidate({ files })] }, { ownedPaths }))).toEqual(expected);
+  });
+
+  it('matches very deep paths without rebuilding each prefix', () => {
+    const deep = 'a/'.repeat(2000);
+    const files = Array.from({ length: 3000 }, (_, i) => `${deep}${i}`);
+    const started = Date.now();
+    expect(judge(facts({ candidates: [candidate({ files })] }, { ownedPaths: ['a'] }))).toEqual(covered);
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+
   const early = '2026-11-30T23:59:59Z';
   const beforeRegistration = { verdict: 'needs-owner', reason: 'merged-before-registration' };
 
