@@ -1,7 +1,9 @@
 /**
  * Read-only kind and text of one path at one pinned commit. Every git call is an argv array through
- * `CommandExecutorPort.run`: only `cat-file` runs, with no shell, no write, no fetch and no network transport. A blob
- * above 1 MiB is reported `oversized` before its content is read. A request that is not well formed runs nothing.
+ * `CommandExecutorPort.run`: only `cat-file` and `ls-tree` run, with no shell, no write, no fetch and no network transport. A blob
+ * above 1 MiB is reported `oversized` before its content is read. A path is `absent` only when the pinned commit is
+ * readable and its tree has no entry there; every other failure is `unreadable`. A request that is not well formed runs
+ * nothing.
  */
 
 import { types } from 'node:util';
@@ -20,7 +22,7 @@ export interface PinnedCommitReadAdapterOptions {
   readonly executor: CommandExecutorPort;
 }
 
-const COMMIT_PATTERN = /^[0-9a-f]{40,64}$/;
+const COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_BLOB_BYTES = 1024 * 1024;
 const GIT_TIMEOUT_MS = 30_000;
 
@@ -49,7 +51,7 @@ const GIT_ARGV_PREFIX = [
 
 const TYPE_OUTPUT = createCodec(
   'pinned-commit-object-type',
-  { kind: 'object', exact: true, fields: { type: { kind: 'enum', values: ['blob', 'tree'] } } },
+  { kind: 'object', exact: true, fields: { type: { kind: 'enum', values: ['blob', 'tree', 'commit'] } } },
   { isProxy: types.isProxy },
 );
 
@@ -67,8 +69,11 @@ function hasControlCharacter(value: string): boolean {
 }
 
 function isReadableRequest(request: PinnedCommitReadRequest): boolean {
-  const { commit, path } = request;
+  const { repositoryPath, commit, path } = request;
   if (typeof commit !== 'string' || !COMMIT_PATTERN.test(commit) || typeof path !== 'string') {
+    return false;
+  }
+  if (typeof repositoryPath !== 'string' || !repositoryPath.startsWith('/') || hasControlCharacter(repositoryPath)) {
     return false;
   }
   return path.length > 0 && !path.startsWith('/') && !path.includes('..') && !hasControlCharacter(path);
@@ -76,6 +81,19 @@ function isReadableRequest(request: PinnedCommitReadRequest): boolean {
 
 function succeeded(run: CommandRunResult): boolean {
   return run.error === undefined && run.exitCode === 0;
+}
+
+function objectName(request: PinnedCommitReadRequest): string {
+  return `${request.commit}:${request.path}`;
+}
+
+/** The object type a successful `cat-file -t` printed, or null. */
+function readType(run: CommandRunResult): 'blob' | 'tree' | 'commit' | null {
+  if (!succeeded(run)) {
+    return null;
+  }
+  const decoded = TYPE_OUTPUT.decode({ type: run.stdout.trim() });
+  return decoded.ok ? decoded.value.type : null;
 }
 
 export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
@@ -89,19 +107,34 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
     if (!isReadableRequest(request)) {
       return 'unreadable';
     }
-    const run = await this.runGit(request, ['-t']);
+    const run = await this.runGit(request.repositoryPath, ['cat-file', '-t', objectName(request)]);
     if (run === null) {
       return 'unreadable';
     }
-    // `cat-file -t` exits 128 when the object does not exist.
+    // Exit 128 covers a missing path and every other fatal error, so absence is confirmed separately.
     if (run.error === undefined && run.exitCode === 128) {
-      return 'absent';
+      return (await this.isMissingFromTree(request)) ? 'absent' : 'unreadable';
     }
-    if (!succeeded(run)) {
-      return 'unreadable';
+    const type = readType(run);
+    return type === 'blob' || type === 'tree' ? type : 'unreadable';
+  }
+
+  /** True only when the commit reads as a commit and listing the path in its tree succeeds with no entry. */
+  private async isMissingFromTree(request: PinnedCommitReadRequest): Promise<boolean> {
+    const { repositoryPath, commit, path } = request;
+    const pinned = await this.runGit(repositoryPath, ['cat-file', '-t', commit]);
+    if (pinned === null || readType(pinned) !== 'commit') {
+      return false;
     }
-    const decoded = TYPE_OUTPUT.decode({ type: run.stdout.trim() });
-    return decoded.ok ? decoded.value.type : 'unreadable';
+    const listing = await this.runGit(repositoryPath, [
+      '--literal-pathspecs',
+      'ls-tree',
+      '--full-tree',
+      commit,
+      '--',
+      path,
+    ]);
+    return listing !== null && succeeded(listing) && listing.stdout === '';
   }
 
   public async readText(request: PinnedCommitReadRequest): Promise<PinnedTextRead> {
@@ -116,7 +149,11 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
     if (size > MAX_BLOB_BYTES) {
       return { status: 'oversized' };
     }
-    const content = await this.runGit(request, ['blob'], MAX_BLOB_BYTES + 1024);
+    const content = await this.runGit(
+      request.repositoryPath,
+      ['cat-file', 'blob', objectName(request)],
+      MAX_BLOB_BYTES + 1024,
+    );
     if (content === null || !succeeded(content)) {
       return { status: 'unreadable' };
     }
@@ -124,7 +161,7 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
   }
 
   private async readSize(request: PinnedCommitReadRequest): Promise<number | null> {
-    const run = await this.runGit(request, ['-s']);
+    const run = await this.runGit(request.repositoryPath, ['cat-file', '-s', objectName(request)]);
     if (run === null || !succeeded(run)) {
       return null;
     }
@@ -134,14 +171,13 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
 
   /** Null when the executor itself failed to answer. */
   private async runGit(
-    request: PinnedCommitReadRequest,
-    mode: readonly string[],
+    repositoryPath: string,
+    args: readonly string[],
     maxBufferBytes?: number,
   ): Promise<CommandRunResult | null> {
-    const { repositoryPath, commit, path } = request;
     try {
       return await this.executor.run(
-        [...GIT_ARGV_PREFIX, repositoryPath, 'cat-file', ...mode, `${commit}:${path}`],
+        [...GIT_ARGV_PREFIX, repositoryPath, ...args],
         {
           cwd: repositoryPath,
           timeoutMs: GIT_TIMEOUT_MS,

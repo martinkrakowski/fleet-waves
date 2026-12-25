@@ -148,17 +148,22 @@ function sectionLines(lines: readonly string[], wanted: RegExp): readonly string
   return kept;
 }
 
-function cleanPath(raw: string): string {
+/**
+ * A token without a leading `./` or a trailing `/`, or null when what is left cannot name a repository path: empty,
+ * other characters, a leading `/`, any `..`, or an empty or `.` segment.
+ */
+function cleanPath(raw: string): string | null {
   let path = raw.startsWith('./') ? raw.slice(2) : raw;
   if (path.endsWith('/')) path = path.slice(0, -1);
-  return path;
+  if (!PATH_CHARS.test(path) || path.includes('..')) {
+    return null;
+  }
+  return path.split('/').some((segment) => segment === '' || segment === '.') ? null : path;
 }
 
-function isRepoPath(value: string): boolean {
-  if (!PATH_CHARS.test(value) || value.startsWith('//')) {
-    return false;
-  }
-  return value.includes('/') || KNOWN_EXTENSION.test(value);
+/** The repository path a token names, when it looks like one: it has a `/` or a common file extension. */
+function repoPath(raw: string): string | null {
+  return raw.includes('/') || KNOWN_EXTENSION.test(raw) ? cleanPath(raw) : null;
 }
 
 /** The path named by one backticked span, without its line suffix, or null. */
@@ -168,7 +173,7 @@ function spanPath(content: string): string | null {
     return null;
   }
   const bare = head.replace(/:\d+(?:-\d+)?$/, '');
-  return isRepoPath(bare) ? cleanPath(bare) : null;
+  return repoPath(bare);
 }
 
 function backtickedPaths(line: string): readonly string[] {
@@ -184,7 +189,7 @@ function ownedLine(notes: readonly string[]): readonly string[] | null {
     .slice('OWNED:'.length)
     .split(',')
     .map((item) => cleanPath(item.replaceAll('`', '').trim()))
-    .filter((item) => item.length > 0 && !/[*?<{]/.test(item));
+    .filter((item) => item !== null);
 }
 
 function makeRef(path: string, first: string, last: string | undefined, end: number): LineRef {
@@ -195,9 +200,10 @@ function makeRef(path: string, first: string, last: string | undefined, end: num
 function lineRefs(line: string): readonly LineRef[] {
   const refs: LineRef[] = [];
   for (const match of line.matchAll(TOKEN)) {
-    const [whole, path = '', first, last] = match;
-    if (first !== undefined && isRepoPath(path)) {
-      refs.push(makeRef(cleanPath(path), first, last, match.index + whole.length));
+    const [whole, token = '', first, last] = match;
+    const path = repoPath(token);
+    if (first !== undefined && path !== null) {
+      refs.push(makeRef(path, first, last, match.index + whole.length));
     }
   }
   for (const match of line.matchAll(PATH_THEN_LINES)) {
@@ -221,7 +227,7 @@ function isSymbol(value: string): boolean {
 /** The citation of a line with one repo path, one line range and then exactly one backticked symbol. */
 function citationOf(line: string, refs: readonly LineRef[]): Citation | null {
   const [ref] = refs;
-  const paths = [...line.matchAll(TOKEN)].filter((match) => isRepoPath(match[1] ?? ''));
+  const paths = [...line.matchAll(TOKEN)].filter((match) => repoPath(match[1] ?? '') !== null);
   const phrases = line.match(LINES_PHRASE)?.length ?? 0;
   const colonRanges = paths.filter((match) => match[2] !== undefined).length;
   if (ref === undefined || refs.length !== 1 || paths.length !== 1 || phrases + colonRanges !== 1) {

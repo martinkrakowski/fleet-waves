@@ -67,6 +67,15 @@ describe('checkBriefTree paths', () => {
     });
   });
 
+  it('ignores tokens that cannot name a repository path, in every place a path is read', () => {
+    for (const token of ['/', './', '.', '/etc/x.ts', '../x.ts', 'a/../b.ts', 'a//b.ts', 'a/./b.ts']) {
+      const dispatch = `${readFirst(`\`${token}\``)}${files(`\`${token}\``)}${token}:3 \`laterName\``;
+      expect(briefTreePaths(dispatch, '')).toEqual({ ok: true, paths: [] });
+      expect(briefTreePaths('', `OWNED: ${token}`)).toEqual({ ok: true, paths: [] });
+      expect(check(dispatch, [])).toEqual(ready);
+    }
+  });
+
   it('skips fenced lines, glob paths and backticked names that are not paths', () => {
     const dispatch = `${readFirst('`src/a.ts` (lines 1-2): `GIT_PREFIX` `src/<id>.ts` `src/*.ts`')}\n~~~\n- \`fenced/x.ts\`\n~~~\n`;
     expect(briefTreePaths(dispatch, '```\nfenced/y.ts:3\n```')).toEqual({ ok: true, paths: ['src/a.ts'] });
@@ -116,8 +125,11 @@ describe('checkBriefTree citations', () => {
     expect(check('src/a.ts:8 `laterName`', [entry('src/a.ts', 'blob', `${'x\n'.repeat(8)}laterName`)])).toEqual(outside);
   });
 
-  it('counts the empty string after a trailing newline as a searched line but not as an awk line', () => {
-    expect(check('src/a.ts:8 `laterName`', entries)).toEqual(pastEnd);
+  it('searches a file with a trailing newline for the symbol of a range ending on its last awk line', () => {
+    const ended = [entry('src/a.ts', 'blob', 'laterName\nx\n')];
+    expect(check('src/a.ts:2 `laterName`', ended)).toEqual(outside);
+    expect(check('src/a.ts:1-2 `laterName`', ended)).toEqual(ready);
+    expect(check('src/a.ts:3 `laterName`', ended)).toEqual(pastEnd);
   });
 
   it('does not judge a line that is not one path, one range and one following symbol', () => {
