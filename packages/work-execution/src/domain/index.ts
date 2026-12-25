@@ -19,6 +19,7 @@ export * from "./base-refresh.js";
 export * from "./brief-admission.js";
 export * from "./brief-answer.js";
 export * from "./brief-header.js";
+export * from "./brief-intent.js";
 export * from "./brief-measured-rules.js";
 export * from "./brief-scope.js";
 export * from "./brief-validity.js";
