@@ -61,6 +61,7 @@ export type ReaperFindingsView =
 
 const MAX_FINDINGS = 200;
 const MAX_ISO_LENGTH = 40;
+const MAX_OPERATION_ID_LENGTH = 128;
 const FINDING_ID_PATTERN = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 const SUBJECT_PATTERN = /^[!-.0-?A-~]{1,128}$/;
 const ISO_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
@@ -105,6 +106,14 @@ function isMatch(value: unknown, pattern: RegExp): value is string {
 
 function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isOperationId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= MAX_OPERATION_ID_LENGTH
+  );
 }
 
 function isSighting(value: unknown): value is string | null {
@@ -200,7 +209,7 @@ function parseReadable(value: unknown): ReaperFindingsView | null {
 
 export function parseReaperFindingsEnvelope(value: unknown): ReaperFindingsView | null {
   const envelope = exactRecord(value, ENVELOPE_KEYS);
-  if (envelope === null || envelope.code !== "OK" || typeof envelope.operationId !== "string") {
+  if (envelope === null || envelope.code !== "OK" || !isOperationId(envelope.operationId)) {
     return null;
   }
   return parseReadable(envelope.result) ?? parseUnreadable(envelope.result);
