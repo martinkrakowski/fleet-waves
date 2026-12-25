@@ -281,7 +281,7 @@ function profileStep() {
     baseHash: "absent",
     withheld: [],
     updatedAtIso: "2026-01-02T03:04:05.006Z",
-    candidate: { hosts: { box: HOST } },
+    candidate: { hosts: { box: HOST } } as Record<string, unknown>,
   };
   const tree = () => render(StepProfileHosts, { draft, onChange }, slots);
   const card = () => {
@@ -294,7 +294,7 @@ function profileStep() {
     call(find(node, Button).find((button) => button.props.children === label), "onClick");
   const dialog = () => find(tree(), AlertBox)[0];
   const changedHosts = () => Object.keys(onChange.mock.lastCall?.[0].candidate.hosts ?? {});
-  return { onChange, tree, card, press, dialog, changedHosts };
+  return { draft, onChange, tree, card, press, dialog, changedHosts };
 }
 
 describe("profile and hosts step", () => {
@@ -320,6 +320,25 @@ describe("profile and hosts step", () => {
     call(step.dialog(), "onConfirm");
     expect(step.onChange).toHaveBeenCalledTimes(1);
     expect(step.changedHosts()).toEqual([]);
+  });
+});
+
+describe("profile and hosts layout", () => {
+  it("keeps the place of every control when a host is added", () => {
+    const step = profileStep();
+    const slots = () => (step.tree() as ReactElement<Props>).props.children as ReactNode[];
+    const place = () => slots().findIndex((node) => (node as ReactElement<Props>)?.props?.label === "New host name");
+    const keys = () =>
+      (slots().find((node) => Array.isArray(node)) as ReactElement[] | undefined)?.map((card) => card.key);
+    const before = { count: slots().length, place: place() };
+    expect(keys()).toEqual(["box"]);
+    const name = find(step.tree(), TextInput).find((input) => input.props.label === "New host name");
+    call(name, "onChange", { target: { value: "second" } });
+    step.press("Add host", step.tree());
+    call(step.dialog(), "onConfirm");
+    step.draft.candidate = step.onChange.mock.lastCall?.[0].candidate;
+    expect(keys()).toEqual(["box", "second"]);
+    expect({ count: slots().length, place: place() }).toEqual(before);
   });
 });
 

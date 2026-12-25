@@ -139,7 +139,8 @@ export function StepProfileHosts({ draft, onChange }: SetupStepProps) {
     createElement("p", null, "Changes here stay in this browser tab. Nothing is saved on this step."),
     createElement("p", null, `Profile: ${read.hosts.length > 1 ? "multi" : "single"}. It follows the number of hosts.`),
     !roles.ok && createElement("p", { role: "alert" }, roles.reason),
-    ...read.hosts.map((host) =>
+    // One array child: the controls after the list keep their place when a host is added.
+    read.hosts.map((host) =>
       createElement(HostCard, {
         key: host.name,
         host,
