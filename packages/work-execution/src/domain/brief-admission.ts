@@ -13,21 +13,18 @@ import type { IsProxy, PlainDataLimits } from '@fleet/shared';
 
 const ADMISSION_VERDICTS = ['ready', 'done-evidence', 'stale-facts', 'format', 'needs-owner', 'unknown'] as const;
 
-const ADMISSION_REASONS = [
-  'invalid-input',
-  'check-unknown',
-  'check-format',
-  'check-needs-owner',
-  'check-stale',
-  'check-done',
-  'admitted',
-  'no-checks',
-] as const;
-
 const ADMISSION_CHECK_NAMES = ['intent', 'symbols', 'citations', 'depends', 'done'] as const;
 
 export type AdmissionVerdict = (typeof ADMISSION_VERDICTS)[number];
-export type AdmissionReason = (typeof ADMISSION_REASONS)[number];
+export type AdmissionReason =
+  | 'invalid-input'
+  | 'check-unknown'
+  | 'check-format'
+  | 'check-needs-owner'
+  | 'check-stale'
+  | 'check-done'
+  | 'admitted'
+  | 'no-checks';
 export type AdmissionCheckName = (typeof ADMISSION_CHECK_NAMES)[number];
 
 export interface BriefAdmissionDecision {
@@ -53,7 +50,7 @@ const ADMISSION_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
 });
 
 const DIGEST = /^[0-9a-f]{64}$/;
-const BASE = /^[0-9a-f]{40,64}$/;
+const BASE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 function decision(verdict: AdmissionVerdict, reason: AdmissionReason): BriefAdmissionDecision {
   return Object.freeze({ verdict, reason });
@@ -70,6 +67,9 @@ const AFTER_COVERAGE: readonly BriefAdmissionDecision[] = [
   decision('stale-facts', 'check-stale'),
   decision('done-evidence', 'check-done'),
 ];
+
+/** Every verdict and reason pair `decideBriefAdmission` can return. */
+const DECISIONS: readonly BriefAdmissionDecision[] = [INVALID_DECISION, UNKNOWN_CHECK, NO_CHECKS, READY, ...AFTER_COVERAGE];
 
 const INVALID_RECORD: BriefAdmissionRecordResult = Object.freeze({ ok: false, reason: 'invalid-input' });
 
@@ -147,7 +147,10 @@ export function decideBriefAdmission(input: unknown, isProxy?: IsProxy): BriefAd
   return AFTER_COVERAGE.find((candidate) => verdicts.has(candidate.verdict)) ?? READY;
 }
 
-/** The frozen `{ digest, base, verdict, reason }` record of an input of exactly that shape, or a refusal. */
+/**
+ * The frozen `{ digest, base, verdict, reason }` record of an input of exactly that shape, or a refusal. `base` is 40
+ * or 64 lowercase hex characters, and `verdict` with `reason` is a pair `decideBriefAdmission` can return.
+ */
 export function buildAdmissionRecord(input: unknown, isProxy?: IsProxy): BriefAdmissionRecordResult {
   const fields = asExactRecord(readSnapshot(input, isProxy), ['digest', 'base', 'verdict', 'reason']);
   if (fields === null) {
@@ -157,8 +160,9 @@ export function buildAdmissionRecord(input: unknown, isProxy?: IsProxy): BriefAd
   if (typeof digest !== 'string' || !DIGEST.test(digest) || typeof base !== 'string' || !BASE.test(base)) {
     return INVALID_RECORD;
   }
-  if (!isOneOf(ADMISSION_VERDICTS, verdict) || !isOneOf(ADMISSION_REASONS, reason)) {
+  const pair = DECISIONS.find((candidate) => candidate.verdict === verdict && candidate.reason === reason);
+  if (pair === undefined) {
     return INVALID_RECORD;
   }
-  return Object.freeze({ ok: true, record: Object.freeze({ digest, base, verdict, reason }) });
+  return Object.freeze({ ok: true, record: Object.freeze({ digest, base, ...pair }) });
 }

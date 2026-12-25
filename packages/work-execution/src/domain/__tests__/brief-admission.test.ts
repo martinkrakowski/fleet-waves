@@ -205,6 +205,8 @@ describe('buildAdmissionRecord', () => {
   it('a bad base, verdict or reason is not a record', () => {
     const bad = [
       { base: 'b'.repeat(39) },
+      { base: 'b'.repeat(41) },
+      { base: 'b'.repeat(63) },
       { base: 'b'.repeat(65) },
       { base: 'B'.repeat(40) },
       { base: 40 },
@@ -215,6 +217,25 @@ describe('buildAdmissionRecord', () => {
     ];
     for (const overrides of bad) {
       expect(build(record(overrides))).toEqual(BAD_RECORD);
+    }
+  });
+
+  it('only a verdict and reason pair the decider returns makes a record', () => {
+    const pairs = [
+      ['unknown', 'invalid-input'],
+      ['unknown', 'check-unknown'],
+      ['format', 'no-checks'],
+      ['format', 'check-format'],
+      ['needs-owner', 'check-needs-owner'],
+      ['stale-facts', 'check-stale'],
+      ['done-evidence', 'check-done'],
+      ['ready', 'admitted'],
+    ];
+    const allowed = new Set(pairs.map((pair) => pair.join(' ')));
+    for (const [verdict] of pairs) {
+      for (const [, reason] of pairs) {
+        expect(build(record({ verdict, reason })).ok).toBe(allowed.has(`${verdict} ${reason}`));
+      }
     }
   });
 
