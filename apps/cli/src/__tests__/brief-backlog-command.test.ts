@@ -64,9 +64,17 @@ describe('brief backlog', () => {
   });
 
   it('a payload that is not a JSON object exits 2 before the use case', async () => {
-    for (const raw of ['{', 'null', '[]', '7', '"text"']) {
+    const notAnObject = '--json payload must be a JSON object';
+    for (const [raw, message] of [
+      ['{', '--json payload is not valid JSON'],
+      ['null', notAnObject],
+      ['[]', notAnObject],
+      ['7', notAnObject],
+      ['"text"', notAnObject],
+    ] as const) {
       const run = await backlog(REPORT, ['--json', raw]);
       expect(run.exitCode).toBe(2);
+      expect(run.stderr).toContain(message);
       expect(run.stdout).toBe('');
       expect(run.calls).toHaveLength(0);
     }

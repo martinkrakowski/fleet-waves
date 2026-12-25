@@ -67,6 +67,20 @@ describe('tallyAdmissionVerdicts', () => {
     }
   });
 
+  it('a digest or base that is not a string returns unknown', () => {
+    for (const field of ['digest', 'base']) {
+      for (const value of [7, null, true, [], {}]) {
+        expect(tally([{ ...record(), [field]: value }])).toEqual(INVALID);
+      }
+    }
+  });
+
+  it('a reason that is not a declared reason returns unknown', () => {
+    for (const reason of [7, null, true, [], {}, '', 'other', 'toString', 'ready']) {
+      expect(tally([{ ...record(), reason }])).toEqual(INVALID);
+    }
+  });
+
   it('a reserved key in place of or beside a field returns unknown', () => {
     for (const key of ['__proto__', 'constructor', 'prototype']) {
       const { reason, ...three } = record();
