@@ -59,7 +59,11 @@ import {
   AttemptArtifactAdapter,
   AttemptRepositoryAdapter,
   AttestShadowFactUseCase,
+  AdmitBriefUseCase,
   AuthorBriefUseCase,
+  BriefAdmissionStoreAdapter,
+  JudgeDoneEvidenceUseCase,
+  PinnedCommitReadAdapter,
   BriefAuthoringAdapter,
   BriefKnowledgeAdapter,
   BuildFactPackUseCase,
@@ -1009,6 +1013,8 @@ export interface FleetCliRuntime {
     readonly readSeatWorkOrder: (workOrderId: string) => ReturnType<WorkOrderRepositoryAdapter['findWorkOrderById']>;
     /** CO17c: one brief-author seat session per brief; the CLI never dispatches. */
     readonly authorBrief: AuthorBriefUseCase;
+    /** `brief admit`: one stored admission verdict per brief digest and base commit. */
+    readonly admitBrief: AdmitBriefUseCase;
     readonly reserveExecutionCapacity: ReserveExecutionCapacityUseCase;
     readonly dispatchAttempt: DispatchAttemptUseCase;
     /** AG-5: the edit-only commit step for a recorded agy edit-only attempt. */
@@ -1622,6 +1628,21 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     }),
     briefAuthoring: execution.briefAuthoring,
     prepareBriefPackage: execution.prepareBriefPackage,
+  });
+
+  // The done check reads the forge, which is bound in forge mode `github` only; unbound it
+  // answers unavailable, so that check is unknown and no brief is admitted.
+  const admitBrief = new AdmitBriefUseCase({
+    isProxy: types.isProxy,
+    digestText: sha256HexDigest,
+    commitRead: new PinnedCommitReadAdapter({ executor: roleExecutors.orchestrator }),
+    doneEvidence: new JudgeDoneEvidenceUseCase({
+      workOrderRepo: workOrderRepository,
+      forgeRead,
+      laneRunRepo: laneRunRepository,
+      isProxy: types.isProxy,
+    }),
+    store: new BriefAdmissionStoreAdapter({ stateDir }),
   });
 
   const reviewApiSettings = resolveApiReviewSettings(options?.env ?? process.env);
@@ -2417,6 +2438,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     execution: {
       ...execution,
       authorBrief,
+      admitBrief,
       registerWorkOrder,
       closeWorkOrder,
       listStaleWorkOrders,
