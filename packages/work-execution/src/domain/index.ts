@@ -40,6 +40,7 @@ export * from "./cutover-records.js";
 export * from "./daemon-events.js";
 export * from "./daemon-tick.js";
 export * from "./dispatch-stagger.js";
+export * from "./done-evidence.js";
 export * from "./drain-marker.js";
 export * from "./driver-lease.js";
 export * from "./entities/index.js";
