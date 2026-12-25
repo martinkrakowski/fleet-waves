@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AttemptRepositoryAdapter, startAttemptShadow, withFileLock, type AttemptRecord } from '@fleet/work-execution';
 
@@ -14,7 +14,12 @@ import { runCli, type CliIo } from '../index.js';
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
 
 const dirs: string[] = [];
+// A command without --state-dir must never reach a directory named by the host's environment.
+beforeEach(() => {
+  vi.stubEnv('FLEET_STATE_DIR', '');
+});
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -269,6 +274,26 @@ describe('state db shadow and verify', () => {
     // A save after the shadow started reaches both sides.
     await seed(dir, 'after');
     expect(await verify(dir)).toEqual({ code: 0, out: equalLine(3), err: '' });
+  });
+
+  it('verify takes the file lock and compares what the holder left', async () => {
+    const dir = makeDir();
+    await seed(dir, 'a');
+    await shadow(dir);
+    let pending: ReturnType<typeof verify> | undefined;
+    await withFileLock(`${attemptsFile(dir)}.lock`, async () => {
+      pending = verify(dir);
+      let done = false;
+      void pending.then(() => {
+        done = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(done).toBe(false);
+      writeRecords(dir, [...readRecords(dir), attempt('late', { schemaVersion: 1 })]);
+    });
+    const result = await pending;
+    expect(result?.code).toBe(1);
+    expect(result?.out).toContain('only in the file: late\n');
   });
 
   it('keeps the old rows and row when the import fails part of the way', async () => {
