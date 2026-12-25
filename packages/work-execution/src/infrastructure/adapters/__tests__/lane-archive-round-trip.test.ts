@@ -91,7 +91,8 @@ async function parkedLane(maxArchiveBytes?: number, withArchive = true) {
       if (argv.includes('fleet-install')) {
         return { stdout: '', stderr: '', exitCode: 0 } as never;
       }
-      return local.run(argv, options);
+      // As the harness git, the adapters read no system configuration: a host may set up a filter driver there.
+      return local.run(['env', 'GIT_CONFIG_NOSYSTEM=1', ...argv], options);
     },
   };
   const executorForRecordedHost = () => ({ ok: true as const, executor });
