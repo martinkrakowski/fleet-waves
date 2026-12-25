@@ -137,7 +137,8 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       return INVALID;
     }
     const request = snapshot.value;
-    if (request.dispatch.length > MAX_BRIEF_LENGTH || request.notes.length > MAX_BRIEF_LENGTH) {
+    const { dispatch, notes, candidateNotes = '' } = request;
+    if ([dispatch, notes, candidateNotes].some((text) => text.length > MAX_BRIEF_LENGTH)) {
       return TOO_LONG;
     }
     try {

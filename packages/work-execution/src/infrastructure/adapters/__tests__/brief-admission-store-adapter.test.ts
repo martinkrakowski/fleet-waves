@@ -51,6 +51,19 @@ describe('BriefAdmissionStoreAdapter', () => {
     expect(await open().list()).toEqual({ status: 'listed', records: [stale] });
   });
 
+  it('a record that cannot be read is unwritable and writes nothing', async () => {
+    const throwing = Object.defineProperty({ ...ready }, 'digest', {
+      enumerable: true,
+      get: () => {
+        throw new Error('read');
+      },
+    });
+    for (const bad of [null, throwing]) {
+      expect(await open().save(bad as BriefAdmissionRecord)).toEqual({ status: 'unwritable' });
+    }
+    expect(await readdir(dir)).toEqual([]);
+  });
+
   it('two writers at once keep both records', async () => {
     await Promise.all([open().save(ready), open().save({ ...ready, digest: digestOf(2) })]);
     const listed = await open().list();

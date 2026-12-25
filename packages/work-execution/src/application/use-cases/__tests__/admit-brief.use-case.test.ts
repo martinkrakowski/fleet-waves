@@ -121,7 +121,7 @@ describe('AdmitBriefUseCase', () => {
   it('an over-long brief returns format', async () => {
     const { useCase, save, done, read } = setup();
     const long = 'x'.repeat(65_537);
-    for (const over of [{ dispatch: long }, { notes: long }]) {
+    for (const over of [{ dispatch: long }, { notes: long }, { candidateNotes: long }]) {
       expect(await useCase.execute({ ...request, ...over })).toEqual({ outcome: 'blocked', verdict: 'format', reason: 'too-long' });
     }
     expect(save).not.toHaveBeenCalled();
@@ -148,8 +148,13 @@ describe('AdmitBriefUseCase', () => {
 
   it('a check that throws is stored as unknown, never ready', async () => {
     const read = { ...commitRead(), readText: vi.fn(async () => Promise.reject(new Error('no git'))) };
-    const { useCase } = setup({ commitRead: read });
-    expect(await useCase.execute(request)).toMatchObject({ outcome: 'unknown', verdict: 'unknown' });
+    const { useCase, store } = setup({ commitRead: read });
+    const result = await useCase.execute(request);
+    expect(result).toMatchObject({ outcome: 'unknown', verdict: 'unknown', reason: 'check-unknown', base: BASE });
+    expect(await recordsOf(store)).toEqual([
+      { digest: result.digest, base: BASE, verdict: 'unknown', reason: 'check-unknown' },
+    ]);
+    expect(result.digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it.each([

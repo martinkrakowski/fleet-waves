@@ -122,15 +122,15 @@ export class BriefAdmissionStoreAdapter implements BriefAdmissionStorePort {
   }
 
   public async save(record: BriefAdmissionRecord): Promise<BriefAdmissionSaveResult> {
-    const next = decodeRecord({ ...record });
-    if (next === null) {
-      return { status: 'unwritable' };
-    }
-    const target = this.target;
-    if (target === null) {
-      return withoutFlag(merge(this.memory, next));
-    }
     try {
+      const next = decodeRecord(record);
+      if (next === null) {
+        return { status: 'unwritable' };
+      }
+      const target = this.target;
+      if (target === null) {
+        return withoutFlag(merge(this.memory, next));
+      }
       return await withFileLock(`${target}.lock`, () => this.saveLocked(target, next));
     } catch {
       return { status: 'unwritable' };
