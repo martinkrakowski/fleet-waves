@@ -1,0 +1,193 @@
+/**
+ * Read-only kind and text of one path at one pinned commit. Every git call is an argv array through
+ * `CommandExecutorPort.run`: only `cat-file` and `ls-tree` run, with no shell, no write, no fetch and no network transport. A blob
+ * above 1 MiB is reported `oversized` before its content is read. Every read first requires the pinned id to be a commit object. A path is
+ * `absent` only when that commit's tree has no entry there; every other failure is `unreadable`. A request that is not well formed runs
+ * nothing.
+ */
+
+import { types } from 'node:util';
+
+import { createCodec } from '@fleet/shared';
+
+import type {
+  PinnedCommitReadPort,
+  PinnedCommitReadRequest,
+  PinnedPathKind,
+  PinnedTextRead,
+} from '../../application/ports/out/PinnedCommitReadPort.out-port.js';
+import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+
+export interface PinnedCommitReadAdapterOptions {
+  readonly executor: CommandExecutorPort;
+}
+
+const COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const MAX_BLOB_BYTES = 1024 * 1024;
+const GIT_TIMEOUT_MS = 30_000;
+
+/** Pins replace refs and grafts, and refuses every transport and lazy fetch, inside the command itself. */
+const GIT_ARGV_PREFIX = [
+  'env',
+  'GIT_NO_LAZY_FETCH=1',
+  'GIT_ALLOW_PROTOCOL=none',
+  'GIT_TERMINAL_PROMPT=0',
+  'GIT_NO_REPLACE_OBJECTS=1',
+  'GIT_GRAFT_FILE=/nonexistent/fleet-v2-repository-facts-no-grafts',
+  'git',
+  '--no-replace-objects',
+  '-c',
+  'core.pager=cat',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'core.attributesFile=/dev/null',
+  '-c',
+  'protocol.allow=never',
+  '-C',
+] as const;
+
+const TYPE_OUTPUT = createCodec(
+  'pinned-commit-object-type',
+  { kind: 'object', exact: true, fields: { type: { kind: 'enum', values: ['blob', 'tree', 'commit'] } } },
+  { isProxy: types.isProxy },
+);
+
+const SIZE_OUTPUT = createCodec(
+  'pinned-commit-object-size',
+  { kind: 'object', exact: true, fields: { size: { kind: 'string', maxLength: 16, pattern: '^[0-9]+$' } } },
+  { isProxy: types.isProxy },
+);
+
+function hasControlCharacter(value: string): boolean {
+  return [...value].some((character) => {
+    const code = character.codePointAt(0) ?? 0;
+    return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+  });
+}
+
+function isReadableRequest(request: PinnedCommitReadRequest): boolean {
+  const { repositoryPath, commit, path } = request;
+  if (typeof commit !== 'string' || !COMMIT_PATTERN.test(commit) || typeof path !== 'string') {
+    return false;
+  }
+  if (typeof repositoryPath !== 'string' || !repositoryPath.startsWith('/') || hasControlCharacter(repositoryPath)) {
+    return false;
+  }
+  return path.length > 0 && !path.startsWith('/') && !path.includes('..') && !hasControlCharacter(path);
+}
+
+function succeeded(run: CommandRunResult): boolean {
+  return run.error === undefined && run.exitCode === 0;
+}
+
+function objectName(request: PinnedCommitReadRequest): string {
+  return `${request.commit}:${request.path}`;
+}
+
+/** The object type a successful `cat-file -t` printed, or null. */
+function readType(run: CommandRunResult): 'blob' | 'tree' | 'commit' | null {
+  if (!succeeded(run)) {
+    return null;
+  }
+  const decoded = TYPE_OUTPUT.decode({ type: run.stdout.trim() });
+  return decoded.ok ? decoded.value.type : null;
+}
+
+export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
+  private readonly executor: CommandExecutorPort;
+
+  public constructor(options: PinnedCommitReadAdapterOptions) {
+    this.executor = options.executor;
+  }
+
+  public async readKind(request: PinnedCommitReadRequest): Promise<PinnedPathKind> {
+    if (!isReadableRequest(request) || !(await this.isCommit(request))) {
+      return 'unreadable';
+    }
+    const run = await this.runGit(request.repositoryPath, ['cat-file', '-t', objectName(request)]);
+    if (run === null) {
+      return 'unreadable';
+    }
+    // Exit 128 covers a missing path and every other fatal error, so absence is confirmed separately.
+    if (run.error === undefined && run.exitCode === 128) {
+      return (await this.isMissingFromTree(request)) ? 'absent' : 'unreadable';
+    }
+    const type = readType(run);
+    return type === 'blob' || type === 'tree' ? type : 'unreadable';
+  }
+
+  /** Whether the pinned id names a commit object itself, not a tree, blob or tag. */
+  private async isCommit(request: PinnedCommitReadRequest): Promise<boolean> {
+    const run = await this.runGit(request.repositoryPath, ['cat-file', '-t', request.commit]);
+    return run !== null && readType(run) === 'commit';
+  }
+
+  /** True only when listing the path in the commit's tree succeeds with no entry. */
+  private async isMissingFromTree(request: PinnedCommitReadRequest): Promise<boolean> {
+    const { repositoryPath, commit, path } = request;
+    const listing = await this.runGit(repositoryPath, [
+      '--literal-pathspecs',
+      'ls-tree',
+      '--full-tree',
+      commit,
+      '--',
+      path,
+    ]);
+    return listing !== null && succeeded(listing) && listing.stdout === '';
+  }
+
+  public async readText(request: PinnedCommitReadRequest): Promise<PinnedTextRead> {
+    const kind = await this.readKind(request);
+    if (kind !== 'blob') {
+      return { status: kind === 'absent' ? 'absent' : 'unreadable' };
+    }
+    const size = await this.readSize(request);
+    if (size === null) {
+      return { status: 'unreadable' };
+    }
+    if (size > MAX_BLOB_BYTES) {
+      return { status: 'oversized' };
+    }
+    const content = await this.runGit(
+      request.repositoryPath,
+      ['cat-file', 'blob', objectName(request)],
+      MAX_BLOB_BYTES + 1024,
+    );
+    if (content === null || !succeeded(content)) {
+      return { status: 'unreadable' };
+    }
+    return { status: 'read', text: content.stdout };
+  }
+
+  private async readSize(request: PinnedCommitReadRequest): Promise<number | null> {
+    const run = await this.runGit(request.repositoryPath, ['cat-file', '-s', objectName(request)]);
+    if (run === null || !succeeded(run)) {
+      return null;
+    }
+    const decoded = SIZE_OUTPUT.decode({ size: run.stdout.trim() });
+    return decoded.ok ? Number(decoded.value.size) : null;
+  }
+
+  /** Null when the executor itself failed to answer. */
+  private async runGit(
+    repositoryPath: string,
+    args: readonly string[],
+    maxBufferBytes?: number,
+  ): Promise<CommandRunResult | null> {
+    try {
+      return await this.executor.run(
+        [...GIT_ARGV_PREFIX, repositoryPath, ...args],
+        {
+          cwd: repositoryPath,
+          timeoutMs: GIT_TIMEOUT_MS,
+          ...(maxBufferBytes === undefined ? {} : { maxBufferBytes }),
+        },
+      );
+    } catch {
+      return null;
+    }
+  }
+}
