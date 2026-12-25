@@ -676,7 +676,7 @@ function buildUsageSpan(
   endIso: string,
 ): void {
   const usage = attempt.usage;
-  if (usage?.source !== 'opencode-db' && usage?.source !== 'opencode-api') {
+  if (usage?.source !== 'opencode-db' && usage?.source !== 'opencode-api' && usage?.source !== 'agy-run') {
     return;
   }
   const usageInput = telemetryHashInput(attempt.id);

@@ -4,6 +4,7 @@ import {
   AcceptanceAssessmentAdapter,
   AcceptanceEvidenceAdapter,
   ActionAuthorizationAdapter,
+  AgySessionEventAdapter,
   AllowedSeatAdapter,
   AttemptArtifactAdapter,
   AttemptRepositoryAdapter,
@@ -21,6 +22,7 @@ import {
   ReaperFindingRepositoryAdapter,
   ForgeActionAdapter,
   OpencodeApiUsageAdapter,
+  OpencodeSessionEventAdapter,
   ConductorHaltAdapter,
   ConductorDriverLeaseAdapter,
   ConductorPassTraceAdapter,
@@ -74,6 +76,7 @@ import {
 import { isSameModelFamily, underlyingModelFamily } from "@fleet/evidence-and-acceptance";
 import {
   requireValidInstallationModel,
+  resolveLiveTailContent,
   resolveSeatsPolicy,
   type FleetInstallation,
 } from "@fleet/installation";
@@ -117,6 +120,7 @@ import {
   type StopAuthorityEventContext,
 } from "@fleet/work-execution/use-cases";
 import { ProbeLimiter } from "./probe-limiter";
+import { composeSessionEvents } from "../tail/session-events";
 import { withPendingFixLimit } from "./pending-fix-guard";
 import { composePullRequestFeedbackFix } from "./pr-feedback-fix";
 import { withRunActiveRefusal, type GuardedCancelPreparedResult } from "./cancel-prepared-guard";
@@ -663,6 +667,21 @@ export function createConfiguredWorkComposition(
     ocmRunBin,
     routeForAttempt: (attempt) => usageRouteForAttempt(attemptReviewLocator, attempt),
   });
+  const liveTailContent = resolveLiveTailContent(installationModel?.policy);
+  const laneSessionEvents = composeSessionEvents({
+    opencode: new OpencodeSessionEventAdapter({
+      ocmRunBin,
+      liveTailContent,
+      routeForAttempt: (attempt) => usageRouteForAttempt(attemptReviewLocator, attempt),
+    }),
+    agy: new AgySessionEventAdapter({
+      liveTailContent,
+      executorForAttempt: (attempt) => {
+        const resolved = executorForHost.executorForRecordedHost(attempt.runner ?? null);
+        return resolved.ok ? resolved.executor : null;
+      },
+    }),
+  });
   const laneUsageLog = new LaneUsageLogFileAdapter({ stateDir });
   const spendLedger = new SpendLedgerFileAdapter({ stateDir });
   // Free-seat policy (plan F3/F5): the adapter reads the installation's seat
@@ -772,6 +791,7 @@ export function createConfiguredWorkComposition(
   return {
     installation: options?.installation,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
+    laneSessionEvents,
     probeProject: new ProbeProjectUseCase({
       profileRead,
       probe: new ProjectProbeAdapter({
