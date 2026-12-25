@@ -13,6 +13,7 @@ function candidate(over: Partial<DoneEvidenceCandidate> = {}): DoneEvidenceCandi
     mergeCommitSha: 'a'.repeat(40),
     baseRef: 'main',
     headRef: 'helper/demo-fix',
+    mergedAtIso: '2026-12-02T00:00:00Z',
     files: ['src/a/one.ts', 'docs/b.md'],
     ...over,
   };
@@ -26,6 +27,7 @@ function facts(over: Partial<DoneEvidenceInput> = {}, order: Partial<DoneEvidenc
       baseBranch: 'main',
       ownedPaths: ['src/a', 'docs/b.md'],
       hasMergeEvidence: false,
+      createdAtIso: '2026-12-01T00:00:00Z',
       ...order,
     },
     candidates: [candidate()],
@@ -83,9 +85,45 @@ describe('judgeDoneEvidence', () => {
     expect(judge(input)).toEqual({ verdict: 'needs-owner', reason: 'several-matches' });
   });
 
-  it('one full match beside a partial one is done', () => {
+  it('one full match beside a partial one needs the owner', () => {
     const input = facts({ candidates: [candidate({ number: 8, files: ['src/a/x'] }), candidate()] });
-    expect(judge(input)).toEqual(covered);
+    expect(judge(input)).toEqual(partial);
+  });
+
+  it.each<[string, Partial<DoneEvidenceCandidate>]>([
+    ['covering', {}],
+    ['partial', { files: ['src/a/x'] }],
+  ])('one full match beside a claimed %s one needs the owner', (_label, over) => {
+    const input = facts({ candidates: [candidate({ ...over, number: 8 }), candidate()], claimedNumbers: [8] });
+    expect(judge(input)).toEqual({ verdict: 'needs-owner', reason: 'claimed-elsewhere' });
+  });
+
+  const early = '2026-11-30T23:59:59Z';
+  const beforeRegistration = { verdict: 'needs-owner', reason: 'merged-before-registration' };
+
+  it('an unbound cover merged before registration needs the owner', () => {
+    expect(judgeOne({ mergedAtIso: early })).toEqual(beforeRegistration);
+  });
+
+  it('an earlier unbound cover beside a later one needs the owner', () => {
+    const input = facts({ candidates: [candidate({ number: 8, mergedAtIso: early }), candidate()] });
+    expect(judge(input)).toEqual(beforeRegistration);
+  });
+
+  it('a cover carried by its own run counts although merged before registration', () => {
+    expect(judge(facts({ candidates: [candidate({ mergedAtIso: early })], boundNumbers: [7] }))).toEqual(covered);
+  });
+
+  it('a cover merged at the registration instant counts', () => {
+    expect(judgeOne({ mergedAtIso: '2026-12-01T00:00:00Z' })).toEqual(covered);
+  });
+
+  it.each([
+    ['merge time', facts({ candidates: [candidate({ mergedAtIso: 'soon' })] })],
+    ['missing merge time', facts({ candidates: [candidate({ mergedAtIso: null })] })],
+    ['registration time', facts({}, { createdAtIso: 'then' })],
+  ])('an unreadable %s is unknown', (_label, input) => {
+    expect(judge(input)).toEqual({ verdict: 'unknown', reason: 'evidence-unreadable' });
   });
 
   it('a covering change claimed by another work order needs the owner', () => {
@@ -131,6 +169,8 @@ describe('judgeDoneEvidence', () => {
       enumerable: true,
       get: () => { throw new Error('read'); },
     })],
+    ['an empty owned path', () => facts({}, { ownedPaths: ['src/a', ''] })],
+    ['an absolute owned path', () => facts({}, { ownedPaths: ['/src/a'] })],
     ['too many candidates', () => facts({ candidates: Array.from({ length: 501 }, () => candidate()) })],
     ['too many files', () => facts({ candidates: [candidate({ files: new Array<string>(3001).fill('src/a/x') })] })],
   ])('refuses %s as invalid input', (_label, build) => {

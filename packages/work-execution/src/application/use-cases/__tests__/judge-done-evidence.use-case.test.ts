@@ -15,6 +15,7 @@ beforeEach(() => {
 
 interface World {
   order: unknown;
+  others: Record<string, unknown>;
   runs: unknown;
   listed: unknown;
   pullRequest: (number: number) => unknown;
@@ -27,14 +28,15 @@ const order = {
   state: 'active',
   repository: 'owner/repo',
   ownedPaths: ['src/a'],
+  createdAtIso: '2026-12-01T00:00:00Z',
 };
 
 const summary = (number: number, headRef = 'helper/demo') => ({ number, headRef });
 
-const found = (number: number, headRef = 'helper/demo') => ({
+const found = (number: number, headRef = 'helper/demo', mergedAtIso = '2026-12-02T00:00:00Z') => ({
   outcome: 'found',
   pullRequest: {
-    number, headRef, state: 'merged', isCrossRepository: false, mergeCommitSha: 'b'.repeat(40), baseRef: 'main',
+    number, headRef, mergedAtIso, state: 'merged', isCrossRepository: false, mergeCommitSha: 'b'.repeat(40), baseRef: 'main',
   },
 });
 
@@ -45,6 +47,7 @@ const thrower = (): never => {
 function setup(over: Partial<World> = {}) {
   const world: World = {
     order,
+    others: {},
     runs: [],
     listed: { outcome: 'listed', pullRequests: [summary(7)] },
     pullRequest: (number) => found(number),
@@ -59,7 +62,10 @@ function setup(over: Partial<World> = {}) {
   };
   const save = vi.fn(thrower);
   const deps = {
-    workOrderRepo: { findWorkOrderById: async () => value(world.order), saveWorkOrder: save },
+    workOrderRepo: {
+      findWorkOrderById: async (id: string) => value(id === 'wo-1' ? world.order : world.others[id] ?? null),
+      saveWorkOrder: save,
+    },
     laneRunRepo: { list: async () => value(world.runs), create: save, save },
     forgeRead: forge,
     isProxy: types.isProxy,
@@ -149,6 +155,40 @@ describe('JudgeDoneEvidenceUseCase', () => {
     expect(result).toEqual({ verdict: 'needs-owner', reason: 'claimed-elsewhere' });
   });
 
+  it.each<[string, unknown, unknown]>([
+    ['the same repository', { repository: 'Owner/Repo' }, { verdict: 'needs-owner', reason: 'claimed-elsewhere' }],
+    ['another repository', { repository: 'owner/other' }, covered],
+    ['no readable repository', { repository: 'nowhere' }, { verdict: 'needs-owner', reason: 'claimed-elsewhere' }],
+    ['an unreadable record', 'text', unreadable],
+  ])('weighs a run of a work order with %s', async (_label, other, expected) => {
+    expect(await run({ runs: [{ workOrderId: 'wo-2', prNumber: 7 }], others: { 'wo-2': other } })).toEqual(expected);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['is open', { state: 'open' }],
+    ['comes from a fork', { isCrossRepository: true }],
+    ['targets another base', { baseRef: 'staging' }],
+    ['has no merge commit', { mergeCommitSha: null }],
+  ])('does not read the files of a pull request that %s', async (_label, over) => {
+    const { useCase, forge } = setup({
+      pullRequest: (number) => ({ outcome: 'found', pullRequest: { ...found(number).pullRequest, ...over } }),
+      files: thrower,
+    });
+    expect(await useCase.execute({ workOrderId: 'wo-1' })).toEqual({ verdict: 'ready', reason: 'not-done' });
+    expect(forge.readPullRequestChangedFiles).not.toHaveBeenCalled();
+  });
+
+  it('an oversize port string returns unknown', async () => {
+    const long = 'x'.repeat(4097);
+    await expectUnreadable({ order: { ...order, laneId: long } });
+    await expectUnreadable({ pullRequest: (number) => found(number, `demo/${long}`) });
+  });
+
+  it('an empty or absolute owned path returns unknown', async () => {
+    await expectUnreadable({ order: { ...order, ownedPaths: [''] } });
+    await expectUnreadable({ order: { ...order, ownedPaths: ['/src/a'] } });
+  });
+
   it('a stored merged state without a confirming read is not done', async () => {
     const empty = { outcome: 'listed', pullRequests: [] };
     const expected = { verdict: 'needs-owner', reason: 'record-without-forge' };
@@ -164,6 +204,16 @@ describe('JudgeDoneEvidenceUseCase', () => {
   it("compares the base with the work order's own base branch", async () => {
     const result = await run({ order: { ...order, baseBranch: 'staging' } });
     expect(result).toEqual({ verdict: 'ready', reason: 'not-done' });
+  });
+
+  it('does not call an unbound merge from before registration done', async () => {
+    const result = await run({ pullRequest: (number) => found(number, 'helper/demo', '2026-11-30T00:00:00Z') });
+    expect(result).toEqual({ verdict: 'needs-owner', reason: 'merged-before-registration' });
+  });
+
+  it('an unreadable merge or registration time returns unknown', async () => {
+    expect(await run({ pullRequest: (number) => found(number, 'helper/demo', 'soon') })).toEqual(unreadable);
+    expect(await run({ order: { ...order, createdAtIso: 'then' } })).toEqual(unreadable);
   });
 
   it('the check writes nothing', async () => {

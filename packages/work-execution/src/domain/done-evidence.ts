@@ -18,6 +18,7 @@ export type DoneEvidenceReason =
   | 'several-matches'
   | 'partial-change'
   | 'claimed-elsewhere'
+  | 'merged-before-registration'
   | 'record-without-forge'
   | 'not-done'
   | 'no-owned-paths'
@@ -36,6 +37,7 @@ export interface DoneEvidenceCandidate {
   readonly mergeCommitSha: string | null;
   readonly baseRef: string;
   readonly headRef: string;
+  readonly mergedAtIso: string | null;
   readonly files: readonly string[];
 }
 
@@ -47,13 +49,18 @@ export interface DoneEvidenceInput {
     readonly baseBranch: string;
     readonly ownedPaths: readonly string[];
     readonly hasMergeEvidence: boolean;
+    /** When the work order was registered. */
+    readonly createdAtIso: string;
   };
   readonly candidates: readonly DoneEvidenceCandidate[];
   /** Pull requests carried by this work order's runs. */
   readonly boundNumbers: readonly number[];
-  /** Pull requests carried by runs of other work orders. */
+  /** Pull requests carried by runs of other work orders of the same repository. */
   readonly claimedNumbers: readonly number[];
 }
+
+/** The longest text the judge reads. */
+export const DONE_EVIDENCE_MAX_TEXT = 4096;
 
 /** The bound on one candidate list; equal to the forge port's merged-listing bound. */
 const MAX_CANDIDATES = 500;
@@ -63,7 +70,7 @@ const INPUT_LIMITS: PlainDataLimits = Object.freeze({
   maxKeys: 8,
   maxArrayLength: MAX_PULL_REQUEST_CHANGED_FILES,
   maxNodes: (MAX_CANDIDATES + 1) * (MAX_PULL_REQUEST_CHANGED_FILES + 16),
-  maxStringLength: 4096,
+  maxStringLength: DONE_EVIDENCE_MAX_TEXT,
 });
 
 export function doneEvidenceDecision(verdict: AdmissionVerdict, reason: DoneEvidenceReason): DoneEvidenceDecision {
@@ -84,6 +91,8 @@ const isFlag = (value: unknown): boolean => typeof value === 'boolean';
 const isNumber = (value: unknown): boolean => Number.isSafeInteger(value) && (value as number) > 0;
 const isListOf = (value: unknown, item: (entry: unknown) => boolean): boolean => Array.isArray(value) && value.every(item);
 const isTextList = (value: unknown): boolean => isListOf(value, isText);
+/** Repository-relative and not empty. */
+export const isOwnedPathText = (value: unknown): boolean => typeof value === 'string' && value.length > 0 && !value.startsWith('/');
 const isNumberList = (value: unknown): boolean => isListOf(value, isNumber);
 
 /** Exactly the declared keys, each of its declared type. */
@@ -101,17 +110,21 @@ const WORK_ORDER_SHAPE: Shape = {
   laneId: isText,
   state: isText,
   baseBranch: isText,
-  ownedPaths: isTextList,
+  ownedPaths: (value) => isListOf(value, isOwnedPathText),
   hasMergeEvidence: isFlag,
+  createdAtIso: isText,
 };
+
+const isTextOrNull = (value: unknown): boolean => value === null || isText(value);
 
 const CANDIDATE_SHAPE: Shape = {
   number: isNumber,
   state: isText,
   isCrossRepository: isFlag,
-  mergeCommitSha: (value) => value === null || isText(value),
+  mergeCommitSha: isTextOrNull,
   baseRef: isText,
   headRef: isText,
+  mergedAtIso: isTextOrNull,
   files: isTextList,
 };
 
@@ -151,65 +164,100 @@ function coversExactly(files: readonly string[], owned: ReadonlySet<string>): bo
   return hit.size === owned.size;
 }
 
-/** Merged, same repository, onto the work order's base, tied to the lane or a run, with a readable change. */
+/** Merged, from the same repository, onto the work order's base, with a merge commit. */
+export function isEligibleMerge(
+  pullRequest: Pick<DoneEvidenceCandidate, 'state' | 'isCrossRepository' | 'mergeCommitSha' | 'baseRef'>,
+  baseBranch: string,
+): boolean {
+  const { state, isCrossRepository, mergeCommitSha, baseRef } = pullRequest;
+  return state === 'merged' && !isCrossRepository && mergeCommitSha !== null && mergeCommitSha.length > 0
+    && baseRef === baseBranch;
+}
+
+/** An eligible merge tied to the lane or a run, with a change to read. */
 function isBoundMerge(candidate: DoneEvidenceCandidate, input: DoneEvidenceInput, bound: ReadonlySet<number>): boolean {
   const { workOrder } = input;
-  const merged = candidate.state === 'merged' && !candidate.isCrossRepository
-    && candidate.mergeCommitSha !== null && candidate.mergeCommitSha.length > 0;
-  return merged
-    && candidate.baseRef === workOrder.baseBranch
+  return isEligibleMerge(candidate, workOrder.baseBranch)
     && candidate.files.length > 0
     && (bound.has(candidate.number) || matchesLaneToken(workOrder.laneId, candidate.headRef));
+}
+
+/** A time that cannot be parsed is `NaN`. */
+function timeOf(iso: string | null): number {
+  return iso === null ? Number.NaN : Date.parse(iso);
 }
 
 interface Tally {
   readonly full: number;
   readonly partial: number;
-  readonly claimed: number;
+  readonly claimedFull: number;
+  readonly claimedPartial: number;
+  /** Covering changes no run of this work order carries, merged before it was registered. */
+  readonly early: number;
 }
 
-function tallyCandidates(input: DoneEvidenceInput, owned: ReadonlySet<string>): Tally {
-  const bound = new Set(input.boundNumbers);
-  const claimedNumbers = new Set(input.claimedNumbers);
-  let full = 0;
-  let partial = 0;
-  let claimed = 0;
-  for (const candidate of input.candidates.filter((entry) => isBoundMerge(entry, input, bound))) {
-    const covers = coversExactly(candidate.files, owned);
-    if (claimedNumbers.has(candidate.number)) {
-      claimed += covers ? 1 : 0;
-    } else if (covers) {
-      full += 1;
-    } else {
-      partial += 1;
-    }
+type Bucket = keyof Tally;
+
+function bucketOf(candidate: DoneEvidenceCandidate, input: DoneEvidenceInput, covers: boolean): Bucket {
+  if (input.claimedNumbers.includes(candidate.number)) {
+    return covers ? 'claimedFull' : 'claimedPartial';
   }
-  return { full, partial, claimed };
+  if (!covers) {
+    return 'partial';
+  }
+  const early = !input.boundNumbers.includes(candidate.number)
+    && timeOf(candidate.mergedAtIso) < timeOf(input.workOrder.createdAtIso);
+  return early ? 'early' : 'full';
+}
+
+function tallyCandidates(input: DoneEvidenceInput, merges: readonly DoneEvidenceCandidate[], owned: ReadonlySet<string>): Tally {
+  const tally = { full: 0, partial: 0, claimedFull: 0, claimedPartial: 0, early: 0 };
+  for (const candidate of merges) {
+    tally[bucketOf(candidate, input, coversExactly(candidate.files, owned))] += 1;
+  }
+  return tally;
+}
+
+/** A claimed change counts if it covers, or if it stands beside a change that would otherwise settle the order. */
+function isClaimContested({ full, claimedFull, claimedPartial }: Tally): boolean {
+  return claimedFull > 0 || (full > 0 && claimedPartial > 0);
 }
 
 /** First match wins. */
+function verdictOf(tally: Tally, workOrder: DoneEvidenceInput['workOrder']): DoneEvidenceDecision {
+  if (tally.full > 1) {
+    return doneEvidenceDecision('needs-owner', 'several-matches');
+  }
+  if (tally.partial > 0) {
+    return doneEvidenceDecision('needs-owner', 'partial-change');
+  }
+  if (isClaimContested(tally)) {
+    return doneEvidenceDecision('needs-owner', 'claimed-elsewhere');
+  }
+  if (tally.early > 0) {
+    return doneEvidenceDecision('needs-owner', 'merged-before-registration');
+  }
+  if (tally.full === 1) {
+    return doneEvidenceDecision('done-evidence', 'covered');
+  }
+  if (workOrder.state === 'merged' || workOrder.hasMergeEvidence) {
+    return doneEvidenceDecision('needs-owner', 'record-without-forge');
+  }
+  return doneEvidenceDecision('ready', 'not-done');
+}
+
 function decide(input: DoneEvidenceInput): DoneEvidenceDecision {
   const owned = new Set(input.workOrder.ownedPaths);
   if (owned.size === 0) {
     return doneEvidenceDecision('needs-owner', 'no-owned-paths');
   }
-  const { full, partial, claimed } = tallyCandidates(input, owned);
-  if (full > 1) {
-    return doneEvidenceDecision('needs-owner', 'several-matches');
+  const bound = new Set(input.boundNumbers);
+  const merges = input.candidates.filter((entry) => isBoundMerge(entry, input, bound));
+  const times = [input.workOrder.createdAtIso, ...merges.map((entry) => entry.mergedAtIso)];
+  if (times.some((iso) => Number.isNaN(timeOf(iso)))) {
+    return doneEvidenceDecision('unknown', 'evidence-unreadable');
   }
-  if (full === 1) {
-    return doneEvidenceDecision('done-evidence', 'covered');
-  }
-  if (partial > 0) {
-    return doneEvidenceDecision('needs-owner', 'partial-change');
-  }
-  if (claimed > 0) {
-    return doneEvidenceDecision('needs-owner', 'claimed-elsewhere');
-  }
-  if (input.workOrder.state === 'merged' || input.workOrder.hasMergeEvidence) {
-    return doneEvidenceDecision('needs-owner', 'record-without-forge');
-  }
-  return doneEvidenceDecision('ready', 'not-done');
+  return verdictOf(tallyCandidates(input, merges, owned), input.workOrder);
 }
 
 export function judgeDoneEvidence(input: unknown, isProxy: IsProxy): DoneEvidenceDecision {

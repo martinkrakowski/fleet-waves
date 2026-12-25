@@ -7,7 +7,15 @@
 import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy, PlainDataLimits } from '@fleet/shared';
 import { resolveWorkOrderBaseBranch } from '../../domain/base-branch.js';
-import { doneEvidenceDecision, judgeDoneEvidence, matchesLaneToken } from '../../domain/done-evidence.js';
+import { isPlatformRepository } from '../../domain/ci-gate-parity.js';
+import {
+  DONE_EVIDENCE_MAX_TEXT,
+  doneEvidenceDecision,
+  isEligibleMerge,
+  isOwnedPathText,
+  judgeDoneEvidence,
+  matchesLaneToken,
+} from '../../domain/done-evidence.js';
 import type { DoneEvidenceCandidate, DoneEvidenceDecision } from '../../domain/done-evidence.js';
 import { MAX_PULL_REQUEST_CHANGED_FILES, parseForgeRepositoryCoordinates } from '../../domain/held-work-order.js';
 import type { JudgeDoneEvidencePort, JudgeDoneEvidenceRequest } from '../ports/in/JudgeDoneEvidencePort.in-port.js';
@@ -52,12 +60,14 @@ interface WorkOrderFacts {
   readonly baseBranch: string;
   readonly ownedPaths: readonly string[];
   readonly hasMergeEvidence: boolean;
+  readonly createdAtIso: string;
   readonly repository: { readonly owner: string; readonly repo: string };
 }
 
 interface RunNumbers {
   readonly bound: ReadonlySet<number>;
-  readonly claimed: ReadonlySet<number>;
+  /** The other work orders whose runs carry each number. */
+  readonly claimants: ReadonlyMap<number, ReadonlySet<string>>;
 }
 
 /** Thrown for any read that could not be finished; `execute` turns it into `unknown`. */
@@ -78,10 +88,23 @@ function list(value: unknown): readonly unknown[] {
 }
 
 function text(value: unknown): string {
-  if (typeof value !== 'string') {
+  if (typeof value !== 'string' || value.length > DONE_EVIDENCE_MAX_TEXT) {
     throw new Unreadable();
   }
   return value;
+}
+
+function ownedPath(value: unknown): string {
+  if (!isOwnedPathText(value)) {
+    throw new Unreadable();
+  }
+  return text(value);
+}
+
+/** Lower-cased `owner/repo`, with the platform's two slugs as one repository. */
+function repositoryKey(repository: { readonly owner: string; readonly repo: string }): string {
+  const key = `${repository.owner}/${repository.repo}`.toLowerCase();
+  return isPlatformRepository(`https://github.com/${key}`) ? 'platform' : key;
 }
 
 function positive(value: unknown): number {
@@ -126,13 +149,13 @@ export class JudgeDoneEvidenceUseCase implements JudgeDoneEvidencePort {
         candidates.push(candidate);
       }
     }
-    const { laneId, state, baseBranch, ownedPaths, hasMergeEvidence } = workOrder;
+    const { laneId, state, baseBranch, ownedPaths, hasMergeEvidence, createdAtIso } = workOrder;
     const read = candidates.map((candidate) => candidate.number);
     return judgeDoneEvidence({
-      workOrder: { laneId, state, baseBranch, ownedPaths, hasMergeEvidence },
+      workOrder: { laneId, state, baseBranch, ownedPaths, hasMergeEvidence, createdAtIso },
       candidates,
       boundNumbers: read.filter((number) => numbers.bound.has(number)),
-      claimedNumbers: read.filter((number) => numbers.claimed.has(number)),
+      claimedNumbers: await this.claimedHere(workOrder, numbers, read),
     }, this.deps.isProxy);
   }
 
@@ -156,8 +179,9 @@ export class JudgeDoneEvidenceUseCase implements JudgeDoneEvidencePort {
       laneId: text(record.laneId),
       state: text(record.state),
       baseBranch: resolveWorkOrderBaseBranch(record),
-      ownedPaths: list(record.ownedPaths).map(text),
+      ownedPaths: list(record.ownedPaths).map(ownedPath),
       hasMergeEvidence: record.mergeEvidence !== undefined && record.mergeEvidence !== null,
+      createdAtIso: text(record.createdAtIso),
       repository,
     };
   }
@@ -165,15 +189,54 @@ export class JudgeDoneEvidenceUseCase implements JudgeDoneEvidencePort {
   private async readRunNumbers(workOrderId: string): Promise<RunNumbers> {
     const rows = list(this.decode(await this.deps.laneRunRepo.list(), RUN_LIST_LIMITS));
     const bound = new Set<number>();
-    const claimed = new Set<number>();
+    const claimants = new Map<number, Set<string>>();
     for (const row of rows) {
       const run = fields(row);
       const owner = text(run.workOrderId);
-      if (run.prNumber !== null) {
-        (owner === workOrderId ? bound : claimed).add(positive(run.prNumber));
+      if (run.prNumber === null) {
+        continue;
+      }
+      const number = positive(run.prNumber);
+      if (owner === workOrderId) {
+        bound.add(number);
+      } else {
+        claimants.set(number, (claimants.get(number) ?? new Set<string>()).add(owner));
       }
     }
-    return { bound, claimed };
+    return { bound, claimants };
+  }
+
+  /** The read numbers carried by a run of another work order of this repository. */
+  private async claimedHere(
+    workOrder: WorkOrderFacts,
+    numbers: RunNumbers,
+    read: readonly number[],
+  ): Promise<readonly number[]> {
+    const here = repositoryKey(workOrder.repository);
+    const known = new Map<string, boolean>();
+    const claimed: number[] = [];
+    for (const number of read) {
+      for (const owner of numbers.claimants.get(number) ?? []) {
+        const same = known.get(owner) ?? await this.isOfRepository(owner, here);
+        known.set(owner, same);
+        if (same) {
+          claimed.push(number);
+          break;
+        }
+      }
+    }
+    return claimed;
+  }
+
+  /** A work order that is gone or names no readable repository cannot be ruled out, so it counts. */
+  private async isOfRepository(workOrderId: string, key: string): Promise<boolean> {
+    const raw = await this.deps.workOrderRepo.findWorkOrderById(workOrderId);
+    if (raw === null) {
+      return true;
+    }
+    const record = fields(this.decode(raw, WORK_ORDER_LIMITS));
+    const repository = parseForgeRepositoryCoordinates(text(record.repository));
+    return repository === null || repositoryKey(repository) === key;
   }
 
   /** The listed numbers worth reading: a head carrying the lane token, or a number bound to this work order. */
@@ -194,7 +257,7 @@ export class JudgeDoneEvidenceUseCase implements JudgeDoneEvidencePort {
     return numbers;
   }
 
-  /** `null` only for a pull request the forge says does not exist. */
+  /** `null` for a pull request that does not exist or cannot count; its files are not read. */
   private async readCandidate(workOrder: WorkOrderFacts, number: number): Promise<DoneEvidenceCandidate | null> {
     const { repository } = workOrder;
     const raw = await this.deps.forgeRead.readPullRequest({ ref: { kind: 'number', number }, repository });
@@ -207,13 +270,20 @@ export class JudgeDoneEvidenceUseCase implements JudgeDoneEvidencePort {
       || typeof pullRequest.isCrossRepository !== 'boolean') {
       throw new Unreadable();
     }
-    return {
-      number,
+    const merge = {
       state: text(pullRequest.state),
       isCrossRepository: pullRequest.isCrossRepository,
       mergeCommitSha: pullRequest.mergeCommitSha === null ? null : text(pullRequest.mergeCommitSha),
       baseRef: text(pullRequest.baseRef),
+    };
+    if (!isEligibleMerge(merge, workOrder.baseBranch)) {
+      return null;
+    }
+    return {
+      ...merge,
+      number,
       headRef: text(pullRequest.headRef),
+      mergedAtIso: pullRequest.mergedAtIso === null ? null : text(pullRequest.mergedAtIso),
       files: await this.readFiles(workOrder, number),
     };
   }
