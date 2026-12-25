@@ -54,10 +54,13 @@ export function hostServesProject(
 const MAX_CONTAINER_PATH_LENGTH = 545;
 const DIGEST_NAME = /^[0-9a-f]{32}$/;
 
-/** Absolute, with no trailing slash and no empty, `.` or `..` segment. */
+const CONTROL_CHARACTER = /\p{Cc}/u;
+
+/** Absolute, with no control character, trailing slash or empty, `.` or `..` segment. */
 function isNormalisedRoot(root: string): boolean {
   return (
     root.startsWith('/') &&
+    !CONTROL_CHARACTER.test(root) &&
     root
       .slice(1)
       .split('/')

@@ -47,7 +47,7 @@ describe('containerPathMatches', () => {
     expect(`${tooLong}/${DIGEST}`).toHaveLength(546);
     expect(containerPathMatches(tooLong, `${tooLong}/${DIGEST}`)).toBe(false);
 
-    for (const root of ['srv/lanes', '', '/', '/srv/lanes/', '/srv//lanes', '/srv/../lanes', '/srv/./lanes', '/srv/lanes/..']) {
+    for (const root of ['srv/lanes', '', '/', '/srv/lanes/', '/srv//lanes', '/srv/../lanes', '/srv/./lanes', '/srv/lanes/..', '/srv/\0lanes', '/srv/lanes\n', '/srv/\u007flanes']) {
       expect(containerPathMatches(root, `${root}/${DIGEST}`), root).toBe(false);
     }
     for (const path of [
