@@ -100,7 +100,7 @@ function HostCard({ host, onPatch, onRemove }: HostCardProps) {
     ),
     host.runner !== undefined &&
       createElement(PortField, { port: host.runner.port, onPort: (port: number) => onPatch({ port }) }),
-    createElement(Button, { onClick: onRemove }, "Remove host"),
+    createElement(Button, { onClick: onRemove, children: "Remove host" }),
   );
 }
 
@@ -153,7 +153,7 @@ export function StepProfileHosts({ draft, onChange }: SetupStepProps) {
       onChange: (event: ChangeEvent<HTMLInputElement>) => setName(event.target.value),
     }),
     refusal !== null && createElement("p", { role: "alert" }, refusal),
-    createElement(Button, { onClick: askToAdd }, "Add host"),
+    createElement(Button, { onClick: askToAdd, children: "Add host" }),
     createElement(
       AlertBox,
       {
