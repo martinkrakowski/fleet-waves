@@ -59,7 +59,7 @@ export const TELEMETRY_PLAN_SEAT_TOOLS = ['agy', 'grok', 'claude'] as const;
 export const TELEMETRY_SEAT_CALL_OUTCOMES = ['ok', 'empty', 'error', 'timeout'] as const;
 export const TELEMETRY_SEAT_BILLINGS = ['metered', 'plan', 'unknown'] as const;
 export const TELEMETRY_COST_BASES = ['metered', 'plan-estimate', 'unknown'] as const;
-export const TELEMETRY_USAGE_SOURCES = ['opencode-db', 'opencode-api', 'unavailable'] as const;
+export const TELEMETRY_USAGE_SOURCES = ['opencode-db', 'opencode-api', 'agy-run', 'unavailable'] as const;
 /** Gate, review and CI results (the evidence result values, declared here: no cross-context import). */
 export const TELEMETRY_RESULTS = ['pass', 'fail', 'pending', 'unknown', 'not-applicable'] as const;
 export const TELEMETRY_REVIEW_KINDS = ['brief-check', 'code-review', 'pre-merge'] as const;

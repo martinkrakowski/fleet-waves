@@ -711,6 +711,23 @@ describe('laneRunSpans attempt and usage spans (OT1b-2)', () => {
     expect(spanNamed(unavailable.spans, 'usage')).toBeUndefined();
   });
 
+  it('emits the usage span for agy-run usage, with its source and wall time', () => {
+    const attempt = makeAttempt({
+      runner: { kind: 'agy', remotePort: null, host: null, agent: null, model: 'example-model', variant: null },
+      usage: {
+        source: 'agy-run', readAtIso: time(7), sessionId: null, steps: null, wallSeconds: 3.5, runnerMinutes: 1,
+        tokensInput: null, tokensOutput: null, tokensTotal: 120, tokensReasoning: null, tokensCacheRead: null,
+        tokensCacheWrite: null, costUsd: null, model: null, agent: null, reason: null,
+      },
+    });
+    const result = laneRunSpans(hmac, factsOf(baseJournal(), 'example', [attempt]));
+    const usage = spanNamed(result.spans, 'usage') as TelemetrySpan;
+    expect(usage).toBeDefined();
+    expect(usage.attributes['fleet.usage.source']).toBe('agy-run');
+    expect(usage.attributes['fleet.usage.wall_seconds']).toBe(3.5);
+    expect(result.rejectedInvalid).toBe(0);
+  });
+
   it('derives the attempt and usage span ids from the §3.4 table', () => {
     const result = laneRunSpans(hmac, factsOf(baseJournal(), 'example', [makeAttempt()]));
     const root = runTraceRoot(RUN_ID) as NonNullable<ReturnType<typeof runTraceRoot>>;
