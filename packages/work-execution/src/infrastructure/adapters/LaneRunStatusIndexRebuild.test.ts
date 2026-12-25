@@ -86,6 +86,16 @@ function created(index: number): StatusEventRecord {
   };
 }
 
+function removed(index: number): StatusEventRecord {
+  const cleared = { state: null, round: null, tier: null, baseBranch: null };
+  return { ...created(index), ...cleared, kind: 'run-removed' };
+}
+
+function stateChanged(index: number, revision = 1): StatusEventRecord {
+  const cleared = { round: null, tier: null, baseBranch: null };
+  return { ...created(index), ...cleared, kind: 'state-changed', state: 'running', revision };
+}
+
 let stateDir: string;
 let otherDir: string;
 
@@ -449,6 +459,52 @@ describe('rebuilding the status index from the stores', () => {
     vi.restoreAllMocks();
     expect(await adapter().appendEvents([created(3)])).toMatchObject({ outcome: 'appended' });
     expect(Object.keys(await readRuns()).sort()).toEqual([runId(1), runId(3)]);
+  });
+
+  it('keeps removed runs and run revisions of a readable old index across a rebuild', async () => {
+    await writeSource(RUNS, [runRecord(1)]);
+    await adapter().appendEvents([created(1), created(2), removed(2)]);
+    await adapter().appendEvents([stateChanged(1, 20)]);
+
+    expect(await adapter().rebuildFromStores()).toMatchObject({ outcome: 'rebuilt', runCount: 1 });
+
+    expect((await readRuns())[runId(1)]).toMatchObject({ revision: 20 });
+    const late = await adapter().appendEvents([stateChanged(2), created(3)]);
+    expect(late).toMatchObject({ outcome: 'appended', applied: 1, ignored: 1 });
+    expect(await adapter().appendEvents([created(2)])).toMatchObject({ outcome: 'appended', applied: 0, ignored: 1 });
+    expect(Object.keys(await readRuns()).sort()).toEqual([runId(1), runId(3)]);
+  });
+
+  it('keeps a removal that was logged but not yet indexed', async () => {
+    await seedOldPair();
+    const lines = [created(4), removed(4)].map((event) => `${JSON.stringify(event)}\n`).join('');
+    await fs.appendFile(at(STATUS_EVENTS_FILE_NAME), lines);
+
+    await adapter().rebuildFromStores();
+
+    expect(await adapter().appendEvents([stateChanged(4)])).toMatchObject({ outcome: 'appended', ignored: 1 });
+  });
+
+  it('keeps removed runs when the old event log cannot be read', async () => {
+    await adapter().appendEvents([created(2), removed(2)]);
+    await fs.chmod(at(STATUS_EVENTS_FILE_NAME), 0o000);
+
+    expect(await adapter().rebuildFromStores()).toMatchObject({ outcome: 'rebuilt' });
+
+    expect(await adapter().appendEvents([stateChanged(2)])).toMatchObject({ outcome: 'appended', ignored: 1 });
+  });
+
+  it('forgets removed runs when the old index cannot be read', async () => {
+    await adapter().appendEvents([created(2), removed(2)]);
+    await writeSource(STATUS_INDEX_FILE_NAME, 'not an index');
+
+    expect(await adapter().rebuildFromStores()).toMatchObject({ outcome: 'rebuilt', runCount: 0 });
+
+    const update = await adapter().appendEvents([created(3), stateChanged(2)]);
+    expect(update).toEqual({ outcome: 'refused', reason: 'malformed' });
+    expect(await readRuns()).toEqual({});
+    expect(await adapter().appendEvents([created(2)])).toMatchObject({ outcome: 'appended', applied: 1 });
+    expect(Object.keys(await readRuns())).toEqual([runId(2)]);
   });
 
   it('refuses a rebuild with lock-busy while another writer holds the lock', async () => {

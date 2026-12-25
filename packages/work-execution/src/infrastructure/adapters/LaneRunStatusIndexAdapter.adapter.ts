@@ -477,7 +477,8 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
    * Makes a new event log and index from `lane-runs.json`, `run-journal.json`
    * and its tail, under the projection's lock, and publishes them as one pair.
    * A publication that cannot be finished is superseded. A refusal leaves the
-   * old pair as it was.
+   * old pair as it was. The removals and run revisions of an old index that can
+   * be read are carried over.
    */
   async rebuildFromStores(): Promise<LaneRunStatusRebuildResult> {
     if (this.options.readOnly === true) {
@@ -507,9 +508,11 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
   private async stageAndPublish(): Promise<LaneRunStatusRebuildResult> {
     const staged = await StagedEventLog.create(this.eventsPath);
     let rebuilt: RebuiltIndex;
+    let index: StatusSnapshotIndex;
     let eventsIdentity: StagedFileIdentity;
     try {
       rebuilt = await this.readStores(staged);
+      index = await this.carryRevisionFloors(rebuilt.index);
       eventsIdentity = await staged.seal();
     } catch (error: unknown) {
       await staged.discard();
@@ -519,19 +522,38 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     const published = await publishStatusPair(this.publicationPaths, {
       eventsTemp: staged.filePath,
       eventsIdentity,
-      indexText: `${JSON.stringify(rebuilt.index, null, 2)}\n`,
+      indexText: `${JSON.stringify(index, null, 2)}\n`,
     });
     if (!published.ok) {
       return { outcome: 'refused', reason: published.reason };
     }
     return {
       outcome: 'rebuilt',
-      indexRevision: rebuilt.index.indexRevision,
-      updatedAtMs: rebuilt.index.updatedAtMs,
-      runCount: Object.keys(rebuilt.index.runs).length,
+      indexRevision: index.indexRevision,
+      updatedAtMs: index.updatedAtMs,
+      runCount: Object.keys(index.runs).length,
       eventCount: rebuilt.eventCount,
       markerRemoved: published.markerRemoved,
     };
+  }
+
+  /**
+   * The rebuilt index with what the old one knows and the stores do not: the
+   * removed runs and the revision each run had reached. An old index that is
+   * missing or cannot be read adds nothing.
+   */
+  private async carryRevisionFloors(next: StatusSnapshotIndex): Promise<StatusSnapshotIndex> {
+    const loaded = await this.loadIndex();
+    if (!loaded.ok || loaded.absent) {
+      return next;
+    }
+    // Logged events the old index does not hold yet count too, as in a replace.
+    const logged = await this.readLoggedEvents('tail');
+    const events = logged?.events ?? [];
+    const folded = this.foldLoggedEvents(loaded.index, events.slice(logged?.replacedAt ?? 0));
+    const current = folded.ok ? folded.value : loaded.index;
+    const removed = Object.entries(current.removedRevisions).filter(([runId]) => !Object.hasOwn(next.runs, runId));
+    return this.keepRevisionFloors({ ...next, removedRevisions: Object.fromEntries(removed) }, current, events);
   }
 
   /** Folds the runs, the journal snapshot and the journal tail, in that order. */
