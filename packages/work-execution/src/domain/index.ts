@@ -199,6 +199,7 @@ export * from "./unit-size-recommendation.js";
 export * from "./unlock-suggestions.js";
 export * from "./value-objects/index.js";
 export * from "./waiting-start.js";
+export * from "./watch-log-plan.js";
 export * from "./watch-stream.js";
 export * from "./wave-planner.js";
 export * from "./webhook-wake.js";
