@@ -80,6 +80,30 @@ describe('checkBriefTree paths', () => {
     const dispatch = `${readFirst('`src/a.ts` (lines 1-2): `GIT_PREFIX` `src/<id>.ts` `src/*.ts`')}\n~~~\n- \`fenced/x.ts\`\n~~~\n`;
     expect(briefTreePaths(dispatch, '```\nfenced/y.ts:3\n```')).toEqual({ ok: true, paths: ['src/a.ts'] });
   });
+
+  it('a tilde line inside a backtick block does not close it', () => {
+    const dispatch = '```\n~~~\nsrc/a.ts:9\n```\n';
+    expect(briefTreePaths(dispatch, '')).toEqual({ ok: true, paths: [] });
+    expect(check(dispatch, [entry('src/a.ts')])).toEqual(ready);
+  });
+
+  it('a backtick line inside a tilde block does not close it', () => {
+    const dispatch = '~~~\n```\nsrc/a.ts:9\n~~~\n';
+    expect(briefTreePaths(dispatch, '')).toEqual({ ok: true, paths: [] });
+    expect(check(dispatch, [entry('src/a.ts')])).toEqual(ready);
+  });
+
+  it('a shorter marker does not close a longer block', () => {
+    const dispatch = '````\n```\nsrc/a.ts:9\n````\n';
+    expect(briefTreePaths(dispatch, '')).toEqual({ ok: true, paths: [] });
+    expect(check(dispatch, [entry('src/a.ts')])).toEqual(ready);
+  });
+
+  it('a line after the matching marker is checked again', () => {
+    const dispatch = '````\n```\nsrc/a.ts:9\n````\nsrc/a.ts:9\n';
+    expect(briefTreePaths(dispatch, '')).toEqual({ ok: true, paths: ['src/a.ts'] });
+    expect(check(dispatch, [entry('src/a.ts')])).toEqual(pastEnd);
+  });
 });
 
 describe('checkBriefTree line references', () => {
