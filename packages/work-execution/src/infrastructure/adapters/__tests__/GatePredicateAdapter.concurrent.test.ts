@@ -732,3 +732,111 @@ describe('GatePredicateAdapter receipt reuse (KS2 key, KS3)', () => {
     expect(executor.peak).toBeLessThanOrEqual(2);
   });
 });
+
+describe('GatePredicateAdapter static commands before tests', () => {
+  const COMMANDS: readonly (readonly string[])[] = [
+    ['yarn', 'test'],
+    ['yarn', 'build'],
+    ['yarn', 'test:bin'],
+    ['yarn', 'typecheck'],
+    ['yarn', 'lint'],
+    ['yarn', 'lint:arch'],
+    ['yarn', 'sync:check'],
+    ['yarn', 'check:turbo-env'],
+    ['node', 'scripts/check-turbo-env.mjs'],
+  ];
+  const TEST_INDEXES = [0, 2];
+
+  class OrderExecutor implements CommandExecutorPort {
+    readonly events: string[] = [];
+    constructor(private readonly outcomes: Readonly<Record<string, Partial<CommandRunResult> | null | 'throw'>> = {}) {}
+
+    async run(argv: readonly string[]): Promise<CommandRunResult> {
+      const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
+      if (argv[0] === 'test') return ok('');
+      if (argv[0] === 'git') {
+        return ok(argv.includes('--verify') ? TREE + '\n' : argv.includes('rev-parse') ? HEAD + '\n' : argv.includes('rev-list') ? '2\n' : '');
+      }
+      const joined = argv.join(' ');
+      const command = COMMANDS.map((entry) => entry.join(' ')).find((entry) => joined.endsWith(' ' + entry)) ?? joined;
+      this.events.push('start ' + command);
+      await tick(3);
+      this.events.push('end ' + command);
+      const outcome = this.outcomes[command];
+      if (outcome === 'throw') throw new Error('executor died');
+      if (outcome === null) return null as unknown as CommandRunResult;
+      return { ...ok(''), ...outcome };
+    }
+  }
+
+  const request = (commands: readonly (readonly string[])[] = COMMANDS): EvaluateGatePredicatesRequest => ({
+    ...requestWith([]),
+    spec: { commitRequired: true, diffCheck: true, commands: commands.map((argv) => ({ argv: [...argv] })) },
+  });
+
+  const run = async (executor: OrderExecutor) =>
+    evaluated(await makeAdapter(executor, 16).evaluateGatePredicates(request())).slice(2);
+
+  const testsStarted = (executor: OrderExecutor): string[] =>
+    executor.events.filter((event) => event === 'start yarn test' || event === 'start yarn test:bin');
+
+  for (const failing of COMMANDS.filter((_, index) => !TEST_INDEXES.includes(index))) {
+    it('skips test commands when a static command fails: ' + failing.join(' '), async () => {
+      const executor = new OrderExecutor({ [failing.join(' ')]: { exitCode: 1 } });
+      const results = await run(executor);
+      expect(testsStarted(executor)).toEqual([]);
+      expect(results.map((result) => result.verdict)).toEqual(
+        COMMANDS.map((argv, index) => (TEST_INDEXES.includes(index) ? 'skipped' : argv === failing ? 'fail' : 'pass')),
+      );
+    });
+  }
+
+  it('skips test commands when a static command is unknown: a null run or a thrown executor', async () => {
+    for (const outcome of [null, 'throw'] as const) {
+      const executor = new OrderExecutor({ 'yarn typecheck': outcome });
+      const results = await run(executor);
+      expect(testsStarted(executor)).toEqual([]);
+      expect(results[3]?.verdict).toBe('unknown');
+      expect(TEST_INDEXES.map((index) => results[index]?.verdict)).toEqual(['skipped', 'skipped']);
+    }
+  });
+
+  it('starts the tests together, only after every static command ended, and reports declared order', async () => {
+    const executor = new OrderExecutor();
+    const results = await run(executor);
+    expect(results.map((result) => result.verdict)).toEqual(Array(COMMANDS.length).fill('pass'));
+    const firstTest = executor.events.findIndex((event) => event === 'start yarn test');
+    expect(executor.events.slice(0, firstTest).filter((event) => event.startsWith('end '))).toHaveLength(COMMANDS.length - 2);
+    expect(executor.events.slice(firstTest, firstTest + 2)).toEqual(['start yarn test', 'start yarn test:bin']);
+    expect(results.map((result) => result.name)).toEqual(
+      COMMANDS.map((argv, index) => gateCommandPredicateName(argv, index)),
+    );
+  });
+
+  it('refuses hostile spec commands and argv as unavailable without running anything', async () => {
+    const holed = new Array(2);
+    holed[1] = { argv: ['yarn', 'test'] };
+    const polluting = JSON.parse('{"__proto__": {"argv": ["yarn", "build"]}}') as unknown;
+    const hostile: unknown[] = [
+      new Set([{ argv: ['yarn', 'build'] }]),
+      holed,
+      'yarn build',
+      new Proxy([{ argv: ['yarn', 'build'] }], { get: () => { throw new Error('trap'); }, getOwnPropertyDescriptor: () => { throw new Error('trap'); } }),
+      { 0: { argv: ['yarn', 'build'] }, length: 1 },
+      new Array(1_000_000_000),
+      [polluting],
+      [{ argv: new Set(['yarn']) }],
+      [{ argv: new Array(1_000_000_000) }],
+      [{ argv: ['yarn', 7] }],
+    ];
+    for (const commands of hostile) {
+      const executor = new OrderExecutor();
+      const result = await makeAdapter(executor, 16).evaluateGatePredicates({
+        ...request(),
+        spec: { commitRequired: true, diffCheck: true, commands: commands as never },
+      });
+      expect(result.outcome).toBe('unavailable');
+      expect(executor.events).toEqual([]);
+    }
+  });
+});
