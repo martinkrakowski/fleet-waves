@@ -8,10 +8,11 @@ const REQUEST = { repositoryPath: '/srv/fleet-v2', commit: 'a'.repeat(40), path:
 const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
 const failed = (exitCode: number): CommandRunResult => ({ exitCode, signal: null, stdout: '', stderr: '' });
 
-type Mode = '-t' | '-s' | 'blob' | 'commit' | 'ls-tree';
+type Mode = '-t' | '-s' | 'blob' | 'commit' | 'ls-tree' | 'log';
 
 function modeOf(argv: readonly string[]): Mode {
   if (argv.includes('ls-tree')) return 'ls-tree';
+  if (argv.includes('log')) return 'log';
   if (argv.at(-2) === '-t' && !argv.at(-1)?.includes(':')) return 'commit';
   return argv.at(-2) as Mode;
 }
@@ -171,5 +172,56 @@ describe('PinnedCommitReadAdapter', () => {
     for (const size of ['', 'x', '-1', '1.5']) {
       expect(await scripted({ ...HAPPY, '-s': ok(size) }).adapter.readText(REQUEST)).toEqual({ status: 'unreadable' });
     }
+  });
+
+  const SEARCH = { repositoryPath: REQUEST.repositoryPath, commit: REQUEST.commit, token: 'BA-3a' };
+  const HIT = { commit: ok('commit\n'), log: ok(`${'b'.repeat(40)}\n`) };
+
+  it('the search argv is one grep pattern', async () => {
+    const { adapter, recorded } = scripted(HIT);
+    expect(await adapter.commitMentionsToken(SEARCH)).toBe('mentioned');
+    const argv = recorded.at(-1) ?? [];
+    expect(argv.slice(0, 20)).toEqual(recorded[0]?.slice(0, 20));
+    expect(argv.slice(20)).toEqual([
+      'log',
+      REQUEST.commit,
+      '-i',
+      '--extended-regexp',
+      '-n',
+      '1',
+      '--format=%H',
+      '--no-show-signature',
+      '--grep',
+      '(^|[^A-Za-z0-9])BA-3a($|[^A-Za-z0-9])',
+    ]);
+    expect(argv.filter((part) => part === '--grep')).toHaveLength(1);
+    expect(argv.slice(0, -1).filter((part) => /[|;]/.test(part))).toEqual([]);
+  });
+
+  it('an empty search answer is not mentioned', async () => {
+    expect(await scripted({ ...HIT, log: ok('') }).adapter.commitMentionsToken(SEARCH)).toBe('not-mentioned');
+  });
+
+  it('a failed or unparsed search is unreadable', async () => {
+    const answers = [failed(128), ok('warning'), { ...ok(''), error: 'spawn' }];
+    for (const log of answers) {
+      expect(await scripted({ ...HIT, log }).adapter.commitMentionsToken(SEARCH)).toBe('unreadable');
+    }
+  });
+
+  it('a search from an id that is not a commit runs no log', async () => {
+    const { adapter, recorded } = scripted({ ...HIT, commit: ok('tree\n') });
+    expect(await adapter.commitMentionsToken(SEARCH)).toBe('unreadable');
+    expect(recorded.filter((argv) => argv.includes('log'))).toEqual([]);
+  });
+
+  it('a malformed dependency id never reaches git', async () => {
+    const { adapter, recorded } = scripted(HIT);
+    for (const token of ['', 'ba-1', 'BA', '-BA1', 'BA-1|x', 'BA-1;x', 'BA-1.*', 'BA-1\nx']) {
+      expect(await adapter.commitMentionsToken({ ...SEARCH, token })).toBe('unreadable');
+    }
+    expect(await adapter.commitMentionsToken({ ...SEARCH, commit: 'HEAD' })).toBe('unreadable');
+    expect(await adapter.commitMentionsToken({ ...SEARCH, repositoryPath: 'relative' })).toBe('unreadable');
+    expect(recorded).toEqual([]);
   });
 });
