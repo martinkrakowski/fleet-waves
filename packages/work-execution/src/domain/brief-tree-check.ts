@@ -77,10 +77,14 @@ const READ_FIRST_HEADING = /^(?:read[- ]first|reading list)\b/i;
 const PATH_CHARS = /^[A-Za-z0-9_.@\-/[\]]+$/;
 const KNOWN_EXTENSION = /\.(?:ts|tsx|js|mjs|cjs|json|md|yaml|yml|sh|txt|toml|py|css|html|lock)$/;
 /** A maximal run of path characters with its optional `:N` or `:N-M` suffix. */
-const TOKEN = /([A-Za-z0-9_.@\-/[\]]+)(?::(\d+)(?:-(\d+))?)?/g;
+const TOKEN = /([A-Za-z0-9_.@\-/[\]]+)(?::(\d+)(?:\s?[-–]\s?(\d+))?)?/g;
 const BACKTICKED = /`([^`]*)`/g;
-const PATH_THEN_LINES = /`([^`]*)`\s*(?:\(\s*)?lines\s+(\d+)\s*-\s*(\d+)/g;
-const LINES_PHRASE = /\blines\s+\d+\s*-\s*\d+/g;
+/** A path then `line N` or `lines N-M`, inside or outside backticks. The separator is bounded. */
+const PATH_THEN_LINES =
+  /(?<![A-Za-z0-9_.@\-/[\]])([A-Za-z0-9_.@\-/[\]]+)[`\s,:(]{0,8}\blines?\s+(\d+)(?:\s*[-–]\s*(\d+))?/g;
+const LINES_PHRASE = /\blines?\s+\d+/g;
+/** What may follow the path inside one backticked span. */
+const SPAN_RANGE = /^(?:\( ?)?lines? \d+(?: ?[-–] ?\d+)? ?\)?$/;
 const SYMBOL = /^[A-Za-z_$][A-Za-z0-9_$]{2,}$/;
 const FILLER = new Set(['the', 'for', 'of', 'how', 'see', 'current', 'existing', 'exported', 'type', 'function', 'const']);
 
@@ -169,10 +173,11 @@ function repoPath(raw: string): string | null {
 /** The path named by one backticked span, without its line suffix, or null. */
 function spanPath(content: string): string | null {
   const [head = '', ...rest] = content.trim().split(/\s+/);
-  if (rest.length > 0 && !/^lines \d+ ?- ?\d+$/.test(rest.join(' '))) {
+  const tail = rest.join(' ');
+  if (tail.length > 0 && !SPAN_RANGE.test(tail) && !/^[-–] ?\d+$/.test(tail)) {
     return null;
   }
-  const bare = head.replace(/:\d+(?:-\d+)?$/, '');
+  const bare = head.replace(/[,:]$/, '').replace(/:\d+(?:[-–]\d*)?$/, '');
   return repoPath(bare);
 }
 
@@ -207,12 +212,20 @@ function lineRefs(line: string): readonly LineRef[] {
     }
   }
   for (const match of line.matchAll(PATH_THEN_LINES)) {
-    const path = spanPath(match[1] ?? '');
+    const path = repoPath(match[1] ?? '');
     if (path !== null) {
       refs.push(makeRef(path, match[2] ?? '0', match[3], match.index + match[0].length));
     }
   }
   return refs;
+}
+
+/** The paths a line marks as new: each backticked path directly followed by `(new)`. */
+function markedNewPaths(line: string): readonly string[] {
+  return [...line.matchAll(BACKTICKED)]
+    .filter((span) => line.slice(span.index + span[0].length).trimStart().startsWith('(new)'))
+    .map((span) => spanPath(span[1] ?? ''))
+    .filter((path) => path !== null);
 }
 
 /** True when only punctuation and filler words lie between the range and the symbol. */
@@ -253,9 +266,7 @@ function readOwned(dispatch: readonly string[], notes: readonly string[]): reado
 function parseTexts(dispatchText: string, notesText: string): Parsed {
   const dispatch = unfencedLines(dispatchText);
   const notes = unfencedLines(notesText);
-  const added = sectionLines(dispatch, FILES_HEADING)
-    .filter((line) => line.includes('(new)'))
-    .flatMap(backtickedPaths);
+  const added = sectionLines(dispatch, FILES_HEADING).flatMap(markedNewPaths);
   const refs: LineRef[] = [];
   const citations: Citation[] = [];
   for (const line of [...dispatch, ...notes]) {
@@ -384,19 +395,18 @@ function hasUnreadable(parsed: Parsed, entries: Entries): boolean {
   return [...direct, ...parents].some((path) => isUnreadable(entries.get(path)));
 }
 
-/** An owned path that is not there yet, inside a directory that is. */
-function isCreatable(parsed: Parsed, entries: Entries, path: string): boolean {
+/** For an owned path only: not there yet, inside a directory that is. */
+function isCreatable(entries: Entries, path: string): boolean {
   const parent = parentOf(path);
-  return parsed.owned.includes(path) && (parent.length === 0 || entries.get(parent)?.kind === 'tree');
+  return parent.length === 0 || entries.get(parent)?.kind === 'tree';
 }
 
 function hasAbsentPath(parsed: Parsed, entries: Entries): boolean {
   const missing = (path: string): boolean => !parsed.added.has(path) && isAbsent(entries, path);
-  if (parsed.readFirst.some(missing)) {
+  if (parsed.readFirst.some(missing) || parsed.refs.some((ref) => missing(ref.path))) {
     return true;
   }
-  const others = [...parsed.owned, ...parsed.refs.map((ref) => ref.path)];
-  return others.some((path) => missing(path) && !isCreatable(parsed, entries, path));
+  return parsed.owned.some((path) => missing(path) && !isCreatable(entries, path));
 }
 
 /** The number of records awk reads: a final partial line counts, a trailing newline adds none. */

@@ -91,6 +91,37 @@ describe('checkBriefTree line references', () => {
     expect(check('src/a.ts:3 and `src/a.ts` lines 1-3', entries)).toEqual(ready);
   });
 
+  it('returns stale-facts for a line reference into an absent file, even an owned one in an existing directory', () => {
+    const entries = [entry('src/a.ts', 'absent', ''), entry('src', 'tree', '')];
+    expect(check(files('`src/a.ts`'), entries)).toEqual(ready);
+    expect(check(`${files('`src/a.ts`')}src/a.ts:1`, entries)).toEqual(absent);
+  });
+
+  it('checks a range written inside backticks', () => {
+    const entries = [entry('src/a.ts')];
+    for (const reference of [
+      '`src/a.ts lines 2-4`',
+      '`src/a.ts (lines 2-4)`',
+      '`src/a.ts, line 4`',
+      '`src/a.ts` `lines 2-4`',
+      '`src/a.ts:2 - 4`',
+      '`src/a.ts:2–4`',
+    ]) {
+      expect(check(reference, entries)).toEqual(pastEnd);
+      expect(check(readFirst(reference), entries)).toEqual(pastEnd);
+    }
+    expect(check(readFirst('`src/a.ts (lines 1-3)`'), entries)).toEqual(ready);
+    expect(briefTreePaths(readFirst('`src/a.ts (lines 1-3)`'), '')).toEqual({ ok: true, paths: ['src/a.ts'] });
+  });
+
+  it('exempts only the path that (new) marks', () => {
+    const entries = [entry('a.ts', 'absent', ''), entry('b.ts', 'absent', '')];
+    const bullet = files('`a.ts` (new), used by `b.ts`');
+    expect(check(`${bullet}a.ts:1`, entries)).toEqual(ready);
+    expect(check(`${bullet}b.ts:1`, entries)).toEqual(absent);
+    expect(check(`${readFirst('`b.ts`')}${bullet}`, entries)).toEqual(absent);
+  });
+
   it('a trailing newline counts as one awk line', () => {
     const counts: readonly [string, number][] = [['', 0], ['a\n', 1], ['a', 1], ['a\nb', 2]];
     for (const [text, count] of counts) {

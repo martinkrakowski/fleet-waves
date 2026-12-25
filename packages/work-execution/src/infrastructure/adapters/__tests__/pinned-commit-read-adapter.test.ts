@@ -12,7 +12,7 @@ type Mode = '-t' | '-s' | 'blob' | 'commit' | 'ls-tree';
 
 function modeOf(argv: readonly string[]): Mode {
   if (argv.includes('ls-tree')) return 'ls-tree';
-  if (argv.at(-1) === REQUEST.commit) return 'commit';
+  if (argv.at(-2) === '-t' && !argv.at(-1)?.includes(':')) return 'commit';
   return argv.at(-2) as Mode;
 }
 
@@ -28,14 +28,15 @@ function scripted(answers: Partial<Record<Mode, CommandRunResult>>) {
   return { adapter: new PinnedCommitReadAdapter({ executor }), recorded };
 }
 
-const HAPPY = { '-t': ok('blob\n'), '-s': ok('5\n'), blob: ok('hello') };
+const HAPPY = { commit: ok('commit\n'), '-t': ok('blob\n'), '-s': ok('5\n'), blob: ok('hello') };
 const MISSING = { '-t': failed(128), commit: ok('commit\n'), 'ls-tree': ok('') };
 
 describe('PinnedCommitReadAdapter', () => {
   it('the blob read uses the read-only git prefix', async () => {
     const { adapter, recorded } = scripted(HAPPY);
     expect(await adapter.readText(REQUEST)).toEqual({ status: 'read', text: 'hello' });
-    expect(recorded.map((argv) => argv.at(-2))).toEqual(['-t', '-s', 'blob']);
+    expect(recorded.map((argv) => argv.at(-2))).toEqual(['-t', '-t', '-s', 'blob']);
+    expect(recorded[0]?.at(-1)).toBe(REQUEST.commit);
     for (const argv of recorded) {
       expect(argv.slice(0, 20)).toEqual([
         'env',
@@ -61,6 +62,8 @@ describe('PinnedCommitReadAdapter', () => {
       ]);
       expect(argv).toContain('cat-file');
       expect(argv).not.toContain('fetch');
+    }
+    for (const argv of recorded.slice(1)) {
       expect(argv.at(-1)).toBe(`${REQUEST.commit}:${REQUEST.path}`);
     }
   });
@@ -96,10 +99,10 @@ describe('PinnedCommitReadAdapter', () => {
   });
 
   it('a failed git read is unreadable', async () => {
-    for (const answers of [{}, { ...HAPPY, '-s': failed(1) }, { ...HAPPY, blob: failed(128) }]) {
+    for (const answers of [{}, { commit: ok('commit\n') }, { ...HAPPY, '-s': failed(1) }, { ...HAPPY, blob: failed(128) }]) {
       expect(await scripted(answers).adapter.readText(REQUEST)).toEqual({ status: 'unreadable' });
     }
-    expect(await scripted({ '-t': { ...failed(128), error: 'spawn' } }).adapter.readKind(REQUEST)).toBe('unreadable');
+    expect(await scripted({ ...MISSING, '-t': { ...failed(128), error: 'spawn' } }).adapter.readKind(REQUEST)).toBe('unreadable');
   });
 
   it('reports a thrown executor as unreadable', async () => {
@@ -113,17 +116,26 @@ describe('PinnedCommitReadAdapter', () => {
   });
 
   it('reads blob and tree kinds, and exit 128 from the type read as absent', async () => {
-    expect(await scripted({ '-t': ok('blob\n') }).adapter.readKind(REQUEST)).toBe('blob');
-    expect(await scripted({ '-t': ok('tree\n') }).adapter.readKind(REQUEST)).toBe('tree');
+    expect(await scripted({ ...HAPPY, '-t': ok('blob\n') }).adapter.readKind(REQUEST)).toBe('blob');
+    expect(await scripted({ ...HAPPY, '-t': ok('tree\n') }).adapter.readKind(REQUEST)).toBe('tree');
     expect(await scripted(MISSING).adapter.readKind(REQUEST)).toBe('absent');
     expect(await scripted(MISSING).adapter.readText(REQUEST)).toEqual({ status: 'absent' });
-    expect(await scripted({ '-t': ok('commit\n') }).adapter.readKind(REQUEST)).toBe('unreadable');
+    expect(await scripted({ ...HAPPY, '-t': ok('commit\n') }).adapter.readKind(REQUEST)).toBe('unreadable');
   });
 
-  it('keeps exit 128 unreadable unless the commit reads and its tree has no entry for the path', async () => {
+  it('refuses every read when the pinned id is not a commit object', async () => {
+    for (const commit of [ok('tree\n'), ok('tag\n'), ok('blob\n'), failed(128)]) {
+      for (const answers of [HAPPY, MISSING]) {
+        const { adapter, recorded } = scripted({ ...answers, commit });
+        expect(await adapter.readKind(REQUEST)).toBe('unreadable');
+        expect(await adapter.readText(REQUEST)).toEqual({ status: 'unreadable' });
+        expect(recorded.every((argv) => argv.at(-1) === REQUEST.commit)).toBe(true);
+      }
+    }
+  });
+
+  it('keeps exit 128 unreadable unless the tree has no entry for the path', async () => {
     const doubts = [
-      { ...MISSING, commit: failed(128) },
-      { ...MISSING, commit: ok('tree\n') },
       { ...MISSING, 'ls-tree': failed(128) },
       { ...MISSING, 'ls-tree': ok('100644 blob 0123\tdocs/notes.md\n') },
     ];
@@ -150,7 +162,7 @@ describe('PinnedCommitReadAdapter', () => {
   it('reports a blob over 1 MiB as oversized without reading its bytes', async () => {
     const over = scripted({ ...HAPPY, '-s': ok(`${1024 * 1024 + 1}\n`) });
     expect(await over.adapter.readText(REQUEST)).toEqual({ status: 'oversized' });
-    expect(over.recorded.map((argv) => argv.at(-2))).toEqual(['-t', '-s']);
+    expect(over.recorded.map((argv) => argv.at(-2))).toEqual(['-t', '-t', '-s']);
     const limit = scripted({ ...HAPPY, '-s': ok(`${1024 * 1024}\n`) });
     expect(await limit.adapter.readText(REQUEST)).toEqual({ status: 'read', text: 'hello' });
   });

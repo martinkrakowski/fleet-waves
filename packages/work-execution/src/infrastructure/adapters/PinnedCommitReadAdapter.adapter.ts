@@ -1,8 +1,8 @@
 /**
  * Read-only kind and text of one path at one pinned commit. Every git call is an argv array through
  * `CommandExecutorPort.run`: only `cat-file` and `ls-tree` run, with no shell, no write, no fetch and no network transport. A blob
- * above 1 MiB is reported `oversized` before its content is read. A path is `absent` only when the pinned commit is
- * readable and its tree has no entry there; every other failure is `unreadable`. A request that is not well formed runs
+ * above 1 MiB is reported `oversized` before its content is read. Every read first requires the pinned id to be a commit object. A path is
+ * `absent` only when that commit's tree has no entry there; every other failure is `unreadable`. A request that is not well formed runs
  * nothing.
  */
 
@@ -104,7 +104,7 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
   }
 
   public async readKind(request: PinnedCommitReadRequest): Promise<PinnedPathKind> {
-    if (!isReadableRequest(request)) {
+    if (!isReadableRequest(request) || !(await this.isCommit(request))) {
       return 'unreadable';
     }
     const run = await this.runGit(request.repositoryPath, ['cat-file', '-t', objectName(request)]);
@@ -119,13 +119,15 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
     return type === 'blob' || type === 'tree' ? type : 'unreadable';
   }
 
-  /** True only when the commit reads as a commit and listing the path in its tree succeeds with no entry. */
+  /** Whether the pinned id names a commit object itself, not a tree, blob or tag. */
+  private async isCommit(request: PinnedCommitReadRequest): Promise<boolean> {
+    const run = await this.runGit(request.repositoryPath, ['cat-file', '-t', request.commit]);
+    return run !== null && readType(run) === 'commit';
+  }
+
+  /** True only when listing the path in the commit's tree succeeds with no entry. */
   private async isMissingFromTree(request: PinnedCommitReadRequest): Promise<boolean> {
     const { repositoryPath, commit, path } = request;
-    const pinned = await this.runGit(repositoryPath, ['cat-file', '-t', commit]);
-    if (pinned === null || readType(pinned) !== 'commit') {
-      return false;
-    }
     const listing = await this.runGit(repositoryPath, [
       '--literal-pathspecs',
       'ls-tree',
