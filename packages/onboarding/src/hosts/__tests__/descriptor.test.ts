@@ -167,7 +167,7 @@ describe('parseHostDescriptor', () => {
       return;
     }
     expect(agy.errors).toContain(
-      'descriptor.tools[0].name: an agy runner declares its mode and the security acknowledgement, which no descriptor carries; add that host without --from-descriptor',
+      'descriptor.tools[0].name: an agy runner declares its mode and the security acknowledgement, which no descriptor carries; pass --runner agy and --agy-mode instead of --from-descriptor',
     );
   });
 

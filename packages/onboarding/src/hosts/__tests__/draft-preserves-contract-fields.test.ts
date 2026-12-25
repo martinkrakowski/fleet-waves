@@ -229,28 +229,27 @@ describe('applyHostDraft on an edit', () => {
     }
   });
 
-  it('a change of the runner kind drops the fields of the old kind', () => {
+  it('a change of the runner kind drops only the fields of the old kind', () => {
     const toAgy = editThroughWriter(
       { ...fullHost, runner: fullOpencodeRunner },
       rolesOnly({ kind: 'agy', agyMode: 'edit-only', port: 46000 }),
     );
+    const { kind: opencodeKind, projects, ...fromOpencode } = fullOpencodeRunner;
+    expect([opencodeKind, projects]).toEqual(['opencode', ['alpha', 'beta']]);
+    expect(fromOpencode).toMatchObject({ rank: expect.any(Number), availability: expect.any(String) });
     expect((toAgy as HostSection).runner).toEqual({
+      ...fromOpencode,
       kind: 'agy',
       port: 46000,
       agyMode: 'edit-only',
-      tunnelOffset: 1,
-      optional: true,
     });
     const toOpencode = editThroughWriter(
       { ...fullHost, runner: fullAgyRunner },
       rolesOnly({ kind: 'opencode', port: 46000 }),
     );
-    expect((toOpencode as HostSection).runner).toEqual({
-      kind: 'opencode',
-      port: 46000,
-      tunnelOffset: 1,
-      optional: true,
-    });
+    const { kind: agyKind, agyMode, agyAcknowledgement, guard, ...fromAgy } = fullAgyRunner;
+    expect([agyKind, agyMode, agyAcknowledgement, guard].every((value) => value !== undefined)).toBe(true);
+    expect((toOpencode as HostSection).runner).toEqual({ ...fromAgy, kind: 'opencode', port: 46000 });
   });
 
   it('a change of the agy mode drops the acknowledgement and keeps the other fields', () => {

@@ -112,7 +112,9 @@ A schema version 1 file is converted to v2 on the first write.
   add <name> [--ssh <alias>] [--port <n>] [--worktree-root <path>]
                                [--container <name>] [--tunnel-offset <n>]
                                [--role-alias <role>=<alias>]...
-                               [--from-descriptor <file>] [--role <role>]... [--yes]
+                               [--runner opencode|agy] [--agy-mode edit-only|full]
+                               [--from-descriptor <file>] [--role <role>]...
+                               [--move-lane-runner] [--yes]
                                draft a new host; the default role is
                                lane-runner, and without --ssh the host is
                                local. With --from-descriptor the file carries
@@ -120,7 +122,8 @@ A schema version 1 file is converted to v2 on the first write.
   edit <name> [--ssh <alias>] [--port <n>] [--worktree-root <path>]
                                [--container <name>] [--tunnel-offset <n>]
                                [--role-alias <role>=<alias>]...
-                               [--role <role>]... [--yes]
+                               [--runner opencode|agy] [--agy-mode edit-only|full]
+                               [--role <role>]... [--move-lane-runner] [--yes]
                                change an existing host; flags left out keep
                                the entry's current values
   remove <name> [--yes]        remove a host; refuses the orchestrator host,
@@ -136,8 +139,16 @@ A schema version 1 file is converted to v2 on the first write.
 
 Roles: orchestrator, lane-runner, verifier. Several hosts may hold
 lane-runner. hosts add and hosts edit leave every other host's roles as they
-are. hosts remove refuses the last lane-runner host. hosts show --role
-refuses a role held by more than one host; name the host.
+are, unless --move-lane-runner is given with a host that holds lane-runner:
+then the role moves off every other host, refused when a host would be left
+with no role. hosts remove refuses the last lane-runner host. hosts show
+--role refuses a role held by more than one host; name the host.
+
+--runner defaults to opencode; an existing host keeps its runner kind and its
+agy mode when the flags are omitted. An agy runner needs a port and a mode.
+edit-only needs no acknowledgement; full is refused until the entry already
+has the acknowledgement and the isolation floor. --from-descriptor still
+refuses an agy tool and takes neither --runner nor --agy-mode.
 
 Exit codes: 0 written (or listed), 1 refused — a probe FAIL, a loader
 refusal, a secret-shaped host name, a changed or locked file, live work on
@@ -174,6 +185,9 @@ const SUBCOMMAND_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "role-alias",
     "from-descriptor",
     "role",
+    "runner",
+    "agy-mode",
+    "move-lane-runner",
     "yes",
   ]),
   edit: new Set([
@@ -184,6 +198,9 @@ const SUBCOMMAND_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
     "tunnel-offset",
     "role-alias",
     "role",
+    "runner",
+    "agy-mode",
+    "move-lane-runner",
     "yes",
   ]),
   remove: new Set(["yes"]),
@@ -204,6 +221,9 @@ interface HostsArgs {
   readonly fromDescriptor?: string;
   readonly roles: readonly HostRole[];
   readonly showRole?: HostRole;
+  readonly runnerKind?: "opencode" | "agy";
+  readonly agyMode?: "edit-only" | "full";
+  readonly moveLaneRunner?: boolean;
   readonly yes: boolean;
 }
 
@@ -249,6 +269,9 @@ function parseHostsArgs(tokens: readonly string[]): ParsedHostsArgs {
     fromDescriptor?: string;
     roles: HostRole[];
     showRole?: HostRole;
+    runnerKind?: "opencode" | "agy";
+    agyMode?: "edit-only" | "full";
+    moveLaneRunner?: boolean;
     yes: boolean;
   } = { subcommand, roles: [], roleAliasFlags: [], yes: false };
   for (let index = 1; index < tokens.length; index += 1) {
@@ -290,6 +313,13 @@ function parseHostsArgs(tokens: readonly string[]): ParsedHostsArgs {
       args.yes = true;
       continue;
     }
+    if (flag === "move-lane-runner") {
+      if (inlineValue !== undefined) {
+        return { ok: false, error: "--move-lane-runner takes no value\n" + HOSTS_HELP };
+      }
+      args.moveLaneRunner = true;
+      continue;
+    }
     let value = inlineValue;
     if (value === undefined) {
       const next = tokens[index + 1];
@@ -305,7 +335,17 @@ function parseHostsArgs(tokens: readonly string[]): ParsedHostsArgs {
     if (value.trim() === "") {
       return { ok: false, error: `--${flag} requires a value\n${HOSTS_HELP}` };
     }
-    if (flag === "ssh") {
+    if (flag === "runner") {
+      if (value !== "opencode" && value !== "agy") {
+        return { ok: false, error: `--runner must be opencode or agy\n${HOSTS_HELP}` };
+      }
+      args.runnerKind = value;
+    } else if (flag === "agy-mode") {
+      if (value !== "edit-only" && value !== "full") {
+        return { ok: false, error: `--agy-mode must be edit-only or full\n${HOSTS_HELP}` };
+      }
+      args.agyMode = value;
+    } else if (flag === "ssh") {
       args.sshAlias = value;
     } else if (flag === "worktree-root") {
       args.worktreeRoot = value;
@@ -561,19 +601,63 @@ function hostsOf(value: unknown): Record<string, unknown> | undefined {
   return isPlainObject(hosts) ? hosts : undefined;
 }
 
+/** The dense string roles of one host entry, read without running a getter; `undefined` otherwise. */
+function rolesOf(host: unknown): readonly string[] | undefined {
+  if (!isPlainObject(host)) {
+    return undefined;
+  }
+  const rawRoles = ownData(host, "roles");
+  if (!Array.isArray(rawRoles)) {
+    return undefined;
+  }
+  const roles: string[] = [];
+  for (let index = 0; index < rawRoles.length; index += 1) {
+    const role = ownData(rawRoles, String(index));
+    if (typeof role !== "string") {
+      return undefined;
+    }
+    roles.push(role);
+  }
+  return roles;
+}
+
 /**
- * Return the current value unchanged. The loader already allows several
- * lane-runner hosts, so an add or edit no longer moves the lane-runner role
- * off every other host. An accessor on the host map is still refused with
- * `refused: "accessor"` on the same value; every other input comes back
- * unchanged. The function does not throw.
+ * Copy a plain record's own data properties, skipping accessors; `undefined`
+ * for anything that is not a plain record. A hostile value never throws and
+ * never runs a getter.
+ */
+function copyOwnDataOf(record: unknown): Record<string, unknown> | undefined {
+  if (!isPlainObject(record)) {
+    return undefined;
+  }
+  try {
+    return Object.fromEntries(
+      Object.keys(record)
+        .map((key) => [key, ownData(record, key)] as const)
+        .filter(([, value]) => value !== undefined),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * By default the current value comes back unchanged: the loader allows several
+ * lane-runner hosts, so an add or edit leaves every other host's roles alone.
+ * With `move` the lane-runner role (and its role alias) is taken off every host
+ * but `name`. A host that holds no other role is never written with an empty
+ * list: it is left as it is and named in `stranded`, and nothing is moved. An
+ * accessor on the host map is refused with `refused: "accessor"` on the same
+ * value. The current value is never mutated and the function does not throw.
  */
 export function moveLaneRunnerRole(
   current: unknown,
-  _name: string,
+  name: string,
+  move = false,
 ): {
   readonly value: unknown;
   readonly movedFrom: readonly string[];
+  readonly stranded?: readonly string[];
   readonly refused?: "accessor";
 } {
   const hosts = hostsOf(current);
@@ -585,7 +669,38 @@ export function moveLaneRunnerRole(
   if (hasAccessor(hosts)) {
     return { value: current, movedFrom: [], refused: "accessor" };
   }
-  return { value: current, movedFrom: [] };
+  if (!move) {
+    return { value: current, movedFrom: [] };
+  }
+  const donors = Object.keys(hosts).filter(
+    (hostName) => hostName !== name && rolesOf(ownData(hosts, hostName))?.includes("lane-runner") === true,
+  );
+  const stranded = donors.filter(
+    (hostName) => rolesOf(ownData(hosts, hostName))?.every((role) => role === "lane-runner") === true,
+  );
+  if (stranded.length > 0) {
+    return { value: current, movedFrom: [], stranded };
+  }
+  if (donors.length === 0) {
+    return { value: current, movedFrom: [] };
+  }
+  const nextHosts = copyOwnDataOf(hosts) ?? {};
+  for (const hostName of donors) {
+    const rawHost = ownData(hosts, hostName);
+    const { roleAliases, ...host } = copyOwnDataOf(rawHost) ?? {};
+    const keptAliases = Object.entries(copyOwnDataOf(roleAliases) ?? {}).filter(
+      ([role]) => role !== "lane-runner",
+    );
+    nextHosts[hostName] = {
+      ...host,
+      roles: (rolesOf(rawHost) ?? []).filter((role) => role !== "lane-runner"),
+      ...(keptAliases.length > 0 ? { roleAliases: Object.fromEntries(keptAliases) } : {}),
+    };
+  }
+  return {
+    value: { ...(copyOwnDataOf(current) ?? {}), hosts: nextHosts },
+    movedFrom: donors,
+  };
 }
 
 /**
@@ -674,46 +789,49 @@ export function confirmFromStdin(out: CliIo): (question: string) => Promise<bool
     });
 }
 
-/** The runner draft flags can express: an opencode runner with a port. */
+/**
+ * The runner draft flags can express: an opencode or agy runner with a port. `kind` and `agyMode` are the
+ * resolved values; an acknowledgement is only ever copied from an agy entry whose mode stays the same.
+ */
 function runnerDraftFor(
   existing: HostSection | undefined,
   port: number | undefined,
   tunnelOffset: number | undefined,
   converting: boolean,
+  kind: "opencode" | "agy",
+  agyMode: "edit-only" | "full" | undefined,
 ): HostRunnerDraft | undefined {
   const runner = existing?.runner;
   const offset =
     tunnelOffset !== undefined
       ? tunnelOffset
       : existing?.runner?.tunnelOffset;
-  if (runner === undefined) {
-    if (port === undefined) {
-      return undefined;
-    }
-    return {
-      kind: "opencode",
-      port,
-      ...(offset !== undefined ? { tunnelOffset: offset } : {}),
-      ...(converting ? { capabilities: CONVERSION_ISOLATION_FLOOR } : {}),
-    };
+  const floor = converting && runner?.capabilities === undefined
+    ? { capabilities: CONVERSION_ISOLATION_FLOOR }
+    : {};
+  const dialPort = port ?? runner?.port;
+  if (dialPort === undefined) {
+    return undefined;
   }
   const common = {
-    port: port ?? runner.port,
+    port: dialPort,
     ...(offset !== undefined ? { tunnelOffset: offset } : {}),
-    ...(runner.authFile !== undefined ? { authFile: runner.authFile } : {}),
-    ...(runner.capabilities !== undefined
+    ...(runner?.authFile !== undefined ? { authFile: runner.authFile } : {}),
+    ...(runner?.capabilities !== undefined
       ? { capabilities: runner.capabilities }
-      : {}),
-    ...(runner.maxLanes !== undefined ? { maxLanes: runner.maxLanes } : {}),
-    ...(runner.gateSlot !== undefined ? { gateSlot: runner.gateSlot } : {}),
-    ...(runner.optional !== undefined ? { optional: runner.optional } : {}),
+      : floor),
+    ...(runner?.maxLanes !== undefined ? { maxLanes: runner.maxLanes } : {}),
+    ...(runner?.gateSlot !== undefined ? { gateSlot: runner.gateSlot } : {}),
+    ...(runner?.optional !== undefined ? { optional: runner.optional } : {}),
   };
-  if (runner.kind === "agy") {
+  if (kind === "agy" && agyMode !== undefined) {
     return {
       kind: "agy",
       ...common,
-      agyMode: runner.agyMode,
-      ...(runner.agyAcknowledgement !== undefined
+      agyMode,
+      ...(runner?.kind === "agy" &&
+      runner.agyMode === agyMode &&
+      runner.agyAcknowledgement !== undefined
         ? { agyAcknowledgement: runner.agyAcknowledgement }
         : {}),
     };
@@ -1178,6 +1296,12 @@ async function writeHost(
   // and capabilities; the operator still supplies the alias and the roles.
   let descriptor: HostDescriptor | undefined;
   if (args.fromDescriptor !== undefined) {
+    if (args.runnerKind !== undefined || args.agyMode !== undefined) {
+      out.stderr(
+        `hosts add --from-descriptor: --runner and --agy-mode cannot be combined with it\n${HOSTS_HELP}\n`,
+      );
+      return 2;
+    }
     if (args.port !== undefined || args.worktreeRoot !== undefined) {
       out.stderr(
         `hosts add --from-descriptor: the descriptor carries the worktree root and the port; --worktree-root and --port cannot be given with it\n${HOSTS_HELP}\n`,
@@ -1263,6 +1387,25 @@ async function writeHost(
   }
 
   const roles = args.roles.length > 0 ? args.roles : undefined;
+  const kind = args.runnerKind ?? existing?.runner?.kind ?? "opencode";
+  const agyMode =
+    kind === "agy"
+      ? (args.agyMode ?? (existing?.runner?.kind === "agy" ? existing.runner.agyMode : undefined))
+      : undefined;
+  if (args.runnerKind !== undefined || args.agyMode !== undefined) {
+    let refusal: string | undefined;
+    if (args.port === undefined && existing?.runner?.port === undefined) {
+      refusal = "--port is required: there is no runner to change";
+    } else if (kind === "opencode" && args.agyMode !== undefined) {
+      refusal = "--agy-mode applies only to an agy runner";
+    } else if (kind === "agy" && agyMode === undefined) {
+      refusal = "--runner agy requires --agy-mode edit-only|full";
+    }
+    if (refusal !== undefined) {
+      out.stderr(`hosts ${mode}: ${refusal}\n${HOSTS_HELP}\n`);
+      return 2;
+    }
+  }
   const runner: HostRunnerDraft | undefined =
     descriptor !== undefined
       ? {
@@ -1274,7 +1417,7 @@ async function writeHost(
               ? { capabilities: CONVERSION_ISOLATION_FLOOR }
               : {}),
         }
-      : runnerDraftFor(existing, args.port, args.tunnelOffset, converting && mode === "add");
+      : runnerDraftFor(existing, args.port, args.tunnelOffset, converting && mode === "add", kind, agyMode);
   // With --role-alias flags the supplied aliases merge over the entry's
   // existing aliases filtered to the target roles: a named role updates while
   // untouched aliases on kept roles are preserved. Without the flag the field
@@ -1331,15 +1474,25 @@ async function writeHost(
   } else if (state.status === "v2") {
     current = state.value;
   }
+  let movedFrom: readonly string[] = [];
   if (draft.host.roles.includes("lane-runner")) {
-    const moved = moveLaneRunnerRole(current, name);
+    const moved = moveLaneRunnerRole(current, name, args.moveLaneRunner === true);
     if (moved.refused !== undefined) {
       out.stderr(
         "hosts: the installation's host map carries an accessor property; nothing was written\n",
       );
       return 1;
     }
+    if (moved.stranded !== undefined) {
+      out.stderr(
+        `hosts ${mode}: --move-lane-runner would leave ${moved.stranded
+          .map((key) => screenHostKey(key))
+          .join(", ")} with no role; nothing was written\n`,
+      );
+      return 1;
+    }
     current = moved.value;
+    movedFrom = moved.movedFrom;
   }
 
   const validated = validateHostDraft(current, draft, mode);
@@ -1429,6 +1582,13 @@ async function writeHost(
         }
       }
     }
+  }
+  if (movedFrom.length > 0) {
+    out.stdout(
+      `lanes now run on ${screenHostKey(name)} (the lane-runner role moved from ${movedFrom
+        .map((key) => screenHostKey(key))
+        .join(", ")})\n`,
+    );
   }
   // An edit that removes a role (or a host) can silently drop the role alias
   // that named it; under --yes there is no diff-confirm step, so the dropped

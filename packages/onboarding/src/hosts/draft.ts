@@ -107,8 +107,23 @@ const KEPT_RUNNER_FIELDS: {
     guard: true,
   },
 };
-/** The runner fields that also survive a change of the runner kind. */
-const FIELDS_KEPT_ACROSS_KINDS: readonly string[] = ['tunnelOffset', 'optional'];
+/**
+ * The runner fields that also survive a change of the runner kind: every field both kinds carry. The
+ * compiler refuses a new common field that is missing here.
+ */
+const FIELDS_KEPT_ACROSS_KINDS: Readonly<
+  Record<Exclude<keyof OpencodeHostRunnerSection & keyof AgyHostRunnerSection, 'kind'>, true>
+> = {
+  port: true,
+  rank: true,
+  availability: true,
+  tunnelOffset: true,
+  authFile: true,
+  capabilities: true,
+  maxLanes: true,
+  gateSlot: true,
+  optional: true,
+};
 
 /**
  * A plain data record: an object whose prototype is `Object.prototype` or
@@ -999,7 +1014,7 @@ function keptHostKeys(drafted: HostSection, present: Record<string, unknown>): r
 
 /**
  * The runner fields to keep. A runner of another kind keeps only the fields
- * that both kinds always carried over, and an acknowledgement belongs to the
+ * both kinds carry, and an acknowledgement belongs to the
  * agy mode it was given for.
  */
 function keptRunnerKeys(
@@ -1008,7 +1023,7 @@ function keptRunnerKeys(
 ): readonly string[] {
   const kind = ownDataValue(drafted, 'kind');
   if ((kind !== 'opencode' && kind !== 'agy') || ownDataValue(present, 'kind') !== kind) {
-    return FIELDS_KEPT_ACROSS_KINDS;
+    return Object.keys(FIELDS_KEPT_ACROSS_KINDS);
   }
   const keys = Object.keys(KEPT_RUNNER_FIELDS[kind]);
   const mode = ownDataValue(drafted, 'agyMode');
@@ -1043,7 +1058,7 @@ function mergeRunnerSection(
 /**
  * The host an edit files. A field the draft supplies wins and a field it
  * leaves out keeps its present value. The exceptions: a change of transport
- * drops the ssh fields, a change of runner kind drops the old runner's fields,
+ * drops the ssh fields, a change of runner kind drops the old kind's own fields,
  * a draft without a runner has none, and a role alias survives only for a role
  * the drafted host still holds. Every present value is read through own-data
  * guards, so no getter runs and nothing throws.
