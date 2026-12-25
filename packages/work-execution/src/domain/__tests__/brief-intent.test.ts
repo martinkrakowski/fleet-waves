@@ -92,6 +92,7 @@ describe('compareBriefIntent', () => {
     const tier = { verdict: 'needs-owner', reason: 'intent-tier' };
     expect(compare(NOTES, NOTES.replace('TIER: 1\n', ''))).toEqual(tier);
     expect(compare(NOTES, `TIER: 2\n${NOTES}`)).toEqual(tier);
+    expect(compare(NOTES, `${NOTES}\nTIER: 2`)).toEqual(tier);
   });
 
   it('a secret-shaped notes value returns format', () => {
@@ -116,6 +117,31 @@ describe('compareBriefIntent', () => {
       verdict: 'needs-owner',
       reason: 'intent-depends',
     });
+  });
+
+  it('the gate block stops at a heading or a blank line', () => {
+    for (const newline of ['\n', '\r\n']) {
+      for (const end of ['', '  ', '## Notes']) {
+        const notes = ['GATE: yarn build', 'yarn lint', end, 'trailing prose'].join(newline);
+        expect(compare(notes, notes.replace('trailing', 'other'))).toEqual(READY);
+        expect(compare(notes, notes.replace('yarn lint', 'yarn test'))).toEqual({
+          verdict: 'needs-owner',
+          reason: 'intent-gate',
+        });
+      }
+    }
+  });
+
+  it('an empty or tab-indented heading line does not end a goal heading', () => {
+    for (const newline of ['\n', '\r\n']) {
+      for (const line of ['##  ', '## ', '\t# x', '    # x']) {
+        const notes = ['## Goal', line, 'last line'].join(newline);
+        expect(compare(notes, notes.replace('last line', 'changed line'))).toEqual({
+          verdict: 'needs-owner',
+          reason: 'intent-goal',
+        });
+      }
+    }
   });
 
   it('an absent goal matches an absent goal', () => {

@@ -41,7 +41,8 @@ const INTENT_SNAPSHOT_LIMITS: Partial<PlainDataLimits> = Object.freeze({
 });
 
 const NEXT_FIELD = /^[A-Z][A-Z0-9_]*:/;
-const HEADING_PREFIX = /^\s{0,3}#{1,6}\s/;
+/** Up to three spaces, the `#` run, then blanks before some text; a trailing CR is never that text. */
+const HEADING_PREFIX = /^ {0,3}#{1,6}[ \t]+(?=\S)/;
 
 function result(verdict: AdmissionVerdict, reason: BriefIntentReason): BriefIntentResult {
   return Object.freeze({ verdict, reason });
@@ -72,10 +73,13 @@ function blockLines(
   return kept.join('\n');
 }
 
-/** A markdown heading: the prefix followed by at least one more character. */
 function isHeading(line: string): boolean {
-  const prefix = HEADING_PREFIX.exec(line);
-  return prefix !== null && line.length > prefix[0].length;
+  return HEADING_PREFIX.test(line);
+}
+
+/** A `GATE` block also ends at a heading or a blank line. */
+function endsGate(line: string): boolean {
+  return NEXT_FIELD.test(line) || isHeading(line) || line.trim() === '';
 }
 
 /** True for a heading whose text, without trailing `#` characters, is `goal` in any case. */
@@ -93,7 +97,7 @@ function isGoalHeading(line: string): boolean {
 
 function sliceOf(lines: readonly string[], key: string): string {
   if (key === 'GATE') {
-    return blockLines(lines, (line) => line.startsWith('GATE:'), (line) => NEXT_FIELD.test(line));
+    return blockLines(lines, (line) => line.startsWith('GATE:'), endsGate);
   }
   const field = fieldLines(lines, key);
   if (key === 'GOAL' && field === '') {
