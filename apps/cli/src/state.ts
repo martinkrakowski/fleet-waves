@@ -65,7 +65,7 @@ export const STATE_FILE_DESCRIPTORS: readonly StateFileDescriptor[] = [
   ...OPERATOR_COORDINATION_STATE_FILES,
 ];
 
-export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state backup | state db shadow attempts | state db verify attempts | state lock-clear <lock or guard path> --yes --sole-writer
+export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state backup | state db shadow attempts | state db verify attempts | state export attempts | state lock-clear <lock or guard path> --yes --sole-writer
 
 Read-only check of every JSON state store under the state directory
 (--state-dir or FLEET_STATE_DIR): one line per store file (ok, missing,
@@ -112,6 +112,10 @@ db shadow attempts creates work-execution.db if absent, imports every attempt fr
 store into shadow; running it again imports again. db verify attempts compares the file and the database in
 both directions, changes no record and prints counts and ids. Both hold the lock of attempts.json, which is
 never written. Exit codes: 0 done or equal; 1 a difference or a refusal; 2 usage.
+
+export attempts prints every current attempt record as one JSON array on stdout, from whichever side is
+the truth (the file or the database named by the marker). It takes no lock, writes nothing and prints
+nothing on failure. Exit codes: 0 printed; 1 store unreadable or refused; 2 usage.
 
 migrate-journal converts the legacy journal.json array into the segmented
 journal: journal/ holds sealed and active segments and MANIFEST.json, and
@@ -1043,6 +1047,23 @@ async function stateBackup(argv: readonly string[], io: CliIo, stateDir: string)
   return 0;
 }
 
+/** `fleet-v2 state export attempts`: print the current attempt records as one JSON array. */
+async function stateExport(argv: readonly string[], io: CliIo, stateDir: string): Promise<number> {
+  if (argv.length !== 1 || argv[0] !== 'attempts') {
+    io.stderr(`state export takes one store: attempts\n${STATE_HELP}\n`);
+    return 2;
+  }
+  let records: readonly AttemptRecord[];
+  try {
+    records = await new AttemptRepositoryAdapter({ stateDir, readOnly: true }).listAllAttempts();
+  } catch {
+    io.stderr('state export: attempts could not be read\n');
+    return 1;
+  }
+  io.stdout(`${JSON.stringify(records)}\n`);
+  return 0;
+}
+
 /** `fleet-v2 state <subcommand>` dispatch. */
 export async function stateCommand(
   argv: readonly string[],
@@ -1069,6 +1090,7 @@ export async function stateCommand(
     subcommand !== 'compact-assessments' &&
     subcommand !== 'backup' &&
     subcommand !== 'db' &&
+    subcommand !== 'export' &&
     subcommand !== 'lock-clear'
   ) {
     io.stderr(`Unknown state subcommand: ${subcommand === '' ? '(none)' : subcommand}\n${STATE_HELP}\n`);
@@ -1096,6 +1118,9 @@ export async function stateCommand(
   }
   if (subcommand === 'backup') {
     return stateBackup(argv.slice(1), io, options.stateDir);
+  }
+  if (subcommand === 'export') {
+    return stateExport(argv.slice(1), io, options.stateDir);
   }
   if (subcommand === 'compact-run-journal') {
     if (argv.length > 1) {
