@@ -38,6 +38,15 @@ function decide(orders: unknown, ...rest: [runs?: unknown, id?: unknown]) {
 
 const UNREADABLE = { kind: 'wait', code: 'unreadable' };
 
+/**
+ * Every hostile input below answers with the typed `unreadable` wait and never throws a named
+ * error: the decision reads untrusted input only through the plain-data snapshot.
+ */
+function refusesUnreadably(workOrderId: unknown, orders: unknown, runs: unknown): void {
+  expect(() => decide(orders, runs, workOrderId)).not.toThrow();
+  expect(decide(orders, runs, workOrderId)).toEqual(UNREADABLE);
+}
+
 describe('decideWaitingStart', () => {
   it('promotes an approved order whose prerequisites all merged', () => {
     const second = order('wo-c', { state: 'merged' });
@@ -142,21 +151,46 @@ describe('decideWaitingStart', () => {
     expect(result).toEqual({ kind: 'promote' });
   });
 
-  it('never promotes on unreadable input', () => {
-    const inputs: unknown[] = [null, undefined, 7, 'orders', {}, { length: 1, 0: order('wo-b') }, new Set()];
-    for (const orders of inputs) {
-      expect(decide(orders)).toEqual(UNREADABLE);
-    }
-    for (const runs of [null, undefined, 7, 'wo-b', new Set(['wo-b']), [7], ['']]) {
-      expect(decide([order('wo-b')], runs)).toEqual(UNREADABLE);
-    }
-    for (const id of [null, undefined, 7, '']) {
-      expect(decide([order('wo-b')], [], id)).toEqual(UNREADABLE);
-    }
+  it('refuses an order with empty owned paths', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
+    expect(decide([order('wo-b', { ownedPaths: [] })])).toEqual(UNREADABLE);
   });
 
-  it('refuses an order with empty owned paths', () => {
-    expect(decide([order('wo-b', { ownedPaths: [] })])).toEqual(UNREADABLE);
+  it('refuses unzoned, date-only and calendar-invalid timestamps', () => {
+    // The same order with a zoned, calendar-valid timestamp promotes, so this test cannot pass on a
+    // constant answer.
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
+    const unreadable = [
+      '2026-12-01T10:00:00',
+      '2026-12-01T10:00:00.000',
+      '2026-12-01',
+      '2026-02-31T00:00:00Z',
+    ];
+    for (const value of unreadable) {
+      expect(decide([order('wo-b', { createdAtIso: value })])).toEqual(UNREADABLE);
+      expect(decide([order('wo-b', { updatedAtIso: value })])).toEqual(UNREADABLE);
+    }
+    // A zoned timestamp with another offset is still a zoned timestamp.
+    expect(decide([order('wo-b', { createdAtIso: '2026-12-01T12:00:00.000+02:00' })])).toEqual({
+      kind: 'promote',
+    });
+  });
+
+  it('refuses whitespace-only and control-character identifiers', () => {
+    // The same order with plain identifiers promotes, so this test cannot pass on a constant answer.
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
+    const bell = String.fromCharCode(7);
+    const nul = String.fromCharCode(0);
+    const del = String.fromCharCode(127);
+    const unreadable = ['   ', 'wo' + bell + 'b', 'wo' + nul + 'b', 'wo' + del + 'b'];
+    for (const id of unreadable) {
+      expect(decide([order('wo-b')], [], id)).toEqual(UNREADABLE);
+      expect(decide([order('wo-b')], [id])).toEqual(UNREADABLE);
+      expect(decide([order('wo-b', { laneId: id })])).toEqual(UNREADABLE);
+      expect(decide([order('wo-b', { taskId: id })])).toEqual(UNREADABLE);
+      expect(decide([order('wo-b', { ownedPaths: [id] })])).toEqual(UNREADABLE);
+      expect(decide([order('wo-b', { prerequisiteWorkOrderIds: [id] })])).toEqual(UNREADABLE);
+    }
   });
 
   it.each([
@@ -165,32 +199,74 @@ describe('decideWaitingStart', () => {
     ['prerequisite list that is not a list', { prerequisiteWorkOrderIds: 'wo-a' }],
     ['prerequisite id that is not a string', { prerequisiteWorkOrderIds: [7] }],
     ['missing lane id', { laneId: '' }],
-    ['missing task id', { taskId: 7 }],
+    ['task id that is not a string', { taskId: 7 }],
     ['unparseable creation time', { createdAtIso: 'soon' }],
-    ['unparseable update time', { updatedAtIso: 7 }],
+    ['update time that is not a string', { updatedAtIso: 7 }],
     ['missing repository', { repository: '' }],
     ['state that is not a string', { state: 7 }],
   ])('refuses a record with %s', (_label, over) => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
     expect(decide([{ ...order('wo-b'), ...over }])).toEqual(UNREADABLE);
   });
 
   it('refuses a record that is not a plain object', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
     for (const record of [null, 7, 'wo-b', []]) {
       expect(decide([order('wo-b'), record])).toEqual(UNREADABLE);
     }
   });
 
   it('refuses two records with the same id', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
     expect(decide([order('wo-b'), order('wo-b', { state: 'stopped' })])).toEqual(UNREADABLE);
   });
+});
 
-  it('refuses an array with a hole', () => {
+describe('decideWaitingStart on hostile input', () => {
+  it('refuses null and undefined input with a typed unreadable wait', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
+    refusesUnreadably('wo-b', null, []);
+    refusesUnreadably('wo-b', undefined, []);
+    refusesUnreadably(null, [order('wo-b')], []);
+    refusesUnreadably(undefined, [order('wo-b')], []);
+    refusesUnreadably('wo-b', [order('wo-b')], null);
+    refusesUnreadably('wo-b', [order('wo-b')], undefined);
+  });
+
+  it('refuses a non-iterable where an array is declared', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
+    for (const value of [7, 'wo-b', {}, new Set(['wo-b'])]) {
+      refusesUnreadably('wo-b', value, []);
+      refusesUnreadably('wo-b', [order('wo-b')], value);
+    }
+  });
+
+  it('refuses an array hole, in the list and inside an array field', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
     const holed = new Array<unknown>(2);
     holed[0] = order('wo-b');
-    expect(decide(holed)).toEqual(UNREADABLE);
+    refusesUnreadably('wo-b', holed, []);
+    const holedPaths = new Array<string>(1);
+    refusesUnreadably('wo-b', [order('wo-b', { ownedPaths: holedPaths })], []);
+  });
+
+  it('refuses a wrong primitive type in either direction', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
+    // A number where a string is declared, in a record field and in a list of ids.
+    refusesUnreadably('wo-b', [{ ...order('wo-b'), laneId: 7 }], []);
+    refusesUnreadably('wo-b', [{ ...order('wo-b'), taskId: 7 }], []);
+    refusesUnreadably('wo-b', [order('wo-b')], [7]);
+    refusesUnreadably(7, [order('wo-b')], []);
+    // A string where a number is declared.
+    refusesUnreadably('wo-b', [{ ...order('wo-b'), revision: '1' }], []);
+    refusesUnreadably('wo-b', [{ ...order('wo-b'), createdAtIso: 7 }], []);
+    // An empty string where a text is declared.
+    refusesUnreadably('', [order('wo-b')], []);
+    refusesUnreadably('wo-b', [order('wo-b')], ['']);
   });
 
   it('refuses an accessor without reading it', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
     let reads = 0;
     const record = Object.defineProperty({ ...order('wo-b') }, 'state', {
       enumerable: true,
@@ -199,11 +275,26 @@ describe('decideWaitingStart', () => {
         return 'approved';
       },
     });
-    expect(decide([record])).toEqual(UNREADABLE);
+    refusesUnreadably('wo-b', [record], []);
+    expect(reads).toBe(0);
+  });
+
+  it('refuses a throwing getter without invoking it', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
+    let reads = 0;
+    const record = Object.defineProperty({ ...order('wo-b') }, 'laneId', {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        throw new Error('the getter must never run');
+      },
+    });
+    refusesUnreadably('wo-b', [record], []);
     expect(reads).toBe(0);
   });
 
   it('refuses a proxy without running a trap', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
     let traps = 0;
     const handler = {
       get: () => {
@@ -211,15 +302,54 @@ describe('decideWaitingStart', () => {
         return undefined;
       },
     };
-    expect(decide(new Proxy([order('wo-b')], handler))).toEqual(UNREADABLE);
-    expect(decide([order('wo-b')], new Proxy([], handler))).toEqual(UNREADABLE);
+    refusesUnreadably('wo-b', new Proxy([order('wo-b')], handler), []);
+    refusesUnreadably('wo-b', [order('wo-b')], new Proxy([], handler));
     expect(traps).toBe(0);
   });
 
-  it('refuses a prototype key on a record', () => {
-    const polluted = JSON.parse(JSON.stringify(order('wo-b')).replace('{', '{"__proto__":{"state":"approved"},'));
-    delete polluted.state;
-    expect(decide([polluted])).toEqual(UNREADABLE);
+  it('refuses an array-like with a lying or enormous length without walking it', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
+    let reads = 0;
+    // An array-like that claims two items and holds one is not an array at all.
+    refusesUnreadably('wo-b', { length: 2, 0: order('wo-b') }, []);
+    // An array-like whose item is an accessor is refused without reading the item.
+    const lying = {
+      length: 1_000_000,
+      get 0() {
+        reads += 1;
+        return order('wo-b');
+      },
+    };
+    refusesUnreadably('wo-b', lying, []);
+    expect(reads).toBe(0);
+    // An array above the size cap is refused before any index is walked.
+    const enormous = new Array<unknown>(1_000_000_000);
+    Object.defineProperty(enormous, 0, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        reads += 1;
+        return order('wo-b');
+      },
+    });
+    refusesUnreadably('wo-b', enormous, []);
+    expect(reads).toBe(0);
+  });
+
+  it('refuses a record whose prototype-polluting key carries the state', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const record: Record<string, unknown> = { ...order('wo-b') };
+      Reflect.deleteProperty(record, 'state');
+      Object.defineProperty(record, key, {
+        value: { state: 'approved' },
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      // The polluting key never supplies the state, so the record stays unreadable.
+      refusesUnreadably('wo-b', [record], []);
+    }
   });
 
   it('refuses a list above the size cap', () => {
@@ -229,6 +359,7 @@ describe('decideWaitingStart', () => {
   });
 
   it('refuses a missing proxy detector', () => {
+    expect(decide([order('wo-b')])).toEqual({ kind: 'promote' });
     expect(decideWaitingStart('wo-b', [order('wo-b')], [], undefined as never)).toEqual(UNREADABLE);
   });
 });
