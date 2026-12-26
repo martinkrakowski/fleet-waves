@@ -311,7 +311,9 @@ function compareViews(a: StalledRunView | IdleStallView, b: StalledRunView | Idl
   return a.runId < b.runId ? -1 : 1;
 }
 
-const WORK_ORDER_ID_MAX_LENGTH = 128;
+/** The shape the stall attention adapter accepts for a work order id. */
+const WORK_ORDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const REDACTED_WORK_ORDER_ID = 'redacted';
 const UNREAD_AT_ISO = '1970-01-01T00:00:00.000Z';
 
 interface StalledRunsInput {
@@ -331,25 +333,31 @@ interface Gathered {
 }
 
 function safeWorkOrderId(value: unknown): string {
-  const usable = typeof value === 'string' && value.length <= WORK_ORDER_ID_MAX_LENGTH && !containsSecretShape(value);
-  return usable ? value : '<redacted>';
+  const usable = typeof value === 'string' && WORK_ORDER_ID_PATTERN.test(value) && !containsSecretShape(value);
+  return usable ? value : REDACTED_WORK_ORDER_ID;
+}
+
+/** What a view names its run by; the work order id is checked before it is used. */
+interface RunIds {
+  readonly runId: string;
+  readonly workOrderId: unknown;
 }
 
 function directView(
-  record: LaneRunRecord,
+  run: RunIds,
   state: IdleStallView['state'],
   ageMinutes: number,
   lastAdvancedAtIso: string,
 ): IdleStallView {
-  const { runId } = record;
-  const workOrderId = safeWorkOrderId(record.workOrderId);
+  const { runId } = run;
+  const workOrderId = safeWorkOrderId(run.workOrderId);
   return { runId, key: stallAttentionKey(runId), workOrderId, state, ageMinutes, lastAdvancedAtIso };
 }
 
 /** A wait that cannot be judged: listed as unknown, aged just past the pre-merge limit. */
-function unknownView(record: LaneRunRecord, input: StalledRunsInput): IdleStallView {
+function unknownView(run: RunIds, input: StalledRunsInput): IdleStallView {
   const atIso = isCanonicalIso(input.nowIso) ? input.nowIso : UNREAD_AT_ISO;
-  return directView(record, 'unknown', premergeLimitOf(input.premergeHoldMinutes) + 1, atIso);
+  return directView(run, 'unknown', premergeLimitOf(input.premergeHoldMinutes) + 1, atIso);
 }
 
 function gatherParked(gathered: Gathered, record: LaneRunRecord, scan: RunJournalScan): void {
@@ -384,21 +392,70 @@ function gatherIdle(gathered: Gathered, record: LaneRunRecord, scan: RunJournalS
   gathered.runs.push({ id: record.runId, state, lastAdvancedAtIso, handOwned: false });
 }
 
-function gatherRecord(gathered: Gathered, record: LaneRunRecord, input: StalledRunsInput): void {
-  const { runId } = record;
+/** A run record and its park, copied once as plain data; null when either cannot be. */
+function snapshotRun(record: unknown): LaneRunRecord | null {
+  try {
+    const run = snapshotPlainDataRecord(record);
+    if (run === null) {
+      return null;
+    }
+    if (run['parked'] !== null) {
+      const parked = snapshotPlainDataRecord(run['parked']);
+      if (parked === null) {
+        return null;
+      }
+      run['parked'] = parked;
+    }
+    return run as unknown as LaneRunRecord;
+  } catch {
+    return null;
+  }
+}
+
+/** One field of a record that could not be copied; undefined when reading it throws. */
+function fieldOf(record: unknown, key: 'runId' | 'workOrderId'): unknown {
+  try {
+    return (record as Readonly<Record<string, unknown>>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the run's latest conduct entry ends it, at any journal length. */
+function hasEnded(entries: unknown, runId: string): boolean {
+  const list = readBoundedDenseArray(entries, Number.MAX_SAFE_INTEGER);
+  for (let index = (list?.length ?? 0) - 1; index >= 0; index -= 1) {
+    const entry = snapshotPlainDataRecord(list?.array[index]);
+    if (entry === null) {
+      return false;
+    }
+    if (entry['runId'] === runId && entry['kind'] === 'conduct' && typeof entry['state'] === 'string') {
+      return entry['state'] === 'merged' || entry['state'] === 'stopped';
+    }
+  }
+  return false;
+}
+
+function gatherRecord(gathered: Gathered, record: unknown, input: StalledRunsInput): void {
+  const run = snapshotRun(record);
+  const runId = run === null ? fieldOf(record, 'runId') : run.runId;
   if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
     return;
   }
   const stored: unknown = input.journals.get(runId);
-  const scan = scanRunJournal(stored === undefined ? [] : stored, runId);
-  if (scan === null) {
-    gathered.views.push(unknownView(record, input));
-  } else if (record.parked !== null) {
+  const entries = stored === undefined ? [] : stored;
+  if (hasEnded(entries, runId)) {
+    return;
+  }
+  const scan = scanRunJournal(entries, runId);
+  if (run === null || scan === null) {
+    gathered.views.push(unknownView(run ?? { runId, workOrderId: fieldOf(record, 'workOrderId') }, input));
+  } else if (run.parked !== null) {
     if (scan.state === 'parked') {
-      gatherParked(gathered, record, scan);
+      gatherParked(gathered, run, scan);
     }
-  } else if (scan.state !== 'parked' && scan.state !== 'merged' && scan.state !== 'stopped') {
-    gatherIdle(gathered, record, scan, input);
+  } else if (scan.state !== 'parked') {
+    gatherIdle(gathered, run, scan, input);
   }
 }
 

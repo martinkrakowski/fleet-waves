@@ -635,6 +635,11 @@ describe('conductor run --dry-run (K7-8)', () => {
 
   it('a receipt scenario returns a passed pre-merge receipt and nothing else', async () => {
     const fakes = await actualFakes('receipt');
+    expect(fakes.premergeScenario).toBe('receipt');
+    const other = { ...PREMERGE_READ, kind: 'code' } as never;
+    for (const each of [fakes, await actualFakes()]) {
+      await expect(each.reviewRequest.findLatestReceiptOfKind(other)).resolves.toEqual({ outcome: 'not-found' });
+    }
     await expect(fakes.reviewRequest.findLatestReceiptOfKind(PREMERGE_READ)).resolves.toEqual({
       outcome: 'found',
       receipt: {

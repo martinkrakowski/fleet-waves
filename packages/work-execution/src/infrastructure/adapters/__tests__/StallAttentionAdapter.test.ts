@@ -1,6 +1,7 @@
 // PT1a: the stall attention adapter composes fixed text from ids, a class and an age, and never throws.
 import { describe, expect, it } from 'vitest';
 
+import { stalledRunsOf } from '../../../domain/stall-attention.js';
 import { StallAttentionAdapter } from '../StallAttentionAdapter.adapter.js';
 
 const RUN = 'run-01M63WPH4GMF2CA3NQ7JAM4HS1';
@@ -63,6 +64,21 @@ describe('StallAttentionAdapter (PT1a)', () => {
       expect(JSON.stringify(answer)).not.toContain(secret);
     }
     expect(called).toBe(false);
+  });
+
+  it('a view whose work order id cannot be used is still accepted', async () => {
+    const [view] = stalledRunsOf({
+      records: [{ runId: RUN, workOrderId: 'x y', tier: 2, parked: null, prNumber: null } as never],
+      journals: new Map([[RUN, null as never]]),
+      stallAfterMinutes: 30,
+      nowIso: '2026-11-06T19:00:00.000Z',
+    });
+    const adapter = new StallAttentionAdapter({ recordAttentionItem: async () => ({ outcome: 'raised' }) });
+    expect(view).toMatchObject({ workOrderId: 'redacted' });
+    expect(await adapter.raiseStallAttention({ ...view, projectId: 'fleet-v2' } as never)).toEqual({
+      outcome: 'raised',
+      reasonCode: null,
+    });
   });
 
   it('an unknown state is raised with no age claim', async () => {

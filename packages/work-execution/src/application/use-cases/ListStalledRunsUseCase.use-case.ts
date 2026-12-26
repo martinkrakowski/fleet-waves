@@ -40,7 +40,7 @@ export interface ListStalledRunsDependencies {
 }
 
 function ageOf(row: StalledRunRow): number {
-  return 'ageMinutes' in row ? row.ageMinutes : row.blockedMinutes;
+  return 'ageMinutes' in row ? (row.ageMinutes ?? Number.MAX_SAFE_INTEGER) : row.blockedMinutes;
 }
 
 function idOf(row: StalledRunRow): string {
@@ -90,7 +90,7 @@ export class ListStalledRunsUseCase implements ListStalledRunsPort {
             : {
                 runId: view.runId,
                 state: view.state,
-                ageMinutes: view.ageMinutes,
+                ageMinutes: view.state === 'unknown' ? null : view.ageMinutes,
                 workOrderId: view.workOrderId,
                 lastAdvancedAtIso: view.lastAdvancedAtIso,
               },

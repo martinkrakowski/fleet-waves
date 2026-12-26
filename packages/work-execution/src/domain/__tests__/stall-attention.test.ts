@@ -497,6 +497,43 @@ describe('the pre-merge hold bound', () => {
     expect(stalled.map((view) => view.runId).sort()).toEqual([RUN_A, RUN_C]);
   });
 
+  it.each([
+    ['an inherited tier', () => {
+      const own: Record<string, unknown> = { ...HELD };
+      delete own['tier'];
+      return Object.assign(Object.create({ tier: 2 }) as object, own);
+    }],
+    ['a throwing parked', () => throwingField('parked')],
+    ['a throwing workOrderId', () => throwingField('workOrderId')],
+  ])('a record with %s is listed as unknown beside a stalled sibling', (_name, build) => {
+    const bad = build() as LaneRunRecord;
+    const sibling = record(RUN_A, 'wo-fleet-v2-rv4-2026-11-06', null);
+    const journals = new Map([
+      [RUN_C, hold],
+      [RUN_A, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_A, 'gating', SINCE)]],
+    ]);
+    const stalled = stalledRunsOf({ records: [bad, sibling], journals, stallAfterMinutes: 30, nowIso: PAST });
+    expect(stalled.map(({ runId }) => runId).sort()).toEqual([RUN_A, RUN_C]);
+    expect(stalled.find(({ runId }) => runId === RUN_C)).toMatchObject({ state: 'unknown' });
+  });
+
+  function throwingField(key: string): object {
+    return Object.defineProperty({ ...HELD }, key, {
+      enumerable: true,
+      get: () => {
+        throw new Error('getter');
+      },
+    });
+  }
+
+  it('a merged or stopped run with more than STALL_ATTENTION_MAX_JOURNAL_ENTRIES entries is not listed', () => {
+    const long = Array.from({ length: STALL_ATTENTION_MAX_JOURNAL_ENTRIES }, () => holdEntry);
+    for (const state of ['merged', 'stopped'] as const) {
+      expect(list([...long, conduct('01M64PT1PX2MAZVQDYAYMZ7WN6', RUN_C, state, SINCE)])).toEqual([]);
+    }
+    expect(list([...long, holdEntry])).toHaveLength(1);
+  });
+
   it('still lists a stalled run that appears after more than 10000 terminal runs', () => {
     const done = Array.from({ length: 10_001 }, (_, index) => ({ ...HELD, runId: `run-01M63WPH4GMF2CA3NQ7J${String(index).padStart(6, '0')}` }));
     const journals = new Map(done.map((run) => [run.runId, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', run.runId, 'merged', SINCE)]]));

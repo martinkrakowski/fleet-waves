@@ -24,7 +24,8 @@ export interface IdleStallRow {
   readonly runId: string;
   /** `unknown` when the journal or the clock of a wait cannot be read. */
   readonly state: LaneRunStateValue | 'unknown';
-  readonly ageMinutes: number;
+  /** Null when the state is `unknown`: no age can be claimed. */
+  readonly ageMinutes: number | null;
   readonly workOrderId: string;
   readonly lastAdvancedAtIso: string;
 }
