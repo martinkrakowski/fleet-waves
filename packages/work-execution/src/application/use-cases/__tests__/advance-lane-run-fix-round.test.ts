@@ -3461,6 +3461,7 @@ describe('AdvanceLaneRunUseCase dispatch seat override (KF-18)', () => {
     expect(harness.dispatchRequests).toHaveLength(1);
     expect(harness.dispatchRequests[0]?.seatOverride).toEqual({
       model: 'fix-model-1',
+      seatTool: 'opencode',
       reason: 'fix seat fx-1',
       setBy: 'conductor',
       expiresAtIso: new Date(Date.parse(LATER) + 2700 * 1000).toISOString(),
@@ -3680,10 +3681,18 @@ describe('fixSeatForDispatch names a fix seat only when an override can express 
       kind: 'seat',
     });
   });
-  it('refuses a fix seat on another tool than the frozen assignment (the override cannot change the tool)', () => {
-    expect(fixSeatForDispatch(fixAttempt(1), manifest({ model: 'model-example-1' }))).toEqual({
-      kind: 'refused', detail: 'seat-not-expressible',
-    });
+  it('names a plain agy fix seat on another tool and refuses one naming an agent or a variant', () => {
+    expect(fixSeatForDispatch(fixAttempt(1), manifest({ model: 'model-example-1' }))).toMatchObject({ kind: 'seat' });
+    for (const named of [{ agent: 'lane' }, { variant: 'high' }]) {
+      const attempt = fixAttempt(1);
+      const plan = { ...FIX_PLAN, fix: FIX_PLAN.fix.map((seat, index) => (index === 1 ? { ...seat, ...named } : seat)) };
+      const withField = {
+        ...attempt, seatPlan: plan, seatSelection: { ...attempt.seatSelection!, ...named },
+      } as AttemptRecord;
+      expect(fixSeatForDispatch(withField, manifest({ model: 'model-example-1' }))).toEqual({
+        kind: 'refused', detail: 'seat-not-expressible',
+      });
+    }
   });
   it('refuses a fix seat with no agent when the assignment sets one (it would inherit the first-pass agent)', () => {
     expect(fixSeatForDispatch(fixAttempt(2), manifest({ model: 'model-example-1', agent: 'lane' }))).toEqual({
