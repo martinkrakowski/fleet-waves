@@ -192,6 +192,8 @@ async function writeFile(
     restoreDatabaseMode(database, generation, exported.changedAt);
     throw new Refused('file-write-failed');
   }
+  // The marker has been replaced, so the row stays `shadow` whatever the file now holds.
+  if (!(await isFileInPlace(target, exported.bytes))) throw new Refused('file-write-failed');
 }
 
 /** The whole rollback, while the caller holds the lock of `attempts.json`. */

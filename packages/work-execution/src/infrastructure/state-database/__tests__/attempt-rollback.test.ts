@@ -18,7 +18,7 @@ import type { AttemptRecord } from '../../../domain/execution-records.js';
 import { ATTEMPT_STORE_MAX_BYTES, AttemptRepositoryAdapter } from '../../adapters/AttemptRepositoryAdapter.adapter.js';
 import { ConductorDriverLeaseAdapter } from '../../adapters/ConductorDriverLeaseAdapter.adapter.js';
 import { startAttemptShadow } from '../attempt-migration.js';
-import { rollbackAttemptStoreToFile } from '../attempt-rollback.js';
+import { rollbackAttemptStoreToFile, type RollbackAttemptStoreOptions } from '../attempt-rollback.js';
 import { switchAttemptStoreToDatabase } from '../attempt-switch.js';
 import { loadNodeSqlite } from '../node-sqlite.js';
 import type * as AttemptRows from '../sqlite-attempt-rows.js';
@@ -299,6 +299,110 @@ describe('rollbackAttemptStoreToFile', () => {
     expect(result).toEqual({ ok: true, records: 2 });
     expect(storeRow(dir).mode).toBe('shadow');
     expect(fileIds(dir)).toEqual(['a-1', 'a-2']);
+  });
+
+  it('holds the lock of attempts.json during the export and releases it on every exit', async () => {
+    const lockFile = (dir: string): string => join(dir, 'attempts.json.lock');
+    const rollsBack = async (dir: string, expected: object, options: RollbackAttemptStoreOptions = {}) => {
+      expect(await rollbackAttemptStoreToFile(dir, { nowIso: LATER, ...options })).toEqual(expected);
+      expect(existsSync(lockFile(dir))).toBe(false);
+    };
+    const refused = (reason: string): object => ({ ok: false, reason });
+
+    const dir = await switchedDir();
+    const held: boolean[] = [];
+    const look = (): void => {
+      held.push(existsSync(lockFile(dir)));
+    };
+    const crash = (): never => {
+      look();
+      throw new Error('crash');
+    };
+    const marker = readFileSync(attemptsFile(dir));
+    await rollsBack(dir, refused('failed'), { beforeDatabaseCommit: crash });
+    await rollsBack(dir, refused('file-too-large'), { maxBytes: 10 });
+    writeFileSync(attemptsFile(dir), formatStoreMarker('attempts', 'b'.repeat(32)));
+    await rollsBack(dir, refused('generation-differs'));
+    writeFileSync(attemptsFile(dir), '[]');
+    await rollsBack(dir, refused('not-switched'));
+    writeFileSync(attemptsFile(dir), marker);
+    await rollsBack(dir, refused('file-write-failed'), {
+      afterDatabaseUpdate: () => {
+        rmSync(attemptsFile(dir));
+        mkdirSync(attemptsFile(dir));
+      },
+    });
+    rmSync(attemptsFile(dir), { recursive: true });
+    writeFileSync(attemptsFile(dir), marker);
+    await rollsBack(dir, { ok: true, records: 2 }, { beforeDatabaseCommit: look, afterDatabaseUpdate: look });
+    expect(held).toEqual([true, true, true]);
+
+    const read = ConductorDriverLeaseAdapter.prototype.read;
+    const late = await switchedDir();
+    vi.spyOn(ConductorDriverLeaseAdapter.prototype, 'read').mockImplementationOnce(async function (
+      this: ConductorDriverLeaseAdapter,
+    ) {
+      const lease = await read.call(this);
+      writeLease(late, '2026-03-01T00:00:00.000Z');
+      return lease;
+    });
+    await rollsBack(late, refused('driver-live'));
+
+    const unreadable = await switchedDir();
+    withDatabase(unreadable, (statements) => statements.run("UPDATE attempt SET body = '{'"));
+    await rollsBack(unreadable, refused('row-unreadable'));
+
+    const gone = await switchedDir();
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${databaseFile(gone)}${suffix}`, { force: true });
+    await rollsBack(gone, refused('database-missing'));
+    writeFileSync(databaseFile(gone), '', { mode: 0o600 });
+    await rollsBack(gone, refused('database-empty'));
+  }, 30_000);
+
+  it('returns file-write-failed when the new file cannot be created and the older file stays', async () => {
+    const dir = await switchedDir();
+    const marker = readFileSync(attemptsFile(dir));
+    const open = fs.open;
+    let failed = 0;
+    const result = await rollbackAttemptStoreToFile(dir, {
+      nowIso: LATER,
+      afterDatabaseUpdate: () => {
+        vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+          if (!String(file).endsWith('.tmp')) return open(file, flags, mode);
+          failed += 1;
+          throw new Error('no space');
+        });
+      },
+    });
+    vi.restoreAllMocks();
+
+    expect(failed).toBe(1);
+    expect(result).toEqual({ ok: false, reason: 'file-write-failed' });
+    expect(readFileSync(attemptsFile(dir))).toEqual(marker);
+    expect(storeRow(dir).mode).toBe('database');
+  });
+
+  it('returns file-write-failed and stays in shadow when a written file does not read back', async () => {
+    const dir = await switchedDir();
+    const rename = fs.rename;
+    let after = false;
+    const result = await rollbackAttemptStoreToFile(dir, {
+      nowIso: LATER,
+      afterDatabaseUpdate: () => {
+        vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+          await rename(from, to);
+          writeFileSync(attemptsFile(dir), '[]');
+        });
+      },
+      afterFileWrite: () => {
+        after = true;
+      },
+    });
+    vi.restoreAllMocks();
+
+    expect(result).toEqual({ ok: false, reason: 'file-write-failed' });
+    expect(after).toBe(false);
+    expect(storeRow(dir).mode).toBe('shadow');
   });
 
   it('resumes on a rerun after a crash at each step', async () => {
