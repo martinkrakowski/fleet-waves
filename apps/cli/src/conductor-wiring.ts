@@ -557,6 +557,7 @@ export function buildLiveConductorDriver(
     dispatchAttempt: execution.dispatchAttempt,
     cancelPreparedAttempt,
     worktreeRecovery: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }),
+    savedEdits: instrumentPort(execution.savedEdits, passRecorder, { '*': 'remote-probe' }),
     // GD1: the same workspace port reads a fix attempt's worktree clean state.
     worktreeInspect: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }),
     installationSchemaVersion: runtime.installation?.schemaVersion,

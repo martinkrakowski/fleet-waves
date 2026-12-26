@@ -152,6 +152,7 @@ import {
   RunnerForAttemptAdapter,
   WorkOrderRepositoryAdapter,
   WorkspaceAdapter,
+  type WorktreeRecreateAdapter,
   WorktreeExistenceAdapter,
   composeCutoverShadowEvidence,
   consumptionId,
@@ -939,6 +940,8 @@ export interface FleetCliRuntime {
     readonly spendLedger: Pick<SpendLedgerPort, 'readMonth' | 'listPending' | 'clearPending'>;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
     readonly workspace: WorkspaceAdapter;
+    /** Reads and reverse-applies saved worktree patches on the attempt's recorded host. */
+    readonly savedEdits: WorktreeRecreateAdapter;
     /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */
     readonly worktreeExistence: WorktreeExistenceAdapter;
     /** C4: the command executor of a named lane-runner host. */
