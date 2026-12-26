@@ -218,6 +218,9 @@ describe('unavailability per seat id, tool and model', () => {
     const cooling = { reason: 'cooling', until: '2026-10-27T11:00:00.000Z' };
     expect(lookupSeatUnavailability(facts.unavailable, SHARED_B)).toEqual(cooling);
     expect([...facts.unavailable.keys()]).toEqual(['s1']);
+    // The id-keyed entry covers each requested seat of that id.
+    const skippedSeat = { id: 's1', ...cooling };
+    expect(facts.skipped).toEqual([skippedSeat, skippedSeat]);
   });
 
   it('marks a busy seat from requestSeats unavailable during CommitSeatSelectionUseCase', async () => {
@@ -288,6 +291,9 @@ describe('cooling after a refusal', () => {
     expect(cooled({ seatOverride: same })).toBe(true);
     // The override's model is read before the runner's.
     expect(cooled({ seatOverride: same, runner: other })).toBe(true);
+    // A blank override model is absent: the runner's model decides, either way.
+    expect(cooled({ seatOverride: { model: '' }, runner: other })).toBe(false);
+    expect(cooled({ seatOverride: { model: '  ' }, runner: other })).toBe(false);
     expect(cooled({ seatOverride: { model: '' }, runner: same })).toBe(true);
   });
 });
