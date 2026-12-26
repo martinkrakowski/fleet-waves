@@ -107,6 +107,27 @@ describe('runSpawnOutcome drain deadline', () => {
     expect(run.outcome).not.toHaveProperty('errorCode');
   });
 
+  it('sends no signal once the group was seen gone, even if its number answers again', async () => {
+    let probes = 0;
+    signalled.mockImplementation((_pid, signal) => {
+      if (signal !== 0) return true;
+      probes += 1;
+      if (probes === 1) throw Object.assign(new Error('no such process group'), { code: 'ESRCH' });
+      return true;
+    });
+    const run = track(runSpawnOutcome('tool', [], { timeoutMs: 100, killGraceMs: 100 }));
+    await vi.advanceTimersByTimeAsync(100);
+    child.exitWith(null, 'SIGTERM');
+
+    await vi.advanceTimersByTimeAsync(100 + KILL_DRAIN_MS);
+
+    expect(signalled.mock.calls).toEqual([
+      [-FAKE_PID, 'SIGTERM'],
+      [-FAKE_PID, 0],
+    ]);
+    expect(run.outcome).toMatchObject({ exitCode: null, signal: 'SIGTERM' });
+  });
+
   it('settles on the drain deadline when the child exited before the timeout but stdio never closed', async () => {
     const run = track(runSpawnOutcome('tool', [], { timeoutMs: 100, killGraceMs: 60_000 }));
     child.exitWith(0, null);

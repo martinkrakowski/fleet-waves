@@ -251,8 +251,13 @@ export function runSpawnOutcome(
     }
     announceStart(child.pid);
 
-    const hasLiveProcessGroup = (): boolean =>
-      process.platform !== 'win32' && child.pid !== undefined && !isProcessGroupGone(child.pid);
+    // Once seen empty the group stays gone: its number may be reused.
+    let groupGone = false;
+    const hasLiveProcessGroup = (): boolean => {
+      if (process.platform === 'win32' || child.pid === undefined) return false;
+      groupGone ||= isProcessGroupGone(child.pid);
+      return !groupGone;
+    };
     const hasLiveTarget = (): boolean => isChildStillRunning(child) || hasLiveProcessGroup();
 
     const settle = (outcome: SpawnRunOutcome): void => {
@@ -273,8 +278,6 @@ export function runSpawnOutcome(
     const armDrainSettle = (signalName: string | null): void => {
       if (drainTimer !== undefined || settled) return;
       drainTimer = setTimeout(() => {
-        // The last chance to reach a group member that is still there.
-        if (hasLiveProcessGroup()) killProcessTree(child);
         child.stdout?.destroy();
         child.stderr?.destroy();
         const message =
