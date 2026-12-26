@@ -98,6 +98,7 @@ import type { LaneRunDecision } from '../../domain/lane-run-decider.js';
 import { nextLaneRunAction, nextLaneRunActionUnderCreditHold } from '../../domain/lane-run-decider.js';
 import { ciUnreadableExhausted } from '../../domain/lane-run-records.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './advance-lane-run/step-context.js';
+import { OUTSIDE_OWNED_REPLACED_PARKS, outsideOwnedGateOf, parkFailingOutsideOwned } from './advance-lane-run/outside-owned.js';
 import {
   appendConduct,
   performEnter,
@@ -120,7 +121,7 @@ import { performReview, reconcileReview, startCodeReviewBesideBriefCheck } from 
 import { performAccept, performOpenPr, performPush } from './advance-lane-run/merge.js';
 import { dropHeldMergeEntryForForceStop, performMergeEnqueue } from './advance-lane-run/merge-enqueue.js';
 import { performCiFailure, performPremerge } from './advance-lane-run/premerge.js';
-import { gatherFacts, performAdmissionWait } from './advance-lane-run/facts.js';
+import { gatherFacts, performAdmissionWait, worktreeCleanOf } from './advance-lane-run/facts.js';
 import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
 import { latestKeyResultIsUncertain } from './advance-lane-run/uncertain-guard.js';
 import type { IsProxy } from '@fleet/shared';
@@ -703,6 +704,18 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         }
       }
       return performEnter(this.ctx, record, facts.state, decision.to, request);
+    }
+    // The one round for unowned failing tests ended without clearing them: the park names them.
+    // Uncommitted files, or a worktree that could not be inspected, keep the park's own reason.
+    if (
+      OUTSIDE_OWNED_REPLACED_PARKS.includes(decision.reason) &&
+      gathered.latestAttempt !== null &&
+      (await worktreeCleanOf(this.ctx, gathered.latestAttempt))
+    ) {
+      const outside = await outsideOwnedGateOf(this.ctx, record, gathered.latestAttempt, gathered.attemptRecords);
+      if (outside.spent !== null) {
+        return parkFailingOutsideOwned(this.ctx, record, outside.spent, decision.parkedFrom, request);
+      }
     }
     return performPark(this.ctx, record, decision.reason, decision.qualifier, decision.parkedFrom, request);
   }
