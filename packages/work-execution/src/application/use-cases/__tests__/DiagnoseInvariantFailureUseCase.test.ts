@@ -939,6 +939,18 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
 
     nowMs += 25 * 60 * 60_000;
     answerMode = 'bad';
+    expect(await h.useCase.diagnoseInvariantFailures(atNow(['stalled=9999999']))).toMatchObject({
+      diagnosed: 0,
+      escalated: 0,
+      debounced: 1,
+    });
+    expect(h.notified).toHaveLength(1);
+    expect(await h.useCase.diagnoseInvariantFailures(atNow(['stalled=9999999']))).toMatchObject({
+      diagnosed: 0,
+      escalated: 0,
+      debounced: 1,
+    });
+    expect(h.notified).toHaveLength(1);
     expect(await h.useCase.diagnoseInvariantFailures(atNow(['stalled=9999999']))).toMatchObject({ diagnosed: 0, escalated: 1 });
     expect(h.notified).toHaveLength(2);
     expect(h.notified[1]).toEqual({ projectId: 'fleet-v2', invariantId: 'INV1', action: 'none', escalated: true });
