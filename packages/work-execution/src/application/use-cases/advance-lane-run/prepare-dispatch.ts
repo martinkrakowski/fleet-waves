@@ -2,7 +2,8 @@
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { DispatchAttemptResult } from '../../ports/in/DispatchAttemptPort.in-port.js';
 import { AttemptRevisionConflictError } from '../../ports/out/AttemptRepositoryPort.out-port.js';
-import { parseSeatTool, type AttemptRecord, type AttemptSeatOverrideRecord, type AttemptSeatSelectionRecord } from '../../../domain/execution-records.js';
+import type { PreserveWorktreeEditsResult } from '../../ports/out/WorkspacePort.out-port.js';
+import { parseSeatTool, type AttemptRecord, type AttemptRunnerRecord, type AttemptSeatOverrideRecord, type AttemptSeatSelectionRecord } from '../../../domain/execution-records.js';
 import {
   DEFAULT_DISPATCH_STAGGER_MS,
   dispatchEndpointFactsOf,
@@ -427,6 +428,31 @@ async function hasIncompleteWorktreeRecovery(ctx: AdvanceStepContext, attemptId:
   return sawIntent && !sawCompleted;
 }
 
+/** The first recovery found nothing to save: no patch exists for this attempt. */
+const NOTHING_TO_TAKE_OUT_DETAIL = 'preserved uncommitted edits: nothing to take out';
+
+/**
+ * True only for a recovery recorded as having nothing to save, when the
+ * preserve answers so again (no patch file, no change against HEAD) and the
+ * index holds no staged difference. Reads only.
+ */
+async function hadNothingToTakeOut(
+  ctx: AdvanceStepContext,
+  attemptId: string,
+  preserved: PreserveWorktreeEditsResult,
+  worktree: { readonly worktreePath: string; readonly recordedHost: AttemptRunnerRecord },
+): Promise<boolean> {
+  if (preserved.outcome !== 'refused' || preserved.reason !== 'nothing-to-preserve') {
+    return false;
+  }
+  const entries = await ctx.deps.executionJournal.listJournalEntriesForAttempt(attemptId);
+  if (!entries.some((entry) => entry.action === 'dispatch' && entry.detail === NOTHING_TO_TAKE_OUT_DETAIL)) {
+    return false;
+  }
+  const difference = await ctx.deps.savedEdits?.readStagedDifference?.(worktree);
+  return difference?.outcome === 'none';
+}
+
 /** Every step taking the edits out needs; with one missing, recovery is not started. */
 function canTakeEditsOut(deps: AdvanceStepContext['deps']): boolean {
   const { worktreeRecovery, savedEdits } = deps;
@@ -509,12 +535,28 @@ async function recoverUncommittedWorktree(ctx: AdvanceStepContext,
     if (taken.kind !== 'out' && taken.kind !== 'nothing') {
       return false;
     }
+    let written = priorEntries.length + 1;
+    if (taken.kind === 'nothing') {
+      // Recorded before the cancel, so a crash after it still shows that no patch was expected.
+      written += 1;
+      await append({
+        id: latest.id + ':dispatch:' + String(written),
+        attemptId: latest.id,
+        workOrderId: record.workOrderId,
+        action: 'dispatch',
+        baseCommit: latest.baseCommit,
+        recordedAtIso: request.nowIso,
+        status: 'intent-recorded',
+        sessionId: null,
+        detail: NOTHING_TO_TAKE_OUT_DETAIL,
+      });
+    }
     const cancelled = await cancel.cancelPreparedAttempt({ attemptId: latest.id, nowIso: request.nowIso });
     if (cancelled.outcome !== 'cancelled') {
       return false;
     }
     await append({
-      id: latest.id + ':dispatch:' + String(priorEntries.length + 2),
+      id: latest.id + ':dispatch:' + String(written + 1),
       attemptId: latest.id,
       workOrderId: record.workOrderId,
       action: 'dispatch',
@@ -552,7 +594,8 @@ function recoveryInputsValid(
  * take-out steps may already have run, so the reconcile does not re-run them
  * blindly: a `destination-exists` preserve proves the patch survived the
  * crash and the edits were already taken out, so the reconcile only closes the
- * intent.
+ * intent. It also only closes it when the first recovery recorded that there
+ * was nothing to take out and the worktree still holds no change.
  */
 async function reconcileCancelledWorktreeRecovery(ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -583,7 +626,8 @@ async function reconcileCancelledWorktreeRecovery(ctx: AdvanceStepContext,
     // because the cancel only follows that. Never take edits out again: anything
     // in the worktree now is newer than that patch and is in no saved file.
     const savedEarlier = preserved.outcome === 'refused' && preserved.reason === 'destination-exists';
-    if (!savedEarlier) {
+    const worktree = { worktreePath: latest.worktreePath, recordedHost };
+    if (!savedEarlier && !(await hadNothingToTakeOut(ctx, latest.id, preserved, worktree))) {
       if (preserved.outcome !== 'preserved') {
         return false;
       }

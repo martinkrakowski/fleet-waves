@@ -1868,7 +1868,11 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
       expect(harness.revertRequests).toEqual([]);
       expect(harness.resetRequests).toEqual([]);
       expect(harness.cancelRequests).toEqual([{ attemptId: 'attempt-example-1', nowIso: LATER }]);
-      expect((await recoveryJournalEntries(harness)).map((entry) => entry.status)).toEqual(['intent-recorded', 'completed']);
+      expect((await recoveryJournalEntries(harness)).map((entry) => entry.status)).toEqual([
+        'intent-recorded',
+        'intent-recorded',
+        'completed',
+      ]);
     });
 
     it.each(['savedEdits', 'readStagedDifference', 'revertSavedPatch', 'verifySavedPatchExact'])(
@@ -2061,6 +2065,27 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
       expect(harness.revertRequests).toHaveLength(1);
       expect(harness.resetRequests).toEqual([]);
       expect((await recoveryJournalEntries(harness)).map((entry) => entry.status)).toEqual(['intent-recorded']);
+    });
+
+    it('a crash after the cancel with nothing to take out closes the recovery and takes nothing out', async () => {
+      const harness = await makeHarness(runRecord(), [attemptFixture()], { wireRecovery: true });
+      harness.setDispatchAnswer(async () => ({ outcome: 'refused', reason: WORKTREE_REFUSAL }));
+      harness.setPreserveAnswer(async () => ({ outcome: 'refused', reason: 'nothing-to-preserve' }));
+      await admit(harness, 'attempt-example-1');
+      crashOnAppend(harness, 3);
+      expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
+      expect((await harness.attemptRepo.findAttemptById('attempt-example-1'))?.state).toBe('cancelled');
+
+      await restartRun(harness);
+
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed' });
+      expect(harness.revertRequests).toEqual([]);
+      expect(harness.resetRequests).toEqual([]);
+      expect((await recoveryJournalEntries(harness)).map((entry) => entry.status)).toEqual([
+        'intent-recorded',
+        'intent-recorded',
+        'completed',
+      ]);
     });
 
     it('GB3 test 12: a non-normalized recorded worktree path never builds a patch path — recovery and reconcile both refuse', async () => {
