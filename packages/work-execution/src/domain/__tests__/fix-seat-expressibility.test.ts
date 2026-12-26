@@ -6,17 +6,30 @@ import { fixSeatExpressible } from '../fix-seat-expressibility.js';
 const detector = types.isProxy;
 
 describe('fixSeatExpressible', () => {
-  it('refuses an agy seat in an opencode run and allows it in an agy run', () => {
-    expect(fixSeatExpressible(
-      { tool: 'opencode', agent: null },
-      { tool: 'agy', agent: null },
-      detector,
-    )).toEqual({ kind: 'refused', reason: 'tool-differs' });
-    expect(fixSeatExpressible(
-      { tool: 'agy', agent: null },
-      { tool: 'agy', agent: null },
-      detector,
-    )).toEqual({ kind: 'expressible' });
+  it('allows cross-tool opencode and agy fix seats when the target tool rules hold', () => {
+    const rows = [
+      [{ tool: 'opencode', agent: null }, { tool: 'agy', agent: null }],
+      [{ tool: 'opencode', agent: 'lane' }, { tool: 'agy', agent: null, variant: 'default' }],
+      [{ tool: 'agy', agent: null }, { tool: 'opencode', agent: null, variant: 'high' }],
+      [{ tool: 'agy', agent: 'lane' }, { tool: 'opencode', agent: null }],
+      [{ tool: 'agy', agent: null }, { tool: 'agy', agent: null }],
+    ] as const;
+    for (const [run, seat] of rows) {
+      expect(fixSeatExpressible(run, seat, detector)).toEqual({ kind: 'expressible' });
+    }
+  });
+
+  it('refuses an agy fix seat with agent or variant, an unknown tool, or an opencode seat dropping an opencode agent', () => {
+    const rows = [
+      [{ tool: 'opencode' }, { tool: 'agy', agent: 'lane' }, 'agy-forbids-agent-or-variant'],
+      [{ tool: 'agy' }, { tool: 'agy', variant: 'high' }, 'agy-forbids-agent-or-variant'],
+      [{ tool: 'opencode' }, { tool: 'bash' }, 'tool-unsupported'],
+      [{ tool: 'bash' }, { tool: 'opencode' }, 'tool-unsupported'],
+      [{ tool: 'opencode', agent: 'lane' }, { tool: 'opencode' }, 'agent-missing'],
+    ] as const;
+    for (const [run, seat, reason] of rows) {
+      expect(fixSeatExpressible(run, seat, detector)).toEqual({ kind: 'refused', reason });
+    }
   });
 
   it('reads a blank tool as opencode on both sides', () => {
@@ -79,6 +92,8 @@ describe('fixSeatExpressible', () => {
       { 0: 'opencode', length: Number.MAX_SAFE_INTEGER },
       { tool: 7, agent: null },
       { tool: 'opencode', agent: 7 },
+      { tool: 'opencode', variant: 7 },
+      { tool: 'opencode', variant: 'x'.repeat(16_385) },
       { tool: 'opencode', extra: 'value' },
       { tool: 'x'.repeat(16_385), agent: null },
     ];
@@ -103,6 +118,16 @@ describe('fixSeatExpressible', () => {
       getterSeat,
       detector,
     )).toEqual({ kind: 'invalid-input' });
+    expect(getterCalls).toBe(0);
+
+    const getterVariant = Object.defineProperty({ tool: 'opencode' }, 'variant', {
+      enumerable: true,
+      get: () => {
+        getterCalls += 1;
+        return 'high';
+      },
+    });
+    expect(fixSeatExpressible({ tool: 'opencode' }, getterVariant, detector)).toEqual({ kind: 'invalid-input' });
     expect(getterCalls).toBe(0);
 
     let proxyTraps = 0;

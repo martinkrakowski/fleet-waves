@@ -17,6 +17,8 @@ import type {
   ActionJournalEntryRecord,
   AttemptRecord,
   AttemptRunnerRecord,
+  AttemptSeatOverrideRecord,
+  RunnerKind,
 } from '../../domain/execution-records.js';
 import { parseSeatTool } from '../../domain/execution-records.js';
 import {
@@ -323,6 +325,59 @@ function startGuardChecks(
   } catch {
     return {};
   }
+}
+
+/**
+ * The held reservation's seat tool must be the tool that will run; a legacy
+ * reservation without one skips the check here.
+ */
+function reservationToolRefusal(
+  reservationTool: RunnerKind | null | undefined,
+  effectiveSeatTool: RunnerKind,
+  override: AttemptSeatOverrideRecord | undefined,
+): string | null {
+  if (reservationTool === null || reservationTool === undefined || reservationTool === effectiveSeatTool) {
+    return null;
+  }
+  return override?.seatTool === undefined
+    ? 'Frozen brief seat tool does not match the reservation seat tool'
+    : 'Seat override tool does not match the reservation seat tool';
+}
+
+/** agy takes no agent and no variant; `default` names no variant. */
+function agyOverrideRefusal(
+  effectiveSeatTool: RunnerKind,
+  override: AttemptSeatOverrideRecord | undefined,
+): string | null {
+  if (effectiveSeatTool !== 'agy' || override === undefined) {
+    return null;
+  }
+  if (override.agent !== undefined) {
+    return 'agy seat override must not specify an agent';
+  }
+  return override.variant !== undefined && override.variant !== 'default'
+    ? 'agy seat override must not specify a variant'
+    : null;
+}
+
+/**
+ * The agent and variant to run with. Without an override the brief's are used.
+ * With one, the brief's are inherited only between two opencode seats, and an
+ * agy seat takes none.
+ */
+function effectiveSeatFields(
+  override: AttemptSeatOverrideRecord | undefined,
+  assignment: { readonly agent?: string; readonly variant?: string },
+  tools: { readonly effective: RunnerKind; readonly brief: RunnerKind },
+): { readonly agent: string | undefined; readonly variant: string | undefined } {
+  if (override === undefined) {
+    return { agent: assignment.agent, variant: assignment.variant };
+  }
+  if (tools.effective === 'agy') {
+    return { agent: undefined, variant: undefined };
+  }
+  const inherited = tools.brief === 'opencode' ? assignment : {};
+  return { agent: override.agent ?? inherited.agent, variant: override.variant ?? inherited.variant };
 }
 
 export class DispatchAttemptUseCase implements DispatchAttemptPort {
@@ -763,6 +818,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
 
     const nowIso = request.nowIso ?? new Date().toISOString();
 
+    // The override's tool, when it names one, replaces the brief's.
+    const briefSeatTool = parseSeatTool(manifestModelAssignment.seatTool);
+    const effectiveSeatTool = seatOverride?.seatTool ?? briefSeatTool ?? 'opencode';
+
     // O14c1: the seat's tool decides which runner kind runs the lane. The
     // frozen brief records the seat tool; a brief from before it did carries
     // an opencode seat. A selection without an implemented runner refuses
@@ -790,26 +849,21 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           reason: 'Frozen brief manifest model assignment declares no seat tool; a v2 installation never defaults to opencode',
         };
       }
-      const seatTool = manifestSeatTool ?? 'opencode';
-      const selection = this.deps.runnerSelector.selectRunner({ seatTool });
+      const selection = this.deps.runnerSelector.selectRunner({ seatTool: effectiveSeatTool });
       if (!selection.ok) {
         return { outcome: 'refused', reason: selection.reason };
       }
     }
 
-    // AG-3: the frozen brief's seat tool must match the seat tool the held
+    // AG-3: the seat tool that will run must match the seat tool the held
     // reservation was taken for; a mismatch refuses before anything is
     // written, whether or not a selector is wired. Any reservation that names
-    // a seat tool (agy or opencode) refuses a brief naming another tool; only
-    // a legacy reservation with no seat tool skips the check.
-    if (heldReservation.seatTool !== null && heldReservation.seatTool !== undefined) {
-      const briefTool = parseSeatTool(manifestModelAssignment.seatTool) ?? 'opencode';
-      if (briefTool !== heldReservation.seatTool) {
-        return {
-          outcome: 'refused',
-          reason: 'Frozen brief seat tool does not match the reservation seat tool',
-        };
-      }
+    // a seat tool (agy or opencode) refuses a dispatch running another tool.
+    const toolRefusal =
+      reservationToolRefusal(heldReservation.seatTool, effectiveSeatTool, seatOverride) ??
+      agyOverrideRefusal(effectiveSeatTool, seatOverride);
+    if (toolRefusal !== null) {
+      return { outcome: 'refused', reason: toolRefusal };
     }
 
     const existingAttempt = await this.deps.attemptRepo.findAttemptById(request.attemptId);
@@ -915,8 +969,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     }
 
     const effectiveModel = seatOverride?.model ?? manifestModelAssignment.model;
-    const effectiveAgent = seatOverride?.agent ?? manifestModelAssignment.agent;
-    const effectiveVariant = seatOverride?.variant ?? manifestModelAssignment.variant;
+    const { agent: effectiveAgent, variant: effectiveVariant } = effectiveSeatFields(seatOverride, manifestModelAssignment, {
+      effective: effectiveSeatTool,
+      brief: briefSeatTool ?? 'opencode',
+    });
 
     if (!effectiveModel || effectiveModel.trim() === '') {
       return { outcome: 'refused', reason: 'No model specified for dispatch' };
@@ -930,9 +986,8 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     if (this.deps.allowedSeats) {
       const rawCheckTool = manifestModelAssignment.seatTool;
       const checkTool =
-        typeof rawCheckTool === 'string' && rawCheckTool.trim() !== ''
-          ? rawCheckTool.trim()
-          : 'opencode';
+        seatOverride?.seatTool ??
+        (typeof rawCheckTool === 'string' && rawCheckTool.trim() !== '' ? rawCheckTool.trim() : 'opencode');
       let projectAllowsFreeSeats = false;
       try {
         projectAllowsFreeSeats =
