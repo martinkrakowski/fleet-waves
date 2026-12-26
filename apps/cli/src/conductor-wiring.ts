@@ -41,6 +41,7 @@ import {
   PreflightRunnerPairsUseCase,
   RunnerPreflightAdapter,
   isPlatformRepository,
+  isSeatInactive,
   RUN_JOURNAL_LOCK_WAIT_MS,
   type LaneRunRepositoryAdapter,
   type KillallHaltMarkerPort,
@@ -169,6 +170,19 @@ export function laneRunnerCandidateHosts(
     });
   }
   return candidates;
+}
+
+/**
+ * Whether an implementer or fix chain holds a turned-on step for a seat that runs on the agy lane host. An
+ * installation that declares no chain for either role says nothing, so it answers true.
+ */
+export function agyLaneSeatActive(installation: FleetInstallation | undefined, nowIso: string): boolean {
+  const steps = [...(installation?.chains?.implementer ?? []), ...(installation?.chains?.fix ?? [])];
+  if (steps.length === 0) return true;
+  return steps.some((step) => {
+    const seat = installation?.seats?.find((candidate) => candidate.id === step.seatId);
+    return seat?.tool === 'agy' && !isSeatInactive(step, nowIso) && !isSeatInactive(seat, nowIso);
+  });
 }
 
 /**
@@ -497,6 +511,7 @@ export function buildLiveConductorDriver(
     preflight: new RunnerPreflightAdapter({
       hosts: () => candidateHosts ?? [],
       endpointUp: tunnelUp,
+      agySeatActive: () => agyLaneSeatActive(runtime.installation, new Date().toISOString()),
       executionJournal: execution.executionJournal,
       executorForHost: (hostName) => {
         const resolved = execution.executorForHostName(hostName);
