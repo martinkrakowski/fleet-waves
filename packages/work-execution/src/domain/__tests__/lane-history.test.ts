@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import { deriveLaneHistory } from '../lane-history.js';
@@ -51,6 +53,23 @@ function reviewRow(overrides: Record<string, unknown> = {}): Record<string, unkn
     }
   }
   return row;
+}
+
+function trackedProxy<T extends object>(target: T, onTrap: () => void): T {
+  return new Proxy(target, {
+    get(value, property, receiver) {
+      onTrap();
+      return Reflect.get(value, property, receiver);
+    },
+    getOwnPropertyDescriptor(value, property) {
+      onTrap();
+      return Reflect.getOwnPropertyDescriptor(value, property);
+    },
+    ownKeys(value) {
+      onTrap();
+      return Reflect.ownKeys(value);
+    },
+  });
 }
 
 function deepFreeze<T>(value: T): T {
@@ -141,6 +160,22 @@ describe('deriveLaneHistory', () => {
     const history = historyOf(attempts, []);
     expect(history.attempts[0].seatRole).toBe('fix');
     expect(history.attempts[0].model).toBe('gpt-4o');
+  });
+
+  it('falls back to seatSelection model when runner model is empty or not plain text', () => {
+    const attempts = [
+      attempt({ id: 'empty', runner: { model: '' }, seatSelection: { model: 'seat-empty' } }),
+      attempt({ id: 'control', runner: { model: 'runner\u0001model' }, seatSelection: { model: 'seat-control' } }),
+      attempt({ id: 'wrong-type', runner: { model: 7 }, seatSelection: { model: 'seat-wrong-type' } }),
+      attempt({ id: 'preferred', runner: { model: 'runner-model' }, seatSelection: { model: 'seat-model' } }),
+    ];
+    const history = historyOf(attempts, []);
+    expect(Object.fromEntries(history.attempts.map((entry) => [entry.attemptId, entry.model]))).toEqual({
+      control: 'seat-control',
+      empty: 'seat-empty',
+      preferred: 'runner-model',
+      'wrong-type': 'seat-wrong-type',
+    });
   });
 
   it('replaces a secret-shaped model with null and never echoes it', () => {
@@ -242,18 +277,44 @@ describe('deriveLaneHistory', () => {
   });
 
   describe('robustness refusals', () => {
-    it('refuses null attempts', () => {
+    it('refuses empty or overlong priorAttemptId and receipt attemptId', () => {
+      for (const priorAttemptId of ['', 'x'.repeat(201)]) {
+        expectedRefusal([attempt({ priorAttemptId })], [], 'invalid-input');
+      }
+      for (const attemptId of ['', 'x'.repeat(201)]) {
+        expectedRefusal([attempt()], [reading({ attemptId })], 'invalid-input');
+      }
+
+      const maximumId = 'x'.repeat(200);
+      const history = historyOf(
+        [attempt({ priorAttemptId: maximumId })],
+        [reading({ attemptId: maximumId })],
+      );
+      expect(history.attempts[0].priorAttemptId).toBe(maximumId);
+    });
+
+    it('refuses null and undefined attempts', () => {
       expectedRefusal(null, [], 'invalid-input');
+      expectedRefusal(undefined, [], 'invalid-input');
     });
 
-    it('refuses a non-array attempts value', () => {
+    it('refuses non-array attempts and receipts', () => {
       expectedRefusal({}, [], 'invalid-input');
+      expectedRefusal([attempt()], {}, 'invalid-input');
     });
 
-    it('refuses a sparse attempts array', () => {
-      const sparse: unknown[] = [];
-      sparse[1] = attempt({ id: 'a' });
-      expectedRefusal(sparse, [], 'invalid-input');
+    it('refuses sparse attempts, receipts, and review arrays', () => {
+      const sparseAttempts: unknown[] = [];
+      sparseAttempts[1] = attempt({ id: 'a' });
+      expectedRefusal(sparseAttempts, [], 'invalid-input');
+
+      const sparseReceipts: unknown[] = [];
+      sparseReceipts[1] = reading();
+      expectedRefusal([attempt()], sparseReceipts, 'invalid-input');
+
+      const sparseReview: unknown[] = [];
+      sparseReview[1] = reviewRow();
+      expectedRefusal([attempt()], [reading({ review: sparseReview })], 'invalid-input');
     });
 
     it('refuses a null attempt element', () => {
@@ -264,20 +325,89 @@ describe('deriveLaneHistory', () => {
       expectedRefusal([attempt({ state: 'running-ish' })], [], 'invalid-input');
     });
 
-    it('returns unreadable-input when a getter throws', () => {
-      const record: Record<string, unknown> = { id: 'a', kind: 'initial', fixNumber: 1, createdAtIso: BASE_TIME, artifacts: null };
+    it('refuses a proxy and an accessor without invoking traps or getters', () => {
+      let trapCalls = 0;
+      const onTrap = (): void => {
+        trapCalls += 1;
+      };
+      const proxiedAttempt = trackedProxy(attempt({ id: 'proxy-attempt' }), onTrap);
+      expect(deriveLaneHistory([proxiedAttempt], [], types.isProxy)).toEqual({
+        ok: false,
+        reason: 'unreadable-input',
+      });
+      expect(trapCalls).toBe(0);
+
+      const proxiedReceipt = trackedProxy(reading({ attemptId: 'proxy-receipt' }), onTrap);
+      expect(deriveLaneHistory([attempt()], [proxiedReceipt], types.isProxy)).toEqual({
+        ok: false,
+        reason: 'unreadable-input',
+      });
+      expect(trapCalls).toBe(0);
+
+      let getterCalls = 0;
+      const record = attempt({ id: 'accessor' });
       Object.defineProperty(record, 'state', {
         enumerable: true,
         configurable: true,
         get() {
+          getterCalls += 1;
           throw new Error('boom');
         },
       });
+      expect(deriveLaneHistory([record], [], types.isProxy)).toEqual({
+        ok: false,
+        reason: 'unreadable-input',
+      });
+      expect(getterCalls).toBe(0);
+    });
+
+    it('refuses numbers where strings are declared and strings where numbers are declared', () => {
+      expectedRefusal([attempt({ id: 7 })], [], 'invalid-input');
+      expectedRefusal([attempt({ fixNumber: '1' })], [], 'invalid-input');
+      expectedRefusal([attempt()], [reading({ attemptId: 7 })], 'invalid-input');
+      expectedRefusal(
+        [attempt()],
+        [reading({ review: [reviewRow({ blocker: '0' })] })],
+        'invalid-input',
+      );
+    });
+
+    it('refuses a cyclic attempt record as unreadable input', () => {
+      const record = attempt({ id: 'cycle' });
+      record.self = record;
       expectedRefusal([record], [], 'unreadable-input');
     });
 
-    it('refuses null receipts', () => {
+    it('refuses an array-like object with an enormous length without treating it as an array', () => {
+      expectedRefusal({ 0: attempt({ id: 'a' }), length: Number.MAX_SAFE_INTEGER }, [], 'invalid-input');
+    });
+
+    it('refuses prototype-polluting keys at any depth', () => {
+      for (const key of ['__proto__', 'constructor', 'prototype']) {
+        const record = attempt({ id: 'polluted' });
+        Object.defineProperty(record, key, {
+          configurable: true,
+          enumerable: true,
+          value: 'polluted',
+          writable: true,
+        });
+        expectedRefusal([record], [], 'invalid-input');
+
+        const nestedRecord = attempt({ id: 'nested-polluted', runner: { model: 'runner-model' } });
+        const nested = nestedRecord.runner as Record<string, unknown>;
+        Object.defineProperty(nested, key, {
+          configurable: true,
+          enumerable: true,
+          value: 'polluted',
+          writable: true,
+        });
+        expectedRefusal([nestedRecord], [], 'invalid-input');
+      }
+    });
+
+    it('refuses null and undefined receipts', () => {
       expectedRefusal([attempt()], null, 'invalid-input');
+      expectedRefusal([attempt()], undefined, 'invalid-input');
     });
 
     it('refuses a receipt whose review row kind is undeclared', () => {
@@ -295,6 +425,11 @@ describe('deriveLaneHistory', () => {
     it('refuses more than 500 attempts', () => {
       const many = Array.from({ length: 501 }, (_, index) => attempt({ id: 'a' + String(index) }));
       expectedRefusal(many, [], 'too-large');
+    });
+
+    it('refuses more than 100 receipt readings', () => {
+      const many = Array.from({ length: 101 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
+      expectedRefusal([attempt()], many, 'too-large');
     });
 
     it('refuses more than 100 review rows for one attempt', () => {

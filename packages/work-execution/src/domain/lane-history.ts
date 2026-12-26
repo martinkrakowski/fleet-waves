@@ -10,6 +10,9 @@
  * never depends on `application/`.
  */
 
+import { snapshotPlainData } from '@fleet/shared';
+import type { IsProxy, PlainDataLimits, PlainDataRefusalReason } from '@fleet/shared';
+
 import { parseStopReason } from './value-objects/StopReason.vo.js';
 import type { StopReasonValue } from './value-objects/StopReason.vo.js';
 import { ATTEMPT_STATES } from './value-objects/AttemptState.vo.js';
@@ -19,7 +22,7 @@ import { isPlainText, parseTimeMs } from './work-board-facts.js';
 
 /** Version of the derived history shape; bumped when the output types change. */
 export const LANE_HISTORY_SCHEMA_VERSION = 1 as const;
-/** Maximum number of attempts (and receipt readings) a history may hold. */
+/** Maximum number of attempts a history may hold. */
 export const LANE_HISTORY_MAX_ATTEMPTS = 500;
 /** Maximum number of review rows accepted for one attempt reading. */
 export const LANE_HISTORY_MAX_RECEIPTS_PER_ATTEMPT = 100;
@@ -40,6 +43,36 @@ const ATTEMPT_STATE_VALUES: readonly string[] = ATTEMPT_STATES;
 
 const HEAD_COMMIT_PATTERN = new RegExp(`^[0-9a-f]{7,${LANE_HISTORY_MAX_HEAD_LENGTH}}$`);
 const MAX_ATTEMPT_ID_LENGTH = 200;
+
+/**
+ * The two input snapshots are bounded before their arrays are traversed. The
+ * attempt snapshot admits at most 500 attempts; the receipt snapshot admits at
+ * most 100 receipt readings and therefore at most 100 review rows per reading.
+ */
+const ATTEMPT_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 8,
+  maxKeys: 64,
+  maxArrayLength: LANE_HISTORY_MAX_ATTEMPTS,
+  maxNodes: 100_000,
+  maxStringLength: 1024,
+});
+const RECEIPT_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 8,
+  maxKeys: 64,
+  maxArrayLength: LANE_HISTORY_MAX_RECEIPTS_PER_ATTEMPT,
+  maxNodes: 500_000,
+  maxStringLength: 1024,
+});
+
+const NEVER_A_PROXY: IsProxy = () => false;
+const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+const UNREADABLE_SNAPSHOT_REASONS: ReadonlySet<PlainDataRefusalReason> = new Set<PlainDataRefusalReason>([
+  'proxy',
+  'accessor',
+  'hostile',
+  'detector-threw',
+  'cycle',
+]);
 
 export interface LaneHistory {
   readonly schemaVersion: typeof LANE_HISTORY_SCHEMA_VERSION;
@@ -118,17 +151,33 @@ type ReceiptsParseResult =
   | { readonly ok: false; readonly reason: 'invalid-input' | 'too-large' };
 
 /**
- * Derive the lane history from unknown attempt and receipt inputs. The whole
- * body is guarded: any throw (a poisoned getter, an unreadable store value) is
- * a typed `unreadable-input` refusal, never an exception.
+ * Derive the lane history from unknown attempt and receipt inputs. Each input
+ * is snapshotted once before it is traversed, so a getter or Proxy trap never
+ * runs. `isProxy` is the caller's detector (production: `types.isProxy`); the
+ * default cannot identify a Proxy but still refuses accessors and cycles.
  */
-export function deriveLaneHistory(attempts: unknown, receipts: unknown): LaneHistoryResult {
+export function deriveLaneHistory(
+  attempts: unknown,
+  receipts: unknown,
+  isProxy: IsProxy = NEVER_A_PROXY,
+): LaneHistoryResult {
+  const attemptSnapshot = snapshotPlainData(attempts, isProxy, ATTEMPT_SNAPSHOT_LIMITS);
+  if (!attemptSnapshot.ok) {
+    return mapSnapshotRefusal(attemptSnapshot.reason);
+  }
+  const receiptSnapshot = snapshotPlainData(receipts, isProxy, RECEIPT_SNAPSHOT_LIMITS);
+  if (!receiptSnapshot.ok) {
+    return mapSnapshotRefusal(receiptSnapshot.reason);
+  }
+  if (hasPollutingKey(attemptSnapshot.value) || hasPollutingKey(receiptSnapshot.value)) {
+    return { ok: false, reason: 'invalid-input' };
+  }
   try {
-    const parsedAttempts = parseAttempts(attempts);
+    const parsedAttempts = parseAttempts(attemptSnapshot.value);
     if (!parsedAttempts.ok) {
       return parsedAttempts;
     }
-    const parsedReceipts = parseReceipts(receipts);
+    const parsedReceipts = parseReceipts(receiptSnapshot.value);
     if (!parsedReceipts.ok) {
       return parsedReceipts;
     }
@@ -138,12 +187,42 @@ export function deriveLaneHistory(attempts: unknown, receipts: unknown): LaneHis
   }
 }
 
+function mapSnapshotRefusal(reason: PlainDataRefusalReason): LaneHistoryResult {
+  if (reason === 'too-many-items' || reason === 'too-many-keys' || reason === 'too-many-nodes') {
+    return { ok: false, reason: 'too-large' };
+  }
+  if (UNREADABLE_SNAPSHOT_REASONS.has(reason)) {
+    return { ok: false, reason: 'unreadable-input' };
+  }
+  return { ok: false, reason: 'invalid-input' };
+}
+
+/** Whether a snapshotted value carries a prototype-polluting key at any depth. */
+function hasPollutingKey(value: unknown): boolean {
+  if (Array.isArray(value)) {
+    return value.some((item) => hasPollutingKey(item));
+  }
+  if (!isObject(value)) {
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (POLLUTING_KEYS.includes(key) || hasPollutingKey(value[key])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isNonNegativeSafeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isBoundedAttemptId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= MAX_ATTEMPT_ID_LENGTH;
 }
 
 function isAttemptStateValue(value: unknown): value is AttemptStateValue {
@@ -172,9 +251,6 @@ function parseAttempts(input: unknown): AttemptsParseResult {
   const seenIds = new Set<string>();
   const attempts: LaneHistoryAttempt[] = [];
   for (let index = 0; index < input.length; index += 1) {
-    if (Object.getOwnPropertyDescriptor(input, index) === undefined) {
-      return { ok: false, reason: 'invalid-input' };
-    }
     const parsed = parseAttempt(input[index]);
     if (parsed === null) {
       return { ok: false, reason: 'invalid-input' };
@@ -194,7 +270,7 @@ function parseAttempt(raw: unknown): LaneHistoryAttempt | null {
     return null;
   }
   const id = raw.id;
-  if (typeof id !== 'string' || id.length === 0 || id.length > MAX_ATTEMPT_ID_LENGTH) {
+  if (!isBoundedAttemptId(id)) {
     return null;
   }
   const kind = raw.kind;
@@ -220,7 +296,7 @@ function parseAttempt(raw: unknown): LaneHistoryAttempt | null {
   const createdAtIso = new Date(createdAtMs).toISOString();
   const priorRaw = raw.priorAttemptId;
   const priorAttemptId = priorRaw === undefined ? null : priorRaw;
-  if (priorAttemptId !== null && typeof priorAttemptId !== 'string') {
+  if (priorAttemptId !== null && !isBoundedAttemptId(priorAttemptId)) {
     return null;
   }
   const head = readHeadCommit(raw);
@@ -278,13 +354,15 @@ function readSeatRole(raw: Record<string, unknown>): string | null {
 function readModel(raw: Record<string, unknown>): string | null {
   const runner = raw.runner;
   const runnerModel = runner !== undefined && runner !== null && isObject(runner) ? runner.model : undefined;
+  if (typeof runnerModel === 'string' && isPlainText(runnerModel)) {
+    return runnerModel;
+  }
   const selection = raw.seatSelection;
   const seatModel = selection !== undefined && selection !== null && isObject(selection) ? selection.model : undefined;
-  const candidate = typeof runnerModel === 'string' ? runnerModel : typeof seatModel === 'string' ? seatModel : null;
-  if (candidate === null) {
-    return null;
+  if (typeof seatModel === 'string' && isPlainText(seatModel)) {
+    return seatModel;
   }
-  return isPlainText(candidate) ? candidate : null;
+  return null;
 }
 
 function readUsage(raw: Record<string, unknown>): LaneHistoryUsage | null {
@@ -333,21 +411,18 @@ function parseReceipts(input: unknown): ReceiptsParseResult {
   if (!Array.isArray(input)) {
     return { ok: false, reason: 'invalid-input' };
   }
-  if (input.length > LANE_HISTORY_MAX_ATTEMPTS) {
+  if (input.length > LANE_HISTORY_MAX_RECEIPTS_PER_ATTEMPT) {
     return { ok: false, reason: 'too-large' };
   }
   const seenAttemptIds = new Set<string>();
   const readings: ParsedReading[] = [];
   for (let index = 0; index < input.length; index += 1) {
-    if (Object.getOwnPropertyDescriptor(input, index) === undefined) {
-      return { ok: false, reason: 'invalid-input' };
-    }
     const raw = input[index];
     if (!isObject(raw)) {
       return { ok: false, reason: 'invalid-input' };
     }
     const attemptId = raw.attemptId;
-    if (typeof attemptId !== 'string') {
+    if (!isBoundedAttemptId(attemptId)) {
       return { ok: false, reason: 'invalid-input' };
     }
     if (seenAttemptIds.has(attemptId)) {
@@ -368,9 +443,6 @@ function parseReceipts(input: unknown): ReceiptsParseResult {
     const rounds: LaneHistoryReviewRound[] = [];
     // Every row is validated whatever the outcome; only `found` readings contribute rounds.
     for (let row = 0; row < review.length; row += 1) {
-      if (Object.getOwnPropertyDescriptor(review, row) === undefined) {
-        return { ok: false, reason: 'invalid-input' };
-      }
       const parsed = parseReviewRound(review[row]);
       if (parsed === null) {
         return { ok: false, reason: 'invalid-input' };
@@ -467,6 +539,19 @@ function compareRounds(a: LaneHistoryReviewRound, b: LaneHistoryReviewRound): nu
   return 0;
 }
 
+function reviewStatusFor(
+  unknownStatus: boolean,
+  roundCount: number,
+): LaneHistoryHead['reviewStatus'] {
+  if (unknownStatus) {
+    return 'unknown';
+  }
+  if (roundCount === 0) {
+    return 'none';
+  }
+  return 'read';
+}
+
 function buildHistory(attempts: readonly LaneHistoryAttempt[], readings: readonly ParsedReading[]): LaneHistory {
   const readingByAttempt = new Map<string, ParsedReading>();
   for (const reading of readings) {
@@ -501,11 +586,7 @@ function buildHistory(attempts: readonly LaneHistoryAttempt[], readings: readonl
       }
     }
     rounds.sort(compareRounds);
-    const reviewStatus: LaneHistoryHead['reviewStatus'] = unknownStatus
-      ? 'unknown'
-      : rounds.length === 0
-        ? 'none'
-        : 'read';
+    const reviewStatus = reviewStatusFor(unknownStatus, rounds.length);
     heads.push({ headCommit: head, attemptIds, reviewStatus, rounds });
   }
   return {
