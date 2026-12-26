@@ -2250,27 +2250,30 @@ describe('AgyRunnerAdapter and its worktree wrapper on a shared worktree', () =>
   const stop = () => ({ ...session(), gracePeriodSeconds: 1 });
   const abort = () => ({ ...ref(), gracePeriodSeconds: 1 });
 
-  /** An executor on which a lane is running in every worktree: status exits 3, abort exits 0. */
-  function busyExecutor() {
+  /** An executor on which, by default, a lane runs in every worktree: status exits 3, abort exits 0. */
+  function busyExecutor(statusExit = 3) {
     const commands: string[] = [];
     const executor: CommandExecutorPort = {
       async run(argv: readonly string[]) {
         commands.push(argv.join(' '));
-        const exitCode = argv[1] === '--status' ? 3 : 0;
+        const exitCode = argv[1] === '--status' ? statusExit : 0;
         return { exitCode, signal: null, stdout: '', stderr: '' };
       },
     };
     return { executor, commands };
   }
 
-  function direct(options: Partial<AgyRunnerAdapterOptions> = {}) {
-    const { executor, commands } = busyExecutor();
+  function direct(options: Partial<AgyRunnerAdapterOptions> = {}, statusExit = 3) {
+    const { executor, commands } = busyExecutor(statusExit);
     const adapter = new AgyRunnerAdapter({ executor, agyRunBin: '/opt/agy-run', ...options });
     return { adapter, commands };
   }
 
-  function wrapped(lookup?: AgyRunnerAdapterOptions['resolveActiveAttemptIdsForWorktree']) {
-    const { adapter: real, commands } = direct();
+  function wrapped(
+    lookup?: AgyRunnerAdapterOptions['resolveActiveAttemptIdsForWorktree'],
+    statusExit = 3,
+  ) {
+    const { adapter: real, commands } = direct({}, statusExit);
     const inner = {
       describeCapabilities: vi.fn(() => real.describeCapabilities()),
       describeRunner: vi.fn(() => agyRecord()),
@@ -2427,14 +2430,18 @@ describe('AgyRunnerAdapter and its worktree wrapper on a shared worktree', () =>
       expect(homed.transfer.discard).not.toHaveBeenCalled();
     }
 
-    const orphan = direct({ resolveActiveAttemptIdsForWorktree: () => [] });
+    const orphanLookup = vi.fn(() => []);
+    const orphan = direct({ resolveActiveAttemptIdsForWorktree: orphanLookup });
     await expect(orphan.adapter.abortWorktreeRun(abort())).resolves.toMatchObject({ outcome: 'aborted' });
     expect(orphan.commands).toEqual([`/opt/agy-run --abort --dir ${HOME}`]);
+    expect(orphanLookup.mock.calls).toEqual([[HOME]]);
 
-    const homedOrphan = wrapped(() => []);
+    const homedLookup = vi.fn(() => []);
+    const homedOrphan = wrapped(homedLookup);
     await expect(homedOrphan.adapter.abortWorktreeRun(abort())).resolves.toMatchObject({ outcome: 'aborted' });
     expect(homedOrphan.inner.abortWorktreeRun).toHaveBeenCalledTimes(1);
     expect(homedOrphan.transfer.discard).toHaveBeenCalledTimes(1);
+    expect(homedLookup.mock.calls).toEqual([[HOME]]);
 
     const successor = wrapped();
     const held = await holdSuccessorStart(successor);
@@ -2496,11 +2503,109 @@ describe('AgyRunnerAdapter and its worktree wrapper on a shared worktree', () =>
   });
 
   it('accepts 64 active ids that all name the asking attempt', async () => {
-    const { adapter, commands } = direct({
-      resolveActiveAttemptIdsForWorktree: () => Array.from({ length: 64 }, () => 'att-1'),
-    });
+    const lookup = vi.fn(() => Array.from({ length: 64 }, () => 'att-1'));
+    const { adapter, commands } = direct({ resolveActiveAttemptIdsForWorktree: lookup });
     await expect(adapter.abortWorktreeRun(abort())).resolves.toMatchObject({ outcome: 'aborted' });
     expect(commands).toEqual([`/opt/agy-run --abort --dir ${HOME}`]);
+    expect(lookup.mock.calls).toEqual([[HOME]]);
+  });
+
+  it('reports neither ended nor terminated for a shared worktree on which a lane runs', async () => {
+    const shared = () => ['att-1', 'att-2'];
+    const unsure = { outcome: 'unknown', reason: 'Worktree is held by another agy attempt' };
+    const plain = direct({ resolveActiveAttemptIdsForWorktree: shared });
+    await expect(plain.adapter.inspectSession(session())).resolves.toEqual(NOTHING_OBSERVED);
+    await expect(plain.adapter.stopSession(stop())).resolves.toEqual(unsure);
+    expect(plain.commands.filter((command) => command.includes('--abort'))).toEqual([]);
+
+    const homed = wrapped(shared);
+    await expect(homed.adapter.inspectSession(session())).resolves.toEqual(NOTHING_OBSERVED);
+    await expect(homed.adapter.stopSession(stop())).resolves.toEqual(unsure);
+    expect(homed.inner.stopSession).not.toHaveBeenCalled();
+    expect(homed.transfer.discard).not.toHaveBeenCalled();
+  });
+
+  it('ends a session on a shared worktree once nothing runs there, without an abort or a discard', async () => {
+    const shared = () => ['att-1', 'att-2'];
+    for (const harness of [direct({ resolveActiveAttemptIdsForWorktree: shared }, 0), wrapped(shared, 0)]) {
+      await expect(harness.adapter.inspectSession(session())).resolves.toMatchObject({ workerCommand: 'ended' });
+      await expect(harness.adapter.stopSession(stop())).resolves.toMatchObject({ outcome: 'terminated' });
+      expect(harness.commands.filter((command) => command.includes('--abort'))).toEqual([]);
+      if ('transfer' in harness) expect(harness.transfer.discard).not.toHaveBeenCalled();
+    }
+  });
+
+  it('keeps the copy of a finished session while a lane runs, or may run, in it', async () => {
+    const finished = { ...session(), sessionId: 'conv-9' };
+    for (const statusExit of [3, 1]) {
+      const homed = wrapped(() => [], statusExit);
+      await expect(homed.adapter.inspectSession(finished)).resolves.toEqual(NOTHING_OBSERVED);
+      await expect(
+        homed.adapter.stopSession({ ...finished, gracePeriodSeconds: 1 }),
+      ).resolves.toMatchObject({ outcome: 'still-running' });
+      await expect(homed.adapter.inspectWorktreeRun(ref())).resolves.not.toMatchObject({ state: 'idle' });
+      expect(homed.transfer.discard).not.toHaveBeenCalled();
+    }
+
+    const idle = wrapped(() => [], 0);
+    await expect(idle.adapter.inspectSession(finished)).resolves.toMatchObject({ workerCommand: 'ended' });
+    expect(idle.transfer.discard).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats a terminal attempt as over whatever session id it recorded', async () => {
+    for (const sessionId of [null, 'conv-2']) {
+      for (const overrides of [
+        { state: 'cancelled' as const },
+        { state: 'collected' as const },
+        { state: 'ended' as const, ...receipt(true) },
+      ]) {
+        const { adapter, commands } = direct({ resolveAttempt: () => storedAttempt({ ...overrides, sessionId }) });
+        await expect(adapter.inspectSession(session())).resolves.toMatchObject({ workerCommand: 'ended' });
+        await expect(adapter.stopSession(stop())).resolves.toMatchObject({ outcome: 'terminated' });
+        expect(commands).toEqual([]);
+      }
+    }
+  });
+
+  it('does not report a start in flight on a copy as ended, and stops it once its copy is seeded', async () => {
+    const own = { ...session(), attemptId: 'att-2', sessionId: 'agy-att-2' };
+    for (const ids of [['att-9'], ['att-2', 'att-9']]) {
+      // Status answers idle, as it does once the abort has ended the lane.
+      const homed = wrapped(() => ids, 0);
+      const held = await holdSuccessorStart(homed);
+      await expect(homed.adapter.inspectSession(own)).resolves.toMatchObject({ workerCommand: 'active' });
+      await expect(
+        homed.adapter.stopSession({ ...own, gracePeriodSeconds: 1 }),
+      ).resolves.toMatchObject({ outcome: 'terminated' });
+      expect(homed.inner.stopSession).toHaveBeenCalledTimes(1);
+      held.end();
+      // The stop was recorded on the start, so its edits are not brought back.
+      await expect(held.started).resolves.toMatchObject({ outcome: 'refused' });
+      expect(homed.transfer.collect).not.toHaveBeenCalled();
+    }
+  });
+
+  it('does not report a start that has not seeded its copy as terminated on a shared worktree', async () => {
+    const own = { ...stop(), attemptId: 'att-2', sessionId: 'agy-att-2' };
+    for (const ids of [['att-9'], ['att-2', 'att-9']]) {
+      const homed = wrapped(() => ids, 0);
+      let seeded = (): void => undefined;
+      homed.transfer.exists.mockResolvedValueOnce({ status: 'absent' } as never);
+      homed.transfer.seed.mockImplementationOnce(
+        () =>
+          new Promise((done) => {
+            seeded = () => done({ status: 'seeded', seedTree: 'a'.repeat(40) });
+          }),
+      );
+      homed.inner.startSession.mockResolvedValue({ outcome: 'started', sessionId: 'conv-2' });
+      const started = homed.adapter.startSession(
+        makeStartRequest({ attemptId: 'att-2', worktreePath: HOME }),
+      );
+      await vi.waitFor(() => expect(homed.transfer.seed).toHaveBeenCalled());
+      await expect(homed.adapter.stopSession(own)).resolves.toMatchObject({ outcome: 'unknown' });
+      seeded();
+      await expect(started).resolves.toMatchObject({ outcome: 'started' });
+    }
   });
 
   it('refuses reserved keys, accessors and proxies on agy session and worktree requests', async () => {

@@ -458,6 +458,8 @@ describe('AgyWorktreeRunnerAdapter around a collect and a discard', () => {
     const start = runner.startSession(request);
     await held.running;
     await runner.stopSession(stop);
+    // The stop asked the copy too; only the blocked start's own look is counted.
+    inner.inspectWorktreeRun.mockClear();
     inner.inspectWorktreeRun.mockResolvedValue({ state: 'running', sessionId: 's' });
     held.end({ outcome: 'blocked', reason: 'x' });
     await expect(start).resolves.toMatchObject({ outcome: 'blocked' });

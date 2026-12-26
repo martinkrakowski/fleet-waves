@@ -130,6 +130,13 @@ describe.each([
     const aborted = agyRuns('--abort').map((argv) => argv[argv.length - 1]!);
     expect(aborted).toHaveLength(2);
     expect(aborted.every((path) => (worktreeHost === undefined ? path === HOME : path.startsWith(AGY_ROOT)))).toBe(true);
+
+    // One unfinished attempt on the same path is enough to take the orphan allowance away.
+    await repository.saveAttempt(attempt('att-new'));
+    for (const runner of runners) {
+      await expect(runner.abortWorktreeRun?.(abort)).resolves.toEqual(HELD);
+    }
+    expect(agyRuns('--abort')).toHaveLength(2);
   });
 
   it('keeps reporting a lane as running while another attempt holds the worktree', async () => {
@@ -138,6 +145,22 @@ describe.each([
 
     for (const runner of runners) {
       await expect(runner.inspectWorktreeRun?.(ref)).resolves.toMatchObject({ state: 'running' });
+      await expect(runner.abortWorktreeRun?.(abort)).resolves.toEqual(HELD);
     }
+  });
+
+  it('does not report a running attempt as terminated beside one ended without an authoritative receipt', async () => {
+    const { repository, runners, agyRuns } = compose(worktreeHost);
+    await repository.saveAttempt(attempt('att-old', { state: 'ended' }));
+    await repository.saveAttempt(attempt('att-new'));
+    const live = { ...ref, attemptId: 'att-new', sessionId: 'agy-att-new' };
+
+    for (const runner of runners) {
+      await expect(runner.stopSession({ ...live, gracePeriodSeconds: 1 })).resolves.toMatchObject({
+        outcome: 'unknown',
+      });
+      await expect(runner.inspectSession(live)).resolves.toMatchObject({ runnerReachable: 'unknown' });
+    }
+    expect(agyRuns('--abort')).toEqual([]);
   });
 });
