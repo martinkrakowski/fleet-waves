@@ -215,6 +215,7 @@ async function startScenario(options?: StartScenarioOptions): Promise<Scenario> 
   const fakes = createDryRunFakes(
     { attemptRepo: runtime.execution.attemptRepository, executionJournal: runtime.execution.executionJournal },
     clock.now,
+    'receipt',
   );
   const dispatchAttempt = options?.wrapDispatchAttempt
     ? options.wrapDispatchAttempt(fakes.dispatchAttempt, fakes)

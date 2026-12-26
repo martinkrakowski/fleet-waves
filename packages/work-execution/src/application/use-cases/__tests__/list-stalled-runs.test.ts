@@ -96,6 +96,15 @@ describe('ListStalledRunsUseCase (PT1a)', () => {
     expect(result.stalled[0]!).not.toHaveProperty('class');
   });
 
+  it('shows no age for a run whose journal cannot be read', async () => {
+    const repo = new LaneRunRepositoryAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+    await seed(repo, journal, RUN_A, 'wo-fleet-v2-rv4-2026-11-06', '2026-11-06T19:00:00.000Z', 'blocker');
+    const runJournal = { listForRun: async () => [null] as never };
+    const result = await new ListStalledRunsUseCase({ runRepo: repo, runJournal }).listStalledRuns({ nowIso: NOW });
+    expect(result).toMatchObject({ outcome: 'listed', stalled: [{ runId: RUN_A, state: 'unknown', ageMinutes: null }] });
+  });
+
   it('defaults the threshold to 30 and lists nothing under it', async () => {
     const repo = new LaneRunRepositoryAdapter();
     const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
