@@ -9,7 +9,11 @@
  */
 
 import type {
+  ForgeListedPullRequest,
   ForgeReadPort,
+  ListedPullRequestCiState,
+  ListPullRequestsRequest,
+  ListPullRequestsResult,
   ListMergedPullRequestsRequest,
   ListMergedPullRequestsResult,
   ListMergedPullRequestsSinceRequest,
@@ -2408,6 +2412,320 @@ export function parseMergedPullRequestsSincePage(stdout: unknown): MergedPullReq
   return { kind: 'page', pullRequests, minUpdatedAtMs, hasMore: cursor.hasMore, endCursor: cursor.endCursor };
 }
 
+// --- WB5c1b: open, plus recently merged or closed, pull requests --------------
+
+const LISTED_PULL_REQUEST_FIELDS = `number state headRefOid headRefName baseRefName title mergedAt closedAt updatedAt
+        statusCheckRollup {
+          contexts(first: 100) {
+            pageInfo { hasNextPage endCursor }
+            nodes { __typename ... on CheckRun { status conclusion } ... on StatusContext { state } }
+          }
+        }`;
+
+function listPullRequestsQuery(states: string, orderField: 'CREATED_AT' | 'UPDATED_AT'): string {
+  return `query($owner: String!, $repo: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: ${states}, first: 100, after: $after, orderBy: {field: ${orderField}, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        ${LISTED_PULL_REQUEST_FIELDS}
+      }
+    }
+  }
+}`;
+}
+
+/** Ordered by creation, which no update moves, so pages do not shift under the read. */
+export const LIST_OPEN_PULL_REQUESTS_QUERY = listPullRequestsQuery('OPEN', 'CREATED_AT');
+
+/** Ordered by last update, so the read can stop at the first page wholly older than the cutoff. */
+export const LIST_CLOSED_PULL_REQUESTS_QUERY = listPullRequestsQuery('[MERGED, CLOSED]', 'UPDATED_AT');
+
+/** Pages above this are never read, per query: a query still paginated after them is partial. */
+export const MAX_LIST_PULL_REQUESTS_PAGES = 5;
+
+const LISTED_PULL_REQUEST_KEYS: readonly string[] = [
+  'number',
+  'state',
+  'headRefOid',
+  'headRefName',
+  'baseRefName',
+  'title',
+  'mergedAt',
+  'closedAt',
+  'updatedAt',
+  'statusCheckRollup',
+];
+
+const PASSED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const FAILED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set([
+  'FAILURE',
+  'TIMED_OUT',
+  'CANCELLED',
+  'ACTION_REQUIRED',
+  'STARTUP_FAILURE',
+]);
+
+type ListedContextState = ListedPullRequestCiState | 'stale';
+
+/** The strongest first: the fold of a context list is the first of these present. */
+const LISTED_CONTEXT_PRECEDENCE: readonly ListedContextState[] = ['failed', 'stale', 'pending', 'passed'];
+
+function listedCheckRunState(node: unknown): ListedContextState | null {
+  const record = readExactPlainRecord(node, ['__typename', 'status', 'conclusion']);
+  if (record === null || typeof record.status !== 'string') {
+    return null;
+  }
+  const conclusion = record.conclusion;
+  if (record.status !== 'COMPLETED') {
+    return conclusion === null && IN_FLIGHT_CHECK_STATUSES.has(record.status) ? 'pending' : null;
+  }
+  if (typeof conclusion !== 'string') {
+    return null;
+  }
+  if (PASSED_CHECK_CONCLUSIONS.has(conclusion)) {
+    return 'passed';
+  }
+  if (FAILED_CHECK_CONCLUSIONS.has(conclusion)) {
+    return 'failed';
+  }
+  return conclusion === 'STALE' ? 'stale' : null;
+}
+
+function listedStatusContextState(node: unknown): ListedContextState | null {
+  const record = readExactPlainRecord(node, ['__typename', 'state']);
+  if (record === null || typeof record.state !== 'string') {
+    return null;
+  }
+  const state = mapStatusState(record.state);
+  if (state === 'other') {
+    return null;
+  }
+  if (state === 'success') {
+    return 'passed';
+  }
+  return state === 'failure' ? 'failed' : 'pending';
+}
+
+function listedContextState(node: unknown): ListedContextState | null {
+  const typename = objectAt(node)?.['__typename'];
+  if (typename === 'CheckRun') {
+    return listedCheckRunState(node);
+  }
+  return typename === 'StatusContext' ? listedStatusContextState(node) : null;
+}
+
+/** Every context is checked before the fold; null when any part of the rollup is unreadable. */
+function listedCiState(rollup: unknown): ListedPullRequestCiState | null {
+  if (rollup === null) {
+    return 'unknown';
+  }
+  const contexts = readExactPlainRecord(readExactPlainRecord(rollup, ['contexts'])?.contexts, ['pageInfo', 'nodes']);
+  if (contexts === null || !isPlainArray(contexts.nodes)) {
+    return null;
+  }
+  const cursor = pageCursor(contexts.pageInfo);
+  if (cursor === null) {
+    return null;
+  }
+  const states = new Set<ListedContextState>();
+  for (const node of contexts.nodes) {
+    const state = listedContextState(node);
+    if (state === null) {
+      return null;
+    }
+    states.add(state);
+  }
+  // Unread contexts could hold anything, so the state is not decided from a part.
+  if (cursor.hasMore) {
+    return 'unknown';
+  }
+  const strongest = LISTED_CONTEXT_PRECEDENCE.find((state) => states.has(state));
+  return strongest === undefined || strongest === 'stale' ? 'unknown' : strongest;
+}
+
+/** `null` stays null; a string must parse; anything else, the empty string included, is unreadable. */
+function listedTime(value: unknown): string | null | undefined {
+  if (value === null) {
+    return null;
+  }
+  return parseTimestamp(value) ?? undefined;
+}
+
+/** The merge and close times must agree with the state; null when they do not. */
+function listedStateAndTimes(
+  record: Record<string, unknown>,
+): Pick<ForgeListedPullRequest, 'state' | 'mergedAtIso' | 'closedAtIso'> | null {
+  const state = parseState(record.state);
+  const mergedAtIso = listedTime(record.mergedAt);
+  const closedAtIso = listedTime(record.closedAt);
+  if (state === null || mergedAtIso === undefined || closedAtIso === undefined) {
+    return null;
+  }
+  if ((state === 'merged') !== (mergedAtIso !== null)) {
+    return null;
+  }
+  if ((state === 'open' && closedAtIso !== null) || (state === 'closed' && closedAtIso === null)) {
+    return null;
+  }
+  return { state, mergedAtIso, closedAtIso };
+}
+
+interface ListedPullRequestNode {
+  readonly pullRequest: ForgeListedPullRequest;
+  readonly updatedAtMs: number;
+}
+
+function parseListedPullRequestNode(node: unknown): ListedPullRequestNode | null {
+  const record = readExactPlainRecord(node, LISTED_PULL_REQUEST_KEYS);
+  if (record === null) {
+    return null;
+  }
+  const number = parseSafeInteger(record.number);
+  const headSha = parseHex40(record.headRefOid);
+  const headRef = record.headRefName;
+  const baseRef = record.baseRefName;
+  const title = record.title;
+  const updatedAtIso = listedTime(record.updatedAt);
+  const times = listedStateAndTimes(record);
+  const ciState = listedCiState(record.statusCheckRollup);
+  if (number === null || number > MAX_PULL_REQUEST_NUMBER || headSha === null || times === null || ciState === null) {
+    return null;
+  }
+  if (!isScreenedRefName(headRef) || !isScreenedRefName(baseRef) || typeof updatedAtIso !== 'string') {
+    return null;
+  }
+  if (typeof title !== 'string' || !isPlainUtf8Text(title)) {
+    return null;
+  }
+  return {
+    pullRequest: {
+      number,
+      headSha,
+      headRef,
+      baseRef,
+      title: isSecretShapedText(title) ? WITHHELD_TITLE : capTitleAtTokenBoundary(title),
+      ...times,
+      ciState,
+    },
+    updatedAtMs: Date.parse(updatedAtIso),
+  };
+}
+
+/** The pure parse of one page of either pull-request query. */
+export type ListPullRequestsPageParse =
+  | {
+      readonly kind: 'page';
+      readonly pullRequests: readonly ForgeListedPullRequest[];
+      /** The newest `updatedAt` on the page; null when the page is empty. */
+      readonly maxUpdatedAtMs: number | null;
+      readonly hasMore: boolean;
+      readonly endCursor: string | null;
+    }
+  | { readonly kind: 'fail'; readonly reason: MergedPullRequestUnavailableReason };
+
+/** One bad node makes the whole page unreadable, never a shorter list. */
+export function parseListPullRequestsPage(stdout: unknown): ListPullRequestsPageParse {
+  const unreadable: ListPullRequestsPageParse = { kind: 'fail', reason: 'unreadable-pull-requests' };
+  const connection = mergedPullRequestsConnection(stdout);
+  if (connection === null) {
+    return unreadable;
+  }
+  const pullRequests: ForgeListedPullRequest[] = [];
+  let maxUpdatedAtMs: number | null = null;
+  for (const node of connection.nodes as readonly unknown[]) {
+    const parsed = parseListedPullRequestNode(node);
+    if (parsed === null) {
+      return unreadable;
+    }
+    pullRequests.push(parsed.pullRequest);
+    maxUpdatedAtMs = Math.max(maxUpdatedAtMs ?? parsed.updatedAtMs, parsed.updatedAtMs);
+  }
+  const cursor = pageCursor(connection.pageInfo);
+  if (cursor === null) {
+    return unreadable;
+  }
+  return { kind: 'page', pullRequests, maxUpdatedAtMs, hasMore: cursor.hasMore, endCursor: cursor.endCursor };
+}
+
+interface ListPullRequestsPlan {
+  readonly repository: { readonly owner: string; readonly repo: string };
+  readonly sinceMs: number;
+  readonly limit: number;
+  readonly timeoutMs: number | undefined;
+}
+
+type ListPullRequestsScreen =
+  | { readonly ok: true; readonly plan: ListPullRequestsPlan }
+  | { readonly ok: false; readonly reason: MergedPullRequestUnavailableReason };
+
+/** `repository` in the answer is still unvalidated data; null when the request is malformed. */
+function readListPullRequestsRequest(request: unknown): {
+  readonly repository: Record<string, unknown> | null;
+  readonly sinceMs: number;
+  readonly limit: number;
+  readonly timeoutMs: number | undefined;
+} | null {
+  const snapped = snapshotPlainData(request, types.isProxy);
+  if (!snapped.ok) {
+    return null;
+  }
+  const record = readPlainRecordWithOptionalKeys(snapped.value, ['mergedSince'], ['repository', 'limit', 'timeoutMs']);
+  if (record === null) {
+    return null;
+  }
+  const sinceMs = parseStrictUtcInstantMs(record.mergedSince);
+  const limit = record.limit === undefined ? MAX_MERGED_PULL_REQUESTS : parseSafeInteger(record.limit);
+  const timeoutMs = record.timeoutMs;
+  if (sinceMs === null || sinceMs > Date.now() + MERGED_SINCE_FUTURE_SKEW_MS) {
+    return null;
+  }
+  if (limit === null || limit > MAX_MERGED_PULL_REQUESTS) {
+    return null;
+  }
+  if (timeoutMs !== undefined && typeof timeoutMs !== 'number') {
+    return null;
+  }
+  let repository: Record<string, unknown> | null = null;
+  if (record.repository !== undefined) {
+    repository = readExactPlainRecord(record.repository, ['owner', 'repo']);
+    if (repository === null) {
+      return null;
+    }
+  }
+  return { repository, sinceMs, limit, timeoutMs };
+}
+
+/** Listed when open; otherwise only when merged or closed at or after the cutoff. */
+function isWithinListWindow(entry: ForgeListedPullRequest, sinceMs: number): boolean {
+  const endedAtIso = entry.mergedAtIso ?? entry.closedAtIso;
+  return endedAtIso === null || Date.parse(endedAtIso) >= sinceMs;
+}
+
+/**
+ * Adds one page to the combined result. A number repeated within one query, or
+ * a state the query did not ask for, is unreadable. A later query's entry
+ * replaces an earlier one for the same number.
+ */
+function collectListedPage(
+  pullRequests: readonly ForgeListedPullRequest[],
+  openQuery: boolean,
+  sinceMs: number,
+  seen: Set<number>,
+  combined: Map<number, ForgeListedPullRequest>,
+): boolean {
+  for (const entry of pullRequests) {
+    if (seen.has(entry.number) || (entry.state === 'open') !== openQuery) {
+      return false;
+    }
+    seen.add(entry.number);
+    if (isWithinListWindow(entry, sinceMs)) {
+      combined.set(entry.number, entry);
+    }
+  }
+  return true;
+}
+
 export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
   private readonly owner?: string;
   private readonly repo?: string;
@@ -2920,6 +3238,83 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     } catch {
       return { outcome: 'unavailable', reason: 'invalid-request' };
     }
+  }
+
+  async listPullRequests(request: ListPullRequestsRequest): Promise<ListPullRequestsResult> {
+    try {
+      const screened = this.screenListPullRequests(request);
+      if (!screened.ok) {
+        return { outcome: 'unavailable', reason: screened.reason };
+      }
+      const { plan } = screened;
+      const deadlineMs = this.readDeadlineMs(plan.timeoutMs);
+      const combined = new Map<number, ForgeListedPullRequest>();
+      // Open first: a pull request that ends between the two reads is then kept as merged or closed.
+      for (const openQuery of [true, false]) {
+        const failed = await this.readListedPages(plan, openQuery, deadlineMs, combined);
+        if (failed !== null) {
+          return { outcome: 'unavailable', reason: failed };
+        }
+      }
+      return {
+        outcome: 'listed',
+        pullRequests: [...combined.values()].sort((left, right) => left.number - right.number),
+      };
+    } catch {
+      return { outcome: 'unavailable', reason: 'invalid-request' };
+    }
+  }
+
+  private screenListPullRequests(request: unknown): ListPullRequestsScreen {
+    const read = readListPullRequestsRequest(request);
+    if (read === null) {
+      return { ok: false, reason: 'invalid-request' };
+    }
+    const { sinceMs, limit, timeoutMs } = read;
+    if (this.runGh === undefined) {
+      return { ok: false, reason: 'forge-not-configured' };
+    }
+    const repository = read.repository ?? { owner: this.owner, repo: this.repo };
+    if (!isValidRepository(repository)) {
+      return { ok: false, reason: 'invalid-repository' };
+    }
+    return { ok: true, plan: { repository, sinceMs, limit, timeoutMs } };
+  }
+
+  /** Reads one of the two queries into `combined`; the answer is the failure reason, or null when complete. */
+  private async readListedPages(
+    plan: ListPullRequestsPlan,
+    openQuery: boolean,
+    deadlineMs: number,
+    combined: Map<number, ForgeListedPullRequest>,
+  ): Promise<MergedPullRequestUnavailableReason | null> {
+    const query = openQuery ? LIST_OPEN_PULL_REQUESTS_QUERY : LIST_CLOSED_PULL_REQUESTS_QUERY;
+    const seen = new Set<number>();
+    let cursor: string | null = null;
+    for (let pageIndex = 0; pageIndex < MAX_LIST_PULL_REQUESTS_PAGES; pageIndex += 1) {
+      const args = graphqlPageArgs(query, plan.repository.owner, plan.repository.repo, [], cursor);
+      const fetched = await this.readGraphqlStdout(args, deadlineMs - Date.now());
+      if (fetched.kind !== 'stdout') {
+        return MERGED_TRANSPORT[fetched.kind];
+      }
+      const page = parseListPullRequestsPage(fetched.stdout);
+      if (page.kind === 'fail') {
+        return page.reason;
+      }
+      if (!collectListedPage(page.pullRequests, openQuery, plan.sinceMs, seen, combined)) {
+        return 'unreadable-pull-requests';
+      }
+      if (combined.size > plan.limit) {
+        return 'partial-pull-requests';
+      }
+      // An open pull request is listed whatever its age, so only the other query stops early.
+      const pageIsOld = !openQuery && page.maxUpdatedAtMs !== null && page.maxUpdatedAtMs < plan.sinceMs;
+      if (!page.hasMore || pageIsOld) {
+        return null;
+      }
+      cursor = page.endCursor;
+    }
+    return 'partial-pull-requests';
   }
 
   /**

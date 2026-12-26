@@ -453,6 +453,46 @@ export type ListMergedPullRequestsSinceResult =
   | { readonly outcome: 'listed'; readonly pullRequests: readonly MergedPullRequestSinceSummary[] }
   | { readonly outcome: 'unavailable'; readonly reason: MergedPullRequestUnavailableReason };
 
+// --- WB5c1b: open, plus recently merged or closed, pull requests -------------
+
+/**
+ * The folded CI state of one pull request's head. `unknown` covers no rollup,
+ * no contexts, more contexts than one read carries and a stale check.
+ */
+export type ListedPullRequestCiState = 'pending' | 'passed' | 'failed' | 'unknown';
+
+export interface ForgeListedPullRequest {
+  readonly number: number;
+  readonly state: PullRequestState;
+  /** The head commit: 40 lowercase hex characters. */
+  readonly headSha: string;
+  readonly headRef: string;
+  readonly baseRef: string;
+  /** Capped to 200 UTF-8 bytes; a secret-shaped title is withheld. */
+  readonly title: string;
+  /** Set only for a merged pull request. */
+  readonly mergedAtIso: string | null;
+  /** Null for an open pull request, set for a closed unmerged one. */
+  readonly closedAtIso: string | null;
+  readonly ciState: ListedPullRequestCiState;
+}
+
+export interface ListPullRequestsRequest {
+  /** Overrides the adapter's configured repository for one read. */
+  readonly repository?: ForgeRepositoryRef;
+  /** A strict ISO-8601 UTC instant; a pull request merged or closed at or after it is listed. */
+  readonly mergedSince: string;
+  /** Bound on the whole result, in `1..MAX_MERGED_PULL_REQUESTS`; absent means that maximum. */
+  readonly limit?: number;
+  /** Optional cap (ms) on the whole read, both queries together. */
+  readonly timeoutMs?: number;
+}
+
+/** A partial or unreadable answer is `unavailable`, never an empty or truncated list. */
+export type ListPullRequestsResult =
+  | { readonly outcome: 'listed'; readonly pullRequests: readonly ForgeListedPullRequest[] }
+  | { readonly outcome: 'unavailable'; readonly reason: MergedPullRequestUnavailableReason };
+
 export interface ForgeReadPort {
   /**
    * Read one pull request's changed file paths (fewer than
@@ -506,6 +546,13 @@ export interface ForgeReadPort {
    * caller without it refuses instead of assuming success.
    */
   listMergedPullRequestsSince?(request: ListMergedPullRequestsSinceRequest): Promise<ListMergedPullRequestsSinceResult>;
+  /**
+   * List every open pull request whatever its age, plus those merged or closed
+   * at or after `mergedSince`, each with title and CI state, ordered by number;
+   * mutates nothing. A partial, oversized or unreadable answer is unavailable,
+   * never a shorter list. Optional so a caller without it refuses.
+   */
+  listPullRequests?(request: ListPullRequestsRequest): Promise<ListPullRequestsResult>;
   /**
    * List every open pull request against one base branch (fully paginated);
    * mutates nothing.
