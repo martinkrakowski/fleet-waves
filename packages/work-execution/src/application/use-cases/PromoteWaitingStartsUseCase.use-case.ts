@@ -6,8 +6,8 @@
  * A start is marked as called on its record before the start port is called,
  * and a retry uses the record's own run and attempt ids, so a crash between any
  * two steps continues the same start and never makes a second one. The mark and
- * the start happen inside one hold of the start lock, after the work orders are
- * read and judged again there.
+ * the start happen inside one hold of the start lock, after the work orders and
+ * the runs are read and judged again there.
  *
  * A record whose start was called and has no run is never removed or settled
  * until `abandonStart` has answered `abandoned` or `refused run-exists`.
@@ -37,9 +37,8 @@ export interface PromoteWaitingStartsDependencies {
   readonly runs: Pick<LaneRunRepositoryPort, 'list'>;
   readonly start: Pick<StartLaneRunPort, 'abandonStart' | 'startLaneRun'>;
   /**
-   * The most starts in one pass that answer `started`, or `incomplete` on a record whose
-   * start was not called before. A retry that stays `incomplete` is bounded by the store's
-   * record limit only.
+   * The most starts in one pass that answer `started` or `incomplete`, counted apart for
+   * records whose start was not called before and for retries.
    */
   readonly maxPerPass: number;
   readonly workOrders: Pick<WorkOrderRepositoryPort, 'listWorkOrdersByProject'>;
@@ -77,11 +76,13 @@ type Checked =
   | { readonly kind: 'skip'; readonly code: string }
   | { readonly kind: 'dropped' };
 
-/** One start under the lock: its report code, and whether it counts toward the pass limit. */
+/** One start under the lock. */
 interface Attempted {
   readonly code: string;
+  /** Whether it counts toward the pass limit. */
   readonly counted: boolean;
-  readonly started: boolean;
+  /** False when the record is gone or dropped: the code goes to the report only. */
+  readonly noted: boolean;
 }
 
 /** A note refused this way met a record that was dropped, replaced or removed: the code stands. */
@@ -91,7 +92,7 @@ const CODE = /^[a-z0-9-]{1,64}$/;
 
 const skip = (code: string): Checked => ({ kind: 'skip', code });
 
-const notStarted = (code: string): Attempted => ({ code, counted: false, started: false });
+const notStarted = (code: string): Attempted => ({ code, counted: false, noted: true });
 
 /** A start answer's own word, when it has the shape of a code; never free text. */
 const codeWord = (value: unknown): string => (typeof value === 'string' && CODE.test(value) ? value : 'start-failed');
@@ -114,15 +115,15 @@ function briefOf(record: WaitingStartRecord, payload: unknown): PrepareBriefPack
 const isForBase = (brief: PrepareBriefPackageRequest, order: WorkOrderRecord): boolean =>
   brief.baseCommit === order.baseCommit;
 
-/** What a start answer other than `started` records; `firstCall`: the start was not called before. */
-function unstarted(result: StartLaneRunResult, firstCall: boolean): Attempted {
+/** What a start answer other than `started` records. */
+function unstarted(result: StartLaneRunResult): Attempted {
   switch (result.outcome) {
     case 'refused':
       return notStarted(codeWord(result.reason));
     case 'no-capacity':
       return notStarted(codeWord(result.reason ?? 'no-capacity'));
     case 'incomplete':
-      return { code: codeWord(`incomplete-${result.step}`), counted: firstCall, started: false };
+      return { code: codeWord(`incomplete-${result.step}`), counted: true, noted: true };
     default:
       return notStarted('start-failed');
   }
@@ -222,7 +223,8 @@ export class PromoteWaitingStartsUseCase {
       return;
     }
     const withRuns = runs.map((run) => run.workOrderId);
-    let counted = 0;
+    // New starts and retries have a limit each, so neither can use up the other's.
+    const counted = { first: 0, retry: 0 };
     for (const record of waiting) {
       const checked = await this.check(record, orders.get(record.projectId)!, withRuns, nowIso, mayStart, entries);
       if (checked.kind === 'dropped') continue;
@@ -230,17 +232,18 @@ export class PromoteWaitingStartsUseCase {
         await this.note(record, checked.code, nowIso, entries);
         continue;
       }
+      const kind = record.startCalledAtIso === null ? 'first' : 'retry';
       // A limit that is not a number starts nothing.
-      if (!(counted < this.deps.maxPerPass)) {
+      if (!(counted[kind] < this.deps.maxPerPass)) {
         await this.note(record, 'pass-limit', nowIso, entries);
         continue;
       }
-      const attempted = await this.startLocked(record, checked.brief, withRuns, nowIso, mayStart);
-      if (attempted.counted) counted += 1;
-      if (attempted.started) {
-        entries.set(record.workOrderId, attempted.code);
-      } else {
+      const attempted = await this.startLocked(record, checked.brief, nowIso, mayStart);
+      if (attempted.counted) counted[kind] += 1;
+      if (attempted.noted) {
         await this.note(record, attempted.code, nowIso, entries);
+      } else {
+        entries.set(record.workOrderId, attempted.code);
       }
     }
   }
@@ -294,22 +297,28 @@ export class PromoteWaitingStartsUseCase {
   }
 
   /**
-   * Under the start lock only: judges the work orders as they are now, and records a drop.
-   * Answers the code that stops the start, or null.
+   * Under the start lock only: judges the work orders and runs as they are now, and records
+   * a drop. Answers what stops the start, or null.
    */
   private async recheck(
     record: WaitingStartRecord,
     brief: PrepareBriefPackageRequest,
-    withRuns: readonly string[],
     nowIso: string,
-  ): Promise<string | null> {
+  ): Promise<Attempted | null> {
+    const runs = await this.listRuns();
+    if (runs === null) return notStarted('runs-unreadable');
+    // The run is the record of what happened: the next pass removes the record.
+    if (runs.some((run) => run.runId === record.runId)) return notStarted('run-exists');
     const orders = (await this.readOrders([record]))?.get(record.projectId);
-    if (orders === undefined) return 'work-orders-unreadable';
+    if (orders === undefined) return notStarted('work-orders-unreadable');
+    const withRuns = runs.map((run) => run.workOrderId);
     const decision = decideWaitingStart(record.workOrderId, orders, withRuns, this.deps.isProxy);
-    if (decision.kind === 'wait') return decision.code;
-    if (decision.kind === 'drop') return this.drop(record, decision.code, nowIso);
+    if (decision.kind === 'wait') return notStarted(decision.code);
+    if (decision.kind === 'drop') {
+      return { code: await this.drop(record, decision.code, nowIso), counted: false, noted: false };
+    }
     const order = orders.find((candidate) => candidate.id === record.workOrderId)!;
-    return isForBase(brief, order) ? null : 'brief-changed';
+    return isForBase(brief, order) ? null : notStarted('brief-changed');
   }
 
   private async overlapOf(order: WorkOrderRecord): Promise<WaitingStartOpenPrAnswer> {
@@ -323,11 +332,10 @@ export class PromoteWaitingStartsUseCase {
   private async startLocked(
     record: WaitingStartRecord,
     brief: PrepareBriefPackageRequest,
-    withRuns: readonly string[],
     nowIso: string,
     mayStart: MayStart,
   ): Promise<Attempted> {
-    const locked = await this.deps.pass.withStartLock(() => this.start(record, brief, withRuns, nowIso, mayStart));
+    const locked = await this.deps.pass.withStartLock(() => this.start(record, brief, nowIso, mayStart));
     return locked.outcome === 'ran' ? locked.value : notStarted(locked.reason);
   }
 
@@ -335,7 +343,6 @@ export class PromoteWaitingStartsUseCase {
   private async start(
     record: WaitingStartRecord,
     brief: PrepareBriefPackageRequest,
-    withRuns: readonly string[],
     nowIso: string,
     mayStart: MayStart,
   ): Promise<Attempted> {
@@ -346,8 +353,8 @@ export class PromoteWaitingStartsUseCase {
     if (current === undefined || current.status !== 'waiting' || current.holdCode !== null) {
       return notStarted('record-changed');
     }
-    const stopped = await this.recheck(current, brief, withRuns, nowIso);
-    if (stopped !== null) return notStarted(stopped);
+    const stopped = await this.recheck(current, brief, nowIso);
+    if (stopped !== null) return stopped;
     try {
       if (!(await allows(mayStart))) return notStarted('halted');
     } catch {
@@ -363,14 +370,14 @@ export class PromoteWaitingStartsUseCase {
         brief,
         nowIso,
       });
-      if (result.outcome !== 'started') return unstarted(result, current.startCalledAtIso === null);
+      if (result.outcome !== 'started') return unstarted(result);
     } catch {
       return notStarted('start-failed');
     }
     const removed = await this.deps.store.remove(workOrderId, runId);
     const droppedMeanwhile = removed.outcome === 'removed' && removed.status === 'dropped';
     const done = droppedMeanwhile ? 'started-after-drop' : 'started';
-    return { code: codeOf(removed, 'remove', done), counted: true, started: true };
+    return { code: codeOf(removed, 'remove', done), counted: true, noted: false };
   }
 
   /** Whether the record now durably says its start was called. */

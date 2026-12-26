@@ -772,6 +772,90 @@ describe('PromoteWaitingStartsUseCase', () => {
     await expectKept(await changing([order('wo-a')], [moved]), 'brief-changed');
   });
 
+  const runOf = (runId: string, workOrderId: string) => ({ runId, workOrderId }) as LaneRunRecord;
+
+  it.each([
+    ['its run id', runOf(RUN_A, 'wo-run'), 'run-exists'],
+    ['its work order', runOf(RUN_B, 'wo-a'), 'has-run'],
+  ])('does not start a unit when a run carrying %s appears before the lock', async (_case, appeared, code) => {
+    const h = await ready();
+    h.listRuns.mockResolvedValueOnce([]).mockResolvedValueOnce([appeared]);
+    expect(await h.run()).toEqual(ran([entry(code)]));
+    expect(h.startLaneRun).not.toHaveBeenCalled();
+    expect((await stored())[0]).toMatchObject({ lastCode: code, startCalledAtIso: null });
+  });
+
+  it('does not start when the runs cannot be read under the lock', async () => {
+    const h = await ready();
+    h.listRuns.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('boom'));
+    await expectKept(h, 'runs-unreadable');
+  });
+
+  it('does not mark a unit that an earlier start of the same pass gave a run', async () => {
+    const h = await three();
+    const runs: LaneRunRecord[] = [];
+    h.listRuns.mockImplementation(async () => [...runs]);
+    // The first start, of wo-c, leaves a run for wo-a behind.
+    h.startLaneRun.mockImplementationOnce(async (request) => {
+      runs.push(runOf(RUN_C, 'wo-c'), runOf('run-other', 'wo-a'));
+      return startedAnswer(request);
+    });
+    expect(await h.run()).toEqual(ran([entry('started', 'wo-c'), entry('has-run'), entry('started', 'wo-b')]));
+    expect(h.startLaneRun.mock.calls.map(([r]) => r.runId)).toEqual([RUN_C, RUN_B]);
+    expect(await stored()).toMatchObject([{ workOrderId: 'wo-a', status: 'dropped', startCalledAtIso: null }]);
+  });
+
+  it('keeps the drop code of a unit dropped under the lock and notes nothing', async () => {
+    await seed('waiting');
+    const note = vi.fn(async () => ({ outcome: 'unavailable' as const }));
+    const h = harness({ store: storeWith({ note }) });
+    h.listOrders.mockResolvedValueOnce([order('wo-a')]).mockResolvedValueOnce([order('wo-a', { state: 'stopped' })]);
+    expect(await h.run()).toEqual(ran([entry('order-terminal')]));
+    expect(await savedReport()).toEqual(ran([entry('order-terminal')]));
+    expect(note).not.toHaveBeenCalled();
+  });
+
+  /** Two retries, or three, ahead of or behind one new unit, all retries staying incomplete. */
+  async function retriesAndOneNew(newReleasedAtIso: string, maxPerPass: number) {
+    const units = [
+      ['wo-a', RUN_A, '2026-12-01T09:01:00.000Z'],
+      ['wo-b', RUN_B, '2026-12-01T09:02:00.000Z'],
+      ['wo-c', RUN_C, '2026-12-01T09:03:00.000Z'],
+    ] as const;
+    for (const [id, runId, releasedAtIso] of units) {
+      await store.release({ ...waiting(id, runId, ATTEMPT_A), releasedAtIso }, payloadOf(id));
+      await store.markStartCalled(id, runId, CALLED);
+    }
+    const fresh = 'run-01JB000000000000000000000D';
+    await store.release({ ...waiting('wo-d', fresh, ATTEMPT_A), releasedAtIso: newReleasedAtIso }, payloadOf('wo-d'));
+    const h = harness({ orders: ['wo-a', 'wo-b', 'wo-c', 'wo-d'].map((id) => order(id)), maxPerPass });
+    h.startLaneRun.mockImplementation(async (request) =>
+      request.runId === fresh
+        ? startedAnswer(request)
+        : { outcome: 'incomplete', runId: request.runId, attemptId: request.attemptId, step: 'brief', reason: 'x' },
+    );
+    return h;
+  }
+
+  it('bounds retries by their own limit and still starts a new unit behind them', async () => {
+    const h = await retriesAndOneNew('2026-12-01T09:04:00.000Z', 2);
+    expect(await h.run()).toEqual(
+      ran([
+        entry('incomplete-brief'),
+        entry('incomplete-brief', 'wo-b'),
+        entry('pass-limit', 'wo-c'),
+        entry('started', 'wo-d'),
+      ]),
+    );
+    expect(h.startLaneRun).toHaveBeenCalledTimes(3);
+  });
+
+  it('retries a start behind new starts that used up their limit', async () => {
+    const h = await retriesAndOneNew('2026-12-01T09:00:00.000Z', 1);
+    await h.run();
+    expect(h.startLaneRun.mock.calls.map(([r]) => r.runId)).toEqual(['run-01JB000000000000000000000D', RUN_A]);
+  });
+
   it('does not start a record replaced during the pass', async () => {
     const h = await ready();
     h.openPrOverlap.mockImplementationOnce(async () => {
