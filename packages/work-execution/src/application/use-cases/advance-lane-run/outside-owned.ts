@@ -7,15 +7,18 @@
 import { failingTestReportsOf } from '../../../domain/gate-failure-report.js';
 import type { FailingTestReport } from '../../../domain/gate-failure-report.js';
 import { isRenderableHandoverPath } from '../../../domain/lane-run-handover.js';
+import { parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { ParkCause } from '../../../domain/park-causes.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
-import type { AttemptRecord } from '../../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
-import { hasUnreadableGateRow, nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { hasUnreadableGateRow, nonPassingGatePredicatesOf, storedDetailOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { fixingFailureSourceOf } from './fixing-source.js';
+import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { performPark } from './step-context.js';
 import type { AdvanceStepContext } from './step-context.js';
 
@@ -96,6 +99,9 @@ export interface OutsideOwnedGate {
   readonly spent: readonly FailingTestReport[] | null;
 }
 
+/** The accept detail of a head whose slow gate passed only on the second run. */
+export const SECOND_RUN_PASS_DETAIL = 'passed-on-second-run';
+
 const NOT_OUTSIDE: OutsideOwnedGate = { onlyOutside: false, spent: null };
 
 /**
@@ -133,6 +139,185 @@ export async function outsideOwnedGateOf(
     return { onlyOutside: true, spent: same ? failingTestReportsOf(now.files, now.tails) : null };
   } catch {
     return NOT_OUTSIDE;
+  }
+}
+
+/** The accept keys at the head whose slow gate failed. */
+function slowRejectionsAt(entries: readonly LaneRunJournalEntryRecord[], runId: string, head: string, detail: string): number {
+  const keys = new Set<string>();
+  for (const entry of entries) {
+    if (entry.kind !== 'result' || entry.runId !== runId || entry.key === null || entry.detail !== detail) continue;
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed !== null && parsed.kind === 'step' && parsed.step === 'accept' && parsed.head12 === head.slice(0, 12)) {
+      keys.add(entry.key);
+    }
+  }
+  return keys.size;
+}
+
+const claimId = (attemptId: string, head: string): string => `${attemptId}:accept:second-run:${head}`;
+
+interface SecondRunClaim {
+  readonly attemptId: string;
+  readonly failedFirst: readonly FailingTestReport[];
+}
+
+/** The durable record that the one re-run at this head was started, whichever attempt started it. Throws when unreadable. */
+async function claimAt(ctx: AdvanceStepContext, record: LaneRunRecord, head: string): Promise<SecondRunClaim | null> {
+  for (const attemptId of record.attemptIds) {
+    const journal = await ctx.deps.executionJournal!.listJournalEntriesForAttempt(attemptId);
+    const entry = journal.find((candidate) => candidate.id === claimId(attemptId, head));
+    if (entry === undefined) continue;
+    // A detail that does not decode throws below, which reads as unknown.
+    const failedFirst = storedDetailOf(entry)?.failedFirst as readonly { file: string; test: string | null }[];
+    return { attemptId, failedFirst: failedFirst.map(({ file, test }) => ({ file, test, excerpt: null })) };
+  }
+  return null;
+}
+
+/**
+ * The tests a fix round that changed nothing was handed, when its head is owed one more slow-gate run: exactly one
+ * slow-gate failure at the head, and every failing test known and none in an owned path. Throws when a fact it
+ * needs cannot be read.
+ */
+async function owedRerunOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  latest: AttemptRecord,
+  head: string,
+): Promise<readonly FailingTestReport[] | null> {
+  const previous = await ctx.deps.attemptRepo.findAttemptById(latest.priorAttemptId!);
+  if (previous === null || previous.artifacts === null) throw new Error('the prior attempt cannot be read');
+  if (previous.artifacts.headCommit !== head || slowRejectionsAt(entries, record.runId, head, 'slow-gate') !== 1) return null;
+  const owned = (await ctx.deps.workOrderRepo?.findWorkOrderById(record.workOrderId))?.ownedPaths;
+  if (owned === undefined || owned.length === 0) throw new Error('the owned paths cannot be read');
+  const before = await failureOf(ctx, previous, owned);
+  return before.files === null ? null : failingTestReportsOf(before.files, before.tails);
+}
+
+/** The head of an unchanged-or-not fix round that may be a second run, else null: an unknown head never is. */
+function rerunHeadOf(ctx: AdvanceStepContext, latest: AttemptRecord | null): string | null {
+  if (ctx.deps.gatePhases !== true || latest === null || latest.kind !== 'fix' || latest.priorAttemptId === null) return null;
+  return latest.artifacts?.headCommit ?? null;
+}
+
+/**
+ * The one more slow-gate run at the same head that is still to be started, for the gathering step: the tests that
+ * failed first, else null. Null once it was started, and whenever anything cannot be read.
+ */
+export async function unownedSlowRerunOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  latest: AttemptRecord | null,
+): Promise<readonly FailingTestReport[] | null> {
+  try {
+    const head = rerunHeadOf(ctx, latest);
+    if (head === null || (await claimAt(ctx, record, head)) !== null) return null;
+    return await owedRerunOf(ctx, record, entries, latest!, head);
+  } catch {
+    return null;
+  }
+}
+
+export type SlowRunKind =
+  /** Not a re-run: the slow gate runs as usual. */
+  | { readonly kind: 'usual' }
+  /**
+   * The one re-run, claimed: the same stored gate run is asked for however often this is repeated. `storedIn` names
+   * the attempt whose re-run already passed: a later attempt at the head reads that stored result.
+   */
+  | { readonly kind: 'second'; readonly failedFirst: readonly FailingTestReport[]; readonly storedIn?: string }
+  /** The head already had its two results: the slow gate is not run again. */
+  | { readonly kind: 'spent' }
+  | { readonly kind: 'unknown' };
+
+/** The frozen acceptance spec and check names of an attempt. Throws when they cannot be read and verified. */
+async function frozenChecksOf(ctx: AdvanceStepContext, attempt: AttemptRecord | null): Promise<string> {
+  const manifest = attempt === null ? null : await readVerifiedFrozenManifest(attempt, ctx.deps.artifactPort, ctx.deps.computeDigest);
+  if (manifest === null) throw new Error('the frozen checks cannot be read');
+  return JSON.stringify([manifest.acceptanceSpec, manifest.acceptanceChecks]);
+}
+
+/**
+ * What the accept may run at this head. A re-run is recorded here, before the slow gate is asked. The limit is on
+ * results, not runs: at most two slow-gate results (passed or failed) per head. A run that stopped before its result
+ * was stored, or answered `unknown`, gave no result, so running again then is right.
+ */
+export async function slowRunKindOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  recordedAtIso: string,
+): Promise<SlowRunKind> {
+  try {
+    const head = rerunHeadOf(ctx, latest);
+    if (head === null) return { kind: 'usual' };
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    if (slowRejectionsAt(entries, record.runId, head, 'slow-gate') === 0) return { kind: 'usual' };
+    const claim = await claimAt(ctx, record, head);
+    if (claim !== null) {
+      if (claim.attemptId === latest.id) return { kind: 'second', failedFirst: claim.failedFirst };
+      if (slowRejectionsAt(entries, record.runId, head, SECOND_RUN_PASS_DETAIL) === 0) return { kind: 'spent' };
+      // The stored pass stands only for the same checks.
+      const claimed = await ctx.deps.attemptRepo.findAttemptById(claim.attemptId);
+      if ((await frozenChecksOf(ctx, claimed)) !== (await frozenChecksOf(ctx, latest))) return { kind: 'unknown' };
+      return { kind: 'second', failedFirst: claim.failedFirst, storedIn: claim.attemptId };
+    }
+    const failedFirst = await owedRerunOf(ctx, record, entries, latest, head);
+    if (failedFirst === null) {
+      return slowRejectionsAt(entries, record.runId, head, 'slow-gate') > 1 ? { kind: 'spent' } : { kind: 'usual' };
+    }
+    await ctx.deps.executionJournal!.appendJournalEntry!(
+      secondRunEntry(record, latest, claimId(latest.id, head), { secondRun: 'started', failedFirst: namesOf(failedFirst) }, recordedAtIso),
+    );
+    return { kind: 'second', failedFirst };
+  } catch {
+    return { kind: 'unknown' };
+  }
+}
+
+const namesOf = (reports: readonly FailingTestReport[]) => reports.map(({ file, test }) => ({ file, test }));
+
+function secondRunEntry(
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  id: string,
+  detail: Record<string, unknown>,
+  recordedAtIso: string,
+): ActionJournalEntryRecord {
+  return {
+    id,
+    attemptId: latest.id,
+    workOrderId: record.workOrderId,
+    action: 'accept',
+    baseCommit: latest.baseCommit,
+    recordedAtIso,
+    status: 'completed',
+    sessionId: null,
+    detail: JSON.stringify(detail),
+  };
+}
+
+/**
+ * Keeps, beside the accept results, that this head passed only on the second run and which tests failed the first.
+ * Best effort: the accept result's `passed-on-second-run` detail and the re-run's own record already say both.
+ */
+export async function recordSecondRunPass(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  failedFirst: readonly FailingTestReport[],
+  recordedAtIso: string,
+): Promise<void> {
+  try {
+    const head = latest.artifacts!.headCommit;
+    await ctx.deps.executionJournal?.appendJournalEntry?.(
+      secondRunEntry(record, latest, `${latest.id}:accept:second-run-pass:${head}`, { passedOnSecondRun: true, failedFirst: namesOf(failedFirst) }, recordedAtIso),
+    );
+  } catch {
+    // See above.
   }
 }
 

@@ -250,7 +250,7 @@ function makeUlidMinter(): () => string {
 
 function stepKey(parts: {
   readonly round: number;
-  readonly step: 'dispatch' | 'stop' | 'collect' | 'gate' | 'prepare' | 'brief-check' | 'code-review';
+  readonly step: 'dispatch' | 'stop' | 'collect' | 'gate' | 'prepare' | 'brief-check' | 'accept' | 'code-review';
   readonly seatIndex: number;
   readonly attemptOrdinal: number | null;
   readonly head12: string | null;
@@ -3225,6 +3225,39 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
     await appendIntent(harness, regate, 'attempt-fx-1', NOW);
     await appendResult(harness, regate, 'completed', 'gate-failed', NOW);
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason, qualifier: null });
+  });
+
+  it.each([
+    ['packages/other/old.test.ts', { outcome: 'entered', state: 'gating' }],
+    ['src/own.test.ts', { outcome: 'parked', reason: 'fix-no-progress', qualifier: null }],
+  ])('an unchanged fix round after the slow gate failed in %s', async (file, expected) => {
+    const harness = await fixRoundHarness({ inspectAnswer: () => ({ uncommittedPaths: [], untrackedPaths: [] }) });
+    (harness.deps as { gatePhases?: boolean }).gatePhases = true;
+    const head = COLLECTED_ARTIFACTS.headCommit;
+    await harness.executionJournal.appendJournalEntry({
+      id: `attempt-example-1:accept:${head}/g10:1`,
+      attemptId: 'attempt-example-1',
+      workOrderId: 'wo-example-1',
+      action: 'accept',
+      baseCommit: COMMIT,
+      recordedAtIso: NOW,
+      status: 'refused',
+      sessionId: null,
+      detail: JSON.stringify({
+        predicate: 'command 1', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 1,
+        detail: 'gate output', failingFiles: [file],
+      }),
+    });
+    const key = stepKey({ round: 0, step: 'accept', seatIndex: 0, attemptOrdinal: null, head12: head.slice(0, 12) });
+    await appendIntent(harness, key, 'attempt-example-1', NOW);
+    await harness.runJournal.append(
+      laneRunResultEntry(harness.deps.newUlid(), RUN_ID, key, 'completed', 'acceptance-rejected', NOW, 'slow-gate'),
+    );
+    // The fix round was handed the slow gate's failure, so no gate drove it.
+    await conduct(harness, 'accepting', NOW);
+    await conduct(harness, 'fixing', NOW);
+    await conduct(harness, 'collecting', NOW);
+    expect(await advance(harness)).toEqual(expected);
   });
 
   it('parks fix-no-progress when inspectWorktree reports uncommitted or untracked paths, when the port is unwired, when it throws, or when it returns non-array paths', async () => {
