@@ -58,12 +58,20 @@ import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { ReapOrphanReservationsPort } from '../ports/in/ReapOrphanReservationsPort.in-port.js';
 import type { ReconcileOrphanPullRequestsPort } from '../ports/in/ReconcileOrphanPullRequestsPort.in-port.js';
-import type { StallAttentionPort } from '../ports/out/StallAttentionPort.out-port.js';
+import type {
+  ClearReservationStallCommand,
+  ClearStallAttentionResult,
+  LoadHeldReservationsResult,
+  RaiseReservationStallCommand,
+  RaiseStallAttentionResult,
+  StallAttentionPort,
+} from '../ports/out/StallAttentionPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import {
   blockedReservationStallsOf,
   narrowRunsForReservations,
   stalledRunsOf,
+  type BlockedReservationStall,
 } from '../../domain/stall-attention.js';
 import { DEFAULT_STALL_THRESHOLDS } from '../../domain/stall-rules.js';
 import { ConductorDriverLeaseKeeper, holdConductorLease } from './conductor-driver-lease-keeper.js';
@@ -1318,67 +1326,105 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     const raiseReservationStall = port.raiseReservationStall.bind(port);
     const clearReservationStall = port.clearReservationStall.bind(port);
     try {
-      const loaded = await timings.measure('stall-attention', async () => await loadHeldReservations());
-      if (loaded.outcome !== 'read') {
-        return;
-      }
-      const records = await timings.measure('run-list', async () => await this.deps.runRepo.list());
-      const narrowed = narrowRunsForReservations(loaded.reservations, records, this.proxyDetector());
-      if (narrowed.outcome !== 'narrowed') {
-        return;
-      }
-      const derived = blockedReservationStallsOf(
-        narrowed.reservations,
-        narrowed.runs,
-        this.deps.stallAfterMinutes ?? DEFAULT_STALL_THRESHOLDS.parkedMinutes,
-        this.nowIso(),
-        this.proxyDetector(),
-      );
-      if (derived.outcome !== 'listed') {
+      const derived = await this.blockedReservationStalls(timings, loadHeldReservations);
+      if (derived === null) {
         return;
       }
       const open = await timings.measure('stall-attention', async () => await listOpenReservationStalls());
       if (open.outcome !== 'found') {
         return;
       }
-      const openIds = new Set(open.items.map((item) => item.reservationId));
-      const stalledIds = new Set(derived.stalls.map((stall) => stall.reservationId));
-      const unknownIds = new Set(derived.unknownIds);
-      const workOrderRepo = this.deps.workOrderRepo;
-      for (const stall of derived.stalls) {
-        if (openIds.has(stall.reservationId)) {
-          continue;
-        }
-        const workOrderId = stall.workOrderId;
-        if (workOrderRepo === undefined || workOrderId === null) {
-          continue;
-        }
-        try {
-          const workOrder = await timings.measure('work-order-read', async () =>
-            await workOrderRepo.findWorkOrderById(workOrderId),
-          );
-          if (workOrder !== null) {
-            await timings.measure('stall-attention', async () =>
-              await raiseReservationStall({
-                projectId: workOrder.projectId,
-                workOrderId,
-                reservationId: stall.reservationId,
-                slotIndex: stall.slotIndex,
-                attemptId: stall.attemptId,
-              }),
-            );
-          }
-        } catch {
-          // Unreadable work order: skip this reservation; the next pass repeats it.
-        }
-      }
-      for (const item of open.items) {
-        if (!stalledIds.has(item.reservationId) && !unknownIds.has(item.reservationId)) {
-          await timings.measure('stall-attention', async () => await clearReservationStall(item));
-        }
-      }
+      await this.raiseReservationStalls(derived.stalls, open.items, timings, raiseReservationStall);
+      await this.clearReleasedReservationStalls(derived, open.items, timings, clearReservationStall);
     } catch {
       // Swallowed on purpose: reservation stall attention is advisory and the next pass repeats it.
+    }
+  }
+
+  private async blockedReservationStalls(
+    timings: DecideCallTimer,
+    loadHeldReservations: () => Promise<LoadHeldReservationsResult>,
+  ): Promise<{ readonly stalls: readonly BlockedReservationStall[]; readonly unknownIds: readonly string[] } | null> {
+    const loaded = await timings.measure('stall-attention', async () => await loadHeldReservations());
+    if (loaded.outcome !== 'read') {
+      return null;
+    }
+    const records = await timings.measure('run-list', async () => await this.deps.runRepo.list());
+    const narrowed = narrowRunsForReservations(loaded.reservations, records, this.proxyDetector());
+    if (narrowed.outcome !== 'narrowed') {
+      return null;
+    }
+    const derived = blockedReservationStallsOf(
+      narrowed.reservations,
+      narrowed.runs,
+      this.deps.stallAfterMinutes ?? DEFAULT_STALL_THRESHOLDS.parkedMinutes,
+      this.nowIso(),
+      this.proxyDetector(),
+    );
+    if (derived.outcome !== 'listed') {
+      return null;
+    }
+    return { stalls: derived.stalls, unknownIds: derived.unknownIds };
+  }
+
+  private async raiseReservationStalls(
+    stalls: readonly BlockedReservationStall[],
+    openItems: readonly ClearReservationStallCommand[],
+    timings: DecideCallTimer,
+    raiseReservationStall: (command: RaiseReservationStallCommand) => Promise<RaiseStallAttentionResult>,
+  ): Promise<void> {
+    const openIds = new Set(openItems.map((item) => item.reservationId));
+    const workOrderRepo = this.deps.workOrderRepo;
+    for (const stall of stalls) {
+      if (openIds.has(stall.reservationId)) {
+        continue;
+      }
+      await this.raiseReservationStallFor(stall, workOrderRepo, timings, raiseReservationStall);
+    }
+  }
+
+  private async raiseReservationStallFor(
+    stall: BlockedReservationStall,
+    workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'> | undefined,
+    timings: DecideCallTimer,
+    raiseReservationStall: (command: RaiseReservationStallCommand) => Promise<RaiseStallAttentionResult>,
+  ): Promise<void> {
+    const workOrderId = stall.workOrderId;
+    if (workOrderRepo === undefined || workOrderId === null) {
+      return;
+    }
+    try {
+      const workOrder = await timings.measure('work-order-read', async () =>
+        await workOrderRepo.findWorkOrderById(workOrderId),
+      );
+      if (workOrder !== null) {
+        await timings.measure('stall-attention', async () =>
+          await raiseReservationStall({
+            projectId: workOrder.projectId,
+            workOrderId,
+            reservationId: stall.reservationId,
+            slotIndex: stall.slotIndex,
+            attemptId: stall.attemptId,
+          }),
+        );
+      }
+    } catch {
+      // Unreadable work order: skip this reservation; the next pass repeats it.
+    }
+  }
+
+  private async clearReleasedReservationStalls(
+    derived: { readonly stalls: readonly BlockedReservationStall[]; readonly unknownIds: readonly string[] },
+    openItems: readonly ClearReservationStallCommand[],
+    timings: DecideCallTimer,
+    clearReservationStall: (command: ClearReservationStallCommand) => Promise<ClearStallAttentionResult>,
+  ): Promise<void> {
+    const stalledIds = new Set(derived.stalls.map((stall) => stall.reservationId));
+    const unknownIds = new Set(derived.unknownIds);
+    for (const item of openItems) {
+      if (!stalledIds.has(item.reservationId) && !unknownIds.has(item.reservationId)) {
+        await timings.measure('stall-attention', async () => await clearReservationStall(item));
+      }
     }
   }
 
