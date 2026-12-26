@@ -3,7 +3,8 @@
  * manual pre-merge attestation for one lane run. It performs read-only
  * pre-checks over the run's own stores and ports — the run is Tier 2, the
  * attempt's collected head is the PR's current head, the pre-merge review
- * passed and CI passed at the exact head — then, with `--yes`, records one
+ * passed and CI passed at the exact head (the conductor's own pending
+ * `premerge` status aside, and with `gate` passed) — then, with `--yes`, records one
  * manual pre-merge review receipt through `RecordReviewReceiptUseCase`.
  *
  * It never posts a forge status, never merges, never edits a branch and never
@@ -20,7 +21,7 @@
  *
  * Refusals: usage errors (exit 2) on stderr for flag and state-dir problems;
  * typed `{ outcome: 'refused', reason }` documents on stdout with exit 1 for
- * `not-tier-2`, `head-mismatch`, `review-not-passed`, `ci-not-green`,
+ * `not-tier-2`, `pull-request-unreadable`, `head-mismatch`, `review-not-passed`, `ci-not-green`,
  * `no---yes`, `reviewer-unavailable`, `invalid-record` and a rejected
  * receipt write. Exit 0 only when the receipt was recorded.
  */
@@ -40,7 +41,7 @@ import {
 } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
-import { premergeCarryCommand } from './conductor-premerge-carry.js';
+import { forgeRepositoryOf, premergeCarryCommand } from './conductor-premerge-carry.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
 import type { CliIo } from './index.js';
 
@@ -320,10 +321,15 @@ async function verifyPullRequestHead(
   runId: string,
 ): Promise<AttestStep<undefined>> {
   const pullRequestRead = await readPortSafely(() => execution.forgeRead.readPullRequest({ ref }));
+  const unreadable = { outcome: 'refused', reason: 'pull-request-unreadable', runId } as const;
+  // A rejected read told nothing about the head.
+  if (pullRequestRead === undefined) {
+    return { ok: false, refuse: unreadable };
+  }
   const readSnapshot = safePlainSnapshot(pullRequestRead);
   // A null snapshot (getter, Proxy, non-plain) is an invalid record, not a
-  // head answer; only a valid, genuinely-not-found or head-differing record
-  // is a head mismatch.
+  // head answer; a valid answer without a pull request is unreadable, and only
+  // a pull request that was read and differs is a head mismatch.
   if (readSnapshot === null) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'invalid-record', runId } };
   }
@@ -331,11 +337,10 @@ async function verifyPullRequestHead(
   if (pullRequestField.kind === 'invalid') {
     return { ok: false, refuse: { outcome: 'refused', reason: 'invalid-record', runId } };
   }
-  if (
-    fieldOf(readSnapshot, 'outcome') !== 'found' ||
-    pullRequestField.kind === 'absent' ||
-    fieldOf(pullRequestField.value, 'headSha') !== headSha
-  ) {
+  if (fieldOf(readSnapshot, 'outcome') !== 'found' || pullRequestField.kind === 'absent') {
+    return { ok: false, refuse: unreadable };
+  }
+  if (fieldOf(pullRequestField.value, 'headSha') !== headSha) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'head-mismatch', runId } };
   }
   return { ok: true, value: undefined };
@@ -377,14 +382,52 @@ async function loadPassedPreMergeReview(
   return { ok: true, value: { receipt: receiptField.value } };
 }
 
-/** The CI step: CI must be green at the exact head. */
+/** The conductor's own commit status: it turns green only after the attestation, so it cannot gate it. */
+const PREMERGE_CONTEXT = 'premerge';
+/** Always required present and passed, whatever the merge policy says. */
+const GATE_CONTEXT = 'gate';
+
+/** What the attestation's CI read needs, as `ReadHeadCiStateRequest['attestation']` spells it. */
+interface AttestationCi {
+  readonly mustPass: readonly string[];
+  readonly ignorePendingStatus?: { readonly context: string; readonly posterLogin: string };
+}
+
+/**
+ * The merge policy's answer for the installation's repository. An unreadable policy, no matching
+ * repository or no configured poster ignores nothing, so a pending `premerge` still refuses.
+ */
+async function attestationCiRule(runtime: FleetCliRuntime): Promise<AttestationCi> {
+  const strict: AttestationCi = { mustPass: [GATE_CONTEXT] };
+  try {
+    const repository = forgeRepositoryOf(runtime.installation);
+    const answer = await runtime.daemon.mergePolicy.readMergePolicy();
+    if (repository === undefined || answer.outcome !== 'known') {
+      return strict;
+    }
+    const entry = answer.repositories.find((candidate) => candidate.owner === repository.owner && candidate.repo === repository.repo);
+    if (entry === undefined) {
+      return strict;
+    }
+    const mustPass = [...new Set([GATE_CONTEXT, ...entry.requiredContexts])].filter((name) => name !== PREMERGE_CONTEXT);
+    const posterLogin = entry.premergePosterLogin;
+    return typeof posterLogin === 'string' && posterLogin !== ''
+      ? { mustPass, ignorePendingStatus: { context: PREMERGE_CONTEXT, posterLogin } }
+      : { mustPass };
+  } catch {
+    return strict;
+  }
+}
+
+/** The CI step: CI must be green at the exact head, the conductor's own pending `premerge` aside. */
 async function verifyCiGreen(
-  conductor: FleetCliRuntime['conductor'],
+  runtime: FleetCliRuntime,
   headSha: string,
   runId: string,
 ): Promise<AttestStep<undefined>> {
   // CI passed at the exact head.
-  const ciRead = await readPortSafely(() => conductor.ciState.readHeadCiState({ headSha }));
+  const attestation = await attestationCiRule(runtime);
+  const ciRead = await readPortSafely(() => runtime.conductor.ciState.readHeadCiState({ headSha, attestation }));
   const ciSnapshot = safePlainSnapshot(ciRead);
   // A null snapshot is an invalid record, not a CI verdict.
   if (ciSnapshot === null) {
@@ -537,7 +580,7 @@ export async function premergeAttestCommand(
     return refuseRecord(io, reviewStep.refuse);
   }
 
-  const ciStep = await verifyCiGreen(conductor, headSha, runId);
+  const ciStep = await verifyCiGreen(runtime, headSha, runId);
   if (!ciStep.ok) {
     return refuseRecord(io, ciStep.refuse);
   }

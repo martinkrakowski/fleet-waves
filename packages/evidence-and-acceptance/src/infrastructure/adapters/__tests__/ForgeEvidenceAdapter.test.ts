@@ -537,3 +537,48 @@ describe('ForgeEvidenceAdapter', () => {
     });
   });
 });
+
+describe('ForgeEvidenceAdapter attestation rule', () => {
+  const ciStateFor = async (request: object): Promise<string> => {
+    const { runGh } = recordedGh({ checks: namedChecks([['gate', 'pass']]) });
+    const adapter = new ForgeEvidenceAdapter({ owner: OWNER, repo: REPO, runGh });
+    return (await adapter.readForgeCheckStatus({ candidateHeadSha: HEAD, ...request })).ciState;
+  };
+
+  it('answers pass for a usable rule', async () => {
+    expect(await ciStateFor({ attestation: { mustPass: ['gate'] } })).toBe('pass');
+  });
+
+  const accessor = (key: string, rest: object = {}): object =>
+    Object.defineProperty({ ...rest }, key, {
+      enumerable: true,
+      get() {
+        throw new Error('the getter must never run');
+      },
+    });
+  const rule = { mustPass: ['gate'] };
+
+  it.each([
+    ['null', null],
+    ['not an object', 'gate'],
+    ['an array', []],
+    ['a proxy', new Proxy(rule, {})],
+    ['without mustPass', {}],
+    ['with an empty mustPass', { mustPass: [] }],
+    ['with an accessor mustPass', accessor('mustPass')],
+    ['with a null ignored status', { ...rule, ignorePendingStatus: null }],
+    ['with an accessor ignored status', accessor('ignorePendingStatus', rule)],
+    ['with an accessor context', { ...rule, ignorePendingStatus: accessor('context', { posterLogin: 'example-poster' }) }],
+    ['with an accessor poster', { ...rule, ignorePendingStatus: accessor('posterLogin', { context: 'premerge' }) }],
+    ['ignoring a must-pass check', { ...rule, ignorePendingStatus: { context: 'gate', posterLogin: 'example-poster' } }],
+  ])('answers unknown, without throwing, for a bad rule: %s', async (_title, attestation) => {
+    expect(await ciStateFor({ attestation })).toBe('unknown');
+  });
+
+  it('answers unknown when the rule itself is an accessor', async () => {
+    const { runGh } = recordedGh({ checks: namedChecks([['gate', 'pass']]) });
+    const adapter = new ForgeEvidenceAdapter({ owner: OWNER, repo: REPO, runGh });
+    const request = accessor('attestation', { candidateHeadSha: HEAD }) as { candidateHeadSha: string };
+    expect((await adapter.readForgeCheckStatus(request)).ciState).toBe('unknown');
+  });
+});
