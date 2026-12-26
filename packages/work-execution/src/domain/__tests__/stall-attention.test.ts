@@ -1,4 +1,5 @@
 // PT1a: the stalled runs derived from run records and journals through the SN1 rule, never a second threshold check.
+import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import { LaneRun } from '../entities/LaneRun.js';
@@ -7,7 +8,14 @@ import type { LaneRunRecord } from '../lane-run-records.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import { laneRunMergeEnqueueKey, laneRunPremergeKey } from '../lane-run-keys.js';
 import type { LaneRunStateValue } from '../value-objects/LaneRunState.vo.js';
-import { isLegitimateIdleWait, parkedAtIsoOf, stallAttentionKey, stalledRunsOf } from '../stall-attention.js';
+import {
+  blockedReservationStallsOf,
+  isLegitimateIdleWait,
+  narrowRunsForReservations,
+  parkedAtIsoOf,
+  stallAttentionKey,
+  stalledRunsOf,
+} from '../stall-attention.js';
 
 /** Ids shaped like `.fleet/state/lane-runs.json` and `run-journal.json`. */
 const RUN_A = 'run-01M63WPH4GMF2CA3NQ7JAM4HS1';
@@ -286,5 +294,193 @@ describe('stalledRunsOf non-parked runs (PT1a)', () => {
     const withPr = [record(RUN_A, 'wo-fleet-v2-rv4-2026-11-06', PARK, 812)];
     const withPrJournals = new Map([[RUN_A, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_A, 'parked', '2026-11-06T19:00:00.000Z')]]]);
     expect(stalledRunsOf({ records: withPr, journals: withPrJournals, stallAfterMinutes: 30, nowIso: NOW })).toHaveLength(1);
+  });
+});
+
+/** 45 minutes before NOW. */
+const HELD_AT = '2026-11-06T20:15:00.000Z';
+
+function reservation(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 'res-1',
+    attemptId: 'attempt-1',
+    hostId: 'lane-example',
+    slotIndex: 3,
+    held: true,
+    workOrderId: 'wo-1',
+    reservedAtIso: HELD_AT,
+    releasedAtIso: null,
+    ...overrides,
+  };
+}
+
+function derive(reservations: unknown, runs: unknown = [], minutes: unknown = 30, nowIso: unknown = NOW) {
+  return blockedReservationStallsOf(reservations, runs, minutes, nowIso, types.isProxy);
+}
+
+const NOTHING = { outcome: 'listed', stalls: [], unknownIds: [] };
+const refused = (reason: string) => ({ outcome: 'refused', reason });
+
+describe('blockedReservationStallsOf', () => {
+  it('a held reservation past the stall threshold is listed with its reservation, slot, attempt and blocked minutes', () => {
+    expect(derive([reservation()])).toEqual({
+      outcome: 'listed',
+      stalls: [
+        { reservationId: 'res-1', slotIndex: 3, attemptId: 'attempt-1', blockedMinutes: 45, reservedAtIso: HELD_AT, workOrderId: 'wo-1' },
+      ],
+      unknownIds: [],
+    });
+  });
+
+  it('lists stalls oldest first and breaks an age tie by reservation id', () => {
+    const result = derive([
+      reservation({ id: 'res-c', attemptId: 'attempt-c' }),
+      reservation({ id: 'res-b', attemptId: 'attempt-b' }),
+      reservation({ id: 'res-d', attemptId: 'attempt-d', reservedAtIso: '2026-11-06T19:00:00.000Z', workOrderId: 7 }),
+    ]);
+    expect(result).toMatchObject({
+      stalls: [
+        { reservationId: 'res-d', blockedMinutes: 120, workOrderId: null },
+        { reservationId: 'res-b', blockedMinutes: 45 },
+        { reservationId: 'res-c', blockedMinutes: 45 },
+      ],
+    });
+  });
+
+  it('a reservation held for exactly the stall threshold is not a stall row', () => {
+    expect(derive([reservation()], [], 45)).toEqual(NOTHING);
+    expect(derive([reservation()], [], 44)).toMatchObject({ stalls: [{ reservationId: 'res-1' }] });
+  });
+
+  it('a larger stallAfterMinutes drops a hold the default would list', () => {
+    expect(derive([reservation()], [], undefined)).toMatchObject({ stalls: [{ reservationId: 'res-1' }] });
+    expect(derive([reservation()], [], 0)).toMatchObject({ stalls: [{ reservationId: 'res-1' }] });
+    expect(derive([reservation()], [], 90)).toEqual(NOTHING);
+  });
+
+  it('a released reservation still present in the input is not a stall row', () => {
+    expect(derive([reservation({ held: false, releasedAtIso: NOW })])).toEqual(NOTHING);
+  });
+
+  it('a reservation with no timestamp is unknown and not a stall', () => {
+    const bare = reservation();
+    delete bare['reservedAtIso'];
+    expect(derive([bare])).toEqual({ outcome: 'listed', stalls: [], unknownIds: ['res-1'] });
+  });
+
+  it('a non-boolean held, a string slot index and a malformed attempt id are unknown, and primitive entries are skipped', () => {
+    const result = derive([
+      7,
+      'res-x',
+      null,
+      reservation({ id: 'res-held', held: 'true' }),
+      reservation({ id: 'res-slot', slotIndex: '3' }),
+      reservation({ id: 'res-attempt', attemptId: 9 }),
+    ]);
+    expect(result).toEqual({ outcome: 'listed', stalls: [], unknownIds: ['res-attempt', 'res-held', 'res-slot'] });
+  });
+
+  it('a reservation timestamp in the future is not a stall and is not unknown', () => {
+    expect(derive([reservation({ reservedAtIso: '2026-11-06T22:00:00.000Z' })])).toEqual(NOTHING);
+  });
+
+  it('a clock that moves backwards below the threshold drops the stall and is not unknown', () => {
+    expect(derive([reservation()])).toMatchObject({ stalls: [{ reservationId: 'res-1' }] });
+    expect(derive([reservation()], [], 30, '2026-11-06T20:30:00.000Z')).toEqual(NOTHING);
+  });
+
+  it('a held reservation whose attempt a run lists is not a stall row', () => {
+    expect(derive([reservation()], [{ attemptIds: ['attempt-1'] }])).toEqual(NOTHING);
+  });
+
+  it('a held reservation that also carries a release time is unknown and not a stall', () => {
+    expect(derive([reservation({ releasedAtIso: NOW })])).toEqual({ outcome: 'listed', stalls: [], unknownIds: ['res-1'] });
+  });
+
+  it('a held reservation with any non-null release marker is unknown and not a stall', () => {
+    for (const releasedAtIso of [0, 1, false, true, '', {}, []]) {
+      expect(derive([reservation({ releasedAtIso })])).toEqual({ outcome: 'listed', stalls: [], unknownIds: ['res-1'] });
+    }
+  });
+
+  it('two held records with the same reservation id are unknown and produce no stall row', () => {
+    const result = derive([reservation(), reservation({ attemptId: 'attempt-2' }), reservation({ attemptId: 'attempt-3' })]);
+    expect(result).toEqual({ outcome: 'listed', stalls: [], unknownIds: ['res-1'] });
+  });
+
+  it('accepts 1000 valid run records and lists only the unmatched held reservation', () => {
+    const runs = Array.from({ length: 1000 }, (_, index) => ({ attemptIds: ['attempt-' + String(index)] }));
+    const reservations = [
+      reservation({ id: 'res-matched', attemptId: 'attempt-999' }),
+      reservation({ id: 'res-loose', attemptId: 'attempt-1000' }),
+    ];
+    const result = derive(reservations, runs);
+    expect(result.outcome === 'listed' && result.stalls.map((stall) => stall.reservationId)).toEqual(['res-loose']);
+  });
+
+  it('refuses null, undefined, non-iterable, and array-like reservations with invalid-input', () => {
+    for (const bad of [null, undefined, {}, 5, { 0: reservation(), length: 1 }]) {
+      expect(derive(bad)).toEqual(refused('invalid-input'));
+      expect(blockedReservationStallsOf([reservation()], bad, 30, NOW, types.isProxy)).toEqual(refused('invalid-input'));
+    }
+  });
+
+  it('refuses sparse arrays, throwing getters, and transparent Proxies with hostile without invoking getters', () => {
+    let reads = 0;
+    const trap = {
+      enumerable: true,
+      get(): never {
+        reads += 1;
+        throw new Error('getter ran');
+      },
+    };
+    const getterEntry = Object.defineProperty(reservation(), 'held', trap);
+    const getterIndex = Object.defineProperty([] as unknown[], 0, trap);
+    const sparse = new Array<unknown>(2);
+    sparse[1] = reservation();
+    const trapProxy = new Proxy(reservation(), { getPrototypeOf: () => { throw new Error('trap'); } });
+    for (const bad of [sparse, [getterEntry], getterIndex, [new Proxy(reservation(), {})], new Proxy([reservation()], {})]) {
+      expect(derive(bad)).toEqual(refused('hostile'));
+    }
+    expect(blockedReservationStallsOf([trapProxy], [], 30, NOW)).toEqual(refused('hostile'));
+    expect(derive([], [{ attemptIds: new Array<string>(1) }])).toEqual(refused('hostile'));
+    expect(derive([], [{ attemptIds: 'attempt-1' }])).toEqual(refused('hostile'));
+    expect(reads).toBe(0);
+  });
+
+  it('refuses more than 1000 reservations or runs with too-large', () => {
+    const many = Array.from({ length: 1001 }, () => reservation());
+    expect(derive(many)).toEqual(refused('too-large'));
+    expect(derive([], Array.from({ length: 1001 }, () => ({ attemptIds: [] })))).toEqual(refused('too-large'));
+    expect(derive([], [{ attemptIds: Array.from({ length: 65 }, () => 'attempt-1') }])).toEqual(refused('too-large'));
+  });
+
+  it('a non-canonical clock refuses invalid-clock and is not an empty stall list', () => {
+    for (const clock of ['yesterday', 1_798_000_000_000, undefined]) {
+      expect(blockedReservationStallsOf([reservation()], [], 30, clock)).toEqual(refused('invalid-clock'));
+    }
+  });
+
+  it('a prototype-polluting reservation id is skipped and does not mutate Object.prototype', () => {
+    const before = Object.getOwnPropertyNames(Object.prototype);
+    const polluting = ['__proto__', 'constructor', 'prototype'].map((id) => reservation({ id }));
+    expect(derive(polluting)).toEqual(NOTHING);
+    expect(Object.getOwnPropertyNames(Object.prototype)).toEqual(before);
+  });
+});
+
+describe('narrowRunsForReservations', () => {
+  it('keeps one projection per held attempt id a run lists, from more than 1000 runs', () => {
+    const runs = Array.from({ length: 1500 }, (_, index) => ({ attemptIds: ['attempt-' + String(index), 'attempt-1'] }));
+    const result = narrowRunsForReservations([reservation({ attemptId: 'attempt-1' })], runs, types.isProxy);
+    expect(result).toMatchObject({ outcome: 'narrowed', runs: [{ attemptIds: ['attempt-1'] }] });
+    expect(result.outcome === 'narrowed' && result.runs).toHaveLength(1);
+  });
+
+  it('refuses a non-array runs value, a hostile reservation list and more than 1000 reservations', () => {
+    expect(narrowRunsForReservations([], null as never)).toEqual(refused('invalid-input'));
+    expect(narrowRunsForReservations(null, [])).toEqual(refused('invalid-input'));
+    expect(narrowRunsForReservations(new Proxy([], {}), [], types.isProxy)).toEqual(refused('hostile'));
+    expect(narrowRunsForReservations(Array.from({ length: 1001 }, () => reservation()), [])).toEqual(refused('too-large'));
   });
 });
