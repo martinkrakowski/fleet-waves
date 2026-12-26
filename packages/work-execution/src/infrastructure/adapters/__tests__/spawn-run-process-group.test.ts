@@ -1,0 +1,140 @@
+import { describe, it, expect, vi } from 'vitest';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { expireOpenSpawnRuns, runSpawnOutcome } from '../spawn-run.js';
+import type { SpawnRunOptions } from '../spawn-run.js';
+
+const PIPE_HOLDING = '';
+const REDIRECTED = '>/dev/null 2>&1';
+
+/**
+ * A shell that starts a grandchild in its own process group, writes the
+ * grandchild's pid to `$1` and waits. The shell itself exits on SIGTERM.
+ */
+function parentScript(redirect: string, ignoresTerm = true): string {
+  const start = `sleep 30 ${redirect} &`;
+  const spawnGrandchild = ignoresTerm ? `trap '' TERM; ${start} trap - TERM` : start;
+  return `${spawnGrandchild}\necho $! > "$1"; wait`;
+}
+
+function startParent(script: string, pidFile: string, options: SpawnRunOptions) {
+  return runSpawnOutcome('/bin/sh', ['-c', script, 'sh', pidFile], {
+    killGraceMs: 100,
+    ...options,
+  });
+}
+
+async function readPid(pidFile: string): Promise<number> {
+  return vi.waitFor(
+    async () => {
+      const pid = Number((await readFile(pidFile, 'utf8')).trim());
+      expect(pid).toBeGreaterThan(1);
+      return pid;
+    },
+    { timeout: 5000 },
+  );
+}
+
+/** An orphan killed by SIGKILL can stay a zombie for a moment, so poll. */
+async function expectGone(pid: number): Promise<void> {
+  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow('ESRCH'), { timeout: 5000 });
+}
+
+function killIfAlive(pid: number): void {
+  try {
+    process.kill(pid, 0);
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // ESRCH: already gone.
+  }
+}
+
+/** Runs `body` with a temp directory and kills every grandchild it recorded there. */
+async function withPidFiles(
+  names: readonly string[],
+  body: (pidFiles: string[]) => Promise<void>,
+): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), 'spawn-group-'));
+  const pidFiles = names.map((name) => join(dir, name));
+  try {
+    await body(pidFiles);
+  } finally {
+    for (const pidFile of pidFiles) {
+      const pid = Number((await readFile(pidFile, 'utf8').catch(() => '')).trim());
+      if (pid > 1) killIfAlive(pid);
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+describe.skipIf(process.platform === 'win32')('runSpawnOutcome process group termination', () => {
+  it.each([
+    ['pipe-holding', PIPE_HOLDING],
+    ['redirected-stdio', REDIRECTED],
+  ])(
+    'kills a TERM-ignoring %s grandchild in the detached process group after the direct child exits on timeout',
+    async (_kind, redirect) => {
+      await withPidFiles(['pid'], async ([pidFile]) => {
+        const outcome = await startParent(parentScript(redirect), pidFile!, { timeoutMs: 500 });
+        await expectGone(await readPid(pidFile!));
+        expect(outcome.exitCode).toBeNull();
+        expect(outcome.signal).toBe('SIGKILL');
+        expect(outcome.errorCode).toBe('timeout');
+      });
+    },
+  );
+
+  it('expireOpenSpawnRuns kills TERM-ignoring grandchildren in open runs and leaves later runs alone', async () => {
+    await withPidFiles(['piped', 'redirected'], async ([piped, redirected]) => {
+      const open = [
+        startParent(parentScript(PIPE_HOLDING), piped!, { timeoutMs: 20_000 }),
+        startParent(parentScript(REDIRECTED), redirected!, { timeoutMs: 20_000 }),
+      ];
+      const pids = [await readPid(piped!), await readPid(redirected!)];
+
+      expireOpenSpawnRuns();
+      const later = runSpawnOutcome('/bin/sh', ['-c', 'sleep 0.3; echo done']);
+
+      for (const outcome of await Promise.all(open)) {
+        expect(outcome.exitCode).toBeNull();
+        expect(outcome.signal).toBe('SIGKILL');
+        expect(outcome.errorCode).toBe('timeout');
+        expect(outcome.error).toContain('ended before');
+      }
+      for (const pid of pids) await expectGone(pid);
+      const finished = await later;
+      expect(finished.exitCode).toBe(0);
+      expect(finished.stdout).toBe('done\n');
+      expect(finished.errorCode).toBeUndefined();
+    });
+  });
+
+  it('honors killProcessTree false by signaling only the direct child', async () => {
+    await withPidFiles(['pid'], async ([pidFile]) => {
+      // The grandchild would die on SIGTERM, so its survival shows it got none.
+      const outcome = await startParent(parentScript(REDIRECTED, false), pidFile!, {
+        timeoutMs: 500,
+        killProcessTree: false,
+      });
+      const pid = await readPid(pidFile!);
+      expect(outcome.errorCode).toBe('timeout');
+      expect(() => process.kill(pid, 0)).not.toThrow();
+    });
+  });
+
+  it('refuses NUL bytes in command, arguments, cwd, and env without spawning', async () => {
+    const nul = String.fromCharCode(0);
+    const outcomes = await Promise.all([
+      runSpawnOutcome(`/bin/ec${nul}ho`, []),
+      runSpawnOutcome('/bin/echo', [`a${nul}b`]),
+      runSpawnOutcome('/bin/echo', [], { cwd: `/tmp${nul}x` }),
+      runSpawnOutcome('/bin/echo', [], { env: { K: `v${nul}` } }),
+    ]);
+    for (const outcome of outcomes) {
+      expect(outcome).toMatchObject({ exitCode: null, signal: null, errorCode: 'spawn-error' });
+      expect(outcome.error).toContain('NUL byte');
+    }
+  });
+});

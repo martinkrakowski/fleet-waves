@@ -106,21 +106,32 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
     expect(result.commandEnded).toBeUndefined();
   });
 
-  it('is unset while a member of the group is still alive at settle', async () => {
-    // The member ignores SIGTERM and holds none of the pipes, so the run
-    // settles on the shell's exit while the member is still alive.
+  it('is true after escalating to SIGKILL when a group member ignores SIGTERM', async () => {
+    // The member ignores SIGTERM and holds none of the pipes, so only the
+    // escalation ends it.
     const result = await new LocalExecutor().run(
       ['/bin/sh', '-c', "trap '' TERM; sleep 30 >/dev/null 2>&1 & echo $!; trap - TERM; wait"],
       { timeoutMs: 500 },
     );
     const memberPid = Number(result.stdout.trim());
     expect(memberPid).toBeGreaterThan(1);
+    let gone = false;
     try {
-      expect(() => process.kill(memberPid, 0)).not.toThrow();
+      await vi.waitFor(() => expect(() => process.kill(memberPid, 0)).toThrow('ESRCH'), {
+        timeout: 5000,
+      });
+      gone = true;
       expect(result.errorCode).toBe('timeout');
-      expect(result.commandEnded).toBeUndefined();
+      expect(result.signal).toBe('SIGKILL');
+      expect(result.commandEnded).toBe(true);
     } finally {
-      process.kill(memberPid, 'SIGKILL');
+      if (!gone) {
+        try {
+          process.kill(memberPid, 'SIGKILL');
+        } catch {
+          // ESRCH: it ended on its own.
+        }
+      }
     }
   });
 
@@ -193,6 +204,12 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
   it('is true when the probe reports that the group does not exist', async () => {
     const outcome = await timeOutMockedChild('ESRCH', 'close');
     expect(outcome.commandEnded).toBe(true);
+  });
+
+  it('is unset while a member of the group is still alive at settle', async () => {
+    const outcome = await timeOutMockedChild(undefined, 'close');
+    expect(outcome.errorCode).toBe('timeout');
+    expect(outcome.commandEnded).toBeUndefined();
   });
 
   it('is unset when the probe is refused with EPERM', async () => {
@@ -1625,7 +1642,7 @@ describe('bounded settlement of killed runs (spawn-run)', () => {
       return pending;
     });
     expect(value.errorCode).toBe('timeout');
-    expect(value.signal).toBe('SIGTERM');
+    expect(value.signal).toBe('SIGKILL');
     expect(value.error).toContain('; the child had not exited');
     expect(child.kill).toHaveBeenCalledWith('SIGKILL');
     expect(child.stdout.destroy).toHaveBeenCalled();
