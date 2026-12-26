@@ -40,7 +40,7 @@ export interface ListStalledRunsDependencies {
 }
 
 function ageOf(row: StalledRunRow): number {
-  return 'ageMinutes' in row ? row.ageMinutes : row.blockedMinutes;
+  return 'ageMinutes' in row ? (row.ageMinutes ?? Number.MAX_SAFE_INTEGER) : row.blockedMinutes;
 }
 
 function idOf(row: StalledRunRow): string {
