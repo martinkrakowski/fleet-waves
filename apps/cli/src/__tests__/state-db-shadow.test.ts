@@ -115,7 +115,11 @@ describe('state db shadow and verify', () => {
     expect(readFileSync(attemptsFile(dir))).toEqual(before);
 
     writeFileSync(path.join(dir, 'attempts-shadow-errors.jsonl'), '{}\n{}\n');
-    expect(await verify(dir)).toEqual({ code: 0, out: equalLine(3, 2), err: '' });
+    expect(await verify(dir)).toEqual({
+      code: 1,
+      out: equalLine(3, 2),
+      err: 'state db verify: refused (shadow-errors-present)\n',
+    });
   });
 
   it('verify names a changed, a missing and an extra record and prints no record text', async () => {

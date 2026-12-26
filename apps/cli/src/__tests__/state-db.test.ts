@@ -3,6 +3,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
+import { PassThrough } from 'node:stream';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -23,6 +24,7 @@ const USAGE =
 
 const dirs: string[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -143,6 +145,39 @@ describe('state db switch and rollback', () => {
     }
   });
 
+  it('declines any confirmation answer other than true', async () => {
+    const dir = await shadowed();
+    const before = bytes(dir);
+    for (const answer of ['y', 1, {}]) {
+      const confirm = vi.fn(async () => answer as unknown as boolean);
+      expect(await db(dir, ['switch', 'attempts'], confirm)).toEqual({
+        code: 1,
+        out: '',
+        err: 'state db switch: declined\n',
+      });
+      expect(bytes(dir)).toEqual(before);
+    }
+  });
+
+  it('asks on stdin when no confirmation is passed in', async () => {
+    const dir = await shadowed();
+    const before = bytes(dir);
+    const answer = (text: string) => {
+      const stdin = new PassThrough();
+      stdin.end(text);
+      vi.spyOn(process, 'stdin', 'get').mockReturnValue(stdin as unknown as typeof process.stdin);
+      return capture((io) => stateCommand(['db', 'switch', 'attempts'], io, { stateDir: dir }));
+    };
+    for (const text of ['', 'n\n']) {
+      const result = await answer(text);
+      expect(result.code).toBe(1);
+      expect(result.err).toBe('state db switch: declined\n');
+      expect(bytes(dir)).toEqual(before);
+    }
+    expect((await answer('y\n')).code).toBe(0);
+    expect(bytes(dir)).not.toEqual(before);
+  });
+
   it('refuses unknown actions, stores, flags, and reserved names with exit code 2', async () => {
     const dir = await shadowed();
     const before = bytes(dir);
@@ -222,6 +257,26 @@ describe('state db verify', () => {
         'unknown shadow error lines\n',
       err: 'state db verify: incomplete (shadow-errors-unreadable)\n',
     });
+  });
+
+  it('reports an attempts file that cannot be read as unreadable, not missing', async () => {
+    const dir = await shadowed();
+    rmSync(attemptsFile(dir));
+    mkdirSync(attemptsFile(dir));
+    expect(await db(dir, ['verify', 'attempts'])).toEqual({
+      code: 1,
+      out: '',
+      err: 'state db verify: refused (file-unreadable)\n',
+    });
+  });
+
+  it('refuses a shadow error file that holds an unfinished line', async () => {
+    const dir = await shadowed();
+    writeFileSync(path.join(dir, SHADOW_ERROR_FILE_NAME), '{"attemptId":"a"');
+    const result = await db(dir, ['verify', 'attempts']);
+    expect(result.code).toBe(1);
+    expect(result.out).toContain('1 shadow error lines');
+    expect(result.err).toBe('state db verify: refused (shadow-errors-present)\n');
   });
 
   it('reports a missing attempts file with exit code 1', async () => {

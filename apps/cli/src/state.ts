@@ -112,10 +112,12 @@ db shadow attempts creates work-execution.db if absent, imports every attempt fr
 store into shadow; running it again imports again. db verify attempts compares the file and the database in
 both directions, changes no record and prints counts and ids. Both hold the lock of attempts.json, which
 neither writes. Exit codes: 0 done or equal; 1 a difference, an incomplete comparison (attempts.json is
-missing or the shadow error file cannot be read) or a refusal; 2 usage.
+missing or the shadow error file cannot be read), shadow error lines or a refusal; 2 usage.
 
 db switch attempts moves a store that is in shadow to the database: both sides must be equal with no shadow
-error line. It keeps a copy of attempts.json in quarantine and replaces the file with a marker. db rollback
+error line. It keeps a copy of attempts.json in quarantine and replaces the file with a marker; running it
+again completes a switch that stopped before the marker was written. An older build refuses the marker, so
+roll the store back before installing one. db rollback
 attempts writes the records back to attempts.json and returns the store to shadow. Both refuse with
 driver-live while the conductor driver lease is live and ask y/N unless --yes. Exit codes: 0 done; 1 refused
 or declined; 2 usage.
