@@ -195,6 +195,7 @@ function harness(options: {
   driverLease?: ConductorDriverLeaseRecord | null;
   runnerForAttempt?: RunnerForAttemptPort;
   computeDigest?: (text: string) => string;
+  worktreeHostOf?: (hostName: string) => string | undefined;
 } = {}): Harness {
   let runCalls = 0;
   const runRepo = {
@@ -240,6 +241,7 @@ function harness(options: {
     driverLease,
     ...(options.runnerForAttempt !== undefined ? { runnerForAttempt: options.runnerForAttempt } : {}),
     computeDigest: options.computeDigest ?? ((_text: string) => 'a'.repeat(64)),
+    ...(options.worktreeHostOf === undefined ? {} : { worktreeHostOf: options.worktreeHostOf }),
   });
   return {
     useCase,
@@ -252,6 +254,27 @@ function inventory(h: Harness, request: InventoryRelaunchRequest): Promise<Inven
 }
 
 describe('InventoryRelaunchUseCase', () => {
+  it('gives a lane listed on the worktree host to the attempt recorded on a homed host, routed by that record', async () => {
+    const homed: AttemptRunnerRecord = { ...RECORDED_HOST, kind: 'agy', remotePort: null, hostName: 'agy-host' };
+    const routed: (string | null | undefined)[] = [];
+    const runner = makeRunner({ state: 'idle' });
+    const h = harness({
+      attempts: [attemptFixture('attempt-1', { worktreePath: '/clones/repo-worktrees/wt-a', runner: homed })],
+      workspaceResult: { outcome: 'listed', worktrees: [listedWorktree('/clones/repo-worktrees/wt-a')] },
+      runnerForAttempt: {
+        runnerForAttempt(attempt) {
+          routed.push(attempt.runner?.hostName);
+          return { ok: true, runner };
+        },
+      },
+      worktreeHostOf: (name) => (name === 'agy-host' ? 'lane-host' : undefined),
+    });
+    const result = await inventory(h, { nowIso: NOW, hostName: null, clones: [cloneFixture()] });
+    if (result.outcome !== 'inventoried') throw new Error('expected inventoried');
+    expect(result.hosts[0].counts).toEqual({ conducted: 0, attemptRecorded: 1, unrecorded: 0 });
+    expect(routed).toEqual(['agy-host']);
+  });
+
   it('classifies an attempt of a recorded run as conducted and an unrun attempt as attempt-recorded', async () => {
     const h = harness({
       runs: [{ ...RUN, attemptIds: ['attempt-1'] }],

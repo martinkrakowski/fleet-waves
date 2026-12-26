@@ -26,6 +26,7 @@ import {
 } from '@fleet/work-execution';
 
 export interface ComposeReadOnlyRelaunchInput {
+  readonly worktreeHostOf?: (hostName: string) => string | undefined;
   /** Absent: every store is in memory and the process is disposable. */
   readonly stateDir?: string;
   /** Lists worktrees only (`git worktree list`); writes nothing locally. */
@@ -81,6 +82,7 @@ export function composeReadOnlyRelaunch(input: ComposeReadOnlyRelaunchInput) {
     driverLease,
     runnerForAttempt,
     computeDigest,
+    ...(input.worktreeHostOf === undefined ? {} : { worktreeHostOf: input.worktreeHostOf }),
   });
 
   // The ordered plan is stored once by digest (relaunch-plans.json): the plan

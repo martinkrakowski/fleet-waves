@@ -25,6 +25,7 @@
  */
 
 import { containsSecretShape, readPlainRecord, snapshotPlainData } from '@fleet/shared';
+import { listClonesOnce } from '../../domain/homed-clones.js';
 import type { IsProxy, PlainFieldSchema, PlainRecordSchema } from '@fleet/shared';
 
 import type { ActionJournalEntryRecord, AttemptRecord, AttemptRunnerRecord, CapacityReservationRecord } from '../../domain/execution-records.js';
@@ -164,6 +165,8 @@ export interface ReapZombiesDependencies {
     Partial<Pick<WorkspacePort, 'removeWorktree'>>;
   /** Absent: no enumeration of the active profiles' clones. */
   readonly profiles?: ReaperProjectProfilesPort;
+  /** The host holding a homed host's worktrees: a homed host's clone entry is never read under its own name. */
+  readonly worktreeHostOf?: (hostName: string) => string | undefined;
   /** Absent: the `evidence` fact is unknown, so no merged-worktree finding is reported. */
   readonly forgeRead?: Pick<ForgeReadPort, 'readPullRequest' | 'isConfigured'>;
   /** The digest behind a worktree subject; injected, never node:crypto here. */
@@ -1229,11 +1232,8 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         ? defaultBranchValue
         : 'main';
       const defaultRef = 'origin/' + defaultBranch;
+      const entries: [string, { readonly path: string; readonly worktreeRoot: string }][] = [];
       for (const hostName of Object.keys(cloneRecord)) {
-        if (clones.length >= MAX_CLONES_PER_PASS) {
-          pushBounded(build.unknown, { subject: '', reason: 'pass-cap' });
-          return clones;
-        }
         const clone = readField(cloneRecord, hostName);
         if (!isPlainObject(clone)) {
           continue;
@@ -1244,11 +1244,24 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         if (typeof clonePath !== 'string' || clonePath === '' || typeof worktreeRoot !== 'string' || worktreeRoot === '') {
           continue;
         }
+        entries.push([hostName, { path: clonePath, worktreeRoot }]);
+      }
+      const listing = listClonesOnce(Object.fromEntries(entries), (name) => this.deps.worktreeHostOf?.(name));
+      if (listing.unmatched.length > 0) {
+        // A declared clone this pass does not read: nothing unseen is settled.
+        wk.readsComplete = false;
+        pushBounded(build.unknown, { subject: '', reason: 'homed-clone-mismatch' });
+      }
+      for (const [hostName, clone] of listing.listed) {
+        if (clones.length >= MAX_CLONES_PER_PASS) {
+          pushBounded(build.unknown, { subject: '', reason: 'pass-cap' });
+          return clones;
+        }
         clones.push({
           projectId,
           hostName,
-          clonePath,
-          worktreeRoot,
+          clonePath: clone.path,
+          worktreeRoot: clone.worktreeRoot,
           defaultRef,
           recordedHost: cloneHostBlock(hostName),
         });

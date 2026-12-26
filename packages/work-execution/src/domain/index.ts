@@ -61,6 +61,7 @@ export * from "./gate-host-census.js";
 export * from "./gate-phases.js";
 export * from "./gate-receipt-key.js";
 export * from "./held-work-order.js";
+export * from "./homed-clones.js";
 export * from "./host-lifecycle.js";
 export * from "./host-placement.js";
 export * from "./host-pressure-reading.js";
