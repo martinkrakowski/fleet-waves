@@ -853,7 +853,7 @@ export function buildDryRunConductorDriver(
     forgeRepository: fakes.forgeRepository,
     parkNotice: fakes.parkNotice,
     autoMergeEnabled: true,
-    // Dry-run exercises the full merging -> merged path on the fake driver:
+    // The fakes' pre-merge scenario decides whether a dry run waits or merges:
     premergeMode: 'auto-attest',
     // GD2: a real (disposable) archive so the dry run reads failed gate tails.
     evidenceArchive: new EvidenceArchiveAdapter(),
