@@ -33,20 +33,22 @@ const MAX_SOURCE_LINE_LENGTH = 500;
 
 const UNIT_ID = /^[A-Z]$|^[A-Z][A-Za-z0-9-]{0,30}[A-Za-z0-9]$/;
 const TOKEN_CHARACTER = /^[A-Za-z0-9-]$/;
-/** The second group catches a slash alternative or a suffix, which makes the tier ambiguous. */
-const HEADING_TIER = /\(Tier ([012])(?!\d)(\s*\/|[A-Za-z-])?/g;
-const SLASHED_TIER = /\bT[012]\s*\/|\/\s*T[012]\b/;
-/** A dropped or merged row may still name a tier, usually another unit's. */
-const RETIRED_ROW = /^[*_~\s]*(?:drop|merge)|\bmerges?\s*(?:→|->)/i;
-const AMBIGUOUS_TIER_CELL = /^[012](\s*\/\s*[012])+$/;
+/** Maximal runs of `TOKEN_CHARACTER`, so that every rule shares one token boundary. */
+const TOKEN_RUN = /[A-Za-z0-9-]+/g;
+/** A tier written as one token; the second group is a suffix, which makes it ambiguous. */
+const JOINED_TIER = /^(?:T|[Tt]ier-?)([012])(?!\d)(.*)$/;
+const SPACED_TIER = /^([012])(?!\d)(.*)$/;
+const TIER_WORD = /^[Tt]iers?$/;
+const SINGLE_DIGIT = /^\d$/;
+/** A digit after `×` counts units; it names no tier. */
+const COUNT_SIGN = /×\s*$/;
+const LEADING_TIER = /^Tier [012](?!\d)/;
+/** A dropped or merged row may still name a tier, so only a row starting with `keep` outlives the word. */
+const RETIRING_WORD = /\b(?:drop|merg)/i;
+const KEPT_ROW = /^[*_~\s]*keep\b/i;
+const CODE_FENCE = /^\s*(?:```|~~~)/;
 const SEPARATOR_CELL = /^:?-+:?$/;
 const CELL_DIVIDER = /(?<!\\)\|/;
-
-const DISPOSITION_TOKENS: readonly (readonly [string, DeclaredTier])[] = [
-  ['T0', 0],
-  ['T1', 1],
-  ['T2', 2],
-];
 
 type Declaration = DeclaredTier | 'ambiguous';
 
@@ -139,11 +141,86 @@ function containsToken(text: string, token: string): boolean {
   return false;
 }
 
+interface TierMention {
+  readonly tier: string;
+  readonly suffix: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+function tierMention(run: RegExpExecArray, next: RegExpExecArray | undefined): TierMention | undefined {
+  const spaced = TIER_WORD.test(run[0]);
+  const source = spaced ? next : run;
+  const found = source && (spaced ? SPACED_TIER : JOINED_TIER).exec(source[0]);
+  if (!source || !found) return undefined;
+  const [, tier = '', suffix = ''] = found;
+  return { tier, suffix, start: run.index, end: source.index + source[0].length };
+}
+
+function hasAlternative(text: string, mention: TierMention): boolean {
+  return mention.suffix !== ''
+    || text.slice(0, mention.start).trimEnd().endsWith('/')
+    || text.slice(mention.end).trimStart().startsWith('/');
+}
+
+function isDoubtful(text: string, runs: readonly RegExpExecArray[], mentions: readonly TierMention[]): boolean {
+  const tier = mentions[0]?.tier;
+  return mentions.some((mention) => mention.tier !== tier || hasAlternative(text, mention))
+    || runs.some(({ 0: word, index }) =>
+      SINGLE_DIGIT.test(word) && word !== tier && !COUNT_SIGN.test(text.slice(0, index)));
+}
+
+/**
+ * The one rule for a heading parenthetical or a disposition cell. Text that
+ * names a tier is ambiguous when any other tier or lone digit differs from it,
+ * or a tier carries a slash or a suffix.
+ */
+function namedTier(text: string): Declaration | undefined {
+  const runs = Array.from(text.matchAll(TOKEN_RUN));
+  const mentions = runs.flatMap((run, index) => tierMention(run, runs[index + 1]) ?? []);
+  const [first] = mentions;
+  if (first === undefined) return undefined;
+  return isDoubtful(text, runs, mentions) ? 'ambiguous' : (Number(first.tier) as DeclaredTier);
+}
+
+/** A `Tier` cell also names a tier with a bare digit, which `2 (data)` alone does not declare. */
+function isDoubtfulTierCell(cell: string): boolean {
+  const runs = Array.from(cell.matchAll(TOKEN_RUN));
+  const mentions = runs.flatMap((run) => {
+    const found = SPACED_TIER.exec(run[0]) ?? JOINED_TIER.exec(run[0]);
+    if (!found) return [];
+    const [, tier = '', suffix = ''] = found;
+    return [{ tier, suffix, start: run.index, end: run.index + run[0].length }];
+  });
+  return mentions.length > 0 && isDoubtful(cell, runs, mentions);
+}
+
+/** Top-level parentheticals; one left open runs to the end of the line. */
+function parentheticals(line: string): string[] {
+  const found: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let at = 0; at < line.length; at += 1) {
+    if (line[at] === '(') {
+      if (depth === 0) start = at + 1;
+      depth += 1;
+    } else if (line[at] === ')' && depth > 0) {
+      depth -= 1;
+      if (depth === 0) found.push(line.slice(start, at));
+    }
+  }
+  if (depth > 0) found.push(line.slice(start));
+  return found;
+}
+
 function headingDeclarations(line: string, unitId: string): Declaration[] {
   const text = line.trimStart();
   if (!text.startsWith(`**${unitId}`) || !isBoundary(text[unitId.length + 2])) return [];
-  return Array.from(text.matchAll(HEADING_TIER), (found): Declaration =>
-    found[2] === undefined ? (Number(found[1]) as DeclaredTier) : 'ambiguous');
+  return parentheticals(text).flatMap((content): Declaration[] => {
+    const named = namedTier(content);
+    if (named === undefined) return [];
+    return named === 'ambiguous' || LEADING_TIER.test(content) ? [named] : [];
+  });
 }
 
 function tableCells(line: string): string[] {
@@ -169,16 +246,19 @@ function tierRowDeclaration(unitCell: string, tierCell: string, unitId: string):
   if (tierCell === '0' || tierCell === '1' || tierCell === '2') {
     return [Number(tierCell) as DeclaredTier];
   }
-  return AMBIGUOUS_TIER_CELL.test(tierCell) ? ['ambiguous'] : [];
+  return isDoubtfulTierCell(tierCell) ? ['ambiguous'] : [];
+}
+
+function isRetired(disposition: string): boolean {
+  return RETIRING_WORD.test(disposition) && !KEPT_ROW.test(disposition);
 }
 
 function dispositionRowDeclaration(unitCell: string, disposition: string, unitId: string): Declaration[] {
-  if (!containsToken(unitCell, unitId) || RETIRED_ROW.test(disposition)) return [];
-  if (SLASHED_TIER.test(disposition)) return ['ambiguous'];
-  const tiers = DISPOSITION_TOKENS
-    .filter(([token]) => containsToken(disposition, token))
-    .map(([, tier]) => tier);
-  return tiers.length > 1 ? ['ambiguous'] : tiers;
+  if (!containsToken(unitCell, unitId) || isRetired(disposition)) return [];
+  const named = namedTier(disposition);
+  if (named === undefined) return [];
+  // Only a `T` token declares from a cell; spelled-out tiers can only raise doubt.
+  return named === 'ambiguous' || containsToken(disposition, `T${named}`) ? [named] : [];
 }
 
 function rowDeclarations(columns: TableColumns, cells: readonly string[], unitId: string): Declaration[] {
@@ -221,13 +301,16 @@ function scanDocument(documentText: string, unitId: string): Findings {
   const findings: Findings = { lines: [], tier: undefined, sourceLine: '', conflicting: false };
   let table: TableState;
   let lineNumber = 0;
+  let fenced = false;
   for (const raw of documentText.split('\n')) {
     lineNumber += 1;
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (CODE_FENCE.test(line)) fenced = !fenced;
     const read = readLine(line, table, unitId);
     table = read.table;
     for (const declaration of read.declarations) {
-      record(findings, declaration, lineNumber, line);
+      // An example inside a code fence is never taken as a tier.
+      record(findings, fenced ? 'ambiguous' : declaration, lineNumber, line);
     }
   }
   return findings;

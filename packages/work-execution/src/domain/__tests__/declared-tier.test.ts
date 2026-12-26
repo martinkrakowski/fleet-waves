@@ -44,9 +44,9 @@ const DISPOSITION_TABLE = [
   '|---|---|',
   '| S1 split gate | keep (T0, scripts; D4: adopted through KS6) |',
   '| KS4a/KS4b warm pool | keep (T2 ×2). W2 |',
-  '| K8 shadow replay | **drop**: replayed in CI |',
+  '| K8 shadow replay | **drop** (was T2): replayed in CI |',
   "| K11b' driver pass | keep (T1, apps/cli) |",
-  '| Q10 metrics | **merge → S7** |',
+  '| Q10 metrics | **merge → S7** (was T2) |',
   '| T2x odd token | keep (T2x) |',
 ].join('\n');
 
@@ -90,9 +90,10 @@ describe('checkDeclaredRunTier declarations', () => {
     expect(check(DISPOSITION_TABLE, 'KS4a')).toMatchObject({ outcome: 'match', tier: 2, line: 4 });
     expect(check(DISPOSITION_TABLE, 'KS4b', 1)).toMatchObject({ outcome: 'disagree', declared: 2, line: 4 });
     expect(check(DISPOSITION_TABLE, 'K11b', 1)).toMatchObject({ outcome: 'match', tier: 1, line: 6 });
-    for (const unit of ['K8', 'Q10', 'T2x', 'KS6', 'S7', 'KS4']) {
+    for (const unit of ['K8', 'Q10', 'KS6', 'S7', 'KS4']) {
       expect(check(DISPOSITION_TABLE, unit)).toEqual(ABSENT);
     }
+    expect(check(DISPOSITION_TABLE, 'T2x')).toEqual(conflictAt(8));
   });
 
   it('uses only the Tier column when a table has both Tier and Disposition', () => {
@@ -125,6 +126,59 @@ describe('checkDeclaredRunTier declarations', () => {
     for (const cell of ['T0/1', 'T1/2', 'T1 / 2', 'T1/T2x', 'T2x/T1']) {
       const text = `| Unit | Disposition |\n|---|---|\n| AB1 | keep (${cell}) |`;
       expect(check(text, 'AB1', 1)).toEqual(conflictAt(3));
+    }
+  });
+
+  it('returns conflicting-declarations when one heading parenthetical names two tiers', () => {
+    for (const marker of [
+      'Tier 1 or Tier 2', 'Tier 1 + Tier 2', 'Tier 1, Tier 2', 'Tier 1 or 2', 'Tier 2, was T1',
+      'Tier 1–2', 'Tiers 1 and 2', 'now T1, then T2', 'Tier 1 (or Tier 2)', 'Tier 1-2',
+    ]) {
+      expect(check(`**AB1** (${marker})`, 'AB1', 1)).toEqual(conflictAt(1));
+      expect(check(`**AB1** (${marker})`)).toEqual(conflictAt(1));
+    }
+    expect(check('**AB1** (Tier 2, T2 review ×2)')).toMatchObject({ outcome: 'match', tier: 2 });
+  });
+
+  it('reads a multiplied count as a count and not as another tier', () => {
+    const table = '| Unit | Disposition |\n|---|---|\n| AB1 | keep (T2 ×3). W6 |';
+    expect(check(table)).toMatchObject({ outcome: 'match', tier: 2, line: 3 });
+    expect(check('**AB1** (Tier 2 ×3)')).toMatchObject({ outcome: 'match', tier: 2 });
+  });
+
+  it('applies the module token boundary to slashed and suffixed tokens in Disposition cells', () => {
+    const table = (cell: string) => `| Unit | Disposition |\n|---|---|\n| AB1 | keep (${cell}) |`;
+    for (const cell of ['foo_T1/2', 'T1_/2 T1/', 'T2, scripts/T1-check', 'T1 or 2', 'T2, Tier 1']) {
+      expect(check(table(cell), 'AB1', 1)).toEqual(conflictAt(3));
+    }
+    expect(check(table('T2, replaces A-T1/B'))).toMatchObject({ outcome: 'match', tier: 2 });
+  });
+
+  it('returns conflicting-declarations for a Tier cell that is not exactly one tier but holds a tier digit', () => {
+    for (const cell of ['1/3', '2x', '2-draft', '1/T2', '1 or 2']) {
+      const table = `| Unit | Tier |\n|---|---|\n| AB1 | ${cell} |`;
+      expect(check(table)).toEqual(conflictAt(3));
+      expect(check(`**AB1** (Tier 2)\n${table}`)).toEqual(conflictAt(1, 4));
+    }
+    for (const cell of ['—', '2 (data)', '1 (read route, F-READS)']) {
+      expect(check(`| Unit | Tier |\n|---|---|\n| AB1 | ${cell} |`)).toEqual(ABSENT);
+    }
+    expect(check('| Unit | Tier |\n|---|---|\n| AB1 | 2 + 0 |')).toEqual(conflictAt(3));
+  });
+
+  it('declares no tier from a row that mentions a drop or merge without starting with keep', () => {
+    for (const cell of ['**AB1 merges into S7** (was T2)', '**AB1 dropped** (was T2)', 'now merged in S7, T2']) {
+      expect(check(`| Unit | Disposition |\n|---|---|\n| AB1 | ${cell} |`)).toEqual(ABSENT);
+    }
+    const kept = '| Unit | Disposition |\n|---|---|\n| AB1 | keep (T2). **Q10 merges → S7** |';
+    expect(check(kept)).toMatchObject({ outcome: 'match', tier: 2, line: 3 });
+  });
+
+  it('returns conflicting-declarations for declarations inside fenced code blocks', () => {
+    for (const fence of ['```', '~~~']) {
+      expect(check(`${fence}md\n**AB1** (Tier 2)\n${fence}`)).toEqual(conflictAt(2));
+      expect(check(`${fence}\n| Unit | Tier |\n|---|---|\n| AB1 | 2 |\n${fence}`)).toEqual(conflictAt(4));
+      expect(check(`${fence}\nexample\n${fence}\n**AB1** (Tier 2)`)).toMatchObject({ outcome: 'match', line: 4 });
     }
   });
 
