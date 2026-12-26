@@ -6,13 +6,14 @@
 
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { lstat, open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { types } from 'node:util';
 
 import {
   ReleaseWaitingStartUseCase,
   WaitingStartStoreAdapter,
+  WORK_ORDER_ID,
   type ReadBriefFileResult,
   type ReleaseWaitingStartInput,
   type WaitingStartStorePort,
@@ -24,7 +25,6 @@ import type { CliIo } from './index.js';
 
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_TEXT_BYTES = 64 * 1024;
-const ID = /^[A-Za-z0-9._-]{1,128}$/;
 const HOLD_CODE = /^[A-Za-z0-9._-]{1,64}$/;
 const SINGLE_FLAGS = new Set(['--request', '--tier', '--notes', '--repository-path', '--hold', '--drop']);
 
@@ -61,7 +61,25 @@ async function readBoundedFile(path: string, maxBytes: number): Promise<FileRead
   }
 }
 
+/**
+ * Whether any component of an absolute path is a symbolic link. The path is walked as written, so a `..` after a link
+ * does not hide it. A component that cannot be inspected is left to the read, which refuses it.
+ */
+async function crossesLink(path: string): Promise<boolean> {
+  let prefix = '';
+  for (const part of path.split('/').filter((segment) => segment !== '')) {
+    prefix = `${prefix}/${part}`;
+    try {
+      if ((await lstat(prefix)).isSymbolicLink()) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 async function readBriefFile(path: string): Promise<ReadBriefFileResult> {
+  if (await crossesLink(path)) return { outcome: 'refused', reason: 'file-is-link' };
   const read = await readBoundedFile(path, MAX_TEXT_BYTES);
   if (read.outcome === 'ok') return read;
   if (read.outcome === 'link') return { outcome: 'refused', reason: 'file-is-link' };
@@ -92,7 +110,7 @@ function readValues(argv: readonly string[]): { values: Map<string, string>; bat
     const flag = argv[index] as string;
     const value = argv[index + 1];
     if (value === undefined || value === '' || value.startsWith('--')) return null;
-    if (flag === '--batch-id' && ID.test(value)) batchIds.push(value);
+    if (flag === '--batch-id' && WORK_ORDER_ID.test(value)) batchIds.push(value);
     else if (SINGLE_FLAGS.has(flag) && !values.has(flag)) values.set(flag, value);
     else return null;
   }
@@ -105,7 +123,7 @@ function parseArgs(argv: readonly string[]): Parsed {
   const { values, batchIds } = read;
   const drop = values.get('--drop');
   if (drop !== undefined) {
-    return values.size === 1 && batchIds.length === 0 && ID.test(drop) ? { kind: 'drop', workOrderId: drop } : USAGE;
+    return values.size === 1 && batchIds.length === 0 && WORK_ORDER_ID.test(drop) ? { kind: 'drop', workOrderId: drop } : USAGE;
   }
   const request = values.get('--request');
   const notes = values.get('--notes');

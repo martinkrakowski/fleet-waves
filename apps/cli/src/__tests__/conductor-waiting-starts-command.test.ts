@@ -1,9 +1,9 @@
-import { mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { WaitingStartStoreAdapter } from '@fleet/work-execution';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FleetCliRuntime } from '../composition.js';
 import { conductorCommand, type ConductorCliOptions } from '../conductor.js';
@@ -24,6 +24,7 @@ const runtime = {
         projectId: 'proj',
         taskId: `task-${id}`,
         ownedPaths: ['src/a.ts'],
+        baseCommit: BASE,
         prerequisiteWorkOrderIds: [],
         state: 'approved',
       }),
@@ -35,7 +36,7 @@ const runtime = {
 
 beforeEach(async () => {
   minted = 0;
-  dir = await mkdtemp(join(tmpdir(), 'waiting-cmd-'));
+  dir = await realpath(await mkdtemp(join(tmpdir(), 'waiting-cmd-')));
   stateDir = join(dir, 'state');
   await writeFile(join(dir, 'notes.md'), 'notes');
 });
@@ -104,12 +105,17 @@ describe('conductor release-start and waiting-starts', () => {
 
   it('drops a record whose release time is in the future', async () => {
     const request = await requestFile();
-    await run(['release-start', '--request', request, '--tier', '1', '--notes', join(dir, 'notes.md'), '--repository-path', dir], {
-      stateDir,
-      now: () => '2099-01-01T00:00:00.000Z',
-    });
+    const future = '2099-01-01T00:00:00.000Z';
+    const released = await run(
+      ['release-start', '--request', request, '--tier', '1', '--notes', join(dir, 'notes.md'), '--repository-path', dir],
+      { stateDir, now: () => future },
+    );
+    expect(JSON.parse(released.out)).toMatchObject({ outcome: 'released', releasedAtIso: future });
     const dropped = await run(['release-start', '--drop', 'wo-1']);
     expect(dropped.out).toBe(`${JSON.stringify({ outcome: 'dropped', pending: false })}\n`);
+    expect(JSON.parse((await run(['waiting-starts'])).out).records).toMatchObject([
+      { status: 'dropped', lastCode: 'operator-drop', releasedAtIso: future, settledAtIso: NOW },
+    ]);
   });
 
   it('reports a store refusal with its code', async () => {
@@ -138,6 +144,46 @@ describe('conductor release-start and waiting-starts', () => {
       'with-brief.json',
     );
     await expectRefused(await release(linkedBrief), 'file-is-link');
+  });
+
+  it('refuses a drop decided for another run and keeps the record', async () => {
+    await release(await requestFile());
+    const store = new WaitingStartStoreAdapter({ stateDir });
+    const before = await store.list();
+    if (before.outcome !== 'ok') throw new Error(before.outcome);
+    const stale = before.records.map((record) => ({ ...record, runId: `run-${'0'.repeat(26)}` }));
+    const spy = vi.spyOn(WaitingStartStoreAdapter.prototype, 'list').mockResolvedValueOnce({ outcome: 'ok', records: stale });
+    const dropped = await run(['release-start', '--drop', 'wo-1']);
+    spy.mockRestore();
+    expect([dropped.code, dropped.out]).toEqual([1, refused('run-mismatch')]);
+    expect(await store.list()).toEqual(before);
+  });
+
+  it('refuses a brief file reached through a linked folder without printing the path', async () => {
+    await mkdir(join(dir, 'real', 'sub'), { recursive: true });
+    await writeFile(join(dir, 'real', 'sub', 'brief.md'), 'brief');
+    await symlink(join(dir, 'real'), join(dir, 'linked'));
+    for (const path of [`${dir}/linked/sub/brief.md`, `${dir}/linked/../real/sub/brief.md`]) {
+      const request = await requestFile({ proseMarkdown: undefined, handWrittenBriefPath: path });
+      await expectRefused(await release(request), 'file-is-link');
+    }
+  });
+
+  it('refuses a relative brief path without printing it', async () => {
+    const request = await requestFile({ proseMarkdown: undefined, handWrittenBriefPath: 'package.json' });
+    await expectRefused(await release(request), 'brief-path-not-absolute');
+  });
+
+  it.each([['.'], ['..']])('refuses the id %s for --drop and --batch-id', async (id) => {
+    const request = await requestFile();
+    for (const argv of [
+      ['release-start', '--drop', id],
+      ['release-start', '--request', request, '--tier', '1', '--notes', join(dir, 'notes.md'), '--repository-path', dir, '--batch-id', id],
+    ]) {
+      const result = await run(argv);
+      expect([result.code, result.out]).toEqual([2, '']);
+      expect(result.err).toMatch(/^conductor release-start: usage\n/);
+    }
   });
 
   it('refuses a request file that is not a bounded json object', async () => {
@@ -185,11 +231,16 @@ describe('conductor release-start and waiting-starts', () => {
     const result = await run(argv);
     expect(result.code).toBe(2);
     expect(result.out).toBe('');
+    const message =
+      argv[0] === 'waiting-starts' ? 'conductor waiting-starts takes no arguments' : 'conductor release-start: usage';
+    expect(result.err.startsWith(`${message}\n`)).toBe(true);
   });
 
   it('exits 2 without a state directory', async () => {
     for (const argv of [['waiting-starts'], ['release-start', '--drop', 'wo-1']]) {
-      expect((await run(argv, {} as ConductorCliOptions)).code).toBe(2);
+      const result = await run(argv, {} as ConductorCliOptions);
+      expect([result.code, result.out]).toEqual([2, '']);
+      expect(result.err).toContain(`conductor ${argv[0]} needs a durable state directory`);
     }
   });
 });

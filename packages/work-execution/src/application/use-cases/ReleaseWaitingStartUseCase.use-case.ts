@@ -49,7 +49,9 @@ export type ReleaseWaitingStartRefusal =
   | 'file-is-link'
   | 'invalid-request'
   | 'brief-missing'
+  | 'brief-path-not-absolute'
   | 'work-order-mismatch'
+  | 'base-commit-mismatch'
   | 'prerequisite-missing'
   | 'brief-not-ready'
   | 'store-unavailable';
@@ -67,7 +69,8 @@ const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
   maxStringLength: 256 * 1024,
 });
 const RESERVED_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
-const WORK_ORDER_ID = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
+/** The ids a work order, or a unit of a batch, may be named by. */
+export const WORK_ORDER_ID = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
 const MAX_TEXT_LENGTH = 256;
 
 interface BriefRequest {
@@ -156,6 +159,8 @@ export class ReleaseWaitingStartUseCase {
     const { proseMarkdown, handWrittenBriefPath } = request.fields;
     let text = proseMarkdown as string | undefined;
     if (text === undefined && handWrittenBriefPath !== undefined) {
+      // A relative path would be read against whatever folder the caller happens to be in.
+      if (!(handWrittenBriefPath as string).startsWith('/')) return fail('brief-path-not-absolute');
       const read = await this.deps.readBriefFile(handWrittenBriefPath as string);
       if (read.outcome === 'refused') return fail(read.reason);
       text = read.text;
@@ -170,6 +175,7 @@ export class ReleaseWaitingStartUseCase {
       order.projectId === request.projectId &&
       sameSet(order.ownedPaths, request.ownedPaths);
     if (!matches) return fail('work-order-mismatch');
+    if (order.baseCommit !== request.baseCommit) return fail('base-commit-mismatch');
     if (batchIds.length === 0) return { ok: true, value: null };
     const taskIds = new Set<string>();
     for (const id of order.prerequisiteWorkOrderIds) {

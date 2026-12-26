@@ -131,6 +131,40 @@ describe('release a waiting start', () => {
     ]);
   });
 
+  it('takes the prose over a brief path', async () => {
+    const reads: string[] = [];
+    const reader = useCase({
+      readBriefFile: async (path) => {
+        reads.push(path);
+        return { outcome: 'ok', text: 'brief from file' };
+      },
+    });
+    const result = await reader.execute(input({ request: request({ handWrittenBriefPath: '/b.md' }) }));
+    expect(result.outcome).toBe('released');
+    expect(reads).toEqual([]);
+    expect(await store.readPayload('wo-1')).toEqual({ outcome: 'ok', payload: request() });
+    expect(admitted[0]?.dispatch).toBe('the brief');
+  });
+
+  it('refuses a relative brief path without reading it', async () => {
+    const reads: string[] = [];
+    const reader = useCase({
+      readBriefFile: async (path) => {
+        reads.push(path);
+        return { outcome: 'ok', text: 'text' };
+      },
+    });
+    const relative = { ...requestWithoutProse(), handWrittenBriefPath: 'briefs/b.md' };
+    await expectRefused(await reader.execute(input({ request: relative })), 'brief-path-not-absolute');
+    expect(reads).toEqual([]);
+  });
+
+  it('refuses a base commit that differs from the work order', async () => {
+    const other = request({ baseCommit: 'b'.repeat(40) });
+    await expectRefused(await useCase().execute(input({ request: other })), 'base-commit-mismatch');
+    expect(admitted).toEqual([]);
+  });
+
   it('prints the stored ids when a re-release clears a hold', async () => {
     const first = await useCase().execute(input({ holdCode: 'owner-hold' }));
     const second = await useCase().execute(input());
