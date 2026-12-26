@@ -1407,6 +1407,16 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
 
   it('6. the first attempt (no prior) keeps today\'s GB3 recovery for uncommitted work', async () => {
     const harness = await makeHarness(runRecord(), [firstAttempt()], { wireRecovery: true });
+    const revertRequests: unknown[] = [];
+    Object.assign(harness.deps, {
+      savedEdits: {
+        ...harness.deps.savedEdits,
+        revertSavedPatch: async (request: unknown) => {
+          revertRequests.push(request);
+          return { outcome: 'applied' as const };
+        },
+      },
+    });
     await admit(harness, 'attempt-example-1');
     harness.setDispatchAnswer(async () => ({ outcome: 'refused', reason: WORKTREE_REFUSAL }));
 
@@ -1419,9 +1429,10 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
     });
     expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
     expect((await harness.attemptRepo.findAttemptById('attempt-example-1'))?.state).toBe('cancelled');
-    // The old path preserves and resets, and journals the patch path.
+    // The old path saves the edits, takes them out, and journals the patch path.
     expect(harness.preserveRequests).toHaveLength(1);
-    expect(harness.resetRequests).toHaveLength(1);
+    expect(revertRequests).toHaveLength(1);
+    expect(harness.resetRequests).toEqual([]);
     expect(harness.cancelRequests).toHaveLength(1);
     const preserved = (await harness.executionJournal.listJournalEntriesForAttempt('attempt-example-1')).filter(
       (entry) => entry.action === 'dispatch' && entry.detail !== null && entry.detail.startsWith('preserved uncommitted edits:'),
