@@ -28,8 +28,7 @@ import { isOutsideMinorPreMergeFail } from '../../../domain/pre-merge-outcome.js
 import { isOwnedPath } from '../../../domain/park-class.js';
 import { failingTestReportsOf, failingTestReportText } from '../../../domain/gate-failure-report.js';
 import type { FailingTestReport } from '../../../domain/gate-failure-report.js';
-import type { ParkCause } from '../../../domain/park-causes.js';
-import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
+import { outsideOwnedBriefText, outsideOwnedGateOf, parkFailingOutsideOwned } from './outside-owned.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
 import {
@@ -2684,8 +2683,6 @@ interface FixGateFacts {
   readonly failingFiles: readonly string[];
   readonly unownedFailingFiles: readonly string[];
   readonly diffRefusalPaths: readonly string[];
-  /** Set when the gate failed only in test files outside the owned paths: no fix round can change them. */
-  readonly outsideOwned: readonly FailingTestReport[] | null;
 }
 
 type NonPassingGatePredicates = ReturnType<typeof nonPassingGatePredicatesOf>;
@@ -2718,25 +2715,6 @@ function unownedFailingFilesOf(
 }
 
 /**
- * Whether every non-passing check is a command that failed naming its test
- * files (the whole list), all of them outside a readable, non-empty owned list.
- */
-function failsOnlyOutsideOwned(predicates: NonPassingGatePredicates, manifest: Record<string, unknown>): boolean {
-  const owned: unknown = manifest.ownedPaths;
-  if (!Array.isArray(owned) || owned.length === 0 || !owned.every((path): path is string => typeof path === 'string')) {
-    return false;
-  }
-  return predicates.length > 0 && predicates.every(
-    (predicate) =>
-      predicate.kind === 'command' &&
-      predicate.verdict === 'fail' &&
-      predicate.failingFilesTruncated !== true &&
-      predicate.failingFiles !== undefined &&
-      predicate.failingFiles.every((file) => isRenderableHandoverPath(file) && !isOwnedPath(file, owned)),
-  );
-}
-
-/**
  * The failing test files and names, put at the end of the first failed check's
  * tail (the end survives the handover's trimming), within the tail's size cap.
  */
@@ -2754,43 +2732,6 @@ function withFailingTests(
       ? { ...predicate, outputTail: `${(predicate.outputTail ?? '').slice(-(MAX_TAIL_CHARS - text.length - 1))}\n${text}` }
       : predicate,
   );
-}
-
-/**
- * Parks `gate-unrelated` instead of preparing a fix round that cannot edit the
- * failing tests. The park notice names the first file, its test and an excerpt.
- */
-async function parkFailingOutsideOwned(
-  shared: FixPrepareWired,
-  failure: FixingSource,
-  reports: readonly FailingTestReport[],
-): Promise<AdvanceLaneRunResult> {
-  const [first, ...rest] = reports;
-  const slow = failure.reasonCode === 'acceptance-rejected';
-  const cause: ParkCause = {
-    step: slow ? 'accept' : 'gate',
-    reasonCode: failure.reasonCode,
-    detail: slow ? 'slow-gate' : null,
-    resumeHelps: false,
-    file: first!.file,
-    ...(first!.test === null ? {} : { test: first!.test }),
-    ...(first!.excerpt === null ? {} : { excerpt: first!.excerpt }),
-    ...(rest.length === 0 ? {} : { more: rest.length }),
-  };
-  const notice = shared.ctx.deps.parkNotice;
-  const named = (request: LaneRunParkRequest): LaneRunParkRequest => ({ ...request, causes: [cause], causesState: 'listed' });
-  const ctx: AdvanceStepContext = notice === undefined ? shared.ctx : {
-    ...shared.ctx,
-    deps: {
-      ...shared.ctx.deps,
-      parkNotice: {
-        recordParkAttention: (request) => notice.recordParkAttention(named(request)),
-        askParkQuestion: (request) => notice.askParkQuestion(named(request)),
-        findParkQuestion: (request) => notice.findParkQuestion(request),
-      },
-    },
-  };
-  return performPark(ctx, shared.record, 'gate-unrelated', null, shared.gathered.facts.state, shared.request);
 }
 
 /** The paths the stored diff check refused; none without a Proxy detector or a parseable refusal. */
@@ -2827,7 +2768,7 @@ async function fixPrepareGatePredicatesStep(
   manifest: Record<string, unknown>,
 ): Promise<FixPrepareStepOutcome<FixGateFacts>> {
   if (failure.source !== 'gate' || !isArtifactBearing(prior)) {
-    return { status: 'ok', value: { predicates: [], failingFiles: [], unownedFailingFiles: [], diffRefusalPaths: [], outsideOwned: null } };
+    return { status: 'ok', value: { predicates: [], failingFiles: [], unownedFailingFiles: [], diffRefusalPaths: [] } };
   }
   let journalEntries: Parameters<typeof nonPassingGatePredicatesOf>[0];
   try {
@@ -2868,7 +2809,6 @@ async function fixPrepareGatePredicatesStep(
   return {
     status: 'ok',
     value: {
-      outsideOwned: failsOnlyOutsideOwned(nonPassing, manifest) ? reports : null,
       predicates: withFailingTests(resolved, reports),
       failingFiles,
       unownedFailingFiles: unownedFailingFilesOf(nonPassing, manifest),
@@ -3263,12 +3203,12 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     return gateFindings.result;
   }
   const ciIssues = await fixPrepareCiIssuesStep(wired, context);
-  // A review finding still gives the round something to fix, so only a bare gate failure parks here.
-  if (
-    gate.value.outsideOwned !== null && gate.value.outsideOwned.length > 0 && gateFindings.value.length === 0 &&
-    (context.failure.reasonCode === 'gate-failed' || context.failure.reasonCode === 'acceptance-rejected')
-  ) {
-    return parkFailingOutsideOwned(wired, context.failure, gate.value.outsideOwned);
+  // A gate failing only in unowned tests gets one round; a second such failure parks.
+  const outside = context.failure.source === 'gate' && context.failure.reasonCode !== 'ci-failed'
+    ? await outsideOwnedGateOf(wired.ctx, wired.record, context.prior, wired.gathered.attemptRecords)
+    : null;
+  if (outside !== null && outside.spent !== null) {
+    return parkFailingOutsideOwned(wired.ctx, wired.record, outside.spent, wired.gathered.facts.state, wired.request);
   }
   const findings = relativeWorktreeFindingsOf(
     [...review.value, ...gateFindings.value, ...ciIssues],
@@ -3302,7 +3242,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     round: context.round,
     manifest: verified.value.manifest,
     recordedHost: briefRead.value.recordedHost,
-    briefText: rendered.value.briefText,
+    briefText: outside?.onlyOutside === true ? outsideOwnedBriefText(rendered.value.briefText) : rendered.value.briefText,
     numberedFixes: rendered.value.numberedFixes,
   });
 }

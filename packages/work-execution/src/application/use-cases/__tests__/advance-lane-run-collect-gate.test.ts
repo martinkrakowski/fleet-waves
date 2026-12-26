@@ -3192,6 +3192,32 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
     expect(harness.gateRequests).toHaveLength(1);
   });
 
+  it.each([
+    ['other/old.test.ts', 'gate-unrelated'],
+    ['src/own.test.ts', 'fix-no-progress'],
+  ])('a fix round that changed nothing after %s failed parks %s', async (file, reason) => {
+    const harness = await fixRoundHarness();
+    const head = COLLECTED_ARTIFACTS.headCommit;
+    await harness.executionJournal.appendJournalEntry({
+      id: `attempt-example-1:accept:${head}:0`,
+      attemptId: 'attempt-example-1',
+      workOrderId: 'wo-example-1',
+      action: 'accept',
+      baseCommit: COMMIT,
+      recordedAtIso: NOW,
+      status: 'refused',
+      sessionId: null,
+      detail: JSON.stringify({
+        predicate: 'command 0', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 1,
+        detail: 'gate output', failingFiles: [file],
+      }),
+    });
+    const key = stepKey({ round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: head.slice(0, 12) });
+    await appendIntent(harness, key, 'attempt-example-1', NOW);
+    await appendResult(harness, key, 'completed', 'gate-failed', NOW);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason, qualifier: null });
+  });
+
   it('parks fix-no-progress when inspectWorktree reports uncommitted or untracked paths, when the port is unwired, when it throws, or when it returns non-array paths', async () => {
     const dirty = await fixRoundHarness({
       inspectAnswer: () => ({ uncommittedPaths: ['src/x.ts'], untrackedPaths: [] }),

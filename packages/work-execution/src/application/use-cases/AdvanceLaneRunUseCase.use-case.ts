@@ -98,6 +98,7 @@ import type { LaneRunDecision } from '../../domain/lane-run-decider.js';
 import { nextLaneRunAction, nextLaneRunActionUnderCreditHold } from '../../domain/lane-run-decider.js';
 import { ciUnreadableExhausted } from '../../domain/lane-run-records.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './advance-lane-run/step-context.js';
+import { OUTSIDE_OWNED_REPLACED_PARKS, outsideOwnedGateOf, parkFailingOutsideOwned } from './advance-lane-run/outside-owned.js';
 import {
   appendConduct,
   performEnter,
@@ -703,6 +704,13 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         }
       }
       return performEnter(this.ctx, record, facts.state, decision.to, request);
+    }
+    // The one round for unowned failing tests ended without clearing them: the park names them.
+    if (OUTSIDE_OWNED_REPLACED_PARKS.includes(decision.reason)) {
+      const outside = await outsideOwnedGateOf(this.ctx, record, gathered.latestAttempt, gathered.attemptRecords);
+      if (outside.spent !== null) {
+        return parkFailingOutsideOwned(this.ctx, record, outside.spent, decision.parkedFrom, request);
+      }
     }
     return performPark(this.ctx, record, decision.reason, decision.qualifier, decision.parkedFrom, request);
   }

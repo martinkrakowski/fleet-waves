@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
+import { ORIGINAL_BRIEF_MARKER } from '../../../domain/lane-run-handover.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import {
   laneRunConductEntry,
@@ -33,7 +34,11 @@ const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
 const LATER = '2026-10-27T10:01:00.000Z';
 const HEAD = 'a'.repeat(40);
+const FIXED = 'b'.repeat(40);
 const PROSE = '# Task\n\nFix the acceptance problem.\n';
+// A fix round's own brief is a handover: the next round recovers the original brief from it.
+const HANDOVER =
+  `# Fix round\n\n${ORIGINAL_BRIEF_MARKER}\n\n## Original brief (task reference; the numbered items above take priority)\n\n${PROSE}`;
 const UNOWNED_HEADING = '## Unowned failing files (do not edit)';
 const DIFF_HEADING = '## Diff-check offending paths';
 
@@ -141,7 +146,12 @@ const diffEntry = (detail: unknown): ActionJournalEntryRecord =>
 async function prepareAfterFailedGate(
   entries: readonly ActionJournalEntryRecord[],
   manifest: string = manifestJson(),
-  options: { readonly slowGate?: boolean; readonly tail?: string } = {},
+  options: {
+    readonly slowGate?: boolean;
+    readonly tail?: string;
+    /** The gate results of a committed fix round: the failure being prepared for is then that round's. */
+    readonly fixRound?: readonly ActionJournalEntryRecord[];
+  } = {},
 ): Promise<{
   readonly reasonCode: string;
   readonly prose: string;
@@ -164,8 +174,8 @@ async function prepareAfterFailedGate(
     tier: 2,
     seatPlanRef: 'a'.repeat(64),
     cursors: { 'first-pass': 0, fix: null, review: null },
-    round: 0,
-    attemptIds: ['attempt-example-1'],
+    round: options.fixRound === undefined ? 0 : 1,
+    attemptIds: options.fixRound === undefined ? ['attempt-example-1'] : ['attempt-example-1', 'attempt-fix-1'],
     prNumber: null,
     parked: null,
     parkCount: 0,
@@ -184,16 +194,27 @@ async function prepareAfterFailedGate(
     nowIso: NOW,
   });
   await attemptRepo.saveAttempt(priorAttempt(manifest));
-  for (const entry of entries) {
+  if (options.fixRound !== undefined) {
+    await attemptRepo.saveAttempt({
+      ...priorAttempt(manifest),
+      id: 'attempt-fix-1',
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: 'attempt-example-1',
+      briefDigest: simpleDeterministicHexDigest(HANDOVER + '\n' + manifest),
+      artifacts: { headCommit: FIXED, commitsSinceBase: [HEAD, FIXED], collectedArtifactPaths: [], notes: 'present' },
+    });
+  }
+  for (const entry of [...entries, ...(options.fixRound ?? [])]) {
     await executionJournal.appendJournalEntry(entry);
   }
   const key = buildLaneRunStepKey({
     runId: RUN_ID,
-    round: 0,
+    round: options.fixRound === undefined ? 0 : 1,
     step: options.slowGate === true ? 'accept' : 'gate',
     seatIndex: 0,
     attemptOrdinal: null,
-    head12: HEAD.slice(0, 12),
+    head12: (options.fixRound === undefined ? HEAD : FIXED).slice(0, 12),
     retry: null,
   });
   if (!key.ok) {
@@ -218,7 +239,7 @@ async function prepareAfterFailedGate(
     artifactPort: {
       readChangedPaths: async () => null,
       readBriefManifest: async () => manifest,
-      readBriefFile: async () => PROSE,
+      readBriefFile: async () => (options.fixRound === undefined ? PROSE : HANDOVER),
     },
     workOrderRepo: {
       findWorkOrderById: async () =>
@@ -374,8 +395,28 @@ const archived = (index: number, failingFiles: readonly string[], extra: Record<
   });
 
 describe('a gate that failed only outside the owned paths', () => {
-  it.each([false, true])('parks naming the file instead of preparing a fix round (slow gate %s)', async (slowGate) => {
+  const MAY_NOT_EDIT = 'you may not edit them. If your source broke them, fix the source.';
+  const fixedEntry = (failingFiles: readonly string[]): ActionJournalEntryRecord => ({
+    ...archived(0, failingFiles),
+    id: `attempt-fix-1:accept:${FIXED}:0`,
+    attemptId: 'attempt-fix-1',
+  });
+
+  it.each([false, true])('gives one fix round that names the tests and forbids editing them (slow gate %s)', async (slowGate) => {
     const result = await prepareAfterFailedGate([archived(0, [OUTSIDE])], manifestJson(), { slowGate, tail: TAIL });
+    expect(result.reasonCode).toBe('prepared');
+    expect(result.parked).toBeNull();
+    expect(result.prose).toContain(MAY_NOT_EDIT);
+    expect(result.prose).toContain('change nothing for it and say so.');
+    expect(result.prose).toContain(`${OUTSIDE} > Example suite > keeps the default page`);
+  });
+
+  it.each([false, true])('parks naming the file when the same tests still fail after that round (slow gate %s)', async (slowGate) => {
+    const result = await prepareAfterFailedGate([archived(0, [OUTSIDE])], manifestJson(), {
+      slowGate,
+      tail: TAIL,
+      fixRound: [fixedEntry([OUTSIDE])],
+    });
     expect(result.prose).toBe('');
     expect(result.parked?.reason).toBe('gate-unrelated');
     expect(result.summaries).toHaveLength(1);
@@ -386,9 +427,21 @@ describe('a gate that failed only outside the owned paths', () => {
 
   it('withholds a secret-shaped excerpt and still names the file', async () => {
     const tail = `${TAIL.split('\n')[0]}\n@fleet/example:test: Error: token ghp_${'a1B2'.repeat(9)}`;
-    const result = await prepareAfterFailedGate([archived(0, [OUTSIDE])], manifestJson(), { tail });
+    const result = await prepareAfterFailedGate([archived(0, [OUTSIDE])], manifestJson(), {
+      tail,
+      fixRound: [fixedEntry([OUTSIDE])],
+    });
     expect(result.summaries[0]).toContain(OUTSIDE);
     expect(result.summaries[0]).not.toContain('ghp_');
+  });
+
+  it('keeps the normal path when a different unowned test fails after the round', async () => {
+    const result = await prepareAfterFailedGate([archived(0, [OUTSIDE])], manifestJson(), {
+      tail: TAIL,
+      fixRound: [fixedEntry(['packages/example/test/other.test.ts'])],
+    });
+    expect(result.reasonCode).toBe('prepared');
+    expect(result.parked).toBeNull();
   });
 
   it('prepares a fix round, naming the failing tests, when one failing file is owned', async () => {
@@ -401,6 +454,7 @@ describe('a gate that failed only outside the owned paths', () => {
     expect(result.parked).toBeNull();
     expect(result.prose).toContain(`${OUTSIDE} > Example suite > keeps the default page`);
     expect(result.prose).toContain('packages/example/src/own.test.ts');
+    expect(result.prose).not.toContain(MAY_NOT_EDIT);
   });
 
   it.each([
