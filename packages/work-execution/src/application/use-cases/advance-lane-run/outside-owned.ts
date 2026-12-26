@@ -14,7 +14,7 @@ import { isOwnedPath } from '../../../domain/park-class.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
-import { nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { hasUnreadableGateRow, nonPassingGatePredicatesOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { fixingFailureSourceOf } from './fixing-source.js';
 import { performPark } from './step-context.js';
 import type { AdvanceStepContext } from './step-context.js';
@@ -36,22 +36,40 @@ export function outsideOwnedBriefText(briefText: string): string {
 interface AttemptFailure {
   /** Whether any check of the attempt's latest gate run did not pass. */
   readonly failed: boolean;
+  /** Whether the journal holds any gate row for the attempt at its head, passed or not. */
+  readonly gated: boolean;
   /** The failing files when every such check is a command failing only in unowned test files, else null. */
   readonly files: readonly string[] | null;
   readonly tails: readonly string[];
+}
+
+/**
+ * Whether a failing file is known to be repo-relative: under a workspace directory, or under the same top-level
+ * directory as an owned path. A path read from output that named no workspace is neither, and counts as unknown.
+ */
+function isPlacedPath(file: string, owned: readonly string[]): boolean {
+  const top = file.split('/')[0];
+  return /^(?:apps|packages)\/[^/]+\//.test(file) || owned.some((path) => path.split('/')[0] === top);
 }
 
 async function failureOf(ctx: AdvanceStepContext, attempt: AttemptRecord, owned: readonly string[]): Promise<AttemptFailure> {
   const head = attempt.artifacts!.headCommit;
   const journal = await ctx.deps.executionJournal!.listJournalEntriesForAttempt(attempt.id);
   const predicates = nonPassingGatePredicatesOf(journal, attempt.id, head);
-  const onlyOutside = predicates.length > 0 && predicates.every(
+  const prefix = `${attempt.id}:accept:${head}:`;
+  const gated = journal.some(
+    (entry) => entry.action === 'accept' && entry.attemptId === attempt.id && entry.id.startsWith(prefix),
+  );
+  // A row that cannot be read may be a failure of any kind, so the files are then unknown.
+  const onlyOutside = !hasUnreadableGateRow(journal, attempt.id, head) && predicates.length > 0 && predicates.every(
     (predicate) =>
       predicate.kind === 'command' &&
       predicate.verdict === 'fail' &&
       predicate.failingFilesTruncated !== true &&
       predicate.failingFiles !== undefined &&
-      predicate.failingFiles.every((file) => isRenderableHandoverPath(file) && !isOwnedPath(file, owned)),
+      predicate.failingFiles.every(
+        (file) => isRenderableHandoverPath(file) && isPlacedPath(file, owned) && !isOwnedPath(file, owned),
+      ),
   );
   const tails: string[] = [];
   for (const predicate of onlyOutside ? predicates : []) {
@@ -66,6 +84,7 @@ async function failureOf(ctx: AdvanceStepContext, attempt: AttemptRecord, owned:
   }
   return {
     failed: predicates.length > 0,
+    gated,
     files: onlyOutside ? [...new Set(predicates.flatMap((predicate) => predicate.failingFiles ?? []))] : null,
     tails,
   };
@@ -82,7 +101,8 @@ const NOT_OUTSIDE: OutsideOwnedGate = { onlyOutside: false, spent: null };
 
 /**
  * Read from the stored gate results of the latest attempt and the one it fixed; nothing new is recorded. A round
- * that committed nothing and was not gated again counts as unchanged. Anything unreadable is the normal path.
+ * that committed nothing and was not gated again counts as unchanged; one gated again that passed does not. A run
+ * fixing a CI failure, and anything unreadable, take the normal path.
  */
 export async function outsideOwnedGateOf(
   ctx: AdvanceStepContext,
@@ -94,6 +114,9 @@ export async function outsideOwnedGateOf(
     if (latest === null || latest.artifacts === null) return NOT_OUTSIDE;
     const owned = (await ctx.deps.workOrderRepo?.findWorkOrderById(record.workOrderId))?.ownedPaths;
     if (owned === undefined || owned.length === 0) return NOT_OUTSIDE;
+    const driver = fixingFailureSourceOf(await ctx.deps.runJournal.listForRun(record.runId), record.runId);
+    // A CI failure is its own finding: an earlier gate's files say nothing about it.
+    if (driver?.reasonCode === 'ci-failed') return NOT_OUTSIDE;
     const now = await failureOf(ctx, latest, owned);
     const previous = latest.kind === 'fix' ? attempts.find((attempt) => attempt?.id === latest.priorAttemptId) : undefined;
     if (previous === undefined || previous === null || previous.artifacts === null) {
@@ -101,9 +124,8 @@ export async function outsideOwnedGateOf(
     }
     const before = await failureOf(ctx, previous, owned);
     if (before.files === null) return { onlyOutside: now.files !== null, spent: null };
-    if (!now.failed && latest.artifacts.headCommit === previous.artifacts.headCommit) {
+    if (!now.gated && latest.artifacts.headCommit === previous.artifacts.headCommit) {
       // A later review failure at the same head is its own finding, not this round's.
-      const driver = fixingFailureSourceOf(await ctx.deps.runJournal.listForRun(record.runId), record.runId);
       if (driver?.source !== 'gate') return NOT_OUTSIDE;
       return { onlyOutside: true, spent: failingTestReportsOf(before.files, before.tails) };
     }

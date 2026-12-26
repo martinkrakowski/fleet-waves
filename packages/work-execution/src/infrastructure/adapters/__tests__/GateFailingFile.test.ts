@@ -312,4 +312,24 @@ describe('GatePredicateAdapter failingFile (PT1a)', () => {
     ]);
     expect(command?.failingFile).toBe('packages/work-execution/src/a.test.ts');
   });
+
+  it('marks the list incomplete when a reported failure names a file outside the worktree', async () => {
+    const output = [' FAIL  src/a.test.ts > suite > first', ' FAIL  /elsewhere/b.test.ts > suite > second'].join('\n');
+    const outcome = await adapterFor({ exitCode: 1, stdout: output }).evaluateGatePredicates(request(WORK_EXECUTION_TEST));
+    if (outcome.outcome !== 'evaluated') {
+      throw new Error('expected an evaluation');
+    }
+    const command = outcome.results.find((result) => result.kind === 'command');
+    expect(command?.failingFiles).toEqual(['packages/work-execution/src/a.test.ts']);
+    expect(command?.failingFilesTruncated).toBe(true);
+  });
+
+  it('keeps the list complete when only a stack frame is outside the worktree', async () => {
+    const output = [' FAIL  src/a.test.ts > suite > first', ' ❯ /elsewhere/helper.ts:1:1'].join('\n');
+    const outcome = await adapterFor({ exitCode: 1, stdout: output }).evaluateGatePredicates(request(WORK_EXECUTION_TEST));
+    if (outcome.outcome !== 'evaluated') {
+      throw new Error('expected an evaluation');
+    }
+    expect(outcome.results.find((result) => result.kind === 'command')?.failingFilesTruncated).toBeUndefined();
+  });
 });
