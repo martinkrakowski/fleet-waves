@@ -61,7 +61,7 @@ if (name.startsWith('run-')) {
 process.exit(0);
 `;
 
-function installation(root: string, policy?: unknown): FleetInstallation {
+function installation(root: string, policy?: unknown, homedHost?: string): FleetInstallation {
   const parsed = parseInstallation({
     schemaVersion: 2,
     forge: { mode: 'none' },
@@ -73,6 +73,16 @@ function installation(root: string, policy?: unknown): FleetInstallation {
         roles: ['orchestrator', 'lane-runner', 'verifier'],
         runner: { kind: 'opencode', port: RUNNER_PORT },
       },
+      ...(homedHost === undefined
+        ? {}
+        : {
+            [homedHost]: {
+              transport: 'local',
+              worktreeRoot: path.join(root, 'homed'),
+              roles: ['lane-runner'],
+              runner: { kind: 'agy', agyMode: 'edit-only', port: RUNNER_PORT + 1, worktreeHost: HOST, guard: { sshAlias: 'guard.invalid', command: '/opt/guard --check-hashes', settleSeconds: 20 } },
+            },
+          }),
     },
   });
   if (!parsed.ok || parsed.installation === undefined) throw new Error('installation fixture failed to parse');
@@ -99,6 +109,8 @@ interface Fixture {
 interface FixtureOptions {
   /** Real linked worktrees to create under the clone's worktree root. */
   readonly worktrees?: readonly string[];
+  /** Adds an agy host of this name that keeps its worktrees on `HOST`. */
+  readonly homedHost?: string;
   /** A `policy` block parsed into the installation, so `daemon.mergePolicy` is configured. */
   readonly policy?: unknown;
   /** Overrides the installation load the merge-policy seam reads (SW2b3 unreadable-policy test). */
@@ -126,7 +138,7 @@ async function fixture(options: FixtureOptions = {}): Promise<Fixture> {
   chmodSync(ocmRunBin, 0o755);
   const runtime = createFleetCliRuntime({
     stateDir,
-    installation: installation(root, options.policy),
+    installation: installation(root, options.policy, options.homedHost),
     ocmRunBin,
     ...(options.mergePolicyLoad === undefined ? {} : { loadInstallationForMergePolicy: options.mergePolicyLoad }),
   });
@@ -447,6 +459,28 @@ describe('cutover switch with countUnrecordedLanes wired (CO30c)', () => {
     expect(await snapshotState(fx.stateDir)).toEqual(before);
     await expect(fs.stat(path.join(fx.stateDir, 'cutover.json'))).rejects.toThrow();
     await expect(fs.stat(path.join(fx.stateDir, 'cutover-journal.json'))).rejects.toThrow();
+  });
+
+  it.each([
+    ['the same worktree root', true, { outcome: 'completed', state: 'switched' }],
+    ['another path and root', false, { outcome: 'unknown', reason: 'unrecorded-lanes-unknown' }],
+  ])('a homed host entry with %s', async (_what, same, expected) => {
+    const fx = await fixture({ worktrees: [RUN_ID], homedHost: 'agy-host' });
+    // A clone with no linked worktrees: read as a clone of its own, it would add nothing to the count.
+    const other = { path: path.join(fx.root, 'other-clone'), worktreeRoot: path.join(fx.root, 'empty-root') };
+    await fs.mkdir(other.worktreeRoot);
+    await git(fx.root, 'clone', '--quiet', fx.clonePath, other.path);
+    const home = { path: fx.clonePath, worktreeRoot: fx.worktreeRoot };
+    await fs.writeFile(
+      path.join(fx.stateDir, 'project-profiles.json'),
+      JSON.stringify([rawProfile('proj-1', { [HOST]: home, 'agy-host': same ? home : other })]),
+      'utf8',
+    );
+    await seedProvenLane(fx, RUN_ID);
+    await seedShadowLedger(fx.stateDir);
+    await fx.runtime.daemon.pause.write(true, NOW);
+    const { result } = await runSwitch(fx.runtime);
+    expect(result).toMatchObject(expected);
   });
 
   it('refuses when the inventory inspects fewer clones than the profiles declare', async () => {

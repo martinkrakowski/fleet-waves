@@ -79,6 +79,7 @@ import {
   type RunnerForAttemptPort,
   withStopAuthorityEvents,
   parkCausesOf,
+  worktreeHostNameOf,
 } from '@fleet/work-execution';
 import type { CoordinationRequestRepositoryAdapter } from '@fleet/operator-coordination';
 
@@ -715,6 +716,8 @@ export function composeConductor(input: ComposeConductorInput) {
       workspace,
       // The recorded-host resolver confirms the alias and runner port against the installation.
       recordedHostFor: (hostName) => recordedHostRecord(installation, hostName),
+      worktreeHostOf: (hostName) =>
+        worktreeHostNameOf(installation?.schemaVersion === 2 ? installation.hosts : undefined, hostName),
     }),
     // EX-4: the operator-opt-in orphan-session reap, built beside the worktree
     // reap from the execution stores it scans and the per-host runner resolver.
@@ -744,6 +747,8 @@ export function composeConductor(input: ComposeConductorInput) {
     // KW4b': the zombie reaper pass. The merged-worktree removal is opt-in
     // behind `policy.conductor.reaper.repairs['merged-worktree']` (D-R6).
     reapZombies: new ReapZombiesUseCase({
+      worktreeHostOf: (hostName) =>
+        worktreeHostNameOf(installation?.schemaVersion === 2 ? installation.hosts : undefined, hostName),
       attemptRepo: attemptRepository,
       executionJournal,
       runJournal: laneRunJournal,
