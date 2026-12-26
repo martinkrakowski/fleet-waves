@@ -783,11 +783,7 @@ describe('OwnerItemsReadAdapter paged question walks', () => {
     expect(pages).toBe(OWNER_QUESTIONS_READ_LIMIT / OWNER_QUESTIONS_PAGE_SIZE);
   });
 
-  it('refuses hostile page envelopes: null, undefined, non-iterable, sparse array, wrong primitive, throwing getter, Proxy, array-like with enormous length, and prototype-polluting keys', async () => {
-    const holed: unknown[] = [questionRecord(), questionRecord({ questionId: 'q-2' })];
-    delete holed[0];
-    const enormous: unknown[] = [];
-    enormous.length = 1e9;
+  it('refuses hostile page envelopes: null, undefined, non-iterable, wrong primitive, throwing getter, Proxy, and prototype-polluting keys', async () => {
     const getterTarget: Record<string, unknown> = { page: { outcome: 'page', nextBefore: null } };
     Object.defineProperty(getterTarget, 'questions', {
       enumerable: true,
@@ -802,12 +798,10 @@ describe('OwnerItemsReadAdapter paged question walks', () => {
       null,
       undefined,
       { questions: 42, page: { outcome: 'page', nextBefore: null } }, // a number where an array is declared
-      holed, // a sparse array hole in the questions array
       { questions: [42], page: { outcome: 'page', nextBefore: null } }, // a number where a record is declared
       { questions: [questionRecord({ questionId: 42 })], page: { outcome: 'page', nextBefore: null } }, // a number where a string is declared
       getterTarget, // a throwing getter
       new Proxy(questionsResponse([questionRecord()]), {}), // a Proxy over a valid-looking envelope
-      enormous, // an array-like with an enormous length
       withProto, // a prototype-polluting own key
       { questions: [], page: { outcome: 'page', nextBefore: null }, constructor: 'polluted' },
     ];
@@ -815,6 +809,20 @@ describe('OwnerItemsReadAdapter paged question walks', () => {
       const { delegate } = recorder(() => listedResponse([]), () => response);
       expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
     }
+  });
+
+  it('refuses a sparse questions array as unavailable', async () => {
+    const holed: unknown[] = [questionRecord(), questionRecord({ questionId: 'q-2' })];
+    delete holed[0];
+    const { delegate } = recorder(() => listedResponse([]), () => questionsResponse(holed));
+    expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
+  });
+
+  it('refuses a questions array with enormous length as unavailable', async () => {
+    const enormous: unknown[] = [];
+    enormous.length = 1e9;
+    const { delegate } = recorder(() => listedResponse([]), () => questionsResponse(enormous));
+    expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
   });
 });
 
