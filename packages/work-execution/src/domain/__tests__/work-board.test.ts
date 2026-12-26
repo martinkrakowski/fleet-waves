@@ -464,7 +464,7 @@ describe('R4 done', () => {
 });
 
 describe('R5 open decision questions', () => {
-  it('open, expired and rejected questions are open', () => {
+  it('open and expired questions are open while rejected is closed', () => {
     const board = boardOf({
       questions: [
         question('q-example-1', { state: 'open' }),
@@ -474,7 +474,7 @@ describe('R5 open decision questions', () => {
     });
     expect(hasQuestionEntry(board, 'q-example-1')).toBe(true);
     expect(hasQuestionEntry(board, 'q-example-2')).toBe(true);
-    expect(hasQuestionEntry(board, 'q-example-3')).toBe(true);
+    expect(hasQuestionEntry(board, 'q-example-3')).toBe(false);
   });
 
   it('answered with a reject is open', () => {
