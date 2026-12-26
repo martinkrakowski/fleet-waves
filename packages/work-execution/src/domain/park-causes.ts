@@ -6,6 +6,10 @@
  * a code outside an allow-list reads as `other` and a detail outside one is
  * dropped. Pure, no port and no I/O; never throws.
  *
+ * One exception, never from the journal: the park of a gate that failed only
+ * outside the owned paths passes the failing file, its test name and a short
+ * excerpt, each screened and bounded here before it is shown.
+ *
  * Cost: one `snapshotPlainData` of each entry (O(own keys), bounded by the
  * entry limits), then O(entries) over the copies, with the journal list capped
  * at `PARK_CAUSES_ENTRIES_CAP` and the output at `PARK_CAUSES_MAX`.
@@ -14,6 +18,7 @@
 import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 
+import { FAILING_TEST_EXCERPT_MAX, FAILING_TEST_NAME_MAX, screenedLine } from './gate-failure-report.js';
 import { LANE_RUN_KEY_STEPS } from './lane-run-records.js';
 import { isNonFinalLaneRunOutcome } from './lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
@@ -27,7 +32,7 @@ import { readBoundedDenseArray } from './plain-record-reads.js';
  * no reason of its own, so its park shows the refusals around it (or none recorded), never its own cause.
  */
 export const PARK_CAUSE_PARK_REASONS: readonly string[] = [
-  'blocker-after-round-2', 'fix-seats-exhausted', 'fix-no-progress', 'ambiguous', 'step-refused',
+  'blocker-after-round-2', 'fix-seats-exhausted', 'fix-no-progress', 'ambiguous', 'step-refused', 'gate-unrelated',
 ];
 
 /** A reader of the causes from a journal list; the composition root binds the Proxy detector (`parkCausesOf` requires one). */
@@ -114,6 +119,16 @@ export interface ParkCause {
   readonly detail: string | null;
   /** Whether a resume could succeed without anything else changing; unknown reads false. */
   readonly resumeHelps: boolean;
+  /**
+   * A failing test file outside the run's allowed paths. Set only by the park
+   * that raises it, never read from the journal; screened and bounded again
+   * before it is shown.
+   */
+  readonly file?: string;
+  readonly test?: string;
+  readonly excerpt?: string;
+  /** How many further failing files are outside the allowed paths. */
+  readonly more?: number;
 }
 
 export interface ParkCauses {
@@ -372,7 +387,14 @@ export function parkCausesOf(entries: unknown, runId: unknown, round: unknown, i
 /** A cause as fixed text: `<step>/<reasonCode>[ (<detail>)], resume may help|resume does not help`. */
 export function parkCauseText(cause: ParkCause): string {
   const detail = cause.detail === null ? '' : ` (${cause.detail})`;
-  return `${cause.step}/${cause.reasonCode}${detail}, ${cause.resumeHelps ? 'resume may help' : 'resume does not help'}`;
+  const text = `${cause.step}/${cause.reasonCode}${detail}, ${cause.resumeHelps ? 'resume may help' : 'resume does not help'}`;
+  if (cause.file === undefined) {
+    return text;
+  }
+  const more = cause.more === undefined ? '' : ` (+${cause.more} more)`;
+  const test = cause.test === undefined ? '' : `, test: ${cause.test}`;
+  const excerpt = cause.excerpt === undefined ? '' : `, excerpt: ${cause.excerpt}`;
+  return `${text}, failing test outside the run's allowed paths: ${cause.file}${more}${test}${excerpt}`;
 }
 
 /** A cause as the fixed notice line: `- cause: <text>`. */
@@ -409,7 +431,7 @@ export function boundedParkCauses(value: unknown, isProxy: IsProxy): readonly Pa
   }
 }
 
-const CAUSE_LIMITS = Object.freeze({ maxDepth: 2, maxKeys: 8, maxArrayLength: 4, maxNodes: 16, maxStringLength: 128 });
+const CAUSE_LIMITS = Object.freeze({ maxDepth: 2, maxKeys: 8, maxArrayLength: 4, maxNodes: 16, maxStringLength: 256 });
 
 function readCauseRecord(item: unknown, isProxy: IsProxy): ParkCause | null {
   if (typeof item !== 'object' || item === null || Array.isArray(item)) {
@@ -425,7 +447,23 @@ function readCauseRecord(item: unknown, isProxy: IsProxy): ParkCause | null {
     || typeof resumeHelps !== 'boolean' || !(detail === null || (typeof detail === 'string' && detailOf(detail) === detail))) {
     return null;
   }
-  return Object.freeze({ step, reasonCode, detail, resumeHelps });
+  return Object.freeze({ step, reasonCode, detail, resumeHelps, ...failingTestFieldsOf(snapshot.value as Record<string, unknown>) });
+}
+
+/** The failing-test fields that pass the screen; anything else is left out. */
+function failingTestFieldsOf(record: Record<string, unknown>): Pick<ParkCause, 'file' | 'test' | 'excerpt' | 'more'> {
+  const { file, test, excerpt, more } = record;
+  if (typeof file !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._/()[\]-]{0,199}$/.test(file) || screenedLine(file, 200) !== file) {
+    return {};
+  }
+  const testLine = typeof test === 'string' ? screenedLine(test, FAILING_TEST_NAME_MAX) : null;
+  const excerptLine = typeof excerpt === 'string' ? screenedLine(excerpt, FAILING_TEST_EXCERPT_MAX) : null;
+  return {
+    file,
+    ...(testLine === null ? {} : { test: testLine }),
+    ...(excerptLine === null ? {} : { excerpt: excerptLine }),
+    ...(typeof more === 'number' && Number.isSafeInteger(more) && more > 0 ? { more } : {}),
+  };
 }
 
 /**

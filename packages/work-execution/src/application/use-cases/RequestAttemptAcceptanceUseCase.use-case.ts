@@ -368,10 +368,8 @@ function isGatePredicateCause(value: unknown): value is GatePredicateCause {
   );
 }
 
-/** GT2a: the most failing files one gate command journals; a longer list is capped and flagged `truncated`. */
-export const MAX_JOURNAL_FAILING_FILES = 20;
-
-export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): GatePredicateResult | null {
+/** A stored row's detail as a JSON object, else null. */
+export function storedDetailOf(entry: ActionJournalEntryRecord): Record<string, unknown> | null {
   // PT1a hostile-record guard: a null/undefined record, a non-object or a
   // record whose `detail` accessor throws is ignored as null — a stored
   // journal entry is untrusted input, never a crash. The guard itself is
@@ -403,7 +401,17 @@ export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): Gat
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return null;
   }
-  const record = parsed as Record<string, unknown>;
+  return parsed as Record<string, unknown>;
+}
+
+/** GT2a: the most failing files one gate command journals; a longer list is capped and flagged `truncated`. */
+export const MAX_JOURNAL_FAILING_FILES = 20;
+
+export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): GatePredicateResult | null {
+  const record = storedDetailOf(entry);
+  if (record === null) {
+    return null;
+  }
   if (
     typeof record.predicate !== 'string' ||
     !isGatePredicateKind(record.kind) ||
@@ -468,6 +476,41 @@ function storedFailingFiles(entries: readonly unknown[]): string[] {
 }
 
 /**
+ * Whether the highest stored gate run of an attempt head holds a predicate row that does not parse, or one
+ * naming a failing file the screen drops. The projection below leaves both out, so a caller that needs every
+ * failure asks this too. A run's intent row is not a predicate row.
+ */
+export function hasUnreadableGateRow(
+  entries: readonly ActionJournalEntryRecord[],
+  attemptId: string,
+  headSha: string,
+): boolean {
+  for (let run = GATE_SLOW_RUN_BASE + GATE_RUN_MAX; run >= 0; run -= 1) {
+    const prefix = gateRunPrefix(attemptId, headSha, run);
+    const rows = entries.filter(
+      (entry) =>
+        entry.id.startsWith(prefix) &&
+        entry.action === 'accept' &&
+        entry.attemptId === attemptId &&
+        /^\d+$/.test(entry.id.slice(prefix.length)),
+    );
+    if (rows.length > 0) {
+      return rows.some((entry) => entry.status !== 'intent-recorded' && !isWholeGateRow(entry));
+    }
+  }
+  return false;
+}
+
+/** The row parses and every failing file it lists survives the screen. */
+function isWholeGateRow(entry: ActionJournalEntryRecord): boolean {
+  if (parseStoredPredicateResult(entry) === null) {
+    return false;
+  }
+  const files: unknown = storedDetailOf(entry)?.failingFiles;
+  return !Array.isArray(files) || files.every((file) => screenFailingFile(file) !== null);
+}
+
+/**
  * Pure projection of the stored gate predicate results for one attempt head:
  * the highest STORED run's entries (`${attemptId}:accept:${headSha}:` for run
  * 0, `.../g${n}:` for run n), parsed, with verdict `fail` or `unknown` only,
@@ -488,6 +531,7 @@ export function nonPassingGatePredicatesOf(
   exitCode: number | null;
   outputEvidenceRef?: string;
   failingFiles?: readonly string[];
+  failingFilesTruncated?: true;
   detail?: string;
 }> {
   for (let run = onlyRun ?? GATE_SLOW_RUN_BASE + GATE_RUN_MAX; run >= (onlyRun ?? 0); run -= 1) {
@@ -501,6 +545,7 @@ export function nonPassingGatePredicatesOf(
         exitCode: number | null;
         outputEvidenceRef?: string;
         failingFiles?: readonly string[];
+        failingFilesTruncated?: true;
         detail?: string;
       };
     }> = [];
@@ -531,6 +576,7 @@ export function nonPassingGatePredicatesOf(
           ...(parsed.failingFiles === undefined || parsed.failingFiles.length === 0
             ? {}
             : { failingFiles: parsed.failingFiles }),
+          ...(parsed.failingFilesTruncated === true ? { failingFilesTruncated: true as const } : {}),
           ...(parsed.kind === 'diff-check' && parsed.detail.length > 0 ? { detail: parsed.detail } : {}),
         },
       });
