@@ -54,12 +54,14 @@ import {
   proxyCreditTransport,
   readInvariantCredit,
   creditFloorUnusableCount,
+  createWaitingStartOpenPrCheck,
 } from '@fleet/work-execution';
 
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
 
 import { baseBranchCiQuestion } from './base-branch-ci.js';
 import { createDryRunFakes } from './conductor-dry-run.js';
+import { createWaitingStartStep } from './conductor-waiting-starts.js';
 import { isSafeCreditProxyUrl } from './credit-proxy.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
@@ -278,6 +280,8 @@ function buildConductorDriver(parts: {
   readonly orphanReservationsDeadlineMs?: number;
   /** HLD1b3: the held work-order release run on each non-halted pass; absent in the dry-run driver, which releases nothing. */
   readonly releaseHeldWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['releaseHeldWorkOrders'];
+  /** The waiting start step run on each completed pass; absent in the dry-run driver. */
+  readonly startWaitingUnits?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['startWaitingUnits'];
   /** C2: the approved work-order expiry run on each non-halted pass; absent in the dry-run driver. */
   readonly expireApprovedWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['expireApprovedWorkOrders'];
   /** C4: the per-(host, runner) preflight run at the start of each non-halted pass; absent in the dry-run driver. */
@@ -308,6 +312,7 @@ function buildConductorDriver(parts: {
       ? {}
       : { orphanReservationsDeadlineMs: parts.orphanReservationsDeadlineMs }),
     ...(parts.releaseHeldWorkOrders === undefined ? {} : { releaseHeldWorkOrders: parts.releaseHeldWorkOrders }),
+    ...(parts.startWaitingUnits === undefined ? {} : { startWaitingUnits: parts.startWaitingUnits }),
     ...(parts.expireApprovedWorkOrders === undefined ? {} : { expireApprovedWorkOrders: parts.expireApprovedWorkOrders }),
     ...(parts.preflightRunnerPairs === undefined ? {} : { preflightRunnerPairs: parts.preflightRunnerPairs }),
     ...(parts.creditFloor === undefined ? {} : { creditFloor: parts.creditFloor }),
@@ -686,6 +691,23 @@ export function buildLiveConductorDriver(
     recordHeldRelease: createHeldReleaseRecorder(execution.executionJournal),
   });
   const creditFloor = buildCreditFloorOption();
+  // The waiting start step, built once per driver. It starts nothing (`enabled: false`); record cleanup still runs.
+  const startWaitingUnits =
+    options.stateDir === undefined || options.stateDir.trim().length === 0
+      ? undefined
+      : createWaitingStartStep({
+          stateDir: options.stateDir,
+          enabled: false,
+          maxPerPass: 3,
+          runs: conductor.laneRunRepository,
+          start,
+          workOrders: execution.workOrderRepository,
+          openPrOverlap: createWaitingStartOpenPrCheck(execution.forgeRead),
+          runPolicyRevision: 'policy:conductor@' + conductorRevision(policy),
+          isProxy: types.isProxy,
+          recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
+          attentionProjectId,
+        });
   return {
     ...buildConductorDriver({
       driverLease: conductor.driverLease,
@@ -716,6 +738,7 @@ export function buildLiveConductorDriver(
       orphanReservations: conductor.reapOrphanReservations,
       // HLD1b3: held work orders whose blocker has ended are released once per pass.
       releaseHeldWorkOrders: (nowIso) => heldRelease.releaseHeldWorkOrders(nowIso),
+      ...(startWaitingUnits === undefined ? {} : { startWaitingUnits }),
       // C4: the per-pair preflight runs once at the start of each non-halted pass.
       // Once per pass, before the preflight: a role with no active seat raises its one attention item.
       preflightRunnerPairs: async (nowIso) => {
