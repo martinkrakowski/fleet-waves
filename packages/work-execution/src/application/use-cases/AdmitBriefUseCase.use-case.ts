@@ -13,7 +13,8 @@ import type { AdmissionVerdict, BriefAdmissionDecision, BriefAdmissionRecord } f
 import { checkBriefDepends } from '../../domain/brief-depends-check.js';
 import type { BriefDependsCheckAnswer } from '../../domain/brief-depends-check.js';
 import { compareBriefIntent } from '../../domain/brief-intent.js';
-import { briefTreePaths, checkBriefTree } from '../../domain/brief-tree-check.js';
+import { changedModulesOf, unlistedTestWarnings } from '../../domain/brief-test-references.js';
+import { briefOwnedPaths, briefTreePaths, checkBriefTree } from '../../domain/brief-tree-check.js';
 import type { BriefTreeEntry } from '../../domain/brief-tree-check.js';
 import type {
   AdmitBriefPort,
@@ -120,6 +121,11 @@ function dependencyIds(request: AdmitBriefRequest): readonly string[] {
   return [...new Set(words)].filter((word) => DEPENDENCY_ID.test(word) && !batch.has(word));
 }
 
+/** Set by the tree check when the pinned commit answered for no path. */
+interface CommitSeen {
+  commitUnreadable: boolean;
+}
+
 async function settle(check: () => Promise<AdmissionVerdict> | AdmissionVerdict): Promise<AdmissionVerdict> {
   try {
     return await check();
@@ -142,14 +148,33 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       return TOO_LONG;
     }
     try {
-      return await this.admit(request);
+      const seen = { commitUnreadable: false };
+      const result = await this.admit(request, seen);
+      const warnings = seen.commitUnreadable ? [] : await this.testWarnings(request);
+      return warnings.length === 0 ? result : Object.freeze({ ...result, warnings: Object.freeze([...warnings]) });
     } catch {
       return unknown('store-unreadable');
     }
   }
 
+  /** Existing tests of the owned modules that the brief does not own. Never throws, never changes the verdict. */
+  private async testWarnings(request: AdmitBriefRequest): Promise<readonly string[]> {
+    const { repositoryPath, baseCommit, dispatch, notes } = request;
+    try {
+      const owned = briefOwnedPaths(dispatch, notes);
+      const modules = changedModulesOf(owned);
+      if (modules.length === 0 || this.deps.commitRead.findReferencingTests === undefined) {
+        return [];
+      }
+      const found = await this.deps.commitRead.findReferencingTests({ repositoryPath, commit: baseCommit, modules });
+      return found.status === 'read' ? unlistedTestWarnings(found.paths, owned, modules) : ['test-reference-check-unreadable'];
+    } catch {
+      return ['test-reference-check-unreadable'];
+    }
+  }
+
   /** Only the digest and the store can throw out of here; each check settles itself. */
-  private async admit(request: AdmitBriefRequest): Promise<AdmitBriefResult> {
+  private async admit(request: AdmitBriefRequest, seen: CommitSeen): Promise<AdmitBriefResult> {
     const digest = this.deps.digestText(canonicalText(request));
     const found = await this.deps.store.find(digest, request.baseCommit);
     if (found.status === 'unreadable') {
@@ -158,7 +183,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     if (found.status === 'found' && found.record.verdict !== 'unknown') {
       return stored(found.record);
     }
-    const decision = await this.decide(request);
+    const decision = await this.decide(request, seen);
     const built = buildAdmissionRecord({ digest, base: request.baseCommit, ...decision }, this.deps.isProxy);
     if (!built.ok) {
       return INVALID;
@@ -177,10 +202,10 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     return unknown(saved.status === 'full' ? 'store-full' : `store-${saved.status}`);
   }
 
-  private async decide(request: AdmitBriefRequest): Promise<BriefAdmissionDecision> {
+  private async decide(request: AdmitBriefRequest, seen: CommitSeen): Promise<BriefAdmissionDecision> {
     const { notes, candidateNotes } = request;
     const intent = await settle(() => compareBriefIntent(notes, candidateNotes ?? notes, this.deps.isProxy).verdict);
-    const tree = await settle(() => this.checkTree(request));
+    const tree = await settle(() => this.checkTree(request, seen));
     const depends = await settle(() => this.checkDepends(request));
     const done = await settle(async () => {
       const answer = await this.deps.doneEvidence.execute({ workOrderId: request.workOrderId });
@@ -196,7 +221,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     return decideBriefAdmission({ checks }, this.deps.isProxy);
   }
 
-  private async checkTree(request: AdmitBriefRequest): Promise<AdmissionVerdict> {
+  private async checkTree(request: AdmitBriefRequest, seen: CommitSeen): Promise<AdmissionVerdict> {
     const { dispatch, notes } = request;
     const needed = briefTreePaths(dispatch, notes);
     if (!needed.ok) {
@@ -206,6 +231,8 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     for (const path of needed.paths) {
       entries.push(await this.readEntry(request, path));
     }
+    // One unreadable path is that path's fault; every path unreadable is the repository's or the commit's.
+    seen.commitUnreadable = entries.length > 0 && entries.every((entry) => entry.kind === 'unreadable');
     return checkBriefTree({ dispatch, notes, entries }, this.deps.isProxy).verdict;
   }
 
