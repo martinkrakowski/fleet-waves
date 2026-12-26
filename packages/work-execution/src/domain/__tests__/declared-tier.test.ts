@@ -197,6 +197,57 @@ describe('checkDeclaredRunTier declarations', () => {
     expect(check(kept)).toMatchObject({ outcome: 'match', tier: 2, line: 3 });
   });
 
+  it('closes a fence only on the same character, at least as long, with nothing after it', () => {
+    const declaration = '**AB1** (Tier 2)';
+    const stillFenced = [
+      ['~~~md', '```', declaration, '```', '~~~'],
+      ['````', '```', declaration, '```', '````'],
+      ['```', '~~~', declaration, '```'],
+      ['```', '```ts', declaration, '```'],
+      ['```', '    ```', declaration, '```'],
+      ['    ```', '```', declaration],
+    ];
+    for (const lines of stillFenced) {
+      expect(check(lines.join('\n'))).toEqual(conflictAt(lines.indexOf(declaration) + 1));
+    }
+    const notFenced = [
+      ['```foo``` starts a paragraph', declaration],
+      ['```', '~~~', '```', declaration],
+      ['~~~', 'example', '~~~~  ', declaration],
+      ['  ```a', 'example', '```', declaration],
+    ];
+    for (const lines of notFenced) {
+      expect(check(lines.join('\n'))).toMatchObject({ outcome: 'match', line: lines.length });
+    }
+  });
+
+  it('returns conflicting-declarations for a slash between a tier word and its digit', () => {
+    for (const marker of ['Tier 2, tier / 2', 'Tier 2, Tier/2', 'Tier/2']) {
+      expect(check(`**AB1** (Tier 2) (${marker})`)).toEqual(conflictAt(1));
+    }
+    expect(check('| Unit | Disposition |\n|---|---|\n| AB1 | keep (T1, Tier/1) |', 'AB1', 1)).toEqual(conflictAt(3));
+  });
+
+  it('reads a suffixed word after punctuation as prose only when the same tier is declared outright', () => {
+    expect(check('**AB1** (Tier 2, per tier: 2-phase)')).toMatchObject({ outcome: 'match', tier: 2 });
+    const table = '| Unit | Disposition |\n|---|---|\n| AB1 | keep (T2; checks tier, 2x faster) |';
+    expect(check(table)).toMatchObject({ outcome: 'match', tier: 2, line: 3 });
+    for (const marker of ['Tier 1, per tier: 2x', 'Tier 2, tier: 2-3', 'Tier: 2-draft']) {
+      expect(check(`**AB1** (${marker})\n| Unit | Tier |\n|---|---|\n| AB1 | 2 |`)).toEqual(conflictAt(1, 4));
+    }
+    expect(check('**AB1** (Tier 2) (Tier **0/1**)')).toEqual(conflictAt(1));
+  });
+
+  it('scans a long run of multiplied counts in linear time', () => {
+    const counts = ' ×1'.repeat(200_000);
+    const slashes = ' T2'.repeat(100_000);
+    const started = performance.now();
+
+    expect(check(`**AB1** (Tier 2${counts})`)).toMatchObject({ outcome: 'match' });
+    expect(check(`**AB1** (Tier 2${slashes})`)).toMatchObject({ outcome: 'match' });
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
   it('matches earliest line when heading and table agree and caps sourceLine at 500 characters', () => {
     const heading = `**AB1** (Tier 2) ${'x'.repeat(600)}`;
     const text = `intro\n${heading}\n| Unit | Tier |\n|---|---|\n| AB1 | 2 |`;

@@ -41,12 +41,20 @@ const SPACED_TIER = /^([012])(?!\d)(.*)$/;
 const TIER_WORD = /^[Tt]iers?$/;
 const SINGLE_DIGIT = /^\d$/;
 /** A digit after `×` counts units; it names no tier. */
-const COUNT_SIGN = /×\s*$/;
+const COUNT_SIGN = '×';
+const WHITESPACE = /\s/;
+const ONLY_WHITESPACE = /^\s+$/;
+const CLAUSE_PUNCTUATION = /[,;:.]/;
+const DIGIT = /\d/;
 const LEADING_TIER = /^Tier [012](?!\d)/;
 /** A dropped or merged row may still name a tier, so only a row starting with `keep` outlives the word. */
 const RETIRING_WORD = /\b(?:drop|merg)/i;
 const KEPT_ROW = /^[*_~\s]*keep\b/i;
-const CODE_FENCE = /^\s*(?:```|~~~)/;
+/** Indentation, the fence itself, and whatever follows it on the line. */
+const CODE_FENCE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
+/** A closing fence sits at most this far from the margin, or from an indented opener. */
+const FENCE_INDENT_SLACK = 3;
+const BLANK = /^[ \t]*$/;
 const SEPARATOR_CELL = /^:?-+:?$/;
 const CELL_DIVIDER = /(?<!\\)\|/;
 
@@ -144,30 +152,63 @@ function containsToken(text: string, token: string): boolean {
 interface TierMention {
   readonly tier: string;
   readonly suffix: string;
+  /** A slash stands between the tier word and its digit. */
+  readonly slashed: boolean;
+  /** A suffixed word reached across punctuation, which may be prose. */
+  readonly loose: boolean;
   readonly start: number;
   readonly end: number;
 }
 
-function tierMention(run: RegExpExecArray, next: RegExpExecArray | undefined): TierMention | undefined {
+function tierMention(
+  text: string,
+  run: RegExpExecArray,
+  next: RegExpExecArray | undefined,
+): TierMention | undefined {
   const spaced = TIER_WORD.test(run[0]);
   const source = spaced ? next : run;
   const found = source && (spaced ? SPACED_TIER : JOINED_TIER).exec(source[0]);
   if (!source || !found) return undefined;
   const [, tier = '', suffix = ''] = found;
-  return { tier, suffix, start: run.index, end: source.index + source[0].length };
+  const gap = spaced ? text.slice(run.index + run[0].length, source.index) : '';
+  return {
+    tier,
+    suffix,
+    slashed: gap.includes('/'),
+    loose: suffix !== '' && !DIGIT.test(suffix) && !ONLY_WHITESPACE.test(gap) && CLAUSE_PUNCTUATION.test(gap),
+    start: run.index,
+    end: source.index + source[0].length,
+  };
+}
+
+/** A loose mention adds no doubt when the same tier is also named outright. */
+function withoutProse(mentions: readonly TierMention[]): TierMention[] {
+  const firm = new Set(mentions.filter(({ loose }) => !loose).map(({ tier }) => tier));
+  return mentions.filter(({ loose, tier }) => !loose || !firm.has(tier));
+}
+
+/**
+ * The nearest non-space character from `at`, walking by `step`. Only whitespace
+ * is stepped over, so calls between tokens stay linear over the whole text.
+ */
+function nearestCharacter(text: string, at: number, step: 1 | -1): string | undefined {
+  let index = at;
+  while (WHITESPACE.test(text[index] ?? '')) index += step;
+  return text[index];
 }
 
 function hasAlternative(text: string, mention: TierMention): boolean {
-  return mention.suffix !== ''
-    || text.slice(0, mention.start).trimEnd().endsWith('/')
-    || text.slice(mention.end).trimStart().startsWith('/');
+  return mention.slashed
+    || mention.suffix !== ''
+    || nearestCharacter(text, mention.start - 1, -1) === '/'
+    || nearestCharacter(text, mention.end, 1) === '/';
 }
 
 function isDoubtful(text: string, runs: readonly RegExpExecArray[], mentions: readonly TierMention[]): boolean {
   const tier = mentions[0]?.tier;
   return mentions.some((mention) => mention.tier !== tier || hasAlternative(text, mention))
     || runs.some(({ 0: word, index }) =>
-      SINGLE_DIGIT.test(word) && word !== tier && !COUNT_SIGN.test(text.slice(0, index)));
+      SINGLE_DIGIT.test(word) && word !== tier && nearestCharacter(text, index - 1, -1) !== COUNT_SIGN);
 }
 
 /**
@@ -177,7 +218,7 @@ function isDoubtful(text: string, runs: readonly RegExpExecArray[], mentions: re
  */
 function namedTier(text: string): Declaration | undefined {
   const runs = Array.from(text.matchAll(TOKEN_RUN));
-  const mentions = runs.flatMap((run, index) => tierMention(run, runs[index + 1]) ?? []);
+  const mentions = withoutProse(runs.flatMap((run, index) => tierMention(text, run, runs[index + 1]) ?? []));
   const [first] = mentions;
   if (first === undefined) return undefined;
   return isDoubtful(text, runs, mentions) ? 'ambiguous' : (Number(first.tier) as DeclaredTier);
@@ -190,7 +231,7 @@ function isDoubtfulTierCell(cell: string): boolean {
     const found = SPACED_TIER.exec(run[0]) ?? JOINED_TIER.exec(run[0]);
     if (!found) return [];
     const [, tier = '', suffix = ''] = found;
-    return [{ tier, suffix, start: run.index, end: run.index + run[0].length }];
+    return [{ tier, suffix, slashed: false, loose: false, start: run.index, end: run.index + run[0].length }];
   });
   return mentions.length > 0 && isDoubtful(cell, runs, mentions);
 }
@@ -297,20 +338,44 @@ function record(findings: Findings, declaration: Declaration, line: number, sour
   }
 }
 
+/** The open code fence, if any. */
+interface Fence {
+  readonly marker: string;
+  readonly indent: number;
+}
+
+function closesFence(open: Fence, indent: number, marker: string, rest: string): boolean {
+  const nearMargin = open.indent <= FENCE_INDENT_SLACK
+    ? indent <= FENCE_INDENT_SLACK
+    : Math.abs(indent - open.indent) <= FENCE_INDENT_SLACK;
+  // A marker starts with the open one only if it has its character and at least its length.
+  return nearMargin && marker.startsWith(open.marker) && BLANK.test(rest);
+}
+
+function nextFence(open: Fence | undefined, line: string): Fence | undefined {
+  const found = CODE_FENCE.exec(line);
+  if (!found) return open;
+  const [, margin = '', marker = '', rest = ''] = found;
+  const indent = margin.replaceAll('\t', '    ').length;
+  if (open) return closesFence(open, indent, marker, rest) ? undefined : open;
+  // A backtick in the info string makes the line an inline code span.
+  return marker.startsWith('`') && rest.includes('`') ? undefined : { marker, indent };
+}
+
 function scanDocument(documentText: string, unitId: string): Findings {
   const findings: Findings = { lines: [], tier: undefined, sourceLine: '', conflicting: false };
   let table: TableState;
   let lineNumber = 0;
-  let fenced = false;
+  let fence: Fence | undefined;
   for (const raw of documentText.split('\n')) {
     lineNumber += 1;
     const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-    if (CODE_FENCE.test(line)) fenced = !fenced;
+    fence = nextFence(fence, line);
     const read = readLine(line, table, unitId);
     table = read.table;
     for (const declaration of read.declarations) {
       // An example inside a code fence is never taken as a tier.
-      record(findings, fenced ? 'ambiguous' : declaration, lineNumber, line);
+      record(findings, fence ? 'ambiguous' : declaration, lineNumber, line);
     }
   }
   return findings;
