@@ -17,6 +17,7 @@ import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 import { buildWorktreeRecreate } from './worktree-recreate.js';
 
 import {
+  WorktreeRecreateAdapter,
   AcceptanceAssessmentAdapter,
   AcceptanceEvidenceAdapter,
   ActionAuthorizationAdapter,
@@ -1072,6 +1073,9 @@ export function composeExecution(input: ComposeExecutionInput) {
     executionJournal,
     mergeRecordRepository,
     workspace,
+    savedEdits: new WorktreeRecreateAdapter({
+      executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+    }),
     runner,
     runnerForAttempt,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
