@@ -24,6 +24,7 @@ export * from "./brief-header.js";
 export * from "./brief-intent.js";
 export * from "./brief-measured-rules.js";
 export * from "./brief-scope.js";
+export * from "./brief-test-references.js";
 export * from "./brief-tree-check.js";
 export * from "./brief-validity.js";
 export * from "./capacity-change.js";

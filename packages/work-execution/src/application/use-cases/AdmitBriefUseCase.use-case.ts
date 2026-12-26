@@ -13,7 +13,8 @@ import type { AdmissionVerdict, BriefAdmissionDecision, BriefAdmissionRecord } f
 import { checkBriefDepends } from '../../domain/brief-depends-check.js';
 import type { BriefDependsCheckAnswer } from '../../domain/brief-depends-check.js';
 import { compareBriefIntent } from '../../domain/brief-intent.js';
-import { briefTreePaths, checkBriefTree } from '../../domain/brief-tree-check.js';
+import { changedModulesOf, unlistedTestWarnings } from '../../domain/brief-test-references.js';
+import { briefOwnedPaths, briefTreePaths, checkBriefTree } from '../../domain/brief-tree-check.js';
 import type { BriefTreeEntry } from '../../domain/brief-tree-check.js';
 import type {
   AdmitBriefPort,
@@ -142,9 +143,27 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       return TOO_LONG;
     }
     try {
-      return await this.admit(request);
+      const result = await this.admit(request);
+      const warnings = await this.testWarnings(request);
+      return warnings.length === 0 ? result : Object.freeze({ ...result, warnings: Object.freeze([...warnings]) });
     } catch {
       return unknown('store-unreadable');
+    }
+  }
+
+  /** Existing tests of the owned modules that the brief does not own. Never throws, never changes the verdict. */
+  private async testWarnings(request: AdmitBriefRequest): Promise<readonly string[]> {
+    const { repositoryPath, baseCommit, dispatch, notes } = request;
+    try {
+      const owned = briefOwnedPaths(dispatch, notes);
+      const modules = changedModulesOf(owned);
+      if (modules.length === 0 || this.deps.commitRead.findReferencingTests === undefined) {
+        return [];
+      }
+      const found = await this.deps.commitRead.findReferencingTests({ repositoryPath, commit: baseCommit, modules });
+      return found.status === 'read' ? unlistedTestWarnings(found.paths, owned) : ['test-reference-check-unreadable'];
+    } catch {
+      return ['test-reference-check-unreadable'];
     }
   }
 
