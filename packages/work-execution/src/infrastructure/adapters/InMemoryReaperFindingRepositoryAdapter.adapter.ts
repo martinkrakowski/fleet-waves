@@ -17,6 +17,8 @@ import {
 } from '../../domain/lane-run-keys.js';
 import {
   REAPER_FINDING_SCHEMA_VERSION,
+  isReaperProjectIdValid,
+  mergeReaperFinding,
   type ReaperFinding,
 } from '../../domain/reaper-findings.js';
 import type {
@@ -38,15 +40,7 @@ export class InMemoryReaperFindingRepositoryAdapter implements ReaperFindingRepo
     const mapKey = finding.kind + '\u0000' + finding.subject;
     const stored = this.openByKey.get(mapKey);
     if (stored !== undefined) {
-      const merged: ReaperFinding = {
-        schemaVersion: REAPER_FINDING_SCHEMA_VERSION,
-        kind: finding.kind,
-        subject: finding.subject,
-        action: finding.action,
-        firstSightingIso: stored.finding.firstSightingIso ?? finding.firstSightingIso ?? null,
-        lastSightingIso: finding.lastSightingIso ?? null,
-        sightings: Math.max(stored.finding.sightings, finding.sightings),
-      };
+      const merged: ReaperFinding = mergeReaperFinding(stored.finding, finding);
       const record: ReaperFindingStoreRecord = {
         findingId: stored.findingId,
         revision: stored.revision + 1,
@@ -156,6 +150,9 @@ function validateFindingInput(finding: ReaperFinding, findingId: string): string
     !isValidSightingIso(finding.lastSightingIso)
   ) {
     return 'invalid-sighting-time';
+  }
+  if (!isReaperProjectIdValid(finding.projectId)) {
+    return 'invalid-project-id';
   }
   if (
     typeof finding.sightings !== 'number' ||
