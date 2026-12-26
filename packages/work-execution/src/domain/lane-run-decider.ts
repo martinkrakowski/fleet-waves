@@ -1411,6 +1411,9 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     if (attempt === null) {
       return WAIT_FACTS_INCONSISTENT;
     }
+    if (attempt.stopReason === 'no-commit') {
+      return enter('seat-failed');
+    }
     if (attempt.collection === null) {
       return act({
         step: 'collect',
