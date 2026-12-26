@@ -63,7 +63,7 @@ import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPo
 import { stalledRunsOf } from '../../domain/stall-attention.js';
 import { DEFAULT_STALL_THRESHOLDS } from '../../domain/stall-rules.js';
 import { ConductorDriverLeaseKeeper, holdConductorLease } from './conductor-driver-lease-keeper.js';
-import { isKillallHalted } from './chain-pass-halt.js';
+import { isKillallHalted, isRequiredPassHalted } from './chain-pass-halt.js';
 import type { IsProxy } from '@fleet/shared';
 import type { KillallHaltMarkerPort } from '../ports/out/KillallHaltMarkerPort.out-port.js';
 
@@ -83,6 +83,7 @@ export const CONDUCTOR_DECIDE_CALL_KINDS = [
   'park-resume-request',
   'runner-preflight',
   'held-release',
+  'waiting-start',
   'approved-expiry',
   'attempt-read',
   'worktree-probe',
@@ -328,6 +329,12 @@ export interface RunConductorPassDependencies {
    * throw, a rejection or a timeout never fails the pass. Absent: the pass releases nothing.
    */
   readonly releaseHeldWorkOrders?: (nowIso: string) => Promise<unknown>;
+  /**
+   * The waiting start step, run once on every completed pass, halted or not (cleanup runs under a halt), after the held
+   * release and under the same deadline and swallow rules. `mayStart` answers false under any halt and when a halt
+   * marker cannot be read. Absent: the pass does nothing for waiting starts.
+   */
+  readonly startWaitingUnits?: (nowIso: string, mayStart: () => Promise<boolean>) => Promise<unknown>;
   /**
    * C2: the approved work-order expiry, run once on every completed pass that is not halted, under the
    * same deadline and swallow rules as the held release. Absent: the pass expires nothing.
@@ -1111,6 +1118,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     await this.reapOrphanReservations(this.nowIso(), timings);
     if (!control.sawHalted()) {
       await this.runReleaseHeldWorkOrders(this.nowIso(), timings);
+    }
+    await this.runStartWaitingUnits(this.nowIso(), control, timings);
+    if (!control.sawHalted()) {
       await this.runExpireApprovedWorkOrders(this.nowIso(), timings);
     }
     const result: RunConductorPassResult = {
@@ -1315,6 +1325,26 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    */
   private async runReleaseHeldWorkOrders(nowIso: string, timings: DecideCallTimer): Promise<void> {
     await this.runBoundedStep('held-release', timings, this.deps.releaseHeldWorkOrders, nowIso);
+  }
+
+  /** The waiting start step, bounded and swallowed like the held release; both halt markers are read on each question. */
+  private async runStartWaitingUnits(nowIso: string, control: PassControl, timings: DecideCallTimer): Promise<void> {
+    const start = this.deps.startWaitingUnits;
+    // False once the pass has stopped waiting: a step that outlives its bound starts nothing more.
+    let waiting = true;
+    const mayStart = async (): Promise<boolean> => {
+      if (!waiting || control.sawHalted()) return false;
+      const halted =
+        (await isRequiredPassHalted(this.deps.halt, this.proxyDetector())) ||
+        (await isKillallHalted(this.deps.killallHalt, this.proxyDetector()));
+      // Read again: the bound may have passed while the markers were read.
+      return waiting && !halted;
+    };
+    try {
+      await this.runBoundedStep('waiting-start', timings, start && ((now) => start(now, mayStart)), nowIso);
+    } finally {
+      waiting = false;
+    }
   }
 
   /** C2: the approved work-order expiry, bounded and swallowed exactly like the held release. */
