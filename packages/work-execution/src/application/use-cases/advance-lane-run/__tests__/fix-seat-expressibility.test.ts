@@ -607,6 +607,10 @@ describe('fix seats the run cannot express', () => {
     const gathered = await harness.facts();
     expect(gathered.inexpressibleSeatIds).toEqual([AGY_PLAIN.id]);
     expect(gathered.facts.implementerSeat).toEqual({ ok: true, seatIndex: 1 });
+    // The variant is the only reason: the same seat without it is not skipped.
+    const plain = await (await makeHarness({ fix: [AGY_PLAIN, OPEN_A] })).facts();
+    expect(plain.inexpressibleSeatIds).toEqual([]);
+    expect(plain.facts.implementerSeat).toEqual({ ok: true, seatIndex: 0 });
   });
 
   it('a plain agy fix seat is expressible in an opencode run', async () => {

@@ -164,6 +164,7 @@ function stepFacts(state: string, latest: AttemptRecord): GatheredLaneRunFacts {
 async function conductedOverride(
   seat: SeatShape,
   assignment: Record<string, unknown>,
+  stored: Record<string, unknown> = {},
 ): Promise<AttemptSeatOverrideRecord | undefined> {
   const manifest = JSON.stringify({
     modelAssignment: assignment,
@@ -180,6 +181,7 @@ async function conductedOverride(
     briefPackagePath: '.lane/brief.md',
     briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + manifest),
     runner: { kind: 'opencode', hostName: 'lane-host', host: null, remotePort: 1234, agent: null, model: null, variant: null },
+    ...stored,
   } as unknown as AttemptRecord;
   const requests: DispatchAttemptRequest[] = [];
   const ctx = stepContext({
@@ -398,6 +400,27 @@ describe('dispatch across tools', () => {
     expect((await again.dispatch(seatOverride)).outcome).toBe('started');
     expect(again.argvs).toHaveLength(1);
     expect(again.starts).toHaveLength(0);
+  });
+
+  it('a stored opencode selection with an absent or blank tool overrides an agy brief and runs on opencode', async () => {
+    const assignment = { model: AGY_MODEL, seatTool: 'agy' };
+    for (const tool of [null, '', '  ']) {
+      const selection = { seatId: 'fx1', role: 'first-pass', seatIndex: 0, model: OPEN_MODEL, tool, agent: null, variant: null };
+      // A pivot attempt dispatches its stored selection with no seat-plan check in between.
+      const seatOverride = await conductedOverride({ tool: 'opencode' }, assignment, { kind: 'initial', seatSelection: selection });
+      expect(seatOverride).toMatchObject({ model: OPEN_MODEL, seatTool: 'opencode' });
+      // Admission reads an absent or blank tool as opencode, so the reservation is taken for it.
+      const setup = dispatchSetup({ reservationSeatTool: 'opencode', assignment });
+      expect((await setup.dispatch(seatOverride)).outcome).toBe('started');
+      expect(setup.starts).toHaveLength(1);
+      expect(setup.argvs).toHaveLength(0);
+    }
+  });
+
+  it('a fix seat with an absent or blank tool is refused by the seat plan before any override is built', () => {
+    for (const tool of [undefined, '', '  ']) {
+      expect(answerFor({ tool: tool as string }, { seatTool: 'agy' })).toEqual({ kind: 'refused', detail: 'seat-not-in-plan' });
+    }
   });
 
   it('DispatchAttemptUseCase checks allowedSeats with effective seatTool and no variant for agy', async () => {

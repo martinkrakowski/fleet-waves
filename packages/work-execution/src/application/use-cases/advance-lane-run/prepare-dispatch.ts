@@ -1076,7 +1076,7 @@ function seatOverrideFor(
   if (seatForOverride === null) {
     return null;
   }
-  const seatTool = parseSeatTool(seatForOverride.tool);
+  const seatTool = parseSeatTool(selectionToolOf(seatForOverride));
   // agy takes no agent and no variant, so its override names neither.
   const named = seatTool === 'agy'
     ? {}
