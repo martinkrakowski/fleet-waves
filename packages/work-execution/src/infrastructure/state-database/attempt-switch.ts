@@ -34,7 +34,12 @@ import { SHADOW_ERROR_FILE_MAX_BYTES, SHADOW_ERROR_FILE_NAME } from './attempt-s
 import { StateDatabaseRefusedError } from './open-state-connection.js';
 import { readAllAttemptRows, type AttemptRowSource } from './sqlite-attempt-rows.js';
 import { openStateDatabase, type StateDatabase, type StateStatements } from './state-database.js';
-import { formatStoreMarker, readStoreMarker, STATE_DATABASE_FILE_NAME } from './store-marker.js';
+import {
+  formatStoreMarker,
+  readStoreMarker,
+  STATE_DATABASE_FILE_NAME,
+  STORE_MARKER_MAX_BYTES,
+} from './store-marker.js';
 import { ensureWorkExecutionSchema, StateSchemaRefusedError } from './work-execution-schema.js';
 
 export interface SwitchAttemptStoreOptions {
@@ -99,6 +104,7 @@ function stateOf(statements: StateStatements): StoreState {
   const row = statements.get(SELECT_STATE, 'attempts') as StoreState | undefined;
   if (row === undefined) throw new Refused('no-shadow');
   if (row.mode === 'database') throw new Refused('already-switched');
+  if (row.mode !== 'shadow') throw new Refused('no-shadow');
   return row;
 }
 
@@ -150,7 +156,7 @@ async function assertNoShadowErrors(stateDir: string): Promise<void> {
     throw new Refused('shadow-errors-present');
   });
   if (read.status === 'missing') return;
-  if (read.status !== 'ok' || read.bytes.includes('\n')) throw new Refused('shadow-errors-present');
+  if (read.status !== 'ok' || read.bytes.length > 0) throw new Refused('shadow-errors-present');
 }
 
 async function assertDriverStopped(stateDir: string, nowIso: string): Promise<void> {
@@ -176,7 +182,6 @@ async function keepBackup(stateDir: string, bytes: Buffer): Promise<string> {
 function markSwitched(database: StateDatabase, generation: string, nowIso: string): StoreState {
   return database.write((statements) => {
     const prior = stateOf(statements);
-    if (prior.mode !== 'shadow') throw new Refused('no-shadow');
     statements.run(UPDATE_STATE, 'database', generation, nowIso, 'attempts');
     return prior;
   });
@@ -193,6 +198,18 @@ function restoreShadow(database: StateDatabase, prior: StoreState): void {
   }
 }
 
+/** True when the file is the marker of this generation; any doubt is `false`. */
+async function isMarkerInPlace(target: string, generation: string): Promise<boolean> {
+  try {
+    const read = await readBoundedStoreBytes(target, STORE_MARKER_MAX_BYTES);
+    if (read.status !== 'ok') return false;
+    const marker = readStoreMarker(read.bytes, 'attempts');
+    return marker.kind === 'marker' && marker.generation === generation;
+  } catch {
+    return false;
+  }
+}
+
 async function writeMarker(
   database: StateDatabase,
   stateDir: string,
@@ -201,10 +218,13 @@ async function writeMarker(
 ): Promise<string> {
   const generation = randomBytes(16).toString('hex');
   const prior = markSwitched(database, generation, nowIso);
+  const target = path.join(stateDir, 'attempts.json');
   try {
     afterDatabaseUpdate?.();
-    await writeBytesAtomically(path.join(stateDir, 'attempts.json'), formatStoreMarker('attempts', generation));
+    await writeBytesAtomically(target, formatStoreMarker('attempts', generation));
   } catch {
+    // The write can fail after its rename; the marker then stands and the row must stay `database`.
+    if (await isMarkerInPlace(target, generation)) return generation;
     restoreShadow(database, prior);
     throw new Refused('marker-write-failed');
   }

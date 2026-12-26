@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  promises as fs,
   readdirSync,
   readFileSync,
   rmSync,
@@ -13,13 +14,15 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import { ATTEMPT_STORE_MAX_BYTES, AttemptRepositoryAdapter } from '../../adapters/AttemptRepositoryAdapter.adapter.js';
+import { ConductorDriverLeaseAdapter } from '../../adapters/ConductorDriverLeaseAdapter.adapter.js';
 import { startAttemptShadow } from '../attempt-migration.js';
 import { SHADOW_ERROR_FILE_MAX_BYTES, SHADOW_ERROR_FILE_NAME } from '../attempt-shadow-writer.js';
 import { switchAttemptStoreToDatabase } from '../attempt-switch.js';
+import { loadNodeSqlite } from '../node-sqlite.js';
 import { openStateDatabase, type StateStatements } from '../state-database.js';
 import { formatStoreMarker } from '../store-marker.js';
 
@@ -27,6 +30,7 @@ const NOW = '2026-02-01T00:00:00.000Z';
 const dirs: string[] = [];
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -182,6 +186,7 @@ describe('switchAttemptStoreToDatabase', () => {
 
     const logs: readonly ((target: string) => void)[] = [
       (target) => writeFileSync(target, '{"attemptId":"a-1"}\n'),
+      (target) => writeFileSync(target, '{"attemptId":"a-1"'),
       (target) => writeFileSync(target, 'x'.repeat(2 * SHADOW_ERROR_FILE_MAX_BYTES + 1)),
       (target) => mkdirSync(target),
     ];
@@ -222,11 +227,59 @@ describe('switchAttemptStoreToDatabase', () => {
     symlinkSync(real, attemptsFile(linked));
     await expectRefusal(linked, 'file-unreadable');
 
-    for (const body of ['{', 'null', '{"id":"a-1"}', '{"__proto__":{},"id":"a-1","workOrderId":"wo-1"}']) {
+    const reserved = ['__proto__', 'constructor', 'prototype'].map((key) => `{"${key}":{},${valid}`);
+    for (const body of ['{', 'null', '{"id":"a-1"}', ...reserved]) {
       const damaged = await shadowDir(['a-1']);
       withDatabase(damaged, (statements) => statements.run('UPDATE attempt SET body = ?', body));
       await expectRefusal(damaged, 'row-unreadable');
     }
+    // Many databases are built here; a loaded host takes longer than the default limit.
+  }, 30_000);
+
+  it('refuses a row whose mode is not shadow before comparing or writing anything', async () => {
+    const dir = await shadowDir();
+    // The column constraint forbids such a row, so it is planted with the constraint switched off.
+    const raw = new (loadNodeSqlite()!.DatabaseSync)(databaseFile(dir));
+    raw.exec("PRAGMA ignore_check_constraints = ON; UPDATE store_state SET mode = 'other'");
+    raw.close();
+    writeFileSync(attemptsFile(dir), JSON.stringify([record('a-9')]));
+    writeFileSync(join(dir, SHADOW_ERROR_FILE_NAME), 'x');
+    await expectRefusal(dir, 'no-shadow');
+  });
+
+  it('refuses when the driver lease becomes live before the lock is held', async () => {
+    const dir = await shadowDir();
+    const read = ConductorDriverLeaseAdapter.prototype.read;
+    vi.spyOn(ConductorDriverLeaseAdapter.prototype, 'read').mockImplementationOnce(async function (
+      this: ConductorDriverLeaseAdapter,
+    ) {
+      const lease = await read.call(this);
+      writeLease(dir, '2026-03-01T00:00:00.000Z');
+      return lease;
+    });
+    await expectRefusal(dir, 'driver-live');
+  });
+
+  it('keeps database mode when the marker write fails after the marker is in place', async () => {
+    const dir = await shadowDir();
+    const open = fs.open;
+    let failed = 0;
+    const result = await switchAttemptStoreToDatabase(dir, {
+      nowIso: NOW,
+      afterDatabaseUpdate: () => {
+        vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+          if (file !== dir) return open(file, flags, mode);
+          failed += 1;
+          throw new Error('directory sync failed');
+        });
+      },
+    });
+    vi.restoreAllMocks();
+
+    if (!result.ok) throw new Error(result.reason);
+    expect(failed).toBe(1);
+    expect(storeRow(dir)).toEqual({ mode: 'database', generation: result.generation, changed_at: NOW });
+    expect(readFileSync(attemptsFile(dir))).toEqual(formatStoreMarker('attempts', result.generation));
   });
 
   it('refuses to switch when the pre-switch copy cannot be kept', async () => {
