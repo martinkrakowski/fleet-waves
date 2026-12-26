@@ -17,7 +17,9 @@ export interface RecordReviewSupersessionRequest {
 
 export type RecordReviewSupersessionResult =
   | { readonly outcome: 'recorded'; readonly assessment: EvidenceAssessmentRecord }
-  | { readonly outcome: 'rejected'; readonly reason: string };
+  | { readonly outcome: 'rejected'; readonly reason: string }
+  /** The assessment store could not be read or written; the reason is a fixed code. */
+  | { readonly outcome: 'unavailable'; readonly reason: string };
 
 export interface RecordReviewSupersessionPort {
   recordReviewSupersession(request: RecordReviewSupersessionRequest): Promise<RecordReviewSupersessionResult>;
