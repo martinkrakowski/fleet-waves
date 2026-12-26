@@ -77,31 +77,47 @@ const killIfAlive = (pid: number): void => {
 const endStartedJobs = async (): Promise<void> => {
   const deadline = Date.now() + 10_000;
   const waitFor = async (done: () => boolean, what: string): Promise<void> => {
+    // Past the shared deadline each later wait still gets a short one of its own.
+    const until = Math.max(deadline, Date.now() + 500);
     while (!done()) {
-      if (Date.now() > deadline) throw new Error(`${what} at cleanup`);
+      if (Date.now() > until) throw new Error(`${what} at cleanup`);
       await sleep(20);
+    }
+  };
+  // One failure does not leave the rest running: every entry is ended, then the first error is thrown.
+  let failure: { error: unknown } | undefined;
+  const attempt = async (end: () => Promise<void>): Promise<void> => {
+    try {
+      await end();
+    } catch (error) {
+      failure ??= { error };
     }
   };
   const dirs = [...startedJobDirs];
   startedJobDirs.clear();
   for (const child of spawned.splice(0)) {
-    if (child.pid === undefined) continue;
-    killIfAlive(-child.pid);
-    await waitFor(() => child.exitCode !== null || child.signalCode !== null, `spawned process ${child.pid} still running`);
+    await attempt(async () => {
+      if (child.pid === undefined) return;
+      killIfAlive(-child.pid);
+      await waitFor(() => child.exitCode !== null || child.signalCode !== null, `spawned process ${child.pid} still running`);
+    });
   }
   for (const dir of dirs) {
-    const pidFile = join(dir, 'pid');
-    // The start answers before the job has recorded its pid. A folder the test removed has no writer to wait for.
-    await waitFor(() => !existsSync(dir) || existsSync(pidFile), `no pid recorded in ${dir}`);
-    if (!existsSync(dir)) continue;
-    const session = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
-    if (!Number.isInteger(session) || session <= 1) throw new Error(`unreadable pid in ${dir} at cleanup`);
-    await waitFor(() => {
-      const members = sessionMembers(session);
-      members.forEach(killIfAlive);
-      return members.length === 0;
-    }, `job ${dir} still running`);
+    await attempt(async () => {
+      const pidFile = join(dir, 'pid');
+      // The start answers before the job has recorded its pid. A folder the test removed has no writer to wait for.
+      await waitFor(() => !existsSync(dir) || existsSync(pidFile), `no pid recorded in ${dir}`);
+      if (!existsSync(dir)) return;
+      const session = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+      if (!Number.isInteger(session) || session <= 1) throw new Error(`unreadable pid in ${dir} at cleanup`);
+      await waitFor(() => {
+        const members = sessionMembers(session);
+        members.forEach(killIfAlive);
+        return members.length === 0;
+      }, `job ${dir} still running`);
+    });
   }
+  if (failure !== undefined) throw failure.error;
 };
 
 /** Git and probe calls are answered by a fake; the job poll, status and tail calls reach a real shell. */
@@ -172,14 +188,17 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
   let drainFailed = false;
   // The hook bound outruns the drain bound, so a stuck job surfaces as the named error, not a hook timeout.
   afterEach(async () => {
+    let drainError: { error: unknown } | undefined;
     try {
       await endStartedJobs();
     } catch (error) {
       drainFailed = true;
-      throw error;
-    } finally {
-      const tolerant = drainFailed;
-      drainFailed = false;
+      drainError = { error };
+    }
+    const tolerant = drainFailed;
+    drainFailed = false;
+    let removalError: { error: unknown } | undefined;
+    try {
       for (const dir of [worktree, stateRoot]) {
         try {
           rmSync(dir, { recursive: true, force: true, maxRetries: tolerant ? 5 : 0 });
@@ -188,7 +207,12 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
           if (!tolerant) throw error;
         }
       }
+    } catch (error) {
+      removalError = { error };
     }
+    // The drain error is the cause of a removal error, so it is reported first.
+    const failure = drainError ?? removalError;
+    if (failure !== undefined) throw failure.error;
   }, 20_000);
 
   const adapter = (over: { commandTimeoutMs?: number; detached?: boolean } = {}) =>
