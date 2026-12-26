@@ -20,7 +20,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import { AttemptRepositoryAdapter } from '../../adapters/AttemptRepositoryAdapter.adapter.js';
-import { SHADOW_ERROR_FILE_MAX_BYTES, writeAttemptShadow } from '../attempt-shadow-writer.js';
+import {
+  clearShadowHandles,
+  SHADOW_ERROR_FILE_MAX_BYTES,
+  SHADOW_HANDLE_CACHE_LIMIT,
+  shadowHandleCacheSize,
+  writeAttemptShadow,
+} from '../attempt-shadow-writer.js';
 import type * as NodeSqliteModule from '../node-sqlite.js';
 import { openStateDatabase, type StateDatabase } from '../state-database.js';
 import { ensureWorkExecutionSchema } from '../work-execution-schema.js';
@@ -77,6 +83,7 @@ const handles: StateDatabase[] = [];
 
 afterEach(() => {
   sqliteModule.missing = false;
+  clearShadowHandles();
   for (const handle of handles.splice(0)) handle.close();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -113,6 +120,26 @@ function makeDatabase(dir: string, mode?: 'shadow' | 'database'): StateDatabase 
     });
   }
   return handle;
+}
+
+/** A state directory in shadow whose only open handles are the writer's. */
+function shadowDir(): string {
+  const dir = stateDir();
+  makeDatabase(dir, 'shadow');
+  handles.pop()?.close();
+  return dir;
+}
+
+/** Whether this process holds a descriptor on the database file of a state directory. */
+function holdsOpen(dir: string): boolean {
+  return readdirSync('/proc/self/fd').some((entry) => {
+    try {
+      return readlinkSync(join('/proc/self/fd', entry)) === databaseFile(dir);
+    } catch {
+      // The descriptor disappeared between the listing and the link read.
+      return false;
+    }
+  });
 }
 
 function rows(handle: StateDatabase): Promise<readonly AttemptRecord[]> {
@@ -425,5 +452,74 @@ describe('the attempt shadow writer', () => {
     const kept = descriptors.filter((link) => link.includes(dir) && link.includes('work-execution.db'));
     expect(kept).toContain(databaseFile(dir));
     expect(kept.filter((link) => link.includes('(deleted)'))).toEqual([]);
+  });
+  it('bounds cached shadow handles at the cache limit and closes evicted handles', () => {
+    clearShadowHandles();
+    const many = Array.from({ length: SHADOW_HANDLE_CACHE_LIMIT + 2 }, shadowDir);
+
+    for (const dir of many) {
+      expect(writeAttemptShadow(dir, record('a-1'))).toEqual({ kind: 'written' });
+      expect(shadowHandleCacheSize()).toBeLessThanOrEqual(SHADOW_HANDLE_CACHE_LIMIT);
+    }
+
+    expect(shadowHandleCacheSize()).toBe(SHADOW_HANDLE_CACHE_LIMIT);
+    expect(many.map(holdsOpen)).toEqual(many.map((_dir, index) => index >= 2));
+
+    sqliteModule.loads = 0;
+    expect(writeAttemptShadow(many[0]!, record('a-2'))).toEqual({ kind: 'written' });
+    expect(sqliteModule.loads).toBe(1);
+    expect(shadowHandleCacheSize()).toBe(SHADOW_HANDLE_CACHE_LIMIT);
+  });
+
+  it('refreshes recency on cache hit so the least-recently-used handle is evicted', () => {
+    clearShadowHandles();
+    const full = Array.from({ length: SHADOW_HANDLE_CACHE_LIMIT }, shadowDir);
+    for (const dir of full) writeAttemptShadow(dir, record('a-1'));
+    const [oldest, next] = [full[0]!, full[1]!];
+
+    expect(writeAttemptShadow(oldest, record('a-2'))).toEqual({ kind: 'written' });
+    expect(writeAttemptShadow(shadowDir(), record('a-1'))).toEqual({ kind: 'written' });
+
+    expect([holdsOpen(oldest), holdsOpen(next)]).toEqual([true, false]);
+    sqliteModule.loads = 0;
+    expect(writeAttemptShadow(oldest, record('a-3'))).toEqual({ kind: 'written' });
+    expect(sqliteModule.loads).toBe(0);
+    expect(writeAttemptShadow(next, record('a-2'))).toEqual({ kind: 'written' });
+    expect(sqliteModule.loads).toBe(1);
+  });
+
+  it('evicts the cached handle and returns failed when writing a shadow row throws', () => {
+    clearShadowHandles();
+    const dir = shadowDir();
+    expect(writeAttemptShadow(dir, record('a-1'))).toEqual({ kind: 'written' });
+    expect(shadowHandleCacheSize()).toBe(1);
+    const other = new DatabaseSync(databaseFile(dir));
+    other.exec('DROP TABLE attempt');
+    other.close();
+
+    expect(writeAttemptShadow(dir, record('a-2'))).toEqual({ kind: 'failed', reason: 'unknown' });
+
+    expect(shadowHandleCacheSize()).toBe(0);
+    expect(holdsOpen(dir)).toBe(false);
+    expect(logged(dir)).toMatchObject([{ attemptId: 'a-2', reason: 'unknown' }]);
+  });
+
+  it('leaves missing, empty, and version-0 database files out of the handle cache', () => {
+    clearShadowHandles();
+    const missing = stateDir();
+    const empty = stateDir();
+    emptyFile(databaseFile(empty));
+    const unprepared = stateDir();
+    emptyFile(databaseFile(unprepared));
+    // Gives the file a header while its schema version stays 0.
+    const bare = new DatabaseSync(databaseFile(unprepared));
+    bare.exec('PRAGMA journal_mode = WAL');
+    bare.close();
+    expect(readFileSync(databaseFile(unprepared)).length).toBeGreaterThan(0);
+
+    for (const dir of [missing, empty, unprepared]) {
+      expect(writeAttemptShadow(dir, record('a-1'))).toEqual({ kind: 'inactive' });
+      expect(shadowHandleCacheSize()).toBe(0);
+    }
   });
 });
