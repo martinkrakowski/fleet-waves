@@ -43,6 +43,7 @@ import {
   isSupersedableRunlessOrder,
   workOrderIdsNamedByRuns,
 } from '../../domain/work-order-expiry.js';
+import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { sameLaneRef } from '../../domain/work-board-facts.js';
 import { parseBriefDepends, resolveBriefDependsWorkOrderIds } from '../../domain/brief-answer.js';
 import {
@@ -77,7 +78,10 @@ import type {
   HeldWorkOrderRequestSnapshot,
   OverlapBlockerKind,
 } from '../../domain/held-work-order.js';
+import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
+import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
+import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
 import { OPERATOR_PARK_LABELS, parkLabelOf } from '../../domain/park-label.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
@@ -89,6 +93,7 @@ import type {
   RegisterWorkOrderResult,
   SupersededHeldWorkOrder,
 } from '../ports/in/RegisterWorkOrderPort.in-port.js';
+import type { RequestLaneRunStopPort } from '../ports/in/RequestLaneRunStopPort.in-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import { DuplicateJournalEntryError } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
@@ -98,10 +103,11 @@ import type {
   RecordHoldIntentResult,
 } from '../ports/out/HeldWorkOrderRepositoryPort.out-port.js';
 import type { LanePlanRepositoryPort } from '../ports/out/LanePlanRepositoryPort.out-port.js';
-import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
+import { journalsForRuns } from './run-journal-reads.js';
+import type { RunJournalRunReads } from './run-journal-reads.js';
 
 export interface RegisterWorkOrderDependencies {
   readonly workOrderRepo: WorkOrderRepositoryPort;
@@ -132,7 +138,10 @@ export interface RegisterWorkOrderDependencies {
    * With `runRepo`, enables the park-label gate: a work order whose latest run is parked without a
    * C8 park label is refused. Absent either `runRepo` or `runJournal`, registration is unchanged.
    */
-  readonly runJournal?: Pick<LaneRunJournalPort, 'listForRun'>;
+  readonly runJournal?: RunJournalRunReads;
+  /** With `newUlid`, `runRepo` and `runJournal`, enables `retirePredecessor`. */
+  readonly requestLaneRunStop?: Pick<RequestLaneRunStopPort, 'requestLaneRunStop'>;
+  readonly newUlid?: () => string;
   readonly attemptRepo?: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>;
   readonly executionJournal?: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'> &
     Partial<Pick<ExecutionJournalPort, 'listActiveReservations'>>;
@@ -240,6 +249,7 @@ const REQUEST_KEYS: readonly string[] = [
   'intentId',
   'pullRequestTitle',
   'splitWaiver',
+  'retirePredecessor',
 ];
 
 const REQUIRED_STRING_FIELDS = [
@@ -548,6 +558,9 @@ function readRegisterRequest(request: unknown): RegisterRequestRead {
   if (snapshot.depends !== undefined && typeof snapshot.depends !== 'string') {
     return { ok: false, field: 'depends' };
   }
+  if (snapshot.retirePredecessor !== undefined && typeof snapshot.retirePredecessor !== 'boolean') {
+    return { ok: false, field: 'retirePredecessor' };
+  }
   return {
     ok: true,
     request: {
@@ -557,6 +570,10 @@ function readRegisterRequest(request: unknown): RegisterRequestRead {
     } as unknown as RegisterWorkOrderRequest,
   };
 }
+
+type SupersessionCheck =
+  | { readonly refusal: RegisterWorkOrderResult }
+  | { readonly refusal: null; readonly toRetire: WorkOrderRecord | null };
 
 type BlockerRef =
   | { readonly kind: 'active-work-order'; readonly workOrderId: string }
@@ -837,53 +854,11 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       return { outcome: 'refused', reason: dependsResolution.reason };
     }
 
-    // Lineage (WO-1): a new work order may name the terminal work order it supersedes. Validated
-    // after the duplicate-id check and the project listing, before the path-overlap loop; the
-    // listing above is the full candidate set for the "already superseded" scan because a
-    // successor is always in its parent's project.
-    if (request.supersedesWorkOrderId !== undefined) {
-      const supersededId =
-        typeof request.supersedesWorkOrderId === 'string'
-          ? request.supersedesWorkOrderId.trim()
-          : '';
-      if (supersededId === '') {
-        return {
-          outcome: 'rejected',
-          reason: 'supersedesWorkOrderId must be a non-empty string',
-        };
-      }
-      if (supersededId === request.workOrderId.trim()) {
-        return { outcome: 'rejected', reason: 'A work order cannot supersede itself' };
-      }
-      const superseded = await deps.workOrderRepo.findWorkOrderById(supersededId);
-      if (superseded === null) {
-        return {
-          outcome: 'rejected',
-          reason: `Superseded work order not found: ${supersededId}`,
-        };
-      }
-      if (superseded.projectId !== projectId) {
-        return {
-          outcome: 'rejected',
-          reason: `Superseded work order is in another project: ${supersededId}`,
-        };
-      }
-      if (superseded.state !== 'stopped' && superseded.state !== 'merged') {
-        return {
-          outcome: 'rejected',
-          reason: `Superseded work order is not terminal: ${supersededId} (${superseded.state})`,
-        };
-      }
-      const priorSuccessor = existing.find(
-        (order) => order.supersedesWorkOrderId === supersededId,
-      );
-      if (priorSuccessor !== undefined) {
-        return {
-          outcome: 'rejected',
-          reason: `Work order ${supersededId} is already superseded by ${priorSuccessor.id}`,
-        };
-      }
+    const lineage = await this.checkSupersession(request, projectId, existing);
+    if (lineage.refusal !== null) {
+      return lineage.refusal;
     }
+    const { toRetire } = lineage;
 
     // Item 1 (fix round 1): the explicit list and the resolved DEPENDS list are
     // each capped at 128 individually, so their deduplicated union must be
@@ -961,10 +936,15 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     const context: OverlapContext = { ...baseContext, staleRecord: heldCheck.staleRecord };
 
     // CB52: the server clock alone decides the release; `request.nowIso` never does.
-    const superseded = await this.supersedableOrders(existing, request, planLink.planRef);
+    const superseded = (await this.supersedableOrders(existing, request, planLink.planRef)).filter(
+      (order) => order.id !== toRetire?.id,
+    );
     const supersededIds = new Set(superseded.map((order) => order.id));
     const activeOrders = existing
-      .filter((order) => isActiveWorkOrder(order.state) && !supersededIds.has(order.id))
+      .filter(
+        (order) =>
+          isActiveWorkOrder(order.state) && !supersededIds.has(order.id) && order.id !== toRetire?.id,
+      )
       .sort((left, right) => compareCodeUnits(left.id, right.id));
     for (const order of activeOrders) {
       const orderPaths: string[] = [];
@@ -1016,6 +996,13 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
       createdAtIso: nowIso,
       updatedAtIso: nowIso,
     };
+    // Every read-only precondition has passed: only now may the predecessor be changed.
+    if (toRetire !== null) {
+      const refusal = await this.retirePredecessorWorkOrder(toRetire, nowIso);
+      if (refusal !== null) {
+        return refusal;
+      }
+    }
     try {
       // CB52: close each superseded order (stopped, so it can no longer be started) before the
       // new one is saved; a stale revision or an unwritable store refuses with nothing registered.
@@ -1747,6 +1734,116 @@ export class RegisterWorkOrderUseCase implements RegisterWorkOrderPort {
     } catch {
       return refusal;
     }
+  }
+
+  /**
+   * Lineage (WO-1): a new work order may name the work order it supersedes. The predecessor must
+   * be terminal, unless the request opts in to retiring it (`toRetire`). `existing` is the full
+   * candidate set for the "already superseded" scan because a successor is always in its
+   * parent's project. Reads only.
+   */
+  private async checkSupersession(
+    request: RegisterWorkOrderRequest,
+    projectId: string,
+    existing: readonly WorkOrderRecord[],
+  ): Promise<SupersessionCheck> {
+    const refuse = (reason: string): SupersessionCheck => ({ refusal: { outcome: 'rejected', reason } });
+    const retire = request.retirePredecessor === true;
+    if (request.supersedesWorkOrderId === undefined) {
+      return retire
+        ? refuse('retirePredecessor requires supersedesWorkOrderId')
+        : { refusal: null, toRetire: null };
+    }
+    const supersededId =
+      typeof request.supersedesWorkOrderId === 'string' ? request.supersedesWorkOrderId.trim() : '';
+    if (supersededId === '') {
+      return refuse('supersedesWorkOrderId must be a non-empty string');
+    }
+    if (supersededId === request.workOrderId.trim()) {
+      return refuse('A work order cannot supersede itself');
+    }
+    const superseded = await this.deps!.workOrderRepo.findWorkOrderById(supersededId);
+    if (superseded === null) {
+      return refuse(`Superseded work order not found: ${supersededId}`);
+    }
+    if (superseded.projectId !== projectId) {
+      return refuse(`Superseded work order is in another project: ${supersededId}`);
+    }
+    const terminal = superseded.state === 'stopped' || superseded.state === 'merged';
+    if (!terminal && !retire) {
+      return refuse(`Superseded work order is not terminal: ${supersededId} (${superseded.state})`);
+    }
+    const priorSuccessor = existing.find((order) => order.supersedesWorkOrderId === supersededId);
+    if (priorSuccessor !== undefined) {
+      return refuse(`Work order ${supersededId} is already superseded by ${priorSuccessor.id}`);
+    }
+    return { refusal: null, toRetire: terminal ? null : superseded };
+  }
+
+  /**
+   * Records a graceful stop for every non-terminal run of the predecessor, then sets the
+   * predecessor to `stopped` so its owned paths are released. `null` on success. A refused or
+   * failed stop leaves the predecessor's state unchanged; stops already recorded stay recorded.
+   */
+  private async retirePredecessorWorkOrder(
+    predecessor: WorkOrderRecord,
+    nowIso: string,
+  ): Promise<RegisterWorkOrderResult | null> {
+    const deps = this.deps!;
+    const { runRepo, runJournal, requestLaneRunStop, newUlid } = deps;
+    if (
+      runRepo === undefined ||
+      runJournal === undefined ||
+      requestLaneRunStop === undefined ||
+      newUlid === undefined
+    ) {
+      return { outcome: 'rejected', reason: 'retire-predecessor-unavailable' };
+    }
+    if (typeof nowIso !== 'string' || nowIso.length > MAX_TIMESTAMP_LENGTH || !isZonedIsoDateTime(nowIso)) {
+      return invalidRequest('nowIso');
+    }
+    try {
+      const runIds = (await runRepo.list())
+        .filter((run) => run.workOrderId === predecessor.id)
+        .map((run) => run.runId)
+        .sort(compareCodeUnits);
+      const journals = await journalsForRuns(runJournal, runIds);
+      for (const runId of runIds) {
+        const state = laneRunJournalState(journals.get(runId) ?? [], runId);
+        if ((LANE_RUN_TERMINAL_STATES as readonly LaneRunStateValue[]).includes(state)) {
+          continue;
+        }
+        const stop = await requestLaneRunStop.requestLaneRunStop({
+          runId,
+          mode: 'graceful',
+          via: 'cli',
+          entryId: newUlid(),
+          nowIso,
+        });
+        const accepted =
+          stop.outcome === 'stop-recorded' ||
+          stop.outcome === 'already-requested' ||
+          (stop.outcome === 'refused' && stop.reason === 'run-terminal');
+        if (!accepted) {
+          return { outcome: 'rejected', reason: 'retire-predecessor-stop-refused' };
+        }
+      }
+      const fresh = await deps.workOrderRepo.findWorkOrderById(predecessor.id);
+      if (fresh === null) {
+        return STORE_UNAVAILABLE;
+      }
+      if (fresh.state !== 'stopped' && fresh.state !== 'merged') {
+        await deps.workOrderRepo.saveWorkOrder({
+          ...fresh,
+          state: 'stopped',
+          revision: fresh.revision + 1,
+          updatedAtIso: nowIso,
+        });
+      }
+    } catch {
+      return STORE_UNAVAILABLE;
+    }
+    return null;
   }
 
   /**
