@@ -7,6 +7,7 @@ import type {
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AgyGuardCheckResult, AgyGuardPort } from '../../../application/ports/out/AgyGuardPort.out-port.js';
 import type { StartRunnerSessionRequest } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
+import { agyGuardCheckRecord } from '../../../domain/agy-guard-check.js';
 import { AGY_RUNNER_ENV_ALLOWLIST, AgyRunnerAdapter } from '../AgyRunnerAdapter.adapter.js';
 import { AgyGuardAdapter } from '../AgyGuardAdapter.adapter.js';
 
@@ -18,7 +19,7 @@ interface RecordedCall {
 }
 
 type Answer =
-  | { readonly kind: 'exit'; readonly exitCode: number | null; readonly stdout?: string }
+  | { readonly kind: 'exit'; readonly exitCode: number | null; readonly stdout?: string; readonly stderr?: string }
   | { readonly kind: 'throw'; readonly message: string };
 
 /** One fake executor: records every call and answers from a script. */
@@ -37,15 +38,16 @@ class FakeExecutor implements CommandExecutorPort {
       exitCode: answer.exitCode,
       signal: null,
       stdout: answer.stdout ?? '',
-      stderr: '',
+      stderr: answer.stderr ?? '',
     });
   }
 }
 
-const exit = (exitCode: number | null, stdout?: string): Answer => ({
+const exit = (exitCode: number | null, stdout?: string, stderr?: string): Answer => ({
   kind: 'exit',
   exitCode,
   ...(stdout !== undefined ? { stdout } : {}),
+  ...(stderr !== undefined ? { stderr } : {}),
 });
 
 function adapterFor(executor: CommandExecutorPort, sshAlias = 'guard-host', command = COMMAND) {
@@ -57,8 +59,8 @@ describe('AgyGuardAdapter', () => {
     const executor = new FakeExecutor([exit(0), exit(0)]);
     const guard = adapterFor(executor);
 
-    expect(await guard.check()).toEqual({ outcome: 'clean' });
-    expect(await guard.check()).toEqual({ outcome: 'clean' });
+    expect(await guard.check()).toMatchObject({ outcome: 'clean' });
+    expect(await guard.check()).toMatchObject({ outcome: 'clean' });
 
     expect(executor.calls).toHaveLength(2);
     for (const call of executor.calls) {
@@ -80,9 +82,10 @@ describe('AgyGuardAdapter', () => {
       ['guard-host', `${'a'.repeat(513 - ' --check-hashes'.length)} --check-hashes`],
     ] as const) {
       const unused = new FakeExecutor([exit(0)]);
-      expect(await adapterFor(unused, alias, command).check()).toEqual({
+      expect(await adapterFor(unused, alias, command).check()).toMatchObject({
         outcome: 'unavailable',
         reason: 'unavailable',
+        evidence: { exitCode: null, checks: ['not-run'] },
       });
       expect(unused.calls).toHaveLength(0);
     }
@@ -100,22 +103,62 @@ describe('AgyGuardAdapter', () => {
     ]);
     const guard = adapterFor(executor);
 
-    expect(await guard.check()).toEqual({ outcome: 'clean' });
-    expect(await guard.check()).toEqual({ outcome: 'busy', reason: 'busy' });
-    expect(await guard.check()).toEqual({ outcome: 'changed', reason: 'changed' });
-    expect(await guard.check()).toEqual({ outcome: 'changed', reason: 'changed' });
-    expect(await guard.check()).toEqual({ outcome: 'unavailable', reason: 'unavailable' });
-    expect(await guard.check()).toEqual({ outcome: 'unavailable', reason: 'unavailable' });
-    expect(await guard.check()).toEqual({ outcome: 'unavailable', reason: 'unavailable' });
+    for (const [outcome, exitCode, checks] of [
+      ['clean', 0, []],
+      ['busy', 75, []],
+      ['changed', 1, ['unclassified']],
+      ['changed', 2, ['unclassified']],
+      ['unavailable', 255, ['ssh-failed']],
+      ['unavailable', null, ['no-exit-status']],
+      ['unavailable', null, ['not-run']],
+    ] as const) {
+      const result = await guard.check();
+      expect(result).toMatchObject({ outcome, evidence: { exitCode, checks } });
+      expect(result.outcome === 'clean' ? 'clean' : result.reason).toBe(outcome);
+    }
     expect(executor.calls).toHaveLength(7);
+  });
+
+  it.each([
+    ["HASHES DIFFER: agy's pinned binary, settings file changed", 'pins-changed', 'changed'],
+    ['.gemini/config.json BREAKS THE RULE (path: found -> expected):', 'settings-rule', 'failed'],
+    ['lane PROCESS LEFT (pid, command): an earlier run left it', 'process-left', 'failed'],
+    ['2 bin.bak.* entries in /srv/example (the updater ran): remove them', 'updater-leftovers', 'failed'],
+    ['  FAIL  /srv/example/bin inside lanes is owned by someone', 'install-dir', 'failed'],
+    ['  FAIL  could not stat /srv/example/bin', 'stat-failed', 'failed'],
+    ['STOP: could not read the hashes inside lanes', 'hashes-unreadable', 'failed'],
+    ['STOP: no /etc/example/hashes: run --harden first', 'no-baseline', 'failed'],
+    ["STOP: could not list lane's processes inside lanes", 'processes-unreadable', 'failed'],
+    ['STOP: could not scan /srv/example', 'scan-failed', 'failed'],
+    ['STOP: values file is missing', 'guard-setup', 'failed'],
+    ['some other text', 'unclassified', 'failed'],
+  ])('a failing guard that writes "%s" is recorded as %s and still refuses', async (line, code, recorded) => {
+    const result = await adapterFor(new FakeExecutor([exit(1, '', `${line}\n    12 listed\n`)])).check();
+    expect(result).toMatchObject({ outcome: 'changed', reason: 'changed', evidence: { exitCode: 1, checks: [code] } });
+    expect(agyGuardCheckRecord('before-run', result)).toMatchObject({ callPoint: 'before-run', outcome: recorded });
+    expect(JSON.stringify(result)).not.toMatch(/example|listed|lanes/);
+  });
+
+  it('measures each check from its own start', async () => {
+    const times = [Date.parse('2026-12-26T10:00:00.000Z'), Date.parse('2026-12-26T10:00:04.250Z')];
+    const guard = new AgyGuardAdapter({
+      executor: new FakeExecutor([exit(0)]),
+      sshAlias: 'guard-host',
+      command: COMMAND,
+      now: () => times.shift() ?? 0,
+    });
+    expect(await guard.check()).toEqual({
+      outcome: 'clean',
+      evidence: { checkedAtIso: '2026-12-26T10:00:00.000Z', durationMs: 4250, exitCode: 0, checks: [] },
+    });
   });
 
   it('never stores or echoes guard output, the alias, the command or a thrown message', async () => {
     const leaked = `ghp_${'a'.repeat(36)} ${'x'.repeat(300)} guard-host ${COMMAND}`;
     const executor = new FakeExecutor([
-      exit(1, leaked),
-      exit(75, leaked),
-      exit(null, leaked),
+      exit(1, leaked, leaked),
+      exit(75, leaked, leaked),
+      exit(null, leaked, `HASHES DIFFER: ${leaked}`),
       { kind: 'throw', message: leaked },
     ]);
     const guard = adapterFor(executor);

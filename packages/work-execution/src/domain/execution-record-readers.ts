@@ -8,6 +8,7 @@
  */
 
 import { containsSecretShape } from '@fleet/shared';
+import { readAgyGuardChecks, type AgyGuardCheckRecord } from './agy-guard-check.js';
 import { findInheritedPropertyDescriptor, snapshotPlainDataRecord } from './plain-record-reads.js';
 import {
   readRecordSchemaVersion,
@@ -499,6 +500,12 @@ function readAgyRunUsage(value: unknown): AgyRunUsageRecord | undefined {
   };
 }
 
+/** `{ agyGuardChecks }` for a value that reads as a list of guard checks, else `{}`. */
+function agyGuardChecksField(value: unknown): Pick<AttemptRecord, 'agyGuardChecks'> {
+  const agyGuardChecks = readAgyGuardChecks(value);
+  return agyGuardChecks === undefined ? {} : { agyGuardChecks };
+}
+
 /** `record` with a stored `agyRunUsage` read as `readAttemptRecord` reads it. */
 function withStoredAgyRunUsage(record: AttemptRecord): AttemptRecord {
   if (record.agyRunUsage === undefined) {
@@ -507,6 +514,15 @@ function withStoredAgyRunUsage(record: AttemptRecord): AttemptRecord {
   const { agyRunUsage, ...rest } = record;
   const read = readAgyRunUsage(agyRunUsage);
   return read === undefined ? rest : { ...rest, agyRunUsage: read };
+}
+
+/** `record` with a stored `agyGuardChecks` read as `readAttemptRecord` reads it. */
+function withStoredAgyGuardChecks(record: AttemptRecord): AttemptRecord {
+  if (record.agyGuardChecks === undefined) {
+    return record;
+  }
+  const { agyGuardChecks, ...rest } = record;
+  return { ...rest, ...agyGuardChecksField(agyGuardChecks) };
 }
 
 /** `record` without a stored `usage.tokensTotal` that is not a finite, non-negative number. */
@@ -528,7 +544,7 @@ function withStoredTokensTotal(record: AttemptRecord): AttemptRecord {
  * malformed value is dropped, never a reason to refuse the record. Nothing else is checked.
  */
 export function readStoredAgyRunFields(record: AttemptRecord): AttemptRecord {
-  return withStoredTokensTotal(withStoredAgyRunUsage(record));
+  return withStoredTokensTotal(withStoredAgyGuardChecks(withStoredAgyRunUsage(record)));
 }
 
 /** The usage block: null, or a plain data record matching `AttemptUsageRecord`. */
@@ -805,6 +821,7 @@ interface AttemptOptionalFields {
   seatOverride?: AttemptSeatOverrideRecord | null;
   usage?: AttemptUsageRecord | null;
   agyRunUsage?: AgyRunUsageRecord;
+  agyGuardChecks?: readonly AgyGuardCheckRecord[];
   seatPlan?: SeatPlanProps | null;
   seatPlanRefresh?: AttemptSeatPlanRefreshRecord | null;
   seatSelection?: AttemptSeatSelectionRecord | null;
@@ -863,6 +880,7 @@ function assignAttemptRecordFields(snap: Record<string, unknown>): AttemptOption
   if (agyRunUsage !== undefined) {
     out.agyRunUsage = agyRunUsage;
   }
+  Object.assign(out, agyGuardChecksField(snap.agyGuardChecks));
   if (snap.seatSelection !== undefined) {
     out.seatSelection = readAttemptSeatSelection(snap.seatSelection);
   }
@@ -1094,6 +1112,7 @@ function nullableNormalizedToNull(value: unknown): string | null {
 interface JournalOptionalFields {
   stopReason?: StopReasonValue;
   observedSessionIds?: readonly string[];
+  agyGuardChecks?: readonly AgyGuardCheckRecord[];
   authorizedBy?: string;
   pullRequest?: ActionJournalPullRequestRef;
 }
@@ -1107,6 +1126,7 @@ function applyJournalOptionalFields(snap: Record<string, unknown>): JournalOptio
   if (snap.observedSessionIds !== undefined) {
     out.observedSessionIds = copyStringArray(snap.observedSessionIds);
   }
+  Object.assign(out, agyGuardChecksField(snap.agyGuardChecks));
   if (snap.authorizedBy !== undefined) {
     out.authorizedBy = requiredString(snap, 'authorizedBy');
   }
