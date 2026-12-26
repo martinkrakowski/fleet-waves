@@ -57,6 +57,7 @@ describe('checkDeclaredRunTier declarations', () => {
       '**AB1-x — suffixed id.** (Tier 1)',
       'prose **AB1** (Tier 1)',
       '**AB1 — stall.** (Tier 2, no decision needed.) (Tier 20)',
+      'trailing prose',
     ].join('\r\n');
     const sourceLine = '**AB1 — stall.** (Tier 2, no decision needed.) (Tier 20)';
 
@@ -111,6 +112,35 @@ describe('checkDeclaredRunTier declarations', () => {
     expect(check('**AB1** (Tier 2)\n\n**AB1** (Tier 1)', 'AB1', 1)).toEqual(conflictAt(1, 3));
     const many = Array.from({ length: 12 }, (_, index) => `**AB1** (Tier ${index % 2 + 1})`).join('\n');
     expect(check(many)).toEqual(conflictAt(1, 2, 3, 4, 5, 6, 7, 8));
+  });
+
+  it('returns conflicting-declarations for slash alternatives and suffixed tokens on headings', () => {
+    for (const marker of ['Tier 1 / Tier 2', 'Tier 1/T2', 'Tier 1/3', 'Tier 2x', 'Tier 2-draft']) {
+      expect(check(`**AB1** (${marker})`)).toEqual(conflictAt(1));
+      expect(check(`**AB1** (${marker})`, 'AB1', 1)).toEqual(conflictAt(1));
+    }
+  });
+
+  it('returns conflicting-declarations for slash alternatives in Disposition cells', () => {
+    for (const cell of ['T0/1', 'T1/2', 'T1 / 2', 'T1/T2x', 'T2x/T1']) {
+      const text = `| Unit | Disposition |\n|---|---|\n| AB1 | keep (${cell}) |`;
+      expect(check(text, 'AB1', 1)).toEqual(conflictAt(3));
+    }
+  });
+
+  it('declares no tier from dropped or merged Disposition rows that mention one', () => {
+    const cells = [
+      '**drop** (was T2)',
+      'Dropped, was T2',
+      '**merge → T2**',
+      "**merge → the reap lanes** for the command. The rest stays as **K9'** (T2)",
+      "**A-S merges → SR7**; W9 keep (T2)",
+    ];
+    for (const cell of cells) {
+      expect(check(`| Unit | Disposition |\n|---|---|\n| AB1 | ${cell} |`)).toEqual(ABSENT);
+    }
+    const kept = '| Unit | Disposition |\n|---|---|\n| AB1 | keep (T2). **Q10 merges into S7** |';
+    expect(check(kept)).toMatchObject({ outcome: 'match', tier: 2, line: 3 });
   });
 
   it('matches earliest line when heading and table agree and caps sourceLine at 500 characters', () => {

@@ -33,7 +33,11 @@ const MAX_SOURCE_LINE_LENGTH = 500;
 
 const UNIT_ID = /^[A-Z]$|^[A-Z][A-Za-z0-9-]{0,30}[A-Za-z0-9]$/;
 const TOKEN_CHARACTER = /^[A-Za-z0-9-]$/;
-const HEADING_TIER = /\(Tier ([012])(?!\d)(\s*\/\s*[012])?/g;
+/** The second group catches a slash alternative or a suffix, which makes the tier ambiguous. */
+const HEADING_TIER = /\(Tier ([012])(?!\d)(\s*\/|[A-Za-z-])?/g;
+const SLASHED_TIER = /\bT[012]\s*\/|\/\s*T[012]\b/;
+/** A dropped or merged row may still name a tier, usually another unit's. */
+const RETIRED_ROW = /^[*_~\s]*(?:drop|merge)|\bmerges?\s*(?:→|->)/i;
 const AMBIGUOUS_TIER_CELL = /^[012](\s*\/\s*[012])+$/;
 const SEPARATOR_CELL = /^:?-+:?$/;
 const CELL_DIVIDER = /(?<!\\)\|/;
@@ -169,7 +173,8 @@ function tierRowDeclaration(unitCell: string, tierCell: string, unitId: string):
 }
 
 function dispositionRowDeclaration(unitCell: string, disposition: string, unitId: string): Declaration[] {
-  if (!containsToken(unitCell, unitId)) return [];
+  if (!containsToken(unitCell, unitId) || RETIRED_ROW.test(disposition)) return [];
+  if (SLASHED_TIER.test(disposition)) return ['ambiguous'];
   const tiers = DISPOSITION_TOKENS
     .filter(([token]) => containsToken(disposition, token))
     .map(([, tier]) => tier);
