@@ -52,6 +52,7 @@ import {
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { readAgyGuardChecks } from '../../domain/agy-guard-check.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import { containsSecretShape, snapshotPlainData, type PlainDataLimits } from '@fleet/shared';
 import { INITIAL_RECORD_SCHEMA_VERSION } from '../../domain/record-schema-version.js';
@@ -270,7 +271,11 @@ function parseJournalEntrySnapshot(
     && !(Array.isArray(observedSessionIds) && observedSessionIds.every((id) => typeof id === 'string'))) {
     return { status: 'invalid' };
   }
-  return { status: 'ok', record: normalizeJournalEntry(value as ActionJournalEntryRecord), schemaVersion: versionCheck.schemaVersion };
+  // Guard checks only describe the entry, so malformed ones are dropped and never make it unreadable.
+  const { agyGuardChecks: storedChecks, ...entry } = value as ActionJournalEntryRecord;
+  const agyGuardChecks = readAgyGuardChecks(storedChecks);
+  const record = agyGuardChecks === undefined ? entry : { ...entry, agyGuardChecks };
+  return { status: 'ok', record: normalizeJournalEntry(record), schemaVersion: versionCheck.schemaVersion };
 }
 
 /** The versioned journal reader's record parser, shared with `fleet-v2 state check`. */

@@ -4,6 +4,7 @@
  * any single port module.
  */
 
+import type { AgyGuardCheckRecord } from './agy-guard-check.js';
 import type { WorkOrderStateValue } from './value-objects/WorkOrderState.vo.js';
 import type { AttemptStateValue } from './value-objects/AttemptState.vo.js';
 import type { AttemptOutcomeValue } from './value-objects/AttemptOutcome.vo.js';
@@ -691,6 +692,8 @@ export interface AttemptRecord {
    * so a later usage read does not need the runner. Absent means not recorded.
    */
   readonly agyRunUsage?: AgyRunUsageRecord | null;
+  /** The lane-host guard checks of the latest dispatch, in call order. Absent means none were reported. */
+  readonly agyGuardChecks?: readonly AgyGuardCheckRecord[];
   /**
    * Why the attempt stopped (S1). Absent on records written before the
    * field existed; `stopReasonOf` reads that as `unknown`.
@@ -818,6 +821,8 @@ export interface ActionJournalEntryRecord {
    * evidence only, never proof of ownership.
    */
   readonly observedSessionIds?: readonly string[];
+  /** The lane-host guard checks of the start this entry records, in call order; absent when none were reported. */
+  readonly agyGuardChecks?: readonly AgyGuardCheckRecord[];
   /**
    * Who authorised a forge action (auto-merge plan A8): `policy:autoMerge@<rev>` or
    * `policy:conductor@<rev>` for a policy grant. Absent means an owner grant.
