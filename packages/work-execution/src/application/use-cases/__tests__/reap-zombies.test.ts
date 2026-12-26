@@ -504,6 +504,7 @@ interface Harness {
   /** KW4a: the optional gathering dependencies; absent means the gathering does not run. */
   workspace?: WorkspacePort;
   profiles?: ReaperProjectProfilesPort;
+  worktreeHostOf?: (hostName: string) => string | undefined;
   forgeRead?: ForgeReadPort & { requests: ReadPullRequestRequest[] };
   computeDigest?: (text: string) => string;
   /** KW4b': the optional merged-worktree repair dependencies. */
@@ -557,6 +558,7 @@ function build(harness: Harness): ReapZombiesUseCase {
     newId: harness.newIdOverride ?? newId,
     ...(harness.workspace === undefined ? {} : { workspace: harness.workspace }),
     ...(harness.profiles === undefined ? {} : { profiles: harness.profiles }),
+    ...(harness.worktreeHostOf === undefined ? {} : { worktreeHostOf: harness.worktreeHostOf }),
     ...(harness.forgeRead === undefined ? {} : { forgeRead: harness.forgeRead }),
     ...(harness.computeDigest === undefined ? {} : { computeDigest: harness.computeDigest }),
     ...(harness.runRepo === undefined ? {} : { runRepo: harness.runRepo }),
@@ -2650,5 +2652,32 @@ describe('reap zombies KW4b merged-worktree repair', () => {
       expect(containsSecretShape(summary)).toBe(false);
       expect(summary.length).toBeLessThanOrEqual(1024);
     }
+  });
+});
+
+describe('reap zombies with a homed host', () => {
+  const home = { path: CLONE, worktreeRoot: ROOT };
+  const pass = async (clones: Record<string, { path: string; worktreeRoot: string }>) => {
+    const workspace = makeWorkspace();
+    const result = await runPass(
+      {
+        ...gatherHarness({ workspace, profiles: makeProfiles([profileView({ clones })]) }),
+        worktreeHostOf: (name) => (name === 'agy-host' ? HOST_NAME : undefined),
+      },
+      { policy: DISK_POLICY },
+    );
+    return { result, listed: workspace.listWorktreesCount };
+  };
+
+  it('reads a clone listed with the same path and root once', async () => {
+    const { result, listed } = await pass({ [HOST_NAME]: home, 'agy-host': home });
+    expect(listed).toBe(1);
+    expect(result).toMatchObject({ outcome: 'completed', unknown: [] });
+  });
+
+  it('records a homed entry that matches nothing as unknown', async () => {
+    const { result, listed } = await pass({ [HOST_NAME]: home, 'agy-host': { ...home, path: '/srv/elsewhere' } });
+    expect(listed).toBe(1);
+    expect(result).toMatchObject({ outcome: 'completed', unknown: [{ subject: '', reason: 'homed-clone-mismatch' }] });
   });
 });

@@ -132,6 +132,7 @@ import {
   type WorkspaceAdapter,
   type resolveInstallationForgeMode,
   type resolveRunnerCapabilityProfile,
+  worktreeHostNameOf,
 } from '@fleet/work-execution';
 import { assessmentIdForAttempt } from '@fleet/evidence-and-acceptance';
 import {
@@ -1096,7 +1097,14 @@ export function composeExecution(input: ComposeExecutionInput) {
       profileRead,
       probe: new ProjectProbeAdapter({
         orchestrator: new LocalExecutor(),
-        executorForHost: executorForHostName,
+        // A homed host's clone is on the host holding its worktrees: probe it there.
+        executorForHost: (name) =>
+          executorForHostName(
+            worktreeHostNameOf(
+              options?.installation?.schemaVersion === 2 ? options.installation.hosts : undefined,
+              name,
+            ) ?? name,
+          ),
       }),
       probeRecord,
       verificationProcedureNames:

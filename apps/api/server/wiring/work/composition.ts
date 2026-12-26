@@ -72,6 +72,7 @@ import {
   type StopAttemptRequest,
   AuthorityEventJournalAdapter,
   type AuthorityEventSinkPort,
+  worktreeHostNameOf,
 } from "@fleet/work-execution";
 import { isSameModelFamily, underlyingModelFamily } from "@fleet/evidence-and-acceptance";
 import {
@@ -796,11 +797,12 @@ export function createConfiguredWorkComposition(
       profileRead,
       probe: new ProjectProbeAdapter({
         orchestrator: new LocalExecutor(),
-        executorForHost: (name) =>
-          executorForInstallationHost(
-            options?.installation?.schemaVersion === 2 ? options.installation.hosts : undefined,
-            name,
-          ),
+        // A homed host's clone is on the host holding its worktrees: probe it there.
+        executorForHost: (name) => {
+          const hosts =
+            options?.installation?.schemaVersion === 2 ? options.installation.hosts : undefined;
+          return executorForInstallationHost(hosts, worktreeHostNameOf(hosts, name) ?? name);
+        },
       }),
       probeRecord,
       verificationProcedureNames:
