@@ -298,11 +298,12 @@ describe('questions list page flags', () => {
     expect(listCalls).toHaveLength(0);
   });
 
-  it('list reads the next page from --before alone, at the default page size', async () => {
+  it('list refuses --before without --limit without calling the use case', async () => {
     const { runtime, listCalls } = harness();
     const invocation = await list(runtime, ['--before', 'q-1']);
-    expect(invocation.code).toBe(0);
-    expect(listCalls).toStrictEqual([{ limit: 100, before: 'q-1' }]);
+    expect(invocation.code).toBe(2);
+    expect(invocation.stderr).toContain("'--before' needs '--limit <n>'");
+    expect(listCalls).toHaveLength(0);
   });
 
   it('list forwards only state, since, limit and before, with the limit as a number', async () => {
@@ -376,17 +377,13 @@ describe('questions list page flags', () => {
     ]) {
       expect((await list(runtime, flags)).code, flags.join(' ')).toBe(0);
     }
-    expect(listCalls).toStrictEqual([
-      { state: 'answered', limit: 100 },
-      { state: 'answered', limit: 100 },
-      { state: 'answered', limit: 2 },
-    ]);
+    expect(listCalls).toStrictEqual([{ state: 'answered' }, { state: 'answered' }, { state: 'answered', limit: 2 }]);
   });
 
-  it('list without the page flags forwards the default page size', async () => {
+  it('list without the page flags forwards neither limit nor before', async () => {
     const { runtime, listCalls } = harness();
     expect((await list(runtime, [])).code).toBe(0);
-    expect(listCalls).toStrictEqual([{ limit: 100 }]);
+    expect(listCalls).toStrictEqual([{}]);
   });
 });
 
@@ -460,7 +457,7 @@ describe('questions options', () => {
       json: { file: questionFile },
       calls: [['ask', askRecord]],
     },
-    { command: 'list', flags: [], json: {}, calls: [['list', { limit: 100 }]] },
+    { command: 'list', flags: [], json: {}, calls: [['list', {}]] },
     {
       command: 'list',
       flags: ['--state', 'open', '--since', '2026-01-01T00:00:00Z', '--limit', '2', '--before', 'q-9'],
