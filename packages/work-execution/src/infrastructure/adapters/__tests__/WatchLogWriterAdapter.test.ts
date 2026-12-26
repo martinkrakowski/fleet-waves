@@ -136,6 +136,55 @@ describe('WatchLogWriterAdapter', () => {
     expect(await fs.readFile(join(real, LOG_NAME), 'utf8')).toBe('keep\n');
   });
 
+  it('refuses a group-writable or world-writable root directory', async () => {
+    const root = join(await makeState(), 'watch-logs');
+    await fs.mkdir(root, { mode: 0o700 });
+    const writer = new WatchLogWriterAdapter({ rootDir: root });
+
+    for (const mode of [0o777, 0o770]) {
+      await fs.chmod(root, mode);
+      expect(await writer.append(RUN_ID, 'x\n')).toEqual(refused('unsafe-root'));
+      expect(await writer.size(RUN_ID)).toEqual(refused('unsafe-root'));
+      expect(await writer.removeForRun(RUN_ID)).toEqual(refused('unsafe-root'));
+      await expect(fs.readdir(root)).resolves.toEqual([]);
+    }
+  });
+
+  it('refuses a group-writable or world-writable log file', async () => {
+    const { root, writer } = await makeRoot();
+    const log = join(root, LOG_NAME);
+    await fs.writeFile(log, 'keep\n');
+
+    for (const mode of [0o666, 0o660]) {
+      await fs.chmod(log, mode);
+      expect(await writer.append(RUN_ID, 'x\n')).toEqual(refused('unsafe-file'));
+      expect(await writer.size(RUN_ID)).toEqual(refused('unsafe-file'));
+      expect(await writer.removeForRun(RUN_ID)).toEqual(refused('unsafe-file'));
+      expect(await fs.readFile(log, 'utf8')).toBe('keep\n');
+      expect(await modeOf(log)).toBe(mode);
+    }
+  });
+
+  it('allows owner-writable roots and files without group or world write bits', async () => {
+    const root = join(await makeState(), 'watch-logs');
+    await fs.mkdir(root, { mode: 0o700 });
+    const writer = new WatchLogWriterAdapter({ rootDir: root });
+
+    expect(await writer.append(RUN_ID, 'a\n')).toEqual({ outcome: 'appended', bytes: 2 });
+    expect(await modeOf(root)).toBe(0o700);
+    expect(await modeOf(join(root, LOG_NAME))).toBe(0o600);
+    expect(await writer.size(RUN_ID)).toEqual({ outcome: 'ok', size: 2 });
+    expect(await writer.removeForRun(RUN_ID)).toEqual({ outcome: 'removed' });
+
+    const log = join(root, LOG_NAME);
+    await fs.writeFile(log, 'kept\n');
+    await fs.chmod(log, 0o644);
+    expect(await writer.append(RUN_ID, 'b\n')).toEqual({ outcome: 'appended', bytes: 2 });
+    expect(await modeOf(log)).toBe(0o644);
+    expect(await writer.size(RUN_ID)).toEqual({ outcome: 'ok', size: 7 });
+    expect(await writer.removeForRun(RUN_ID)).toEqual({ outcome: 'removed' });
+  });
+
   it('refuses to measure or remove a log owned by another user', async () => {
     const { root, writer } = await makeRoot();
     const log = join(root, LOG_NAME);

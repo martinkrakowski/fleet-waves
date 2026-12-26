@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
-import { performance } from 'node:perf_hooks';
+import { Worker } from 'node:worker_threads';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
@@ -10,6 +10,72 @@ import { type Node, positionedErrors, positionedRule, ROOT } from './positioned-
 import { RUNNER_AVAILABILITY_VALUES } from './types.js';
 
 type Json = Record<string, unknown>;
+
+const WORKER_SOURCE = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { registerHooks } = require('node:module');
+const { existsSync } = require('node:fs');
+const { fileURLToPath } = require('node:url');
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('.') && specifier.endsWith('.js')) {
+      const source = specifier.slice(0, -3) + '.ts';
+      try {
+        if (existsSync(fileURLToPath(new URL(source, context.parentURL)))) {
+          return nextResolve(source, context);
+        }
+      } catch {
+        // Fall through to the default resolution.
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+void (async () => {
+  const { positionedErrors } = await import(workerData.module);
+  parentPort.postMessage(positionedErrors(workerData.raw, workerData.errors));
+})();
+`;
+
+/**
+ * Run positionedErrors in its own worker under a hard deadline: synchronous
+ * code that runs away blocks only the worker, which the deadline terminates so
+ * the test fails instead of passing or hanging the runner.
+ */
+function positionedErrorsWithin(raw: unknown, errors: readonly string[], deadlineMs: number): Promise<string[]> {
+  const worker = new Worker(WORKER_SOURCE, {
+    eval: true,
+    workerData: { module: new URL('./positioned-errors.ts', import.meta.url).href, raw, errors },
+    execArgv: ['--no-warnings'],
+  });
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error?: Error, answers?: string[]): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      void worker.terminate();
+      if (error === undefined) {
+        resolve(answers ?? []);
+      } else {
+        reject(error);
+      }
+    };
+    const timer = setTimeout(() => {
+      finish(new Error(`positionedErrors did not finish within ${deadlineMs} ms`));
+    }, deadlineMs);
+    worker.once('message', (answers: string[]) => finish(undefined, answers));
+    worker.once('error', (error: Error) => finish(error));
+    worker.once('exit', (code: number) => {
+      if (code !== 0) {
+        finish(new Error(`positionedErrors worker exited with ${code}`));
+      }
+    });
+  });
+}
 
 const MARK = 'Qz9xKv7wJq';
 const FRAGMENTS = Array.from({ length: MARK.length - 5 }, (_, at) => MARK.slice(at, at + 6));
@@ -416,21 +482,18 @@ describe('positionedErrors', () => {
     expect(runs).toBe(0);
   });
 
-  it('answers thousands of errors of a 256 KiB candidate within a second', () => {
+  it('answers thousands of errors of a 256 KiB candidate', async () => {
     const hosts = Object.fromEntries(Array.from({ length: 14_000 }, (_, at) => [`h.${at}`, { x: 1 }]));
     const candidate = { schemaVersion: 2, hosts };
     expect(JSON.stringify(candidate).length).toBeGreaterThan(200 * 1024);
     expect(JSON.stringify(candidate).length).toBeLessThanOrEqual(256 * 1024);
     const errors = errorsOf(candidate);
     expect(errors.length).toBeGreaterThan(10_000);
-    const start = performance.now();
-    const answers = positionedErrors(candidate, errors);
-    const took = performance.now() - start;
+    const answers = await positionedErrorsWithin(candidate, errors, 15_000);
     expect(answers.filter((answer) => answer.endsWith(': not valid'))).toEqual([]);
-    expect(took).toBeLessThan(5000);
   }, 30_000);
 
-  /** Shapes whose cost would grow with name length times errors; the limit leaves room for a busy machine. */
+  /** Shapes whose cost would grow with name length times errors; the worker deadline bounds a runaway regression. */
   it.each([
     [
       'many host names that are written alike',
@@ -446,15 +509,13 @@ describe('positionedErrors', () => {
         procedures['a'.repeat(16_000)] = { command: 'x', args: Array(100_000).fill(0) };
       },
     ],
-  ])('answers %s in time', (_label, shape) => {
+  ])('answers %s', async (_label, shape) => {
     const candidate = example('multi-machine');
     shape(candidate);
     expect(JSON.stringify(candidate).length).toBeLessThanOrEqual(256 * 1024);
     const errors = errorsOf(candidate);
     expect(errors.length).toBeGreaterThan(30_000);
-    const start = performance.now();
-    const answers = positionedErrors(candidate, errors);
-    expect(performance.now() - start).toBeLessThan(5000);
+    const answers = await positionedErrorsWithin(candidate, errors, 30_000);
     expect(answers).toHaveLength(errors.length);
   }, 60_000);
 

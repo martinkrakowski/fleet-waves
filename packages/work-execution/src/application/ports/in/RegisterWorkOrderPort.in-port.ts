@@ -76,6 +76,13 @@ export interface RegisterWorkOrderRequest {
    * refused `intent-digest-mismatch`.
    */
   readonly intentId?: string;
+  /**
+   * Opt-in only, never inferred: when `supersedesWorkOrderId` names a
+   * non-terminal predecessor, record a graceful stop for its runs, set it to
+   * `stopped` and register this order. Not kept with a held registration: a
+   * replay of one does not retire anything, so repeat the command instead.
+   */
+  readonly retirePredecessor?: boolean;
 }
 
 /**
@@ -103,6 +110,7 @@ export type RegisterWorkOrderInvalidField =
   | 'planProjectId'
   | 'briefRequestRef'
   | 'intentId'
+  | 'retirePredecessor'
   | 'splitWaiver';
 
 /**
