@@ -295,5 +295,6 @@ describe('cooling after a refusal', () => {
     expect(cooled({ seatOverride: { model: '' }, runner: other })).toBe(false);
     expect(cooled({ seatOverride: { model: '  ' }, runner: other })).toBe(false);
     expect(cooled({ seatOverride: { model: '' }, runner: same })).toBe(true);
+    expect(cooled({ seatOverride: { model: '  ' }, runner: same })).toBe(true);
   });
 });
