@@ -24,6 +24,7 @@ function adapter(overrides: {
   reservations?: readonly CapacityReservationRecord[];
   commands?: string[][];
   agyRunBin?: string | undefined;
+  agySeatActive?: () => boolean;
 } = {}) {
   const executor: CommandExecutorPort = {
     run: async (argv) => {
@@ -33,6 +34,7 @@ function adapter(overrides: {
   };
   return new RunnerPreflightAdapter({
     hosts: () => HOSTS,
+    ...(overrides.agySeatActive === undefined ? {} : { agySeatActive: overrides.agySeatActive }),
     endpointUp: overrides.endpointUp ?? (() => true),
     executionJournal: { listActiveReservations: async () => overrides.reservations ?? [] },
     executorForHost: () => executor,
@@ -72,6 +74,34 @@ describe('RunnerPreflightAdapter (C4)', () => {
 
   it('fails an unknown pair', async () => {
     expect(await adapter().probe({ host: 'gone', kind: 'opencode' })).toEqual({ ok: false, check: 'endpoint' });
+  });
+});
+
+describe('RunnerPreflightAdapter skips the agy host login', () => {
+  const AGY = { host: 'sol-agy', kind: 'agy' } as const;
+
+  it('while a slot of the agy host is reserved, for the pass and for an admission', async () => {
+    const commands: string[][] = [];
+    const probe = adapter({ commands, reservations: [held('sol-agy', 0)] });
+    expect(await probe.probe(AGY, 'pass')).toEqual({ ok: false, skipped: 'reserved' });
+    expect(await probe.probe(AGY, 'admission')).toEqual({ ok: false, skipped: 'reserved' });
+    expect(commands).toEqual([]);
+  });
+
+  it('on the pass while no agy seat is turned on, but not for an admission', async () => {
+    const commands: string[][] = [];
+    const probe = adapter({ commands, agySeatActive: () => false });
+    expect(await probe.probe(AGY, 'pass')).toEqual({ ok: false, skipped: 'no-active-seat' });
+    expect(commands).toEqual([]);
+    expect(await probe.probe(AGY, 'admission')).toEqual({ ok: true });
+    expect(commands).toHaveLength(1);
+  });
+
+  it('not when a seat is on or the seats cannot be read', async () => {
+    for (const agySeatActive of [vi.fn(() => true), vi.fn((): boolean => { throw new Error('no'); })]) {
+      expect(await adapter({ agySeatActive }).probe(AGY, 'pass')).toEqual({ ok: true });
+      expect(agySeatActive).toHaveBeenCalledTimes(1);
+    }
   });
 });
 
