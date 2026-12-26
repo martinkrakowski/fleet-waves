@@ -23,9 +23,10 @@ export interface IdleRaiseStallAttentionCommand {
   readonly projectId: string;
   readonly workOrderId: string;
   readonly runId: string;
-  readonly state: LaneRunStateValue;
-  /** Whole minutes the run has been idle. */
-  readonly ageMinutes: number;
+  /** `unknown` when the journal or the clock of a wait cannot be read. */
+  readonly state: LaneRunStateValue | 'unknown';
+  /** Whole minutes the run has been idle; null when the state is `unknown`. */
+  readonly ageMinutes: number | null;
   readonly lastAdvancedAtIso: string;
 }
 

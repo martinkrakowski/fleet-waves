@@ -10,6 +10,8 @@ import { laneRunMergeEnqueueKey, laneRunPremergeKey } from '../lane-run-keys.js'
 import type { LaneRunStateValue } from '../value-objects/LaneRunState.vo.js';
 import {
   blockedReservationStallsOf,
+  idleWaitOf,
+  STALL_ATTENTION_MAX_JOURNAL_ENTRIES,
   isLegitimateIdleWait,
   narrowRunsForReservations,
   parkedAtIsoOf,
@@ -100,7 +102,9 @@ describe('stalledRunsOf (PT1a)', () => {
     const first = stalledRunsOf({ records: [records[1]!], journals, stallAfterMinutes: 30, nowIso: NOW })[0];
     expect(first !== undefined && 'parkClass' in first ? first.parkClass : undefined).toBe('other');
     expect(stalledRunsOf({ records, journals, stallAfterMinutes: 30, nowIso: 'not a time' })).toEqual([]);
-    expect(stalledRunsOf({ records, journals: new Map([[RUN_A, null as never]]), stallAfterMinutes: 30, nowIso: NOW })).toEqual([]);
+    expect(stalledRunsOf({ records, journals: new Map([[RUN_A, null as never]]), stallAfterMinutes: 30, nowIso: NOW })).toEqual([
+      expect.objectContaining({ runId: RUN_A, state: 'unknown', ageMinutes: null, lastAdvancedAtIso: NOW }),
+    ]);
   });
 
   it('an ambiguous/gate parked run is listed by the existing park rule with its row unchanged', () => {
@@ -145,8 +149,9 @@ describe('isLegitimateIdleWait (PT1a)', () => {
 
   it('awaiting-premerge is a legitimate wait only for tier 2', () => {
     const entries = [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_A, 'awaiting-premerge', '2026-11-06T19:00:00.000Z')];
-    expect(isLegitimateIdleWait(tier2, entries)).toBe(true);
-    expect(isLegitimateIdleWait(tier1, entries)).toBe(false);
+    const bound = { nowIso: '2026-11-06T20:00:00.000Z' };
+    expect(isLegitimateIdleWait(tier2, entries, bound)).toBe(true);
+    expect(isLegitimateIdleWait(tier1, entries, bound)).toBe(false);
   });
 
   it('a Tier 2 merging run holding on an open premerge intent is a legitimate wait; Tier 1 is not', () => {
@@ -156,8 +161,9 @@ describe('isLegitimateIdleWait (PT1a)', () => {
     }
     const intent = laneRunIntentEntry('01M64PT1PX2MAZVQDYAYMZ7WN5', RUN_A, premergeKey.key, null, '2026-11-06T19:00:00.000Z');
     const merging = conduct('01M64PT1PX2MAZVQDYAYMZ7WN2', RUN_A, 'merging', '2026-11-06T19:00:00.000Z');
-    expect(isLegitimateIdleWait(tier2, [intent, merging])).toBe(true);
-    expect(isLegitimateIdleWait(tier1, [intent, merging])).toBe(false);
+    const bound = { nowIso: '2026-11-06T20:00:00.000Z' };
+    expect(isLegitimateIdleWait(tier2, [intent, merging], bound)).toBe(true);
+    expect(isLegitimateIdleWait(tier1, [intent, merging], bound)).toBe(false);
   });
 
   it('merging with an open merge-enqueue intent is legitimate; a final result closes it', () => {
@@ -206,6 +212,7 @@ describe('stalledRunsOf non-parked runs (PT1a)', () => {
   it('every legitimate long wait is absent even far past the threshold', () => {
     const watchingCi = new Map([[RUN_C, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN3', RUN_C, 'watching-ci', '2026-11-06T19:00:00.000Z')]]]);
     expect(stalledRunsOf({ records: [IDLE], journals: watchingCi, stallAfterMinutes: 1, nowIso: NOW })).toEqual([]);
+    // The pre-merge hold is exactly at its 120 minute limit.
     const premerge = new Map([[RUN_C, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN3', RUN_C, 'awaiting-premerge', '2026-11-06T19:00:00.000Z')]]]);
     expect(stalledRunsOf({ records: [IDLE], journals: premerge, stallAfterMinutes: 1, nowIso: NOW })).toEqual([]);
     const mergeEnqueue = laneRunMergeEnqueueKey(RUN_C, 0, 'a'.repeat(12));
@@ -224,7 +231,7 @@ describe('stalledRunsOf non-parked runs (PT1a)', () => {
     expect(stalledRunsOf({ records: [IDLE], journals: train, stallAfterMinutes: 1, nowIso: NOW })).toEqual([]);
   });
 
-  it('a Tier 2 merging run with an open premerge intent is never listed, however stale', () => {
+  it('a Tier 2 merging run with an open premerge intent is listed only past premergeHoldMinutes', () => {
     const premergeKey = laneRunPremergeKey(RUN_C, 0, 'a'.repeat(12));
     if (!premergeKey.ok) {
       throw new Error('fixture key must build');
@@ -239,6 +246,9 @@ describe('stalledRunsOf non-parked runs (PT1a)', () => {
       ],
     ]);
     expect(stalledRunsOf({ records: [IDLE], journals, stallAfterMinutes: 1, nowIso: NOW })).toEqual([]);
+    expect(
+      stalledRunsOf({ records: [IDLE], journals, stallAfterMinutes: 1, nowIso: '2026-11-06T21:01:00.000Z' }),
+    ).toEqual([expect.objectContaining({ runId: RUN_C, state: 'merging', ageMinutes: 121 })]);
   });
 
   it('a Tier 2 brief-check run with no open intent past the threshold is listed once, end to end', () => {
@@ -320,6 +330,253 @@ function derive(reservations: unknown, runs: unknown = [], minutes: unknown = 30
 
 const NOTHING = { outcome: 'listed', stalls: [], unknownIds: [] };
 const refused = (reason: string) => ({ outcome: 'refused', reason });
+
+describe('the pre-merge hold bound', () => {
+  const HELD = record(RUN_C, 'wo-fleet-v2-t2c-2026-11-06', null);
+  const TIER1 = record(RUN_C, 'wo-fleet-v2-t2c-2026-11-06', null, null, 1);
+  const SINCE = '2026-11-06T19:00:00.000Z';
+  const AT_LIMIT = '2026-11-06T21:00:00.000Z';
+  const PAST = '2026-11-06T21:01:00.000Z';
+  const holdEntry = conduct('01M64PT1PX2MAZVQDYAYMZ7WN3', RUN_C, 'awaiting-premerge', SINCE);
+  const hold = [holdEntry];
+  const UNREADABLE = { legitimate: false, reason: 'unreadable-run' };
+
+  function list(entries: unknown, nowIso = PAST, stallAfterMinutes = 30, extra: object = {}) {
+    const journals = new Map([[RUN_C, entries as LaneRunJournalEntryRecord[]]]);
+    return stalledRunsOf({ records: [HELD], journals, stallAfterMinutes, nowIso, ...extra });
+  }
+
+  it('a Tier 2 awaiting-premerge hold inside premergeHoldMinutes is absent and one minute past it is listed once', () => {
+    expect(list(hold, AT_LIMIT)).toEqual([]);
+    expect(list(hold)).toEqual([
+      {
+        runId: RUN_C,
+        key: stallAttentionKey(RUN_C),
+        workOrderId: 'wo-fleet-v2-t2c-2026-11-06',
+        state: 'awaiting-premerge',
+        ageMinutes: 121,
+        lastAdvancedAtIso: SINCE,
+      },
+    ]);
+    expect(idleWaitOf(HELD, hold, { nowIso: AT_LIMIT })).toEqual({ legitimate: true, reason: 'premerge-within-bound' });
+    expect(idleWaitOf(HELD, hold, { nowIso: PAST })).toEqual({ legitimate: false, reason: 'premerge-past-bound' });
+  });
+
+  it('a Tier 2 pre-merge hold past its own threshold is listed even when stallAfterMinutes is longer', () => {
+    expect(list(hold, PAST, 600)).toHaveLength(1);
+    expect(list(hold, PAST, 600, { premergeHoldMinutes: 600 })).toEqual([]);
+    expect(list(hold, '2026-11-06T19:01:00.000Z', 600, { premergeHoldMinutes: 0 })).toHaveLength(1);
+  });
+
+  it('watching-ci stays a legitimate wait past the pre-merge threshold for tier 1 and tier 2', () => {
+    const entries = [conduct('01M64PT1PX2MAZVQDYAYMZ7WN3', RUN_C, 'watching-ci', SINCE)];
+    for (const run of [HELD, TIER1]) {
+      expect(idleWaitOf(run, entries, { nowIso: PAST })).toEqual({ legitimate: true, reason: 'watching-ci' });
+    }
+  });
+
+  it('merging with an open merge-enqueue intent stays legitimate past the pre-merge threshold, and a final result closes it', () => {
+    const key = laneRunMergeEnqueueKey(RUN_C, 0, 'a'.repeat(12));
+    if (!key.ok) {
+      throw new Error('fixture key must build');
+    }
+    const open = [
+      laneRunIntentEntry('01M64PT1PX2MAZVQDYAYMZ7WN4', RUN_C, key.key, null, SINCE),
+      conduct('01M64PT1PX2MAZVQDYAYMZ7WN3', RUN_C, 'merging', SINCE),
+    ];
+    expect(idleWaitOf(HELD, open, { nowIso: PAST })).toEqual({ legitimate: true, reason: 'merge-enqueue' });
+    const closed = [...open, laneRunResultEntry('01M64PT1PX2MAZVQDYAYMZ7WN6', RUN_C, key.key, 'completed', null, SINCE)];
+    expect(idleWaitOf(HELD, closed, { nowIso: PAST })).toEqual({ legitimate: false, reason: 'not-legitimate' });
+  });
+
+  it('a Tier 1 awaiting-premerge hold is not legitimate inside the bound', () => {
+    expect(idleWaitOf(TIER1, hold, { nowIso: AT_LIMIT })).toEqual({ legitimate: false, reason: 'not-legitimate' });
+  });
+
+  it('a null journal is not a legitimate pre-merge wait and the run is listed', () => {
+    for (const bad of [null, {}, 'entries', { length: 1e12 }]) {
+      expect(idleWaitOf(HELD, bad as never, { nowIso: AT_LIMIT })).toEqual(UNREADABLE);
+      expect(list(bad)).toHaveLength(1);
+    }
+    expect(idleWaitOf(HELD, undefined as never)).toEqual(UNREADABLE);
+    expect(idleWaitOf(null as never, hold)).toEqual(UNREADABLE);
+    expect(idleWaitOf(undefined as never, hold)).toEqual(UNREADABLE);
+  });
+
+  it('an unreadable journal is listed with state unknown', () => {
+    expect(list([null])).toEqual([
+      expect.objectContaining({ runId: RUN_C, state: 'unknown', ageMinutes: null, lastAdvancedAtIso: PAST }),
+    ]);
+    const parked = record(RUN_C, 'wo-fleet-v2-t2c-2026-11-06', PARK);
+    const journals = new Map([[RUN_C, null as never]]);
+    expect(stalledRunsOf({ records: [parked], journals, stallAfterMinutes: 30, nowIso: PAST })).toEqual([
+      expect.objectContaining({ state: 'unknown' }),
+    ]);
+    const bogus = [{ ...holdEntry, state: 'no-such-state' }];
+    expect(idleWaitOf(HELD, bogus as never)).toEqual(UNREADABLE);
+  });
+
+  it('a journal array hole is not a legitimate wait', () => {
+    // eslint-disable-next-line no-sparse-arrays
+    const holed = [, holdEntry];
+    expect(idleWaitOf(HELD, holed as never, { nowIso: AT_LIMIT })).toEqual(UNREADABLE);
+    expect(list(holed)).toHaveLength(1);
+  });
+
+  it('a throwing getter on a journal entry is not a legitimate wait', () => {
+    let ran = false;
+    const entry = Object.defineProperty({ ...holdEntry }, 'state', {
+      enumerable: true,
+      get: () => {
+        ran = true;
+        throw new Error('getter');
+      },
+    });
+    expect(idleWaitOf(HELD, [entry], { nowIso: AT_LIMIT })).toEqual(UNREADABLE);
+    expect(ran).toBe(false);
+  });
+
+  it('a Proxy that throws from getOwnPropertyDescriptor is not a legitimate wait', () => {
+    const trap = {
+      getOwnPropertyDescriptor: () => {
+        throw new Error('trap');
+      },
+    };
+    expect(idleWaitOf(HELD, [new Proxy(holdEntry, trap)], { nowIso: AT_LIMIT })).toEqual(UNREADABLE);
+    expect(idleWaitOf(new Proxy(HELD, trap), hold, { nowIso: AT_LIMIT })).toEqual(UNREADABLE);
+  });
+
+  it('a malformed run id reads as not a legitimate wait', () => {
+    for (const runId of ['not-a-run', 7]) {
+      const bad = { ...HELD, runId } as never;
+      expect(idleWaitOf(bad, hold, { nowIso: AT_LIMIT })).toEqual({ legitimate: false, reason: 'malformed-run-id' });
+      const journals = new Map([[runId as string, null as never]]);
+      expect(stalledRunsOf({ records: [bad], journals, stallAfterMinutes: 30, nowIso: PAST })).toEqual([]);
+    }
+  });
+
+  it('a prototype-inherited tier does not make a pre-merge hold legitimate', () => {
+    const own: Record<string, unknown> = { ...HELD };
+    delete own['tier'];
+    const inherited = Object.assign(Object.create({ tier: 2 }) as object, own) as unknown as LaneRunRecord;
+    expect(idleWaitOf(inherited, hold, { nowIso: AT_LIMIT })).toEqual(UNREADABLE);
+    expect(idleWaitOf(own as never, hold, { nowIso: AT_LIMIT })).toEqual({ legitimate: false, reason: 'not-legitimate' });
+  });
+
+  it('a non-numeric premerge threshold uses the default of 120', () => {
+    for (const premergeHoldMinutes of ['600', Number.NaN, -1, undefined]) {
+      const bound = { nowIso: AT_LIMIT, premergeHoldMinutes: premergeHoldMinutes as never };
+      expect(idleWaitOf(HELD, hold, bound).reason).toBe('premerge-within-bound');
+      expect(idleWaitOf(HELD, hold, { ...bound, nowIso: PAST }).reason).toBe('premerge-past-bound');
+    }
+  });
+
+  it('a pre-merge hold with an unreadable clock is listed and is not a legitimate wait', () => {
+    const unproven = { legitimate: false, reason: 'premerge-bound-unproven' };
+    expect(idleWaitOf(HELD, hold)).toEqual(unproven);
+    expect(idleWaitOf(HELD, hold, { nowIso: 'not a time' })).toEqual(unproven);
+    const undated = [{ ...holdEntry, recordedAtIso: 'not a time' }];
+    expect(idleWaitOf(HELD, undated, { nowIso: AT_LIMIT })).toEqual(unproven);
+    const unknown = (atIso: string) => [expect.objectContaining({ state: 'unknown', lastAdvancedAtIso: atIso })];
+    expect(list(undated)).toEqual(unknown(PAST));
+    expect(list(hold, 'not a time')).toEqual(unknown('1970-01-01T00:00:00.000Z'));
+  });
+
+  it('one unreadable run is listed and a parked sibling past the threshold is still listed', () => {
+    const parked = record(RUN_A, 'wo-fleet-v2-rv4-2026-11-06', PARK);
+    const hostile = Object.defineProperty({}, 'runId', {
+      get: () => {
+        throw new Error('getter');
+      },
+    }) as LaneRunRecord;
+    const journals = new Map([
+      [RUN_A, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_A, 'parked', SINCE)]],
+      [RUN_C, null as never],
+    ]);
+    const stalled = stalledRunsOf({ records: [hostile, HELD, parked], journals, stallAfterMinutes: 30, nowIso: PAST });
+    expect(stalled.map((view) => view.runId).sort()).toEqual([RUN_A, RUN_C]);
+  });
+
+  it.each([
+    ['an inherited tier', () => {
+      const own: Record<string, unknown> = { ...HELD };
+      delete own['tier'];
+      return Object.assign(Object.create({ tier: 2 }) as object, own);
+    }],
+    ['a throwing parked', () => throwingField('parked')],
+    ['a throwing workOrderId', () => throwingField('workOrderId')],
+  ])('a record with %s is listed as unknown beside a stalled sibling', (_name, build) => {
+    const bad = build() as LaneRunRecord;
+    const sibling = record(RUN_A, 'wo-fleet-v2-rv4-2026-11-06', null);
+    const journals = new Map([
+      [RUN_C, hold],
+      [RUN_A, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_A, 'gating', SINCE)]],
+    ]);
+    const stalled = stalledRunsOf({ records: [bad, sibling], journals, stallAfterMinutes: 30, nowIso: PAST });
+    expect(stalled.map(({ runId }) => runId).sort()).toEqual([RUN_A, RUN_C]);
+    expect(stalled.find(({ runId }) => runId === RUN_C)).toMatchObject({ state: 'unknown' });
+  });
+
+  it('a journal entry that throws while the end of a run is read lists it as unknown beside a stalled sibling', () => {
+    const trap = new Proxy(holdEntry, {
+      getPrototypeOf: () => {
+        throw new Error('trap');
+      },
+    });
+    const sibling = record(RUN_A, 'wo-fleet-v2-rv4-2026-11-06', null);
+    const journals = new Map([
+      [RUN_C, [trap]],
+      [RUN_A, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_A, 'gating', SINCE)]],
+    ]);
+    const stalled = stalledRunsOf({ records: [HELD, sibling], journals, stallAfterMinutes: 30, nowIso: PAST });
+    expect(stalled.map((view) => [view.runId, 'state' in view ? view.state : null])).toEqual([
+      [RUN_C, 'unknown'],
+      [RUN_A, 'gating'],
+    ]);
+  });
+
+  it('parked and idle views carry a work order id the adapter accepts', () => {
+    const parked = record(RUN_A, 'x y', PARK);
+    const idle = record(RUN_C, 'x y', null);
+    const journals = new Map([
+      [RUN_A, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_A, 'parked', SINCE)]],
+      [RUN_C, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN3', RUN_C, 'gating', SINCE)]],
+    ]);
+    const stalled = stalledRunsOf({ records: [parked, idle], journals, stallAfterMinutes: 30, nowIso: PAST });
+    expect(stalled.map(({ workOrderId }) => workOrderId)).toEqual(['redacted', 'redacted']);
+  });
+
+  function throwingField(key: string): object {
+    return Object.defineProperty({ ...HELD }, key, {
+      enumerable: true,
+      get: () => {
+        throw new Error('getter');
+      },
+    });
+  }
+
+  it('a merged or stopped run with more than STALL_ATTENTION_MAX_JOURNAL_ENTRIES entries is not listed', () => {
+    const long = Array.from({ length: STALL_ATTENTION_MAX_JOURNAL_ENTRIES }, () => holdEntry);
+    for (const state of ['merged', 'stopped'] as const) {
+      expect(list([...long, conduct('01M64PT1PX2MAZVQDYAYMZ7WN6', RUN_C, state, SINCE)])).toEqual([]);
+    }
+    expect(list([...long, holdEntry])).toHaveLength(1);
+  });
+
+  it('still lists a stalled run that appears after more than 10000 terminal runs', () => {
+    const done = Array.from({ length: 10_001 }, (_, index) => ({ ...HELD, runId: `run-01M63WPH4GMF2CA3NQ7J${String(index).padStart(6, '0')}` }));
+    const journals = new Map(done.map((run) => [run.runId, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', run.runId, 'merged', SINCE)]]));
+    journals.set(RUN_C, hold);
+    const stalled = stalledRunsOf({ records: [...done, HELD], journals, stallAfterMinutes: 30, nowIso: PAST });
+    expect(stalled.map((view) => view.runId)).toEqual([RUN_C]);
+  });
+
+  it('a journal longer than STALL_ATTENTION_MAX_JOURNAL_ENTRIES is not a legitimate wait', () => {
+    const full = Array.from({ length: STALL_ATTENTION_MAX_JOURNAL_ENTRIES }, () => holdEntry);
+    expect(idleWaitOf(HELD, full, { nowIso: AT_LIMIT }).legitimate).toBe(true);
+    expect(idleWaitOf(HELD, [...full, holdEntry], { nowIso: AT_LIMIT })).toEqual(UNREADABLE);
+  });
+});
 
 describe('blockedReservationStallsOf', () => {
   it('a held reservation past the stall threshold is listed with its reservation, slot, attempt and blocked minutes', () => {
