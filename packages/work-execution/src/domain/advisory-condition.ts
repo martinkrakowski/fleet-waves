@@ -587,6 +587,11 @@ function isActiveState(state: AdvisoryState): boolean {
   return state === 'open' || state === 'acknowledged' || state === 'acting';
 }
 
+/** True when at least `STALE_AFTER_MS` elapsed since the condition's last verdict. */
+function hasVerdictGap(condition: AdvisoryCondition, nowIso: string): boolean {
+  return Date.parse(nowIso) - Date.parse(condition.lastVerdictAtIso) >= STALE_AFTER_MS;
+}
+
 interface VerdictStep {
   readonly projectId: string;
   readonly invariantId: InvariantId;
@@ -647,12 +652,13 @@ function applyFailVerdict(step: VerdictStep): AdvisoryStepResult {
       notify: 'open',
     };
   }
+  // A verdict arriving at or after the staleness threshold starts a fresh streak;
+  // only a fail strictly inside the threshold carries the persisted streak forward.
+  const baseFails = hasVerdictGap(condition, nowIso) ? 0 : condition.consecutiveFails;
+  const nextFails = baseFails + 1;
   if (!isActiveState(condition.state)) {
-    // The specified carry-over behaviour: a stale or recovered condition keeps its
-    // persisted fail streak, and the next fail is `consecutiveFails + 1` whatever
-    // `lastFailAtIso` says. The condition reopens only when the carried streak plus
-    // the fresh failures reaches the open threshold again.
-    const nextFails = condition.consecutiveFails + 1;
+    // A stale or recovered condition keeps its persisted fail streak when no verdict
+    // gap intervened, and reopens once the carried streak reaches the open threshold.
     if (nextFails >= OPEN_FAIL_STREAK) {
       return {
         ok: true,
@@ -673,7 +679,6 @@ function applyFailVerdict(step: VerdictStep): AdvisoryStepResult {
       notify: null,
     };
   }
-  const nextFails = condition.consecutiveFails + 1;
   return {
     ok: true,
     condition: {
@@ -705,7 +710,8 @@ function applyNonFailVerdict(step: VerdictStep): AdvisoryStepResult {
       notify: null,
     };
   }
-  const nextOk = condition.consecutiveOk + 1;
+  const baseOk = hasVerdictGap(condition, nowIso) ? 0 : condition.consecutiveOk;
+  const nextOk = baseOk + 1;
   if (isActiveState(condition.state) && nextOk >= RECOVER_OK_STREAK) {
     return {
       ok: true,
@@ -733,8 +739,9 @@ function applyNonFailVerdict(step: VerdictStep): AdvisoryStepResult {
  * nowIso, priorFailStreak? }`; the `condition` key is required and its `null` value is
  * the valid "no condition yet" state. Opens on the third consecutive fail, recovers on
  * the third consecutive ok, carries a stale or recovered condition's persisted fail
- * streak into the next fail (`consecutiveFails + 1`), and never opens or fabricates a
- * condition for a null one on an ok or unknown verdict. Never throws.
+ * streak into the next fail (`consecutiveFails + 1`) when no verdict gap intervened,
+ * resets either streak to `1` at or after `STALE_AFTER_MS`, and never opens or
+ * fabricates a condition for a null one on an ok or unknown verdict. Never throws.
  */
 export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy): AdvisoryStepResult {
   if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
@@ -778,7 +785,7 @@ export function evaluateAdvisoryStaleness(input: unknown, isProxy: IsProxy): Adv
     return {
       ok: true,
       // Staleness changes only the state: the verdict counters keep their values, so
-      // the specified `consecutiveFails + 1` carry-over applies to the stale condition.
+      // a fail inside the staleness threshold carries the persisted streak forward.
       condition: { ...condition, state: 'stale', staleAtIso: nowIso },
       notify: null,
     };
