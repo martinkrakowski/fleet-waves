@@ -46,6 +46,8 @@ const EXPECTED_RUN_TELEMETRY_ATTRIBUTE_KEYS = [
   'llm.token_count.prompt_details.cache_read', 'llm.token_count.prompt_details.cache_write',
   'llm.token_count.completion_details.reasoning', 'fleet.usage.source', 'fleet.usage.wall_seconds', 'llm.cost.total',
   'fleet.cost.estimate_usd', 'fleet.cost.basis', 'fleet.pr.number', 'fleet.head12',
+  'fleet.guard.call_point', 'fleet.guard.outcome', 'fleet.guard.exit_code', 'fleet.guard.duration_ms',
+  'fleet.guard.failed_checks',
 ];
 
 function validEvent(): Record<string, unknown> {
@@ -171,9 +173,9 @@ describe('apiReviewSpan mapping (APIRV3b)', () => {
 });
 
 describe('telemetry allow-list (APIRV3b)', () => {
-  it('keeps RUN_TELEMETRY_ATTRIBUTES at exactly its 56 keys in plan order', () => {
+  it('keeps RUN_TELEMETRY_ATTRIBUTES at exactly its 61 keys in plan order', () => {
     expect(Object.keys(RUN_TELEMETRY_ATTRIBUTES)).toEqual(EXPECTED_RUN_TELEMETRY_ATTRIBUTE_KEYS);
-    expect(Object.keys(RUN_TELEMETRY_ATTRIBUTES)).toHaveLength(56);
+    expect(Object.keys(RUN_TELEMETRY_ATTRIBUTES)).toHaveLength(61);
   });
 
   it('lists api among the seat tools', () => {

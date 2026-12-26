@@ -1,6 +1,7 @@
 /** The shared step context and the shared act helpers of AdvanceLaneRunUseCase (AL-1). */
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunRefusal, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
+import { readAgyGuardChecks } from '../../../domain/agy-guard-check.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { LaneRunFacts } from '../../../domain/lane-run-decider.js';
 import type { PremergeCarry } from '../../../domain/receipt-carry.js';
@@ -184,6 +185,27 @@ async function parkCausesFor(
 }
 
 /**
+ * The last guard check of the run's newest attempt when it was not clean, so the notice says why the
+ * lane host refused the start. An attempt that cannot be read adds nothing and never blocks the notice.
+ */
+async function failedGuardCheckOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+): Promise<Pick<LaneRunParkRequest, 'agyGuardCheck'>> {
+  const attemptId = record.attemptIds.at(-1);
+  if (attemptId === undefined) {
+    return {};
+  }
+  try {
+    const attempt = await ctx.deps.attemptRepo.findAttemptById(attemptId);
+    const last = readAgyGuardChecks(attempt?.agyGuardChecks)?.at(-1);
+    return last === undefined || last.outcome === 'clean' ? {} : { agyGuardCheck: last };
+  } catch {
+    return {};
+  }
+}
+
+/**
  * Re-raise (or raise) the notice of an ALREADY parked record under its saved
  * park ordinal. Failure-tolerant and idempotent like the save path: the ports
  * dedupe by key, so a repeat answers `exists` and costs one call per advance.
@@ -220,6 +242,7 @@ export async function raiseParkNotice(
         ? { findings: parkedFindings }
         : {}),
       ...(causes === null ? {} : { causes: causes.causes, causesState: causes.state, ...(causes.escalation === null ? {} : { escalation: causes.escalation }) }),
+      ...(await failedGuardCheckOf(ctx, record)),
     };
     await parkNotice.recordParkAttention(parkRequest);
     if (parkNeedsOwnerQuestion(reason, qualifier)) {

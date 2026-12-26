@@ -64,6 +64,7 @@ Sources: [1] OpenInference semantic conventions, `github.com/Arize-ai/openinfere
 lane-run                          CHAIN      root; emitted when the run is terminal (D2)
 ├─ round r0 | r1 | r2             CHAIN      one per round that started
 │  ├─ prepare, dispatch           CHAIN      one span per step key (intent → final result)
+│  │  └─ agy-guard                GUARDRAIL  one per guard check of a dispatch; outcome, exit code, failed checks
 │  ├─ attempt                     AGENT      dispatch result → collect result; agent.name = seat role
 │  │  └─ usage                    LLM        only when usage.source = opencode-db
 │  ├─ collect, reconcile, stop    CHAIN
@@ -108,6 +109,7 @@ Steps that belong to no round (accept, forge actions, CI, parks, stops) hang und
 | Counts | `fleet.review.findings.blocker`, `.major`, `.minor`, `.nit`, `fleet.gate.exit_code`, `fleet.ambiguous_results`, `fleet.usage.steps` | Finite integers ≥ 0 (exit code: −1..255) |
 | Seats | `fleet.seat.model`, `fleet.seat.provider`, `agent.name`, `fleet.seat.tool` (`opencode` \| `agy` \| `review-cli`), `fleet.seat.billing` (`metered` \| `plan` \| `unknown`), `llm.invocation_parameters` (`{"variant":…}` only) | Model id: at most 128 characters matching `^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*){0,3}(?::[a-z][a-z0-9-]{0,15})?$` (no `@`, `#`, `://` or port; narrowed in OT1a-2) and `containsSecretShape` false; enums; the variant matches `^[a-z0-9][a-z0-9-]{0,31}$` with `containsSecretShape` false, otherwise `llm.invocation_parameters` is dropped |
 | Metered model | `llm.model_name`, `llm.provider`: **only on a `usage` (or OT6 per-call) LLM span whose billing is `metered`** (§3.6) | Model id pattern; the span-kind and billing rule is part of the validator |
+| Guard checks | `fleet.guard.call_point`, `fleet.guard.outcome`, `fleet.guard.exit_code`, `fleet.guard.duration_ms`, `fleet.guard.failed_checks` | Enum lists; exit code 0..255; finite integer ≥ 0; failed checks are closed codes joined by `+`, each once. The guarded host's name stays in the attempt record |
 | Usage | `llm.token_count.*` (the six keys of §2.1), `fleet.usage.source`, `fleet.usage.wall_seconds` | Finite numbers ≥ 0 |
 | Cost | `llm.cost.total` (metered seats only), `fleet.cost.estimate_usd` and `fleet.cost.basis` (`metered` \| `plan-estimate` \| `unknown`) | Finite ≥ 0; §3.6 |
 | Forge | `fleet.pr.number`, `fleet.head12` | Positive integer; 12 lowercase hex |
@@ -172,6 +174,7 @@ Every span's identity comes from a durable key written once in a record, **never
 | Attempt (both trace kinds) | `attempt/<attemptId>` | the attempt record |
 | Usage aggregate | `usage/<attemptId>` | the attempt record |
 | Per-call LLM (OT6) | `usage/<attemptId>/msg/<message id>` | opencode's message id (hashed only, never sent) |
+| Guard check | `agy-guard/<attemptId>/r<dispatchRevision>/<call point>` | the attempt record's `agyGuardChecks`; its parent is the dispatch step span on a run and the attempt span on a hand run |
 | CI wait | `ci/<entryId>` | the `entryId` of the `watching-ci` conduct entry that opens it |
 | Gate receipt (hand-run) | `verification/<receiptId>` | the verification receipt's `id` |
 | Review receipt (hand-run) | `review/<receiptId>` | the review receipt's `id` |
