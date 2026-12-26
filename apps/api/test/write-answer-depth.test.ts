@@ -88,6 +88,7 @@ const attempt: Filled<AttemptRecord> = {
   runner,
   seatOverride: {
     model: "vendor/model",
+    seatTool: "opencode",
     agent: "build",
     variant: "high",
     reason: "A sample reason",

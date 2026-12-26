@@ -685,11 +685,16 @@ function readAttemptSeatOverride(value: unknown): AttemptSeatOverrideRecord | nu
   }
   const agent = optionalNonEmptyString(snap, 'agent');
   const variant = optionalNonEmptyString(snap, 'variant');
+  const seatTool = parseSeatTool(snap.seatTool);
+  if (snap.seatTool !== undefined && seatTool === undefined) {
+    malformed();
+  }
   return {
     model: requiredString(snap, 'model'),
     reason: requiredString(snap, 'reason'),
     setBy: requiredString(snap, 'setBy'),
     expiresAtIso: requiredString(snap, 'expiresAtIso'),
+    ...(seatTool === undefined ? {} : { seatTool }),
     ...(agent === undefined ? {} : { agent }),
     ...(variant === undefined ? {} : { variant }),
   };
@@ -706,9 +711,17 @@ export function readStoredSeatOverride(
   }
 }
 
-const SEAT_OVERRIDE_FIELDS: readonly string[] = ['model', 'agent', 'variant', 'reason', 'setBy', 'expiresAtIso'];
+const SEAT_OVERRIDE_FIELDS: readonly string[] = [
+  'model',
+  'seatTool',
+  'agent',
+  'variant',
+  'reason',
+  'setBy',
+  'expiresAtIso',
+];
 const UNDECLARED_SEAT_OVERRIDE_FIELD =
-  'Seat override accepts only model, agent, variant, reason, setBy and expiresAtIso';
+  'Seat override accepts only model, seatTool, agent, variant, reason, setBy and expiresAtIso';
 
 /** A requested seat override as a new record (`undefined` for none), or a fixed refusal reason. */
 export type RequestedSeatOverrideRead =
@@ -748,7 +761,15 @@ function seatOverrideFromSnapshot(snap: Record<string, unknown>): RequestedSeatO
   if (blank !== undefined) {
     return { ok: false, reason: `Seat override field '${blank}' must not be empty when present` };
   }
-  const optional = { ...(agent === undefined ? {} : { agent }), ...(variant === undefined ? {} : { variant }) };
+  const seatTool = parseSeatTool(fields.seatTool);
+  if (fields.seatTool !== undefined && seatTool === undefined) {
+    return { ok: false, reason: 'Seat override declares an unknown seat tool' };
+  }
+  const optional = {
+    ...(seatTool === undefined ? {} : { seatTool }),
+    ...(agent === undefined ? {} : { agent }),
+    ...(variant === undefined ? {} : { variant }),
+  };
   return { ok: true, override: { model, reason, setBy, expiresAtIso, ...optional } };
 }
 
