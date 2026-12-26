@@ -23,6 +23,8 @@ import {
 } from '../../domain/lane-run-keys.js';
 import {
   REAPER_FINDING_SCHEMA_VERSION,
+  isReaperProjectIdValid,
+  mergeReaperFinding,
   type ReaperFinding,
   type ReaperFindingAction,
 } from '../../domain/reaper-findings.js';
@@ -90,6 +92,7 @@ function isValidFinding(value: unknown): value is ReaperFinding {
     isValidFindingAction(candidate.action) &&
     isValidSightingIso(candidate.firstSightingIso) &&
     isValidSightingIso(candidate.lastSightingIso) &&
+    isReaperProjectIdValid(candidate.projectId) &&
     typeof candidate.sightings === 'number' &&
     Number.isFinite(candidate.sightings) &&
     candidate.sightings >= 0
@@ -198,15 +201,7 @@ export class ReaperFindingRepositoryAdapter implements ReaperFindingRepositoryPo
           record.finding.subject === finding.subject,
       );
       if (stored !== undefined) {
-        const merged: ReaperFinding = {
-          schemaVersion: REAPER_FINDING_SCHEMA_VERSION,
-          kind: finding.kind,
-          subject: finding.subject,
-          action: finding.action,
-          firstSightingIso: stored.finding.firstSightingIso ?? finding.firstSightingIso ?? null,
-          lastSightingIso: finding.lastSightingIso ?? null,
-          sightings: Math.max(stored.finding.sightings, finding.sightings),
-        };
+        const merged: ReaperFinding = mergeReaperFinding(stored.finding, finding);
         const record: StoredRecord = {
           schemaVersion: REAPER_FINDING_SCHEMA_VERSION,
           findingId: stored.findingId,
@@ -304,6 +299,9 @@ export function validateFindingInput(finding: ReaperFinding, findingId: string):
     !isValidSightingIso(finding.lastSightingIso)
   ) {
     return 'invalid-sighting-time';
+  }
+  if (!isReaperProjectIdValid(finding.projectId)) {
+    return 'invalid-project-id';
   }
   if (
     typeof finding.sightings !== 'number' ||
