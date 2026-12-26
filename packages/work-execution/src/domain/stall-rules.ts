@@ -92,6 +92,8 @@ export interface StallThresholds {
   readonly admissionHours: number;
   /** The parked-run page threshold; a run parked past it escalates from `digest` to `page`. */
   readonly parkedPageMinutes?: number;
+  /** How long a Tier 2 run may hold for its pre-merge review before the stall view lists it. */
+  readonly premergeHoldMinutes?: number;
 }
 
 /** The defaults of the brief. */
@@ -102,6 +104,7 @@ export const DEFAULT_STALL_THRESHOLDS: StallThresholds = Object.freeze({
   admissionRefusals: 6,
   admissionHours: 2,
   parkedPageMinutes: 180,
+  premergeHoldMinutes: 120,
 });
 
 /** One finding: fixed rule code, severity, stable key, ids only, bounded evidence. */
@@ -180,7 +183,7 @@ function safeId(value: unknown): string {
 }
 
 /** A threshold number: missing, non-finite or negative reads as the default. */
-function thresholdOf(value: unknown, fallback: number): number {
+export function thresholdOf(value: unknown, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     return fallback;
   }

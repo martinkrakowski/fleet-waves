@@ -48,6 +48,8 @@ export interface DryRunRecorder {
 /** Recording fakes for every acting outbound port of the dry-run driver. */
 export interface DryRunFakes {
   readonly recorder: DryRunRecorder;
+  /** Which pre-merge read the fake answers: `wait` finds no receipt, `receipt` a passed one. */
+  readonly premergeScenario: 'wait' | 'receipt';
   readonly admission: LaneRunAdmissionPort;              // admitted; saves a held reservation in the scratch journal
   readonly dispatchAttempt: DispatchAttemptPort;         // saves the scratch attempt running, sessionId 'dry-run-session-' + n; 'started'
   readonly reconcileAttempt: ReconcileAttemptPort;       // a running attempt: saves it ended with an authoritative receipt (exitStatus 0); 'ended'
@@ -160,7 +162,9 @@ export function createDryRunFakes(
     readonly executionJournal: ExecutionJournalPort;
   },
   nowIso: () => string,
+  scenario: string = 'wait',
 ): DryRunFakes {
+  const premergeScenario = scenario === 'receipt' ? 'receipt' : 'wait';
   const calls: { readonly port: string; readonly attemptId: string | null; readonly requestId?: string; readonly recordedHostName?: string | null }[] = [];
   const recordCall = (port: string, request?: object): void => {
     const field = (name: string): string | undefined => {
@@ -370,13 +374,20 @@ export function createDryRunFakes(
       };
     },
     findReviewReceipt: async () => ({ outcome: 'not-found' }),
-    // D3: a passed pre-merge receipt at the asked head (manual, requestId
-    // null), so the merging hold releases and the dry-run posts `premerge`
-    // success and then merges; it does not wait in `awaiting-premerge`. Every
-    // other kind is absent.
+    // D3: by default no pre-merge receipt exists, so a Tier 2 dry run waits in
+    // `premerge-pending`. The `receipt` scenario answers a passed one at the
+    // asked head (manual, requestId null), so the hold releases, `premerge`
+    // success is posted and the run merges. Every other kind is absent.
     findLatestReceiptOfKind: async (request) => {
-      recordCall('findLatestReceiptOfKind', request);
-      if (request.kind !== 'pre-merge') {
+      let candidateHeadSha: string;
+      try {
+        recordCall('findLatestReceiptOfKind', request);
+        const { kind, candidateHeadSha: asked } = request;
+        if (premergeScenario !== 'receipt' || kind !== 'pre-merge' || typeof asked !== 'string') {
+          return { outcome: 'not-found' };
+        }
+        candidateHeadSha = asked;
+      } catch {
         return { outcome: 'not-found' };
       }
       return {
@@ -384,9 +395,9 @@ export function createDryRunFakes(
         receipt: {
           receiptId: 'pm-dry-run-1',
           requestId: null,
-          kind: request.kind,
+          kind: 'pre-merge',
           reviewerModel: 'example/dry-run-reviewer',
-          candidateHeadSha: request.candidateHeadSha,
+          candidateHeadSha,
           verdict: 'passed',
           findings: [],
         },
@@ -601,6 +612,7 @@ export function createDryRunFakes(
 
   return {
     recorder: { calls },
+    premergeScenario,
     admission,
     dispatchAttempt,
     reconcileAttempt,

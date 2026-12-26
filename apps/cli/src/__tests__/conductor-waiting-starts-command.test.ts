@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { WaitingStartStoreAdapter } from '@fleet/work-execution';
+import { WaitingStartPassAdapter, WaitingStartStoreAdapter } from '@fleet/work-execution';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FleetCliRuntime } from '../composition.js';
@@ -72,6 +72,19 @@ async function expectRefused(result: Awaited<ReturnType<typeof run>>, reason: st
 }
 
 describe('conductor release-start and waiting-starts', () => {
+  it('prints the last pass report with the waiting starts', async () => {
+    const lastPass = async () => JSON.parse((await run(['waiting-starts'])).out).lastPass;
+    await mkdir(stateDir, { recursive: true });
+    expect(await lastPass()).toBeNull();
+
+    const report = { atIso: NOW, outcome: 'ran', reason: null, entries: [{ workOrderId: 'wo-1', code: 'disabled' }] } as const;
+    await new WaitingStartPassAdapter({ stateDir }).saveReport(report);
+    expect(await lastPass()).toEqual(report);
+
+    await writeFile(join(stateDir, 'waiting-starts-last-pass.json'), '{"atIso":');
+    expect(await lastPass()).toBe('unreadable');
+  });
+
   it('lists and drops waiting starts', async () => {
     const released = await release(await requestFile(), undefined, ['--hold', 'owner-hold']);
     expect(released.code).toBe(0);
