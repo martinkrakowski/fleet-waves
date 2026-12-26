@@ -190,6 +190,15 @@ export type RecordOutOfScopeResult =
   | { readonly outcome: 'recorded' }
   | { readonly outcome: 'refused' };
 
+/**
+ * `refused` is an answer about the request (unwired, malformed or rejected by the domain); `unavailable`
+ * means nothing is established (the store could not be read or written), so the call is retried later.
+ */
+export type RecordSupersessionResult =
+  | { readonly outcome: 'recorded' }
+  | { readonly outcome: 'refused' }
+  | { readonly outcome: 'unavailable' };
+
 export interface ReviewRequestPort {
   requestReview(request: ReviewRequest): Promise<ReviewRequestResult>;
   /** §3.5: a receipt with the request id counts. Read-only. */
@@ -211,7 +220,7 @@ export interface ReviewRequestPort {
    * re-reviewed. A separate fact, never a finding disposition: the assessment drops the receipt only once
    * a later receipt for the head and kind has passed. Optional: a port without it never records.
    */
-  recordSupersession?(request: RecordSupersessionRequest): Promise<RecordOutOfScopeResult>;
+  recordSupersession?(request: RecordSupersessionRequest): Promise<RecordSupersessionResult>;
 }
 
 export interface RecordSupersessionRequest {
