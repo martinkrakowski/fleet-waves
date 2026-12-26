@@ -53,7 +53,8 @@ import type {
 } from '../../application/ports/out/LaneDiffCheckPort.out-port.js';
 import { sshHostOf } from './HostdExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
-import { extractFailingFiles } from './GateFailingFile.helper.js';
+import { readFailingFiles } from './GateFailingFile.helper.js';
+import type { FailingFiles } from './GateFailingFile.helper.js';
 import { acquireRelayGateLock } from './RelayGateLock.helper.js';
 import {
   DECLARED_VALUE_MAX_BYTES as BATCH_DECLARED_VALUE_MAX_BYTES,
@@ -836,11 +837,16 @@ function skipped(
   };
 }
 
-function failingFileFields(failingFiles: readonly string[]): {
+function failingFileFields({ files, unplaced }: FailingFiles): {
   failingFiles: readonly string[];
   failingFile: string | null;
+  failingFilesTruncated?: true;
 } {
-  return { failingFiles, failingFile: failingFiles[0] ?? null };
+  return {
+    failingFiles: files,
+    failingFile: files[0] ?? null,
+    ...(unplaced ? { failingFilesTruncated: true as const } : {}),
+  };
 }
 
 function commandName(command: GateCommand, index: number): string {
@@ -3605,7 +3611,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // PT1a: a failing command's output may name the file that failed; only the
     // screened, repo-relative path is carried, never the output.
     const failing = verdict === 'fail'
-      ? failingFileFields(extractFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
+      ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
       : {};
     // GD2: only a failing command carries the bounded, redacted output tail.
     const tail = verdict === 'fail' ? boundedRedactedOutputTail(run.stdout, run.stderr) : undefined;
@@ -3642,7 +3648,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       detail: detailForCommand(run, command, coverage),
       coverage,
       ...(coverageVerdict === 'fail'
-        ? failingFileFields(extractFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
+        ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
         : {}),
       ...(coverageTail === undefined ? {} : { outputTail: coverageTail }),
     };
