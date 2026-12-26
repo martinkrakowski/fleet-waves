@@ -831,6 +831,73 @@ describe('ReleaseParkedWorktreesUseCase', () => {
       expect(journal).toEqual([]);
     });
 
+    const CLEAN_REMOVAL = [...WITH_ARCHIVE, 'lane-archive', 'ls-remote', 'inspect', 'remove'];
+
+    it('writes no intent or undone journal entry when removing a clean archived worktree is refused', async () => {
+      const { useCase, calls, journal } = setup({ laneArchive: archived, remove: () => ({ outcome: 'refused', reason: 'busy' }) });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'remove-refused' }] });
+      expect(calls).toEqual(CLEAN_REMOVAL);
+      expect(journal).toEqual([]);
+    });
+
+    it('refuses a clean archived worktree without journalling when resumed or stopped during archive', async () => {
+      let resumed = false;
+      const resumedLane = setup({
+        laneArchive: () => { resumed = true; return archived(); },
+        getRun: async () => (resumed ? runRecord({ parked: null, revision: 2 }) : runRecord()),
+      });
+      const stoppedLane = setup({ laneArchive: () => { stoppedLane.useCase.requestStop(); return archived(); } });
+      for (const [lane, reason] of [[resumedLane, 'state-changed'], [stoppedLane, 'stopped']] as const) {
+        expect(await lane.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason }] });
+        expect(lane.calls).toEqual([...WITH_ARCHIVE, 'lane-archive']);
+        expect(lane.journal).toEqual([]);
+      }
+    });
+
+    it('releases a clean worktree with a lane archive using only the released journal entry', async () => {
+      const { useCase, calls, journal } = setup({ laneArchive: archived });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [{ runId: RUN, patchPath: null }], refused: [] });
+      expect(calls).toEqual([...CLEAN_REMOVAL, 'journal']);
+      expect(versions(journal)).toEqual(['worktree-released/v1']);
+    });
+
+    it.each([
+      ['with a lane archive', archived, 2],
+      ['without a lane archive', undefined, 1],
+    ])('reads a clean run again after the archive only: %s', async (_label, laneArchive, expected) => {
+      let reads = 0;
+      const { useCase } = setup({
+        ...(laneArchive === undefined ? {} : { laneArchive }),
+        getRun: async () => { reads += 1; return runRecord(); },
+      });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [{ runId: RUN }] });
+      expect(reads).toBe(expected);
+    });
+
+    it('settles a legacy null-patch release intent without restoring edits', async () => {
+      const legacy = (): ActionJournalEntryRecord => ({
+        ...begun(),
+        detail: formatWorktreeReleasedDetail(
+          { runId: RUN, attemptId: ATTEMPT, worktreePath: WORKTREE, branchName: BRANCH, headSha: HEAD, patchPath: null, releasedAtIso: PARKED_AT },
+          WORKTREE_RELEASE_INTENT_VERSION,
+        ),
+      });
+      expect(parseWorktreeReleasedDetail(legacy().detail, WORKTREE_RELEASE_INTENT_VERSION)?.patchPath).toBeNull();
+
+      const standing = setup({ laneArchive: archived, journalled: [legacy()] });
+      expect(await standing.useCase.releaseParkedWorktrees(REAL)).toEqual(
+        expect.objectContaining({ released: [], refused: [{ runId: RUN, reason: 'release-put-back' }] }),
+      );
+      expect(standing.calls).toEqual(['inspect', 'journal']);
+      expect(versions(standing.journal)).toEqual(['worktree-release-undone/v1']);
+
+      const gone = setup({ laneArchive: archived, journalled: [legacy()], inspect: () => ({ outcome: 'refused', reason: 'not-a-linked-worktree' }) });
+      expect(await gone.useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [{ runId: RUN, patchPath: null }], refused: [] });
+      expect(gone.calls).toEqual(['inspect', 'journal']);
+      expect(versions(gone.journal)).toEqual(['worktree-released/v1']);
+      expect(parseWorktreeReleasedDetail(gone.journal[0]?.detail)?.patchPath).toBeNull();
+    });
+
     it('keeps a worktree in a merge conflict, archived or not', async () => {
       const { useCase, calls } = setup({
         laneArchive: archived,
@@ -1598,6 +1665,131 @@ describe('ReleaseParkedWorktreesUseCase', () => {
       expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason }] });
       expect(calls).toEqual([]);
     }
+  });
+
+  const trapped = (target: object, touched: string[]): unknown =>
+    new Proxy(target, {
+      get(of, key) { touched.push(`get ${String(key)}`); return Reflect.get(of, key) as unknown; },
+      ownKeys(of) { touched.push('ownKeys'); return Reflect.ownKeys(of); },
+      getPrototypeOf(of) { touched.push('getPrototypeOf'); return Reflect.getPrototypeOf(of); },
+      getOwnPropertyDescriptor(of, key) { touched.push('descriptor'); return Reflect.getOwnPropertyDescriptor(of, key); },
+    });
+
+  const getterAt = (target: object, key: string, touched: string[]): unknown =>
+    Object.defineProperty(target, key, { enumerable: true, get: () => { touched.push(key); throw new Error('boom'); } });
+
+  it('refuses a request with a getter, a trapped Proxy or a prototype key without running or polluting anything', async () => {
+    const { useCase, calls } = setup();
+    const touched: string[] = [];
+    for (const request of [
+      getterAt({ dryRun: false }, 'nowIso', touched),
+      trapped({ dryRun: false }, touched),
+      JSON.parse('{"dryRun":false,"__proto__":{"polluted":true}}') as unknown,
+      { dryRun: false, constructor: { prototype: { polluted: true } } },
+      { dryRun: false, prototype: { polluted: true } },
+    ]) {
+      expect(await useCase.releaseParkedWorktrees(request)).toEqual({ outcome: 'refused', reason: 'invalid-input' });
+    }
+    expect(touched).toEqual([]);
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  /** Resolving a promise with an object reads its `then`; no other access is expected. */
+  const beyondThenable = (touched: readonly string[]) => touched.filter((read) => read !== 'get then');
+
+  it('refuses every per-run list that is not a bounded dense plain array, without running its code', async () => {
+    const touched: string[] = [];
+    const bad = (): unknown[] => [
+      null,
+      'x',
+      { length: 1, 0: {} },
+      { length: 2 ** 31 },
+      new Array(2),
+      new Array(4097).fill({}),
+      trapped([], touched),
+      getterAt([], '0', touched),
+    ];
+    const sources: ((value: unknown) => Options)[] = [
+      (value) => ({ listForRun: async () => value }),
+      (value) => ({ listAttempts: async () => value }),
+      (value) => ({ reservations: value }),
+    ];
+    for (const [index, source] of sources.entries()) {
+      for (const value of bad()) {
+        // The fake reads `null` reservations as its empty default.
+        if (index === 2 && value === null) {
+          continue;
+        }
+        const { useCase, calls } = setup(source(value));
+        expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ outcome: 'completed', refused: [{ runId: RUN, reason: 'store-unreadable' }] });
+        expect(calls).toEqual([]);
+      }
+    }
+    expect(beyondThenable(touched)).toEqual([]);
+  });
+
+  it('refuses an attempt journal that is not a bounded dense plain array and removes nothing', async () => {
+    const touched: string[] = [];
+    for (const value of [null, 'x', { length: 2 ** 31 }, new Array(2), new Array(4097).fill({}), trapped([], touched), getterAt([], '0', touched)]) {
+      const { useCase, calls } = setup();
+      const deps = (useCase as unknown as { deps: { executionJournal: { listJournalEntriesForAttempt: () => Promise<unknown> } } }).deps;
+      deps.executionJournal.listJournalEntriesForAttempt = async () => value;
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'store-unreadable' }] });
+      expect(calls).toEqual(['inspect']);
+    }
+    expect(beyondThenable(touched)).toEqual([]);
+  });
+
+  it('refuses a run list holding more than 4096 runs, a getter or a trapped record without running its code', async () => {
+    const touched: string[] = [];
+    for (const runs of [new Array(4097).fill(runRecord()), getterAt([], '0', touched), [trapped(runRecord(), touched)]]) {
+      const { useCase, calls } = setup({ runs });
+      expect(await useCase.releaseParkedWorktrees(REAL)).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+      expect(calls).toEqual([]);
+    }
+    expect(touched).toEqual([]);
+  });
+
+  it('refuses wrong primitive types on run, journal and attempt fields as record-malformed', async () => {
+    const entry = laneRunConductEntry('01JB0000000000000000000001', RUN, 'parked', PARKED_AT);
+    const cases: Options[] = [
+      { runs: [{ ...runRecord(), workOrderId: 7 }] },
+      { runs: [{ ...runRecord(), round: '0' }] },
+      { listForRun: async () => [{ ...entry, runId: 7 }] },
+      { listAttempts: async () => [{ ...attemptRecord(), worktreePath: 7 }] },
+      { listAttempts: async () => [{ ...attemptRecord(), fixNumber: '0' }] },
+    ];
+    for (const options of cases) {
+      const { useCase, calls } = setup(options);
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ reason: 'record-malformed' }] });
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it('refuses a work order or profile with a getter, a Proxy or a wrong type as record-malformed', async () => {
+    const touched: string[] = [];
+    const overrides: Partial<Record<'workOrder' | 'profile', unknown>>[] = [
+      { workOrder: getterAt({ id: WORK_ORDER }, 'projectId', touched) },
+      { workOrder: trapped({ id: WORK_ORDER, projectId: 'project-a' }, touched) },
+      { workOrder: { id: WORK_ORDER, projectId: 7 } },
+      { profile: getterAt({}, 'clones', touched) },
+      { profile: { defaultBranch: 7 } },
+      { profile: { clones: { 'lane-host': { path: 7, worktreeRoot: '/srv/fleet/worktrees' } } } },
+    ];
+    for (const override of overrides) {
+      const { useCase, calls } = setup();
+      const deps = (useCase as unknown as { deps: Record<string, Record<string, unknown>> }).deps;
+      if (override.workOrder !== undefined) {
+        deps['workOrderRepo']!['findWorkOrderById'] = async () => override.workOrder;
+      }
+      if (override.profile !== undefined) {
+        deps['profileRead']!['readProjectProfile'] = async () => override.profile;
+      }
+      expect(await useCase.releaseParkedWorktrees(REAL)).toMatchObject({ released: [], refused: [{ runId: RUN, reason: 'record-malformed' }] });
+      expect(calls).toEqual([]);
+    }
+    expect(beyondThenable(touched)).toEqual([]);
   });
 
   it('times out a hung store read and keeps the worktree', async () => {
