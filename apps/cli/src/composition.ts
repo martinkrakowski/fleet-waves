@@ -1742,6 +1742,11 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     heldWorkOrderRepo: execution.heldWorkOrderRepository,
     runRepo: conductor.laneRunRepository,
     runJournal: conductor.laneRunJournal,
+    // The stop port is audited and wraps its result; registration needs the result alone.
+    requestLaneRunStop: {
+      requestLaneRunStop: async (stop) => (await conductor.requestLaneRunStop.requestLaneRunStop(stop)).result,
+    },
+    newUlid: conductor.newUlid,
     attemptRepo: attemptRepository,
     executionJournal,
     computeDigest: sha256HexDigest,

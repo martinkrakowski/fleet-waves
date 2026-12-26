@@ -7,9 +7,13 @@
  * Each list is read once through `snapshotPlainData`; `isProxy` is injected because the domain may
  * not import `node:util`. Cost: one snapshot of O(own keys), then O(orders) with orders capped at
  * `MAX_WAITING_START_ORDERS`, plus the chain walk of `deadWaitOf` over the same capped list.
+ *
+ * A record is readable only when its timestamps are zoned, calendar-valid ISO-8601 times and its
+ * identifiers are non-blank text without a control character; anything else is `wait`, unreadable.
  */
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
+import { isZonedIsoDateTime } from './conductor-halt.js';
 import { WorkOrder } from './entities/WorkOrder.js';
 import type { WorkOrderRecord } from './execution-records.js';
 import { WorkOrderState } from './value-objects/WorkOrderState.vo.js';
@@ -45,16 +49,24 @@ function drop(code: WaitingStartDropCode): WaitingStartDecision {
   return { kind: 'drop', code };
 }
 
+/**
+ * The ASCII control characters (C0 and DEL): an identifier may not carry one, because a control
+ * character in an id is unreadable text, never a name this decision may compare.
+ */
+// eslint-disable-next-line no-control-regex -- the rule's job is refusing control characters, not matching text containing them
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+
+/** A plain identifier: a string with a non-blank trimmed text and no ASCII control character. */
 function isText(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
+  return (
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    !CONTROL_CHARACTERS.test(value)
+  );
 }
 
 function isTextList(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every(isText);
-}
-
-function isTime(value: unknown): boolean {
-  return typeof value === 'string' && Number.isFinite(Date.parse(value));
 }
 
 function snapshotList(value: unknown, isProxy: IsProxy): readonly unknown[] | undefined {
@@ -74,8 +86,8 @@ function isReadableRecord(record: WorkOrderRecord): boolean {
     isText(record.taskId) &&
     isTextList(record.ownedPaths) &&
     isTextList(record.prerequisiteWorkOrderIds) &&
-    isTime(record.createdAtIso) &&
-    isTime(record.updatedAtIso)
+    isZonedIsoDateTime(record.createdAtIso) &&
+    isZonedIsoDateTime(record.updatedAtIso)
   );
 }
 
