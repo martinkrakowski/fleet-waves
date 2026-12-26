@@ -278,6 +278,7 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
     if (holder === "failed") return { outcome: "unknown", reason: LOOKUP_FAILED_REASON };
     const own = this.copies.starts.get(containerPath);
     const ownStart = own?.attemptId === request.attemptId;
+    const count = this.startCount(containerPath);
     // A copy this process seeded for this attempt holds its lane, whatever the records say.
     if (holder !== "none" && !(ownStart && own.seeded)) {
       return this.stopOnHeldPath(request, containerPath, holder === "other", ownStart);
@@ -285,10 +286,18 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
 
     const collecting = { outcome: "still-running", reason: COLLECTING_REASON } as const;
     const found = await this.options.transfer.exists({ containerPath });
+    // The wait may have outlived the own start or the recorded holder: both are read again.
+    const holderNow = await this.otherHolderOf(paths.homeWorktreePath, request.attemptId);
+    if (holderNow === "failed") return { outcome: "unknown", reason: LOOKUP_FAILED_REASON };
     // Another attempt's start holds the path, so this session has ended and its copy is not ours.
     const start = this.copies.starts.get(containerPath);
     if (start !== undefined && start.attemptId !== request.attemptId) return stoppedByRequestResult(request);
     if (start?.collecting === true) return collecting;
+    if (holderNow !== "none" && !(own?.seeded === true && ownStart && start === own)) {
+      // A start of this attempt that has since ended may have left its lane in the copy.
+      const onlyOthers = holderNow === "other" && !ownStart;
+      return this.stopOnHeldPath(request, containerPath, onlyOthers, start !== undefined);
+    }
     if (found.status === "absent") {
       // Nothing runs without a copy, and `agy-run` cannot be asked about a missing directory.
       const stopped = await this.afterConfirmedStop(containerPath, false, request.attemptId);
@@ -301,7 +310,14 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
     if (!(await this.isIdle(request.attemptId, containerPath))) {
       return { outcome: "still-running", reason: LANE_IN_COPY_REASON };
     }
-    return (await this.afterConfirmedStop(containerPath, true, request.attemptId)) ? result : collecting;
+    const mayDiscard = await this.stillUnheld(paths, request.attemptId, count);
+    return (await this.afterConfirmedStop(containerPath, mayDiscard, request.attemptId)) ? result : collecting;
+  }
+
+  /** False once another attempt may hold the path, or a start has begun since `count` was read. */
+  private async stillUnheld(paths: CopyPaths, attemptId: string, count: number): Promise<boolean> {
+    const holder = await this.otherHolderOf(paths.homeWorktreePath, attemptId);
+    return holder === "none" && this.startCount(paths.containerPath) === count;
   }
 
   /** Touches nothing: terminated only when the session cannot be what runs on the path. */
@@ -345,7 +361,7 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
 
   /**
    * A start of the named attempt is told and removes its copy itself; with no start in flight the
-   * copy goes, uncollected. Another attempt's start is left alone. False when the start is already
+   * copy goes, uncollected, when `hasCopy` says there is one to remove. Another attempt's start is left alone. False when the start is already
    * collecting.
    */
   private async afterConfirmedStop(

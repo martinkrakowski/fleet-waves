@@ -2571,18 +2571,91 @@ describe('AgyRunnerAdapter and its worktree wrapper on a shared worktree', () =>
     const own = { ...session(), attemptId: 'att-2', sessionId: 'agy-att-2' };
     for (const ids of [['att-9'], ['att-2', 'att-9']]) {
       // Status answers idle, as it does once the abort has ended the lane.
-      const homed = wrapped(() => ids, 0);
+      const lookup = vi.fn(() => ids);
+      const homed = wrapped(lookup, 0);
       const held = await holdSuccessorStart(homed);
       await expect(homed.adapter.inspectSession(own)).resolves.toMatchObject({ workerCommand: 'active' });
+      expect(lookup.mock.calls).toEqual([[HOME]]);
+      lookup.mockClear();
       await expect(
         homed.adapter.stopSession({ ...own, gracePeriodSeconds: 1 }),
       ).resolves.toMatchObject({ outcome: 'terminated' });
+      expect(lookup).toHaveBeenCalledWith(HOME);
       expect(homed.inner.stopSession).toHaveBeenCalledTimes(1);
       held.end();
       // The stop was recorded on the start, so its edits are not brought back.
       await expect(held.started).resolves.toMatchObject({ outcome: 'refused' });
       expect(homed.transfer.collect).not.toHaveBeenCalled();
     }
+  });
+
+  it('does not abort or discard for a start that ended while its copy was looked for', async () => {
+    const own = { ...stop(), attemptId: 'att-2', sessionId: 'agy-att-2' };
+    for (const ids of [['att-9'], ['att-2', 'att-9']]) {
+      for (const [statusExit, outcome] of [[3, 'unknown'], [0, 'terminated']] as const) {
+        const homed = wrapped(() => ids, statusExit);
+        const held = await holdSuccessorStart(homed);
+        homed.transfer.exists.mockImplementationOnce(async () => {
+          held.end();
+          await held.started;
+          return { status: 'present' as const };
+        });
+        await expect(homed.adapter.stopSession(own)).resolves.toMatchObject({ outcome });
+        expect(homed.inner.stopSession).not.toHaveBeenCalled();
+        // The one discard is the start's own, after it collected.
+        expect(homed.transfer.discard).toHaveBeenCalledTimes(1);
+      }
+    }
+  });
+
+  it('does not abort when the records change while the copy is looked for', async () => {
+    const cases = [
+      { after: () => ['att-9'], outcome: 'terminated' },
+      { after: () => ['att-1', 'att-9'], outcome: 'unknown' },
+      {
+        after: (): string[] => {
+          throw new Error('lookup');
+        },
+        outcome: 'unknown',
+      },
+    ];
+    for (const { after, outcome } of cases) {
+      let answer = (): string[] => [];
+      const homed = wrapped(() => answer());
+      homed.transfer.exists.mockImplementationOnce(async () => {
+        answer = after;
+        return { status: 'present' as const };
+      });
+      await expect(homed.adapter.stopSession(stop())).resolves.toMatchObject({ outcome });
+      expect(homed.inner.stopSession).not.toHaveBeenCalled();
+      expect(homed.transfer.discard).not.toHaveBeenCalled();
+    }
+  });
+
+  it('keeps the copy when another attempt takes the worktree while the lane is stopped', async () => {
+    for (const after of [['att-9'], ['att-1', 'att-9']]) {
+      let ids: string[] = [];
+      const homed = wrapped(() => ids, 0);
+      homed.inner.stopSession.mockImplementationOnce(async () => {
+        ids = after;
+        return { outcome: 'terminated', endedAtIso: new Date(0).toISOString() } as never;
+      });
+      await expect(homed.adapter.stopSession(stop())).resolves.toMatchObject({ outcome: 'terminated' });
+      expect(homed.transfer.discard).not.toHaveBeenCalled();
+    }
+  });
+
+  it('keeps the copy of a start that ran and ended while the lane was stopped', async () => {
+    const homed = wrapped(() => [], 0);
+    homed.inner.startSession.mockResolvedValue({ outcome: 'unknown', reason: 'lost' } as never);
+    homed.inner.stopSession.mockImplementationOnce(async () => {
+      homed.transfer.exists.mockResolvedValueOnce({ status: 'absent' } as never);
+      await homed.adapter.startSession(makeStartRequest({ attemptId: 'att-2', worktreePath: HOME }));
+      return { outcome: 'terminated', endedAtIso: new Date(0).toISOString() } as never;
+    });
+    await expect(homed.adapter.stopSession(stop())).resolves.toMatchObject({ outcome: 'terminated' });
+    expect(homed.inner.startSession).toHaveBeenCalledTimes(1);
+    expect(homed.transfer.discard).not.toHaveBeenCalled();
   });
 
   it('does not report a start that has not seeded its copy as terminated on a shared worktree', async () => {
