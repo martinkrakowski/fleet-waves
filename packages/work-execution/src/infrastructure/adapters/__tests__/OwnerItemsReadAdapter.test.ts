@@ -702,6 +702,20 @@ describe('OwnerItemsReadAdapter paged question walks', () => {
     expect(todo.todo.entries.length).toBe(count);
   });
 
+  it.each([40, OWNER_QUESTION_MAX_BLOCKS])('reads a full page of questions carrying %i blocks each', async (count) => {
+    const blocks = blocksOfCount(count);
+    const records = Array.from({ length: OWNER_QUESTIONS_PAGE_SIZE }, (_, index) => questionRecord({
+      questionId: `q-wide-${index}`,
+      blocks,
+    }));
+    const outcome = await questionsAdapter(records).readQuestions();
+    if (outcome.outcome !== 'read') {
+      throw new Error('unreachable: a full page within the writer limits must read');
+    }
+    expect(outcome.questions).toHaveLength(OWNER_QUESTIONS_PAGE_SIZE);
+    expect(outcome.questions.every((question) => question.blocks.length === count)).toBe(true);
+  }, 60_000);
+
   it('refuses a missing, refused, or malformed page envelope as unavailable', async () => {
     const responses: unknown[] = [
       { questions: [] }, // a page missing entirely

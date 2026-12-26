@@ -421,6 +421,13 @@ function validatedQuestionFact(value: unknown, isProxy: ProxyDetector): BoardQue
 }
 
 /**
+ * The most nodes one stored question may hold: the writer caps a record's JSON
+ * text, so blocks of three nodes each are its densest content, plus room for the
+ * record's other fields.
+ */
+const QUESTION_RECORD_MAX_NODES = 3 * OWNER_QUESTION_MAX_BLOCKS + 64;
+
+/**
  * The explicit bounds one page response is snapshotted under: a page of at
  * most `OWNER_QUESTIONS_PAGE_SIZE` records, each record's own shape bounded by
  * the writer's limits.
@@ -433,7 +440,7 @@ const QUESTION_PAGE_SNAPSHOT_LIMITS = Object.freeze({
   // its own writer cap; the snapshot must admit both, and each array is still
   // bounded separately by its own validator.
   maxArrayLength: Math.max(OWNER_QUESTIONS_PAGE_SIZE, OWNER_QUESTION_MAX_BLOCKS),
-  maxNodes: 65_536,
+  maxNodes: OWNER_QUESTIONS_PAGE_SIZE * QUESTION_RECORD_MAX_NODES,
   maxStringLength: 16_384,
 });
 
