@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
+import type { CapacityReservationRecord } from '../../../domain/execution-records.js';
 import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
@@ -114,5 +115,109 @@ describe('ListStalledRunsUseCase (PT1a)', () => {
       runJournal: journal,
     });
     expect(await broken.listStalledRuns({ nowIso: NOW })).toEqual({ outcome: 'refused', reason: 'unreadable' });
+  });
+});
+
+function held(id: string, attemptId: string, reservedAtIso: string): CapacityReservationRecord {
+  return {
+    id,
+    attemptId,
+    hostId: 'lane-example',
+    slotIndex: 0,
+    held: true,
+    seatTool: null,
+    reservedAtIso,
+    releasedAtIso: null,
+  };
+}
+
+async function parkedStore() {
+  const repo = new LaneRunRepositoryAdapter();
+  const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+  await seed(repo, journal, RUN_A, 'wo-fleet-v2-rv4-2026-11-06', '2026-11-06T20:00:00.000Z', 'blocker');
+  return { repo, journal };
+}
+
+const PARKED_ROW = { runId: RUN_A, class: 'blocker', ageMinutes: 60, workOrderId: 'wo-fleet-v2-rv4-2026-11-06' };
+
+function looseRow(reservationId: string, blockedMinutes: number) {
+  return { reservationId, slotIndex: 0, attemptId: 'attempt-loose', blockedMinutes, workOrderId: null };
+}
+
+describe('ListStalledRunsUseCase reservation rows', () => {
+  it('a blocking reservation is listed beside a parked run, oldest first', async () => {
+    const { repo, journal } = await parkedStore();
+    const result = await new ListStalledRunsUseCase({
+      runRepo: repo,
+      runJournal: journal,
+      executionJournal: {
+        listActiveReservations: async () => [
+          held('res-young', 'attempt-loose', '2026-11-06T20:15:00.000Z'),
+          held('res-old', 'attempt-loose', '2026-11-06T19:00:00.000Z'),
+        ],
+      },
+    }).listStalledRuns({ nowIso: NOW });
+    expect(result).toEqual({
+      outcome: 'listed',
+      stallAfterMinutes: 30,
+      stalled: [looseRow('res-old', 120), PARKED_ROW, looseRow('res-young', 45)],
+    });
+  });
+
+  it('lists parked runs and reservation stalls when more than 1000 stored runs exist', async () => {
+    const { repo, journal } = await parkedStore();
+    const [parked] = await repo.list();
+    const finished = Array.from({ length: 1049 }, (_, index) => ({
+      ...parked!,
+      runId: 'run-finished-' + String(index),
+      parked: null,
+      attemptIds: ['attempt-finished-' + String(index)],
+    }));
+    const stored = [parked!, ...finished];
+    expect(stored).toHaveLength(1050);
+    const result = await new ListStalledRunsUseCase({
+      runRepo: { list: async () => stored },
+      runJournal: journal,
+      executionJournal: {
+        listActiveReservations: async () => [
+          held('res-matched', 'attempt-finished-1048', '2026-11-06T19:00:00.000Z'),
+          held('res-loose', 'attempt-loose', '2026-11-06T19:00:00.000Z'),
+        ],
+      },
+    }).listStalledRuns({ nowIso: NOW });
+    expect(result).toEqual({ outcome: 'listed', stallAfterMinutes: 30, stalled: [looseRow('res-loose', 120), PARKED_ROW] });
+  });
+
+  it.each([
+    [
+      'refuses the stalled view as unreadable when active reservations exceed 1000',
+      async () => Array.from({ length: 1001 }, (_, index) => held('res-' + String(index), 'attempt-loose', NOW)),
+    ],
+    ['a throwing reservation read refuses the stalled view', async () => { throw new Error('unreadable'); }],
+    ['a non-array reservation read refuses the stalled view', async () => ({}) as never],
+  ] satisfies [string, () => Promise<CapacityReservationRecord[]>][])('%s', async (_title, listActiveReservations) => {
+    const { repo, journal } = await parkedStore();
+    const result = await new ListStalledRunsUseCase({
+      runRepo: repo,
+      runJournal: journal,
+      executionJournal: { listActiveReservations },
+    }).listStalledRuns({ nowIso: NOW });
+    expect(result).toEqual({ outcome: 'refused', reason: 'unreadable' });
+  });
+
+  it('a refusal from the stall derivation refuses the stalled view', async () => {
+    const { repo, journal } = await parkedStore();
+    const result = await new ListStalledRunsUseCase({
+      runRepo: repo,
+      runJournal: journal,
+      executionJournal: {
+        listActiveReservations: async () => [
+          held('res-1', 'attempt-01M64PT1PX2MAZVQDYAYMZ7WNB', '2026-11-06T19:00:00.000Z'),
+        ],
+      },
+      // Flags only the run projections, which the derivation alone snapshots.
+      isProxy: (value) => Object.hasOwn(value as object, 'attemptIds'),
+    }).listStalledRuns({ nowIso: NOW });
+    expect(result).toEqual({ outcome: 'refused', reason: 'unreadable' });
   });
 });

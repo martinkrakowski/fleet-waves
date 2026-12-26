@@ -96,7 +96,7 @@ import { evidenceCommands } from './commands/evidence.js';
 import { knowledgeCommands } from './commands/knowledge.js';
 import { coordinationCommands } from './commands/coordination.js';
 import { ownerKeyCommand } from './commands/owner-key.js';
-import { questionsCommands } from './commands/questions.js';
+import { questionsCommands, MAX_LIST_JSON_BYTES } from './commands/questions.js';
 import { ownerItemsCommands, withdrawOwnerItem, type OwnerItemsCliOptions } from './commands/owner-items.js';
 import { mergeCommands } from './merge.js';
 import { relaunchCommands } from './relaunch.js';
@@ -180,6 +180,11 @@ interface ParseFlagsOptions {
    * both in `--json` and as a flag.
    */
   readonly singleSourceKeys?: ReadonlySet<string>;
+  /**
+   * The largest `--json` text this command accepts, in bytes. A larger text is
+   * refused before it is parsed.
+   */
+  readonly maxJsonBytes?: number;
 }
 
 /**
@@ -262,10 +267,13 @@ function setFlagValue(
  */
 const MAX_JSON_PAYLOAD_BYTES = 131_072;
 
-/** Refuse an oversized `--json` text before anything reads it; the message never echoes it. */
-function refuseOversizedJson(raw: string): void {
-  if (Buffer.byteLength(raw, 'utf8') > MAX_JSON_PAYLOAD_BYTES) {
-    throw new CliUsageError(`--json payload is larger than ${MAX_JSON_PAYLOAD_BYTES} bytes`);
+/**
+ * Refuse an oversized `--json` text before anything reads it; the message
+ * never echoes it.
+ */
+function refuseOversizedJson(raw: string, maxBytes: number): void {
+  if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+    throw new CliUsageError(`--json payload is larger than ${maxBytes} bytes`);
   }
 }
 
@@ -330,7 +338,7 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
       if (raw === undefined) {
         throw new CliUsageError('--json requires a JSON payload argument');
       }
-      refuseOversizedJson(raw);
+      refuseOversizedJson(raw, options?.maxJsonBytes ?? MAX_JSON_PAYLOAD_BYTES);
       if (singleJson && jsonPayload !== undefined) {
         throw new CliUsageError('Option --json must not be specified more than once.');
       }
@@ -1098,15 +1106,18 @@ fires no action and touches no coordination request.
                                  doorKind ('two-way' is the only door this
                                  CLI can answer), linkedRequestId, blocks
                                  and expiresAt
-  list [--state <s>] [--since <iso>] [--limit <n> [--before <id>]]
+  list [--state <s>] [--since <iso>] [--limit <n>] [--before <id>]
                                  list questions, optionally only one state
                                  (open, answered, rejected, expired,
                                  acknowledged) and/or asked at or after an
                                  ISO timestamp with an explicit zone
                                  (e.g. 2026-10-16T08:00:00Z or +02:00).
-                                 --limit (1 to 500) prints one page, newest
-                                 first; page.nextBefore is the --before value
-                                 of the next page, or null at the end
+                                 One page is printed, newest first: --limit
+                                 (1 to 500) sets its size and is 100 when
+                                 omitted. page.nextBefore is the --before
+                                 value of the next page, or null at the end;
+                                 --before alone reads the next page at the
+                                 default size
   digest                         print a short list of the open questions
                                  that still need the owner; takes no flags
   show <id>                      print one question's full record
@@ -1725,8 +1736,10 @@ export async function runCli(
         : {}),
       // A repeated page flag collects into an array, which the handler refuses.
       // A page input given by both a flag and `--json` is refused while parsing.
+      // The page payload is bounded: a larger `--json` text is refused before
+      // it is parsed.
       ...(group === 'questions' && subcommand === 'list'
-        ? { repeatableKeys: PAGE_KEYS, singleSourceKeys: PAGE_KEYS }
+        ? { repeatableKeys: PAGE_KEYS, singleSourceKeys: PAGE_KEYS, maxJsonBytes: MAX_LIST_JSON_BYTES }
         : {}),
     });
     refuseUnknownKeys(`${group} ${subcommand}`, payload);
