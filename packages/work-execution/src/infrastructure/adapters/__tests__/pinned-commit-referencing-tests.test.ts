@@ -35,6 +35,16 @@ beforeAll(() => {
   write('packages/x/src/other.test.ts', "import './something.use-case.js';\n");
   write('packages/y/src/thing.test.ts', 'export {};\n');
   write('packages/x/src/not-a-test.ts', "import './thing.use-case.js';\n");
+  write('packages/y/src/foreign.test.ts', "import '../../x/src/thing.use-case.js';\n");
+  write('packages/x/__tests__/support.ts', "import '../src/thing.use-case.js';\n");
+  write('packages/x/__tests__/thing.json', '"./thing.use-case.js"\n');
+  write('packages/x/__tests__/thing.snap', "'./thing.use-case.js'\n");
+  write('packages/x/__tests__/thing.md', "'./thing.use-case.js'\n");
+  for (const extension of ['jsx', 'ts', 'tsx']) {
+    write(`packages/x/src/by-${extension}.test.ts`, `import './widget.${extension}';\n`);
+  }
+  write('rooted.test.ts', "import './rooted.js';\n");
+  write('packages/x/src/rooted.test.ts', "import './rooted.js';\n");
   git('init', '-q');
   git('add', '-A');
   git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'base');
@@ -53,12 +63,45 @@ describe('PinnedCommitReadAdapter.findReferencingTests', () => {
       modules: changedModulesOf([path]),
     });
 
+  const pathsOf = async (path: string) => {
+    const found = await search(path);
+    return found.status === 'read' ? [...found.paths].sort() : found;
+  };
+
   it('finds the tests that import the module or are named after it in its package', async () => {
-    const found = await search('packages/x/src/thing.use-case.ts');
-    expect(found.status === 'read' ? [...found.paths].sort() : found).toEqual([
+    expect(await pathsOf('packages/x/src/thing.use-case.ts')).toEqual([
+      'packages/x/__tests__/support.ts',
       'packages/x/src/imports.test.ts',
       'packages/x/src/thing-usage.test.ts',
     ]);
+  });
+
+  it('searches each module in its own package only', async () => {
+    const found = await new PinnedCommitReadAdapter({ executor }).findReferencingTests({
+      repositoryPath: repo,
+      commit,
+      modules: changedModulesOf(['packages/x/src/unreferenced.ts', 'packages/y/src/thing.use-case.ts']),
+    });
+    expect(found.status === 'read' ? [...found.paths].sort() : found).toEqual([
+      'packages/y/src/foreign.test.ts',
+      'packages/y/src/thing.test.ts',
+    ]);
+  });
+
+  it('matches a module at the repository root with root tests only', async () => {
+    expect(await pathsOf('rooted.ts')).toEqual(['rooted.test.ts']);
+  });
+
+  it('accepts jsx, ts and tsx specifiers', async () => {
+    expect(await pathsOf('packages/x/src/widget.ts')).toEqual([
+      'packages/x/src/by-jsx.test.ts',
+      'packages/x/src/by-ts.test.ts',
+      'packages/x/src/by-tsx.test.ts',
+    ]);
+  });
+
+  it('searches for no barrel', async () => {
+    expect(await pathsOf('packages/x/src/index.ts')).toEqual([]);
   });
 
   it('reads no match as an empty list', async () => {

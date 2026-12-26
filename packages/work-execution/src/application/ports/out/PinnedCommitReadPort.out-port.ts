@@ -42,7 +42,7 @@ export type PinnedTestsRead =
 
 export interface PinnedCommitReadPort {
   /**
-   * The test files of the commit that import one of the modules or are named after one. Optional so a port built
+   * The test files of the commit that import a module of their own package or are named after one. Optional so a port built
    * before it stays valid; an unbound port adds no warning.
    */
   findReferencingTests?(request: PinnedCommitTestsRequest): Promise<PinnedTestsRead>;

@@ -249,7 +249,7 @@ describe('AdmitBriefUseCase test references', () => {
     expect(find).toHaveBeenCalledWith({
       repositoryPath: '/repo',
       commit: BASE,
-      modules: [{ name: 'thing', stem: 'thing', root: 'packages/x' }],
+      modules: [{ name: 'thing', stem: 'thing', root: 'packages/x', folder: 'packages/x/src' }],
     });
     expect(await recordsOf(store)).toEqual([expect.not.objectContaining({ warnings: expect.anything() })]);
     expect(await useCase.execute(owning)).toEqual(result);
@@ -263,7 +263,25 @@ describe('AdmitBriefUseCase test references', () => {
   });
 
   it('adds no warning when every referring test is owned', async () => {
-    const { useCase } = withTests(async () => ({ status: 'read', paths: ['packages/x/test/own.test.ts'] }));
+    const find = vi.fn(async () => ({ status: 'read' as const, paths: ['packages/x/test/own.test.ts'] }));
+    const { useCase } = withTests(find);
     expect(await useCase.execute(owning)).not.toHaveProperty('warnings');
+    expect(find).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not search when the pinned commit answers for no path', async () => {
+    const find = vi.fn(async () => ({ status: 'unreadable' as const }));
+    const { useCase } = setup({
+      commitRead: {
+        ...commitRead(),
+        readText: async () => ({ status: 'unreadable' }),
+        readKind: async () => 'unreadable',
+        findReferencingTests: find,
+      },
+    });
+    const result = await useCase.execute(owning);
+    expect(result).toMatchObject({ outcome: 'unknown', verdict: 'unknown' });
+    expect(result).not.toHaveProperty('warnings');
+    expect(find).not.toHaveBeenCalled();
   });
 });

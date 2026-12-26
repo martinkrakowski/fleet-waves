@@ -11,7 +11,7 @@ import { types } from 'node:util';
 
 import { createCodec } from '@fleet/shared';
 
-import { isNamedAfter } from '../../domain/brief-test-references.js';
+import { isInPackageOf, isNamedAfter, isTestFile } from '../../domain/brief-test-references.js';
 
 import type {
   PinnedCommitReadPort,
@@ -80,13 +80,12 @@ const LOG_OUTPUT = createCodec(
 );
 
 const MAX_LISTING_BYTES = 16 * 1024 * 1024;
-const TEST_PATHSPECS = ['*.test.ts', '*.test.tsx', '*.spec.ts', '*.spec.tsx'] as const;
 const MODULE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 
 /** An import specifier ending in one of the module names. */
 function importPattern(names: readonly string[]): string {
   const alternatives = names.map((name) => name.replaceAll('.', '\\.')).join('|');
-  return `/(${alternatives})(\\.js)?['"]`;
+  return `/(${alternatives})(\\.(js|jsx|ts|tsx))?['"]`;
 }
 
 const MAX_TOKEN_LENGTH = 128;
@@ -121,6 +120,16 @@ function isPinnedCheckout(repositoryPath: unknown, commit: unknown): boolean {
     return false;
   }
   return typeof repositoryPath === 'string' && repositoryPath.startsWith('/') && !hasControlCharacter(repositoryPath);
+}
+
+/** A package folder, or empty for the repository root. */
+function isPackageRoot(root: string): boolean {
+  return !root.startsWith('/') && !root.includes('..') && !hasControlCharacter(root);
+}
+
+/** One package's folder, matched literally; for the root, the files directly in it. */
+function packagePathspec(root: string): string {
+  return root === '' ? ':(glob)*' : `:(literal)${root}/`;
 }
 
 function isReadableRequest(request: PinnedCommitReadRequest): boolean {
@@ -243,7 +252,8 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
 
   public async findReferencingTests(request: PinnedCommitTestsRequest): Promise<PinnedTestsRead> {
     const { repositoryPath, commit, modules } = request;
-    const wellFormed = modules.every((module) => MODULE_NAME.test(module.name) && MODULE_NAME.test(module.stem));
+    const wellFormed = modules.every((module) => MODULE_NAME.test(module.name)
+      && MODULE_NAME.test(module.stem) && isPackageRoot(module.root));
     if (!wellFormed || !isPinnedCheckout(repositoryPath, commit) || !(await this.isCommit(request))) {
       return { status: 'unreadable' };
     }
@@ -255,22 +265,46 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
       ['ls-tree', '-r', '--name-only', '--full-tree', '-z', commit],
       MAX_LISTING_BYTES,
     );
-    const imports = await this.runGit(
+    if (listing === null || !succeeded(listing)) {
+      return { status: 'unreadable' };
+    }
+    const importing: string[] = [];
+    for (const root of new Set(modules.map((module) => module.root))) {
+      const names = modules.filter((module) => module.root === root).map((module) => module.name);
+      const found = await this.findImporters(request, root, names);
+      if (found === null) {
+        return { status: 'unreadable' };
+      }
+      importing.push(...found);
+    }
+    const named = listing.stdout.split('\0').filter((path) => modules.some((module) => isNamedAfter(path, module)));
+    return { status: 'read', paths: [...new Set([...importing, ...named])] };
+  }
+
+  /** The tests of one package that import one of the names; null when the search failed. */
+  private async findImporters(
+    request: PinnedCommitTestsRequest,
+    root: string,
+    names: readonly string[],
+  ): Promise<readonly string[] | null> {
+    const { repositoryPath, commit } = request;
+    const run = await this.runGit(
       repositoryPath,
       [
         'grep', '--full-name', '-l', '-z', '-I', '--no-color', '-E',
-        '-e', importPattern(modules.map((module) => module.name)), commit, '--', ...TEST_PATHSPECS,
+        '-e', importPattern(names), commit, '--', packagePathspec(root),
       ],
       MAX_LISTING_BYTES,
     );
     // `grep` exits 1 when nothing matched.
-    if (listing === null || !succeeded(listing) || imports === null || imports.error !== undefined
-      || (imports.exitCode !== 0 && imports.exitCode !== 1)) {
-      return { status: 'unreadable' };
+    if (run === null || run.error !== undefined || (run.exitCode !== 0 && run.exitCode !== 1)) {
+      return null;
     }
-    const importing = imports.stdout.split('\0').filter((line) => line !== '').map((line) => line.slice(commit.length + 1));
-    const named = listing.stdout.split('\0').filter((path) => modules.some((module) => isNamedAfter(path, module)));
-    return { status: 'read', paths: [...new Set([...importing, ...named])] };
+    return run.stdout
+      .split('\0')
+      .filter((line) => line !== '')
+      .map((line) => line.slice(commit.length + 1))
+      .filter((path) => isInPackageOf(path, root) && isTestFile(path));
   }
 
   private async readSize(request: PinnedCommitReadRequest): Promise<number | null> {
