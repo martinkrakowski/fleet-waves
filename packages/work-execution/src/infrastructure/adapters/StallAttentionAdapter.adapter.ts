@@ -10,7 +10,10 @@
  * pass for a minute's change), and starts with the stall key `stall:<runId>`.
  * Never caller text, never a path. Clear resolves by key as `resolved` via
  * `machine`. A refused or thrown delegate call is a refusal value; the
- * adapter never throws.
+ * adapter never throws. A delegate answer is read once through the
+ * plain-data snapshot and must carry exactly the keys its outcome declares:
+ * an unknown key, a reserved key or a missing key is a malformed answer and
+ * is refused as `unreadable`, never read as a success.
  */
 
 import { types } from 'node:util';
@@ -75,13 +78,36 @@ const OPEN_RESERVATION_STALLS_LIMITS: PlainDataLimits = Object.freeze({
   maxNodes: 35_000,
   maxStringLength: 2048,
 });
+/**
+ * The bounds of one delegate answer: the clear answer carries the cleared
+ * items, so the array bound matches the open-item bound of one pass.
+ */
 const RESERVATION_ANSWER_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 6,
   maxKeys: 32,
-  maxArrayLength: 128,
-  maxNodes: 2048,
+  maxArrayLength: 1000,
+  maxNodes: 35_000,
   maxStringLength: 2048,
 });
+/**
+ * The exact keys a delegate answer carries for each outcome. A raise answer
+ * names the stored item, its revision and the previous raise time; a clear
+ * answer names the cleared items; a refusal names its code and its reason.
+ * An answer with an unknown key, a reserved key or a missing key is
+ * malformed: it is refused, never read as a success.
+ */
+const RAISE_ANSWER_KEYS: ReadonlyMap<string, readonly string[]> = new Map([
+  ['raised', ['outcome', 'item', 'revision', 'previousRaisedAtIso']],
+  ['refreshed', ['outcome', 'item', 'revision', 'previousRaisedAtIso']],
+  ['reopened', ['outcome', 'item', 'revision', 'previousRaisedAtIso']],
+  ['refused', ['outcome', 'code', 'reason']],
+]);
+const CLEAR_ANSWER_KEYS: ReadonlyMap<string, readonly string[]> = new Map([
+  ['cleared', ['outcome', 'items']],
+  ['unchanged', ['outcome', 'items']],
+  ['not-found', ['outcome']],
+  ['refused', ['outcome', 'code', 'reason']],
+]);
 
 export interface StallAttentionDelegate {
   readonly recordAttentionItem?: (body: unknown, actor: string) => Promise<unknown>;
@@ -155,35 +181,89 @@ function snapshotCommand(raw: unknown, keys: readonly string[]): Readonly<Record
   return record;
 }
 
-function snapshotAnswer(answer: unknown): Readonly<Record<string, unknown>> | null {
+/**
+ * The answer as a plain-data snapshot with exactly the keys its outcome
+ * declares: an unknown key, a reserved key or a missing key is malformed, so
+ * the answer is refused instead of read as a success.
+ */
+function snapshotAnswer(
+  answer: unknown,
+  expectedKeys: ReadonlyMap<string, readonly string[]>,
+): Readonly<Record<string, unknown>> | null {
   const snapshot = snapshotPlainData(answer, types.isProxy, RESERVATION_ANSWER_LIMITS);
-  return snapshot.ok && isPlainObject(snapshot.value) ? snapshot.value : null;
+  if (!snapshot.ok || !isPlainObject(snapshot.value)) {
+    return null;
+  }
+  const record = snapshot.value;
+  const outcome = record['outcome'];
+  if (typeof outcome !== 'string') {
+    return null;
+  }
+  const keys = expectedKeys.get(outcome);
+  if (keys === undefined) {
+    return null;
+  }
+  const ownKeys = Object.keys(record);
+  if (ownKeys.length !== keys.length) {
+    return null;
+  }
+  for (const key of ownKeys) {
+    if (RESERVED_KEYS.has(key) || !keys.includes(key)) {
+      return null;
+    }
+  }
+  return record;
+}
+
+/** The stored item a raise answer names, its revision and its previous raise time. */
+function isRaisePayload(record: Readonly<Record<string, unknown>>): boolean {
+  const revision = record['revision'];
+  const previousRaisedAtIso = record['previousRaisedAtIso'];
+  return (
+    isPlainObject(record['item']) &&
+    typeof revision === 'number' &&
+    Number.isSafeInteger(revision) &&
+    revision >= 0 &&
+    (previousRaisedAtIso === null || typeof previousRaisedAtIso === 'string')
+  );
+}
+
+/** The refusal code and reason a refusal answer names. */
+function isRefusalPayload(
+  record: Readonly<Record<string, unknown>>,
+): record is { readonly code: string; readonly reason: string } {
+  return typeof record['code'] === 'string' && typeof record['reason'] === 'string';
 }
 
 function raiseAnswerOf(answer: unknown): RaiseStallAttentionResult {
-  const record = snapshotAnswer(answer);
+  const record = snapshotAnswer(answer, RAISE_ANSWER_KEYS);
   if (record === null) {
     return { outcome: 'refused', reasonCode: 'unreadable' };
   }
-  if (record['outcome'] === 'raised' || record['outcome'] === 'refreshed' || record['outcome'] === 'reopened') {
-    return { outcome: record['outcome'], reasonCode: null };
+  const outcome = record['outcome'];
+  if (outcome === 'raised' || outcome === 'refreshed' || outcome === 'reopened') {
+    return isRaisePayload(record) ? { outcome, reasonCode: null } : { outcome: 'refused', reasonCode: 'unreadable' };
   }
-  if (record['outcome'] === 'refused') {
-    return { outcome: 'refused', reasonCode: typeof record['code'] === 'string' ? record['code'] : 'unreadable' };
+  if (isRefusalPayload(record)) {
+    return { outcome: 'refused', reasonCode: record['code'] };
   }
   return { outcome: 'refused', reasonCode: 'unreadable' };
 }
 
 function clearAnswerOf(answer: unknown): ClearStallAttentionResult {
-  const record = snapshotAnswer(answer);
+  const record = snapshotAnswer(answer, CLEAR_ANSWER_KEYS);
   if (record === null) {
     return { outcome: 'refused', reasonCode: 'unreadable' };
   }
-  if (record['outcome'] === 'cleared' || record['outcome'] === 'unchanged' || record['outcome'] === 'not-found') {
-    return { outcome: record['outcome'], reasonCode: null };
+  const outcome = record['outcome'];
+  if (outcome === 'cleared' || outcome === 'unchanged') {
+    return Array.isArray(record['items']) ? { outcome, reasonCode: null } : { outcome: 'refused', reasonCode: 'unreadable' };
   }
-  if (record['outcome'] === 'refused') {
-    return { outcome: 'refused', reasonCode: typeof record['code'] === 'string' ? record['code'] : 'unreadable' };
+  if (outcome === 'not-found') {
+    return { outcome: 'not-found', reasonCode: null };
+  }
+  if (isRefusalPayload(record)) {
+    return { outcome: 'refused', reasonCode: record['code'] };
   }
   return { outcome: 'refused', reasonCode: 'unreadable' };
 }

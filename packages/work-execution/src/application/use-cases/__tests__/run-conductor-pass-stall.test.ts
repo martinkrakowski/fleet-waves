@@ -407,9 +407,14 @@ function attentionHarness() {
       };
       stored.set(key, { item, revision: nextId });
       if (previous === undefined) {
-        return { outcome: 'raised' };
+        return { outcome: 'raised', item, revision: nextId, previousRaisedAtIso: null };
       }
-      return { outcome: previous.item['state'] === 'open' ? 'refreshed' : 'reopened' };
+      return {
+        outcome: previous.item['state'] === 'open' ? 'refreshed' : 'reopened',
+        item,
+        revision: nextId,
+        previousRaisedAtIso: '2026-11-06T20:00:00.000Z',
+      };
     },
     clearAttentionItem: async (request, via, actor) => {
       const typed = request as Record<string, unknown>;
@@ -420,10 +425,10 @@ function attentionHarness() {
         return { outcome: 'not-found' };
       }
       if (entry.item['state'] === 'cleared') {
-        return { outcome: 'unchanged' };
+        return { outcome: 'unchanged', items: [entry.item] };
       }
       entry.item['state'] = 'cleared';
-      return { outcome: 'cleared' };
+      return { outcome: 'cleared', items: [entry.item] };
     },
     listAttentionItems: async (request) => {
       if (listOverride !== null) {
@@ -975,5 +980,120 @@ describe('RunConductorPassUseCase reservation stall attention', () => {
       expect(atLimit.items[999]).toEqual({ projectId: PROJECT_ID, reservationId: 'res-999' });
     }
     expect(await adapterAt(1001).listOpenReservationStalls()).toEqual({ outcome: 'unavailable' });
+  });
+
+  it('refuses a delegate answer with an unknown, reserved or missing key, and reads a well-formed one', async () => {
+    const raiseCommand = {
+      projectId: PROJECT_ID,
+      workOrderId: 'wo-res-1',
+      reservationId: 'res-1',
+      slotIndex: 0,
+      attemptId: 'attempt-res-1',
+    };
+    const clearCommand = { projectId: PROJECT_ID, reservationId: 'res-1' };
+    const storedItem = {
+      itemId: 'item-1',
+      projectId: PROJECT_ID,
+      kind: 'reservation-stall',
+      subject: { kind: 'reservation', ref: 'res-1' },
+      workOrderId: 'wo-res-1',
+      summary: 'reservation-stall reservation=res-1 slot=0 attempt=attempt-res-1',
+      state: 'open',
+    };
+    const withOwnKey = (base: Record<string, unknown>, key: string, value: unknown): Record<string, unknown> =>
+      Object.defineProperty({ ...base }, key, { value, enumerable: true, configurable: true, writable: true });
+    const raisedAnswer = (item: unknown, revision: unknown, previousRaisedAtIso: unknown): Record<string, unknown> => ({
+      outcome: 'raised',
+      item,
+      revision,
+      previousRaisedAtIso,
+    });
+    let delegateCalls = 0;
+    const adapterAnswering = (answer: unknown) =>
+      new StallAttentionAdapter({
+        recordAttentionItem: async () => {
+          delegateCalls += 1;
+          return answer;
+        },
+        clearAttentionItem: async () => {
+          delegateCalls += 1;
+          return answer;
+        },
+      });
+    const malformedRaiseAnswers: readonly unknown[] = [
+      { outcome: 'raised', extra: true },
+      { outcome: 'raised' },
+      { outcome: 'raised', item: storedItem, revision: 1 },
+      { ...raisedAnswer(storedItem, 1, null), extra: true },
+      withOwnKey(raisedAnswer(storedItem, 1, null), '__proto__', { polluted: true }),
+      withOwnKey(raisedAnswer(storedItem, 1, null), 'constructor', { polluted: true }),
+      withOwnKey(raisedAnswer(storedItem, 1, null), 'prototype', { polluted: true }),
+      raisedAnswer(storedItem, '1', null),
+      raisedAnswer('not-an-item', 1, null),
+      raisedAnswer(storedItem, 1, 42),
+      { outcome: 'made-up' },
+      { outcome: 'refused', code: 'store-unreadable' },
+    ];
+    for (const answer of malformedRaiseAnswers) {
+      const callsBefore = delegateCalls;
+      expect(await adapterAnswering(answer).raiseReservationStall(raiseCommand)).toEqual({
+        outcome: 'refused',
+        reasonCode: 'unreadable',
+      });
+      // The command is well formed, so the delegate is called and its answer alone is refused.
+      expect(delegateCalls).toBe(callsBefore + 1);
+    }
+    const malformedClearAnswers: readonly unknown[] = [
+      { outcome: 'cleared', extra: true },
+      { outcome: 'cleared' },
+      { outcome: 'cleared', items: 'not-an-array' },
+      { outcome: 'unchanged', items: [], extra: true },
+      { outcome: 'not-found', extra: true },
+      withOwnKey({ outcome: 'cleared', items: [] }, '__proto__', { polluted: true }),
+      withOwnKey({ outcome: 'cleared', items: [] }, 'constructor', { polluted: true }),
+    ];
+    for (const answer of malformedClearAnswers) {
+      expect(await adapterAnswering(answer).clearReservationStall(clearCommand)).toEqual({
+        outcome: 'refused',
+        reasonCode: 'unreadable',
+      });
+    }
+    expect(await adapterAnswering(raisedAnswer(storedItem, 1, null)).raiseReservationStall(raiseCommand)).toEqual({
+      outcome: 'raised',
+      reasonCode: null,
+    });
+    expect(
+      await adapterAnswering({ outcome: 'refreshed', item: storedItem, revision: 2, previousRaisedAtIso: RESERVED_AT }).raiseReservationStall(
+        raiseCommand,
+      ),
+    ).toEqual({ outcome: 'refreshed', reasonCode: null });
+    expect(
+      await adapterAnswering({ outcome: 'reopened', item: storedItem, revision: 3, previousRaisedAtIso: RESERVED_AT }).raiseReservationStall(
+        raiseCommand,
+      ),
+    ).toEqual({ outcome: 'reopened', reasonCode: null });
+    expect(
+      await adapterAnswering({ outcome: 'refused', code: 'store-unreadable', reason: 'the store could not be read' }).raiseReservationStall(
+        raiseCommand,
+      ),
+    ).toEqual({ outcome: 'refused', reasonCode: 'store-unreadable' });
+    expect(await adapterAnswering({ outcome: 'cleared', items: [storedItem] }).clearReservationStall(clearCommand)).toEqual({
+      outcome: 'cleared',
+      reasonCode: null,
+    });
+    expect(await adapterAnswering({ outcome: 'unchanged', items: [] }).clearReservationStall(clearCommand)).toEqual({
+      outcome: 'unchanged',
+      reasonCode: null,
+    });
+    expect(await adapterAnswering({ outcome: 'not-found' }).clearReservationStall(clearCommand)).toEqual({
+      outcome: 'not-found',
+      reasonCode: null,
+    });
+    expect(
+      await adapterAnswering({ outcome: 'refused', code: 'store-unreadable', reason: 'the store could not be read' }).clearReservationStall(
+        clearCommand,
+      ),
+    ).toEqual({ outcome: 'refused', reasonCode: 'store-unreadable' });
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
   });
 });
