@@ -862,7 +862,7 @@ describe('ReadWorkBoardUseCase over a long question history', () => {
     return { questionId, title: 'Question title', state, askedAt: EARLIER, blocks: [{ kind: 'lane', ref: LANE }], answer };
   }
 
-  it('keeps rejected and expired questions gating their lane and gives a closed one no entry', async () => {
+  it('closes rejected questions and keeps expired ones gating their lane', async () => {
     const accepted = { shape: 'accept', optionId: 'opt-1', text: null };
     const records = [
       ...Array.from({ length: 300 }, (_, index) => record(`q-closed-${index}`, 'answered', accepted)),
@@ -891,8 +891,8 @@ describe('ReadWorkBoardUseCase over a long question history', () => {
     if (result.outcome !== 'read') throw new Error(`refused: ${result.reason}`);
     expect(readingOf(result.board.sources, 'questions').status).toBe('read');
     const questionEntries = result.board.ownerItems.filter((entry) => entry.origin === 'question');
-    expect(questionEntries.map((entry) => entry.id).sort()).toEqual(['q-expired', 'q-rejected']);
-    expect(questionEntries.map((entry) => entry.gatesLanes)).toEqual([[LANE], [LANE]]);
+    expect(questionEntries.map((entry) => entry.id)).toEqual(['q-expired']);
+    expect(questionEntries.map((entry) => entry.gatesLanes)).toEqual([[LANE]]);
   });
 });
 

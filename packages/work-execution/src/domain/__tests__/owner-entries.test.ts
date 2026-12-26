@@ -123,6 +123,27 @@ describe('deriveOwnerEntries', () => {
     expect(rejected[0]).toMatchObject({ origin: 'question', id: 'q-example-1' });
   });
 
+  it('closes rejected questions while keeping open, expired and unusable answers on the board', () => {
+    const cards: OwnerEntryCard[] = [{ key: A1_KEY, done: false }];
+    const laneBlock = [{ kind: 'lane' as const, ref: A1_KEY }];
+    const entries = deriveOwnerEntries(
+      [],
+      [
+        question({ questionId: 'q-rejected', state: 'rejected', blocks: laneBlock }),
+        question({ questionId: 'q-open', state: 'open', blocks: laneBlock }),
+        question({ questionId: 'q-expired', state: 'expired', blocks: laneBlock }),
+        question({ questionId: 'q-empty', state: 'answered', answer: { shape: 'answer', hasOption: false, hasText: false }, blocks: laneBlock }),
+        question({ questionId: 'q-ack-reject', state: 'acknowledged', answer: { shape: 'reject', hasOption: false, hasText: false }, blocks: laneBlock }),
+      ],
+      cards,
+      resolveLaneKey,
+    );
+    expect(entries.map((entry) => entry.id)).toEqual(['q-open', 'q-expired', 'q-empty', 'q-ack-reject']);
+    for (const entry of entries) {
+      expect(entry.gatesLanes).toEqual([A1_KEY]);
+    }
+  });
+
   it('a question title that is not plain text becomes the fixed subject', () => {
     const entries = deriveOwnerEntries([], [question({ title: 'bad\u0007title' })], [], noLanes);
     expect(entries).toHaveLength(1);
@@ -202,7 +223,7 @@ describe('deriveOwnerEntries', () => {
 });
 
 describe('isClosedQuestion', () => {
-  it('is closed only when answered or acknowledged with a usable answer', () => {
+  it('is closed when rejected or answered or acknowledged with a usable answer', () => {
     const accepted = { shape: 'accept', hasOption: true, hasText: false } as const;
     const empty = { shape: 'answer', hasOption: false, hasText: false } as const;
     const reject = { shape: 'reject', hasOption: false, hasText: false } as const;
@@ -210,7 +231,8 @@ describe('isClosedQuestion', () => {
     expect(isClosedQuestion(question({ state: 'acknowledged', answer: accepted }))).toBe(true);
     expect(isClosedQuestion(question({ state: 'answered', answer: empty }))).toBe(false);
     expect(isClosedQuestion(question({ state: 'acknowledged', answer: reject }))).toBe(false);
-    expect(isClosedQuestion(question({ state: 'rejected', answer: reject }))).toBe(false);
+    expect(isClosedQuestion(question({ state: 'rejected', answer: reject }))).toBe(true);
+    expect(isClosedQuestion(question({ state: 'rejected', answer: null }))).toBe(true);
     expect(isClosedQuestion(question({ state: 'expired' }))).toBe(false);
     expect(isClosedQuestion(question())).toBe(false);
   });
