@@ -17,14 +17,26 @@ const FAILED: AgyGuardCheckRecord = {
   checks: ['process-left'],
 };
 
+const DISPATCH_KEY = 'run-01JB0000000000000000000000/r0/dispatch/0/a1';
+
+/** The journal of a run whose latest step result refused the dispatch that minted `attempt-2`. */
+const REFUSED_START = [
+  { kind: 'intent', key: DISPATCH_KEY, mintedId: 'attempt-2', outcome: null },
+  { kind: 'result', key: DISPATCH_KEY, mintedId: null, outcome: 'refused' },
+  { kind: 'conduct', key: null, mintedId: null, outcome: null },
+];
+
 async function noticeFor(
   findAttemptById: (id: string) => Promise<Partial<AttemptRecord> | null>,
+  reason: Parameters<typeof raiseParkNotice>[2] = 'seat-plan-exhausted',
+  entries: readonly object[] = REFUSED_START,
 ): Promise<LaneRunParkRequest | undefined> {
   const sent: LaneRunParkRequest[] = [];
   const ctx = {
     deps: {
       workOrderRepo: { findWorkOrderById: async () => ({ projectId: 'project-1' }) },
       attemptRepo: { findAttemptById },
+      runJournal: { listForRun: async () => entries },
       parkNotice: {
         recordParkAttention: async (request: LaneRunParkRequest) => {
           sent.push(request);
@@ -40,7 +52,7 @@ async function noticeFor(
     attemptIds: ['attempt-1', 'attempt-2'],
     parked: null,
   } as unknown as LaneRunRecord;
-  await raiseParkNotice(ctx, record, 'seat-plan-exhausted', null, {} as AdvanceLaneRunRequest);
+  await raiseParkNotice(ctx, record, reason, null, {} as AdvanceLaneRunRequest);
   return sent[0];
 }
 
@@ -63,8 +75,34 @@ describe('raiseParkNotice guard check', () => {
       async () => { throw new Error('unreadable'); },
     ];
     for (const read of reads) {
-      const notice = await noticeFor(read);
+      const asked: string[] = [];
+      const notice = await noticeFor((id) => {
+        asked.push(id);
+        return read();
+      });
+      expect(asked).toEqual(['attempt-2']);
       expect(notice).toMatchObject({ runId: 'run-1', reason: 'seat-plan-exhausted' });
+      expect(notice).not.toHaveProperty('agyGuardCheck');
+    }
+  });
+
+  it('adds no check to a park that does not follow from the refused start', async () => {
+    const read = async () => ({ agyGuardChecks: [FAILED] });
+    expect((await noticeFor(read))?.agyGuardCheck).toEqual(FAILED);
+    const collectKey = DISPATCH_KEY.replace('/dispatch/', '/collect/');
+    const parks = [
+      noticeFor(read, 'cost-ceiling'),
+      noticeFor(read, 'seat-plan-exhausted', [
+        ...REFUSED_START,
+        { kind: 'result', key: collectKey, mintedId: null, outcome: 'refused' },
+      ]),
+      noticeFor(read, 'step-refused', [
+        REFUSED_START[0]!,
+        { kind: 'result', key: DISPATCH_KEY, mintedId: null, outcome: 'completed' },
+      ]),
+    ];
+    for (const notice of await Promise.all(parks)) {
+      expect(notice).toMatchObject({ runId: 'run-1' });
       expect(notice).not.toHaveProperty('agyGuardCheck');
     }
   });

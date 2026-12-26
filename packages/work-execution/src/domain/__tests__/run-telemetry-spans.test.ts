@@ -817,7 +817,27 @@ describe('agy-guard spans', () => {
     expect(guard[0]?.attributes).not.toHaveProperty('fleet.guard.failed_checks');
   });
 
+  it('gives two checks at one call point their own ids, the same on every export', () => {
+    const attempt = { ...refusedAttempt, agyGuardChecks: [GUARD_REFUSED, { ...GUARD_REFUSED, durationMs: 800 }] };
+    const ids = () =>
+      laneRunSpans(hmac, factsOf(dispatchJournal(), 'example', [attempt]))
+        .spans.filter((span) => span.name === 'agy-guard')
+        .map((span) => span.spanId);
+    expect(new Set(ids()).size).toBe(2);
+    expect(ids()).toEqual(ids());
+  });
+
+  it('drops a check whose duration is out of bounds and keeps the rest of the trace', () => {
+    const huge = { ...GUARD_REFUSED, durationMs: Number.MAX_SAFE_INTEGER };
+    const attempt = { ...refusedAttempt, agyGuardChecks: [huge, GUARD_REFUSED] };
+    const { spans } = laneRunSpans(hmac, factsOf(dispatchJournal(), 'example', [attempt]));
+    expect(spans.filter((span) => span.name === 'agy-guard')).toHaveLength(1);
+    expect(spanNamed(spans, 'dispatch')).toBeDefined();
+  });
+
   it('sends none for an attempt that is not terminal or that no dispatch key minted', () => {
+    const control = laneRunSpans(hmac, factsOf(dispatchJournal(), 'example', [refusedAttempt]));
+    expect(spanNamed(control.spans, 'agy-guard')).toBeDefined();
     const running = { ...refusedAttempt, state: 'running' as const };
     const other = { ...refusedAttempt, id: 'attempt-example-2' };
     const { spans } = laneRunSpans(hmac, factsOf(dispatchJournal(), 'example', [running, other]));

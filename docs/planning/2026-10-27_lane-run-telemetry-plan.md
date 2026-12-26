@@ -174,7 +174,7 @@ Every span's identity comes from a durable key written once in a record, **never
 | Attempt (both trace kinds) | `attempt/<attemptId>` | the attempt record |
 | Usage aggregate | `usage/<attemptId>` | the attempt record |
 | Per-call LLM (OT6) | `usage/<attemptId>/msg/<message id>` | opencode's message id (hashed only, never sent) |
-| Guard check | `agy-guard/<attemptId>/r<dispatchRevision>/<call point>` | the attempt record's `agyGuardChecks`; its parent is the dispatch step span on a run and the attempt span on a hand run |
+| Guard check | `agy-guard/<attemptId>/r<dispatchRevision>/<call point>/<ordinal>` | the attempt record's `agyGuardChecks`; its parent is the dispatch step span on a run and the attempt span on a hand run |
 | CI wait | `ci/<entryId>` | the `entryId` of the `watching-ci` conduct entry that opens it |
 | Gate receipt (hand-run) | `verification/<receiptId>` | the verification receipt's `id` |
 | Review receipt (hand-run) | `review/<receiptId>` | the review receipt's `id` |

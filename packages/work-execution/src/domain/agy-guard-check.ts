@@ -44,6 +44,9 @@ export const AGY_GUARD_CHECK_CODES = [
 ] as const;
 export type AgyGuardCheckCode = (typeof AGY_GUARD_CHECK_CODES)[number];
 
+/** The longest duration a record may hold, one day: far past any real check, and always a valid end instant. */
+export const AGY_GUARD_DURATION_MS_MAX = 86_400_000;
+
 /** What one completed check measured. */
 export interface AgyGuardEvidence {
   readonly checkedAtIso: string;
@@ -115,9 +118,10 @@ function readRecord(value: unknown): AgyGuardCheckRecord | null {
     !isMember(AGY_GUARD_OUTCOMES, outcome) ||
     !(hostName === null || (typeof hostName === 'string' && HOST_NAME.test(hostName))) ||
     !(typeof checkedAtIso === 'string' && UTC_INSTANT.test(checkedAtIso) && isCalendarDateTime(checkedAtIso)) ||
-    !isIntegerIn(durationMs, Number.MAX_SAFE_INTEGER) ||
+    !isIntegerIn(durationMs, AGY_GUARD_DURATION_MS_MAX) ||
     !(exitCode === null || isIntegerIn(exitCode, 255)) ||
-    !checks.every((code) => isMember(AGY_GUARD_CHECK_CODES, code))
+    !checks.every((code) => isMember(AGY_GUARD_CHECK_CODES, code)) ||
+    new Set(checks).size !== checks.length
   ) {
     return null;
   }

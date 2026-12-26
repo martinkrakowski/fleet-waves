@@ -56,6 +56,8 @@ describe('readAgyGuardChecks', () => {
     ['an exit code out of range', { ...RECORD, exitCode: 256 }],
     ['a negative duration', { ...RECORD, durationMs: -1 }],
     ['a fractional duration', { ...RECORD, durationMs: 1.5 }],
+    ['a duration past a day', { ...RECORD, durationMs: Number.MAX_SAFE_INTEGER }],
+    ['a check named twice', { ...RECORD, checks: ['process-left', 'process-left'] }],
     ['a time that is no instant', { ...RECORD, checkedAtIso: '2026-02-31T10:00:00.000Z' }],
     ['a host that is no plain name', { ...RECORD, hostName: 'user@host:/path' }],
   ])('drops an entry with %s', (_name, entry) => {
