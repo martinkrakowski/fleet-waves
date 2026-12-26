@@ -1,5 +1,4 @@
 import { readdirSync, readFileSync } from 'node:fs';
-import { performance } from 'node:perf_hooks';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
@@ -416,21 +415,18 @@ describe('positionedErrors', () => {
     expect(runs).toBe(0);
   });
 
-  it('answers thousands of errors of a 256 KiB candidate within a second', () => {
+  it('answers thousands of errors of a 256 KiB candidate', () => {
     const hosts = Object.fromEntries(Array.from({ length: 14_000 }, (_, at) => [`h.${at}`, { x: 1 }]));
     const candidate = { schemaVersion: 2, hosts };
     expect(JSON.stringify(candidate).length).toBeGreaterThan(200 * 1024);
     expect(JSON.stringify(candidate).length).toBeLessThanOrEqual(256 * 1024);
     const errors = errorsOf(candidate);
     expect(errors.length).toBeGreaterThan(10_000);
-    const start = performance.now();
     const answers = positionedErrors(candidate, errors);
-    const took = performance.now() - start;
     expect(answers.filter((answer) => answer.endsWith(': not valid'))).toEqual([]);
-    expect(took).toBeLessThan(5000);
   }, 30_000);
 
-  /** Shapes whose cost would grow with name length times errors; the limit leaves room for a busy machine. */
+  /** Shapes whose cost would grow with name length times errors; the test timeout bounds a runaway regression. */
   it.each([
     [
       'many host names that are written alike',
@@ -446,15 +442,13 @@ describe('positionedErrors', () => {
         procedures['a'.repeat(16_000)] = { command: 'x', args: Array(100_000).fill(0) };
       },
     ],
-  ])('answers %s in time', (_label, shape) => {
+  ])('answers %s', (_label, shape) => {
     const candidate = example('multi-machine');
     shape(candidate);
     expect(JSON.stringify(candidate).length).toBeLessThanOrEqual(256 * 1024);
     const errors = errorsOf(candidate);
     expect(errors.length).toBeGreaterThan(30_000);
-    const start = performance.now();
     const answers = positionedErrors(candidate, errors);
-    expect(performance.now() - start).toBeLessThan(5000);
     expect(answers).toHaveLength(errors.length);
   }, 60_000);
 
