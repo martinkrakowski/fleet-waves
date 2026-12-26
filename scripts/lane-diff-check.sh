@@ -9,8 +9,8 @@
 #      …), install trees and scripts/bin. A changed workflow runs on GitHub the moment it is pushed;
 #      a changed agent or permission file changes what the next lane may do. The protected check runs
 #      BEFORE the ignored-file keep-list, so .agents/node_modules/x or .claude/dist/x is still a
-#      protected finding while dependency/build output and the worktree's ignored .lane/ stay out of
-#      the review. Decision D3 (plan §3): an ignored .lane/ file is skipped because the brief lives
+#      protected finding while ignored dependency/build output and the worktree's ignored .lane/ stay
+#      out of the review. Committed, changed and untracked files are reviewed wherever they lie. Decision D3 (plan §3): an ignored .lane/ file is skipped because the brief lives
 #      there in every worktree, but a .lane/ path that is tracked or committed in the diff is a
 #      protected finding. Filter drivers in the shared .git/config other than lfs are reported as
 #      git-config-filter and neutralised before the first diff, so the gate never runs a
@@ -198,7 +198,8 @@ trap 'rm -rf "$T"' EXIT
 # delete + add so a protected source path is seen; names are taken NUL-delimited and unquoted so
 # unusual names are scanned as the real file. Any collection failure fails closed (exit 2).
 #
-# Dependency/build output is skipped from review AFTER the protected check; the worktree's own
+# Ignored dependency/build output is skipped from review AFTER the protected check; a committed,
+# changed or untracked file is reviewed wherever it lies. The worktree's own
 # ignored .lane/ directory is also skipped (the brief lives there in every worktree). Decision D3
 # (plan §3): the brief's integrity is checked by digest at dispatch (lane L7a); an ignored .lane/
 # file is skipped because the brief lives there in every worktree, but a .lane/ path that is tracked
@@ -386,15 +387,19 @@ tr '\0' '\n' < "$T/ignored0" | grep -av '^$' > "$T/ignored"
 # The protected check runs over every reviewed candidate BEFORE the ignored-file keep-list
 # (L1b item 3): committed/changed/untracked paths plus all ignored files except the worktree's own
 # ignored .lane/ (the brief lives there in every worktree). The dependency/build keep-list is
-# applied only for the secret- and brief-scan list below, so .agents/node_modules/x or
+# applied only to the ignored files of the secret- and brief-scan list below, so .agents/node_modules/x or
 # .claude/dist/x is still a protected finding while ignored node_modules/dist output is not scanned.
 {
   tr '\0' '\n' < "$T/files-base0" | grep -av '^$'
   grep -avE '^\.lane(/|$)' "$T/ignored"
 } | sort -u > "$T/protected-candidates"
 
-# The secret- and brief-scan list drops the full ignored keep-list.
-grep -avE "$IGNORED_SKIP" "$T/protected-candidates" > "$T/files"
+# The secret- and brief-scan list: every committed, changed and untracked path, plus the ignored
+# files outside the keep-list. The keep-list is matched against ignored files only.
+{
+  tr '\0' '\n' < "$T/files-base0" | grep -av '^$'
+  grep -avE "$IGNORED_SKIP" "$T/ignored"
+} | sort -u > "$T/files"
 
 say() { [ "$quiet" = 1 ] || echo "$@"; }
 findings=0
