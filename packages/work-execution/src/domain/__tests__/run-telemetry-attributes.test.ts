@@ -119,7 +119,7 @@ describe('validators', () => {
     ['/home/example', false],
     [['process-left'], false],
   ])('fleet.guard.failed_checks: %j -> %s', (value, expected) => {
-    expect(RUN_TELEMETRY_ATTRIBUTES['fleet.guard.failed_checks']?.check(value)).toBe(expected);
+    expect(RUN_TELEMETRY_ATTRIBUTES['fleet.guard.failed_checks']?.check(value, { spanKind: 'GUARDRAIL', attributes: {} })).toBe(expected);
   });
 
   it.each([
