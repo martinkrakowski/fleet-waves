@@ -119,7 +119,7 @@ describe('archive bundle with a homed host', () => {
   });
 
   it('hands a homed entry that matches nothing to the use case as unlisted', async () => {
-    const unlisted = [{ projectId: 'proj-1', reason: 'homed-clone-mismatch' }];
+    const unlisted = [{ projectId: 'proj-1', hostName: 'agy', reason: 'homed-clone-mismatch' }];
     expect((await run({ lane: HOME, agy: OTHER })).unlisted).toEqual(unlisted);
     expect((await run({ agy: HOME })).unlisted).toEqual(unlisted);
     expect((await run({ lane: HOME, agy: HOME })).unlisted).toEqual([]);

@@ -46,13 +46,17 @@ describe('BundleArchiveRefsUseCase', () => {
   it('journals an unlisted clone as failed and raises one attention item, unless its project is excluded', async () => {
     const { port } = fake();
     const { useCase, entries, attention } = setup(port);
-    const unlisted = [{ projectId: 'fleet-v2', reason: 'homed-clone-mismatch' }];
+    const unlisted = [{ projectId: 'fleet-v2', hostName: 'agy', reason: 'homed-clone-mismatch' }];
     const result = await useCase.bundleArchiveRefs(request({ projects: [], unlisted }));
     expect(result).toEqual({
       outcome: 'completed',
-      projects: [{ projectId: 'fleet-v2', status: 'failed', step: 'clone-listing', reason: 'homed-clone-mismatch' }],
+      projects: [{ projectId: 'fleet-v2-agy', status: 'failed', step: 'clone-listing', reason: 'homed-clone-mismatch' }],
     });
-    expect(entries).toMatchObject([{ projectId: 'fleet-v2', status: 'failed', step: 'clone-listing' }]);
+    expect(entries).toMatchObject([{ projectId: 'fleet-v2-agy', status: 'failed', step: 'clone-listing' }]);
+    expect(attention).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 'fleet-v2', summary: expect.stringContaining('fleet-v2-agy') }),
+      'archive-bundle',
+    );
     expect(attention).toHaveBeenCalledTimes(1);
     const excluded = await useCase.bundleArchiveRefs(request({ projects: [], unlisted, excludeProjects: ['fleet-v2'] }));
     expect(excluded).toEqual({ outcome: 'completed', projects: [] });

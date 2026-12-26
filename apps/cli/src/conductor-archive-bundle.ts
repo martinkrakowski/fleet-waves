@@ -50,7 +50,7 @@ export function cloneHostBlock(runtime: FleetCliRuntime, hostName: string): Atte
  */
 async function archiveBundleListing(
   runtime: FleetCliRuntime,
-): Promise<{ readonly projects: readonly BundleArchiveProject[]; readonly unmatched: readonly { readonly projectId: string }[] } | null> {
+): Promise<{ readonly projects: readonly BundleArchiveProject[]; readonly unmatched: readonly { readonly projectId: string; readonly hostName: string }[] } | null> {
   const listed = await runtime.coordination.listProjectProfiles.listProjectProfiles({ status: 'active' });
   if (listed.outcome !== 'listed') {
     return null;
@@ -58,10 +58,10 @@ async function archiveBundleListing(
   const installation = runtime.installation;
   const installed = installation?.schemaVersion === 2 ? installation.hosts : undefined;
   const projects: BundleArchiveProject[] = [];
-  const unmatched: { projectId: string }[] = [];
+  const unmatched: { projectId: string; hostName: string }[] = [];
   for (const profile of listed.profiles) {
     const listing = listClonesOnce(profile.clones, (name) => worktreeHostNameOf(installed, name));
-    unmatched.push(...listing.unmatched.map(() => ({ projectId: profile.projectId })));
+    unmatched.push(...listing.unmatched.map((hostName) => ({ projectId: profile.projectId, hostName })));
     const hosts = [...listing.listed].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     for (const [hostName, clone] of hosts) {
       if (typeof clone.path !== 'string' || clone.path === '') {
@@ -100,7 +100,7 @@ export async function runArchiveBundle(input: ArchiveBundleRunInput): Promise<Bu
     }
     return await input.runtime.conductor.bundleArchiveRefs.bundleArchiveRefs({
       projects: listing.projects,
-      unlisted: listing.unmatched.map(({ projectId }) => ({ projectId, reason: 'homed-clone-mismatch' })),
+      unlisted: listing.unmatched.map((entry) => ({ ...entry, reason: 'homed-clone-mismatch' })),
       destination: input.archive.destination,
       retentionDays: input.archive.retentionDays,
       excludeProjects: input.archive.excludeProjects,
