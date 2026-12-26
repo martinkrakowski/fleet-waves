@@ -78,7 +78,13 @@ import type {
   WorktreeRunRef,
   WorktreeRunState,
 } from '../../application/ports/out/ExecutionRunnerPort.out-port.js';
-import type { AgyGuardPort } from '../../application/ports/out/AgyGuardPort.out-port.js';
+import type { AgyGuardCheckResult, AgyGuardPort } from '../../application/ports/out/AgyGuardPort.out-port.js';
+import {
+  agyGuardCheckRecord,
+  agyGuardCheckText,
+  type AgyGuardCallPoint,
+  type AgyGuardCheckRecord,
+} from '../../domain/agy-guard-check.js';
 import type {
   AgyRunUsageRecord,
   AttemptRecord,
@@ -484,11 +490,35 @@ export interface AgyRunnerAdapterOptions {
   readonly guard?: AgyGuardPort;
   /** Seconds to wait after a run before the post-check; integer 0 to 3600, default 0. */
   readonly settleSeconds?: number;
-  /** Injected wait between the run and the post-check. */
+  /** Injected wait, before a re-check and between the run and the post-check. */
   readonly sleep?: (milliseconds: number) => Promise<void>;
+  /** Clock in epoch milliseconds, bounding the re-checks before a run; default the system's. */
+  readonly now?: () => number;
 }
 
 const GUARD_SETTLE_MAX_SECONDS = 3600;
+
+/**
+ * The re-checks before a run, for a guard whose only failed check is a left lane process. A login's user
+ * manager stays 10 s after its last logout, so the limit is the settle setting held between 20 s (long
+ * enough to outlast it, also with no settle set) and 60 s.
+ */
+const GUARD_RECHECK_INTERVAL_MS = 3_000;
+const GUARD_RECHECK_MIN_SECONDS = 20;
+const GUARD_RECHECK_MAX_SECONDS = 60;
+
+/** True when a left lane process is the one and only thing the guard reported. */
+function onlyProcessLeft(answer: AgyGuardCheckResult): boolean {
+  const checks = answer.outcome === 'changed' ? answer.evidence?.checks : undefined;
+  return checks?.length === 1 && checks[0] === 'process-left';
+}
+
+/** A start waiting to re-check the guard; a stop or an abort marks it and no run follows. */
+interface GuardWait {
+  readonly attemptId: string;
+  readonly worktreePath: string;
+  stopped: boolean;
+}
 
 function defaultSleep(milliseconds: number): Promise<void> {
   if (milliseconds <= 0) return Promise.resolve();
@@ -564,13 +594,31 @@ export function stoppedByRequestResult(request: StopRunnerSessionRequest): StopR
   };
 }
 
+/**
+ * The refusal reason of a guard answer that is not clean. `pins` is used only when the guard itself said a
+ * pin differs; the exit code and the failed checks follow when the answer has them.
+ */
+function guardReason(answer: AgyGuardCheckResult, pins: string, other: string): string {
+  const { evidence } = answer;
+  const text = evidence?.checks.includes('pins-changed') === true ? pins : other;
+  return `agy guard: ${text}${evidence === undefined ? '' : ` (${agyGuardCheckText(evidence)})`}`;
+}
+
+function postRunReason(answer: AgyGuardCheckResult): string {
+  return guardReason(answer, 'pinned hashes differ after the run', 'check failed after the run');
+}
+
 export class AgyRunnerAdapter implements ExecutionRunnerPort {
   /** Locator for status/abort calls: the attempt's worktree when known. */
   private readonly worktreeByAttemptId = new Map<string, string>();
   /** The session id of each attempt's latest run that this instance returned as started. */
   private readonly finishedSessionByAttemptId = new Map<string, string>();
+  /** The guard checks of each attempt's latest guarded start, until they are taken. */
+  private readonly guardChecksByAttemptId = new Map<string, AgyGuardCheckRecord[]>();
   /** True while a guarded start is running; one agy lane at a time. */
   private guardedStartInFlight = false;
+  /** The guarded start that is waiting to re-check, if any. */
+  private guardWait: GuardWait | null = null;
 
   constructor(private readonly options: AgyRunnerAdapterOptions) {}
 
@@ -726,12 +774,34 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     }
   }
 
+  takeAgyGuardChecks(attemptId: string): readonly AgyGuardCheckRecord[] {
+    const checks = this.guardChecksByAttemptId.get(attemptId) ?? [];
+    this.guardChecksByAttemptId.delete(attemptId);
+    return checks;
+  }
+
+  /** Checks the guard once and keeps the evidence of the answer for the attempt. */
+  private async checkGuard(
+    guard: AgyGuardPort,
+    callPoint: AgyGuardCallPoint,
+    attemptId: string,
+  ): Promise<AgyGuardCheckResult> {
+    const answer = await guard.check();
+    const record = agyGuardCheckRecord(callPoint, answer);
+    if (record !== null) {
+      const earlier = this.guardChecksByAttemptId.get(attemptId) ?? [];
+      this.guardChecksByAttemptId.set(attemptId, [...earlier, record]);
+    }
+    return answer;
+  }
+
   /** The guarded start: pre-check, the run, then a post-check on every exit path. */
   private async runGuarded(
     request: StartRunnerSessionRequest,
     model: string,
     guard: AgyGuardPort,
   ): Promise<StartRunnerSessionResult> {
+    this.guardChecksByAttemptId.delete(request.attemptId);
     const settleSeconds = this.options.settleSeconds ?? 0;
     if (
       !Number.isInteger(settleSeconds) ||
@@ -740,58 +810,109 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     ) {
       return { outcome: 'runner-unavailable', reason: 'agy guard: unavailable' };
     }
-    const pre = await guard.check();
+    const first = await this.checkGuard(guard, 'before-run', request.attemptId);
+    const { answer: pre, waitedSeconds, stopped } = await this.recheckLeftProcess(guard, first, settleSeconds, request);
+    if (stopped) {
+      return { outcome: 'refused', reason: 'agy start was stopped before the run' };
+    }
     if (pre.outcome === 'busy') {
       return { outcome: 'runner-unavailable', reason: 'agy guard: busy, one agy lane at a time' };
     }
     if (pre.outcome === 'changed') {
       return {
         outcome: 'runner-unavailable',
-        reason: 'agy guard: pinned hashes changed; security stop, do not retry',
+        reason: guardReason(pre, 'pinned hashes changed; security stop, do not retry', 'check failed; security stop, do not retry'),
       };
     }
     if (pre.outcome !== 'clean') {
-      return { outcome: 'runner-unavailable', reason: 'agy guard: unavailable' };
+      return { outcome: 'runner-unavailable', reason: guardReason(pre, 'unavailable', 'unavailable') };
     }
+    // The wait comes out of the run's own time limit, so the attempt never takes longer than it allows.
+    const runRequest =
+      waitedSeconds > 0 && request.timeLimitSeconds > 0
+        ? { ...request, timeLimitSeconds: request.timeLimitSeconds - waitedSeconds }
+        : request;
     let result: StartRunnerSessionResult;
     try {
-      result = await this.runAgy(request, model);
+      result = await this.runAgy(runRequest, model);
     } catch (error) {
       // The run may have touched the pinned files before it threw: verify (best effort), then let
       // the throw propagate so the caller reconciles the unknown start.
-      await this.postRunCheck(guard, settleSeconds).catch(() => undefined);
+      await this.postRunCheck(guard, settleSeconds, request.attemptId).catch(() => undefined);
       throw error;
     }
     // The post-check runs on every exit path (started, blocked, refused, no exit status), not
     // only for a started run. A throw from the check or the settle wait propagates (reconciling).
-    const post = await this.postRunCheck(guard, settleSeconds);
-    if (post === 'clean') {
+    const post = await this.postRunCheck(guard, settleSeconds, request.attemptId);
+    if (post.outcome === 'clean') {
       return result;
     }
     if (result.outcome === 'started') {
       this.worktreeByAttemptId.delete(request.attemptId);
-      return { outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' };
+      return { outcome: 'refused', reason: postRunReason(post) };
     }
     // Blocked: the lane may still be live, so the result and its reservation stay, whatever the check says.
     if (result.outcome === 'blocked') {
       return result;
     }
-    // Any other non-started result: changed pins refuse; busy or unreadable keep the result.
-    return post === 'changed'
-      ? { outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' }
-      : result;
+    // Any other non-started result: a guard that did not pass refuses; busy or unreadable keep the result.
+    return post.outcome === 'changed' ? { outcome: 'refused', reason: postRunReason(post) } : result;
+  }
+
+  /**
+   * Re-checks the guard at short intervals while a left lane process is its only failure, up to the limit.
+   * The last answer stands, so a process that stays is refused under its own name and any other answer is
+   * taken at once. Of the re-checks only the latest is kept as evidence, after the first check.
+   */
+  private async recheckLeftProcess(
+    guard: AgyGuardPort,
+    first: AgyGuardCheckResult,
+    settleSeconds: number,
+    request: StartRunnerSessionRequest,
+  ): Promise<{ answer: AgyGuardCheckResult; waitedSeconds: number; stopped: boolean }> {
+    if (!onlyProcessLeft(first)) {
+      return { answer: first, waitedSeconds: 0, stopped: false };
+    }
+    const now = this.options.now ?? Date.now;
+    const sleep = this.options.sleep ?? defaultSleep;
+    const { attemptId, worktreePath, timeLimitSeconds } = request;
+    let limitMs =
+      Math.min(Math.max(settleSeconds, GUARD_RECHECK_MIN_SECONDS), GUARD_RECHECK_MAX_SECONDS) * 1000;
+    if (timeLimitSeconds > 0) {
+      // At least one second is left for the run itself.
+      limitMs = Math.min(limitMs, (timeLimitSeconds - 1) * 1000);
+    }
+    const wait: GuardWait = { attemptId, worktreePath, stopped: false };
+    this.guardWait = wait;
+    const startedAt = now();
+    const firstRecords = this.guardChecksByAttemptId.get(attemptId) ?? [];
+    let answer = first;
+    try {
+      let elapsedMs = 0;
+      while (onlyProcessLeft(answer) && elapsedMs < limitMs && !wait.stopped) {
+        await sleep(Math.min(GUARD_RECHECK_INTERVAL_MS, limitMs - elapsedMs));
+        if (wait.stopped) break;
+        this.guardChecksByAttemptId.set(attemptId, firstRecords);
+        answer = await this.checkGuard(guard, 'before-run', attemptId);
+        elapsedMs = now() - startedAt;
+      }
+    } finally {
+      this.guardWait = null;
+    }
+    const waitedSeconds = Math.ceil((now() - startedAt) / 1000);
+    // A check that answered clean only after the time limit leaves no time for a run.
+    const outOfTime = answer.outcome === 'clean' && timeLimitSeconds > 0 && waitedSeconds >= timeLimitSeconds;
+    return { answer: outOfTime ? first : answer, waitedSeconds, stopped: wait.stopped };
   }
 
   /** Settles, then re-checks the guard. Throws from the wait or the check propagate. */
   private async postRunCheck(
     guard: AgyGuardPort,
     settleSeconds: number,
-  ): Promise<'clean' | 'busy' | 'changed' | 'unavailable'> {
+    attemptId: string,
+  ): Promise<AgyGuardCheckResult> {
     await (this.options.sleep ?? defaultSleep)(settleSeconds * 1000);
-    const post = await guard.check();
-    return post.outcome === 'clean' || post.outcome === 'busy' || post.outcome === 'changed'
-      ? post.outcome
-      : 'unavailable';
+    return this.checkGuard(guard, 'after-run', attemptId);
   }
 
   private async runAgy(
@@ -913,6 +1034,11 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (request === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
     }
+    // Nothing runs while a start waits to re-check the guard, and after this none will.
+    if (this.guardWait?.attemptId === request.attemptId) {
+      this.guardWait.stopped = true;
+      return stoppedByRequestResult(request);
+    }
     const worktreePath = await this.readAgyWorktreePath(request);
     if (worktreePath === LOOKUP_FAILED) {
       return { outcome: 'unknown', reason: LOOKUP_FAILED_REASON };
@@ -1004,6 +1130,10 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     }
     if (worktreePath === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
+    }
+    if (this.guardWait?.worktreePath === worktreePath) {
+      this.guardWait.stopped = true;
+      return { outcome: 'aborted', endedAtIso: new Date().toISOString() };
     }
     let result: {
       readonly exitCode: number | null;
