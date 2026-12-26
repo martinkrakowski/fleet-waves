@@ -32,7 +32,7 @@ export const LANE_RUN_RESULT_REASON_CODES = [
   'dispatch-inputs-unreadable', 'worktree-idle', 'worktree-running', 'worktree-unknown',
   'capacity-released', 'capacity-none-held', 'capacity-held', 'cancel-refused', 'cancel-changed',
   'stop-timeout', 'stop-force', 'stop-force-slot-held', 'stop-unconfirmed', 'stop-confirmed',
-  'collected', 'collect-refused', 'edit-only-refused', 'edit-only-unknown', 'no-completion-receipt',
+  'collected', 'collect-refused', 'edit-only-refused', 'edit-only-unknown', 'no-completion-receipt', 'no-commit',
   'edits-outside-owned-paths', // SN1: the commit refused `outside-allowed-paths`; the worktree was normalized
   'edit-only-diff-findings', // CB8: the commit refused `diff-findings` (secret/pattern findings); the worktree was normalized
   'staged-content-findings', // CB8: the commit refused `staged-content-findings`; the worktree was normalized
