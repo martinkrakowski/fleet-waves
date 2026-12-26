@@ -323,17 +323,26 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
     expect(existsSync(finished)).toBe(true);
   });
 
-  it('a failed stdin read or a host without the interpreter reports ok:false instead of an all-zero refusal count', async () => {
+  it('a broken stdin stream or a host without the interpreter reports ok:false instead of an all-zero refusal count', async () => {
     const local = new LocalExecutor();
-    const changed = (from: string, to: string): CommandExecutorPort => ({
-      run: (argv, options) => local.run(['sh', '-c', (argv[2] as string).replaceAll(from, to), ...argv.slice(3)], options),
+    let exitCode: number | null = null;
+    const changed = (edit: (script: string) => string): CommandExecutorPort => ({
+      run: async (argv, options) => {
+        const outcome = await local.run(['sh', '-c', edit(argv[2] as string), ...argv.slice(3)], options);
+        exitCode = outcome.exitCode;
+        return outcome;
+      },
     });
     job(root, `${HASH_A}-c1`);
-    for (const executor of [changed('sys.stdin.buffer.read()', 'open("/nonexistent").read()'), changed('/bin/python3', '/bin/no-python3')]) {
+    // Stdin opened for writing only: the program's read of it fails for real.
+    const broken = changed((script) => `exec 0>/dev/null\n${script}`);
+    const missing = changed((script) => script.replaceAll('/bin/python3', '/bin/no-python3'));
+    for (const [executor, code] of [[broken, 1], [missing, 127]] as const) {
       const jobs = new DetachedGateJobs(executor, { root });
       expect(
         await jobs.sweepFinished({ retentionSeconds: 3 * DAY, maxRemovals: 10, dryRun: false, liveKeyHashes: [], knownRunIds: [RUN_OWN] }),
       ).toEqual({ ok: false });
+      expect(exitCode).toBe(code);
     }
     expect(existsSync(join(root, `${HASH_A}-c1`))).toBe(true);
   });
@@ -348,14 +357,14 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
     const getter = [RUN_OWN];
     Object.defineProperty(getter, 0, { get: () => RUN_OWN });
     const bad: unknown[] = [
-      Array.from({ length: 20_001 }, (_, i) => sha(String(i))),
+      Array.from({ length: 200_001 }, (_, i) => sha(String(i))),
       ['-'], [''], ['has space'], ['line\nbreak'], ['semi;colon'], ['x'.repeat(129)], [`.${RUN_OWN}`], [42], sparse, getter, 'not-an-array',
     ];
     for (const knownRunIds of bad) {
       expect(await jobs.sweepFinished({ ...request, knownRunIds: knownRunIds as string[] })).toEqual({ ok: false });
     }
     expect(ran).toBe(false);
-    expect(await jobs.sweepFinished({ ...request, knownRunIds: Array.from({ length: 20_000 }, (_, i) => sha(String(i))) })).toEqual({ ok: false });
+    expect(await jobs.sweepFinished({ ...request, knownRunIds: Array.from({ length: 200_000 }, (_, i) => sha(String(i))) })).toEqual({ ok: false });
     expect(ran).toBe(true);
   });
 

@@ -284,32 +284,6 @@ describe('GateJobSweeper', () => {
     expect(existsSync(oldNoExit)).toBe(false);
   });
 
-  it('refuses when knownRunIds exceeds the cap', async () => {
-    const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
-    // Under the store cap (19999 runs) the known-run-id cap is what trips: two journal-derived ids make 20001.
-    const runs: Record<string, { attempts: string[]; state: string }> = {};
-    for (let i = 0; i < 19_998; i += 1) runs[`run-${i}`] = { attempts: [], state: 'merged' };
-    runs['run-last'] = { attempts: ['att-a', 'att-b'], state: 'merged' };
-    const capJournals: Record<string, unknown[]> = { 'att-a': [acceptEntry('att-a', 0)], 'att-b': [acceptEntry('att-b', 0)] };
-    expect(await sweeper({ runs, journals: capJournals }).sweep(request)).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
-    expect(existsSync(dir)).toBe(true);
-    // One id fewer (20000) stays under the known-run-id cap and the sweep removes the old job.
-    delete capJournals['att-b'];
-    expect(await sweeper({ runs, journals: capJournals }).sweep(request)).toMatchObject({ outcome: 'swept' });
-    expect(existsSync(dir)).toBe(false);
-    makeDir(`${gateJobKeyHash('x')}-c1`);
-    // Journal-derived ids count too: 80 runs of 251 attempts, one gate evaluation each.
-    const many: Record<string, { attempts: string[]; state: string }> = {};
-    const journals: Record<string, unknown[]> = {};
-    for (let run = 0; run < 80; run += 1) {
-      const attempts = Array.from({ length: 251 }, (_, j) => `att-${run}-${j}`);
-      many[`run-m${run}`] = { attempts, state: 'merged' };
-      for (const attempt of attempts) journals[attempt] = [acceptEntry(attempt, 0)];
-    }
-    expect(await sweeper({ runs: many, journals }).sweep(request)).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
-    expect(existsSync(dir)).toBe(true);
-  });
-
   it('sweeps past the former 2000-run-id cap: a known set of 4000 ids still removes an old own job and keeps a foreign one', async () => {
     const ownKey = gateJobKey('att-0-0', HEAD, 0);
     const own = makeDir(`${gateJobKeyHash(ownKey)}-c1`, { run: gateRunId(ownKey) });
@@ -450,6 +424,45 @@ describe('GateJobSweeper', () => {
       expect(await under.sweeper.sweep(request)).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
       expect(existsSync(dir)).toBe(true);
     });
+  });
+
+  describe('the bound on known run ids', () => {
+    /** One stored run whose journal names `gates` gate evaluations: `gates + 1` known ids. */
+    function withGates(gates: number) {
+      const refs = Array.from({ length: gates }, (_, n) => ({ id: `att:accept:${n.toString(16).padStart(40, '0')}:build`, attemptId: 'att' }));
+      const sent: string[] = [];
+      const host: CommandExecutorPort = {
+        run: async (_argv, options) => {
+          sent.push(options?.input ?? '');
+          return { exitCode: 0, signal: null, stdout: 'SWEEP 0 0 0 0 0 0 0 0\n', stderr: '' };
+        },
+      };
+      const under = new GateJobSweeper({
+        runRepo: { list: async () => [{ runId: 'run', attemptIds: ['att'] }] as never },
+        runJournal: { listForRun: async () => [conduct('merged')] as never } as never,
+        executionJournal: { listJournalEntriesForAttempt: async () => [] as never, listJournalEntryRefs: async () => refs },
+        hostExecutors: () => [host],
+      });
+      return { under, sent };
+    }
+
+    it('sweeps at the bound, and says that it is over it under its own reason', async () => {
+      const at = withGates(199_999);
+      expect(await at.under.sweep(request)).toMatchObject({ outcome: 'swept', hostsFailed: 0 });
+      expect(at.sent[0]?.length).toBeLessThanOrEqual(200_000 * 65);
+      const over = withGates(200_000);
+      expect(await over.under.sweep(request)).toEqual({ outcome: 'unknown', reason: 'known-set-over-cap' });
+      expect(over.sent).toEqual([]);
+    }, 60_000);
+  });
+
+  it('counts the hosts that could not keep their resume record', async () => {
+    const answer = (stdout: string): CommandExecutorPort => ({ run: async () => ({ exitCode: 0, signal: null, stdout, stderr: '' }) });
+    const out = await sweeper({
+      runs: {}, journals: {},
+      executors: [answer('SWEEP 1 0 0 1 0 0 0 0 UNSAVED\n'), answer('SWEEP 1 0 0 1 0 0 0 0\n')],
+    }).sweep(request);
+    expect(out).toMatchObject({ outcome: 'swept', hostsFailed: 0, cursorUnsaved: 1 });
   });
 
   it('shares the removal bound between hosts, so one backlog never takes it all', async () => {

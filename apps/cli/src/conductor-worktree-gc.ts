@@ -168,6 +168,7 @@ export interface WorktreeGcSummary {
         readonly keptNoExit: number;
         readonly refused: number;
         readonly hostsFailed: number;
+        readonly cursorUnsaved: number;
         readonly capped: boolean;
       }
     | { readonly outcome: 'unknown'; readonly reason: string }
@@ -1061,6 +1062,7 @@ async function sweepGateJobDirs(
       keptNoExit: result.keptNoExit,
       refused: result.refused,
       hostsFailed: result.hostsFailed,
+      cursorUnsaved: result.cursorUnsaved,
       capped: result.capped,
     };
   } catch (error) {
@@ -1596,12 +1598,18 @@ export function worktreeSweepIsNotable(summary: WorktreeGcSummary): boolean {
     summary.retrySoon ||
     (summary.gateJobs?.outcome === 'swept' && (summary.gateJobs.removed > 0 || summary.gateJobs.refused > 0)) ||
     (summary.gateJobs?.outcome === 'unknown') ||
+    gateJobSweepUnclean(summary.gateJobs) ||
     (idle !== null && (idle.repaired > 0 || idle.unknown > 0)) ||
     (summary.orphanWorktrees?.outcome === 'completed' && (summary.orphanWorktrees.removed > 0 || summary.orphanWorktrees.refused > 0)) ||
     summary.orphanWorktrees?.outcome === 'unknown' ||
     (summary.extraRoots?.outcome === 'completed' && (summary.extraRoots.removed > 0 || summary.extraRoots.refused > 0)) ||
     summary.extraRoots?.outcome === 'unknown'
   );
+}
+
+/** A gate-job sweep that reached its hosts but not all of them, or whose host kept no resume record. */
+export function gateJobSweepUnclean(gateJobs: WorktreeGcSummary['gateJobs'] | undefined): boolean {
+  return gateJobs?.outcome === 'swept' && (gateJobs.hostsFailed > 0 || gateJobs.cursorUnsaved > 0);
 }
 
 /** One log record per sweep decision (GC1): a silent worktree GC is impossible. */
@@ -1617,7 +1625,7 @@ export type WorktreeGcDecision =
       readonly refused: number;
       readonly capped: boolean;
       readonly idle: 'disabled' | 'not-run' | { readonly repaired: number; readonly unknown: number };
-      readonly gateJobs: 'not-run' | { readonly removed: number; readonly keptLive: number; readonly keptYoung: number; readonly keptNoExit: number; readonly refused: number; readonly capped: boolean } | { readonly unknown: string };
+      readonly gateJobs: 'not-run' | { readonly removed: number; readonly keptLive: number; readonly keptYoung: number; readonly keptNoExit: number; readonly refused: number; readonly capped: boolean; readonly hostsFailed: number; readonly cursorUnsaved?: number } | { readonly unknown: string };
       readonly problem?: string;
       readonly refusedByCode?: Readonly<Record<string, number>>;
       readonly skippedByReason?: Readonly<Record<string, number>>;
@@ -1656,7 +1664,7 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
       ? 'not-run'
       : g.outcome === 'unknown'
         ? { unknown: g.reason }
-        : { removed: g.removed, keptLive: g.keptLive, keptYoung: g.keptYoung, keptNoExit: g.keptNoExit, refused: g.refused, capped: g.capped };
+        : { removed: g.removed, keptLive: g.keptLive, keptYoung: g.keptYoung, keptNoExit: g.keptNoExit, refused: g.refused, capped: g.capped, hostsFailed: g.hostsFailed, ...(g.cursorUnsaved > 0 ? { cursorUnsaved: g.cursorUnsaved } : {}) };
   if (
     r.outcome !== 'reaped' &&
     (r.reason === 'halted' || r.reason === 'halt-unreadable') &&

@@ -18,7 +18,7 @@ import { types } from 'node:util';
 
 import { readSweepHaltStatus } from '@fleet/work-execution';
 
-import { conductorCommand, maybeCleanUpMerged, maybeSweepWorktrees } from '../conductor.js';
+import { conductorCommand, printWorktreeSummary, maybeCleanUpMerged, maybeSweepWorktrees } from '../conductor.js';
 import { FileLockTimeoutError, lockHostTag, withFileLock } from '../file-store.js';
 import {
   ORPHAN_SWEEP_HOST_NAMES,
@@ -76,7 +76,7 @@ function reaped(removed: string[], refused: string[] = []) {
 
 function swept(over: Record<string, unknown> = {}) {
   return {
-    outcome: 'swept' as const, dryRun: false, hosts: 1, hostsFailed: 0, examined: 0, removed: 0,
+    outcome: 'swept' as const, dryRun: false, hosts: 1, hostsFailed: 0, cursorUnsaved: 0, examined: 0, removed: 0,
     keptLive: 0, keptYoung: 0, keptNoExit: 0, refused: 0, capped: false, ...over,
   };
 }
@@ -347,6 +347,19 @@ describe('sweepWorktrees gate-job directories', () => {
     });
     expect(summary.runWorktrees).toMatchObject({ outcome: 'reaped' });
     expect(summary.gateJobs).toEqual({ outcome: 'unknown', reason: 'sweep-threw:TypeError' });
+  });
+
+  it('a host that failed or kept no resume record is carried into the decision and is never clean', async () => {
+    const quiet = await sweepWorktrees({ runtime: fakeRuntime({}), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(worktreeSweepIsNotable({ ...quiet, idleWorktrees: null, retrySoon: false, orphanWorktrees: null })).toBe(false);
+    for (const over of [{ hostsFailed: 2 }, { cursorUnsaved: 1 }]) {
+      const summary = await sweepWorktrees({ runtime: fakeRuntime({ gateSweep: vi.fn(async () => swept(over)) }), reaper: REAPER, nowIso: NOW, dryRun: false });
+      expect(decisionOfSummary(summary)).toMatchObject({ gateJobs: { removed: 0, capped: false, ...over } });
+      expect(worktreeSweepIsNotable({ ...summary, idleWorktrees: null, retrySoon: false, orphanWorktrees: null })).toBe(true);
+      const io = { stdout: vi.fn(), stderr: vi.fn() };
+      expect(printWorktreeSummary({ ...quiet, idleWorktrees: null }, io as never)).toBe(0);
+      expect(printWorktreeSummary({ ...summary, idleWorktrees: null }, io as never)).toBe(1);
+    }
   });
 
   it('hands the lease check to the gate-job sweep, so it can stop before it removes', async () => {

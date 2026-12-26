@@ -287,22 +287,24 @@ echo "END $n"
  *    directory's own mtime at twice the retention when `meta` has no readable deadline — an unknown-owner
  *    directory is held for three times the retention in either case). A job whose `pid`
  *    is alive is never removed, whatever its age; a `pid` file that exists but is damaged is refused.
- * A directory whose `meta` run id (field 3) names a run unknown to this installation is never removed
+ * An `exit` entry that is neither a regular file nor a link is refused. A directory whose `meta` run id (field 3) names a run unknown to this installation is never removed
  * (refused); a directory with no run id recorded (`-`, empty, or no `meta` on a finished job) is kept
- * for three times the retention. An entry whose state cannot be read is refused.
+ * for three times the retention. Any failure on one entry refuses that entry and the pass goes on.
  *
  * One listing of the root, one process. A run ends at the removal bound or the time budget (after at least one
  * entry), answers `capped`, and records the last name it handled in `.sweep-cursor` inside the root; the next run
  * starts after that name and wraps around, so kept entries never hold the rest back. A complete pass removes the
- * record. A missing or unreadable record only means the pass starts at the first name.
+ * record. A missing record only means the pass starts at the first name. A run that removes first proves the
+ * record can be written; when it cannot (or the last write fails) the answer ends with `UNSAVED`, and a pass whose
+ * record cannot be written starts at a random name, so no kept block holds the rest back for ever.
  *
  * Counts only, never a path or a run id, for the entries THIS run handled:
- * `SWEEP <examined> <removed> <live> <young> <noexit> <refused> <capped> <removedNoExit>`.
+ * `SWEEP <examined> <removed> <live> <young> <noexit> <refused> <capped> <removedNoExit>[ UNSAVED]`.
  *
  * The program is passed inside single quotes: it must never contain one, nor a dollar-brace sequence.
  */
 const SWEEP_PROGRAM = String.raw`
-import bisect, os, re, shutil, stat, sys, time
+import bisect, os, random, re, shutil, stat, sys, time
 
 started = time.monotonic()
 budget = int(sys.argv[1]) / 1000.0
@@ -313,10 +315,11 @@ if not root:
     state = os.environ.get("XDG_STATE_HOME") or os.environ.get("HOME", "") + "/.local/state"
     root = state + "/fleet-v2/gate-jobs"
 
-count = dict.fromkeys(("examined", "removed", "live", "young", "noexit", "refused", "capped", "removednoexit"), 0)
+count = dict.fromkeys(("examined", "removed", "live", "young", "noexit", "refused", "capped", "removednoexit", "unsaved"), 0)
 
 def answer():
-    print("SWEEP %(examined)d %(removed)d %(live)d %(young)d %(noexit)d %(refused)d %(capped)d %(removednoexit)d" % count)
+    line = "SWEEP %(examined)d %(removed)d %(live)d %(young)d %(noexit)d %(refused)d %(capped)d %(removednoexit)d" % count
+    print(line + (" UNSAVED" if count["unsaved"] else ""))
     sys.exit(0)
 
 if os.path.islink(root):
@@ -361,7 +364,10 @@ def one(name):
     if done is not None and stat.S_ISLNK(done.st_mode):
         count["noexit"] += 1
         return
-    finished = done is not None and stat.S_ISREG(done.st_mode)
+    if done is not None and not stat.S_ISREG(done.st_mode):
+        count["refused"] += 1
+        return
+    finished = done is not None
     fallback = False
     age = 0
     if finished:
@@ -376,7 +382,7 @@ def one(name):
                 count["refused"] += 1
                 return
             pid = head(path + "/pid", 32).rstrip("\n")
-            if not re.fullmatch(r"[1-9][0-9]{0,9}", pid):
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", pid) or int(pid) > 2147483647:
                 count["refused"] += 1
                 return
             try:
@@ -441,14 +447,35 @@ def one(name):
     if not finished:
         count["removednoexit"] += 1
 
+def save(value):
+    temp = "%s.%d" % (CURSOR, os.getpid())
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, (value + "\n").encode("latin-1"))
+        finally:
+            os.close(fd)
+        os.replace(temp, CURSOR)
+        return True
+    except OSError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        return False
+
 names = sorted(name for name in os.listdir(root) if JOB.fullmatch(name))
 try:
     after = head(CURSOR, 64).strip()
 except OSError:
     after = ""
-if JOB.fullmatch(after):
-    start = bisect.bisect_right(names, after)
-    names = names[start:] + names[:start]
+if not JOB.fullmatch(after):
+    after = ""
+start = bisect.bisect_right(names, after) if after else 0
+if not dry and not save(after):
+    count["unsaved"] = 1
+    start = random.randrange(len(names)) if names else 0
+names = names[start:] + names[:start]
 
 last = ""
 for name in names:
@@ -457,26 +484,22 @@ for name in names:
         break
     try:
         one(name)
-    except OSError:
+    except Exception:
         count["refused"] += 1
     if count["capped"]:
         break
     last = name
 
 if not dry:
-    try:
-        if not count["capped"]:
+    if not count["capped"]:
+        try:
             os.unlink(CURSOR)
-        elif last:
-            temp = "%s.%d" % (CURSOR, os.getpid())
-            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            try:
-                os.write(fd, (last + "\n").encode("latin-1"))
-            finally:
-                os.close(fd)
-            os.replace(temp, CURSOR)
-    except OSError:
-        pass
+        except FileNotFoundError:
+            pass
+        except OSError:
+            count["unsaved"] = 1
+    elif last and not save(last):
+        count["unsaved"] = 1
 answer()
 `;
 
@@ -517,14 +540,19 @@ export type GateJobSweepResult =
       readonly keptNoExit: number;
       readonly refused: number;
       readonly capped: boolean;
+      /** Set when the host could not keep its resume record: the pass is not clean. */
+      readonly cursorUnsaved?: true;
     }
   | { readonly ok: false };
 
 /** The eighth field (`removedNoExit`) is optional so a legacy 7-field line still parses, with 0. */
-const SWEEP_LINE = /^SWEEP (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) ([01])(?: (\d{1,9}))?$/;
+const SWEEP_LINE = /^SWEEP (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) ([01])(?: (\d{1,9})( UNSAVED)?)?$/;
 const SWEEP_MAX_LIVE_HASHES = 4000;
-/** The most known run ids a sweep takes; over it the sweep is refused, never cut short. */
-export const SWEEP_MAX_KNOWN_RUN_IDS = 20_000;
+/**
+ * The most known run ids a sweep takes; over it the sweep is refused, never cut short. They go to the host on
+ * stdin, one per line: 13 MB at this bound for the 64-character ids, 26 MB at the longest id allowed.
+ */
+export const SWEEP_MAX_KNOWN_RUN_IDS = 200_000;
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const LIST_LINE = /^JOB ([0-9A-Za-z._-]{1,128}) (running|finished|timed-out|died|lost) (\d{1,12}) (\d{1,12}) ([0-9a-f]{64}|-)$/;
@@ -1067,6 +1095,7 @@ export class DetachedGateJobs {
         ok: true,
         examined: n(1), removed: n(2), keptLive: n(3), keptYoung: n(4), keptNoExit: n(5), refused: n(6), capped: n(7) === 1,
         removedNoExit: match[8] === undefined ? 0 : n(8),
+        ...(match[9] === undefined ? {} : { cursorUnsaved: true as const }),
       };
     } catch {
       return { ok: false };

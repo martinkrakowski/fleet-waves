@@ -2,7 +2,7 @@
 // ends early reports `capped` and the next one carries on after it, and doubt still keeps a directory.
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -53,14 +53,14 @@ describe('DetachedGateJobs.sweepFinished over a large root', () => {
       retentionSeconds: 3 * DAY, maxRemovals: 100, dryRun: false, liveKeyHashes: [LIVE], knownRunIds: [RUN], ...over,
     });
 
-  it('gets through several thousand directories inside a short call budget', async () => {
-    for (let n = 0; n < 3000; n += 1) job(ref(n), 1); // young, kept: what a run has to get past
-    for (let n = 3000; n < 3300; n += 1) job(ref(n), 10);
+  it('gets through eighteen thousand directories inside a short call budget', async () => {
+    for (let n = 0; n < 17_700; n += 1) job(ref(n), 1); // young, kept: what a run has to get past
+    for (let n = 17_700; n < 18_000; n += 1) job(ref(n), 10);
     const result = await sweep({ maxRemovals: 200, timeoutMs: 10_000 });
-    expect(result).toMatchObject({ ok: true, examined: 3201, removed: 200, keptYoung: 3000, capped: true });
-    expect(present()).toBe(3100);
+    expect(result).toMatchObject({ ok: true, examined: 17_901, removed: 200, keptYoung: 17_700, capped: true });
+    expect(present()).toBe(17_800);
     expect(await sweep({ maxRemovals: 200, timeoutMs: 10_000 })).toMatchObject({ ok: true, removed: 100, capped: false });
-    expect(present()).toBe(3000);
+    expect(present()).toBe(17_700);
   }, 120_000);
 
   it('keeps live and undecidable jobs through repeated early-ending runs', async () => {
@@ -105,5 +105,66 @@ describe('DetachedGateJobs.sweepFinished over a large root', () => {
     // A followed link would start after the first name; the pass starts at it.
     expect(await sweep({}, oneEntryPerRun())).toMatchObject({ ok: true, examined: 1, removed: 1 });
     expect(existsSync(target)).toBe(true);
+  });
+
+  const cursor = (): string => readFileSync(join(root, '.sweep-cursor'), 'utf8').trim();
+
+  /** The sweep program with one piece of its text replaced; the replaced piece must be there. */
+  const changed = (from: string, to: string): CommandExecutorPort => {
+    const local = new LocalExecutor();
+    return {
+      run: (argv, options) => {
+        expect(argv[2]).toContain(from);
+        return local.run(['sh', '-c', (argv[2] as string).replace(from, () => to), ...argv.slice(3)], options);
+      },
+    };
+  };
+
+  it.each(['2147483648', '9999999999'])('keeps a job whose pid %s no process can have, and gets past it', async (pid) => {
+    const first = job(ref(1), 10);
+    const odd = job(ref(2), 10, { noExit: true, pid: `${pid}\n` });
+    const last = job(ref(3), 10);
+    expect(await sweep({}, oneEntryPerRun())).toMatchObject({ ok: true, removed: 1 });
+    expect(await sweep({}, oneEntryPerRun())).toMatchObject({ ok: true, removed: 0, refused: 1, capped: true });
+    expect(cursor()).toBe(ref(2));
+    expect(await sweep({}, oneEntryPerRun())).toMatchObject({ ok: true, removed: 1 });
+    expect([first, odd, last].map((dir) => existsSync(dir))).toEqual([false, true, false]);
+  });
+
+  it('refuses one directory that fails in an unforeseen way and goes on to the rest', async () => {
+    const dirs = [job(ref(1), 10), job(ref(2), 10), job(ref(3), 10)];
+    const failing = changed('shutil.rmtree(path)', 'shutil.rmtree(None if name == "' + ref(2) + '" else path)');
+    expect(await sweep({}, failing)).toMatchObject({ ok: true, removed: 2, refused: 1, capped: false });
+    expect(dirs.map((dir) => existsSync(dir))).toEqual([false, true, false]);
+  });
+
+  it('keeps a job whose exit entry is there but is not a regular file', async () => {
+    const dir = job(ref(1), 30, { noExit: true, pid: `${DEAD_PID}\n` });
+    mkdirSync(join(dir, 'exit'));
+    expect(await sweep()).toMatchObject({ ok: true, removed: 0, refused: 1 });
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('says so when the resume record cannot be written, and still reaches what lies behind kept directories', async () => {
+    job(ref(1), 1);
+    const old = job(ref(2), 10);
+    mkdirSync(join(root, '.sweep-cursor'));
+    // Each pass handles one entry from a random start, so the old one is reached without a record.
+    for (let run = 0; run < 60 && existsSync(old); run += 1) {
+      expect(await sweep({}, oneEntryPerRun())).toMatchObject({ ok: true, cursorUnsaved: true });
+    }
+    expect(existsSync(old)).toBe(false);
+    expect(readdirSync(root).filter((name) => name.startsWith('.sweep-cursor.'))).toEqual([]);
+  }, 60_000);
+
+  it('reports a record that could not be written at the start even when the end of the pass succeeds', async () => {
+    job(ref(1), 1);
+    const failingProbe = changed('not save(after):', 'not (save(after) and False):');
+    expect(await sweep({}, failingProbe)).toMatchObject({ ok: true, capped: false, cursorUnsaved: true });
+  });
+
+  it('a complete pass with a usable record reports nothing about it', async () => {
+    job(ref(1), 1);
+    expect(await sweep()).not.toHaveProperty('cursorUnsaved');
   });
 });

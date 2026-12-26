@@ -101,6 +101,8 @@ export type GateJobSweepSummary =
       readonly dryRun: boolean;
       readonly hosts: number;
       readonly hostsFailed: number;
+      /** Hosts that could not keep their resume record. */
+      readonly cursorUnsaved: number;
       readonly examined: number;
       readonly removed: number;
       /** Of `removed`: dead directories that had no `exit` file. */
@@ -111,7 +113,7 @@ export type GateJobSweepSummary =
       readonly refused: number;
       readonly capped: boolean;
     }
-  | { readonly outcome: 'unknown'; readonly reason: 'bad-request' | 'live-set-unreadable' | 'no-hosts' | 'timeout' | 'lease-lost' };
+  | { readonly outcome: 'unknown'; readonly reason: 'bad-request' | 'live-set-unreadable' | 'known-set-over-cap' | 'no-hosts' | 'timeout' | 'lease-lost' };
 
 export class GateJobSweeper {
   constructor(private readonly deps: GateJobSweeperDeps) {}
@@ -131,11 +133,13 @@ export class GateJobSweeper {
       const deadlineMs = Date.now() + timeoutMs * 4;
       const sets = await this.readSets(timeoutMs, deadlineMs);
       if (sets === 'timeout') return { outcome: 'unknown', reason: 'timeout' };
+      if (sets === 'over-cap') return { outcome: 'unknown', reason: 'known-set-over-cap' };
       if (sets === null) return { outcome: 'unknown', reason: 'live-set-unreadable' };
       const executors = this.deps.hostExecutors();
       if (executors.length === 0) return { outcome: 'unknown', reason: 'no-hosts' };
       const total = { examined: 0, removed: 0, removedNoExit: 0, keptLive: 0, keptYoung: 0, keptNoExit: 0, refused: 0 };
       let hostsFailed = 0;
+      let cursorUnsaved = 0;
       let capped = false;
       let left = maxRemovals;
       for (const [index, executor] of executors.entries()) {
@@ -160,6 +164,7 @@ export class GateJobSweeper {
           hostsFailed += 1;
           continue;
         }
+        if (result.cursorUnsaved === true) cursorUnsaved += 1;
         total.examined += result.examined;
         total.removed += result.removed;
         total.removedNoExit += result.removedNoExit;
@@ -175,6 +180,7 @@ export class GateJobSweeper {
         dryRun: request.dryRun,
         hosts: executors.length,
         hostsFailed,
+        cursorUnsaved,
         capped,
         ...total,
       };
@@ -186,15 +192,15 @@ export class GateJobSweeper {
   /**
    * The key hashes of every live run's gate jobs and every run id this installation knows (the stored run ids and
    * the gate run id of every gate evaluation of every stored attempt). null when either set cannot be trusted
-   * whole (an unreadable store or journal, a malformed record, a known set over the cap), 'timeout' when it ran
-   * out of time. Only live attempts are read one by one; the ids of the others come from ONE read of the whole
+   * whole (an unreadable store or journal, a malformed record), 'over-cap' when the known set is larger than a
+   * sweep takes, 'timeout' when it ran out of time. Only live attempts are read one by one; the ids of the others come from ONE read of the whole
    * journal (a store without that read is read per attempt), because a per-attempt read of every stored attempt
    * takes longer than the sweep's budget.
    */
   private async readSets(
     timeoutMs: number,
     deadlineMs: number,
-  ): Promise<{ readonly liveKeyHashes: readonly string[]; readonly knownRunIds: readonly string[] } | null | 'timeout'> {
+  ): Promise<{ readonly liveKeyHashes: readonly string[]; readonly knownRunIds: readonly string[] } | null | 'timeout' | 'over-cap'> {
     // The initial live read is raced on THIS pass's own budget, so a read that outlasts it is a timeout,
     // not an unreadable set: `readLiveRunAttemptIds` cannot distinguish the two, so it runs against the
     // whole sweep deadline and the earlier `withinMs` boundary decides the reason.
@@ -229,7 +235,7 @@ export class GateJobSweeper {
         if (typeof attemptId !== 'string' || !ATTEMPT_ID.test(attemptId)) return null;
         attemptIds.add(attemptId);
       }
-      if (known.size > SWEEP_MAX_KNOWN_RUN_IDS) return null;
+      if (known.size > SWEEP_MAX_KNOWN_RUN_IDS) return 'over-cap';
     }
     const liveAttempts = new Set<string>(live.attemptIds);
     const journal = this.deps.executionJournal;
@@ -281,7 +287,7 @@ export class GateJobSweeper {
       // An accept entry that cannot be read names no known run id: its job directory is only ever kept, never removed.
       for (const key of allGateJobKeys(entries, attemptId)) {
         known.add(gateRunId(key));
-        if (known.size > SWEEP_MAX_KNOWN_RUN_IDS) return null;
+        if (known.size > SWEEP_MAX_KNOWN_RUN_IDS) return 'over-cap';
       }
     }
     return { liveKeyHashes: [...hashes], knownRunIds: [...known] };
