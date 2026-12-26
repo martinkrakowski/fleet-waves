@@ -1093,30 +1093,71 @@ export function fixedNoExitCause(run: CommandRunResult): string | null {
   return null;
 }
 
-/** The most of a runner error that is scanned for paths, far above the detail bound. */
+/** The most of a runner error that is rewritten, far above the detail bound. */
 const MAX_SCANNED_ERROR_LENGTH = 2000;
-/** An absolute path with its leading slash, or a relative path of more than one segment. */
-const PATH_TEXT = /(?:\/+[^\s/'",;:)\]]+)+\/*|(?:[^\s/'",;:()[\]{}<][^\s/'",;:)\]]*\/+)+[^\s/'",;:)\]]*/g;
+/** A name and its `=` or `:`; the value follows. */
+const NAMED_VALUE = /(?<![\w.-])([\w.-]+)["']? ?[=:] ?/g;
+const PRIVATE_NAME = /key|token|secret|pass|pwd|auth|credential|cookie|session/i;
+/** One value, quoted or not, with the scheme word that may stand before it. */
+const VALUE_TEXT = /(?:(?:bearer|basic|digest|token) )?(?:"(?:\\.|[^"\\])*"?|'[^']*'?|`[^`]*`?|\S*)/iy;
+const USER_AT_HOST = /(?<![^\s'"()<>,;=[\]{}/@])[^\s'"()<>,;=[\]{}/@]+@[^\s'"()<>,;=:[\]{}/@]+/g;
+const WINDOWS_PATH = /(?:(?<![A-Za-z0-9])[A-Za-z]:\\|\\\\)[^\s'"]*/g;
+/** A stretch that may be a path: everything up to a space, quote or closing mark. */
+const PATH_CANDIDATE = /[^\s'",;:)\]]+/g;
+const LONG_RUN = /[A-Za-z0-9+/_=-]{20,}/g;
+
+/** The text with the value behind every private-sounding name replaced. A cookie takes the rest of the line. */
+function withoutNamedValues(text: string): string {
+  let out = '';
+  let kept = 0;
+  for (const match of text.matchAll(NAMED_VALUE)) {
+    const name = match[1]!;
+    const start = match.index + match[0].length;
+    if (start < kept || !PRIVATE_NAME.test(name)) continue;
+    VALUE_TEXT.lastIndex = start;
+    const value = VALUE_TEXT.exec(text)?.[0] ?? '';
+    out += text.slice(kept, start) + '<withheld>';
+    kept = /cookie/i.test(name) ? text.length : start + value.length;
+  }
+  return out + text.slice(kept);
+}
+
+/** `<path>` for an absolute path or one of several segments, keeping any opening marks before it. */
+function hiddenPath(candidate: string): string {
+  const opening = /^[([{<]*/.exec(candidate)![0];
+  const rest = candidate.slice(opening.length);
+  return rest.includes('/') && !/^\/+$/.test(rest) ? opening + '<path>' : candidate;
+}
 
 function withoutWorktreePath(text: string, worktreePath: string): string {
   const root = worktreePath.replace(/(?<!\/)\/+$/, '');
   if (root === '' || root === '/') return text;
   const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return text.replace(new RegExp(escaped + `(?:/[^\\s'",;:)\\]]*)?(?=$|[\\s/:,;'")\\]])`, 'g'), '<worktree>');
+  // The root counts only where a path can begin, never in the middle of a longer one.
+  const before = `(?<![^\\s'"\`([{<=:])`;
+  return text.replace(new RegExp(before + escaped + `(?:/[^\\s'",;:)\\]]*)?(?=$|[\\s/:,;'")\\]])`, 'g'), '<worktree>');
 }
 
 /**
- * A runner's error text as it may be shown: one line, bounded, without paths, and withheld whole when it looks
- * like a secret. Empty for anything that is not text.
+ * A runner's error text as it may be shown: one line of printable ASCII, bounded, without private values, hosts or
+ * paths, and withheld whole when it has a known secret shape. Empty for anything that is not text.
  */
 export function sanitiseRunnerError(error: unknown, worktreePath: string): string {
   if (typeof error !== 'string') return '';
   // eslint-disable-next-line no-control-regex
   const line = error.replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim();
-  // Before any path is replaced, so a secret holding a slash is still seen whole.
-  if (boundedDetail(line) === WITHHELD_DETAIL) return WITHHELD_DETAIL;
-  const scanned = withoutWorktreePath(line.slice(0, MAX_SCANNED_ERROR_LENGTH), worktreePath);
-  return boundedDetail(scanned.replace(PATH_TEXT, '<path>'));
+  // Seen whole before anything is rewritten, and once more with the characters that are dropped later removed.
+  const joined = line.replace(/[^\x20-\x7e]|[`@]/g, '');
+  if ([line, joined].some((text) => boundedDetail(text) === WITHHELD_DETAIL)) return WITHHELD_DETAIL;
+  const printable = line.replace(/[^\x20-\x7e]+/g, ' ').replace(/ +/g, ' ').trim();
+  const located = withoutWorktreePath(printable.slice(0, MAX_SCANNED_ERROR_LENGTH), worktreePath);
+  const shown = withoutNamedValues(located)
+    .replace(USER_AT_HOST, '<user-host>')
+    .replace(WINDOWS_PATH, '<path>')
+    .replace(PATH_CANDIDATE, hiddenPath)
+    .replace(/[`@]/g, '')
+    .replace(LONG_RUN, (run) => (/[A-Za-z]/.test(run) && /\d/.test(run) ? '<redacted>' : run));
+  return boundedDetail(shown);
 }
 
 function exitDetail(run: CommandRunResult, worktreePath: string): string {

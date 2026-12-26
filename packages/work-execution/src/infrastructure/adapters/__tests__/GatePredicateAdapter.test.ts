@@ -779,6 +779,25 @@ describe("GatePredicateAdapter", () => {
     expect(await detailOf(undefined)).toBe('no exit code');
   });
 
+  it('replaces the worktree path in the detail of a command with declared coverage', async () => {
+    const request: EvaluateGatePredicatesRequest = {
+      ...REQUEST,
+      spec: {
+        commitRequired: true,
+        diffCheck: true,
+        commands: [{ argv: ['vitest', 'run'], coverage: { reader: 'vitest-summary', unitKind: 'tests', minUnits: 1 } }],
+      },
+    };
+    const { adapter } = makeAdapter((argv) => {
+      if (argv[0] === 'sh') {
+        return { error: `cannot enter ${REQUEST.worktreePath}`, exitCode: null };
+      }
+      return happyGit(argv);
+    });
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(request));
+    expect(results[2]!.detail).toContain('no exit code: cannot enter <worktree>, coverage');
+  });
+
   it('treats exit 255 as a transport failure only when remote', async () => {
     const { adapter } = makeAdapter(
       (argv) => {
