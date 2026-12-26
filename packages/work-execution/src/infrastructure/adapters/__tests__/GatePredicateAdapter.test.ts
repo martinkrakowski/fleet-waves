@@ -754,8 +754,29 @@ describe("GatePredicateAdapter", () => {
       kind: 'command',
       verdict: 'unknown',
       exitCode: null,
-      detail: 'no exit code',
+      detail: 'no exit code: timed out',
     });
+  });
+
+  it('surfaces sanitised runner errors through GatePredicateAdapter detailForCommand and keeps bare no exit code when error is absent', async () => {
+    const detailOf = async (error: string | undefined): Promise<string> => {
+      const { adapter } = makeAdapter((argv) => {
+        if (argv[0] === 'sh') {
+          return { ...(error === undefined ? {} : { error }), exitCode: null };
+        }
+        return happyGit(argv);
+      });
+      const results = evaluatedResults(await adapter.evaluateGatePredicates(REQUEST));
+      expect(results[2]).toMatchObject({ verdict: 'unknown', exitCode: null });
+      return results[2]!.detail;
+    };
+
+    expect(await detailOf(`spawn failed in ${REQUEST.worktreePath}/src/a.ts and\n/home/u/x`)).toBe(
+      'no exit code: spawn failed in <worktree> and <path>',
+    );
+    const secret = ['ghp', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('_');
+    expect(await detailOf(`refused ${secret}`)).toBe('no exit code: detail withheld: secret-shaped text');
+    expect(await detailOf(undefined)).toBe('no exit code');
   });
 
   it('treats exit 255 as a transport failure only when remote', async () => {

@@ -1093,16 +1093,47 @@ export function fixedNoExitCause(run: CommandRunResult): string | null {
   return null;
 }
 
+/** The most of a runner error that is scanned for paths, far above the detail bound. */
+const MAX_SCANNED_ERROR_LENGTH = 2000;
+/** An absolute path with its leading slash, or a relative path of more than one segment. */
+const PATH_TEXT = /(?:\/+[^\s/'",;:)\]]+)+\/*|(?:[^\s/'",;:()[\]{}<][^\s/'",;:)\]]*\/+)+[^\s/'",;:)\]]*/g;
+
+function withoutWorktreePath(text: string, worktreePath: string): string {
+  const root = worktreePath.replace(/(?<!\/)\/+$/, '');
+  if (root === '' || root === '/') return text;
+  const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return text.replace(new RegExp(escaped + `(?:/[^\\s'",;:)\\]]*)?(?=$|[\\s/:,;'")\\]])`, 'g'), '<worktree>');
+}
+
+/**
+ * A runner's error text as it may be shown: one line, bounded, without paths, and withheld whole when it looks
+ * like a secret. Empty for anything that is not text.
+ */
+export function sanitiseRunnerError(error: unknown, worktreePath: string): string {
+  if (typeof error !== 'string') return '';
+  // eslint-disable-next-line no-control-regex
+  const line = error.replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim();
+  // Before any path is replaced, so a secret holding a slash is still seen whole.
+  if (boundedDetail(line) === WITHHELD_DETAIL) return WITHHELD_DETAIL;
+  const scanned = withoutWorktreePath(line.slice(0, MAX_SCANNED_ERROR_LENGTH), worktreePath);
+  return boundedDetail(scanned.replace(PATH_TEXT, '<path>'));
+}
+
+function exitDetail(run: CommandRunResult, worktreePath: string): string {
+  if (run.exitCode !== null) return 'exit ' + String(run.exitCode);
+  const cause = fixedNoExitCause(run);
+  if (cause !== null) return 'no exit code (' + cause + ')';
+  const error = sanitiseRunnerError(run.error, worktreePath);
+  return error === '' ? 'no exit code' : 'no exit code: ' + error;
+}
+
 function detailForCommand(
   run: CommandRunResult,
   command: GateCommand,
   coverage: CheckCoverage | undefined,
+  worktreePath = '',
 ): string {
-  let exit = 'exit ' + String(run.exitCode);
-  if (run.exitCode === null) {
-    const cause = fixedNoExitCause(run);
-    exit = cause === null ? 'no exit code' : 'no exit code (' + cause + ')';
-  }
+  const exit = exitDetail(run, worktreePath);
   if (command.coverage === undefined) {
     return exit;
   }
@@ -3622,7 +3653,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         verdict,
         exitCode: run.exitCode,
         durationMs: this.nowMs() - started,
-        detail: detailForCommand(run, command, undefined),
+        detail: detailForCommand(run, command, undefined, worktreePath),
         ...failing,
         ...(tail === undefined ? {} : { outputTail: tail }),
       };
@@ -3645,7 +3676,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       verdict: coverageVerdict,
       exitCode: run.exitCode,
       durationMs: this.nowMs() - started,
-      detail: detailForCommand(run, command, coverage),
+      detail: detailForCommand(run, command, coverage, worktreePath),
       coverage,
       ...(coverageVerdict === 'fail'
         ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
