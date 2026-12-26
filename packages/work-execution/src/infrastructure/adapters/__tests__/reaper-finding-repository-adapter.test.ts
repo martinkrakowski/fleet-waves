@@ -75,6 +75,33 @@ const adapters = (): [string, () => ReaperFindingRepositoryPort | Promise<Reaper
 ];
 
 describe.each(adapters())('reaper finding store (%s)', (name, make) => {
+  it('keeps the project of a finding when a later upsert adds or omits it', async () => {
+    const store = await make();
+    await store.upsertFinding(finding({ kind: 'merged-worktree' }), FINDING_ID);
+    await store.upsertFinding(finding({ kind: 'merged-worktree', projectId: 'proj-1' }), FINDING_ID);
+    expect((await store.listOpenFindings())[0]?.finding.projectId).toBe('proj-1');
+    await store.upsertFinding(finding({ kind: 'merged-worktree', sightings: 3 }), FINDING_ID);
+    expect((await store.listOpenFindings())[0]?.finding).toMatchObject({ projectId: 'proj-1', sightings: 3 });
+  });
+
+  it('restarts the sightings of a worktree finding when it first gets a project', async () => {
+    const store = await make();
+    await store.upsertFinding(finding({ kind: 'merged-worktree', sightings: 4 }), FINDING_ID);
+    const later = '2026-11-07T00:00:00.000Z';
+    await store.upsertFinding(
+      finding({ kind: 'merged-worktree', projectId: 'proj-1', firstSightingIso: later, lastSightingIso: later }),
+      FINDING_ID,
+    );
+    expect((await store.listOpenFindings())[0]?.finding).toMatchObject({ sightings: 1, firstSightingIso: later });
+  });
+
+  it('refuses an empty project id and stores nothing', async () => {
+    const store = await make();
+    const result = await store.upsertFinding(finding({ projectId: '' }), FINDING_ID);
+    expect(result).toEqual({ outcome: 'refused', reason: 'invalid-project-id' });
+    expect(await store.listOpenFindings()).toEqual([]);
+  });
+
   it('an upsert creates one finding for a subject and kind', async () => {
     const store = await make();
     const result = await store.upsertFinding(finding(), FINDING_ID);
