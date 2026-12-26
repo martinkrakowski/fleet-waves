@@ -83,7 +83,7 @@ function deepFreeze<T>(value: T): T {
 }
 
 function historyOf(attempts: unknown, receipts: unknown): LaneHistory {
-  const result = deriveLaneHistory(attempts, receipts);
+  const result = deriveLaneHistory(attempts, receipts, types.isProxy);
   expect(result.ok).toBe(true);
   if (!result.ok) {
     throw new Error('expected a history');
@@ -92,7 +92,7 @@ function historyOf(attempts: unknown, receipts: unknown): LaneHistory {
 }
 
 function expectedRefusal(attempts: unknown, receipts: unknown, reason: Extract<LaneHistoryResult, { ok: false }>['reason']): void {
-  expect(deriveLaneHistory(attempts, receipts)).toEqual({ ok: false, reason });
+  expect(deriveLaneHistory(attempts, receipts, types.isProxy)).toEqual({ ok: false, reason });
 }
 
 describe('deriveLaneHistory', () => {
@@ -267,7 +267,7 @@ describe('deriveLaneHistory', () => {
   it('is deterministic across calls on the same input', () => {
     const attempts = [attempt({ id: 'a' }), attempt({ id: 'b' })];
     const receipts = [reading({ attemptId: 'a', outcome: 'found', review: [reviewRow()] })];
-    expect(deriveLaneHistory(attempts, receipts)).toEqual(deriveLaneHistory(attempts, receipts));
+    expect(deriveLaneHistory(attempts, receipts, types.isProxy)).toEqual(deriveLaneHistory(attempts, receipts, types.isProxy));
   });
 
   it('never echoes a worktree path', () => {
@@ -361,6 +361,27 @@ describe('deriveLaneHistory', () => {
       expect(getterCalls).toBe(0);
     });
 
+    it('fails closed when the detector is omitted or not a function', () => {
+      let trapCalls = 0;
+      const onTrap = (): void => {
+        trapCalls += 1;
+      };
+      const proxiedAttempt = trackedProxy(attempt({ id: 'omitted-detector' }), onTrap);
+      expect(deriveLaneHistory([proxiedAttempt], [])).toEqual({
+        ok: false,
+        reason: 'unreadable-input',
+      });
+      expect(trapCalls).toBe(0);
+      expect(deriveLaneHistory([attempt()], [], null as never)).toEqual({
+        ok: false,
+        reason: 'unreadable-input',
+      });
+      expect(deriveLaneHistory([attempt()], [])).toEqual({
+        ok: false,
+        reason: 'unreadable-input',
+      });
+    });
+
     it('refuses numbers where strings are declared and strings where numbers are declared', () => {
       expectedRefusal([attempt({ id: 7 })], [], 'invalid-input');
       expectedRefusal([attempt({ fixNumber: '1' })], [], 'invalid-input');
@@ -427,9 +448,16 @@ describe('deriveLaneHistory', () => {
       expectedRefusal(many, [], 'too-large');
     });
 
-    it('refuses more than 100 receipt readings', () => {
-      const many = Array.from({ length: 101 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
+    it('refuses more than 500 receipt readings', () => {
+      const many = Array.from({ length: 501 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
       expectedRefusal([attempt()], many, 'too-large');
+    });
+
+    it('accepts 500 receipt readings and reports the matching attempt', () => {
+      const many = Array.from({ length: 500 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
+      const history = historyOf([attempt({ id: 'a0' })], many);
+      expect(history.attempts.map((entry) => entry.attemptId)).toEqual(['a0']);
+      expect(history.heads[0].reviewStatus).toBe('none');
     });
 
     it('refuses more than 100 review rows for one attempt', () => {
@@ -445,13 +473,13 @@ describe('deriveLaneHistory', () => {
     for (const outcome of ['found', 'none', 'unavailable']) {
       const bad = reading({ outcome });
       delete bad.review;
-      expect(deriveLaneHistory([attempt()], [bad])).toEqual({ ok: false, reason: 'invalid-input' });
+      expect(deriveLaneHistory([attempt()], [bad], types.isProxy)).toEqual({ ok: false, reason: 'invalid-input' });
     }
   });
 
   it('validates review rows of none and unavailable readings too', () => {
     for (const outcome of ['none', 'unavailable']) {
-      const result = deriveLaneHistory([attempt()], [reading({ outcome, review: [reviewRow({ kind: 'other' })] })]);
+      const result = deriveLaneHistory([attempt()], [reading({ outcome, review: [reviewRow({ kind: 'other' })] })], types.isProxy);
       expect(result).toEqual({ ok: false, reason: 'invalid-input' });
     }
   });
@@ -461,6 +489,7 @@ describe('deriveLaneHistory', () => {
     const result = deriveLaneHistory(
       [attempt({ id: 'a', seatSelection: { role: secret } }), attempt({ id: 'b', createdAtIso: '2026-10-27T11:00:00.000Z', artifacts: null, seatSelection: { role: 'review' } })],
       [],
+      types.isProxy,
     );
     expect(result.ok).toBe(true);
     if (result.ok) {

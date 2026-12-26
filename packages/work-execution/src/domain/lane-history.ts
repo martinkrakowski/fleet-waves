@@ -47,7 +47,8 @@ const MAX_ATTEMPT_ID_LENGTH = 200;
 /**
  * The two input snapshots are bounded before their arrays are traversed. The
  * attempt snapshot admits at most 500 attempts; the receipt snapshot admits at
- * most 100 receipt readings and therefore at most 100 review rows per reading.
+ * most 500 receipt readings (one per attempt), and the parser bounds each
+ * reading to at most 100 review rows.
  */
 const ATTEMPT_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 8,
@@ -59,12 +60,17 @@ const ATTEMPT_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
 const RECEIPT_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 8,
   maxKeys: 64,
-  maxArrayLength: LANE_HISTORY_MAX_RECEIPTS_PER_ATTEMPT,
-  maxNodes: 500_000,
+  maxArrayLength: LANE_HISTORY_MAX_ATTEMPTS,
+  maxNodes: 2_000_000,
   maxStringLength: 1024,
 });
 
-const NEVER_A_PROXY: IsProxy = () => false;
+// Fail closed when no detector is injected: an object cannot be proven not to
+// be a Proxy, so it is treated as one and refused. The snapshot also runs the
+// detector on its own limits argument, which is one of this module's frozen
+// constants and so the only trusted objects.
+const REFUSE_ALL_OBJECTS: IsProxy = (value) =>
+  value !== ATTEMPT_SNAPSHOT_LIMITS && value !== RECEIPT_SNAPSHOT_LIMITS;
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 const UNREADABLE_SNAPSHOT_REASONS: ReadonlySet<PlainDataRefusalReason> = new Set<PlainDataRefusalReason>([
   'proxy',
@@ -153,13 +159,14 @@ type ReceiptsParseResult =
 /**
  * Derive the lane history from unknown attempt and receipt inputs. Each input
  * is snapshotted once before it is traversed, so a getter or Proxy trap never
- * runs. `isProxy` is the caller's detector (production: `types.isProxy`); the
- * default cannot identify a Proxy but still refuses accessors and cycles.
+ * runs. `isProxy` is the caller's detector (production: `types.isProxy`); when
+ * omitted or not a function, every object is refused as a potential Proxy, so
+ * there is no fail-open default.
  */
 export function deriveLaneHistory(
   attempts: unknown,
   receipts: unknown,
-  isProxy: IsProxy = NEVER_A_PROXY,
+  isProxy: IsProxy = REFUSE_ALL_OBJECTS,
 ): LaneHistoryResult {
   const attemptSnapshot = snapshotPlainData(attempts, isProxy, ATTEMPT_SNAPSHOT_LIMITS);
   if (!attemptSnapshot.ok) {
@@ -411,7 +418,7 @@ function parseReceipts(input: unknown): ReceiptsParseResult {
   if (!Array.isArray(input)) {
     return { ok: false, reason: 'invalid-input' };
   }
-  if (input.length > LANE_HISTORY_MAX_RECEIPTS_PER_ATTEMPT) {
+  if (input.length > LANE_HISTORY_MAX_ATTEMPTS) {
     return { ok: false, reason: 'too-large' };
   }
   const seenAttemptIds = new Set<string>();
