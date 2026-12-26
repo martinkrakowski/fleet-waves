@@ -36,6 +36,7 @@ import { stoppedAttemptAdvancedHead } from './facts.js';
 import { startReviewsInFlight } from './review-fix.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { worktreeRecoveryPatchInputsValid } from './prepare-dispatch.js';
+import { takeEditsOut } from './take-edits-out.js';
 import { editOnlyUnknownDetail } from '../CommitEditOnlyAttemptUseCase.use-case.js';
 
 /**
@@ -561,53 +562,35 @@ async function waitOnUnreadableCollectManifest(
 /**
  * SN1 / CB8: after a `diff-findings`, `outside-allowed-paths` or
  * `staged-content-findings` commit refusal the worktree keeps edits outside
- * the owned paths. They are preserved as a patch outside the worktree
- * (deterministic path `<worktree>.<attempt>.outside-owned.patch`), the
- * tracked edits are reset to the head and the untracked files are removed,
- * so the next attempt starts from a clean worktree. A missing recovery port,
- * invalid patch inputs, an attempt without a conducted runner, a missing
- * optional method or a failed step never throws and never blocks the refusal:
- * the refused journal result (the refusal's own reason code) and the
- * `step-refused` / `collect` park happen regardless.
+ * the owned paths. They are saved as a patch outside the worktree
+ * (deterministic path `<worktree>.<attempt>.outside-owned.patch`) and then
+ * taken out with the reverse of that patch, so only what the patch holds
+ * leaves the worktree. A missing port, invalid patch inputs, an attempt
+ * without a conducted runner, or a step that cannot be done leaves the
+ * worktree as it is and never blocks the refusal: the refused journal result
+ * (the refusal's own reason code) and the `step-refused` / `collect` park
+ * happen regardless.
  */
 async function normalizeRefusedWorktree(
   ctx: AdvanceStepContext,
   latest: AttemptRecord,
 ): Promise<void> {
-  const recovery = ctx.deps.worktreeRecovery;
-  if (recovery === undefined) {
+  const { worktreeRecovery, savedEdits } = ctx.deps;
+  if (worktreeRecovery === undefined) {
     return;
   }
   const runner = conductedRunnerOf(latest);
   if (runner === null || !worktreeRecoveryPatchInputsValid(latest.worktreePath, latest.id)) {
     return;
   }
-  const patchPath = latest.worktreePath + '.' + latest.id + '.outside-owned.patch';
-  try {
-    const preserved = recovery.preserveWorktreeEdits === undefined
-      ? null
-      : await recovery.preserveWorktreeEdits({
-          worktreePath: latest.worktreePath,
-          patchPath,
-          recordedHost: runner,
-        });
-    if (preserved === null || preserved.outcome !== 'preserved') {
-      return;
-    }
-    // The preserved patch holds the tracked edits AND the untracked files; only
-    // now is anything reset or removed. A failed reset skips the clean.
-    if (recovery.resetWorktreeToHead !== undefined) {
-      const reset = await recovery.resetWorktreeToHead({ worktreePath: latest.worktreePath, recordedHost: runner });
-      if (reset.outcome !== 'reset') {
-        return;
-      }
-    }
-    if (recovery.removeUntrackedFiles !== undefined) {
-      await recovery.removeUntrackedFiles({ worktreePath: latest.worktreePath, recordedHost: runner });
-    }
-  } catch {
-    // The refusal is already decided; a failed cleanup never throws.
-  }
+  await takeEditsOut(
+    { worktreeRecovery, savedEdits },
+    {
+      worktreePath: latest.worktreePath,
+      patchPath: latest.worktreePath + '.' + latest.id + '.outside-owned.patch',
+      recordedHost: runner,
+    },
+  );
 }
 
 /** `acceptanceChecks` of a frozen manifest: a non-empty array of non-empty strings, else null. */

@@ -855,6 +855,9 @@ const FUTURE_RUN: Outcome = {
   evidence: ["refusal:future-run-timestamp"],
 };
 
+/** A timestamp recorded this far ahead of the pass's clock at most is still accepted. */
+const GATE_CLOCK_SLACK_MS = 60_000;
+
 /** Whole minutes of the oldest age, 0 when there is none. */
 function oldestWholeMinutes(agesMs: readonly number[]): number {
   return Math.floor(Math.max(0, ...agesMs) / 60_000);
@@ -870,8 +873,8 @@ function sinceAges(p: unknown, key: string, nowMs: number): { readonly ages: rea
     const since = own(raw, key);
     if (!isZonedIsoDateTime(since)) return MALFORMED;
     const ageMs = nowMs - Date.parse(since);
-    if (ageMs < 0) future = true;
-    ages.push(ageMs);
+    if (ageMs < -GATE_CLOCK_SLACK_MS) future = true;
+    ages.push(Math.max(0, ageMs));
   }
   return future ? FUTURE_RUN : { ages };
 }
@@ -960,8 +963,6 @@ const GATE_REPEAT_KEYS: readonly string[] = ["signature", "runId", "failedAtIso"
 const GATE_SIGNATURE = /^[A-Za-z0-9._:/-]{1,64}$/;
 const GATE_RUN_ID_MAX_CHARS = 128;
 const GATE_CUT_KEYS: readonly string[] = ["rows", "cut"];
-/** A failure recorded while the pass was reading is this far ahead of the pass's clock at most. */
-const GATE_CLOCK_SLACK_MS = 60_000;
 
 interface GateRepeat {
   readonly signature: string;

@@ -55,6 +55,7 @@ import type {
   PreserveWorktreeEditsRequest,
   PreserveWorktreeEditsResult,
   RemoveUntrackedFilesRequest,
+  VerifySavedPatchRequest,
   ResetWorktreeToHeadRequest,
   ResetWorktreeToHeadResult,
 } from '../../ports/out/WorkspacePort.out-port.js';
@@ -505,6 +506,11 @@ async function makeHarness(
               resetRequests.push(request);
               return resetAnswer(request);
             },
+            verifySavedPatchExact: async () => true,
+          },
+          savedEdits: {
+            readStagedDifference: async () => ({ outcome: 'none' as const }),
+            revertSavedPatch: async () => ({ outcome: 'applied' as const }),
           },
         }
       : {}),
@@ -779,9 +785,14 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
     readonly result: AdvanceLaneRunResult;
     readonly collectRequests: unknown[];
     readonly cleanRequests: RemoveUntrackedFilesRequest[];
+    readonly verifyRequests: unknown[];
+    readonly readRequests: unknown[];
+    readonly revertRequests: { readonly patchPath: string }[];
   }
 
   interface CollectBodyOptions {
+    /** What the exact-patch comparison answers, in place of the harness fake's. */
+    readonly patchExact?: boolean;
     /** Replaces the run journal the body appends to (e.g. one whose result append fails). */
     readonly runJournal?: AdvanceLaneRunDependencies['runJournal'];
     /** The intent is already journaled (a re-run of the same collect). */
@@ -813,6 +824,9 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
   ): Promise<CollectBodyRun> {
     const collectRequests: unknown[] = [];
     const cleanRequests: RemoveUntrackedFilesRequest[] = [];
+    const verifyRequests: unknown[] = [];
+    const readRequests: unknown[] = [];
+    const revertRequests: { readonly patchPath: string }[] = [];
     const commitEditOnlyAttempt = {
       commitEditOnlyAttempt: async () => {
         const next = commitOutcomes.shift();
@@ -836,21 +850,47 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
         events.push(name + ((await refusedResultJournaled(harness)) ? ':after-journal' : ':before-journal'));
       }
     };
-    const tracedRecovery = baseRecovery === undefined || events === undefined
+    const tracedRecovery = baseRecovery === undefined
       ? baseRecovery
       : {
           ...baseRecovery,
-          preserveWorktreeEdits: async (request: PreserveWorktreeEditsRequest) => {
-            await trace('preserve');
-            return baseRecovery.preserveWorktreeEdits!(request);
-          },
+          ...(baseRecovery.preserveWorktreeEdits === undefined ? {} : {
+            preserveWorktreeEdits: async (request: PreserveWorktreeEditsRequest) => {
+              await trace('preserve');
+              return baseRecovery.preserveWorktreeEdits!(request);
+            },
+          }),
+          ...(baseRecovery.verifySavedPatchExact === undefined ? {} : {
+            verifySavedPatchExact: async (request: VerifySavedPatchRequest) => {
+              await trace('verify');
+              verifyRequests.push(request);
+              return options.patchExact ?? baseRecovery.verifySavedPatchExact!(request);
+            },
+          }),
           resetWorktreeToHead: async (request: ResetWorktreeToHeadRequest) => {
             await trace('reset');
             return baseRecovery.resetWorktreeToHead!(request);
           },
-          removeUntrackedFiles: async (request: RemoveUntrackedFilesRequest) => {
-            await trace('clean');
-            return baseRecovery.removeUntrackedFiles!(request);
+          ...(baseRecovery.removeUntrackedFiles === undefined ? {} : {
+            removeUntrackedFiles: async (request: RemoveUntrackedFilesRequest) => {
+              await trace('clean');
+              return baseRecovery.removeUntrackedFiles!(request);
+            },
+          }),
+        };
+    const baseSaved = harness.deps.savedEdits;
+    const tracedSaved: AdvanceLaneRunDependencies['savedEdits'] = baseSaved === undefined
+      ? undefined
+      : {
+          readStagedDifference: async (request) => {
+            await trace('read');
+            readRequests.push(request);
+            return baseSaved.readStagedDifference!(request);
+          },
+          revertSavedPatch: async (request) => {
+            await trace('revert');
+            revertRequests.push(request);
+            return baseSaved.revertSavedPatch!(request);
           },
         };
     const ctx = {
@@ -858,6 +898,7 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
         ...harness.deps,
         ...(options.runJournal === undefined ? {} : { runJournal: options.runJournal }),
         ...(tracedRecovery === undefined ? {} : { worktreeRecovery: tracedRecovery }),
+        ...(tracedSaved === undefined ? {} : { savedEdits: tracedSaved }),
         commitEditOnlyAttempt,
         collectAttemptArtifacts: options.collectPort ?? {
           collectAttemptArtifacts: async (request: unknown) => {
@@ -881,10 +922,10 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
       { runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER },
       collectKey(0, 1, 2),
     );
-    return { result, collectRequests, cleanRequests };
+    return { result, collectRequests, cleanRequests, verifyRequests, readRequests, revertRequests };
   }
 
-  it('4. a diff-findings commit refusal journals first, then preserves, resets and cleans in that order', async () => {
+  it('4. a diff-findings commit refusal journals first, then saves the edits and takes them out', async () => {
     const harness = await makeHarness(
       runRecord({ attemptIds: ['attempt-example-1', 'attempt-example-2'] }),
       [seat0Cancelled(), endedCollectAttempt()],
@@ -903,17 +944,16 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
       result: 'refused',
       reasonCode: 'edit-only-diff-findings',
     });
-    // Ordering: the refused result is journaled before anything is preserved,
-    // reset or cleaned, and the preserve comes before the reset and the clean.
-    expect(events).toEqual(['preserve:after-journal', 'reset:after-journal', 'clean:after-journal']);
+    // Ordering: the refused result is journaled before anything is read,
+    // saved or taken out, and the patch is compared before it is reversed.
+    expect(events).toEqual(['read:after-journal', 'preserve:after-journal', 'verify:after-journal', 'revert:after-journal']);
     expect(harness.preserveRequests).toHaveLength(1);
     expect(harness.preserveRequests[0]!.patchPath).toBe(WORKTREE + '.attempt-example-2.outside-owned.patch');
     expect(harness.preserveRequests[0]!.worktreePath).toBe(WORKTREE);
     expect(harness.preserveRequests[0]!.recordedHost).toEqual(CONDUCTED_RUNNER);
-    expect(harness.resetRequests).toHaveLength(1);
-    expect(harness.resetRequests[0]!.worktreePath).toBe(WORKTREE);
-    expect(run.cleanRequests).toHaveLength(1);
-    expect(run.cleanRequests[0]!.worktreePath).toBe(WORKTREE);
+    expect(run.revertRequests.map((request) => request.patchPath)).toEqual([harness.preserveRequests[0]!.patchPath]);
+    expect(harness.resetRequests).toEqual([]);
+    expect(run.cleanRequests).toEqual([]);
     expect(run.collectRequests).toEqual([]);
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(entries).toContainEqual(
@@ -932,8 +972,9 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
     ]);
     expect(run.result).toMatchObject({ result: 'refused', reasonCode: 'staged-content-findings' });
     expect(harness.preserveRequests).toHaveLength(1);
-    expect(harness.resetRequests).toHaveLength(1);
-    expect(run.cleanRequests).toHaveLength(1);
+    expect(run.revertRequests).toHaveLength(1);
+    expect(harness.resetRequests).toEqual([]);
+    expect(run.cleanRequests).toEqual([]);
   });
 
   it('4c. a merge-state-present refusal parks as edit-only-refused and touches no recovery port', async () => {
@@ -951,7 +992,7 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
     expect(run.cleanRequests).toEqual([]);
   });
 
-  it('4d. a preserve that fails skips the reset and the clean, and the refusal is still journaled', async () => {
+  it('4d. a preserve that fails takes nothing out, and the refusal is still journaled', async () => {
     const harness = await makeHarness(
       runRecord({ attemptIds: ['attempt-example-1', 'attempt-example-2'] }),
       [seat0Cancelled(), endedCollectAttempt()],
@@ -966,28 +1007,32 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
       { events },
     );
     expect(run.result).toMatchObject({ result: 'refused', reasonCode: 'edit-only-diff-findings' });
-    expect(events).toEqual(['preserve:after-journal']);
+    expect(events).toEqual(['read:after-journal', 'preserve:after-journal']);
     expect(harness.resetRequests).toEqual([]);
     expect(run.cleanRequests).toEqual([]);
     expect(run.collectRequests).toEqual([]);
   });
 
-  it('4e. a failed reset skips the clean', async () => {
+  it('4e. a patch that is not the worktree takes nothing out, and the refusal is still journaled', async () => {
     const harness = await makeHarness(
       runRecord({ attemptIds: ['attempt-example-1', 'attempt-example-2'] }),
       [seat0Cancelled(), endedCollectAttempt()],
       { wireRecovery: true },
     );
-    harness.setResetAnswer(async () => ({ outcome: 'refused', reason: 'untracked-obstructs' }));
-    const run = await collectBodyWith(harness, [
-      { outcome: 'refused', reason: 'diff-findings', findings: [] },
-    ]);
+    const run = await collectBodyWith(
+      harness,
+      [{ outcome: 'refused', reason: 'diff-findings', findings: [] }],
+      undefined,
+      { patchExact: false },
+    );
     expect(run.result).toMatchObject({ result: 'refused', reasonCode: 'edit-only-diff-findings' });
-    expect(harness.preserveRequests).toHaveLength(1);
+    expect(run.verifyRequests).toHaveLength(1);
+    expect(run.revertRequests).toEqual([]);
+    expect(harness.resetRequests).toEqual([]);
     expect(run.cleanRequests).toEqual([]);
   });
 
-  it('4f. a failed journal append resets and cleans nothing, and the re-run parks without collecting', async () => {
+  it('4f. a failed journal append takes nothing out, and the re-run parks without collecting', async () => {
     const harness = await makeHarness(
       runRecord({ attemptIds: ['attempt-example-1', 'attempt-example-2'] }),
       [seat0Cancelled(), endedCollectAttempt()],
@@ -1009,7 +1054,9 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
       { runJournal: failingJournal },
     );
     expect(first.result.outcome).not.toBe('acted');
-    // The worktree was not touched: nothing preserved, reset or cleaned.
+    // The worktree was not touched: nothing read, saved or taken out.
+    expect(first.readRequests).toEqual([]);
+    expect(first.revertRequests).toEqual([]);
     expect(harness.preserveRequests).toEqual([]);
     expect(harness.resetRequests).toEqual([]);
     expect(first.cleanRequests).toEqual([]);
@@ -1033,15 +1080,24 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
       [seat0Cancelled(), endedCollectAttempt()],
       { wireRecovery: true },
     );
-    const run = await collectBodyWith(harness, [
-      { outcome: 'refused', reason: 'outside-allowed-paths', findings: [] },
-    ]);
+    const events: string[] = [];
+    const run = await collectBodyWith(
+      harness,
+      [{ outcome: 'refused', reason: 'outside-allowed-paths', findings: [] }],
+      undefined,
+      { events },
+    );
     expect(run.result).toMatchObject({ result: 'refused', reasonCode: 'edits-outside-owned-paths' });
-    expect(harness.preserveRequests).toHaveLength(1);
-    expect(harness.resetRequests).toHaveLength(1);
-    expect(run.cleanRequests).toHaveLength(1);
-    expect(run.cleanRequests[0]!.worktreePath).toBe(WORKTREE);
-    expect(run.cleanRequests[0]!.recordedHost).toEqual(CONDUCTED_RUNNER);
+    expect(events).toEqual(['read:after-journal', 'preserve:after-journal', 'verify:after-journal', 'revert:after-journal']);
+    expect(run.revertRequests).toEqual([
+      {
+        worktreePath: WORKTREE,
+        patchPath: WORKTREE + '.attempt-example-2.outside-owned.patch',
+        recordedHost: CONDUCTED_RUNNER,
+      },
+    ]);
+    expect(harness.resetRequests).toEqual([]);
+    expect(run.cleanRequests).toEqual([]);
   });
 
   it('6. another commit refusal keeps edit-only-refused and touches no recovery port', async () => {
@@ -1084,7 +1140,7 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
     expect(run.result).toMatchObject({ result: 'refused', reasonCode: 'edit-only-diff-findings' });
   });
 
-  it('9. a missing removeUntrackedFiles still journals edit-only-diff-findings after preserve and reset, in order', async () => {
+  it('9. a missing removeUntrackedFiles still journals edit-only-diff-findings and takes the edits out, in order', async () => {
     const harness = await makeHarness(
       runRecord({ attemptIds: ['attempt-example-1', 'attempt-example-2'] }),
       [seat0Cancelled(), endedCollectAttempt()],
@@ -1094,19 +1150,18 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
     const run = await collectBodyWith(harness, [
       { outcome: 'refused', reason: 'diff-findings', findings: [] },
     ], {
-      preserveWorktreeEdits: async (request: PreserveWorktreeEditsRequest) => {
-        events.push('preserve:' + ((await refusedResultJournaled(harness)) ? 'after' : 'before') + '-journal');
-        return { outcome: 'preserved', patchPath: request.patchPath, patchBytes: 7 };
-      },
-      resetWorktreeToHead: async () => {
-        events.push('reset:' + ((await refusedResultJournaled(harness)) ? 'after' : 'before') + '-journal');
-        return { outcome: 'reset', headCommit: COMMIT_A };
-      },
-    });
+      preserveWorktreeEdits: async (request: PreserveWorktreeEditsRequest) => ({
+        outcome: 'preserved' as const,
+        patchPath: request.patchPath,
+        patchBytes: 7,
+      }),
+      resetWorktreeToHead: async () => ({ outcome: 'reset' as const, headCommit: COMMIT_A }),
+      verifySavedPatchExact: async () => true,
+    }, { events });
     expect(run.result).toMatchObject({ result: 'refused', reasonCode: 'edit-only-diff-findings' });
-    expect(events).toEqual(['preserve:after-journal', 'reset:after-journal']);
-    expect(run.cleanRequests).toEqual([]); // no removeUntrackedFiles was wired
-    expect(harness.resetRequests).toEqual([]); // the override recovery ran, not the harness fake
+    expect(events).toEqual(['read:after-journal', 'preserve:after-journal', 'verify:after-journal', 'revert:after-journal']);
+    expect(run.cleanRequests).toEqual([]);
+    expect(harness.preserveRequests).toEqual([]); // the override recovery ran, not the harness fake
     expect(run.collectRequests).toEqual([]);
   });
 
@@ -1293,7 +1348,9 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
 
     it('a recording that throws changes neither the refusal nor the cleanup', async () => {
       const harness = await endedHarness();
+      const events: string[] = [];
       const run = await collectBodyWith(harness, [DIFF_FINDINGS], undefined, {
+        events,
         collectPort: {
           collectAttemptArtifacts: async () => ({ outcome: 'refused', reason: 'unused' }),
           recordEndedAttemptUsage: async () => {
@@ -1303,7 +1360,9 @@ describe('AdvanceLaneRunUseCase round-0 pivot handover (GB3c)', () => {
       });
 
       expect(run.result).toMatchObject({ result: 'refused', reasonCode: 'edit-only-diff-findings' });
-      expect(run.cleanRequests).toHaveLength(1);
+      expect(events).toEqual(['read:after-journal', 'preserve:after-journal', 'verify:after-journal', 'revert:after-journal']);
+      expect(harness.resetRequests).toEqual([]);
+      expect(run.cleanRequests).toEqual([]);
     });
   });
 
