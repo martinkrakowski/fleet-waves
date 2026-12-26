@@ -55,6 +55,8 @@ export type AttemptStoreComparison =
       readonly differing: AttemptIdSet;
       readonly onlyInFile: AttemptIdSet;
       readonly onlyInDatabase: AttemptIdSet;
+      /** True when there was no `attempts.json` to read, so the file side is empty. */
+      readonly fileMissing: boolean;
       /** Lines in the shadow error file, or `null` when that file cannot be read. */
       readonly shadowErrorLines: number | null;
     }
@@ -93,19 +95,24 @@ function byId(records: readonly AttemptRecord[]): Map<string, AttemptRecord> {
   return map;
 }
 
-/** The records of `attempts.json`; a missing file is an empty list. */
-async function readFileRecords(stateDir: string): Promise<Map<string, AttemptRecord>> {
+interface FileRecords {
+  readonly records: Map<string, AttemptRecord>;
+  readonly missing: boolean;
+}
+
+/** The records of `attempts.json`; a missing file is an empty list. Any other failure to read it is a refusal. */
+async function readFileRecords(stateDir: string): Promise<FileRecords> {
   const target = path.join(stateDir, 'attempts.json');
   const read = await readBoundedStoreBytes(target, ATTEMPT_STORE_MAX_BYTES).catch(() => {
     throw new Refused('file-unreadable');
   });
-  if (read.status === 'missing') return new Map();
+  if (read.status === 'missing') return { records: new Map(), missing: true };
   if (read.status !== 'ok') throw new Refused('file-unreadable');
   if (readStoreMarker(read.bytes, 'attempts').kind === 'marker') throw new Refused('already-switched');
   const inspection = inspectVersionedRecordListBytes(read.bytes, parseVersionedAttemptStateRecord);
   if (inspection.status === 'unknown-version') throw new Refused('unknown-version');
   if (inspection.status !== 'ok') throw new Refused('file-unreadable');
-  return byId(inspection.records);
+  return { records: byId(inspection.records), missing: false };
 }
 
 function modeOf(statements: StateStatements): unknown {
@@ -192,7 +199,7 @@ export async function startAttemptShadow(
   options: StartAttemptShadowOptions = {},
 ): Promise<AttemptShadowStart> {
   return underFileLock(stateDir, async () => {
-    const file = await readFileRecords(stateDir);
+    const { records: file } = await readFileRecords(stateDir);
     const database = openStateDatabase({ filePath: databasePath(stateDir), create: true });
     try {
       ensureWorkExecutionSchema(database);
@@ -237,7 +244,10 @@ async function shadowErrorLines(stateDir: string): Promise<number | null> {
   try {
     const read = await readBoundedStoreBytes(path.join(stateDir, SHADOW_ERROR_FILE_NAME), limit);
     if (read.status === 'missing') return 0;
-    return read.status === 'ok' ? read.bytes.toString('utf8').split('\n').length - 1 : null;
+    if (read.status !== 'ok') return null;
+    // An unfinished last line counts too: a switch refuses on any byte of this file.
+    const lines = read.bytes.toString('utf8').split('\n');
+    return lines.at(-1) === '' ? lines.length - 1 : lines.length;
   } catch {
     return null;
   }
@@ -255,13 +265,14 @@ export async function compareAttemptStores(stateDir: string): Promise<AttemptSto
   }
   return underFileLock(stateDir, async () => {
     const file = await readFileRecords(stateDir);
-    const found = differencesOf(file, readShadowRows(stateDir));
+    const found = differencesOf(file.records, readShadowRows(stateDir));
     return {
       ok: true as const,
       equal: found.equal,
       differing: idSet(found.differing),
       onlyInFile: idSet(found.onlyInFile),
       onlyInDatabase: idSet(found.onlyInDatabase),
+      fileMissing: file.missing,
       shadowErrorLines: await shadowErrorLines(stateDir),
     };
   });

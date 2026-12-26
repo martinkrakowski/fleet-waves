@@ -417,6 +417,15 @@ describe('DispatchAttemptUseCase: the reservation seat tool chooses the runner (
     expect(setup.workspace.calls[0]?.recordedHost?.remotePort).toBe(null);
   });
 
+  it('journals an agy failure code as written and keeps the refusal a plain runner refusal', async () => {
+    const reason = 'agy run failed (exit 1; action-denied:command)';
+    const setup = makeDispatchSetup({ reservationSeatTool: 'agy', agyStartResult: { outcome: 'refused', reason } });
+    expect(await setup.useCase.dispatchAttempt(setup.request)).toEqual({ outcome: 'refused', reason });
+    const entry = setup.journal.entries.at(-1);
+    expect(entry?.detail).toBe(reason);
+    expect(entry?.stopReason).toBe('runner-refused');
+  });
+
   it('a rate-limited agy refusal is a model-refusal class', async () => {
     const setup = makeDispatchSetup({
       reservationSeatTool: 'agy',

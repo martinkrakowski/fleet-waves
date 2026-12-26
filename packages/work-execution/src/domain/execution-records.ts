@@ -475,6 +475,8 @@ export function laneWorktreeOf(attempt: {
 /** Scoped operator seat override accepted at dispatch. */
 export interface AttemptSeatOverrideRecord {
   readonly model: string;
+  /** The runner tool of the override's seat, when the override names one. Records without it stay valid. */
+  readonly seatTool?: RunnerKind;
   readonly agent?: string;
   readonly variant?: string;
   readonly reason: string;

@@ -76,7 +76,22 @@ describe('attempt dispatch seat override shape', () => {
     expect(code).toBe(1);
     expect(result).toEqual({
       outcome: 'refused',
-      reason: 'Seat override accepts only model, agent, variant, reason, setBy and expiresAtIso',
+      reason: 'Seat override accepts only model, seatTool, agent, variant, reason, setBy and expiresAtIso',
+    });
+    expect(stateFiles()).toEqual(before);
+  });
+
+  it('refuses a seat tool that differs from the reserved tool and leaves the state directory unchanged', async () => {
+    const { request, dispatch, stateFiles } = await prepare('tool');
+    const before = stateFiles();
+    const seatOverride = { ...override, seatTool: 'agy' };
+
+    const { code, result } = await dispatch(['--json', JSON.stringify({ ...request, seatOverride })]);
+
+    expect(code).toBe(1);
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: 'Seat override tool does not match the reservation seat tool',
     });
     expect(stateFiles()).toEqual(before);
   });
