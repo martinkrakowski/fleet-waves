@@ -953,24 +953,45 @@ export function pendingStopIntentKeys(
     return [];
   }
   const items = snapshot.value;
+  const closed = collectClosedResultKeys(items);
+  return collectPendingStopIntentKeys(items, runId, closed);
+}
+
+function snapshotRecord(item: unknown): Record<string, unknown> | null {
+  return typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : null;
+}
+
+function collectClosedResultKeys(items: readonly unknown[]): Set<string> {
   const closed = new Set<string>();
   for (const item of items) {
-    if (typeof item !== 'object' || item === null) {
-      continue;
-    }
-    const entry = item as Record<string, unknown>;
-    if (entry.kind === 'result' && typeof entry.key === 'string' && !isNonFinalLaneRunOutcome(entry.outcome)) {
+    const entry = snapshotRecord(item);
+    if (
+      entry !== null &&
+      entry.kind === 'result' &&
+      typeof entry.key === 'string' &&
+      !isNonFinalLaneRunOutcome(entry.outcome)
+    ) {
       closed.add(entry.key);
     }
   }
+  return closed;
+}
+
+function collectPendingStopIntentKeys(
+  items: readonly unknown[],
+  runId: string,
+  closed: ReadonlySet<string>,
+): readonly string[] {
   const pending: string[] = [];
   const seen = new Set<string>();
   for (const item of items) {
-    if (typeof item !== 'object' || item === null) {
-      continue;
-    }
-    const entry = item as Record<string, unknown>;
-    if (entry.kind !== 'intent' || entry.runId !== runId || typeof entry.key !== 'string') {
+    const entry = snapshotRecord(item);
+    if (
+      entry === null ||
+      entry.kind !== 'intent' ||
+      entry.runId !== runId ||
+      typeof entry.key !== 'string'
+    ) {
       continue;
     }
     if (seen.has(entry.key) || closed.has(entry.key) || parseLaneRunKey(entry.key)?.kind !== 'stop') {
