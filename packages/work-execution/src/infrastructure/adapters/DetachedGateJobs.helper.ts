@@ -182,6 +182,9 @@ if [ "$now" -ge "$deadline" ]; then
 fi
 if [ -n "$pid" ] && ! alive; then
   if [ -f "$dir/exit" ]; then read code ended mac < "$dir/exit"; echo "FINISHED $start $deadline $code $ended $mac"; exit 0; fi
+  sleep 0.2
+  if [ -f "$dir/timed-out" ]; then echo "TIMEOUT $start $deadline"; exit 0; fi
+  if [ -f "$dir/exit" ]; then read code ended mac < "$dir/exit"; echo "FINISHED $start $deadline $code $ended $mac"; exit 0; fi
   echo "DIED $start $deadline"; exit 0
 fi
 echo "RUNNING $start $deadline"`;
@@ -479,6 +482,18 @@ export interface DetachedGateJobsOptions {
   readonly repository?: string;
   /** The conductor driver fence, sent as the epoch of a `gate.start` call; read once per start. */
   readonly driverFence?: () => number;
+  /** How often a job read as died is read again before that is accepted; 0 to 10, default 3. */
+  readonly diedRetryCount?: number;
+  /** The wait before each of those reads in milliseconds; 0 to 2000, default 250. */
+  readonly diedRetryDelayMs?: number;
+}
+
+/** One read of a job: a result to hand back, or a `died` status that is still to be read again. */
+type JobRead = DetachedPollResult | { readonly state: 'died'; readonly parsed: ParsedStatus };
+
+function boundedOption(value: number | undefined, fallback: number, max: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(0, Math.trunc(value)));
 }
 
 export interface DetachedPollRequest {
@@ -1063,19 +1078,53 @@ export class DetachedGateJobs {
     return pending;
   }
 
+  /**
+   * A wrapper can be gone before its exit file is visible, so a `died` read is read again a bounded number of
+   * times. Any other readable status wins; when none arrives the first `died` status stands.
+   */
+  private async settleDied(
+    request: DetachedPollRequest,
+    first: JobRead,
+    again: (read: DetachedPollRequest) => Promise<JobRead>,
+  ): Promise<DetachedPollResult> {
+    if (first.state !== 'died') return first;
+    const count = boundedOption(this.options.diedRetryCount, 3, 10);
+    const delayMs = boundedOption(this.options.diedRetryDelayMs, 250, 2000);
+    try {
+      for (let attempt = 0; attempt < count; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        const next = await again({ ...request, mode: 'read' });
+        if (next.state === 'died') continue;
+        if (next.state === 'unreachable') break;
+        return next;
+      }
+    } catch {
+      // A failed re-read leaves the first status as it was.
+    }
+    return this.finishPoll(request, first.parsed);
+  }
+
   private async answerPollFromVerb(request: DetachedPollRequest, outcome: GatePollVerbOutcome): Promise<DetachedPollResult> {
+    return this.settleDied(request, await this.readVerbAnswer(request, outcome), async (read) => {
+      const verbs = hostVerbsOf(this.executor);
+      if (verbs === undefined) return this.readOverSsh(read);
+      return this.readVerbAnswer(read, await pollGateJobOverVerb(verbs, read.jobRef));
+    });
+  }
+
+  private async readVerbAnswer(request: DetachedPollRequest, outcome: GatePollVerbOutcome): Promise<JobRead> {
     if (outcome.kind === 'transport') {
       noteVerbFallback();
-      return this.pollOverSsh(request);
+      return this.readOverSsh(request);
     }
     if (outcome.kind === 'refusal') {
       // `internal` is a job the agent cannot read (for example a ptrace-refused job); ssh answers that at once.
-      if (outcome.code === 'internal') return this.pollOverSsh(request);
+      if (outcome.code === 'internal') return this.readOverSsh(request);
       return { state: 'unreachable', run: failedRun(`gate job poll refused by host agent: ${outcome.code}`, 'spawn-error') };
     }
     const { state, start, deadline, code, ended, mac } = outcome.result;
     // An overdue job is handed to ssh, which kills it and writes `timed-out`; the agent only reads.
-    if (state === 'TIMEOUT') return this.pollOverSsh(request);
+    if (state === 'TIMEOUT') return this.readOverSsh(request);
     if (state === 'LOST') {
       return { state: 'done', run: failedRun('gate job record is gone from the host', 'spawn-error'), elapsedMs: 0 };
     }
@@ -1084,13 +1133,13 @@ export class DetachedGateJobs {
     }
     if (state === 'RUNNING') {
       const nowMs = this.options.nowMs ?? Date.now;
-      if (deadline * 1000 <= nowMs()) return this.pollOverSsh(request);
+      if (deadline * 1000 <= nowMs()) return this.readOverSsh(request);
       return { state: 'running', startedAtMs: start * 1000, deadlineMs: deadline * 1000 };
     }
     if (state === 'FINISHED' && (code === null || ended === null)) {
       return { state: 'unreachable', run: failedRun('gate job poll did not complete', 'spawn-error') };
     }
-    return this.finishPoll(request, {
+    return this.readTerminal(request, {
       kind: state,
       startedAtMs: start * 1000,
       deadlineMs: deadline * 1000,
@@ -1102,6 +1151,10 @@ export class DetachedGateJobs {
   }
 
   private async pollOverSsh(request: DetachedPollRequest): Promise<DetachedPollResult> {
+    return this.settleDied(request, await this.readOverSsh(request), (read) => this.readOverSsh(read));
+  }
+
+  private async readOverSsh(request: DetachedPollRequest): Promise<JobRead> {
     const seconds = Math.max(1, Math.ceil(request.timeoutMs / 1000));
     let status: CommandRunResult;
     try {
@@ -1145,7 +1198,11 @@ export class DetachedGateJobs {
     if (parsed.kind === 'NOTOOLS') {
       return { state: 'done', run: failedRun('gate host lacks timeout or python3; no job started', 'spawn-error'), elapsedMs: 0 };
     }
-    return this.finishPoll(request, parsed);
+    return this.readTerminal(request, parsed);
+  }
+
+  private async readTerminal(request: DetachedPollRequest, parsed: ParsedStatus): Promise<JobRead> {
+    return parsed.kind === 'DIED' ? { state: 'died', parsed } : this.finishPoll(request, parsed);
   }
 
   /** The terminal states, with the output tails read over ssh and the MAC checked. */
