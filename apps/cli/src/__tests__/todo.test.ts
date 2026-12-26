@@ -574,7 +574,7 @@ describe('todo through the composed runtime', () => {
     const { runtime, read } = fakes();
     const io = captureIo();
     expect(await runCli(['--help'], io, runtime)).toBe(0);
-    expect(io.out()).toContain('  todo [--project <id>] [--kind <kind>] [--all] [--json]\n');
+    expect(io.out()).toContain('  todo [--project <id>] [--kind <kind>] [--all] [--json] [--digest [--since <iso>]]\n');
     const code = await runCliWith(['todo'], captureIo(), runtime, 20, { now: () => NOW });
     expect(code).toBe(0);
     expect(read.mock.calls).toEqual([[{ nowIso: NOW.toISOString() }]]);
