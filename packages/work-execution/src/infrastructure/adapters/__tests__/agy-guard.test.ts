@@ -7,7 +7,12 @@ import type {
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AgyGuardCheckResult, AgyGuardPort } from '../../../application/ports/out/AgyGuardPort.out-port.js';
 import type { StartRunnerSessionRequest } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
-import { agyGuardCheckRecord } from '../../../domain/agy-guard-check.js';
+import {
+  agyGuardCheckRecord,
+  agyGuardFailedChecks,
+  type AgyGuardCheckCode,
+  type AgyGuardEvidence,
+} from '../../../domain/agy-guard-check.js';
 import { AGY_RUNNER_ENV_ALLOWLIST, AgyRunnerAdapter } from '../AgyRunnerAdapter.adapter.js';
 import { AgyGuardAdapter } from '../AgyGuardAdapter.adapter.js';
 
@@ -66,7 +71,7 @@ describe('AgyGuardAdapter', () => {
     for (const call of executor.calls) {
       expect(call.argv).toEqual(['ssh', '-o', 'BatchMode=yes', 'guard-host', COMMAND]);
       expect(call.argv[4]).toBe(COMMAND);
-      expect(call.options).toBeUndefined();
+      expect(call.options).toEqual({ timeoutMs: 120_000 });
     }
 
     for (const [alias, command] of [
@@ -137,6 +142,30 @@ describe('AgyGuardAdapter', () => {
     expect(result).toMatchObject({ outcome: 'changed', reason: 'changed', evidence: { exitCode: 1, checks: [code] } });
     expect(agyGuardCheckRecord('before-run', result)).toMatchObject({ callPoint: 'before-run', outcome: recorded });
     expect(JSON.stringify(result)).not.toMatch(/example|listed|lanes/);
+  });
+
+  it('refuses as unavailable when the check reaches its time limit', async () => {
+    // Answers only when it is given a limit, as a hung ssh would under the executor.
+    const hung: CommandExecutorPort = {
+      run: (_argv, options) =>
+        options?.timeoutMs === undefined
+          ? new Promise<CommandRunResult>(() => undefined)
+          : Promise.resolve({ exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '', errorCode: 'timeout' }),
+    };
+    expect(await adapterFor(hung).check()).toMatchObject({
+      outcome: 'unavailable',
+      evidence: { exitCode: null, checks: ['no-exit-status'] },
+    });
+  });
+
+  it('adds unclassified to a named check for any other failure line, never for a listing', () => {
+    const left = 'lane PROCESS LEFT (pid, command): look\n    12 systemd\n    13 sd-pam\n';
+    expect(agyGuardFailedChecks(left)).toEqual(['process-left']);
+    expect(agyGuardFailedChecks("HASHES DIFFER: a pinned file changed\n    changed: /srv/x\n")).toEqual(['pins-changed']);
+    for (const other of ['something new failed', '  FAIL  a check added later']) {
+      expect(agyGuardFailedChecks(`${left}${other}\n`)).toEqual(['process-left', 'unclassified']);
+    }
+    expect(agyGuardFailedChecks(`${left}${'    1 x\n'.repeat(10_000)}`)).toEqual(['process-left', 'unclassified']);
   });
 
   it('measures each check from its own start', async () => {
@@ -244,7 +273,15 @@ class ScriptedGuard implements AgyGuardPort {
   }
 }
 
-const changed: AgyGuardCheckResult = { outcome: 'changed', reason: 'changed' };
+const evidence = (exitCode: number | null, ...checks: AgyGuardCheckCode[]): AgyGuardEvidence => ({
+  checkedAtIso: '2026-12-26T10:00:00.000Z',
+  durationMs: 900,
+  exitCode,
+  checks,
+});
+const clean: AgyGuardCheckResult = { outcome: 'clean', evidence: evidence(0) };
+const changed: AgyGuardCheckResult = { outcome: 'changed', reason: 'changed', evidence: evidence(1, 'pins-changed') };
+const failed: AgyGuardCheckResult = { outcome: 'changed', reason: 'changed', evidence: evidence(1, 'process-left') };
 
 describe('AgyRunnerAdapter with a guard', () => {
   it('a clean pre-check and a clean post-check return started, waiting the settle time between', async () => {
@@ -274,12 +311,54 @@ describe('AgyRunnerAdapter with a guard', () => {
     const first = await adapter.startSession(START_REQUEST);
     expect(first).toEqual({
       outcome: 'runner-unavailable',
-      reason: 'agy guard: pinned hashes changed; security stop, do not retry',
+      reason: 'agy guard: pinned hashes changed; security stop, do not retry (exit 1; pins-changed)',
     });
     expect(agy.calls).toHaveLength(0);
     const second = await adapter.startSession(START_REQUEST);
     expect(second).toMatchObject({ outcome: 'runner-unavailable' });
     expect(guard.checks).toBe(2);
+  });
+
+  it('a failed pre-check that is not a changed pin is the same stop and names its check, never the pins', async () => {
+    const withoutEvidence: AgyGuardCheckResult = { outcome: 'changed', reason: 'changed' };
+    // A sole left process is re-checked (agy-guard-recheck.test.ts); any other check is not.
+    const otherCheck = { ...failed, evidence: { ...failed.evidence!, checks: ['settings-rule' as const] } };
+    for (const [answer, reason] of [
+      [otherCheck, 'agy guard: check failed; security stop, do not retry (exit 1; settings-rule)'],
+      [withoutEvidence, 'agy guard: check failed; security stop, do not retry'],
+    ] as const) {
+      const agy = new FakeExecutor([]);
+      const adapter = new AgyRunnerAdapter({ executor: agy, guard: new ScriptedGuard([answer]) });
+      expect(await adapter.startSession(START_REQUEST)).toEqual({ outcome: 'runner-unavailable', reason });
+      expect(agy.calls).toHaveLength(0);
+    }
+  });
+
+  it('hands over the checks of the latest start once, whatever the start answered', async () => {
+    const leftRule = { ...failed, evidence: evidence(1, 'settings-rule') };
+    const guard = new ScriptedGuard([clean, failed, leftRule]);
+    const agy = new FakeExecutor([exit(0, SUCCESS_JSON)]);
+    const adapter = new AgyRunnerAdapter({ executor: agy, guard });
+    expect(await adapter.startSession(START_REQUEST)).toEqual({
+      outcome: 'refused',
+      reason: 'agy guard: check failed after the run (exit 1; process-left)',
+    });
+    expect(adapter.takeAgyGuardChecks('att-1')).toMatchObject([
+      { callPoint: 'before-run', outcome: 'clean', exitCode: 0, checks: [] },
+      { callPoint: 'after-run', outcome: 'failed', exitCode: 1, durationMs: 900, checks: ['process-left'] },
+    ]);
+    expect(adapter.takeAgyGuardChecks('att-1')).toEqual([]);
+
+    await adapter.startSession(START_REQUEST);
+    expect(adapter.takeAgyGuardChecks('other')).toEqual([]);
+    expect(adapter.takeAgyGuardChecks('att-1')).toMatchObject([{ callPoint: 'before-run', outcome: 'failed' }]);
+  });
+
+  it('keeps the checks of a start that throws', async () => {
+    const guard = new ScriptedGuard([clean, clean]);
+    const adapter = new AgyRunnerAdapter({ executor: new FakeExecutor([{ kind: 'throw', message: 'boom' }]), guard });
+    await expect(adapter.startSession(START_REQUEST)).rejects.toThrow('boom');
+    expect(adapter.takeAgyGuardChecks('att-1')).toHaveLength(2);
   });
 
   it('a busy or unavailable pre-check returns runner-unavailable and does not run the lane', async () => {
@@ -301,20 +380,18 @@ describe('AgyRunnerAdapter with a guard', () => {
   });
 
   it('a non-clean post-check refuses so the lane is not committed', async () => {
-    for (const post of [
-      changed,
-      { outcome: 'busy', reason: 'busy' } as const,
-      { outcome: 'unavailable', reason: 'unavailable' } as const,
-    ]) {
+    for (const [post, reason] of [
+      [changed, 'pinned hashes differ after the run (exit 1; pins-changed)'],
+      [failed, 'check failed after the run (exit 1; process-left)'],
+      [{ outcome: 'busy', reason: 'busy' }, 'check failed after the run'],
+      [{ outcome: 'unavailable', reason: 'unavailable' }, 'check failed after the run'],
+    ] as const) {
       const agy = new FakeExecutor([exit(0, SUCCESS_JSON)]);
       const adapter = new AgyRunnerAdapter({
         executor: agy,
         guard: new ScriptedGuard([{ outcome: 'clean' }, post]),
       });
-      expect(await adapter.startSession(START_REQUEST)).toEqual({
-        outcome: 'refused',
-        reason: 'agy guard: pinned hashes differ after the run',
-      });
+      expect(await adapter.startSession(START_REQUEST)).toEqual({ outcome: 'refused', reason: `agy guard: ${reason}` });
     }
   });
 
@@ -348,20 +425,23 @@ describe('AgyRunnerAdapter with a guard', () => {
     }
   });
 
-  it('a non-started refusal is refused when the pins changed and kept otherwise', async () => {
+  it('a non-started refusal is refused when the guard did not pass and kept otherwise', async () => {
     const failing = exit(1);
-    const changedGuard = new ScriptedGuard([{ outcome: 'clean' }, changed]);
-    expect(
-      await new AgyRunnerAdapter({ executor: new FakeExecutor([failing]), guard: changedGuard }).startSession(
-        START_REQUEST,
-      ),
-    ).toEqual({ outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' });
+    for (const [post, reason] of [
+      [changed, 'agy guard: pinned hashes differ after the run (exit 1; pins-changed)'],
+      [failed, 'agy guard: check failed after the run (exit 1; process-left)'],
+    ] as const) {
+      const guard = new ScriptedGuard([{ outcome: 'clean' }, post]);
+      expect(
+        await new AgyRunnerAdapter({ executor: new FakeExecutor([failing]), guard }).startSession(START_REQUEST),
+      ).toEqual({ outcome: 'refused', reason });
+    }
     const down = new ScriptedGuard([{ outcome: 'clean' }, { outcome: 'unavailable', reason: 'x' }]);
     const kept = await new AgyRunnerAdapter({ executor: new FakeExecutor([failing]), guard: down }).startSession(
       START_REQUEST,
     );
     expect(kept.outcome).toBe('refused');
-    expect(kept.outcome === 'refused' && kept.reason).not.toBe('agy guard: pinned hashes differ after the run');
+    expect(kept.outcome === 'refused' && kept.reason).not.toMatch(/^agy guard/);
   });
 
   it('a post-check that throws propagates so the caller reconciles', async () => {

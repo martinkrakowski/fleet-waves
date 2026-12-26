@@ -210,3 +210,48 @@ describe('PreflightRunnerPairsUseCase heartbeat re-admission (C5)', () => {
     expect(attention.map((body) => (body as { kind: string }).kind)).toEqual(['runner-quarantined', 'capacity-change', 'runner-quarantined']);
   });
 });
+
+describe('PreflightRunnerPairsUseCase skipped probes', () => {
+  const skipped: PreflightVerdict = { ok: false, skipped: 'reserved' };
+
+  it('never offers a pair it has no result for, and raises no notice', async () => {
+    const { useCase, attention, journal } = harness(async (pair) => (pair.kind === 'agy' ? skipped : { ok: true }));
+    await useCase.preflightRunnerPairs(T1);
+    expect(await useCase.isQuarantinedForAdmission(AGY, T1)).toBe(true);
+    expect(await useCase.isQuarantinedForAdmission(OPENCODE, T1)).toBe(false);
+    expect(attention).toEqual([]);
+    expect(journal).toEqual([]);
+  });
+
+  it('forgets an earlier pass without quarantining, so an admission probes again', async () => {
+    let answer: PreflightVerdict = { ok: true };
+    let probes = 0;
+    const { useCase } = harness(async (pair) => {
+      if (pair.kind !== 'agy') return { ok: true };
+      probes += 1;
+      return answer;
+    });
+    await useCase.preflightRunnerPairs(T1);
+    expect(await useCase.isQuarantinedForAdmission(AGY, T1)).toBe(false);
+    expect(probes).toBe(1);
+    answer = skipped;
+    await useCase.preflightRunnerPairs(T2);
+    expect(useCase.isQuarantined(AGY)).toBe(false);
+    expect(await useCase.isQuarantinedForAdmission(AGY, T2)).toBe(true);
+    expect(probes).toBe(3);
+  });
+
+  it('keeps a quarantine and its pass count across skipped probes', async () => {
+    let answer: PreflightVerdict = { ok: false, check: 'cli' };
+    const { useCase } = harness(async (pair) => (pair.kind === 'agy' ? answer : { ok: true }));
+    await useCase.preflightRunnerPairs(T1);
+    answer = { ok: true };
+    await useCase.preflightRunnerPairs(T2);
+    answer = skipped;
+    await useCase.preflightRunnerPairs(T2);
+    await useCase.preflightRunnerPairs(T2);
+    expect(useCase.isQuarantined(AGY)).toBe(true);
+    answer = { ok: true };
+    expect(await useCase.preflightRunnerPairs(T2)).toEqual({ quarantined: [], readmitted: ['sol/agy'] });
+  });
+});

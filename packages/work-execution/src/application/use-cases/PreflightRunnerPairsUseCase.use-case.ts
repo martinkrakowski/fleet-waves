@@ -7,6 +7,8 @@
  *
  * Each probe is bounded by `timeoutMs` (5 s by default) and all probes of a pass run together, so a hung
  * probe costs one bound, never the pass; a probe that times out or throws counts as a failed preflight.
+ * A skipped probe is neither a pass nor a failure: a quarantined pair stays as it was, and an admitted one
+ * goes back to unknown, so an admission probes it again and offers it nothing while that is skipped too.
  * The health map lives in this process: a restarted driver starts every pair admitted and re-probes it.
  * Notices are best effort: a refused or failed one never changes the pair's status or fails the pass, and
  * the attention item is keyed by project, subject and kind, so a repeat refreshes rather than piles up.
@@ -19,6 +21,7 @@ import {
   PREFLIGHT_PROBE_TIMEOUT_MS,
   type PairHealth,
   type PairTransition,
+  type PreflightPurpose,
   type PreflightVerdict,
   type RunnerPair,
 } from '../../domain/runner-preflight.js';
@@ -63,7 +66,7 @@ export class PreflightRunnerPairsUseCase {
     if (!this.health.has(key)) {
       let pending = this.firstProbes.get(key);
       if (pending === undefined) {
-        pending = this.boundedProbe(pair)
+        pending = this.boundedProbe(pair, 'admission')
           .then((verdict) => this.applyVerdict(pair, verdict, nowIso, false))
           .then(() => undefined)
           .finally(() => this.firstProbes.delete(key));
@@ -71,7 +74,8 @@ export class PreflightRunnerPairsUseCase {
       }
       await pending;
     }
-    return this.isQuarantined(pair);
+    // Still no result (the probe was skipped): unknown, so not offered.
+    return !this.health.has(key) || this.isQuarantined(pair);
   }
 
   /** Probe every pair once, apply the verdicts, and notify each change once. Never throws. */
@@ -84,7 +88,7 @@ export class PreflightRunnerPairsUseCase {
     } catch {
       return { quarantined, readmitted };
     }
-    const verdicts = await Promise.all(pairs.map((pair) => this.boundedProbe(pair)));
+    const verdicts = await Promise.all(pairs.map((pair) => this.boundedProbe(pair, 'pass')));
     for (let index = 0; index < pairs.length; index += 1) {
       const pair = pairs[index]!;
       const change = await this.applyVerdict(pair, verdicts[index]!, nowIso);
@@ -100,6 +104,12 @@ export class PreflightRunnerPairsUseCase {
   /** Record one verdict; returns the transition (notified once) it caused. */
   private async applyVerdict(pair: RunnerPair, verdict: PreflightVerdict, nowIso: string, awaitNotice = true): Promise<PairTransition['kind']> {
     const key = pairKey(pair);
+    if ('skipped' in verdict) {
+      if (!this.isQuarantined(pair)) {
+        this.health.delete(key);
+      }
+      return 'none';
+    }
     const next = nextPairHealth(this.health.get(key) ?? ADMITTED, verdict, nowIso);
     this.health.set(key, next.health);
     if (next.transition.kind !== 'none') {
@@ -111,14 +121,14 @@ export class PreflightRunnerPairsUseCase {
     return next.transition.kind;
   }
 
-  private async boundedProbe(pair: RunnerPair): Promise<PreflightVerdict> {
+  private async boundedProbe(pair: RunnerPair, purpose: PreflightPurpose): Promise<PreflightVerdict> {
     const limit = this.deps.timeoutMs ?? PREFLIGHT_PROBE_TIMEOUT_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const timedOut = new Promise<PreflightVerdict>((resolve) => {
         timer = setTimeout(() => resolve({ ok: false, check: 'timeout' }), limit);
       });
-      return await Promise.race([Promise.resolve(this.deps.preflight.probe(pair)), timedOut]);
+      return await Promise.race([Promise.resolve(this.deps.preflight.probe(pair, purpose)), timedOut]);
     } catch {
       // A probe that throws is not a pass; `endpoint` is the nearest closed code.
       return { ok: false, check: 'endpoint' };
