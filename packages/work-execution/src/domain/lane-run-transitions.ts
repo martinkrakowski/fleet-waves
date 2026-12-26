@@ -23,6 +23,7 @@ import { LANE_RUN_STATES, LANE_RUN_TERMINAL_STATES } from './value-objects/LaneR
 import type { LaneRunStateValue } from './value-objects/LaneRunState.vo.js';
 import type { ImplementerSeatRole } from './value-objects/SeatPlan.vo.js';
 import type { IsProxy } from '@fleet/shared';
+import { snapshotPlainData } from '@fleet/shared';
 import type { ParkEscalationMode, ParkEscalationStayReason } from './park-escalation.js';
 import { decideParkEscalation } from './park-escalation.js';
 import { readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
@@ -505,6 +506,46 @@ export function laneRunHaltLiftExit(input: {
     return null;
   }
   return record.parked.parkedFrom;
+}
+
+/**
+ * Whether a parked run whose stop intent is pending, and which has no live attempt, ends
+ * `stopped` (the pending stop completes without a live attempt to cancel).
+ * Untrusted `input` is read ONCE through `snapshotPlainData` with a one-level, eight-key
+ * bound; every later read is of that snapshot. Never throws: a refused snapshot, a
+ * non-plain input, an unknown or live `attemptPhase`, a non-boolean `halted`, or an unknown
+ * `stopMode` returns null. An unhalted graceful `halted` park returns null so
+ * `laneRunHaltLiftExit` keeps its exit to `parkedFrom`.
+ */
+export function laneRunParkedStopExit(input: unknown, isProxy: IsProxy = () => false): 'stopped' | null {
+  const snapshot = snapshotPlainData(input, isProxy, {
+    maxDepth: 1,
+    maxKeys: 8,
+    maxArrayLength: 0,
+    maxNodes: 16,
+    maxStringLength: 128,
+  });
+  if (!snapshot.ok || !isPlainRecordObject(snapshot.value)) {
+    return null;
+  }
+  const record = snapshot.value;
+  const { state, stopMode, attemptPhase, parkedReason, halted } = record;
+  if (state !== 'parked') {
+    return null;
+  }
+  if (stopMode !== 'graceful' && stopMode !== 'force') {
+    return null;
+  }
+  if (attemptPhase !== null && attemptPhase !== 'ended' && attemptPhase !== 'collected' && attemptPhase !== 'cancelled') {
+    return null;
+  }
+  if (typeof halted !== 'boolean') {
+    return null;
+  }
+  if (parkedReason === 'halted' && halted === false && stopMode === 'graceful') {
+    return null;
+  }
+  return 'stopped';
 }
 
 // GU2: `gate-retry-cap-reached` is never returned by `checkLaneRunResume`; only

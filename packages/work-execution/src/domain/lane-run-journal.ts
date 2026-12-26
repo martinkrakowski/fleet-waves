@@ -16,7 +16,8 @@ import {
   type RecordSchemaFailureReason,
   type VersionedRecordRead,
 } from './record-schema-version.js';
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
 import { parseBaseBranch } from './base-branch.js';
 import { readPremergeCarry } from './receipt-carry.js';
 import type { PremergeCarry } from './receipt-carry.js';
@@ -921,6 +922,64 @@ export function laneRunJournalStopFacts(entries: readonly LaneRunJournalEntryRec
     }
   }
   return { stopMode, stopRequestedAtIso };
+}
+
+/** Upper bound on the journal entries `pendingStopIntentKeys` reads in one call. */
+export const LANE_RUN_STOP_INTENT_SCAN_MAX = 10_000;
+
+/**
+ * The unique stop-intent keys of `runId` that have no final result, in append order.
+ * Untrusted `entries` is read ONCE through `snapshotPlainData` and every later read is of
+ * that snapshot; two linear passes bounded by `LANE_RUN_STOP_INTENT_SCAN_MAX`. Never throws:
+ * an invalid `runId`, non-array or refused snapshot, and a sparse or over-bound array all
+ * return `[]`. Dense-array holes are refused by the snapshot without invoking any getter.
+ */
+export function pendingStopIntentKeys(
+  entries: unknown,
+  runId: unknown,
+  isProxy: IsProxy = () => false,
+): readonly string[] {
+  if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+    return [];
+  }
+  const snapshot = snapshotPlainData(entries, isProxy, {
+    maxDepth: 4,
+    maxKeys: 32,
+    maxArrayLength: LANE_RUN_STOP_INTENT_SCAN_MAX,
+    maxNodes: LANE_RUN_STOP_INTENT_SCAN_MAX * 20,
+    maxStringLength: 4096,
+  });
+  if (!snapshot.ok || !Array.isArray(snapshot.value)) {
+    return [];
+  }
+  const items = snapshot.value;
+  const closed = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== 'object' || item === null) {
+      continue;
+    }
+    const entry = item as Record<string, unknown>;
+    if (entry.kind === 'result' && typeof entry.key === 'string' && !isNonFinalLaneRunOutcome(entry.outcome)) {
+      closed.add(entry.key);
+    }
+  }
+  const pending: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== 'object' || item === null) {
+      continue;
+    }
+    const entry = item as Record<string, unknown>;
+    if (entry.kind !== 'intent' || entry.runId !== runId || typeof entry.key !== 'string') {
+      continue;
+    }
+    if (seen.has(entry.key) || closed.has(entry.key) || parseLaneRunKey(entry.key)?.kind !== 'stop') {
+      continue;
+    }
+    seen.add(entry.key);
+    pending.push(entry.key);
+  }
+  return pending;
 }
 
 export interface LaneRunJournalPendingIntent {
