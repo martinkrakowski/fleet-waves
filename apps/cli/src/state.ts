@@ -65,7 +65,7 @@ export const STATE_FILE_DESCRIPTORS: readonly StateFileDescriptor[] = [
   ...OPERATOR_COORDINATION_STATE_FILES,
 ];
 
-export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state backup | state db shadow attempts | state db verify attempts | state export attempts | state lock-clear <lock or guard path> --yes --sole-writer
+export const STATE_HELP = `Usage: fleet-v2 [--state-dir <path>] state check | state restore <file> --from <quarantine copy> [--yes] | state compact [--yes] | state migrate-journal [--rollback] [--yes] | state compact-run-journal | state compact-assessments | state backup | state db shadow attempts | state db verify attempts | state db switch attempts [--yes] | state db rollback attempts [--yes] | state export attempts | state lock-clear <lock or guard path> --yes --sole-writer
 
 Read-only check of every JSON state store under the state directory
 (--state-dir or FLEET_STATE_DIR): one line per store file (ok, missing,
@@ -110,8 +110,17 @@ codes: 0 backed up or no database; 1 refused; 2 usage.
 
 db shadow attempts creates work-execution.db if absent, imports every attempt from attempts.json and puts the
 store into shadow; running it again imports again. db verify attempts compares the file and the database in
-both directions, changes no record and prints counts and ids. Both hold the lock of attempts.json, which is
-never written. Exit codes: 0 done or equal; 1 a difference or a refusal; 2 usage.
+both directions, changes no record and prints counts and ids. Both hold the lock of attempts.json, which
+neither writes. Exit codes: 0 done or equal; 1 a difference, an incomplete comparison (attempts.json is
+missing or the shadow error file cannot be read), shadow error lines or a refusal; 2 usage.
+
+db switch attempts moves a store that is in shadow to the database: both sides must be equal with no shadow
+error line. It keeps a copy of attempts.json in quarantine and replaces the file with a marker; running it
+again completes a switch that stopped before the marker was written. An older build refuses the marker, so
+roll the store back before installing one. db rollback
+attempts writes the records back to attempts.json and returns the store to shadow. Both refuse with
+driver-live while the conductor driver lease is live and ask y/N unless --yes. Exit codes: 0 done; 1 refused
+or declined; 2 usage.
 
 export attempts prints every current attempt record as one JSON array on stdout, from whichever side is
 the truth (the file or the database named by the marker). It takes no lock, writes nothing and prints
@@ -1114,7 +1123,9 @@ export async function stateCommand(
     });
   }
   if (subcommand === 'db') {
-    return stateDbCommand(argv.slice(1), io, options.stateDir);
+    return stateDbCommand(argv.slice(1), io, options.stateDir, {
+      confirm: options.confirm ?? confirmFromStdin(io),
+    });
   }
   if (subcommand === 'backup') {
     return stateBackup(argv.slice(1), io, options.stateDir);
