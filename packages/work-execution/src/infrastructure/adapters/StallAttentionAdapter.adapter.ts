@@ -13,19 +13,31 @@
  * adapter never throws.
  */
 
-import { containsSecretShape } from '@fleet/shared';
+import { types } from 'node:util';
+
+import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
+import type { PlainDataLimits } from '@fleet/shared';
 
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { parseParkClass } from '../../domain/park-class.js';
-import { STALL_ATTENTION_KIND, stallAttentionKey } from '../../domain/stall-attention.js';
+import {
+  RESERVATION_STALL_ATTENTION_KIND,
+  STALL_ATTENTION_KIND,
+  stallAttentionKey,
+} from '../../domain/stall-attention.js';
 import { LANE_RUN_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
+import type { ExecutionJournalPort } from '../../application/ports/out/ExecutionJournalPort.out-port.js';
 import type {
+  ClearReservationStallCommand,
   ClearStallAttentionCommand,
   ClearStallAttentionResult,
+  ListOpenReservationStallsResult,
   ListOpenRunAttentionResult,
   ListOpenStallAttentionResult,
+  LoadHeldReservationsResult,
   OpenRunAttentionItem,
+  RaiseReservationStallCommand,
   RaiseStallAttentionCommand,
   RaiseStallAttentionResult,
   StallAttentionPort,
@@ -37,9 +49,39 @@ export const STALL_ATTENTION_ACTOR = 'conductor';
 const CLEAR_VIA = 'machine';
 const AGE_BUCKET_MINUTES = 5;
 const UNKNOWN_STATE = 'unknown';
-const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const WORK_ORDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SLUG_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ATTENTION_KIND_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_SLOT_INDEX = 100_000;
+const RAISE_RESERVATION_KEYS: readonly string[] = [
+  'projectId',
+  'workOrderId',
+  'reservationId',
+  'slotIndex',
+  'attemptId',
+];
+const CLEAR_RESERVATION_KEYS: readonly string[] = ['projectId', 'reservationId'];
+const COMMAND_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 2,
+  maxKeys: 16,
+  maxArrayLength: 0,
+  maxNodes: 32,
+  maxStringLength: 256,
+});
+const OPEN_RESERVATION_STALLS_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 6,
+  maxKeys: 32,
+  maxArrayLength: 1000,
+  maxNodes: 35_000,
+  maxStringLength: 2048,
+});
+const RESERVATION_ANSWER_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 6,
+  maxKeys: 32,
+  maxArrayLength: 128,
+  maxNodes: 2048,
+  maxStringLength: 2048,
+});
 
 export interface StallAttentionDelegate {
   readonly recordAttentionItem?: (body: unknown, actor: string) => Promise<unknown>;
@@ -74,16 +116,76 @@ function validRunId(value: unknown): value is string {
   return typeof value === 'string' && LANE_RUN_ID_PATTERN.test(value);
 }
 
+function validSlugId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    SLUG_ID_PATTERN.test(value) &&
+    !containsSecretShape(value) &&
+    !RESERVED_KEYS.has(value)
+  );
+}
+
 function validProjectId(value: unknown): value is string {
-  return typeof value === 'string' && PROJECT_ID_PATTERN.test(value) && !containsSecretShape(value);
+  return validSlugId(value);
 }
 
 function validWorkOrderId(value: unknown): value is string {
-  return typeof value === 'string' && WORK_ORDER_ID_PATTERN.test(value) && !containsSecretShape(value);
+  return validSlugId(value);
 }
 
 function validAttentionKind(value: unknown): value is string {
   return typeof value === 'string' && ATTENTION_KIND_PATTERN.test(value) && !containsSecretShape(value);
+}
+
+/** The command as a plain-data snapshot with exactly the declared keys; null unless valid. */
+function snapshotCommand(raw: unknown, keys: readonly string[]): Readonly<Record<string, unknown>> | null {
+  const snapshot = snapshotPlainData(raw, types.isProxy, COMMAND_SNAPSHOT_LIMITS);
+  if (!snapshot.ok || !isPlainObject(snapshot.value)) {
+    return null;
+  }
+  const record = snapshot.value;
+  if (Object.keys(record).length !== keys.length) {
+    return null;
+  }
+  for (const key of keys) {
+    if (!Object.hasOwn(record, key)) {
+      return null;
+    }
+  }
+  return record;
+}
+
+function snapshotAnswer(answer: unknown): Readonly<Record<string, unknown>> | null {
+  const snapshot = snapshotPlainData(answer, types.isProxy, RESERVATION_ANSWER_LIMITS);
+  return snapshot.ok && isPlainObject(snapshot.value) ? snapshot.value : null;
+}
+
+function raiseAnswerOf(answer: unknown): RaiseStallAttentionResult {
+  const record = snapshotAnswer(answer);
+  if (record === null) {
+    return { outcome: 'refused', reasonCode: 'unreadable' };
+  }
+  if (record['outcome'] === 'raised' || record['outcome'] === 'refreshed' || record['outcome'] === 'reopened') {
+    return { outcome: record['outcome'], reasonCode: null };
+  }
+  if (record['outcome'] === 'refused') {
+    return { outcome: 'refused', reasonCode: typeof record['code'] === 'string' ? record['code'] : 'unreadable' };
+  }
+  return { outcome: 'refused', reasonCode: 'unreadable' };
+}
+
+function clearAnswerOf(answer: unknown): ClearStallAttentionResult {
+  const record = snapshotAnswer(answer);
+  if (record === null) {
+    return { outcome: 'refused', reasonCode: 'unreadable' };
+  }
+  if (record['outcome'] === 'cleared' || record['outcome'] === 'unchanged' || record['outcome'] === 'not-found') {
+    return { outcome: record['outcome'], reasonCode: null };
+  }
+  if (record['outcome'] === 'refused') {
+    return { outcome: 'refused', reasonCode: typeof record['code'] === 'string' ? record['code'] : 'unreadable' };
+  }
+  return { outcome: 'refused', reasonCode: 'unreadable' };
 }
 
 function summaryOf(runId: string, workOrderId: string, parkClass: string, ageMinutes: number): string {
@@ -108,7 +210,10 @@ function idleSummaryOf(runId: string, workOrderId: string, state: string, ageMin
 }
 
 export class StallAttentionAdapter implements StallAttentionPort {
-  constructor(private readonly delegate?: StallAttentionDelegate) {}
+  constructor(
+    private readonly delegate?: StallAttentionDelegate,
+    private readonly executionJournal?: Pick<ExecutionJournalPort, 'listActiveReservations'>,
+  ) {}
 
   async raiseStallAttention(raw: RaiseStallAttentionCommand): Promise<RaiseStallAttentionResult> {
     try {
@@ -321,6 +426,155 @@ export class StallAttentionAdapter implements StallAttentionPort {
       return { outcome: 'refused', reasonCode: 'unreadable' };
     } catch {
       return { outcome: 'refused', reasonCode: 'unreadable' };
+    }
+  }
+
+  /** The held reservations read from the execution journal; absent or unreadable is `unavailable`. */
+  async loadHeldReservations(): Promise<LoadHeldReservationsResult> {
+    try {
+      if (this.executionJournal === undefined) {
+        return { outcome: 'unavailable' };
+      }
+      const reservations = await this.executionJournal.listActiveReservations();
+      if (!Array.isArray(reservations)) {
+        return { outcome: 'unavailable' };
+      }
+      return { outcome: 'read', reservations };
+    } catch {
+      return { outcome: 'unavailable' };
+    }
+  }
+
+  /**
+   * Raises one `reservation-stall` item keyed by the held reservation. The
+   * command is read once through the plain-data snapshot; invalid or hostile
+   * input is refused without calling the delegate.
+   */
+  async raiseReservationStall(raw: RaiseReservationStallCommand): Promise<RaiseStallAttentionResult> {
+    try {
+      const command = snapshotCommand(raw, RAISE_RESERVATION_KEYS);
+      if (command === null) {
+        return { outcome: 'refused', reasonCode: 'invalid-request' };
+      }
+      const projectId = command['projectId'];
+      const workOrderId = command['workOrderId'];
+      const reservationId = command['reservationId'];
+      const slotIndex = command['slotIndex'];
+      const attemptId = command['attemptId'];
+      if (
+        !validSlugId(projectId) ||
+        !validSlugId(workOrderId) ||
+        !validSlugId(reservationId) ||
+        typeof slotIndex !== 'number' ||
+        !Number.isSafeInteger(slotIndex) ||
+        slotIndex < 0 ||
+        slotIndex > MAX_SLOT_INDEX ||
+        !validSlugId(attemptId)
+      ) {
+        return { outcome: 'refused', reasonCode: 'invalid-request' };
+      }
+      const record = this.delegate?.recordAttentionItem;
+      if (record === undefined) {
+        return { outcome: 'refused', reasonCode: 'not-configured' };
+      }
+      const summary = `reservation-stall reservation=${reservationId} slot=${slotIndex} attempt=${attemptId}`;
+      const answer = await record(
+        {
+          projectId,
+          kind: RESERVATION_STALL_ATTENTION_KIND,
+          subject: { kind: 'reservation', ref: reservationId },
+          workOrderId,
+          summary,
+        },
+        STALL_ATTENTION_ACTOR,
+      );
+      return raiseAnswerOf(answer);
+    } catch {
+      return { outcome: 'refused', reasonCode: 'unreadable' };
+    }
+  }
+
+  /** Resolves one open `reservation-stall` item keyed by the held reservation. */
+  async clearReservationStall(raw: ClearReservationStallCommand): Promise<ClearStallAttentionResult> {
+    try {
+      const command = snapshotCommand(raw, CLEAR_RESERVATION_KEYS);
+      if (command === null) {
+        return { outcome: 'refused', reasonCode: 'invalid-request' };
+      }
+      const projectId = command['projectId'];
+      const reservationId = command['reservationId'];
+      if (!validSlugId(projectId) || !validSlugId(reservationId)) {
+        return { outcome: 'refused', reasonCode: 'invalid-request' };
+      }
+      const clear = this.delegate?.clearAttentionItem;
+      if (clear === undefined) {
+        return { outcome: 'refused', reasonCode: 'not-configured' };
+      }
+      const answer = await clear(
+        {
+          action: 'resolve',
+          projectId,
+          kind: RESERVATION_STALL_ATTENTION_KIND,
+          subject: { kind: 'reservation', ref: reservationId },
+          reason: 'resolved',
+        },
+        CLEAR_VIA,
+        STALL_ATTENTION_ACTOR,
+      );
+      return clearAnswerOf(answer);
+    } catch {
+      return { outcome: 'refused', reasonCode: 'unreadable' };
+    }
+  }
+
+  /**
+   * The open `reservation-stall` attention items: the delegate's answer is
+   * read once through the plain-data snapshot, and only reservation subjects
+   * with valid slug ids are kept. A missing delegate, throw, snapshot refusal
+   * or non-array list is `unavailable`.
+   */
+  async listOpenReservationStalls(): Promise<ListOpenReservationStallsResult> {
+    try {
+      const list = this.delegate?.listAttentionItems;
+      if (list === undefined) {
+        return { outcome: 'unavailable' };
+      }
+      const answer = await list({ kind: RESERVATION_STALL_ATTENTION_KIND, state: 'open' });
+      const snapshot = snapshotPlainData(answer, types.isProxy, OPEN_RESERVATION_STALLS_LIMITS);
+      if (!snapshot.ok || !isPlainObject(snapshot.value)) {
+        return { outcome: 'unavailable' };
+      }
+      const entries = snapshot.value['items'];
+      if (!Array.isArray(entries)) {
+        return { outcome: 'unavailable' };
+      }
+      const items: ClearReservationStallCommand[] = [];
+      for (const entry of entries) {
+        if (!isPlainObject(entry)) {
+          continue;
+        }
+        const item = entry['item'];
+        if (!isPlainObject(item)) {
+          continue;
+        }
+        const subject = item['subject'];
+        if (!isPlainObject(subject)) {
+          continue;
+        }
+        const projectId = item['projectId'];
+        const reservationId = subject['ref'];
+        if (
+          item['kind'] === RESERVATION_STALL_ATTENTION_KIND &&
+          subject['kind'] === 'reservation' &&
+          validSlugId(projectId) &&
+          validSlugId(reservationId)
+        ) {
+          items.push({ projectId, reservationId });
+        }
+      }
+      return { outcome: 'found', items };
+    } catch {
+      return { outcome: 'unavailable' };
     }
   }
 }
