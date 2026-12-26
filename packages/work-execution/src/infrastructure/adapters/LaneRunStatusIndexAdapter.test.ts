@@ -946,21 +946,31 @@ describe('LaneRunStatusIndexAdapter', () => {
   });
 
   it('refuses creating a run past the live-run cap even when tombstones can be shed', async () => {
-    const adapter = await adapterWithRunA();
+    // An empty log: nothing is folded, so the batch alone reaches the cap.
+    const adapter = await adapterWithEmptyLog();
     const live = Array.from({ length: 4096 }, (_unused, index) => entryOf(runId(index + 10_000), 1));
     const full = { ...snapshotIndex(live), indexRevision: 1, removedRevisions: tombstones(4096) };
     await fs.writeFile(indexPath(), JSON.stringify(full), { mode: 0o600 });
     const before = await storeText();
+    const oneLiveSlot = [removed(runId(10_000)), runCreated(RUN_B)];
 
-    expect(await adapter.appendEvents([runCreated(RUN_B)])).toEqual(refusedResult('too-large'));
+    // The removal sheds a tombstone and frees one live slot, so only the second create is past the cap.
+    expect(await adapter.appendEvents([...oneLiveSlot, runCreated(runId(3))])).toEqual(refusedResult('too-large'));
     expect(await storeText()).toStrictEqual(before);
+
+    expect(await adapter.appendEvents(oneLiveSlot)).toEqual(appendedResult(2, 3));
+    const ids = await removedIds();
+    expect(ids).toHaveLength(4096);
+    expect(ids).toContain(runId(10_000));
+    expect(ids).not.toContain(runId(100));
   }, 30_000);
 
-  it('refuses invalid, array-shaped, and reserved-key index snapshots without writing', async () => {
+  it('refuses invalid, oversized, array-shaped, and reserved-key index snapshots without writing', async () => {
     const adapter = await adapterWithRunA();
     const valid = { version: 1, indexRevision: 1, updatedAtMs: NOW, runs: {}, removedRevisions: {} };
     const body = (change: Record<string, unknown>): string => JSON.stringify({ ...valid, ...change });
     const reserved = (key: string): string => body({}).replace('"runs":{}', `"runs":{"${key}":{}}`);
+    const overCap = Object.fromEntries(Array.from({ length: 4097 }, (_unused, i) => [runId(i), entryOf(runId(i), 1)]));
     const rows: readonly [string, string][] = [
       ['{ not json', 'malformed'],
       [body({ updatedAtMs: undefined }), 'malformed'],
@@ -970,6 +980,7 @@ describe('LaneRunStatusIndexAdapter', () => {
       [body({ removedRevisions: [] }), 'malformed'],
       [body({ runs: { length: 1 } }), 'malformed'],
       [body({ removedRevisions: [1] }), 'too-large'],
+      [body({ runs: overCap }), 'too-large'],
       [reserved('__proto__'), 'hostile-input'],
       [reserved('constructor'), 'hostile-input'],
       [reserved('prototype'), 'hostile-input'],
