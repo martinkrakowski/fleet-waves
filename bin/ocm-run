@@ -62,7 +62,23 @@
 
 set -u
 
+# The value of an option is only ever a value. One that starts with '-' is refused here, before
+# anything reads it as an option (--help, --abort, --continue, …) and before any request.
+prev=''
 for arg do
+  case "$prev" in
+    --dir | --agent | -m | --model | --variant | --format | -s | --session | -f | --file | --title | \
+    --log-level | --completions | --command | --port | -p | --password | -u | --username | --usage)
+      case "$arg" in
+        -*)
+          echo "ocm-run: $prev needs a value; one starting with - is not accepted" >&2
+          exit 2
+          ;;
+      esac
+      prev=''
+      continue
+      ;;
+  esac
   case "$arg" in
     --help | -h)
       cat <<'EOF'
@@ -72,6 +88,7 @@ EOF
       exit 0
       ;;
   esac
+  prev=$arg
 done
 
 if [ -z "${OPENCODE_SERVER_PASSWORD:-}" ] && [ -r "${OPENCODE_AUTH_FILE:-$HOME/.config/opencode/server-auth.env}" ]; then
