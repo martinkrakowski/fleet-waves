@@ -58,7 +58,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
 
-import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
+import { LANE_DIFF_SECRET_PATTERNS, snapshotPlainData } from '@fleet/shared';
 
 import type {
   CommandExecutorPort,
@@ -240,6 +240,66 @@ export function readPlainRequest<T>(value: unknown, softKey?: string): T | null 
     return copy === HOSTILE ? null : (copy as T);
   } catch {
     return null;
+  }
+}
+
+const RESERVED_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+const GUARD_REQUEST_LIMITS = {
+  maxDepth: SNAPSHOT_MAX_DEPTH,
+  maxKeys: SNAPSHOT_MAX_KEYS,
+  maxArrayLength: 64,
+  maxNodes: 128,
+};
+
+/** Walks a snapshot, never caller input, for an own reserved key at any depth. */
+function hasReservedKey(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  return Object.entries(value).some(([key, child]) => RESERVED_KEYS.has(key) || hasReservedKey(child));
+}
+
+/**
+ * The frozen snapshot of a session, stop, ref or abort request, or null when it is not a plain
+ * record, is array-like or holds a reserved key.
+ */
+export function readPlainGuardRequest<T>(value: unknown): T | null {
+  const snapshot = snapshotPlainData(value, types.isProxy, GUARD_REQUEST_LIMITS);
+  if (!snapshot.ok) return null;
+  const copy = snapshot.value;
+  if (copy === null || typeof copy !== 'object' || Array.isArray(copy)) return null;
+  return Object.hasOwn(copy, 'length') || hasReservedKey(copy) ? null : (copy as T);
+}
+
+/** The ids of the attempts that are not finished and whose recorded worktree is the given path. */
+export type ActiveAttemptIdsResolver = (
+  worktreePath: string,
+) => Promise<readonly string[]> | readonly string[];
+
+const ACTIVE_ATTEMPT_LIMITS = { maxDepth: 1, maxArrayLength: 64, maxNodes: 65 };
+
+/**
+ * Who holds the worktree: `other` when only attempts other than `attemptId` do, `shared` when
+ * `attemptId` and another both do (which of them runs is not known), `failed` when the lookup
+ * throws, rejects or answers anything but a dense array of at most 64 non-empty strings.
+ */
+export async function checkOtherActiveAttemptForWorktree(
+  resolver: ActiveAttemptIdsResolver | undefined,
+  worktreePath: string,
+  attemptId: string,
+): Promise<'none' | 'shared' | 'other' | 'failed'> {
+  if (resolver === undefined) return 'none';
+  try {
+    const answer: unknown = resolver(worktreePath);
+    // Only a real promise is awaited: awaiting anything else would read its `then`.
+    const settled: unknown = types.isPromise(answer) ? await answer : answer;
+    const snapshot = snapshotPlainData(settled, types.isProxy, ACTIVE_ATTEMPT_LIMITS);
+    if (!snapshot.ok || !Array.isArray(snapshot.value)) return 'failed';
+    const ids: readonly unknown[] = snapshot.value;
+    if (!ids.every((id) => typeof id === 'string' && id !== '')) return 'failed';
+    if (ids.every((id) => id === attemptId)) return 'none';
+    return ids.includes(attemptId) ? 'shared' : 'other';
+  } catch {
+    return 'failed';
   }
 }
 
@@ -476,6 +536,8 @@ export interface AgyRunnerAdapterOptions {
   readonly resolveWorktreePath?: (attemptId: string) => Promise<string | null> | string | null;
   /** Optional resolver for the attempt record, used to confirm the recorded runner kind. */
   readonly resolveAttempt?: (attemptId: string) => Promise<AttemptRecord | null> | AttemptRecord | null;
+  /** Lookup of the unfinished attempts recorded on a worktree; absent, no other holder is assumed. */
+  readonly resolveActiveAttemptIdsForWorktree?: ActiveAttemptIdsResolver;
   /**
    * The pinned-hash guard of the agy lane host. When set, a start checks it
    * before `agy-run` and again after the run settles, and only one start runs
@@ -535,6 +597,9 @@ const LOOKUP_FAILED = Symbol('attempt lookup failed');
 
 const LOOKUP_FAILED_REASON = 'The recorded attempt could not be read';
 
+/** Why an abort is refused when its worktree now belongs to another attempt. */
+export const HELD_BY_ANOTHER_REASON = 'Worktree is held by another agy attempt';
+
 /** Nothing observed, nothing concluded: the fail-closed session status. */
 export function unknownStatus(): RunnerSessionStatus {
   return {
@@ -542,6 +607,24 @@ export function unknownStatus(): RunnerSessionStatus {
     workspacePreparation: 'unprepared',
     workerCommand: 'not-started',
     completionReceipt: null,
+    artifactsCollected: false,
+  };
+}
+
+/** The status of a session that has ended, with no exit status of its own. */
+export function endedStatus(session: RunnerSessionRef): RunnerSessionStatus {
+  return {
+    runnerReachable: 'reachable',
+    workspacePreparation: 'prepared',
+    workerCommand: 'ended',
+    completionReceipt: {
+      attemptId: session.attemptId,
+      sessionId: session.sessionId,
+      endedAtIso: new Date().toISOString(),
+      authoritative: true,
+      exitStatus: null,
+      stoppedByRequest: false,
+    },
     artifactsCollected: false,
   };
 }
@@ -706,21 +789,19 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   }
 
   /**
-   * True when the stored attempt holds the numbers of the asked session's run. They are stored
-   * only for a start that answered `started`, after the whole run, and every new dispatch removes
-   * them. A read that fails shows nothing.
+   * True when the stored attempt shows that the asked session's run is over: it is cancelled,
+   * collected or ended with an authoritative receipt, whatever session id it recorded, or it holds
+   * the numbers of this session's run (stored only for a start that answered `started`, after the
+   * whole run, and removed by every new dispatch). A read that fails shows nothing.
    */
   private async storedRunEnded(attemptId: string, sessionId: string): Promise<boolean> {
     try {
       const record = await this.options.resolveAttempt?.(attemptId);
       if (record === null || record === undefined) return false;
-      return (
-        record.id === attemptId &&
-        record.sessionId === sessionId &&
-        record.runner?.kind === 'agy' &&
-        record.agyRunUsage !== null &&
-        record.agyRunUsage !== undefined
-      );
+      if (record.id !== attemptId || record.runner?.kind !== 'agy') return false;
+      if (record.state === 'cancelled' || record.state === 'collected') return true;
+      if (record.state === 'ended' && record.completionReceipt?.authoritative === true) return true;
+      return record.sessionId === sessionId && record.agyRunUsage !== null && record.agyRunUsage !== undefined;
     } catch {
       return false;
     }
@@ -866,10 +947,15 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   }
 
   async inspectSession(rawSession: RunnerSessionRef): Promise<RunnerSessionStatus> {
-    const session = readPlainRequest<RunnerSessionRef>(rawSession);
+    const session = readPlainGuardRequest<RunnerSessionRef>(rawSession);
     if (session === null) return unknownStatus();
     const worktreePath = await this.readAgyWorktreePath(session);
     if (typeof worktreePath !== 'string') return unknownStatus();
+    // `--status` goes by worktree, so it could only report a later lane for a session that is over.
+    if (await this.isFinishedSession(session.attemptId, session.sessionId)) return endedStatus(session);
+    const holder = await this.otherHolderOf(worktreePath, session.attemptId);
+    if (holder === 'failed') return unknownStatus();
+    if (holder === 'other') return endedStatus(session);
 
     let result: { readonly exitCode: number | null };
     try {
@@ -878,6 +964,8 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       return unknownStatus();
     }
     if (result.exitCode === 3) {
+      // On a shared worktree the running lane may be either attempt's.
+      if (holder === 'shared') return unknownStatus();
       return {
         runnerReachable: 'reachable',
         workspacePreparation: 'prepared',
@@ -890,26 +978,13 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       // agy-run's `--status` reports only whether a lane runs, never how it
       // ended: the exit status that decided the run was reported by the start
       // that ran it, so this receipt carries no exit code of its own.
-      return {
-        runnerReachable: 'reachable',
-        workspacePreparation: 'prepared',
-        workerCommand: 'ended',
-        completionReceipt: {
-          attemptId: session.attemptId,
-          sessionId: session.sessionId,
-          endedAtIso: new Date().toISOString(),
-          authoritative: true,
-          exitStatus: null,
-          stoppedByRequest: false,
-        },
-        artifactsCollected: false,
-      };
+      return endedStatus(session);
     }
     return unknownStatus();
   }
 
   async stopSession(rawRequest: StopRunnerSessionRequest): Promise<StopRunnerSessionResult> {
-    const request = readPlainRequest<StopRunnerSessionRequest>(rawRequest);
+    const request = readPlainGuardRequest<StopRunnerSessionRequest>(rawRequest);
     if (request === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
     }
@@ -924,6 +999,10 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (await this.isFinishedSession(request.attemptId, request.sessionId)) {
       return stoppedByRequestResult(request);
     }
+    const holder = await this.otherHolderOf(worktreePath, request.attemptId);
+    if (holder === 'failed') return { outcome: 'unknown', reason: LOOKUP_FAILED_REASON };
+    if (holder === 'other') return stoppedByRequestResult(request);
+    if (holder === 'shared') return this.stopOnSharedWorktree(request, worktreePath);
 
     let result: Awaited<ReturnType<CommandExecutorPort['run']>>;
     try {
@@ -948,6 +1027,17 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     };
   }
 
+  /** Never aborts, as the lane may be another attempt's: terminated only when nothing runs. */
+  private async stopOnSharedWorktree(
+    request: StopRunnerSessionRequest,
+    worktreePath: string,
+  ): Promise<StopRunnerSessionResult> {
+    const result = await this.run([this.binPath(), '--status', '--dir', worktreePath]).catch(() => null);
+    return result?.exitCode === 0
+      ? stoppedByRequestResult(request)
+      : { outcome: 'unknown', reason: HELD_BY_ANOTHER_REASON };
+  }
+
   /**
    * What runs in a worktree directory, without a session id: `agy-run
    * --status` on the recorded agy lane's worktree. Exit 0 means idle; exit 3
@@ -955,7 +1045,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
    * Anything else, including a ref that is not an agy lane, is unknown.
    */
   async inspectWorktreeRun(rawRef: WorktreeRunRef): Promise<WorktreeRunState> {
-    const ref = readPlainRequest<WorktreeRunRef>(rawRef);
+    const ref = readPlainGuardRequest<WorktreeRunRef>(rawRef);
     if (ref === null) return { state: 'unknown', reason: 'Not an agy lane worktree' };
     const worktreePath = await this.readAgyWorktreePath(ref);
     if (worktreePath === LOOKUP_FAILED) return { state: 'unknown', reason: LOOKUP_FAILED_REASON };
@@ -994,7 +1084,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
    * `unknown`.
    */
   async abortWorktreeRun(rawRequest: AbortWorktreeRunRequest): Promise<AbortWorktreeRunResult> {
-    const request = readPlainRequest<AbortWorktreeRunRequest>(rawRequest);
+    const request = readPlainGuardRequest<AbortWorktreeRunRequest>(rawRequest);
     if (request === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
     }
@@ -1005,6 +1095,9 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (worktreePath === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
     }
+    const holder = await this.otherHolderOf(worktreePath, request.attemptId);
+    if (holder === 'failed') return { outcome: 'unknown', reason: LOOKUP_FAILED_REASON };
+    if (holder !== 'none') return { outcome: 'refused', reason: HELD_BY_ANOTHER_REASON };
     let result: {
       readonly exitCode: number | null;
       readonly signal: string | null;
@@ -1032,6 +1125,14 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       outcome: 'still-running',
       reason: result.stderr || result.stdout || 'agy-run --abort did not confirm termination',
     };
+  }
+
+  private otherHolderOf(worktreePath: string, attemptId: string) {
+    return checkOtherActiveAttemptForWorktree(
+      this.options.resolveActiveAttemptIdsForWorktree,
+      worktreePath,
+      attemptId,
+    );
   }
 
   /**

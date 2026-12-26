@@ -119,6 +119,8 @@ export interface RunnerForAttemptAdapterOptions {
   readonly resolveAttempt?: (
     attemptId: string,
   ) => Promise<AttemptRecord | null> | AttemptRecord | null;
+  /** The unfinished attempts recorded on a worktree; forwarded to each agy host's runner. */
+  readonly resolveActiveAttemptIdsForWorktree?: AgyRunnerAdapterOptions["resolveActiveAttemptIdsForWorktree"];
   /** AG-2: the executor that runs `bin/agy-run` on a named agy lane-runner host; absent keeps agy refused. */
   readonly agyExecutorForHost?: (hostName: string) => CommandExecutorPort | null;
   /** AG-2: the agy-run script path for every agy host (the adapter's default when absent). */
@@ -570,6 +572,9 @@ export class RunnerForAttemptAdapter
         ? { agyRunBin: this.options.agyRunBin }
         : {}),
       ...this.sharedResolvers(),
+      ...(this.options.resolveActiveAttemptIdsForWorktree !== undefined
+        ? { resolveActiveAttemptIdsForWorktree: this.options.resolveActiveAttemptIdsForWorktree }
+        : {}),
       ...(this.options.capabilities !== undefined
         ? { capabilities: this.options.capabilities }
         : {}),

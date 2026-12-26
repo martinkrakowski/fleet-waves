@@ -32,7 +32,12 @@ import type {
 } from "../../application/ports/out/ExecutionRunnerPort.out-port.js";
 import type { AttemptRecord, AttemptRunnerRecord } from "../../domain/execution-records.js";
 import {
+  type ActiveAttemptIdsResolver,
+  HELD_BY_ANOTHER_REASON,
+  checkOtherActiveAttemptForWorktree,
+  endedStatus,
   isSafeAgyWorktreePath,
+  readPlainGuardRequest,
   readPlainRequest,
   stoppedByRequestResult,
   unknownStatus,
@@ -42,9 +47,10 @@ import {
 export type AgyCopyRunner = ExecutionRunnerPort &
   Required<Pick<ExecutionRunnerPort, "describeRunner" | "inspectWorktreeRun" | "abortWorktreeRun">>;
 
-/** One start in flight; `stopped` is set by a confirmed stop. */
+/** One start in flight; `seeded` once the copy is its own, `stopped` set by a confirmed stop. */
 interface AgyStart {
   readonly attemptId: string;
+  seeded: boolean;
   stopped: boolean;
   collecting: boolean;
 }
@@ -71,15 +77,23 @@ export interface AgyWorktreeRunnerAdapterOptions {
   readonly copies?: AgyCopyState;
   readonly resolveWorktreePath?: (attemptId: string) => Promise<string | null> | string | null;
   readonly resolveAttempt?: (attemptId: string) => Promise<AttemptRecord | null> | AttemptRecord | null;
+  /** Asked with the worktree's own path, never the copy's. */
+  readonly resolveActiveAttemptIdsForWorktree?: ActiveAttemptIdsResolver;
 }
 
 const LOOKUP_FAILED = Symbol("attempt lookup failed");
 const LOOKUP_FAILED_REASON = "The recorded attempt could not be read";
 const COPY_UNREADABLE_REASON = "The agy copy could not be checked";
+const LANE_IN_COPY_REASON = "A lane runs, or may run, in the agy copy";
 const STOPPED_REASON = "agy start was stopped; its edits were discarded";
 const COLLECTING_REASON = "agy edits are being collected; ask again once the start has ended";
 
 type CopyRef = Pick<RunnerSessionRef, "attemptId" | "worktreePath" | "runner">;
+
+interface CopyPaths {
+  readonly homeWorktreePath: string;
+  readonly containerPath: string;
+}
 
 export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
   private readonly copies: AgyCopyState;
@@ -108,7 +122,7 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
     if (this.copies.starts.has(containerPath)) {
       return this.blocked("Worktree already has an agy start in flight");
     }
-    const start = { attemptId: request.attemptId, stopped: false, collecting: false };
+    const start = { attemptId: request.attemptId, seeded: false, stopped: false, collecting: false };
     this.copies.starts.set(containerPath, start);
     this.copies.startCounts.set(containerPath, this.startCount(containerPath) + 1);
     try {
@@ -139,6 +153,7 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
         ? { outcome: "refused", reason: `agy seed refused: ${seed.reason}` }
         : { outcome: "runner-unavailable", reason: `agy seed unknown: ${seed.reason}` };
     }
+    start.seeded = true;
     if (start.stopped) return this.discardAndRefuse(containerPath, STOPPED_REASON);
 
     // A throw keeps the copy: the lane may still be running in it.
@@ -191,15 +206,22 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
   }
 
   async inspectSession(rawSession: RunnerSessionRef): Promise<RunnerSessionStatus> {
-    const session = readPlainRequest<RunnerSessionRef>(rawSession);
+    const session = readPlainGuardRequest<RunnerSessionRef>(rawSession);
     if (session === null) return unknownStatus();
-    const containerPath = await this.copyPathFor(session);
-    if (typeof containerPath !== "string") return unknownStatus();
+    const paths = await this.copyPathsFor(session);
+    if (paths === LOOKUP_FAILED || paths === null) return unknownStatus();
+    const { containerPath } = paths;
+    const holder = await this.otherHolderOf(paths.homeWorktreePath, session.attemptId);
+    if (holder === "failed") return unknownStatus();
     const start = this.copies.starts.get(containerPath);
-    // A path holds one run at a time: another attempt's start means this session has ended.
-    if (start !== undefined) {
-      return start.attemptId === session.attemptId ? activeStatus() : endedStatus(session);
+    // This process's own start outweighs what the records say about who holds the path.
+    if (start?.attemptId === session.attemptId) return activeStatus();
+    if (holder === "other") return endedStatus(session);
+    if (holder === "shared") {
+      return (await this.isIdle(session.attemptId, containerPath)) ? endedStatus(session) : unknownStatus();
     }
+    // A path holds one run at a time: another attempt's start means this session has ended.
+    if (start !== undefined) return endedStatus(session);
 
     const count = this.startCount(containerPath);
     const found = await this.options.transfer.exists({ containerPath });
@@ -207,21 +229,25 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
     if (found.status !== "present") return unknownStatus();
     const status = await this.options.inner.inspectSession(this.onCopy(session, containerPath));
     if (status.workerCommand !== "ended") return status;
+    // The inner answer can be unprobed (a finished or stale session id): ask the copy itself.
+    const idle = await this.isIdle(session.attemptId, containerPath);
     // A start may have begun while the status command ran: its copy stays.
     if (this.startCount(containerPath) !== count) {
       const later = this.copies.starts.get(containerPath);
       if (later === undefined) return unknownStatus();
       return later.attemptId === session.attemptId ? activeStatus() : endedStatus(session);
     }
+    if (!idle) return unknownStatus();
     return (await this.discard(containerPath)) ? status : unknownStatus();
   }
 
   async inspectWorktreeRun(rawRef: WorktreeRunRef): Promise<WorktreeRunState> {
-    const ref = readPlainRequest<WorktreeRunRef>(rawRef);
+    const ref = readPlainGuardRequest<WorktreeRunRef>(rawRef);
     if (ref === null) return { state: "unknown", reason: "Not an agy lane worktree" };
-    const containerPath = await this.copyPathFor(ref);
-    if (containerPath === LOOKUP_FAILED) return { state: "unknown", reason: LOOKUP_FAILED_REASON };
-    if (containerPath === null) return { state: "unknown", reason: "Not an agy lane worktree" };
+    const paths = await this.copyPathsFor(ref);
+    if (paths === LOOKUP_FAILED) return { state: "unknown", reason: LOOKUP_FAILED_REASON };
+    if (paths === null) return { state: "unknown", reason: "Not an agy lane worktree" };
+    const { containerPath } = paths;
     const running = (attemptId: string): WorktreeRunState => ({ state: "running", sessionId: `agy-${attemptId}` });
     const start = this.copies.starts.get(containerPath);
     if (start !== undefined) return running(start.attemptId);
@@ -242,18 +268,36 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
 
   async stopSession(rawRequest: StopRunnerSessionRequest): Promise<StopRunnerSessionResult> {
     const unresolved = "Worktree directory not resolved for agy session abort";
-    const request = readPlainRequest<StopRunnerSessionRequest>(rawRequest);
+    const request = readPlainGuardRequest<StopRunnerSessionRequest>(rawRequest);
     if (request === null) return { outcome: "refused", reason: unresolved };
-    const containerPath = await this.copyPathFor(request);
-    if (containerPath === LOOKUP_FAILED) return { outcome: "unknown", reason: LOOKUP_FAILED_REASON };
-    if (containerPath === null) return { outcome: "refused", reason: unresolved };
+    const paths = await this.copyPathsFor(request);
+    if (paths === LOOKUP_FAILED) return { outcome: "unknown", reason: LOOKUP_FAILED_REASON };
+    if (paths === null) return { outcome: "refused", reason: unresolved };
+    const { containerPath } = paths;
+    const holder = await this.otherHolderOf(paths.homeWorktreePath, request.attemptId);
+    if (holder === "failed") return { outcome: "unknown", reason: LOOKUP_FAILED_REASON };
+    const own = this.copies.starts.get(containerPath);
+    const ownStart = own?.attemptId === request.attemptId;
+    const count = this.startCount(containerPath);
+    // A copy this process seeded for this attempt holds its lane, whatever the records say.
+    if (holder !== "none" && !(ownStart && own.seeded)) {
+      return this.stopOnHeldPath(request, containerPath, holder === "other", ownStart);
+    }
 
     const collecting = { outcome: "still-running", reason: COLLECTING_REASON } as const;
     const found = await this.options.transfer.exists({ containerPath });
+    // The wait may have outlived the own start or the recorded holder: both are read again.
+    const holderNow = await this.otherHolderOf(paths.homeWorktreePath, request.attemptId);
+    if (holderNow === "failed") return { outcome: "unknown", reason: LOOKUP_FAILED_REASON };
     // Another attempt's start holds the path, so this session has ended and its copy is not ours.
     const start = this.copies.starts.get(containerPath);
     if (start !== undefined && start.attemptId !== request.attemptId) return stoppedByRequestResult(request);
     if (start?.collecting === true) return collecting;
+    if (holderNow !== "none" && !(own?.seeded === true && ownStart && start === own)) {
+      // A start of this attempt that has since ended may have left its lane in the copy.
+      const onlyOthers = holderNow === "other" && !ownStart;
+      return this.stopOnHeldPath(request, containerPath, onlyOthers, start !== undefined);
+    }
     if (found.status === "absent") {
       // Nothing runs without a copy, and `agy-run` cannot be asked about a missing directory.
       const stopped = await this.afterConfirmedStop(containerPath, false, request.attemptId);
@@ -262,57 +306,98 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
     if (found.status !== "present") return { outcome: "unknown", reason: COPY_UNREADABLE_REASON };
     const result = await this.options.inner.stopSession(this.onCopy(request, containerPath));
     if (result.outcome !== "terminated") return result;
-    return (await this.afterConfirmedStop(containerPath, true, request.attemptId)) ? result : collecting;
+    // As in an inspect: a finished or stale session is answered without asking what runs.
+    if (!(await this.isIdle(request.attemptId, containerPath))) {
+      return { outcome: "still-running", reason: LANE_IN_COPY_REASON };
+    }
+    const mayDiscard = await this.stillUnheld(paths, request.attemptId, count);
+    return (await this.afterConfirmedStop(containerPath, mayDiscard, request.attemptId)) ? result : collecting;
+  }
+
+  /** False once another attempt may hold the path, or a start has begun since `count` was read. */
+  private async stillUnheld(paths: CopyPaths, attemptId: string, count: number): Promise<boolean> {
+    const holder = await this.otherHolderOf(paths.homeWorktreePath, attemptId);
+    return holder === "none" && this.startCount(paths.containerPath) === count;
+  }
+
+  /** Touches nothing: terminated only when the session cannot be what runs on the path. */
+  private async stopOnHeldPath(
+    request: StopRunnerSessionRequest,
+    containerPath: string,
+    onlyOthers: boolean,
+    ownStart: boolean,
+  ): Promise<StopRunnerSessionResult> {
+    const over = !ownStart && (onlyOthers || (await this.isIdle(request.attemptId, containerPath)));
+    return over ? stoppedByRequestResult(request) : { outcome: "unknown", reason: HELD_BY_ANOTHER_REASON };
   }
 
   async abortWorktreeRun(rawRequest: AbortWorktreeRunRequest): Promise<AbortWorktreeRunResult> {
     const unresolved = "Worktree directory not resolved for agy worktree abort";
-    const request = readPlainRequest<AbortWorktreeRunRequest>(rawRequest);
+    const request = readPlainGuardRequest<AbortWorktreeRunRequest>(rawRequest);
     if (request === null) return { outcome: "refused", reason: unresolved };
-    const containerPath = await this.copyPathFor(request);
-    if (containerPath === LOOKUP_FAILED) return { outcome: "unknown", reason: LOOKUP_FAILED_REASON };
-    if (containerPath === null) return { outcome: "refused", reason: unresolved };
+    const paths = await this.copyPathsFor(request);
+    if (paths === LOOKUP_FAILED) return { outcome: "unknown", reason: LOOKUP_FAILED_REASON };
+    if (paths === null) return { outcome: "refused", reason: unresolved };
+    const { containerPath } = paths;
+    const holder = await this.otherHolderOf(paths.homeWorktreePath, request.attemptId);
+    if (holder === "failed") return { outcome: "unknown", reason: LOOKUP_FAILED_REASON };
+    const held = { outcome: "refused", reason: HELD_BY_ANOTHER_REASON } as const;
+    if (holder !== "none" || this.startOfAnother(containerPath, request.attemptId)) return held;
 
     const collecting = { outcome: "still-running", reason: COLLECTING_REASON } as const;
     const found = await this.options.transfer.exists({ containerPath });
+    // A start may have begun while the copy was looked for.
+    if (this.startOfAnother(containerPath, request.attemptId)) return held;
     if (this.copies.starts.get(containerPath)?.collecting === true) return collecting;
     if (found.status === "absent") {
-      const stopped = await this.afterConfirmedStop(containerPath, false);
+      const stopped = await this.afterConfirmedStop(containerPath, false, request.attemptId);
       return stopped ? { outcome: "aborted", endedAtIso: new Date().toISOString() } : collecting;
     }
     if (found.status !== "present") return { outcome: "unknown", reason: COPY_UNREADABLE_REASON };
     const result = await this.options.inner.abortWorktreeRun(this.onCopy(request, containerPath));
     if (result.outcome !== "aborted") return result;
-    return (await this.afterConfirmedStop(containerPath, true)) ? result : collecting;
+    return (await this.afterConfirmedStop(containerPath, true, request.attemptId)) ? result : collecting;
   }
 
   /**
-   * A start in flight is told and removes its copy itself; otherwise the copy
-   * goes, uncollected. False when the start is already collecting. A stop names
-   * its attempt and leaves another attempt's start alone; an abort is by
-   * directory and names none.
+   * A start of the named attempt is told and removes its copy itself; with no start in flight the
+   * copy goes, uncollected, when `hasCopy` says there is one to remove. Another attempt's start is left alone. False when the start is already
+   * collecting.
    */
   private async afterConfirmedStop(
     containerPath: string,
     hasCopy: boolean,
-    attemptId?: string,
+    attemptId: string,
   ): Promise<boolean> {
     const start = this.copies.starts.get(containerPath);
     if (start === undefined) {
       if (hasCopy) await this.discard(containerPath);
-    } else if (attemptId === undefined || start.attemptId === attemptId) {
+    } else if (start.attemptId === attemptId) {
       if (start.collecting) return false;
       start.stopped = true;
     }
     return true;
   }
 
+  private startOfAnother(containerPath: string, attemptId: string): boolean {
+    const start = this.copies.starts.get(containerPath);
+    return start !== undefined && start.attemptId !== attemptId;
+  }
+
+  private otherHolderOf(homeWorktreePath: string, attemptId: string) {
+    return checkOtherActiveAttemptForWorktree(
+      this.options.resolveActiveAttemptIdsForWorktree,
+      homeWorktreePath,
+      attemptId,
+    );
+  }
+
   private startCount(containerPath: string): number {
     return this.copies.startCounts.get(containerPath) ?? 0;
   }
 
-  /** The copy of a recorded agy lane's worktree, or null when the ref is not one. */
-  private async copyPathFor(ref: CopyRef): Promise<string | null | typeof LOOKUP_FAILED> {
+  /** The worktree and copy of a recorded agy lane, or null when the ref is not one. */
+  private async copyPathsFor(ref: CopyRef): Promise<CopyPaths | null | typeof LOOKUP_FAILED> {
     try {
       if (typeof ref.attemptId !== "string") return null;
       const runner = ref.runner ?? (await this.options.resolveAttempt?.(ref.attemptId))?.runner;
@@ -321,7 +406,8 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
         ref.worktreePath ??
         (await this.options.resolveWorktreePath?.(ref.attemptId)) ??
         (await this.options.resolveAttempt?.(ref.attemptId))?.worktreePath;
-      return isSafeAgyWorktreePath(home) ? this.containerPathOf(home) : null;
+      if (!isSafeAgyWorktreePath(home)) return null;
+      return { homeWorktreePath: home, containerPath: this.containerPathOf(home) };
     } catch {
       return LOOKUP_FAILED;
     }
@@ -374,24 +460,6 @@ function activeStatus(): RunnerSessionStatus {
     workspacePreparation: "prepared",
     workerCommand: "active",
     completionReceipt: null,
-    artifactsCollected: false,
-  };
-}
-
-/** The status of a session that left no copy: ended, with no exit status of its own. */
-function endedStatus(session: RunnerSessionRef): RunnerSessionStatus {
-  return {
-    runnerReachable: "reachable",
-    workspacePreparation: "prepared",
-    workerCommand: "ended",
-    completionReceipt: {
-      attemptId: session.attemptId,
-      sessionId: session.sessionId,
-      endedAtIso: new Date().toISOString(),
-      authoritative: true,
-      exitStatus: null,
-      stoppedByRequest: false,
-    },
     artifactsCollected: false,
   };
 }

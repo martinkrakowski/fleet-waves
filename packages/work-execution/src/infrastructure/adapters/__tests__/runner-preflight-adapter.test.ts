@@ -97,7 +97,7 @@ describe('the script the preflight checks', () => {
       },
     };
     const runner = new AgyRunnerAdapter({ executor, transport: 'ssh', ...(configured === undefined ? {} : { agyRunBin: configured }) });
-    await runner.inspectSession({ sessionId: 's1', attemptId: 'a1', worktreePath: '/wt/a', runner: { kind: 'agy' } } as RunnerSessionRef);
+    await runner.inspectSession({ sessionId: 'agy-a1', attemptId: 'a1', worktreePath: '/wt/a', runner: { kind: 'agy' } } as RunnerSessionRef);
     expect(started).toEqual([[expected, '--status', '--dir', '/wt/a']]);
   });
 });
