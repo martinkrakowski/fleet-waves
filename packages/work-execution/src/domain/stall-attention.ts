@@ -7,7 +7,14 @@
  * stalled run, keyed `stall:<runId>`, and `conductor status --stalled` lists
  * the same views. Pure: no I/O and no clock (`nowIso` comes in); ids, codes
  * and counts only, never a finding text or a path. Total: never throws.
+ *
+ * `blockedReservationStallsOf` derives the held capacity reservations no run
+ * lists past the same threshold. Its input is read once through
+ * `snapshotPlainData`.
  */
+
+import { snapshotPlainData } from '@fleet/shared';
+import type { IsProxy, PlainDataLimits, PlainDataRefusalReason } from '@fleet/shared';
 
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import type { LaneRunRecord } from './lane-run-records.js';
@@ -234,5 +241,318 @@ export function stalledRunsOf(input: {
     return views.sort(compareViews);
   } catch {
     return [];
+  }
+}
+
+/** The attention kind of a held reservation no run lists. */
+export const RESERVATION_STALL_ATTENTION_KIND = 'reservation-stall';
+
+export const RESERVATION_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 4,
+  maxKeys: 32,
+  maxArrayLength: 1000,
+  maxNodes: 35_000,
+  maxStringLength: 1024,
+});
+
+export const RUN_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 8,
+  maxKeys: 64,
+  maxArrayLength: 1000,
+  maxNodes: 100_000,
+  maxStringLength: 4096,
+});
+
+/** One held reservation past the threshold that no run lists. */
+export interface BlockedReservationStall {
+  readonly reservationId: string;
+  readonly slotIndex: number;
+  readonly attemptId: string;
+  readonly blockedMinutes: number;
+  readonly reservedAtIso: string;
+  readonly workOrderId: string | null;
+}
+
+export type BlockedReservationStallsRefusalReason = 'invalid-clock' | 'invalid-input' | 'too-large' | 'hostile';
+
+export type BlockedReservationStallsResult =
+  | {
+      readonly outcome: 'listed';
+      readonly stalls: readonly BlockedReservationStall[];
+      readonly unknownIds: readonly string[];
+    }
+  | { readonly outcome: 'refused'; readonly reason: BlockedReservationStallsRefusalReason };
+
+export type NarrowRunsForReservationsResult =
+  | {
+      readonly outcome: 'narrowed';
+      readonly reservations: readonly unknown[];
+      readonly runs: readonly { readonly attemptIds: readonly string[] }[];
+    }
+  | { readonly outcome: 'refused'; readonly reason: 'invalid-input' | 'too-large' | 'hostile' };
+
+type InputRefusalReason = 'invalid-input' | 'too-large' | 'hostile';
+
+type Checked<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: InputRefusalReason };
+
+const SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_ATTEMPT_IDS_PER_RUN = 64;
+const MAX_SLOT_INDEX = 100_000;
+const MAX_THRESHOLD_MINUTES = 1440;
+
+function mapSnapshotRefusal(reason: PlainDataRefusalReason): InputRefusalReason {
+  switch (reason) {
+    case 'not-plain':
+    case 'unsupported-type':
+    case 'non-finite-number':
+    case 'negative-zero':
+    case 'invalid-limits':
+      return 'invalid-input';
+    case 'too-many-items':
+    case 'too-many-nodes':
+    case 'too-many-keys':
+    case 'too-deep':
+    case 'too-long':
+      return 'too-large';
+    case 'proxy':
+    case 'accessor':
+    case 'hostile':
+    case 'sparse-array':
+    case 'cycle':
+    case 'detector-threw':
+    case 'symbol-key':
+    case 'not-enumerable':
+      return 'hostile';
+  }
+}
+
+function snapshotList(value: unknown, isProxy: IsProxy, limits: PlainDataLimits): Checked<readonly unknown[]> {
+  const snapshot = snapshotPlainData(value, isProxy, limits);
+  if (!snapshot.ok) {
+    return { ok: false, reason: mapSnapshotRefusal(snapshot.reason) };
+  }
+  return Array.isArray(snapshot.value)
+    ? { ok: true, value: snapshot.value as readonly unknown[] }
+    : { ok: false, reason: 'invalid-input' };
+}
+
+function isObjectEntry(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isSlug(value: unknown): value is string {
+  return typeof value === 'string' && SLUG_PATTERN.test(value) && !RESERVED_KEYS.has(value);
+}
+
+function heldAttemptIdsOf(reservations: readonly unknown[]): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const entry of reservations) {
+    if (isObjectEntry(entry) && typeof entry['attemptId'] === 'string') {
+      ids.add(entry['attemptId']);
+    }
+  }
+  return ids;
+}
+
+function matchedAttemptIdsOf(runs: readonly unknown[], wanted: ReadonlySet<string>): ReadonlySet<string> {
+  const matched = new Set<string>();
+  for (const run of runs) {
+    const attemptIds = isObjectEntry(run) ? run['attemptIds'] : undefined;
+    if (!Array.isArray(attemptIds)) {
+      continue;
+    }
+    for (const id of attemptIds as readonly unknown[]) {
+      if (typeof id === 'string' && wanted.has(id)) {
+        matched.add(id);
+      }
+    }
+  }
+  return matched;
+}
+
+/**
+ * Cuts the stored runs down to the attempt ids a reservation names, so any
+ * number of stored runs stays inside the snapshot bounds of
+ * `blockedReservationStallsOf`. `reservations` is read once through
+ * `snapshotPlainData`; `runs` is the run store's own list. Never throws.
+ */
+export function narrowRunsForReservations(
+  reservations: unknown,
+  runs: readonly Pick<LaneRunRecord, 'attemptIds'>[],
+  isProxy: IsProxy = () => false,
+): NarrowRunsForReservationsResult {
+  try {
+    const held = snapshotList(reservations, isProxy, RESERVATION_SNAPSHOT_LIMITS);
+    if (!held.ok) {
+      return { outcome: 'refused', reason: held.reason };
+    }
+    if (!Array.isArray(runs)) {
+      return { outcome: 'refused', reason: 'invalid-input' };
+    }
+    const matched = matchedAttemptIdsOf(runs, heldAttemptIdsOf(held.value));
+    return {
+      outcome: 'narrowed',
+      reservations: held.value,
+      runs: [...matched].map((attemptId) => ({ attemptIds: [attemptId] })),
+    };
+  } catch {
+    return { outcome: 'refused', reason: 'hostile' };
+  }
+}
+
+function runAttemptIdsOf(runs: readonly unknown[]): Checked<ReadonlySet<string>> {
+  const ids = new Set<string>();
+  for (const run of runs) {
+    const attemptIds = isObjectEntry(run) ? run['attemptIds'] : undefined;
+    if (!Array.isArray(attemptIds)) {
+      return { ok: false, reason: 'hostile' };
+    }
+    if (attemptIds.length > MAX_ATTEMPT_IDS_PER_RUN) {
+      return { ok: false, reason: 'too-large' };
+    }
+    for (const id of attemptIds as readonly unknown[]) {
+      if (typeof id === 'string') {
+        ids.add(id);
+      }
+    }
+  }
+  return { ok: true, value: ids };
+}
+
+interface ReservationClock {
+  readonly nowMs: number;
+  readonly thresholdMs: number;
+}
+
+/** One reservation's verdict: a stall, unknown, or neither (null). */
+function judgeReservation(
+  reservationId: string,
+  entry: Readonly<Record<string, unknown>>,
+  runAttempts: ReadonlySet<string>,
+  clock: ReservationClock,
+): BlockedReservationStall | 'unknown' | null {
+  const { held, releasedAtIso, slotIndex, attemptId, reservedAtIso, workOrderId } = entry;
+  if (held === false) {
+    return null;
+  }
+  if (held !== true || (releasedAtIso !== null && releasedAtIso !== undefined) || !isSlotIndex(slotIndex)) {
+    return 'unknown';
+  }
+  if (!isSlug(attemptId) || !isCanonicalIso(reservedAtIso)) {
+    return 'unknown';
+  }
+  const blockedMs = clock.nowMs - Date.parse(reservedAtIso);
+  if (runAttempts.has(attemptId) || blockedMs <= clock.thresholdMs) {
+    return null;
+  }
+  return {
+    reservationId,
+    slotIndex,
+    attemptId,
+    blockedMinutes: Math.floor(blockedMs / 60_000),
+    reservedAtIso,
+    workOrderId: isSlug(workOrderId) ? workOrderId : null,
+  };
+}
+
+function isSlotIndex(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_SLOT_INDEX;
+}
+
+function isThresholdMinutes(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_THRESHOLD_MINUTES;
+}
+
+function compareIds(a: string, b: string): number {
+  if (a === b) {
+    return 0;
+  }
+  return a < b ? -1 : 1;
+}
+
+/** The reservations carrying a usable id, and the ids more than one of them carries. */
+function reservationsById(reservations: readonly unknown[]): {
+  readonly byId: ReadonlyMap<string, Readonly<Record<string, unknown>>>;
+  readonly duplicates: ReadonlySet<string>;
+} {
+  const byId = new Map<string, Readonly<Record<string, unknown>>>();
+  const duplicates = new Set<string>();
+  for (const entry of reservations) {
+    if (!isObjectEntry(entry)) {
+      continue;
+    }
+    const id = entry['id'];
+    if (!isSlug(id)) {
+      continue;
+    }
+    if (byId.has(id)) {
+      duplicates.add(id);
+    }
+    byId.set(id, entry);
+  }
+  return { byId, duplicates };
+}
+
+function judgeReservations(
+  reservations: readonly unknown[],
+  runAttempts: ReadonlySet<string>,
+  clock: ReservationClock,
+): BlockedReservationStallsResult {
+  const { byId, duplicates } = reservationsById(reservations);
+  const stalls: BlockedReservationStall[] = [];
+  const unknownIds: string[] = [...duplicates];
+  for (const [id, entry] of byId) {
+    if (duplicates.has(id)) {
+      continue;
+    }
+    const verdict = judgeReservation(id, entry, runAttempts, clock);
+    if (verdict === 'unknown') {
+      unknownIds.push(id);
+    } else if (verdict !== null) {
+      stalls.push(verdict);
+    }
+  }
+  stalls.sort((a, b) => b.blockedMinutes - a.blockedMinutes || compareIds(a.reservationId, b.reservationId));
+  unknownIds.sort(compareIds);
+  return { outcome: 'listed', stalls, unknownIds };
+}
+
+/**
+ * The held reservations older than the stall threshold whose attempt no run
+ * lists, oldest first. A record whose state cannot be decided is reported in
+ * `unknownIds`, never as a stall. A threshold outside 1..1440 minutes reads as
+ * the parked default. Never throws.
+ */
+export function blockedReservationStallsOf(
+  reservations: unknown,
+  runs: unknown,
+  stallAfterMinutes: unknown,
+  nowIso: unknown,
+  isProxy: IsProxy = () => false,
+): BlockedReservationStallsResult {
+  try {
+    if (!isCanonicalIso(nowIso)) {
+      return { outcome: 'refused', reason: 'invalid-clock' };
+    }
+    const minutes = isThresholdMinutes(stallAfterMinutes) ? stallAfterMinutes : DEFAULT_STALL_THRESHOLDS.parkedMinutes;
+    const held = snapshotList(reservations, isProxy, RESERVATION_SNAPSHOT_LIMITS);
+    if (!held.ok) {
+      return { outcome: 'refused', reason: held.reason };
+    }
+    const runList = snapshotList(runs, isProxy, RUN_SNAPSHOT_LIMITS);
+    if (!runList.ok) {
+      return { outcome: 'refused', reason: runList.reason };
+    }
+    const runAttempts = runAttemptIdsOf(runList.value);
+    if (!runAttempts.ok) {
+      return { outcome: 'refused', reason: runAttempts.reason };
+    }
+    return judgeReservations(held.value, runAttempts.value, {
+      nowMs: Date.parse(nowIso),
+      thresholdMs: minutes * 60_000,
+    });
+  } catch {
+    return { outcome: 'refused', reason: 'hostile' };
   }
 }
