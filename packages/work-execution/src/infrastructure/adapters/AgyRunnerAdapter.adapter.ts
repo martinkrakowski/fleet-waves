@@ -457,6 +457,87 @@ function agyRefusalClass(stderr: unknown): StopReasonValue {
   return /resource[-_ ]exhausted/i.test(detail) ? 'rate-limited' : 'runner-refused';
 }
 
+/** How much of the end of stderr is read for the failure code. */
+const AGY_FAILURE_TAIL_LIMIT = 65_536;
+/** agy-run's `why` text for broken settings can be a multi-line traceback; how far back its first line is sought. */
+const AGY_SETTINGS_WHY_LIMIT = 40;
+/** The only action names a reason may carry; any other is `other`. */
+const AGY_DENIABLE_ACTIONS: readonly string[] = [
+  'command', 'execute_url', 'mcp', 'read_file', 'read_url', 'unsandboxed', 'write_file',
+];
+// The lines bin/agy-run itself writes, spelled as it writes them.
+const AGY_LINE_ENDED = /^agy-run: ended after \d{1,9} s with exit (\d{1,3}) \(model /;
+const AGY_LINE_EMPTY = 'agy-run: agy returned an EMPTY response; that is a failed run, never a clean result';
+const AGY_LINE_NO_JSON = 'agy-run: agy returned no JSON result';
+const AGY_LINE_AGENT_ERROR = 'agy-run: agy reported a model or agent error (its exit 3); see AGY_ERROR above';
+const AGY_LINE_DENIED = 'agy-run: agy DENIED itself these actions (headless mode cannot ask):';
+const AGY_LINE_ALLOW_RULE =
+  "agy-run: an allow rule for them belongs in agy's settings on this host, scoped to the worktree root; that is an owner change";
+const AGY_LINE_TARGETS = "agy-run: denied targets, from agy's record of conversation ";
+const AGY_LINE_TARGET = 'agy-run:   ';
+const AGY_LINE_SETTINGS_WHY = "agy-run: the lane's own agy settings BREAK the rule after the run: ";
+const AGY_LINE_SETTINGS =
+  'agy-run: a lane may not widen its own permissions (trustedWorkspaces empty, no read_url); this run is a failure and the owner looks';
+const AGY_LINE_CLEANUP = /^agy-run: (?:refusing to remove .*: it is not under |.* is a symlink; leaving it alone$)/;
+
+/**
+ * A closed code for why an agy run left no result, for the recorded reason
+ * only. No text of stderr is returned.
+ *
+ * stderr is agy's own output followed by agy-run's lines, so a line counts only
+ * as written by agy-run (no cleaning or indent) and only in agy-run's closing
+ * block: read backwards from its `ended after` line, which must be last and
+ * name the same exit status. With no `ended` line at all, exit 1 or 2 with an
+ * agy-run line is a failure before agy started. Both writers share the stream,
+ * so the code is a diagnostic label and nothing may decide on it.
+ */
+function agyFailureCode(stderr: unknown, exitCode: number): string {
+  const lines = (typeof stderr === 'string' ? stderr.slice(-AGY_FAILURE_TAIL_LIMIT) : '')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line !== '');
+  let at = lines.length - 1;
+  const ended = AGY_LINE_ENDED.exec(lines[at] ?? '');
+  if (ended === null) {
+    const beforeStart =
+      (exitCode === 1 || exitCode === 2) &&
+      !lines.some((line) => line.includes('agy-run: ended after ')) &&
+      lines.some((line) => line.startsWith('agy-run: '));
+    return beforeStart ? 'setup-failed' : 'unclassified';
+  }
+  if (Number(ended[1]) !== exitCode) return 'unclassified';
+  at -= 1;
+  while (AGY_LINE_CLEANUP.test(lines[at] ?? '')) at -= 1;
+  if (lines[at] === AGY_LINE_SETTINGS) {
+    for (let why = at - 1; why >= Math.max(0, at - AGY_SETTINGS_WHY_LIMIT); why -= 1) {
+      if (lines[why]!.startsWith(AGY_LINE_SETTINGS_WHY)) return 'settings-broken';
+    }
+    return 'unclassified';
+  }
+  let denied: string | null = null;
+  let top = at;
+  while ((lines[top] ?? '').startsWith(AGY_LINE_TARGET)) top -= 1;
+  if (top !== at && (lines[top] ?? '').startsWith(AGY_LINE_TARGETS)) top -= 1;
+  const names = lines[top - 1] ?? '';
+  if (lines[top] === AGY_LINE_ALLOW_RULE && names.startsWith(AGY_LINE_DENIED)) {
+    denied = agyDeniedActions(names.slice(AGY_LINE_DENIED.length));
+    at = top - 2;
+  }
+  if (exitCode === 4 && lines[at] === AGY_LINE_AGENT_ERROR) return 'agent-error';
+  if (denied !== null) return `action-denied:${denied}`;
+  if (exitCode === 1 && lines[at] === AGY_LINE_EMPTY) return 'empty-response';
+  if (exitCode === 1 && lines[at] === AGY_LINE_NO_JSON) return 'no-json';
+  return 'unclassified';
+}
+
+function agyDeniedActions(names: string): string {
+  const known = names
+    .split(' ')
+    .filter((name) => name !== '')
+    .map((name) => (AGY_DENIABLE_ACTIONS.includes(name) ? name : 'other'));
+  return known.length === 0 ? 'other' : [...new Set(known)].sort().join(',');
+}
+
 export interface AgyRunnerAdapterOptions {
   /** Executor owning the lane-runner host's subprocesses. Never defaulted: the transport is a root's decision. */
   readonly executor: CommandExecutorPort;
@@ -997,14 +1078,14 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       };
     }
     if (result.exitCode !== 0) {
-      return this.agyRefusal(`agy run failed (exit ${String(result.exitCode)})`, result.stderr);
+      return this.agyRefusal('agy run failed', result.exitCode, result.stderr);
     }
 
     const agyResult = parseAgyRunResult(result.stdout);
     if (agyResult === null || agyResult.response === null || agyResult.response.trim() === '') {
       // agy-run already reports an empty response as exit 1; re-checked here so
       // no version of the script can turn one into a clean result.
-      return this.agyRefusal('agy run produced no response', result.stderr);
+      return this.agyRefusal('agy run produced no response', result.exitCode, result.stderr);
     }
 
     return {
@@ -1231,12 +1312,18 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   }
 
   /**
-   * A refused agy run: the fixed prefix, and the provider's class word only
-   * when the stderr text names one. No provider text is ever stored.
+   * A refused agy run: fixed words, then the provider's class word when the
+   * stderr text names one, else the exit status and a closed failure code. No
+   * provider text is ever stored.
    */
-  private agyRefusal(prefix: string, stderr: unknown): StartRunnerSessionResult {
+  private agyRefusal(what: string, exitCode: number, stderr: unknown): StartRunnerSessionResult {
     const reasonClass = agyRefusalClass(stderr);
-    if (reasonClass === 'runner-refused') return { outcome: 'refused', reason: prefix };
+    const exit = `exit ${String(exitCode)}`;
+    if (reasonClass === 'runner-refused') {
+      return { outcome: 'refused', reason: `${what} (${exit}; ${agyFailureCode(stderr, exitCode)})` };
+    }
+    // A failed exit keeps its status beside the class; a zero exit never named one.
+    const prefix = exitCode === 0 ? what : `${what} (${exit})`;
     return { outcome: 'refused', reason: `${prefix}: ${reasonClass}`, reasonClass };
   }
 

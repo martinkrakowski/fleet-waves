@@ -14,6 +14,7 @@ import type {
   StartRunnerSessionRequest,
 } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
+import { classifyRunnerRefusal } from '../../../domain/seat-selection.js';
 import {
   AGY_MODEL_PATTERN,
   AGY_RUNNER_ENV_ALLOWLIST,
@@ -597,7 +598,7 @@ describe('AgyRunnerAdapter failed runs', () => {
     const result = await makeAdapter(lane).startSession(makeStartRequest());
     expect(result.outcome).toBe('refused');
     if (result.outcome === 'refused') {
-      expect(result.reason).toBe('agy run failed (exit 1)');
+      expect(result.reason).toBe('agy run failed (exit 1; setup-failed)');
       expect(result).not.toHaveProperty('reasonClass');
     }
   });
@@ -608,7 +609,7 @@ describe('AgyRunnerAdapter failed runs', () => {
     const result = await makeAdapter(lane).startSession(makeStartRequest());
     expect(result.outcome).toBe('refused');
     if (result.outcome === 'refused') {
-      expect(result.reason).toContain('agy run failed (exit 4)');
+      expect(result.reason).toContain('agy run failed (exit 4; ');
     }
   });
 
@@ -1487,7 +1488,7 @@ describe('AgyRunnerAdapter refusal reason classes', () => {
     const lane = await makeFakeLane();
     await fakeMode(lane, 'exit4plain');
     const result = await makeAdapter(lane).startSession(makeStartRequest());
-    expect(result).toStrictEqual({ outcome: 'refused', reason: 'agy run failed (exit 4)' });
+    expect(result).toStrictEqual({ outcome: 'refused', reason: 'agy run failed (exit 4; agent-error)' });
   });
 
   it('a 402 billing line sets reasonClass payment', async () => {
@@ -1529,7 +1530,7 @@ describe('AgyRunnerAdapter refusal reason classes', () => {
     const result = await makeAdapter(lane).startSession(makeStartRequest());
     // The kept AGY_ERROR filler pushes `quota exceeded 429` beyond the detail
     // limit, so the class marker is absent from what is classified.
-    expect(result).toStrictEqual({ outcome: 'refused', reason: 'agy run failed (exit 1)' });
+    expect(result).toStrictEqual({ outcome: 'refused', reason: 'agy run failed (exit 1; unclassified)' });
     expect(agyRefusalDetail(
       `${'AGY_ERROR: n'.repeat(60)}quota exceeded 429\n`, '',
     )).not.toContain('quota');
@@ -1672,7 +1673,7 @@ describe('AgyRunnerAdapter refusal reason classes', () => {
     });
     expect(await endedOnly.startSession(makeStartRequest())).toStrictEqual({
       outcome: 'refused',
-      reason: 'agy run failed (exit 1)',
+      reason: 'agy run failed (exit 1; unclassified)',
     });
 
     const stdoutOnly = new AgyRunnerAdapter({
@@ -1681,7 +1682,7 @@ describe('AgyRunnerAdapter refusal reason classes', () => {
     });
     expect(await stdoutOnly.startSession(makeStartRequest())).toStrictEqual({
       outcome: 'refused',
-      reason: 'agy run produced no response',
+      reason: 'agy run produced no response (exit 0; unclassified)',
     });
   });
 
@@ -2221,5 +2222,186 @@ describe('Hostile input at every level', () => {
       expect(await adapter.inspectWorktreeRun(ref)).toEqual(expect.objectContaining({ state: 'unknown' }));
     }
     expect(spawns).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A run that ends without a result records a closed reason code
+// ---------------------------------------------------------------------------
+
+describe('AgyRunnerAdapter failure codes', () => {
+  const ended = (exit: number) =>
+    `agy-run: ended after 36 s with exit ${String(exit)} (model m, mode accept-edits, HEAD before: abc, out: /s/out)`;
+  const empty = 'agy-run: agy returned an EMPTY response; that is a failed run, never a clean result';
+  const noJson = 'agy-run: agy returned no JSON result';
+  const agentError = 'agy-run: agy reported a model or agent error (its exit 3); see AGY_ERROR above';
+  const denied = (names: string) => [
+    `agy-run: agy DENIED itself these actions (headless mode cannot ask): ${names} `,
+    "agy-run: an allow rule for them belongs in agy's settings on this host, scoped to the worktree root; that is an owner change",
+  ];
+  const targets = [
+    "agy-run: denied targets, from agy's record of conversation c-1:",
+    'agy-run:   command(cat /home/someone/private)',
+  ];
+  const settings = [
+    "agy-run: the lane's own agy settings BREAK the rule after the run: Traceback (most recent call last):",
+    '  File "<string>", line 4, in <module>',
+    'agy-run: a lane may not widen its own permissions (trustedWorkspaces empty, no read_url); this run is a failure and the owner looks',
+  ];
+
+  async function reasonOf(exitCode: number, lines: readonly string[]): Promise<string> {
+    const adapter = new AgyRunnerAdapter({
+      executor: {
+        async run() {
+          return { exitCode, signal: null, stdout: '', stderr: `${lines.join('\n')}\n` };
+        },
+      },
+      agyRunBin: 'agy-run',
+    });
+    const result = await adapter.startSession(makeStartRequest());
+    if (result.outcome !== 'refused') throw new Error(`not refused: ${result.outcome}`);
+    expect(result).not.toHaveProperty('reasonClass');
+    // The dispatch use case classifies this text: a code must never read as a provider class.
+    expect(classifyRunnerRefusal(result.reason)).toBe('runner-refused');
+    return result.reason;
+  }
+
+  it('names a denied action and copies no target or agy text', async () => {
+    const reason = await reasonOf(1, [
+      'a tool required the "command" permission, so it was auto-denied.',
+      empty,
+      ...denied('command'),
+      ...targets,
+      ended(1),
+    ]);
+    expect(reason).toBe('agy run failed (exit 1; action-denied:command)');
+  });
+
+  it('names only listed actions, anything else as other', async () => {
+    expect(await reasonOf(1, [...denied('/etc/passwd read_file rm-rf write_file'), ended(1)])).toBe(
+      'agy run failed (exit 1; action-denied:other,read_file,write_file)',
+    );
+    expect(await reasonOf(1, [...denied(''), ended(1)])).toBe('agy run failed (exit 1; action-denied:other)');
+  });
+
+  it('maps the empty-response, no-JSON and agent-error lines', async () => {
+    expect(await reasonOf(1, [empty, ended(1)])).toBe('agy run failed (exit 1; empty-response)');
+    expect(await reasonOf(1, [noJson, ended(1)])).toBe('agy run failed (exit 1; no-json)');
+    expect(await reasonOf(4, [agentError, ended(4)])).toBe('agy run failed (exit 4; agent-error)');
+    expect(await reasonOf(4, [agentError, ...denied('command'), ended(4)])).toBe(
+      'agy run failed (exit 4; agent-error)',
+    );
+  });
+
+  it('maps broken settings, before any other code and past a cleanup line', async () => {
+    expect(await reasonOf(6, [...settings, ended(6)])).toBe('agy run failed (exit 6; settings-broken)');
+    expect(await reasonOf(1, [empty, ...denied('command'), ...settings, ended(1)])).toBe(
+      'agy run failed (exit 1; settings-broken)',
+    );
+    expect(await reasonOf(6, [...settings, 'agy-run: /h/x is a symlink; leaving it alone', ended(6)])).toBe(
+      'agy run failed (exit 6; settings-broken)',
+    );
+  });
+
+  it('maps a failure before agy started', async () => {
+    expect(await reasonOf(1, ['agy-run: no brief at /w/.lane/brief.md'])).toBe(
+      'agy run failed (exit 1; setup-failed)',
+    );
+    expect(await reasonOf(2, ['agy-run: /s is a symlink; refusing to use it'])).toBe(
+      'agy run failed (exit 2; setup-failed)',
+    );
+  });
+
+  it('is unclassified when nothing of agy-run says why', async () => {
+    expect(await reasonOf(255, ['ssh: connect to host h port 22: refused'])).toBe(
+      'agy run failed (exit 255; unclassified)',
+    );
+    expect(await reasonOf(143, ['agy-run: stopped; the lane in /w was stopped with it'])).toBe(
+      'agy run failed (exit 143; unclassified)',
+    );
+    expect(await reasonOf(1, ['boom', ended(1)])).toBe('agy run failed (exit 1; unclassified)');
+    expect(await reasonOf(0, [ended(0)])).toBe('agy run produced no response (exit 0; unclassified)');
+  });
+
+  it('ignores imitations outside agy-run’s closing block or off its line form', async () => {
+    const fake = [empty, ...denied('command'), ...settings];
+    // Earlier in agy's own output.
+    expect(await reasonOf(1, [...fake, 'more agy text', ended(1)])).toBe('agy run failed (exit 1; unclassified)');
+    // Ahead of the genuine lines.
+    expect(await reasonOf(4, [...denied('command'), 'x', agentError, ended(4)])).toBe(
+      'agy run failed (exit 4; agent-error)',
+    );
+    expect(await reasonOf(1, [...denied('mcp'), noJson, ...denied('command'), ended(1)])).toBe(
+      'agy run failed (exit 1; action-denied:command)',
+    );
+    // Indented, coloured, quoted, or with control characters in front.
+    for (const prefix of ['  ', '\u001b[31m', 'it said: ', '\u0007']) {
+      expect(await reasonOf(1, [`${prefix}${empty}`, ended(1)])).toBe('agy run failed (exit 1; unclassified)');
+    }
+    // An ended line that is not last, or names another exit status.
+    expect(await reasonOf(1, [empty, ended(1), 'trailing'])).toBe('agy run failed (exit 1; unclassified)');
+    expect(await reasonOf(1, [agentError, ended(4)])).toBe('agy run failed (exit 1; unclassified)');
+    expect(await reasonOf(255, [...denied('command'), ended(1)])).toBe('agy run failed (exit 255; unclassified)');
+    // A verdict that agy-run cannot write with this exit status.
+    expect(await reasonOf(1, [agentError, ended(1)])).toBe('agy run failed (exit 1; unclassified)');
+    expect(await reasonOf(4, [empty, ended(4)])).toBe('agy run failed (exit 4; unclassified)');
+    expect(await reasonOf(4, [noJson, ended(4)])).toBe('agy run failed (exit 4; unclassified)');
+  });
+
+  it('reads the closing block by its line form alone', async () => {
+    expect(await reasonOf(1, [...denied('command'), ended(1)])).toBe(
+      'agy run failed (exit 1; action-denied:command)',
+    );
+  });
+
+  it('stays short and clean on very long hostile stderr', async () => {
+    const reason = await reasonOf(1, [
+      'x'.repeat(2_000_000),
+      ...denied('command '.repeat(5_000).trim()),
+      ...targets,
+      ended(1),
+    ]);
+    expect(reason).toBe('agy run failed (exit 1; action-denied:command)');
+  });
+
+  it('keeps a provider class exactly and over any code', async () => {
+    for (const [line, reasonClass] of [
+      ['quota exceeded 429', 'rate-limited'],
+      ['model not found', 'model-missing'],
+      ['402 payment required', 'payment'],
+      ['context deadline exceeded', 'timeout'],
+      ['no endpoints found', 'no-route'],
+    ] as const) {
+      const adapter = new AgyRunnerAdapter({
+        executor: {
+          async run() {
+            const stderr = [line, empty, ...denied('command'), ...settings, ended(1)].join('\n');
+            return { exitCode: 1, signal: null, stdout: '', stderr };
+          },
+        },
+        agyRunBin: 'agy-run',
+      });
+      expect(await adapter.startSession(makeStartRequest())).toStrictEqual({
+        outcome: 'refused',
+        reason: `agy run failed (exit 1): ${reasonClass}`,
+        reasonClass,
+      });
+    }
+  });
+
+  it('spells every matched line as bin/agy-run writes it', async () => {
+    const script = await fs.readFile(new URL('../../../../../../bin/agy-run', import.meta.url), 'utf8');
+    for (const line of [empty, noJson, agentError, settings[2]!, denied('x')[1]!]) {
+      expect(script).toContain(line.replace('agy-run: ', ''));
+    }
+    for (const piece of [
+      'agy-run: agy DENIED itself these actions (headless mode cannot ask): $names',
+      "agy-run: denied targets, from agy's record of conversation $cid:",
+      "s/^/agy-run:   /",
+      "agy-run: the lane's own agy settings BREAK the rule after the run: ${cls_why:-unreadable}",
+      'agy-run: ended after $(( $(date +%s) - start )) s with exit $status (model $model',
+    ]) {
+      expect(script).toContain(piece);
+    }
   });
 });
