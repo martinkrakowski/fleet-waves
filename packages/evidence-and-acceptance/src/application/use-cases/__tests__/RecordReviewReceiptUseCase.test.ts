@@ -640,3 +640,30 @@ describe('RecordReviewReceiptUseCase unlisted receipt fields (CB35)', () => {
     expect(result.outcome).toBe('recorded');
   });
 });
+
+describe('RecordReviewReceiptUseCase citation class', () => {
+  it('strips a caller-supplied citationClass when recording a manual review receipt', async () => {
+    const repo = new InMemoryAssessmentRepo([sampleRecord()]);
+    const supplied: ReviewFindingRecord = {
+      findingId: 'f1',
+      severity: 'minor',
+      summary: 'SUMMARY-TEXT',
+      filePath: 'packages/x/y.ts',
+      line: 3,
+      state: 'unresolved',
+      dispositionReason: null,
+      dispositionEvidenceRef: null,
+      citationClass: 'cited',
+    };
+
+    const result = await new RecordReviewReceiptUseCase({ repo }).recordReviewReceipt({
+      assessmentId: 'asm-1',
+      receipt: sampleReceipt({ result: 'fail', findings: [supplied] }),
+    });
+
+    expect(result.outcome).toBe('recorded');
+    const stored = (await repo.findAssessmentById('asm-1'))?.reviewReceipts[0]?.findings[0];
+    expect(stored?.summary).toBe('SUMMARY-TEXT');
+    expect(stored).not.toHaveProperty('citationClass');
+  });
+});

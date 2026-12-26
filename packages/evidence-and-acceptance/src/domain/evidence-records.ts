@@ -6,6 +6,7 @@
 
 import { assessmentIdForAttempt } from './assessment-id.js';
 import type { CheckCoverage } from './check-coverage.js';
+import type { FindingCitationClass } from './finding-citations.js';
 import { readPlainRecord, UNREADABLE_REVIEW_ANSWER_LABELS } from './review-answer-schema.js';
 import type { EvidenceResultValue } from './value-objects/EvidenceResult.vo.js';
 import type { FindingStateValue } from './value-objects/FindingState.vo.js';
@@ -265,6 +266,9 @@ export function declaredReceiptSubject(subject: ReceiptSubject): ReceiptSubject 
 /** A request id the conductor mints and journals before the review runs (§3.2). */
 export const REVIEW_REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
+/** How a finding's citation stood against the candidate diff; `unknown` when no diff was supplied. */
+export type ReviewFindingCitation = FindingCitationClass | 'unknown';
+
 /** Serializable record of one finding raised by an independent review. */
 export interface ReviewFindingRecord {
   readonly findingId: string;
@@ -275,6 +279,7 @@ export interface ReviewFindingRecord {
   readonly state: FindingStateValue;
   readonly dispositionReason: string | null;
   readonly dispositionEvidenceRef: string | null;
+  readonly citationClass?: ReviewFindingCitation;
 }
 
 const REVIEW_FINDING_FIELDS: DeclaredFields<ReviewFindingRecord> = {
@@ -286,6 +291,7 @@ const REVIEW_FINDING_FIELDS: DeclaredFields<ReviewFindingRecord> = {
   state: true,
   dispositionReason: true,
   dispositionEvidenceRef: true,
+  citationClass: true,
 };
 
 /** A review finding with its declared fields only. */
