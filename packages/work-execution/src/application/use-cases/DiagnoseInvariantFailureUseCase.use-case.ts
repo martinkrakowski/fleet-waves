@@ -1,9 +1,9 @@
 /**
  * DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailurePort: one bounded,
- * suggest-only Lane Doctor pass. For each `fail` verdict it builds a redacted evidence bundle,
- * applies the per-(invariant, evidence digest) debounce from the findings log, asks the
- * diagnosis seat, schema-validates the answer against the closed action menu, appends one
- * finding, raises one attention item and optionally notifies. It has no code path that changes
+ * suggest-only Lane Doctor pass. Each verdict advances that check's advisory record. When the
+ * advisory gate allows an ask, the pass builds a redacted evidence bundle, asks the diagnosis
+ * seat, schema-validates the answer against the closed action menu, appends the finding, raises
+ * one attention item and optionally notifies. It has no code path that changes
  * run state or a process: a suggested action is recorded, never executed. An unparseable or
  * out-of-menu answer, a timeout, an unavailable seat and an unreadable findings log are
  * escalations with action `none`, never an action and never read as healthy. The request is
@@ -29,7 +29,6 @@ import {
   computeEvidenceDigest,
   DEFAULT_DOCTOR_DEBOUNCE_MINUTES,
   DEFAULT_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
-  INSPECT_HOST_CHECKLIST,
   isBlindDrivenEvidence,
   MAX_DOCTOR_DEBOUNCE_MINUTES,
   MAX_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
@@ -37,10 +36,7 @@ import {
   MAX_PRIOR_FINDINGS,
   MAX_VERDICT_HISTORY,
   MIN_DOCTOR_UNCHANGED_DEBOUNCE_MINUTES,
-  MAX_RECENT_FINDINGS,
   parseDoctorDiagnosisAnswer,
-  shouldTriggerDoctorDiagnosis,
-  type DoctorEvidenceBundle,
   type DoctorNextCheck,
   type DoctorVerdictCode,
   type DoctorSuggestedAction,
@@ -67,18 +63,17 @@ export const PENDING_CLAIM_LEASE_MS = 2 * NORMAL_TIMEOUT_MS;
 const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const VERDICTS: readonly string[] = ['ok', 'fail', 'unknown'];
 const REQUEST_LIMITS = { maxDepth: 5, maxKeys: INVARIANT_IDS.length, maxArrayLength: INVARIANT_IDS.length, maxNodes: 1024, maxStringLength: 16_384 } as const;
-const NO_DETECTOR: IsProxy = () => false;
 const ATTENTION_OK: readonly string[] = ['raised', 'refreshed', 'reopened'];
 
 export interface DiagnoseInvariantFailureDependencies {
   readonly diagnosis: DoctorDiagnosisPort;
   readonly attention: AttentionRecordPort;
   readonly findingsLog: FindingsLogPort;
-  readonly advisoryStore?: AdvisoryStorePort;
+  readonly advisoryStore: AdvisoryStorePort;
   readonly now: () => string;
   readonly notifier?: DoctorNotifierPort;
   /** The runtime's Proxy detector (`util.types.isProxy`), injected by the composition root. */
-  readonly isProxy?: IsProxy;
+  readonly isProxy: IsProxy;
 }
 
 interface FailedInvariant {
@@ -95,7 +90,6 @@ interface ValidatedResult extends FailedInvariant {
 
 interface ValidatedRequest {
   readonly projectId: string;
-  readonly failed: readonly FailedInvariant[];
   readonly results: readonly ValidatedResult[];
   readonly unknownCount: number;
   readonly deadlineIso: string;
@@ -199,10 +193,7 @@ class Counters {
   advisoryStoreUnavailable = false;
   /** A throw inside the pass loop: counted for the exit code only, not part of the answer's counts. */
   internalFailures = 0;
-  constructor(
-    readonly unknownCount: number,
-    readonly advisoryEnabled = false,
-  ) {}
+  constructor(readonly unknownCount: number) {}
 
   snapshot(): DiagnoseInvariantFailureCounts {
     return {
@@ -214,9 +205,8 @@ class Counters {
       findingsFailures: this.findingsFailures,
       notifyFailures: this.notifyFailures,
       findingsLogUnavailable: this.findingsLogUnavailable,
-      ...(this.advisoryEnabled
-        ? { recovered: this.recovered, advisoryStoreUnavailable: this.advisoryStoreUnavailable }
-        : {}),
+      recovered: this.recovered,
+      advisoryStoreUnavailable: this.advisoryStoreUnavailable,
     };
   }
 
@@ -255,14 +245,12 @@ function attentionSummary(
   escalated: boolean,
   text: string,
   nextCheck: DoctorNextCheck,
-  includeChecklist: boolean,
 ): string {
   const head = escalated
     ? `Lane Doctor escalation for ${invariantId}: suggested action none`
     : `Lane Doctor suggestion for ${invariantId}: ${action}`;
   const next = escalated || nextCheck === 'none' ? '' : ` Next check: ${nextCheck}.`;
-  const checklist = includeChecklist && !escalated && action === 'DA-inspect-host' ? ` ${INSPECT_HOST_CHECKLIST}` : '';
-  return `${head}.${next}${checklist} ${text}`.slice(0, 600);
+  return `${head}.${next} ${text}`.slice(0, 600);
 }
 
 function advisoryKey(projectId: string, invariantId: InvariantId): string {
@@ -312,7 +300,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     if (validated === null) {
       return refuse('invalid-request');
     }
-    const counters = new Counters(validated.unknownCount, this.deps.advisoryStore !== undefined);
+    const counters = new Counters(validated.unknownCount);
     const first = this.budget(validated.deadlineIso);
     if (!first.ok) {
       return refuse('invalid-clock');
@@ -320,62 +308,10 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     if (first.reason === 'invalid-budget') {
       return refuse('invalid-deadline');
     }
-    if (this.deps.advisoryStore === undefined) {
-      return this.runLegacy(validated, counters, first.nowIso, first.allowed);
-    }
     return this.runAdvisory(validated, counters, first.nowIso, first.allowed);
   }
 
-  /** The original findings-log-debounced flow, used unchanged when no advisory store is configured. */
-  private async runLegacy(
-    validated: ValidatedRequest,
-    counters: Counters,
-    nowIso: string,
-    allowed: boolean,
-  ): Promise<DiagnoseInvariantFailureResult> {
-    if (validated.failed.length === 0) {
-      return { outcome: 'completed', exitCode: 0, ...counters.snapshot() };
-    }
-    if (!allowed) {
-      return { outcome: 'budget-exhausted', exitCode: 1, ...counters.snapshot() };
-    }
-
-    const lookbackMinutes = Math.max(validated.debounceMinutes, validated.unchangedDebounceMinutes);
-    const sinceIso = new Date(Date.parse(nowIso) - lookbackMinutes * 60_000).toISOString();
-    const listed = await this.call(validated.deadlineIso, () => this.deps.findingsLog.listRecentFindings({ sinceIso }));
-    if (listed.kind === 'invalid-clock') {
-      return refuse('invalid-clock');
-    }
-    if (listed.kind === 'exhausted') {
-      return { outcome: 'budget-exhausted', exitCode: 1, ...counters.snapshot() };
-    }
-    const recent =
-      listed.kind === 'ok' && listed.value.outcome === 'listed' && Array.isArray(listed.value.findings)
-        ? listed.value.findings
-        : null;
-    if (recent === null) {
-      // Unknown is never "nothing recorded": without the log the debounce cannot be applied, so no
-      // diagnosis is requested and the failure is escalated instead.
-      counters.findingsLogUnavailable = true;
-      for (const failure of validated.failed) {
-        const stopped = await this.escalateOnly(validated, failure, 'findings-log-unreadable', counters);
-        if (stopped !== null) {
-          return stopped;
-        }
-      }
-      return this.finish(counters);
-    }
-
-    for (const failure of validated.failed) {
-      const stopped = await this.handleFailure(validated, failure, recent, counters);
-      if (stopped !== null) {
-        return stopped;
-      }
-    }
-    return this.finish(counters);
-  }
-
-  /** The advisory-gated flow. It reads and writes the advisory store beside the existing doctor path. */
+  /** The advisory-gated flow: the advisory store decides when a failing check is asked about. */
   private async runAdvisory(
     validated: ValidatedRequest,
     counters: Counters,
@@ -391,7 +327,8 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
 
     const store = this.deps.advisoryStore;
     const loadedCall = await this.call(validated.deadlineIso, () => {
-      if (store === undefined || typeof store.load !== 'function') {
+      // Both halves are needed: an ask that could be read but not saved would repeat on every pass.
+      if (typeof store?.load !== 'function' || typeof store.save !== 'function') {
         throw new Error('advisory store unavailable');
       }
       return store.load();
@@ -421,7 +358,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       if (records.has(key)) {
         return this.failAdvisoryStore(validated, counters, 'advisory-store-unreadable');
       }
-      const stale = evaluateAdvisoryStaleness({ condition: raw, nowIso }, this.deps.isProxy ?? NO_DETECTOR);
+      const stale = evaluateAdvisoryStaleness({ condition: raw, nowIso }, this.deps.isProxy);
       if (!stale.ok || stale.condition === null) {
         return this.failAdvisoryStore(validated, counters, 'advisory-store-unreadable');
       }
@@ -575,7 +512,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
         materialSignature: existing.materialSignature,
         nowIso,
       },
-      this.deps.isProxy ?? NO_DETECTOR,
+      this.deps.isProxy,
     );
     if (!transition.ok || transition.condition === null) {
       pass.counters.advisoryStoreUnavailable = true;
@@ -641,7 +578,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
   ): Promise<DiagnoseInvariantFailureResult | null> {
     const signature = computeMaterialSignature(
       { invariantId: result.id, evidence: result.evidence },
-      this.deps.isProxy ?? NO_DETECTOR,
+      this.deps.isProxy,
     );
     if (!signature.ok) {
       return this.escalateOnly(pass.validated, result, `advisory-signature-${signature.reason}`, pass.counters);
@@ -659,7 +596,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
           ? 2
           : trailingFailStreak(pass.validated.verdictHistory[result.id], result.verdict),
       },
-      this.deps.isProxy ?? NO_DETECTOR,
+      this.deps.isProxy,
     );
     if (!transition.ok || transition.condition === null) {
       if (!transition.ok) {
@@ -680,7 +617,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
         currentSignature: signature.signature,
         nowIso,
       },
-      this.deps.isProxy ?? NO_DETECTOR,
+      this.deps.isProxy,
     );
     if (!ask.ok) {
       pass.counters.advisoryStoreUnavailable = true;
@@ -749,7 +686,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     const text = `Reason ${reasonCode}.`;
     return {
       invariantId,
-      summary: attentionSummary(invariantId, 'none', true, text, 'none', false),
+      summary: attentionSummary(invariantId, 'none', true, text, 'none'),
       closingRow: {
         invariantId,
         evidenceDigest,
@@ -868,7 +805,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
         nowIso: claimTime.nowIso,
         escalated: false,
       },
-      this.deps.isProxy ?? NO_DETECTOR,
+      this.deps.isProxy,
     );
     if (!asked.ok || asked.condition === null) {
       pass.counters.advisoryStoreUnavailable = true;
@@ -941,7 +878,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     const text = diagnosis === null ? `Reason ${reasonCode}.` : diagnosis.summary;
     const report: OwedReport = {
       invariantId: result.id,
-      summary: attentionSummary(result.id, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck, false),
+      summary: attentionSummary(result.id, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck),
       closingRow: {
         invariantId: bundle.invariantId,
         evidenceDigest: bundle.evidenceDigest,
@@ -1134,139 +1071,14 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     return { outcome: 'completed', exitCode: counters.clean() ? 0 : 1, ...counters.snapshot() };
   }
 
-  /** Null when the failure was handled; a result when the pass must stop. */
-  private async handleFailure(
-    validated: ValidatedRequest,
-    failure: FailedInvariant,
-    recent: readonly unknown[],
-    counters: Counters,
-  ): Promise<DiagnoseInvariantFailureResult | null> {
-    const priorFindings = newestFirst(recent)
-      .filter((entry) => entry.invariantId === failure.id && typeof entry.summary === 'string')
-      .slice(0, MAX_PRIOR_FINDINGS)
-      .map((entry) => entry.summary as string);
-    const built = buildDoctorEvidenceBundle(
-      {
-        id: failure.id,
-        observedAt: failure.observedAt,
-        evidence: failure.evidence,
-        ...((validated.verdictHistory[failure.id]?.length ?? 0) > 0 ? { verdictHistory: validated.verdictHistory[failure.id] } : {}),
-        priorFindings,
-      },
-      this.deps.isProxy,
-    );
-    if (!built.ok) {
-      return this.escalateOnly(validated, failure, `bundle-${built.reason}`, counters);
-    }
-    const bundle = built.bundle;
-    const latestSameEvidence = newestFirst(recent).find(
-      (entry) => entry.invariantId === bundle.invariantId && entry.evidenceDigest === bundle.evidenceDigest,
-    );
-    const unchangedNoneRepeat = latestSameEvidence !== undefined && latestSameEvidence.action === 'none';
-    const nowBeforeCall = this.budget(validated.deadlineIso);
-    if (!nowBeforeCall.ok) {
-      return refuse('invalid-clock');
-    }
-    const claimNowMs = Date.parse(nowBeforeCall.nowIso);
-    const matching = recent
-      .filter((entry) => isRecord(entry) && entry.invariantId === bundle.invariantId)
-      .filter((entry) => !this.isExpiredClaim(entry as Record<string, unknown>, claimNowMs))
-      // An escalation (the seat was down, timed out or answered badly) holds the same evidence only for the short
-      // window, so a seat outage is retried soon instead of holding re-diagnosis for the long unchanged window.
-      .filter((entry) => !this.isStaleEscalation(entry as Record<string, unknown>, claimNowMs, validated.debounceMinutes))
-      // The debounce reads only the rows of this exact evidence, so rows of other evidence never crowd them out of
-      // the bound, and the bound keeps the NEWEST rows whatever order the log lists them in.
-      .filter((entry) => (entry as Record<string, unknown>).evidenceDigest === bundle.evidenceDigest)
-      .sort((a, b) => recordedAtMs(b as Record<string, unknown>) - recordedAtMs(a as Record<string, unknown>))
-      .slice(0, MAX_RECENT_FINDINGS)
-      .map((entry) => {
-        const record = entry as Record<string, unknown>;
-        return { invariantId: record.invariantId, evidenceDigest: record.evidenceDigest, recordedAtIso: record.recordedAtIso };
-      });
-    const trigger = shouldTriggerDoctorDiagnosis(
-      {
-        invariantId: bundle.invariantId,
-        evidenceDigest: bundle.evidenceDigest,
-        nowIso: nowBeforeCall.nowIso,
-        debounceMinutes: validated.debounceMinutes,
-        unchangedDebounceMinutes: validated.unchangedDebounceMinutes,
-        recentFindings: matching,
-      },
-      this.deps.isProxy,
-    );
-    if (!trigger.ok) {
-      return this.escalateOnly(validated, failure, `debounce-${trigger.reason}`, counters, bundle);
-    }
-    if (!trigger.trigger) {
-      counters.debounced += 1;
-      return null;
-    }
-
-    // Fail closed: a finding must be on record before the model is asked, so a log that cannot be
-    // written never turns into a model call (and a notice) on every pass. The claim also makes the
-    // debounce hold if the answer never arrives.
-    const claimed = await this.append(validated, counters, {
-      invariantId: bundle.invariantId,
-      evidenceDigest: bundle.evidenceDigest,
-      recordedAtIso: nowBeforeCall.nowIso,
-      category: 'pending',
-      confidence: 0,
-      action: 'none',
-      summary: 'Diagnosis requested.',
-      escalated: false,
-      reasonCode: 'diagnosis-pending',
-      ...this.identity(),
-    });
-    if (claimed.kind === 'stop') {
-      return claimed.result;
-    }
-    if (!claimed.ok) {
-      return this.record(validated, bundle, counters, null, 'findings-log-unwritable', false);
-    }
-
-    const answered = await this.call(validated.deadlineIso, () => this.deps.diagnosis.diagnose(bundle, validated.deadlineIso));
-    if (answered.kind === 'invalid-clock') {
-      return refuse('invalid-clock');
-    }
-    if (answered.kind === 'exhausted') {
-      return { outcome: 'budget-exhausted', exitCode: 1, ...counters.snapshot() };
-    }
-    if (answered.kind === 'failed') {
-      return this.record(validated, bundle, counters, null, answered.timedOut ? 'diagnosis-timeout' : 'diagnosis-failed', true, unchangedNoneRepeat);
-    }
-    const outcome = answered.value;
-    if (!isRecord(outcome) || outcome.outcome !== 'answered') {
-      const code = isRecord(outcome) && outcome.outcome === 'timeout' ? 'diagnosis-timeout' : 'diagnosis-unavailable';
-      return this.record(validated, bundle, counters, null, code, true, unchangedNoneRepeat);
-    }
-    const parsed = parseDoctorDiagnosisAnswer(
-      outcome.answer,
-      { invariantId: bundle.invariantId, blindDriven: isBlindDrivenEvidence(bundle.excerpts) },
-      this.deps.isProxy,
-    );
-    if (!parsed.ok) {
-      return this.record(validated, bundle, counters, null, `answer-${parsed.reason}`, true, unchangedNoneRepeat);
-    }
-    const repeat = repeatOf(recent, bundle, parsed.diagnosis, validated.verdictHistory[bundle.invariantId], this.budget(validated.deadlineIso));
-    return this.record(validated, bundle, counters, parsed.diagnosis, null, true, unchangedNoneRepeat, repeat);
-  }
-
   /** Escalates a failure for which no usable bundle or log exists, with no diagnosis call. */
   private async escalateOnly(
     validated: ValidatedRequest,
     failure: FailedInvariant,
     reasonCode: string,
     counters: Counters,
-    bundle?: DoctorEvidenceBundle,
   ): Promise<DiagnoseInvariantFailureResult | null> {
-    const fallback: DoctorEvidenceBundle = bundle ?? {
-      invariantId: failure.id,
-      observedAt: failure.observedAt,
-      excerpts: [],
-      evidenceDigest: '0000000000000000',
-    };
-    // The findings log is the unreadable (or the bundle the invalid) part: nothing is appended.
-    return this.record(validated, fallback, counters, null, reasonCode, false);
+    return this.record(validated, failure.id, counters, reasonCode);
   }
 
   /** The seat's model and prompt version for a finding row; null when the port does not say. */
@@ -1280,22 +1092,6 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     } catch {
       return { model: null, promptVersion: null };
     }
-  }
-
-  /** A pending claim past its lease with nothing completed after it: a crashed pass, treated as absent. */
-  /** True for an escalation row older than the short debounce window: it no longer holds the long one. */
-  private isStaleEscalation(entry: Record<string, unknown>, nowMs: number, shortWindowMinutes: number): boolean {
-    if (entry.escalated !== true || typeof entry.recordedAtIso !== 'string') {
-      return false;
-    }
-    return nowMs - Date.parse(entry.recordedAtIso) >= shortWindowMinutes * 60_000;
-  }
-
-  private isExpiredClaim(entry: Record<string, unknown>, nowMs: number): boolean {
-    if (entry.reasonCode !== 'diagnosis-pending' || typeof entry.recordedAtIso !== 'string') {
-      return false;
-    }
-    return nowMs - Date.parse(entry.recordedAtIso) >= PENDING_CLAIM_LEASE_MS;
   }
 
   /** One append: `ok` says whether the finding is on record; `stop` ends the pass. */
@@ -1320,74 +1116,25 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
   }
 
   /**
-   * Appends the finding, raises the attention item and notifies; null when handled. A `none` answer on evidence
-   * whose latest prior finding was also `none` is recorded but not notified again (`repeatOfNone`).
+   * Raises the attention item of an escalation; null when handled. Nothing is appended (the findings log
+   * or the bundle is the unusable part), and with no finding on record no notice is sent.
    */
   private async record(
     validated: ValidatedRequest,
-    bundle: DoctorEvidenceBundle,
+    invariantId: InvariantId,
     counters: Counters,
-    diagnosis: {
-      readonly category: string;
-      readonly confidence: number;
-      readonly action: DoctorSuggestedAction;
-      readonly nextCheck: DoctorNextCheck;
-      readonly summary: string;
-    } | null,
-    reasonCode: string | null,
-    append = true,
-    repeatOfNone = false,
-    repeat: RepeatState | null = null,
+    reasonCode: string,
   ): Promise<DiagnoseInvariantFailureResult | null> {
-    const escalated = diagnosis === null;
-    const action: DoctorSuggestedAction = diagnosis === null ? 'none' : diagnosis.action;
-    const text = diagnosis === null ? `Reason ${reasonCode ?? 'unknown'}.` : diagnosis.summary;
-    const timeNow = this.budget(validated.deadlineIso);
-    if (!timeNow.ok) {
+    if (!this.budget(validated.deadlineIso).ok) {
       return refuse('invalid-clock');
     }
-    if (escalated) {
-      counters.escalated += 1;
-    } else {
-      counters.diagnosed += 1;
-    }
-    let recorded = false;
-    if (append) {
-      const stored = await this.append(validated, counters, {
-        invariantId: bundle.invariantId,
-        evidenceDigest: bundle.evidenceDigest,
-        recordedAtIso: timeNow.nowIso,
-        category: diagnosis === null ? 'escalated' : diagnosis.category,
-        confidence: diagnosis === null ? 0 : diagnosis.confidence,
-        action,
-        summary: text,
-        escalated,
-        reasonCode,
-        ...this.identity(),
-      });
-      if (stored.kind === 'stop') {
-        return stored.result;
-      }
-      recorded = stored.ok;
-    }
-    // A repeated identical diagnosis raises one item, on its third sighting, and never again until the
-    // diagnosis changes or the invariant passes; the second and every later sighting only append the row.
-    if (repeat !== null && repeat.count >= 2 && repeat.count !== 3) {
-      return null;
-    }
-    const repeated = repeat !== null && repeat.count === 3 && diagnosis !== null;
-    const repeatSummary =
-      repeat !== null && diagnosis !== null && repeat.count === 3
-        ? `Lane Doctor repeated diagnosis for ${bundle.invariantId}: ${diagnosis.category}, ${action}, seen ${repeat.count} times since ${repeat.firstSeenIso}. ${text}`.slice(0, 600)
-        : null;
+    counters.escalated += 1;
     const body: DoctorAttentionBody = {
       projectId: validated.projectId,
-      kind: `invariant-doctor-${bundle.invariantId.toLowerCase()}` as DoctorAttentionBody['kind'],
+      kind: `invariant-doctor-${invariantId.toLowerCase()}` as DoctorAttentionBody['kind'],
       subject: { kind: 'project', ref: validated.projectId },
       workOrderId: null,
-      summary:
-        repeatSummary ??
-        attentionSummary(bundle.invariantId, action, escalated, text, diagnosis === null ? 'none' : diagnosis.nextCheck, true),
+      summary: attentionSummary(invariantId, 'none', true, `Reason ${reasonCode}.`, 'none'),
     };
     const raised = await this.call(validated.deadlineIso, () => this.deps.attention.recordAttention(body));
     if (raised.kind === 'invalid-clock') {
@@ -1399,28 +1146,11 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     if (raised.kind === 'failed' || !isRecord(raised.value) || !ATTENTION_OK.includes(String(raised.value.outcome))) {
       counters.attentionFailures += 1;
     }
-    const notifier = this.deps.notifier;
-    // No finding on record means no notice: an unwritable or unreadable log must not repeat one every pass.
-    // An unchanged `none` repeat is already on record and needs no second notice.
-    const quietRepeat = repeatOfNone && action === 'none';
-    if (recorded && !quietRepeat && !repeated && notifier !== undefined && typeof notifier.notify === 'function') {
-      const notification = { projectId: validated.projectId, invariantId: bundle.invariantId, action, escalated };
-      const sent = await this.call(validated.deadlineIso, () => notifier.notify!(notification));
-      if (sent.kind === 'invalid-clock') {
-        return refuse('invalid-clock');
-      }
-      if (sent.kind === 'exhausted') {
-        return { outcome: 'budget-exhausted', exitCode: 1, ...counters.snapshot() };
-      }
-      if (sent.kind === 'failed' || !isRecord(sent.value) || sent.value.outcome !== 'sent') {
-        counters.notifyFailures += 1;
-      }
-    }
     return null;
   }
 
   private validate(request: unknown): ValidatedRequest | null {
-    const snapshot = snapshotPlainData(request, this.deps.isProxy ?? NO_DETECTOR, REQUEST_LIMITS);
+    const snapshot = snapshotPlainData(request, this.deps.isProxy, REQUEST_LIMITS);
     if (!snapshot.ok || !isRecord(snapshot.value)) {
       return null;
     }
@@ -1479,7 +1209,6 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       }
     }
     const seen = new Set<string>();
-    const failed: FailedInvariant[] = [];
     const validatedResults: ValidatedResult[] = [];
     let unknownCount = 0;
     for (const entry of results) {
@@ -1501,11 +1230,8 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       const extra = verdict === 'fail' ? stringList(excerpts[id], MAX_EXCERPTS) ?? [] : [];
       const validatedEvidence = [...items, ...extra].slice(0, MAX_EXCERPTS);
       validatedResults.push({ id: id as InvariantId, verdict: verdict as AdvisoryVerdict, observedAt, evidence: validatedEvidence });
-      if (verdict === 'fail') {
-        failed.push({ id: id as InvariantId, observedAt, evidence: validatedEvidence });
-      }
     }
-    return { projectId, failed, results: validatedResults, unknownCount, deadlineIso, debounceMinutes, unchangedDebounceMinutes, verdictHistory };
+    return { projectId, results: validatedResults, unknownCount, deadlineIso, debounceMinutes, unchangedDebounceMinutes, verdictHistory };
   }
 
   /** A fresh clock read and one call-budget decision; re-read before every port call. */
@@ -1564,54 +1290,7 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
   }
 }
 
-interface RepeatState {
-  readonly count: number;
-  readonly firstSeenIso: string;
-}
-
-/**
- * How many times in a row this exact diagnosis (category and action) has been recorded for the invariant, the new one
- * included, and when the streak began. Escalations, other categories and other actions end the streak; so does a
- * passing verdict in the invariant's history (the history can only lower the count). Pure; never throws.
- */
-function repeatOf(
-  recent: readonly unknown[],
-  bundle: DoctorEvidenceBundle,
-  diagnosis: { readonly category: string; readonly action: DoctorSuggestedAction },
-  history: readonly DoctorVerdictCode[] | undefined,
-  budget: { readonly ok: boolean; readonly nowIso?: string },
-): RepeatState | null {
-  try {
-    if (!budget.ok || typeof budget.nowIso !== 'string') {
-      return null;
-    }
-    const matched: Record<string, unknown>[] = [];
-    for (const entry of newestFirst(recent)) {
-      if (entry.invariantId !== bundle.invariantId) {
-        continue;
-      }
-      if (entry.escalated !== false || entry.category !== diagnosis.category || entry.action !== diagnosis.action) {
-        break;
-      }
-      matched.push(entry);
-    }
-    let count = matched.length + 1;
-    if (history !== undefined && history.includes('ok')) {
-      let trailing = 0;
-      for (let index = history.length - 1; index >= 0 && history[index] !== 'ok'; index -= 1) {
-        trailing += 1;
-      }
-      count = Math.max(1, Math.min(count, trailing));
-    }
-    const oldest = count >= 2 ? matched[count - 2] : undefined;
-    const firstSeenIso = oldest !== undefined && typeof oldest.recordedAtIso === 'string' ? oldest.recordedAtIso : budget.nowIso;
-    return { count, firstSeenIso };
-  } catch {
-    return null;
-  }
-}
-
-/** A row's time; an unreadable time sorts first, so the trigger still sees it and refuses the bad timestamp. */
+/** A row's time; an unreadable time sorts first. */
 function recordedAtMs(entry: Record<string, unknown>): number {
   const at = typeof entry.recordedAtIso === 'string' ? Date.parse(entry.recordedAtIso) : Number.NaN;
   return Number.isNaN(at) ? Number.POSITIVE_INFINITY : at;
