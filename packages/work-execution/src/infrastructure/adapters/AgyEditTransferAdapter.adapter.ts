@@ -478,8 +478,8 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
     // Recorded first: a move whose answer is lost is still moved back.
     state.moved = { from: containerPath, to: workTree };
     const moved = await this.move(containerPath, workTree);
-    // An answered failure moved nothing, so there is nothing to move back.
-    if (moved.exitCode !== 0) state.moved = undefined;
+    // Only the script's own answers prove nothing moved; any other failure may follow the rename.
+    if (moved.exitCode === 3 || moved.exitCode === 4) state.moved = undefined;
     if (moved.exitCode === 3) return refuse("invalid-path");
     if (moved.exitCode !== 0) return unknown();
     const gitDir = `${agyDir}/fresh.git`;

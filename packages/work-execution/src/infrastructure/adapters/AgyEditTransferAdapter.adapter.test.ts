@@ -518,18 +518,38 @@ describe("a discard and a collect of one copy", () => {
       writeFileSync(path.join(copy, "other.txt"), "other\n");
     });
     // Unseen: the move's own look for the name is answered as if it were still free.
+    let replaced = 0;
     const agy: CommandExecutorPort = {
-      run: (argv, options) =>
-        taking.run(
-          unseen ? argv.map((arg) => arg.replace("os.lstat(new, dir_fd=fd)", "raise FileNotFoundError")) : argv,
-          options,
-        ),
+      run: (argv, options) => {
+        if (!unseen) return taking.run(argv, options);
+        const altered = argv.map((arg) => arg.replace("os.lstat(new, dir_fd=fd)", "raise FileNotFoundError"));
+        if (altered.some((arg, index) => arg !== argv[index])) replaced += 1;
+        return taking.run(altered, options);
+      },
     };
 
     expect(await adapter({ agy }).collect({ ...request(), seedTree })).toEqual({ status: "no-edits" });
 
     expect(readdirSync(agyRoot)).toEqual([COPY_NAME]);
     expect(readdirSync(copy)).toEqual(["other.txt"]);
+    // The claim and the move back both ran the altered script.
+    expect(replaced).toBe(unseen ? 2 : 0);
+  });
+
+  test("a move that fails after renaming is moved back", async () => {
+    const seedTree = await seeded(adapter());
+    const local = new LocalExecutor();
+    const agy: CommandExecutorPort = {
+      run: async (argv, options) => {
+        const result = await local.run(argv, options);
+        const claim = argv.length === 5 && argv[4]!.includes(".collect-");
+        return claim ? { ...result, exitCode: 1 } : result;
+      },
+    };
+
+    expect(await adapter({ agy }).collect({ ...request(), seedTree })).toMatchObject({ status: "unknown" });
+
+    expect(readdirSync(agyRoot)).toEqual([COPY_NAME]);
   });
 
   test("a move that answers a failure is not moved back", async () => {
