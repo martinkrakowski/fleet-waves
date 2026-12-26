@@ -12,6 +12,7 @@ import type {
   AttemptSeatOverrideRecord,
   CommandCompletionReceipt,
 } from '../../../domain/execution-records.js';
+import type { AgyGuardCheckRecord } from '../../../domain/agy-guard-check.js';
 import type { StopReasonValue } from '../../../domain/value-objects/StopReason.vo.js';
 
 /**
@@ -209,6 +210,13 @@ export interface ExecutionRunnerPort {
 
   /** Start one prepared attempt's worker command in its scoped worktree. */
   startSession(request: StartRunnerSessionRequest): Promise<StartRunnerSessionResult>;
+
+  /**
+   * Optional: the guard checks made for the attempt's latest start, whatever
+   * that start answered and also when it threw. They are handed over once. A
+   * missing method means the runner has no guard to report.
+   */
+  takeAgyGuardChecks?(attemptId: string): readonly AgyGuardCheckRecord[];
 
   /** Report the separately tracked runner states for a session. */
   inspectSession(session: RunnerSessionRef): Promise<RunnerSessionStatus>;

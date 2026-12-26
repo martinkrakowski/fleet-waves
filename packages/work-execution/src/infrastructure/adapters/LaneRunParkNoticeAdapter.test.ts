@@ -105,6 +105,30 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect(recordAttentionItem.mock.calls[0]?.[0]).toMatchObject({ summary: 'The conductor parked run-42 with reason step-refused.' });
     });
 
+    it('says which guard check failed, and nothing for a clean or malformed one', async () => {
+      const check = {
+        callPoint: 'before-run',
+        outcome: 'failed',
+        hostName: 'example-host',
+        checkedAtIso: '2026-12-26T10:00:00.000Z',
+        durationMs: 900,
+        exitCode: 1,
+        checks: ['process-left'],
+      } as const;
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      const summaryOf = async (agyGuardCheck: unknown): Promise<unknown> => {
+        await adapter.recordParkAttention({ ...REQUEST, agyGuardCheck } as never);
+        return (recordAttentionItem.mock.calls.at(-1)?.[0] as { summary?: unknown }).summary;
+      };
+      expect(await summaryOf(check)).toBe(
+        'The conductor parked run-42 with reason one-way-door; agy guard check before the run: failed (exit 1; process-left).',
+      );
+      for (const other of [undefined, { ...check, outcome: 'clean' }, { ...check, checks: ['/a/path'] }]) {
+        expect(await summaryOf(other)).toBe('The conductor parked run-42 with reason one-way-door.');
+      }
+    });
+
     it('names the qualifier code in the summary when one is given', async () => {
       const recordAttentionItem = attentionDelegate();
       const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });

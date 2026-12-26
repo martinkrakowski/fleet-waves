@@ -538,11 +538,9 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
     expect(onDone).not.toHaveBeenCalled();
     expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(false);
     gate.start(1, 120_000, sweep, onDone);
-    await Promise.resolve();
-    expect(sweep).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(sweep).toHaveBeenCalledTimes(1));
     finish();
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(onDone).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
     expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(true);
   });
 
@@ -553,15 +551,16 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
       seen.push(skip);
       return done(['run-dirty']);
     };
-    gate.start(0, 1_000, sweep, () => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    gate.start(WORKTREE_GC_INTERVAL_MS, 1_000, sweep, () => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    gate.start(2 * WORKTREE_GC_INTERVAL_MS, 1_000, async (_d, skip) => {
+    const runAndWait = (nowMs: number, work: typeof sweep): Promise<void> =>
+      new Promise((resolve) => {
+        gate.start(nowMs, 1_000, work, () => resolve());
+      });
+    await runAndWait(0, sweep);
+    await runAndWait(WORKTREE_GC_INTERVAL_MS, sweep);
+    await runAndWait(2 * WORKTREE_GC_INTERVAL_MS, async (_d, skip) => {
       seen.push(skip);
       return done([]);
-    }, () => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    });
     expect(seen).toEqual([[], ['run-dirty'], ['run-dirty']]);
   });
 
@@ -664,17 +663,19 @@ describe('maybeSweepWorktrees driver mode', () => {
     const zombies = vi.fn();
     const gate = new WorktreeGcGate();
     await maybeSweepWorktrees('dry-run', io, fakeRuntime({ reap, zombies }), {} as never, REAPER, gate, completed);
-    await new Promise((resolve) => setTimeout(resolve, 10));
     expect(reap).not.toHaveBeenCalled();
     expect(zombies).not.toHaveBeenCalled();
     expect(gate.due(0, false)).toBe(true); // the gate was never started
+    await Promise.resolve();
+    expect(reap).not.toHaveBeenCalled();
+    expect(zombies).not.toHaveBeenCalled();
+    expect(gate.due(0, false)).toBe(true);
   });
 
   it('a live driver starts the sweep detached after a terminal transition', async () => {
     const reap = vi.fn(async () => reaped([]));
     await maybeSweepWorktrees('live', io, fakeRuntime({ reap }), {} as never, { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(reap).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(reap).toHaveBeenCalledTimes(1), { timeout: 4_000 });
   });
 });
 
@@ -686,8 +687,9 @@ describe('automatic sweep halt gate', () => {
   async function liveSweep(runtime: FleetCliRuntime): Promise<string[]> {
     const lines: string[] = [];
     const io = { stdout: () => undefined, stderr: (text: string) => { lines.push(text); } };
-    await maybeSweepWorktrees('live', io, runtime, {} as never, REAPER, new WorktreeGcGate(), completed);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const gate = new WorktreeGcGate();
+    await maybeSweepWorktrees('live', io, runtime, {} as never, REAPER, gate, completed);
+    await vi.waitFor(() => expect(lines.length).toBeGreaterThan(0), { timeout: 4_000 });
     return lines;
   }
 
@@ -751,12 +753,15 @@ describe('automatic sweep halt gate', () => {
     const runtime = fakeRuntime({ reap, halt });
     const lines: string[] = [];
     const io = { stdout: () => undefined, stderr: (text: string) => { lines.push(text); } };
-    const maybe = maybeSweepWorktrees('live', io, runtime, {} as never, REAPER, new WorktreeGcGate(), completed);
+    const gate = new WorktreeGcGate();
+    const maybe = maybeSweepWorktrees('live', io, runtime, {} as never, REAPER, gate, completed);
     halted = true; // set between scheduling and the sweep's own halt read
     await maybe;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await vi.waitFor(
+      () => expect(lines.map((line) => JSON.parse(line))).toContainEqual({ worktreeGc: { decision: 'skipped', reason: 'halted' } }),
+      { timeout: 4_000 },
+    );
     expect(reap).not.toHaveBeenCalled();
-    expect(lines.map((line) => JSON.parse(line))).toContainEqual({ worktreeGc: { decision: 'skipped', reason: 'halted' } });
   });
 
   it('sweeps as before when both halts are clear', async () => {
@@ -815,8 +820,7 @@ describe('WorktreeGcGate', () => {
     expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(false); // still in flight
     expect(await gate.run(1, 5, async () => summary(false))).toBeNull();
     release();
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(true);
+    await vi.waitFor(() => expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(true));
   });
 
   it('a synchronously throwing sweep callback frees the gate', async () => {
