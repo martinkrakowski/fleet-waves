@@ -660,6 +660,44 @@ printf '%s\n' 'protected: node_modules/B/.NPMRC' 'protected: node_modules/a/.cla
 check 'a large ignored tree gives exactly the protected findings, in candidate order (S2)' '[ "$(rc)" = 1 ] && cmp -s "$T/prot" "$T/prot-want" && [ "$(grep -c "^protected: " "$T/o")" = 5 ]'
 rm -rf node_modules secrets
 
+echo '# the build-folder list leaves out ignored files only'
+L=$T/built
+mkdir -p "$L/packages/x/src" && cd "$L" || exit 1
+git init -q . && git config user.email t@example.invalid && git config user.name t
+echo 'export const a = 1;' > packages/x/src/a.ts
+git add . && git -c commit.gpgsign=false commit -q -m init
+built=$(git rev-parse HEAD)
+mkdir -p dist coverage node_modules/pkg .yarn/cache
+for f in dist/leak.ts coverage/leak.ts node_modules/pkg/leak.ts .yarn/cache/leak.ts; do printf 'const t = "%s";\n' "$tok" > "$f"; done
+printf '# brief\n\nFiles: packages/x/src/a.ts\n' > "$T/built-brief.md"
+printf 'packages/x\n' > "$T/built-owned"
+all_reviewed() { # $1: label
+  for f in dist/leak.ts coverage/leak.ts node_modules/pkg/leak.ts .yarn/cache/leak.ts; do
+    check "a $1 $f is reviewed for secrets" "grep -qxF 'secret-pattern: $f:1 (github-token)' \"\$T/o\""
+    check "a $1 $f is reviewed for brief scope" "grep -qxF 'outside-brief: $f' \"\$T/o\""
+    check "a $1 $f is reviewed for owned paths" "grep -qxF 'outside-owned-paths: $f' \"\$T/o\""
+  done
+}
+run "$L" --base "$built" --brief "$T/built-brief.md" --strict-brief --owned-paths "$T/built-owned"; all_reviewed untracked
+git add -f dist coverage node_modules .yarn
+run "$L" --base "$built" --brief "$T/built-brief.md" --strict-brief --owned-paths "$T/built-owned"; all_reviewed staged
+git -c commit.gpgsign=false commit -q -m built
+run "$L" --base "$built" --brief "$T/built-brief.md" --strict-brief --owned-paths "$T/built-owned"; all_reviewed committed
+# A tracked file changed in the worktree only, with the base at HEAD.
+head=$(git rev-parse HEAD)
+printf 'const u = "%s";\n' "$tok" >> dist/leak.ts
+run "$L" --base "$head"; check 'a changed tracked file under dist/ is reviewed' 'grep -qxF "secret-pattern: dist/leak.ts:2 (github-token)" "$T/o"'
+git checkout -q -- dist/leak.ts
+# Ignored build output stays out, however much of it there is: the reviewed count does not move.
+printf 'dist/\ncoverage/\nnode_modules/\n.yarn/cache/\n' > .git/info/exclude
+i=0
+while [ "$i" -lt 300 ]; do
+  for d in dist/out$i coverage/out$i node_modules/dep$i .yarn/cache/c$i; do mkdir -p "$d"; printf 'const t = "%s";\n' "$tok" > "$d/index.js"; done
+  i=$((i + 1))
+done
+run "$L" --base "$head"; check 'ignored build output is not reviewed, at any size' '[ "$(rc)" = 0 ] && grep -q ": 0 file(s) reviewed against .*, 0 finding(s)" "$T/o"'
+cd "$R" || exit 1
+
 # DN1B: the base-line allowance trusts only a full commit sha that is an ancestor of HEAD. A ref
 # name, a short sha, a non-ancestor sha, or a missing --base excuses nothing and prints one warning.
 cur=$(git symbolic-ref --short HEAD)
