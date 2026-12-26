@@ -178,8 +178,8 @@ describe('advisory condition state machine', () => {
     expect(stale.condition.staleAtIso).toBe(hour(24));
     expect(stale.notify).toBeNull();
     expect(Date.parse(hour(24)) - Date.parse(open.lastVerdictAtIso)).toBe(STALE_AFTER_MS);
-    // Staleness changes only the state: the verdict counters keep their values, so the
-    // specified `consecutiveFails + 1` carry-over applies to the stale condition.
+    // Staleness changes only the state: the verdict counters keep their values, so
+    // a fail inside the staleness threshold carries the persisted streak forward.
     expect(stale.condition.consecutiveFails).toBe(open.consecutiveFails);
     expect(stale.condition.consecutiveOk).toBe(open.consecutiveOk);
 
@@ -244,6 +244,103 @@ describe('advisory condition state machine', () => {
     expect(lowFail.condition.consecutiveFails).toBe(1);
     expect(lowFail.condition.consecutiveOk).toBe(0);
     expect(lowFail.notify).toBeNull();
+  });
+
+  it('resets the fail streak to 1 across a 24-hour verdict gap instead of reopening', () => {
+    expect(Date.parse(hour(24)) - Date.parse(NOW)).toBe(STALE_AFTER_MS);
+    for (const state of ['stale', 'recovered'] as const) {
+      const inactive = makeCondition({
+        state,
+        staleAtIso: state === 'stale' ? NOW : null,
+        recoveredAtIso: state === 'recovered' ? NOW : null,
+        consecutiveFails: 2,
+      });
+      const first = verdict({ condition: inactive, nowIso: hour(24) });
+      expect(first.ok).toBe(true);
+      if (!first.ok || first.condition === null) return;
+      expect(first.condition.state).toBe(state);
+      expect(first.condition.consecutiveFails).toBe(1);
+      expect(first.condition.consecutiveOk).toBe(0);
+      expect(first.condition.lastVerdictAtIso).toBe(hour(24));
+      expect(first.notify).toBeNull();
+
+      const second = verdict({ condition: first.condition, nowIso: hour(25) });
+      expect(second.ok).toBe(true);
+      if (!second.ok || second.condition === null) return;
+      expect(second.condition.consecutiveFails).toBe(2);
+      expect(second.notify).toBeNull();
+
+      const reopen = verdict({ condition: second.condition, nowIso: hour(26) });
+      expect(reopen.ok).toBe(true);
+      if (!reopen.ok || reopen.condition === null) return;
+      expect(reopen.condition.state).toBe('open');
+      expect(reopen.condition.consecutiveFails).toBe(OPEN_FAIL_STREAK);
+      expect(reopen.notify).toBe<AdvisoryNotificationKind | null>('open');
+    }
+
+    const active = makeCondition({ consecutiveFails: 2 });
+    const acrossGap = verdict({ condition: active, nowIso: hour(24) });
+    expect(acrossGap.ok).toBe(true);
+    if (!acrossGap.ok || acrossGap.condition === null) return;
+    expect(acrossGap.condition.state).toBe('open');
+    expect(acrossGap.condition.consecutiveFails).toBe(1);
+    expect(acrossGap.notify).toBeNull();
+
+    expect(verdict({ condition: acrossGap.condition, nowIso: new Date(Date.parse(hour(24)) - 1).toISOString() })).toEqual({
+      ok: false,
+      reason: 'invalid-timestamp',
+    });
+  });
+
+  it('resets the ok streak to 1 across a 24-hour verdict gap instead of recovering', () => {
+    const active = makeCondition({ consecutiveOk: 2, consecutiveFails: 0 });
+    const first = verdict({ condition: active, verdict: 'ok', nowIso: hour(24) });
+    expect(first.ok).toBe(true);
+    if (!first.ok || first.condition === null) return;
+    expect(first.condition.state).toBe('open');
+    expect(first.condition.consecutiveOk).toBe(1);
+    expect(first.condition.consecutiveFails).toBe(0);
+    expect(first.condition.lastVerdictAtIso).toBe(hour(24));
+    expect(first.notify).toBeNull();
+
+    const second = verdict({ condition: first.condition, verdict: 'ok', nowIso: hour(25) });
+    expect(second.ok).toBe(true);
+    if (!second.ok || second.condition === null) return;
+    expect(second.condition.consecutiveOk).toBe(2);
+    expect(second.notify).toBeNull();
+
+    const recovered = verdict({ condition: second.condition, verdict: 'ok', nowIso: hour(26) });
+    expect(recovered.ok).toBe(true);
+    if (!recovered.ok || recovered.condition === null) return;
+    expect(recovered.condition.state).toBe('recovered');
+    expect(recovered.condition.consecutiveOk).toBe(RECOVER_OK_STREAK);
+    expect(recovered.notify).toBe<AdvisoryNotificationKind | null>('recover');
+  });
+
+  it('carries fail and ok streaks over strictly inside the 24-hour gap', () => {
+    const justBefore = new Date(Date.parse(NOW) + STALE_AFTER_MS - 1).toISOString();
+    for (const state of ['stale', 'recovered'] as const) {
+      const inactive = makeCondition({
+        state,
+        staleAtIso: state === 'stale' ? NOW : null,
+        recoveredAtIso: state === 'recovered' ? NOW : null,
+        consecutiveFails: 2,
+      });
+      const reopen = verdict({ condition: inactive, nowIso: justBefore });
+      expect(reopen.ok).toBe(true);
+      if (!reopen.ok || reopen.condition === null) return;
+      expect(reopen.condition.state).toBe('open');
+      expect(reopen.condition.consecutiveFails).toBe(OPEN_FAIL_STREAK);
+      expect(reopen.notify).toBe<AdvisoryNotificationKind | null>('open');
+    }
+
+    const active = makeCondition({ consecutiveOk: 2, consecutiveFails: 0 });
+    const recovered = verdict({ condition: active, verdict: 'ok', nowIso: justBefore });
+    expect(recovered.ok).toBe(true);
+    if (!recovered.ok || recovered.condition === null) return;
+    expect(recovered.condition.state).toBe('recovered');
+    expect(recovered.condition.consecutiveOk).toBe(RECOVER_OK_STREAK);
+    expect(recovered.notify).toBe<AdvisoryNotificationKind | null>('recover');
   });
 
   it('transitions open to acknowledged to acting and refuses invalid transitions', () => {

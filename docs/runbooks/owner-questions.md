@@ -1,6 +1,6 @@
 # Runbook: answer owner questions
 
-*Date: 2026-11-28 · Status: tool (CLI and API; web read-only until Q5) · Owner decisions 2026-10-16*
+*Date: 2026-11-28 · Status: tool (CLI, API and web; web question answering live) · Owner decisions 2026-10-16*
 
 When the orchestrator needs the owner's advice, it records an **owner question** and the owner answers it. The answer is recorded advice: it **grants no authority** — it never approves a forge, merge, acceptance or dispatch action by itself, and it never fires anything. An answer only unblocks; the orchestrator acts.
 
@@ -13,7 +13,7 @@ All commands below take the global `--state-dir <path>` (or `FLEET_STATE_DIR`). 
 
 ## Answering a two-way question
 
-In the web app (`/questions`), each card shows the title, body, options with their consequences, the recommendation and why, what the question blocks, and the door kind. Until Q5 is deployed there is no answer button on the web; answer with the CLI (the card prints the exact command):
+In the web app (`/questions`), each card shows the title, body, options with their consequences, the recommendation and why, what the question blocks, and the door kind. Two-way questions can be answered on the web with explicit confirmation, or with the CLI (the card prints the exact command):
 
 ```sh
 fleet-v2 questions answer <question-id> --revision <n> --accept
@@ -23,7 +23,7 @@ fleet-v2 questions answer <question-id> --revision <n> --option <id> [--text <te
 
 Exactly one of `--accept`, `--reject` or `--option <id>` is given: `--accept` takes no `--reason` or `--text`, `--reject` takes an optional `--reason` only, and `--text` answers alongside `--option <id>`.
 
-The Q5 design (not yet deployed) adds the web answer flow: **Accept recommendation**, **Reject** and **Answer differently** buttons, each opening an `AlertBox` that states what the action does (records an answer and unblocks the named items), what it does not do (no dispatch, merge, acceptance or deployment; grants nothing) and that no live route exists until Q5 is deployed. Nothing fires on click alone.
+On the web, **Accept recommendation**, **Reject** and **Answer differently** each open an `AlertBox` that states what the action does (records an answer and unblocks the named items), what it does not do (no dispatch, merge, acceptance or deployment; grants nothing) and asks for explicit confirmation; nothing fires on click alone. The answer is sent through `POST /v1/questions/:id/answers`, which requires the session's `message` scope. One-way questions cannot be answered on the web or CLI; the next section describes how they settle.
 
 ## Answering a one-way question
 
@@ -58,7 +58,7 @@ fleet-v2 questions sync
 
 ## Through the API
 
-`/v1` routes (bearer token required):
+`/v1` routes (bearer token required): `GET` routes need the `read` scope, and `POST /v1/questions/:id/answers` needs the `message` scope. The web login session carries `read` and `message` among its scopes.
 
 | Operation | Route |
 |---|---|

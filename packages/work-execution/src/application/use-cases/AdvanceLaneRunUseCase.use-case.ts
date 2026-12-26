@@ -205,12 +205,12 @@ export interface AdvanceLaneRunDependencies {
   /** The record-only cancel of a never-dispatched attempt (K4-1, K4-5); absent → `not-wired stop`. */
   readonly cancelPreparedAttempt?: CancelPreparedAttemptPort;
   /**
-   * GB3: preserve a refused dispatch's uncommitted worktree edits as a patch
-   * outside the worktree and reset the worktree to its head; absent → today's
-   * park (the recovery is never attempted).
+   * GB3: save a refused dispatch's uncommitted worktree edits as a patch
+   * outside the worktree and take them out with it (needs `savedEdits` too);
+   * absent → today's park (the recovery is never attempted).
    */
-  readonly worktreeRecovery?: Pick<WorkspacePort, 'preserveWorktreeEdits' | 'resetWorktreeToHead'> &
-    Partial<Pick<WorkspacePort, 'removeUntrackedFiles' | 'verifySavedPatchExact'>>;
+  readonly worktreeRecovery?: Pick<WorkspacePort, 'preserveWorktreeEdits'> &
+    Partial<Pick<WorkspacePort, 'resetWorktreeToHead' | 'removeUntrackedFiles' | 'verifySavedPatchExact'>>;
   /** Takes a saved patch's edits out of a worktree again; absent → the edits stay. */
   readonly savedEdits?: SavedEditsSteps;
   /**
