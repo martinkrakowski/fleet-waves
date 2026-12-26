@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { DetachedGateJobs } from '../DetachedGateJobs.helper.js';
 import { sanitiseRunnerError } from '../GatePredicateAdapter.adapter.js';
+import { HostdExecutor } from '../HostdExecutor.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 
 const REF = 'a'.repeat(24) + '-c0';
@@ -89,6 +90,26 @@ describe('a job read as died', () => {
       await new DetachedGateJobs(s.executor, { diedRetryCount: configured, diedRetryDelayMs: 0 }).poll(request);
       expect(s.seen.polls).toBe(polls);
     }
+  });
+
+  it('reads a job the host verb reported as died again over the verb', async () => {
+    const states = ['DIED', 'FINISHED'];
+    const executor = new HostdExecutor({ host: 'runner', mode: 'on' });
+    let calls = 0;
+    executor.verb = (async () => {
+      const state = states[Math.min(calls++, 1)]!;
+      const result = { state, start: 1000, deadline: 2000, code: null, ended: null, mac: null };
+      return { ok: true, result: state === 'DIED' ? result : { ...result, code: 0, ended: 1500, mac: mac(0, 1500) } };
+    }) as unknown as HostdExecutor['verb'];
+    const ssh: string[] = [];
+    executor.run = (async (argv: readonly string[]) => {
+      ssh.push(argv[3]!);
+      return ok('');
+    }) as unknown as HostdExecutor['run'];
+    const jobs = new DetachedGateJobs(executor, { diedRetryDelayMs: 0 });
+    expect(await jobs.poll(request)).toMatchObject({ state: 'done', run: { exitCode: 0 } });
+    expect(calls).toBe(2);
+    expect(ssh).not.toContain('fleet-gate-poll');
   });
 
   it('looks for the exit file once more on the host before reporting the job died', async () => {
