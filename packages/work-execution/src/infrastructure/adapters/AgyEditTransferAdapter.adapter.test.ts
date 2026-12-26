@@ -449,3 +449,71 @@ describe("discard and exists", () => {
     expect(existsSync(home)).toBe(true);
   });
 });
+
+describe("a discard and a collect of one copy", () => {
+  /** Runs a discard just as the collect is about to read the copy's files. */
+  function discardingDuringAdd(): { readonly agy: Intercepting; readonly done: () => Promise<unknown> } {
+    let pending: Promise<unknown> = Promise.resolve();
+    const local = new Intercepting();
+    const agy = new (class extends Intercepting {
+      override async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
+        if (argv.includes("add") && argv.includes("-A")) {
+          pending = adapter({ agy: local }).discard({ containerPath: copy });
+          await pending;
+        }
+        return super.run(argv, options);
+      }
+    })();
+    return { agy, done: () => pending };
+  }
+
+  test("a discard during a collect leaves the collected copy whole", async () => {
+    const transfer = adapter();
+    const seedTree = await seeded(transfer);
+    writeFileSync(path.join(copy, "edit.txt"), "three\n");
+    const { agy, done } = discardingDuringAdd();
+
+    expect(await adapter({ agy }).collect({ ...request(), seedTree })).toEqual({ status: "applied" });
+
+    expect(await done()).toEqual({ status: "discarded" });
+    expect(readFileSync(path.join(home, "edit.txt"), "utf8")).toBe("three\n");
+    expect(existsSync(path.join(home, "delete.txt"))).toBe(true);
+  });
+
+  test("a discard cut off while removing leaves nothing to collect", async () => {
+    const transfer = adapter();
+    const seedTree = await seeded(transfer);
+    const cutOff = new Intercepting((argv) =>
+      argv.at(-1)?.includes(".discard-") === true && argv.length === 4 ? { exitCode: 1 } : undefined,
+    );
+
+    expect(await adapter({ agy: cutOff }).discard({ containerPath: copy })).toMatchObject({ status: "unknown" });
+
+    expect(existsSync(copy)).toBe(false);
+    expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("invalid-path"));
+  });
+
+  test("a collect gives the copy its name again", async () => {
+    const transfer = adapter();
+    const seedTree = await seeded(transfer);
+
+    expect(await transfer.collect({ ...request(), seedTree })).toEqual({ status: "no-edits" });
+
+    expect(readdirSync(agyRoot)).toEqual([COPY_NAME]);
+  });
+
+  test("an apply without an answer says the worktree may hold the edits", async () => {
+    const transfer = adapter();
+    const seedTree = await seeded(transfer);
+    writeFileSync(path.join(copy, "edit.txt"), "three\n");
+    const silent = new Intercepting((argv) =>
+      argv.includes("apply") && !argv.includes("--cached") ? { exitCode: null, errorCode: "timeout" } : undefined,
+    );
+
+    expect(await adapter({ home: silent }).collect({ ...request(), seedTree })).toEqual({
+      status: "unknown",
+      reason: "timeout",
+      homeMayBeWritten: true,
+    });
+  });
+});

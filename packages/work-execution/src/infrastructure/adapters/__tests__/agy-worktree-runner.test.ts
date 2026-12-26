@@ -15,8 +15,9 @@ import { containerPathMatches } from '../../../domain/project-host-scope.js';
 import { AgyRunnerAdapter } from '../AgyRunnerAdapter.adapter.js';
 import {
   AgyWorktreeRunnerAdapter,
+  newAgyCopyState,
   type AgyCopyRunner,
-  type AgyStartsInFlight,
+  type AgyCopyState,
 } from '../AgyWorktreeRunnerAdapter.adapter.js';
 import { RunnerForAttemptAdapter } from '../RunnerForAttemptAdapter.adapter.js';
 
@@ -56,7 +57,7 @@ const session = { ...ref, sessionId: 'conv-1' };
 const stop = { ...session, gracePeriodSeconds: 1 };
 const abort = { ...ref, gracePeriodSeconds: 1 };
 
-function harness(options: { startsInFlight?: AgyStartsInFlight; present?: boolean } = {}) {
+function harness(options: { copies?: AgyCopyState; present?: boolean } = {}) {
   let present = options.present ?? false;
   const transfer = {
     seed: vi.fn<AgyEditTransferPort['seed']>(async () => {
@@ -104,7 +105,7 @@ function harness(options: { startsInFlight?: AgyStartsInFlight; present?: boolea
     inner,
     transfer,
     agyRoot: ROOT,
-    ...(options.startsInFlight !== undefined ? { startsInFlight: options.startsInFlight } : {}),
+    ...(options.copies !== undefined ? { copies: options.copies } : {}),
   });
   return { runner, inner, transfer };
 }
@@ -260,9 +261,9 @@ describe('AgyWorktreeRunnerAdapter start', () => {
 
 describe('AgyWorktreeRunnerAdapter while a start is in flight', () => {
   it('reports running to every instance and neither collects nor discards', async () => {
-    const startsInFlight: AgyStartsInFlight = new Map();
-    const first = harness({ startsInFlight });
-    const second = harness({ startsInFlight, present: true });
+    const copies = newAgyCopyState();
+    const first = harness({ copies });
+    const second = harness({ copies, present: true });
     const held = holdStart(first.inner);
     const start = first.runner.startSession(request);
     await held.running;
@@ -387,6 +388,171 @@ describe('AgyWorktreeRunnerAdapter inspect and stop', () => {
       runner.inspectWorktreeRun({ ...ref, runner: { ...RECORD, kind: 'opencode' } }),
     ).resolves.toMatchObject({ state: 'unknown' });
     expect(transfer.exists).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AgyWorktreeRunnerAdapter around a collect and a discard', () => {
+  it.each(['stopSession', 'abortWorktreeRun'] as const)(
+    'does not confirm %s while the edits are being collected',
+    async (method) => {
+      const { runner, transfer } = harness();
+      let answer: unknown;
+      transfer.collect.mockImplementation(async () => {
+        answer = method === 'stopSession' ? await runner.stopSession(stop) : await runner.abortWorktreeRun(abort);
+        return { status: 'applied' };
+      });
+      await expect(runner.startSession(request)).resolves.toEqual(STARTED);
+      expect(answer).toMatchObject({ outcome: 'still-running' });
+    },
+  );
+
+  it('does not confirm an abort that the lane outlived into the collect', async () => {
+    const { runner, inner, transfer } = harness();
+    const held = holdStart(inner);
+    let release: () => void = () => undefined;
+    let collecting: () => void = () => undefined;
+    const entered = new Promise<void>((resolve) => (collecting = resolve));
+    transfer.collect.mockImplementation(() => {
+      collecting();
+      return new Promise((resolve) => (release = () => resolve({ status: 'applied' })));
+    });
+    inner.abortWorktreeRun.mockImplementation(async () => {
+      held.end();
+      await entered;
+      return { outcome: 'aborted', endedAtIso: '2026-01-01T00:00:00.000Z' };
+    });
+    const start = runner.startSession(request);
+    await held.running;
+    await expect(runner.abortWorktreeRun(abort)).resolves.toMatchObject({ outcome: 'still-running' });
+    release();
+    await expect(start).resolves.toEqual(STARTED);
+  });
+
+  it('does not seed after a stop that arrived while clearing a leftover copy', async () => {
+    const { runner, inner, transfer } = harness({ present: true });
+    inner.inspectWorktreeRun.mockImplementation(async () => {
+      await runner.abortWorktreeRun(abort);
+      return { state: 'idle' };
+    });
+    await expect(runner.startSession(request)).resolves.toMatchObject({ outcome: 'refused' });
+    expect(transfer.seed).not.toHaveBeenCalled();
+  });
+
+  it.each(['blocked', 'unknown'] as const)(
+    'discards the copy of a stopped start that answers %s once nothing runs in it',
+    async (outcome) => {
+      const { runner, inner, transfer } = harness();
+      const held = holdStart(inner);
+      const start = runner.startSession(request);
+      await held.running;
+      await runner.stopSession(stop);
+      held.end({ outcome, reason: 'x' });
+      await expect(start).resolves.toMatchObject({ outcome: 'refused' });
+      expect(transfer.discard).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps the copy of a stopped start that is blocked with a lane still running', async () => {
+    const { runner, inner, transfer } = harness();
+    const held = holdStart(inner);
+    const start = runner.startSession(request);
+    await held.running;
+    await runner.stopSession(stop);
+    inner.inspectWorktreeRun.mockResolvedValue({ state: 'running', sessionId: 's' });
+    held.end({ outcome: 'blocked', reason: 'x' });
+    await expect(start).resolves.toMatchObject({ outcome: 'blocked' });
+    expect(transfer.discard).not.toHaveBeenCalled();
+  });
+
+  it('leaves a copy it did not make when the seed finds one', async () => {
+    const { runner, transfer } = harness();
+    transfer.seed.mockResolvedValue({ status: 'refused', reason: 'destination-exists' });
+    await expect(runner.startSession(request)).resolves.toMatchObject({ outcome: 'refused' });
+    expect(transfer.discard).not.toHaveBeenCalled();
+  });
+
+  it('says the worktree may hold the edits when that is not known', async () => {
+    const { runner, transfer } = harness();
+    transfer.collect.mockResolvedValue({ status: 'unknown', reason: 'timeout', homeMayBeWritten: true });
+    await expect(runner.startSession(request)).resolves.toMatchObject({
+      reason: 'agy edits could not be collected: timeout; the worktree may hold the edits',
+    });
+  });
+
+  it.each(['inspectWorktreeRun', 'inspectSession', 'stopSession'] as const)(
+    'makes a new start wait for the discard %s issued',
+    async (method) => {
+      const { runner, transfer } = harness({ present: true });
+      let finish: () => void = () => undefined;
+      let issued: () => void = () => undefined;
+      const discarding = new Promise<void>((resolve) => (issued = resolve));
+      transfer.discard.mockImplementationOnce(() => {
+        issued();
+        return new Promise((resolve) => (finish = () => resolve({ status: 'discarded' })));
+      });
+      const first =
+        method === 'inspectWorktreeRun'
+          ? runner.inspectWorktreeRun(ref)
+          : method === 'inspectSession'
+            ? runner.inspectSession(session)
+            : runner.stopSession(stop);
+      await discarding;
+      transfer.exists.mockResolvedValue({ status: 'absent' });
+      const second = runner.startSession(request);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(transfer.seed).not.toHaveBeenCalled();
+      finish();
+      await first;
+      await expect(second).resolves.toEqual(STARTED);
+    },
+  );
+
+  it.each(['inspectWorktreeRun', 'inspectSession'] as const)(
+    'keeps the copy of a start that began and ended while %s asked for its status',
+    async (method) => {
+      const { runner, inner, transfer } = harness({ present: true });
+      const during = async () => {
+        inner.inspectWorktreeRun.mockResolvedValueOnce({ state: 'idle' });
+        inner.startSession.mockResolvedValueOnce({ outcome: 'blocked', reason: 'x' });
+        await runner.startSession(request);
+        transfer.discard.mockClear();
+      };
+      if (method === 'inspectWorktreeRun') {
+        inner.inspectWorktreeRun.mockImplementationOnce(async () => {
+          await during();
+          return { state: 'idle' };
+        });
+        await expect(runner.inspectWorktreeRun(ref)).resolves.toMatchObject({ state: 'running' });
+      } else {
+        const ended = await inner.inspectSession(session);
+        inner.inspectSession.mockImplementationOnce(async () => {
+          await during();
+          return ended;
+        });
+        await expect(runner.inspectSession(session)).resolves.toMatchObject({ workerCommand: 'active' });
+      }
+      expect(transfer.discard).not.toHaveBeenCalled();
+    },
+  );
+
+  it("leaves another attempt's start alone", async () => {
+    const { runner, inner } = harness();
+    const held = holdStart(inner);
+    const start = runner.startSession(request);
+    await held.running;
+    const older = { attemptId: 'att-0', sessionId: 'conv-0', worktreePath: HOME, runner: RECORD };
+
+    await expect(runner.inspectWorktreeRun({ ...older })).resolves.toEqual({
+      state: 'running',
+      sessionId: 'agy-att-1',
+    });
+    await expect(runner.inspectSession(older)).resolves.toMatchObject({ workerCommand: 'ended' });
+    await expect(runner.stopSession({ ...older, gracePeriodSeconds: 1 })).resolves.toMatchObject({
+      outcome: 'terminated',
+    });
+    expect(inner.stopSession).not.toHaveBeenCalled();
+    held.end();
+    await expect(start).resolves.toEqual(STARTED);
   });
 });
 

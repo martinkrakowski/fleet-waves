@@ -12,6 +12,7 @@ import {
   AgyRunnerAdapter,
   AgyRunUsageAdapter,
   AgyWorktreeRunnerAdapter,
+  newAgyCopyState,
   AttemptArtifactAdapter,
   AttemptRepositoryAdapter,
   AttemptReviewLocator,
@@ -46,7 +47,6 @@ import {
   type UsageRouteRefusal,
   forgeActionPushesBranch,
   isSafeAbsolutePath,
-  type AgyStartsInFlight,
   type ExecutionRunnerPort,
 } from '@fleet/work-execution';
 import type { FleetInstallationModel } from '@fleet/installation';
@@ -356,8 +356,8 @@ type WrapAgyRunner = (hostName: string, inner: AgyRunnerAdapter) => ExecutionRun
  * For an agy host that names a `worktreeHost`: its agy runner works on a copy
  * of the worktree the named host holds. Every other host keeps the agy runner
  * itself. A homed host whose named host does not resolve, or that declares no
- * usable worktree root, gets no runner. The starts in flight are shared by
- * every runner this one function wraps.
+ * usable worktree root, gets no runner. What is known of the copies is shared
+ * by every runner this one function wraps.
  */
 function buildAgyWrap(
   hosts: FleetInstallationModel['hosts'] | undefined,
@@ -365,7 +365,7 @@ function buildAgyWrap(
   agyExecutorForHost: (name: string) => CommandExecutorPort | null,
   resolvers: ReturnType<typeof buildAttemptResolvers>,
 ): WrapAgyRunner {
-  const startsInFlight: AgyStartsInFlight = new Map();
+  const copies = newAgyCopyState();
   return (name, inner) => {
     const spec = hosts?.[name];
     if (spec?.runner?.kind !== 'agy' || spec.runner.worktreeHost === undefined) {
@@ -394,7 +394,7 @@ function buildAgyWrap(
         agyRoot,
       }),
       agyRoot,
-      startsInFlight,
+      copies,
       ...resolvers,
     });
   };
