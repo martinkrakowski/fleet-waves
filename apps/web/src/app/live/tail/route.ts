@@ -18,6 +18,100 @@ export const runtime = "nodejs";
 const MAX_ACTIVE_RELAYS = 8;
 const ACTIVE_RELAYS_KEY = Symbol.for("fleet.web.activeTailRelays");
 const MAX_RELAY_LIFETIME_MS = 30 * 60 * 1000;
+const MAX_QUERY_BYTES = 4096;
+const MAX_ATTEMPT_IDS = 16;
+const MAX_ATTEMPT_ID_LENGTH = 128;
+const MAX_CURSOR_LENGTH = 200;
+const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+const RESERVED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+interface TailInput {
+  readonly attemptIds: readonly string[];
+  readonly after: string | null;
+}
+
+type TailInputResult =
+  | { readonly ok: true; readonly input: TailInput }
+  | { readonly ok: false; readonly reason: string };
+
+/** The raw query string, bounded as bytes before anything parses it. */
+function boundedRawQuery(url: string): string | null {
+  const hashIndex = url.indexOf("#");
+  const end = hashIndex === -1 ? url.length : hashIndex;
+  const queryIndex = url.indexOf("?");
+  if (queryIndex === -1 || queryIndex > end) {
+    return "";
+  }
+  const raw = url.slice(queryIndex + 1, end);
+  return new TextEncoder().encode(raw).byteLength > MAX_QUERY_BYTES ? null : raw;
+}
+
+/**
+ * Reads the serialised query and resume header once, strictly: only
+ * `attemptId` (1 to 16 bounded ids) and one optional `after` cursor are
+ * accepted, and an oversized or reserved key is refused without echoing it.
+ */
+function readTailInput(request: Request): TailInputResult {
+  const raw = boundedRawQuery(request.url);
+  if (raw === null) {
+    return { ok: false, reason: "query is too large" };
+  }
+  let params: URLSearchParams;
+  try {
+    params = new URLSearchParams(raw);
+  } catch {
+    return { ok: false, reason: "malformed query" };
+  }
+  const attemptIds: string[] = [];
+  let after: string | null = null;
+  let afterSeen = false;
+  for (const [key, value] of params) {
+    if (RESERVED_KEYS.has(key)) {
+      return { ok: false, reason: "reserved query parameter" };
+    }
+    if (key === "after") {
+      if (afterSeen) {
+        return { ok: false, reason: "repeated after parameter" };
+      }
+      afterSeen = true;
+      if (value.length > MAX_CURSOR_LENGTH) {
+        return { ok: false, reason: "after cursor is too long" };
+      }
+      after = value;
+      continue;
+    }
+    if (key !== "attemptId") {
+      return { ok: false, reason: "unexpected query parameter" };
+    }
+    if (attemptIds.length >= MAX_ATTEMPT_IDS) {
+      return { ok: false, reason: "too many attemptId parameters" };
+    }
+    if (
+      value.length === 0 ||
+      value.length > MAX_ATTEMPT_ID_LENGTH ||
+      !ATTEMPT_ID_PATTERN.test(value)
+    ) {
+      return { ok: false, reason: "invalid attemptId" };
+    }
+    attemptIds.push(value);
+  }
+  if (attemptIds.length === 0) {
+    return { ok: false, reason: "missing attemptId" };
+  }
+  const lastEventId = request.headers.get("last-event-id");
+  let headerCursor: string | null = null;
+  if (lastEventId !== null) {
+    if (lastEventId.length > MAX_CURSOR_LENGTH) {
+      return { ok: false, reason: "Last-Event-ID is too long" };
+    }
+    const trimmed = lastEventId.trim();
+    if (trimmed !== "") {
+      headerCursor = trimmed;
+    }
+  }
+  // The header wins when it carries a cursor; an empty one falls back to the query.
+  return { ok: true, input: { attemptIds, after: headerCursor ?? after } };
+}
 
 function activeRelays(): number {
   const value = (globalThis as Record<symbol, unknown>)[ACTIVE_RELAYS_KEY];
@@ -121,25 +215,12 @@ export async function GET(request: Request): Promise<Response> {
   shutdown = releaseAll;
   request.signal.addEventListener("abort", onAbort, { once: true });
 
-  const { searchParams } = new URL(request.url);
-  for (const key of searchParams.keys()) {
-    if (key !== "attemptId" && key !== "after") {
-      releaseAll();
-      return jsonRefusal(400, { reason: "unexpected query parameter" });
-    }
-  }
-  const attemptIds = searchParams.getAll("attemptId");
-  if (attemptIds.length === 0) {
+  const parsed = readTailInput(request);
+  if (!parsed.ok) {
     releaseAll();
-    return jsonRefusal(400, { reason: "missing attemptId" });
+    return jsonRefusal(400, { reason: parsed.reason });
   }
-  const lastEventId = request.headers.get("last-event-id");
-  const headerCursor = lastEventId === null ? null : lastEventId.trim();
-  // The header wins when it carries a cursor; an empty one falls back to the query.
-  const after =
-    headerCursor !== null && headerCursor !== ""
-      ? headerCursor
-      : searchParams.get("after");
+  const { attemptIds, after } = parsed.input;
 
   let relay: Awaited<ReturnType<typeof createTailRelay>>;
   try {

@@ -151,6 +151,127 @@ describe("GET /live/tail", () => {
     expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
   });
 
+  it("answers 400 no-store and releases the slot for a query over the byte limit", async () => {
+    configured();
+    const encodedId = "%61".repeat(128);
+    const query = Array.from({ length: 16 }, () => `attemptId=${encodedId}`).join("&");
+
+    const res = await GET(sameOriginRequest(`http://127.0.0.1:3000/live/tail?${query}`));
+
+    expect(res.status).toBe(400);
+    expectNoStore(res);
+    await expect(res.json()).resolves.toEqual({ reason: "query is too large" });
+    expect(mockCreateTailRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("answers 400 no-store and releases the slot for more than 16 attemptId parameters", async () => {
+    configured();
+    const query = Array.from({ length: 17 }, (_, index) => `attemptId=a${index + 1}`).join("&");
+
+    const res = await GET(sameOriginRequest(`http://127.0.0.1:3000/live/tail?${query}`));
+
+    expect(res.status).toBe(400);
+    expectNoStore(res);
+    await expect(res.json()).resolves.toEqual({ reason: "too many attemptId parameters" });
+    expect(mockCreateTailRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("answers 400 no-store and releases the slot for an attemptId over 128 characters", async () => {
+    configured();
+    const query = `attemptId=${"a".repeat(129)}`;
+
+    const res = await GET(sameOriginRequest(`http://127.0.0.1:3000/live/tail?${query}`));
+
+    expect(res.status).toBe(400);
+    expectNoStore(res);
+    await expect(res.json()).resolves.toEqual({ reason: "invalid attemptId" });
+    expect(mockCreateTailRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it.each(["a b", "a/b", "a?b", "a\u0000b"])(
+    "answers 400 no-store and releases the slot for the disallowed attemptId %s",
+    async (value) => {
+      configured();
+      const query = `attemptId=${encodeURIComponent(value)}`;
+
+      const res = await GET(sameOriginRequest(`http://127.0.0.1:3000/live/tail?${query}`));
+
+      expect(res.status).toBe(400);
+      expectNoStore(res);
+      await expect(res.json()).resolves.toEqual({ reason: "invalid attemptId" });
+      expect(mockCreateTailRelay).not.toHaveBeenCalled();
+      expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    },
+  );
+
+  it.each(["__proto__", "constructor", "prototype"])(
+    "answers 400 no-store and releases the slot for the reserved query key %s",
+    async (key) => {
+      configured();
+
+      const res = await GET(
+        sameOriginRequest(`http://127.0.0.1:3000/live/tail?${key}=x&attemptId=a1`),
+      );
+
+      expect(res.status).toBe(400);
+      expectNoStore(res);
+      await expect(res.json()).resolves.toEqual({ reason: "reserved query parameter" });
+      expect(mockCreateTailRelay).not.toHaveBeenCalled();
+      expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    },
+  );
+
+  it("answers 400 no-store and releases the slot for an after cursor over 200 characters", async () => {
+    configured();
+    const query = `attemptId=a1&after=${"a".repeat(201)}`;
+
+    const res = await GET(sameOriginRequest(`http://127.0.0.1:3000/live/tail?${query}`));
+
+    expect(res.status).toBe(400);
+    expectNoStore(res);
+    await expect(res.json()).resolves.toEqual({ reason: "after cursor is too long" });
+    expect(mockCreateTailRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("answers 400 no-store and releases the slot for a repeated after parameter", async () => {
+    configured();
+
+    const res = await GET(
+      sameOriginRequest(
+        "http://127.0.0.1:3000/live/tail?attemptId=a1&after=runner:1&after=runner:2",
+      ),
+    );
+
+    expect(res.status).toBe(400);
+    expectNoStore(res);
+    await expect(res.json()).resolves.toEqual({ reason: "repeated after parameter" });
+    expect(mockCreateTailRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("answers 400 no-store and releases the slot for a Last-Event-ID header over 200 characters", async () => {
+    configured();
+    const request = new Request("http://127.0.0.1:3000/live/tail?attemptId=a1", {
+      headers: {
+        host: "127.0.0.1:3000",
+        "sec-fetch-site": "same-origin",
+        "last-event-id": "a".repeat(201),
+      },
+    });
+
+    const res = await GET(request);
+
+    expect(res.status).toBe(400);
+    expectNoStore(res);
+    await expect(res.json()).resolves.toEqual({ reason: "Last-Event-ID is too long" });
+    expect(mockCreateTailRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
   it("answers 400 no-store and releases the slot when createTailRelay refuses the targets", async () => {
     configured();
     mockCreateTailRelay.mockResolvedValue({ status: "refused", reason: "bad-targets" });
