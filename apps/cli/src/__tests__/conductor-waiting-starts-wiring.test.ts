@@ -208,6 +208,7 @@ describe('the waiting start step', () => {
   });
 
   it('builds the live driver without the step when there is no state directory', () => {
+    expect(wiredStep(buildLiveConductorDriver(runtimeFor(), { maxActiveRuns: 1, stateDir }))).toBeTypeOf('function');
     for (const options of [{ maxActiveRuns: 1 }, { maxActiveRuns: 1, stateDir: ' ' }]) {
       expect(wiredStep(buildLiveConductorDriver(runtimeFor(), options))).toBeUndefined();
     }

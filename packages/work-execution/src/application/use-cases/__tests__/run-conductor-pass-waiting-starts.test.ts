@@ -229,15 +229,72 @@ describe('the waiting start step of the conductor pass', () => {
       },
       () => new Promise<never>(() => undefined),
     ];
-    for (const startWaitingUnits of failing) {
+    for (const callback of failing) {
+      const startWaitingUnits = vi.fn(callback);
       const expire = vi.fn(async () => undefined);
       const pass = passWith({ releaseHeldDeadlineMs: 20, startWaitingUnits, expireApprovedWorkOrders: expire });
 
       const result = await pass();
 
       expect(result).toMatchObject({ outcome: 'completed', halted: false });
+      expect(startWaitingUnits).toHaveBeenCalledTimes(1);
       expect(expire).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it('starts no further record once the pass has stopped waiting for the step', async () => {
+    const started: StartLaneRunResult = { outcome: 'started', runId: RUN_A, attemptId: 'a', hostName: 'h', worktreePath: '/w' };
+    let finishFirst: (() => void) | undefined;
+    // The first start stays open until the test ends it; any further one answers at once.
+    const { store, start, step } = promotion(true, () =>
+      finishFirst === undefined
+        ? new Promise<StartLaneRunResult>((resolve) => (finishFirst = () => resolve(started)))
+        : Promise.resolve(started),
+    );
+    await seed(store, 'wo-a', RUN_A);
+    await seed(store, 'wo-b', RUN_B);
+    let answer: Promise<unknown> | undefined;
+    const pass = passWith({
+      releaseHeldDeadlineMs: 500,
+      startWaitingUnits: (nowIso, mayStart) => (answer = step(nowIso, mayStart)),
+    });
+
+    expect((await pass()).outcome).toBe('completed');
+    expect(start.startLaneRun).toHaveBeenCalledTimes(1);
+    finishFirst!();
+    await answer;
+
+    expect(start.startLaneRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers false for a halt read that returns after the step was given up', async () => {
+    const real = new ConductorHaltAdapter();
+    let hold: Promise<void> = Promise.resolve();
+    let release = (): void => undefined;
+    const read = vi.fn(async () => {
+      await hold;
+      return real.read();
+    });
+    let inFlight: Promise<boolean> | undefined;
+    let ask: MayStart | undefined;
+    const pass = passWith({
+      releaseHeldDeadlineMs: 20,
+      halt: { read },
+      startWaitingUnits: async (_nowIso, mayStart) => {
+        ask = mayStart;
+        hold = new Promise<void>((resolve) => (release = resolve));
+        inFlight = mayStart();
+        await inFlight;
+      },
+    });
+
+    await pass();
+    release();
+
+    await expect(inFlight).resolves.toBe(false);
+    const reads = read.mock.calls.length;
+    await expect(ask!()).resolves.toBe(false);
+    expect(read).toHaveBeenCalledTimes(reads);
   });
 
   it('starts nothing and holds no lock across the pass when disabled', async () => {

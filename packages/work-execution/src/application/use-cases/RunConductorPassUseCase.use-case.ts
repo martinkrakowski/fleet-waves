@@ -1330,11 +1330,21 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   /** The waiting start step, bounded and swallowed like the held release; both halt markers are read on each question. */
   private async runStartWaitingUnits(nowIso: string, control: PassControl, timings: DecideCallTimer): Promise<void> {
     const start = this.deps.startWaitingUnits;
-    const mayStart = async (): Promise<boolean> =>
-      !control.sawHalted() &&
-      !(await isRequiredPassHalted(this.deps.halt, this.proxyDetector())) &&
-      !(await isKillallHalted(this.deps.killallHalt, this.proxyDetector()));
-    await this.runBoundedStep('waiting-start', timings, start && ((now) => start(now, mayStart)), nowIso);
+    // False once the pass has stopped waiting: a step that outlives its bound starts nothing more.
+    let waiting = true;
+    const mayStart = async (): Promise<boolean> => {
+      if (!waiting || control.sawHalted()) return false;
+      const halted =
+        (await isRequiredPassHalted(this.deps.halt, this.proxyDetector())) ||
+        (await isKillallHalted(this.deps.killallHalt, this.proxyDetector()));
+      // Read again: the bound may have passed while the markers were read.
+      return waiting && !halted;
+    };
+    try {
+      await this.runBoundedStep('waiting-start', timings, start && ((now) => start(now, mayStart)), nowIso);
+    } finally {
+      waiting = false;
+    }
   }
 
   /** C2: the approved work-order expiry, bounded and swallowed exactly like the held release. */
