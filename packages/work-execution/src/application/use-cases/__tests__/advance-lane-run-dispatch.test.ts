@@ -308,6 +308,7 @@ interface Harness {
   readonly revertRequests: readonly SavedPatchRequest[];
   setRevertAnswer(answer: SavedPatchAnswer): void;
   setVerifyAnswer(answer: boolean): void;
+  readonly verifyRequests: readonly unknown[];
   readonly deps: AdvanceLaneRunDependencies;
   setManifest(json: string | null): Promise<void>;
   setChangedManifestOnDisk(json: string | null): void;
@@ -370,6 +371,7 @@ async function makeHarness(
   const revertRequests: SavedPatchRequest[] = [];
   let revertAnswer: SavedPatchAnswer = async () => ({ outcome: 'applied' });
   let verifyAnswer = true;
+  const verifyRequests: unknown[] = [];
   let preserveAnswer: (request: PreserveWorktreeEditsRequest) => Promise<PreserveWorktreeEditsResult> = async (request) => ({
     outcome: 'preserved',
     patchPath: request.patchPath,
@@ -461,7 +463,10 @@ async function makeHarness(
               removeRequests.push(request);
               return { outcome: 'refused' as const, reason: 'git-refused' as const };
             },
-            verifySavedPatchExact: async () => verifyAnswer,
+            verifySavedPatchExact: async (request) => {
+              verifyRequests.push(request);
+              return verifyAnswer;
+            },
           },
           savedEdits: {
             readStagedDifference: async () => ({ outcome: 'none' as const }),
@@ -485,6 +490,7 @@ async function makeHarness(
     resetRequests,
     removeRequests,
     revertRequests,
+    verifyRequests,
     setRevertAnswer: (answer) => {
       revertAnswer = answer;
     },
@@ -1847,9 +1853,22 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
       harness.setVerifyAnswer(false);
       await admit(harness, 'attempt-example-1');
       expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'dispatch' });
+      expect(harness.verifyRequests).toEqual([{ worktreePath: WORKTREE, patchPath: PATCH_PATH, recordedHost: CONDUCTED_RUNNER }]);
       expect(harness.revertRequests).toEqual([]);
       expect(harness.cancelRequests).toEqual([]);
       expect((await recoveryJournalEntries(harness)).map((entry) => entry.status)).toEqual(['intent-recorded']);
+    });
+
+    it('a worktree with nothing to save cancels and closes the intent without taking anything out', async () => {
+      const harness = await makeHarness(runRecord(), [attemptFixture()], { wireRecovery: true });
+      harness.setDispatchAnswer(async () => ({ outcome: 'refused', reason: WORKTREE_REFUSAL }));
+      harness.setPreserveAnswer(async () => ({ outcome: 'refused', reason: 'nothing-to-preserve' }));
+      await admit(harness, 'attempt-example-1');
+      await advance(harness);
+      expect(harness.revertRequests).toEqual([]);
+      expect(harness.resetRequests).toEqual([]);
+      expect(harness.cancelRequests).toEqual([{ attemptId: 'attempt-example-1', nowIso: LATER }]);
+      expect((await recoveryJournalEntries(harness)).map((entry) => entry.status)).toEqual(['intent-recorded', 'completed']);
     });
 
     it.each(['savedEdits', 'readStagedDifference', 'revertSavedPatch', 'verifySavedPatchExact'])(
