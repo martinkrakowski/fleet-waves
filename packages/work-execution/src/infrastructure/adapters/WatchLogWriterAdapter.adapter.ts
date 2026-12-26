@@ -2,7 +2,8 @@
  * WatchLogWriterAdapter implements WatchLogWriterPort over files named
  * `<runId>.log` directly under `rootDir` (`<stateDir>/watch-logs`). The
  * directory is created with mode 0700 and each file with mode 0600. A root or a
- * file that is a link, of the wrong type or owned by another user is refused.
+ * file that is a link, of the wrong type, group- or world-writable, or owned by
+ * another user is refused.
  */
 
 import { constants as fsConstants, promises as fs, type Stats } from 'node:fs';
@@ -54,6 +55,10 @@ function openRefusal(error: unknown): WatchLogRefusal {
 
 function isRunId(value: unknown): value is string {
   return typeof value === 'string' && value.length === RUN_ID_CHARS && LANE_RUN_ID_PATTERN.test(value);
+}
+
+function isGroupOrWorldWritable(stat: Stats): boolean {
+  return (stat.mode & 0o022) !== 0;
 }
 
 type Found = Stats | 'absent' | 'io-error';
@@ -112,7 +117,9 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
     const handle = await this.open(path, APPEND_FLAGS, 0o600);
     try {
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.uid !== this.uid) return refusal('unsafe-file');
+      if (!stat.isFile() || stat.uid !== this.uid || isGroupOrWorldWritable(stat)) {
+        return refusal('unsafe-file');
+      }
       const { bytesWritten } = await handle.write(bytes);
       if (bytesWritten !== bytes.length) return refusal('short-write');
       return { outcome: 'appended', bytes: bytesWritten };
@@ -128,7 +135,9 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
     const stat = await lstatOf(this.rootDir);
     if (stat === 'absent') return { outcome: 'absent' };
     if (stat === 'io-error') return refusal('io-error');
-    if (!stat.isDirectory() || stat.uid !== this.uid) return refusal('unsafe-root');
+    if (!stat.isDirectory() || stat.uid !== this.uid || isGroupOrWorldWritable(stat)) {
+      return refusal('unsafe-root');
+    }
     return { outcome: 'ok', path: this.rootDir };
   }
 
@@ -158,7 +167,9 @@ export class WatchLogWriterAdapter implements WatchLogWriterPort {
     const stat = await lstatOf(path);
     if (stat === 'absent') return { outcome: 'absent' };
     if (stat === 'io-error') return refusal('io-error');
-    if (!stat.isFile() || stat.uid !== this.uid) return refusal('unsafe-file');
+    if (!stat.isFile() || stat.uid !== this.uid || isGroupOrWorldWritable(stat)) {
+      return refusal('unsafe-file');
+    }
     return { outcome: 'found', path, size: stat.size };
   }
 }
