@@ -4,7 +4,8 @@
  * (the copy). Bytes move as base64 text. Every git argv is `hardenedGitArgv`;
  * every other command is a fixed argv with no shell. The copy's own `.git` is
  * never read: a collect builds the patch in a fresh git directory outside the
- * copy. The adapter is not called by any use case.
+ * copy. A collect first moves the copy to a name of its own, and a discard moves
+ * it away before removing it, so a copy being removed is never collected.
  */
 
 import { randomBytes } from "node:crypto";
@@ -85,6 +86,33 @@ export interface AgyEditTransferAdapterDeps {
   readonly tempId?: () => string;
 }
 
+/** Renames one directory beside itself without following links: 3 nothing there, 4 the new name is taken. */
+const PYTHON_MOVE_SCRIPT = [
+  "import errno, os, sys",
+  "parts = [s for s in sys.argv[1].split('/') if s]",
+  "new = sys.argv[2].rsplit('/', 1)[1]",
+  "fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
+  "try:",
+  "    for s in parts[:-1]:",
+  "        fd = os.open(s, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
+  "    os.lstat(parts[-1], dir_fd=fd)",
+  "except FileNotFoundError:",
+  "    sys.exit(3)",
+  "try:",
+  "    os.lstat(new, dir_fd=fd)",
+  "    sys.exit(4)",
+  "except FileNotFoundError:",
+  "    pass",
+  "try:",
+  "    os.rename(parts[-1], new, src_dir_fd=fd, dst_dir_fd=fd)",
+  "except FileNotFoundError:",
+  "    sys.exit(3)",
+  "except OSError as e:",
+  "    if e.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):",
+  "        raise",
+  "    sys.exit(4)",
+].join("\n");
+
 type Refusal = AgyEditSeedRefusal | AgyEditCollectRefusal;
 type Stopped = AgyEditUnknown | { readonly status: "refused"; readonly reason: Refusal };
 
@@ -108,6 +136,8 @@ class CallState {
   readonly temps: Array<{ readonly host: CommandExecutorPort; readonly path: string }> = [];
   tempRef: { readonly repo: string; readonly ref: string } | undefined;
   claimedCopy: string | undefined;
+  /** A copy moved aside for a collect, to be moved back. */
+  moved: { readonly from: string; readonly to: string } | undefined;
 }
 
 /** Adds variables to a `hardenedGitArgv` command, which starts with `env`. */
@@ -183,7 +213,7 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
 
   async discard({ containerPath }: AgyEditCopyRequest): Promise<AgyEditDiscardResult> {
     if (!this.isCopyPath(containerPath)) return { status: "refused", reason: "invalid-path" };
-    return (await this.removeTree(this.agy, containerPath))
+    return (await this.discardCopy(containerPath))
       ? { status: "discarded" }
       : { status: "unknown", reason: "transport" };
   }
@@ -209,6 +239,7 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
   /** Removes the temporary directories and the temporary ref; false when one of them remains. */
   private async cleanUp(state: CallState): Promise<boolean> {
     let cleaned = true;
+    if (state.moved !== undefined && !(await this.moveBack(state.moved))) cleaned = false;
     for (const temp of [...state.temps].reverse()) {
       if (!(await this.removeTree(temp.host, temp.path))) cleaned = false;
     }
@@ -217,6 +248,34 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
       if (!(await this.ranClean(this.home, hardenedGitArgv(repo, ["update-ref", "-d", ref])))) cleaned = false;
     }
     return cleaned;
+  }
+
+  /** Moves the copy away and then removes it, so no other call sees it half removed. */
+  private async discardCopy(containerPath: string): Promise<boolean> {
+    const away = `${containerPath}.discard-${randomBytes(16).toString("hex")}`;
+    try {
+      const moved = await this.move(containerPath, away);
+      if (moved.exitCode === 3) return true;
+      if (moved.exitCode !== 0) return false;
+    } catch {
+      return false;
+    }
+    return this.removeTree(this.agy, away);
+  }
+
+  private move(from: string, to: string): Promise<CommandRunResult> {
+    return this.exec(this.agy, ["python3", "-c", PYTHON_MOVE_SCRIPT, from, to]);
+  }
+
+  /** Gives a moved copy its own name again; one whose name was taken meanwhile is removed. */
+  private async moveBack({ from, to }: { readonly from: string; readonly to: string }): Promise<boolean> {
+    try {
+      const { exitCode } = await this.move(to, from);
+      if (exitCode === 4) return await this.removeTree(this.agy, to);
+      return exitCode === 0 || exitCode === 3;
+    } catch {
+      return false;
+    }
   }
 
   private removeTree(host: CommandExecutorPort, path: string): Promise<boolean> {
@@ -415,10 +474,18 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
 
     const root = parentOf(containerPath);
     const agyDir = await this.privateDir(this.agy, `${root}/.fleet-transfer-${id}.d`, state);
+    const workTree = `${containerPath}.collect-${id}`;
+    // Recorded first: a move whose answer is lost is still moved back.
+    state.moved = { from: containerPath, to: workTree };
+    const moved = await this.move(containerPath, workTree);
+    // Only the script's own answers prove nothing moved; any other failure may follow the rename.
+    if (moved.exitCode === 3 || moved.exitCode === 4) state.moved = undefined;
+    if (moved.exitCode === 3) return refuse("invalid-path");
+    if (moved.exitCode !== 0) return unknown();
     const gitDir = `${agyDir}/fresh.git`;
     await this.must(this.agy, agyGit(agyDir, ["init", "--quiet", "--bare", "--template=", gitDir]));
     const fresh = (argv: readonly string[]): string[] =>
-      agyGit(agyDir, [`--git-dir=${gitDir}`, `--work-tree=${containerPath}`, ...argv]);
+      agyGit(agyDir, [`--git-dir=${gitDir}`, `--work-tree=${workTree}`, ...argv]);
     await this.sendTree(homeWorktreePath, seedTree, id, agyDir, fresh, state);
     await this.must(this.agy, fresh(["read-tree", seedTree]));
     await this.must(this.agy, fresh(["add", "-A"]));
@@ -472,7 +539,14 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
     }
 
     if ((await this.headTree(homeWorktreePath)) !== seedTree) return refuse("home-moved");
-    const applied = await this.exec(this.home, git(["apply", "--whitespace=nowarn", patchPath]));
+    const applied = await this.exec(this.home, git(["apply", "--whitespace=nowarn", patchPath])).catch(
+      (error: unknown) => {
+        const outcome = this.outcomeOf(error);
+        throw new TransferStop(
+          outcome.status === "unknown" ? { ...outcome, homeMayBeWritten: true } : outcome,
+        );
+      },
+    );
     if (applied.exitCode !== 0) return refuse("apply-rejected");
     return { status: "applied" };
   }
