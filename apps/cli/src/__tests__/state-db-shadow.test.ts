@@ -331,7 +331,7 @@ describe('state db shadow and verify', () => {
       ['shadow', 'attempts', 'attempts'],
       ['verify', 'attempts', '--yes'],
       ['constructor', 'attempts'],
-      ['switch', 'attempts'],
+      ['drop', 'attempts'],
     ]) {
       const result = await run(['--state-dir', dir, 'state', 'db', ...words]);
       expect(result.code).toBe(2);
