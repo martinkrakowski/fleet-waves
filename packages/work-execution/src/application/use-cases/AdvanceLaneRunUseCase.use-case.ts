@@ -89,6 +89,7 @@ import type { PremergeMode } from '../../domain/lane-run-transitions.js';
 import { checkLeaseHeld } from '../../domain/lane-run-lease.js';
 import type { LeaseRefusal } from '../../domain/lane-run-lease.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import type { SavedEditsSteps } from './advance-lane-run/take-edits-out.js';
 import type { MergeTrainPartnerOptions } from './advance-lane-run/merge-train-partner.js';
 import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
@@ -209,7 +210,9 @@ export interface AdvanceLaneRunDependencies {
    * park (the recovery is never attempted).
    */
   readonly worktreeRecovery?: Pick<WorkspacePort, 'preserveWorktreeEdits' | 'resetWorktreeToHead'> &
-    Partial<Pick<WorkspacePort, 'removeUntrackedFiles'>>;
+    Partial<Pick<WorkspacePort, 'removeUntrackedFiles' | 'verifySavedPatchExact'>>;
+  /** Takes a saved patch's edits out of a worktree again; absent → the edits stay. */
+  readonly savedEdits?: SavedEditsSteps;
   /**
    * The size of a collected head's review diff. With `reviewEmbedLimits` it lets the collect step
    * park a head that a required reviewer role cannot take; absent → no check.

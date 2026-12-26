@@ -352,7 +352,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
   }
 
   async applySavedPatch(request: SavedPatchRequest): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
-    return this.runSavedPatch(request, 'apply');
+    return this.runSavedPatch(request, 'apply', PARK_PATCH_SUFFIX);
   }
 
   /**
@@ -362,7 +362,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
    * worktree is asked what `readStagedDifference` asks, and anything but `none` answers `patch-does-not-apply`.
    */
   async revertSavedPatch(request: SavedPatchRequest): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
-    return this.runSavedPatch(request, 'revert');
+    return this.runSavedPatch(request, 'revert', '.patch');
   }
 
   /**
@@ -494,6 +494,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
   /** The host of a saved patch, once the patch and its worktree pass every check a use of them starts with. */
   private async openSavedPatch(
     request: SavedPatchRequest,
+    suffix: string = PARK_PATCH_SUFFIX,
   ): Promise<{ readonly outcome: 'open'; readonly executor: CommandExecutorPort } | Refused | Unknown> {
     const { worktreePath, patchPath } = request;
     if (
@@ -502,7 +503,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
       within(worktreePath, patchPath) ||
       dirnameOf(patchPath) !== dirnameOf(worktreePath) ||
       !basenameOf(patchPath).startsWith(basenameOf(worktreePath) + '.') ||
-      !patchPath.endsWith(PARK_PATCH_SUFFIX)
+      !patchPath.endsWith(suffix)
     ) {
       return refused('invalid-request');
     }
@@ -615,12 +616,13 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
   private async runSavedPatch(
     request: SavedPatchRequest,
     direction: 'apply' | 'revert',
+    suffix: string,
   ): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
     const forward = direction === 'apply' ? [] : ['-R'];
     const backward = direction === 'apply' ? ['-R'] : [];
     try {
       const { worktreePath, patchPath } = request;
-      const opened = await this.openSavedPatch(request);
+      const opened = await this.openSavedPatch(request, suffix);
       if (opened.outcome !== 'open') {
         return opened;
       }
