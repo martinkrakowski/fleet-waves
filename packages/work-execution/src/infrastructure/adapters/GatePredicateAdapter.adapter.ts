@@ -30,6 +30,8 @@ import type {
   EvaluateGatePredicatesRequest,
   EvaluateGatePredicatesResult,
   GateRelayTarget,
+  ReapRelayGateWorktreesRequest,
+  ReapRelayGateWorktreesResult,
 } from '../../application/ports/out/GatePredicatePort.out-port.js';
 import type {
   CommandExecutorPort,
@@ -720,6 +722,125 @@ function porcelainHasDetachedWorktree(output: string, path: string): boolean {
     return lines.includes("worktree " + path) && lines.includes("detached");
   });
 }
+
+/**
+ * The first 24 hex characters of the SHA-256 of an attempt id: the name part
+ * that marks a relay gate worktree as this attempt's. The attempt id itself
+ * never appears in a path.
+ */
+function relayAttemptPathHash(attemptId: string): string {
+  return createHash("sha256").update(attemptId).digest("hex").slice(0, 24);
+}
+
+/** The margin a relay gate sweep keeps past the last journalled deadline before it removes anything. */
+const RELAY_SWEEP_MARGIN_MS = 5 * 60 * 1000;
+/** At most this many candidates are worked on in one call; the rest waits for the next one. */
+const RELAY_SWEEP_MAX_CANDIDATES = 64;
+const RELAY_SWEEP_ATTEMPT_ID_MAX = 256;
+const RELAY_SWEEP_ISO_MAX = 64;
+const RELAY_WORKTREE_LIST_MAX_BYTES = 1024 * 1024;
+/** An ISO 8601 time that carries a zone, so its deadline reads the same everywhere. */
+const RELAY_SWEEP_ISO_ZONE_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+const RELAY_SWEEP_REQUEST_KEYS: readonly string[] = ['attemptId', 'relay', 'jobsEndByIso'];
+
+interface ReadReapRequest {
+  readonly attemptId: string;
+  readonly relay: GateRelayTarget;
+  readonly jobsEndByIso: string | null;
+}
+
+/**
+ * One sweep request of untrusted runtime input, read once through
+ * `snapshotPlainData` before any host command. Only the frozen copy is read
+ * afterwards: the relay through the existing `readRelayTarget`. A missing
+ * field, a wrong type, an unknown key (a prototype-polluting name included),
+ * an array or an array-like is refused.
+ */
+function readReapRequest(untrusted: unknown): ReadReapRequest | null {
+  const snap = snapshotPlainData(untrusted, types.isProxy, {
+    maxDepth: 4,
+    maxKeys: 16,
+    maxStringLength: 4096,
+  });
+  if (
+    !snap.ok ||
+    snap.value === null ||
+    typeof snap.value !== 'object' ||
+    Array.isArray(snap.value)
+  ) {
+    return null;
+  }
+  const copy = snap.value as Record<string, unknown>;
+  const keys = Object.keys(copy);
+  if (
+    keys.length !== RELAY_SWEEP_REQUEST_KEYS.length ||
+    !RELAY_SWEEP_REQUEST_KEYS.every((key) => keys.includes(key))
+  ) {
+    return null;
+  }
+  const attemptId = copy.attemptId;
+  if (
+    typeof attemptId !== 'string' ||
+    attemptId.length === 0 ||
+    attemptId.length > RELAY_SWEEP_ATTEMPT_ID_MAX
+  ) {
+    return null;
+  }
+  const relay = readRelayTarget(copy.relay);
+  if (relay === null) {
+    return null;
+  }
+  const jobsEndByIso = copy.jobsEndByIso;
+  if (jobsEndByIso === null) {
+    return { attemptId, relay, jobsEndByIso: null };
+  }
+  if (
+    typeof jobsEndByIso !== 'string' ||
+    jobsEndByIso.length > RELAY_SWEEP_ISO_MAX ||
+    !RELAY_SWEEP_ISO_ZONE_PATTERN.test(jobsEndByIso) ||
+    !Number.isFinite(Date.parse(jobsEndByIso))
+  ) {
+    return null;
+  }
+  return { attemptId, relay, jobsEndByIso };
+}
+
+interface ListedRelayWorktree {
+  readonly path: string;
+  readonly detached: boolean;
+}
+
+/**
+ * `git worktree list --porcelain`, decoded once into `{ path, detached }`
+ * records. Parsed text can hold no accessor and no trap. A record whose first
+ * line is not `worktree /<path>`, the same path twice, or empty output is not
+ * a readable list; unknown attribute lines (Git adds new ones) are ignored,
+ * and a record without a `detached` line is never a candidate.
+ */
+function parseRelayWorktreeList(output: string): readonly ListedRelayWorktree[] | null {
+  const text = output.replace(/\r/g, '').replace(/\n+$/, '');
+  if (text.length === 0) {
+    return null;
+  }
+  const seen = new Set<string>();
+  const listed: ListedRelayWorktree[] = [];
+  for (const stanza of text.split(/\n{2,}/)) {
+    const lines = stanza.split('\n');
+    const first = lines[0] ?? '';
+    if (!first.startsWith('worktree /')) {
+      return null;
+    }
+    const path = first.slice('worktree '.length);
+    if (path.length === 0 || path.includes('\0') || seen.has(path)) {
+      return null;
+    }
+    seen.add(path);
+    listed.push({ path, detached: lines.includes('detached') });
+  }
+  return listed;
+}
+
 
 /** The most allowed path prefixes a gate request may carry. */
 const MAX_ALLOWED_PATH_PREFIXES = 1024;
@@ -1657,6 +1778,97 @@ export class GatePredicateAdapter implements GatePredicatePort {
     }
   }
 
+  /**
+   * Removes the relay gate worktrees one attempt left behind. A worktree
+   * whose lock is held, stale or unreadable is counted and left untouched; the
+   * sweep never runs `rm` and never throws: an unexpected failure answers
+   * `unavailable` with the lock it took released.
+   */
+  async reapRelayGateWorktrees(
+    request: ReapRelayGateWorktreesRequest,
+  ): Promise<ReapRelayGateWorktreesResult> {
+    const read = readReapRequest(request);
+    if (read === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const { attemptId, relay, jobsEndByIso } = read;
+    try {
+      // The host stops a job at its deadline by its own clock and needs a
+      // moment to end it, so the sweep keeps a margin past the last one.
+      if (
+        jobsEndByIso !== null &&
+        this.nowMs() < Date.parse(jobsEndByIso) + RELAY_SWEEP_MARGIN_MS
+      ) {
+        return { outcome: 'refused', reason: 'jobs-may-run' };
+      }
+      const ready = await this.resolveTrustedRelayExecutor(relay);
+      if (!ready.ok) {
+        return { outcome: 'unavailable', reason: ready.reason };
+      }
+      const executor = ready.resolved.executor;
+      const listed = await executor.run(
+        hardenedGitArgv(relay.barePath, ['worktree', 'list', '--porcelain']),
+        { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: RELAY_WORKTREE_LIST_MAX_BYTES },
+      );
+      if (
+        gitFailed(listed) ||
+        listed.exitCode !== 0 ||
+        listed.stdout.length > RELAY_WORKTREE_LIST_MAX_BYTES
+      ) {
+        return { outcome: 'unavailable', reason: 'relay worktree list did not complete' };
+      }
+      const worktrees = parseRelayWorktreeList(listed.stdout);
+      if (worktrees === null) {
+        return { outcome: 'unavailable', reason: 'relay worktree list is not readable' };
+      }
+      // Only the new name says whose worktree it is, so only the new name is
+      // swept, compared as a whole against the exact pattern.
+      const attemptPrefix =
+        relay.worktreeRoot + '/pf-gate-' + relayAttemptPathHash(attemptId) + '-';
+      const candidates = worktrees.filter(
+        (entry) =>
+          entry.detached &&
+          entry.path.startsWith(attemptPrefix) &&
+          /^[0-9a-f]{24}$/.test(entry.path.slice(attemptPrefix.length)),
+      );
+      let removed = 0;
+      let locked = 0;
+      let failed = 0;
+      // The bound is on the work of one call: a candidate whose lock is held
+      // costs a lock attempt too, so it counts towards it like a removed or a
+      // failed one. The rest waits for the next call.
+      let worked = 0;
+      for (const candidate of candidates) {
+        if (worked >= RELAY_SWEEP_MAX_CANDIDATES) {
+          break;
+        }
+        worked += 1;
+        const lock = await acquireRelayGateLock(executor, {
+          relayHost: relay.runner.host ?? relay.runner.hostName ?? '',
+          worktreePath: candidate.path,
+          nowMs: this.nowMs,
+          timeoutMs: GIT_TIMEOUT_MS,
+        });
+        if (lock.state !== 'owned') {
+          locked += 1;
+          continue;
+        }
+        try {
+          if (await this.reapDetachedWorktree(executor, relay, candidate.path)) {
+            removed += 1;
+          } else {
+            failed += 1;
+          }
+        } finally {
+          await lock.release();
+        }
+      }
+      return { outcome: 'swept', removed, locked, failed };
+    } catch {
+      return { outcome: 'unavailable', reason: 'relay gate sweep did not complete' };
+    }
+  }
+
   /** The budget of the request's host: the declared gate-slot count (one when none), cut by the adapter's own cap. */
   private budgetFor(id: string, gateSlot: GateSlotConfiguration | undefined): GateSlotBudget {
     const declared = gateSlot === undefined ? 1 : readGateSlotCapacity(gateSlot.slots);
@@ -1748,7 +1960,34 @@ export class GatePredicateAdapter implements GatePredicatePort {
     return !gitFailed(root) && root.exitCode === 0;
   }
 
-  /** Whether an exact path belongs to the relay's private detached-worktree namespace. */
+  /**
+   * Resolves a trusted relay target to the executor of its host, checking the
+   * target and its path links first. Both the gate evaluation and the sweep
+   * refuse on the same reasons before any host command.
+   */
+  private async resolveTrustedRelayExecutor(
+    relay: GateRelayTarget,
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly resolved: Extract<ExecutorForRecordedHostResult, { readonly ok: true }>;
+      }
+    | { readonly ok: false; readonly reason: string }
+  > {
+    if (!relayTargetIsTrusted(relay, this.trustedRelayRoots)) {
+      return { ok: false, reason: "relay target is not trusted" };
+    }
+    const resolved = this.executorForRecordedHost(relay.runner);
+    if (!resolved.ok) {
+      return { ok: false, reason: boundedDetail(resolved.reason) };
+    }
+    if (!(await this.relayPathsHaveNoLinks(resolved.executor, relay))) {
+      return { ok: false, reason: "relay target is not trusted" };
+    }
+    return { ok: true, resolved };
+  }
+
+  /** Whether an exact path belongs to the relay's private detached-worktree namespace: either name form. */
   private isOwnedRelayWorktreePath(
     relay: GateRelayTarget,
     path: string,
@@ -1758,7 +1997,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return false;
     }
     const suffix = path.slice(prefix.length);
-    return /^[0-9a-f]{24}$/.test(suffix);
+    return (
+      /^[0-9a-f]{24}$/.test(suffix) ||
+      /^[0-9a-f]{24}-[0-9a-f]{24}$/.test(suffix)
+    );
   }
 
   /**
@@ -1803,6 +2045,27 @@ export class GatePredicateAdapter implements GatePredicatePort {
     }
   }
 
+  /**
+   * Whether the key's old-name path exists on the relay host. Null when the
+   * probe did not complete: it threw, rejected or gave no exit code 0 or 1.
+   */
+  private async probeOldWorktreeName(
+    executor: CommandExecutorPort,
+    oldWorktreePath: string,
+  ): Promise<boolean | null> {
+    try {
+      const probe = await executor.run(["test", "-e", oldWorktreePath], {
+        timeoutMs: GIT_TIMEOUT_MS,
+      });
+      if (gitFailed(probe) || (probe.exitCode !== 0 && probe.exitCode !== 1)) {
+        return null;
+      }
+      return probe.exitCode === 0;
+    } catch {
+      return null;
+    }
+  }
+
   /** Evaluate an agy gate on the relay host, using one owned detached worktree. */
   private async evaluateRelay(
     request: EvaluateGatePredicatesRequest,
@@ -1814,17 +2077,12 @@ export class GatePredicateAdapter implements GatePredicatePort {
     ) {
       return this.invalidRelayCommitResults(request);
     }
-    if (!relayTargetIsTrusted(relay, this.trustedRelayRoots)) {
-      return { outcome: "unavailable", reason: "relay target is not trusted" };
+    const ready = await this.resolveTrustedRelayExecutor(relay);
+    if (!ready.ok) {
+      return { outcome: "unavailable", reason: ready.reason };
     }
-    const resolved = this.executorForRecordedHost(relay.runner);
-    if (!resolved.ok) {
-      return { outcome: "unavailable", reason: boundedDetail(resolved.reason) };
-    }
+    const resolved = ready.resolved;
     const executor = resolved.executor;
-    if (!(await this.relayPathsHaveNoLinks(executor, relay))) {
-      return { outcome: "unavailable", reason: "relay target is not trusted" };
-    }
 
     const keySuffix = createHash("sha256")
       .update(
@@ -1836,12 +2094,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
       )
       .digest("hex")
       .slice(0, 24);
-    const detachedWorktreePath = `${relay.worktreeRoot}/pf-gate-${keySuffix}`;
-    const effectiveRequest = this.effectiveRelayRequest(
-      request,
-      relay,
-      detachedWorktreePath,
-    );
+    // The key's old name, from before the name carried the attempt's hash. A
+    // worktree kept for a `pending` gate under it stays with that name.
+    const oldWorktreePath = `${relay.worktreeRoot}/pf-gate-${keySuffix}`;
+    const detachedWorktreePath = `${relay.worktreeRoot}/pf-gate-${relayAttemptPathHash(request.attemptId)}-${keySuffix}`;
 
     const commitPresent = await executor.run(
       hardenedGitArgv(relay.barePath, [
@@ -1858,10 +2114,30 @@ export class GatePredicateAdapter implements GatePredicatePort {
       };
     }
 
+    // The old-name path of this key, when it exists, keeps being used: a
+    // probe that did not complete refuses and never falls through to the new
+    // name, and no lock is taken.
+    const oldNameExists = await this.probeOldWorktreeName(
+      executor,
+      oldWorktreePath,
+    );
+    if (oldNameExists === null) {
+      return {
+        outcome: "unavailable",
+        reason: "relay worktree probe did not complete",
+      };
+    }
+    const worktreePath = oldNameExists ? oldWorktreePath : detachedWorktreePath;
+    const effectiveRequest = this.effectiveRelayRequest(
+      request,
+      relay,
+      worktreePath,
+    );
+
     const jobKey = readJobKey(request);
     const lock = await acquireRelayGateLock(executor, {
       relayHost: relay.runner.host ?? relay.runner.hostName ?? "",
-      worktreePath: detachedWorktreePath,
+      worktreePath,
       nowMs: this.nowMs,
       timeoutMs: GIT_TIMEOUT_MS,
     });
@@ -1873,7 +2149,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         executor,
         relay,
         request,
-        detachedWorktreePath,
+        worktreePath,
       );
       if (refusal !== null) {
         return refusal;
@@ -1882,7 +2158,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         effectiveRequest,
         resolved,
         relay,
-        detachedWorktreePath,
+        worktreePath,
       );
     } finally {
       await lock.release();
