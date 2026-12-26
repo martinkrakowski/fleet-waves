@@ -468,6 +468,42 @@ function storedFailingFiles(entries: readonly unknown[]): string[] {
 }
 
 /**
+ * Whether the highest stored gate run of an attempt head holds a predicate row that does not parse, or one
+ * naming a failing file the screen drops. The projection below leaves both out, so a caller that needs every
+ * failure asks this too. A run's intent row is not a predicate row.
+ */
+export function hasUnreadableGateRow(
+  entries: readonly ActionJournalEntryRecord[],
+  attemptId: string,
+  headSha: string,
+): boolean {
+  for (let run = GATE_SLOW_RUN_BASE + GATE_RUN_MAX; run >= 0; run -= 1) {
+    const prefix = gateRunPrefix(attemptId, headSha, run);
+    const rows = entries.filter(
+      (entry) =>
+        entry.id.startsWith(prefix) &&
+        entry.action === 'accept' &&
+        entry.attemptId === attemptId &&
+        /^\d+$/.test(entry.id.slice(prefix.length)),
+    );
+    if (rows.length > 0) {
+      return rows.some((entry) => entry.status !== 'intent-recorded' && !isWholeGateRow(entry));
+    }
+  }
+  return false;
+}
+
+/** The row parses and every failing file it lists survives the screen. */
+function isWholeGateRow(entry: ActionJournalEntryRecord): boolean {
+  if (parseStoredPredicateResult(entry) === null) {
+    return false;
+  }
+  // The parse proved `detail` is a JSON object.
+  const files: unknown = (JSON.parse(entry.detail as string) as Record<string, unknown>).failingFiles;
+  return !Array.isArray(files) || files.every((file) => screenFailingFile(file) !== null);
+}
+
+/**
  * Pure projection of the stored gate predicate results for one attempt head:
  * the highest STORED run's entries (`${attemptId}:accept:${headSha}:` for run
  * 0, `.../g${n}:` for run n), parsed, with verdict `fail` or `unknown` only,

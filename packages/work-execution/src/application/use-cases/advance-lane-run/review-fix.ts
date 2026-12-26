@@ -2716,9 +2716,10 @@ function unownedFailingFilesOf(
 
 /**
  * The failing test files and names, put at the end of the first failed check's
- * tail (the end survives the handover's trimming), within the tail's size cap.
+ * tail (the end survives the handover's trimming), within the tail's size cap. When
+ * the list fills the cap, the check's own output is left out.
  */
-function withFailingTests(
+export function withFailingTests(
   predicates: readonly FixGatePredicate[],
   reports: readonly FailingTestReport[],
 ): readonly FixGatePredicate[] {
@@ -2727,9 +2728,11 @@ function withFailingTests(
     return predicates;
   }
   const text = failingTestReportText(reports);
+  // A budget of 0 must omit the tail: `slice(-0)` would keep all of it.
+  const budget = Math.max(0, MAX_TAIL_CHARS - text.length - 1);
   return predicates.map((predicate, index) =>
     index === target
-      ? { ...predicate, outputTail: `${(predicate.outputTail ?? '').slice(-(MAX_TAIL_CHARS - text.length - 1))}\n${text}` }
+      ? { ...predicate, outputTail: budget === 0 ? text : `${(predicate.outputTail ?? '').slice(-budget)}\n${text}` }
       : predicate,
   );
 }

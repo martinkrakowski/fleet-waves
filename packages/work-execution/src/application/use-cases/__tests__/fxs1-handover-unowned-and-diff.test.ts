@@ -29,6 +29,11 @@ import {
   nonPassingGatePredicatesOf,
   parseStoredPredicateResult,
 } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { outsideOwnedGateOf } from '../advance-lane-run/outside-owned.js';
+import { withFailingTests } from '../advance-lane-run/review-fix.js';
+import type { AdvanceStepContext } from '../advance-lane-run/step-context.js';
+import { failingTestReportText } from '../../../domain/gate-failure-report.js';
+import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -435,13 +440,14 @@ describe('a gate that failed only outside the owned paths', () => {
     expect(result.summaries[0]).not.toContain('ghp_');
   });
 
-  it('keeps the normal path when a different unowned test fails after the round', async () => {
+  it('gives a further round when a different unowned test fails after the round', async () => {
     const result = await prepareAfterFailedGate([archived(0, [OUTSIDE])], manifestJson(), {
       tail: TAIL,
       fixRound: [fixedEntry(['packages/example/test/other.test.ts'])],
     });
     expect(result.reasonCode).toBe('prepared');
     expect(result.parked).toBeNull();
+    expect(result.prose).toContain(MAY_NOT_EDIT);
   });
 
   it('prepares a fix round, naming the failing tests, when one failing file is owned', async () => {
@@ -457,13 +463,86 @@ describe('a gate that failed only outside the owned paths', () => {
     expect(result.prose).not.toContain(MAY_NOT_EDIT);
   });
 
+  const fixed = (entry: ActionJournalEntryRecord, index = 0): ActionJournalEntryRecord => ({
+    ...entry,
+    id: `attempt-fix-1:accept:${FIXED}:${index}`,
+    attemptId: 'attempt-fix-1',
+  });
+
   it.each([
-    ['a second check names no file', [archived(0, [OUTSIDE]), archived(1, [])]],
-    ['the file list was cut', [archived(0, [OUTSIDE], { truncated: true })]],
-    ['the diff check failed too', [diffEntry('no list'), archived(1, [OUTSIDE])]],
-  ])('keeps the fix round when %s', async (_label, entries) => {
-    const result = await prepareAfterFailedGate(entries, manifestJson(), { tail: TAIL });
+    ['a second check names no file', [fixed(archived(0, [OUTSIDE])), fixed(archived(1, []), 1)]],
+    ['the file list was cut', [fixed(archived(0, [OUTSIDE], { truncated: true }))]],
+    ['the file list holds an unusable entry', [fixed(archived(0, [OUTSIDE, '/elsewhere/own.test.ts']))]],
+    ['the diff check failed too', [fixed(diffEntry('no list')), fixed(archived(1, [OUTSIDE]), 1)]],
+    ['a row cannot be read', [fixed(archived(0, [OUTSIDE])), fixed(gateEntry(1, { predicate: 7, kind: 'command' }), 1)]],
+    ['a path named no workspace', [fixed(archived(0, [OUTSIDE, 'test/old.test.ts']))]],
+  ])('neither parks nor forbids edits after a fix round when %s', async (_label, fixRound) => {
+    const result = await prepareAfterFailedGate([archived(0, [OUTSIDE])], manifestJson(), { tail: TAIL, fixRound });
     expect(result.reasonCode).toBe('prepared');
     expect(result.parked).toBeNull();
+    expect(result.prose).toContain('[gate] ');
+    expect(result.prose).not.toContain(MAY_NOT_EDIT);
+  });
+});
+
+describe('outsideOwnedGateOf when the latest round left the head unchanged', () => {
+  const latest: AttemptRecord = {
+    ...priorAttempt(manifestJson()),
+    id: 'attempt-fix-1',
+    kind: 'fix',
+    fixNumber: 1,
+    priorAttemptId: 'attempt-example-1',
+  };
+  const failedRow = gateEntry(0, { predicate: 'command 0', kind: 'command', failingFiles: [OUTSIDE] });
+
+  async function gateOf(latestRows: readonly ActionJournalEntryRecord[], driver: 'gate' | 'ci') {
+    const key = buildLaneRunStepKey({
+      runId: RUN_ID, round: 0, step: driver, seatIndex: 0, attemptOrdinal: null, head12: HEAD.slice(0, 12), retry: null,
+    });
+    if (!key.ok) {
+      throw new Error('fixture must build a key');
+    }
+    const entries = [
+      laneRunResultEntry('01JB0000000000000000000001', RUN_ID, key.key, 'completed', `${driver}-failed`, NOW, null),
+    ];
+    const ctx = {
+      deps: {
+        workOrderRepo: { findWorkOrderById: async () => ({ ownedPaths: ['packages/example/src'] }) },
+        executionJournal: {
+          listJournalEntriesForAttempt: async (id: string) => (id === latest.id ? latestRows : [failedRow]),
+        },
+        runJournal: { listForRun: async () => entries },
+      },
+    } as unknown as AdvanceStepContext;
+    const record = { runId: RUN_ID, workOrderId: 'wo-example-1' } as LaneRunRecord;
+    return outsideOwnedGateOf(ctx, record, latest, [priorAttempt(manifestJson()), latest]);
+  }
+
+  const passedRow: ActionJournalEntryRecord = {
+    ...gateEntry(0, { predicate: 'command 0', kind: 'command', verdict: 'pass', exitCode: 0 }),
+    id: `attempt-fix-1:accept:${HEAD}:0`,
+    attemptId: 'attempt-fix-1',
+  };
+
+  it('is spent when the round was not gated again', async () => {
+    expect((await gateOf([], 'gate')).spent?.map((report) => report.file)).toEqual([OUTSIDE]);
+  });
+
+  it('is not spent when the round was gated again and passed', async () => {
+    expect(await gateOf([passedRow], 'gate')).toEqual({ onlyOutside: false, spent: null });
+  });
+
+  it('says nothing about a run fixing a CI failure', async () => {
+    expect(await gateOf([], 'ci')).toEqual({ onlyOutside: false, spent: null });
+  });
+});
+
+describe('the failing-test list in a handover tail', () => {
+  const predicates = [{ name: 'command 0', verdict: 'fail' as const, exitCode: 1, outputTail: 'x'.repeat(40_000) }];
+
+  it.each([32_767, 40_000])('omits the output when the list is %i characters long', (length) => {
+    const empty = failingTestReportText([{ file: '', test: null, excerpt: null }]).length;
+    const reports = [{ file: 'f'.repeat(length - empty), test: null, excerpt: null }];
+    expect(withFailingTests(predicates, reports)[0]!.outputTail).toBe(failingTestReportText(reports));
   });
 });

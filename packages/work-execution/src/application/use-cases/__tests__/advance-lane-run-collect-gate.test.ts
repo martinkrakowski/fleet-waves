@@ -3192,11 +3192,16 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
     expect(harness.gateRequests).toHaveLength(1);
   });
 
+  const clean = (): unknown => ({ uncommittedPaths: [], untrackedPaths: [] });
+
   it.each([
-    ['other/old.test.ts', 'gate-unrelated'],
-    ['src/own.test.ts', 'fix-no-progress'],
-  ])('a fix round that changed nothing after %s failed parks %s', async (file, reason) => {
-    const harness = await fixRoundHarness();
+    ['packages/other/old.test.ts', 'gate-unrelated', 'a clean worktree', clean],
+    ['src/own.test.ts', 'fix-no-progress', 'a clean worktree', clean],
+    ['packages/other/old.test.ts', 'fix-no-progress', 'uncommitted files', () => ({ uncommittedPaths: ['a.ts'], untrackedPaths: [] })],
+    ['packages/other/old.test.ts', 'fix-no-progress', 'no inspection port', undefined],
+    ['packages/other/old.test.ts', 'fix-no-progress', 'a failed inspection', () => { throw new Error('unreachable host'); }],
+  ])('a fix round that changed nothing after %s failed parks %s with %s', async (file, reason, _worktree, inspectAnswer) => {
+    const harness = await fixRoundHarness(inspectAnswer === undefined ? {} : { inspectAnswer });
     const head = COLLECTED_ARTIFACTS.headCommit;
     await harness.executionJournal.appendJournalEntry({
       id: `attempt-example-1:accept:${head}:0`,
@@ -3215,6 +3220,10 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
     const key = stepKey({ round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: head.slice(0, 12) });
     await appendIntent(harness, key, 'attempt-example-1', NOW);
     await appendResult(harness, key, 'completed', 'gate-failed', NOW);
+    // The round was already gated again, so the unchanged head is not sent back to gating.
+    const regate = stepKey({ round: 1, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12: head.slice(0, 12) });
+    await appendIntent(harness, regate, 'attempt-fx-1', NOW);
+    await appendResult(harness, regate, 'completed', 'gate-failed', NOW);
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason, qualifier: null });
   });
 

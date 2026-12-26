@@ -646,7 +646,7 @@ function worktreePhantomOf(ctx: AdvanceStepContext, request: AdvanceLaneRunReque
  * a non-object answer, or a non-array or non-empty path list all read dirty,
  * so neither a re-gate nor a retry ever fires on a guess.
  */
-async function worktreeCleanOf(
+export async function worktreeCleanOf(
   ctx: AdvanceStepContext,
   latest: AttemptRecord,
 ): Promise<boolean> {
