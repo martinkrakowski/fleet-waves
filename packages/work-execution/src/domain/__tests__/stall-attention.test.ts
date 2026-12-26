@@ -397,6 +397,12 @@ describe('blockedReservationStallsOf', () => {
     expect(derive([reservation({ releasedAtIso: NOW })])).toEqual({ outcome: 'listed', stalls: [], unknownIds: ['res-1'] });
   });
 
+  it('a held reservation with any non-null release marker is unknown and not a stall', () => {
+    for (const releasedAtIso of [0, 1, false, true, '', {}, []]) {
+      expect(derive([reservation({ releasedAtIso })])).toEqual({ outcome: 'listed', stalls: [], unknownIds: ['res-1'] });
+    }
+  });
+
   it('two held records with the same reservation id are unknown and produce no stall row', () => {
     const result = derive([reservation(), reservation({ attemptId: 'attempt-2' }), reservation({ attemptId: 'attempt-3' })]);
     expect(result).toEqual({ outcome: 'listed', stalls: [], unknownIds: ['res-1'] });

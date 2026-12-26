@@ -436,7 +436,7 @@ function judgeReservation(
   if (held === false) {
     return null;
   }
-  if (held !== true || typeof releasedAtIso === 'string' || !isSlotIndex(slotIndex)) {
+  if (held !== true || (releasedAtIso !== null && releasedAtIso !== undefined) || !isSlotIndex(slotIndex)) {
     return 'unknown';
   }
   if (!isSlug(attemptId) || !isCanonicalIso(reservedAtIso)) {
