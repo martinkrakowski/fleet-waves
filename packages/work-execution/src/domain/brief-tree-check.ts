@@ -313,6 +313,11 @@ export function briefTreePaths(dispatch: unknown, notes: unknown): BriefTreePath
     : Object.freeze({ ok: true, paths: Object.freeze(paths) });
 }
 
+/** The paths the brief owns, as the tree check reads them; empty for texts it would not read. */
+export function briefOwnedPaths(dispatch: unknown, notes: unknown): readonly string[] {
+  return isBoundedText(dispatch) && isBoundedText(notes) ? Object.freeze([...parseTexts(dispatch, notes).owned]) : [];
+}
+
 // ---------------------------------------------------------------- input
 
 function asExactRecord(value: unknown, keys: readonly string[]): Record<string, unknown> | null {
