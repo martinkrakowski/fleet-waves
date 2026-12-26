@@ -240,6 +240,7 @@ describe('performPrepare fix-round recovery boundary (Finding 1)', () => {
     });
 
     const cancelPreparedAttempt = vi.fn();
+    const revertSavedPatch = vi.fn().mockResolvedValue({ outcome: 'applied' });
 
     const ctx: AdvanceStepContext = {
       deps: {
@@ -261,7 +262,9 @@ describe('performPrepare fix-round recovery boundary (Finding 1)', () => {
         worktreeRecovery: {
           preserveWorktreeEdits,
           resetWorktreeToHead,
+          verifySavedPatchExact: vi.fn().mockResolvedValue(true),
         },
+        savedEdits: { readStagedDifference: vi.fn().mockResolvedValue({ outcome: 'none' }), revertSavedPatch },
         cancelPreparedAttempt: {
           cancelPreparedAttempt,
         } as never,
@@ -320,6 +323,7 @@ describe('performPrepare fix-round recovery boundary (Finding 1)', () => {
       expect(result.qualifier).toBe('prepare');
     }
     expect(resetWorktreeToHead).not.toHaveBeenCalled();
+    expect(revertSavedPatch).not.toHaveBeenCalled();
     expect(cancelPreparedAttempt).not.toHaveBeenCalled();
   });
 
@@ -354,7 +358,9 @@ describe('performPrepare fix-round recovery boundary (Finding 1)', () => {
     const worktreeRecovery = {
       preserveWorktreeEdits,
       resetWorktreeToHead,
+      verifySavedPatchExact: vi.fn().mockResolvedValue(true),
     };
+    const revertSavedPatch = vi.fn().mockResolvedValue({ outcome: 'applied' });
 
     const ctx: AdvanceStepContext = {
       deps: {
@@ -374,6 +380,7 @@ describe('performPrepare fix-round recovery boundary (Finding 1)', () => {
           appendJournalEntry,
         },
         worktreeRecovery,
+        savedEdits: { readStagedDifference: vi.fn().mockResolvedValue({ outcome: 'none' }), revertSavedPatch },
         reconcileAttempt: {} as never,
         admission: {} as never,
         newUlid: () => '01JBNEWULID00000000000000',
@@ -436,10 +443,98 @@ describe('performPrepare fix-round recovery boundary (Finding 1)', () => {
       expect(result.reasonCode).toBe('prepared');
     }
     expect(resetWorktreeToHead).not.toHaveBeenCalled();
+    expect(revertSavedPatch).not.toHaveBeenCalled();
     expect(journalEntries.some((e) => e.status === 'completed' && e.action === 'dispatch')).toBe(true);
     expect(savedAttempts.length).toBe(1);
   });
 
+  interface ReconcileWiring {
+    readonly missing?: 'savedEdits' | 'verifySavedPatchExact';
+    readonly revert?: 'applied' | 'unknown';
+  }
+
+  async function reconcile(wiring: ReconcileWiring = {}) {
+    const journalEntries: Array<{ action: string; status: string; detail: string | null }> = [
+      { action: 'dispatch', status: 'intent-recorded', detail: `preserved uncommitted edits: ${WORKTREE}.${ATTEMPT_ID}.patch` },
+    ];
+    const preserveWorktreeEdits = vi.fn().mockResolvedValue({ outcome: 'preserved' });
+    const resetWorktreeToHead = vi.fn();
+    const revertSavedPatch = vi.fn().mockResolvedValue({ outcome: wiring.revert ?? 'applied' });
+    const ctx: AdvanceStepContext = {
+      deps: {
+        runRepo: {
+          save: vi.fn().mockImplementation(async (r: LaneRunRecord) => ({ outcome: 'saved', record: r })),
+          get: vi.fn().mockResolvedValue(null),
+        } as never,
+        runJournal: {
+          append: vi.fn().mockImplementation(async (e: unknown) => ({ outcome: 'appended', entry: e })),
+          listForKey: vi.fn().mockResolvedValue([]),
+          listForRun: vi.fn().mockResolvedValue([]),
+        } as never,
+        attemptRepo: { findAttemptById: vi.fn(), saveAttempt: vi.fn() } as never,
+        executionJournal: {
+          listActiveReservations: vi.fn().mockResolvedValue([]),
+          listJournalEntriesForAttempt: vi.fn().mockImplementation(async () => journalEntries),
+          appendJournalEntry: vi.fn().mockImplementation(async (entry) => {
+            journalEntries.push(entry);
+          }),
+        },
+        worktreeRecovery: {
+          preserveWorktreeEdits,
+          resetWorktreeToHead,
+          ...(wiring.missing === 'verifySavedPatchExact'
+            ? {}
+            : { verifySavedPatchExact: vi.fn().mockResolvedValue(true) }),
+        },
+        ...(wiring.missing === 'savedEdits'
+          ? {}
+          : {
+              savedEdits: { readStagedDifference: vi.fn().mockResolvedValue({ outcome: 'none' }), revertSavedPatch },
+            }),
+        reconcileAttempt: {} as never,
+        admission: {} as never,
+        newUlid: () => '01JBNEWULID00000000000000',
+        artifactPort: {} as never,
+      },
+    };
+    const gathered = {
+      facts: { state: 'ready' },
+      deadlineUnknown: false,
+      latestAttempt: mockCancelledAttempt,
+      attemptRecords: [mockCancelledAttempt],
+    } as unknown as GatheredLaneRunFacts;
+    const result = await performPrepare(ctx, mockRecord, gathered, fixDecision, mockRequest);
+    const closed = journalEntries.some((entry) => entry.status === 'completed');
+    return { result, closed, preserveWorktreeEdits, resetWorktreeToHead, revertSavedPatch };
+  }
+
+  it('reconciles a newly preserved recovery once through take-out without resetting', async () => {
+    const run = await reconcile();
+    // One preserve only: the take-out is told the patch is already saved.
+    expect(run.preserveWorktreeEdits).toHaveBeenCalledTimes(1);
+    expect(run.revertSavedPatch).toHaveBeenCalledTimes(1);
+    expect(run.resetWorktreeToHead).not.toHaveBeenCalled();
+    expect(run.closed).toBe(true);
+  });
+
+  it('leaves the recovery open when the newly preserved edits are not taken out', async () => {
+    const run = await reconcile({ revert: 'unknown' });
+    expect(run.result).toMatchObject({ outcome: 'parked', reason: 'step-refused', qualifier: 'prepare' });
+    expect(run.resetWorktreeToHead).not.toHaveBeenCalled();
+    expect(run.closed).toBe(false);
+  });
+
+  it.each(['savedEdits', 'verifySavedPatchExact'] as const)(
+    'parks at prepare without preserving when savedEdits or verifySavedPatchExact is missing (%s)',
+    async (missing) => {
+      const run = await reconcile({ missing });
+      expect(run.result).toMatchObject({ outcome: 'parked', reason: 'step-refused', qualifier: 'prepare' });
+      expect(run.preserveWorktreeEdits).not.toHaveBeenCalled();
+      expect(run.revertSavedPatch).not.toHaveBeenCalled();
+      expect(run.resetWorktreeToHead).not.toHaveBeenCalled();
+      expect(run.closed).toBe(false);
+    },
+  );
 });
 
 describe('dirtyHandoverRequested after a stop-timeout (CB3)', () => {

@@ -4,7 +4,9 @@
  * array travels as separate words. `input` is written to the child's stdin
  * and stdin is then closed, so a command that reads stdin always receives
  * the bytes. A `timeoutMs` budget kills the whole process tree; when the
- * caller gives none, the default budget (60 s) applies. A `maxBufferBytes`
+ * caller gives none, the default budget (60 s) applies. A member of the
+ * process group that outlives the SIGTERM is sent SIGKILL after a grace,
+ * even when the direct child has already exited. A `maxBufferBytes`
  * cap kills the process tree instead of truncating output silently.
  *
  * When the caller passes no `env`, the child inherits only the allow-listed
@@ -121,6 +123,8 @@ export interface SpawnRunOptions {
    * detached grandchild survives the run's own timeout.
    */
   readonly killProcessTree?: boolean;
+  /** Grace between the SIGTERM and the SIGKILL of a timed-out or expired run (default 500 ms). */
+  readonly killGraceMs?: number;
 }
 
 /** Kill the whole process tree (POSIX group kill), falling back to the child. */
@@ -169,10 +173,16 @@ function sendSigterm(child: ChildProcess, killTree: boolean): void {
   }
 }
 
+function killedSuffix(killTree: boolean): string {
+  return killTree ? 'its process tree was killed' : 'was killed';
+}
+
 function timeoutErrorMessage(timeoutMs: number, killTree: boolean): string {
-  return killTree
-    ? `command exceeded its ${String(timeoutMs)}ms timeout and its process tree was killed`
-    : `command exceeded its ${String(timeoutMs)}ms timeout and was killed`;
+  return `command exceeded its ${String(timeoutMs)}ms timeout and ${killedSuffix(killTree)}`;
+}
+
+function expiredErrorMessage(timeoutMs: number, killTree: boolean): string {
+  return `command was ended before its ${String(timeoutMs)}ms timeout and ${killedSuffix(killTree)}`;
 }
 
 function isChildStillRunning(child: ChildProcess): boolean {
@@ -203,6 +213,18 @@ function isTimedOutRunEnded(
   return isProcessGroupGone(child.pid);
 }
 
+/** The runs that have not settled yet, each with the call that ends it early. */
+const openRuns = new Set<() => void>();
+
+/**
+ * End every run still open, as if its timeout had come: SIGTERM, the run's own
+ * grace, then SIGKILL. A child leads its own process group, so it would outlive
+ * a kill of this process. A run started afterwards is not ended.
+ */
+export function expireOpenSpawnRuns(): void {
+  for (const expireEarly of [...openRuns]) expireEarly();
+}
+
 /**
  * Spawn `file` with `args` (no shell), forward `input` on stdin, enforce the
  * wall-clock timeout and the captured-output cap, and resolve with the
@@ -227,6 +249,10 @@ export function runSpawnOutcome(
     let errorCode: CommandRunErrorCode | undefined;
     let killGrace: ReturnType<typeof setTimeout> | undefined;
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    let stdioClosed = false;
+    let closeCode: number | null = null;
+    let closeSignal: NodeJS.Signals | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
 
     const maxBufferBytes = options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES;
     const timeoutMs = options.timeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
@@ -254,22 +280,34 @@ export function runSpawnOutcome(
       return;
     }
 
-    const settle = (outcome: SpawnRunOutcome, stdioClosed = false): void => {
+    const hasLiveProcessGroup = (): boolean =>
+      killTree &&
+      process.platform !== 'win32' &&
+      child.pid !== undefined &&
+      !isProcessGroupGone(child.pid);
+    const hasLiveTarget = (): boolean => isChildStillRunning(child) || hasLiveProcessGroup();
+
+    const settle = (outcome: SpawnRunOutcome, closed = false): void => {
       if (settled) return;
       settled = true;
+      openRuns.delete(expireEarly);
       clearTimeout(timer);
       clearTimeout(killGrace);
       clearTimeout(drainTimer);
-      const ended = stdioClosed && isTimedOutRunEnded(child, outcome.errorCode, killTree);
+      const ended = closed && isTimedOutRunEnded(child, outcome.errorCode, killTree);
       resolve(ended ? { ...outcome, commandEnded: true } : outcome);
     };
 
     // A killed run waits briefly for the stdio to close; past that the pipes
     // are destroyed and the run settles, so a process holding them open
     // cannot keep the promise pending.
+    // The timer stays ref'd: once the stdio has closed it can be the only handle
+    // left, and a standalone process would otherwise exit with the run unsettled.
     const armDrainSettle = (signalName: string | null): void => {
       if (drainTimer !== undefined || settled) return;
       drainTimer = setTimeout(() => {
+        // The last chance to reach a group member that is still there.
+        if (hasLiveProcessGroup()) killProcessTree(child, 'SIGKILL', killTree);
         child.stdout?.destroy();
         child.stderr?.destroy();
         const message =
@@ -283,9 +321,8 @@ export function runSpawnOutcome(
           stderr,
           ...(message !== undefined ? { error: message } : {}),
           ...(errorCode !== undefined ? { errorCode } : {}),
-        });
+        }, stdioClosed);
       }, KILL_DRAIN_MS);
-      drainTimer.unref();
     };
 
     const terminate = (signal: string, reason: string): void => {
@@ -298,24 +335,57 @@ export function runSpawnOutcome(
       armDrainSettle('SIGKILL');
     };
 
-    const timer = setTimeout(() => {
-      if (killed === null) {
-        killed = 'SIGTERM';
-        errorCode = 'timeout';
-        error = timeoutErrorMessage(timeoutMs, killTree);
-        sendSigterm(child, killTree);
+    const settleClosed = (code: number | null, signal: NodeJS.Signals | null): void => {
+      const signalName = killed === 'SIGKILL' ? 'SIGKILL' : (signal ?? killed);
+      // A timed-out or overran run was killed, so the child's exit code (0
+      // from a trap, 1 from a late failure) is not an answer: report null.
+      const forcedNull = killed !== null || overran;
+      settle({
+        exitCode: forcedNull ? null : code,
+        signal: typeof signalName === 'string' ? signalName : null,
+        stdout,
+        stderr,
+        ...(error !== undefined ? { error } : {}),
+        ...(errorCode !== undefined ? { errorCode } : {}),
+      }, true);
+    };
+
+    /** Nothing is left to signal: settle now, or once the stdio has drained. */
+    const settleEndedTarget = (signalName: string | null): void => {
+      if (stdioClosed) settleClosed(closeCode, closeSignal);
+      else armDrainSettle(signalName);
+    };
+
+    const escalate = (): void => {
+      if (!hasLiveTarget()) {
+        settleEndedTarget(exitSignal ?? killed);
+        return;
       }
-      if (!isChildStillRunning(child)) {
-        // The child already exited but its stdio never closed.
-        armDrainSettle(killed);
+      killed = 'SIGKILL';
+      killProcessTree(child, 'SIGKILL', killTree);
+      armDrainSettle(killed);
+    };
+
+    const expire = (reason: string): void => {
+      if (settled || killed !== null) return;
+      killed = 'SIGTERM';
+      errorCode = 'timeout';
+      error = reason;
+      sendSigterm(child, killTree);
+      if (!hasLiveTarget()) {
+        settleEndedTarget(killed);
+        return;
       }
-      killGrace = setTimeout(() => {
-        if (isChildStillRunning(child)) {
-          killProcessTree(child, 'SIGKILL', killTree);
-          armDrainSettle(killed);
-        }
-      }, KILL_GRACE_MS);
-    }, timeoutMs);
+      killGrace = setTimeout(escalate, options.killGraceMs ?? KILL_GRACE_MS);
+    };
+
+    const timer = setTimeout(() => expire(timeoutErrorMessage(timeoutMs, killTree)), timeoutMs);
+    const expireEarly = (): void => {
+      openRuns.delete(expireEarly);
+      clearTimeout(timer);
+      expire(expiredErrorMessage(timeoutMs, killTree));
+    };
+    openRuns.add(expireEarly);
 
     const considerBuffer = (chunk: string): boolean => {
       buffered += Buffer.byteLength(chunk, 'utf8');
@@ -366,23 +436,20 @@ export function runSpawnOutcome(
     // stdio pipes open, so 'close' could never come. Once a killed child has
     // exited, drain briefly, then close the pipes and settle anyway.
     child.on('exit', (_code: number | null, signal: NodeJS.Signals | null) => {
+      exitSignal = signal;
       if (killed === null) return;
+      // Settling here would cancel the SIGKILL a surviving group member is due.
+      if (killed === 'SIGTERM' && hasLiveProcessGroup()) return;
       armDrainSettle(signal ?? killed);
     });
 
     child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
-      const signalName = signal ?? killed;
-      // A timed-out or overran run was killed, so the child's exit code (0
-      // from a trap, 1 from a late failure) is not an answer: report null.
-      const forcedNull = killed !== null || overran;
-      settle({
-        exitCode: forcedNull ? null : code,
-        signal: typeof signalName === 'string' ? signalName : null,
-        stdout,
-        stderr,
-        ...(error !== undefined ? { error } : {}),
-        ...(errorCode !== undefined ? { errorCode } : {}),
-      }, true);
+      stdioClosed = true;
+      closeCode = code;
+      closeSignal = signal;
+      // As above: a group member may hold no pipe and still be running.
+      if (killed === 'SIGTERM' && hasLiveProcessGroup()) return;
+      settleClosed(code, signal);
     });
 
     if (options.input !== undefined && child.stdin !== null) {
