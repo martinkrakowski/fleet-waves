@@ -39,7 +39,11 @@ let signalled: MockInstance<typeof process.kill>;
 
 beforeEach(() => {
   vi.useFakeTimers();
-  signalled = vi.spyOn(process, 'kill').mockImplementation(() => true);
+  // The fake group has no member: a probe (signal 0) finds nothing.
+  signalled = vi.spyOn(process, 'kill').mockImplementation((_pid, signal) => {
+    if (signal === 0) throw Object.assign(new Error('no such process group'), { code: 'ESRCH' });
+    return true;
+  });
   child = new FakeChild();
   vi.mocked(spawn).mockReset();
   vi.mocked(spawn).mockReturnValue(child as unknown as ReturnType<typeof spawn>);
@@ -86,7 +90,7 @@ describe('runSpawnOutcome drain deadline', () => {
     expect(run.outcome).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1);
 
-    expect(run.outcome).toMatchObject({ exitCode: null, signal: 'SIGTERM' });
+    expect(run.outcome).toMatchObject({ exitCode: null, signal: 'SIGKILL' });
     expect(run.outcome?.error).toContain('; the child had not exited');
     expect(run.outcome).not.toHaveProperty('errorCode');
   });
@@ -101,6 +105,27 @@ describe('runSpawnOutcome drain deadline', () => {
     expect(run.outcome).toMatchObject({ exitCode: null, signal: 'SIGKILL' });
     expect(run.outcome?.error).toContain('maxBufferBytes');
     expect(run.outcome).not.toHaveProperty('errorCode');
+  });
+
+  it('sends no signal once the group was seen gone, even if its number answers again', async () => {
+    let probes = 0;
+    signalled.mockImplementation((_pid, signal) => {
+      if (signal !== 0) return true;
+      probes += 1;
+      if (probes === 1) throw Object.assign(new Error('no such process group'), { code: 'ESRCH' });
+      return true;
+    });
+    const run = track(runSpawnOutcome('tool', [], { timeoutMs: 100, killGraceMs: 100 }));
+    await vi.advanceTimersByTimeAsync(100);
+    child.exitWith(null, 'SIGTERM');
+
+    await vi.advanceTimersByTimeAsync(100 + KILL_DRAIN_MS);
+
+    expect(signalled.mock.calls).toEqual([
+      [-FAKE_PID, 'SIGTERM'],
+      [-FAKE_PID, 0],
+    ]);
+    expect(run.outcome).toMatchObject({ exitCode: null, signal: 'SIGTERM' });
   });
 
   it('settles on the drain deadline when the child exited before the timeout but stdio never closed', async () => {
