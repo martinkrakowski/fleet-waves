@@ -9,6 +9,7 @@ import type { AgyGuardCheckResult, AgyGuardPort } from '../../../application/por
 import type { StartRunnerSessionRequest } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import {
   agyGuardCheckRecord,
+  agyGuardFailedChecks,
   type AgyGuardCheckCode,
   type AgyGuardEvidence,
 } from '../../../domain/agy-guard-check.js';
@@ -70,7 +71,7 @@ describe('AgyGuardAdapter', () => {
     for (const call of executor.calls) {
       expect(call.argv).toEqual(['ssh', '-o', 'BatchMode=yes', 'guard-host', COMMAND]);
       expect(call.argv[4]).toBe(COMMAND);
-      expect(call.options).toBeUndefined();
+      expect(call.options).toEqual({ timeoutMs: 120_000 });
     }
 
     for (const [alias, command] of [
@@ -141,6 +142,30 @@ describe('AgyGuardAdapter', () => {
     expect(result).toMatchObject({ outcome: 'changed', reason: 'changed', evidence: { exitCode: 1, checks: [code] } });
     expect(agyGuardCheckRecord('before-run', result)).toMatchObject({ callPoint: 'before-run', outcome: recorded });
     expect(JSON.stringify(result)).not.toMatch(/example|listed|lanes/);
+  });
+
+  it('refuses as unavailable when the check reaches its time limit', async () => {
+    // Answers only when it is given a limit, as a hung ssh would under the executor.
+    const hung: CommandExecutorPort = {
+      run: (_argv, options) =>
+        options?.timeoutMs === undefined
+          ? new Promise<CommandRunResult>(() => undefined)
+          : Promise.resolve({ exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '', errorCode: 'timeout' }),
+    };
+    expect(await adapterFor(hung).check()).toMatchObject({
+      outcome: 'unavailable',
+      evidence: { exitCode: null, checks: ['no-exit-status'] },
+    });
+  });
+
+  it('adds unclassified to a named check for any other failure line, never for a listing', () => {
+    const left = 'lane PROCESS LEFT (pid, command): look\n    12 systemd\n    13 sd-pam\n';
+    expect(agyGuardFailedChecks(left)).toEqual(['process-left']);
+    expect(agyGuardFailedChecks("HASHES DIFFER: a pinned file changed\n    changed: /srv/x\n")).toEqual(['pins-changed']);
+    for (const other of ['something new failed', '  FAIL  a check added later']) {
+      expect(agyGuardFailedChecks(`${left}${other}\n`)).toEqual(['process-left', 'unclassified']);
+    }
+    expect(agyGuardFailedChecks(`${left}${'    1 x\n'.repeat(10_000)}`)).toEqual(['process-left', 'unclassified']);
   });
 
   it('measures each check from its own start', async () => {
@@ -310,7 +335,8 @@ describe('AgyRunnerAdapter with a guard', () => {
   });
 
   it('hands over the checks of the latest start once, whatever the start answered', async () => {
-    const guard = new ScriptedGuard([clean, failed, failed]);
+    const leftRule = { ...failed, evidence: evidence(1, 'settings-rule') };
+    const guard = new ScriptedGuard([clean, failed, leftRule]);
     const agy = new FakeExecutor([exit(0, SUCCESS_JSON)]);
     const adapter = new AgyRunnerAdapter({ executor: agy, guard });
     expect(await adapter.startSession(START_REQUEST)).toEqual({

@@ -1,5 +1,5 @@
 // The bounded re-check before a run: only a sole left lane process is waited for, and never taken as clean.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { StartRunnerSessionRequest } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
@@ -11,6 +11,7 @@ const LEFT = { exitCode: 1, stderr: 'lane PROCESS LEFT (pid, command): look\n   
 const PINS = { exitCode: 1, stderr: 'HASHES DIFFER: a pinned file changed\n' };
 const MIXED = { exitCode: 1, stderr: `${PINS.stderr}${LEFT.stderr}` };
 const UNREADABLE = { exitCode: 1, stderr: 'something else\n' };
+const LEFT_AND_OTHER = { exitCode: 1, stderr: `${LEFT.stderr}something else\n` };
 
 const REQUEST: StartRunnerSessionRequest = {
   attemptId: 'att-1',
@@ -116,6 +117,7 @@ describe('AgyRunnerAdapter re-check before a run', () => {
     ['a changed pin', PINS, 'pinned hashes changed; security stop, do not retry (exit 1; pins-changed)'],
     ['a mixed report', MIXED, 'pinned hashes changed; security stop, do not retry (exit 1; pins-changed+process-left)'],
     ['an unreadable report', UNREADABLE, 'check failed; security stop, do not retry (exit 1; unclassified)'],
+    ['a left process beside an unknown failure', LEFT_AND_OTHER, 'check failed; security stop, do not retry (exit 1; process-left+unclassified)'],
   ])('refuses %s at once, at the first check and at a re-check', async (_name, answer, reason) => {
     for (const script of [[answer], [LEFT, answer, CLEAN]]) {
       const h = harness(script);
@@ -137,5 +139,38 @@ describe('AgyRunnerAdapter re-check before a run', () => {
     });
     expect(await h.adapter.startSession(REQUEST)).toEqual({ outcome: 'refused', reason: 'agy start was stopped before the run' });
     expect(h.runs).toEqual([]);
+  });
+});
+
+describe('AgyRunnerAdapter stop during a wait on the real clock', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it.each(['stop', 'abort'])('a %s wakes the wait, clears its timer and frees the lane', async (kind) => {
+    vi.useFakeTimers();
+    const answers = [LEFT];
+    const adapter = new AgyRunnerAdapter({
+      executor: {
+        run: async () => ({ exitCode: 0, signal: null, stderr: '', stdout: JSON.stringify({ response: 'done' }) }),
+      },
+      agyRunBin: '/opt/agy-run',
+      guard: new AgyGuardAdapter({
+        executor: { run: async () => ({ ...(answers.shift() ?? CLEAN), signal: null, stdout: '' }) },
+        sshAlias: 'guard-host',
+        command: 'guard --check-hashes',
+      }),
+    });
+    const first = adapter.startSession(REQUEST);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+    if (kind === 'stop') {
+      await adapter.stopSession({ attemptId: 'att-1', sessionId: 'agy-att-1', gracePeriodSeconds: 1 });
+    } else {
+      await adapter.abortWorktreeRun({ attemptId: 'att-1', worktreePath: '/lanes/att-1', runner: adapter.describeRunner(), gracePeriodSeconds: 1 });
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    const second = adapter.startSession({ ...REQUEST, attemptId: 'att-2' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await second).outcome).toBe('started');
+    expect((await first).outcome).toBe('refused');
   });
 });

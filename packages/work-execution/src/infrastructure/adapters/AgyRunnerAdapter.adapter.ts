@@ -490,8 +490,8 @@ export interface AgyRunnerAdapterOptions {
   readonly guard?: AgyGuardPort;
   /** Seconds to wait after a run before the post-check; integer 0 to 3600, default 0. */
   readonly settleSeconds?: number;
-  /** Injected wait, before a re-check and between the run and the post-check. */
-  readonly sleep?: (milliseconds: number) => Promise<void>;
+  /** Injected wait, before a re-check and between the run and the post-check; `signal` ends it early. */
+  readonly sleep?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
   /** Clock in epoch milliseconds, bounding the re-checks before a run; default the system's. */
   readonly now?: () => number;
 }
@@ -513,17 +513,25 @@ function onlyProcessLeft(answer: AgyGuardCheckResult): boolean {
   return checks?.length === 1 && checks[0] === 'process-left';
 }
 
-/** A start waiting to re-check the guard; a stop or an abort marks it and no run follows. */
+/** A start waiting to re-check the guard; a stop or an abort ends the wait and no run follows. */
 interface GuardWait {
   readonly attemptId: string;
   readonly worktreePath: string;
-  stopped: boolean;
+  readonly stop: AbortController;
+  /** True between two checks, with none in flight. */
+  sleeping: boolean;
 }
 
-function defaultSleep(milliseconds: number): Promise<void> {
-  if (milliseconds <= 0) return Promise.resolve();
+function defaultSleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  if (milliseconds <= 0 || signal?.aborted === true) return Promise.resolve();
   return new Promise((resolve) => {
-    setTimeout(resolve, milliseconds);
+    const done = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, milliseconds);
+    signal?.addEventListener('abort', done, { once: true });
   });
 }
 
@@ -615,8 +623,8 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   private readonly finishedSessionByAttemptId = new Map<string, string>();
   /** The guard checks of each attempt's latest guarded start, until they are taken. */
   private readonly guardChecksByAttemptId = new Map<string, AgyGuardCheckRecord[]>();
-  /** True while a guarded start is running; one agy lane at a time. */
-  private guardedStartInFlight = false;
+  /** Settles when the running guarded start ends; null when none runs. One agy lane at a time. */
+  private guardedStart: Promise<void> | null = null;
   /** The guarded start that is waiting to re-check, if any. */
   private guardWait: GuardWait | null = null;
 
@@ -718,14 +726,18 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (guard === undefined) {
       return this.rememberFinished(request.attemptId, await this.runAgy(request, model));
     }
-    if (this.guardedStartInFlight) {
+    if (this.guardedStart !== null) {
       return { outcome: 'runner-unavailable', reason: 'one agy lane at a time' };
     }
-    this.guardedStartInFlight = true;
+    let ended = (): void => undefined;
+    this.guardedStart = new Promise<void>((resolve) => {
+      ended = resolve;
+    });
     try {
       return this.rememberFinished(request.attemptId, await this.runGuarded(request, model, guard));
     } finally {
-      this.guardedStartInFlight = false;
+      this.guardedStart = null;
+      ended();
     }
   }
 
@@ -882,16 +894,23 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       // At least one second is left for the run itself.
       limitMs = Math.min(limitMs, (timeLimitSeconds - 1) * 1000);
     }
-    const wait: GuardWait = { attemptId, worktreePath, stopped: false };
+    const wait: GuardWait = { attemptId, worktreePath, stop: new AbortController(), sleeping: false };
+    const { signal } = wait.stop;
+    // Raced against the sleep, so a stop ends the wait whatever the sleep does with the signal.
+    const stopped = new Promise<void>((resolve) => {
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
     this.guardWait = wait;
     const startedAt = now();
     const firstRecords = this.guardChecksByAttemptId.get(attemptId) ?? [];
     let answer = first;
     try {
       let elapsedMs = 0;
-      while (onlyProcessLeft(answer) && elapsedMs < limitMs && !wait.stopped) {
-        await sleep(Math.min(GUARD_RECHECK_INTERVAL_MS, limitMs - elapsedMs));
-        if (wait.stopped) break;
+      while (onlyProcessLeft(answer) && elapsedMs < limitMs && !signal.aborted) {
+        wait.sleeping = true;
+        await Promise.race([sleep(Math.min(GUARD_RECHECK_INTERVAL_MS, limitMs - elapsedMs), signal), stopped]);
+        wait.sleeping = false;
+        if (signal.aborted) break;
         this.guardChecksByAttemptId.set(attemptId, firstRecords);
         answer = await this.checkGuard(guard, 'before-run', attemptId);
         elapsedMs = now() - startedAt;
@@ -902,7 +921,17 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     const waitedSeconds = Math.ceil((now() - startedAt) / 1000);
     // A check that answered clean only after the time limit leaves no time for a run.
     const outOfTime = answer.outcome === 'clean' && timeLimitSeconds > 0 && waitedSeconds >= timeLimitSeconds;
-    return { answer: outOfTime ? first : answer, waitedSeconds, stopped: wait.stopped };
+    return { answer: outOfTime ? first : answer, waitedSeconds, stopped: signal.aborted };
+  }
+
+  /**
+   * Ends a start's wait to re-check. A sleeping start ends at once and is waited for, so the next start
+   * does not find the lane busy; one with a check in flight ends when that check answers.
+   */
+  private async stopGuardWait(wait: GuardWait): Promise<void> {
+    const ending = wait.sleeping ? this.guardedStart : null;
+    wait.stop.abort();
+    await ending;
   }
 
   /** Settles, then re-checks the guard. Throws from the wait or the check propagate. */
@@ -1036,7 +1065,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     }
     // Nothing runs while a start waits to re-check the guard, and after this none will.
     if (this.guardWait?.attemptId === request.attemptId) {
-      this.guardWait.stopped = true;
+      await this.stopGuardWait(this.guardWait);
       return stoppedByRequestResult(request);
     }
     const worktreePath = await this.readAgyWorktreePath(request);
@@ -1132,7 +1161,7 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
     }
     if (this.guardWait?.worktreePath === worktreePath) {
-      this.guardWait.stopped = true;
+      await this.stopGuardWait(this.guardWait);
       return { outcome: 'aborted', endedAtIso: new Date().toISOString() };
     }
     let result: {

@@ -98,8 +98,9 @@ describe('RunnerPreflightAdapter skips the agy host login', () => {
   });
 
   it('not when a seat is on or the seats cannot be read', async () => {
-    for (const agySeatActive of [() => true, () => { throw new Error('no'); }]) {
+    for (const agySeatActive of [vi.fn(() => true), vi.fn((): boolean => { throw new Error('no'); })]) {
       expect(await adapter({ agySeatActive }).probe(AGY, 'pass')).toEqual({ ok: true });
+      expect(agySeatActive).toHaveBeenCalledTimes(1);
     }
   });
 });
