@@ -82,6 +82,7 @@ import {
   worktreeHostNameOf,
 } from '@fleet/work-execution';
 import type { CoordinationRequestRepositoryAdapter } from '@fleet/operator-coordination';
+import { snapshotPlainData } from '@fleet/shared';
 
 import {
   DEFAULT_MERGE_DAEMON_POLICY,
@@ -936,15 +937,22 @@ function readUnsealedRemovalScope(
 
 /**
  * The owner-approval scan for one removal request: sync the one-way owner
- * questions, select the candidates bound to this exact scope, and authorize
- * the first candidate that yields a verified approval.
+ * questions, narrow the candidates to the coordination requests bound to this
+ * exact scope, and authorize the first candidate that yields a verified
+ * approval.
  */
 async function authorizeUnsealedRemovalWithScope(
   coordination: UnsealedRemovalAuthorizerDeps['coordination'],
   scope: UnsealedRemovalScope,
   coordinationRequestRepository: CoordinationRequestRepositoryAdapter,
 ): Promise<AuthorizeUnsealedWorktreeRemovalResult> {
-  const synced = await syncOwnerQuestions(coordination);
+  await coordination.syncOneWayOwnerQuestions.syncOneWayOwnerQuestions();
+  const scoped = await loadScopedRequestIds(coordinationRequestRepository, scope);
+  if (scoped.kind === 'failed') {
+    return { outcome: 'unknown', reason: scoped.reason };
+  }
+  const matchingRequestIds = scoped.kind === 'matched' ? scoped.ids : null;
+  const synced = await syncOwnerQuestions(coordination, matchingRequestIds);
   if (!synced.ok) {
     return { outcome: 'unknown', reason: synced.reason };
   }
