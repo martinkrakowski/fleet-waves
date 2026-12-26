@@ -881,7 +881,7 @@ describe('ReadWorkBoardUseCase over a long question history', () => {
             items: [{ item, revision: 1, gating: false, gatedBlocks: [] }],
             truncated: false,
           })) as never,
-          listOwnerQuestions: (async () => ({ questions: records })) as never,
+          listOwnerQuestions: (async () => ({ questions: records, page: { outcome: 'page', nextBefore: null } })) as never,
         },
         () => NOW,
       ),

@@ -40,6 +40,7 @@ export * from "./coordination-keys.js";
 export * from "./cutover-records.js";
 export * from "./daemon-events.js";
 export * from "./daemon-tick.js";
+export * from "./declared-tier.js";
 export * from "./dispatch-stagger.js";
 export * from "./done-evidence.js";
 export * from "./drain-marker.js";
