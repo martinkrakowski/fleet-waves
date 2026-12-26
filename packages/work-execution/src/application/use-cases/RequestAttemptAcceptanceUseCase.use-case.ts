@@ -368,10 +368,8 @@ function isGatePredicateCause(value: unknown): value is GatePredicateCause {
   );
 }
 
-/** GT2a: the most failing files one gate command journals; a longer list is capped and flagged `truncated`. */
-export const MAX_JOURNAL_FAILING_FILES = 20;
-
-export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): GatePredicateResult | null {
+/** A stored row's detail as a JSON object, else null. */
+export function storedDetailOf(entry: ActionJournalEntryRecord): Record<string, unknown> | null {
   // PT1a hostile-record guard: a null/undefined record, a non-object or a
   // record whose `detail` accessor throws is ignored as null — a stored
   // journal entry is untrusted input, never a crash. The guard itself is
@@ -403,7 +401,17 @@ export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): Gat
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return null;
   }
-  const record = parsed as Record<string, unknown>;
+  return parsed as Record<string, unknown>;
+}
+
+/** GT2a: the most failing files one gate command journals; a longer list is capped and flagged `truncated`. */
+export const MAX_JOURNAL_FAILING_FILES = 20;
+
+export function parseStoredPredicateResult(entry: ActionJournalEntryRecord): GatePredicateResult | null {
+  const record = storedDetailOf(entry);
+  if (record === null) {
+    return null;
+  }
   if (
     typeof record.predicate !== 'string' ||
     !isGatePredicateKind(record.kind) ||
@@ -498,8 +506,7 @@ function isWholeGateRow(entry: ActionJournalEntryRecord): boolean {
   if (parseStoredPredicateResult(entry) === null) {
     return false;
   }
-  // The parse proved `detail` is a JSON object.
-  const files: unknown = (JSON.parse(entry.detail as string) as Record<string, unknown>).failingFiles;
+  const files: unknown = storedDetailOf(entry)?.failingFiles;
   return !Array.isArray(files) || files.every((file) => screenFailingFile(file) !== null);
 }
 
