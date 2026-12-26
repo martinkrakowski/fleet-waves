@@ -154,6 +154,12 @@ export type ListAllJournalEntriesResult =
   | { readonly outcome: 'listed'; readonly entries: readonly ActionJournalEntryRecord[] }
   | { readonly outcome: 'per-attempt-only' };
 
+/** One journal entry named, without its content. */
+export interface JournalEntryRef {
+  readonly id: string;
+  readonly attemptId: string;
+}
+
 export interface ExecutionJournalPort {
   /** Append one journal entry; the journal is append-only evidence. */
   /**
@@ -167,6 +173,12 @@ export interface ExecutionJournalPort {
 
   /** List the journal entries for one attempt in recorded order. */
   listJournalEntriesForAttempt(attemptId: string): Promise<readonly ActionJournalEntryRecord[]>;
+
+  /**
+   * The id and attempt of every journal entry of the given attempts, in ONE pass over the journal, whatever its
+   * layout. A throw means the journal cannot be read whole, never a shorter list.
+   */
+  listJournalEntryRefs?(attemptIds: ReadonlySet<string>): Promise<readonly JournalEntryRef[]>;
 
   /**
    * List every journal entry across all attempts in one bounded read. A throw

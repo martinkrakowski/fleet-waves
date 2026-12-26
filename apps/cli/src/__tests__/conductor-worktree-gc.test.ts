@@ -18,7 +18,7 @@ import { types } from 'node:util';
 
 import { readSweepHaltStatus } from '@fleet/work-execution';
 
-import { conductorCommand, maybeCleanUpMerged, maybeSweepWorktrees } from '../conductor.js';
+import { conductorCommand, printWorktreeSummary, maybeCleanUpMerged, maybeSweepWorktrees } from '../conductor.js';
 import { FileLockTimeoutError, lockHostTag, withFileLock } from '../file-store.js';
 import {
   ORPHAN_SWEEP_HOST_NAMES,
@@ -76,7 +76,7 @@ function reaped(removed: string[], refused: string[] = []) {
 
 function swept(over: Record<string, unknown> = {}) {
   return {
-    outcome: 'swept' as const, dryRun: false, hosts: 1, hostsFailed: 0, examined: 0, removed: 0,
+    outcome: 'swept' as const, dryRun: false, hosts: 1, hostsFailed: 0, cursorUnsaved: 0, examined: 0, removed: 0,
     keptLive: 0, keptYoung: 0, keptNoExit: 0, refused: 0, capped: false, ...over,
   };
 }
@@ -347,6 +347,19 @@ describe('sweepWorktrees gate-job directories', () => {
     });
     expect(summary.runWorktrees).toMatchObject({ outcome: 'reaped' });
     expect(summary.gateJobs).toEqual({ outcome: 'unknown', reason: 'sweep-threw:TypeError' });
+  });
+
+  it('a host that failed or kept no resume record is carried into the decision and is never clean', async () => {
+    const quiet = await sweepWorktrees({ runtime: fakeRuntime({}), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(worktreeSweepIsNotable({ ...quiet, idleWorktrees: null, retrySoon: false, orphanWorktrees: null })).toBe(false);
+    for (const over of [{ hostsFailed: 2 }, { cursorUnsaved: 1 }]) {
+      const summary = await sweepWorktrees({ runtime: fakeRuntime({ gateSweep: vi.fn(async () => swept(over)) }), reaper: REAPER, nowIso: NOW, dryRun: false });
+      expect(decisionOfSummary(summary)).toMatchObject({ gateJobs: { removed: 0, capped: false, ...over } });
+      expect(worktreeSweepIsNotable({ ...summary, idleWorktrees: null, retrySoon: false, orphanWorktrees: null })).toBe(true);
+      const io = { stdout: vi.fn(), stderr: vi.fn() };
+      expect(printWorktreeSummary({ ...quiet, idleWorktrees: null }, io as never)).toBe(0);
+      expect(printWorktreeSummary({ ...summary, idleWorktrees: null }, io as never)).toBe(1);
+    }
   });
 
   it('hands the lease check to the gate-job sweep, so it can stop before it removes', async () => {
@@ -1136,6 +1149,24 @@ describe('GC1: one claim across concurrent processes', () => {
         journalFailed: 1,
         journalFailedRuns: [{ runId: 'run-a', branchName: 'fleet/run-a', patchPath: '/srv/wt/a.park.patch' }],
       });
+      expect(summary.retrySoon).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a manual sweep of several batches sweeps the gate-job directories once, and keeps its capped flag', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gategc-batches-'));
+    try {
+      let page = 0;
+      const reap = vi.fn(async () => ({ ...reaped([]), nextCursor: page++ === 0 ? 'more' : null }));
+      const gateSweep = vi.fn(async () => swept({ removed: 200, capped: true }));
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      const summary = await sweepInBatches({ runtime: fakeRuntime({ reap, gateSweep }), reaper: REAPER, nowIso: () => NOW, gate });
+      expect(reap).toHaveBeenCalledTimes(2);
+      expect(gateSweep).toHaveBeenCalledTimes(1);
+      expect(summary.gateJobs).toMatchObject({ outcome: 'swept', removed: 200, capped: true });
       expect(summary.retrySoon).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });

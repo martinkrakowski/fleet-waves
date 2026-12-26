@@ -277,114 +277,235 @@ echo "END $n"
 `;
 
 /**
- * The remote sweep script. Arguments: state root (empty: default), retention seconds, removal bound, dry run
- * (`1` removes nothing and counts what it would), enforce-runs (`1`: this installation's run ids arrive on
- * stdin, one per line), then the live key-hash prefixes to keep. It removes only a real (never symlinked)
- * directory named `<24 hex>-c<N>` or `<24 hex>-install` (the two job roles) that matches no live prefix and is
- * one of:
+ * The remote sweep program (python3, the trusted interpreter a job start already requires). Arguments: time
+ * budget in milliseconds, state root (empty: default), retention seconds, removal bound, dry run (`1` removes and
+ * writes nothing), enforce-runs (`1`: this installation's run ids arrive on stdin, one per line), then the live
+ * key-hash prefixes to keep. It removes only a real (never symlinked) directory named `<24 hex>-c<N>` or
+ * `<24 hex>-install` (the two job roles) that matches no live prefix and is one of:
  *  - a job with a real `exit` file older than the retention; or
  *  - a job with no `exit` file whose `pid` is not alive and whose `meta` deadline is past the retention (the
  *    directory's own mtime at twice the retention when `meta` has no readable deadline — an unknown-owner
  *    directory is held for three times the retention in either case). A job whose `pid`
  *    is alive is never removed, whatever its age; a `pid` file that exists but is damaged is refused.
- * A directory whose `meta` run id (field 3) names a run unknown to this installation is never removed
- * (refused); a directory with no run id recorded (`-`, empty, or no readable `meta` on a finished job) is kept
- * for three times the retention. Counts only, never a path or a run id:
- * `SWEEP <examined> <removed> <live> <young> <noexit> <refused> <capped> <removedNoExit>`.
+ * An `exit` entry that is neither a regular file nor a link is refused. A directory whose `meta` run id (field 3) names a run unknown to this installation is never removed
+ * (refused); a directory with no run id recorded (`-`, empty, or no `meta` on a finished job) is kept
+ * for three times the retention. Any failure on one entry refuses that entry and the pass goes on.
  *
- * The script text is a template literal: it must never contain a dollar-brace sequence.
+ * One listing of the root, one process. A run ends at the removal bound or the time budget (after at least one
+ * entry), answers `capped`, and records the last name it handled in `.sweep-cursor` inside the root; the next run
+ * starts after that name and wraps around, so kept entries never hold the rest back. A complete pass removes the
+ * record. A missing record only means the pass starts at the first name. A run that removes first proves the
+ * record can be written; when it cannot (or the last write fails) the answer ends with `UNSAVED`, and a pass whose
+ * record cannot be written starts at a random name, so no kept block holds the rest back for ever.
+ *
+ * Counts only, never a path or a run id, for the entries THIS run handled:
+ * `SWEEP <examined> <removed> <live> <young> <noexit> <refused> <capped> <removedNoExit>[ UNSAVED]`.
+ *
+ * The program is passed inside single quotes: it must never contain one, nor a dollar-brace sequence.
  */
-const SWEEP_SCRIPT = String.raw`root=$1; keep=$2; max=$3; dry=$4; enforce=$5; shift 5
-rf=
-if [ "$enforce" -eq 1 ]; then
-  rf=$(mktemp) || exit 1
-  trap 'rm -f -- "$rf"' EXIT
-  trap 'rm -f -- "$rf"; exit 1' INT TERM HUP PIPE
-  cat > "$rf" || exit 1
-fi
-if [ -z "$root" ]; then
-  if [ -n "$XDG_STATE_HOME" ]; then base=$XDG_STATE_HOME; else base=$HOME/.local/state; fi
-  root=$base/fleet-v2/gate-jobs
-fi
-if [ -L "$root" ]; then echo "SWEEP 0 0 0 0 0 1 0 0"; exit 0; fi
-[ -d "$root" ] || { echo "SWEEP 0 0 0 0 0 0 0 0"; exit 0; }
-now=$(date +%s)
-ex=0; rmd=0; live=0; young=0; noexit=0; refused=0; capped=0; rmnoexit=0
-for d in "$root"/*; do
-  id=$(basename -- "$d")
-  printf "%s" "$id" | grep -Eq '^[0-9a-f]{24}-(c[0-9]{1,9}|install)$' || continue
-  if [ -L "$d" ]; then refused=$((refused + 1)); continue; fi
-  [ -d "$d" ] || continue
-  ex=$((ex + 1))
-  keepit=0
-  for p in "$@"; do
-    case $id in "$p"-*) keepit=1; break;; esac
-  done
-  if [ "$keepit" -eq 1 ]; then live=$((live + 1)); continue; fi
-  if [ -L "$d/exit" ]; then noexit=$((noexit + 1)); continue; fi
-  hasexit=0; fallback=0; age=0
-  if [ -f "$d/exit" ]; then
-    hasexit=1
-    m=$(stat -c %Y -- "$d/exit" 2>/dev/null)
-    case $m in ''|*[!0-9]*) refused=$((refused + 1)); continue;; esac
-    age=$((now - m))
-    if [ "$age" -lt "$keep" ]; then young=$((young + 1)); continue; fi
-  else
-    if [ -L "$d/pid" ]; then refused=$((refused + 1)); continue; fi
-    if [ -e "$d/pid" ]; then
-      if ! [ -f "$d/pid" ]; then refused=$((refused + 1)); continue; fi
-      pid=$(head -c 32 -- "$d/pid" 2>/dev/null) || { refused=$((refused + 1)); continue; }
-      case $pid in ''|0*|*[!0-9]*|???????????*) refused=$((refused + 1)); continue;; esac
-      if kill -0 "$pid" 2>/dev/null; then noexit=$((noexit + 1)); continue; fi
-    fi
-  fi
-  if [ -L "$d/meta" ]; then refused=$((refused + 1)); continue; fi
-  mstart=; mdead=; mrun=
-  if [ -f "$d/meta" ]; then { read mstart mdead mrun _ < "$d/meta"; } 2>/dev/null || :; fi
-  case $mrun in *[!A-Za-z0-9._:-]*|?????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????*) refused=$((refused + 1)); continue;; esac
-  case $mdead in ''|*[!0-9]*) mdead=;; esac
-  if [ -n "$mdead" ]; then
-    mdead=$(printf "%s" "$mdead" | sed 's/^0*//')
-    [ -n "$mdead" ] || mdead=0
-  fi
-  if [ "$hasexit" -eq 0 ]; then
-    if [ -n "$mdead" ]; then
-      case $mdead in ???????????????????*) young=$((young + 1)); continue;; esac
-      age=$((now - mdead))
-      if [ "$age" -lt "$keep" ]; then young=$((young + 1)); continue; fi
-    else
-      fallback=1
-      dm=$(stat -c %Y -- "$d" 2>/dev/null)
-      case $dm in ''|*[!0-9]*) refused=$((refused + 1)); continue;; esac
-      age=$((now - dm))
-      if [ "$age" -lt $((keep * 2)) ]; then noexit=$((noexit + 1)); continue; fi
-    fi
-  fi
-  case $mrun in
-    ''|-)
-      if [ "$age" -lt $((keep * 3)) ]; then
-        if [ "$fallback" -eq 0 ]; then young=$((young + 1)); else noexit=$((noexit + 1)); fi
-        continue
-      fi
-      ;;
-    *)
-      if [ "$enforce" -eq 1 ] && ! grep -qxF -- "$mrun" "$rf"; then refused=$((refused + 1)); continue; fi
-      ;;
-  esac
-  if [ "$rmd" -ge "$max" ]; then capped=1; break; fi
-  if [ "$dry" -eq 1 ]; then
-    rmd=$((rmd + 1))
-    if [ "$hasexit" -eq 0 ]; then rmnoexit=$((rmnoexit + 1)); fi
-    continue
-  fi
-  if rm -rf -- "$d"; then
-    rmd=$((rmd + 1))
-    if [ "$hasexit" -eq 0 ]; then rmnoexit=$((rmnoexit + 1)); fi
-  else
-    refused=$((refused + 1))
-  fi
-done
-echo "SWEEP $ex $rmd $live $young $noexit $refused $capped $rmnoexit"`;
+const SWEEP_PROGRAM = String.raw`
+import bisect, os, random, re, shutil, stat, sys, time
+
+started = time.monotonic()
+budget = int(sys.argv[1]) / 1000.0
+root, keep, most, dry, enforce = sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5] == "1", sys.argv[6] == "1"
+live_hashes = set(sys.argv[7:])
+known = set(sys.stdin.buffer.read().decode("latin-1").split("\n")) if enforce else None
+if not root:
+    state = os.environ.get("XDG_STATE_HOME") or os.environ.get("HOME", "") + "/.local/state"
+    root = state + "/fleet-v2/gate-jobs"
+
+count = dict.fromkeys(("examined", "removed", "live", "young", "noexit", "refused", "capped", "removednoexit", "unsaved"), 0)
+
+def answer():
+    line = "SWEEP %(examined)d %(removed)d %(live)d %(young)d %(noexit)d %(refused)d %(capped)d %(removednoexit)d" % count
+    print(line + (" UNSAVED" if count["unsaved"] else ""))
+    sys.exit(0)
+
+if os.path.islink(root):
+    count["refused"] = 1
+    answer()
+if not os.path.isdir(root):
+    answer()
+
+JOB = re.compile(r"[0-9a-f]{24}-(?:c[0-9]{1,9}|install)")
+CURSOR = os.path.join(root, ".sweep-cursor")
+
+def entry(path):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+def head(path, size):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        return os.read(fd, size).decode("latin-1")
+    finally:
+        os.close(fd)
+
+def one(name):
+    path = root + "/" + name
+    own = entry(path)
+    if own is None:
+        return
+    if stat.S_ISLNK(own.st_mode):
+        count["refused"] += 1
+        return
+    if not stat.S_ISDIR(own.st_mode):
+        return
+    count["examined"] += 1
+    if name[:24] in live_hashes:
+        count["live"] += 1
+        return
+    done = entry(path + "/exit")
+    if done is not None and stat.S_ISLNK(done.st_mode):
+        count["noexit"] += 1
+        return
+    if done is not None and not stat.S_ISREG(done.st_mode):
+        count["refused"] += 1
+        return
+    finished = done is not None
+    fallback = False
+    age = 0
+    if finished:
+        age = int(time.time()) - int(done.st_mtime)
+        if age < keep:
+            count["young"] += 1
+            return
+    else:
+        holder = entry(path + "/pid")
+        if holder is not None:
+            if not stat.S_ISREG(holder.st_mode):
+                count["refused"] += 1
+                return
+            pid = head(path + "/pid", 32).rstrip("\n")
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", pid) or int(pid) > 2147483647:
+                count["refused"] += 1
+                return
+            try:
+                os.kill(int(pid), 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True
+            if alive:
+                count["noexit"] += 1
+                return
+    meta = entry(path + "/meta")
+    if meta is not None and stat.S_ISLNK(meta.st_mode):
+        count["refused"] += 1
+        return
+    dead = run = ""
+    if meta is not None and stat.S_ISREG(meta.st_mode):
+        text = head(path + "/meta", 4096)
+        line, newline, _ = text.partition("\n")
+        if not newline and len(text) >= 4096:
+            count["refused"] += 1
+            return
+        fields = [field for field in re.split(r"[ \t]+", line) if field]
+        dead = fields[1] if len(fields) > 1 else ""
+        run = fields[2] if len(fields) > 2 else ""
+    if run and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", run):
+        count["refused"] += 1
+        return
+    if not re.fullmatch(r"[0-9]+", dead):
+        dead = ""
+    else:
+        dead = dead.lstrip("0") or "0"
+    if not finished:
+        if dead:
+            if len(dead) >= 19:
+                count["young"] += 1
+                return
+            age = int(time.time()) - int(dead)
+            if age < keep:
+                count["young"] += 1
+                return
+        else:
+            fallback = True
+            age = int(time.time()) - int(own.st_mtime)
+            if age < keep * 2:
+                count["noexit"] += 1
+                return
+    if run in ("", "-"):
+        if age < keep * 3:
+            count["noexit" if fallback else "young"] += 1
+            return
+    elif enforce and run not in known:
+        count["refused"] += 1
+        return
+    if count["removed"] >= most:
+        count["capped"] = 1
+        return
+    if not dry:
+        shutil.rmtree(path)
+    count["removed"] += 1
+    if not finished:
+        count["removednoexit"] += 1
+
+def save(value):
+    temp = "%s.%d" % (CURSOR, os.getpid())
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, (value + "\n").encode("latin-1"))
+        finally:
+            os.close(fd)
+        os.replace(temp, CURSOR)
+        return True
+    except OSError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        return False
+
+names = sorted(name for name in os.listdir(root) if JOB.fullmatch(name))
+try:
+    after = head(CURSOR, 64).strip()
+except OSError:
+    after = ""
+if not JOB.fullmatch(after):
+    after = ""
+start = bisect.bisect_right(names, after) if after else 0
+if not dry and not save(after):
+    count["unsaved"] = 1
+    start = random.randrange(len(names)) if names else 0
+names = names[start:] + names[:start]
+
+last = ""
+for name in names:
+    if last and time.monotonic() - started >= budget:
+        count["capped"] = 1
+        break
+    try:
+        one(name)
+    except Exception:
+        count["refused"] += 1
+    if count["capped"]:
+        break
+    last = name
+
+if not dry:
+    if not count["capped"]:
+        try:
+            os.unlink(CURSOR)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            count["unsaved"] = 1
+    elif last and not save(last):
+        count["unsaved"] = 1
+answer()
+`;
+
+/** Runs the sweep program with the python3 at a trusted absolute path; a host without one fails the call. */
+const SWEEP_SCRIPT = `for py in /usr/bin/python3 /bin/python3; do [ -x "$py" ] && exec "$py" -I -c '${SWEEP_PROGRAM}' "$@"; done
+exit 127`;
 
 /** The 24-hex prefix every job reference of one gate key carries (`<prefix>-c<N>` or `<prefix>-install`). */
 export function gateJobKeyHash(key: string): string {
@@ -419,14 +540,19 @@ export type GateJobSweepResult =
       readonly keptNoExit: number;
       readonly refused: number;
       readonly capped: boolean;
+      /** Set when the host could not keep its resume record: the pass is not clean. */
+      readonly cursorUnsaved?: true;
     }
   | { readonly ok: false };
 
 /** The eighth field (`removedNoExit`) is optional so a legacy 7-field line still parses, with 0. */
-const SWEEP_LINE = /^SWEEP (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) ([01])(?: (\d{1,9}))?$/;
+const SWEEP_LINE = /^SWEEP (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) (\d{1,9}) ([01])(?: (\d{1,9})( UNSAVED)?)?$/;
 const SWEEP_MAX_LIVE_HASHES = 4000;
-/** The most known run ids a sweep takes; over it the sweep is refused, never cut short. */
-export const SWEEP_MAX_KNOWN_RUN_IDS = 20_000;
+/**
+ * The most known run ids a sweep takes; over it the sweep is refused, never cut short. They go to the host on
+ * stdin, one per line: 13 MB at this bound for the 64-character ids, 26 MB at the longest id allowed.
+ */
+export const SWEEP_MAX_KNOWN_RUN_IDS = 200_000;
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 const LIST_LINE = /^JOB ([0-9A-Za-z._-]{1,128}) (running|finished|timed-out|died|lost) (\d{1,12}) (\d{1,12}) ([0-9a-f]{64}|-)$/;
@@ -939,14 +1065,17 @@ export class DetachedGateJobs {
       ) {
         return { ok: false };
       }
+      const timeoutMs = options.timeoutMs ?? 60_000;
+      // The host ends its own pass at half the call budget, so a partial count comes back before the call is cut.
+      const budgetMs = String(Math.max(1, Math.floor(timeoutMs / 2)));
       const result = await this.executor.run(
         [
-          'sh', '-c', SWEEP_SCRIPT, 'fleet-gate-sweep', this.options.root ?? '',
+          'sh', '-c', SWEEP_SCRIPT.replace('"$@"', () => `${budgetMs} "$@"`), 'fleet-gate-sweep', this.options.root ?? '',
           String(retentionSeconds), String(maxRemovals), options.dryRun ? '1' : '0',
           knownRunIds === undefined ? '0' : '1', ...liveKeyHashes,
         ],
         {
-          timeoutMs: options.timeoutMs ?? 60_000,
+          timeoutMs,
           maxBufferBytes: 4096,
           ...(knownRunIds === undefined ? {} : { input: knownRunIds.join('\n') + (knownRunIds.length > 0 ? '\n' : '') }),
         },
@@ -966,6 +1095,7 @@ export class DetachedGateJobs {
         ok: true,
         examined: n(1), removed: n(2), keptLive: n(3), keptYoung: n(4), keptNoExit: n(5), refused: n(6), capped: n(7) === 1,
         removedNoExit: match[8] === undefined ? 0 : n(8),
+        ...(match[9] === undefined ? {} : { cursorUnsaved: true as const }),
       };
     } catch {
       return { ok: false };
