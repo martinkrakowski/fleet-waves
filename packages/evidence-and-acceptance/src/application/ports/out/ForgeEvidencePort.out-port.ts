@@ -16,10 +16,22 @@ export type RequiredContextsStatus = (typeof REQUIRED_CONTEXTS_STATUSES)[number]
  */
 export const UNREADABLE_REQUIRED_CONTEXTS: readonly string[] = Object.freeze([]) as readonly string[];
 
+/** The stricter CI rule of an owner attestation; absent for every other reader. */
+export interface AttestationCiRule {
+  /** Checks that must each be present and passed (skipped is not passed). */
+  readonly mustPass: readonly string[];
+  /**
+   * The one commit status whose `pending` state does not count: matched by exact context name, only
+   * while no check run carries that name and its latest status was posted by `posterLogin`.
+   */
+  readonly ignorePendingStatus?: { readonly context: string; readonly posterLogin: string };
+}
+
 export interface ReadForgeCheckStatusRequest {
   readonly candidateHeadSha: string;
   /** Required check names (merge policy shape); absent, empty or malformed fails closed. */
   readonly requiredContexts?: readonly string[];
+  readonly attestation?: AttestationCiRule;
 }
 
 export interface ForgeCheckStatus {

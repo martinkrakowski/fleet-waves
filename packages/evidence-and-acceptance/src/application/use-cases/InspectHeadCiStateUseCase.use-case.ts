@@ -146,15 +146,22 @@ export class InspectHeadCiStateUseCase implements InspectHeadCiStatePort {
   async inspectHeadCiState(request: InspectHeadCiStateRequest): Promise<InspectHeadCiStateResult> {
     let candidateHeadSha: unknown;
     let contexts: { readonly forward: boolean; readonly value?: unknown } = { forward: false };
+    let attestation: SafeRead = { kind: 'absent' };
     try {
       candidateHeadSha =
         request === null || typeof request !== 'object' ? undefined : dataValue(safeRead(request, 'candidateHeadSha', this.deps?.readOwnData));
       contexts = request === null || typeof request !== 'object' ? contexts : readRequiredContexts(request, this.deps?.readOwnData);
+      attestation = request === null || typeof request !== 'object' ? attestation : safeRead(request, 'attestation', this.deps?.readOwnData);
     } catch {
       candidateHeadSha = undefined;
+      attestation = { kind: 'accessor' };
     }
     if (typeof candidateHeadSha !== 'string' || !HEAD_SHA_PATTERN.test(candidateHeadSha)) {
       return unknownResult(typeof candidateHeadSha === 'string' ? candidateHeadSha : '', 'invalid-head');
+    }
+    // An attestation rule that cannot be read is never dropped: dropping it would loosen the answer.
+    if (attestation.kind === 'accessor') {
+      return unknownResult(candidateHeadSha, UNREADABLE_REASON);
     }
     const forgeEvidence = this.deps?.forgeEvidence;
     if (forgeEvidence === undefined) {
@@ -162,11 +169,11 @@ export class InspectHeadCiStateUseCase implements InspectHeadCiStatePort {
     }
     let status: ForgeCheckStatus;
     try {
-      const forgeRequest = (
-        contexts.forward
-          ? { candidateHeadSha, requiredContexts: contexts.value }
-          : { candidateHeadSha }
-      ) as ReadForgeCheckStatusRequest;
+      const forgeRequest = {
+        candidateHeadSha,
+        ...(contexts.forward ? { requiredContexts: contexts.value } : {}),
+        ...(attestation.kind === 'data' && attestation.value !== undefined ? { attestation: attestation.value } : {}),
+      } as ReadForgeCheckStatusRequest;
       status = await forgeEvidence.readForgeCheckStatus(forgeRequest);
     } catch {
       return unknownResult(candidateHeadSha, UNREADABLE_REASON);
