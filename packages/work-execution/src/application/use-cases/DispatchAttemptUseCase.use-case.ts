@@ -23,6 +23,7 @@ import {
   readRequestedSeatOverride,
   readStoredSeatOverride,
 } from '../../domain/execution-record-readers.js';
+import { readAgyGuardChecks } from '../../domain/agy-guard-check.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import {
   classifyRunnerRefusal,
@@ -307,6 +308,21 @@ function withStartUsage(
   const { agyRunUsage: _earlierUsage, ...rest } = record;
   void _earlierUsage;
   return usage ? { ...rest, agyRunUsage: usage } : rest;
+}
+
+/** The guard checks the runner made for this start; reporting them never changes what the start answered. */
+function startGuardChecks(
+  runner: ExecutionRunnerPort,
+  attemptId: string,
+  hostName: string | null,
+): Pick<AttemptRecord, 'agyGuardChecks'> {
+  try {
+    const checks = readAgyGuardChecks(runner.takeAgyGuardChecks?.(attemptId));
+    const agyGuardChecks = readAgyGuardChecks(checks?.map((check) => ({ ...check, hostName }))) ?? checks;
+    return agyGuardChecks === undefined ? {} : { agyGuardChecks };
+  } catch {
+    return {};
+  }
 }
 
 export class DispatchAttemptUseCase implements DispatchAttemptPort {
@@ -1012,13 +1028,15 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       dispatchedTimeLimitSeconds: _staleDispatchedTimeLimitSeconds,
       adoptedHeadCommit: _staleAdoptedHeadCommit,
       agyRunUsage: _staleAgyRunUsage,
+      agyGuardChecks: _staleAgyGuardChecks,
       ...previousAttemptBase
     } = existingAttempt ?? ({} as AttemptRecord);
     void _staleDispatchedTimeLimitSeconds;
     void _staleAdoptedHeadCommit;
-    // The agy-run numbers belong to one start, so an earlier start's never
-    // reach this one's record, whatever its outcome.
+    // The agy-run numbers and the guard checks belong to one start, so an
+    // earlier start's never reach this one's record, whatever its outcome.
     void _staleAgyRunUsage;
+    void _staleAgyGuardChecks;
     // SN2: the adopted head is recorded so collection treats it as the
     // expected head; a re-dispatch that adopts nothing leaves it absent.
     const adoptedHeadField = adoptedHead !== null ? { adoptedHeadCommit: adoptedHead } : {};
@@ -1098,8 +1116,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     } catch (error) {
       // A thrown start has an unknown outcome: a session may exist.
       const reason = `Runner startSession threw: ${error instanceof Error ? error.message : String(error)}`;
-      return this.enterReconcilingAfterUnknownStart(request, dispatchingAttempt, nowIso, reason);
+      const thrownGuardChecks = startGuardChecks(runner, request.attemptId, reservationHostName);
+      return this.enterReconcilingAfterUnknownStart(request, dispatchingAttempt, nowIso, reason, thrownGuardChecks);
     }
+    const guardChecks = startGuardChecks(runner, request.attemptId, reservationHostName);
 
     if (startResult.outcome === 'started') {
       const runnerValue = startResult.runner
@@ -1112,6 +1132,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           state: 'running',
           sessionId: startResult.sessionId,
           runner: runnerValue,
+          ...guardChecks,
           updatedAtIso: nowIso,
         },
         startResult.usage,
@@ -1131,6 +1152,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           status: 'completed',
           sessionId: startResult.sessionId,
           detail: `Session started: ${startResult.sessionId}`,
+          ...guardChecks,
         });
       } catch {
         completedEntry = null;
@@ -1157,7 +1179,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     }
 
     if (startResult.outcome === 'unknown') {
-      return this.enterReconcilingAfterUnknownStart(request, dispatchingAttempt, nowIso, startResult.reason);
+      return this.enterReconcilingAfterUnknownStart(request, dispatchingAttempt, nowIso, startResult.reason, guardChecks);
     }
 
     if (startResult.outcome === 'blocked') {
@@ -1168,6 +1190,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         state: 'blocked',
         sessionId: null,
         runner: startResult.runner ?? dispatchingAttempt.runner ?? null,
+        ...guardChecks,
         updatedAtIso: nowIso,
       };
       // Record what ran at block time (brief-fix2 item 2a): session ids seen
@@ -1192,6 +1215,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         sessionId: null,
         detail: `Blocked: ${startResult.reason}; reservation kept until 'attempt reconcile' or 'attempt stop' resolves the worktree`,
         ...(observedSessionIds !== undefined ? { observedSessionIds } : {}),
+        ...guardChecks,
       });
       const blockedConflict = await this.saveAttemptOrConflict(blockedAttempt, true);
       if (blockedConflict) {
@@ -1209,6 +1233,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       revision: nextAttemptRevision(dispatchingAttempt),
       state: 'cancelled',
       stopReason,
+      ...guardChecks,
       updatedAtIso: nowIso,
     };
     const refusedSave = await this.saveRefusedCancelledOrSkip(cancelledAttempt, nowIso, dispatchingAttempt);
@@ -1227,6 +1252,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       sessionId: null,
       detail: startResult.reason,
       stopReason,
+      ...guardChecks,
     });
     await this.deps.journal.releaseCapacityReservation(request.attemptId, nowIso);
     return startResult.outcome === 'runner-unavailable'
@@ -1264,11 +1290,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     dispatchingAttempt: AttemptRecord,
     nowIso: string,
     reason: string,
+    guardChecks: Pick<AttemptRecord, 'agyGuardChecks'>,
   ): Promise<DispatchAttemptResult> {
     const reconcilingAttempt: AttemptRecord = {
       ...dispatchingAttempt,
       revision: nextAttemptRevision(dispatchingAttempt),
       state: 'reconciling',
+      ...guardChecks,
       updatedAtIso: nowIso,
     };
     // Journal the uncertain start first: a session may exist on the runner,
@@ -1287,6 +1315,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         status: 'uncertain',
         sessionId: null,
         detail: reason,
+        ...guardChecks,
       });
     } catch {
       return { outcome: 'unknown', attempt: dispatchingAttempt, reason };
@@ -1849,6 +1878,9 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       revision: nextAttemptRevision(base),
       state: 'cancelled',
       stopReason: cancelledAttempt.stopReason,
+      ...(cancelledAttempt.agyGuardChecks === undefined
+        ? {}
+        : { agyGuardChecks: cancelledAttempt.agyGuardChecks }),
       updatedAtIso: nowIso,
     });
     try {
