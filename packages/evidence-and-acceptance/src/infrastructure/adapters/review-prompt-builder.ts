@@ -60,12 +60,18 @@ export function reviewChecklist(carriesBrief: boolean): string {
     'state cleared on every exit path;',
     'permissive defaults and fail-open branches;',
     'the architecture rules: the domain is pure, ports live in application, I/O lives in infrastructure;',
+    'a record rebuilt from known keys keeps or refuses unknown ones;',
+    'a preview or confirmation shows the whole change;',
+    'an action cannot be submitted twice;',
+    'a result survives a refresh of its parent;',
+    'no server path reaches the user;',
+    'each test fails without the behaviour its title names;',
     'each finding names a concrete failure scenario.',
   ];
   return [
     ...(carriesBrief ? [] : [BRIEF_NOT_JUDGED_NOTE]),
     'Check every item below and report each item that fails as a finding:',
-    ...items.map((item, index) => `(${'abcdefg'.charAt(index)}) ${item}`),
+    ...items.map((item, index) => `(${'abcdefghijklm'.charAt(index)}) ${item}`),
   ].join('\n');
 }
 

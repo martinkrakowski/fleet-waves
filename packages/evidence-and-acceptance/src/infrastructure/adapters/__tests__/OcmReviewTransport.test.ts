@@ -1841,6 +1841,12 @@ describe('OcmReviewTransport', () => {
         'state cleared on every exit path;',
         'permissive defaults and fail-open branches;',
         'the architecture rules: the domain is pure, ports live in application, I/O lives in infrastructure;',
+        'a record rebuilt from known keys keeps or refuses unknown ones;',
+        'a preview or confirmation shows the whole change;',
+        'an action cannot be submitted twice;',
+        'a result survives a refresh of its parent;',
+        'no server path reaches the user;',
+        'each test fails without the behaviour its title names;',
         'each finding names a concrete failure scenario.',
       ];
       const header = 'Check every item below and report each item that fails as a finding:';
@@ -1848,13 +1854,13 @@ describe('OcmReviewTransport', () => {
         header,
         '(a) the change does what the brief asks, nothing more (scope drift);',
         '(b) claimed checks really pass, or are not claimed;',
-        ...shared.map((item, index) => `(${'cdefg'[index]}) ${item}`),
+        ...shared.map((item, index) => `(${'cdefghijklm'[index]}) ${item}`),
       ]);
       expect(reviewChecklist(false).split('\n')).toEqual([
         BRIEF_NOT_JUDGED_NOTE,
         header,
         '(a) claimed checks really pass, or are not claimed (judge the claims you can see; a claim you were not shown is not a finding);',
-        ...shared.map((item, index) => `(${'bcdef'[index]}) ${item}`),
+        ...shared.map((item, index) => `(${'bcdefghijkl'[index]}) ${item}`),
       ]);
     });
 
