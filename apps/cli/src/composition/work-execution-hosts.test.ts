@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   hardenedGitArgv,
+  AgyRunnerAdapter,
+  AgyWorktreeRunnerAdapter,
   type AttemptRecord,
   type AttemptRunnerRecord,
   type CommandExecutorPort,
@@ -831,5 +833,71 @@ describe('relay target from handoff', () => {
     });
     expect(relayTargetFromHandoff(makeAttempt('att-1', AGY_RUNNER, false))).toBeNull();
     expect(relayTargetFromHandoff({ ...makeAttempt('att-1', AGY_RUNNER, false), handoff: null })).toBeNull();
+  });
+});
+
+describe('agy runners of a host that names a worktree host', () => {
+  function compose(worktreeHost: string | undefined, resolves = true) {
+    hostMock.resolve = () =>
+      resolves ? { ok: true, executor: makeExecutor(), hostSpec: {} } : { ok: false, reason: 'gone' };
+    const hosts = {
+      'agy-lanes': {
+        transport: 'ssh',
+        sshAlias: 'agy-ssh',
+        worktreeRoot: '/srv/agy/worktrees',
+        roles: ['lane-runner'],
+        runner: {
+          kind: 'agy',
+          guard: { sshAlias: 'guard-ssh', command: '/opt/guard --check-hashes' },
+          ...(worktreeHost === undefined ? {} : { worktreeHost }),
+        },
+      },
+    };
+    const composed = composeExecutionHosts({
+      options: { installation: { hosts } } as never,
+      installationModel: { hosts } as never,
+      agyHost: { name: 'agy-lanes', mode: 'edit-only', sshAlias: 'agy-ssh' },
+      roleExecutors: { worktree: {} as never, orchestrator: {} as never, verifier: {} as never },
+      reviewLocatorRef: { locator: undefined },
+      runnerProfile: undefined as never,
+      executorForHostName: () => ({ ok: true, executor: makeExecutor() }),
+      runGhSubprocess: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      ghBinaryCandidates: [],
+      forgeRead: {} as never,
+      forgeActionOverrides: () => ({}),
+      readGitHeadOverSsh: async () => HEAD_A,
+      readGitHeadLocally: async () => HEAD_A,
+      readGitHead: async () => HEAD_A,
+      headRouteForExecutor: () => ({ route: 'ssh', alias: SSH_ALIAS }),
+      runGitCommand: async () => '',
+    });
+    const recorded = composed.runnerForAttempt.runnerForAttempt({
+      runner: { ...AGY_RUNNER, model: null },
+    });
+    return { dispatch: composed.agyRunner, recorded };
+  }
+
+  const guardOf = (runner: unknown): unknown =>
+    (runner as { options: { guard?: unknown } }).options.guard;
+
+  it('wraps both the dispatch runner and the recorded-attempt runner, with the guard', () => {
+    const { dispatch, recorded } = compose('lane-host');
+    expect(dispatch).toBeInstanceOf(AgyWorktreeRunnerAdapter);
+    expect(recorded.ok && recorded.runner).toBeInstanceOf(AgyWorktreeRunnerAdapter);
+    const inner = (recorded as unknown as { runner: { options: { inner: unknown } } }).runner.options.inner;
+    expect(guardOf(inner)).toBeDefined();
+  });
+
+  it('leaves a host without a worktree host as it was', () => {
+    const { dispatch, recorded } = compose(undefined);
+    expect(dispatch).toBeInstanceOf(AgyRunnerAdapter);
+    expect(recorded.ok && recorded.runner).toBeInstanceOf(AgyRunnerAdapter);
+    expect(recorded.ok && guardOf(recorded.runner)).toBeUndefined();
+  });
+
+  it('gives a homed host no runner when its worktree host does not resolve', () => {
+    const { dispatch, recorded } = compose('lane-host', false);
+    expect(dispatch).toBeUndefined();
+    expect(recorded.ok).toBe(false);
   });
 });
